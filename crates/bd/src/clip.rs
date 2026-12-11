@@ -255,7 +255,7 @@ fn build_inputs(
     Ok((inputs, streams))
 }
 
-/// Preserve Encore's default behavior, but never silently remove a unit in strict mode.
+/// Whole-track audio must fit the title. Ordinary tracks may be trimmed unless strict mode is enabled.
 fn finish_hd_audio(
     inputs: &mut [EsInput],
     end_90k: u64,
@@ -263,7 +263,8 @@ fn finish_hd_audio(
     reject_audio_tail: bool,
 ) -> Result<(), BdError> {
     for (index, input) in inputs.iter_mut().enumerate() {
-        if reject_audio_tail {
+        let whole_track = matches!(input.kind, StreamKind::TrueHd | StreamKind::DtsHdMa);
+        if reject_audio_tail || whole_track {
             let count = input
                 .units
                 .iter()
@@ -271,6 +272,11 @@ fn finish_hd_audio(
                 .count();
             if count > 0 {
                 let track = index.saturating_add(1);
+                if whole_track {
+                    return Err(BdError::Prepare(format!(
+                        "title {title}, audio track {track}: dropping {count} encoded units at or beyond the end of the video would truncate the whole Blu-ray audio track"
+                    )));
+                }
                 return Err(BdError::Prepare(format!(
                     "title {title}, audio track {track}: {count} audio units would be dropped at or beyond the end of the video; adjust the timeline or disable Reject Blu-ray Audio Truncation"
                 )));
@@ -325,6 +331,7 @@ fn pg_units(track: &SubtitleTrack, width: u16, height: u16) -> Result<Vec<EsUnit
                     u64::try_from(value).map_err(|_| invalid("subtitle before the title starts"))
                 };
                 Ok(EsUnit {
+                    stream_id_extension: None,
                     pts: time(segment.pts)?,
                     dts: time(segment.dts)?,
                     data: segment.data.clone(),
@@ -360,6 +367,7 @@ fn pg_units(track: &SubtitleTrack, width: u16, height: u16) -> Result<Vec<EsUnit
     Ok(segments
         .into_iter()
         .map(|s| EsUnit {
+            stream_id_extension: None,
             pts: s.pts,
             dts: s.dts,
             data: s.data,
@@ -387,6 +395,7 @@ fn hd_units(title: &TitleStreams, hd: &HdTitle) -> Result<Vec<EsUnit>, BdError> 
     let mut units = Vec::with_capacity(hd.units.len());
     for unit in &hd.units {
         units.push(EsUnit {
+            stream_id_extension: None,
             pts: at(unit.pts)?,
             dts: at(unit.dts)?,
             data: Vec::new(),
@@ -440,6 +449,7 @@ pub(crate) fn picture_units(
         let random_access = matches!(picture.kind, PictureType::I) && picture.has_sequence_header;
 
         units.push(EsUnit {
+            stream_id_extension: None,
             pts,
             dts,
             data,
@@ -513,6 +523,22 @@ fn audio_inputs(title: &TitleStreams) -> Result<(Vec<EsInput>, Vec<Stream>), BdE
                 });
                 streams.push(Stream { pid, coding });
             }
+            TitleAudio::BluRayHd { units, coding } => {
+                let kind = match coding {
+                    StreamCoding::TrueHd { .. } => StreamKind::TrueHd,
+                    StreamCoding::DtsHdMa { .. } => StreamKind::DtsHdMa,
+                    _ => return Err(invalid("invalid HD audio coding type")),
+                };
+                inputs.push(EsInput {
+                    pid,
+                    kind,
+                    units: units.clone(),
+                });
+                streams.push(Stream {
+                    pid,
+                    coding: *coding,
+                });
+            }
             // MPEG audio is passed through only for a PAL DVD; a Blu-ray's is converted before it gets here.
             TitleAudio::Mp2 => {
                 return Err(BdError::Unsupported(
@@ -551,6 +577,7 @@ fn ac3_units(frames: &[Ac3Frame], data: &[u8]) -> Result<Vec<EsUnit>, BdError> {
         let pts = to_90k(frame.pts)?;
 
         units.push(EsUnit {
+            stream_id_extension: None,
             pts,
             dts: pts,
             data: frame_data,
@@ -833,7 +860,11 @@ fn build_play_item(
             .filter(|s| {
                 matches!(
                     s.coding,
-                    StreamCoding::Lpcm { .. } | StreamCoding::Ac3 { .. } | StreamCoding::Dts { .. }
+                    StreamCoding::Lpcm { .. }
+                        | StreamCoding::Ac3 { .. }
+                        | StreamCoding::Dts { .. }
+                        | StreamCoding::TrueHd { .. }
+                        | StreamCoding::DtsHdMa { .. }
                 )
             })
             .collect(),
@@ -889,6 +920,7 @@ mod audio_tail_tests {
                     pts,
                     dts: pts,
                     data: vec![0x0b, 0x77],
+                    stream_id_extension: None,
                     random_access: false,
                 })
                 .collect(),
@@ -919,6 +951,27 @@ mod audio_tail_tests {
         let mut normal = [track(&[0, 999, 1000])];
         assert!(finish_hd_audio(&mut normal, 1000, 1, false).is_ok());
         assert_eq!(normal[0].units.len(), 2);
+    }
+
+    #[test]
+    fn whole_hd_audio_requires_all_units_within_video_even_in_normal_mode() {
+        for kind in [StreamKind::TrueHd, StreamKind::DtsHdMa] {
+            let mut tracks = [EsInput {
+                kind,
+                ..track(&[0, 999, 1000])
+            }];
+            let message = finish_hd_audio(&mut tracks, 1000, 7, false)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                message.contains("would truncate the whole Blu-ray audio track"),
+                "{message}"
+            );
+            assert_eq!(tracks[0].units.len(), 3);
+            assert!(finish_hd_audio(&mut tracks, 1001, 7, false).is_ok());
+            assert_eq!(tracks[0].units.len(), 3);
+        }
     }
 }
 

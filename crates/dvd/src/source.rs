@@ -62,6 +62,11 @@ pub(crate) enum LoadedAudio {
         /// Optional ISO 639-1 language.
         language: Option<[u8; 2]>,
     },
+    /// Encoded Blu-ray audio units and their original disc coding attributes.
+    BluRayHd {
+        units: Vec<disccraft_m2tsmux::EsUnit>,
+        coding: disccraft_bdmv::StreamCoding,
+    },
     /// DVD LPCM stream parsed from WAV.
     Lpcm {
         /// Parsed LPCM stream.
@@ -133,8 +138,14 @@ pub(crate) fn load_title(
     // along its track) is left off, so no cell ends in sound without pictures.
     if let Some(last) = video.pictures.iter().map(|picture| picture.pts).max() {
         let end = last.saturating_add(frame_time_27m(1, standard));
-        for track in &mut audio {
-            end_audio_at(track, first_pts, end);
+        for (index, track) in audio.iter_mut().enumerate() {
+            if !end_audio_at(track, first_pts, end) {
+                return Err(DvdError::Invalid(format!(
+                    "timeline {:?}, audio track {}: the whole Blu-ray audio track has encoded units at or beyond the end of the video",
+                    timeline.name,
+                    index + 1
+                )));
+            }
         }
     }
 
@@ -707,11 +718,17 @@ pub(crate) fn audio_language(project: &Project) -> Option<[u8; 2]> {
 
 /// Leaves off what `audio` plays from `end` on (27 MHz; the stream starts at `start`): the frames that start at or
 /// after it, or for LPCM the samples past it (whole 1/600 s frames).
-fn end_audio_at(audio: &mut LoadedAudio, start: i64, end: i64) {
+/// Returns false when a whole Blu-ray track cannot be used in that interval.
+fn end_audio_at(audio: &mut LoadedAudio, start: i64, end: i64) -> bool {
     match audio {
         LoadedAudio::Ac3 { stream, .. } => stream.frames.retain(|frame| frame.pts < end),
         LoadedAudio::Dts { stream, .. } => stream.frames.retain(|frame| frame.pts < end),
         LoadedAudio::Mp2 { stream, .. } => stream.frames.retain(|frame| frame.pts < end),
+        LoadedAudio::BluRayHd { units, .. } => {
+            return units
+                .iter()
+                .all(|unit| i128::from(unit.pts) * 300 < i128::from(end));
+        }
         LoadedAudio::Lpcm { stream, .. } => {
             let bytes_per_second = u128::from(stream.sample_rate)
                 * u128::from(stream.channels)
@@ -727,6 +744,74 @@ fn end_audio_at(audio: &mut LoadedAudio, start: i64, end: i64) {
             }
         }
     }
+    true
+}
+
+/// Load a whole encoded HD track, using the authored clip's declared layout and time origin.
+fn read_hd_audio(
+    path: &Path,
+    pid: u16,
+    first_pts: i64,
+    language: Option<[u8; 2]>,
+) -> Result<LoadedAudio, DvdError> {
+    use disccraft_bdmv::{StreamCoding, iso639_2};
+    use disccraft_m2tsmux::StreamKind;
+
+    let folder = path.parent().and_then(Path::parent).ok_or_else(|| {
+        DvdError::Invalid("HD audio source needs its BDMV CLIPINF folder".to_string())
+    })?;
+    let name = path
+        .file_stem()
+        .ok_or_else(|| DvdError::Invalid("HD audio source has no clip name".to_string()))?;
+    let clpi = folder.join("CLIPINF").join(name).with_extension("clpi");
+    let clip = disccraft_bdmv::clpi::read_clpi(&read_path(&clpi)?)
+        .map_err(|error| DvdError::Invalid(format!("{}: {error}", clpi.display())))?;
+    let mut coding = clip
+        .streams
+        .iter()
+        .find(|stream| stream.pid == pid)
+        .map(|stream| stream.coding)
+        .ok_or_else(|| {
+            DvdError::Invalid(format!(
+                "{} does not describe PID {pid:#06x}",
+                clpi.display()
+            ))
+        })?;
+    let kind = match &mut coding {
+        StreamCoding::TrueHd { language: code, .. } => {
+            if language.is_some() {
+                *code = iso639_2(language);
+            }
+            StreamKind::TrueHd
+        }
+        StreamCoding::DtsHdMa { language: code, .. } => {
+            if language.is_some() {
+                *code = iso639_2(language);
+            }
+            StreamKind::DtsHdMa
+        }
+        _ => {
+            return Err(DvdError::Unsupported(format!(
+                "PID {pid:#06x} is not TrueHD or DTS-HD Master Audio"
+            )));
+        }
+    };
+    let input = std::fs::File::open(path).map_err(|error| crate::io_error(path, error))?;
+    let mut units = disccraft_m2tsmux::hd_audio_units(std::io::BufReader::new(input), pid, kind)
+        .map_err(|error| DvdError::Invalid(format!("{}: {error}", path.display())))?;
+    let origin = u64::from(clip.presentation_start) * 2;
+    let target = u64::try_from(first_pts / 300)
+        .map_err(|_| DvdError::Invalid("negative title time".to_string()))?;
+    for unit in &mut units {
+        let map_time = |time: u64| time.checked_add(target)?.checked_sub(origin);
+        unit.pts = map_time(unit.pts).ok_or_else(|| {
+            DvdError::Invalid("HD audio PTS precedes the output time base".to_string())
+        })?;
+        unit.dts = map_time(unit.dts).ok_or_else(|| {
+            DvdError::Invalid("HD audio DTS precedes the output time base".to_string())
+        })?;
+    }
+    Ok(LoadedAudio::BluRayHd { units, coding })
 }
 
 /// The timeline's audio tracks; one without a language of its own takes `disc_language`. A WAV is read for the
@@ -778,6 +863,9 @@ fn load_audio(
                     data,
                     language,
                 }
+            }
+            PreparedAudio::BluRayHd { path, pid } => {
+                read_hd_audio(path, *pid, first_pts, language)?
             }
             PreparedAudio::Wav(path) => {
                 let data = read_path(path)?;
@@ -1140,7 +1228,7 @@ mod audio_end_tests {
             language: None,
         };
         // The video ends in the middle of the fourth frame: that frame stays, the rest go.
-        end_audio_at(&mut ac3, 1000, 1000 + 3 * 864_000 + 5);
+        assert!(end_audio_at(&mut ac3, 1000, 1000 + 3 * 864_000 + 5));
         let LoadedAudio::Ac3 { stream, .. } = &ac3 else {
             panic!("not AC-3");
         };
@@ -1158,17 +1246,41 @@ mod audio_end_tests {
             },
             language: None,
         };
-        end_audio_at(&mut lpcm, 0, 13_500_000);
+        assert!(end_audio_at(&mut lpcm, 0, 13_500_000));
         let LoadedAudio::Lpcm { stream, .. } = &lpcm else {
             panic!("not LPCM");
         };
         assert_eq!(stream.data.len(), 96_000);
         // Sound shorter than the video is left as it is.
-        end_audio_at(&mut lpcm, 0, 270_000_000);
+        assert!(end_audio_at(&mut lpcm, 0, 270_000_000));
         let LoadedAudio::Lpcm { stream, .. } = &lpcm else {
             panic!("not LPCM");
         };
         assert_eq!(stream.data.len(), 96_000);
+    }
+
+    #[test]
+    fn sd_video_rejects_a_whole_bluray_track_with_a_unit_at_its_end() {
+        let mut audio = LoadedAudio::BluRayHd {
+            units: vec![disccraft_m2tsmux::EsUnit {
+                pts: 90_000,
+                dts: 90_000,
+                data: vec![0x7f],
+                stream_id_extension: Some(0x71),
+                random_access: false,
+            }],
+            coding: disccraft_bdmv::StreamCoding::DtsHdMa {
+                audio_format: 6,
+                sample_rate: 1,
+                language: *b"eng",
+            },
+        };
+        assert!(!end_audio_at(&mut audio, 0, 27_000_000));
+        assert!(end_audio_at(&mut audio, 0, 27_000_001));
+        let LoadedAudio::BluRayHd { units, .. } = audio else {
+            panic!("expected HD audio");
+        };
+        assert_eq!(units.len(), 1);
     }
 }
 

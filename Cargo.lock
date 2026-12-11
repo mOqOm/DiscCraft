@@ -4069,6 +4069,7 @@ dependencies = [
  "craft-media",
  "craft-video",
  "disccraft-ac3enc",
+ "disccraft-bdmv",
  "disccraft-ifo",
  "disccraft-m2tsmux",
  "disccraft-menu",

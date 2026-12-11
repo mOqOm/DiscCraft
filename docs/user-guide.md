@@ -1697,6 +1697,13 @@ authoring mode, and the **Disc** panel also chooses the video's size, SD (MPEG-2
   A project switched to SD with either on shows **Turn off the active HD-only options to build in SD.** Turn it off
   with its check box before building.
 - A DTS file goes on a Blu-ray as it is (its core), as on a DVD.
+- To copy an existing Dolby TrueHD track (including Atmos and the accompanying AC-3) or DTS-HD Master Audio
+  track without decoding it, import the original `BDMV/STREAM/*.m2ts` file as an asset, and use
+  `timeline.addBluRayLosslessTrack` with the asset, timeline and source PID (a decimal number). Keep the original
+  `BDMV/CLIPINF/*.clpi` beside the stream folder. This is a whole-track Blu-ray export option. The source must
+  already carry its disc-format audio, and the track cannot be trimmed, moved or joined. The build stops if any
+  encoded unit of such a track starts at or after the end of the video. The author's video and menu use the disc
+  project's normal settings. The monitor may not decode the included HD audio.
 - Subtitles on an HD or PAL Blu-ray need 5 frames between one subtitle and the next on the same track; the
   check reports it (**Subtitle Spacing**).
 - Build it the same way (**File ▸ Build ▸ Folder… / Image…**); the folder is `BDMV` instead of `VIDEO_TS`.
