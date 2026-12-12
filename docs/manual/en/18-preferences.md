@@ -102,7 +102,7 @@ Defaults for the button routes and the button name synchronization of new menus.
 - **Button Sync Defaults**: whether new buttons start with **Sync Button Text and Name** (changing the button's text
   renames it) and **Set Name from Link** (linking a button names it after the target) on
 
-These These are **saved with the project** (routing remains the same regardless of
+These are **saved with the project** (routing remains the same regardless of
 which computer builds it).
 
 ## 18.7 Memory
@@ -147,7 +147,9 @@ which computer builds it).
 > - 1080i H.264 (1440 × 1080 too) is encoded by the NVIDIA encoder, each frame as its two fields (about 2.6 times as
 >   fast as the processor, with the same quality). On cards that cannot encode fields, the processor converts it.
 > - SD and videos that fail to open or encounter errors during encoding are converted by the processor.
-> - On the command line, use the environment variable `DISCCRAFT_HARDWARE_ENCODER=1`.
+> - On the command line, environment variables choose the same: `DISCCRAFT_HARDWARE_ENCODER=1` (use the hardware
+>   encoder), `DISCCRAFT_HARDWARE_SPEED=quality` / `balanced` / `speed` (Best Quality / Balanced / Fastest) and
+>   `DISCCRAFT_GPU_CONVERSION=1` (use the graphics card to scale and convert pictures).
 
 ## 18.8 Interface
 

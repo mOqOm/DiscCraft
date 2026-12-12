@@ -88,6 +88,7 @@ DiscCraft の版ごとの変更。各 OS のファイルは [GitHub のリリー
 
 ### 文書
 
+- ユーザーマニュアルを、章ごとに 1 つの Markdown ファイル（画面の画像入り、docs/manual/ja）だけにした。全部を 1 ページに入れた前の版（docs/user-guide.ja.md）は、そこへの案内だけになった。ハードウェアエンコーダーの速さと、グラフィックスカードでの拡大縮小を選ぶ環境変数を 18 章に、DesignCraft のレーベルのファイルをコマンドラインで作るしくみを 15 章に足した
 - Blu-ray にさらに別の音声や映像の形式（UHD、HDR10+、Dolby Vision、Atmos、DTS-HD MA）をそのまま入れる変更を提案するときのチェックリストを足した: 形式の資料、素材と書き出したイメージを調べるコマンド、書き出したもので比べること、alpha.28 での観察（docs/bluray-format-qualification.ja.md、English docs/bluray-format-qualification.md。マニュアル 16 章からリンク）。UHD のディスクを作ることは保留のまま（GitHub のプルリクエスト #121、Balrog57 さん）
 
 ## 0.1.0-alpha.28（2026-12-10）

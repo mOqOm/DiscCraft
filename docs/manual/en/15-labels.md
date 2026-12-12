@@ -88,6 +88,9 @@ DesignCraft using the environment variable `DISCCRAFT_DESIGNCRAFT` (app) or `DIS
 disccraft-cli disc-label <Project> --out <Name>.designcraft
 ```
 
+A `.designcraft` file is made by DesignCraft's command line (`designcraft-cli`). If it is not found, give `--out` a name
+ending in `.psd`, or name its location in `DISCCRAFT_DESIGNCRAFT_CLI`.
+
 | Option | Description |
 |---|---|
 | `--out <Name>.psd` | Output as PSD instead of DesignCraft |

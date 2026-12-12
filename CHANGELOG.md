@@ -88,6 +88,7 @@ What changed in each version of DiscCraft. The files for each system are on [Git
 
 ### Documentation
 
+- The user manual is in one place now, a Markdown file per chapter with pictures of the screen (docs/manual/en). The old copy on one page (docs/user-guide.md) only leads there. The two environment variables for the hardware encoder's speed and for scaling on the graphics card are in chapter 18, and how a label file for DesignCraft is made on the command line is in chapter 15
 - New checklist for proposing a change that keeps more sound or picture formats on a Blu-ray (UHD, HDR10+, Dolby Vision, Atmos, DTS-HD MA): the format references, commands to inspect a source and an authored image, what to compare on the output, and what was observed with alpha.28 (docs/bluray-format-qualification.md; 日本語 docs/bluray-format-qualification.ja.md; linked from manual chapter 16). Making UHD discs is still on hold (pull request #121 on GitHub, by Balrog57)
 
 ## 0.1.0-alpha.28 (2026-12-10)

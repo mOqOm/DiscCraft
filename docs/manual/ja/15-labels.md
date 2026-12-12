@@ -82,6 +82,9 @@ DesignCraft が見つからないときは、PhotoCraft 用の PSD（300 / 600 d
 disccraft-cli disc-label <プロジェクト> --out <名前>.designcraft
 ```
 
+`.designcraft` は DesignCraft のコマンドライン（`designcraft-cli`）で作る。見つからないときは、`--out` を `.psd` にするか、
+`DISCCRAFT_DESIGNCRAFT_CLI` で場所を教える。
+
 | オプション | 内容 |
 |---|---|
 | `--out <名前>.psd` | DesignCraft ではなく PSD に |
