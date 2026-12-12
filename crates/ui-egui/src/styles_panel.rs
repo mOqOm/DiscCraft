@@ -33,6 +33,9 @@ pub(crate) struct Style {
 pub(crate) struct UserStyles {
     #[serde(default)]
     pub(crate) styles: Vec<Style>,
+    /// Styles this version cannot read, kept as they are and written back (M6.747).
+    #[serde(skip)]
+    pub(crate) unread: Vec<Value>,
 }
 
 fn styles_path() -> Option<std::path::PathBuf> {
@@ -40,25 +43,39 @@ fn styles_path() -> Option<std::path::PathBuf> {
 }
 
 impl UserStyles {
-    /// Loads the user's styles, or none when there is no file or it cannot be read.
+    /// Loads the user's styles, or none when there is no file or it cannot be read (M6.747: an unreadable file is
+    /// moved aside, [`crate::json_file`]).
     pub(crate) fn load() -> Self {
         styles_path()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .map(|mut found| {
-                found.styles.truncate(MAX_USER_STYLES);
-                found
-            })
+            .map(|path| Self::load_from(&path))
             .unwrap_or_default()
+    }
+
+    /// Loads the styles in `path`, each on its own: one this version cannot read is kept aside ([`Self::unread`]).
+    fn load_from(path: &std::path::Path) -> Self {
+        let Some(mut object) = crate::json_file::read_object(path) else {
+            return Self::default();
+        };
+        let Some(styles) = crate::json_file::take_array(&mut object, "styles", path) else {
+            return Self::default();
+        };
+        let (mut styles, unread) = crate::json_file::read_entries::<Style>(styles);
+        styles.truncate(MAX_USER_STYLES);
+        Self { styles, unread }
     }
 
     fn save(&self) -> Result<(), String> {
         let path = styles_path().ok_or_else(|| "no library folder".to_string())?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let text = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
-        std::fs::write(&path, text).map_err(|error| error.to_string())
+        self.save_to(&path)
+    }
+
+    /// Saves the styles to `path` through a temporary file, with the ones it could not read.
+    fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        let value = serde_json::to_value(self).map_err(|error| error.to_string())?;
+        crate::json_file::write(
+            path,
+            &crate::json_file::with_unread(value, "styles", &self.unread),
+        )
     }
 }
 
@@ -435,6 +452,27 @@ impl DiscCraftApp {
 #[cfg(test)]
 mod tests {
     use super::general_styles;
+
+    /// M6.747: a style a newer version wrote (here one without a name) is kept and written back, and a damaged
+    /// file is moved aside instead of being written over empty.
+    #[test]
+    fn a_styles_file_is_never_written_over_unread() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("user-styles")?;
+        let path = dir.path().join("styles.json");
+        std::fs::write(
+            &path,
+            r#"{"styles": [{"name": "Gold", "style": {"color": [200, 160, 40]}}, {"newer": true}]}"#,
+        )?;
+        let styles = super::UserStyles::load_from(&path);
+        assert_eq!(styles.styles.len(), 1);
+        assert_eq!(styles.unread, [serde_json::json!({"newer": true})]);
+        styles.save_to(&path)?;
+        assert_eq!(super::UserStyles::load_from(&path), styles);
+        std::fs::write(&path, b"{\"styles\": [")?;
+        assert!(super::UserStyles::load_from(&path).styles.is_empty());
+        assert!(dir.path().join("styles.unreadable.json").exists());
+        Ok(())
+    }
 
     #[test]
     fn the_general_styles_are_what_the_engine_takes() -> Result<(), Box<dyn std::error::Error>> {

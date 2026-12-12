@@ -22,7 +22,7 @@ Encore's defaults by default. Commonly used items:
 - **File ▸ Import ▸** (Asset… / Menu… / Pop-up Menu… / Menu Page… / Timeline… / Slideshow…)
 - **File ▸ Preview / Check Project… / Build ▸ Folder… / Image…**
 - **Edit ▸ Preferences…**, **Edit ▸ History ▸** (rewind multiple operations from the list of undoable actions)
-- **Object ▸** (Convert to Button / Convert to Replacement Layer / Convert to Object, Create Subpicture, Specify Link…,
+- **Object ▸** (Convert to Button / Convert to Replacement Layer / Convert to Object, Create Subpicture, Thread Text into New Frame / Remove Text Threading, Specify Link…,
   Drop Shadow…, Flip, Rotate, Arrange, Align, Distribute)
 - **Menu ▸** (New Menu, Create Chapter Index, Replace Menu…, Add New Page, Edit Color Set…, Set User Operations…, Save
   Menu as File…, Save Menu as Template…, Set End Action…)

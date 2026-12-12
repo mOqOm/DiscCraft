@@ -8,7 +8,62 @@
 //! are shared out between the CPU's cores.
 
 pub(crate) use disccraft_photo::taps::Enlarge;
-use disccraft_photo::taps::{LOBES, ONE, Taps, axis_taps, lanczos, settle};
+use disccraft_photo::taps::{LOBES, ONE, Taps, axis_taps_with, lanczos, settle};
+
+/// M6.767: an axis made smaller than half its size is filtered by the Lanczos kernel stretched by this times the scale,
+/// a little sharper than the whole scale (1.0, M6.656). Measured on seven natural clips made DVDs from 1080p (scales
+/// 2.67 and 2.25; one pass, scaled back up with Lanczos and compared with the 1080p source): 0.9 gained 0.41 VMAF
+/// points on average at 4 Mbit/s (−0.05 to +1.08) and 0.76 at 7 Mbit/s (+0.14 to +1.59), PSNR 0.09 and 0.12 dB; 0.95
+/// gained 0.27 and 0.47, 0.85 0.36 (one clip −0.32) and 0.86, 0.8 0.15 (−0.92) and 0.69; wider lost (1.1: −0.69 and
+/// −1.30). Made 720p (scale 1.5) it gained nothing (MPEG-2 at 8 Mbit/s −0.05, H.264 at 4 Mbit/s −0.21), so an axis
+/// made smaller by at most half keeps the whole scale; and a picture woven into fields with another moment's (1080i
+/// made a DVD, M6.662) lost 1.4 and 1.8 points measured field by field against the 1080i source's fields (the same
+/// footage made a progressive DVD gained 0.29 and 0.52), so it keeps the whole scale too ([`Shrink::Whole`]).
+const SHRINK_WIDTH: f64 = 0.9;
+
+/// M6.767: how a picture made smaller than half its size is filtered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shrink {
+    /// By the kernel stretched by [`SHRINK_WIDTH`] times the scale (a progressive picture).
+    Sharp,
+    /// By the kernel stretched by the whole scale (a picture shown as fields: its lines alternate with another
+    /// moment's, where the sharper kernel's detail flickers between them).
+    Whole,
+}
+
+/// [`axis_taps_with`] at [`SHRINK_WIDTH`] for an axis made smaller than half its size by [`Shrink::Sharp`], at 1.0
+/// otherwise.
+pub(crate) fn axis_taps(source: usize, out: usize, enlarge: Enlarge, shrink: Shrink) -> Vec<Taps> {
+    let width = if shrink == Shrink::Sharp && source > out.saturating_mul(2) {
+        SHRINK_WIDTH
+    } else {
+        1.0
+    };
+    axis_taps_with(source, out, enlarge, width)
+}
+
+/// M12.69: [`axis_taps`] ("Use Maximum Render Quality"'s Lanczos kernel) as the graphics card's kernels take them:
+/// the same number of weights for every output sample, those of one with fewer among zeros, all within the source's
+/// samples.
+pub(crate) fn tap_table(source: usize, out: usize, shrink: Shrink) -> Option<crate::hd::GpuTaps> {
+    let taps = axis_taps(source, out, Enlarge::Lanczos, shrink);
+    let count = taps.iter().map(|taps| taps.weights.len()).max()?;
+    let mut table = crate::hd::GpuTaps {
+        count: u32::try_from(count).ok()?,
+        first: Vec::with_capacity(taps.len()),
+        weights: vec![0; taps.len().checked_mul(count)?],
+    };
+    for (taps, weights) in taps.iter().zip(table.weights.chunks_exact_mut(count)) {
+        // At the source's end the zeros come before.
+        let first = taps.first.min(source.checked_sub(count)?);
+        let before = taps.first.checked_sub(first)?;
+        weights
+            .get_mut(before..before.checked_add(taps.weights.len())?)?
+            .copy_from_slice(&taps.weights);
+        table.first.push(u32::try_from(first).ok()?);
+    }
+    Some(table)
+}
 
 /// The extra bits the horizontal pass keeps for the vertical one.
 const EXTRA: u32 = 8;
@@ -54,8 +109,8 @@ pub(crate) fn render_rgb_filtered(
     let (pixels, _) = rgba.as_chunks::<4>();
     let pixels = pixels.get(..sw.checked_mul(sh)?)?;
     let (cw, ch) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
-    let columns = axis_taps(sw, cw, Enlarge::Lanczos);
-    let rows = axis_taps(sh, ch, Enlarge::Lanczos);
+    let columns = axis_taps(sw, cw, Enlarge::Lanczos, Shrink::Sharp);
+    let rows = axis_taps(sh, ch, Enlarge::Lanczos, Shrink::Sharp);
 
     // Across: every source row to the picture's width, with EXTRA more bits.
     let mut across = vec![0i32; sh.checked_mul(cw)?.checked_mul(3)?];
@@ -112,14 +167,15 @@ pub(crate) fn render_rgb_filtered(
 
 /// M12.49: [`render_rgb_filtered`] on one plane of 8-bit samples (a Y'CbCr picture's luma, or one of its chroma planes):
 /// `source` (`sw` x `sh`) scaled with [`axis_taps`] into the rectangle `(x, y, width, height)` of `out`, `stride`
-/// samples a row, scaled up as `enlarge` says; the rest of `out` is left as it is. `None` when the sizes do not fit.
+/// samples a row, scaled up as `enlarge` says and down as `shrink` says; the rest of `out` is left as it is. `None` when
+/// the sizes do not fit.
 pub(crate) fn scale_plane_filtered(
     source: &[u8],
     (sw, sh): (usize, usize),
     out: &mut [u8],
     stride: usize,
     (x, y, width, height): (usize, usize, usize, usize),
-    enlarge: Enlarge,
+    (enlarge, shrink): (Enlarge, Shrink),
 ) -> Option<()> {
     if width == 0 || height == 0 {
         return Some(());
@@ -154,8 +210,8 @@ pub(crate) fn scale_plane_filtered(
         });
         return Some(());
     }
-    let columns = axis_taps(sw, width, enlarge);
-    let rows = axis_taps(sh, height, enlarge);
+    let columns = axis_taps(sw, width, enlarge, shrink);
+    let rows = axis_taps(sh, height, enlarge, shrink);
     // Across: every source row to the picture's width, with EXTRA more bits.
     let mut across = vec![0i32; sh.checked_mul(width)?];
     in_rows(&mut across, width, |source_row, row| {
@@ -287,7 +343,7 @@ pub(crate) fn scale_plane_fields_filtered(
     {
         return None;
     }
-    let columns = axis_taps(sw, width, Enlarge::Lanczos);
+    let columns = axis_taps(sw, width, Enlarge::Lanczos, Shrink::Whole);
     let rows: Vec<Taps> = (0..height)
         .map(|row| field_taps(row, (y, height), sh))
         .collect();
@@ -364,7 +420,29 @@ pub(crate) fn in_rows<T: Send>(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing)]
-    use super::{Enlarge, ONE, render_rgb_filtered, scale_plane_filtered};
+    use super::{Enlarge, ONE, Shrink, axis_taps, render_rgb_filtered, scale_plane_filtered};
+    use disccraft_photo::taps::axis_taps_with;
+
+    /// M6.767: an axis of a progressive picture made smaller than half its size (1080p's to a DVD's) takes the kernel
+    /// stretched by 0.9 times the scale; one made smaller by at most half (to 720p, or exactly half), enlarged, or of a
+    /// picture shown as fields keeps the whole scale's.
+    #[test]
+    fn only_a_large_reduction_takes_the_narrower_kernel() {
+        let taps = |source, out, shrink| axis_taps(source, out, Enlarge::Lanczos, shrink);
+        let with = |source, out, width| axis_taps_with(source, out, Enlarge::Lanczos, width);
+        assert_eq!(taps(1920, 720, Shrink::Sharp), with(1920, 720, 0.9));
+        assert_ne!(taps(1920, 720, Shrink::Sharp), with(1920, 720, 1.0));
+        assert_eq!(taps(1080, 480, Shrink::Sharp), with(1080, 480, 0.9));
+        for (source, out) in [(1920, 1280), (1080, 720), (1920, 960), (720, 1920)] {
+            assert_eq!(
+                taps(source, out, Shrink::Sharp),
+                with(source, out, 1.0),
+                "{source} to {out}"
+            );
+        }
+        assert_eq!(taps(1920, 720, Shrink::Whole), with(1920, 720, 1.0));
+        assert_eq!(taps(1080, 480, Shrink::Whole), with(1080, 480, 1.0));
+    }
 
     /// M12.49: one plane scaled into a rectangle of a larger plane: exactly half each way is each sample the
     /// rounded average of the 2 x 2 it covers (with the area filter, `Enlarge::Linear`; M6.656: the Lanczos kernel
@@ -379,7 +457,15 @@ mod tests {
             130, 140, 150, 161,
         ];
         let mut out = vec![7_u8; 4 * 3];
-        scale_plane_filtered(&source, (4, 4), &mut out, 4, (1, 1, 2, 2), Enlarge::Linear).unwrap();
+        scale_plane_filtered(
+            &source,
+            (4, 4),
+            &mut out,
+            4,
+            (1, 1, 2, 2),
+            (Enlarge::Linear, Shrink::Sharp),
+        )
+        .unwrap();
         assert_eq!(
             out,
             [
@@ -391,12 +477,27 @@ mod tests {
         // A flat plane to another size stays flat.
         let flat = vec![123_u8; 6 * 5];
         let mut out = vec![0_u8; 4 * 3];
-        scale_plane_filtered(&flat, (6, 5), &mut out, 4, (0, 0, 4, 3), Enlarge::Lanczos).unwrap();
+        scale_plane_filtered(
+            &flat,
+            (6, 5),
+            &mut out,
+            4,
+            (0, 0, 4, 3),
+            (Enlarge::Lanczos, Shrink::Sharp),
+        )
+        .unwrap();
         assert!(out.iter().all(|value| *value == 123));
         // Does not fit: a rectangle past the row, a short source, a short output.
         assert!(
-            scale_plane_filtered(&flat, (6, 5), &mut out, 4, (1, 0, 4, 3), Enlarge::Lanczos)
-                .is_none()
+            scale_plane_filtered(
+                &flat,
+                (6, 5),
+                &mut out,
+                4,
+                (1, 0, 4, 3),
+                (Enlarge::Lanczos, Shrink::Sharp)
+            )
+            .is_none()
         );
         assert!(
             scale_plane_filtered(
@@ -405,13 +506,20 @@ mod tests {
                 &mut out,
                 4,
                 (0, 0, 4, 3),
-                Enlarge::Lanczos
+                (Enlarge::Lanczos, Shrink::Sharp)
             )
             .is_none()
         );
         assert!(
-            scale_plane_filtered(&flat, (6, 5), &mut out, 4, (0, 1, 4, 3), Enlarge::Lanczos)
-                .is_none()
+            scale_plane_filtered(
+                &flat,
+                (6, 5),
+                &mut out,
+                4,
+                (0, 1, 4, 3),
+                (Enlarge::Lanczos, Shrink::Sharp)
+            )
+            .is_none()
         );
     }
 
@@ -434,7 +542,7 @@ mod tests {
             &mut small,
             narrow,
             (0, 0, narrow, rows),
-            Enlarge::Lanczos,
+            (Enlarge::Lanczos, Shrink::Sharp),
         )
         .unwrap();
         let mut back = vec![0u8; wide * rows];
@@ -444,7 +552,7 @@ mod tests {
             &mut back,
             wide,
             (0, 0, wide, rows),
-            Enlarge::Lanczos,
+            (Enlarge::Lanczos, Shrink::Sharp),
         )
         .unwrap();
         // Linear between pixel centres, the ends held.
@@ -482,7 +590,7 @@ mod tests {
             &mut out,
             64,
             (0, 0, 64, 1),
-            Enlarge::Lanczos,
+            (Enlarge::Lanczos, Shrink::Sharp),
         )
         .unwrap();
         assert_eq!((out[0], out[63]), (0, 255));

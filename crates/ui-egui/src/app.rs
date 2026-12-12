@@ -278,6 +278,10 @@ pub struct DiscCraftApp {
     pub(crate) font_families: Option<std::sync::Arc<Vec<String>>>,
     /// PhotoCraft で編集中のメニューの PSD（保存されたらメニューに反映する）。
     pub(crate) external_edits: Vec<crate::photocraft::ExternalEdit>,
+    /// M6.750: メニューの PSD を書いているスレッド（書けたら開くか、保存したと出す）。
+    pub(crate) psd_writes: Vec<crate::photocraft::PsdWrite>,
+    /// M6.753: 裏のスレッドで動いている作業（ライブラリのレイヤーセットのレイヤーの PSD を書く）。
+    pub(crate) background: Vec<crate::background::BackgroundJob>,
     /// 最後に PSD を調べた時刻（秒。1 秒ごとに調べる）。
     pub(crate) external_check: f64,
     /// リンクの欄の ▶ ▸ コピー で覚えたリンク。
@@ -501,6 +505,8 @@ pub struct DiscCraftApp {
     pub(crate) transcode_dirty: bool,
     /// The Build panel's disc output and the writing of discs (M9.35).
     pub(crate) disc: crate::disc_writer::DiscWriter,
+    /// The Build panel's Source (M6.504, M6.754).
+    pub(crate) build_source: crate::build_source::BuildSource,
     /// The Build Progress dialog's timing and the taskbar button (M6.505).
     pub(crate) progress_watch: crate::build_progress::ProgressWatch,
     /// File ▸ Create Disc Label…'s dialog while it is open (M6.506).
@@ -663,6 +669,8 @@ impl DiscCraftApp {
             subtitle_edit: None,
             font_families: None,
             external_edits: Vec::new(),
+            psd_writes: Vec::new(),
+            background: Vec::new(),
             external_check: 0.0,
             link_clipboard: None,
             table_sorts: std::collections::HashMap::new(),
@@ -768,6 +776,7 @@ impl DiscCraftApp {
             transcode_for: None,
             transcode_dirty: true,
             disc: crate::disc_writer::DiscWriter::default(),
+            build_source: crate::build_source::BuildSource::default(),
             progress_watch: crate::build_progress::ProgressWatch::default(),
             disc_label: None,
             check_dirty: true,
@@ -885,6 +894,8 @@ impl DiscCraftApp {
         let playing =
             self.is_playing() || self.preview_playback.is_some() || self.project_preview.is_some();
         self.clip_thumbs.set_paused(playing);
+        self.poll_psd_writes(ui.ctx());
+        self.poll_background(ui.ctx());
         self.poll_external_edits(ui.ctx());
         self.draw_groups(ui);
         // Files dropped on the window while a build runs are not imported (the window waits for the build).
@@ -1744,7 +1755,7 @@ impl DiscCraftApp {
         self.status = tl!("Check updated").to_string();
     }
 
-    fn handle_build_result(&mut self, result: Result<BuildReport, String>) {
+    pub(crate) fn handle_build_result(&mut self, result: Result<BuildReport, String>) {
         // The image of a disc to write (M9.35): written now, once for each copy.
         if self.disc.building {
             self.disc.building = false;

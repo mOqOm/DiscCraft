@@ -24,6 +24,7 @@ mod shadow;
 pub mod subtitle;
 pub mod subtitle_file;
 mod text_block;
+mod thread;
 mod wrap;
 
 use disccraft_project::frame_size;
@@ -36,6 +37,10 @@ pub use graphic::graphic_coverage;
 pub use highlight::HighlightLayer;
 pub use palette::{NORMAL_ENTRY as NORMAL_PALETTE_ENTRY, ycrcb_entry};
 pub use route::{auto_route, auto_route_with, button_routes};
+pub use thread::{
+    flow_threads, flows_on, frames_of, new_thread_id, next_frame, previous_frame, story_of,
+    thread_frames, threadable, unthread,
+};
 
 /// Errors returned by menu rendering.
 #[derive(Debug, Error)]
@@ -1097,7 +1102,8 @@ pub fn text_rect(menu: &Menu, text: &disccraft_project::MenuText) -> Rect {
 
 /// Whether a paragraph text has lines its box's height leaves out (Encore's overset text: they are not drawn).
 pub fn text_overset(menu: &Menu, text: &disccraft_project::MenuText) -> bool {
-    draw::text_overset(menu, text)
+    // A frame of a threaded text passes what its box leaves out on to the next frame (M6.766).
+    !thread::flows_on(menu, text) && draw::text_overset(menu, text)
 }
 
 /// The frame rectangle a menu text object covers as it is drawn, turned by its free angle (Encore's Rotate tool):
@@ -1374,6 +1380,7 @@ mod tests {
             hidden: false,
             locked: false,
             spans: Vec::new(),
+            thread: None,
         });
         let plain = menu.clone();
         let stroke = disccraft_project::LayerEffects {
@@ -1486,6 +1493,7 @@ mod tests {
                 locked: false,
                 vertical: false,
                 spans: Vec::new(),
+                thread: None,
             });
             let menu = menu.clone();
             let (_, _, layers) = super::menu_psd_layers(&project, &menu, None)?;
@@ -1543,6 +1551,7 @@ mod tests {
             locked: false,
             vertical: false,
             spans: Vec::new(),
+            thread: None,
         };
         menu.texts.push(MenuText {
             shadow: Some(DropShadow::default()),
@@ -1836,6 +1845,7 @@ mod tests {
             hidden: false,
             locked: false,
             spans: Vec::new(),
+            thread: None,
         });
         let lit = |project: &Project| -> Result<usize, Box<dyn Error>> {
             let menu = project.menu(menu_id).ok_or("menu")?;
@@ -1885,6 +1895,7 @@ mod tests {
             locked: false,
             vertical: false,
             spans: Vec::new(),
+            thread: None,
         };
         let base = super::text_rect(&menu, &plain);
         let mut big = plain.clone();
@@ -1970,6 +1981,7 @@ mod tests {
             locked: false,
             vertical: true,
             spans: Vec::new(),
+            thread: None,
         };
         let base = super::text_rect(&menu, &plain);
         let mut big = plain.clone();
@@ -2034,6 +2046,7 @@ mod tests {
             locked: false,
             vertical: false,
             spans: Vec::new(),
+            thread: None,
         };
         let one_line = super::text_rect(&menu, &point);
         // A third as wide: three lines.
@@ -2118,6 +2131,7 @@ mod tests {
             locked: false,
             vertical: false,
             spans: Vec::new(),
+            thread: None,
         };
         let one_line = super::text_rect(&menu, &point);
         // Half as wide: two lines, in a box of exactly that width.
@@ -2241,6 +2255,7 @@ mod tests {
             locked: false,
             vertical: true,
             spans: Vec::new(),
+            thread: None,
         };
         let horizontal = MenuText {
             box_width: None,
@@ -2371,6 +2386,7 @@ mod tests {
             locked: false,
             vertical: false,
             spans: Vec::new(),
+            thread: None,
         };
         let flat = super::text_bounds(&menu, &text);
         let turned = MenuText {
@@ -2963,6 +2979,7 @@ mod tests {
             locked: false,
             vertical: false,
             spans: Vec::new(),
+            thread: None,
         });
         // (pixels partly lit, total light) of the picture with `mode`.
         let measure =
@@ -3070,6 +3087,7 @@ mod tests {
             locked: false,
             vertical: false,
             spans: Vec::new(),
+            thread: None,
         });
         let ink = |menu: &disccraft_project::Menu| -> Result<f64, Box<dyn Error>> {
             let rendered = super::render_menu_preview(&project, menu)?;
@@ -3111,6 +3129,7 @@ mod tests {
             locked: false,
             vertical: false,
             spans: Vec::new(),
+            thread: None,
         });
         let with = |change: &dyn Fn(&mut disccraft_project::TextFormat)| {
             let mut changed = menu.clone();
@@ -3189,6 +3208,7 @@ mod tests {
             locked: false,
             vertical: false,
             spans: Vec::new(),
+            thread: None,
         });
         let flat = super::text_rect(&menu, menu.texts.first().ok_or("text")?);
         let mut turned = menu.clone();
@@ -3347,6 +3367,7 @@ mod tests {
             font: None,
             font_style: None,
             spans: Vec::new(),
+            thread: None,
         });
 
         let rect = super::text_rect(&with_text, with_text.texts.first().ok_or("text")?);

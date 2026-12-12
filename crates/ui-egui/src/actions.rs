@@ -30,6 +30,11 @@ pub(crate) enum Action {
     ConvertToReplacementLayer,
     /// Give the selected buttons a subpicture in the shape of their artwork (Encore: Object ▸ Create Subpicture).
     CreateSubpicture,
+    /// M6.766 (beyond Encore): the lines the selected paragraph text's box leaves out go on in a new frame
+    /// (Object ▸ Thread Text into New Frame).
+    ThreadText,
+    /// M6.766: the frames of the selected threaded text become texts of their own (Object ▸ Remove Text Threading).
+    UnthreadText,
     /// Open the Specify Link dialog for the selected buttons or the selected object's end action.
     SpecifyLink,
     /// Open the Drop Shadow dialog for the selected text, graphic or buttons (Object ▸ Drop Shadow…).
@@ -235,6 +240,10 @@ pub(crate) enum Action {
     ZoomOut,
     /// Fit the current view in the window.
     FitInWindow,
+    /// M6.757: the Menu Viewer at 100 % (Encore's View ▸ Actual Size, Ctrl+1).
+    ActualSize,
+    /// M6.765: the menu without its subpicture highlights (Encore's View ▸ Show Menu Image, Ctrl+2).
+    ShowMenuImage,
     /// Show the normal subpicture.
     ShowNormal,
     /// Show the selected subpicture.
@@ -341,7 +350,7 @@ pub(crate) enum Trigger {
 
 impl Action {
     /// Every action, in menu order.
-    pub(crate) const ALL: [Action; 156] = [
+    pub(crate) const ALL: [Action; 160] = [
         Action::NewProject,
         Action::NewMenu,
         Action::NewTimeline,
@@ -352,6 +361,8 @@ impl Action {
         Action::ConvertToObject,
         Action::ConvertToReplacementLayer,
         Action::CreateSubpicture,
+        Action::ThreadText,
+        Action::UnthreadText,
         Action::SpecifyLink,
         Action::DropShadow,
         Action::FlipHorizontal,
@@ -454,6 +465,8 @@ impl Action {
         Action::ZoomIn,
         Action::ZoomOut,
         Action::FitInWindow,
+        Action::ActualSize,
+        Action::ShowMenuImage,
         Action::ShowNormal,
         Action::ShowSelected,
         Action::ShowActivated,
@@ -513,6 +526,8 @@ impl Action {
             Self::ConvertToObject => tl!("Convert to Object"),
             Self::ConvertToReplacementLayer => tl!("Convert to Replacement Layer"),
             Self::CreateSubpicture => tl!("Create Subpicture"),
+            Self::ThreadText => tl!("Thread Text into New Frame"),
+            Self::UnthreadText => tl!("Remove Text Threading"),
             Self::SpecifyLink => tl!("Specify Link…"),
             Self::DropShadow => tl!("Drop Shadow…"),
             Self::FlipHorizontal => tl!("Flip Horizontal"),
@@ -616,6 +631,8 @@ impl Action {
             Self::ZoomIn => tl!("Zoom In"),
             Self::ZoomOut => tl!("Zoom Out"),
             Self::FitInWindow => tl!("Fit in Window"),
+            Self::ActualSize => tl!("Actual Size"),
+            Self::ShowMenuImage => tl!("Show Menu Image"),
             Self::ShowNormal => tl!("Show Normal Subpicture"),
             Self::ShowSelected => tl!("Show Selected Subpicture"),
             Self::ShowActivated => tl!("Show Activated Subpicture"),
@@ -778,6 +795,7 @@ impl Action {
             Self::FlipHorizontal => key_shortcut(Modifiers::COMMAND.plus(Modifiers::ALT), Key::H),
             Self::FlipVertical => key_shortcut(Modifiers::COMMAND.plus(Modifiers::ALT), Key::V),
             Self::Rotate180 | Self::RotateClockwise | Self::RotateCounterClockwise => None,
+            Self::ThreadText | Self::UnthreadText => None,
             Self::CreateEffectCraftComposition => None,
             Self::EditMenuColorSet => None,
             Self::SaveMenuAsTemplate => {
@@ -815,6 +833,8 @@ impl Action {
             Self::ZoomIn => key_shortcut(Modifiers::NONE, Key::Plus),
             Self::ZoomOut => key_shortcut(Modifiers::NONE, Key::Minus),
             Self::FitInWindow => key_shortcut(Modifiers::NONE, Key::Backslash),
+            Self::ActualSize => key_shortcut(Modifiers::COMMAND, Key::Num1),
+            Self::ShowMenuImage => key_shortcut(Modifiers::COMMAND, Key::Num2),
             Self::ShowNormal => key_shortcut(Modifiers::COMMAND, Key::Num3),
             Self::ShowSelected => key_shortcut(Modifiers::COMMAND, Key::Num4),
             Self::ShowActivated => key_shortcut(Modifiers::COMMAND, Key::Num5),
@@ -1364,6 +1384,21 @@ mod tests {
             Some(Trigger::Key(KeyboardShortcut::new(
                 Modifiers::COMMAND,
                 Key::F4
+            )))
+        );
+
+        assert_eq!(
+            Action::ActualSize.trigger(),
+            Some(Trigger::Key(KeyboardShortcut::new(
+                Modifiers::COMMAND,
+                Key::Num1
+            )))
+        );
+        assert_eq!(
+            Action::ShowMenuImage.trigger(),
+            Some(Trigger::Key(KeyboardShortcut::new(
+                Modifiers::COMMAND,
+                Key::Num2
             )))
         );
 

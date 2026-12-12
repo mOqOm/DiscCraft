@@ -18,6 +18,7 @@ cargo run -p disccraft-cli -- inspect <project.dcproj> [--json]
 cargo run -p disccraft-cli -- build <project.dcproj> --out <dir>
 cargo run -p disccraft-cli -- build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
 cargo run -p disccraft-cli -- build <project.dcproj> --ddp <dir>
+cargo run -p disccraft-cli -- build-from <disc folder | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <name>]
 cargo run -p disccraft-cli -- bd-chapters <D: | disc folder | .mpls> [--playlist 1 | --all] [--json | --ogm]
 cargo run -p disccraft-cli -- check-disc <disc folder | .iso | DDP folder> [--json]
 cargo run -p disccraft-cli -- disc-info [--recorder E:]
@@ -32,6 +33,7 @@ cargo run -p disccraft-cli -- disc-info [--recorder E:]
 - `build` creates a folder with `--out`, an image with `--iso`, or a DVD DDP Image in that folder with `--ddp`. Use
   `--cache` to specify the location for converted assets, and `--audio-language` to specify the language (ISO 639-1) for
   audio tracks without a language tag.
+- `build-from` makes a disc from a disc made before, without a project (as the Build panel's **Source**: [14.6](14-build.md#146-about-output)): from a disc folder (a folder holding `VIDEO_TS` or `BDMV`, that folder, or a drive) an image with `--iso` or a DVD's DDP image with `--ddp`; from an image (`.iso`) a disc folder with `--out` or a DVD's DDP image with `--ddp`. A DVD or a Blu-ray, as the source is. `--name` gives the volume name of an image made from a folder (else it is made from the image's file name)
 - `bd-chapters` lists Blu-ray playlists (length, number of chapters, clips) and the chapters of the longest main
   playlist (start times and lengths).
 

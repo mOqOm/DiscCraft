@@ -287,7 +287,7 @@ impl DiscCraftApp {
                     );
                 }
                 ui.label(tl!(
-                    "Click the picture to pick the colour of the chosen item."
+                    "Click the picture to pick the color of the chosen item."
                 ));
                 let mut picked = None;
                 if let Some(picture) = &dialog.picture {
@@ -350,7 +350,7 @@ impl DiscCraftApp {
                 ];
                 let mut colors = picks.map(|(pick, _, _)| *dialog.color_mut(pick));
                 if let Some(pick) =
-                    crate::widgets::radio_group(ui, tl!("Colour"), dialog.pick, |ui| {
+                    crate::widgets::radio_group(ui, tl!("Color"), dialog.pick, |ui| {
                         for ((pick, label, meaning), color) in picks.iter().zip(colors.iter_mut()) {
                             ui.horizontal(|ui| {
                                 let _ = crate::widgets::radio(ui, *pick, *label);
@@ -366,7 +366,7 @@ impl DiscCraftApp {
                 for ((pick, _, _), color) in picks.iter().zip(colors) {
                     *dialog.color_mut(*pick) = color;
                 }
-                ui.weak(tl!("Any other colour in the pictures is transparent."));
+                ui.weak(tl!("Any other color in the pictures is transparent."));
                 ui.divider();
                 ui.horizontal(|ui| {
                     ui.label(tl!("Timecode:"));

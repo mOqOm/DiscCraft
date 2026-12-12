@@ -1,5 +1,5 @@
-//! M12.55: an HD transcode of a source the graphics card takes runs there (NVIDIA's decoder scales the pictures and its
-//! encoder codes them, M12.54): a 10-bit HEVC MP4 and an H.264 Matroska file, made with ffmpeg, become 1080p H.264
+//! M12.55: an HD transcode of a source the graphics card takes runs there (NVIDIA's decoder and encoder, M12.54, and
+//! since M12.70 DiscCraft's own scaler between them): a 10-bit HEVC MP4 and an H.264 Matroska file, made with ffmpeg, become 1080p H.264
 //! whose every frame is the source's at its time (ffmpeg, the outside oracle, decodes it and compares it with its own
 //! scaling of the source), with the index of its frames. M12.56: a 4:3 source at 29.97 frames a second into 1080p at
 //! 23.976 (black bands beside it, some pictures left out), a wide one at 23.976 into 720p at 59.94 (bands above and
@@ -7,7 +7,8 @@
 //! show, frame by frame, the pictures the CPU's path shows (ffmpeg decodes both); M12.57: so do MP4s turned by their
 //! matrix (a phone held upright) a quarter either way and a half, turned on the card; a mirrored one goes the other
 //! way. M12.58: so do HLG and PQ (HDR) at 10 bits and BT.2020 at 8, their colours converted on the card by a table of
-//! the processor's path's conversion. M12.59: so do H.264 and HEVC in transport streams (`.m2ts`, `.ts`). The system's
+//! the processor's path's conversion. M12.59: so do H.264 and HEVC in transport streams (`.m2ts`, `.ts`); M12.60 and M12.69:
+//! so do interlaced sources, into an interlaced disc, a progressive one or one of other lines. The system's
 //! hardware H.264 encoder dropped on several threads at once leaves the process standing (NVIDIA's encoder still had a
 //! work item queued when it was released, 0xc0000005). It runs only on a computer with an NVIDIA card; elsewhere it
 //! says why and passes (as without ffmpeg).
@@ -19,7 +20,10 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use disccraft_test_support::{ffmpeg, ffprobe};
-use disccraft_transcode::hd::{HdCodec, HdOptions, read_h264_index, transcode_h264};
+use disccraft_transcode::hd::{
+    HdCodec, HdOptions, read_h264_index, transcode_h264, transcode_h264_range,
+};
+use filmcraft_time::{FrameRate, Tick};
 
 /// The tests switch the hardware on and off for the whole process: one at a time.
 static HARDWARE: Mutex<()> = Mutex::new(());
@@ -291,10 +295,24 @@ fn on_card_and_cpu(
     options: &HdOptions,
     dir: &Path,
 ) -> Option<(Planes, Planes, u64)> {
+    on_card_and_cpu_from(ffmpeg, (source, Tick(0)), options, dir)
+}
+
+/// [`on_card_and_cpu`] of `source` from a time on.
+fn on_card_and_cpu_from(
+    ffmpeg: &Path,
+    (source, start): (&Path, Tick),
+    options: &HdOptions,
+    dir: &Path,
+) -> Option<(Planes, Planes, u64)> {
+    let transcode = |es: &Path, index: &Path| {
+        let files = (es, index);
+        transcode_h264_range(source, files, options, (start, None), None, &mut |_| {}).unwrap()
+    };
     let (es, index) = (dir.join("card.h264"), dir.join("card.idx"));
     disccraft_platform::use_for_transcodes(true);
     let before = disccraft_platform::gpu_transcodes();
-    let frames = transcode_h264(source, &es, &index, options, &mut |_| {}).unwrap();
+    let frames = transcode(&es, &index);
     let on_card = disccraft_platform::gpu_transcodes() > before;
     disccraft_platform::use_for_transcodes(false);
     if !on_card {
@@ -305,7 +323,7 @@ fn on_card_and_cpu(
         usize::try_from(frames).unwrap()
     );
     let (cpu_es, cpu_index) = (dir.join("cpu.h264"), dir.join("cpu.idx"));
-    let cpu_frames = transcode_h264(source, &cpu_es, &cpu_index, options, &mut |_| {}).unwrap();
+    let cpu_frames = transcode(&cpu_es, &cpu_index);
     assert_eq!(frames, cpu_frames);
     let size = (options.width, options.height);
     Some((
@@ -609,6 +627,66 @@ fn transport_streams_go_on_the_card() {
     }
 }
 
+/// M6.779: pictures that start after their file's sound, that the file's edit hides (it was cut within a group of
+/// pictures), or whose file's times do not start at 0 are at their times on the card too: its frames are the CPU's
+/// path's. They were that much too early.
+#[test]
+fn pictures_that_start_apart_from_the_sound_keep_their_times_on_the_card() {
+    let _one = HARDWARE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("gpu-late-pictures").unwrap();
+    let silent = dir.join("silent.mp4");
+    pattern(&ffmpeg, &silent, (1920, 1080, "24000/1001"), 48);
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let source = path("source.mp4");
+    let sound = "sine=frequency=440:sample_rate=48000:duration=2";
+    let silent = silent.to_string_lossy().into_owned();
+    run(
+        &ffmpeg,
+        &[
+            "-i", &silent, "-f", "lavfi", "-i", sound, "-c:v", "copy", "-c:a", "ac3", &source,
+        ],
+    );
+    // The MP4 says whether there is a card that takes these at all.
+    if on_card_and_cpu(&ffmpeg, Path::new(&source), &options(), &dir).is_none() {
+        eprintln!("no NVIDIA card here; skipping");
+        return;
+    }
+    let late = [
+        "-itsoffset",
+        "0.5",
+        "-i",
+        &source,
+        "-i",
+        &source,
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+    ];
+    let cut = ["-ss", "0.8", "-i", &source];
+    let moved = ["-i", &source, "-output_ts_offset", "5"];
+    for (name, args) in [
+        ("late.mp4", &late[..]),
+        ("late.mkv", &late[..]),
+        ("cut.mp4", &cut[..]),
+        ("cut.mkv", &cut[..]),
+        ("moved.mkv", &moved[..]),
+    ] {
+        let to = path(name);
+        let args: Vec<&str> = args.iter().copied().chain(["-c", "copy", &to]).collect();
+        run(&ffmpeg, &args);
+        let (card, cpu, _) = on_card_and_cpu(&ffmpeg, Path::new(&to), &options(), &dir)
+            .unwrap_or_else(|| panic!("the card did not take {name}"));
+        same_frames((&card, &cpu), 1920, (&[], &[]), name);
+    }
+}
+
 /// M12.60: an interlaced source whose fields stay apart (1080i H.264 into 1080i at its rate) goes on the card too:
 /// decoded woven, scaled across only (1440 wide too), each frame coded as its two fields in the source's order (the
 /// top first or the bottom), and its frames are the CPU's path's (which scales each field on its own).
@@ -719,6 +797,299 @@ fn interlaced_sources_keep_their_fields_on_the_card() {
             "{name}: {text}"
         );
     }
+}
+
+/// A file's name, its pictures' size and rate, the stream it goes into, and its black columns there.
+type Case<'a> = (
+    &'a str,
+    (u32, u32, &'a str),
+    &'a HdOptions,
+    &'a [std::ops::Range<usize>],
+);
+
+/// M6.785: a progressive source of about twice a 1080i stream's frames gives each field a picture of its own on the card
+/// too, as on the CPU's path: at the stream's size, scaled up and down, with black beside it, turned, and at a rate
+/// that is not twice the stream's. The picture scrolls, so that fields in the wrong order, or both of one picture, are
+/// far from the CPU's.
+#[test]
+fn a_fast_progressive_source_gives_each_field_a_picture_on_the_card() {
+    let _one = HARDWARE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("gpu-frame-a-field").unwrap();
+    let scrolling = |name: &str, (width, height, rate): (u32, u32, &str), count: u32| {
+        let path = dir.join(name);
+        run(
+            &ffmpeg,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=s={width}x{height}:rate={rate},scroll=h=0.011"),
+                "-frames:v",
+                &count.to_string(),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-qp",
+                "8",
+                "-pix_fmt",
+                "yuv420p",
+                &path.to_string_lossy(),
+            ],
+        );
+        path
+    };
+    let interlaced = |num: u32, den: u32| HdOptions {
+        fps_num: num,
+        fps_den: den,
+        interlaced: true,
+        ..options()
+    };
+    let (ntsc, pal) = (interlaced(30_000, 1001), interlaced(25, 1));
+    let bars = [0..238, 1682..1920];
+    let upright = [0..654, 1266..1920];
+    let cases: [Case<'_>; 6] = [
+        ("same.mp4", (1920, 1080, "60000/1001"), &ntsc, &[]),
+        ("smaller.mp4", (1280, 720, "60000/1001"), &ntsc, &[]),
+        ("larger.mp4", (2560, 1440, "60000/1001"), &ntsc, &[]),
+        ("square.mp4", (1440, 1080, "50"), &pal, &bars),
+        ("rate.mp4", (1920, 1080, "50"), &ntsc, &[]),
+        ("side.mp4", (1080, 608, "60000/1001"), &ntsc, &upright),
+    ];
+    for (name, shape, options, columns) in cases {
+        let mut source = scrolling(name, shape, 60);
+        if name == "side.mp4" {
+            let turned = dir.join("turned.mp4");
+            turn(&ffmpeg, &source, &turned, &["-display_rotation:v", "90"]);
+            source = turned;
+        }
+        let Some((card, cpu, frames)) = on_card_and_cpu(&ffmpeg, &source, options, &dir) else {
+            assert_eq!(name, "same.mp4", "the card did not take {name}");
+            eprintln!("no NVIDIA card here that codes fields; skipping");
+            return;
+        };
+        // 60 pictures at 59.94 or 50 a second for 29.97 or 25 frames: 36 of 50 for 29.97.
+        assert_eq!(frames, if name == "rate.mp4" { 36 } else { 30 }, "{name}");
+        same_frames((&card, &cpu), 1920, (columns, &[]), name);
+        // The two fields of a frame are two pictures: neither a frame of the card's with its fields the other way
+        // round nor one whose bottom field is its top one again is the CPU's.
+        let (a, b) = (&card[12], &cpu[12]);
+        let line = |row: usize| &a[row * 1920..(row + 1) * 1920];
+        let swapped: Vec<u8> = (0..1080).flat_map(|row| line(row ^ 1)).copied().collect();
+        let doubled: Vec<u8> = (0..1080).flat_map(|row| line(row & !1)).copied().collect();
+        let (right, swapped, doubled) = (
+            luma_psnr(a, b),
+            luma_psnr(&swapped, b),
+            luma_psnr(&doubled, b),
+        );
+        eprintln!("{name}: {right:.1} dB; fields swapped {swapped:.1}, one twice {doubled:.1}");
+        assert!(right > swapped + 6.0 && right > doubled + 6.0, "{name}");
+    }
+}
+
+/// The mean of each frame's luma (its `width * height` first bytes) in `planes`.
+fn means(planes: &[Vec<u8>]) -> Vec<f64> {
+    planes
+        .iter()
+        .map(|plane| plane.iter().map(|v| f64::from(*v)).sum::<f64>() / plane.len() as f64)
+        .collect()
+}
+
+/// M12.69: an interlaced source whose fields do not stay apart (1080i into 720p at the field rate, into 1080p at 23.976)
+/// or stay apart at other lines (1080i onto a 480i disc) goes on the card too, its frames made the moments of their
+/// fields there as the processor's path makes them. Each field moment of the source is flat, its own brightness (5 more
+/// each moment), so each frame shows which moment it is: the card's are the CPU's and the moments each frame's time asks
+/// for (a frame of 720p59.94 each field in turn, of 23.976 the field shown at its time, a 480i frame's top and bottom
+/// fields the top and bottom fields' moments), the top field first or the bottom. (In the source's first and last
+/// frames, without a frame on each side, the deinterlacer keeps a small difference between the fields as it is: only
+/// the two paths are compared there.) A moving pattern's frames are the CPU's too.
+#[test]
+fn interlaced_sources_become_moments_of_their_fields_on_the_card() {
+    const FRAMES: usize = 20;
+    let _one = HARDWARE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("gpu-moments").unwrap();
+    // Is there a card that takes the progressive source at all?
+    let progressive = dir.join("progressive.mp4");
+    pattern(&ffmpeg, &progressive, (1920, 1080, "30000/1001"), 12);
+    if on_card_and_cpu(&ffmpeg, &progressive, &options(), &dir).is_none() {
+        eprintln!("no NVIDIA card here; skipping");
+        return;
+    }
+    // The brightness of field moment `m`, and whether a moment's frame has a frame on each side.
+    let level = |moment: usize| 16.0 + 5.0 * moment as f64;
+    let inside = |moment: usize| (2..2 * FRAMES - 2).contains(&moment);
+    let near = |got: f64, moment: usize| (got - level(moment)).abs() < 2.0;
+    let p720 = HdOptions {
+        width: 1280,
+        height: 720,
+        fps_num: 60_000,
+        fps_den: 1001,
+        ..options()
+    };
+    let sd = HdOptions {
+        width: 720,
+        height: 480,
+        fps_num: 30_000,
+        fps_den: 1001,
+        interlaced: true,
+        wide: true,
+        target_kbps: 8_000,
+        max_kbps: 15_000,
+        // The processor makes another height through the fields' moments with it only (M6.662), the card always.
+        rendering: disccraft_transcode::Rendering {
+            max_quality: true,
+            ..disccraft_transcode::Rendering::default()
+        },
+        ..options()
+    };
+    for (order, interleave, top_first) in [
+        ("tff=1:bframes=0", "interleave_top", true),
+        ("bff=1:bframes=0", "interleave_bottom", false),
+    ] {
+        // 40 moments at 59.94, woven into 20 frames of 1080i (the first field the moment before the second).
+        let source = dir.join(format!("flat_{top_first}.m2ts"));
+        run(
+            &ffmpeg,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!(
+                    "color=c=black:s=1920x1080:r=60000/1001,format=yuv420p,geq=lum='16+5*N':cb=128:cr=128,tinterlace=mode={interleave}"
+                ),
+                "-frames:v",
+                &FRAMES.to_string(),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-qp",
+                "4",
+                "-flags",
+                "+ildct+ilme",
+                "-x264-params",
+                order,
+                "-aspect",
+                "16:9",
+                "-f",
+                "mpegts",
+                &source.to_string_lossy(),
+            ],
+        );
+        // 720p59.94: each moment in turn.
+        let (card, cpu, frames) = on_card_and_cpu(&ffmpeg, &source, &p720, &dir)
+            .unwrap_or_else(|| panic!("the card did not take 1080i into 720p ({order})"));
+        assert_eq!(frames, 2 * FRAMES as u64, "{order}");
+        for (at, (a, b)) in means(&card).iter().zip(means(&cpu)).enumerate() {
+            assert!(
+                (a - b).abs() < 1.5 && (!inside(at) || (near(*a, at) && near(b, at))),
+                "720p ({order}) frame {at}: card {a:.1}, cpu {b:.1}, moment {}",
+                level(at)
+            );
+        }
+        // 1080p23.976: the moment shown at each frame's time (frame n at n x 1001 / 24000 s: moment 5 n / 2).
+        let (card, cpu, _) = on_card_and_cpu(&ffmpeg, &source, &options(), &dir)
+            .unwrap_or_else(|| panic!("the card did not take 1080i into 1080p23.976 ({order})"));
+        assert!(card.len() >= 15, "{order}: {} frames", card.len());
+        for (at, (a, b)) in means(&card).iter().zip(means(&cpu)).enumerate() {
+            let moment = at * 5 / 2;
+            assert!(
+                (a - b).abs() < 1.5 && (!inside(moment) || (near(*a, moment) && near(b, moment))),
+                "1080p23.976 ({order}) frame {at}: card {a:.1}, cpu {b:.1}, moment {}",
+                level(moment)
+            );
+        }
+        // 480i29.97 (fields kept apart at other lines): the top field's lines the top field's moment, the bottom's
+        // the other's.
+        if let Some((card, cpu, frames)) = on_card_and_cpu(&ffmpeg, &source, &sd, &dir) {
+            assert_eq!(frames, FRAMES as u64, "{order}");
+            for (at, (a, b)) in card.iter().zip(&cpu).enumerate() {
+                for (parity, field) in [(0, "top"), (1, "bottom")] {
+                    let mean = |plane: &[u8]| {
+                        let lines = plane.as_chunks::<720>().0.iter().skip(parity).step_by(2);
+                        let sum: f64 = lines.flatten().map(|v| f64::from(*v)).sum();
+                        sum / (plane.len() / 2) as f64
+                    };
+                    // The first field is the moment 2 x frame, the second the one after it.
+                    let first = (parity == 0) == top_first;
+                    let moment = 2 * at + usize::from(!first);
+                    let (a, b) = (mean(a), mean(b));
+                    assert!(
+                        (a - b).abs() < 1.5
+                            && (!inside(moment) || (near(a, moment) && near(b, moment))),
+                        "480i ({order}) frame {at}, {field} field: card {a:.1}, cpu {b:.1}, moment {}",
+                        level(moment)
+                    );
+                }
+            }
+        } else {
+            eprintln!("this card's encoder does not code fields; 480i skipped");
+        }
+    }
+    // A moving pattern into 720p59.94: the card's frames are the CPU's.
+    let moving = dir.join("moving.m2ts");
+    run(
+        &ffmpeg,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1920x1080:rate=60000/1001,tinterlace=mode=interleave_top,format=yuv420p",
+            "-frames:v",
+            &FRAMES.to_string(),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-qp",
+            "10",
+            "-flags",
+            "+ildct+ilme",
+            "-x264-params",
+            "tff=1:bframes=0",
+            "-aspect",
+            "16:9",
+            "-f",
+            "mpegts",
+            &moving.to_string_lossy(),
+        ],
+    );
+    let (card, cpu, frames) = on_card_and_cpu(&ffmpeg, &moving, &p720, &dir)
+        .unwrap_or_else(|| panic!("the card did not take the moving 1080i"));
+    assert_eq!(frames, 2 * FRAMES as u64);
+    same_frames(
+        (&card, &cpu),
+        1280,
+        (&[], &[]),
+        "moving 1080i into 720p59.94",
+    );
+    // Cut to begin at its ninth frame (the frames before it are passed over, but for the ones beside it).
+    let rate = FrameRate {
+        num: 30_000,
+        den: 1001,
+    };
+    let (card, cpu, frames) =
+        on_card_and_cpu_from(&ffmpeg, (&moving, rate.tick_of(8)), &p720, &dir)
+            .unwrap_or_else(|| panic!("the card did not take the moving 1080i, cut"));
+    assert_eq!(frames, 2 * (FRAMES as u64 - 8));
+    same_frames(
+        (&card, &cpu),
+        1280,
+        (&[], &[]),
+        "moving 1080i into 720p59.94, cut",
+    );
 }
 
 /// The system's hardware H.264 encoder (Media Foundation's; NVIDIA's on an NVIDIA card) opened, fed a few small

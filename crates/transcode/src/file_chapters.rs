@@ -54,19 +54,19 @@ fn matroska(path: &Path) -> Option<Vec<(f64, String)>> {
         .find(|edition| edition.default && !edition.hidden)
         .or_else(|| editions.iter().find(|edition| !edition.hidden))
         .or_else(|| editions.first())?;
-    Some(
-        edition
-            .chapters
-            .iter()
-            .filter(|chapter| chapter.enabled && !chapter.hidden)
-            .map(|chapter| {
-                (
-                    chapter.start_ns as f64 / 1e9,
-                    chapter.title().unwrap_or_default().trim().to_owned(),
-                )
-            })
-            .collect(),
-    )
+    let start = crate::file_start::of_matroska_head(path, demuxer.file());
+    let chapters = edition
+        .chapters
+        .iter()
+        .filter(|chapter| chapter.enabled && !chapter.hidden)
+        .map(|chapter| {
+            (
+                chapter.start_ns as f64 / 1e9,
+                chapter.title().unwrap_or_default().trim().to_owned(),
+            )
+        })
+        .collect();
+    Some(from_the_start(chapters, start))
 }
 
 fn mp4(path: &Path) -> Option<Vec<(f64, String)>> {
@@ -76,23 +76,61 @@ fn mp4(path: &Path) -> Option<Vec<(f64, String)>> {
         return None;
     }
     let chapters = file.read_chapters(&source).ok()?;
-    Some(
-        chapters
-            .into_iter()
-            .map(|chapter| {
-                (
-                    chapter.start as f64 / f64::from(file.timescale),
-                    chapter.title.trim().to_owned(),
-                )
-            })
-            .collect(),
-    )
+    let start = file
+        .track_of_kind(isobmff::TrackKind::Video)
+        .and_then(|video| crate::file_start::of_mp4(&file, video))
+        .unwrap_or(0) as f64
+        / 1e9;
+    let chapters = chapters
+        .into_iter()
+        .map(|chapter| {
+            (
+                chapter.start as f64 / f64::from(file.timescale),
+                chapter.title.trim().to_owned(),
+            )
+        })
+        .collect();
+    Some(from_the_start(chapters, start))
+}
+
+/// M6.779: `chapters` from the file's start (`start` seconds of its time line), as it is played: a recording's times
+/// need not start at 0. Chapters that start before the file does are counted from its start already (ffmpeg shifts a
+/// file's pictures and sound and leaves its chapters).
+fn from_the_start(mut chapters: Vec<(f64, String)>, start: f64) -> Vec<(f64, String)> {
+    let first = chapters
+        .iter()
+        .map(|chapter| chapter.0)
+        .fold(f64::MAX, f64::min);
+    if first >= start - 0.5 {
+        for (seconds, _) in &mut chapters {
+            *seconds = (*seconds - start).max(0.0);
+        }
+    }
+    chapters
 }
 
 #[cfg(test)]
 mod tests {
-    use super::file_chapters;
+    use super::{file_chapters, from_the_start};
     use std::path::Path;
+
+    #[test]
+    fn chapters_are_counted_from_the_files_start() {
+        let at = |times: &[f64], start| -> Vec<f64> {
+            let chapters = times.iter().map(|time| (*time, String::new())).collect();
+            from_the_start(chapters, start)
+                .into_iter()
+                .map(|chapter| chapter.0)
+                .collect()
+        };
+        assert_eq!(at(&[0.0, 2.0], 0.0), [0.0, 2.0]);
+        assert_eq!(at(&[5.0, 7.0], 5.0), [0.0, 2.0]);
+        // The first one a frame before the picture.
+        assert_eq!(at(&[4.96, 7.0], 5.0), [0.0, 2.0]);
+        // Counted from the start already.
+        assert_eq!(at(&[0.0, 2.0, 5.0], 5.0), [0.0, 2.0, 5.0]);
+        assert!(at(&[], 5.0).is_empty());
+    }
 
     #[test]
     fn a_file_without_chapters_has_none() {

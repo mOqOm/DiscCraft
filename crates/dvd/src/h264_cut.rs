@@ -1,13 +1,18 @@
 //! Trimming H.264 that goes on a Blu-ray as it is ([`crate::demux_h264_for_bd`]): a clip can start only on a
-//! picture that needs none before it (an IDR picture: ITU-T H.264 7.4.1.2.4, `nal_unit_type` 5) and end only in
-//! front of a key picture, as an MPEG-2 clip is trimmed at its GOPs.
+//! picture that needs none before it (an IDR picture: ITU-T H.264 7.4.1.2.4, `nal_unit_type` 5; M6.782: or a plain I
+//! picture that opens a GOP, which is made one: [`disccraft_transcode::h264_in_point`]) and end only in front of a key
+//! picture, as an MPEG-2 clip is trimmed at its GOPs.
 //!
 //! A trim counts frames of the disc's standard rate (29.97 or 25 a second) from the file's first shown picture;
 //! a key picture is "on" the frame its time rounds to.
 
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use disccraft_project::ClipTrim;
+use disccraft_transcode::h264_in_point::{self, InPoint};
+use disccraft_transcode::h264_start::Shift;
 use disccraft_transcode::hd::AccessUnit;
 
 use crate::{DvdError, H264Samples, Passthrough};
@@ -46,7 +51,7 @@ impl TrimmedPassthrough {
 }
 
 /// The frame of the standard rate a 90 kHz time (from the first shown picture) rounds to.
-fn frame_of(time: i64, rate: (u32, u32)) -> Option<i64> {
+pub(crate) fn frame_of(time: i64, rate: (u32, u32)) -> Option<i64> {
     let denominator = i128::from(rate.1).checked_mul(90_000)?;
     if denominator == 0 {
         return None;
@@ -146,6 +151,78 @@ pub fn trimmed_units(
     (!kept.is_empty()).then_some((indices, kept))
 }
 
+/// The part of a stream that a trimmed clip plays.
+#[derive(Debug)]
+pub(crate) struct Part {
+    /// Its units, in decoding order, by their numbers in the whole stream; and the same, timed as a whole stream is.
+    pub(crate) indices: Vec<usize>,
+    pub(crate) units: Vec<AccessUnit>,
+    /// M6.782: those that are not as they are in the stream, by their place in the part.
+    pub(crate) made: Vec<(usize, Vec<u8>)>,
+    /// The places of those whose headers are counted from the part's start, but for the ones of `made`, and how the
+    /// file's own are.
+    pub(crate) counted: Option<(Range<usize>, Shift)>,
+}
+
+impl Part {
+    /// Makes the first units of the part, the units `whole` of an H.264 stream read by `read`, ones a title can start
+    /// with. `counted` tells how the headers of a unit are counted already: nothing when they are the file's own, `None`
+    /// when the unit is not in the file. `None` when that cannot be done.
+    fn open(
+        &mut self,
+        whole: &[AccessUnit],
+        progress: &mut dyn FnMut(f32),
+        read: Read<'_>,
+        counted: &dyn Fn(usize) -> Option<Option<Shift>>,
+    ) -> Option<()> {
+        let shown: Vec<i64> = whole.iter().map(|unit| unit.pts).collect();
+        let InPoint {
+            changed,
+            next,
+            shift,
+        } = h264_in_point::in_point(*self.indices.first()?, &shown, read)?;
+        for (unit, bytes) in changed {
+            // (The part can end before the last of them.)
+            if let Ok(at) = self.indices.binary_search(&unit) {
+                self.units.get_mut(at)?.len = u32::try_from(bytes.len()).ok()?;
+                self.made.push((at, bytes));
+            }
+        }
+        let from = self.indices.partition_point(|unit| *unit < next);
+        let rest = self.units.get_mut(from..)?;
+        let Some(shift) = shift.filter(|_| !rest.is_empty()) else {
+            return Some(());
+        };
+        let indices = &self.indices;
+        let number = |at: usize| indices.get(at).copied();
+        let until = crate::h264_open::count_from_start(&shift, from, rest, progress, &|at| {
+            read(number(at)?)
+        })?;
+        let mut before = None;
+        for at in from..until {
+            let unit = number(at)?;
+            match counted(unit) {
+                Some(own) => {
+                    let _ = before.get_or_insert(own);
+                }
+                None => {
+                    let bytes = crate::h264_open::counted(&shift, &read(unit)?)?;
+                    self.made.push((at, bytes));
+                }
+            }
+        }
+        let shift = match before.flatten() {
+            Some(before) => before.then(&shift),
+            None => shift,
+        };
+        self.counted = Some((from..until, shift));
+        Some(())
+    }
+}
+
+/// Reads a unit of a stream, by its number, as Annex B bytes.
+type Read<'a> = &'a dyn Fn(usize) -> Option<Vec<u8>>;
+
 /// Whether an Annex B access unit is an IDR picture: its first slice is a `nal_unit_type` 5.
 #[must_use]
 pub fn is_idr(unit: &[u8]) -> bool {
@@ -181,55 +258,48 @@ impl Passthrough {
         }
     }
 
-    /// Access unit `index` of `units` ([`Self::units`]) as Annex B bytes.
-    fn read_unit(&self, units: &[AccessUnit], index: usize) -> Result<Vec<u8>, DvdError> {
+    /// The file the units are read from.
+    fn file(&self) -> &Path {
+        match self {
+            Self::Samples(samples) => samples.path(),
+            Self::Transport(ts) | Self::TransportMpeg2(ts) => ts.path(),
+            Self::Stream { es, .. } | Self::Mpeg2 { es, .. } => es,
+        }
+    }
+
+    /// Access unit `index` of `units` ([`Self::units`]) as Annex B bytes, read from `file` ([`Self::file`], opened).
+    fn read_unit(
+        &self,
+        file: &mut std::fs::File,
+        units: &[AccessUnit],
+        index: usize,
+    ) -> std::io::Result<Vec<u8>> {
         use std::io::{Read, Seek, SeekFrom};
         match self {
-            Self::Samples(samples) => {
-                let path = samples.path();
-                let mut file =
-                    std::fs::File::open(path).map_err(|error| crate::io_error(path, error))?;
-                samples
-                    .read(&mut file, index)
-                    .map_err(|error| crate::io_error(path, error))
-            }
-            Self::Transport(ts) | Self::TransportMpeg2(ts) => {
-                let path = ts.path();
-                let mut file =
-                    std::fs::File::open(path).map_err(|error| crate::io_error(path, error))?;
-                ts.read(&mut file, index)
-                    .map_err(|error| crate::io_error(path, error))
-            }
-            Self::Stream { es, .. } | Self::Mpeg2 { es, .. } => {
+            Self::Samples(samples) => samples.read(file, index),
+            Self::Transport(ts) | Self::TransportMpeg2(ts) => ts.read(file, index),
+            Self::Stream { .. } | Self::Mpeg2 { .. } => {
                 let unit = units
                     .get(index)
-                    .ok_or_else(|| DvdError::Invalid(format!("no unit {index}")))?;
-                let io = |error: std::io::Error| crate::io_error(es, error);
-                let mut file = std::fs::File::open(es).map_err(io)?;
-                let _ = file.seek(SeekFrom::Start(unit.offset)).map_err(io)?;
+                    .ok_or_else(|| std::io::Error::other(format!("no unit {index}")))?;
+                let _ = file.seek(SeekFrom::Start(unit.offset))?;
                 let mut bytes = vec![0u8; unit.len as usize];
-                file.read_exact(&mut bytes).map_err(io)?;
+                file.read_exact(&mut bytes)?;
                 Ok(bytes)
             }
         }
     }
 
-    /// Whether a clip can start on unit `index` of `units` ([`Self::units`]): it is an IDR picture.
-    ///
-    /// # Errors
-    ///
-    /// When the unit cannot be read.
-    pub fn starts_clean(&self, units: &[AccessUnit], index: usize) -> Result<bool, DvdError> {
-        // MPEG-2 (M6.385): a GOP's I picture starts it (the open GOP's leading B pictures are left out).
-        if matches!(self, Self::Mpeg2 { .. } | Self::TransportMpeg2(_)) {
-            return Ok(units.get(index).is_some_and(|unit| unit.keyframe));
-        }
-        Ok(is_idr(&self.read_unit(units, index)?))
+    /// Whether the video is MPEG-2 (M6.385): a GOP's I picture starts it (the open GOP's leading B pictures are left
+    /// out).
+    fn is_mpeg2(&self) -> bool {
+        matches!(self, Self::Mpeg2 { .. } | Self::TransportMpeg2(_))
     }
 
     /// The part of the stream that plays when the clip is trimmed to `trim` (frames of `rate`, the disc's
-    /// standard rate). `None` when the stream cannot be cut there ([`trimmed_units`]), or the in point's picture
-    /// is not an IDR picture: the clip is then encoded.
+    /// standard rate). `None` when the stream cannot be cut there ([`trimmed_units`]), or no title can start with the in
+    /// point's picture: the clip is then encoded. `progress` is told how far the part has been read (0 to 1), when it
+    /// has to be.
     ///
     /// # Errors
     ///
@@ -238,41 +308,67 @@ impl Passthrough {
         &self,
         trim: ClipTrim,
         rate: (u32, u32),
+        progress: &mut dyn FnMut(f32),
     ) -> Result<Option<TrimmedPassthrough>, DvdError> {
         let units = self.units()?;
         let Some((indices, kept)) = trimmed_units(&units, trim, rate) else {
             return Ok(None);
         };
-        if trim.start > 0
-            && let Some(first) = indices.first()
-            && !self.starts_clean(&units, *first)?
-        {
-            return Ok(None);
+        let mut part = Part {
+            indices,
+            units: kept,
+            made: Vec::new(),
+            counted: None,
+        };
+        if trim.start > 0 && !self.is_mpeg2() {
+            let path = self.file();
+            let file = std::fs::File::open(path).map_err(|error| crate::io_error(path, error))?;
+            let file = RefCell::new(file);
+            let read = |unit: usize| {
+                self.read_unit(&mut *file.try_borrow_mut().ok()?, &units, unit)
+                    .ok()
+            };
+            let opened = match self {
+                Self::Samples(samples) => part.open(&units, progress, &read, &|unit| {
+                    samples.counted(unit).map(Option::<&Shift>::cloned)
+                }),
+                Self::Transport(ts) => part.open(&units, progress, &read, &|unit| {
+                    ts.counted(unit).map(Option::<&Shift>::cloned)
+                }),
+                _ => part
+                    .indices
+                    .first()
+                    .and_then(|first| is_idr(&read(*first)?).then_some(())),
+            };
+            if opened.is_none() {
+                return Ok(None);
+            }
         }
         Ok(Some(match self {
-            Self::Samples(samples) => TrimmedPassthrough::Samples(samples.keep(&indices, kept)),
-            Self::Transport(ts) => TrimmedPassthrough::Transport(ts.keep(&indices, kept)),
-            Self::TransportMpeg2(ts) => TrimmedPassthrough::Mpeg2Transport(ts.keep(&indices, kept)),
+            Self::Samples(samples) => TrimmedPassthrough::Samples(samples.keep(part)),
+            Self::Transport(ts) => TrimmedPassthrough::Transport(ts.keep(part)),
+            Self::TransportMpeg2(ts) => TrimmedPassthrough::Mpeg2Transport(ts.keep(part)),
             Self::Stream { es, .. } => TrimmedPassthrough::Stream {
                 es: es.clone(),
-                units: kept,
+                units: part.units,
             },
             Self::Mpeg2 { es, .. } => TrimmedPassthrough::Mpeg2Stream {
                 es: es.clone(),
-                units: kept,
+                units: part.units,
             },
         }))
     }
 }
 
-/// Tells whether the key picture in unit `index` is an IDR picture.
-type Clean = Box<dyn Fn(usize) -> bool + Send>;
-
-/// Where a clip of a file can be cut when its H.264 goes on a Blu-ray as it is.
+/// Where a clip of a file can be cut when its video goes on a Blu-ray as it is.
 pub struct CutPoints {
-    /// The frame each key picture is on, with its unit.
+    units: Vec<AccessUnit>,
+    /// The disc's standard rate.
+    rate: (u32, u32),
+    /// The frame each picture known to be a key picture is on, with its unit.
     keys: Vec<(i64, usize)>,
-    clean: Clean,
+    /// Reads a unit; `None` when a clip can start on every key picture.
+    read: Option<Box<dyn Fn(usize) -> Option<Vec<u8>> + Send>>,
 }
 
 impl std::fmt::Debug for CutPoints {
@@ -283,22 +379,63 @@ impl std::fmt::Debug for CutPoints {
     }
 }
 
+/// How far from the frame asked for key pictures are looked for that the file's index does not tell of, in seconds: a
+/// Blu-ray's GOPs are up to two seconds long.
+const LOOKED_AROUND: i64 = 2;
+/// The most key pictures near an in point that are tried.
+const MOST_TRIED: usize = 64;
+
 impl CutPoints {
-    /// The frames (of the disc's standard rate) key pictures are on, in order.
-    #[must_use]
-    pub fn frames(&self) -> Vec<i64> {
-        self.keys.iter().map(|(frame, _)| *frame).collect()
+    fn new(units: Vec<AccessUnit>, rate: (u32, u32)) -> Self {
+        Self {
+            keys: key_frames(&units, rate),
+            units,
+            rate,
+            read: None,
+        }
     }
 
-    /// Whether a clip can start on `frame`: the file's first frame, or an IDR picture's.
+    /// The key picture nearest to the frame `asked` (of the disc's standard rate), of those on frames that are
+    /// `allowed`: the frame it is on. For an in point (`start`) it is one a clip can start on.
     #[must_use]
-    pub fn can_start(&self, frame: i64) -> bool {
-        frame == 0
-            || self
-                .keys
-                .iter()
-                .find(|(on, _)| *on == frame)
-                .is_some_and(|(_, index)| (self.clean)(*index))
+    pub fn nearest(&self, asked: i64, start: bool, allowed: &dyn Fn(i64) -> bool) -> Option<i64> {
+        let mut near = self.around(asked);
+        near.extend(&self.keys);
+        near.retain(|(frame, _)| allowed(*frame));
+        near.sort_unstable_by_key(|(frame, unit)| (frame.abs_diff(asked), *frame, *unit));
+        near.dedup_by_key(|(frame, _)| *frame);
+        near.into_iter()
+            .take(if start { MOST_TRIED } else { 1 })
+            .find(|(frame, unit)| !start || *frame == 0 || self.starts(*unit))
+            .map(|(frame, _)| frame)
+    }
+
+    /// The pictures near the frame `asked` that open GOPs, but are not known as key pictures: the frame each is on, with
+    /// its unit.
+    fn around(&self, asked: i64) -> Vec<(i64, usize)> {
+        let (Some(read), Some(origin)) = (&self.read, origin(&self.units)) else {
+            return Vec::new();
+        };
+        let reach = LOOKED_AROUND * i64::from(self.rate.0.div_ceil(self.rate.1.max(1)));
+        crate::demux::without_keys(&self.units)
+            .into_iter()
+            .flatten()
+            .filter_map(|unit| {
+                let frame = frame_of(self.units.get(unit)?.pts.checked_sub(origin)?, self.rate)?;
+                let opens = frame.abs_diff(asked) <= reach.unsigned_abs()
+                    && disccraft_transcode::h264_sps::opens_a_gop(&read(unit)?);
+                opens.then_some((frame, unit))
+            })
+            .collect()
+    }
+
+    /// Whether a clip can start on the key picture in unit `unit`.
+    fn starts(&self, unit: usize) -> bool {
+        let Some(read) = &self.read else {
+            return true;
+        };
+        let shown: Vec<i64> = self.units.iter().map(|unit| unit.pts).collect();
+        h264_in_point::in_point(unit, &shown, read).is_some()
     }
 }
 
@@ -311,8 +448,8 @@ impl CutPoints {
 /// As [`crate::demux_h264_for_bd`].
 pub fn bd_cut_points(
     project: &disccraft_project::Project,
-    path: &std::path::Path,
-    index_dir: &std::path::Path,
+    path: &Path,
+    index_dir: &Path,
 ) -> Result<Option<CutPoints>, DvdError> {
     // In the format of the file's titles (its asset's own, M6.325).
     let Some(format) = crate::BdVideoFormat::of_path(project, path) else {
@@ -331,28 +468,30 @@ pub fn bd_cut_points(
         let Some(passthrough) = crate::demux_mpeg2_for_bd(path, index_dir, format)? else {
             return Ok(None);
         };
-        let units = passthrough.units()?;
-        let keys = key_frames(&units, rate);
-        return Ok(Some(CutPoints {
-            keys,
-            clean: Box::new(move |index| passthrough.starts_clean(&units, index).unwrap_or(false)),
-        }));
+        return Ok(Some(CutPoints::new(passthrough.units()?, rate)));
     }
     // A transport stream's pictures are found by its index, without writing its video out first.
-    if let Some((units, clean)) = crate::demux::ts_h264_keys(path) {
+    if let Some((units, read)) = crate::demux::ts_h264_units(path) {
         return Ok(Some(CutPoints {
-            keys: key_frames(&units, rate),
-            clean,
+            read: Some(read),
+            ..CutPoints::new(units, rate)
         }));
     }
     let Some(passthrough) = crate::demux_h264_for_bd(path, index_dir, format, &mut |_| {})? else {
         return Ok(None);
     };
     let units = passthrough.units()?;
-    let keys = key_frames(&units, rate);
+    let path = passthrough.file();
+    let file = std::fs::File::open(path).map_err(|error| crate::io_error(path, error))?;
+    let file = RefCell::new(file);
+    let cut = CutPoints::new(units.clone(), rate);
     Ok(Some(CutPoints {
-        keys,
-        clean: Box::new(move |index| passthrough.starts_clean(&units, index).unwrap_or(false)),
+        read: Some(Box::new(move |unit| {
+            passthrough
+                .read_unit(&mut *file.try_borrow_mut().ok()?, &units, unit)
+                .ok()
+        })),
+        ..cut
     }))
 }
 

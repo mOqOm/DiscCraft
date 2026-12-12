@@ -33,10 +33,6 @@ const SECTOR_BYTES: u64 = 2048;
 pub(crate) struct DiscWriter {
     /// The Output list's "Disc" is chosen (the build makes an image to write).
     pub(crate) chosen: bool,
-    /// The Source list's "Disc image" is chosen (M6.504): Build writes [`Self::source_image`] as it is.
-    pub(crate) from_image: bool,
-    /// The disc image the Source names (its path as typed or browsed to).
-    pub(crate) source_image: String,
     /// The session writes the Source's own image, which stays when the session ends (the project's is removed).
     pub(crate) keep_image: bool,
     /// The recorders found, once looked for.
@@ -69,8 +65,6 @@ impl Default for DiscWriter {
     fn default() -> Self {
         Self {
             chosen: false,
-            from_image: false,
-            source_image: String::new(),
             keep_image: false,
             recorders: None,
             recorder: None,
@@ -612,7 +606,7 @@ impl DiscCraftApp {
             _ => None,
         };
         match check_source_image(
-            &self.disc.source_image,
+            &self.build_source.image,
             media.as_ref(),
             &self.session.project,
         ) {
@@ -836,7 +830,7 @@ mod tests {
     fn build_with_a_source_image_does_not_build_the_project() {
         let mut app = DiscCraftApp::new(&egui::Context::default());
         app.disc.chosen = true;
-        app.disc.from_image = true;
+        app.build_source.kind = crate::build_source::SourceKind::Image;
         app.disc.recorder = None;
         app.request_build();
         assert_eq!(app.status, tl!("No recorder"));

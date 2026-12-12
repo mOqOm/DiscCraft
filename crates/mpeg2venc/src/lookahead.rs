@@ -23,6 +23,16 @@ const BLOCK: usize = 8;
 /// (better B pictures), 0.75 (VMAF 0.05 to 0.3 higher on DVDs than 0.8; 0.7 lower again).
 const B_WEIGHT: f64 = 0.75;
 
+/// M6.758: a frame that costs predicted from the frame before it at least this share of what it costs on its own starts
+/// a new scene ([`Small::starts_scene`]). Measured on the small copies of DVD frames: the five cuts of a clip joined from
+/// six scenes 0.83 to 0.96, every frame of seven single scenes (running water, a fast flight over water, fine leaves)
+/// at most 0.51.
+const SCENE_SHARE: f64 = 0.7;
+
+/// M6.758: a frame whose blocks differ from their means by less than this a small pixel (nearly flat: black between
+/// scenes, a fade's end) does not start a scene: its cost is too small to tell.
+const SCENE_LEAST_DEVIATION: f64 = 1.0;
+
 /// The motion search reaches this many small pixels a picture of distance, up to [`MOST_REACH`].
 const REACH_PER_PICTURE: i32 = 4;
 const MOST_REACH: i32 = 16;
@@ -407,6 +417,15 @@ impl Small {
             .sum()
     }
 
+    /// M6.758: whether the frame starts a new scene after `previous`, the frame before it: predicted from it, it costs
+    /// at least [`SCENE_SHARE`] of what it costs on its own (and it is not nearly flat).
+    pub(crate) fn starts_scene(&self, previous: &Small) -> bool {
+        let inner = self.blocks().filter(|at| self.inner(*at)).count();
+        let intra = self.intra_cost();
+        let least = (inner * BLOCK * BLOCK) as f64 * SCENE_LEAST_DEVIATION;
+        intra >= least && self.inter_cost(previous) >= SCENE_SHARE * intra
+    }
+
     /// M6.741: the picture's cost predicted from `previous`, the frame before it (a P picture's one frame from its
     /// reference): each inner block's error at its best vector, or its own cost when that is less. A picture of
     /// another size than `previous` costs as on its own.
@@ -578,5 +597,36 @@ mod tests {
             cr: vec![128; 176 * 120],
         });
         assert_eq!(first.inter_cost(&other), first.intra_cost());
+    }
+
+    /// M6.758: a new scene starts where the picture changes for another (after a flat picture too), not where it pans
+    /// or holds still, and a flat picture does not start one.
+    #[test]
+    fn a_scene_starts_where_the_picture_changes_for_another() {
+        let flat = |level: u8| {
+            Small::of(&Frame420 {
+                width: 720,
+                height: 480,
+                y: vec![level; 720 * 480],
+                cb: vec![128; 360 * 240],
+                cr: vec![128; 360 * 240],
+            })
+        };
+        let (first, panned, zoomed_in) = (
+            Small::of(&moved(0)),
+            Small::of(&moved(3)),
+            Small::of(&zoomed(1.01)),
+        );
+        assert!(!first.starts_scene(&first));
+        assert!(!panned.starts_scene(&first));
+        assert!(!zoomed_in.starts_scene(&Small::of(&zoomed(1.0))));
+        assert!(first.starts_scene(&flat(16)), "out of black");
+        assert!(!flat(16).starts_scene(&first), "into black");
+        assert!(!flat(60).starts_scene(&flat(16)));
+        let mut other = moved(0);
+        for (index, sample) in other.y.iter_mut().enumerate() {
+            *sample = 16 + ((index * 7 + index / 720 * 13) % 200) as u8;
+        }
+        assert!(Small::of(&other).starts_scene(&first), "another picture");
     }
 }

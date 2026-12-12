@@ -1,18 +1,25 @@
-//! Encode a file to HD H.264 (Blu-ray settings), or HEVC (M12.43), and print the access-unit index summary.
+//! Encode a file to HD H.264 (Blu-ray settings), or HEVC (M12.43), or MPEG-2 (M6.760), and print the access-unit
+//! index summary. M6.760: `DISCCRAFT_KBPS` another target rate, `DISCCRAFT_SCAN_FILE` where MPEG-2's one-pass VBR keeps
+//! its scan (timing an encode at another rate that reads it).
 //!
-//! `cargo run --release -p disccraft-transcode --example hd -- <input> <out.h264> <out.idx> [h264|hevc] [width height]`
+//! `cargo run --release -p disccraft-transcode --example hd -- <input> <out.h264> <out.idx> [h264|hevc|mpeg2]
+//! [width height]`
 
 use std::error::Error;
 use std::path::Path;
 
-use disccraft_transcode::hd::{HdOptions, read_h264_index, transcode_h264};
+use disccraft_transcode::hd::{HdCodec, HdOptions, read_h264_index, transcode_h264_range};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
     let (Some(input), Some(es), Some(index)) = (args.get(1), args.get(2), args.get(3)) else {
         return Err("usage: hd <input> <out.h264> <out.idx>".into());
     };
-    let hevc = args.get(4).is_some_and(|codec| codec == "hevc");
+    let codec = match args.get(4).map(String::as_str) {
+        Some("hevc") => HdCodec::Hevc,
+        Some("mpeg2") => HdCodec::Mpeg2,
+        _ => HdCodec::H264,
+    };
     let size =
         |at: usize, default: u32| args.get(at).and_then(|n| n.parse().ok()).unwrap_or(default);
     let options = HdOptions {
@@ -20,13 +27,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         height: size(6, 1080),
         fps_num: 24000,
         fps_den: 1001,
-        target_kbps: 12_000,
+        target_kbps: std::env::var("DISCCRAFT_KBPS")
+            .ok()
+            .and_then(|kbps| kbps.parse().ok())
+            .unwrap_or(12_000),
         max_kbps: 30_000,
-        codec: if hevc {
-            disccraft_transcode::hd::HdCodec::Hevc
-        } else {
-            disccraft_transcode::hd::HdCodec::H264
-        },
+        codec,
         quality: disccraft_transcode::BEST_QUALITY,
         rendering: disccraft_transcode::Rendering::default(),
         mode: disccraft_transcode::RateMode::Vbr,
@@ -34,11 +40,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         wide: false,
     };
     let started = std::time::Instant::now();
-    let frames = transcode_h264(
+    let scan = std::env::var_os("DISCCRAFT_SCAN_FILE").map(std::path::PathBuf::from);
+    let frames = transcode_h264_range(
         Path::new(input),
-        Path::new(es),
-        Path::new(index),
+        (Path::new(es), Path::new(index)),
         &options,
+        (filmcraft_time::Tick(0), None),
+        scan.as_deref(),
         &mut |_| {},
     )?;
     let units = read_h264_index(Path::new(index))?;

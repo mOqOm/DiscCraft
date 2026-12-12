@@ -2,7 +2,8 @@
 //! that fails (or is stopped, or ends with the program) never leaves a half image under the image's name and keeps
 //! the one an earlier build made; a disc folder whose writing fails is no disc. M6.685: a project saved elsewhere
 //! while a build works in its transcode cache does not move that folder from under the build (the move is made once
-//! the build ends).
+//! the build ends). M6.743: a disc folder build stopped (or failed) while its clips are transcoded keeps the disc
+//! folder an earlier build made: a Blu-ray's `BDMV` went before the transcodes began.
 //! (The stop request is the process's: the tests here run one after another in one test.)
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -12,7 +13,7 @@ use std::process::Command;
 
 use disccraft_build::{
     BuildOptions, OutputKind, STEP_IMAGE, build, build_with_progress, move_project_cache,
-    project_cache_dir,
+    project_cache_dir, request_stop, was_stopped,
 };
 use disccraft_project::{DiscKind, Link, Project};
 use disccraft_test_support::{TempDir, ffmpeg};
@@ -70,10 +71,89 @@ fn an_interrupted_build_leaves_nothing_half_made() {
     };
     a_failed_image_keeps_the_one_made_before(dir.path(), &video, DiscKind::Dvd);
     a_failed_image_keeps_the_one_made_before(dir.path(), &video, DiscKind::BluRay);
+    a_folder_stopped_while_transcoding_keeps_the_disc_before(dir.path(), &video, DiscKind::Dvd);
+    a_folder_stopped_while_transcoding_keeps_the_disc_before(dir.path(), &video, DiscKind::BluRay);
     saving_elsewhere_waits_for_the_build(dir.path(), &video);
     a_folder_that_cannot_be_written_is_no_disc(dir.path(), &video);
     a_folder_whose_rom_content_is_cut_short_is_no_disc(dir.path(), &video, DiscKind::Dvd);
     a_folder_whose_rom_content_is_cut_short_is_no_disc(dir.path(), &video, DiscKind::BluRay);
+}
+
+/// M6.743: a disc folder build stopped while its clip is transcoded (here a second build with a cache of its own, so
+/// the clip is transcoded again) leaves the disc folder the first build made as it was: the file a player starts
+/// from and the streams. Before, a Blu-ray build removed `BDMV` before it began its transcodes, so the stopped build
+/// left no disc at all (a DVD build cleans `VIDEO_TS` only once its transcodes are done).
+fn a_folder_stopped_while_transcoding_keeps_the_disc_before(
+    dir: &Path,
+    video: &Path,
+    kind: DiscKind,
+) {
+    let name = format!("{kind:?}").to_lowercase();
+    let rom = dir.join(format!("kept-rom-{name}"));
+    std::fs::create_dir_all(&rom).unwrap();
+    let project = project(video, kind, &rom);
+    let disc = dir.join(format!("kept-disc-{name}"));
+    let options = |cache: &str| BuildOptions {
+        output: OutputKind::Folder,
+        path: disc.clone(),
+        cache: Some(dir.join(format!("{cache}-{name}"))),
+        audio_language: None,
+        project_cache: None,
+    };
+    let _ = build(&project, &options("kept-cache")).unwrap();
+    let start: &[&str] = match kind {
+        DiscKind::Dvd => &["VIDEO_TS", "VIDEO_TS.IFO"],
+        DiscKind::BluRay => &["BDMV", "index.bdmv"],
+    };
+    let mut start_file = disc.clone();
+    start_file.extend(start.iter());
+    let made = std::fs::read(&start_file).unwrap();
+    let streams = |disc: &Path| -> Vec<(String, u64)> {
+        let folder = match kind {
+            DiscKind::Dvd => disc.join("VIDEO_TS"),
+            DiscKind::BluRay => disc.join("BDMV").join("STREAM"),
+        };
+        let mut files: Vec<(String, u64)> = std::fs::read_dir(folder)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let length = entry.metadata().ok()?.len();
+                        Some((entry.file_name().to_string_lossy().into_owned(), length))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        files
+    };
+    let streams_made = streams(&disc);
+    assert!(!streams_made.is_empty());
+
+    // The second build transcodes into a cache of its own and is stopped part way.
+    let mut transcoding = false;
+    let stopped = build_with_progress(&project, &options("kept-cache-2"), &mut |step, fraction| {
+        if step != STEP_IMAGE && fraction > 0.0 && fraction < 1.0 {
+            transcoding = true;
+            request_stop();
+        }
+    });
+    assert!(transcoding, "the second build did not transcode");
+    let Err(error) = stopped else {
+        panic!("the build was not stopped");
+    };
+    assert!(was_stopped(&error), "{error}");
+    assert_eq!(
+        std::fs::read(&start_file).ok().as_deref(),
+        Some(made.as_slice()),
+        "{} of the earlier build was not kept",
+        start_file.display()
+    );
+    assert_eq!(
+        streams(&disc),
+        streams_made,
+        "the earlier disc's streams were not kept"
+    );
 }
 
 /// M6.689: a disc folder whose ROM content is cut short (here its second file cannot be copied: a folder stands

@@ -7,8 +7,8 @@
 //! module of DiscCraft's own kernels, written in PTX (NVIDIA's virtual instruction set, as its PTX ISA reference
 //! describes it), which the driver compiles for the card when it is loaded (`cuModuleLoadData`, `cuModuleGetFunction`,
 //! `cuModuleUnload`), and running them (`cuLaunchKernel`); M12.58: copying a table into device memory
-//! (`cuMemcpyHtoD_v2`). Every function is a plain call of integers and pointers; no
-//! structure is passed.
+//! (`cuMemcpyHtoD_v2`); M6.785: copying rows of a pitch of their own (`cuMemcpy2D_v2`). Every function is a plain call
+//! of integers and pointers, but for that last one, which takes a structure ([`imp::Copy2D`]).
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -31,6 +31,9 @@ pub(crate) mod imp {
     type MemFree = unsafe extern "system" fn(u64) -> i32;
     type CopyDtoD = unsafe extern "system" fn(u64, u64, usize) -> i32;
     type CopyHtoD = unsafe extern "system" fn(u64, *const c_void, usize) -> i32;
+    #[cfg(test)]
+    type CopyDtoH = unsafe extern "system" fn(*mut c_void, u64, usize) -> i32;
+    type Memcpy2D = unsafe extern "system" fn(*const Copy2D) -> i32;
     type Memset2D = unsafe extern "system" fn(u64, usize, u8, usize, usize) -> i32;
     type ModuleLoad = unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> i32;
     type ModuleFunction =
@@ -110,6 +113,31 @@ pub(crate) mod imp {
         unsafe { std::mem::transmute_copy::<usize, F>(&address) }
     }
 
+    /// The reference's `CUDA_MEMCPY2D`: a rectangle of `width` bytes by `height` rows copied from one place to another,
+    /// each the host's memory, the device's or an array, its rows its pitch apart.
+    #[repr(C)]
+    struct Copy2D {
+        from_x: usize,
+        from_y: usize,
+        from_kind: u32,
+        from_host: *const c_void,
+        from_device: u64,
+        from_array: *mut c_void,
+        from_pitch: usize,
+        to_x: usize,
+        to_y: usize,
+        to_kind: u32,
+        to_host: *mut c_void,
+        to_device: u64,
+        to_array: *mut c_void,
+        to_pitch: usize,
+        width: usize,
+        height: usize,
+    }
+
+    /// `CU_MEMORYTYPE_DEVICE`: a [`Copy2D`]'s place is device memory.
+    const DEVICE: u32 = 2;
+
     /// The CUDA driver's functions used here.
     struct Functions {
         destroy: CtxOne,
@@ -118,7 +146,10 @@ pub(crate) mod imp {
         alloc: MemAlloc,
         free: MemFree,
         copy: CopyDtoD,
+        copy_rows: Memcpy2D,
         upload: CopyHtoD,
+        #[cfg(test)]
+        download: CopyDtoH,
         fill: Memset2D,
         synchronize: Synchronize,
         load: ModuleLoad,
@@ -144,9 +175,10 @@ pub(crate) mod imp {
             // `CUresult cuInit(unsigned int)`, `cuDeviceGet(CUdevice*, int)`, `cuCtxCreate_v2(CUcontext*, unsigned
             // int, CUdevice)`, `cuCtxDestroy_v2(CUcontext)`, `cuCtxPushCurrent_v2(CUcontext)`,
             // `cuCtxPopCurrent_v2(CUcontext*)`, `cuMemAlloc_v2(CUdeviceptr*, size_t)`, `cuMemFree_v2(CUdeviceptr)`,
-            // `cuMemcpyDtoD_v2(CUdeviceptr, CUdeviceptr, size_t)`, `cuMemsetD2D8_v2(CUdeviceptr, size_t, unsigned
+            // `cuMemcpyDtoD_v2(CUdeviceptr, CUdeviceptr, size_t)`, `cuMemcpy2D_v2(const CUDA_MEMCPY2D*)`, `cuMemsetD2D8_v2(CUdeviceptr, size_t, unsigned
             // char, size_t, size_t)`, `cuCtxSynchronize(void)`, `cuModuleLoadData(CUmodule*, const void*)`,
-            // `cuModuleUnload(CUmodule)`, `cuMemcpyHtoD_v2(CUdeviceptr, const void*, size_t)`,
+            // `cuModuleUnload(CUmodule)`, `cuMemcpyHtoD_v2(CUdeviceptr, const void*, size_t)`, (the tests')
+            // `cuMemcpyDtoH_v2(void*, CUdeviceptr, size_t)`,
             // `cuModuleGetFunction(CUfunction*, CUmodule, const char*)` and
             // `cuLaunchKernel(CUfunction, unsigned int x 7, CUstream, void**, void**)`, with `CUdevice` an int,
             // `CUcontext`, `CUmodule`, `CUfunction` and `CUstream` pointers and `CUdeviceptr` 64 bits.
@@ -165,7 +197,10 @@ pub(crate) mod imp {
                     alloc: function(get(s!("cuMemAlloc_v2"), "cuMemAlloc_v2")?),
                     free: function(get(s!("cuMemFree_v2"), "cuMemFree_v2")?),
                     copy: function(get(s!("cuMemcpyDtoD_v2"), "cuMemcpyDtoD_v2")?),
+                    copy_rows: function(get(s!("cuMemcpy2D_v2"), "cuMemcpy2D_v2")?),
                     upload: function(get(s!("cuMemcpyHtoD_v2"), "cuMemcpyHtoD_v2")?),
+                    #[cfg(test)]
+                    download: function(get(s!("cuMemcpyDtoH_v2"), "cuMemcpyDtoH_v2")?),
                     fill: function(get(s!("cuMemsetD2D8_v2"), "cuMemsetD2D8_v2")?),
                     synchronize: function(get(s!("cuCtxSynchronize"), "cuCtxSynchronize")?),
                     load: function(get(s!("cuModuleLoadData"), "cuModuleLoadData")?),
@@ -247,6 +282,44 @@ pub(crate) mod imp {
             }
         }
 
+        /// M6.785: copies `height` rows of `width` bytes within device memory, `pitch` bytes apart from `from` and from
+        /// `to` (nothing when either is 0).
+        pub(crate) fn copy_rows(
+            &self,
+            (to, from): (u64, u64),
+            pitch: usize,
+            (width, height): (usize, usize),
+        ) -> Result<(), String> {
+            if width == 0 || height == 0 {
+                return Ok(());
+            }
+            let rows = Copy2D {
+                from_x: 0,
+                from_y: 0,
+                from_kind: DEVICE,
+                from_host: std::ptr::null(),
+                from_device: from,
+                from_array: std::ptr::null_mut(),
+                from_pitch: pitch,
+                to_x: 0,
+                to_y: 0,
+                to_kind: DEVICE,
+                to_host: std::ptr::null_mut(),
+                to_device: to,
+                to_array: std::ptr::null_mut(),
+                to_pitch: pitch,
+                width,
+                height,
+            };
+            // SAFETY: the structure the function reads during the call; the callers pass rectangles of device buffers
+            // they hold (`height` rows of `pitch` bytes from `from` and from `to`, the last of `width`,
+            // `width <= pitch`); the context is current.
+            match unsafe { (self.functions.copy_rows)(&raw const rows) } {
+                0 => Ok(()),
+                status => Err(format!("a GPU copy failed (error {status})")),
+            }
+        }
+
         /// M12.58: copies `bytes` from the processor's memory into device memory at `to` (at least as long).
         pub(crate) fn upload(&self, to: u64, bytes: &[u8]) -> Result<(), String> {
             // SAFETY: `bytes` is readable for its length during the call; the callers pass device memory they
@@ -254,6 +327,19 @@ pub(crate) mod imp {
             match unsafe { (self.functions.upload)(to, bytes.as_ptr().cast(), bytes.len()) } {
                 0 => Ok(()),
                 status => Err(format!("a copy to the GPU failed (error {status})")),
+            }
+        }
+
+        /// M12.69: copies `bytes` of device memory at `from` to the processor's memory, after the work given before it
+        /// (the tests of the kernels).
+        #[cfg(test)]
+        pub(crate) fn download(&self, from: u64, bytes: usize) -> Result<Vec<u8>, String> {
+            let mut to = vec![0u8; bytes];
+            // SAFETY: `to` is writable for its length during the call; the tests pass device memory they allocated at
+            // least that long; the context is current.
+            match unsafe { (self.functions.download)(to.as_mut_ptr().cast(), from, bytes) } {
+                0 => Ok(to),
+                status => Err(format!("a copy from the GPU failed (error {status})")),
             }
         }
 

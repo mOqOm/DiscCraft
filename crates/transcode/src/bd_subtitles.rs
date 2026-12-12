@@ -345,7 +345,7 @@ pub fn extract_bd_subtitle(
         if !go_on() {
             return Err(stopped());
         }
-        let (source, file) = crate::ts_index::open(&part.file)
+        let (source, file) = crate::ts_index::open_as_clocked(&part.file)
             .ok_or_else(|| fail(format!("{} is not a transport stream", part.file.display())))?;
         // A clip without the stream (a play item that lists none) adds nothing.
         let Some(stream) = file

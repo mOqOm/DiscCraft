@@ -78,8 +78,9 @@ pub struct PlayerAudioPart {
     pub stream: usize,
 }
 
-/// M6.574: whether the video of asset `asset` keeps its fields apart on a disc interlaced at `rate` (numerator,
-/// denominator) frames a second, and which comes first (`true` the top one): interlaced at that rate.
+/// M6.574: whether the fields of a disc's frames, interlaced at `rate` (numerator, denominator) frames a second, are two
+/// moments of the video of asset `asset`, and which comes first (`true` the top one): interlaced at that rate, or (M6.785)
+/// progressive with about twice as many frames. Made film for an NTSC DVD, its frames are shown.
 #[must_use]
 pub fn kept_fields(
     project: &disccraft_project::Project,
@@ -87,6 +88,13 @@ pub fn kept_fields(
     rate: (u32, u32),
 ) -> Option<bool> {
     let asset = project.assets.get(&asset)?;
+    let film = asset.transcode_film
+        && asset.transcode_kbps.is_some()
+        && project.settings.kind == disccraft_project::DiscKind::Dvd
+        && project.settings.standard == disccraft_project::VideoStandard::Ntsc;
+    if film {
+        return None;
+    }
     disccraft_transcode::kept_fields(&asset.media_file(), rate)
 }
 
@@ -686,9 +694,9 @@ impl Player {
         Self::start_with((path, audio), from_seconds, (fps, None), size, speed)
     }
 
-    /// [`Player::start_sized`] of an interlaced video whose fields are shown one after the other (M6.574: twice
-    /// `fps` pictures a second, each field a whole picture, as a TV shows an interlaced disc): `top_first` when the
-    /// top field of each frame comes first. Without a `size`, frames are shown.
+    /// [`Player::start_sized`] of a video that is interlaced on the disc, its fields shown one after the other (M6.574:
+    /// twice `fps` pictures a second, each field a whole picture, as a TV shows an interlaced disc): `top_first` when the
+    /// top field of each frame comes first ([`kept_fields`]). Without a `size`, frames are shown.
     pub fn start_fields(
         (path, audio): (PathBuf, Option<PlayerAudio>),
         from_seconds: f64,
@@ -1118,12 +1126,7 @@ fn play(
     let rate = if fields.is_some() { fps * 2.0 } else { fps };
     let picture_at = |index: i64| {
         match (size, fields) {
-            (Some((width, height)), Some(top_first)) => {
-                // Picture `index` is the first or the second field of frame `index / 2`.
-                let second = index.rem_euclid(2) == 1;
-                let frame = index.div_euclid(2) as f64 / fps;
-                reader.field_sized(frame, width, height, top_first != second)
-            }
+            (Some(size), Some(top_first)) => reader.disc_field(index, (fps, top_first), size),
             (Some((width, height)), None) => reader.frame_sized(index as f64 / fps, width, height),
             (None, _) => reader.frame(index as f64 / fps),
         }

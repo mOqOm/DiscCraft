@@ -345,6 +345,8 @@ pub(crate) fn percent_text(fraction: f32) -> String {
 fn step_text(step: &str) -> String {
     if step == STEP_IMAGE {
         tl!("Writing the disc image").to_owned()
+    } else if step == disccraft_build::STEP_FILES {
+        tl!("Taking out the disc image's files").to_owned()
     } else {
         tlf!("Transcoding {name}", name = step)
     }
@@ -606,16 +608,25 @@ impl DiscCraftApp {
     /// M6.686: whether Transcode Now or Render works in the build's cache now, so that a build waits for it (both
     /// would make the same transcodes at once). Writing a disc image made before builds nothing, so it does not wait.
     pub(crate) fn transcode_holds_build(&self) -> bool {
-        self.transcode_job.is_running() && !(self.disc.chosen && self.disc.from_image)
+        self.transcode_job.is_running()
+            && self.source_kind() == crate::build_source::SourceKind::Project
     }
 
     /// The Build button, as in Encore CS6: the project is checked first, and when the check finds something a
     /// dialog offers to show it, to go on anyway, or to cancel. A project without problems builds at once.
     pub(crate) fn request_build(&mut self) {
-        // M6.504: an image made before is written as it is; the project is not built, so it is not checked.
-        if self.disc.chosen && self.disc.from_image {
-            self.start_writing_image();
-            return;
+        // M6.504: an image made before is written as it is; the project is not built, so it is not checked. Nor is it
+        // for another output made from a disc made before (M6.754).
+        match self.source_kind() {
+            crate::build_source::SourceKind::Project => {}
+            crate::build_source::SourceKind::Image if self.disc.chosen => {
+                self.start_writing_image();
+                return;
+            }
+            _ => {
+                self.start_source_build();
+                return;
+            }
         }
         self.refresh_check();
         if self.problems.is_empty() {
@@ -694,33 +705,8 @@ impl DiscCraftApp {
             self.status = tl!("A build or a transcode is already running").to_string();
             return;
         }
-        // A disc (M9.35): the image is built beside the project, then written to the disc in the recorder.
-        let target = if self.disc.chosen {
-            if self.disc.recorder.is_none() {
-                self.status = tl!("No recorder").to_owned();
-                return;
-            }
-            self.build_output = OutputKind::Iso;
-            let image = self.disc_image_path();
-            self.disc.image = Some(image.clone());
-            self.disc.building = true;
-            image
-        } else {
-            // An empty Location builds next to the project (Encore always has a location; a build never silently
-            // does nothing).
-            if self.build_path.trim().is_empty() {
-                self.build_path = self.default_build_path().to_string_lossy().into_owned();
-            }
-            let Some(target) = build_target(
-                self.build_output,
-                &self.build_location(),
-                &self.session.project.settings.name,
-            ) else {
-                // Encore: an image needs a file to write, not a folder.
-                self.status = tl!("The destination path is not valid.").to_string();
-                return;
-            };
-            target
+        let Some(target) = self.build_target_now() else {
+            return;
         };
         // Encore saves the project when a build starts.
         if self.session.path.is_some() && self.session.dirty {
@@ -744,6 +730,37 @@ impl DiscCraftApp {
         self.status = tl!("Build started").to_string();
         self.simulate = None;
         self.disc_check = None;
+    }
+
+    /// Where the build starting now writes its output, or `None` (said in the status bar) when it cannot start. A disc
+    /// (M9.35): the image is built beside the project, then written to the disc in the recorder.
+    pub(crate) fn build_target_now(&mut self) -> Option<PathBuf> {
+        if self.disc.chosen {
+            if self.disc.recorder.is_none() {
+                self.status = tl!("No recorder").to_owned();
+                return None;
+            }
+            self.build_output = OutputKind::Iso;
+            let image = self.disc_image_path();
+            self.disc.image = Some(image.clone());
+            self.disc.building = true;
+            return Some(image);
+        }
+        // An empty Location builds next to the project (Encore always has a location; a build never silently does
+        // nothing).
+        if self.build_path.trim().is_empty() {
+            self.build_path = self.default_build_path().to_string_lossy().into_owned();
+        }
+        let target = build_target(
+            self.build_output,
+            &self.build_location(),
+            &self.session.project.settings.name,
+        );
+        if target.is_none() {
+            // Encore: an image needs a file to write, not a folder.
+            self.status = tl!("The destination path is not valid.").to_string();
+        }
+        target
     }
 
     /// Encore's Transcode Now: makes the transcodes a build would make, on a thread of its own, into the build's
@@ -1241,7 +1258,7 @@ mod overlap_tests {
         assert!(!app.build_job.is_running());
         assert_eq!(app.status, tl!("A build or a transcode is already running"));
         app.disc.chosen = true;
-        app.disc.from_image = true;
+        app.build_source.kind = crate::build_source::SourceKind::Image;
         assert!(!app.transcode_holds_build());
     }
 }

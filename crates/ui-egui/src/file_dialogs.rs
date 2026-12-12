@@ -54,8 +54,10 @@ pub(crate) enum Then {
     MenuColorsExport(Box<serde_json::Value>),
     /// The disc label row's Choose…
     LinkDiscLabel,
-    /// The disc writer's source image Browse…
+    /// The Build panel's source image Browse…
     SourceImage,
+    /// The Build panel's source folder Browse… (M6.754).
+    SourceFolder,
     /// Timeline ▸ Import FilmCraft Markers… for this timeline.
     FilmcraftMarkers(TimelineId),
     /// Timeline ▸ New Timeline from a FilmCraft Sequence…
@@ -154,8 +156,8 @@ impl DiscCraftApp {
     pub(crate) fn dialog_answered(&mut self, ctx: &egui::Context, then: Then, answer: Answer) {
         let Some(paths) = chosen(answer, &mut self.status) else {
             match then {
-                Then::ImportAssets => self.status = tl!("Import cancelled").to_string(),
-                Then::SaveProject { .. } => self.status = tl!("Save cancelled").to_string(),
+                Then::ImportAssets => self.status = tl!("Import canceled").to_string(),
+                Then::SaveProject { .. } => self.status = tl!("Save canceled").to_string(),
                 // The sound is optional: Cancel locates the video alone.
                 Then::LocateSound { asset, disc, video } => {
                     self.locate_transcoded_files(asset, disc, &video, None);
@@ -197,7 +199,8 @@ impl DiscCraftApp {
             Then::LinkDiscLabel => {
                 let _ = self.link_disc_label(&first);
             }
-            Then::SourceImage => self.disc.source_image = first.to_string_lossy().into_owned(),
+            Then::SourceImage => self.build_source.image = first.to_string_lossy().into_owned(),
+            Then::SourceFolder => self.build_source.folder = first.to_string_lossy().into_owned(),
             Then::FilmcraftMarkers(timeline) => self.filmcraft_markers_from(timeline, &first),
             Then::FilmcraftTimeline => self.filmcraft_timeline_from(&first),
             Then::ImageScript { timeline, fab } => {
@@ -315,7 +318,7 @@ mod tests {
         let mut app = DiscCraftApp::new(&ctx);
         app.import_assets();
         answer_all(&mut app, &ctx, Answer::Cancelled);
-        assert_eq!(app.status, tl!("Import cancelled"));
+        assert_eq!(app.status, tl!("Import canceled"));
         app.open_project();
         answer_all(
             &mut app,

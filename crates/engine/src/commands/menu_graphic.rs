@@ -671,7 +671,8 @@ fn run_convert_to_button(session: &mut Session, params: &Value) -> CommandResult
                 .project
                 .menu_mut(menu_id)
                 .ok_or_else(|| format!("menu {} does not exist", menu_id.0))?;
-            let _ = menu.texts.remove(index);
+            // The first frame of a threaded text hands its text on to the next frame (M6.766).
+            let _ = menu.remove_text(index);
             (label, rect)
         }
         (None, Some(index)) => {
@@ -757,6 +758,7 @@ fn run_convert_to_object(session: &mut Session, params: &Value) -> CommandResult
         locked: false,
         vertical: false,
         spans: Vec::new(),
+        thread: None,
     });
     let text = u64::try_from(menu.texts.len().saturating_sub(1))
         .map_err(|_| "text index is too large".to_string())?;

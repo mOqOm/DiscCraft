@@ -35,13 +35,20 @@ pub enum Enlarge {
 /// output pixel the average of the source pixels it covers, the ones at its ends in part); scaled up, as `enlarge`
 /// says around the output pixel's centre (the source's ends repeated past them).
 pub fn axis_taps(source: usize, out: usize, enlarge: Enlarge) -> Vec<Taps> {
+    axis_taps_with(source, out, enlarge, 1.0)
+}
+
+/// [`axis_taps`] with the Lanczos kernel of a picture made smaller stretched by `shrink_width` times the scale
+/// (M6.767: 0.9 where a video conversion makes an axis smaller than half, sharper; 1.0 as [`axis_taps`]), never
+/// narrower than the source's own pixels.
+pub fn axis_taps_with(source: usize, out: usize, enlarge: Enlarge, shrink_width: f64) -> Vec<Taps> {
     if source == 0 || out == 0 {
         return Vec::new();
     }
     (0..out)
         .map(|index| {
             if source > out && enlarge == Enlarge::Lanczos {
-                lanczos_shrink_taps(source, out, index)
+                lanczos_shrink_taps(source, out, index, shrink_width)
             } else if source > out {
                 // Output pixel `index` covers [index * source, (index + 1) * source) and source pixel j covers
                 // [j * out, (j + 1) * out), both in units of 1 / (source * out) of the axis.
@@ -139,10 +146,10 @@ fn lanczos_taps(source: usize, out: usize, index: usize) -> Taps {
 /// stretched by the scale (`source / out`), so it reaches three output pixels each way and passes what the smaller
 /// picture can hold, sharper than the area average (a 1080p picture made a DVD's, scaled back up and compared with
 /// the 1080p one, came 6 to 8 VMAF points and 0.2 to 0.3 dB nearer at 4 and 7 Mbit/s; two lobes gained less); the
-/// source's ends repeated past them.
-fn lanczos_shrink_taps(source: usize, out: usize, index: usize) -> Taps {
+/// source's ends repeated past them. `width` stretches it by that times the scale instead (M6.767), at least by 1.
+fn lanczos_shrink_taps(source: usize, out: usize, index: usize, width: f64) -> Taps {
     let last = source - 1;
-    let ratio = source as f64 / out as f64;
+    let ratio = (source as f64 / out as f64 * width).max(1.0);
     let centre = ((2 * index + 1) as f64 * source as f64 - out as f64) / (2.0 * out as f64);
     let reach = LOBES as f64 * ratio;
     let low = (centre - reach).floor() as i64;
@@ -209,7 +216,7 @@ pub fn settle(weights: &mut [i32]) {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing)]
-    use super::{Enlarge, ONE, Taps, axis_taps};
+    use super::{Enlarge, ONE, Taps, axis_taps, axis_taps_with};
 
     #[test]
     fn taps_cover_the_source_and_add_up() {
@@ -320,6 +327,62 @@ mod tests {
             shrunk[20..700]
                 .iter()
                 .all(|value| (value - 127.5).abs() < 12.0)
+        );
+    }
+
+    /// M6.767: the video conversions' kernel, stretched by 0.9 times the scale: fewer source pixels (about 15 for
+    /// 1920 to 720), still adding up and flat on a flat line; detail the smaller picture can hold (a wave of three
+    /// output pixels) keeps more of its contrast than through the kernel stretched by the whole scale; never
+    /// narrower than the source's own pixels; 1.0 is [`axis_taps`].
+    #[test]
+    fn the_video_kernel_is_a_little_narrower() {
+        let wide = axis_taps(1920, 720, Enlarge::Lanczos);
+        let narrow = axis_taps_with(1920, 720, Enlarge::Lanczos, 0.9);
+        assert_eq!(axis_taps_with(1920, 720, Enlarge::Lanczos, 1.0), wide);
+        assert_eq!(narrow.len(), 720);
+        assert!(
+            narrow
+                .iter()
+                .all(|tap| tap.weights.iter().sum::<i32>() == ONE)
+        );
+        assert!(narrow[360].weights.len() < wide[360].weights.len());
+        assert!(
+            narrow[360].weights.len() >= 13,
+            "{}",
+            narrow[360].weights.len()
+        );
+        let apply = |taps: &[Taps], line: &[f64]| -> Vec<f64> {
+            taps.iter()
+                .map(|tap| {
+                    tap.weights
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, weight)| line[tap.first + offset] * f64::from(*weight))
+                        .sum::<f64>()
+                        / f64::from(ONE)
+                })
+                .collect()
+        };
+        assert!(
+            apply(&narrow, &[100.0; 1920])
+                .iter()
+                .all(|value| (value - 100.0).abs() < 0.01)
+        );
+        // A wave of eight source pixels: three output pixels, under the smaller picture's limit of two.
+        let wave: Vec<f64> = (0..1920)
+            .map(|x| 128.0 + 100.0 * (std::f64::consts::TAU * x as f64 / 8.0).sin())
+            .collect();
+        let swing = |values: &[f64]| {
+            let middle = &values[20..700];
+            middle.iter().copied().fold(f64::MIN, f64::max)
+                - middle.iter().copied().fold(f64::MAX, f64::min)
+        };
+        let (kept_wide, kept_narrow) = (swing(&apply(&wide, &wave)), swing(&apply(&narrow, &wave)));
+        assert!(kept_narrow > kept_wide + 2.0, "{kept_narrow} {kept_wide}");
+        // Barely smaller and stretched by less than one: the kernel of the source's own pixels.
+        assert_eq!(
+            axis_taps_with(1000, 900, Enlarge::Lanczos, 0.5),
+            axis_taps_with(1000, 900, Enlarge::Lanczos, 0.9)
         );
     }
 }

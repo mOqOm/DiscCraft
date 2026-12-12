@@ -137,7 +137,7 @@ pub(crate) fn extract(
             if !go_on() {
                 return Err(stopped());
             }
-            let (source, file) = crate::ts_index::open(&part.file).ok_or_else(|| {
+            let (source, file) = crate::ts_index::open_as_clocked(&part.file).ok_or_else(|| {
                 fail(format!("{} is not a transport stream", part.file.display()))
             })?;
             // A clip without the stream (a play item that lists none) adds nothing.

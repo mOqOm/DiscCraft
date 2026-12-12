@@ -525,6 +525,26 @@ pub struct MenuText {
     /// text tool), in order and apart; see [`crate::TextSpan`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spans: Vec<crate::TextSpan>,
+    /// One frame of a text threaded through several paragraph boxes (M6.766, GitHub #97): the lines that do not
+    /// fit a frame go on in the next. `None`: a text on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<TextThread>,
+}
+
+/// Where a text frame is in a threaded text (M6.766): the frames that share an `id` show one text in the order of
+/// their `part`. The first frame holds the whole text and its character formatting; each later frame holds the
+/// text from where it starts (`from`), which DiscCraft writes again whenever the text flows anew (after every
+/// edit), so that each frame draws, prints and exports as a text of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextThread {
+    /// The thread this frame belongs to (one per threaded text in the menu).
+    pub id: u32,
+    /// The frame's place in the thread: 0 is the first.
+    pub part: u16,
+    /// Where the frame's text starts in the first frame's, in characters.
+    #[serde(default)]
+    pub from: u32,
 }
 
 /// The narrowest and the widest box of a paragraph text, frame pixels.
@@ -1351,6 +1371,32 @@ pub fn opacity_to_alpha(opacity: u8) -> u8 {
 }
 
 impl Menu {
+    /// Removes text `index` (none when there is no such text). The first frame of a threaded text (M6.766) holds
+    /// its whole text: the frame after it takes it over, so the text flows from there.
+    pub fn remove_text(&mut self, index: usize) -> Option<MenuText> {
+        if index >= self.texts.len() {
+            return None;
+        }
+        let removed = self.texts.remove(index);
+        if let Some(thread) = removed.thread.filter(|thread| thread.part == 0) {
+            let next = self
+                .texts
+                .iter_mut()
+                .filter(|text| text.thread.is_some_and(|other| other.id == thread.id))
+                .min_by_key(|text| text.thread.map_or(u16::MAX, |other| other.part));
+            if let Some(next) = next {
+                next.text.clone_from(&removed.text);
+                next.spans.clone_from(&removed.spans);
+                next.thread = Some(TextThread {
+                    part: 0,
+                    from: 0,
+                    ..thread
+                });
+            }
+        }
+        Some(removed)
+    }
+
     /// How long the menu is shown before its end action: a still menu's duration, or a motion menu's length plus
     /// its later plays (from the loop point). `None` when it stays (no end action, a still menu without a duration,
     /// or a motion menu that loops forever).

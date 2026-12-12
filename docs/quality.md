@@ -9,7 +9,7 @@ written as a minus figure (a 3 % drop is −3 %). The nearer to 0 %, the nearer 
 - Material: two live-action clips made from Xiph's test footage (a running crowd, crowd_run, and a slow town view,
   old_town_cross), 6 seconds each. Both are detailed and hard to compress, so the figures are stricter than for ordinary
   video.
-- Measured on 5 December 2026. "Before" is before that day's work (as of M6.645), "now" is as of M6.739 for MPEG-2 (measured on 9 December 2026) and as of M12.65 for H.264 (measured on 8 December 2026). The one-pass figures are as of M6.741 (MPEG-2) and M12.68 (H.264), measured on 10 December 2026.
+- Measured on 5 December 2026. "Before" is before that day's work (as of M6.645), "now" is as of M6.739 for MPEG-2 (measured on 9 December 2026) and as of M12.65 for H.264 (measured on 8 December 2026). The one-pass figures are as of M6.741 (MPEG-2, measured on 10 December 2026) and M6.751 (H.264, measured on 11 December 2026).
 
 As a guide:
 
@@ -37,6 +37,14 @@ As a guide:
 - For a DVD made from HD video, the "source" is the HD video cleanly scaled down to the DVD's size (ffmpeg's Lanczos).
   This favors anything that scales down with Lanczos, so for comparisons with other tools see the fair measurement in
   "Against other ways of making the disc" below.
+- Since M6.767 a progressive picture made less than half its size is scaled down a little sharper. On seven natural
+  clips (six SVT clips and one joining them) made DVDs from 1080p by one pass and measured fairly (scaled back up and
+  compared with the 1080p source), the drop is 0.41 points smaller on average at 4 Mbps and 0.76 at 7 Mbps (at most
+  1.08 and 1.59; one clip 0.05 larger at 4 Mbps). Measured as this table is, against the source scaled down by
+  ffmpeg's Lanczos, the same DVDs come 0.38 and 0.24 points further from it, as that reference is that filter's own
+  picture; the table's figures are from before M6.767. Interlaced video made a DVD with its fields kept (1080i) is
+  scaled as before: measured field by field against the 1080i source's fields it lost 1.4 and 1.8 points, while the
+  same footage made a progressive DVD gained 0.29 and 0.52.
 - For a Blu-ray made from SD video, the "source" is the HD video the SD video was made from. The SD video has already
   lost fine detail, so no enlargement reaches 0 %.
 - For 1080i → DVD the "source" is the original 50p frames scaled to the DVD's size and woven into two fields. VMAF is
@@ -49,16 +57,19 @@ As a guide:
   99.4–99.9 % of its target size (94.1–101.6 % before). Since M6.741 one pass first looks quickly over the whole clip,
   so it knows how hard the pictures still to come are: in the same 20 cases the drop is 0.78 points smaller again (at
   most 1.65: PAL HD → DVD 7 Mbps, fair measurement, −26.0 % → −24.4 %; two cases 0.06 and 0.03 points larger), and
-  one pass is now within 0.07 points of two-pass on average. The two-pass rows above are unchanged.
+  one pass is now within 0.07 points of two-pass on average. Since M6.744 one pass foretells the pictures still to come as
+  the I, P and B pictures it will make them (a scene in motion is mostly P pictures), so it no longer spends too much in
+  a moving scene's first seconds: in the same 20 cases the drop is 0.14 points smaller again (none larger; at most 0.39),
+  and one pass is now 0.08 points better than two-pass on average. The two-pass rows above are unchanged.
 
 ## Blu-ray H.264 (1080p)
 
 | How it is made | DiscCraft before | DiscCraft now | Encore | x264 (for reference) |
 |---|---|---|---|---|
 | 8 Mbps, 2-pass | −21.4 % | **−7.4 %** | −12.4 % | −7.7 % |
-| 8 Mbps, 1-pass | −15.8 % | **−9.4 %** | — | — |
+| 8 Mbps, 1-pass | −15.8 % | **−8.7 %** | — | — |
 | 25 Mbps, 2-pass | −4.0 % | **−1.4 %** | −2.2 % | −1.6 % |
-| 25 Mbps, 1-pass | −3.8 % | **−1.2 %** | — | — |
+| 25 Mbps, 1-pass | −3.8 % | **−1.1 %** | — | — |
 
 - Encore is Adobe Encore CS6's output with the same settings (Blu-ray H.264, High Quality / Long Form).
 - x264 is ffmpeg's libx264 (2-pass, `-preset medium -tune psnr`, the same High@4.1, GOP, 2 B pictures and 4 slices),
@@ -68,6 +79,14 @@ As a guide:
 - The H.264 work runs on DiscCraft's fork of craft-libs (craft-libs pull request #5470).
 - M12.68 helps one pass most on calm, detailed footage (SVT's smithy at 8 Mbps: −10.3 % → −9.4 %; two-pass −10.0 % →
   −9.4 %); the busy clips of this table change by 0.1 or less.
+- Since M6.751 H.264 one pass also looks quickly over the whole clip first, so it knows how hard the pictures still to
+  come are (MPEG-2 has since M6.741). At 8 Mbps one pass, this table's clip goes from −9.4 % to −8.7 %, and 12-second
+  clips joining a slow town view and a running crowd from −10.3 % to −9.4 % (in that order) and from −10.6 % to −9.5 %
+  (the other way round; two-pass −8.6 % and −8.4 %). At 25 Mbps all three stay within 0.1. The size stays on target;
+  encoding takes about 15 % longer.
+- Since M6.768 the one-pass plan may spend more than the maximum rate on a busy scene for as long as the buffer lasts
+  (before, it held every second to 0.9 of the maximum rate). At 8 Mbps one pass, the SVT clip joining six scenes goes
+  from −16.6 % to −16.2 %; the six clips it joins change by 0.05 or less, and 720p at 4 Mbps not at all.
 
 ## Against other ways of making the disc
 
@@ -101,7 +120,7 @@ ffmpeg (its defaults and its best settings, given time). Same material and bit r
 - ffmpeg defaults: only the bit rate and two passes set. ffmpeg best: MPEG-2 with trellis quantization and the other
   slow options, H.264 with x264's `-preset slow -tune psnr` (ffmpeg's default H.264 is x264's default, `-preset medium`). ffmpeg is used only for
   comparison (DiscCraft does not use it).
-- With one pass, DiscCraft gives −19.0 % (MPEG-2, as of M6.741) and −17.7 % (H.264, measured before M12.65) in the two 1080i → 720p rows.
+- With one pass, DiscCraft gives −19.0 % (MPEG-2, as of M6.741) and −17.2 % (H.264, as of M6.751; −17.1 % before it) in the two 1080i → 720p rows.
 - In the three rows that resize interlaced video and keep it interlaced (1080i → DVD, 480i → 1080i), ffmpeg's best
   makes pictures at each field's moment with bwdif, resizes them and interlaces them again (resizing the fields as
   they are, `scale=…:interl=1`, gives 1080i → DVD −22.3 % at 4 Mbps and −18.5 % at 7 Mbps, 480i → 1080i −39.7 %). For
@@ -233,6 +252,10 @@ same way (9 December 2026, as of M6.739; the H.264 rows 6 December 2026, as of M
 | M6.740 | MPEG-2 one pass shares its bits as two-pass does (20 cases: 0.87 points better on average, at most 2.08; the size within 1 % of the target) |
 | M12.68 | Blu-ray H.264 (CPU) one pass: an I picture quantized by what it costs the P pictures after it, still detail quantized finer (smithy 8 Mbps one pass: −10.3 % → −9.4 %) |
 | M6.741 | MPEG-2 one pass looks over the whole clip first and shares its bits by what is still to come (20 cases: 0.78 points better on average, at most 1.65; within 0.07 of two-pass on average) |
+| M6.744 | MPEG-2 one pass foretells the pictures still to come as the I, P and B pictures it will make them (20 cases: 0.14 points better on average, at most 0.39, none worse; 0.08 better than two-pass on average) |
+| M6.751 | Blu-ray H.264 (CPU) one pass looks over the whole clip first and shares its bits by what is still to come (8 Mbps one pass: −9.4 % → −8.7 %; about 1 point better on clips joining two scenes; 25 Mbps within 0.1) |
+| M6.767 | A progressive picture made less than half its size (HD → DVD) is scaled down a little sharper (seven clips, one pass, fair measurement: 0.41 points better on average at 4 Mbps and 0.76 at 7 Mbps) |
+| M6.768 | Blu-ray H.264 (CPU) one pass spends more than the maximum rate on a busy scene while the buffer lasts (8 Mbps, SVT clip joining six scenes: −16.6 % → −16.2 %; the other clips within 0.05) |
 
 # Sound quality (AC-3 and LPCM, the source as 100 %)
 

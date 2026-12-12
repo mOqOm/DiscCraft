@@ -412,18 +412,9 @@ fn matroska_frames(
     } else {
         num as f64 / den as f64
     };
-    // From the file's first block of any track, as the media reader plays the file and its sound (M6.666): a file
-    // whose times do not start at 0 showed its first picture until they did.
-    let start = file
-        .tracks
-        .iter()
-        .filter_map(|track| {
-            let (num, den) = track.timebase;
-            let first = track.samples.iter().map(|sample| sample.pts).min()?;
-            (den != 0).then(|| first as f64 * num as f64 / den as f64)
-        })
-        .fold(f64::INFINITY, f64::min);
-    let start = if start.is_finite() { start } else { 0.0 };
+    // From the file's first block of its pictures or sound, as the media reader plays the file and its sound (M6.666):
+    // a file whose times do not start at 0 showed its first picture until they did.
+    let start = crate::file_start::of_matroska(&file, track).unwrap_or(0) as f64 / 1e9;
     let times = entry
         .samples
         .iter()

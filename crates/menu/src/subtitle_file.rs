@@ -216,6 +216,7 @@ pub fn parse_vtt(text: &str) -> Result<Vec<Cue>, MenuError> {
     if !block.is_empty() {
         flush(&mut block, &mut cues, &mut block_no)?;
     }
+    crate::subtitle::keep_shown(&mut cues);
     cues.sort_by_key(|cue| cue.start);
     Ok(cues)
 }
@@ -225,53 +226,88 @@ pub fn parse_vtt(text: &str) -> Result<Vec<Cue>, MenuError> {
 /// the text of the cue above it on a new line. Empty lines and lines starting with `#` are skipped.
 ///
 /// Encore's own export is read as it is written: a cue number before the two timecodes is skipped, and a lone
-/// carriage return inside a cue is a line break (its lines end with CR LF).
+/// carriage return inside a cue is a line break (its lines end with CR LF). M6.746: a line such a break begins is
+/// always the cue's text, even one that starts with `#` or reads as a cue of its own; and the lines of a cue whose
+/// first line is empty, or that is refused (no length), stay with it instead of going to the cue before.
 pub fn parse_text_script(text: &str, settings: &DiscSettings) -> Result<Vec<Cue>, MenuError> {
     if text.len() > MAX_SRT_BYTES {
         return Err(MenuError::Invalid("script input is too large".to_string()));
     }
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut cues: Vec<Cue> = Vec::new();
-    for (index, raw_line) in body.split(['\n', '\r']).enumerate() {
+    // The cue being read, kept once its lines are read if it has text and a length.
+    let mut open: Option<Cue> = None;
+    for (number, raw_line, inside) in script_lines(body) {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || (!inside && line.starts_with('#')) {
             continue;
         }
-        let (first, rest) = next_token(without_cue_number(line, settings));
-        let (second, rest) = next_token(rest);
-        let times = (script_time(first, settings), script_time(second, settings));
-        match times {
-            (Some(start), Some(end)) => {
-                let text = rest.trim().to_string();
-                if end > start && !text.is_empty() {
-                    cues.push(Cue {
-                        start,
-                        end,
-                        text,
-                        look: disccraft_project::CueLook::default(),
-                        image: None,
-                    });
-                }
+        if !inside {
+            let (first, rest) = next_token(without_cue_number(line, settings));
+            let (second, rest) = next_token(rest);
+            if let (Some(start), Some(end)) =
+                (script_time(first, settings), script_time(second, settings))
+            {
+                keep_cue(open.take(), &mut cues)?;
+                open = Some(Cue {
+                    start,
+                    end,
+                    text: rest.trim().to_string(),
+                    look: disccraft_project::CueLook::default(),
+                    image: None,
+                });
+                continue;
             }
-            _ => match cues.last_mut() {
-                Some(cue) => {
-                    cue.text.push('\n');
-                    cue.text.push_str(line);
-                }
-                None => {
-                    return Err(MenuError::Invalid(format!(
-                        "line {}: expected a start and an end timecode",
-                        index.saturating_add(1)
-                    )));
-                }
-            },
         }
+        match open.as_mut() {
+            Some(cue) => {
+                if !cue.text.is_empty() {
+                    cue.text.push('\n');
+                }
+                cue.text.push_str(line);
+            }
+            None => {
+                return Err(MenuError::Invalid(format!(
+                    "line {number}: expected a start and an end timecode"
+                )));
+            }
+        }
+    }
+    keep_cue(open, &mut cues)?;
+    cues.sort_by_key(|cue| cue.start);
+    Ok(cues)
+}
+
+/// Adds a text script's cue to `cues` when it has text and a length.
+///
+/// # Errors
+///
+/// When there are too many cues.
+fn keep_cue(cue: Option<Cue>, cues: &mut Vec<Cue>) -> Result<(), MenuError> {
+    if let Some(cue) = cue.filter(|cue| cue.end > cue.start && !cue.text.is_empty()) {
+        cues.push(cue);
         if cues.len() > MAX_CUES {
             return Err(MenuError::Invalid("too many cues".to_string()));
         }
     }
-    cues.sort_by_key(|cue| cue.start);
-    Ok(cues)
+    Ok(())
+}
+
+/// The lines of a script, each with its number from 1 as an editor counts them: CR LF, LF and a lone CR each end
+/// a line. The flag is set on a line a lone CR began in a file that has line feeds (Encore's line break inside a
+/// text script's cue); a file with carriage returns only has a line on each.
+fn script_lines(body: &str) -> impl Iterator<Item = (usize, &str, bool)> {
+    let feeds = body.contains('\n');
+    body.split('\n')
+        .flat_map(move |record| {
+            let record = record.strip_suffix('\r').unwrap_or(record);
+            record
+                .split('\r')
+                .enumerate()
+                .map(move |(piece, line)| (line, feeds && piece > 0))
+        })
+        .enumerate()
+        .map(|(index, (line, inside))| (index.saturating_add(1), line, inside))
 }
 
 /// The first whitespace-separated token of `text` and what follows it.
@@ -379,12 +415,11 @@ pub fn parse_image_script(
     let mut area = WHOLE_FRAME;
     let mut directory = base.to_path_buf();
     let mut cues = Vec::new();
-    for (index, raw_line) in body.split(['\n', '\r']).enumerate() {
+    for (number, raw_line, _) in script_lines(body) {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let number = index.saturating_add(1);
         let (keyword, rest) = next_token(line);
         if keyword.eq_ignore_ascii_case("Display_Area") {
             area = parse_area(rest).ok_or_else(|| {
@@ -450,7 +485,7 @@ pub fn parse_fab_script(
     }
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut cues = Vec::new();
-    for (index, raw_line) in body.split(['\n', '\r']).enumerate() {
+    for (number, raw_line, _) in script_lines(body) {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -482,8 +517,7 @@ pub fn parse_fab_script(
             None if cues.is_empty() && line.contains('(') => {}
             None => {
                 return Err(MenuError::Invalid(format!(
-                    "line {}: expected a picture file, a start and an end timecode, and left top right bottom",
-                    index.saturating_add(1)
+                    "line {number}: expected a picture file, a start and an end timecode, and left top right bottom"
                 )));
             }
         }
@@ -517,16 +551,27 @@ fn unquoted(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-/// Writes cues as SRT (subtitle export). Picture subtitles have no text and are left out.
+/// Writes cues as SRT (subtitle export). Picture subtitles have no text and are left out. M6.746: an empty line
+/// ends a cue in SRT, so a cue's empty lines are left out (as reading an SRT leaves them out), and a cue with no
+/// text is not written; they split the cue in two, and the file did not read back.
 pub fn write_srt(cues: &[Cue]) -> String {
     let mut out = String::new();
-    for (index, cue) in cues.iter().filter(|cue| cue.image.is_none()).enumerate() {
+    let mut number = 0usize;
+    for cue in cues.iter().filter(|cue| cue.image.is_none()) {
+        let lines: Vec<&str> = cue
+            .text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        number = number.saturating_add(1);
         out.push_str(&format!(
-            "{}\r\n{} --> {}\r\n{}\r\n\r\n",
-            index.saturating_add(1),
+            "{number}\r\n{} --> {}\r\n{}\r\n\r\n",
             srt_time(cue.start),
             srt_time(cue.end),
-            cue.text.replace('\n', "\r\n")
+            lines.join("\r\n")
         ));
     }
     out
@@ -736,6 +781,91 @@ mod tests {
         let cues = parse_text_script("00;00;01;00 00;00;02;00 One\n2 more lines\n", &settings)?;
         assert_eq!(cues.first().ok_or("cue")?.text, "One\n2 more lines");
         Ok(())
+    }
+
+    /// M6.746: what DiscCraft exports reads back as the same cues. An empty line inside a cue split it in the SRT
+    /// (the second half had no timing line, so the file did not read back), and a text script's line after a lone
+    /// CR that starts with `#` or reads as a cue went missing or became a cue of its own.
+    #[test]
+    fn exported_subtitles_read_back_the_same() -> Result<(), Box<dyn Error>> {
+        let settings = DiscSettings::default();
+        // Whole frames, so the text script's timecodes keep the times.
+        let frames = |count: i64| Tick(count * 1001 * MS / 30);
+        let cue = |start: i64, text: &str| super::Cue {
+            start: frames(start),
+            end: frames(start + 30),
+            text: text.to_string(),
+            look: disccraft_project::CueLook::default(),
+            image: None,
+        };
+        let texts = [
+            "first\n\nafter an empty line",
+            "",
+            "line\n#not a comment",
+            "line\n1 00;00;01;00 00;00;02;00 not a cue",
+            "2 numbers first",
+            "last",
+        ];
+        let cues: Vec<super::Cue> = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| cue(i64::try_from(index).unwrap_or(0) * 60, text))
+            .collect();
+        let shown: Vec<(Tick, String)> = cues
+            .iter()
+            .filter(|cue| !cue.text.is_empty())
+            .map(|cue| (cue.start, cue.text.replace("\n\n", "\n")))
+            .collect();
+        let srt = write_srt(&cues);
+        assert!(srt.starts_with("1\r\n"), "{srt}");
+        assert!(
+            srt.contains("\r\n\r\n5\r\n"),
+            "numbered without the empty cue: {srt}"
+        );
+        let back = parse_srt(&srt)?;
+        let read: Vec<(Tick, String)> = back.iter().map(|c| (c.start, c.text.clone())).collect();
+        assert_eq!(read, shown);
+        let script = write_text_script(&cues, &settings);
+        let back = parse_text_script(&decode_text(&script), &settings)?;
+        let read: Vec<(Tick, String)> = back.iter().map(|c| (c.start, c.text.clone())).collect();
+        assert_eq!(read, shown);
+        // A cue whose first line is empty keeps the lines after it; a cue with no length takes its own lines away
+        // with it instead of giving them to the cue before.
+        let text = "1 00;00;01;00 00;00;02;00 One\r\n2 00;00;03;00 00;00;04;00 \rTwo\r\n\
+                    3 00;00;05;00 00;00;05;00 none\rgone\r\n";
+        let back = parse_text_script(text, &settings)?;
+        let read: Vec<&str> = back.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(read, ["One", "Two"]);
+        Ok(())
+    }
+
+    /// M6.746: an error names the line an editor shows: CR LF is one line end (it counted as two).
+    #[test]
+    fn script_errors_name_the_line() {
+        let settings = DiscSettings::default();
+        fn error<T>(result: Result<T, crate::MenuError>) -> String {
+            result
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default()
+        }
+        let text = "1 00;00;01;00 00;00;02;00 a.png\r\n\r\nbroken\r\n";
+        assert!(
+            error(parse_image_script(text, &settings, Path::new(""))).contains("line 3:"),
+            "{}",
+            error(parse_image_script(text, &settings, Path::new("")))
+        );
+        let text = "a.png 00;00;01;00 00;00;02;00 0 0 720 480\r\nbroken\r\n";
+        assert!(error(parse_fab_script(text, &settings, Path::new(""))).contains("line 2:"));
+        assert!(
+            error(parse_text_script("# note\r\n\r\nno cue\r\n", &settings)).contains("line 3:")
+        );
+        // A file with carriage returns only has a line on each.
+        let cues = parse_text_script(
+            "00;00;01;00 00;00;02;00 A\r00;00;03;00 00;00;04;00 B\r",
+            &settings,
+        );
+        assert_eq!(cues.map(|cues| cues.len()).unwrap_or(0), 2);
     }
 
     #[test]

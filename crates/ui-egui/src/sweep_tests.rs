@@ -643,6 +643,7 @@ impl World {
             app.user_library = UserLibrary {
                 items,
                 sets: vec!["Mine".to_owned()],
+                unread: Vec::new(),
             };
         }
         // M6.621: the PSD's pages and layer tree read here, outside the timed passes, into the caches the window draws

@@ -53,14 +53,25 @@ impl Timeline {
 
     /// The timeline from the presented frames' timestamps (90 kHz, display order); `None` when one is missing, they
     /// go backwards, or there are fewer than two. The last frame lasts as long as the one before it.
+    #[cfg(test)]
     pub(crate) fn from_pts(pts: &[Option<i64>]) -> Option<Self> {
+        let first = (*pts.first()?)?;
+        Self::from_pts_since(pts, first)
+    }
+
+    /// [`Timeline::from_pts`] counted from `origin` (90 kHz) instead of the first frame's time: the video's earliest
+    /// time, before the first frame shown when leading pictures were left out (M6.769, [`crate::leading`]).
+    pub(crate) fn from_pts_since(pts: &[Option<i64>], origin: i64) -> Option<Self> {
         let pts: Vec<i64> = pts.iter().copied().collect::<Option<_>>()?;
         let (&first, &last) = (pts.first()?, pts.last()?);
-        if pts.len() < 2 || pts.array_windows().any(|[earlier, later]| later <= earlier) {
+        if pts.len() < 2
+            || first < origin
+            || pts.array_windows().any(|[earlier, later]| later <= earlier)
+        {
             return None;
         }
         let before_last = *pts.get(pts.len() - 2)?;
-        let to_tick = |value: i64| Tick((value - first).saturating_mul(TICKS_PER_90K));
+        let to_tick = |value: i64| Tick((value - origin).saturating_mul(TICKS_PER_90K));
         Some(Self {
             starts: pts.iter().map(|&value| to_tick(value)).collect(),
             duration: to_tick(last + (last - before_last)),
@@ -363,6 +374,20 @@ mod tests {
         assert!((seconds - 2.002).abs() < 0.001, "{seconds}");
         assert_eq!(Timeline::from_pts(&[Some(0), None, Some(6000)]), None);
         assert_eq!(Timeline::from_pts(&[Some(0), Some(0)]), None);
+    }
+
+    /// M6.769: counted from two frames before the first one shown, that one is shown from the start on and the next
+    /// ones that much later.
+    #[test]
+    fn a_timeline_starts_before_its_first_frame() {
+        let pts = [Some(9006), Some(12_009), Some(15_012)];
+        let timeline = Timeline::from_pts_since(&pts, 3000).unwrap();
+        let at = |pts: i64| Tick(pts * super::TICKS_PER_90K);
+        assert_eq!(timeline.frame_at(Tick(0)), 0);
+        assert_eq!(timeline.frame_at(at(9008)), 0);
+        assert_eq!(timeline.frame_at(at(9009)), 1);
+        assert_eq!(timeline.duration(), at(15_015));
+        assert_eq!(Timeline::from_pts_since(&pts, 9007), None);
     }
 
     #[test]

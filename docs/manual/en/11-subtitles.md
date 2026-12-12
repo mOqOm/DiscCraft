@@ -11,6 +11,8 @@
 
 - Choose **Timeline ▸ Import Subtitles ▸ Text Script…** (SRT / WebVTT / text with timecodes; UTF-8 / UTF-16 / Shift_JIS;
   ASS / SSA, SCC, MCC, EBU STL, TTML / DFXP and SAMI files can be chosen too) to add one subtitle track to the selected timeline.
+  In an SRT file, text after an empty line inside a subtitle, and a block whose timing line is missing, are read as the
+  rest of the subtitle before them, as other players read them.
 - You can import subtitles from images (JPG, GIF, PNG, TIF, BMP) using **Timeline ▸ Import Subtitles ▸ FAB Image Script…
   / Image Script…**.
 
@@ -55,7 +57,8 @@
 
 ## 11.2 Editing
 
-In the subtitle track of the Timeline Viewer, drag the ends of clips to trim them, and double-click to edit the text
+In the subtitle track of the Timeline Viewer, drag the ends of clips to trim them. Double-click a clip to take the
+playhead to its start, so that the Monitor shows it, and double-click the subtitle on the Monitor to edit the text
 (Enter / Shift+Enter for a new line, Esc to confirm). The minimum trim length is 0.4 seconds (13 frames for NTSC, 11
 frames for PAL).
 

@@ -104,6 +104,7 @@ pub fn parse_srt(text: &str) -> Result<Vec<Cue>, MenuError> {
     if !block.is_empty() {
         process_block(&block, block_no, &mut cues)?;
     }
+    keep_shown(&mut cues);
 
     if cues.len() > MAX_CUES {
         return Err(MenuError::Invalid("too many srt cues".to_string()));
@@ -494,27 +495,31 @@ pub(crate) fn process_block(
         return Ok(());
     }
 
-    let timing_index = find_timing_index(lines)
-        .ok_or_else(|| MenuError::Invalid(format!("block {block_no}: missing timing line")))?;
-
-    if timing_index > 1 {
-        return Err(MenuError::Invalid(format!(
-            "block {block_no}: unexpected lines before timing line"
-        )));
+    // M6.749: lines that are no cue's own are the text of the cue before them, as other players read them: a block
+    // with no timing line (cut off from its cue by an empty line), and lines above a cue's number. The whole file
+    // was refused. Before the first cue they still make the file no subtitle file.
+    let Some(timing_index) = find_timing_index(lines) else {
+        return match cues.last_mut() {
+            Some(cue) => {
+                append_lines(cue, lines);
+                Ok(())
+            }
+            None => Err(MenuError::Invalid(format!(
+                "block {block_no}: missing timing line"
+            ))),
+        };
+    };
+    if let (Some(cue), Some(above)) = (cues.last_mut(), lines.get(..timing_index.saturating_sub(1)))
+    {
+        append_lines(cue, above);
     }
 
     let timing_line = lines.get(timing_index).copied().unwrap_or_default();
     let (start, end) = parse_timing(timing_line, block_no)?;
-
-    if end <= start {
-        return Ok(());
-    }
-
     let text = collect_text(lines, timing_index);
-    if text.is_empty() {
-        return Ok(());
-    }
 
+    // Kept even with no text or no length, so that the lines after an empty line find their cue; such cues are left
+    // out once the file is read ([`keep_shown`]).
     cues.push(Cue {
         start,
         end,
@@ -528,6 +533,25 @@ pub(crate) fn process_block(
     }
 
     Ok(())
+}
+
+/// Adds `lines` to `cue`'s text, a line each, without their formatting tags and empty lines.
+fn append_lines(cue: &mut Cue, lines: &[&str]) {
+    for line in lines {
+        let stripped = strip_tags_line(line).trim().to_string();
+        if stripped.is_empty() {
+            continue;
+        }
+        if !cue.text.is_empty() {
+            cue.text.push('\n');
+        }
+        cue.text.push_str(&stripped);
+    }
+}
+
+/// Leaves out the cues [`process_block`] kept that show nothing: no text, or no length.
+pub(crate) fn keep_shown(cues: &mut Vec<Cue>) {
+    cues.retain(|cue| cue.end > cue.start && !cue.text.is_empty());
 }
 
 fn find_timing_index(lines: &[&str]) -> Option<usize> {
@@ -1083,6 +1107,7 @@ fn alpha_at(mask: &Mask, x: usize, y: usize) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::{parse_srt, render_cue, tick_from_ms};
+    use disccraft_project::Tick;
     use std::error::Error;
 
     #[test]
@@ -1108,10 +1133,38 @@ mod tests {
 
     #[test]
     fn parse_srt_rejects_malformed_timing() -> Result<(), Box<dyn Error>> {
-        let srt = "1\r\n00:01:02,345 --> 00:01:03,000\r\nHello\r\n\r\n2\r\nbad timing\r\nText\r\n";
+        let srt = "1\r\n00:01:02,345 --> 00:01:03,000\r\nHello\r\n\r\n2\r\n00:01:xx --> later\r\nText\r\n";
         let err = parse_srt(srt).err().ok_or("expected error")?;
         assert!(err.to_string().contains("block 2"));
+        // A file with no cue before its first lines is no subtitle file.
+        assert!(parse_srt("just some text\r\n\r\nmore text\r\n").is_err());
 
+        Ok(())
+    }
+
+    /// M6.749: lines that are no cue's own are the text of the cue before them (as ffmpeg and VLC read them): text
+    /// after an empty line inside a cue, a block whose timing line is missing, and lines above a cue's number. The
+    /// whole file was refused. A cue whose first line is empty takes the text after it.
+    #[test]
+    fn stray_lines_join_the_cue_before_them() -> Result<(), Box<dyn Error>> {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nfirst line\n\nafter an empty line\n\n\
+                   2\n00:00:03,000 --> 00:00:04,000\nsecond\n\n2b\nno timing\n\n\
+                   stray line\n3\n00:00:05,000 --> 00:00:06,000\n\n<i>third</i>\n\n\
+                   4\n00:00:07,000 --> 00:00:07,000\nno length\n\ngone with it\n";
+        let cues = parse_srt(srt)?;
+        let read: Vec<(Tick, &str)> = cues
+            .iter()
+            .map(|cue| (cue.start, cue.text.as_str()))
+            .collect();
+        let at = |ms: u64| tick_from_ms(ms).ok_or("tick overflow");
+        assert_eq!(
+            read,
+            [
+                (at(1000)?, "first line\nafter an empty line"),
+                (at(3000)?, "second\n2b\nno timing\nstray line"),
+                (at(5000)?, "third"),
+            ]
+        );
         Ok(())
     }
 

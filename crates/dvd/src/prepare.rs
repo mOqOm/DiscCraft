@@ -116,7 +116,9 @@ enum AudioKind {
 
 /// Return whether a video asset can be passed through unchanged: an MPEG-2 video elementary stream (`.m2v` /
 /// `.mpv`) or the video of an MPEG-2 program stream (`.mpg`, `.vob` and the like, whatever the name) whose sequence
-/// header fits the disc. Such a video is repackaged, not encoded again.
+/// header fits the disc. Such a video is repackaged, not encoded again. M6.770: it must start as a title does, with a
+/// closed GOP or (M6.771) an open one that is closed for the disc ([`crate::open_start`]); one cut out of a longer
+/// recording in the middle of a GOP is encoded.
 pub(crate) fn is_passthrough(path: &Path, standard: VideoStandard) -> bool {
     let Some(data) = read_head(path) else {
         return false;
@@ -124,7 +126,9 @@ pub(crate) fn is_passthrough(path: &Path, standard: VideoStandard) -> bool {
     if disccraft_psmux::demux::is_program_stream(&data) {
         return program_stream_fits(path, standard);
     }
-    has_passthrough_extension(path) && first_sequence_header_matches(&data, standard)
+    has_passthrough_extension(path)
+        && first_sequence_header_matches(&data, standard)
+        && crate::open_start::starts_a_title(path, &data)
 }
 
 /// Whether the file at `path` is an MPEG-2 program stream (a `.mpg` / `.vob`): video and sound packed together.
@@ -142,6 +146,9 @@ fn program_stream_fits(path: &Path, standard: VideoStandard) -> bool {
     let limit = u64::try_from(HEAD_BYTES).unwrap_or(u64::MAX);
     disccraft_psmux::demux::demux(&mut file, Some(&mut head), None, Some(limit)).is_ok()
         && first_sequence_header_matches(&head, standard)
+        && crate::open_start::starts_a_title(path, &head)
+        // M6.783: what follows such a start is taken by the index, which knows where a recording ends.
+        && !disccraft_transcode::ts_index::is_in_pieces(path)
 }
 
 /// The video elementary stream and the AC-3 sound (when it has any) of the program stream at `path`, taken out
@@ -156,6 +163,10 @@ fn demuxed_streams(path: &Path, cache_dir: &Path) -> Result<(PathBuf, Option<Pat
     seed = fnv1a64(secs.to_string().as_bytes(), seed);
     seed = fnv1a64(nanos.to_string().as_bytes(), seed);
     seed = fnv1a64(b"demux", seed);
+    // M6.771: the first GOP closed (one taken out before was not, and stopped the build).
+    if crate::open_start::is_closed_for_disc(path) {
+        seed = fnv1a64(b"closed", seed);
+    }
     seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
     let video = crate::cache::file(cache_dir, &format!("{seed:016x}.demux.m2v"));
     let sound = crate::cache::file(cache_dir, &format!("{seed:016x}.demux.ac3"));
@@ -190,6 +201,8 @@ fn demuxed_streams(path: &Path, cache_dir: &Path) -> Result<(PathBuf, Option<Pat
             sound_out
                 .flush()
                 .map_err(|err| crate::io_error(&sound_part, err))?;
+            drop((video_out, sound_out));
+            crate::open_start::close_in_place(&video_part)?;
             Ok(found)
         })();
         let found = match taken {
@@ -217,8 +230,9 @@ fn demuxed_streams(path: &Path, cache_dir: &Path) -> Result<(PathBuf, Option<Pat
     Ok((video.clone(), sound.is_file().then_some(sound)))
 }
 
-/// The file whose bytes are the video elementary stream of a video that goes on the disc as it is: the file itself,
-/// or for a program or transport stream its video taken out into the cache. M6.590: a transport stream (a Blu-ray's
+/// The file whose bytes are the video elementary stream of a video that goes on the disc as it is: the file itself
+/// (M6.771: a copy in the cache when its first GOP is an open one, closed there), or for a program or transport stream
+/// its video taken out into the cache. M6.590: a transport stream (a Blu-ray's
 /// `.m2ts` clip, imported trimmed to its play item) was given back as it was, and a timeline of trimmed or joined
 /// clips took its packets for the video ("stream must start with sequence header").
 fn passthrough_video(
@@ -226,10 +240,15 @@ fn passthrough_video(
     standard: VideoStandard,
     cache_dir: &Path,
 ) -> Result<PathBuf, DvdError> {
-    if is_program_stream_file(path) {
+    // M6.780: a program stream that starts in the middle of a GOP is taken out by its index, which makes its start
+    // (a Video CD's MPEG-1 has none).
+    let by_index = || container_video(path, standard).is_some();
+    if is_program_stream_file(path) && (program_stream_fits(path, standard) || !by_index()) {
         Ok(demuxed_streams(path, cache_dir)?.0)
-    } else if container_video(path, standard).is_some() {
+    } else if by_index() {
         crate::demux::demux_to_cache(path, cache_dir, crate::demux::Part::Video)
+    } else if crate::open_start::is_closed_for_disc(path) {
+        crate::open_start::closed_copy(path, cache_dir)
     } else {
         Ok(path.to_path_buf())
     }
@@ -239,6 +258,7 @@ fn passthrough_video(
 /// AC-3 as it is, any other sound decoded and encoded (kept in the cache). `None` when the video has no sound.
 fn own_sound(input: &Path, cache_dir: &Path) -> Result<Option<PathBuf>, DvdError> {
     if is_program_stream_file(input)
+        && !crate::demux::starts_with_ac3(input)
         && let (_, Some(sound)) = demuxed_streams(input, cache_dir)?
     {
         return Ok(Some(sound));
@@ -327,7 +347,7 @@ pub(crate) fn video_passes_through(path: &Path, standard: VideoStandard) -> bool
 pub(crate) fn container_video(
     path: &Path,
     standard: VideoStandard,
-) -> Option<(u64, Vec<(f64, bool)>)> {
+) -> Option<crate::demux::VideoPlan> {
     // A transport stream whose programme has no MPEG video (H.264 from a camcorder or a Blu-ray) cannot pass
     // through: it is answered from its tables, not read through to make its index (M6.429).
     if disccraft_transcode::ts_stream_types(path)
@@ -338,6 +358,13 @@ pub(crate) fn container_video(
     crate::demux::probe(path, standard, DiscKind::Dvd)?
         .video
         .clone()
+}
+
+/// Where the GOPs of the MPEG-2 video of the program or transport stream `path` start on a DVD of `standard` when it
+/// goes there as it is (how many pictures are shown before each), and how many pictures it has there (M6.780).
+#[must_use]
+pub fn container_gop_starts(path: &Path, standard: VideoStandard) -> Option<(Vec<i64>, i64)> {
+    container_video(path, standard).map(|plan| (plan.starts, plan.pictures))
 }
 
 /// The bytes of a program or transport stream's AC-3 that goes on the disc as it is, and how long after the first
@@ -879,6 +906,8 @@ fn prepare_title_video(
     let key = cache_key(project, input, budget, (wide, &gop_starts))?;
     let video_out = crate::cache::file(cache_dir, &format!("{key}.m2v"));
     let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
+    // Named also when the transcode is kept, so that the scan stays for a transcode at another rate.
+    let scan_file = scan_file(project, input, cache_dir, (wide, &gop_starts))?;
 
     // The video's own sound is the title's only when the timeline has no audio track of its own
     // (`source::load_title`): it is not made into AC-3 otherwise (M6.414).
@@ -908,6 +937,7 @@ fn prepare_title_video(
         film: film_of(project, input),
         quality: quality_of(project, input),
         rendering: rendering_of(project, input),
+        scan_file,
     };
     let (video_path, transcoded_audio) = transcode_to_cache(
         asset.name.as_str(),
@@ -1484,7 +1514,7 @@ fn scan_passthrough(
         if passes_through(project, path) {
             // A container's video is its MPEG-2 alone.
             let video_bytes = match container_video(path, project.settings.standard) {
-                Some((bytes, _)) => bytes,
+                Some(plan) => plan.bytes,
                 None => file_size(path)?,
             };
             scan.passthrough_bits = add_bits(scan.passthrough_bits, video_bytes)?;
@@ -2010,11 +2040,17 @@ fn joined_clips(
             format!("trim:{}:{:?}", trim.start, trim.end).as_bytes(),
             seed,
         );
+        // M6.780: an open GOP that starts a trimmed clip is closed.
+        if trim.start > 0 {
+            seed = fnv1a64(b"closed", seed);
+        }
         // The clips of one title share a picture size and coding (a title has one: MPEG-1 video is joined only to
         // MPEG-1, M6.350); a gap's black is made at full size.
         let (size, mpeg1) = if passes_through(project, source) {
             (
-                dvd_picture_size(source, project.settings.standard).unwrap_or((720, 0)),
+                dvd_picture_size(source, project.settings.standard)
+                    .or_else(|| container_video(source, project.settings.standard)?.size)
+                    .unwrap_or((720, 0)),
                 is_mpeg1_video(source),
             )
         } else {
@@ -2120,9 +2156,9 @@ fn black_video(frames: u32, standard: VideoStandard, wide: bool) -> Result<Vec<u
 
 /// Writes the trimmed part of the MPEG-2 elementary stream at `path` to `out`: the headers before its first GOP
 /// (every clip brings its own sequence header), then the GOPs from the trim's start up to its end. A sequence end
-/// code is left out unless this is the last clip (it would end the stream there), and a GOP that starts a trimmed
-/// clip without being closed is marked as a broken link (its leading B pictures need the GOP before it, which is
-/// gone).
+/// code is left out unless this is the last clip (it would end the stream there). An open GOP that starts a trimmed
+/// clip is closed ([`crate::open_start`], M6.780: its leading B pictures need the GOP before it, which is gone, and a
+/// title cannot start with one: the build stopped), or marked as a broken link when it cannot be.
 fn write_clip(
     path: &Path,
     trim: disccraft_project::ClipTrim,
@@ -2180,8 +2216,32 @@ fn write_clip(
         return Err(invalid());
     }
     // The headers before the first GOP.
-    let _ = std::io::copy(&mut (&mut input).take(first), out).map_err(io)?;
+    let mut start = Vec::new();
+    let _ = (&mut input)
+        .take(first)
+        .read_to_end(&mut start)
+        .map_err(io)?;
+    let headers = start.len();
     let _ = input.seek(SeekFrom::Start(from)).map_err(io)?;
+    if trim.start > 0 {
+        let length = to.saturating_sub(from);
+        let read = length.min(crate::open_start::START_BYTES);
+        let _ = (&mut input)
+            .take(read)
+            .read_to_end(&mut start)
+            .map_err(io)?;
+        if let Some(made) = crate::open_start::closed(&start)
+            && let Some(rest) = start.get(made.len()..)
+        {
+            out.write_all(&made).map_err(io)?;
+            out.write_all(rest).map_err(io)?;
+            let _ = std::io::copy(&mut input.take(length.saturating_sub(read)), out).map_err(io)?;
+            return Ok(());
+        }
+        start.truncate(headers);
+        let _ = input.seek(SeekFrom::Start(from)).map_err(io)?;
+    }
+    out.write_all(&start).map_err(io)?;
     let mut head = [0_u8; 8];
     let head_len = usize::try_from(to.saturating_sub(from).min(8)).unwrap_or(8);
     let head = head.get_mut(..head_len).ok_or_else(invalid)?;
@@ -2455,8 +2515,10 @@ fn prepare_audio_tracks(
                     path: crate::demux::demux_to_cache(path, cache_dir, crate::demux::Part::Ac3)?,
                     delay,
                 },
-                // The AC-3 sound of a program stream read by the muxer's own demuxer.
+                // The AC-3 sound of a program stream read by the muxer's own demuxer (M6.783: not one the index knows,
+                // which cannot go on as it is: it has gaps, or starts late).
                 None if is_program_stream_file(path)
+                    && !crate::demux::starts_with_ac3(path)
                     && let (_, Some(sound)) = demuxed_streams(path, cache_dir)? =>
                 {
                     PreparedAudio::Ac3(sound)
@@ -3320,7 +3382,10 @@ fn sequence_header_size(slice: &[u8], standard: VideoStandard) -> Option<(u16, u
 
 /// The picture size in the first sequence header of `data`, when it goes on a DVD as it is (MPEG-1 video too,
 /// M6.350).
-fn first_sequence_header_size(data: &[u8], standard: VideoStandard) -> Option<(u16, u16)> {
+pub(crate) fn first_sequence_header_size(
+    data: &[u8],
+    standard: VideoStandard,
+) -> Option<(u16, u16)> {
     let pos = data
         .windows(4)
         .position(|window| window == [0x00, 0x00, 0x01, 0xB3])?;
@@ -3612,18 +3677,24 @@ pub fn timeline_rates(project: &Project) -> Vec<TimelineRate> {
 }
 
 /// The picture size of a video that goes on a DVD as it is (an elementary stream, or the video of a program
-/// stream): 720 wide, or one of the smaller DVD sizes. `None` when the video would be transcoded.
+/// stream): 720 wide, or one of the smaller DVD sizes. `None` when the video would be transcoded; M6.770: also one
+/// that does not start as a title does ([`is_passthrough`]).
 fn dvd_picture_size(path: &Path, standard: VideoStandard) -> Option<(u16, u16)> {
-    let data = read_head(path)?;
+    let mut data = read_head(path)?;
     if disccraft_psmux::demux::is_program_stream(&data) {
         let mut file = fs::File::open(path).ok()?;
         let mut head = Vec::new();
         let limit = u64::try_from(HEAD_BYTES).unwrap_or(u64::MAX);
         disccraft_psmux::demux::demux(&mut file, Some(&mut head), None, Some(limit)).ok()?;
-        return first_sequence_header_size(&head, standard)
-            .or_else(|| variable_mpeg1_fits(path, &head, standard));
+        // M6.783: what its index would have to put together ([`container_video`]).
+        if disccraft_transcode::ts_index::is_in_pieces(path) {
+            return None;
+        }
+        data = head;
+    } else if !has_passthrough_extension(path) {
+        return None;
     }
-    if !has_passthrough_extension(path) {
+    if !crate::open_start::starts_a_title(path, &data) {
         return None;
     }
     first_sequence_header_size(&data, standard)
@@ -3738,18 +3809,57 @@ fn cache_key(
     budget: &Budget,
     (wide, gop_starts): (bool, &[u64]),
 ) -> Result<String, DvdError> {
+    let seed = cache_seed(project, input, Some(budget), (wide, gop_starts))?;
+    Ok(format!("{seed:016x}"))
+}
+
+/// M6.756: the cache file of one-pass VBR's scan of a transcode ([`TranscodeOptions::scan_file`]): `<`[`scan_key`]`>.scan`.
+/// `None` for the other rate modes, which make no scan.
+fn scan_file(
+    project: &Project,
+    input: &Path,
+    cache_dir: &Path,
+    (wide, gop_starts): (bool, &[u64]),
+) -> Result<Option<PathBuf>, DvdError> {
+    if rate_mode(project, input) != disccraft_transcode::RateMode::Vbr {
+        return Ok(None);
+    }
+    let key = scan_key(project, input, (wide, gop_starts))?;
+    Ok(Some(crate::cache::file(cache_dir, &format!("{key}.scan"))))
+}
+
+/// M6.756: the cache key of one-pass VBR's scan of a transcode: as the transcode's ([`cache_key`]) but for its bit
+/// rates, so that a transcode at another rate reads the scan instead of decoding the source once more to make it.
+fn scan_key(
+    project: &Project,
+    input: &Path,
+    (wide, gop_starts): (bool, &[u64]),
+) -> Result<String, DvdError> {
+    let seed = cache_seed(project, input, None, (wide, gop_starts))?;
+    Ok(format!("{:016x}", fnv1a64(b"scan", seed)))
+}
+
+/// The hash of a transcode's source and settings ([`cache_key`]); without its bit rates when `budget` is `None`.
+fn cache_seed(
+    project: &Project,
+    input: &Path,
+    budget: Option<&Budget>,
+    (wide, gop_starts): (bool, &[u64]),
+) -> Result<u64, DvdError> {
     // At the asset's own bit rate (M6.251), also when asked for the file alone (its transcode status).
-    let budget = &project
-        .assets
-        .iter()
-        .find(|(id, asset)| {
-            asset.media_file().as_ref() == input && fixed_video_bitrate(project, **id).is_some()
-        })
-        .and_then(|(id, _)| fixed_video_bitrate(project, *id))
-        .map_or(*budget, |fixed| Budget {
-            video_bitrate: fixed.min(budget.max_bitrate),
-            ..*budget
-        });
+    let budget = budget.map(|budget| {
+        project
+            .assets
+            .iter()
+            .find(|(id, asset)| {
+                asset.media_file().as_ref() == input && fixed_video_bitrate(project, **id).is_some()
+            })
+            .and_then(|(id, _)| fixed_video_bitrate(project, *id))
+            .map_or(*budget, |fixed| Budget {
+                video_bitrate: fixed.min(budget.max_bitrate),
+                ..*budget
+            })
+    });
     let metadata =
         disccraft_transcode::document_metadata(input).map_err(|err| crate::io_error(input, err))?;
     let (secs, nanos) = modified_time(&metadata)?;
@@ -3760,8 +3870,10 @@ fn cache_key(
     seed = fnv1a64(secs.to_string().as_bytes(), seed);
     seed = fnv1a64(nanos.to_string().as_bytes(), seed);
     seed = fnv1a64(standard_tag(project.settings.standard).as_bytes(), seed);
-    seed = fnv1a64(budget.video_bitrate.to_string().as_bytes(), seed);
-    seed = fnv1a64(budget.max_bitrate.to_string().as_bytes(), seed);
+    if let Some(budget) = budget {
+        seed = fnv1a64(budget.video_bitrate.to_string().as_bytes(), seed);
+        seed = fnv1a64(budget.max_bitrate.to_string().as_bytes(), seed);
+    }
     seed = fnv1a64(if wide { b"16:9" } else { b"4:3" }, seed);
     // Two passes or a constant rate make another stream (one-pass VBR leaves the older keys as they were).
     match rate_mode(project, input) {
@@ -3795,9 +3907,53 @@ fn cache_key(
         let frames: Vec<String> = gop_starts.iter().map(u64::to_string).collect();
         seed = fnv1a64(format!("gop:{}", frames.join(",")).as_bytes(), seed);
     }
+    seed = leading_seed(input, seed);
+    // M6.772: H.264 coded as fields was converted at the wrong speed before it was counted in frames.
+    if disccraft_transcode::codes_fields_apart(input) {
+        seed = fnv1a64(b"field pairs", seed);
+    }
+    // M6.773: an MPEG-2 stream of 23.976 or 59.94 frames a second was converted with its pictures at the wrong times.
+    if disccraft_transcode::is_mpeg2_of_broken_frames(input) {
+        seed = fnv1a64(b"broken frames", seed);
+    }
+    // M6.776: recordings joined end to end were converted with one's pictures between another's.
+    if disccraft_transcode::ts_index::is_joined(input) {
+        seed = fnv1a64(b"joined", seed);
+    }
+    // M6.777: a stream with pictures missing, or damaged, was converted with the others at the wrong times.
+    if disccraft_transcode::has_lost_pictures(input) {
+        seed = fnv1a64(b"lost pictures", seed);
+    }
+    // M6.783: one that stops in the middle of a picture was converted up to that one.
+    if disccraft_transcode::ends_in_a_picture(input) {
+        seed = fnv1a64(b"cut end", seed);
+    }
+    // M6.785: progressive video of about twice the disc's frames was converted with every second one.
+    if !film_of(project, input)
+        && disccraft_transcode::has_a_frame_a_field(input, disc_rate(project.settings.standard))
+    {
+        seed = fnv1a64(b"a frame a field", seed);
+    }
     seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
+    Ok(seed)
+}
 
-    Ok(format!("{seed:016x}"))
+/// M6.769: a file that starts with pictures that are not shown (an open GOP's leading ones) starts at their time, so
+/// its picture and its sound are made again (the keys of the others stay as they were).
+fn leading_seed(input: &Path, seed: u64) -> u64 {
+    if disccraft_transcode::starts_with_unshown_pictures(input) {
+        fnv1a64(b"leading", seed)
+    } else {
+        seed
+    }
+}
+
+/// The disc's frames a second (numerator, denominator).
+fn disc_rate(standard: VideoStandard) -> (u32, u32) {
+    match standard {
+        VideoStandard::Ntsc => (30_000, 1001),
+        VideoStandard::Pal => (25, 1),
+    }
 }
 
 /// Ticks (254,016,000,000 a second) of one frame at the disc's rate: 1001/30000 s for NTSC, 1/25 s for PAL.
@@ -3956,6 +4112,7 @@ pub(crate) fn audio_cache_key(input: &Path) -> Result<String, DvdError> {
     seed = fnv1a64(secs.to_string().as_bytes(), seed);
     seed = fnv1a64(nanos.to_string().as_bytes(), seed);
     seed = fnv1a64(b"audio-lpcm", seed);
+    seed = leading_seed(input, seed);
     seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
 
     Ok(format!("{seed:016x}"))
@@ -4182,6 +4339,7 @@ fn transcode_slideshow_to_cache(
         film: false,
         quality: disccraft_transcode::BEST_QUALITY,
         rendering: disccraft_transcode::Rendering::default(),
+        scan_file: None,
     };
 
     let slide_inputs = slideshow_inputs(project, slideshow)?;
@@ -4694,6 +4852,48 @@ mod tests {
         assert!(!is_passthrough(&mp4, VideoStandard::Ntsc));
         fs::remove_file(&mp4).unwrap_or(());
 
+        Ok(())
+    }
+
+    /// M6.770: a DVD-sized stream goes on the disc as it is only when it starts with a closed GOP: one cut out of a
+    /// longer recording at an open GOP, or in the middle of one, is transcoded (the build's parser refuses it).
+    #[test]
+    fn a_stream_cut_out_of_a_longer_one_is_transcoded() -> Result<(), Box<dyn Error>> {
+        // 720x480, 4:3, 29.97: a sequence header and its extension, a GOP header, an I picture and its extension.
+        let sequence = [
+            0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24, 0x13, 0x88, 0x23, 0x80, 0, 0, 1, 0xB5, 0x14,
+            0x8A, 0, 1, 0, 0,
+        ];
+        let gop = |closed: bool| [0, 0, 1, 0xB8, 0, 8, 0x0B, if closed { 0x40 } else { 0 }];
+        let picture = [
+            0, 0, 1, 0, 0, 0x8F, 0xFF, 0xF8, 0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF3, 0x41, 0x80, 0, 0, 0,
+            1, 1,
+        ];
+        let data = vec![0xFF; 4096];
+        for (name, bytes, whole) in [
+            (
+                "a closed GOP",
+                [&sequence[..], &gop(true), &picture, &data].concat(),
+                true,
+            ),
+            (
+                "an open GOP",
+                [&sequence[..], &gop(false), &picture, &data].concat(),
+                false,
+            ),
+            (
+                "the middle of a GOP",
+                [&picture[..], &data, &sequence, &gop(true), &picture, &data].concat(),
+                false,
+            ),
+        ] {
+            let path = temp_path("m2v");
+            fs::write(&path, bytes)?;
+            assert_eq!(is_passthrough(&path, VideoStandard::Ntsc), whole, "{name}");
+            let size = super::dvd_picture_size(&path, VideoStandard::Ntsc);
+            assert_eq!(size, whole.then_some((720, 480)), "{name}");
+            fs::remove_file(&path)?;
+        }
         Ok(())
     }
 
@@ -6104,7 +6304,7 @@ pub fn undecodable_videos(project: &Project) -> Vec<(AssetId, String)> {
 }
 
 /// Encore's Revert to Original: removes what the cache in `cache_dir` holds of `asset`'s transcodes for a DVD (its
-/// MPEG-2 video for the project's bitrates, its converted sound and what was made from them), so the next build
+/// MPEG-2 video for the project's bitrates and its scan, its converted sound and what was made from them), so the next build
 /// (or Transcode Now) makes them again. Returns how many files went.
 ///
 /// # Errors
@@ -6132,12 +6332,12 @@ pub fn revert_transcodes(
         && let Ok(budget) = budget(project)
     {
         let gop_starts = asset_gop_starts(project, path);
-        if let Ok(key) = cache_key(
-            project,
-            path,
-            &budget,
-            (asset_wide(project, path), &gop_starts),
-        ) {
+        let wide = asset_wide(project, path);
+        if let Ok(key) = cache_key(project, path, &budget, (wide, &gop_starts)) {
+            keys.push(key);
+        }
+        // M6.756: and one-pass VBR's scan of it (made again with the transcode).
+        if let Ok(key) = scan_key(project, path, (wide, &gop_starts)) {
             keys.push(key);
         }
     }

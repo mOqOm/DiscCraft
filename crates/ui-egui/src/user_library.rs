@@ -114,28 +114,54 @@ pub(crate) struct UserLibrary {
     /// "User".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sets: Vec<String>,
+    /// Items this version cannot read (a newer DiscCraft's), kept as they are and written back (M6.747).
+    #[serde(skip)]
+    pub(crate) unread: Vec<serde_json::Value>,
 }
 
 impl UserLibrary {
-    /// Loads the library, or an empty one when there is no file or it cannot be read.
+    /// Loads the library, or an empty one when there is no file or it cannot be read (M6.747: an unreadable file
+    /// is moved aside, [`crate::json_file`]).
     pub(crate) fn load() -> Self {
-        let Some(path) = library_path() else {
+        library_path()
+            .map(|path| Self::load_from(&path))
+            .unwrap_or_default()
+    }
+
+    /// Loads the library in `path`: each item on its own, so one this version cannot read is kept aside
+    /// ([`Self::unread`]) instead of the whole file failing.
+    fn load_from(path: &std::path::Path) -> Self {
+        let Some(mut object) = crate::json_file::read_object(path) else {
             return Self::default();
         };
-        std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        let Some(items) = crate::json_file::take_array(&mut object, "items", path) else {
+            return Self::default();
+        };
+        let (items, unread) = crate::json_file::read_entries(items);
+        let sets = object
+            .remove("sets")
+            .and_then(|sets| serde_json::from_value(sets).ok())
+            .unwrap_or_default();
+        Self {
+            items,
+            sets,
+            unread,
+        }
     }
 
     /// Saves the library; a failure is reported as a message for the status bar.
     pub(crate) fn save(&self) -> Result<(), String> {
         let path = library_path().ok_or_else(|| "no configuration folder".to_string())?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let text = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
-        std::fs::write(&path, text).map_err(|error| error.to_string())
+        self.save_to(&path)
+    }
+
+    /// Saves the library to `path` through a temporary file, with the items it could not read.
+    fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        let value = serde_json::to_value(self).map_err(|error| error.to_string())?;
+        crate::json_file::write(
+            path,
+            &crate::json_file::with_unread(value, "items", &self.unread),
+        )
     }
 
     /// Adds an item (the newest last). Fails when the library is full.
@@ -333,6 +359,7 @@ mod tests {
                 hidden: false,
                 locked: false,
                 spans: Vec::new(),
+                thread: None,
             }),
             set: "Titles".to_owned(),
         })?;
@@ -349,6 +376,44 @@ mod tests {
         assert!(text.contains(r#""file":{"file":"items/Citylights.psd","kind":"menu"}"#));
         let back: UserLibrary = serde_json::from_str(&text)?;
         assert_eq!(back, library);
+        Ok(())
+    }
+
+    /// M6.747: a damaged library file is moved aside instead of being written over empty, and an item a newer
+    /// version wrote is kept and written back with the others.
+    #[test]
+    fn a_library_file_is_never_written_over_unread() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("user-library")?;
+        let path = dir.path().join("library.json");
+        let text = r#"{"items": [
+            {"name": "Night", "kind": {"background": [1, 2, 3]}},
+            {"name": "Future", "kind": {"hologram": {"depth": 3}}, "set": "Mine"}
+        ], "sets": ["Mine"]}"#;
+        std::fs::write(&path, text)?;
+        let mut library = UserLibrary::load_from(&path);
+        assert_eq!(library.items.len(), 1);
+        assert_eq!(library.sets, ["Mine"]);
+        assert_eq!(library.unread.len(), 1);
+        library.add(UserItem {
+            name: "Day".to_owned(),
+            kind: UserItemKind::Background([4, 5, 6]),
+            set: String::new(),
+        })?;
+        library.save_to(&path)?;
+        let back = UserLibrary::load_from(&path);
+        let names: Vec<&str> = back.items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["Night", "Day"]);
+        assert_eq!(back.unread, library.unread);
+        // Cut short: nothing is read, and the file is kept aside rather than lost at the next save.
+        let cut = text.as_bytes().get(..60).ok_or("cut")?;
+        std::fs::write(&path, cut)?;
+        let empty = UserLibrary::load_from(&path);
+        assert!(empty.items.is_empty());
+        empty.save_to(&path)?;
+        assert_eq!(
+            std::fs::read(dir.path().join("library.unreadable.json"))?,
+            cut
+        );
         Ok(())
     }
 

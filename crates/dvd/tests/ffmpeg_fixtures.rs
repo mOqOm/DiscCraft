@@ -240,8 +240,13 @@ fn a_dvd_compliant_program_stream_is_repackaged() -> Result<(), Box<dyn Error>> 
                 .collect();
             cached.sort();
             assert!(
-                cached.iter().any(|name| name.ends_with(".demux-video.m2v"))
-                    && cached.iter().any(|name| name.ends_with(".demux-ac3.ac3")),
+                [("video", ".m2v"), ("ac3", ".ac3")]
+                    .iter()
+                    .all(|(part, kind)| {
+                        cached.iter().any(|name| {
+                            name.contains(&format!(".demux-{part}")) && name.ends_with(kind)
+                        })
+                    }),
                 "{cached:?}"
             );
             assert!(
@@ -277,6 +282,307 @@ fn a_dvd_compliant_program_stream_is_repackaged() -> Result<(), Box<dyn Error>> 
     };
     build(false, "packed_own_sound")?;
     build(true, "packed_audio_track")
+}
+
+/// M6.771: one cut out of a longer recording at an open GOP is repackaged too, as a program stream and as an elementary
+/// stream: no transcode, its first I picture also shown in place of the B pictures before it, which cannot be decoded,
+/// and every picture from it on the recording's own.
+#[test]
+fn a_compliant_recording_cut_at_an_open_gop_is_repackaged() -> Result<(), Box<dyn Error>> {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return Ok(());
+    };
+    let dir = disccraft_test_support::TempDir::new("dvd-open-gop")?;
+    let whole = dir.join("whole.mpg");
+    let made = Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .args(["testsrc2=size=720x480:rate=30000/1001", "-f", "lavfi", "-i"])
+        .args(["sine=frequency=440:sample_rate=48000", "-t", "4"])
+        .args(["-target", "ntsc-dvd", "-aspect", "4:3", "-bf", "2"])
+        .args(["-g", "15", "-sc_threshold", "1000000000"])
+        .arg(&whole)
+        .status()?;
+    assert!(made.success(), "ffmpeg could not make the fixture");
+    let frames = |path: &Path| -> Result<Vec<String>, Box<dyn Error>> {
+        let out = Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", "0:v:0", "-fps_mode", "passthrough"])
+            .args(["-f", "framemd5", "-"])
+            .output()?;
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.rsplit(',').next().map(|hash| hash.trim().to_string()))
+            .collect())
+    };
+    for (name, muxer, sound) in [("cut.mpg", "vob", true), ("cut.m2v", "mpeg2video", false)] {
+        let video = dir.join(name);
+        let cut = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-ss", "1", "-i"])
+            .arg(&whole)
+            .args(["-map", "0:v:0"])
+            .args(if sound { &["-map", "0:a:0"][..] } else { &[] })
+            .args(["-c", "copy", "-f", muxer])
+            .arg(&video)
+            .status()?;
+        assert!(cut.success(), "ffmpeg could not cut {name}");
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::Dvd;
+        project.settings.standard = VideoStandard::Ntsc;
+        let asset = project.add_asset(&video)?;
+        let _ = project.add_timeline(asset, Some("Cut".to_string()))?;
+        assert!(
+            disccraft_dvd::estimate(&project)?.transcode_seconds.abs() < 1e-9,
+            "{name}"
+        );
+        let out = dir.join(format!("{name}-out"));
+        let _ = build_video_ts(&project, &out)?;
+        let cached: Vec<String> = fs::read_dir(out.join("disccraft-cache"))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            cached.iter().all(|name| name.contains(".demux-")
+                || name.contains(".closed.")
+                || !name.ends_with(".m2v")),
+            "{name}: a transcode ran: {cached:?}"
+        );
+        let own = frames(&video)?;
+        let disc = frames(&out.join("VIDEO_TS").join("VTS_01_1.VOB"))?;
+        let lead = disc
+            .len()
+            .checked_sub(own.len())
+            .ok_or("too few pictures")?;
+        assert!((1..=2).contains(&lead), "{name}: {lead}");
+        assert_eq!(disc[lead..], own[..], "{name}");
+        assert!(
+            disc[..lead].iter().all(|hash| *hash == own[0]),
+            "{name}: the first picture is held"
+        );
+    }
+    Ok(())
+}
+
+/// Four seconds of compliant PAL DVD video with AC-3 in a transport stream (or as `format` says), every GOP after the
+/// first an open one: its bytes.
+fn pal_recording(ffmpeg: &Path, path: &Path, format: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let made = Command::new(ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .args(["testsrc2=size=720x576:rate=25", "-f", "lavfi", "-i"])
+        .args(["sine=frequency=440:sample_rate=48000", "-t", "4"])
+        .args(["-c:v", "mpeg2video", "-b:v", "5M", "-maxrate", "8M"])
+        .args(["-bufsize", "1835k", "-aspect", "4:3", "-bf", "2"])
+        .args(["-g", "12", "-sc_threshold", "1000000000"])
+        .args(["-c:a", "ac3", "-b:a", "192k", "-ac", "2", "-f", format])
+        .arg(path)
+        .status()?;
+    assert!(made.success(), "ffmpeg could not make the fixture");
+    Ok(fs::read(path)?)
+}
+
+/// The hash of each decoded picture of `path`, and what ffmpeg said of them (nothing, when they are whole).
+fn picture_hashes(ffmpeg: &Path, path: &Path) -> Result<(Vec<String>, String), Box<dyn Error>> {
+    let out = Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-fps_mode", "passthrough"])
+        .args(["-f", "framemd5", "-"])
+        .output()?;
+    let hashes = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.rsplit(',').next().map(|hash| hash.trim().to_string()))
+        .collect();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    Ok((hashes, said))
+}
+
+/// M6.780: a recording that starts in the middle of a GOP (a tuner's, or a file split by its size) is repackaged
+/// wherever it starts: no transcode, the first I picture is shown in place of the pictures that cannot be decoded, and
+/// every picture from it on is the recording's own. Trimmed to start at an open GOP, as its GOPs are, it is too.
+#[test]
+fn a_compliant_recording_that_starts_in_a_gop_is_repackaged() -> Result<(), Box<dyn Error>> {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return Ok(());
+    };
+    let dir = disccraft_test_support::TempDir::new("dvd-in-a-gop")?;
+    let packets = pal_recording(&ffmpeg, &dir.join("whole.ts"), "mpegts")?;
+    let frames = |path: &Path| picture_hashes(&ffmpeg, path);
+    let count = packets.len() / 188;
+    let mut held = Vec::new();
+    for part in [5, 8, 12, 15, 18, 22, 30] {
+        let name = format!("cut{part}.ts");
+        let video = dir.join(&name);
+        let rest = packets.get(count * part / 100 * 188..).ok_or("no cut")?;
+        fs::write(&video, rest)?;
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::Dvd;
+        project.settings.standard = VideoStandard::Pal;
+        let asset = project.add_asset(&video)?;
+        let timeline = project.add_timeline(asset, Some("Cut".to_string()))?;
+        assert!(
+            disccraft_dvd::estimate(&project)?.transcode_seconds.abs() < 1e-9,
+            "{name}"
+        );
+        let (starts, pictures) = disccraft_dvd::container_gop_starts(&video, VideoStandard::Pal)
+            .ok_or("no GOPs found")?;
+        let own = frames(&video)?.0;
+        // Whole, then from its third GOP on (an open one).
+        let third = usize::try_from(*starts.get(2).ok_or("too few GOPs")?)?;
+        for (kind, from) in [("whole", 0), ("trimmed", third)] {
+            let name = format!("{name} {kind}");
+            if from > 0 {
+                let trim = disccraft_project::ClipTrim {
+                    start: u32::try_from(from)?,
+                    end: None,
+                };
+                project.trim_timeline_video(timeline, 0, trim, None)?;
+            }
+            let out = dir.join(format!("{kind}{part}"));
+            let _ = build_video_ts(&project, &out)?;
+            let (disc, said) = frames(&out.join("VIDEO_TS").join("VTS_01_1.VOB"))?;
+            assert!(said.is_empty(), "{name}: {said}");
+            assert_eq!(i64::try_from(disc.len() + from)?, pictures, "{name}");
+            // The first picture that is the recording's own, shown from the start on.
+            let same = disc
+                .iter()
+                .rev()
+                .zip(own.iter().rev())
+                .take_while(|(disc, own)| disc == own)
+                .count();
+            let lead = disc.len() - same;
+            let first = disc.get(lead).ok_or("no picture of its own")?;
+            assert!(
+                disc.iter().take(lead).all(|hash| hash == first),
+                "{name}: the first picture is held"
+            );
+            if from == 0 {
+                assert_eq!(same, own.len(), "{name}");
+                held.push(lead);
+            } else {
+                assert_eq!(lead, 2, "{name}");
+            }
+        }
+    }
+    assert!(
+        held.iter().any(|held| *held > 5) && held.iter().any(|held| *held > 2 && *held < 6),
+        "{held:?}"
+    );
+    Ok(())
+}
+
+/// M6.783: recordings cut in the middle of a picture at their end, at their start, and joined end to end (the clock
+/// starts again at each joint) are repackaged: no transcode, no damaged picture, each one's own pictures one after the
+/// other, its first whole one held for those that cannot be decoded.
+#[test]
+fn compliant_recordings_cut_anywhere_and_joined_are_repackaged() -> Result<(), Box<dyn Error>> {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return Ok(());
+    };
+    // In the packets of a transport stream, and in the packs of a program stream.
+    for (name, format, packet) in [("ts", "mpegts", 188), ("mpg", "vob", 2048)] {
+        cut_and_joined(&ffmpeg, (name, format, packet))?;
+    }
+    Ok(())
+}
+
+/// [`compliant_recordings_cut_anywhere_and_joined_are_repackaged`] for a recording in packets of `packet` bytes.
+fn cut_and_joined(
+    ffmpeg: &Path,
+    (name, format, packet): (&str, &str, usize),
+) -> Result<(), Box<dyn Error>> {
+    let dir = disccraft_test_support::TempDir::new("dvd-joined")?;
+    let whole = dir.join(format!("whole.{name}"));
+    let packets = pal_recording(ffmpeg, &whole, format)?;
+    let own = picture_hashes(ffmpeg, &whole)?.0;
+    assert_eq!(own.len(), 100);
+    let at = |part: usize| packets.len() / packet * part / 100 * packet;
+    // (None of them in the last row of slices of a picture: a program stream does not tell that one from a whole one.)
+    let cases: [&[(usize, usize)]; 4] = [
+        &[(0, 58)],
+        &[(0, 71)],
+        &[(13, 63)],
+        &[(0, 66), (20, 83), (37, 100)],
+    ];
+    for (number, parts) in cases.into_iter().enumerate() {
+        let video = dir.join(format!("cut{number}.{name}"));
+        let mut joined = Vec::new();
+        for &(from, until) in parts {
+            joined.extend_from_slice(packets.get(at(from)..at(until)).ok_or("no cut")?);
+        }
+        fs::write(&video, joined)?;
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::Dvd;
+        project.settings.standard = VideoStandard::Pal;
+        let asset = project.add_asset(&video)?;
+        let timeline = project.add_timeline(asset, Some("Cut".to_string()))?;
+        assert!(
+            disccraft_dvd::estimate(&project)?.transcode_seconds.abs() < 1e-9,
+            "{name} {parts:?}"
+        );
+        let out = dir.join(format!("out{number}"));
+        let _ = build_video_ts(&project, &out)?;
+        let (disc, said) = picture_hashes(ffmpeg, &out.join("VIDEO_TS").join("VTS_01_1.VOB"))?;
+        assert!(said.is_empty(), "{name} {parts:?}: {said}");
+        let mut numbers = disc
+            .iter()
+            .map(|hash| own.iter().position(|own| own == hash))
+            .collect::<Option<Vec<usize>>>()
+            .ok_or("a picture that is not the recording's")?
+            .into_iter()
+            .peekable();
+        for &(from, until) in parts {
+            let first = numbers.next().ok_or("too few pictures")?;
+            let mut held = 0;
+            while numbers.next_if_eq(&first).is_some() {
+                held += 1;
+            }
+            let mut last = first;
+            while numbers.next_if_eq(&(last + 1)).is_some() {
+                last += 1;
+            }
+            assert!(
+                (from == 0 && first == 0 && held == 0)
+                    || (from > 0
+                        && (first - held).abs_diff(from) <= 12
+                        && (2..=14).contains(&held)),
+                "{parts:?}: from {first}, held {held}"
+            );
+            assert!(
+                (until == 100 && last == 99) || (until < 100 && last.abs_diff(until) <= 12),
+                "{parts:?}: to {last}"
+            );
+        }
+        assert_eq!(numbers.next(), None, "{parts:?}");
+        // Trimmed to start at a GOP in each half: the same pictures from there on, but for the first two of an open GOP.
+        let (starts, pictures) = disccraft_dvd::container_gop_starts(&video, VideoStandard::Pal)
+            .ok_or("no GOPs found")?;
+        assert_eq!(usize::try_from(pictures)?, disc.len(), "{name} {parts:?}");
+        for from in [starts.len() / 3, starts.len() * 2 / 3] {
+            let from = *starts.get(from).ok_or("too few GOPs")?;
+            let trim = disccraft_project::ClipTrim {
+                start: u32::try_from(from)?,
+                end: None,
+            };
+            project.trim_timeline_video(timeline, 0, trim, None)?;
+            let out = dir.join(format!("trimmed{number}-{from}"));
+            let _ = build_video_ts(&project, &out)?;
+            let trimmed = out.join("VIDEO_TS").join("VTS_01_1.VOB");
+            let (trimmed, said) = picture_hashes(ffmpeg, &trimmed)?;
+            assert!(said.is_empty(), "{name} {parts:?} from {from}: {said}");
+            let rest = disc.get(usize::try_from(from)?..).ok_or("no pictures")?;
+            assert_eq!(trimmed.len(), rest.len(), "{name} {parts:?} from {from}");
+            assert!(
+                trimmed.get(2..) == rest.get(2..),
+                "{name} {parts:?} from {from}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// M6.350: an MPEG-1 system stream as a VCD has it (352x240, 1150 kbit/s constant, MPEG audio at 44.1 kHz) goes on a

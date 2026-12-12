@@ -381,6 +381,7 @@ mod tests {
             hidden: false,
             locked: false,
             spans: Vec::new(),
+            thread: None,
         });
         let glow = LayerEffects {
             outer_glow: Some(disccraft_project::GlowEffect {

@@ -57,6 +57,27 @@ pub fn first_frame_format(data: &[u8]) -> Option<(u32, u32, u8, bool)> {
     })
 }
 
+/// Whether `frame` is one whole AC-3 frame, undamaged: as long as it says, with a check word that fits (ATSC A/52
+/// 7.10.1: the CRC of everything after the sync word, the last two bytes with it, comes to 0).
+#[must_use]
+pub fn is_whole_frame(frame: &[u8]) -> bool {
+    parse_ac3_header(frame, 0).is_ok_and(|header| header.len == frame.len())
+        && crc(frame.get(2..).unwrap_or_default()) == 0
+}
+
+/// The CRC of A/52 7.10.1: x^16 + x^15 + x^2 + 1, the register starting at 0.
+fn crc(bytes: &[u8]) -> u16 {
+    bytes.iter().fold(0_u16, |register, byte| {
+        (0..8).fold(register ^ u16::from(*byte) << 8, |register, _| {
+            if register & 0x8000 == 0 {
+                register << 1
+            } else {
+                register << 1 ^ 0x8005
+            }
+        })
+    })
+}
+
 /// Parse an AC-3 elementary stream.
 pub fn parse_ac3(data: &[u8], start_pts: i64) -> Result<Ac3Stream, EsError> {
     let mut frames = Vec::new();
@@ -273,7 +294,7 @@ fn parse_ac3_header(data: &[u8], offset: usize) -> Result<Ac3Header, EsError> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ac3;
+    use super::{crc, is_whole_frame, parse_ac3};
 
     struct BitWriter {
         bytes: Vec<u8>,
@@ -376,5 +397,28 @@ mod tests {
     fn rejects_random_bytes() {
         let data = vec![1, 2, 3, 4, 5, 6, 7, 8];
         assert!(parse_ac3(&data, 0).is_err());
+    }
+
+    #[test]
+    fn a_frame_is_whole_when_its_length_and_its_check_word_fit() {
+        // The register shifts each bit out on the far side (an independent value: CRC-16/UMTS of "123456789").
+        assert_eq!(crc(b"123456789"), 0xFEE8);
+        let mut frame = build_ac3_frame(0, 20, 2, 0);
+        let end = frame.len() - 2;
+        for (at, byte) in frame.iter_mut().enumerate().skip(16) {
+            *byte = u8::try_from(at % 251).unwrap_or_default();
+        }
+        let check = crc(frame.get(2..end).unwrap_or_default());
+        frame.truncate(end);
+        frame.extend(check.to_be_bytes());
+        assert!(is_whole_frame(&frame));
+        let mut damaged = frame.clone();
+        if let Some(byte) = damaged.get_mut(400) {
+            *byte ^= 1;
+        }
+        assert!(!is_whole_frame(&damaged));
+        assert!(!is_whole_frame(frame.get(..700).unwrap_or_default()));
+        assert!(!is_whole_frame(&[frame.as_slice(), &[0]].concat()));
+        assert!(!is_whole_frame(frame.get(1..).unwrap_or_default()));
     }
 }

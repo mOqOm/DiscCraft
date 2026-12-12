@@ -299,7 +299,28 @@ pub fn build_bdmv_with(
         .map_err(|error| invalid(&error.to_string()))?;
     let project = &expanded;
 
-    let dirs = prepare_directories(out_dir)?;
+    // M6.763 (GitHub PR #122): with Keep Source Video, a source larger than HD is refused before any audio is made
+    // ready (a 2160p clip with TrueHD failed in the audio decoder first, without saying why).
+    if project.settings.bd_source_video_only {
+        let videos: std::collections::BTreeSet<_> = project
+            .timelines
+            .values()
+            .flat_map(disccraft_project::Timeline::videos)
+            .collect();
+        for id in videos {
+            if let Some(asset) = project.assets.get(&id)
+                && asset.bluray_transcode.is_none()
+                && let Ok(source) = disccraft_transcode::probe_video(&asset.media_file())
+                && (source.width > 1920 || source.height > 1080)
+            {
+                return Err(BdError::Prepare(format!(
+                    "{}: {}x{} source cannot be copied to an HD Blu-ray profile; select an explicit transcode preset to convert it",
+                    asset.name, source.width, source.height
+                )));
+            }
+        }
+    }
+
     // In HD (and in SD as H.264, M10.41) the timelines' video is encoded below; their SD MPEG-2 would be made only to
     // be thrown away.
     let titles = if project.settings.bd_encodes_titles() {
@@ -315,6 +336,10 @@ pub fn build_bdmv_with(
         disccraft_dvd::hd_budget(project).map_err(|error| BdError::Prepare(error.to_string()))?;
     let hd_titles = hd::hd_titles(project, &titles, cache_dir, hd_budget.as_ref(), progress)?;
 
+    // M6.743: the disc folder an earlier build made goes only now, once every clip is transcoded (into the cache), as
+    // a DVD's VIDEO_TS does: a build stopped or failed while transcoding (a source that cannot be read, Keep Source
+    // Video refusing a clip) keeps it. It went before the transcodes began.
+    let dirs = prepare_directories(out_dir)?;
     let mut output = BuildOutput::default();
     let pending = write_title_clips(project, (&titles, &hd_titles), &dirs, &mut output)?;
     let next_title = write_project_playlists(project, &mut output)?;

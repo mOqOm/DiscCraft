@@ -7,7 +7,9 @@ use disccraft_mpeg2venc::{Standard, rgb_to_frame420, rgb_to_frame420_fields};
 use filmcraft_frame::VideoFrame;
 use filmcraft_time::{FrameRate, Tick};
 
+use crate::resample::Shrink;
 use crate::source::Source;
+use crate::stream_fields::FieldsFrom;
 use crate::{TICKS_PER_SECOND, TranscodeError, io_error};
 
 const OUTPUT_WIDTH: u32 = 720;
@@ -79,8 +81,8 @@ pub(crate) fn encode_video(
         // M6.740: the first pass measures with Test Model 5's rate control, as before.
         encoder.set_first_pass();
         encoder.set_open_gops(true);
-        if let Some(top_first) = fields {
-            encoder.set_interlaced(top_first);
+        if let Some(fields) = fields {
+            encoder.set_interlaced(fields.top_first());
         }
         let mut stats = Vec::new();
         encode_pass(
@@ -102,15 +104,21 @@ pub(crate) fn encode_video(
     // M6.741: one-pass VBR sees what every frame costs before it codes them (a target at the peak is a constant rate).
     let scanned =
         options.mode == crate::RateMode::Vbr && frames > 1 && config.bitrate < config.max_bitrate;
-    let scan = if scanned {
-        Some(scan_pass(
-            (source, fields),
-            options,
-            frames,
-            &mut |fraction| progress(fraction * SCAN_SHARE),
-        )?)
+    // M6.756: a scan kept from a transcode at another bit rate is read instead.
+    let kept = scanned
+        .then(|| kept_scan(options.scan_file.as_deref(), frames))
+        .flatten();
+    let measured = scanned && kept.is_none();
+    let scan = if measured {
+        let scan = scan_pass((source, fields), options, frames, &mut |fraction| {
+            progress(fraction * SCAN_SHARE)
+        })?;
+        if let Some(path) = &options.scan_file {
+            keep_scan(path, &scan);
+        }
+        Some(scan)
     } else {
-        None
+        kept
     };
 
     let file = File::create(output_path).map_err(|error| io_error(output_path, error))?;
@@ -126,17 +134,18 @@ pub(crate) fn encode_video(
     // M6.658: the regular GOPs open (their leading B pictures predicted from the GOP before too); the GOPs a cell
     // starts on (`gop_starts`: chapters, a layer break) closed.
     encoder.set_open_gops(true);
-    // An interlaced source's pictures with the field tools (M12.36): each macroblock transformed and predicted as a
-    // frame or as two fields, the tools kept on the pictures where enough macroblocks take them.
-    if let Some(top_first) = fields {
-        encoder.set_interlaced(top_first);
+    // Pictures whose fields are two moments (an interlaced source's, M6.785 a faster progressive one's) with the field
+    // tools (M12.36): each macroblock transformed and predicted as a frame or as two fields, the tools kept on the
+    // pictures where enough macroblocks take them.
+    if let Some(fields) = fields {
+        encoder.set_interlaced(fields.top_first());
     }
     if let Some(first) = &first {
         encoder.plan_second_pass(first);
     }
     let (from, span) = if two_pass {
         (0.5, 0.5)
-    } else if scanned {
+    } else if measured {
         (SCAN_SHARE, 1.0 - SCAN_SHARE)
     } else {
         (0.0, 1.0)
@@ -169,24 +178,23 @@ pub(crate) fn encode_video(
     Ok(())
 }
 
-/// Whether the DVD made from `source` keeps its fields apart (M12.26), and the field that comes first (`true` for
-/// the top one): interlaced video (by its MPEG-2 or H.264 headers) at the disc's own frame rate (1080i 59.94 or
-/// 480i for NTSC, 1080i 50 or 576i for PAL), not made as film. Its fields are then scaled each on its own and the
-/// pictures marked interlaced; anything else is scaled as whole frames.
-fn interlaced_output(source: &Source, options: &crate::TranscodeOptions) -> Option<bool> {
+/// Whether the fields of the DVD made from `source` are two moments, and where they come from ([`FieldsFrom`]):
+/// interlaced video (by its MPEG-2 or H.264 headers) at the disc's own frame rate (1080i 59.94 or 480i for NTSC,
+/// 1080i 50 or 576i for PAL; M12.26), or progressive video of about twice as many frames (59.94p, 50p; M6.785), not
+/// made as film. The pictures are then marked interlaced; anything else is scaled as whole frames.
+fn interlaced_output(source: &Source, options: &crate::TranscodeOptions) -> Option<FieldsFrom> {
     if options.film && options.standard == Standard::Ntsc {
         return None;
     }
-    let top_first = match crate::field_type::field_type(source.path())? {
-        crate::field_type::FieldType::UpperFirst => true,
-        crate::field_type::FieldType::LowerFirst => false,
-        crate::field_type::FieldType::Progressive => return None,
-    };
-    let rate = source.info().video.as_ref()?.frame_rate;
-    let wanted = frame_rate(options.standard);
-    let same = i128::from(rate.num) * i128::from(wanted.den)
-        == i128::from(wanted.num) * i128::from(rate.den);
-    (same && rate.den != 0).then_some(top_first)
+    FieldsFrom::of(source, disc_rate(options.standard))
+}
+
+/// A DVD's frames a second (numerator, denominator).
+fn disc_rate(standard: Standard) -> (u32, u32) {
+    match standard {
+        Standard::Ntsc => (30_000, 1001),
+        Standard::Pal => (25, 1),
+    }
 }
 
 /// B pictures between the reference pictures of a DVD title's video (M12.33): Encore's GOPs of M = 3 (I B B P …),
@@ -199,30 +207,21 @@ pub(crate) const SCAN_SHARE: f32 = 0.2;
 /// One pass over the output frames: each is decoded, scaled and converted on a thread of its own, a few ahead of
 /// `encoder` (which runs here, its slices on threads of their own), and each coded picture goes to `sink` in
 /// decoding order.
-/// `fields`: an interlaced source whose fields stay apart ([`interlaced_output`]).
+/// `fields`: where the fields come from when they are two moments ([`interlaced_output`]).
 fn encode_pass(
-    (source, fields): (&Source, Option<bool>),
+    (source, fields): (&Source, Option<FieldsFrom>),
     options: &crate::TranscodeOptions,
     frames: u64,
     encoder: &mut Encoder,
     sink: &mut dyn FnMut(&disccraft_mpeg2venc::encoder::CodedPicture) -> Result<(), TranscodeError>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), TranscodeError> {
-    let standard = options.standard;
-    let film = options.film && standard == Standard::Ntsc;
-    let gop_size = u64::from(encoder_config(options, options.max_bitrate).gop_size);
-    let most = if film {
-        disccraft_mpeg2venc::encoder::MAX_FILM_GOP_FRAMES
-    } else {
-        disccraft_mpeg2venc::encoder::max_gop_frames(standard)
-    };
-    // An open GOP takes up to B_FRAMES frames of the GOP before it as its leading B pictures (M6.658): a GOP
-    // stretched to a forced start stays that much shorter, so that it is still at most `most` frames.
-    let stretch = most.saturating_sub(u64::from(B_FRAMES));
-    let mut gops = GopPlanner::new(gop_size, stretch, &options.gop_starts);
+    let mut gops = gop_planner(options);
+    let mut cuts = disccraft_mpeg2venc::encoder::SceneCuts::new();
     each_picture((source, fields), options, frames, &mut |index, frame420| {
+        let start = gops.starts(index, cuts.push(&frame420));
         let pictures = encoder
-            .push(&frame420, gops.starts(index))
+            .push(&frame420, start)
             .map_err(|error| TranscodeError::Encode(error.to_string()))?;
         for picture in &pictures {
             sink(picture)?;
@@ -240,27 +239,81 @@ fn encode_pass(
     Ok(())
 }
 
+/// Where [`encode_pass`]'s GOPs start ([`GopPlanner`]).
+fn gop_planner(options: &crate::TranscodeOptions) -> GopPlanner {
+    let standard = options.standard;
+    let film = options.film && standard == Standard::Ntsc;
+    let gop_size = u64::from(encoder_config(options, options.max_bitrate).gop_size);
+    let most = if film {
+        disccraft_mpeg2venc::encoder::MAX_FILM_GOP_FRAMES
+    } else {
+        disccraft_mpeg2venc::encoder::max_gop_frames(standard)
+    };
+    // An open GOP takes up to B_FRAMES frames of the GOP before it as its leading B pictures (M6.658): a GOP
+    // stretched to a forced start stays that much shorter, so that it is still at most `most` frames.
+    let stretch = most.saturating_sub(u64::from(B_FRAMES));
+    GopPlanner::new(gop_size, stretch, &options.gop_starts)
+}
+
 /// M6.741: one-pass VBR's scan ([`disccraft_mpeg2venc::encoder::Scan`]): the frames [`encode_pass`] will code, made
 /// the same way, measured on the encoder's small copies before it codes them.
 fn scan_pass(
-    (source, fields): (&Source, Option<bool>),
+    (source, fields): (&Source, Option<FieldsFrom>),
     options: &crate::TranscodeOptions,
     frames: u64,
     progress: &mut dyn FnMut(f32),
 ) -> Result<disccraft_mpeg2venc::encoder::Scan, TranscodeError> {
     let mut scan = disccraft_mpeg2venc::encoder::Scan::new();
+    // M6.744: its GOPs as the encode's, so that it foretells which pictures the frames are coded as.
+    scan.set_open_gops(true);
+    let mut gops = gop_planner(options);
+    let mut cuts = disccraft_mpeg2venc::encoder::SceneCuts::new();
     each_picture((source, fields), options, frames, &mut |index, frame420| {
-        scan.push(&frame420);
+        scan.push(&frame420, gops.starts(index, cuts.push(&frame420)));
         report_progress(progress, index, frames);
         crate::check_stop()
     })?;
     Ok(scan)
 }
 
+/// M6.756: the largest file a kept scan of [`disccraft_mpeg2venc::encoder::Scan`]'s most frames takes (ten hours at 60
+/// frames a second, 8 bytes a frame, and its header).
+const MAX_SCAN_FILE: u64 = 10 * 60 * 60 * 60 * 8 + 64;
+
+/// M6.756: the scan kept at `path` ([`keep_scan`]), when it is one of `frames` frames.
+pub(crate) fn kept_scan(
+    path: Option<&Path>,
+    frames: u64,
+) -> Option<disccraft_mpeg2venc::encoder::Scan> {
+    let path = path?;
+    if std::fs::metadata(path).ok()?.len() > MAX_SCAN_FILE {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    disccraft_mpeg2venc::encoder::Scan::from_bytes(&bytes)
+        .filter(|scan| u64::try_from(scan.frames()).is_ok_and(|kept| kept == frames))
+}
+
+/// M6.756: keeps `scan` at `path` for the next transcode of the same frames ([`kept_scan`]), written beside it first
+/// and then put in its place. A scan that cannot be kept is made again the next time.
+pub(crate) fn keep_scan(path: &Path, scan: &disccraft_mpeg2venc::encoder::Scan) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(bytes) = scan.to_bytes() else {
+        return;
+    };
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut part = path.as_os_str().to_os_string();
+    part.push(format!(".{}-{number}.part", std::process::id()));
+    let part = std::path::PathBuf::from(part);
+    if std::fs::write(&part, bytes).is_err() || std::fs::rename(&part, path).is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
 /// The output frames of a pass, in display order, to `picture` with their numbers: each decoded, scaled and
 /// converted on a thread of its own, a few ahead of `picture`.
 fn each_picture(
-    (source, fields): (&Source, Option<bool>),
+    (source, fields): (&Source, Option<FieldsFrom>),
     options: &crate::TranscodeOptions,
     frames: u64,
     picture: &mut dyn FnMut(u64, disccraft_mpeg2venc::Frame420) -> Result<(), TranscodeError>,
@@ -303,6 +356,16 @@ fn each_picture(
             for index in 0..frames {
                 let stage = (|| -> Result<Stage, TranscodeError> {
                     let time = rate.tick_of(frame_index_to_i64(index)?);
+                    if fields == Some(FieldsFrom::Frames) {
+                        // M6.785: the two fields two of a faster progressive source's frames.
+                        let times = crate::stream_fields::moments(
+                            time,
+                            disc_rate(standard),
+                            source.info().duration,
+                        );
+                        let pair = || frame_pair(source, times, (size, target), rendering);
+                        return picture_pool().map_or_else(pair, |pool| pool.install(pair));
+                    }
                     if rendering.frame_blend && source.between(time).is_some() {
                         // Two frames mixed (Encore's frame blending): made here, where the source is.
                         let make = || {
@@ -355,9 +418,22 @@ fn each_picture(
                             (size, target),
                         ) {
                             Some(frame420) => Ok(frame420),
-                            None => {
-                                convert_frame(&frame, (size, target), (rendering.max_quality, true))
-                            }
+                            None => convert_frame(
+                                &frame,
+                                (size, target),
+                                (rendering.max_quality, true, Shrink::Sharp),
+                            ),
+                        };
+                        picture_pool().map_or_else(make, |pool| pool.install(make))
+                    }
+                    Stage::Pair(top, bottom) => {
+                        let make = || {
+                            let whole = (rendering.max_quality, false, Shrink::Whole);
+                            let (top, bottom) = rayon::join(
+                                || convert_frame(&top, (size, target), whole),
+                                || convert_frame(&bottom, (size, target), whole),
+                            );
+                            weave_pictures(&top?, &bottom?)
                         };
                         picture_pool().map_or_else(make, |pool| pool.install(make))
                     }
@@ -366,7 +442,7 @@ fn each_picture(
                             convert_frame(
                                 &frame,
                                 (size, target),
-                                (rendering.max_quality, fields.is_some()),
+                                (rendering.max_quality, fields.is_some(), Shrink::Sharp),
                             )
                         };
                         // M6.575: on threads of its own, not the shared pool the encoder's slices run on: sharing it,
@@ -406,7 +482,47 @@ enum Stage {
         [Option<std::sync::Arc<VideoFrame>>; 2],
         bool,
     ),
+    /// M6.785: the two progressive frames a frame's top field and its bottom one are taken from.
+    Pair(std::sync::Arc<VideoFrame>, std::sync::Arc<VideoFrame>),
     Ready(Result<disccraft_mpeg2venc::Frame420, TranscodeError>),
+}
+
+/// M6.785: the frames of a progressive `source` the two fields of a DVD's frame are taken from, the ones shown at
+/// `times`; the one picture made of them already where either is two frames mixed (Encore's frame blending).
+fn frame_pair(
+    source: &Source,
+    times: [Tick; 2],
+    (size, target): ((u16, u16), Target),
+    rendering: crate::Rendering,
+) -> Result<Stage, TranscodeError> {
+    if rendering.frame_blend && times.iter().any(|time| source.between(*time).is_some()) {
+        let [top, bottom] = times.map(|time| {
+            let whole = (rendering.max_quality, false);
+            mixed_picture(source, time, (size, target), whole)
+        });
+        return Ok(Stage::Ready(weave_pictures(&top?, &bottom?)));
+    }
+    let [top, bottom] = times.map(|time| source.video_frame(time));
+    Ok(Stage::Pair(top?, bottom?))
+}
+
+/// The picture whose top field is `top`'s and whose bottom field is `bottom`'s, the two of the same size.
+fn weave_pictures(
+    top: &disccraft_mpeg2venc::Frame420,
+    bottom: &disccraft_mpeg2venc::Frame420,
+) -> Result<disccraft_mpeg2venc::Frame420, TranscodeError> {
+    let (width, height) = (usize::from(top.width), usize::from(top.height));
+    let weave = crate::deinterlace::weave_lines;
+    let woven = || {
+        Some(disccraft_mpeg2venc::Frame420 {
+            width: top.width,
+            height: top.height,
+            y: weave(&top.y, &bottom.y, width, height)?,
+            cb: weave(&top.cb, &bottom.cb, width / 2, height / 2)?,
+            cr: weave(&top.cr, &bottom.cr, width / 2, height / 2)?,
+        })
+    };
+    woven().ok_or_else(|| TranscodeError::Encode("two fields of different sizes".to_string()))
 }
 
 /// M6.662: an interlaced `frame` whose fields stay apart, made a DVD picture of another height through its two fields'
@@ -430,35 +546,29 @@ fn convert_moments(
         return None;
     }
     let [top, bottom] = crate::deinterlace::both_moments(frame, around, top_first)?;
+    // M6.767: by the kernel of the whole scale, as the lines of the two moments are woven.
+    let whole = Shrink::Whole;
     let (top, bottom) = rayon::join(
-        || crate::dvd_planes::plane_frame420(&top, size, target, true, false),
-        || crate::dvd_planes::plane_frame420(&bottom, size, target, true, false),
+        || crate::dvd_planes::plane_frame420_as(&top, size, target, (true, false), whole),
+        || crate::dvd_planes::plane_frame420_as(&bottom, size, target, (true, false), whole),
     );
-    let (top, bottom) = (top?, bottom?);
-    let (width, height) = (usize::from(size.0), usize::from(size.1));
-    let weave = crate::deinterlace::weave_lines;
-    Some(disccraft_mpeg2venc::Frame420 {
-        width: size.0,
-        height: size.1,
-        y: weave(&top.y, &bottom.y, width, height)?,
-        cb: weave(&top.cb, &bottom.cb, width / 2, height / 2)?,
-        cr: weave(&top.cr, &bottom.cr, width / 2, height / 2)?,
-    })
+    weave_pictures(&top?, &bottom?).ok()
 }
 
 /// `frame` as the DVD's picture of `size` at the display aspect `target`: on the graphics card when the conversion is
-/// on (whole frames, M12.52), from the decoded planes (M6.575), or rendered through RGB; fields kept apart with
-/// `fields`.
+/// on (whole frames, M12.52), from the decoded planes (M6.575; made smaller as `shrink` says), or rendered through RGB;
+/// fields kept apart with `fields`.
 fn convert_frame(
     frame: &VideoFrame,
     (size, target): ((u16, u16), Target),
-    (max_quality, fields): (bool, bool),
+    (max_quality, fields, shrink): (bool, bool, Shrink),
 ) -> Result<disccraft_mpeg2venc::Frame420, TranscodeError> {
     if !fields && let Some(frame420) = gpu_frame420(frame, size, target) {
         return Ok(frame420);
     }
+    let quality = (max_quality, fields);
     if let Some(frame420) =
-        crate::dvd_planes::plane_frame420(frame, size, target, max_quality, fields)
+        crate::dvd_planes::plane_frame420_as(frame, size, target, quality, shrink)
     {
         return Ok(frame420);
     }
@@ -538,13 +648,18 @@ fn gpu_frame420(
 /// Where the GOPs start: every `gop` frames, and at each frame of `forced` (a chapter or a layer break) so a DVD
 /// cell can begin exactly there; the regular count starts again from a forced start. A regular start that would
 /// leave a GOP of at most [`SHORT_GOP`] frames before the next forced start is left out when the GOP can reach that
-/// start within `max` frames (no needlessly tiny GOP just before a chapter).
+/// start within `max` frames (no needlessly tiny GOP just before a chapter). M6.758: and at a new scene's first frame
+/// (an open GOP; the regular count starts again there), but within [`SHORT_GOP`] frames after a new scene's or a
+/// forced start or before a forced one. Just after a regular start it does start one: that start's I picture is the
+/// scene before's, and the GOP before could not stretch to the scene (a film DVD's GOPs are as long as they may be).
 pub(crate) struct GopPlanner {
     gop: u64,
     max: u64,
     forced: Vec<u64>,
     next_forced: usize,
     since_start: u64,
+    /// M6.758: the last start was a regular one (not the first frame, a forced start or a new scene).
+    regular: bool,
 }
 
 /// The shortest GOP worth keeping before a forced start, in frames.
@@ -561,12 +676,14 @@ impl GopPlanner {
             forced,
             next_forced: 0,
             since_start: 0,
+            regular: false,
         }
     }
 
     /// Whether frame `index` (asked for in order, from 0) starts a GOP, and how: the first frame and a forced start
-    /// a closed one (a DVD cell begins there), a regular one an open one (M6.658).
-    pub(crate) fn starts(&mut self, index: u64) -> GopStart {
+    /// a closed one (a DVD cell begins there), a regular one an open one (M6.658). `scene`: the frame starts a new
+    /// scene ([`disccraft_mpeg2venc::encoder::SceneCuts`]).
+    pub(crate) fn starts(&mut self, index: u64, scene: bool) -> GopStart {
         while self
             .forced
             .get(self.next_forced)
@@ -583,9 +700,14 @@ impl GopPlanner {
                 frame - index <= SHORT_GOP && self.since_start + (frame - index) <= self.max
             })
         } else {
-            false
+            // M6.758: a new scene, not just after a new scene's or a forced start nor just before a forced one (just
+            // after a regular start too: its I picture is the scene before's, and a GOP cannot stretch to the scene).
+            scene
+                && (self.regular || self.since_start >= SHORT_GOP)
+                && !next_forced.is_some_and(|frame| frame - index <= SHORT_GOP)
         };
         if start {
+            self.regular = !(index == 0 || next_forced == Some(index) || scene);
             self.since_start = 1;
         } else {
             self.since_start += 1;
@@ -1055,7 +1177,7 @@ mod tests {
     fn starts(gop: u64, max: u64, forced: &[u64], frames: u64) -> Vec<u64> {
         let mut planner = GopPlanner::new(gop, max, forced);
         (0..frames)
-            .filter(|&index| planner.starts(index) != GopStart::Continue)
+            .filter(|&index| planner.starts(index, false) != GopStart::Continue)
             .collect()
     }
 
@@ -1065,7 +1187,7 @@ mod tests {
     fn forced_starts_are_closed_and_regular_ones_open() {
         let mut planner = GopPlanner::new(15, 18, &[37]);
         let kinds: Vec<(u64, GopStart)> = (0..60)
-            .map(|index| (index, planner.starts(index)))
+            .map(|index| (index, planner.starts(index, false)))
             .filter(|(_, start)| *start != GopStart::Continue)
             .collect();
         assert_eq!(
@@ -1092,6 +1214,55 @@ mod tests {
         // Too far to stretch within 18 frames: the regular start stays.
         assert_eq!(starts(15, 16, &[47], 50), vec![0, 15, 30, 45, 47]);
         assert_eq!(starts(15, 18, &[37, 0, 37], 40), vec![0, 15, 30, 37]);
+    }
+
+    /// M6.758: a new scene starts an open GOP and the count starts again from it; not within three frames after a new
+    /// scene's or a forced start nor before a forced one (its closed GOP comes anyway).
+    #[test]
+    fn a_new_scene_starts_a_gop() {
+        let kinds = |scenes: &[u64], forced: &[u64], frames: u64| -> Vec<(u64, GopStart)> {
+            let mut planner = GopPlanner::new(15, 18, forced);
+            (0..frames)
+                .map(|index| (index, planner.starts(index, scenes.contains(&index))))
+                .filter(|(_, start)| *start != GopStart::Continue)
+                .collect()
+        };
+        use GopStart::{Closed, Open};
+        assert_eq!(
+            kinds(&[20], &[], 50),
+            vec![(0, Closed), (15, Open), (20, Open), (35, Open)]
+        );
+        // Two frames before a chapter, two after a chapter or another scene: left to them.
+        assert_eq!(
+            kinds(&[35, 39], &[37], 60),
+            vec![
+                (0, Closed),
+                (15, Open),
+                (30, Open),
+                (37, Closed),
+                (52, Open)
+            ]
+        );
+        assert_eq!(
+            kinds(&[20, 22], &[], 40),
+            vec![(0, Closed), (15, Open), (20, Open), (35, Open)]
+        );
+        // Two frames after a regular start: a GOP of its own all the same (that start's I picture is the scene
+        // before's).
+        assert_eq!(
+            kinds(&[17], &[], 40),
+            vec![(0, Closed), (15, Open), (17, Open), (32, Open)]
+        );
+        // A scene on a regular start or a chapter is that start.
+        assert_eq!(
+            kinds(&[15, 37], &[37], 40),
+            vec![(0, Closed), (15, Open), (30, Open), (37, Closed)]
+        );
+        // Three frames after a start: a GOP of three.
+        assert_eq!(
+            kinds(&[18], &[], 40),
+            vec![(0, Closed), (15, Open), (18, Open), (33, Open)]
+        );
     }
 
     #[test]
@@ -1386,11 +1557,24 @@ mod plane_route_tests {
                 (size, SIXTEEN_NINE),
             )
             .expect("the planes take it");
-            let whole = plane_frame420(&frame, size, SIXTEEN_NINE, true, false)
-                .expect("the planes take it");
+            // M6.767: by the kernel of the whole scale, as a picture shown as fields is.
+            let whole = crate::dvd_planes::plane_frame420_as(
+                &frame,
+                size,
+                SIXTEEN_NINE,
+                (true, false),
+                crate::resample::Shrink::Whole,
+            )
+            .expect("the planes take it");
             assert!(
                 out.y == whole.y && out.cb == whole.cb && out.cr == whole.cr,
                 "top first {top_first}"
+            );
+            let progressive = plane_frame420(&frame, size, SIXTEEN_NINE, true, false)
+                .expect("the planes take it");
+            assert_ne!(
+                out.y, progressive.y,
+                "a progressive picture is filtered sharper"
             );
         }
         let sd = picture((720, 480), Chroma::C420, Matrix::Bt601, detail);

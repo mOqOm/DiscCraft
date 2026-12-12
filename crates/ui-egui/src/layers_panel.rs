@@ -1127,6 +1127,7 @@ mod tests {
             hidden: false,
             locked: false,
             spans: Vec::new(),
+            thread: None,
         });
         assert_eq!(
             layer_rows(&menu, |index| index == 1),

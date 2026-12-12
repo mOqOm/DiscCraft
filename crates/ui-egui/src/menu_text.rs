@@ -418,6 +418,7 @@ impl DiscCraftApp {
             egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::GUIDE_ACCENT.get()),
             egui::StrokeKind::Outside,
         );
+        self.draw_text_thread(painter, menu, selected, frame, canvas);
         // Small squares at the corners, like a selected object.
         for corner in [
             outline.left_top(),
@@ -478,6 +479,48 @@ impl DiscCraftApp {
                     ],
                     stroke,
                 );
+            }
+        }
+    }
+
+    /// M6.766: the frames of the selected text's thread, outlined, with a line from where each frame's text goes
+    /// on (its bottom right corner) to where the next one's starts (its top left corner).
+    fn draw_text_thread(
+        &self,
+        painter: &egui::Painter,
+        menu: &Menu,
+        selected: usize,
+        frame: (u16, u16),
+        canvas: egui::Rect,
+    ) {
+        let frames = disccraft_menu::frames_of(menu, selected);
+        if frames.len() < 2 {
+            return;
+        }
+        let rects = self.text_rects(menu);
+        let outlines: Vec<egui::Rect> = frames
+            .iter()
+            .filter_map(|index| rects.get(*index))
+            .map(|rect| to_canvas(*rect, frame, canvas).expand(2.0))
+            .collect();
+        let accent = crate::theme::GUIDE_ACCENT.get();
+        let stroke = egui::Stroke::new(crate::theme::HAIRLINE, accent);
+        for (index, outline) in frames.iter().zip(&outlines) {
+            if *index != selected {
+                painter.rect_stroke(*outline, 0.0, stroke, egui::StrokeKind::Outside);
+            }
+        }
+        for pair in outlines.windows(2) {
+            if let [from, to] = pair {
+                let (out, into) = (from.right_bottom(), to.left_top());
+                painter.line_segment([out, into], stroke);
+                for end in [out, into] {
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(end, CORNER_HANDLE),
+                        0.0,
+                        accent,
+                    );
+                }
             }
         }
     }
@@ -701,7 +744,7 @@ impl DiscCraftApp {
                 whole = ui
                     .add(crate::widgets::button(tl!("Whole text")).small())
                     .tip(tl!(
-                        "Set the size, colour, font and style of the whole text instead"
+                        "Set the size, color, font and style of the whole text instead"
                     ))
                     .clicked();
             });
@@ -1574,6 +1617,7 @@ mod tests {
             locked: false,
             vertical: false,
             spans: Vec::new(),
+            thread: None,
         }
     }
 

@@ -18,6 +18,7 @@ mod coverage;
 mod design;
 mod icons;
 mod layers;
+mod line_ends;
 mod manual;
 mod manual_coverage;
 mod sweep;
@@ -43,6 +44,7 @@ fn main() {
         Some("test") => run_test(&root),
         Some("layers") => layers::run(&root),
         Some("assets") => assets::run(&root),
+        Some("line-ends") => line_ends::run(&root),
         Some("design") => design::run(
             &root,
             args.get(1).is_some_and(|arg| arg == "--write-baseline"),
@@ -62,7 +64,7 @@ fn main() {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask <fmt|clippy|test|layers|assets|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>] [--comparisons <tag>]|ci|sweep [--dry-run]|coverage [--deep] [--all]>"
+    "usage: cargo xtask <fmt|clippy|test|layers|assets|line-ends|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>] [--comparisons <tag>]|ci|sweep [--dry-run]|coverage [--deep] [--all]>"
         .to_string()
 }
 
@@ -158,6 +160,10 @@ fn run_ci(root: &Path) -> Result<()> {
 
     println!("==> assets");
     assets::run(root)?;
+
+    // M9.154: DiscCraft's text files are LF only.
+    println!("==> line ends");
+    line_ends::run(root)?;
 
     // M9.91: the Craft apps' design system (craft-design-lint).
     println!("==> design");

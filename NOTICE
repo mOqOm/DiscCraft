@@ -81,7 +81,7 @@ craft-gpu-yuv with craft-gpu (RGBA scaled and converted to 4:2:0 on the graphics
 only craft-psd (PSD writer, the same revision) and craft-media-testkit with craft-testkit (where ffmpeg and ffprobe
 are for the tests that compare with them; the same revision), and in the build tools only craft-design-lint (the
 Crafting Apps' design-system lint, `cargo xtask design`; the same revision). craft-video, craft-media and craft-audio are taken from the fork https://github.com/mOqOm/craft-libs (revision
-b70bdba1ab8e5c493c73954c850e7c0bfbd46479, under the same licences), which adds to revision 382efc16c5464ec490f5563e90e3b335c69246e8 craft-libs pull requests #1992 and #2017 (H.264
+addcadf6919eeb1c8ddd94843d45ec084467b15d, under the same licences), which adds to revision 382efc16c5464ec490f5563e90e3b335c69246e8 craft-libs pull requests #1992 and #2017 (H.264
 field pictures and MBAFF) by their authors, stores that keep Matroska and MPEG-2 transport stream indexes between runs, interlaced (1080i) H.264 encoding (frame pictures or field pairs, chosen per frame),
 seeks in Ogg Vorbis and Ogg Opus that land where they say (craft-libs pull requests #4662 and #4660), and one-pass H.264
 VBR that gives the first pictures and the ones after each IDR their share (craft-libs pull request #5351), and H.264 encoder
@@ -91,8 +91,11 @@ short transforms only at onsets, stereo rematrixing, dither for zero-bit mantiss
 higher bit rates (branch ac3-quality), interlaced H.264 frames coded as MBAFF frames where their fields do not move apart
 (craft-libs pull request #7059), H.264 decoding of High 4:2:2 and High 10 (craft-libs pull request #7041, since merged
 upstream), one-pass H.264 that codes I frames as finely as the P frames after them and lowers the quantiser of still blocks
-further (branch h264-quality8), and two fixes to its media readers: program streams with bytes between their packets
-(craft-libs pull request #7300) and fragmented MP4 files cut short (craft-libs pull request #7302). Its vendored Hayro crates (with the vello and
+further (branch h264-quality8), one-pass H.264 that looks over the whole clip before it shares its bits (branches
+h264-scan and h264-onepass), H.264 decoding that starts at any I picture and goes on over long gaps (the gaps by the
+author of craft-libs pull request #1957), and fixes to its media readers: program streams with bytes between their
+packets (craft-libs pull request #7300), fragmented MP4 files cut short (craft-libs pull request #7302), and transport
+streams whose PES headers go on in the next packet or that hold only a later one of their programs. Its vendored Hayro crates (with the vello and
 linesweeper crates they draw with) are patched to revision f8b06067d2eaad5253971e5210f02a0081750147 (the one PhotoCraft uses) in Cargo.toml.
 
 craft-audio decodes FLAC files, and FilmCraft's media reader some compressed audio, with symphonia

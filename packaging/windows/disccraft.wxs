@@ -3,9 +3,9 @@
   DiscCraft's Windows installer (WiX Toolset 5). packaging/windows/package.ps1 builds it with
   -d BinDir=<the programs> -d RootDir=<the repository> -d MsiVersion=<a.b.c>.
 
-  Installs for every user into Program Files\DiscCraft: disccraft.exe, disccraft-cli.exe and the documents, a
-  Start menu shortcut, and opens .dcproj projects in DiscCraft. A later version replaces an earlier one (the
-  UpgradeCode never changes).
+  Installs for every user into Program Files\DiscCraft: disccraft.exe and its symbols (.pdb), disccraft-cli.exe and
+  the documents, a Start menu shortcut, and opens .dcproj projects in DiscCraft. A later version replaces an earlier
+  one (the UpgradeCode never changes).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="DiscCraft" Manufacturer="mOqOm" Version="$(var.MsiVersion)"
@@ -34,6 +34,11 @@
         <Component Id="CommandLine">
           <File Id="DiscCraftCliExe" Source="$(var.BinDir)\disccraft-cli.exe" KeyPath="yes" />
         </Component>
+        <!-- The program's symbols beside it, so a crash record names DiscCraft's functions and lines (M6.764, #104).
+             Only the GUI writes crash records. -->
+        <Component Id="ApplicationSymbols">
+          <File Id="DiscCraftPdb" Source="$(var.BinDir)\disccraft.pdb" KeyPath="yes" />
+        </Component>
         <Component Id="ReadmeEn"><File Id="ReadmeEn" Source="$(var.RootDir)\README.md" KeyPath="yes" /></Component>
         <Component Id="ReadmeJa"><File Id="ReadmeJa" Source="$(var.RootDir)\README.ja.md" KeyPath="yes" /></Component>
         <Component Id="LicenseMit"><File Id="LicenseMit" Source="$(var.RootDir)\LICENSE-MIT" KeyPath="yes" /></Component>
@@ -56,6 +61,7 @@
     <Feature Id="DiscCraft">
       <ComponentRef Id="Application" />
       <ComponentRef Id="CommandLine" />
+      <ComponentRef Id="ApplicationSymbols" />
       <ComponentRef Id="ReadmeEn" />
       <ComponentRef Id="ReadmeJa" />
       <ComponentRef Id="LicenseMit" />

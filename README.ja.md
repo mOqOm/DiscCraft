@@ -144,7 +144,7 @@ disccraft-cli build project.dcproj --iso disc.iso
 規格に合わない素材はビルドのときに変換し、出力先の `disccraft-cache` に残す（2 回目からは変換を飛ばす）。
 
 開発の道具は `cargo xtask`（コマンドの一覧）。`cargo xtask ci` が品質ゲートで、整形の検査、clippy、テスト、crate の層、
-素材のライセンス、マニュアルのリンクと画像を順に検査する。ffmpeg があれば、DiscCraft の出力を ffmpeg と比べるテストも動く
+素材のライセンス、改行（LF だけ）、デザインシステム、マニュアルのリンクと画像を順に検査する。ffmpeg があれば、DiscCraft の出力を ffmpeg と比べるテストも動く
 （なければその比較だけを飛ばす）。
 
 使い方は [ユーザーマニュアル](docs/manual/ja/README.md) にある。まだできないことは [残りの課題と予定](https://github.com/mOqOm/DiscCraft/issues)（GitHub の Issues）にまとめた。版ごとの変更は [変更履歴](CHANGELOG.ja.md) にある。変換した映像の画質（変換前との差と、ほかの方法との比べ）と、変換した音（AC-3 と LPCM）の音質は [画質と音質の比べ](docs/quality.ja.md) にある。

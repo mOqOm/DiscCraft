@@ -34,4 +34,6 @@ pub use hw_video::{
     use_for_transcodes,
 };
 pub use memory::installed_memory_bytes;
-pub use nvdec::{GpuColours, GpuPlace, GpuSourceCodec, GpuTimes, GpuTranscoder};
+pub use nvdec::{
+    GpuColours, GpuMoments, GpuPlace, GpuScale, GpuSourceCodec, GpuTaps, GpuTimes, GpuTranscoder,
+};

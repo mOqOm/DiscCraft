@@ -8,7 +8,7 @@ use craft_video::mpeg2::{Decoder, Picture};
 use disccraft_mpeg2venc::encoder::{
     CodedPicture, Encoder, EncoderConfig, Format, GopStart, pulldown_flags,
 };
-use disccraft_mpeg2venc::{Frame420, Standard};
+use disccraft_mpeg2venc::{Frame420, Standard, close_start, hold_start};
 
 /// A textured scene panning by (2.5, 1.25) px a frame, its grain moving with it.
 fn panning(w: usize, h: usize, t: usize) -> Frame420 {
@@ -281,4 +281,149 @@ fn open_gops_with_3_2_pulldown_decode_in_order() {
         let quality = psnr(&picture.y, &source.y);
         assert!(quality > 30.0, "frame {index}: PSNR {quality:.1} dB");
     }
+}
+
+/// Where the GOP of the `number`th I picture that starts one begins in the stream, and that stream cut there.
+fn cut_at_gop(pictures: &[CodedPicture], number: usize, es: &[u8]) -> Vec<u8> {
+    let first = (0..pictures.len())
+        .filter(|&index| pictures[index].gop_start)
+        .nth(number)
+        .unwrap();
+    let offset: usize = pictures[..first]
+        .iter()
+        .map(|picture| picture.data.len())
+        .sum();
+    es[offset..].to_vec()
+}
+
+/// M6.771: a stream cut at an open GOP is made to start with a closed one ([`close_start`]): as many pictures and
+/// bytes, the pictures before its I picture repeat it, and every later one is the same to the bit.
+#[test]
+fn a_stream_cut_at_an_open_gop_starts_with_a_closed_one() {
+    for film in [false, true] {
+        let sources: Vec<Frame420> = (0..48).map(|t| panning(720, 480, t)).collect();
+        let (es, pictures) = encode(&sources, (true, film), &[], 5_000_000);
+        let whole = decode(&es);
+        let cut = cut_at_gop(&pictures, 1, &es);
+        let start = close_start(&cut).unwrap();
+        assert!(!start.is_empty() && start.len() < cut.len());
+        let mut closed = cut.clone();
+        closed[..start.len()].copy_from_slice(&start);
+
+        // The same from a head cut off after the pictures it needs, and nothing to do the second time.
+        assert_eq!(close_start(&cut[..start.len() + 4096]).unwrap(), start);
+        assert_eq!(close_start(&cut[..start.len()]), None);
+        assert_eq!(close_start(&closed), Some(Vec::new()));
+        assert_eq!(close_start(&es), Some(Vec::new()));
+
+        let units = craft_video::mpeg2::access_units(&cut);
+        let remade = craft_video::mpeg2::access_units(&closed);
+        assert_eq!(units, remade, "the pictures are where they were");
+        assert_eq!(
+            gop_header(&closed).map(|gop| (gop.1, gop.2)),
+            Some((true, false))
+        );
+        assert_eq!(temporal_reference(&closed), Some(0));
+
+        // The pictures shown before the first I picture repeat it.
+        let decoded = decode(&closed);
+        let first = whole.len() - decoded.len();
+        let lead = temporal_reference(&cut).unwrap() as usize;
+        assert!((1..=2).contains(&lead), "{lead} (film: {film})");
+        for (index, picture) in decoded.iter().enumerate() {
+            let same = &whole[first + index.max(lead)];
+            assert!(
+                picture.y == same.y && picture.cb == same.cb && picture.cr == same.cr,
+                "picture {index} (film: {film})"
+            );
+            // Pulldown goes on as it was.
+            let before = &whole[first + index];
+            assert_eq!(
+                (picture.top_field_first, picture.repeat_first_field),
+                (before.top_field_first, before.repeat_first_field),
+                "picture {index} (film: {film})"
+            );
+        }
+    }
+}
+
+/// M6.780: a stream cut in the middle of a GOP starts with its first whole GOP's I picture, shown as many pictures
+/// longer as were cut off before it ([`hold_start`]): in that GOP while it is no longer than a disc allows, in GOPs of
+/// their own before it when it would be. Every later picture is the same to the bit, and pulldown goes on as it was.
+#[test]
+fn a_stream_cut_in_a_gop_shows_its_first_whole_picture_until_it_starts() {
+    /// A GOP is at most 36 fields long on a DVD.
+    const LONGEST: usize = 18;
+    for film in [false, true] {
+        let sources: Vec<Frame420> = (0..48).map(|t| panning(720, 480, t)).collect();
+        let (es, pictures) = encode(&sources, (true, film), &[], 5_000_000);
+        let whole = decode(&es);
+        let starts: Vec<usize> = (0..pictures.len())
+            .filter(|&index| pictures[index].gop_start)
+            .collect();
+        let count = starts[2] - starts[1];
+        // The second GOP and the picture after it, and the stream after the GOP.
+        let gop: Vec<&[u8]> = pictures[starts[1]..=starts[2]]
+            .iter()
+            .map(|picture| picture.data.as_slice())
+            .collect();
+        let rest: usize = pictures[..starts[2]]
+            .iter()
+            .map(|picture| picture.data.len())
+            .sum();
+        let lead = temporal_reference(gop[0]).unwrap() as usize;
+        assert!((1..=2).contains(&lead), "{lead}");
+        for held in [0, 1, 2, 3, 4, 14, 18, 19, 40] {
+            let at = format!("{held} pictures held (film: {film})");
+            let made = hold_start(&gop, count, held, LONGEST)
+                .unwrap_or_else(|| panic!("{at}: the I picture is {} bytes", gop[0].len()));
+            assert_eq!(made.len(), held + count, "{at}");
+            let mut stream: Vec<u8> = made.iter().flat_map(|made| made.data.clone()).collect();
+            stream.extend_from_slice(&es[rest..]);
+            let decoded = decode(&stream);
+            let first = whole.len() - (decoded.len() - held);
+            for (index, picture) in decoded.iter().enumerate() {
+                let same = &whole[first + index.saturating_sub(held).max(lead)];
+                assert!(
+                    picture.y == same.y && picture.cb == same.cb && picture.cr == same.cr,
+                    "picture {index}, {at}"
+                );
+                // What is held is shown for a frame each, from the field the recording starts with.
+                let flags =
+                    |picture: &Picture| (picture.top_field_first, picture.repeat_first_field);
+                let wanted = match index.checked_sub(held) {
+                    Some(own) => flags(&whole[first + own]),
+                    None => (whole[first].top_field_first, false),
+                };
+                assert_eq!(flags(picture), wanted, "picture {index}, {at}");
+            }
+            // The GOPs are closed ones, and no longer than they may be.
+            let mut lengths = Vec::new();
+            for made in &made {
+                if made.starts_gop {
+                    assert_eq!(
+                        gop_header(&made.data).map(|gop| (gop.1, gop.2)),
+                        Some((true, false))
+                    );
+                    lengths.push(0);
+                }
+                *lengths.last_mut().unwrap() += 1;
+            }
+            assert!(
+                lengths.iter().all(|length| *length <= LONGEST),
+                "{lengths:?}, {at}"
+            );
+            assert_eq!(
+                lengths.len() == 1,
+                held + count <= LONGEST,
+                "{lengths:?}, {at}"
+            );
+        }
+        assert_eq!(hold_start(&gop, count, 200, LONGEST), None);
+        assert_eq!(hold_start(&gop, 0, 3, LONGEST), None);
+        assert_eq!(hold_start(&gop, gop.len() + 1, 3, LONGEST), None);
+        assert_eq!(hold_start(&gop[1..], count, 3, LONGEST), None);
+    }
+    assert_eq!(hold_start(&[], 0, 0, LONGEST), None);
+    assert_eq!(hold_start(&[&[]], 1, 1, LONGEST), None);
 }

@@ -442,12 +442,12 @@ impl DiscCraftApp {
         }
     }
 
-    /// Draws the source section (Encore: 使用するソース のコンボ). With the disc output the list also has Disc image
-    /// (M6.504): an image made before, written to the disc as it is, named in the box under the list. Otherwise the
-    /// source is the current project, and the box and Browse are unavailable.
+    /// Draws the source section (Encore: 使用するソース のコンボ): the current project, or a disc made before that
+    /// the output can be made from (M6.504, M6.754: `crate::build_source::offered`), named in the box under the list.
+    /// With the project the box and Browse are unavailable.
     fn source_section(&mut self, ui: &mut Ui) {
-        let disc = self.disc.chosen;
-        let from_image = disc && self.disc.from_image;
+        use crate::build_source::{SourceKind, offered, source_text};
+        let kind = self.source_kind();
         let idle = !self.disc.is_busy() && !self.build_job.is_running();
         let mut chosen = None;
         let mut browse = false;
@@ -457,12 +457,11 @@ impl DiscCraftApp {
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     group_label(ui, tl!("Source:"), LABEL_COLUMN);
-                    let mut choice = crate::select::Choice::new(tl!("Source:"), from_image)
-                        .option(false, tl!("Current project"))
-                        .unlisted(tl!("Disc image"))
+                    let mut choice = crate::select::Choice::new(tl!("Source:"), kind)
+                        .unlisted(source_text(kind))
                         .enabled(idle);
-                    if disc {
-                        choice.add(true, tl!("Disc image"));
+                    for offer in offered(self.disc.chosen, self.build_output) {
+                        choice.add(*offer, source_text(*offer));
                     }
                     chosen = choice.show(ui).picked;
                     ui.end_row();
@@ -470,12 +469,23 @@ impl DiscCraftApp {
                     group_label(ui, "", LABEL_COLUMN);
                     ui.horizontal(|ui| {
                         let width = (ui.available_width() - 80.0).max(120.0);
-                        if from_image {
+                        let (text, hint) = match kind {
+                            SourceKind::Project => (None, ""),
+                            SourceKind::Image => (
+                                Some(&mut self.build_source.image),
+                                tl!("The disc image (.iso) to build from"),
+                            ),
+                            SourceKind::Folder => (
+                                Some(&mut self.build_source.folder),
+                                tl!("The folder holding VIDEO_TS or BDMV, or a drive"),
+                            ),
+                        };
+                        if let Some(text) = text {
                             ui.add_enabled(
                                 idle,
-                                crate::widgets::Text::singleline(&mut self.disc.source_image)
+                                crate::widgets::Text::singleline(text)
                                     .desired_width(width)
-                                    .hint_text(tl!("The disc image (.iso) to write")),
+                                    .hint_text(hint),
                             );
                             browse = ui
                                 .add_enabled(idle, crate::widgets::button(tl!("Browse…")))
@@ -491,11 +501,15 @@ impl DiscCraftApp {
                     });
                 });
         });
-        if let Some(image) = chosen {
-            self.disc.from_image = image;
+        if let Some(picked) = chosen {
+            self.build_source.kind = picked;
         }
         if browse {
-            self.pick_source_image();
+            match kind {
+                SourceKind::Image => self.pick_source_image(),
+                SourceKind::Folder => self.pick_source_folder(),
+                SourceKind::Project => {}
+            }
         }
     }
 
@@ -842,7 +856,11 @@ impl DiscCraftApp {
                 crate::theme::status_label(ui, crate::theme::Status::Error, error);
             }
 
+            // M6.754: a build from a disc made before counts no titles (the project's are not that disc's).
             let summary = self.last_build.as_ref().map(|report| {
+                if report.titles == 0 {
+                    return format_bytes(report.total_bytes);
+                }
                 tlf!(
                     "Titles {titles} / chapters {chapters} / {size}",
                     titles = report.titles,

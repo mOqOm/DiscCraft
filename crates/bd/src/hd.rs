@@ -177,6 +177,19 @@ fn title_key(
     key
 }
 
+/// The frames a second (numerator, denominator) of a title in format `format` when it is interlaced; `None` for a
+/// progressive one.
+fn interlaced_rate(project: &Project, format: BdVideo) -> Option<(u32, u32)> {
+    if format.is_sd() {
+        return Some(match project.settings.standard {
+            disccraft_project::VideoStandard::Ntsc => (30_000, 1001),
+            disccraft_project::VideoStandard::Pal => (25, 1),
+        });
+    }
+    let (_, _, num, den) = format.hd().filter(|_| format.interlaced())?;
+    Some((num, den))
+}
+
 /// Reads an HD title's access units from its cached streams one at a time, as the multiplexer writes them.
 pub(crate) struct HdReader {
     /// The title's files, each with the offset its first byte and the number its first unit have in the title's
@@ -622,8 +635,11 @@ pub(crate) fn hd_title(
             // A trimmed clip: the pictures between its in and out points, when the stream can be cut there.
             let passthrough = match passthrough {
                 Some(found) if !whole => {
+                    let label = format!("HD: {}", asset.name);
                     match found
-                        .trimmed(trim, standard_rate)
+                        .trimmed(trim, standard_rate, &mut |fraction| {
+                            progress(&label, fraction)
+                        })
                         .map_err(|error| BdError::Prepare(error.to_string()))?
                     {
                         Some(disccraft_dvd::TrimmedPassthrough::Samples(samples)) => {
@@ -667,7 +683,7 @@ pub(crate) fn hd_title(
                 Some(_) => title_codec = HdCodec::H264,
                 None => {}
             }
-            let (es, index) = match passthrough {
+            let (es, index, scan) = match passthrough {
                 Some(disccraft_dvd::Passthrough::Samples(samples)) => {
                     let units = samples.units().to_vec();
                     parts.push((HdSource::Samples(std::sync::Arc::new(samples)), units));
@@ -684,7 +700,7 @@ pub(crate) fn hd_title(
                 Some(
                     disccraft_dvd::Passthrough::Stream { es, index }
                     | disccraft_dvd::Passthrough::Mpeg2 { es, index },
-                ) => (es, index),
+                ) => (es, index, None),
                 None if project.settings.bd_source_video_only && !forced => {
                     return Err(BdError::Prepare(format!(
                         "{}: clip {} cannot be copied to the selected HD Blu-ray profile as edited; choose a compatible profile or select an explicit transcode preset",
@@ -695,7 +711,11 @@ pub(crate) fn hd_title(
                 None => cached_paths(
                     cache_dir,
                     source,
-                    (format_id, clip_rates(asset, rates), clip_coding(asset)),
+                    (
+                        (format_id, interlaced_rate(project, video_format)),
+                        clip_rates(asset, rates),
+                        clip_coding(asset),
+                    ),
                     trim,
                 )?,
             };
@@ -728,10 +748,10 @@ pub(crate) fn hd_title(
                 );
                 let _ = transcode_h264_range(
                     source,
-                    &es_part,
-                    &index_part,
+                    (&es_part, &index_part),
                     &options,
                     range,
+                    scan.as_deref(),
                     &mut |fraction| {
                         progress(&label, fraction);
                     },
@@ -985,7 +1005,7 @@ pub(crate) fn hd_transcoded(
             }
             clips += 1;
             let cached = clip_paths(project, cache_dir, &budget, (timeline, clip, asset))
-                .is_some_and(|(es, index)| es.is_file() && index.is_file());
+                .is_some_and(|(es, index, _)| es.is_file() && index.is_file());
             if !cached {
                 return false;
             }
@@ -994,8 +1014,9 @@ pub(crate) fn hd_transcoded(
     clips > 0
 }
 
-/// Where the HD video of clip `clip` (playing `asset`) of `timeline` is kept in `cache_dir`: the ES and its index,
-/// for the project as it is now (the asset's format and codec, at its rates and coding, of the clip's trim).
+/// Where the HD video of clip `clip` (playing `asset`) of `timeline` is kept in `cache_dir`: the ES, its index and
+/// its scan ([`cached_paths`]), for the project as it is now (the asset's format and codec, at its rates and coding, of
+/// the clip's trim).
 fn clip_paths(
     project: &Project,
     cache_dir: &Path,
@@ -1005,7 +1026,7 @@ fn clip_paths(
         usize,
         disccraft_project::AssetId,
     ),
-) -> Option<(PathBuf, PathBuf)> {
+) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
     // In its own format (M6.325) and codec (M10.39), at that codec's rates.
     let format = project.asset_bd_video(asset);
     let codec = codec(project.asset_bd_codec(asset), format);
@@ -1019,7 +1040,10 @@ fn clip_paths(
         cache_dir,
         &media,
         (
-            title_key(project, timeline, format, codec).as_str(),
+            (
+                title_key(project, timeline, format, codec).as_str(),
+                interlaced_rate(project, format),
+            ),
             rates,
             coding,
         ),
@@ -1040,12 +1064,12 @@ pub(crate) fn hd_clip_video(
     let budget = disccraft_dvd::hd_budget(project).ok()??;
     let timeline = project.timeline(timeline)?;
     let asset = *timeline.videos().get(clip)?;
-    let (es, index) = clip_paths(project, cache_dir, &budget, (timeline, clip, asset))?;
+    let (es, index, _) = clip_paths(project, cache_dir, &budget, (timeline, clip, asset))?;
     (es.is_file() && index.is_file()).then_some(es)
 }
 
-/// Removes from `cache_dir` the HD video of every timeline clip that plays `asset` (see [`hd_transcoded`]);
-/// returns how many files went.
+/// Removes from `cache_dir` the HD video of every timeline clip that plays `asset` (see [`hd_transcoded`]), and its
+/// scan (M6.760); returns how many files went.
 pub(crate) fn revert_hd(
     project: &Project,
     cache_dir: &Path,
@@ -1060,12 +1084,12 @@ pub(crate) fn revert_hd(
             if video != asset {
                 continue;
             }
-            let Some((es, index)) =
+            let Some((es, index, scan)) =
                 clip_paths(project, cache_dir, &budget, (timeline, clip, asset))
             else {
                 continue;
             };
-            for file in [es, index] {
+            for file in [Some(es), Some(index), scan].into_iter().flatten() {
                 if file.is_file() && std::fs::remove_file(&file).is_ok() {
                     removed += 1;
                 }
@@ -1075,13 +1099,20 @@ pub(crate) fn revert_hd(
     removed
 }
 
-/// Where the HD encode of `source` in `format` is kept (of its trimmed part when `trim` is not the whole clip).
+/// Where the HD encode of `source` in `format` (`interlaced`: that format's frames a second, when it is) is kept, of its
+/// trimmed part when `trim` is not the whole clip: the ES, its index and, for one-pass VBR, the scan of its frames
+/// (M6.760: `hd-<key>.scan`, the key without the rates, so an encode at only another rate reads it;
+/// [`transcode_h264_range`]).
 fn cached_paths(
     cache_dir: &Path,
     source: &Path,
-    (format, rates, (quality, rendering, mode)): (&str, (u32, u32), ClipCoding),
+    ((format, interlaced), rates, (quality, rendering, mode)): (
+        (&str, Option<(u32, u32)>),
+        (u32, u32),
+        ClipCoding,
+    ),
     trim: disccraft_project::ClipTrim,
-) -> Result<(PathBuf, PathBuf), BdError> {
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>), BdError> {
     let metadata =
         disccraft_transcode::document_metadata(source).map_err(|error| io_error(source, error))?;
     let modified = metadata
@@ -1105,30 +1136,71 @@ fn cached_paths(
     }
     // The encode's version (2: frame counts round to the nearest frame).
     2u8.hash(&mut hasher);
+    // M6.769: pictures that are not shown at the head of the file: the encode starts at their time (the keys of the
+    // others stay as they were).
+    if disccraft_transcode::starts_with_unshown_pictures(source) {
+        "leading".hash(&mut hasher);
+    }
+    // M6.772: H.264 coded as fields was encoded at the wrong speed before it was counted in frames.
+    if disccraft_transcode::codes_fields_apart(source) {
+        "field pairs".hash(&mut hasher);
+    }
+    // M6.773: an MPEG-2 stream of 23.976 or 59.94 frames a second was encoded with its pictures at the wrong times.
+    if disccraft_transcode::is_mpeg2_of_broken_frames(source) {
+        "broken frames".hash(&mut hasher);
+    }
+    // M6.776: recordings joined end to end were encoded with one's pictures between another's.
+    if disccraft_transcode::ts_index::is_joined(source) {
+        "joined".hash(&mut hasher);
+    }
+    // M6.777: a stream with pictures missing, or damaged, was encoded with the others at the wrong times.
+    if disccraft_transcode::has_lost_pictures(source) {
+        "lost pictures".hash(&mut hasher);
+    }
+    // M6.783: one that stops in the middle of a picture was encoded up to that one.
+    if disccraft_transcode::ends_in_a_picture(source) {
+        "cut end".hash(&mut hasher);
+    }
+    // M6.779: the graphics card showed pictures that start after the file's sound too early.
+    if disccraft_transcode::starts_apart(source) {
+        "starts apart".hash(&mut hasher);
+    }
+    // M6.785: progressive video of about twice an interlaced format's frames was encoded with every second one.
+    if interlaced.is_some_and(|rate| disccraft_transcode::has_a_frame_a_field(source, rate)) {
+        "a frame a field".hash(&mut hasher);
+    }
+    // M6.760: the scan's key is the encode's without the rates.
+    let mut scan = hasher.clone();
+    "scan".hash(&mut scan);
     rates.0.hash(&mut hasher);
     rates.1.hash(&mut hasher);
-    // A lower quality makes another MPEG-2 stream (the best leaves the keys as they were).
-    if quality != disccraft_transcode::BEST_QUALITY {
-        "quality".hash(&mut hasher);
-        quality.hash(&mut hasher);
-    }
-    // So do Encore's rendering checkboxes (both off leaves the keys as they were).
-    if rendering.max_quality {
-        "max-render-quality".hash(&mut hasher);
-    }
-    if rendering.frame_blend {
-        "frame-blend".hash(&mut hasher);
-    }
-    // So do two passes or a constant rate (one-pass VBR leaves the keys as they were).
-    match mode {
-        disccraft_transcode::RateMode::Vbr => {}
-        disccraft_transcode::RateMode::Vbr2Pass => "vbr2pass".hash(&mut hasher),
-        disccraft_transcode::RateMode::Cbr => "cbr".hash(&mut hasher),
+    for hasher in [&mut hasher, &mut scan] {
+        // A lower quality makes another MPEG-2 stream (the best leaves the keys as they were).
+        if quality != disccraft_transcode::BEST_QUALITY {
+            "quality".hash(hasher);
+            quality.hash(hasher);
+        }
+        // So do Encore's rendering checkboxes (both off leaves the keys as they were).
+        if rendering.max_quality {
+            "max-render-quality".hash(hasher);
+        }
+        if rendering.frame_blend {
+            "frame-blend".hash(hasher);
+        }
+        // So do two passes or a constant rate (one-pass VBR leaves the keys as they were).
+        match mode {
+            disccraft_transcode::RateMode::Vbr => {}
+            disccraft_transcode::RateMode::Vbr2Pass => "vbr2pass".hash(hasher),
+            disccraft_transcode::RateMode::Cbr => "cbr".hash(hasher),
+        }
     }
     let key = hasher.finish();
+    let scan = scan.finish();
     Ok((
         disccraft_dvd::cache::file(cache_dir, &format!("hd-{key:016x}.h264")),
         disccraft_dvd::cache::file(cache_dir, &format!("hd-{key:016x}.idx")),
+        (mode == disccraft_transcode::RateMode::Vbr)
+            .then(|| disccraft_dvd::cache::file(cache_dir, &format!("hd-{scan:016x}.scan"))),
     ))
 }
 

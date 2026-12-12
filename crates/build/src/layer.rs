@@ -239,6 +239,17 @@ fn nav_start_ptm(iso: &Path, sector: u32) -> Result<u32, String> {
 
 /// Absolute cell start sectors of every title VOBS in a written ISO (from the VTS IFOs and the UDF file listing).
 fn iso_cell_starts(iso: &Path, video_ts: &Path) -> Result<Vec<u32>, String> {
+    Ok(iso_cell_starts_by_vts(iso, video_ts)?
+        .into_iter()
+        .map(|(_, sector)| sector)
+        .collect())
+}
+
+/// [`iso_cell_starts`], each with its title set (M6.754: a disc folder's image moves the title set of its break).
+pub(crate) fn iso_cell_starts_by_vts(
+    iso: &Path,
+    video_ts: &Path,
+) -> Result<Vec<(u8, u32)>, String> {
     let listing = disccraft_udf::read::list_udf(iso).map_err(|e| format!("ISO: {e}"))?;
     let mut starts = Vec::new();
     for vts in 1..=99u8 {
@@ -252,7 +263,7 @@ fn iso_cell_starts(iso: &Path, video_ts: &Path) -> Result<Vec<u32>, String> {
         starts.extend(
             vtsi.address_cells()
                 .iter()
-                .map(|c| first.saturating_add(c.first_sector)),
+                .map(|c| (vts, first.saturating_add(c.first_sector))),
         );
     }
     Ok(starts)
@@ -298,7 +309,7 @@ pub fn image_layer_break(image: &std::path::Path) -> Option<u32> {
 }
 
 /// `<name>.layerbreak.txt`: the break sector first (as before), then the layers and where the break is.
-fn note_text(found: &LayerBreak, standard: VideoStandard) -> String {
+pub(crate) fn note_text(found: &LayerBreak, standard: VideoStandard) -> String {
     let mut text = format!(
         "LayerBreak={}\nTotalSectors={}\nLayer0Sectors={}\nLayer1Sectors={}\nMode={}\n",
         found.sector,

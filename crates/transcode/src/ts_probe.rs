@@ -35,6 +35,14 @@ pub(crate) fn looks_like_ts(path: &Path) -> bool {
     synced(0, 188) || synced(4, 192)
 }
 
+/// Whether the file starts like a program stream: with a pack header (ISO/IEC 13818-1 2.5.3.3).
+pub(crate) fn looks_like_ps(path: &Path) -> bool {
+    let mut head = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
+        .is_ok_and(|()| head == [0, 0, 1, 0xBA])
+}
+
 /// The video of the transport stream `path` from its index and its sequence parameter set; `None` for another
 /// kind of file, one without H.264 video, or one whose pictures have no times.
 pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {

@@ -76,13 +76,14 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Build started** | The build runs; its progress is in the Build panel |
 | **Build stopped** | **Stop** ended the build; what was transcoded is kept |
 | **Writing the disc image** | The last step of an ISO build |
+| **Taking out the disc image's files** | A disc folder is being made from a disc image ([14.6](14-build.md#146-about-output)) |
 | **Transcode started** | **Transcode Now** runs |
 | **Transcode stopped** | **Stop** ended the transcodes; what was done is kept |
 | **Reverted to the original** | **Revert to Original** dropped a transcoded file chosen with **Locate Transcoded File…** |
 | **Simulation finished** | **Simulate** has played the built disc through |
 | **Writing stopped** | **Stop** ended writing a disc (a write-once disc cannot be used again) |
-| **Import cancelled** | The file dialog was closed without a file |
-| **Save cancelled** | The save dialog was closed without a place |
+| **Import canceled** | The file dialog was closed without a file |
+| **Save canceled** | The save dialog was closed without a place |
 | **Video output turned off** | The video output window closed (Preferences ▸ Audio/Video Output) |
 | **Command succeeded** | A change made in a panel went through (each change is a command, [25](25-commands.md)) |
 | **Drag a video from the Project panel onto the timeline** | An empty timeline was made: drag a video onto it ([6.1](06-timelines.md#61-creation)) |
@@ -217,6 +218,7 @@ What the Build panel says when a disc cannot be written ([14](14-build.md#14-bui
 | Message | What to do |
 |---|---|
 | **Choose the disc image to write.** | Choose an image (.iso) in the field below **Source:** |
+| **Choose the disc image or the disc folder to build from.** | Choose it in the field below **Source:** |
 | **The disc image cannot be found.** | The image was moved or deleted |
 | **The file is not a disc image (it is not made of whole 2,048-byte sectors).** | Choose a disc image |
 | **The image is larger than one layer, but its layer break is not known. DiscCraft writes it beside the images it builds (name.layerbreak.txt): build the disc image again with DiscCraft.** | Build the image again with DiscCraft |

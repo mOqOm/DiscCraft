@@ -15,9 +15,12 @@ use craft_media::ReadSeekSource;
 use craft_media::mpegts::{self, Codec, File, Kind};
 use disccraft_project::{DiscKind, VideoStandard};
 use disccraft_psmux::es::parse_ac3;
+use disccraft_transcode::video_start_90k;
 
 use crate::DvdError;
-use crate::prepare::{audio_cache_key, first_sequence_header_matches, part_number};
+use crate::prepare::{
+    audio_cache_key, first_sequence_header_matches, first_sequence_header_size, part_number,
+};
 
 /// The fastest AC-3 a DVD carries, kbit/s.
 const DVD_MAX_AC3_KBPS: u32 = 448;
@@ -32,12 +35,26 @@ const MAX_AUDIO_DELAY_90K: i64 = 90_000;
 /// What of a program or transport stream can go on a DVD as it is.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Probe {
-    /// Its MPEG-2 video fits the disc's standard and starts with a closed GOP: its bytes, and its GOPs (when the
-    /// first picture of each is shown, seconds from the video's first, and whether it is closed).
-    pub(crate) video: Option<(u64, Vec<(f64, bool)>)>,
+    /// Its MPEG-2 video fits the disc's standard and starts as a title does, or is made to ([`crate::open_start`]).
+    pub(crate) video: Option<VideoPlan>,
     /// Its first audio stream is AC-3 a DVD can carry: the bytes kept (the frames from the video's first picture on)
     /// and how long after the first picture the first of them starts (27 MHz; at most [`MAX_AUDIO_DELAY_90K`]).
     pub(crate) ac3: Option<(u64, i64)>,
+}
+
+/// MPEG-2 video of a program or transport stream that goes on a DVD as it is.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VideoPlan {
+    /// Its picture size.
+    pub(crate) size: Option<(u16, u16)>,
+    /// Its bytes.
+    pub(crate) bytes: u64,
+    /// Its GOPs: when the first picture of each is shown, seconds from the video's first, and whether it is closed.
+    pub(crate) gops: Vec<(f64, bool)>,
+    /// How many pictures are shown before each GOP.
+    pub(crate) starts: Vec<i64>,
+    /// How many pictures it has.
+    pub(crate) pictures: i64,
 }
 
 /// What of `path` can go on a disc of `kind` and `standard` as it is (the video: on a DVD); `None` for a file that
@@ -105,72 +122,138 @@ fn open(path: &Path) -> Option<(ReadSeekSource<fs::File>, Arc<File>)> {
 fn probe_file(path: &Path, standard: VideoStandard, max_ac3_kbps: u32) -> Option<Probe> {
     let (source, file) = open(path)?;
     let video = file.find(Kind::Video, |codec| *codec == Codec::Mpeg2Video);
-    let video = video.and_then(|index| video_plan(&source, &file, index, standard));
-    let ac3 = ac3_plan(&source, &file, video_origin(&file), max_ac3_kbps);
+    let video = video
+        .filter(|index| joints_fit(path, &source, &file, *index))
+        .and_then(|index| {
+            let joints = disccraft_transcode::ts_index::joints(path);
+            video_plan(&source, &file, index, &joints, standard)
+        });
+    let ac3 = ac3_plan(&source, &file, video_start_90k(&file), max_ac3_kbps);
     Some(Probe { video, ac3 })
 }
 
-/// When the first picture of the file's video (MPEG-2 or H.264) is shown, 90 kHz: where its demuxed video starts, and
-/// so the time its demuxed audio is kept in step with.
-fn video_origin(file: &File) -> Option<i64> {
-    let index = file.find(Kind::Video, |codec| {
-        matches!(codec, Codec::Mpeg2Video | Codec::H264)
-    })?;
-    file.streams
-        .get(index)?
-        .units
-        .iter()
-        .filter_map(|unit| unit.pts)
-        .min()
+/// Whether the recordings put together in the video stream `index` of `path` (M6.776,
+/// [`disccraft_transcode::ts_index::joints`]) are all made the same way, so they are one stream on the disc. (Whether each
+/// starts as a stream does, or can be made to, is for [`crate::open_start::recordings`] and [`crate::h264_open::opened`]
+/// to say.)
+fn joints_fit(path: &Path, source: &ReadSeekSource<fs::File>, file: &File, index: usize) -> bool {
+    let joints = disccraft_transcode::ts_index::joints(path);
+    if joints.is_empty() {
+        return true;
+    }
+    let Some(stream) = file.streams.get(index) else {
+        return false;
+    };
+    let unit = |number: usize| file.read_unit(source, index, number).ok();
+    // (M6.780: a recording may start in the middle of a GOP.)
+    let head = |from: usize| {
+        let first = match stream.codec {
+            Codec::Mpeg2Video => stream
+                .units
+                .iter()
+                .skip(from)
+                .position(|unit| unit.picture.is_some_and(|picture| picture.gop))?
+                .checked_add(from),
+            _ => first_sequence_unit(source, file, index, from),
+        };
+        first.and_then(unit)
+    };
+    let Some(first) = head(0) else {
+        return false;
+    };
+    joints.iter().all(|&joint| {
+        head(joint).is_some_and(|head| match stream.codec {
+            Codec::Mpeg2Video => {
+                sequence_of(&head).is_some_and(|of| sequence_of(&first) == Some(of))
+            }
+            Codec::H264 => {
+                let sps = disccraft_transcode::h264_sps::first_in_annex_b;
+                sps(&head).is_some_and(|of| sps(&first) == Some(of))
+            }
+            _ => false,
+        })
+    })
+}
+
+/// The sequence header of an MPEG-2 picture's bytes with its extensions, up to its GOP header or picture (ISO/IEC
+/// 13818-2 6.2.2).
+fn sequence_of(unit: &[u8]) -> Option<&[u8]> {
+    let code = |kind: &dyn Fn(u8) -> bool, from: usize| {
+        unit.get(from..)?
+            .windows(4)
+            .position(|code| matches!(code, [0, 0, 1, code] if kind(*code)))
+            .map(|at| from.saturating_add(at))
+    };
+    let start = code(&|code| code == 0xB3, 0)?;
+    let end = code(&|code| matches!(code, 0xB8 | 0x00), start)?;
+    unit.get(start..end)
 }
 
 /// The video's size and GOPs, when it can be passed through: a sequence header for this standard and a closed GOP at
-/// its first unit, and frame pictures only.
+/// the first unit of each recording in it (another one at each of the units `joints`), or a start that can be made anew
+/// so ([`crate::open_start::recordings`]), and frame pictures only.
 fn video_plan(
     source: &ReadSeekSource<fs::File>,
     file: &File,
     index: usize,
+    joints: &[usize],
     standard: VideoStandard,
-) -> Option<(u64, Vec<(f64, bool)>)> {
+) -> Option<VideoPlan> {
     let stream = file.streams.get(index)?;
-    let first = stream.units.first()?;
-    let picture = first.picture?;
-    if !(first.key && picture.gop && picture.closed_gop) {
-        return None;
-    }
-    let head = file.read_unit(source, index, 0).ok()?;
+    let recordings = crate::open_start::recordings(source, file, index, joints)?;
+    let head = match recordings.first()?.made.first() {
+        Some(made) => made.bytes.clone(),
+        None => file.read_unit(source, index, 0).ok()?,
+    };
     if !first_sequence_header_matches(&head, standard) {
         return None;
     }
-    if stream
-        .units
-        .iter()
-        .any(|unit| unit.picture.is_none_or(|picture| picture.structure != 3))
-    {
-        return None;
+    // Each picture's bytes and time and, at the start of a GOP, whether it is a closed one.
+    let mut bytes = 0_u64;
+    let mut pictures = Vec::with_capacity(stream.units.len());
+    for recording in &recordings {
+        for made in &recording.made {
+            bytes = bytes.saturating_add(made.bytes.len() as u64);
+            pictures.push((Some(made.pts), made.key.then_some(true)));
+        }
+        for unit in stream.units.get(recording.own.clone())? {
+            let picture = unit.picture.filter(|picture| picture.structure == 3)?;
+            bytes = bytes.saturating_add(u64::from(unit.size));
+            pictures.push((unit.pts, picture.gop.then_some(picture.closed_gop)));
+        }
     }
-    let bytes = stream.units.iter().map(|unit| u64::from(unit.size)).sum();
-    Some((bytes, gops(stream)))
+    let mut plan = gops(pictures.into_iter());
+    plan.bytes = bytes;
+    plan.size = first_sequence_header_size(&head, standard);
+    Some(plan)
 }
 
 /// When each GOP's first picture is shown (seconds from the stream's first shown picture) and whether it is closed:
-/// the earliest presentation time among its pictures that carry one (a DVD stamps most, not all).
-fn gops(stream: &mpegts::Stream) -> Vec<(f64, bool)> {
+/// the earliest presentation time among its pictures that carry one (a DVD stamps most, not all). `pictures` are in
+/// decoding order.
+fn gops(pictures: impl Iterator<Item = (Option<i64>, Option<bool>)>) -> VideoPlan {
     let mut gops: Vec<(Option<i64>, bool)> = Vec::new();
-    for unit in &stream.units {
-        let Some(picture) = unit.picture else {
-            continue;
-        };
-        if picture.gop || gops.is_empty() {
-            gops.push((unit.pts, picture.closed_gop));
-        } else if let (Some(last), Some(pts)) = (gops.last_mut(), unit.pts) {
+    let (mut starts, mut count) = (Vec::new(), 0_i64);
+    for (pts, gop) in pictures {
+        if gop.is_some() || gops.is_empty() {
+            gops.push((pts, gop.unwrap_or(false)));
+            starts.push(count);
+        } else if let (Some(last), Some(pts)) = (gops.last_mut(), pts) {
             last.0 = Some(last.0.map_or(pts, |start| start.min(pts)));
         }
+        count = count.saturating_add(1);
     }
     let start = gops.iter().filter_map(|gop| gop.0).min().unwrap_or(0);
-    gops.into_iter()
-        .filter_map(|(pts, closed)| Some(((pts? - start) as f64 / 90_000.0, closed)))
-        .collect()
+    VideoPlan {
+        size: None,
+        bytes: 0,
+        gops: gops
+            .into_iter()
+            .filter_map(|(pts, closed)| Some(((pts? - start) as f64 / 90_000.0, closed)))
+            .collect(),
+        starts,
+        pictures: count,
+    }
 }
 
 /// The bytes of the first audio stream's AC-3 kept for the disc (the frames from `video_start` on) and their delay
@@ -191,28 +274,128 @@ fn ac3_plan(
     if parsed.sample_rate != 48_000 || parsed.bit_rate_kbps > max_kbps {
         return None;
     }
-    let (kept, delay) = kept_audio_units(stream, video_start)?;
-    let bytes = stream
-        .units
-        .get(kept..)?
+    let (kept, delay) = kept_audio_units(source, file, index, video_start)?;
+    let bytes = kept
         .iter()
+        .filter_map(|unit| stream.units.get(*unit))
         .map(|unit| u64::from(unit.size))
         .sum();
     Some((bytes, delay * 300))
 }
 
-/// The first audio unit kept so the audio starts with the video, and how long after `video_start` it starts (90 kHz,
-/// 0 when about with it): the first unit that starts no earlier than half a frame before `video_start`, so audio
+/// Whether the first sound of the program or transport stream `path` is AC-3, as its index has it.
+pub(crate) fn starts_with_ac3(path: &Path) -> bool {
+    open(path).is_some_and(|(_, file)| {
+        file.find(Kind::Audio, |_| true)
+            .and_then(|index| file.streams.get(index))
+            .is_some_and(|stream| stream.codec == Codec::Ac3)
+    })
+}
+
+/// The most AC-3 frames in a row that are put where sound is missing (a tenth of a second).
+const MOST_REPEATED: i64 = 3;
+
+/// The audio units kept so the audio starts with the video, and how long after `video_start` it starts (90 kHz,
+/// 0 when about with it): from the first unit that starts no earlier than half a frame before `video_start`, so audio
 /// that starts first loses the frames ahead of the picture, and audio that starts later keeps that delay. `None`
-/// when it starts more than [`MAX_AUDIO_DELAY_90K`] after the video, or no unit has a time.
-fn kept_audio_units(stream: &mpegts::Stream, video_start: Option<i64>) -> Option<(usize, i64)> {
-    let starts = audio_times(stream)?;
-    let Some(video_start) = video_start else {
-        return Some((0, 0));
+/// when it starts more than [`MAX_AUDIO_DELAY_90K`] after the video, no unit has a time, sound is missing in it
+/// ([`in_time`]), or it changes on the way ([`whole_frames`]).
+fn kept_audio_units(
+    source: &ReadSeekSource<fs::File>,
+    file: &File,
+    index: usize,
+    video_start: Option<i64>,
+) -> Option<(Vec<usize>, i64)> {
+    let (units, starts): (Vec<usize>, Vec<i64>) =
+        whole_frames(source, file, index)?.into_iter().unzip();
+    let (first, delay) = match video_start {
+        None => (0, 0),
+        Some(video_start) => {
+            let first = starts.partition_point(|&pts| pts < video_start - AC3_FRAME_90K / 2);
+            (first, (*starts.get(first)? - video_start).max(0))
+        }
     };
-    let kept = starts.partition_point(|&pts| pts < video_start - AC3_FRAME_90K / 2);
-    let delay = (*starts.get(kept)? - video_start).max(0);
-    (delay <= MAX_AUDIO_DELAY_90K).then_some((kept, delay))
+    let kept = in_time(starts.get(first..)?)?;
+    (delay <= MAX_AUDIO_DELAY_90K).then(|| {
+        let kept = kept.into_iter();
+        let kept = kept.filter_map(|frame| units.get(frame.saturating_add(first)).copied());
+        (kept.collect(), delay)
+    })
+}
+
+/// The AC-3 frames of stream `index`, by their numbers, and when each starts (90 kHz). M6.783: without damaged ones: a
+/// recording that stops anywhere ends in the middle of a frame, and what it is joined to starts in the middle of one.
+/// They are looked for where the times do not go on from one frame to the next, at the end, and where a frame is not as
+/// long as the first. `None` when no frame has a time, or the frames are not all made the same way.
+fn whole_frames(
+    source: &ReadSeekSource<fs::File>,
+    file: &File,
+    index: usize,
+) -> Option<Vec<(usize, i64)>> {
+    /// How many frames on each side of such a place are looked at.
+    const BESIDE: usize = 2;
+    /// How far from its time (90 kHz) a frame still goes on from the one before.
+    const ROUNDED: i64 = 90;
+    let stream = file.streams.get(index)?;
+    let times = audio_times(stream)?;
+    let usual = stream.units.first()?.size;
+    let jumps: Vec<usize> = times
+        .array_windows::<2>()
+        .enumerate()
+        .filter(|(_, [one, next])| {
+            (next.saturating_sub(*one).saturating_sub(AC3_FRAME_90K)).abs() > ROUNDED
+        })
+        .map(|(at, _)| at.saturating_add(1))
+        .chain([times.len()])
+        .collect();
+    let mut frames = Vec::with_capacity(times.len());
+    for (number, (unit, time)) in stream.units.iter().zip(times).enumerate() {
+        let next = jumps.partition_point(|jump| jump.saturating_add(BESIDE) <= number);
+        let is_beside = jumps
+            .get(next)
+            .is_some_and(|jump| jump.saturating_sub(BESIDE) <= number);
+        if unit.size != usual || is_beside {
+            let whole = file
+                .read_unit(source, index, number)
+                .is_ok_and(|bytes| disccraft_psmux::es::ac3::is_whole_frame(&bytes));
+            if !whole {
+                continue;
+            }
+            if unit.size != usual {
+                return None;
+            }
+        }
+        frames.push((number, time));
+    }
+    Some(frames)
+}
+
+/// The AC-3 frames that start at `starts` (90 kHz), by their numbers, so that each is played within half a frame of its
+/// time though one follows the other without a gap (M6.776: at the joints of recordings put together, and where
+/// packets were lost): one whose time is past already is left out, and the one before a gap is played again. `None`
+/// when more than [`MOST_REPEATED`] frames are missing in one place: such sound is converted, with silence there.
+fn in_time(starts: &[i64]) -> Option<Vec<usize>> {
+    let origin = starts.first().copied().unwrap_or(0);
+    let mut kept: Vec<usize> = Vec::with_capacity(starts.len());
+    for (unit, start) in starts.iter().enumerate() {
+        let played = i64::try_from(kept.len()).unwrap_or(i64::MAX);
+        let due = start
+            .saturating_sub(origin)
+            .saturating_add(AC3_FRAME_90K / 2)
+            .div_euclid(AC3_FRAME_90K);
+        let missing = due.saturating_sub(played);
+        if missing < 0 {
+            continue;
+        }
+        if missing > MOST_REPEATED {
+            return None;
+        }
+        for _ in 0..missing {
+            kept.push(unit.saturating_sub(1));
+        }
+        kept.push(unit);
+    }
+    Some(kept)
 }
 
 /// Each AC-3 frame's presentation time (90 kHz): a PES packet stamps only the first frame it starts, so the others are
@@ -257,8 +440,10 @@ pub(crate) fn demux_to_cache(
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let key = audio_cache_key(path)?;
     let (name, extension) = match part {
-        Part::Video => ("demux-video", "m2v"),
-        Part::Ac3 => ("demux-ac3", "ac3"),
+        // "2": without the picture a recording is cut in (M6.783).
+        Part::Video => ("demux-video-2", "m2v"),
+        // "2": each frame within half a frame of its time (M6.776); "3": without damaged ones (M6.783).
+        Part::Ac3 => ("demux-ac3-3", "ac3"),
     };
     let out = crate::cache::file(cache_dir, &format!("{key}.{name}.{extension}"));
     let marker = crate::cache::file(cache_dir, &format!("{key}.{name}.ok"));
@@ -271,38 +456,48 @@ pub(crate) fn demux_to_cache(
     let (source, file) =
         open(path).ok_or_else(|| unsupported("not a program or transport stream"))?;
     let video = file.find(Kind::Video, |codec| *codec == Codec::Mpeg2Video);
-    let (stream, first) = match part {
-        Part::Video => (video.ok_or_else(|| unsupported("no MPEG-2 video"))?, 0),
+    // Pictures made anew, and the units after each stretch of them.
+    let (stream, kept) = match part {
+        Part::Video => {
+            let index = video.ok_or_else(|| unsupported("no MPEG-2 video"))?;
+            let joints = disccraft_transcode::ts_index::joints(path);
+            let recordings = crate::open_start::recordings(&source, &file, index, &joints)
+                .ok_or_else(|| unsupported("it does not start as a title does"))?;
+            let kept: Vec<(Vec<_>, Vec<usize>)> = recordings
+                .into_iter()
+                .map(|recording| (recording.made, recording.own.collect()))
+                .collect();
+            (index, kept)
+        }
         Part::Ac3 => {
             let index = file
                 .find(Kind::Audio, |codec| *codec == Codec::Ac3)
                 .ok_or_else(|| unsupported("no AC-3"))?;
-            let units = file
-                .streams
-                .get(index)
-                .ok_or_else(|| unsupported("no AC-3"))?;
-            let video_start = video_origin(&file);
-            let (kept, _) = kept_audio_units(units, video_start)
-                .ok_or_else(|| unsupported("the AC-3 starts long after the video"))?;
-            (index, kept)
+            let video_start = video_start_90k(&file);
+            let (kept, _) = kept_audio_units(&source, &file, index, video_start)
+                .ok_or_else(|| unsupported("the AC-3 starts long after the video, or has gaps"))?;
+            (index, vec![(Vec::new(), kept)])
         }
     };
-    let count = file
-        .streams
-        .get(stream)
-        .map_or(0, |stream| stream.units.len());
 
     let partial = crate::cache::file(cache_dir, &format!("{key}.{name}.{}.part", part_number()));
     let write = || -> Result<(), DvdError> {
         let created = fs::File::create(&partial).map_err(|err| crate::io_error(&partial, err))?;
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, created);
-        for unit in first..count {
-            let bytes = file
-                .read_unit(&source, stream, unit)
-                .map_err(|err| unsupported(&err.to_string()))?;
-            writer
-                .write_all(&bytes)
-                .map_err(|err| crate::io_error(&partial, err))?;
+        for (made, units) in &kept {
+            for picture in made {
+                writer
+                    .write_all(&picture.bytes)
+                    .map_err(|err| crate::io_error(&partial, err))?;
+            }
+            for &unit in units {
+                let bytes = file
+                    .read_unit(&source, stream, unit)
+                    .map_err(|err| unsupported(&err.to_string()))?;
+                writer
+                    .write_all(&bytes)
+                    .map_err(|err| crate::io_error(&partial, err))?;
+            }
         }
         writer.flush().map_err(|err| crate::io_error(&partial, err))
     };
@@ -491,43 +686,39 @@ fn h264_fits_bd_now(path: &Path, format: BdVideoFormat) -> bool {
     };
     file.find(Kind::Video, |codec| *codec == Codec::H264)
         .is_some_and(|index| h264_fits(path, &source, &file, index, format))
-        && video_origin(&file).is_some()
+        && video_start_90k(&file).is_some()
 }
 
 /// The H.264 pictures of the transport stream `path` as its index tells them (times in 90 kHz; offsets and
-/// decode times are not worked out), and a test of whether one is an IDR picture, read from the file. `None`
-/// when the file is not a transport stream with H.264 video.
-pub(crate) fn ts_h264_keys(
+/// decode times are not worked out), and what reads one from the file. `None` when the file is not a transport stream
+/// with H.264 video.
+pub(crate) fn ts_h264_units(
     path: &Path,
 ) -> Option<(
     Vec<disccraft_transcode::hd::AccessUnit>,
-    Box<dyn Fn(usize) -> bool + Send>,
+    Box<dyn Fn(usize) -> Option<Vec<u8>> + Send>,
 )> {
     if !is_container(path) {
         return None;
     }
     let (source, file) = open(path)?;
     let index = file.find(Kind::Video, |codec| *codec == Codec::H264)?;
-    let units = file
-        .streams
-        .get(index)?
-        .units
+    let frames = disccraft_transcode::coded_frames(&source, &file, index);
+    let units = frames
         .iter()
-        .map(|unit| {
+        .map(|frame| {
             Some(disccraft_transcode::hd::AccessUnit {
                 offset: 0,
-                len: unit.size,
-                pts: unit.pts?,
-                dts: unit.pts?,
-                keyframe: unit.key,
+                len: frame.size,
+                pts: frame.pts?,
+                dts: frame.pts?,
+                keyframe: frame.key,
             })
         })
         .collect::<Option<Vec<_>>>()?;
-    let clean = move |unit: usize| {
-        file.read_unit(&source, index, unit)
-            .is_ok_and(|bytes| crate::h264_cut::is_idr(&bytes))
-    };
-    Some((units, Box::new(clean)))
+    let read =
+        move |frame: usize| crate::h264_open::read_frame(&source, &file, index, frames.get(frame)?);
+    Some((units, Box::new(read)))
 }
 
 /// A file's H.264 that goes on a Blu-ray as it is ([`demux_h264_for_bd`]).
@@ -566,8 +757,14 @@ pub struct TsUnits {
     path: PathBuf,
     index: Arc<File>,
     stream: usize,
-    /// For each access unit, the unit of the stream it is.
-    picks: Vec<usize>,
+    /// For each access unit, the unit of the stream it is (the first, and how many: M6.772, the two fields of a
+    /// frame coded apart are two units of the stream, and one of the disc's); 0 units: the one of `made` it is.
+    picks: Vec<(usize, usize)>,
+    /// M6.771: the pictures made anew, when the stream's start is ([`crate::open_start`], [`crate::h264_open`]); none
+    /// otherwise.
+    made: Arc<Vec<Vec<u8>>>,
+    /// M6.781: the units of the stream whose headers are counted from new starts.
+    counted: Arc<Vec<crate::h264_open::Counted>>,
     /// The access units: lengths, times (90 kHz from the first shown picture), key frames; offsets as in one
     /// stream of them.
     units: Vec<disccraft_transcode::hd::AccessUnit>,
@@ -588,6 +785,8 @@ impl PartialEq for TsUnits {
         self.path == other.path
             && self.stream == other.stream
             && self.picks == other.picks
+            && self.made == other.made
+            && self.counted == other.counted
             && self.units == other.units
     }
 }
@@ -605,21 +804,72 @@ impl TsUnits {
         &self.units
     }
 
-    /// The units `indices` alone, as the access units `units` (the same pictures, timed anew): a trimmed clip.
-    #[must_use]
-    pub(crate) fn keep(
-        &self,
-        indices: &[usize],
-        units: Vec<disccraft_transcode::hd::AccessUnit>,
-    ) -> Self {
-        Self {
-            picks: indices
-                .iter()
-                .filter_map(|index| self.picks.get(*index).copied())
-                .collect(),
-            units,
-            ..self.clone()
+    /// The units of `part` alone: a trimmed clip.
+    pub(crate) fn keep(&self, part: crate::h264_cut::Part) -> Self {
+        let mut picks: Vec<(usize, usize)> = part
+            .indices
+            .iter()
+            .filter_map(|index| self.picks.get(*index).copied())
+            .collect();
+        let mut made = Arc::clone(&self.made);
+        for (at, bytes) in part.made {
+            if let Some(pick) = picks.get_mut(at) {
+                let made = Arc::make_mut(&mut made);
+                *pick = (made.len(), 0);
+                made.push(bytes);
+            }
         }
+        let counted = match part.counted {
+            Some((counted, shift)) => {
+                // Those of the stream among them follow one another in it.
+                let mut units = picks
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, (_, count))| *count > 0 && counted.contains(at))
+                    .map(|(_, (unit, _))| *unit);
+                match units.next() {
+                    Some(from) => {
+                        let until = units.next_back().unwrap_or(from).saturating_add(1);
+                        // Another recording after them keeps its own (M6.783).
+                        let after = self.counted.iter();
+                        let after = after.filter(|counted| counted.units.start >= until);
+                        let counted = crate::h264_open::Counted {
+                            units: from..until,
+                            shift,
+                        };
+                        Arc::new(std::iter::once(counted).chain(after.cloned()).collect())
+                    }
+                    None => Arc::clone(&self.counted),
+                }
+            }
+            None => Arc::clone(&self.counted),
+        };
+        Self {
+            path: self.path.clone(),
+            index: Arc::clone(&self.index),
+            stream: self.stream,
+            picks,
+            made,
+            counted,
+            units: part.units,
+        }
+    }
+
+    /// How the headers of unit `unit` are counted: nothing when they are its own; `None` when it was made anew.
+    pub(crate) fn counted(
+        &self,
+        unit: usize,
+    ) -> Option<Option<&disccraft_transcode::h264_start::Shift>> {
+        let (first, count) = *self.picks.get(unit)?;
+        (count > 0).then(|| self.shift_of(first))
+    }
+
+    /// How the headers of unit `unit` of the stream are counted from a new start, when they are.
+    fn shift_of(&self, unit: usize) -> Option<&disccraft_transcode::h264_start::Shift> {
+        self.counted
+            .iter()
+            .find(|counted| counted.units.contains(&unit))
+            .map(|counted| &counted.shift)
     }
 
     /// Access unit `unit` as Annex B bytes, read from `file` (the transport stream, opened).
@@ -633,10 +883,30 @@ impl TsUnits {
             return Err(invalid(format!("no unit {unit}")));
         };
         let source = ReadSeekSource::new(file)?;
-        let bytes = self
-            .index
-            .read_unit(&source, self.stream, *pick)
-            .map_err(|error| invalid(error.to_string()))?;
+        let (first, count) = *pick;
+        let bytes = match count {
+            0 => self
+                .made
+                .get(first)
+                .cloned()
+                .ok_or_else(|| invalid(format!("no unit {unit}")))?,
+            _ => {
+                let read = |unit: usize| {
+                    self.index
+                        .read_unit(&source, self.stream, unit)
+                        .map_err(|error| invalid(error.to_string()))
+                };
+                let mut bytes = read(first)?;
+                for unit in (first..first.saturating_add(count)).skip(1) {
+                    bytes.extend_from_slice(&read(unit)?);
+                }
+                match self.shift_of(first) {
+                    Some(shift) => crate::h264_open::counted(shift, &bytes)
+                        .ok_or_else(|| invalid(format!("unit {unit} cannot be read")))?,
+                    None => bytes,
+                }
+            }
+        };
         if u32::try_from(bytes.len()).ok() != Some(expected.len) {
             return Err(invalid(format!(
                 "{}: the file changed since it was read",
@@ -683,9 +953,9 @@ pub(crate) fn mpeg2_sequence_fits(
 /// The fastest video a Blu-ray carries, bit/s.
 const BD_MAX_VIDEO_BPS: u64 = 40_000_000;
 
-/// Stream `index` of `file` when it is HD MPEG-2 a Blu-ray title of `format` carries as it is: its pictures
-/// that play (the leading B pictures of an open first GOP are left out: what they refer to is not there), each
-/// with its number in the stream. `None` when it is not: another size, rate or level, a picture without a time, or
+/// Stream `index` of `file` when it is HD MPEG-2 a Blu-ray title of `format` carries as it is: for each recording in it
+/// (another one at each of the units `joints`) the numbers of its pictures that play, and (M6.771) its first units made
+/// anew when its first GOP is an open one ([`crate::open_start`]). `None` when it is not: another size, rate or level, a picture without a time, or
 /// a stream that does not start with a sequence header and an I picture. Frames coded as two field pictures
 /// (M10.45, as some broadcast and recorder video has them) go as they are when each unit holds a frame: the first
 /// unit holds both fields of its frame, and every unit starts with a frame picture or a first field of the same
@@ -694,39 +964,44 @@ fn mpeg2_plan(
     source: &ReadSeekSource<fs::File>,
     file: &File,
     index: usize,
+    joints: &[usize],
     format: BdVideoFormat,
-) -> Option<Vec<usize>> {
+) -> Option<Vec<(Vec<crate::open_start::MadePicture>, Vec<usize>)>> {
     let stream = file.streams.get(index)?;
-    let first = stream.units.first()?;
-    if !first.key || !first.picture?.gop {
-        return None;
-    }
-    let first_field = first.picture?.structure;
-    if stream.units.iter().any(|unit| {
-        unit.pts.is_none()
-            || unit
-                .picture
-                .is_none_or(|picture| picture.structure != 3 && picture.structure != first_field)
-    }) {
-        return None;
-    }
-    // The ES parser takes a unit of one field picture for a frame without its second field.
-    let head = file.read_unit(source, index, 0).ok()?;
-    let parsed = disccraft_psmux::es::parse_video(&head, 0).ok()?;
-    if !mpeg2_sequence_fits(&parsed.sequence, format) {
-        return None;
-    }
-    // The pictures shown before the first I picture are the open GOP's leading ones.
-    let start = first.pts?;
-    Some(
-        stream
-            .units
-            .iter()
-            .enumerate()
-            .filter(|(_, unit)| unit.pts.is_some_and(|pts| pts >= start))
-            .map(|(number, _)| number)
-            .collect(),
-    )
+    crate::open_start::recordings(source, file, index, joints)?
+        .into_iter()
+        .map(|recording| {
+            let first = recording.own.start;
+            let (first_field, begins) = match recording.made.first() {
+                Some(made) => (3, made.pts),
+                None => {
+                    let unit = stream.units.get(first)?;
+                    (unit.picture?.structure, unit.pts?)
+                }
+            };
+            // The ES parser takes a unit of one field picture for a frame without its second field.
+            let head = match recording.made.first() {
+                Some(made) => made.bytes.clone(),
+                None => file.read_unit(source, index, first).ok()?,
+            };
+            let parsed = disccraft_psmux::es::parse_video(&head, 0).ok()?;
+            if !mpeg2_sequence_fits(&parsed.sequence, format) {
+                return None;
+            }
+            let mut picks = Vec::with_capacity(recording.own.len());
+            for number in recording.own {
+                let unit = stream.units.get(number)?;
+                let structure = unit.picture?.structure;
+                if structure != 3 && structure != first_field {
+                    return None;
+                }
+                if unit.pts? >= begins {
+                    picks.push(number);
+                }
+            }
+            Some((recording.made, picks))
+        })
+        .collect()
 }
 
 /// The head of an MPEG-2 video elementary stream (it starts with a sequence header), when `path` is one.
@@ -750,11 +1025,14 @@ fn first_picture_structure(data: &[u8]) -> Option<u8> {
 
 /// Whether the head of the elementary stream `path` says its video goes on a Blu-ray title of `format` as it is:
 /// a sequence that fits, starting with an I picture after a GOP header (a frame picture or, M10.45, a frame of two
-/// field pictures).
+/// field pictures). M6.771: an open GOP at its start has to be one that can be closed for the disc.
 fn mpeg2_es_head_fits(path: &Path, format: BdVideoFormat) -> bool {
-    let Some(head) = mpeg2_es_head(path) else {
+    let Some(mut head) = mpeg2_es_head(path) else {
         return false;
     };
+    if let Some(start) = crate::open_start::closed_start(path) {
+        head = start;
+    }
     let Ok(parsed) = disccraft_psmux::es::parse_video_head(&head, 0) else {
         return false;
     };
@@ -767,7 +1045,7 @@ fn mpeg2_es_head_fits(path: &Path, format: BdVideoFormat) -> bool {
 
 /// An HD MPEG-2 video elementary stream (`.m2v`, M6.370) as it is, for an HD title of `format`: the stream is read
 /// from the file itself as the clip is written, so only its access-unit index (timed from its first shown
-/// picture; an open GOP's leading pictures left out) goes in `cache_dir`. `None` when it does not fit
+/// picture) goes in `cache_dir`; M6.771: one whose first GOP is an open one is copied there, with it closed. `None` when it does not fit
 /// ([`mpeg2_es_head_fits`]).
 fn mpeg2_es_for_bd(
     path: &Path,
@@ -781,14 +1059,19 @@ fn mpeg2_es_for_bd(
     let key = format!("{}-{}", audio_cache_key(path)?, format.key());
     let index_path = crate::cache::file(cache_dir, &format!("{key}.passthrough.es.idx"));
     let marker = crate::cache::file(cache_dir, &format!("{key}.passthrough.es.ok"));
+    let es = if crate::open_start::is_closed_for_disc(path) {
+        crate::open_start::closed_copy(path, cache_dir)?
+    } else {
+        path.to_path_buf()
+    };
     if marker.is_file() && index_path.is_file() {
         return Ok(Some(Passthrough::Mpeg2 {
-            es: path.to_path_buf(),
+            es,
             index: index_path,
         }));
     }
     let unsupported = |what: String| DvdError::Unsupported(format!("{}: {what}", path.display()));
-    let file = fs::File::open(path).map_err(|err| crate::io_error(path, err))?;
+    let file = fs::File::open(&es).map_err(|err| crate::io_error(&es, err))?;
     let video = disccraft_psmux::es::parse_video_reader(std::io::BufReader::new(file), 0)
         .map_err(|err| unsupported(err.to_string()))?;
     let Some(start) = video.pictures.first().map(|picture| picture.pts) else {
@@ -817,7 +1100,7 @@ fn mpeg2_es_for_bd(
     fs::rename(&index_part, &index_path).map_err(|err| crate::io_error(&index_part, err))?;
     fs::write(&marker, b"ok").map_err(|err| crate::io_error(&marker, err))?;
     Ok(Some(Passthrough::Mpeg2 {
-        es: path.to_path_buf(),
+        es,
         index: index_path,
     }))
 }
@@ -882,7 +1165,11 @@ pub fn mpeg2_fits_bd(path: &Path, format: BdVideoFormat) -> bool {
     let fits = if is_container(path) {
         open(path).is_some_and(|(source, file)| {
             file.find(Kind::Video, |codec| *codec == Codec::Mpeg2Video)
-                .is_some_and(|index| mpeg2_plan(&source, &file, index, format).is_some())
+                .is_some_and(|index| {
+                    let joints = disccraft_transcode::ts_index::joints(path);
+                    joints_fit(path, &source, &file, index)
+                        && mpeg2_plan(&source, &file, index, &joints, format).is_some()
+                })
         })
     } else {
         mpeg2_es_head_fits(path, format)
@@ -913,6 +1200,11 @@ pub enum BdMismatch {
     Rate(f64),
     /// Faster than a Blu-ray's video on average (Mbit/s, the whole file counted).
     Bitrate(f64),
+    /// Pictures are missing in the middle of it (M6.777).
+    Gaps,
+    /// Its pictures start more than a second after its sound, the file hides its first ones (M6.779), or a title cannot
+    /// start with them (M6.781).
+    Start,
 }
 
 /// Why the video of `path` is converted rather than going on a Blu-ray title of `format` as it is: the first
@@ -967,7 +1259,26 @@ pub fn bd_mismatch(path: &Path, format: BdVideoFormat) -> Option<BdMismatch> {
             return Some(BdMismatch::Bitrate(bits / 1e6));
         }
     }
-    None
+    if crate::demux_mkv::frames_late(path, format).is_none() || !can_open_a_title(path, format) {
+        return Some(BdMismatch::Start);
+    }
+    disccraft_transcode::has_lost_pictures(path).then_some(BdMismatch::Gaps)
+}
+
+/// Whether a title of `format` can start where the H.264 of `path` does, when that is a transport stream
+/// ([`crate::h264_open`]); true for other files.
+fn can_open_a_title(path: &Path, format: BdVideoFormat) -> bool {
+    let Some((source, file)) = is_container(path).then(|| open(path)).flatten() else {
+        return true;
+    };
+    let Some(index) = file.find(Kind::Video, |codec| *codec == Codec::H264) else {
+        return true;
+    };
+    let frames = disccraft_transcode::coded_frames(&source, &file, index);
+    let joints = disccraft_transcode::ts_index::joints(path);
+    video_start_90k(&file).is_some_and(|origin| {
+        crate::h264_open::opened(&source, &file, index, &frames, &joints, origin, format).is_some()
+    })
 }
 
 /// Whether `path`'s video goes on a Blu-ray title of `format` as it is: H.264 ([`h264_fits_bd`]) or HD MPEG-2
@@ -1016,15 +1327,23 @@ pub fn demux_mpeg2_for_bd(
     let Some(index) = file.find(Kind::Video, |codec| *codec == Codec::Mpeg2Video) else {
         return Ok(None);
     };
-    let Some(kept) = mpeg2_plan(&source, &file, index, format) else {
+    if !joints_fit(path, &source, &file, index) {
+        return Ok(None);
+    }
+    let joints = disccraft_transcode::ts_index::joints(path);
+    let Some(recordings) = mpeg2_plan(&source, &file, index, &joints, format) else {
         return Ok(None);
     };
     let Some(stream) = file.streams.get(index) else {
         return Ok(None);
     };
-    let Some(origin) = kept
+    let Some(origin) = recordings
         .iter()
-        .filter_map(|number| stream.units.get(*number)?.pts)
+        .flat_map(|(made, kept)| {
+            kept.iter()
+                .filter_map(|number| stream.units.get(*number)?.pts)
+                .chain(made.iter().map(|made| made.pts))
+        })
         .min()
     else {
         return Ok(None);
@@ -1040,31 +1359,52 @@ pub fn demux_mpeg2_for_bd(
     }
     let unsupported =
         |what: String| DvdError::Unsupported(format!("demux {}: {what}", path.display()));
-    let mut units = Vec::with_capacity(kept.len());
+    let mut units = Vec::with_capacity(stream.units.len());
+    let mut picks = Vec::with_capacity(stream.units.len());
+    let mut made = Vec::new();
     let mut offset = 0u64;
-    for number in &kept {
-        let Some(unit) = stream.units.get(*number) else {
-            continue;
-        };
-        let pts = unit
-            .pts
-            .ok_or_else(|| unsupported("a picture has no time".to_string()))?;
-        units.push(disccraft_transcode::hd::AccessUnit {
-            offset,
-            len: unit.size,
-            pts: pts - origin,
-            // A B picture is decoded when it is shown; the others say when.
-            dts: unit.dts.unwrap_or(pts).min(pts) - origin,
-            keyframe: unit.key,
-        });
-        offset += u64::from(unit.size);
+    for (pictures, kept) in recordings {
+        for picture in pictures {
+            let len = u32::try_from(picture.bytes.len())
+                .map_err(|_| unsupported("a picture is too large".to_string()))?;
+            units.push(disccraft_transcode::hd::AccessUnit {
+                offset,
+                len,
+                pts: picture.pts - origin,
+                dts: picture.dts - origin,
+                keyframe: picture.key,
+            });
+            offset += u64::from(len);
+            picks.push((made.len(), 0));
+            made.push(picture.bytes);
+        }
+        for number in kept {
+            let Some(unit) = stream.units.get(number) else {
+                continue;
+            };
+            let pts = unit
+                .pts
+                .ok_or_else(|| unsupported("a picture has no time".to_string()))?;
+            units.push(disccraft_transcode::hd::AccessUnit {
+                offset,
+                len: unit.size,
+                pts: pts - origin,
+                // A B picture is decoded when it is shown; the others say when.
+                dts: unit.dts.unwrap_or(pts).min(pts) - origin,
+                keyframe: unit.key,
+            });
+            offset += u64::from(unit.size);
+            picks.push((number, 1));
+        }
     }
     drop(source);
     Ok(Some(Passthrough::TransportMpeg2(TsUnits {
         path: path.to_path_buf(),
         index: Arc::clone(&file),
         stream: index,
-        picks: kept,
+        picks,
+        made: Arc::new(made),
+        counted: Arc::default(),
         units,
     })))
 }
@@ -1107,13 +1447,10 @@ pub fn demux_h264_for_bd(
     let Some(index) = file.find(Kind::Video, |codec| *codec == Codec::H264) else {
         return Ok(None);
     };
-    let Some(stream) = file.streams.get(index) else {
-        return Ok(None);
-    };
     if !h264_fits(path, &source, &file, index, format) {
         return Ok(None);
     }
-    let Some(origin) = video_origin(&file) else {
+    let Some(origin) = video_start_90k(&file) else {
         return Ok(None);
     };
 
@@ -1127,31 +1464,133 @@ pub fn demux_h264_for_bd(
     }
     let unsupported =
         |what: String| DvdError::Unsupported(format!("demux {}: {what}", path.display()));
-    let mut units = Vec::with_capacity(stream.units.len());
-    let mut offset = 0u64;
-    for unit in &stream.units {
-        let pts = unit
-            .pts
-            .ok_or_else(|| unsupported("a picture has no time".to_string()))?;
-        units.push(disccraft_transcode::hd::AccessUnit {
-            offset,
-            len: unit.size,
-            pts: pts - origin,
-            dts: unit.dts.unwrap_or(pts) - origin,
-            keyframe: unit.key,
+    let frames = disccraft_transcode::coded_frames(&source, &file, index);
+    let joints = disccraft_transcode::ts_index::joints(path);
+    let Some(recordings) =
+        crate::h264_open::opened(&source, &file, index, &frames, &joints, origin, format)
+    else {
+        return Ok(None);
+    };
+    let read =
+        |frame: usize| crate::h264_open::read_frame(&source, &file, index, frames.get(frame)?);
+    let mut units = Vec::with_capacity(frames.len());
+    let mut picks = Vec::with_capacity(frames.len());
+    let mut made = Vec::new();
+    let mut counted = Vec::new();
+    for recording in recordings {
+        for (bytes, unit) in recording.made {
+            picks.push((made.len(), 0));
+            made.push(bytes);
+            units.push(unit);
+        }
+        let first = units.len();
+        for frame in frames.get(recording.own.clone()).unwrap_or_default() {
+            let pts = frame
+                .pts
+                .ok_or_else(|| unsupported("a picture has no time".to_string()))?;
+            picks.push((frame.unit, frame.units));
+            units.push(disccraft_transcode::hd::AccessUnit {
+                offset: 0,
+                len: frame.size,
+                pts: pts - origin,
+                dts: frame.dts.unwrap_or(pts) - origin,
+                keyframe: frame.key,
+            });
+        }
+        // M6.781: those counted from the new start are as long as that makes them.
+        let Some(shift) = recording.shift else {
+            continue;
+        };
+        // One that cannot (its parameter sets change on the way) is converted.
+        let Some(until) = crate::h264_open::count_from_start(
+            &shift,
+            recording.own.start,
+            units.get_mut(first..).unwrap_or_default(),
+            progress,
+            &read,
+        ) else {
+            return Ok(None);
+        };
+        let stream_unit = |frame: usize| {
+            frames
+                .get(frame)
+                .map_or(usize::MAX, |frame: &disccraft_transcode::CodedFrame| {
+                    frame.unit
+                })
+        };
+        counted.push(crate::h264_open::Counted {
+            units: stream_unit(recording.own.start)..stream_unit(until.min(recording.own.end)),
+            shift,
         });
-        offset += u64::from(unit.size);
+    }
+    mark_open_gops(&mut units, progress, &|unit| match *picks.get(unit)? {
+        (at, 0) => made.get(at).cloned(),
+        (first, _) => read(frames.partition_point(|frame| frame.unit < first)),
+    });
+    let mut offset = 0u64;
+    for unit in &mut units {
+        unit.offset = offset;
+        offset += u64::from(unit.len);
     }
     progress(1.0);
-    let picks = (0..stream.units.len()).collect();
     drop(source);
     Ok(Some(Passthrough::Transport(TsUnits {
         path: path.to_path_buf(),
         index: Arc::clone(&file),
         stream: index,
         picks,
+        made: Arc::new(made),
+        counted: Arc::new(counted),
         units,
     })))
+}
+
+/// How far apart (90 kHz) the key pictures of a stream may be before the I pictures between them are looked for: a
+/// Blu-ray's GOPs are up to two seconds long.
+const KEYS_APART: i64 = 2 * 90_000 + 9_000;
+
+/// M6.772: marks the I pictures that open the GOPs of a camcorder's or a broadcast's stream (a recovery point message:
+/// [`disccraft_transcode::h264_sps::opens_a_gop`]) as the key pictures they are: places a player can start at. A
+/// transport stream's index knows the IDR pictures only, and such a stream can have but one, at its start: the disc's
+/// clip would have had one place to jump to. They are looked for where IDR pictures are far apart; `read` gives a
+/// unit's bytes, `progress` is told how far it is.
+pub(crate) fn mark_open_gops(
+    units: &mut [disccraft_transcode::hd::AccessUnit],
+    progress: &mut dyn FnMut(f32),
+    read: &dyn Fn(usize) -> Option<Vec<u8>>,
+) {
+    let total = units.len().max(1);
+    for unit in without_keys(units).into_iter().flatten() {
+        let opens =
+            read(unit).is_some_and(|bytes| disccraft_transcode::h264_sps::opens_a_gop(&bytes));
+        if opens && let Some(unit) = units.get_mut(unit) {
+            unit.keyframe = true;
+        }
+        if unit % 256 == 0 {
+            progress((unit as f64 / total as f64) as f32);
+        }
+    }
+}
+
+/// The units before the first key picture of `units`, and those between two that are further apart than a Blu-ray's.
+pub(crate) fn without_keys(
+    units: &[disccraft_transcode::hd::AccessUnit],
+) -> Vec<std::ops::Range<usize>> {
+    let mut keys: Vec<usize> = (0..units.len())
+        .filter(|unit| units.get(*unit).is_some_and(|unit| unit.keyframe))
+        .collect();
+    keys.push(units.len());
+    let before = 0..keys.first().copied().unwrap_or_default();
+    let time = |unit: usize| units.get(unit).map(|unit| unit.pts);
+    let between = keys
+        .array_windows::<2>()
+        .filter(|&&[from, to]| {
+            time(from)
+                .zip(time(to.saturating_sub(1)))
+                .is_some_and(|(start, end)| end.saturating_sub(start) > KEYS_APART)
+        })
+        .map(|&[from, to]| from.saturating_add(1)..to);
+    std::iter::once(before).chain(between).collect()
 }
 
 /// [`demux_h264_for_bd`] as it was before M6.367, copying the stream into the cache: kept for the tests that
@@ -1166,7 +1605,8 @@ fn copy_h264_for_bd(path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf),
         .streams
         .get(index)
         .ok_or_else(|| DvdError::Invalid("no H.264".to_string()))?;
-    let origin = video_origin(&file).ok_or_else(|| DvdError::Invalid("no origin".to_string()))?;
+    let origin =
+        video_start_90k(&file).ok_or_else(|| DvdError::Invalid("no origin".to_string()))?;
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let key = audio_cache_key(path)?;
     let es = crate::cache::file(cache_dir, &format!("{key}.copied.h264"));
@@ -1220,6 +1660,25 @@ fn copy_h264_for_bd(path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf),
     Ok((es, index_path))
 }
 
+/// How far into an H.264 stream its first sequence parameter set is looked for, in units: more than three seconds at the
+/// fastest rate, coded as fields.
+const UNITS_TO_A_SEQUENCE: usize = 400;
+
+/// The first unit of the H.264 stream `index` of `file`, from unit `from` on, with a sequence parameter set: its first
+/// key picture's.
+fn first_sequence_unit(
+    source: &ReadSeekSource<fs::File>,
+    file: &File,
+    index: usize,
+    from: usize,
+) -> Option<usize> {
+    let units = from..file.streams.get(index)?.units.len();
+    units.take(UNITS_TO_A_SEQUENCE).find(|unit| {
+        file.read_unit(source, index, *unit)
+            .is_ok_and(|bytes| disccraft_transcode::h264_sps::first_in_annex_b(&bytes).is_some())
+    })
+}
+
 /// Whether stream `index` of `file` is H.264 a Blu-ray HD title of `format` can carry as it is.
 fn h264_fits(
     path: &Path,
@@ -1228,35 +1687,38 @@ fn h264_fits(
     index: usize,
     format: BdVideoFormat,
 ) -> bool {
-    let Some(stream) = file.streams.get(index) else {
-        return false;
-    };
-    let Some(first) = stream.units.first() else {
-        return false;
-    };
-    if !first.key || stream.units.iter().any(|unit| unit.pts.is_none()) {
-        return false;
-    }
-    // Profile and level from the sequence parameter set at the start.
-    let Some(sps) = file
-        .read_unit(source, index, 0)
-        .ok()
-        .and_then(|bytes| disccraft_transcode::h264_sps::first_in_annex_b(&bytes))
-    else {
-        return false;
-    };
-    if !sps_fits(&sps, format) {
+    // M6.772: the frames of a stream coded as fields (camcorders' AVCHD), whose second fields have no time.
+    let frames = disccraft_transcode::coded_frames(source, file, index);
+    // Profile and level from the first sequence parameter set (M6.781: a recording may start in the middle of a GOP).
+    let sps = first_sequence_unit(source, file, index, 0)
+        .and_then(|unit| file.read_unit(source, index, unit).ok())
+        .and_then(|bytes| disccraft_transcode::h264_sps::first_in_annex_b(&bytes));
+    if !sps.is_some_and(|sps| sps_fits(&sps, format)) || !joints_fit(path, source, file, index) {
         return false;
     }
+    let joints = disccraft_transcode::ts_index::joints(path);
+    let Some(recordings) = video_start_90k(file).and_then(|origin| {
+        crate::h264_open::opened(source, file, index, &frames, &joints, origin, format)
+    }) else {
+        return false;
+    };
+    let pictures: usize = recordings
+        .iter()
+        .map(|recording| recording.made.len().saturating_add(recording.own.len()))
+        .sum();
     // Size, rate and average bitrate as the media reader sees them.
     let Ok(probe) = disccraft_transcode::probe_video(path) else {
         return false;
     };
-    let bytes: u64 = stream.units.iter().map(|unit| u64::from(unit.size)).sum();
+    let bytes: u64 = frames.iter().map(|frame| u64::from(frame.size)).sum();
+    // M6.777: with pictures missing (all but a few of a long recording's) it is converted, those before them held.
+    let fills_its_time = !disccraft_transcode::has_lost_pictures(path)
+        || same_rate(pictures as f64 / probe.seconds, format.rate);
     width_fits(probe.width, format)
         && probe.height == format.height
         && same_rate(probe.fps, format.rate)
         && probe.seconds > 0.0
+        && fills_its_time
         && bytes as f64 * 8.0 / probe.seconds <= BD_MAX_VIDEO_BITRATE
 }
 
@@ -1357,6 +1819,49 @@ mod direct_tests {
         Ok(())
     }
 
+    /// M6.772: in a stream whose IDR pictures are far apart (here: one, at the start), the I pictures that open its
+    /// GOPs are found and marked; one whose IDR pictures are near each other is not read.
+    #[test]
+    fn open_gops_are_found_where_idr_pictures_are_far_apart() {
+        use disccraft_transcode::hd::AccessUnit;
+        let stream = |idr_every: usize| -> Vec<AccessUnit> {
+            (0..150_usize)
+                .map(|at| AccessUnit {
+                    offset: 0,
+                    len: 1,
+                    pts: at as i64 * 3600,
+                    dts: at as i64 * 3600,
+                    keyframe: at % idr_every == 0,
+                })
+                .collect()
+        };
+        let reads = std::cell::Cell::new(0);
+        // Every twelfth picture is an I picture with its parameter set, the others P pictures.
+        let read = |unit: usize| {
+            reads.set(reads.get() + 1);
+            Some(if unit.is_multiple_of(12) {
+                vec![0, 0, 1, 0x67, 100, 0, 0, 1, 0x41, 0b1000_1000]
+            } else {
+                vec![0, 0, 1, 0x41, 0b1001_1000]
+            })
+        };
+        let keys = |units: &[AccessUnit]| -> Vec<usize> {
+            (0..units.len())
+                .filter(|unit| units.get(*unit).is_some_and(|unit| unit.keyframe))
+                .collect()
+        };
+        let mut units = stream(1000);
+        super::mark_open_gops(&mut units, &mut |_| {}, &read);
+        assert_eq!(keys(&units), (0..150).step_by(12).collect::<Vec<_>>());
+        assert_eq!(reads.get(), 149);
+        reads.set(0);
+        let mut units = stream(25);
+        super::mark_open_gops(&mut units, &mut |_| {}, &read);
+        assert_eq!(keys(&units), (0..150).step_by(25).collect::<Vec<_>>());
+        assert_eq!(reads.get(), 0);
+        super::mark_open_gops(&mut [], &mut |_| {}, &read);
+    }
+
     /// M6.367: H.264 left in its transport stream gives, unit for unit, the access units and bytes that the copy
     /// into the cache had; a trimmed part reads its own units.
     #[test]
@@ -1401,10 +1906,82 @@ mod direct_tests {
             copied.get(2).cloned().ok_or("short")?,
             copied.get(3).cloned().ok_or("short")?,
         );
-        let part = ts.keep(&[2, 3], vec![second, third.clone()]);
+        let units = vec![second, third.clone()];
+        let part = ts.keep(crate::h264_cut::Part {
+            indices: vec![2, 3],
+            units: units.clone(),
+            made: Vec::new(),
+            counted: None,
+        });
         assert_eq!(Some(part.read(&mut file, 1)?), bytes_of(&third));
         assert!(part.read(&mut file, 2).is_err());
+        // M6.782: the first of them made anew.
+        let mut units = units;
+        units.first_mut().ok_or("short")?.len = 3;
+        let part = ts.keep(crate::h264_cut::Part {
+            indices: vec![2, 3],
+            units,
+            made: vec![(0, vec![1, 2, 3])],
+            counted: None,
+        });
+        assert_eq!(part.read(&mut file, 0)?, [1, 2, 3]);
+        assert_eq!(Some(part.read(&mut file, 1)?), bytes_of(&third));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AC3_FRAME_90K, in_time, sequence_of};
+
+    /// M6.776: one frame after the other plays each at its time, over the joints of recordings and lost packets.
+    #[test]
+    fn ac3_frames_stay_at_their_times() {
+        let at = |frames: &[f64]| -> Vec<i64> {
+            frames
+                .iter()
+                .map(|frame| 777 + (frame * AC3_FRAME_90K as f64) as i64)
+                .collect()
+        };
+        assert_eq!(in_time(&at(&[0.0, 1.0, 2.0, 3.0])), Some(vec![0, 1, 2, 3]));
+        assert_eq!(in_time(&[]), Some(vec![]));
+        // The next recording's sound starts while the last frame of the one before still plays.
+        assert_eq!(
+            in_time(&at(&[0.0, 1.0, 1.3, 2.3, 3.3])),
+            Some(vec![0, 1, 3, 4])
+        );
+        // Or a little later, which leaves it less than half a frame early.
+        assert_eq!(in_time(&at(&[0.0, 1.0, 2.4, 3.4])), Some(vec![0, 1, 2, 3]));
+        // Two frames lost: the one before them is played again. A long gap is left to silence.
+        assert_eq!(
+            in_time(&at(&[0.0, 1.0, 4.0, 5.0])),
+            Some(vec![0, 1, 1, 1, 2, 3])
+        );
+        assert_eq!(in_time(&at(&[0.0, 1.0, 6.0, 7.0])), None);
+        // Many joints, each 0.3 of a frame later than the sound before it ends: never half a frame off.
+        let starts = at(&(0..400)
+            .map(|frame| f64::from(frame) + f64::from(frame / 10) * 0.3)
+            .collect::<Vec<_>>());
+        let kept = in_time(&starts).unwrap_or_default();
+        assert!(kept.len() > 400);
+        for (played, unit) in kept.iter().enumerate() {
+            let late = starts[*unit] - 777 - played as i64 * AC3_FRAME_90K;
+            let again = played > 0 && kept.get(played - 1) == Some(unit);
+            assert!(
+                again || late.abs() <= AC3_FRAME_90K / 2 + 1,
+                "{played}: {late}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sequence_header_is_compared_with_its_extensions() {
+        let head = [0, 0, 1, 0xB3, 45, 2, 64, 0, 0, 1, 0xB5, 0x14, 0x82];
+        let gop = [0, 0, 1, 0xB8, 1, 2, 3, 4, 0, 0, 1, 0, 9];
+        let unit = [&head[..], &gop[..]].concat();
+        assert_eq!(sequence_of(&unit), Some(&head[..]));
+        assert_eq!(sequence_of(&gop), None);
+        assert_eq!(sequence_of(&head), None);
     }
 }

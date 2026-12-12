@@ -743,9 +743,24 @@ pub(crate) fn text_rect(menu: &Menu, text: &MenuText) -> Rect {
     let size = text.size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE);
     let family = family_for(text.font.as_deref());
     let sx = squeeze(menu);
-    let (w, h) = match text_layout(text, &family, sx) {
-        Some((_, (w, h), _, _)) => (to_side(w), to_side(h)),
-        None => (size, size),
+    let (w, h) = match (
+        text_layout(text, &family, sx),
+        text.box_width,
+        text.box_height,
+    ) {
+        (Some((_, (w, h), _, _)), _, _) => (to_side(w), to_side(h)),
+        // An empty paragraph box (the last frames of a threaded text the text does not reach, M6.766): its box.
+        (None, Some(w), Some(h)) if !text.vertical => (
+            w.clamp(
+                disccraft_project::MIN_TEXT_BOX,
+                disccraft_project::MAX_TEXT_BOX,
+            ),
+            h.clamp(
+                disccraft_project::MIN_TEXT_BOX,
+                disccraft_project::MAX_TEXT_BOX,
+            ),
+        ),
+        (None, _, _) => (size, size),
     };
     // A text standing up (turned on its side, or vertical) is at least its size wide.
     let (min_w, min_h) = if text.orientation.swaps_sides() != text.vertical {
@@ -1296,6 +1311,85 @@ pub(crate) fn room_em(size: f32, format: &TextFormat) -> f32 {
 pub(crate) fn text_overset(menu: &Menu, text: &MenuText) -> bool {
     let family = family_for(text.font.as_deref());
     text_layout(text, &family, squeeze(menu)).is_some_and(|(_, _, overset, _)| overset)
+}
+
+/// Where the lines a horizontal paragraph text leaves out of its box start (M6.766, threaded text), in characters
+/// of its text: the start of the first line that does not fit, wrapped as [`text_layout`] wraps and fits it.
+/// `None` when every line fits, or for a text without a box's width and height or a vertical one.
+pub(crate) fn text_flow_break(menu: &Menu, text: &MenuText) -> Option<usize> {
+    if text.vertical || text.text.trim().is_empty() {
+        return None;
+    }
+    let (width, height) = (text.box_width?, text.box_height?);
+    let family = family_for(text.font.as_deref());
+    let sx = squeeze(menu);
+    let size = f32::from(text.size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE));
+    let format = text.format;
+    let face = text.font_style.as_deref();
+    let scale = text_scale(&format);
+    let side = |side: u16, along: f32| {
+        let length = f32::from(side.clamp(
+            disccraft_project::MIN_TEXT_BOX,
+            disccraft_project::MAX_TEXT_BOX,
+        )) / along;
+        (length.is_finite() && length > 0.0).then_some(length)
+    };
+    let limit = side(width, scale.0 * sx)?;
+    let tall = side(height, scale.1)?;
+    let source = text.text.as_str();
+    let spans = byte_spans(text);
+    let rules = crate::wrap::Rules::of(&format);
+    let em = room_em(size, &format);
+    let measure = |range: std::ops::Range<usize>| {
+        let line = source.get(range.clone()).unwrap_or("");
+        let laid = if spans.is_empty() {
+            formatted_layout(line, &family, size, face, &format)
+        } else {
+            formatted_layout_spans(
+                line,
+                &family,
+                (size, face, &format),
+                (false, &[]),
+                &spans_in(&spans, &range),
+            )
+            .0
+        };
+        let [x0, _, x1, _] = laid.bounds;
+        x1 - x0
+    };
+    let (lines, room, ranges) = if format.align == disccraft_project::TextAlign::Justify {
+        crate::wrap::justify_lines(source, limit, rules, &measure, em)
+    } else {
+        let ranges = crate::wrap::wrap_lines(source, limit, rules, &measure);
+        (crate::wrap::joined(source, &ranges), Vec::new(), ranges)
+    };
+    let laid_spans = spans_on_lines(&spans, &ranges);
+    let high = |lines: &str| {
+        let [_, y0, _, y1] = formatted_layout_spans(
+            lines,
+            &family,
+            (size, face, &format),
+            (false, &room),
+            &laid_spans,
+        )
+        .0
+        .bounds;
+        y1 - y0
+    };
+    let kept = fitting_lines(&lines, tall, &high);
+    if kept >= lines.len() {
+        return None;
+    }
+    // `kept` ends the last whole line that fits (0: none does); the next line is the first left out.
+    let shown = if kept == 0 {
+        0
+    } else {
+        lines
+            .get(..kept)
+            .map_or(0, |head| head.matches('\n').count().saturating_add(1))
+    };
+    let start = ranges.get(shown)?.start;
+    Some(source.get(..start).map_or(0, |head| head.chars().count()))
 }
 
 /// How much of an em (in 1/1000) tsume at 100 per cent takes off the room after a kana or a kanji: about the

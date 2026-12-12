@@ -51,13 +51,37 @@ pub(crate) const ZIGZAG: [u8; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// Quantise intra coefficients. Output levels are in zig-zag scan order.
+/// M6.761: the coarsest quantiser scale whose pictures code the intra DC with 10 bits ([`dc_shift`]).
+const DC_TEN_BITS_SCALE: u16 = 2;
+/// M6.761: the coarsest quantiser scale whose pictures code the intra DC with 9 bits ([`dc_shift`]).
+const DC_NINE_BITS_SCALE: u16 = 4;
+
+/// M6.761: a picture's intra_dc_precision (13818-2 6.3.10: its bits beyond 8) at quantiser scale `qs`. At 8 bits an
+/// intra block's mean is coded in steps of a whole sample level, coarser than a fine scale codes the first AC
+/// coefficients: smooth, finely coded pictures (a mist, a dark gradient) gained up to 0.1 VMAF (0.3 dB PSNR) with 10
+/// bits up to scale 2 and 9 bits up to 4, while 9 bits at the scales after that cost more bits than they gave back
+/// in detail (VMAF -0.02; at every scale -0.04 with 9 bits, -0.13 with 10). 10 bits at most, as Main profile allows
+/// (MP@ML on a DVD, MP@HL on a Blu-ray).
+pub(crate) fn dc_shift(qs: u16) -> u32 {
+    if qs == 0 {
+        0
+    } else if qs <= DC_TEN_BITS_SCALE {
+        2
+    } else if qs <= DC_NINE_BITS_SCALE {
+        1
+    } else {
+        0
+    }
+}
+
+/// Quantise intra coefficients. Output levels are in zig-zag scan order; the DC in steps of [`dc_shift`] (M6.761).
 pub(crate) fn quantise_intra(coef: &[f64; 64], qs: u16) -> [i16; 64] {
     let mut levels = [0i16; 64];
 
     let dc = coef.first().copied().unwrap_or(0.0);
     if let Some(slot) = levels.get_mut(0) {
-        *slot = clamp_round_i16(dc / 8.0, 0, 255);
+        let shift = dc_shift(qs);
+        *slot = clamp_round_i16(dc / f64::from(8u32 >> shift), 0, (256 << shift) - 1);
     }
 
     if qs == 0 {
@@ -94,13 +118,14 @@ pub(crate) fn quantise_non_intra(coef: &[f64; 64], qs: u16) -> [i16; 64] {
     levels
 }
 
-/// Dequantise intra levels from zig-zag scan order to row-major frequency coefficients.
+/// Dequantise intra levels from zig-zag scan order to row-major frequency coefficients; the DC in steps of
+/// [`dc_shift`] (M6.761).
 pub(crate) fn dequantise_intra(levels: &[i16; 64], qs: u16) -> [i32; 64] {
     let mut f = [0i32; 64];
 
     let dc = levels.first().copied().unwrap_or(0);
     if let Some(slot) = f.get_mut(0) {
-        *slot = saturate_i32(i64::from(dc) * 8);
+        *slot = saturate_i32(i64::from(dc) * i64::from(8u32 >> dc_shift(qs)));
     }
 
     for scan in 1usize..64 {
@@ -378,8 +403,8 @@ fn cos_table() -> &'static [[f64; 8]; 8] {
 #[cfg(test)]
 mod tests {
     use super::{
-        dequantise_intra, dequantise_non_intra, idct8x8, quantise_intra, quantise_non_intra,
-        reconstruct_intra, reconstruct_residual,
+        dc_shift, dequantise_intra, dequantise_non_intra, idct8x8, quantise_intra,
+        quantise_non_intra, reconstruct_intra, reconstruct_residual,
     };
     use crate::dct::forward_dct8x8;
 
@@ -471,5 +496,27 @@ mod tests {
             let diff = orig - rec;
             assert!(diff.abs() <= 4, "index {i} diff {diff}");
         }
+    }
+
+    /// M6.761: the intra DC in steps of 2 (10 bits) up to scale 2, 4 (9 bits) up to 4, else 8, within the range of
+    /// its bits; dequantised by the same step.
+    #[test]
+    fn the_intra_dc_is_finer_at_fine_scales() {
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 8, 112].map(dc_shift),
+            [0, 2, 2, 1, 1, 0, 0, 0]
+        );
+        let dc = |value: f64, qs: u16| {
+            let mut coef = [0.0; 64];
+            coef[0] = value;
+            let level = quantise_intra(&coef, qs)[0];
+            (level, dequantise_intra(&quantise_intra(&coef, qs), qs)[0])
+        };
+        assert_eq!(dc(1001.0, 1), (501, 1002));
+        assert_eq!(dc(1001.0, 3), (250, 1000));
+        assert_eq!(dc(1001.0, 5), (125, 1000));
+        assert_eq!(dc(2100.0, 1), (1023, 2046));
+        assert_eq!(dc(2100.0, 5), (255, 2040));
+        assert_eq!(dc(-5.0, 1), (0, 0));
     }
 }

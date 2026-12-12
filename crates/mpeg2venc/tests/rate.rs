@@ -1,9 +1,10 @@
 //! One-pass VBR's rate (M6.643): an easy sequence at a high rate takes the bits it is given (the quantiser can go fine
 //! enough), and the first I picture takes about its share of the first GOP, not most of it. M6.740: the bits are
 //! shared as a second pass shares them, a hard scene taking more than an easy one, and a sequence whose length the
-//! encoder knows ends on its target.
+//! encoder knows ends on its target. M6.744: a scene whose pictures the look-ahead makes mostly P pictures is spent on
+//! evenly, not most at first.
 
-use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, PictureStats, Scan};
+use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, GopStart, PictureStats, Scan};
 use disccraft_mpeg2venc::{Frame420, Standard};
 
 const WIDTH: usize = 720;
@@ -161,7 +162,7 @@ fn encode_scanned(
     if scanned {
         let mut scan = Scan::new();
         for frame in frames {
-            scan.push(frame);
+            scan.push(frame, GopStart::Continue);
         }
         assert_eq!(scan.frames(), frames.len());
         encoder.set_scan(scan);
@@ -277,7 +278,9 @@ fn a_scan_changes_nothing_where_it_is_not_used() -> Result<(), String> {
         encoder.set_first_pass();
         if scanned {
             let mut scan = Scan::new();
-            frames.iter().for_each(|frame| scan.push(frame));
+            frames
+                .iter()
+                .for_each(|frame| scan.push(frame, GopStart::Continue));
             encoder.set_scan(scan);
         }
         let mut data = Vec::new();
@@ -333,6 +336,157 @@ fn one_pass_ends_on_its_target() -> Result<(), String> {
         let ratio = bits / (frame_bits(bitrate) * total as f64);
         eprintln!("{bitrate} bit/s: {ratio:.3} of the target");
         assert!((0.97..=1.03).contains(&ratio), "{bitrate}: {ratio}");
+    }
+    Ok(())
+}
+
+/// M6.744: a noise texture that flows two pixels a frame under faint fresh noise, each 32 x 32 square of the picture
+/// in its own direction (left, right, up or down): the look-ahead (M6.647) codes most of its pictures as P pictures.
+fn flowing(t: usize) -> Frame420 {
+    let hash = |a: i64, b: i64, c: i64| -> i32 {
+        let mut h = (a as u32).wrapping_mul(0x9E37_79B1)
+            ^ (b as u32).wrapping_mul(0x85EB_CA77)
+            ^ (c as u32).wrapping_mul(0xC2B2_AE3D);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        (h >> 8) as i32
+    };
+    let t = t as i64;
+    let mut y = vec![0u8; WIDTH * HEIGHT];
+    for row in 0..HEIGHT {
+        for col in 0..WIDTH {
+            let (x, z) = (col as i64, row as i64);
+            let (dx, dz) = match hash(x / 32, z / 32, -1) % 4 {
+                0 => (2, 0),
+                1 => (-2, 0),
+                2 => (0, 2),
+                _ => (0, -2),
+            };
+            let texture = hash(x - dx * t, z - dz * t, 0) % 41 - 20;
+            let fresh = hash(x, z, t + 1) % 13 - 6;
+            if let Some(pixel) = y.get_mut(row * WIDTH + col) {
+                *pixel = (128 + texture + fresh).clamp(16, 235) as u8;
+            }
+        }
+    }
+    let chroma = (WIDTH / 2) * (HEIGHT / 2);
+    Frame420 {
+        width: WIDTH as u16,
+        height: HEIGHT as u16,
+        y,
+        cb: vec![120; chroma],
+        cr: vec![136; chroma],
+    }
+}
+
+/// M6.744: `frames` in one pass with a scan, as a DVD's are coded: two B pictures at most, an open GOP every 12
+/// frames, the scan given the same GOPs. M6.756: `kept`: the scan as it is read back after it was kept.
+fn encode_open_gops(
+    bitrate: u32,
+    frames: &[Frame420],
+    kept: bool,
+) -> Result<Vec<(u64, PictureStats, Vec<u8>)>, String> {
+    let start = |index: usize| {
+        if index.is_multiple_of(12) {
+            GopStart::Open
+        } else {
+            GopStart::Continue
+        }
+    };
+    let mut encoder = Encoder::new(config(bitrate)).map_err(|error| error.to_string())?;
+    encoder.set_b_frames(2);
+    encoder.set_frame_count(frames.len() as u64);
+    let mut scan = Scan::new();
+    scan.set_open_gops(true);
+    for (index, frame) in frames.iter().enumerate() {
+        scan.push(frame, start(index));
+    }
+    if kept {
+        let bytes = scan.to_bytes().ok_or("a scan of frames is kept")?;
+        scan = Scan::from_bytes(&bytes).ok_or("a kept scan reads back")?;
+        assert_eq!(scan.frames(), frames.len());
+    }
+    encoder.set_scan(scan);
+    encoder.set_open_gops(true);
+    let mut pictures = Vec::new();
+    for (index, frame) in frames.iter().enumerate() {
+        let coded = encoder
+            .push(frame, start(index))
+            .map_err(|error| error.to_string())?;
+        pictures.extend(coded.into_iter().map(|p| (p.display, p.stats, p.data)));
+    }
+    let rest = encoder.flush().map_err(|error| error.to_string())?;
+    pictures.extend(rest.into_iter().map(|p| (p.display, p.stats, p.data)));
+    Ok(pictures)
+}
+
+/// M6.744: a scene that is the same all through but whose pictures are mostly P pictures (the look-ahead's choice,
+/// M6.647), in one pass with a scan: the bits are spent evenly. One pass had foretold the pictures ahead in a nominal
+/// GOP's mix (a P picture in three), far smaller than these pictures are, and spent too much at first: the first half
+/// took 1.32 times the second's bits.
+#[test]
+fn one_pass_foretells_the_pictures_as_the_look_ahead_codes_them() -> Result<(), String> {
+    let total = 96_u64;
+    let frames: Vec<Frame420> = (0..total as usize).map(flowing).collect();
+    let bitrate = 6_000_000;
+    let pictures = encode_open_gops(bitrate, &frames, false)?;
+    let inter = pictures
+        .iter()
+        .filter(|(_, stats, _)| !stats.intra && !stats.bidirectional)
+        .count();
+    assert!(
+        inter * 2 > pictures.len(),
+        "{inter} of {} pictures are P pictures",
+        pictures.len()
+    );
+    let (first, second) = split_bits(&pictures, total / 2);
+    let target = frame_bits(bitrate) * total as f64;
+    let spent = (first + second) / target;
+    assert!((0.97..=1.03).contains(&spent), "{spent:.3} of the target");
+    let ratio = first / second;
+    assert!(
+        (0.87..=1.15).contains(&ratio),
+        "the first half took {ratio:.3} times the second's bits"
+    );
+    Ok(())
+}
+
+/// M6.756: a scan kept as bytes and read back gives the encoder what the scan itself did: the same stream, byte for
+/// byte (also when frames wait for their reference picture at the end). What is not such a scan is not read.
+#[test]
+fn a_kept_scan_codes_the_same_stream() -> Result<(), String> {
+    for total in [96_usize, 50] {
+        let frames: Vec<Frame420> = (0..total).map(flowing).collect();
+        let scanned = encode_open_gops(5_000_000, &frames, false)?;
+        let kept = encode_open_gops(5_000_000, &frames, true)?;
+        assert!(scanned == kept, "{total} frames: another stream");
+    }
+
+    let mut scan = Scan::new();
+    assert!(scan.to_bytes().is_none(), "no frames");
+    for t in 0..3 {
+        scan.push(&picture(t, 8), GopStart::Continue);
+    }
+    let bytes = scan.to_bytes().ok_or("three frames")?;
+    assert_eq!(bytes.len(), 40 + 3 * 8);
+    assert!(Scan::from_bytes(&bytes).is_some());
+    let refused = |bytes: &[u8]| Scan::from_bytes(bytes).is_none();
+    assert!(refused(&[]));
+    assert!(refused(bytes.get(..bytes.len() - 1).ok_or("shorter")?));
+    assert!(refused(&[bytes.as_slice(), &[0]].concat()));
+    let mut other = bytes.clone();
+    other[7] = b'1';
+    assert!(refused(&other), "another version");
+    for count in [0_u64, 4, u64::MAX] {
+        let mut other = bytes.clone();
+        other[8..16].copy_from_slice(&count.to_le_bytes());
+        assert!(refused(&other), "{count} frames");
+    }
+    for cost in [f32::NAN, f32::INFINITY, -1.0] {
+        let mut other = bytes.clone();
+        other[44..48].copy_from_slice(&cost.to_le_bytes());
+        assert!(refused(&other), "a cost of {cost}");
     }
     Ok(())
 }

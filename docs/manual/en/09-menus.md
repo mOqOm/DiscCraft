@@ -170,7 +170,15 @@ the arrows below the viewer.
   >   drawn at its width, columns start from the right edge, and columns exceeding the width are not drawn
   > - If lines overflow, Properties shows "Some of the text does not fit in the box," and a red + appears at the box
   >   corner (Encore's overset text)
-  > - Increase the box height or shorten the text
+  > - Increase the box height, shorten the text, or let the lines go on in another frame: **Object ▸ Thread Text into
+  >   New Frame** (beyond Encore) adds an empty frame of the same size to the right of the box (under it when there
+  >   is no room), and the lines left out flow into it; drag it where you want it
+  > - The frames of a threaded text are one text: editing the text or its formatting in any frame changes it in all of
+  >   them, and the lines flow again. Each frame keeps its own place, box size, drop shadow and effects. With a frame
+  >   selected, a line joins each frame to the next
+  > - Deleting the first frame leaves the text to the next one. **Object ▸ Remove Text Threading** makes every frame a
+  >   text of its own with the lines it shows (the last one the rest); a frame the text did not reach goes
+  > - Only a horizontal text with a box width and height can be threaded, and a frame stays so while it is threaded
 - The fourth alignment button **≡** (**Justify last left**) stretches lines from edge to edge for each paragraph, except
   the last line. Japanese characters are spaced between glyphs; non-Japanese word lines are spaced by blanks. The last
   line and text without boxes are left-aligned. Vertical text similarly stretches columns to the box height (the last
@@ -319,7 +327,7 @@ Set Normal / Selected / Activated colors (highlight frames, text, subpictures) v
 > - **Export…** saves set to file (`.dcmenucolors`); **Import…** loads sets from file into dialog (for other
 >   menus/projects)
 > - Compare on canvas via **View ▸ Show Normal Subpicture / Show Selected Subpicture / Show Activated Subpicture**
->   (Ctrl+3 / Ctrl+4 / Ctrl+5)
+>   (Ctrl+3 / Ctrl+4 / Ctrl+5); **View ▸ Show Menu Image** (Ctrl+2) shows the menu without them again
 > - Per-button group selection and transparent highlights are covered in
 >   [Setting Highlight Colors Per Button](17-advanced.md#175-setting-highlight-colors-per-button)
 

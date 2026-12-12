@@ -18,8 +18,8 @@
 	Media	メディア
 	Opened: {path}	開きました: {path}
 	Saved: {path}	保存しました: {path}
-	Save cancelled	保存をキャンセルしました
-	Import cancelled	読み込みをキャンセルしました
+	Save canceled	保存をキャンセルしました
+	Import canceled	読み込みをキャンセルしました
 	The file dialog could not be shown: {why}	ファイルのダイアログを出せませんでした: {why}
 	Created a new project	新規プロジェクトを作成しました
 	DiscCraft started	DiscCraft を起動しました
@@ -203,6 +203,7 @@
 	The picture moves slowly while the slide is up	スライド表示中に画像がゆっくり移動します
 	Apply a random pan and zoom effect to all slides	すべてのスライドにランダムなパンとズーム効果を適用します
 	Fit in Window	ウィンドウに合わせる
+	Show Menu Image	メニューの絵だけを表示
 	Show Normal Subpicture	通常のサブピクチャを表示
 	Show Selected Subpicture	選択時のサブピクチャを表示
 	Show Activated Subpicture	決定時のサブピクチャを表示
@@ -1062,6 +1063,9 @@
 	HD Anamorphic 1080 (1.333)	HD アナモルフィック 1080 (1.333)
 	Chapter index: {n} pages	チャプターインデックス: {n} ページ
 	Create Subpicture	サブピクチャを作成
+	Thread Text into New Frame	あふれた文字を新しい枠へ続ける
+	Remove Text Threading	枠のつながりを外す
+	Thread Text	文字を別の枠へ続ける
 	Subpictures created: {n}	作成したサブピクチャ: {n}
 	TV mode:	テレビの表示モード:
 	4:3 Letterbox	4:3 レターボックス
@@ -1179,12 +1183,12 @@
 	Map Colors	色の対応付け
 	{file}: {n} subtitles	{file}: {n} 個の字幕
 	{n} pictures are not found, such as {path}	{path} など、{n} 個の画像が見つかりません
-	Click the picture to pick the colour of the chosen item.	画像をクリックすると、選んだ項目の色を拾います。
+	Click the picture to pick the color of the chosen item.	画像をクリックすると、選んだ項目の色を拾います。
 	Fill / Color 1	塗り / カラー 1
 	Outline / Color 2	輪郭 / カラー 2
 	The group's fill	グループの塗り
 	The group's stroke	グループの線
-	Any other colour in the pictures is transparent.	画像のほかの色は透明になります。
+	Any other color in the pictures is transparent.	画像のほかの色は透明になります。
 	Timecode:	タイムコード:
 	The offset is not a timecode.	オフセットがタイムコードではありません。
 	Picture:	画像:
@@ -1329,11 +1333,13 @@
 	Progressive, and the Blu-ray video is interlaced	プログレッシブですが、Blu-ray のビデオはインターレースです
 	{rate} fps: not the Blu-ray video's frame rate	{rate} fps: Blu-ray のビデオのフレームレートではありません
 	{rate} Mbps on average: a Blu-ray takes up to 40	平均 {rate} Mbps: Blu-ray は 40 まで
+	Pictures are missing in the middle (lost packets or a pause)	途中のビデオが抜けています (パケットの欠けか中断)
+	The pictures start more than a second after the sound, or at a place a disc cannot start at	ビデオがオーディオより 1 秒を超えて遅れて始まるか、ディスクの先頭にできない所から始まります
 	Changed in Transcode Settings…	変更する場所: トランスコード設定…
 	Characters:	文字:
 	{start} to {end} (selected in the text)	{start}〜{end} (テキストで選択中)
 	Whole text	テキスト全体
-	Set the size, colour, font and style of the whole text instead	代わりにテキスト全体のサイズ、色、フォント、スタイルを設定します
+	Set the size, color, font and style of the whole text instead	代わりにテキスト全体のサイズ、色、フォント、スタイルを設定します
 	Blu-ray codec:	Blu-ray コーデック:
 	Keep source video	元の映像を維持
 	Reject audio truncation	音声を途中で切らない
@@ -1627,7 +1633,11 @@ xmp:tiff	Copyright	著作権
 	Try Again	再試行
 	Disc image	ディスクイメージ
 	The recorder failed: {message}	レコーダーが失敗しました: {message}
-	The disc image (.iso) to write	書き込むディスクイメージ (.iso)
+	The disc image (.iso) to build from	元にするディスクイメージ (.iso)
+	Disc folder	ディスクフォルダー
+	The folder holding VIDEO_TS or BDMV, or a drive	VIDEO_TS か BDMV のあるフォルダー、またはドライブ
+	Choose the disc image or the disc folder to build from.	元にするディスクイメージかディスクフォルダーを選択してください。
+	Taking out the disc image's files	ディスクイメージのファイルを取り出し中
 	Choose the disc image to write.	書き込むディスクイメージを選択してください。
 	The disc image cannot be found.	ディスクイメージが見つかりません。
 	The file is not a disc image (it is not made of whole 2,048-byte sectors).	このファイルはディスクイメージではありません (2,048 バイトのセクター単位で構成されていません)。

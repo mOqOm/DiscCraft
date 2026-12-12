@@ -2,7 +2,7 @@
 //! pass goes over the video twice (the progress runs once from 0 to 1, half way after the first pass) and makes
 //! the same pictures; CBR keeps the peak at the target. Both codecs (MPEG-2 as 1080i and, M10.39, as 720p), each
 //! stream decoding without an error. M6.741: MPEG-2's one pass measures the video before it codes it, its progress
-//! still running once from 0 to 1.
+//! still running once from 0 to 1; M6.751: H.264's too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -98,7 +98,7 @@ fn a_blu_ray_encode_keeps_its_rate_its_own_way() {
         let (one_frames, one, _) = encode(RateMode::Vbr, &format!("{name}-vbr"), &mut |fraction| {
             seen_one.push(fraction);
         });
-        // M6.741: MPEG-2's one pass goes over the video first to measure it; its progress still runs once from 0 to 1.
+        // M6.741 / M6.751: one pass goes over the video first to measure it; its progress still runs once from 0 to 1.
         assert!(
             seen_one.windows(2).all(|pair| pair[0] <= pair[1]),
             "{name} {seen_one:?}"

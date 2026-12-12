@@ -23,7 +23,8 @@ const RATES: [(u32, u32); 8] = [
 ];
 
 /// The video of the Matroska file `path` from its header; `None` for another kind of file, one without H.264
-/// video, or a header that leaves out the length, the size or the frame duration (it is then opened as media).
+/// video or with one of fields, or a header that leaves out the length, the size or the frame duration (it is then
+/// opened as media).
 pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut magic = [0u8; 4];
@@ -42,6 +43,10 @@ pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {
     let track = mkv.tracks.get(mkv.track_of_kind(TrackKind::Video)?)?;
     // The video the media reader is known to open; anything else is left to it to accept or refuse.
     if !matches!(track.codec, Codec::Avc { .. }) || !track.encodings.is_empty() {
+        return None;
+    }
+    // M6.778: a file whose frames are in two samples each can say the length of a field, or one between the two.
+    if crate::sample_fields::are_in(path) {
         return None;
     }
     let video = track.video.as_ref()?;
@@ -153,8 +158,8 @@ pub(crate) fn video_end_ns(file: &mut std::fs::File, mkv: &MkvFile, track: usize
         .and_then(|end| end.checked_mul(mkv.info.timestamp_scale.max(1)))
 }
 
-/// When the Matroska file `mkv` starts, in nanoseconds of the segment: its earliest block of any track, in the first
-/// cluster that has a block of video track `track` (the media reader plays a file from its first block: a picture
+/// When the Matroska file `mkv` starts, in nanoseconds of the segment: its earliest block of any track of pictures or
+/// sound (M6.779: subtitles do not count), in the first cluster that has a block of video track `track` (the media reader plays a file from its first block: a picture
 /// that starts after the sound shows its first frame until then). A file whose times do not start at 0 (a camera's
 /// second file, a recording cut out of a longer one) has the segment's Duration counted from 0 but starts later
 /// (M6.666). `None` when no cluster can be read.
@@ -178,7 +183,15 @@ fn scan(
 ) -> Option<LastBlocks> {
     let (number, frame) = track_blocks(mkv, track)?;
     let file_end = file.metadata().ok()?.len();
-    let mut blocks = LastBlocks::default();
+    let mut blocks = LastBlocks {
+        silent: mkv
+            .tracks
+            .iter()
+            .filter(|track| !matches!(track.kind, TrackKind::Video | TrackKind::Audio))
+            .map(|track| track.number)
+            .collect(),
+        ..LastBlocks::default()
+    };
     let mut at = from;
     let mut elements = 0_usize;
     while at < mkv.segment_end.min(file_end) {
@@ -320,11 +333,12 @@ pub(crate) fn read_at(file: &mut std::fs::File, offset: u64, buffer: &mut [u8]) 
     Some(filled)
 }
 
-/// The blocks found so far, in the segment's timestamp units: the earliest start of any track's, and of one track's the
-/// latest start, the one before it, the latest end that a block's own or the track's frame length gives and how
-/// many there were.
+/// The blocks found so far, in the segment's timestamp units: the earliest start of any track's (but for those that are
+/// neither pictures nor sound, `silent`), and of one track's the latest start, the one before it, the latest end that a
+/// block's own or the track's frame length gives and how many there were.
 #[derive(Default)]
 struct LastBlocks {
+    silent: Vec<u64>,
     first: Option<i64>,
     last: Option<i64>,
     before: Option<i64>,
@@ -380,7 +394,9 @@ impl LastBlocks {
             return;
         };
         let start = time.saturating_add(i64::from(i16::from_be_bytes([high, low])));
-        self.first = Some(self.first.map_or(start, |first| first.min(start)));
+        if !self.silent.contains(&track) {
+            self.first = Some(self.first.map_or(start, |first| first.min(start)));
+        }
         if track != number {
             return;
         }
