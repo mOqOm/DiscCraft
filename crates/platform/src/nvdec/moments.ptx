@@ -1,0 +1,181 @@
+// DiscCraft's kernels for interlaced sources in the GPU transcode (crates/platform/src/nvdec/moments.rs), written by
+// hand in PTX as NVIDIA's PTX ISA reference describes it (ISA 6.0 for sm_50 and later; the driver compiles it for the
+// card it runs on): M12.69 makes the moments of a frame's two fields with the processor's path's arithmetic
+// (crates/transcode/src/deinterlace.rs), so the pictures are the same to the bit; `scale.ptx` scales them. Part of
+// DiscCraft (MIT OR Apache-2.0).
+//
+.version 6.0
+.target sm_50
+.address_size 64
+
+// A plane's moment of one field: the lines of `kept`'s parity (0 the top field's: 0, 2, 4, ...) of the woven plane at
+// `now` as they are, each other line's samples estimated (`fill_plane` of deinterlace.rs). `other` is the neighbouring
+// frame on the side of the kept field in time (the frame before when the kept field is its frame's first, else the one
+// after), `far` the one on the other side; 0: none. All planes are `pitch` bytes a row (the output's `to_pitch`),
+// `width` bytes wide and `height` (at least 2) rows high, one thread a byte: interleaved chroma's Cb and Cr each take
+// the same byte of the other lines.
+.visible .entry field_moment(
+    .param .u64 to, .param .u32 to_pitch,
+    .param .u64 now, .param .u64 other, .param .u64 far, .param .u32 pitch,
+    .param .u32 width, .param .u32 height, .param .u32 kept)
+{
+    .reg .pred %p<12>;
+    .reg .b32 %r<64>;
+    .reg .b64 %rd<48>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    mov.u32 %r1, %ctaid.y;
+    mov.u32 %r2, %ntid.y;
+    mov.u32 %r3, %tid.y;
+    mad.lo.u32 %r5, %r1, %r2, %r3;
+    ld.param.u32 %r6, [width];
+    ld.param.u32 %r7, [height];
+    setp.ge.u32 %p1, %r4, %r6;
+    setp.ge.or.u32 %p2, %r5, %r7, %p1;
+    @%p2 bra DONE;
+    // The output's byte, and the same byte of the frame now.
+    ld.param.u64 %rd1, [to];
+    ld.param.u32 %r8, [to_pitch];
+    cvt.u64.u32 %rd2, %r4;
+    mul.wide.u32 %rd3, %r5, %r8;
+    add.u64 %rd1, %rd1, %rd3;
+    add.u64 %rd1, %rd1, %rd2;
+    ld.param.u32 %r9, [pitch];
+    mul.wide.u32 %rd4, %r5, %r9;
+    add.u64 %rd4, %rd4, %rd2;
+    ld.param.u64 %rd5, [now];
+    add.u64 %rd5, %rd5, %rd4;
+    ld.u8 %r10, [%rd5];
+    ld.param.u32 %r11, [kept];
+    and.b32 %r12, %r5, 1;
+    setp.eq.u32 %p3, %r12, %r11;
+    @%p3 bra KEPT;
+    // How far the other lines are from this one (bytes): above (%rd10) and below (%rd11), the farther of the kept
+    // field's (%rd12, %rd13) and of this line's own field's (%rd14, %rd15); past the picture's ends the nearer one.
+    cvt.u64.u32 %rd6, %r9;
+    neg.s64 %rd7, %rd6;
+    setp.ge.u32 %p4, %r5, 1;
+    selp.b64 %rd10, %rd7, %rd6, %p4;
+    add.u32 %r13, %r5, 1;
+    setp.lt.u32 %p5, %r13, %r7;
+    selp.b64 %rd11, %rd6, %rd7, %p5;
+    mul.lo.s64 %rd8, %rd6, 3;
+    neg.s64 %rd9, %rd8;
+    setp.ge.u32 %p6, %r5, 3;
+    selp.b64 %rd12, %rd9, %rd10, %p6;
+    add.u32 %r13, %r5, 3;
+    setp.lt.u32 %p7, %r13, %r7;
+    selp.b64 %rd13, %rd8, %rd11, %p7;
+    shl.b64 %rd8, %rd6, 1;
+    neg.s64 %rd9, %rd8;
+    mov.b64 %rd16, 0;
+    setp.ge.u32 %p8, %r5, 2;
+    selp.b64 %rd14, %rd9, %rd16, %p8;
+    add.u32 %r13, %r5, 2;
+    setp.lt.u32 %p9, %r13, %r7;
+    selp.b64 %rd15, %rd8, %rd16, %p9;
+    // The kept field's part of the vertical-temporal filter: 68 x (above + below) - 4 x (the farther two).
+    add.s64 %rd20, %rd5, %rd10;
+    ld.u8 %r14, [%rd20];
+    add.s64 %rd20, %rd5, %rd11;
+    ld.u8 %r15, [%rd20];
+    add.s64 %rd20, %rd5, %rd12;
+    ld.u8 %r16, [%rd20];
+    add.s64 %rd20, %rd5, %rd13;
+    ld.u8 %r17, [%rd20];
+    add.s32 %r18, %r14, %r15;
+    mul.lo.s32 %r18, %r18, 68;
+    add.s32 %r19, %r16, %r17;
+    mul.lo.s32 %r19, %r19, 4;
+    sub.s32 %r18, %r18, %r19;
+    ld.param.u64 %rd21, [other];
+    setp.eq.u64 %p10, %rd21, 0;
+    @%p10 bra ALONE;
+    // The other field's part, from its two moments: 20 x this line's - 10 x the lines' two above and below.
+    add.u64 %rd21, %rd21, %rd4;
+    ld.u8 %r20, [%rd21];
+    add.s32 %r21, %r10, %r20;
+    mul.lo.s32 %r21, %r21, 20;
+    add.s64 %rd20, %rd5, %rd14;
+    ld.u8 %r22, [%rd20];
+    add.s64 %rd20, %rd21, %rd14;
+    ld.u8 %r23, [%rd20];
+    add.s64 %rd20, %rd5, %rd15;
+    ld.u8 %r24, [%rd20];
+    add.s64 %rd20, %rd21, %rd15;
+    ld.u8 %r25, [%rd20];
+    add.s32 %r22, %r22, %r23;
+    add.s32 %r24, %r24, %r25;
+    add.s32 %r22, %r22, %r24;
+    mul.lo.s32 %r22, %r22, 10;
+    sub.s32 %r21, %r21, %r22;
+    add.s32 %r18, %r18, %r21;
+    add.s32 %r18, %r18, 64;
+    shr.s32 %r18, %r18, 7;
+    // The estimate in time, and how much the place changes: half the other field's difference ...
+    add.s32 %r26, %r10, %r20;
+    add.s32 %r26, %r26, 1;
+    shr.s32 %r26, %r26, 1;
+    sub.s32 %r27, %r20, %r10;
+    abs.s32 %r27, %r27;
+    shr.s32 %r27, %r27, 1;
+    // ... the kept lines beside it against the neighbouring frame's ...
+    add.s64 %rd20, %rd21, %rd10;
+    ld.u8 %r28, [%rd20];
+    add.s64 %rd20, %rd21, %rd11;
+    ld.u8 %r29, [%rd20];
+    sub.s32 %r28, %r14, %r28;
+    abs.s32 %r28, %r28;
+    sub.s32 %r29, %r15, %r29;
+    abs.s32 %r29, %r29;
+    add.s32 %r28, %r28, %r29;
+    add.s32 %r28, %r28, 1;
+    shr.s32 %r28, %r28, 1;
+    max.s32 %r27, %r27, %r28;
+    // ... and against the frame's on the other side.
+    ld.param.u64 %rd22, [far];
+    setp.eq.u64 %p11, %rd22, 0;
+    @%p11 bra WITHIN;
+    add.u64 %rd22, %rd22, %rd4;
+    add.s64 %rd20, %rd22, %rd10;
+    ld.u8 %r28, [%rd20];
+    add.s64 %rd20, %rd22, %rd11;
+    ld.u8 %r29, [%rd20];
+    sub.s32 %r28, %r14, %r28;
+    abs.s32 %r28, %r28;
+    sub.s32 %r29, %r15, %r29;
+    abs.s32 %r29, %r29;
+    add.s32 %r28, %r28, %r29;
+    add.s32 %r28, %r28, 1;
+    shr.s32 %r28, %r28, 1;
+    max.s32 %r27, %r27, %r28;
+WITHIN:
+    sub.s32 %r30, %r26, %r27;
+    max.s32 %r18, %r18, %r30;
+    add.s32 %r30, %r26, %r27;
+    min.s32 %r18, %r18, %r30;
+    bra CLAMP;
+ALONE:
+    // Without the neighbouring frame: the sample itself unless it is a comb (more than 10 outside the kept lines').
+    min.s32 %r31, %r14, %r15;
+    sub.s32 %r31, %r31, %r10;
+    max.s32 %r32, %r14, %r15;
+    sub.s32 %r32, %r10, %r32;
+    max.s32 %r31, %r31, %r32;
+    setp.le.s32 %p10, %r31, 10;
+    @%p10 bra KEPT;
+    add.s32 %r18, %r18, 64;
+    shr.s32 %r18, %r18, 7;
+CLAMP:
+    max.s32 %r18, %r18, 0;
+    min.s32 %r18, %r18, 255;
+    st.u8 [%rd1], %r18;
+    bra DONE;
+KEPT:
+    st.u8 [%rd1], %r10;
+DONE:
+    ret;
+}

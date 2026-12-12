@@ -370,6 +370,10 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"menu": id, "font": string | null}`
 - `menu.removeText` — テキストを削除（メニュー）  
   `{"menu": id, "index": n}`
+- `menu.threadText` — 文字を別の枠へ続ける（メニュー）  
+  `{"menu": id, "index": n (a horizontal paragraph text, or the last frame of a threaded text), "to"?: n (a paragraph text of its own: its text goes on at the end, on a line of its own; else a new frame of the same size), "x"?: n, "y"?: n (the new frame's top left corner; else to the right of the frame, or under it)}`
+- `menu.unthreadText` — 枠のつながりを外す（メニュー）  
+  `{"menu": id, "index": n (any frame of the threaded text)} → {"removed": [n] (the empty frames that went, by their index before)}`
 - `menu.setShadow` — ドロップシャドウを設定（オブジェクト）  
   `{"menu": id, "text" | "button" | "graphic": index, "shadow": {"color"?: "#RRGGBB", "opacity"?: 0..100, "angle"?: 0..359, "distance"?: 0..100, "size"?: 0..100, "spread"?: 0..100} | null}`
 - `menu.applyStyle` — スタイルを適用（オブジェクト）  

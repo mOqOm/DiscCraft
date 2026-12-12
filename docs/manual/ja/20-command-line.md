@@ -17,6 +17,7 @@ cargo run -p disccraft-cli -- inspect <project.dcproj> [--json]
 cargo run -p disccraft-cli -- build <project.dcproj> --out <dir>
 cargo run -p disccraft-cli -- build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
 cargo run -p disccraft-cli -- build <project.dcproj> --ddp <dir>
+cargo run -p disccraft-cli -- build-from <ディスクのフォルダー | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <名前>]
 cargo run -p disccraft-cli -- bd-chapters <D: | ディスクのフォルダー | .mpls> [--playlist 1 | --all] [--json | --ogm]
 cargo run -p disccraft-cli -- check-disc <ディスクのフォルダー | .iso | DDP のフォルダー> [--json]
 cargo run -p disccraft-cli -- disc-info [--recorder E:]
@@ -31,6 +32,7 @@ cargo run -p disccraft-cli -- disc-info [--recorder E:]
 - `build` は `--out` でフォルダー、`--iso` でイメージ、`--ddp` で DVD の DDP イメージ（そのフォルダーに）を作る。
   `--cache` で変換した素材の置き場所を、
   `--audio-language` で言語の付いていない音声の言語（ISO 639-1）を指定する
+- `build-from` は、プロジェクトなしで、前に作ったディスクから作る（ビルドパネルの **ソース** と同じ。[14.6](14-build.md#146-出力について)）: ディスクのフォルダー（`VIDEO_TS` か `BDMV` のあるフォルダー、そのフォルダー、ドライブ）から `--iso` でイメージ、`--ddp` で DVD の DDP イメージ。イメージ（`.iso`）から `--out` でディスクのフォルダー、`--ddp` で DVD の DDP イメージ。DVD か Blu-ray かはソースのとおり。`--name` でフォルダーから作るイメージのボリューム名（なければイメージのファイル名から）
 - `bd-chapters` は Blu-ray のプレイリストの一覧（長さ、チャプターの数、クリップ）と、いちばん長いメインのプレイリストのチャプター（始まりの時刻と長さ）を出す。
 
   > **詳しく**

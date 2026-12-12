@@ -125,16 +125,41 @@ pub fn parse_video_reader(
     reader: impl std::io::Read,
     start_dts: i64,
 ) -> Result<VideoStream, EsError> {
-    parse_video_chunked(reader, start_dts, 8 << 20)
+    parse_video_chunked(reader, VideoParser::new(), start_dts, 8 << 20)
+}
+
+/// [`parse_video_reader`] of a stream that may have been cut out of a longer one (M6.770): its first GOP may be an
+/// open one, whose B pictures right after the I picture refer to a picture that is not there. They are listed like
+/// the others; the caller leaves them out.
+///
+/// # Errors
+///
+/// As [`parse_video_reader`].
+pub fn parse_cut_video_reader(
+    reader: impl std::io::Read,
+    start_dts: i64,
+) -> Result<VideoStream, EsError> {
+    let parser = VideoParser {
+        open_start: true,
+        ..VideoParser::new()
+    };
+    parse_video_chunked(reader, parser, start_dts, 8 << 20)
+}
+
+/// Whether a stream whose first bytes are `head` (cut anywhere) starts as [`parse_video`] takes one (M6.770): with a
+/// sequence header and an I picture in a closed GOP. `true` when `head` ends before its first picture.
+#[must_use]
+pub fn starts_whole(head: &[u8]) -> bool {
+    VideoParser::new().feed(head, 0, false).is_ok()
 }
 
 /// [`parse_video_reader`] reading `chunk_len` bytes at a time.
 fn parse_video_chunked(
     mut reader: impl std::io::Read,
+    mut parser: VideoParser,
     start_dts: i64,
     chunk_len: usize,
 ) -> Result<VideoStream, EsError> {
-    let mut parser = VideoParser::new();
     let mut window: Vec<u8> = Vec::with_capacity(chunk_len + HEADER_WINDOW);
     let mut chunk = vec![0u8; chunk_len.max(1)];
     let mut base = 0usize;
@@ -517,6 +542,8 @@ fn add_gop_order(
 }
 
 struct VideoParser {
+    /// M6.770: the first GOP may be an open one ([`parse_cut_video_reader`]).
+    open_start: bool,
     /// A start code has been handled (the first must be a sequence header).
     started: bool,
     seq: Option<SequenceInfo>,
@@ -545,6 +572,7 @@ struct OpenField {
 impl VideoParser {
     fn new() -> Self {
         Self {
+            open_start: false,
             started: false,
             seq: None,
             pictures: Vec::new(),
@@ -674,7 +702,10 @@ impl VideoParser {
         let has_sequence_header = self.pending_has_sequence;
 
         if self.first_picture
-            && (kind != PictureType::I || !gop_start || !closed_gop || !has_sequence_header)
+            && (kind != PictureType::I
+                || !gop_start
+                || !(closed_gop || self.open_start)
+                || !has_sequence_header)
         {
             return Err(es_err("first picture must be an I picture in a closed GOP"));
         }
@@ -896,7 +927,10 @@ impl VideoParser {
 
 #[cfg(test)]
 mod tests {
-    use super::{PictureType, frame_duration, parse_video, parse_video_head};
+    use super::{
+        HEADER_WINDOW, PictureType, VideoParser, frame_duration, parse_cut_video_reader,
+        parse_video, parse_video_head, starts_whole,
+    };
 
     struct BitWriter {
         bytes: Vec<u8>,
@@ -1091,6 +1125,43 @@ mod tests {
         );
     }
 
+    /// M6.770: a stream that starts with an open GOP (cut out of a longer one) is taken by the cut reader only.
+    #[test]
+    fn a_stream_cut_at_an_open_gop_is_read_as_a_cut_one() {
+        let mut data = Vec::new();
+        write_sequence_header(&mut data);
+        write_sequence_extension(&mut data, 0);
+        write_gop_link(&mut data, 0, 0);
+        for (reference, kind) in [(1, 1), (0, 3), (2, 2)] {
+            write_picture_header(&mut data, reference, kind);
+            write_picture_coding_extension(&mut data, 3, 1, 0);
+            write_slice(&mut data);
+        }
+        assert!(parse_video(&data, 0).is_err());
+        assert!(!starts_whole(&[&data[..], &[0xFF; HEADER_WINDOW]].concat()));
+        let stream = parse_cut_video_reader(&data[..], 0)
+            .map_err(|err| err.0)
+            .unwrap();
+        let kinds: Vec<PictureType> = stream.pictures.iter().map(|picture| picture.kind).collect();
+        assert_eq!(kinds, [PictureType::I, PictureType::B, PictureType::P]);
+        assert!(stream.pictures.iter().all(|picture| !picture.closed_gop));
+        // Still not a stream that starts in the middle of a GOP.
+        let middle = data.windows(4).position(|code| code == [0, 0, 1, 0]);
+        assert!(parse_cut_video_reader(&data[middle.unwrap()..], 0).is_err());
+    }
+
+    #[test]
+    fn a_head_tells_whether_the_stream_starts_whole() {
+        let data = [build_valid_video(), vec![0xFF; HEADER_WINDOW]].concat();
+        assert!(starts_whole(&data));
+        // Cut before the first picture: nothing speaks against it yet.
+        assert!(starts_whole(&data[..20]));
+        assert!(starts_whole(&[]));
+        // The rest of a GOP.
+        let picture = data.windows(4).position(|code| code == [0, 0, 1, 0]);
+        assert!(!starts_whole(&data[picture.unwrap()..]));
+    }
+
     #[test]
     fn frame_duration_values() {
         assert_eq!(frame_duration(4), Some(900_900));
@@ -1109,7 +1180,8 @@ mod tests {
         let whole = parse_video(&data, 1_000_000).map_err(|err| err.0);
         for chunk in [1, 7, 100, 513, 4096, data.len()] {
             let chunked =
-                super::parse_video_chunked(&data[..], 1_000_000, chunk).map_err(|err| err.0);
+                super::parse_video_chunked(&data[..], VideoParser::new(), 1_000_000, chunk)
+                    .map_err(|err| err.0);
             assert_eq!(chunked, whole, "chunks of {chunk}");
         }
         assert!(whole.is_ok());

@@ -162,6 +162,12 @@ impl Session {
 
             match result {
                 Ok(value) => {
+                    // M6.766: threaded texts flow through their frames again after every change.
+                    for menu in self.project.menus.values_mut() {
+                        if menu.texts.iter().any(|text| text.thread.is_some()) {
+                            disccraft_menu::flow_threads(menu);
+                        }
+                    }
                     // Reject only errors this command introduced, so a project loaded with
                     // existing errors can still be edited (and repaired). Errors Encore lets an
                     // edit make (overlapping buttons) are left to the project check and the build.

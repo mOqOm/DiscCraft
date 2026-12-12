@@ -63,13 +63,7 @@ impl DiscCraftApp {
         let Some(menu) = self.session.project.menu(id).cloned() else {
             return;
         };
-        self.status = match self.export_menu_psd_to(&menu, path) {
-            Ok(()) => tlf!(
-                "Saved the menu as {path}",
-                path = path.display().to_string()
-            ),
-            Err(error) => error,
-        };
+        self.start_menu_psd(&menu, path.to_path_buf(), crate::photocraft::PsdThen::Saved);
     }
 
     /// File ▸ Import ▸ Menu… / Pop-up Menu… / Menu Page… (Encore's 読み込み ▸ メニュー… など): a layered PSD becomes

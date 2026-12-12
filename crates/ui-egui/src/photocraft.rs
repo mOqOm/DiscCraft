@@ -195,7 +195,25 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
-/// `<folder>/<base>.<ext>`, or `<base> 2.<ext>`, `<base> 3.<ext>`, … when that is taken.
+/// What to do once a menu's PSD is written on its thread (M6.750).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PsdThen {
+    /// Open it in PhotoCraft and take it back when it is saved there (Edit Menu in PhotoCraft).
+    Edit(MenuId),
+    /// Say where it was saved (Save Menu as File…).
+    Saved,
+    /// Make an EffectCraft composition of it and open that (Create EffectCraft Composition…).
+    Composition(MenuId),
+}
+
+/// A menu's PSD being written on a thread of its own (M6.750): PhotoCraft's PSD writer takes some 30 ms on a quiet
+/// machine but seconds while a build keeps every processor busy, and the window would wait for it.
+pub(crate) struct PsdWrite {
+    then: PsdThen,
+    path: PathBuf,
+    result: std::sync::mpsc::Receiver<Result<(), String>>,
+}
+
 /// What a Craft app is started with to edit the file at `path`. FilmCraft given only a media file starts as its
 /// "At Startup" setting says (by default its Home with the demo project) and imports the file there, so it is
 /// told to start with an empty project that holds just the file.
@@ -208,10 +226,21 @@ fn edit_args(app: CraftApp, path: &Path) -> Vec<std::ffi::OsString> {
     args
 }
 
+/// `<folder>/<base>.<ext>`, or `<base> 2.<ext>`, `<base> 3.<ext>`, … when that is taken.
 pub(crate) fn unique_path(folder: &Path, base: &str, ext: &str) -> PathBuf {
+    unique_path_besides(folder, base, ext, &[])
+}
+
+/// [`unique_path`], also passing over the paths in `taken` (files being written, not there yet: M6.752).
+pub(crate) fn unique_path_besides(
+    folder: &Path,
+    base: &str,
+    ext: &str,
+    taken: &[&Path],
+) -> PathBuf {
     let mut path = folder.join(format!("{base}.{ext}"));
     let mut number = 2_u32;
-    while path.exists() && number < 1000 {
+    while (path.exists() || taken.contains(&path.as_path())) && number < 1000 {
         path = folder.join(format!("{base} {number}.{ext}"));
         number = number.saturating_add(1);
     }
@@ -224,16 +253,54 @@ impl DiscCraftApp {
         let Some(menu) = self.session.project.menu(id).cloned() else {
             return;
         };
-        let path = match self.menu_psd(&menu) {
-            Some(path) => path,
-            None => match self.write_menu_psd(&menu) {
-                Ok(path) => path,
-                Err(error) => {
-                    self.status = error;
-                    return;
-                }
-            },
-        };
+        if let Some(path) = self.menu_psd(&menu) {
+            self.open_menu_psd(id, path);
+            return;
+        }
+        // Once: a second press while the PSD is written does not write another.
+        if self
+            .psd_writes
+            .iter()
+            .any(|write| write.then == PsdThen::Edit(id))
+        {
+            return;
+        }
+        match self.craft_folder() {
+            Ok(folder) => {
+                let path = self.new_menu_psd_path(&folder, &menu.name);
+                self.start_menu_psd(&menu, path, PsdThen::Edit(id));
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    /// A new PSD's path in `folder` for a menu named `name`: no file there, nor one still being written (M6.752: two
+    /// menus of one name edited one after the other would otherwise both be written to the same file).
+    fn new_menu_psd_path(&self, folder: &Path, name: &str) -> PathBuf {
+        unique_path_besides(
+            folder,
+            &file_name_for(name),
+            "psd",
+            &self.files_being_written(),
+        )
+    }
+
+    /// The files being written on threads of their own (menu PSDs, M6.750; a Library layer set's layers, M6.753):
+    /// not all there yet, so a new file's name passes over them.
+    pub(crate) fn files_being_written(&self) -> Vec<&Path> {
+        self.psd_writes
+            .iter()
+            .map(|write| write.path.as_path())
+            .chain(
+                self.background
+                    .iter()
+                    .flat_map(|job| job.writes.iter().map(PathBuf::as_path)),
+            )
+            .collect()
+    }
+
+    /// Opens the PSD of menu `id` at `path` in PhotoCraft (else in its default app) and watches it for saves.
+    fn open_menu_psd(&mut self, id: MenuId, path: PathBuf) {
         let launched = match find_app(CraftApp::Photo) {
             Some(exe) => std::process::Command::new(exe)
                 .arg(&path)
@@ -297,16 +364,9 @@ impl DiscCraftApp {
         Ok(folder)
     }
 
-    /// Writes the menu as a new layered PSD (in [`Self::craft_folder`]).
-    fn write_menu_psd(&mut self, menu: &Menu) -> Result<PathBuf, String> {
-        let folder = self.craft_folder()?;
-        let path = unique_path(&folder, &file_name_for(&menu.name), "psd");
-        self.export_menu_psd_to(menu, &path)?;
-        Ok(path)
-    }
-
-    /// Writes the menu as a layered PSD at `path` (a motion menu over its video's first frame).
-    pub(crate) fn export_menu_psd_to(&mut self, menu: &Menu, path: &Path) -> Result<(), String> {
+    /// Starts writing the menu as a layered PSD at `path` (a motion menu over its video's first frame) on a thread of
+    /// its own (M6.750); [`Self::poll_psd_writes`] does `then` when it is written.
+    pub(crate) fn start_menu_psd(&mut self, menu: &Menu, path: PathBuf, then: PsdThen) {
         let wide = crate::menu_editor::menu_aspect(
             menu,
             disccraft_project::frame_size(&self.session.project.settings),
@@ -315,15 +375,74 @@ impl DiscCraftApp {
             MenuBackground::Video { asset, .. } => self.first_video_frame_pub(*asset, wide),
             _ => None,
         };
-        disccraft_menu::export_menu_psd(
-            &self.session.project,
-            menu,
-            picture
-                .as_ref()
-                .map(|(rgb, width, height)| (rgb.as_slice(), *width, *height)),
-            path,
-        )
-        .map_err(|error| error.to_string())
+        let project = self.session.project.clone();
+        let menu = menu.clone();
+        let target = path.clone();
+        let (send, result) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("menu-psd".to_owned())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    disccraft_menu::export_menu_psd(
+                        &project,
+                        &menu,
+                        picture
+                            .as_ref()
+                            .map(|(rgb, width, height)| (rgb.as_slice(), *width, *height)),
+                        &target,
+                    )
+                    .map_err(|error| error.to_string())
+                }))
+                .unwrap_or_else(|_| Err("internal error while writing the PSD".to_owned()));
+                let _ = send.send(outcome);
+            });
+        match started {
+            Ok(_) => self.psd_writes.push(PsdWrite { then, path, result }),
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    /// Takes in the menu PSDs written on their threads ([`Self::start_menu_psd`]).
+    pub(crate) fn poll_psd_writes(&mut self, ctx: &egui::Context) {
+        if self.psd_writes.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        let mut written = Vec::new();
+        self.psd_writes.retain(|write| {
+            let outcome = match write.result.try_recv() {
+                Ok(outcome) => outcome,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("internal error while writing the PSD".to_owned())
+                }
+            };
+            written.push((write.then, write.path.clone(), outcome));
+            false
+        });
+        for (then, path, outcome) in written {
+            match (then, outcome) {
+                (_, Err(error)) => self.status = error,
+                (PsdThen::Edit(id), Ok(())) => self.open_menu_psd(id, path),
+                (PsdThen::Composition(id), Ok(())) => self.compose_in_effectcraft(id, &path),
+                (PsdThen::Saved, Ok(())) => {
+                    self.status = tlf!(
+                        "Saved the menu as {path}",
+                        path = path.display().to_string()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Waits for the menu PSDs being written and takes them in (tests).
+    #[cfg(test)]
+    pub(crate) fn finish_psd_writes(&mut self, ctx: &egui::Context) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !self.psd_writes.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            self.poll_psd_writes(ctx);
+        }
     }
 
     /// Looks at the files being edited outside (once a second) and takes in a saved one.
@@ -456,20 +575,43 @@ impl DiscCraftApp {
         let Some(menu) = self.session.project.menu(id).cloned() else {
             return;
         };
+        if find_app(CraftApp::Effect).is_none() || find_cli(CraftApp::Effect).is_none() {
+            self.status = tl!("EffectCraft was not found.").to_owned();
+            return;
+        }
+        if self
+            .psd_writes
+            .iter()
+            .any(|write| write.then == PsdThen::Composition(id))
+        {
+            return;
+        }
+        match self.craft_folder() {
+            Ok(folder) => {
+                let path = self.new_menu_psd_path(&folder, &menu.name);
+                self.start_menu_psd(&menu, path, PsdThen::Composition(id));
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    /// The rest of [`Self::create_effectcraft_composition`] once menu `id`'s PSD is written at `psd`.
+    fn compose_in_effectcraft(&mut self, id: MenuId, psd: &Path) {
+        let Some(menu) = self.session.project.menu(id).cloned() else {
+            return;
+        };
         let (Some(app), Some(cli)) = (find_app(CraftApp::Effect), find_cli(CraftApp::Effect))
         else {
             self.status = tl!("EffectCraft was not found.").to_owned();
             return;
         };
         let standard = self.session.project.settings.standard;
-        let result = self.write_menu_psd(&menu).and_then(|psd| {
-            let folder = psd.parent().map(Path::to_path_buf).unwrap_or_default();
-            let base = file_name_for(&menu.name);
-            let project = unique_path(&folder, &base, "ecproj");
-            let movie = folder.join(format!("{base} モーション.mp4"));
-            build_effectcraft_project(&cli, &psd, &movie, &project, standard)?;
-            Ok((project, movie))
-        });
+        let folder = psd.parent().map(Path::to_path_buf).unwrap_or_default();
+        let base = file_name_for(&menu.name);
+        let project = unique_path(&folder, &base, "ecproj");
+        let movie = folder.join(format!("{base} モーション.mp4"));
+        let result = build_effectcraft_project(&cli, psd, &movie, &project, standard)
+            .map(|()| (project, movie));
         let (project, movie) = match result {
             Ok(paths) => paths,
             Err(error) => {
@@ -572,6 +714,76 @@ mod tests {
     use super::{CraftApp, effectcraft_steps, file_name_for, is_psd_path, unique_path};
     use disccraft_project::{AssetKind, VideoStandard};
     use std::path::Path;
+
+    /// M6.750: Edit Menu in PhotoCraft and Save Menu as File… write the PSD on a thread of their own (seconds while
+    /// a build keeps the processors busy), once however often Edit Menu is pressed meanwhile, and go on when it is
+    /// written: the PSD opened (here kept from happening by the sandbox) or the saving said.
+    #[test]
+    fn a_menu_psd_is_written_away_from_the_window() {
+        let dir = disccraft_test_support::TempDir::new("menu-psd-thread").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.app.session.path = Some(dir.join("Project.dcproj"));
+        let made = window.run("menu.create", serde_json::json!({ "name": "Main" }));
+        let menu = disccraft_project::MenuId(
+            made.get("menu")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap(),
+        );
+        let folder = window.app.craft_folder().unwrap();
+
+        window.app.edit_menu_in_photocraft(menu);
+        window.app.edit_menu_in_photocraft(menu);
+        assert_eq!(window.app.psd_writes.len(), 1);
+        window.app.finish_psd_writes(&window.ctx.clone());
+        assert!(window.app.psd_writes.is_empty());
+        let written: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(written, ["Main.psd"]);
+        assert!(disccraft_photo::psd_page_count(&folder.join("Main.psd")).is_ok());
+        // The sandbox kept the PSD from opening in its default app: that is what the status says.
+        assert_eq!(window.app.status, "not opened in the UI sweep");
+
+        let saved = dir.join("Saved.psd");
+        window.app.save_menu_psd_to(menu, &saved);
+        window.app.finish_psd_writes(&window.ctx.clone());
+        assert!(disccraft_photo::psd_page_count(&saved).is_ok());
+        assert!(
+            window.app.status.contains("Saved.psd"),
+            "{}",
+            window.app.status
+        );
+    }
+
+    /// M6.752: two menus of one name edited in PhotoCraft one after the other, before either PSD is written, get a
+    /// PSD each (both were written to `Main.psd`, and saving it in PhotoCraft changed both menus).
+    #[test]
+    fn two_menus_of_one_name_get_a_psd_each() {
+        let dir = disccraft_test_support::TempDir::new("menu-psd-names").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.app.session.path = Some(dir.join("Project.dcproj"));
+        let mut menus = Vec::new();
+        for _ in 0..2 {
+            let made = window.run("menu.create", serde_json::json!({ "name": "Main" }));
+            let id = made
+                .get("menu")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap();
+            menus.push(disccraft_project::MenuId(id));
+        }
+        let folder = window.app.craft_folder().unwrap();
+        for menu in &menus {
+            window.app.edit_menu_in_photocraft(*menu);
+        }
+        window.app.finish_psd_writes(&window.ctx.clone());
+        let mut written: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        written.sort();
+        assert_eq!(written, ["Main 2.psd", "Main.psd"]);
+    }
 
     #[test]
     fn menu_names_become_file_names() {

@@ -4,8 +4,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use disccraft_build::{BuildOptions, OutputKind, build, cache_dir, project_cache_dir};
-use disccraft_project::{BdVideo, DiscKind, Link, Project};
+use disccraft_build::{
+    BuildOptions, OutputKind, build, cache_dir, project_cache_dir, revert_to_original,
+};
+use disccraft_project::{BdCodec, BdVideo, DiscKind, Link, Project};
 use disccraft_test_support::{TempDir, ffmpeg, fixtures};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -191,4 +193,138 @@ fn a_saved_projects_transcodes_stay_beside_it() {
     assert!(!dir.join("folder").join("disccraft-cache").exists());
     assert!(dir.join("folder").join("VIDEO_TS").is_dir());
     assert_eq!(files(&own), kept, "nothing made again");
+}
+
+/// M6.756: one-pass VBR's scan of a video stays in the cache beside its transcode, and a build at another bit rate reads
+/// it (it is not made again) while the transcode at the old rate goes. Revert to Original takes it away too.
+#[test]
+fn a_scan_stays_for_a_build_at_another_rate() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let source = video(&ffmpeg);
+    let dir = TempDir::new("kept-scan-build").unwrap();
+    let movie = dir.join("movie.mp4");
+    std::fs::copy(&source, &movie).unwrap();
+    let mut project = Project::default();
+    let a = project.add_asset(&movie).unwrap();
+    let t = project.add_timeline(a, Some("A".to_string())).unwrap();
+    project.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+    let rate = |project: &mut Project, kbps: u32| {
+        project.assets.get_mut(&a).unwrap().transcode_kbps = Some(kbps);
+    };
+    rate(&mut project, 4_000);
+    let dvd = BuildOptions {
+        output: OutputKind::Folder,
+        path: dir.join("dvd"),
+        cache: None,
+        audio_language: None,
+        project_cache: None,
+    };
+    let named = |files: &BTreeMap<String, SystemTime>, end: &str| -> Vec<(String, SystemTime)> {
+        files
+            .iter()
+            .filter(|(name, _)| name.ends_with(end))
+            .map(|(name, changed)| (name.clone(), *changed))
+            .collect()
+    };
+    let first = built_twice(&project, &dvd);
+    let scans = named(&first, ".scan");
+    assert_eq!(scans.len(), 1, "{first:?}");
+    let videos = named(&first, ".m2v");
+    assert_eq!(videos.len(), 1, "{first:?}");
+
+    rate(&mut project, 3_000);
+    build(&project, &dvd).unwrap();
+    let second = files(&cache_dir(&dvd));
+    assert_eq!(
+        named(&second, ".scan"),
+        scans,
+        "the scan kept, not made again"
+    );
+    let again = named(&second, ".m2v");
+    assert_eq!(again.len(), 1, "{second:?}");
+    assert_ne!(
+        again.first().map(|(name, _)| name),
+        videos.first().map(|(name, _)| name)
+    );
+
+    // Revert to Original takes the scan away with the transcode.
+    assert!(revert_to_original(&project, &dvd, a).unwrap() >= 3);
+    let reverted = files(&cache_dir(&dvd));
+    assert!(named(&reverted, ".scan").is_empty(), "{reverted:?}");
+    assert!(named(&reverted, ".m2v").is_empty(), "{reverted:?}");
+}
+
+/// M6.760: an HD Blu-ray's MPEG-2 keeps its scan in the same way: a build at another bit rate reads it while the encode
+/// at the old rate goes, and Revert to Original takes it away.
+#[test]
+fn an_hd_mpeg2_scan_stays_for_a_build_at_another_rate() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let source = video(&ffmpeg);
+    let dir = TempDir::new("kept-hd-scan-build").unwrap();
+    let movie = dir.join("movie.mp4");
+    std::fs::copy(&source, &movie).unwrap();
+    let mut project = Project::default();
+    let a = project.add_asset(&movie).unwrap();
+    let t = project.add_timeline(a, Some("A".to_string())).unwrap();
+    project.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+    project.settings.kind = DiscKind::BluRay;
+    project.settings.bd_video = BdVideo::Hd720p59;
+    project.settings.bd_codec = BdCodec::Mpeg2;
+    let rate = |project: &mut Project, kbps: u32| {
+        project.assets.get_mut(&a).unwrap().bluray_transcode =
+            Some(disccraft_project::BlurayTranscode {
+                kbps,
+                max_kbps: 30_000,
+                preset: String::new(),
+                quality: disccraft_project::BEST_QUALITY,
+                mode: disccraft_project::TranscodeMode::Vbr,
+            });
+    };
+    rate(&mut project, 8_000);
+    let bd = BuildOptions {
+        output: OutputKind::Folder,
+        path: dir.join("bd"),
+        cache: None,
+        audio_language: None,
+        project_cache: None,
+    };
+    let named = |files: &BTreeMap<String, SystemTime>, end: &str| -> Vec<(String, SystemTime)> {
+        files
+            .iter()
+            .filter(|(name, _)| name.starts_with("hd-") && name.ends_with(end))
+            .map(|(name, changed)| (name.clone(), *changed))
+            .collect()
+    };
+    let first = built_twice(&project, &bd);
+    let scans = named(&first, ".scan");
+    assert_eq!(scans.len(), 1, "{first:?}");
+    let videos = named(&first, ".h264");
+    assert_eq!(videos.len(), 1, "{first:?}");
+
+    rate(&mut project, 6_000);
+    build(&project, &bd).unwrap();
+    let second = files(&cache_dir(&bd));
+    assert_eq!(
+        named(&second, ".scan"),
+        scans,
+        "the scan kept, not made again"
+    );
+    let again = named(&second, ".h264");
+    assert_eq!(again.len(), 1, "{second:?}");
+    assert_ne!(
+        again.first().map(|(name, _)| name),
+        videos.first().map(|(name, _)| name)
+    );
+
+    // Revert to Original takes the scan away with the encode.
+    assert!(revert_to_original(&project, &bd, a).unwrap() >= 3);
+    let reverted = files(&cache_dir(&bd));
+    assert!(named(&reverted, ".scan").is_empty(), "{reverted:?}");
+    assert!(named(&reverted, ".h264").is_empty(), "{reverted:?}");
 }

@@ -39,14 +39,14 @@ enum Container {
         file: Box<Mp4File>,
         track: usize,
         timescale: i128,
-        /// The media time of the first shown picture.
+        /// The media time of the file's start.
         origin: i64,
         next: usize,
     },
     Mkv {
         demuxer: Box<Demuxer<ReadSeekSource<fs::File>>>,
         track: usize,
-        /// The time of the first picture, nanoseconds.
+        /// The time of the file's start, nanoseconds (unknown: the first picture's).
         origin: Option<i64>,
     },
     Ts {
@@ -87,7 +87,7 @@ fn annex_b_sets<'a>(nals: impl Iterator<Item = &'a Vec<u8>>) -> Option<Vec<u8>> 
     Some(sets)
 }
 
-fn avc_sets(avc: &AvcConfig) -> Option<(usize, Vec<u8>)> {
+pub(crate) fn avc_sets(avc: &AvcConfig) -> Option<(usize, Vec<u8>)> {
     Some((
         usize::from(avc.length_size),
         annex_b_sets(avc.sps.iter().chain(&avc.pps))?,
@@ -122,7 +122,7 @@ fn turn_of(matrix: &[i32; 9]) -> Option<[i32; 4]> {
 }
 
 /// `sample`'s length-prefixed NAL units behind start codes; `None` when a size runs past the end.
-fn annex_b(sample: &[u8], length_size: usize, sets: Option<Vec<u8>>) -> Option<Vec<u8>> {
+pub(crate) fn annex_b(sample: &[u8], length_size: usize, sets: Option<Vec<u8>>) -> Option<Vec<u8>> {
     if !(1..=4).contains(&length_size) || sample.len() > MAX_PICTURE {
         return None;
     }
@@ -158,6 +158,11 @@ impl CodedVideo {
 
     /// M12.59: the first H.264 or HEVC stream of the transport stream `path` (its index as the media cache keeps it).
     fn open_ts(path: &Path) -> Option<Self> {
+        // M6.776: what a recording joined to another starts with may need pictures that are not there: the reader on
+        // the processor passes them over.
+        if !crate::ts_index::joints(path).is_empty() {
+            return None;
+        }
         let (source, file) = crate::ts_index::open(path)?;
         let stream = file.find(mpegts::Kind::Video, |codec| {
             matches!(codec, mpegts::Codec::H264 | mpegts::Codec::Hevc)
@@ -168,7 +173,7 @@ impl CodedVideo {
             mpegts::Codec::Hevc => CodedCodec::Hevc,
             _ => return None,
         };
-        let origin = info.units.iter().filter_map(|unit| unit.pts).min()?;
+        let origin = crate::leading::units_start_90k(&info.units)?;
         Some(Self {
             codec,
             turn: UPRIGHT,
@@ -210,7 +215,9 @@ impl CodedVideo {
         {
             return None;
         }
-        let origin = info.samples.iter().map(|sample| sample.pts).min()?;
+        // M6.779: pictures that start after the sound keep their distance from it, and those the edit hides come
+        // before 0.
+        let origin = crate::file_start::origin_of_mp4(&file, track)?;
         let timescale = i128::from(info.timescale);
         if timescale == 0 {
             return None;
@@ -250,21 +257,27 @@ impl CodedVideo {
             Codec::Hevc { hvcc } => (CodedCodec::Hevc, hevc_sets(&HevcConfig::parse(hvcc).ok()?)?),
             _ => return None,
         };
+        // M6.779: the file's start, not its first picture's time: its sound may start before it, and an AVCHD
+        // recording's first picture has two B pictures shown before it.
+        let origin = fs::File::open(path)
+            .ok()
+            .and_then(|mut file| crate::mkv_probe::first_block_ns(&mut file, demuxer.file(), track))
+            .and_then(|start| i64::try_from(start).ok());
         Some(Self {
             codec,
             turn: UPRIGHT,
             container: Container::Mkv {
                 demuxer: Box::new(demuxer),
                 track,
-                origin: None,
+                origin,
             },
             length_size,
             parameter_sets: Some(sets),
         })
     }
 
-    /// The next picture in decoding order: its access unit (Annex B) and when it is shown, 100 ns from the first
-    /// shown picture; `None` at the end.
+    /// The next picture in decoding order: its access unit (Annex B) and when it is shown, 100 ns from the file's
+    /// start (a transport stream's is its first shown picture); `None` at the end.
     ///
     /// # Errors
     ///

@@ -22,15 +22,29 @@ use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 
 use crate::picture::{Target, target_geometry};
 use crate::plane_colour::{ColourMap, PlanePicture, colour_map_to, plane_picture};
+use crate::resample::Shrink;
 
-/// `frame` as the DVD's `width` x `height` 4:2:0 picture at the display aspect `target`, fields kept apart when
-/// `fields`; `None` when the planes do not take it (it is then rendered through RGB).
+/// [`plane_frame420_as`], made smaller as a progressive picture is.
+#[cfg(test)]
 pub(crate) fn plane_frame420(
     frame: &VideoFrame,
-    (width, height): (u16, u16),
+    size: (u16, u16),
     target: Target,
     max_quality: bool,
     fields: bool,
+) -> Option<disccraft_mpeg2venc::Frame420> {
+    plane_frame420_as(frame, size, target, (max_quality, fields), Shrink::Sharp)
+}
+
+/// `frame` as the DVD's `width` x `height` 4:2:0 picture at the display aspect `target`, fields kept apart when
+/// `fields`, made smaller as `shrink` says (M6.767: [`Shrink::Whole`] for a field's moment, whose lines are woven with
+/// the other field's); `None` when the planes do not take it (it is then rendered through RGB).
+pub(crate) fn plane_frame420_as(
+    frame: &VideoFrame,
+    (width, height): (u16, u16),
+    target: Target,
+    (max_quality, fields): (bool, bool),
+    shrink: Shrink,
 ) -> Option<disccraft_mpeg2venc::Frame420> {
     let map = colour_map_to(frame.color, Matrix::Bt601)?;
     let picture = if fields {
@@ -116,7 +130,7 @@ pub(crate) fn plane_frame420(
             &picture,
             (ow, oh),
             place,
-            (max_quality, fields),
+            (max_quality, fields, shrink),
             after.map_or(16, |map| map.black),
         )?
     };
@@ -140,7 +154,7 @@ fn scaled(
     picture: &PlanePicture<'_>,
     (ow, oh): (usize, usize),
     place: (usize, usize, usize, usize),
-    (max_quality, fields): (bool, bool),
+    (max_quality, fields, shrink): (bool, bool, Shrink),
     black: u8,
 ) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let (sw, sh) = (picture.width, picture.height);
@@ -161,7 +175,7 @@ fn scaled(
             &mut out_y,
             ow,
             place,
-            enlarge,
+            (enlarge, shrink),
         )?;
     } else if max_quality {
         // M6.651: an interlaced picture's fields each filtered in its own lines, at its place in the frame.
@@ -194,7 +208,7 @@ fn scaled(
                     half,
                     ow / 2,
                     (x / 2, y / 4, w / 2, h / 4),
-                    enlarge,
+                    (enlarge, Shrink::Whole),
                 )?;
             }
             let [top, bottom] = &halves;
@@ -206,7 +220,7 @@ fn scaled(
                 out,
                 ow / 2,
                 (x / 2, y / 2, w / 2, h / 2),
-                enlarge,
+                (enlarge, shrink),
             )?;
         }
     }

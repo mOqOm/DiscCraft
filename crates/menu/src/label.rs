@@ -342,6 +342,7 @@ fn label_text(
         hidden: false,
         locked: false,
         spans: Vec::new(),
+        thread: None,
     }
 }
 

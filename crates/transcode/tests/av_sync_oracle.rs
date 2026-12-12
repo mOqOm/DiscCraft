@@ -11,6 +11,10 @@
 //!
 //! A transport stream whose picture starts late begins at its first picture: the half second of sound before it is
 //! left out, and the two stay together.
+//!
+//! M6.769: so do those of a file cut out of a longer recording without encoding it again, which starts with an open
+//! GOP: the B pictures shown before its first I picture refer to pictures that are not there, and cannot be shown.
+//! M6.770: and those of a transport stream that starts in the middle of a GOP, as a broadcast recording does.
 
 #![allow(
     clippy::unwrap_used,
@@ -28,8 +32,13 @@ use disccraft_test_support::{TempDir, ffmpeg, fixtures};
 const FLASH: u64 = 30;
 
 /// Runs ffmpeg with `args` to make `path` (beside it first, then moved into place: another test binary may make it at
-/// the same time), unless it is there.
+/// the same time), unless it is there. One at a time here: the tests share the pieces, and Windows does not move a
+/// file over one that is being read.
 fn made(ffmpeg: &Path, path: PathBuf, args: &[&str], inputs: &[(Option<&str>, &Path)]) -> PathBuf {
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = MAKING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if path.is_file() {
         return path;
     }
@@ -174,9 +183,83 @@ fn check(name: &str, late: Late, encode: &[&str], flash: u64) {
         encode,
         &inputs,
     );
+    compare(&input, name, Some(flash));
+}
+
+/// Makes a file of the pieces encoded with `encode` (open GOPs of 12 frames), cuts it at the key picture nearest
+/// before 0.6 s as a lossless cutter does, as `name` (in the format of `format`), and checks it as [`check`] does.
+fn check_cut(name: &str, encode: &[&str], format: &str, flash: u64) {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return;
+    };
+    let pieces = pieces(&ffmpeg);
+    let dir = fixtures().join("av-sync");
+    let whole = made(
+        &ffmpeg,
+        dir.join(format!("whole-{name}")),
+        &[encode, &["-c:a", "ac3", "-b:a", "192k", "-f", format]].concat(),
+        &[(None, &pieces.picture), (None, &pieces.sound)],
+    );
+    let cut = dir.join(name);
+    if !cut.is_file() {
+        let part = disccraft_test_support::temp_path(&cut);
+        let status = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-ss", "0.6", "-i"])
+            .arg(&whole)
+            .args(["-c", "copy", "-f", format])
+            .arg(&part)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg could not cut {name}");
+        std::fs::rename(&part, &cut).unwrap();
+    }
+    compare(&cut, name, Some(flash));
+}
+
+/// Makes a transport stream of the pieces encoded with `encode` (open GOPs of 12 frames), takes the packets from the
+/// middle of its 18th coded picture on as a recorder does, as `name`, and checks it as [`check`] does.
+fn check_middle(name: &str, encode: &[&str]) {
+    /// A transport packet.
+    const PACKET: usize = 188;
+    /// ffmpeg's first stream: the picture.
+    const PICTURE_PID: u16 = 0x100;
+
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return;
+    };
+    let pieces = pieces(&ffmpeg);
+    let dir = fixtures().join("av-sync");
+    let whole = made(
+        &ffmpeg,
+        dir.join(format!("whole-{name}")),
+        &[encode, &["-c:a", "ac3", "-b:a", "192k", "-f", "mpegts"]].concat(),
+        &[(None, &pieces.picture), (None, &pieces.sound)],
+    );
+    let bytes = std::fs::read(whole).unwrap();
+    let (packets, _) = bytes.as_chunks::<PACKET>();
+    let start = packets
+        .iter()
+        .enumerate()
+        .filter(|(_, packet)| {
+            let pid = u16::from_be_bytes([packet[1] & 0x1F, packet[2]]);
+            packet[1] & 0x40 != 0 && pid == PICTURE_PID
+        })
+        .nth(17)
+        .unwrap()
+        .0;
+    let temp = TempDir::new("av-sync-middle").unwrap();
+    let cut = temp.join(name);
+    std::fs::write(&cut, packets[start + 1..].as_flattened()).unwrap();
+    compare(&cut, name, None);
+}
+
+/// Reads `input` through DiscCraft and checks that the beep starts with the white frame, frame `flash` when given.
+fn compare(input: &Path, name: &str, flash: Option<u64>) {
     let mut brightest = (0_u64, None);
     disccraft_transcode::for_each_frame(
-        &input,
+        input,
         disccraft_transcode::Standard::Ntsc,
         90,
         false,
@@ -192,14 +275,16 @@ fn check(name: &str, late: Late, encode: &[&str], flash: u64) {
     let white = brightest.1.expect("a white frame");
     let dir = TempDir::new("av-sync").unwrap();
     let wav = dir.join("sound.wav");
-    disccraft_transcode::transcode_audio(&input, &wav, None).unwrap();
+    disccraft_transcode::transcode_audio(input, &wav, None).unwrap();
     let beep = onset(&wav).expect("a beep") as f64 / 48_000.0;
     let seen = white as f64 * 1001.0 / 30_000.0;
     println!(
         "{name}: white frame {white} ({seen:.4} s), beep {beep:.4} s, {:+.1} ms",
         (beep - seen) * 1000.0
     );
-    assert_eq!(white, flash, "{name}: the white frame");
+    if let Some(flash) = flash {
+        assert_eq!(white, flash, "{name}: the white frame");
+    }
     assert!(
         (beep - seen).abs() <= 0.010,
         "{name}: the beep at {beep:.4} s, the white frame at {seen:.4} s"
@@ -234,4 +319,57 @@ oracle! {
     ts_picture_late: "picture-late.ts", Picture, ["-c:v", "libx264", "-crf", "18", "-bf", "3", "-g", "30", "-pix_fmt", "yuv420p", "-c:a", "mp2", "-b:a", "192k", "-f", "mpegts"], FLASH - 15;
     program_stream_sound_late: "sound-late.mpg", Sound, ["-c:v", "mpeg2video", "-b:v", "6M", "-bf", "2", "-g", "15", "-c:a", "mp2", "-b:a", "192k", "-f", "vob"], FLASH;
     program_stream_picture_late: "picture-late.mpg", Picture, ["-c:v", "mpeg2video", "-b:v", "6M", "-bf", "2", "-g", "15", "-c:a", "ac3", "-b:a", "192k", "-f", "vob"], FLASH;
+}
+
+/// The white frame, 30 of the whole, is 8 from the cut's first time: that of the first of the two B pictures before
+/// the I picture (frame 24 of the whole), which are left out and their time given to the I picture.
+const CUT_FLASH: u64 = 8;
+
+/// Open GOPs of 12 frames with two B pictures, H.264 and MPEG-2.
+const OPEN_H264: [&str; 8] = [
+    "-c:v",
+    "libx264",
+    "-crf",
+    "18",
+    "-pix_fmt",
+    "yuv420p",
+    "-x264-params",
+    "open-gop=1:bframes=2:b-adapt=0:keyint=12:min-keyint=12:scenecut=0",
+];
+const OPEN_MPEG2: [&str; 10] = [
+    "-c:v",
+    "mpeg2video",
+    "-b:v",
+    "6M",
+    "-bf",
+    "2",
+    "-g",
+    "12",
+    "-sc_threshold",
+    "1000000000",
+];
+
+#[test]
+fn ts_h264_cut_at_an_open_gop() {
+    check_cut("cut-open-gop.ts", &OPEN_H264, "mpegts", CUT_FLASH);
+}
+
+#[test]
+fn ts_mpeg2_cut_at_an_open_gop() {
+    check_cut("cut-open-gop-mpeg2.ts", &OPEN_MPEG2, "mpegts", CUT_FLASH);
+}
+
+#[test]
+fn program_stream_cut_at_an_open_gop() {
+    check_cut("cut-open-gop.mpg", &OPEN_MPEG2, "vob", CUT_FLASH);
+}
+
+#[test]
+fn ts_h264_from_the_middle_of_a_gop() {
+    check_middle("middle.ts", &OPEN_H264);
+}
+
+#[test]
+fn ts_mpeg2_from_the_middle_of_a_gop() {
+    check_middle("middle-mpeg2.ts", &OPEN_MPEG2);
 }

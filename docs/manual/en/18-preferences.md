@@ -120,10 +120,13 @@ which computer builds it).
   converts them), is decoded and encoded inside the card, without pictures coming back to
   the processor, also at another frame rate than the disc's (each frame shows the picture of its time), with black
   bars beside or above and below a picture of another shape, turned upright as its file says (as a phone's often
-  is), and as fields on a 1080i disc. An interlaced source goes inside the card too when the disc is interlaced at
-  its height and frame rate (1080i): its fields stay apart, scaled across only. 4K 10-bit HEVC to 1080p goes from 20
-  frames a second to about 400. Other video (an interlaced source onto a disc of another height or rate, for example)
-  goes the usual way.
+  is), and as fields on a 1080i disc. An interlaced source goes inside the card too: when the disc is interlaced at
+  its height and frame rate (1080i), its fields stay apart, scaled across only; on a disc of another height or rate, or
+  a progressive one (720p or 1080p), each field is made a whole picture on the card, exactly as the processor makes
+  it. A picture of another size than the disc's is scaled on the card with the processor's filter, that of **Use
+  Maximum Render Quality** (even when that is off for the clip). 4K 10-bit HEVC to 1080p goes from 20 frames a second
+  to about 300, 1080i (H.264 at 24 Mbit/s) to 720p from about 100 to about 600. Other video (MPEG-2, for example) goes
+  the usual way.
 - **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**. Balanced by default. Selectable only when the
   hardware encoder is used): How the hardware encoder weighs speed against picture quality. Measured on NVIDIA's
   encoder with a Blu-ray's 1080p (15 Mbit/s), Best Quality made 205 frames a second, Balanced 292 and Fastest 318,

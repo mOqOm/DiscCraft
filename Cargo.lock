@@ -1588,10 +1588,10 @@ dependencies = [
 [[package]]
 name = "craft-audio"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=b70bdba1ab8e5c493c73954c850e7c0bfbd46479#b70bdba1ab8e5c493c73954c850e7c0bfbd46479"
+source = "git+https://github.com/mOqOm/craft-libs?rev=addcadf6919eeb1c8ddd94843d45ec084467b15d#addcadf6919eeb1c8ddd94843d45ec084467b15d"
 dependencies = [
  "craft-media",
- "craft-xml 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=b70bdba1ab8e5c493c73954c850e7c0bfbd46479)",
+ "craft-xml 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=addcadf6919eeb1c8ddd94843d45ec084467b15d)",
  "log",
  "rayon",
  "serde",
@@ -2505,7 +2505,7 @@ dependencies = [
 [[package]]
 name = "craft-jpeg"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=b70bdba1ab8e5c493c73954c850e7c0bfbd46479#b70bdba1ab8e5c493c73954c850e7c0bfbd46479"
+source = "git+https://github.com/mOqOm/craft-libs?rev=addcadf6919eeb1c8ddd94843d45ec084467b15d#addcadf6919eeb1c8ddd94843d45ec084467b15d"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2609,7 +2609,7 @@ dependencies = [
 [[package]]
 name = "craft-media"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=b70bdba1ab8e5c493c73954c850e7c0bfbd46479#b70bdba1ab8e5c493c73954c850e7c0bfbd46479"
+source = "git+https://github.com/mOqOm/craft-libs?rev=addcadf6919eeb1c8ddd94843d45ec084467b15d#addcadf6919eeb1c8ddd94843d45ec084467b15d"
 dependencies = [
  "chrono",
  "serde",
@@ -3058,7 +3058,7 @@ dependencies = [
 [[package]]
 name = "craft-snappy"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=b70bdba1ab8e5c493c73954c850e7c0bfbd46479#b70bdba1ab8e5c493c73954c850e7c0bfbd46479"
+source = "git+https://github.com/mOqOm/craft-libs?rev=addcadf6919eeb1c8ddd94843d45ec084467b15d#addcadf6919eeb1c8ddd94843d45ec084467b15d"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3573,9 +3573,9 @@ dependencies = [
 [[package]]
 name = "craft-video"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=b70bdba1ab8e5c493c73954c850e7c0bfbd46479#b70bdba1ab8e5c493c73954c850e7c0bfbd46479"
+source = "git+https://github.com/mOqOm/craft-libs?rev=addcadf6919eeb1c8ddd94843d45ec084467b15d#addcadf6919eeb1c8ddd94843d45ec084467b15d"
 dependencies = [
- "craft-jpeg 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=b70bdba1ab8e5c493c73954c850e7c0bfbd46479)",
+ "craft-jpeg 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=addcadf6919eeb1c8ddd94843d45ec084467b15d)",
  "craft-media",
  "craft-snappy",
  "rav1e",
@@ -3714,7 +3714,7 @@ dependencies = [
 [[package]]
 name = "craft-xml"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=b70bdba1ab8e5c493c73954c850e7c0bfbd46479#b70bdba1ab8e5c493c73954c850e7c0bfbd46479"
+source = "git+https://github.com/mOqOm/craft-libs?rev=addcadf6919eeb1c8ddd94843d45ec084467b15d#addcadf6919eeb1c8ddd94843d45ec084467b15d"
 dependencies = [
  "quick-xml 0.41.0",
  "serde",
@@ -4226,6 +4226,7 @@ dependencies = [
  "craft-gpu-yuv",
  "disccraft-test-support",
  "disccraft-transcode",
+ "filmcraft-time 0.21.1",
  "pollster 0.4.0",
  "wgpu",
  "windows",

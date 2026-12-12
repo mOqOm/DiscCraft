@@ -75,7 +75,7 @@ pub(crate) fn open(
         return Ok(None);
     }
     let units = read_h264_index(&index)?;
-    let source = EsSource::new(name, reader.clone(), units, codec)?;
+    let source = EsSource::indexed(name, reader.clone(), units, codec)?;
     Ok(Some(Arc::new(source)))
 }
 
@@ -83,19 +83,35 @@ pub(crate) fn open(
 /// 6.2.2.1).
 const MPEG2_SEQUENCE_HEADER: [u8; 4] = [0, 0, 1, 0xb3];
 
-/// 90 kHz units a frame of MPEG-2 frame rate code `code` (ISO/IEC 13818-2 Table 6-4), 0 when it is not one.
-fn mpeg2_frame_step(code: u8) -> i64 {
-    match code {
-        1 => 3754,
-        2 => 3750,
-        3 => 3600,
-        4 => 3003,
-        5 => 3000,
-        6 => 1800,
-        7 => 1501,
-        8 => 1500,
-        _ => 0,
-    }
+/// Whether the file at `path` is an MPEG-2 (or MPEG-1) video elementary stream whose frames are no whole number of
+/// 90 kHz units long (23.976 and 59.94 a second: frame rate codes 1 and 7), by its sequence header (ISO/IEC 13818-2
+/// 6.2.2.1). Before M6.773 its pictures were counted a whole number of units apart, so what DiscCraft made of it
+/// showed them at the wrong times: the names of its cached transcodes say it (those of every other file stay as they
+/// were), and what it remembered of its length is asked again.
+#[must_use]
+pub fn is_mpeg2_of_broken_frames(path: &Path) -> bool {
+    let mut head = [0u8; 8];
+    std::fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
+        .is_ok()
+        && head.starts_with(&MPEG2_SEQUENCE_HEADER)
+        && matches!(head.last().map(|last| last & 0x0f), Some(1 | 7))
+}
+
+/// The frame rate of MPEG-2 frame rate code `code` (ISO/IEC 13818-2 Table 6-4), 25 frames a second when it is not one.
+fn mpeg2_rate(code: u8) -> (i64, i64) {
+    usize::from(code)
+        .checked_sub(1)
+        .and_then(|at| RATES.get(at).copied())
+        .unwrap_or((25, 1))
+}
+
+/// When frame `number` at `rate` starts (90 kHz, rounded): a film frame is 3753.75 units long and one of 59.94 a
+/// second 1501.5, so frames counted a whole number of units apart run away from their times (M6.773).
+pub(crate) fn frame_90k(number: i64, (num, den): (i64, i64)) -> i64 {
+    let ticks = i128::from(number) * 90_000 * i128::from(den);
+    let num = i128::from(num.max(1));
+    i64::try_from((ticks + num / 2).div_euclid(num)).unwrap_or(i64::MAX)
 }
 
 /// An MPEG-2 video elementary stream, its pictures listed by reading it a chunk at a time and shown one frame apart in
@@ -107,10 +123,11 @@ fn open_mpeg2(
 ) -> Result<Arc<dyn MediaSource>, TranscodeError> {
     let file = std::fs::File::open(path)
         .map_err(|error| TranscodeError::Decode(format!("{}: {error}", path.display())))?;
-    let stream = disccraft_psmux::es::parse_video_reader(std::io::BufReader::new(file), 0)
+    // M6.770: also one cut out of a longer recording, whose first GOP is an open one.
+    let stream = disccraft_psmux::es::parse_cut_video_reader(std::io::BufReader::new(file), 0)
         .map_err(|error| TranscodeError::Decode(format!("{name}: {error}")))?;
     let units = mpeg2_units(&stream)?;
-    let source = EsSource::new(name, reader.clone(), units, CodecId::Mpeg2Video)?;
+    let source = EsSource::indexed(name, reader.clone(), units, CodecId::Mpeg2Video)?;
     Ok(Arc::new(source))
 }
 
@@ -122,10 +139,7 @@ fn open_mpeg2(
 fn mpeg2_units(
     stream: &disccraft_psmux::es::VideoStream,
 ) -> Result<Vec<AccessUnit>, TranscodeError> {
-    let step = match mpeg2_frame_step(stream.sequence.frame_rate_code) {
-        0 => 3600,
-        step => step,
-    };
+    let rate = mpeg2_rate(stream.sequence.frame_rate_code);
     // Display order from the parser's times (which count repeated fields), then one frame apart.
     let mut order: Vec<(i64, usize)> = stream
         .pictures
@@ -137,7 +151,7 @@ fn mpeg2_units(
     let mut shown_at = vec![0_i64; stream.pictures.len()];
     for (rank, (_, at)) in order.iter().enumerate() {
         if let Some(slot) = shown_at.get_mut(*at) {
-            *slot = i64::try_from(rank).unwrap_or(i64::MAX).saturating_mul(step);
+            *slot = frame_90k(i64::try_from(rank).unwrap_or(i64::MAX), rate);
         }
     }
     let undecodable = undecodable_leading_pictures(&stream.pictures);
@@ -162,7 +176,7 @@ fn mpeg2_units(
                 len,
                 pts,
                 // Decode order is the stream's: a step a picture.
-                dts: i64::try_from(at).unwrap_or(i64::MAX).saturating_mul(step),
+                dts: frame_90k(i64::try_from(at).unwrap_or(i64::MAX), rate),
                 keyframe: picture.kind == disccraft_psmux::es::PictureType::I,
             })
         })
@@ -170,15 +184,18 @@ fn mpeg2_units(
 }
 
 /// For each picture (decode order), whether it is a B picture right after the first I picture of a GOP with
-/// broken_link set that is not closed: those before the next I or P picture.
+/// broken_link set that is not closed (M6.770: or of the stream's first GOP when it is not closed: the picture before
+/// it was never in the stream): those before the next I or P picture.
 fn undecodable_leading_pictures(pictures: &[disccraft_psmux::es::Picture]) -> Vec<bool> {
     use disccraft_psmux::es::PictureType;
     let mut leading = false;
     pictures
         .iter()
-        .map(|picture| match picture.kind {
+        .enumerate()
+        .map(|(at, picture)| match picture.kind {
             PictureType::I => {
-                leading = picture.gop_start && picture.broken_link && !picture.closed_gop;
+                leading =
+                    picture.gop_start && !picture.closed_gop && (picture.broken_link || at == 0);
                 false
             }
             PictureType::P => {
@@ -190,17 +207,71 @@ fn undecodable_leading_pictures(pictures: &[disccraft_psmux::es::Picture]) -> Ve
         .collect()
 }
 
-/// An elementary stream and its index.
-struct EsSource {
-    info: MediaInfo,
+/// Where a stream's coded pictures are read from (M6.774), by their numbers in decode order.
+pub(crate) trait Units: Send + Sync {
+    /// The bytes of `unit`.
+    fn read(&self, unit: usize) -> std::io::Result<Vec<u8>>;
+    /// Whether pictures can be decoded from `unit` on.
+    fn starts_at(&self, unit: usize) -> bool;
+}
+
+/// The access units of an elementary stream's index.
+struct Indexed {
     reader: SharedReader,
-    codec: CodecId,
-    /// The access units in decode order.
     units: Vec<AccessUnit>,
+}
+
+impl Units for Indexed {
+    fn read(&self, unit: usize) -> std::io::Result<Vec<u8>> {
+        let unit = self
+            .units
+            .get(unit)
+            .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        read_range(&*self.reader, unit.offset, unit.len as usize)
+    }
+
+    fn starts_at(&self, unit: usize) -> bool {
+        self.units.get(unit).is_some_and(|unit| unit.keyframe)
+    }
+}
+
+/// A coded video stream, as [`EsSource`] takes it (M6.774).
+pub(crate) struct Coded {
+    pub(crate) codec: CodecId,
+    /// What the stream is in, as its media info says it.
+    pub(crate) container: &'static str,
+    /// The file's bytes.
+    pub(crate) length: u64,
+    pub(crate) units: Box<dyn Units>,
+    /// When each unit's picture is shown (90 kHz), in decode order.
+    pub(crate) times: Vec<i64>,
+    /// The pictures in presentation order: each one's time (90 kHz) and its unit.
+    pub(crate) shown: Vec<(i64, usize)>,
+    /// The first unit pictures can be decoded from on.
+    pub(crate) first: usize,
+    /// Whether a picture that does not decode is passed over (a recording with damage in it), not an error.
+    pub(crate) skips_damage: bool,
+}
+
+/// The most pictures in a row that are passed over for damage.
+const MOST_DAMAGED: usize = 600;
+
+/// A coded video stream as a media source: its pictures decoded with craft-video's track decoder.
+pub(crate) struct EsSource {
+    info: MediaInfo,
+    codec: CodecId,
+    units: Box<dyn Units>,
+    /// When each unit's picture is shown (90 kHz), in decode order.
+    times: Vec<i64>,
     /// The pictures in presentation order: each one's time (90 kHz) and its unit.
     shown: Vec<(i64, usize)>,
-    /// The units a picture can be decoded from on, in decode order.
-    keys: Vec<usize>,
+    /// The first unit pictures can be decoded from on.
+    first: usize,
+    /// Whether a picture that does not decode is passed over.
+    skips_damage: bool,
+    /// The frame rate, when the pictures are shown one frame apart from the first to the last (M6.773): the picture at
+    /// a time is then counted, as the times are rounded to 90 kHz units.
+    even: Option<FrameRate>,
     /// Where the decoder is.
     state: Mutex<Option<Decoding>>,
 }
@@ -218,7 +289,8 @@ struct Decoding {
     last: Option<(i64, Arc<VideoFrame>)>,
 }
 
-/// The common frame rates, as the disc's pictures are timed (90 kHz units a frame from `num / den`).
+/// The common frame rates, as the disc's pictures are timed (90 kHz units a frame from `num / den`), in the order of
+/// MPEG-2's frame rate codes.
 const RATES: [(i64, i64); 8] = [
     (24_000, 1001),
     (24, 1),
@@ -239,8 +311,20 @@ fn rate_of(step: i64) -> FrameRate {
     FrameRate { num, den }
 }
 
+/// Whether the pictures `shown` (their times, 90 kHz, in order) are one frame of `rate` apart all through, give or take
+/// how their times are rounded.
+fn is_even(shown: &[(i64, usize)], rate: FrameRate) -> bool {
+    let first = shown.first().map_or(0, |(pts, _)| *pts);
+    (0_i64..).zip(shown).all(|(number, (pts, _))| {
+        pts.saturating_sub(first)
+            .abs_diff(frame_90k(number, (rate.num, rate.den)))
+            <= 1
+    })
+}
+
 impl EsSource {
-    fn new(
+    /// An elementary stream `reader` holds, with its index.
+    fn indexed(
         name: &str,
         reader: SharedReader,
         units: Vec<AccessUnit>,
@@ -269,16 +353,40 @@ impl EsSource {
             .map(|(at, unit)| (unit.pts, at))
             .collect();
         shown.sort_unstable();
-        let keys: Vec<usize> = units
-            .iter()
-            .enumerate()
-            .filter_map(|(at, unit)| unit.keyframe.then_some(at))
-            .collect();
-        if keys.is_empty() {
+        let Some(first) = units.iter().position(|unit| unit.keyframe) else {
             return Err(TranscodeError::Decode(format!(
                 "{name}: the stream has no key pictures"
             )));
-        }
+        };
+        let times = units.iter().map(|unit| unit.pts).collect();
+        Self::new(
+            name,
+            Coded {
+                codec,
+                container: "elementary stream",
+                length,
+                units: Box::new(Indexed { reader, units }),
+                times,
+                shown,
+                first,
+                skips_damage: false,
+            },
+        )
+    }
+
+    /// The stream `coded`, whose first picture is decoded for its size and colours.
+    pub(crate) fn new(name: &str, coded: Coded) -> Result<Self, TranscodeError> {
+        let probe = first_picture(&coded)?;
+        let Coded {
+            codec,
+            container,
+            length,
+            units,
+            times,
+            shown,
+            first: first_unit,
+            skips_damage,
+        } = coded;
         // The most common distance between two pictures is one frame.
         let mut steps: Vec<i64> = shown
             .windows(2)
@@ -293,11 +401,15 @@ impl EsSource {
         let first = shown.first().map_or(0, |(pts, _)| *pts);
         let last = shown.last().map_or(0, |(pts, _)| *pts);
         let span = last.saturating_sub(first).saturating_add(step);
-        let probe = Self::first_picture(&reader, &units, &keys, codec)?;
+        let even = is_even(&shown, rate).then_some(rate);
+        let duration = match even {
+            Some(rate) => rate.tick_of(i64::try_from(shown.len()).unwrap_or(i64::MAX)),
+            None => Tick(span.saturating_mul(TICKS_PER_90K)),
+        };
         let info = MediaInfo {
             name: name.to_owned(),
             kind: MediaKind::Movie,
-            duration: Tick(span.saturating_mul(TICKS_PER_90K)),
+            duration,
             video: Some(VideoStreamInfo {
                 width: probe.width(),
                 height: probe.height(),
@@ -320,79 +432,50 @@ impl EsSource {
                 color_assumed: None,
             }),
             audio_streams: Vec::new(),
-            container: "elementary stream".to_owned(),
+            container: container.to_owned(),
             start_timecode: None,
             file_size: Some(length),
         };
         Ok(Self {
             info,
-            reader,
             codec,
             units,
+            times,
             shown,
-            keys,
+            first: first_unit,
+            skips_damage,
+            even,
             state: Mutex::new(None),
         })
-    }
-
-    /// The first picture of the stream (its size and colours).
-    fn first_picture(
-        reader: &SharedReader,
-        units: &[AccessUnit],
-        keys: &[usize],
-        codec: CodecId,
-    ) -> Result<Decoded, TranscodeError> {
-        let decode = |error: craft_video::VideoError| TranscodeError::Decode(error.to_string());
-        let mut decoder = TrackDecoder::new(&CodecParams::new(codec)).map_err(decode)?;
-        let from = keys.first().copied().unwrap_or(0);
-        for unit in units.iter().skip(from) {
-            let data = read_unit(reader, unit)
-                .map_err(|error| TranscodeError::Decode(error.to_string()))?;
-            if let Some(frame) = decoder
-                .decode(&data, unit.pts)
-                .map_err(decode)?
-                .into_iter()
-                .next()
-            {
-                return Ok(frame);
-            }
-        }
-        decoder
-            .flush()
-            .map_err(decode)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| TranscodeError::Decode("the stream gave no picture".to_owned()))
     }
 
     /// The time (90 kHz) of the picture showing at media time `time`, and its unit.
     fn showing(&self, time: Tick) -> (i64, usize) {
         let first = self.shown.first().map_or(0, |(pts, _)| *pts);
-        let at = first.saturating_add(time.0 / TICKS_PER_90K);
-        let index = self
-            .shown
-            .partition_point(|(pts, _)| *pts <= at)
-            .saturating_sub(1);
+        let index = match self.even {
+            Some(rate) => usize::try_from(rate.frame_at(time))
+                .unwrap_or(0)
+                .min(self.shown.len().saturating_sub(1)),
+            None => {
+                let at = first.saturating_add(time.0 / TICKS_PER_90K);
+                self.shown
+                    .partition_point(|(pts, _)| *pts <= at)
+                    .saturating_sub(1)
+            }
+        };
         self.shown.get(index).copied().unwrap_or((first, 0))
     }
 
     /// The key unit to decode from for the picture at `pts` in unit `unit`: the last key unit before it in decode
     /// order that is not shown after it (a picture shown before its key unit needs the one before).
     fn key_for(&self, pts: i64, unit: usize) -> usize {
-        let mut index = self
-            .keys
-            .partition_point(|key| *key <= unit)
-            .saturating_sub(1);
-        while index > 0
-            && self
-                .keys
-                .get(index)
-                .and_then(|key| self.units.get(*key))
-                .is_some_and(|key| key.pts > pts)
-        {
-            index -= 1;
-        }
-        self.keys.get(index).copied().unwrap_or(0)
+        (self.first..=unit)
+            .rev()
+            .find(|unit| {
+                self.times.get(*unit).is_some_and(|time| *time <= pts)
+                    && self.units.starts_at(*unit)
+            })
+            .unwrap_or(self.first)
     }
 
     /// A decoder at key unit `key`.
@@ -409,9 +492,32 @@ impl EsSource {
     }
 }
 
-/// Reads one access unit.
-fn read_unit(reader: &SharedReader, unit: &AccessUnit) -> std::io::Result<Vec<u8>> {
-    read_range(&**reader, unit.offset, unit.len as usize)
+/// The first picture of a stream (its size and colours).
+fn first_picture(coded: &Coded) -> Result<Decoded, TranscodeError> {
+    let decode = |error: craft_video::VideoError| TranscodeError::Decode(error.to_string());
+    let mut decoder = TrackDecoder::new(&CodecParams::new(coded.codec)).map_err(decode)?;
+    let mut damaged = 0usize;
+    for (unit, time) in coded.times.iter().enumerate().skip(coded.first) {
+        let data = coded
+            .units
+            .read(unit)
+            .map_err(|error| TranscodeError::Decode(error.to_string()))?;
+        match decoder.decode(&data, *time) {
+            Ok(frames) => {
+                if let Some(frame) = frames.into_iter().next() {
+                    return Ok(frame);
+                }
+            }
+            Err(_) if coded.skips_damage && damaged < MOST_DAMAGED => damaged += 1,
+            Err(error) => return Err(decode(error)),
+        }
+    }
+    decoder
+        .flush()
+        .map_err(decode)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| TranscodeError::Decode("the stream gave no picture".to_owned()))
 }
 
 /// A picture's pixel aspect ratio (square when the stream does not say).
@@ -549,6 +655,7 @@ impl MediaSource for EsSource {
         let Some(decoding) = state.as_mut() else {
             return Err(MediaError::NoStream("video"));
         };
+        let mut damaged = 0usize;
         loop {
             // Pictures before the one asked for are passed by.
             while decoding
@@ -565,12 +672,20 @@ impl MediaSource for EsSource {
                 decoding.last = Some((pts, frame.clone()));
                 return Ok(frame);
             }
-            let decoded = match self.units.get(decoding.next) {
-                Some(unit) => {
-                    let data = read_unit(&self.reader, unit)
+            let decoded = match self.times.get(decoding.next) {
+                Some(time) => {
+                    let data = self
+                        .units
+                        .read(decoding.next)
                         .map_err(|error| MediaError::Io(error.to_string()))?;
                     decoding.next += 1;
-                    decoding.decoder.decode(&data, unit.pts)
+                    match decoding.decoder.decode(&data, *time) {
+                        Err(_) if self.skips_damage && damaged < MOST_DAMAGED => {
+                            damaged += 1;
+                            continue;
+                        }
+                        decoded => decoded,
+                    }
                 }
                 None if !decoding.flushed => {
                     decoding.flushed = true;
@@ -623,7 +738,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("disccraft-m2v-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cases: [(&str, &str, &[&str]); 3] = [
+        let cases: [(&str, &str, &[&str]); 5] = [
             (
                 "pal.m2v",
                 "testsrc2=size=720x576:rate=25:duration=3",
@@ -657,6 +772,17 @@ mod tests {
                     "2",
                 ],
             ),
+            // Rates whose frames are no whole number of 90 kHz units long.
+            (
+                "film.m2v",
+                "testsrc2=size=720x480:rate=24000/1001:duration=3",
+                &["-g", "12", "-bf", "2"],
+            ),
+            (
+                "hd60.m2v",
+                "testsrc2=size=1280x720:rate=60000/1001:duration=2",
+                &["-g", "15", "-bf", "2"],
+            ),
         ];
         for (name, source, extra) in cases {
             let path = dir.join(name);
@@ -680,6 +806,11 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success(), "{name}");
+            assert_eq!(
+                super::is_mpeg2_of_broken_frames(&path),
+                matches!(name, "film.m2v" | "hd60.m2v"),
+                "{name}"
+            );
             let reader: SharedReader =
                 Arc::new(filmcraft_media::reader::FileReader::open(&path).unwrap());
             let whole =
@@ -719,28 +850,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// M6.707: the B pictures right after the first I picture of an open GOP with broken_link set are left off the
-    /// timeline (they cannot be decoded); those of an open GOP without it, of a closed GOP, and after a P picture stay.
-    #[test]
-    fn leading_b_pictures_after_a_broken_link_are_left_out() {
-        use disccraft_psmux::es::{Picture, PictureType, SequenceInfo, VideoStream};
-        // (kind, GOP start, closed, broken link, display rank)
-        let list: [(PictureType, bool, bool, bool, i64); 12] = [
-            (PictureType::I, true, true, false, 0),
-            (PictureType::P, false, false, false, 3),
-            (PictureType::B, false, false, false, 1),
-            (PictureType::B, false, false, false, 2),
-            // An open GOP after an edit: its two leading B pictures cannot be decoded.
-            (PictureType::I, true, false, true, 6),
-            (PictureType::B, false, false, false, 4),
-            (PictureType::B, false, false, false, 5),
-            (PictureType::P, false, false, false, 9),
-            (PictureType::B, false, false, false, 7),
-            (PictureType::B, false, false, false, 8),
-            // An open GOP without it: its leading B picture stays.
-            (PictureType::I, true, false, false, 11),
-            (PictureType::B, false, false, false, 10),
-        ];
+    /// An MPEG-2 stream of the pictures (kind, GOP start, closed, broken link, display rank), 25 frames a second,
+    /// 100 bytes each.
+    fn mpeg2_stream(
+        list: &[(disccraft_psmux::es::PictureType, bool, bool, bool, i64)],
+    ) -> disccraft_psmux::es::VideoStream {
+        use disccraft_psmux::es::{Picture, SequenceInfo, VideoStream};
         let pictures = list
             .iter()
             .enumerate()
@@ -763,7 +878,7 @@ mod tests {
                 },
             )
             .collect();
-        let stream = VideoStream {
+        VideoStream {
             sequence: SequenceInfo {
                 width: 720,
                 height: 576,
@@ -776,13 +891,57 @@ mod tests {
             },
             pictures,
             has_sequence_end: false,
-        };
+        }
+    }
+
+    /// M6.707: the B pictures right after the first I picture of an open GOP with broken_link set are left off the
+    /// timeline (they cannot be decoded); those of an open GOP without it, of a closed GOP, and after a P picture stay.
+    #[test]
+    fn leading_b_pictures_after_a_broken_link_are_left_out() {
+        use disccraft_psmux::es::PictureType;
+        let stream = mpeg2_stream(&[
+            (PictureType::I, true, true, false, 0),
+            (PictureType::P, false, false, false, 3),
+            (PictureType::B, false, false, false, 1),
+            (PictureType::B, false, false, false, 2),
+            // An open GOP after an edit: its two leading B pictures cannot be decoded.
+            (PictureType::I, true, false, true, 6),
+            (PictureType::B, false, false, false, 4),
+            (PictureType::B, false, false, false, 5),
+            (PictureType::P, false, false, false, 9),
+            (PictureType::B, false, false, false, 7),
+            (PictureType::B, false, false, false, 8),
+            // An open GOP without it: its leading B picture stays.
+            (PictureType::I, true, false, false, 11),
+            (PictureType::B, false, false, false, 10),
+        ]);
         let units = mpeg2_units(&stream).unwrap();
         let offsets: Vec<u64> = units.iter().map(|unit| unit.offset).collect();
         assert_eq!(offsets, [0, 100, 200, 300, 400, 700, 800, 900, 1000, 1100]);
         // The others keep their times (25 fps: 3,600 a frame).
         let times: Vec<i64> = units.iter().map(|unit| unit.pts / 3600).collect();
         assert_eq!(times, [0, 3, 1, 2, 6, 9, 7, 8, 11, 10]);
+    }
+
+    /// M6.770: those of the stream's first GOP when it is an open one (the stream was cut there): the picture they
+    /// refer to is not in it.
+    #[test]
+    fn leading_b_pictures_of_a_cut_stream_are_left_out() {
+        use disccraft_psmux::es::PictureType;
+        let stream = mpeg2_stream(&[
+            (PictureType::I, true, false, false, 2),
+            (PictureType::B, false, false, false, 0),
+            (PictureType::B, false, false, false, 1),
+            (PictureType::P, false, false, false, 5),
+            (PictureType::B, false, false, false, 3),
+            (PictureType::B, false, false, false, 4),
+            (PictureType::I, true, false, false, 8),
+            (PictureType::B, false, false, false, 6),
+            (PictureType::B, false, false, false, 7),
+        ]);
+        let units = mpeg2_units(&stream).unwrap();
+        let offsets: Vec<u64> = units.iter().map(|unit| unit.offset).collect();
+        assert_eq!(offsets, [0, 300, 400, 500, 600, 700, 800]);
     }
 
     #[test]
@@ -797,6 +956,37 @@ mod tests {
         assert_eq!(codec_of(&[0, 0, 1, 0xb3, 0x2d]), None);
         assert_eq!(codec_of(&[0x47, 0x40, 0x00, 0x10]), None);
         assert_eq!(codec_of(&[]), None);
+    }
+
+    /// M6.773: a frame of film is 3753.75 units of 90 kHz long, one of 59.94 a second 1501.5: the times of an hour of
+    /// them stay within half a unit, and count as one frame apart; a picture left out, or times of whole numbers of
+    /// units a frame, do not.
+    #[test]
+    fn frames_of_broken_length_keep_their_times_over_an_hour() {
+        use super::{RATES, frame_90k, is_even, mpeg2_rate};
+        use filmcraft_time::FrameRate;
+        assert_eq!(mpeg2_rate(1), (24_000, 1001));
+        assert_eq!(mpeg2_rate(7), (60_000, 1001));
+        assert_eq!(mpeg2_rate(0), (25, 1));
+        assert_eq!(mpeg2_rate(9), (25, 1));
+        assert_eq!(frame_90k(4, (24_000, 1001)), 15_015);
+        assert_eq!(frame_90k(215_784, (60_000, 1001)), 323_999_676);
+        for (num, den) in RATES {
+            let rate = FrameRate { num, den };
+            let frames = 3600 * num / den;
+            let mut shown: Vec<(i64, usize)> = (0..frames)
+                .map(|number| (900 + frame_90k(number, (num, den)), 0))
+                .collect();
+            assert!(is_even(&shown, rate), "{num}/{den}");
+            let _ = shown.remove(1000);
+            assert!(!is_even(&shown, rate), "{num}/{den}: one left out");
+        }
+        let whole: Vec<(i64, usize)> = (0..1000).map(|number| (number * 1501, 0)).collect();
+        let rate = FrameRate {
+            num: 60_000,
+            den: 1001,
+        };
+        assert!(!is_even(&whole, rate));
     }
 
     #[test]

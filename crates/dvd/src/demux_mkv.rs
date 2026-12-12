@@ -12,8 +12,9 @@ use disccraft_transcode::hd::AccessUnit;
 
 use crate::DvdError;
 use crate::demux::{BdVideoFormat, sps_fits};
+use crate::h264_cut::Part;
 use crate::prepare::{audio_cache_key, part_number};
-use disccraft_transcode::h264_sps;
+use disccraft_transcode::{h264_sps, h264_start};
 
 /// The most parameter-set bytes taken from a track's configuration record.
 const MAX_PARAMETER_SETS: usize = 64 * 1024;
@@ -97,6 +98,26 @@ fn starts_picture(nal: &[u8]) -> bool {
     matches!(nal_type(nal), 1 | 5) && nal.get(1).is_some_and(|byte| byte & 0x80 != 0)
 }
 
+/// M6.781: whether decoding can start at a sample a file calls a key frame: its first slice is of an IDR picture or an I
+/// slice (`slice_type` 2 or 7 after a `first_mb_in_slice` of 0, table 7-6), or it has a recovery point. An MP4 without a
+/// table of them calls every sample one, and each would get the parameter sets of the track, which are not always its
+/// own (a camcorder's change with each group of pictures).
+fn is_key(sample: &[u8], config: &Config) -> bool {
+    nals(sample, config.length_size).is_some_and(|nals| {
+        nals.iter()
+            .find(|nal| matches!(nal_type(nal), 1 | 5))
+            .is_some_and(|nal| {
+                nal_type(nal) == 5
+                    || nal
+                        .get(1)
+                        .is_some_and(|byte| byte & 0xF0 == 0xB0 || *byte == 0x88)
+            })
+            || nals
+                .iter()
+                .any(|nal| crate::demux_mp4::has_recovery_point(nal))
+    })
+}
+
 /// One Matroska sample as Annex B: every picture in it (a frame, or the two fields of one) led by an access unit
 /// delimiter, and a key frame without parameter sets of its own given the track's.
 fn annex_b(sample: &[u8], config: &Config, keyframe: bool) -> Option<Vec<u8>> {
@@ -166,7 +187,7 @@ fn frame_of_ns(time_ns: i64, rate: (u32, u32)) -> Option<i64> {
 }
 
 /// The 90 kHz time of a frame number at `rate`, rounded down.
-fn frame_to_90k(frame: i64, rate: (u32, u32)) -> Option<i64> {
+pub(crate) fn frame_to_90k(frame: i64, rate: (u32, u32)) -> Option<i64> {
     if rate.0 == 0 {
         return None;
     }
@@ -177,20 +198,18 @@ fn frame_to_90k(frame: i64, rate: (u32, u32)) -> Option<i64> {
     i64::try_from(value).ok()
 }
 
-/// The presentation and decode times (90 kHz, the first shown picture at 0) of pictures given in decode order by
-/// their frame numbers. Each is decoded when the picture that many places into the display order is shown, less
+/// The presentation and decode times (90 kHz, the first shown picture at frame `late`) of pictures given in decode order
+/// by their frame numbers. Each is decoded when the picture that many places into the display order is shown, less
 /// the delay the stream's reordering needs, so decode times rise evenly and never pass a picture's own time.
-/// `None` when two pictures share a frame, or the first is not the first shown.
-pub(crate) fn times(frames: &[i64], rate: (u32, u32)) -> Option<Vec<(i64, i64)>> {
+/// `None` when two pictures share a frame. The first is not always the first shown (M6.778): an AVCHD camcorder's IDR
+/// picture has two B pictures before it.
+pub(crate) fn times(frames: &[i64], late: i64, rate: (u32, u32)) -> Option<Vec<(i64, i64)>> {
     let mut shown = frames.to_vec();
     shown.sort_unstable();
     if shown.array_windows().any(|[a, b]| a >= b) {
         return None;
     }
-    let origin = *shown.first()?;
-    if *frames.first()? != origin {
-        return None;
-    }
+    let origin = shown.first()?.checked_sub(late)?;
     let delay = shown
         .iter()
         .zip(frames)
@@ -214,6 +233,7 @@ struct Fit {
     track: usize,
     config: Config,
     bytes: u64,
+    late: i64,
 }
 
 /// Opens `path` (its header only: no index is built) and checks its first video track against `format`.
@@ -240,8 +260,9 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
     if !sps_fits(config.sps.as_ref()?, format) {
         return None;
     }
+    let late = frames_late(path, format)?;
     // The frame rate, from the track's frame duration (M6.737: 24 is not 23.976).
-    if !duration_is_rate(info.default_duration_ns?, format.rate) {
+    if !duration_is_rate(info.default_duration_ns?, format.rate) && !has_fields_of(path, format) {
         return None;
     }
     // No faster than a Blu-ray's video on average, the whole file counted as video.
@@ -254,7 +275,33 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
         track,
         config,
         bytes,
+        late,
     })
+}
+
+/// M6.778: whether the H.264 of the MP4, QuickTime or Matroska file `path` has frames in two samples, a field in each, at
+/// the frame rate of `format`: the file's own rate (a field's, or one between the two when only some frames are so) does
+/// not say it. Which samples they are is seen when they are read.
+pub(crate) fn has_fields_of(path: &Path, format: BdVideoFormat) -> bool {
+    disccraft_transcode::codes_fields_apart(path)
+        && disccraft_transcode::probe_video(path)
+            .is_ok_and(|probe| crate::demux::same_rate(probe.fps, format.rate))
+}
+
+/// M6.779: how many frames of `format` after the file's start the first picture of the MP4, QuickTime or Matroska file
+/// `path` is shown; 0 within a frame or 45 ms of it (the sound is not noticed to be early up to there, Rec. ITU-R
+/// BT.1359-1). `None` when it cannot go on a disc as it is: the file starts in the middle of its pictures, or so long
+/// before them that the first one cannot be held up to there (M6.781).
+pub(crate) fn frames_late(path: &Path, format: BdVideoFormat) -> Option<i64> {
+    let (num, den) = format.rate;
+    let rate = f64::from(num) / f64::from(den.max(1));
+    let seconds = disccraft_transcode::first_picture_seconds(path).unwrap_or(0.0);
+    if seconds.abs() <= rate.recip().max(0.045) {
+        return Some(0);
+    }
+    let frames = (seconds * rate).round();
+    let longest = f64::from(crate::h264_open::longest_hold(format.rate));
+    (frames > 0.0 && frames <= longest).then_some(frames as i64)
 }
 
 /// Whether a track's frame duration `duration_ns` is a frame of `rate` (a fraction), within
@@ -305,6 +352,10 @@ impl Pictures for Fit {
         self.bytes
     }
 
+    fn late(&self) -> i64 {
+        self.late
+    }
+
     fn next(&mut self) -> Result<Option<Picture>, String> {
         loop {
             let Some(packet) = self.demuxer.next_packet().map_err(|err| err.to_string())? else {
@@ -333,7 +384,7 @@ pub(crate) fn demux_h264(
     demux_pictures(path, cache_dir, format, &mut open, progress)
 }
 
-/// One coded picture (a frame, or both fields of one) as a container holds it: length-prefixed NAL units.
+/// One coded picture (a frame, both fields of one, or one field) as a container holds it: length-prefixed NAL units.
 pub(crate) struct Picture {
     pub data: Vec<u8>,
     /// Where a player can start.
@@ -349,6 +400,8 @@ pub(crate) trait Pictures {
     fn config(&self) -> &Config;
     /// The file's size.
     fn bytes(&self) -> u64;
+    /// [`frames_late`].
+    fn late(&self) -> i64;
     /// The next picture; an error when the file cannot be read.
     fn next(&mut self) -> Result<Option<Picture>, String>;
 }
@@ -361,16 +414,42 @@ pub struct H264Samples {
     path: PathBuf,
     length_size: usize,
     parameter_sets: Vec<u8>,
-    /// Each picture's place in the file: offset and length.
-    samples: Vec<(u64, u32)>,
+    /// Where each picture is in the file.
+    samples: Vec<Place>,
     /// The access units they become: offsets in the Annex B stream, lengths, times (90 kHz from 0), key frames.
     units: Vec<AccessUnit>,
+    /// M6.781: the pictures made anew for the stream's start ([`crate::h264_open`]), and how those counted from it
+    /// change.
+    made: Vec<Vec<u8>>,
+    shift: Option<h264_start::Shift>,
+}
+
+/// Where a picture is in its file: the offset and length of its sample, and of the next one when each holds one of its
+/// fields (M6.778; a length of 0: there is none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    first: (u64, u32),
+    second: (u64, u32),
+    /// M6.781: whether its headers are counted from the stream's new start.
+    counted: bool,
+}
+
+impl Place {
+    /// Picture `number` of [`H264Samples::made`]: no sample (a length of 0).
+    fn made(number: usize) -> Self {
+        Self {
+            first: (number as u64, 0),
+            second: (0, 0),
+            counted: false,
+        }
+    }
 }
 
 /// What the index of a file's pictures starts with (its version in the last byte).
-const SAMPLES_MAGIC: &[u8; 8] = b"DCH264S\x01";
-/// Bytes of one picture in the index: where it is (8 + 4), its unit's length (4), times (8 + 8), key frame (1).
-const SAMPLE_ENTRY: usize = 33;
+const SAMPLES_MAGIC: &[u8; 8] = b"DCH264S\x03";
+/// Bytes of one picture in the index: where it is (8 + 4, twice), its unit's length (4), times (8 + 8), key frame (1),
+/// counted from the new start (1).
+const SAMPLE_ENTRY: usize = 46;
 
 impl H264Samples {
     /// The file the pictures are in.
@@ -385,19 +464,44 @@ impl H264Samples {
         &self.units
     }
 
-    /// The pictures `indices` alone, as the access units `units` (the same pictures, timed anew): a trimmed clip.
-    #[must_use]
-    pub(crate) fn keep(&self, indices: &[usize], units: Vec<AccessUnit>) -> Self {
+    /// The pictures of `part` alone: a trimmed clip.
+    pub(crate) fn keep(&self, part: Part) -> Self {
+        let mut samples: Vec<Place> = part
+            .indices
+            .iter()
+            .filter_map(|index| self.samples.get(*index).copied())
+            .collect();
+        let mut made = self.made.clone();
+        for (at, bytes) in part.made {
+            if let Some(place) = samples.get_mut(at) {
+                *place = Place::made(made.len());
+                made.push(bytes);
+            }
+        }
+        let shift = match part.counted {
+            Some((counted, shift)) => {
+                for (at, place) in samples.iter_mut().enumerate() {
+                    place.counted = place.first.1 > 0 && counted.contains(&at);
+                }
+                Some(shift)
+            }
+            None => self.shift.clone(),
+        };
         Self {
             path: self.path.clone(),
             length_size: self.length_size,
             parameter_sets: self.parameter_sets.clone(),
-            samples: indices
-                .iter()
-                .filter_map(|index| self.samples.get(*index).copied())
-                .collect(),
-            units,
+            samples,
+            units: part.units,
+            made,
+            shift,
         }
+    }
+
+    /// How the headers of picture `unit` are counted: nothing when they are its own; `None` when it was made anew.
+    pub(crate) fn counted(&self, unit: usize) -> Option<Option<&h264_start::Shift>> {
+        let place = self.samples.get(unit)?;
+        (place.first.1 > 0).then(|| self.shift.as_ref().filter(|_| place.counted))
     }
 
     /// Access unit `unit`, read from `file` (the opened [`Self::path`]).
@@ -408,27 +512,59 @@ impl H264Samples {
     pub fn read(&self, file: &mut fs::File, unit: usize) -> std::io::Result<Vec<u8>> {
         use std::io::{Read, Seek, SeekFrom};
         let changed = || std::io::Error::other(format!("{} has changed", self.path.display()));
-        let (Some(&(offset, len)), Some(wanted)) = (self.samples.get(unit), self.units.get(unit))
-        else {
+        let (Some(place), Some(wanted)) = (self.samples.get(unit), self.units.get(unit)) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("no unit {unit}"),
             ));
         };
-        file.seek(SeekFrom::Start(offset))?;
-        let mut sample = vec![0u8; len as usize];
-        file.read_exact(&mut sample)?;
+        if place.first.1 == 0 {
+            return usize::try_from(place.first.0)
+                .ok()
+                .and_then(|number| self.made.get(number).cloned())
+                .ok_or_else(changed);
+        }
         let config = Config {
             length_size: self.length_size,
             parameter_sets: Vec::new(),
             sps: None,
         };
-        let bytes = annex_b_with(&sample, &config, &self.parameter_sets, wanted.keyframe)
-            .ok_or_else(changed)?;
+        let mut read = |(offset, len): (u64, u32), keyframe| {
+            file.seek(SeekFrom::Start(offset))?;
+            let mut sample = vec![0u8; len as usize];
+            file.read_exact(&mut sample)?;
+            annex_b_with(&sample, &config, &self.parameter_sets, keyframe).ok_or_else(changed)
+        };
+        let mut bytes = read(place.first, wanted.keyframe)?;
+        if place.second.1 > 0 {
+            bytes.extend(read(place.second, false)?);
+        }
+        if place.counted {
+            bytes = self
+                .shift
+                .as_ref()
+                .and_then(|shift| crate::h264_open::counted(shift, &bytes))
+                .ok_or_else(changed)?;
+        }
         if bytes.len() != wanted.len as usize {
             return Err(changed());
         }
         Ok(bytes)
+    }
+
+    /// M6.778: marks the I pictures that open the GOPs of a camcorder's or a broadcast's stream as the key pictures
+    /// they are (as a transport stream's are): the file calls IDR pictures so only. Their parameter sets are with them,
+    /// so the units stay as they were measured.
+    fn mark_open_gops(&mut self, progress: &mut dyn FnMut(f32)) {
+        let Ok(file) = fs::File::open(&self.path) else {
+            return;
+        };
+        let file = std::cell::RefCell::new(file);
+        let mut units = self.units.clone();
+        crate::demux::mark_open_gops(&mut units, progress, &|unit| {
+            self.read(&mut *file.try_borrow_mut().ok()?, unit).ok()
+        });
+        self.units = units;
     }
 
     /// Writes the index, as [`Self::load`] reads it.
@@ -438,14 +574,22 @@ impl H264Samples {
         writer.write_all(&[self.length_size as u8])?;
         writer.write_all(&(self.parameter_sets.len() as u32).to_le_bytes())?;
         writer.write_all(&self.parameter_sets)?;
+        let shift = self.shift.as_ref().map(h264_start::Shift::to_bytes);
+        writer.write_all(&(self.made.len() as u32).to_le_bytes())?;
+        for bytes in self.made.iter().chain([&shift.unwrap_or_default()]) {
+            writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
+            writer.write_all(bytes)?;
+        }
         writer.write_all(&(self.samples.len() as u64).to_le_bytes())?;
-        for (&(offset, len), unit) in self.samples.iter().zip(&self.units) {
-            writer.write_all(&offset.to_le_bytes())?;
-            writer.write_all(&len.to_le_bytes())?;
+        for (place, unit) in self.samples.iter().zip(&self.units) {
+            for (offset, len) in [place.first, place.second] {
+                writer.write_all(&offset.to_le_bytes())?;
+                writer.write_all(&len.to_le_bytes())?;
+            }
             writer.write_all(&unit.len.to_le_bytes())?;
             writer.write_all(&unit.pts.to_le_bytes())?;
             writer.write_all(&unit.dts.to_le_bytes())?;
-            writer.write_all(&[u8::from(unit.keyframe)])?;
+            writer.write_all(&[u8::from(unit.keyframe), u8::from(place.counted)])?;
         }
         writer.flush()
     }
@@ -461,6 +605,19 @@ impl H264Samples {
             return None;
         }
         let (parameter_sets, rest) = rest.split_at_checked(sets_len)?;
+        // The pictures made anew, then the shift (empty without one).
+        let (blocks, mut rest) = rest.split_first_chunk::<4>()?;
+        let mut made = Vec::new();
+        for _ in 0..=u32::from_le_bytes(*blocks) {
+            let (len, after) = rest.split_first_chunk::<4>()?;
+            let (block, after) = after.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+            made.push(block.to_vec());
+            rest = after;
+        }
+        let shift = match made.pop()? {
+            none if none.is_empty() => None,
+            bytes => Some(h264_start::Shift::from_bytes(&bytes)?),
+        };
         let (count, rest) = rest.split_first_chunk::<8>()?;
         let count = usize::try_from(u64::from_le_bytes(*count)).ok()?;
         if count > MAX_PICTURES || rest.len() != count.checked_mul(SAMPLE_ENTRY)? {
@@ -471,16 +628,23 @@ impl H264Samples {
         let mut at = 0u64;
         for entry in rest.as_chunks::<SAMPLE_ENTRY>().0 {
             let field = |from: usize, len: usize| entry.get(from..from.checked_add(len)?);
-            let offset = u64::from_le_bytes(field(0, 8)?.try_into().ok()?);
-            let len = u32::from_le_bytes(field(8, 4)?.try_into().ok()?);
-            let unit_len = u32::from_le_bytes(field(12, 4)?.try_into().ok()?);
-            samples.push((offset, len));
+            let place = |from: usize| {
+                let offset = u64::from_le_bytes(field(from, 8)?.try_into().ok()?);
+                let len = u32::from_le_bytes(field(from.checked_add(8)?, 4)?.try_into().ok()?);
+                Some((offset, len))
+            };
+            let unit_len = u32::from_le_bytes(field(24, 4)?.try_into().ok()?);
+            samples.push(Place {
+                first: place(0)?,
+                second: place(12)?,
+                counted: *entry.get(45)? != 0,
+            });
             units.push(AccessUnit {
                 offset: at,
                 len: unit_len,
-                pts: i64::from_le_bytes(field(16, 8)?.try_into().ok()?),
-                dts: i64::from_le_bytes(field(24, 8)?.try_into().ok()?),
-                keyframe: *entry.get(32)? != 0,
+                pts: i64::from_le_bytes(field(28, 8)?.try_into().ok()?),
+                dts: i64::from_le_bytes(field(36, 8)?.try_into().ok()?),
+                keyframe: *entry.get(44)? != 0,
             });
             at = at.checked_add(u64::from(unit_len))?;
         }
@@ -490,7 +654,46 @@ impl H264Samples {
             parameter_sets: parameter_sets.to_vec(),
             samples,
             units,
+            made,
+            shift,
         })
+    }
+
+    /// M6.781: the pictures as a title carries them: their start made anew when it cannot open one ([`crate::h264_open`]:
+    /// an I picture that is no IDR picture, pictures of a group whose start was cut off, or a first one shown after the
+    /// sound has begun). `None` when it cannot be made.
+    fn opened(mut self, format: BdVideoFormat, progress: &mut dyn FnMut(f32)) -> Option<Self> {
+        let times: Vec<(i64, i64)> = self.units.iter().map(|unit| (unit.pts, unit.dts)).collect();
+        let file = std::cell::RefCell::new(fs::File::open(&self.path).ok()?);
+        let read = |unit: usize| self.read(&mut *file.try_borrow_mut().ok()?, unit).ok();
+        let opened = crate::h264_open::start(&times, format, &read)?;
+        if opened.made.is_empty() && opened.replaced == 0 {
+            return Some(self);
+        }
+        let mut units = self.units.get(opened.replaced..)?.to_vec();
+        let mut samples = self.samples.get(opened.replaced..)?.to_vec();
+        if let Some(shift) = &opened.shift {
+            let first = opened.replaced;
+            let until =
+                crate::h264_open::count_from_start(shift, first, &mut units, progress, &read)?;
+            for place in samples.iter_mut().take(until.checked_sub(first)?) {
+                place.counted = true;
+            }
+        }
+        self.samples = (0..opened.made.len())
+            .map(Place::made)
+            .chain(samples)
+            .collect();
+        let (made, starts): (Vec<Vec<u8>>, Vec<AccessUnit>) = opened.made.into_iter().unzip();
+        self.units = starts.into_iter().chain(units).collect();
+        let mut offset = 0u64;
+        for unit in &mut self.units {
+            unit.offset = offset;
+            offset = offset.saturating_add(u64::from(unit.len));
+        }
+        self.made = made;
+        self.shift = opened.shift;
+        Some(self)
     }
 }
 
@@ -507,8 +710,8 @@ pub(crate) fn demux_pictures(
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let key = format!("{}-{}", audio_cache_key(path)?, format.key());
     let index_path = crate::cache::file(cache_dir, &format!("{key}.passthrough.src"));
-    // What a file that was read and found unfit leaves, so it is not read through again.
-    let refused = crate::cache::file(cache_dir, &format!("{key}.passthrough.no"));
+    // What a file that was read and found unfit leaves, so it is not read through again ("3": M6.781 takes more).
+    let refused = crate::cache::file(cache_dir, &format!("{key}.passthrough.no3"));
     if let Some(known) = H264Samples::load(&index_path, path) {
         return Ok(Some(known));
     }
@@ -522,46 +725,75 @@ pub(crate) fn demux_pictures(
     let unsupported =
         |what: String| DvdError::Unsupported(format!("demux {}: {what}", path.display()));
     let mut scan = || -> Result<Option<H264Samples>, DvdError> {
-        // Each picture's place in the file, its unit's length, its frame number and whether it is a key frame.
-        let mut pictures: Vec<(u64, u32, u32, i64, bool)> = Vec::new();
+        // Each picture's place in the file, its unit's length, its time and whether it is a key frame.
+        let mut pictures: Vec<(Place, u32, i64, bool)> = Vec::new();
+        // M6.778: how the picture before was coded, in a stream whose frames may be coded as two fields.
+        let sps = source.config().sps.filter(|sps| !sps.frame_mbs_only);
+        let mut before: Option<h264_sps::PictureCoding> = None;
         let mut reported = 0u64;
         let total = source.bytes().max(1);
         while let Some(picture) = source.next().map_err(unsupported)? {
-            let Some(bytes) = annex_b(&picture.data, source.config(), picture.keyframe) else {
-                return Ok(None);
-            };
-            // The stream starts with an IDR picture. The key frames after it are where a player can start: IDR
-            // pictures, or the I pictures with a recovery point that open the GOPs of a broadcast or disc stream.
-            if pictures.is_empty() {
-                let idr = bytes
-                    .array_windows()
-                    .any(|&[a, b, c, nal]| [a, b, c] == [0, 0, 1] && nal & 0x1F == 5);
-                if !(picture.keyframe && idr) {
-                    return Ok(None);
-                }
-            }
-            let Some(frame) = frame_of_ns(picture.time_ns, format.rate) else {
+            let keyframe = picture.keyframe && is_key(&picture.data, source.config());
+            let Some(bytes) = annex_b(&picture.data, source.config(), keyframe) else {
                 return Ok(None);
             };
             let too_large = |_| unsupported("a picture is too large".to_string());
             let len = u32::try_from(picture.data.len()).map_err(too_large)?;
+            let coding = sps
+                .as_ref()
+                .and_then(|sps| h264_sps::picture_coding(&bytes, sps));
+            let is_second = matches!((before, coding), (Some(first), Some(now)) if now.is_second_field_after(first));
+            before = coding.filter(|_| !is_second);
+            if is_second && let Some((place, unit_len, ..)) = pictures.last_mut() {
+                // The second field of the frame whose first one the sample before holds.
+                let Some(bytes) = annex_b(&picture.data, source.config(), false) else {
+                    return Ok(None);
+                };
+                place.second = (picture.offset, len);
+                let second = u32::try_from(bytes.len()).map_err(too_large)?;
+                *unit_len = unit_len.saturating_add(second);
+                continue;
+            }
             let unit_len = u32::try_from(bytes.len()).map_err(too_large)?;
             if pictures.len() >= MAX_PICTURES {
                 return Ok(None);
             }
-            pictures.push((picture.offset, len, unit_len, frame, picture.keyframe));
+            let place = Place {
+                first: (picture.offset, len),
+                second: (0, 0),
+                counted: false,
+            };
+            pictures.push((place, unit_len, picture.time_ns, keyframe));
             if picture.offset.abs_diff(reported) >= 64 << 20 {
                 reported = picture.offset;
                 progress((picture.offset as f64 / total as f64).min(1.0) as f32);
             }
         }
-        let frames: Vec<i64> = pictures.iter().map(|picture| picture.3).collect();
-        let Some(times) = times(&frames, format.rate) else {
+        // Their frame numbers, from the first one shown on.
+        let origin = pictures
+            .iter()
+            .map(|picture| picture.2)
+            .min()
+            .unwrap_or_default();
+        let frames: Option<Vec<i64>> = pictures
+            .iter()
+            .map(|picture| frame_of_ns(picture.2.checked_sub(origin)?, format.rate))
+            .collect();
+        let Some(frames) = frames else {
+            return Ok(None);
+        };
+        // M6.778: with frames coded as fields, the count of samples does not say whether all of them are there.
+        let in_fields = pictures.iter().any(|picture| picture.0.second.1 > 0);
+        let shown = frames.iter().max().map_or(0.0, |last| *last as f64 + 1.0);
+        if in_fields && shown - frames.len() as f64 > shown * crate::demux::BD_RATE_TOLERANCE {
+            return Ok(None);
+        }
+        let Some(times) = times(&frames, source.late(), format.rate) else {
             return Ok(None);
         };
         let mut offset = 0u64;
         let mut units = Vec::with_capacity(pictures.len());
-        for (&(_, _, len, _, keyframe), (pts, dts)) in pictures.iter().zip(times) {
+        for (&(_, len, _, keyframe), (pts, dts)) in pictures.iter().zip(times) {
             units.push(AccessUnit {
                 offset,
                 len,
@@ -572,16 +804,20 @@ pub(crate) fn demux_pictures(
             offset += u64::from(len);
         }
         let config = source.config();
-        Ok(Some(H264Samples {
+        let samples = H264Samples {
             path: path.to_path_buf(),
             length_size: config.length_size,
             parameter_sets: config.parameter_sets.clone(),
-            samples: pictures
-                .iter()
-                .map(|&(offset, len, ..)| (offset, len))
-                .collect(),
+            samples: pictures.iter().map(|picture| picture.0).collect(),
             units,
-        }))
+            made: Vec::new(),
+            shift: None,
+        };
+        let Some(mut samples) = samples.opened(format, progress) else {
+            return Ok(None);
+        };
+        samples.mark_open_gops(progress);
+        Ok(Some(samples))
     };
     let Some(samples) = scan()? else {
         fs::write(&refused, b"no").map_err(|err| crate::io_error(&refused, err))?;
@@ -626,7 +862,7 @@ mod tests {
     fn decode_times_follow_the_display_order_less_the_reorder_delay() {
         // I P B B P B B in decode order.
         let frames = [0, 3, 1, 2, 6, 4, 5];
-        let times = times(&frames, (30_000, 1001));
+        let times = times(&frames, 0, (30_000, 1001));
         let expected: Vec<(i64, i64)> = [(0, -1), (3, 0), (1, 1), (2, 2), (6, 3), (4, 4), (5, 5)]
             .iter()
             .map(|&(pts, dts)| (pts * 3003, dts * 3003))
@@ -637,16 +873,30 @@ mod tests {
     #[test]
     fn no_reordering_decodes_each_picture_when_it_is_shown() {
         assert_eq!(
-            times(&[10, 11, 12], (25, 1)),
+            times(&[10, 11, 12], 0, (25, 1)),
             Some(vec![(0, 0), (3600, 3600), (7200, 7200)])
         );
     }
 
     #[test]
-    fn a_repeated_frame_or_a_late_first_picture_is_refused() {
-        assert_eq!(times(&[0, 1, 1], (25, 1)), None);
-        assert_eq!(times(&[2, 0, 1], (25, 1)), None);
-        assert_eq!(times(&[], (25, 1)), None);
+    fn a_repeated_frame_is_refused() {
+        assert_eq!(times(&[0, 1, 1], 0, (25, 1)), None);
+        assert_eq!(times(&[], 0, (25, 1)), None);
+    }
+
+    /// M6.778: a camcorder's IDR picture is shown after the two B pictures that follow it.
+    #[test]
+    fn the_first_picture_may_be_shown_later() {
+        let expected: Vec<(i64, i64)> = [(2, -1), (0, 0), (1, 1), (5, 2), (3, 3), (4, 4)]
+            .iter()
+            .map(|&(pts, dts)| (pts * 3600, dts * 3600))
+            .collect();
+        assert_eq!(times(&[4, 2, 3, 7, 5, 6], 0, (25, 1)), Some(expected));
+        // M6.781: and the first one shown five frames after the sound has begun.
+        assert_eq!(
+            times(&[4, 2, 3], 5, (25, 1)),
+            Some(vec![(25_200, 14_400), (18_000, 18_000), (21_600, 21_600)])
+        );
     }
 
     #[test]
@@ -693,6 +943,21 @@ mod tests {
         assert_eq!(out.as_deref().map(types), Some(vec![9, 7, 8, 5]));
     }
 
+    /// M6.781: an MP4 without a table of its key frames calls every sample one.
+    #[test]
+    fn a_key_frame_starts_with_an_i_slice_or_says_it_is_one() {
+        let key = |nals: &[&[u8]]| is_key(&sample(nals), &test_config());
+        assert!(key(&[&[9, 0xF0], &[0x65, 0x88, 1]]));
+        // An I slice (all of the picture's, or this one), a P slice and a B slice.
+        assert!(key(&[&[0x61, 0x88]]));
+        assert!(key(&[&[0x61, 0xB1]]));
+        assert!(!key(&[&[0x61, 0x9A]]));
+        assert!(!key(&[&[9, 0xF0], &[0x01, 0x9E]]));
+        // A P slice of a picture with a recovery point.
+        assert!(key(&[&[6, 6, 1, 0x84, 0x80], &[0x61, 0x9A]]));
+        assert!(!key(&[]));
+    }
+
     #[test]
     fn a_delimited_sample_with_its_own_sets_is_kept() {
         let input = sample(&[&[9, 0xF0], &[0x67, 1], &[0x68, 2], &[6, 1], &[0x65, 0x88]]);
@@ -725,6 +990,9 @@ mod tests {
             }
             fn bytes(&self) -> u64 {
                 100
+            }
+            fn late(&self) -> i64 {
+                0
             }
             fn next(&mut self) -> Result<Option<Picture>, String> {
                 Ok((!self.1.is_empty()).then(|| self.1.remove(0)))

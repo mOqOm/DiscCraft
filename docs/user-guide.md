@@ -151,7 +151,7 @@ Items and shortcuts follow Encore's defaults. The ones used most:
 - **File ▸ Import ▸** (Asset… / Menu… / Pop-up Menu… / Menu Page… / Timeline… / Slideshow…)
 - **File ▸ Preview / Check Project… / Build ▸ Folder… · Image…**
 - **Edit ▸ Preferences…**, **Edit ▸ History ▸** (step back through the list of operations that can be undone)
-- **Object ▸** (Convert to Button / Convert to Replacement Layer / Convert to Object, Create Subpicture, Specify Link…, Drop Shadow…, Flip, Rotate, Arrange, Align, Distribute)
+- **Object ▸** (Convert to Button / Convert to Replacement Layer / Convert to Object, Create Subpicture, Thread Text into New Frame / Remove Text Threading, Specify Link…, Drop Shadow…, Flip, Rotate, Arrange, Align, Distribute)
 - **Menu ▸** (New Menu, Create Chapter Index, Replace Menu…, Add New Page, Edit Menu Color Set…,
   Set Menu User Operations…, Save Menu as File…, Save Menu as Template…, Set End Action…)
 - **Timeline ▸** (New Timeline / New Slideshow / New Chapter Playlist, adding and removing tracks,
@@ -332,8 +332,10 @@ the frames before and after it, then scaled with the filter and woven back into 
 both fields, so fine detail stays). Where the picture moves,
 the two fields are also predicted each on its own, so it looks better at the same bit rate. Converted to Blu-ray's
 interlaced formats (1080i 59.94 / 50 and SD), such video keeps its two fields apart the same way (predicted as fields
-too with MPEG-2); video with the bottom field first stays bottom field first. Film (23.976) and video of another frame rate are scaled as whole frames as
-before. Interlaced video made into a format that does not keep fields apart (a progressive Blu-ray, a film DVD,
+too with MPEG-2); video with the bottom field first stays bottom field first. Progressive video of about twice the
+disc's frame rate (59.94p or 50p footage from a camera or a phone) gives each of the disc's two fields a frame of its
+own, so no frame is left out and motion stays as smooth as in the source (on a DVD and on a 1080i or SD Blu-ray; not on
+a film DVD). Film (23.976) and video of another frame rate are scaled as whole frames. Interlaced video made into a format that does not keep fields apart (a progressive Blu-ray, a film DVD,
 another frame rate) keeps the field of each moment; the other field's lines stay where the frames before and after
 show no motion and are filled in from the kept field where something moves, so no comb-like stripes of two moments
 appear (720p 59.94 gets each field's motion).
@@ -357,12 +359,15 @@ pictures show and convert as above, chapter thumbnails included.
   30 fps not 29.97, 60 fps not 59.94: it would play 0.1 % fast, so it is converted)
 - High or Main profile, up to level 4.1, 4:2:0 at 8 bits, and no more than 40 Mbps averaged over the whole file
 - In the disc's colors (the 16–235 range, and BT.709 for HD; full-range video, or HD marked as BT.601, is converted)
-- It starts with a key frame (IDR)
+- Its picture starts no more than a second after its sound (a recording that starts in the middle of a GOP goes on as
+  it is too: the first picture that can be shown stays on screen in place of those before it. One that ends in the
+  middle of a picture goes on without that one, and so do recordings made the same way and joined into one transport
+  stream)
 - For 1080i, it is the timeline's only clip
 
-A clip of such a file can be trimmed and still go on the disc as it is: its in point snaps to the nearest IDR
-picture and its out point to the nearest key picture (or the end of the file), and the file's own sound is cut to
-the same part. When the key pictures have leading B pictures (open GOPs), the clip ends a few frames early.
+A clip of such a file can be trimmed and still go on the disc as it is: its in and out points snap to the nearest
+start of a GOP (the out point to the end of the file too), and the file's own sound is cut to the same part. When B
+pictures are shown before the I picture a GOP starts with (open GOPs), the clip ends a few frames early.
 
 **HD MPEG-2 that goes on an HD Blu-ray as it is**: the MPEG-2 video of a transport stream (`.m2ts` / `.mts` / `.m2t` /
 `.ts`) or a program stream (`.mpg` / `.vob`) (an HDV camcorder's 1440×1080i, a broadcast recording's 1920×1080i or 1440×1080i, 1280×720p) goes on the disc
@@ -372,9 +377,10 @@ some broadcast recordings are). It is trimmed at its GOPs (the
 timeline's trim snaps to them), and on a 1080i disc a 1920 x 1080 one goes on as it is beside the title's other clips
 too. 1440 x 1080 ones, from HDV, go on as they are when they are more of the title's clips that go on as they are
 than 1920 x 1080 ones: the title is then made at 1440 x 1080 (shown 16:9), its other clips and gaps encoded at that
-size (a 4:3 clip pillarboxed) and the 1920 x 1080 ones too; otherwise the HDV clips are encoded at 1920. A recording
-that starts in the middle of a GOP
-loses the two or so B pictures in front of its first I picture. An MPEG-2 elementary stream (`.m2v`) that fits goes
+size (a 4:3 clip pillarboxed) and the 1920 x 1080 ones too; otherwise the HDV clips are encoded at 1920. In a
+recording that starts in the middle of a GOP, the first picture that can be shown stays on screen in place of those
+before it. One that ends in the middle of a picture goes on without that one, and recordings made the same way and joined
+into one file go on in the same way. An MPEG-2 elementary stream (`.m2v`) that fits goes
 on as it is in the same way, read from the file itself (only a small index is kept in the cache).
 
 Such a file shows "Don't Transcode" as its transcode status in the Project panel, and the size estimate counts the file's size.
@@ -445,7 +451,8 @@ description says.
 
 A file cut short (a copy or a download that stopped, a recording that stopped) opens as long as what it holds: a
 Matroska file (sound alone too), an MP4 or MOV (to the last picture it holds; a fragmented one too, even when it is
-cut inside a fragment), an AVI (up to its last whole frame) and a FLAC file.
+cut inside a fragment), an AVI (up to its last whole frame), a FLAC file, and a transport or program stream (up to its
+last whole picture).
 
 SVG is drawn at the size it is shown, so it does not blur. Subtitle text is read as UTF-8 / UTF-16 / Shift_JIS.
 
@@ -549,7 +556,8 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
   **VBR, 1 Pass** (the rate averages the bit rate, up to the maximum; Automatic uses it too. MPEG-2 first looks quickly
   over the whole clip, writing nothing, in the first 20 % of the progress bar, so it keeps bits for the hard scenes to
   come: the conversion takes about 1.5 times as long as without that look, about twice for HD video made into a DVD,
-  nearly as long as two passes), **VBR, 2 Pass** (the whole video is gone
+  nearly as long as two passes; what it saw is kept in the transcode cache (DVD and MPEG-2 Blu-ray), and a conversion
+  at only another bit rate does not look again), **VBR, 2 Pass** (the whole video is gone
   through once to measure it, writing nothing, then converted giving hard scenes more of the bits and easy ones
   fewer; it takes twice as long, and the progress bar runs once over both passes) or **CBR, 1 Pass** (the bit rate
   is also the maximum); and **Dolby Digital** (192 kbit/s stereo, 448 kbit/s 5.1) or **PCM** (the converted 48 kHz 16-bit
@@ -873,7 +881,13 @@ preview does. A DVD's highlights stay in the color set's colors.
   lines below it are left out, on the disc as well (a vertical text: the box is drawn that wide, its columns from its
   right edge, and the columns past it are left out). When some are left out, the Properties
   say "Some of the text does not fit in the box" and a red plus shows at the box's corner (Encore's overset text);
-  make the box taller or the text shorter
+  make the box taller or the text shorter, or let the lines go on in another frame: **Object ▸ Thread Text into New
+  Frame** (beyond Encore) adds an empty frame of the same size to the right of the box (under it when there is no
+  room) and the lines left out flow into it. The frames are one text: editing the text or its formatting in any of
+  them changes it in all, and the lines flow again; each frame keeps its own place, box size, drop shadow and effects,
+  and with one selected a line joins each frame to the next. Deleting the first frame leaves the text to the next one;
+  **Object ▸ Remove Text Threading** makes every frame a text of its own with the lines it shows (the last one the
+  rest), and a frame the text did not reach goes. Only a horizontal text with a box width and height can be threaded
 - The fourth alignment button, **≡** (**Justify last left**), spreads every line of a paragraph text but the last of
   each paragraph from one side of its box to the other: Japanese gets the room between every two characters, a line
   of words without Japanese at its spaces. The last line, and a text without a box, start at the left. A vertical
@@ -988,7 +1002,7 @@ right, how to wrap, whether to leave out "Next" and "Previous" buttons) and the 
 Type a **Name** and press **New** to keep the set in the project; it is then listed under **Color Set** for any
 menu, and **Delete** removes the chosen one (menus that took it keep their colors). **Export…** writes the set
 to a file (`.dcmenucolors`) and **Import…** reads one into the dialog, for another menu or project.
-**View ▸ Show Normal Subpicture / Show Selected Subpicture / Show Activated Subpicture** (Ctrl+3 / Ctrl+4 / Ctrl+5) compare them on the canvas.
+**View ▸ Show Normal Subpicture / Show Selected Subpicture / Show Activated Subpicture** (Ctrl+3 / Ctrl+4 / Ctrl+5) compare them on the canvas, and **View ▸ Show Menu Image** (Ctrl+2) shows the menu without them again.
 For choosing the groups button by button, and for invisible highlights, see
 [highlight colors, button by button](#145-highlight-colors-button-by-button).
 
@@ -1279,7 +1293,7 @@ DTS tracks are silent.
 |---|---|
 | Format / Output | DVD / Blu-ray, a **Disc** (written to the disc in a recorder), a folder (`VIDEO_TS` / `BDMV`), an ISO image, or for a DVD a **DDP Image** (for replication) |
 | Build | Starts the build. It saves the project and checks it first |
-| Source | The current project, or with the output **DVD Disc** / **Blu-ray Disc** a **Disc image** made before (its file in the box under the list, or **Browse…**) |
+| Source | The current project, or a **Disc image** / **Disc folder** made before (those the output is made from: a disc from either, a folder from an image, an ISO image from a folder, a DDP image from either; the project is neither built nor checked). Its path in the box under the list, or **Browse…** |
 | Destination | When empty, the place shown in faint text (`<project name>_DVD` / `_BD` beside the project; `<project name>.iso` for an image; `<project name>_DDP` for a DDP image). For a folder or a DDP image, naming an existing folder makes a `<disc name>` folder inside it (a place that already has `VIDEO_TS` / `BDMV`, or a DDP image's `DDPID`, is built again in place). An image cannot be given a folder. A relative path such as "discs" (one that does not start with a drive or /) is made inside the folder of the faint-text place |
 | Disc Info | The usage bar (**Refresh Usage** calculates it), the disc's name (also the ISO's volume label), the size (**Custom**, last in the list, takes a size of your own in GiB beside it — 1 GiB = 1,073,741,824 bytes — from 0.001 GiB up to a single-layer DVD's 4.7 GB (4.38 GiB), or a BDXL's 128 GB (119.21 GiB) on a Blu-ray; a larger DVD is DVD9. The usage bar and the project check then measure against it. Sizes are shown in binary units, MiB and GiB (1 MiB = 1,048,576 bytes), as on the command line; the disc kinds' names, 4.7 GB and the others, are their makers' sizes in billions of bytes. The used part counts what multiplexing adds to the video and sound (about 2 %), shown orange in the bar and as its own part of the line, as the DVD-ROM content is green (hold the pointer over the line for all the parts). With a manual layer break on a DVD9, two more lines show each layer — layer 0 up to the break, which holds at most 2,086,912 sectors (4,076 MiB), and layer 1, which holds no more than layer 0 — and the room left on each; the project check warns when a layer would be too full), **DVD-ROM content** / **BD-ROM content** (**Browse…** chooses a folder; its files and folders go in the disc's root, beside `VIDEO_TS` / `BDMV`: a manual or photos to read on a computer. A folder build copies them, an image holds them. They take that much of the capacity from the video, and the line under the bar shows their size. **Clear** takes them off. A file must be under 4 GB, folders at most 7 deep) |
 | Layer Break | DVD-9 only. Automatic / manual. Manual is set by timeline and position (timecode / frame / seconds, **Playhead**) |
@@ -1552,7 +1566,7 @@ opacity. Every button says which group it uses.
 1. Select the menu and choose **Menu Default** in **Color Set** instead of **Automatic**. Automatic
    invents colors for each menu, which is fine when there is one menu and messy when there are six.
 2. **View ▸ Show Normal Subpicture / Show Selected Subpicture / Show Activated Subpicture**
-   (Ctrl+3 / Ctrl+4 / Ctrl+5) shows each state on every button of the canvas (the same again hides it).
+   (Ctrl+3 / Ctrl+4 / Ctrl+5) shows each state on every button of the canvas (**View ▸ Show Menu Image**, Ctrl+2, hides it).
 3. Select a button (click inside its border, off the routing cross) and change **Highlight** to another
    group. Buttons in the same group are highlighted together, which is what makes a row of "Chapter 1 / 2 / 3"
    buttons read as one group.
@@ -1728,7 +1742,7 @@ So that you are not looking for it:
 | Preview | The player the Project Preview and the Monitor stand for. **TV mode**: 16:9 Widescreen, 4:3 Letterbox (a 16:9 title is shown with bars above and below, on a 4:3 screen), or 4:3 Pan & Scan (the middle of a 16:9 title fills the 4:3 screen, its sides cut). **Player region code**: All regions, or one of 1 to 8 — a DVD limited to other regions does not open in the preview (the status bar says why). **Audio language**: when the disc chooses no audio track itself, a title's first track in this language is heard. **Subtitle language**: when no subtitles are shown, a title's first subtitle track in this language is shown. A built Blu-ray opened in the preview picks its first audio and subtitle streams in these languages too, as a player does, while the disc has chosen none. **Player parental level**: None, or 1 to 8 — a disc whose parental level (Build panel) is higher does not play, as on a locked player (the preview has no password to give). The defaults (widescreen, all regions, no language, no level) play every disc as it is. **Preview playback quality**: the same choice for the Project Preview's titles (High by default). Kept in `config.toml` |
 | Media | Where DiscCraft keeps its **Library Content** (your own library items) and its **Media Cache Database** (the lengths, sizes and thumbnails remembered of media files, and the indexes of MKV files and of transport streams (`.m2ts` / `.ts` / `.mpg` / `.vob`), so a large file opens at once in a later session instead of being read through again), each with **Browse…** (put it in another folder), **Default** (back beside the settings) and **Show in Explorer**. A library folder that already holds a library is opened as it is; an empty one gets the items you have now. A new cache folder is used from then on, and the old one is left as it is. **Clean** empties the media cache: the files are read again when next needed (a build's transcodes, kept beside a saved project in `<project name>.cache` or at the build's destination for a project not saved yet, are not touched). Nothing is ever written into or beside your media files |
 | Menus | Button routing (movement up, down, left and right, how and by which rule to wrap, leaving out "Next" and "Previous" buttons), the default for syncing button names. **Kept in the project** (the routing is the same whichever computer builds it) |
-| Memory | **Installed RAM**, and **Transcodes at a time**: Automatic (one for every processor core), or a number. A build and Transcode Now convert several titles at once and each takes memory of its own, so choose fewer to leave more for other applications. **Use the hardware encoder for HD H.264** (Windows; it can be chosen only when a graphics card's encoder is found; off by default): a Blu-ray's 1080p and 720p H.264 is encoded on the hardware instead of the processor. In one pass (VBR or CBR) as it is; in two passes as one pass and, when its size came out more than 2 % off the target, once more with the average corrected, so that it fits the size (about four to six times as fast as two passes on the processor, at a picture as good or better). A video already at the disc's size and colors goes to the encoder as it was decoded, with nothing converted. On an NVIDIA card, progressive H.264 and HEVC video (10-bit too) in an MP4 / MOV / MKV file or a transport stream (`.m2ts` / `.ts` / `.mts`), in BT.709 or in HDR (HLG, PQ) and BT.2020 (its colors converted as the processor converts them), is decoded and encoded inside the card (4K 10-bit HEVC goes from 20 frames a second to about 400), also at another frame rate, with black bars for another shape, turned upright as its file says (as a phone's often is), and as fields on a 1080i disc. An interlaced source goes inside the card too when the disc is interlaced at its height and frame rate (1080i): its fields stay apart, scaled across only. 1080i is encoded on the hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50 series). Standard definition, and a video the encoder cannot open or fails on, are converted on the processor. From the CLI, the environment variable `DISCCRAFT_HARDWARE_ENCODER=1`. **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**; Balanced by default): how the hardware encoder weighs speed against quality. Balanced is about 1.4 times as fast as Best Quality with nearly the same picture (from the CLI, `DISCCRAFT_HARDWARE_SPEED=quality` / `balanced` / `speed`). **Use the graphics card to scale and convert pictures** (off by default): pictures that cannot go to the encoder as they are are scaled and converted on the card. Faster mainly when a small source is enlarged to HD (from the CLI, `DISCCRAFT_GPU_CONVERSION=1`). Kept in `config.toml` |
+| Memory | **Installed RAM**, and **Transcodes at a time**: Automatic (one for every processor core), or a number. A build and Transcode Now convert several titles at once and each takes memory of its own, so choose fewer to leave more for other applications. **Use the hardware encoder for HD H.264** (Windows; it can be chosen only when a graphics card's encoder is found; off by default): a Blu-ray's 1080p and 720p H.264 is encoded on the hardware instead of the processor. In one pass (VBR or CBR) as it is; in two passes as one pass and, when its size came out more than 2 % off the target, once more with the average corrected, so that it fits the size (about four to six times as fast as two passes on the processor, at a picture as good or better). A video already at the disc's size and colors goes to the encoder as it was decoded, with nothing converted. On an NVIDIA card, progressive H.264 and HEVC video (10-bit too) in an MP4 / MOV / MKV file or a transport stream (`.m2ts` / `.ts` / `.mts`), in BT.709 or in HDR (HLG, PQ) and BT.2020 (its colors converted as the processor converts them), is decoded, scaled (with the processor's filter, that of **Use Maximum Render Quality**) and encoded inside the card (4K 10-bit HEVC goes from 20 frames a second to about 300), also at another frame rate, with black bars for another shape, turned upright as its file says (as a phone's often is), and as fields on a 1080i disc. An interlaced source goes inside the card too: when the disc is interlaced at its height and frame rate (1080i), its fields stay apart, scaled across only; on a disc of another height or rate, or a progressive one (720p or 1080p), each field is made a whole picture on the card, exactly as the processor makes it (1080i, H.264 at 24 Mbit/s, to 720p goes from about 100 frames a second to about 600). 1080i is encoded on the hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50 series). Standard definition, and a video the encoder cannot open or fails on, are converted on the processor. From the CLI, the environment variable `DISCCRAFT_HARDWARE_ENCODER=1`. **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**; Balanced by default): how the hardware encoder weighs speed against quality. Balanced is about 1.4 times as fast as Best Quality with nearly the same picture (from the CLI, `DISCCRAFT_HARDWARE_SPEED=quality` / `balanced` / `speed`). **Use the graphics card to scale and convert pictures** (off by default): pictures that cannot go to the encoder as they are are scaled and converted on the card. Faster mainly when a small source is enlarged to HD (from the CLI, `DISCCRAFT_GPU_CONVERSION=1`). Kept in `config.toml` |
 | Interface | Display language (日本語 / English). On macOS the app menu's **Language** switches it too. Until you choose one, every start follows the operating system's display language (Japanese on a Japanese system; English on an English system and on one in any other language). **Appearance**: **System** (follows the OS's dark or light), **Dark** (the default) or **Light**. **Dark Theme** / **Light Theme**: the theme for each appearance (**DiscCraft (Encore)**, the default, DiscCraft's colors after Encore's; the built-in themes the other Craft apps have; or a theme in the Craft theme library). They change at once and are kept for the next start. The appearance and the themes are shared with the other Craft apps |
 
 ## 16. Keyboard shortcuts
@@ -1787,7 +1801,9 @@ So that you are not looking for it:
 |---|---|
 | Space | Play / stop |
 | L / J / K | Play faster (from stopped: at normal speed) / play slower (from stopped: at 0.5×) / stop |
-| + / - / \\ | Zoom In / Zoom Out / Fit in Window |
+| + / - / \\ | Zoom In / Zoom Out / Fit in Window (the Menu Viewer when it is in front, otherwise the Timeline Viewer) |
+| Ctrl+1 | Actual Size: the Menu Viewer at 100% |
+| Ctrl+2 | Show Menu Image: the menu without its subpicture highlights |
 | ← / → | One frame back / forward |
 | Home / End | To the start / end of the timeline |
 | `*` (numeric keypad) | Add Chapter Point |
@@ -1818,6 +1834,7 @@ cargo run -p disccraft-cli -- inspect <project.dcproj> [--json]
 cargo run -p disccraft-cli -- build <project.dcproj> --out <dir>
 cargo run -p disccraft-cli -- build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
 cargo run -p disccraft-cli -- build <project.dcproj> --ddp <dir>
+cargo run -p disccraft-cli -- build-from <disc folder | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <name>]
 cargo run -p disccraft-cli -- bd-chapters <D: | disc folder | .mpls> [--playlist 1 | --all] [--json | --ogm]
 cargo run -p disccraft-cli -- check-disc <disc folder | .iso | DDP folder> [--json]
 cargo run -p disccraft-cli -- disc-info [--recorder E:]
@@ -1831,6 +1848,7 @@ cargo run -p disccraft-cli -- disc-info [--recorder E:]
 - `build` makes a folder with `--out`, an image with `--iso` and a DVD's DDP image with `--ddp` (into that folder).
   `--cache` names where converted media is kept;
   `--audio-language` gives the language (ISO 639-1) of audio that has none
+- `build-from` makes a disc from a disc made before, without a project (as the Build panel's **Source**): from a disc folder (a folder holding `VIDEO_TS` or `BDMV`, that folder, or a drive) an image with `--iso` or a DVD's DDP image with `--ddp`; from an image (`.iso`) a disc folder with `--out` or a DVD's DDP image with `--ddp`. A DVD or a Blu-ray, as the source is. `--name` gives the volume name of an image made from a folder (else it is made from the image's file name)
 - `bd-chapters` lists a Blu-ray's playlists (length, number of chapters, clips) and prints the chapters of the
   main one, the longest, with their start times and lengths: a disc in a drive (`D:`), a disc's folder, its
   `BDMV` or `PLAYLIST` folder, or one `.mpls` file. `--playlist 2` picks another playlist, `--all` prints every

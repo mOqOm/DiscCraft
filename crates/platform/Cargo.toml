@@ -38,6 +38,8 @@ windows-core = "0.62"
 [dev-dependencies]
 # M12.52: ffmpeg for the GPU conversion's transcode test.
 disccraft-test-support.workspace = true
+# M12.69: a clip's times for the GPU transcode's test of a cut one.
+filmcraft-time.workspace = true
 
 # The workspace's lints, but `unsafe_code` denied instead of forbidden: this crate alone calls foreign functions
 # (AGENTS.md rule 1), in modules that allow it, each `unsafe` with its `// SAFETY:`.

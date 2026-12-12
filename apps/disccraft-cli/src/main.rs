@@ -18,7 +18,9 @@ mod check_disc;
 mod inspect;
 
 use clap::{Parser, Subcommand};
+use disccraft_build::{BuildOptions, OutputKind, Source};
 use disccraft_engine::{Session, commands};
+use disccraft_project::Project;
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,6 +95,26 @@ enum Sub {
         /// system's language
         #[arg(long)]
         audio_language: Option<String>,
+    },
+    /// Make a disc image, a DDP image or a disc folder from a disc made before, without a project (M6.754, as the
+    /// Build panel's Source): a disc folder (a folder holding VIDEO_TS or BDMV, that folder itself, or a drive) into
+    /// an image or a DVD's DDP image, a disc image into a disc folder or a DVD's DDP image. A DVD or a Blu-ray, as the
+    /// source is
+    BuildFrom {
+        /// The disc folder or the disc image (.iso) made before
+        source: PathBuf,
+        /// The disc folder to make, from a disc image (VIDEO_TS or BDMV is written inside it)
+        #[arg(long, required_unless_present_any = ["iso", "ddp"])]
+        out: Option<PathBuf>,
+        /// The disc image to make, from a disc folder
+        #[arg(long, conflicts_with = "out")]
+        iso: Option<PathBuf>,
+        /// The folder to make a DVD's DDP image in (MAIN.DAT, CONTROL.DAT, DDPID)
+        #[arg(long, conflicts_with_all = ["iso", "out"])]
+        ddp: Option<PathBuf>,
+        /// The volume name of an image made from a folder (default: made from the image's file name)
+        #[arg(long)]
+        name: Option<String>,
     },
     /// List the disc recorders and the discs in them (M9.35)
     Recorders,
@@ -269,6 +291,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 output,
                 (cache.as_deref(), audio_language.as_deref()),
             )
+        }
+        Sub::BuildFrom {
+            source,
+            out,
+            iso,
+            ddp,
+            name,
+        } => {
+            let (path, output) = match (iso, ddp, out) {
+                (Some(iso), _, _) => (iso, OutputKind::Iso),
+                (None, Some(ddp), _) => (ddp, OutputKind::Ddp),
+                (None, None, Some(out)) => (out, OutputKind::Folder),
+                (None, None, None) => return Err("--out, --iso or --ddp is required".to_string()),
+            };
+            build_from(&source, &path, output, name.as_deref())
         }
         Sub::Recorders => list_recorders(),
         Sub::Burn {
@@ -824,6 +861,49 @@ fn build_project(
 
     let result = session.execute("build.start", &Value::Object(params))?;
     print_build_summary(&result)
+}
+
+/// `build-from` (M6.754): the output made from the disc made before at `source` (a folder or an image), as the
+/// Build panel's Source makes it.
+fn build_from(
+    source: &Path,
+    path: &Path,
+    output: OutputKind,
+    name: Option<&str>,
+) -> Result<(), String> {
+    let source = if source.is_dir() {
+        Source::Folder(source.to_path_buf())
+    } else if source.is_file() {
+        Source::Image(source.to_path_buf())
+    } else {
+        return Err(format!("{}: there is nothing there", source.display()));
+    };
+    let mut project = Project::default();
+    // No name: an image is named after its file.
+    project.settings.name = name.unwrap_or_default().to_owned();
+    let options = BuildOptions {
+        output,
+        path: path.to_path_buf(),
+        cache: None,
+        audio_language: None,
+        project_cache: None,
+    };
+    let report = disccraft_build::build_from_source(&project, &source, &options, &mut |_, _| {})?;
+    // In MiB, as `build` says it.
+    let tenths = (report.total_bytes.saturating_mul(10) + (1 << 19)) >> 20;
+    say(&format!("Wrote: {}", report.output.display()))?;
+    if let Some(found) = &report.layer_break {
+        say(&format!(
+            "Layer break: sector {} of {}",
+            found.sector, found.total_sectors
+        ))?;
+    }
+    say(&format!(
+        "{}.{} MiB / {:.1} s",
+        tenths / 10,
+        tenths % 10,
+        report.seconds
+    ))
 }
 
 fn print_build_summary(result: &Value) -> Result<(), String> {

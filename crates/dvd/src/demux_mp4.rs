@@ -25,6 +25,8 @@ struct Fit {
     bytes: u64,
     /// The media time of the first shown picture.
     origin: i64,
+    /// How many frames after the file's start that is ([`crate::demux_mkv::frames_late`]).
+    late: i64,
     /// The sample read next.
     next: usize,
 }
@@ -96,10 +98,12 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
     let origin = info.samples.iter().map(|sample| sample.pts).min()?;
     let end = info.samples.iter().map(|sample| sample.pts).max()?;
     let span = i128::from(end).checked_sub(i128::from(origin))?;
-    if !span_is_rate(span, count, timescale, (num, den))? {
+    if !span_is_rate(span, count, timescale, (num, den))?
+        && !crate::demux_mkv::has_fields_of(path, format)
+    {
         return None;
     }
-    // The track plays from its first picture: no edit that cuts into it or holds it back by more than a frame.
+    // The track plays from its first picture: no edit that cuts into it or holds it back behind the sound.
     if info
         .edits
         .iter()
@@ -109,13 +113,9 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
     {
         return None;
     }
-    let frame = timescale.checked_mul(i128::from(den))? / i128::from(num);
-    let starts = i128::from(origin).checked_add(i128::from(info.edit_offset))?;
-    if starts.abs() > frame {
-        return None;
-    }
+    let late = crate::demux_mkv::frames_late(path, format)?;
     // No faster than a Blu-ray's video on average, the whole file counted as video.
-    let seconds = count as f64 * f64::from(den) / f64::from(num);
+    let seconds = span as f64 / timescale as f64 + f64::from(den) / f64::from(num);
     if seconds <= 0.0 || bytes as f64 * 8.0 / seconds > crate::demux::BD_MAX_VIDEO_BITRATE {
         return None;
     }
@@ -126,6 +126,7 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
         config,
         bytes,
         origin,
+        late,
         next: 0,
     })
 }
@@ -188,7 +189,7 @@ fn rbsp(payload: &[u8], limit: usize) -> Vec<u8> {
 
 /// Whether a supplemental enhancement NAL (type 6) has a recovery point message (D.1: payload type 6), which
 /// marks a picture decoding can start at.
-fn has_recovery_point(nal: &[u8]) -> bool {
+pub(crate) fn has_recovery_point(nal: &[u8]) -> bool {
     if nal_type(nal) != 6 {
         return false;
     }
@@ -226,6 +227,10 @@ impl Pictures for Fit {
 
     fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    fn late(&self) -> i64 {
+        self.late
     }
 
     fn next(&mut self) -> Result<Option<Picture>, String> {

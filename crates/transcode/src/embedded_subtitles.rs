@@ -117,6 +117,13 @@ pub fn extract_embedded_subtitle(
             ticks as f64 * num as f64 / den as f64
         }
     };
+    // M6.779: the file's start, when its picture and sound begin: its times need not start at 0.
+    let origin = demuxer
+        .file()
+        .track_of_kind(TrackKind::Video)
+        .and_then(|video| crate::file_start::of_matroska(demuxer.file(), video))
+        .unwrap_or(0) as f64
+        / 1e9;
     // Each frame's start and duration (seconds) and its bytes, as stored before compression.
     let mut frames: Vec<(f64, f64, Vec<u8>)> = Vec::new();
     let mut total = 0usize;
@@ -137,11 +144,11 @@ pub fn extract_embedded_subtitle(
             return Err(fail("the subtitle track is too large".to_owned()));
         }
         let duration = i64::try_from(sample.duration).unwrap_or(i64::MAX);
-        frames.push((
-            seconds(sample.pts).max(0.0),
-            seconds(duration).max(0.0),
-            bytes,
-        ));
+        if let Some((start, duration)) =
+            from_the_start(seconds(sample.pts) - origin, seconds(duration))
+        {
+            frames.push((start, duration, bytes));
+        }
     }
     frames.sort_by(|a, b| a.0.total_cmp(&b.0));
     let language = language(track);
@@ -335,6 +342,25 @@ fn open_mp4(path: &Path) -> Option<(ReadSeekSource<std::fs::File>, isobmff::Mp4F
     Some((source, file))
 }
 
+/// When the picture or the sound of an MP4 / MOV file starts, seconds of its time line (M6.779); 0 without pictures.
+fn mp4_start(file: &isobmff::Mp4File) -> f64 {
+    file.track_of_kind(isobmff::TrackKind::Video)
+        .and_then(|video| crate::file_start::of_mp4(file, video))
+        .unwrap_or(0) as f64
+        / 1e9
+}
+
+/// M6.779: a subtitle `start` seconds after the file's start, `duration` long, without what would be shown before it;
+/// `None` for one that would be gone by then.
+fn from_the_start(start: f64, duration: f64) -> Option<(f64, f64)> {
+    let duration = duration.max(0.0);
+    if start >= 0.0 {
+        return Some((start, duration));
+    }
+    let left = start + duration;
+    (left > 0.0).then_some((0.0, left))
+}
+
 /// The language an MP4 track names (ISO 639-2/T); `None` for none or `und`.
 fn mp4_language(track: &isobmff::Track) -> Option<String> {
     let code = track.language.trim();
@@ -381,6 +407,7 @@ fn extract_mp4_text(path: &Path, stream: usize, folder: &Path) -> Result<PathBuf
         return Err(fail("the text track has no timescale".to_owned()));
     }
     let scale = f64::from(track.timescale);
+    let origin = mp4_start(&file);
     let mut frames: Vec<(f64, f64, Vec<u8>)> = Vec::new();
     let mut total = 0usize;
     for (at, sample) in track.samples.iter().enumerate().take(MAX_CUES) {
@@ -398,12 +425,10 @@ fn extract_mp4_text(path: &Path, stream: usize, folder: &Path) -> Result<PathBuf
             return Err(fail("the subtitle track is too large".to_owned()));
         }
         // `as` is exact enough for subtitle times.
-        let start = track.presentation_pts(at).unwrap_or(sample.pts) as f64 / scale;
-        frames.push((
-            start.max(0.0),
-            f64::from(sample.duration) / scale,
-            text.into_bytes(),
-        ));
+        let start = track.presentation_pts(at).unwrap_or(sample.pts) as f64 / scale - origin;
+        if let Some((start, duration)) = from_the_start(start, f64::from(sample.duration) / scale) {
+            frames.push((start, duration, text.into_bytes()));
+        }
     }
     frames.sort_by(|a, b| a.0.total_cmp(&b.0));
     let content = srt(&frames, "S_TEXT/UTF8");
@@ -439,6 +464,7 @@ fn extract_mp4_vobsub(
         return Err(fail("the VobSub track has no timescale".to_owned()));
     }
     let scale = f64::from(track.timescale);
+    let origin = mp4_start(file);
     let mut units: Vec<(f64, Vec<u8>)> = Vec::new();
     let mut total = 0usize;
     for (at, sample) in track.samples.iter().enumerate().take(MAX_CUES) {
@@ -453,8 +479,10 @@ fn extract_mp4_vobsub(
             return Err(fail("the subtitle track is too large".to_owned()));
         }
         // `as` is exact enough for subtitle times.
-        let start = track.presentation_pts(at).unwrap_or(sample.pts) as f64 / scale;
-        units.push((start.max(0.0), data));
+        let start = track.presentation_pts(at).unwrap_or(sample.pts) as f64 / scale - origin;
+        if let Some((start, _)) = from_the_start(start, f64::from(sample.duration) / scale) {
+            units.push((start, data));
+        }
     }
     units.sort_by(|a, b| a.0.total_cmp(&b.0));
     if units.iter().all(|(_, unit)| unit.is_empty()) {
@@ -846,9 +874,19 @@ pub(crate) fn push_sup(out: &mut Vec<u8>, bytes: &[u8], (pts, dts): (i64, i64)) 
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::{
-        ContentEncoding, ass_text, decoded, rgb_601, srt, sup, timecode, vobsub_files,
-        vobsub_specific_info,
+        ContentEncoding, ass_text, decoded, from_the_start, rgb_601, srt, sup, timecode,
+        vobsub_files, vobsub_specific_info,
     };
+
+    /// M6.779: what is gone by the file's start is left out, what is still shown then starts with it.
+    #[test]
+    fn a_subtitle_is_shown_from_the_files_start_at_the_earliest() {
+        assert_eq!(from_the_start(2.0, 1.5), Some((2.0, 1.5)));
+        assert_eq!(from_the_start(0.0, 0.0), Some((0.0, 0.0)));
+        assert_eq!(from_the_start(-1.0, 1.5), Some((0.0, 0.5)));
+        assert_eq!(from_the_start(-2.0, 1.5), None);
+        assert_eq!(from_the_start(-0.5, 0.0), None);
+    }
 
     /// M6.422: frames stored zlib-compressed (as mkvmerge stores subtitle tracks) or header-stripped come back as
     /// they were; other compression and encryption are not undone.

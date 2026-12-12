@@ -158,8 +158,8 @@ pub fn use_for_transcodes(on: bool) {
     disccraft_transcode::hd::set_gpu_transcoder(wanted.then_some(gpu));
 }
 
-/// How many HD transcodes [`gpu_transcode_factory`] started on the graphics card (for a test to tell which way a
-/// transcode went).
+/// How many HD transcodes of [`gpu_transcode_factory`] the graphics card finished (for a test to tell which way a
+/// transcode went; M12.69: one that failed on the way, and went another way, is not counted).
 static GPU_TRANSCODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many HD transcodes ran on the graphics card ([`gpu_transcode_factory`]) in this process.
@@ -207,6 +207,13 @@ pub fn gpu_transcode_factory(
             area: source.area,
             turn: source.turn,
             fields: source.fields,
+            pairs: source.pairs,
+            moments: source.moments.map(|moments| crate::nvdec::GpuMoments {
+                top_first: moments.top_first,
+                half: moments.half,
+                from: moments.from,
+            }),
+            scale: source.scale.as_ref().map(scale_of),
             colours: source
                 .colours
                 .as_ref()
@@ -217,8 +224,20 @@ pub fn gpu_transcode_factory(
                 }),
         },
     )?;
-    GPU_TRANSCODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(Box::new(GpuForTranscodes(transcoder)))
+}
+
+/// M12.69 / M12.70: how the pictures are scaled, as [`crate::nvdec`] takes it.
+pub(crate) fn scale_of(scale: &disccraft_transcode::hd::GpuScale) -> crate::nvdec::GpuScale {
+    let taps = |taps: &disccraft_transcode::hd::GpuTaps| crate::nvdec::GpuTaps {
+        count: taps.count,
+        first: taps.first.clone(),
+        weights: taps.weights.clone(),
+    };
+    crate::nvdec::GpuScale {
+        luma: scale.luma.each_ref().map(taps),
+        chroma: scale.chroma.each_ref().map(taps),
+    }
 }
 
 /// A [`crate::nvdec::GpuTranscoder`] as the transcodes take one.
@@ -238,7 +257,9 @@ impl disccraft_transcode::hd::GpuVideo for GpuForTranscodes {
         &mut self,
         times: &mut disccraft_transcode::hd::GpuTimes<'_>,
     ) -> Result<Vec<disccraft_transcode::hd::HardwarePacket>, String> {
-        self.0.finish(times).map(for_transcodes)
+        let packets = self.0.finish(times)?;
+        GPU_TRANSCODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(for_transcodes(packets))
     }
 }
 

@@ -130,9 +130,11 @@ fn for_build(project: &Project) -> Result<Project, String> {
 use disccraft_project::{DiscKind, Project};
 
 mod layer;
+mod source;
 pub use layer::{
     LayerBreak, LayerBreakPlace, frame_90k, image_layer_break, layer_break_for, millis, time_text,
 };
+pub use source::{STEP_FILES, Source, build_from_source};
 
 /// Supported build output kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -872,10 +874,12 @@ fn build_bd_iso(
     collect_dirs(&folder, &folder.join("BDMV"), &mut dirs)?;
     // The BD-J signing folder (named CERTIFICATE on the disc). Not named so here: code scanning takes a variable
     // called that for a certificate, and the folder's path in an error message for one written to a log.
+    // M6.754: with its files (`id.bdmv` and its copy in BACKUP, M6.626), which the image left out.
     let signing_folder = folder.join("CERTIFICATE");
     if signing_folder.is_dir() {
         dirs.push("CERTIFICATE".to_string());
         collect_dirs(&folder, &signing_folder, &mut dirs)?;
+        collect_tree(&folder, &signing_folder, &mut files)?;
     }
     files.extend(rom.iter().cloned());
     files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1121,11 +1125,22 @@ fn write_dvd_image(
             name,
         })
         .collect();
+    write_dvd_files(&files, rom, label, image, gaps)
+}
+
+/// [`write_dvd_image`] of the video files `files` (named as on the disc, in the disc's order).
+fn write_dvd_files(
+    files: &[ImageFile],
+    rom: &[TreeFile],
+    label: &str,
+    image: &Path,
+    gaps: &[(String, u32)],
+) -> Result<u32, String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
     catch_unwind(AssertUnwindSafe(|| {
-        write_dvd_iso_with_gaps(&files, gaps, rom, label, image, now)
+        write_dvd_iso_with_gaps(files, gaps, rom, label, image, now)
     }))
     .map_err(|_| "internal error while writing the ISO image".to_string())
     .and_then(|written| written.map_err(|e| format!("ISO: {e}")))
@@ -1152,20 +1167,7 @@ fn build_dvd_ddp(
     stop_before_step()?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // What an earlier DDP image left in the folder goes first: it would not match the new image.
-    let files = [
-        disccraft_ddp::MAIN_FILE,
-        disccraft_ddp::CONTROL_FILE,
-        disccraft_ddp::ID_FILE,
-    ];
-    let remove_all = || {
-        for file in files {
-            let _ = std::fs::remove_file(dir.join(file));
-        }
-        // A dual-layer image's folders (M14.4).
-        for folder in disccraft_ddp::LAYER_FOLDERS {
-            let _ = std::fs::remove_dir_all(dir.join(folder));
-        }
-    };
+    let remove_all = || clear_ddp(dir);
     remove_all();
     let main = dir.join(disccraft_ddp::MAIN_FILE);
     let note = layer_break_note(dir, name);
@@ -1199,6 +1201,21 @@ fn build_dvd_ddp(
     report.layer_break = layer_break;
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
+}
+
+/// Takes out of `dir` what a DDP image puts there: MAIN.DAT, CONTROL.DAT, DDPID and a dual-layer image's folders.
+fn clear_ddp(dir: &Path) {
+    for file in [
+        disccraft_ddp::MAIN_FILE,
+        disccraft_ddp::CONTROL_FILE,
+        disccraft_ddp::ID_FILE,
+    ] {
+        let _ = std::fs::remove_file(dir.join(file));
+    }
+    // A dual-layer image's folders (M14.4).
+    for folder in disccraft_ddp::LAYER_FOLDERS {
+        let _ = std::fs::remove_dir_all(dir.join(folder));
+    }
 }
 
 fn report_from_dvd(report: &DvdBuildReport, started: Instant) -> BuildReport {

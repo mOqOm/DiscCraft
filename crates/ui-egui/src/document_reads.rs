@@ -90,6 +90,9 @@ impl DiscCraftApp {
                 })
             });
         self.pending_reads = waiting;
+        // M6.775: what runs now waits for a document that is not kept any more (more of them than are kept, or others
+        // read meanwhile): it runs once, and "still being read" would be its end.
+        let _wait = disccraft_photo::NoWait::begin(false);
         for read in done {
             // M6.697: what waited for its documents is one Edit ▸ Undo, as it would have been at once.
             self.session.begin_undo_group();
@@ -172,6 +175,121 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         (passes, before_read)
+    }
+
+    /// Small PSDs in `dir`, `count` of them.
+    fn many_psds(dir: &disccraft_test_support::TempDir, count: usize) -> Vec<std::path::PathBuf> {
+        let layers = [PsdLayer::Raster {
+            name: "Background".to_owned(),
+            rgba: vec![90; 8 * 8 * 4],
+            visible: true,
+        }];
+        (0..count)
+            .map(|number| {
+                let path = dir.join(format!("{number}.psd"));
+                disccraft_photo::write_layered_psd(&path, 8, 8, &layers).unwrap();
+                path
+            })
+            .collect()
+    }
+
+    /// Draws the menu's picture by passes that do not wait for its documents, as the window does; `between` runs after
+    /// each pass that found one still being read, once no document of `dir` is being read.
+    fn draw(
+        window: &mut crate::ui_test::Window,
+        menu: disccraft_project::MenuId,
+        paths: &[std::path::PathBuf],
+        between: impl Fn(),
+    ) {
+        let menu = window.app.session.project.menu(menu).unwrap().clone();
+        let hash = window.app.picture_hash(&menu);
+        let ctx = egui::Context::default();
+        let started = Instant::now();
+        loop {
+            {
+                let _pass = disccraft_photo::NoWait::begin(true);
+                window.app.render_menu_texture(&ctx, &menu, hash);
+            }
+            if !window.app.menu_texture_reading {
+                break;
+            }
+            while paths.iter().any(|path| disccraft_photo::is_reading(path)) {
+                assert!(started.elapsed().as_secs() < 120, "never read");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            between();
+            assert!(started.elapsed().as_secs() < 120, "never drawn");
+        }
+        assert!(window.app.menu_texture.is_some());
+    }
+
+    /// A menu with `paths` on it.
+    fn menu_of(
+        window: &mut crate::ui_test::Window,
+        paths: &[std::path::PathBuf],
+    ) -> disccraft_project::MenuId {
+        let menu = window.app.session.project.add_menu(None).unwrap();
+        let graphics: Vec<serde_json::Value> = paths
+            .iter()
+            .zip(0..)
+            .map(|(path, number)| {
+                let asset = window.run("asset.import", serde_json::json!({ "path": path }));
+                serde_json::json!({
+                    "rect": { "x": number * 10, "y": 0, "w": 8, "h": 8 },
+                    "kind": { "image": { "asset": asset["asset"] } },
+                })
+            })
+            .collect();
+        let placed = serde_json::json!({ "menu": menu.0, "graphics": graphics });
+        let _ = window.run("menu.placeLayers", placed);
+        menu
+    }
+
+    /// M6.775: a menu with many PSDs on it (more than the 16 that were kept) is drawn by passes that do not wait for
+    /// them, and so is one whose documents do not stay (larger together than is kept).
+    #[test]
+    fn a_menu_of_more_documents_than_are_kept_is_drawn() {
+        let dir = disccraft_test_support::TempDir::new("many-on-a-menu").unwrap();
+        let paths = many_psds(&dir, 24);
+        let mut window = crate::ui_test::Window::new();
+        let menu = menu_of(&mut window, &paths);
+        disccraft_photo::let_go_for_tests("many-on-a-menu");
+        draw(&mut window, menu, &paths, || {});
+
+        let dir = disccraft_test_support::TempDir::new("none-stays").unwrap();
+        let paths = many_psds(&dir, 3);
+        let menu = menu_of(&mut window, &paths);
+        window.app.menu_texture = None;
+        draw(&mut window, menu, &paths, || {
+            disccraft_photo::let_go_for_tests("none-stays");
+        });
+    }
+
+    /// M6.775: what waited for its documents reads the ones that are not kept any more when its turn comes.
+    #[test]
+    fn documents_let_go_meanwhile_are_read_again() {
+        let dir = disccraft_test_support::TempDir::new("gone-meanwhile").unwrap();
+        let paths = many_psds(&dir, 2);
+        let mut window = crate::ui_test::Window::new();
+        window.app.wait_reads = false;
+        let heard = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let says = std::rc::Rc::clone(&heard);
+        window.app.after_reading(paths.clone(), move |_| {
+            disccraft_photo::let_go_for_tests("gone-meanwhile");
+            let unread: Vec<String> = paths
+                .iter()
+                .filter_map(|path| disccraft_photo::load_image(path).err())
+                .map(|error| error.to_string())
+                .collect();
+            *says.borrow_mut() = Some(unread);
+        });
+        let started = Instant::now();
+        while heard.borrow().is_none() {
+            assert!(started.elapsed().as_secs() < 120, "{}", window.app.status);
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(heard.borrow().as_deref(), Some(&[][..]));
     }
 
     /// M6.694: File ▸ Import ▸ Menu… with a PSD that takes 6 s to read: the window goes on (no pass waits for the

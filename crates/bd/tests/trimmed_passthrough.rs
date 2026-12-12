@@ -554,7 +554,8 @@ fn frame_md5s(ffmpeg: &Path, file: &Path) -> Vec<String> {
     let output = Command::new(ffmpeg)
         .args(["-v", "error", "-i"])
         .arg(file)
-        .args(["-map", "0:v:0", "-f", "framemd5", "-"])
+        .args(["-map", "0:v:0", "-fps_mode", "passthrough"])
+        .args(["-f", "framemd5", "-"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{file:?}");
@@ -610,9 +611,9 @@ fn trimmed_and_joined(width: u32) {
     let cut = disccraft_dvd::bd_cut_points(&p, &video, &std::env::temp_dir())
         .unwrap()
         .expect("no cut points");
-    let keys = cut.frames();
-    assert_eq!(keys.get(..4), Some(&[0, 15, 30, 45][..]), "{keys:?}");
-    assert!(cut.can_start(15));
+    for (asked, found) in [(0, 0), (9, 15), (21, 15), (30, 30), (50, 45)] {
+        assert_eq!(cut.nearest(asked, true, &|_| true), Some(found), "{asked}");
+    }
     // Nothing to encode: the estimate counts both clips as they are.
     let estimate = disccraft_dvd::estimate(&p).unwrap();
     assert!(estimate.passthrough_bytes > 0, "{width}: {estimate:?}");
@@ -879,5 +880,76 @@ fn hd_mpeg2_in_a_program_stream_goes_on_the_disc_as_it_is() {
     assert_eq!(frame_md5s(&ffmpeg, &stream), frame_md5s(&ffmpeg, &video));
     if std::env::var_os("DISCCRAFT_KEEP_OUTPUT").is_none() {
         let _ = std::fs::remove_dir_all(&out);
+    }
+}
+
+/// M6.771: HD MPEG-2 cut out of a longer recording at an open GOP (an HDV capture) goes on a 1080i disc as it is, in a
+/// transport stream and as an elementary stream: nothing is encoded, its first I picture is also shown in place of the
+/// B pictures before it, which cannot be decoded, and every picture from it on is the recording's own. M6.780: one cut
+/// in the middle of a GOP too, with that picture in place of the rest of the GOP that was cut.
+#[test]
+fn hd_mpeg2_cut_at_an_open_gop_goes_on_the_disc_as_it_is() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let source = fixtures().join("mpeg2_1920x1080i.m2ts");
+    if !source.is_file() {
+        eprintln!("mpeg2_1920x1080i.m2ts fixture not found (made by the M10.22 test); skipping");
+        return;
+    }
+    let format = disccraft_dvd::BdVideoFormat::of_video(BdVideo::Hd1080i59).unwrap();
+    let dir = disccraft_test_support::TempDir::new("bd-open-gop").unwrap();
+    let cuts = [
+        ("cut.ts", "mpegts"),
+        ("cut.m2v", "mpeg2video"),
+        ("split.m2ts", ""),
+    ];
+    for (name, muxer) in cuts {
+        let video = dir.join(name);
+        if muxer.is_empty() {
+            let packets = std::fs::read(&source).unwrap();
+            let from = packets.len() / 192 * 17 / 100 * 192;
+            std::fs::write(&video, &packets[from..]).unwrap();
+        } else {
+            let made = Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-ss", "0.6", "-i"])
+                .arg(&source)
+                .args(["-map", "0:v:0", "-c", "copy", "-f", muxer])
+                .arg(&video)
+                .status();
+            assert!(made.is_ok_and(|status| status.success()), "{name}");
+        }
+        assert!(disccraft_dvd::mpeg2_fits_bd(&video, format), "{name}");
+        let mut p = Project::default();
+        p.settings.kind = DiscKind::BluRay;
+        p.settings.bd_video = BdVideo::Hd1080i59;
+        let v = p.add_asset(&video).unwrap();
+        let t = p.add_timeline(v, Some("Main".to_string())).unwrap();
+        p.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+        let out = dir.join(format!("{name}-out"));
+        let _ = build_bdmv(&p, &out).unwrap();
+        // (A transport stream without sound leaves nothing in the cache.)
+        let encoded: Vec<String> = std::fs::read_dir(out.join("disccraft-cache"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("hd-"))
+            .collect();
+        assert!(encoded.is_empty(), "{name}: {encoded:?}");
+        let own = frame_md5s(&ffmpeg, &video);
+        let disc = frame_md5s(&ffmpeg, &out.join("BDMV/STREAM/00001.m2ts"));
+        let lead = disc.len() - own.len();
+        if muxer.is_empty() {
+            assert!(lead > 2, "{name}: {lead}");
+        } else {
+            assert_eq!(lead, 2, "{name}");
+        }
+        assert_eq!(disc[lead..], own[..], "{name}");
+        assert!(
+            disc[..lead].iter().all(|hash| *hash == own[0]),
+            "{name}: the first picture is held"
+        );
     }
 }

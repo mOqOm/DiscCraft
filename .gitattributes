@@ -1,4 +1,23 @@
 * text=auto eol=lf
+# Text by name as well (M9.154), so that a stray carriage return does not make git take a file for binary and hide its
+# changes; `cargo xtask line-ends` (part of `cargo xtask ci`) refuses carriage returns in DiscCraft's text files.
+*.rs text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.py text eol=lf
+*.ps1 text eol=lf
+*.sh text eol=lf
+*.tsv text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.xml text eol=lf
+*.wxs text eol=lf
+*.in text eol=lf
+*.svg text eol=lf
 *.png binary
 *.jpg binary
 *.ttf binary

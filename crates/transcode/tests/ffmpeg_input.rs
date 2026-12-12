@@ -81,6 +81,7 @@ fn run_transcode(input: &Path, dir: &Path) -> Result<(), Box<dyn Error>> {
         film: false,
         quality: disccraft_transcode::BEST_QUALITY,
         rendering: disccraft_transcode::Rendering::default(),
+        scan_file: None,
     };
 
     let mut progress = |_fraction| {};

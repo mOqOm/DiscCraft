@@ -57,7 +57,8 @@ junction (up to 99 clips per title).
   deletes the entire track if it was the only clip). **Edit ▸ Ripple Delete** (Shift+Delete) removes the selected video
   clip and shifts subsequent clips. If nothing is selected, it affects the clip under the playhead. Clicking an empty
   area or a chapter point deselects everything.
-- For Program Stream clips (`.mpg` / `.vob`), chapters and trims also snap to GOP boundaries.
+- For program stream (`.mpg` / `.vob`) and transport stream (`.ts` and the like) clips, chapters and trims also snap to
+  GOP boundaries.
 
 Dropping audio and subtitle assets into the Timeline Viewer places them in the first Audio Track / Subtitle Track.
 

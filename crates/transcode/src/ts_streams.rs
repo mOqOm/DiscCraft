@@ -32,24 +32,59 @@ pub fn ts_stream_types(path: &Path) -> Option<Vec<u8>> {
 
 /// [`ts_stream_types`] of the bytes of a file's head.
 fn stream_types(head: &[u8]) -> Option<Vec<u8>> {
-    // 188-byte packets, or a Blu-ray's 192 (four bytes in front of each).
+    Some(
+        programme(head)?
+            .1
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect(),
+    )
+}
+
+/// Where a file's head of transport packets starts and how long each is: 188 bytes, or a Blu-ray's 192 (four
+/// bytes in front of each); `None` when it is not one.
+pub(crate) fn packet_layout(head: &[u8]) -> Option<(usize, usize)> {
     let synced = |first: usize, size: usize| {
         (0..3).all(|n| head.get(first + n * size).copied() == Some(SYNC))
     };
-    let (first, size) = if synced(0, 188) {
-        (0, 188)
+    if synced(0, 188) {
+        Some((0, 188))
     } else if synced(4, 192) {
-        (4, 192)
+        Some((4, 192))
     } else {
+        None
+    }
+}
+
+/// The 188-byte transport packets of a file's head laid out as [`packet_layout`] says.
+pub(crate) fn packets(head: &[u8], (first, size): (usize, usize)) -> impl Iterator<Item = &[u8]> {
+    head.get(first..)
+        .unwrap_or_default()
+        .chunks(size)
+        .filter_map(|chunk| chunk.get(..188))
+}
+
+/// A transport packet's PID and payload (2.4.3.2, after its adaptation field); `None` for one without a payload.
+pub(crate) fn payload(packet: &[u8]) -> Option<(u16, &[u8])> {
+    let (&[_, b1, b2, b3], rest) = packet.split_first_chunk::<4>()?;
+    let control = (b3 >> 4) & 0b11;
+    if control & 0b01 == 0 {
         return None;
+    }
+    let payload = if control & 0b10 != 0 {
+        let length = usize::from(*rest.first()?);
+        rest.get(1 + length..)?
+    } else {
+        rest
     };
-    let packets = || {
-        head.get(first..)
-            .unwrap_or_default()
-            .chunks(size)
-            .filter_map(|chunk| chunk.get(..188))
-    };
-    let pat = section(packets(), 0)?;
+    Some(((u16::from(b1 & 0x1F) << 8) | u16::from(b2), payload))
+}
+
+/// The packet layout of a file's head and the streams of its first programme: each one's stream type and PID, in
+/// the order the programme map table lists them.
+pub(crate) fn programme(head: &[u8]) -> Option<((usize, usize), Vec<(u8, u16)>)> {
+    let layout = packet_layout(head)?;
+    let pat = section(packets(head, layout), 0)?;
     // The PAT's programmes: number (2), PID (2); number 0 is the network PID.
     let entries = pat.get(8..pat.len().checked_sub(4)?)?;
     let pmt_pid = entries
@@ -61,7 +96,7 @@ fn stream_types(head: &[u8]) -> Option<Vec<u8>> {
             let pid = u16::from_be_bytes([c, d]) & 0x1FFF;
             (number != 0).then_some(pid)
         })?;
-    let pmt = section(packets(), pmt_pid)?;
+    let pmt = section(packets(head, layout), pmt_pid)?;
     if pmt.first() != Some(&0x02) {
         return None;
     }
@@ -70,14 +105,15 @@ fn stream_types(head: &[u8]) -> Option<Vec<u8>> {
     let info = usize::from(u16::from_be_bytes([*pmt.get(10)?, *pmt.get(11)?]) & 0x0FFF);
     let end = pmt.len().checked_sub(4)?;
     let mut at = 12usize.checked_add(info)?;
-    let mut types = Vec::new();
+    let mut streams = Vec::new();
     while at.checked_add(5)? <= end {
-        types.push(*pmt.get(at)?);
+        let pid = u16::from_be_bytes([*pmt.get(at + 1)?, *pmt.get(at + 2)?]) & 0x1FFF;
+        streams.push((*pmt.get(at)?, pid));
         let es_info =
             usize::from(u16::from_be_bytes([*pmt.get(at + 3)?, *pmt.get(at + 4)?]) & 0x0FFF);
         at = at.checked_add(5)?.checked_add(es_info)?;
     }
-    Some(types)
+    Some((layout, streams))
 }
 
 /// The first whole table section carried on `pid`: from the packet that starts it (after its pointer field), as long

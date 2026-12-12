@@ -174,7 +174,7 @@ with Selected and Activated colors and opacities. Buttons choose which group to 
 1. Select the menu and change **Color Set** from **Automatic** to **Menu Default**. Automatic creates unique colors for
    each menu; this is fine for one menu but results in inconsistency if you have six.
 2. Use **View ▸ Show Normal Subpicture / Show Selected Subpicture / Show Activated Subpicture** (Ctrl+3 / Ctrl+4 /
-   Ctrl+5) to overlay each state on all buttons on the canvas (press again to hide).
+   Ctrl+5) to overlay each state on all buttons on the canvas (**View ▸ Show Menu Image**, Ctrl+2, hides them again).
 3. Select a button (click inside the bounds, not on the cross diagram) and change **Highlight** to a different group.
    Buttons in the same group are highlighted together, making a row of "Chapter 1 / 2 / 3" look like a single unit.
 4. Define colors using **Menu ▸ Edit Menu Color Set…**. Check **Preview** and move the dialog aside so you can see part

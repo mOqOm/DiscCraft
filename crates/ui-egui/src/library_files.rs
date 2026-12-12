@@ -506,7 +506,8 @@ impl crate::DiscCraftApp {
     /// A layer set's layers (or a replacement layer) of the document at `path` placed in `menu` (M6.405): each layer
     /// written as a picture of its own beside the document (`<name> <layer>.psd`) and placed where it is in the set,
     /// the set's top left corner at `at`, else the set centred in the frame (as Encore places it); a document larger
-    /// than the frame stretched into it.
+    /// than the frame stretched into it. M6.753: the pictures are written on a thread of their own, and placed once
+    /// they are written and read.
     fn place_library_layers(
         &mut self,
         menu: MenuId,
@@ -540,6 +541,12 @@ impl crate::DiscCraftApp {
             .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
         let mut graphics = Vec::new();
         let mut images = Vec::new();
+        let mut layers = Vec::new();
+        let mut taken: Vec<std::path::PathBuf> = self
+            .files_being_written()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .collect();
         for piece in &pieces {
             let name: String = piece
                 .name
@@ -552,22 +559,22 @@ impl crate::DiscCraftApp {
                     }
                 })
                 .collect();
-            let target =
-                crate::photocraft::unique_path(folder, &format!("{stem} {}", name.trim()), "psd");
+            let target = {
+                let taken: Vec<&Path> = taken.iter().map(std::path::PathBuf::as_path).collect();
+                crate::photocraft::unique_path_besides(
+                    folder,
+                    &format!("{stem} {}", name.trim()),
+                    "psd",
+                    &taken,
+                )
+            };
+            taken.push(target.clone());
             let layer = disccraft_photo::PsdLayer::Raster {
                 name: piece.name.clone(),
                 rgba: piece.image.rgba.clone(),
                 visible: true,
             };
-            if let Err(error) = disccraft_photo::write_layered_psd(
-                &target,
-                piece.image.width,
-                piece.image.height,
-                &[layer],
-            ) {
-                self.status = error.to_string();
-                return;
-            }
+            layers.push((target.clone(), layer, piece.image.width, piece.image.height));
             graphics.push(disccraft_project::MenuGraphic {
                 rect: disccraft_project::Rect {
                     x: scale(piece.x, canvas_w, frame_w),
@@ -609,7 +616,22 @@ impl crate::DiscCraftApp {
             images,
             replacement: replacement && pieces.len() == 1,
         };
-        self.place_layers(menu, &item, at);
+        let writes: Vec<std::path::PathBuf> =
+            layers.iter().map(|(target, ..)| target.clone()).collect();
+        let written = writes.clone();
+        self.in_background(
+            writes,
+            move || {
+                for (target, layer, width, height) in layers {
+                    disccraft_photo::write_layered_psd(&target, width, height, &[layer])
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            },
+            move |app| {
+                app.after_reading(written, move |app| app.place_layers(menu, &item, at));
+            },
+        );
     }
 
     /// Places the image asset of a Library file of `size` (`None`: not known): a picture (`picture`) fitting half the
@@ -1038,6 +1060,31 @@ mod tests {
             ),
             (328, 208, 64, 64)
         );
+
+        // M6.753: in the app the layers' pictures are written on a thread of their own (seconds a file on a busy
+        // machine), and placed once they are written and read; their names pass over the files already there.
+        window.app.wait_reads = false;
+        window.app.place_library_file(menu, &pair, None);
+        let count = |window: &crate::ui_test::Window| {
+            window
+                .app
+                .session
+                .project
+                .menu(menu)
+                .unwrap()
+                .graphics
+                .len()
+        };
+        assert_eq!(count(&window), before + 3, "placed before it was written");
+        let started = std::time::Instant::now();
+        while count(&window) < before + 5 {
+            assert!(started.elapsed().as_secs() < 120, "{}", window.app.status);
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(window.app.background.is_empty());
+        assert!(menus.join("Pair Big 2.psd").is_file() && menus.join("Pair Small 2.psd").is_file());
+        window.app.wait_reads = true;
 
         // The Library previews the file selected.
         window.app.library.selected = Some(LibraryPick::User(pair_index));

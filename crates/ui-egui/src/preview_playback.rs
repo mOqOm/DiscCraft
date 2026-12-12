@@ -534,9 +534,10 @@ pub(crate) fn disc_hd(settings: &disccraft_project::DiscSettings) -> Option<(u32
         .flatten()
 }
 
-/// M6.574: whether the disc keeps the fields of `asset`'s video apart, and which comes first (`true` the top one): a
-/// disc whose titles are interlaced (a DVD, an SD Blu-ray, a 1080i / 1440i one) made from interlaced video at its
-/// own frame rate. The Project Preview then shows the fields one after the other.
+/// M6.574: whether the fields of the disc's frames are two moments of `asset`'s video, and which comes first (`true`
+/// the top one): a disc whose titles are interlaced (a DVD, an SD Blu-ray, a 1080i / 1440i one) made from interlaced
+/// video at its own frame rate, or (M6.785) from progressive video of about twice as many frames. The Project Preview
+/// then shows the fields one after the other.
 fn disc_fields(project: &Project, asset: disccraft_project::AssetId) -> Option<bool> {
     let settings = &project.settings;
     let interlaced = match settings.kind {

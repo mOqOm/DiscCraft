@@ -7,6 +7,7 @@
 use disccraft_build::{BuildOptions, OutputKind, build};
 use disccraft_project::{DiscKind, Link, Project};
 use disccraft_test_support::{ffmpeg, fixtures};
+use disccraft_udf::browse::{ImageSource, list_files};
 use disccraft_udf::read::{list_iso9660, list_udf};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -194,6 +195,16 @@ fn a_blu_ray_image_holds_the_rom_content() {
     let mut without = project.clone();
     without.settings.rom_content = None;
     let plain = build(&without, &options(OutputKind::Iso, &dir.join("plain.iso"))).unwrap();
+    // M6.754: the certificate folder's files (M6.626) are in the image, as in the folder.
+    let source = ImageSource::open(&[dir.join("plain.iso")]).unwrap();
+    let listed: Vec<String> = list_files(&source)
+        .unwrap()
+        .into_iter()
+        .map(|file| file.path)
+        .collect();
+    for file in ["CERTIFICATE/id.bdmv", "CERTIFICATE/BACKUP/id.bdmv"] {
+        assert!(listed.iter().any(|path| path == file), "{file}: {listed:?}");
+    }
     // The image grows by the content: each file's sectors (1 + 35 + 2) and their entries and folders, rounded
     // to the image's blocks.
     let grown = report.total_bytes - plain.total_bytes;

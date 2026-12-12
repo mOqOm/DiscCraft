@@ -63,7 +63,7 @@ and size estimates are filled in.
 
 Interlaced video from camcorders or recorders (1080i, 576i / 480i; MPEG-2 or H.264) can also be read. If it matches the
 frame rate of the DVD, the two fields are kept separate when placed on the DVD, preserving the smooth motion of the
-original.
+original. Progressive 59.94p or 50p video also keeps the smooth motion of the original on a DVD or a 1080i Blu-ray.
 
 > **Details**
 >
@@ -77,6 +77,9 @@ original.
 >   field comes first remains as bottom-field-first.
 > - 1080i Blu-ray can accept video directly without conversion if conditions are met (see "H.264 for Direct Inclusion in
 >   HD Blu-ray" below).
+> - Progressive video of about twice the disc's frame rate (59.94p or 50p footage from a camera or a phone) gives each of
+>   the disc's two fields a frame of its own, so no frame is left out (on a DVD and on a 1080i or SD Blu-ray; not on a
+>   film DVD).
 > - Film (23.976) and video with other frame rates are scaled as frames.
 > - Interlaced video made into a format that does not keep fields apart (a progressive Blu-ray, a film DVD, another
 >   frame rate) keeps the field of each moment; the other field's lines stay where the frames before and after show no
@@ -93,7 +96,8 @@ so the video cannot be converted for this disc." (This is known before starting 
 ### Transport Streams (AVCHD, Recorder Recordings)
 
 Interlaced H.264 in `.m2ts` / `.mts` / `.ts` files can also be imported. Length, dimensions, and frame rate are read
-from file timestamps and headers, and Dolby Digital audio goes directly onto the disc.
+from file timestamps and headers, and Dolby Digital audio goes directly onto the disc. Recordings joined into one file,
+with `copy /b` for example, play in the order they were joined (those in program streams, `.mpg` / `.vob`, too).
 
 > **Details**
 >
@@ -114,12 +118,18 @@ all the following conditions (preserving picture quality and speeding up builds)
 - High or Main profile, up to Level 4.1, 4:2:0 chroma subsampling at 8 bits, and an average bitrate of 40 Mbps or less
 - The disc's colors (the 16–235 range, and BT.709 for HD; full-range video, or HD marked as BT.601, is converted)
   for the entire file.
-- Starts with a keyframe (IDR).
+- The video starts no more than a second after the sound.
 - For 1080i, the timeline contains only that single clip.
 
-Such clips go onto the disc directly even if trimmed. In points snap to the nearest IDR picture, and out points snap to
-the nearest keypicture (or end of file), and the file's own audio is cut to the same range. For files with B-pictures
-before keypictures (open GOP), the clip ends a few frames earlier.
+Recordings that start in the middle of a GOP or end in the middle of a picture (a broadcast recording, a file split by
+its size) go onto the disc directly too. The first picture that can be shown stays on screen in place of those before it,
+and the last one, cut short, is left out. Such recordings joined into one transport stream also go onto the disc directly
+when they were all made the same way. The same goes for files whose video
+starts up to a second after the sound (an MP4 or MKV cut without conversion, for example).
+
+Such clips go onto the disc directly even if trimmed. In and out points snap to the nearest start of a GOP (out points
+to the end of the file too), and the file's own audio is cut to the same range. For files that show B-pictures before the
+I-picture a GOP starts with (open GOP), the clip ends a few frames earlier.
 
 ### HD MPEG-2 for Direct Inclusion in HD Blu-ray
 
@@ -134,8 +144,11 @@ disc without re-encoding if conditions are met.
 
 > **Details**
 >
-> - Trimming works in GOP units (timeline trims snap to GOPs). For recordings starting mid-GOP, B-pictures before the
->   first I-picture (about two) are dropped.
+> - Trimming works in GOP units (timeline trims snap to GOPs).
+> - Recordings that start in the middle of a GOP (a broadcast recording, a file split by its size) go onto the disc
+>   directly too. The first picture that can be shown stays on screen in place of those before it. The same goes for
+>   recordings that end in the middle of a picture, which is left out, and for recordings made the same way and joined
+>   into one file.
 > - On 1080i discs, 1920 x 1080 clips go onto the disc directly even when placed alongside other clips in the title.
 > - HDV 1440 x 1080 clips go onto the disc directly if they outnumber the 1920 x 1080 direct-inclusion clips in the
 >   title. That title is created at 1440 x 1080 (displayed as 16:9), and gaps with other clips are encoded at that size
@@ -232,7 +245,8 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
   description says.
 - A file cut short (a copy or a download that stopped, a recording that stopped) opens as long as what it holds: a
   Matroska file (sound alone too), an MP4 or MOV (to the last picture it holds; a fragmented one too, even when it is
-  cut inside a fragment), an AVI (up to its last whole frame) and a FLAC file.
+  cut inside a fragment), an AVI (up to its last whole frame), a FLAC file, and a transport or program stream (up to
+  its last whole picture).
 
 ## 5.3 About Assets
 
@@ -246,8 +260,9 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
 
 > **Details**
 >
-> - Direct-use MPEG-2: Elementary stream (`.m2v`), program stream with combined video and audio (`.mpg` / `.vob`; AC-3
->   audio also goes in directly), and video at 704×480, 352×480, or 352×240 (PAL: 576 / 288 lines).
+> - Direct-use MPEG-2: Elementary stream (`.m2v`), program stream (`.mpg` / `.vob`) and transport stream (`.ts` and the
+>   like) with combined video and audio (AC-3 audio also goes in directly), and video at 704×480, 352×480, or 352×240
+>   (PAL: 576 / 288 lines).
 > - The **Field Type** in video properties uses the same terms as Encore: **No Fields (Progressive Scan)**, **Odd Field
 >   First**, **Even Field First** (read from MPEG-2 and H.264 headers; for H.264, from the first picture's header.
 >   Interlaced H.264 in MP4 and MKV is reported as Odd Field First).
@@ -350,7 +365,7 @@ remainder.
 
 | Rate Control | Description |
 |---|---|
-| VBR, 1 Pass | Average bitrate equals the target, fluctuating up to the maximum. **Automatic** uses it too. For MPEG-2 it first looks quickly over the whole clip, writing nothing (the first 20 % of the progress bar), so it keeps bits for hard scenes still to come: about 1.5 times as long as without that look (HD video made into a DVD about twice as long, nearly as long as 2 Pass). |
+| VBR, 1 Pass | Average bitrate equals the target, fluctuating up to the maximum. **Automatic** uses it too. For MPEG-2 it first looks quickly over the whole clip, writing nothing (the first 20 % of the progress bar), so it keeps bits for hard scenes still to come: about 1.5 times as long as without that look (HD video made into a DVD about twice as long, nearly as long as 2 Pass). What it saw is kept in the transcode cache, so a conversion at only another bitrate (when an added title changes the **Automatic** rate, for example) does not look again (about 30 % faster for a DVD, about 25 % for an MPEG-2 Blu-ray). |
 | VBR, 2 Pass | First analyzes the entire video, then converts allocating more bits to complex scenes. Takes twice as long. |
 | CBR, 1 Pass | Constant bitrate (maximum equals target). |
 
@@ -367,7 +382,8 @@ DVD audio is **Dolby Digital** (stereo at 192 kbit/s, 5.1 at 448 kbit/s) or **PC
 >   plays at 29.97, reducing picture count to 4/5ths and increasing bits per picture).
 > - High / Low quality refers to the encoder's motion search effort (Encore quality levels 5 and 2). Low is faster; at
 >   the same bitrate, pictures are slightly coarser.
-> - Converted MPEG-2 video (DVD and 1080i HD Blu-ray) is encoded with I B B P … GOPs.
+> - Converted MPEG-2 video (DVD and 1080i HD Blu-ray) is encoded with I B B P … GOPs. A new GOP (an I picture) starts
+>   where the scene changes (the new scene's pictures are not made from the scene before).
 > - Blu-ray presets (from Encore for the project format): **High Quality** (25 Mbit/s, max 30), **Long Form** (9 Mbit/s;
 >   progressive formats use 8, max 11), **Maximum Quality** (35 Mbit/s; max is 35 for H.264 and 40 for MPEG-2). Followed
 >   by **Automatic: <Format>**. MPEG-2 Long Form uses slightly less motion search effort (quality 3).

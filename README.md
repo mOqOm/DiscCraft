@@ -155,7 +155,8 @@ Material that doesn't meet the spec is converted at build time and kept in `disc
 builds skip the conversion).
 
 The development tools are `cargo xtask` (it lists its commands). `cargo xtask ci` is the quality gate: the format check,
-clippy, the tests, the crates' layers, the assets' licences, and the manual's links and pictures, in that order. With
+clippy, the tests, the crates' layers, the assets' licences, the line ends (LF only), the design system, and the
+manual's links and pictures, in that order. With
 ffmpeg installed, the tests that compare DiscCraft's output with ffmpeg run too (without it only those comparisons are
 skipped).
 

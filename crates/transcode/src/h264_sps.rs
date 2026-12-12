@@ -45,6 +45,10 @@ pub struct SliceSyntax {
     pub log2_max_poc_lsb: u8,
     /// `separate_colour_plane_flag` (4:4:4 coded as three planes): a slice says its `colour_plane_id`.
     pub separate_colour_plane: bool,
+    /// `max_num_ref_frames`: the most frames others refer to at a time.
+    pub references: u8,
+    /// `mb_adaptive_frame_field_flag`: a frame's macroblocks are coded in pairs.
+    pub mbaff: bool,
 }
 
 impl Sps {
@@ -66,6 +70,7 @@ struct Extras {
     full_range: bool,
     matrix: Option<u8>,
     pic_timing: Option<(u8, u8)>,
+    mbaff: bool,
 }
 
 /// The pixel shapes of `aspect_ratio_idc` 1 to 16 (Table E-1).
@@ -91,7 +96,7 @@ const PIXEL_ASPECTS: [(u32, u32); 16] = [
 /// Reads on from `frame_mbs_only_flag` (already read), filling `extras` as far as the bytes go.
 fn read_extras(bits: &mut Bits<'_>, frame_mbs_only: bool, extras: &mut Extras) -> Option<()> {
     if !frame_mbs_only {
-        let _mbaff = bits.read(1)?;
+        extras.mbaff = bits.read(1)? == 1;
     }
     let _direct_8x8 = bits.read(1)?;
     if bits.read(1)? == 1 {
@@ -207,7 +212,7 @@ pub fn parse(payload: &[u8]) -> Option<Sps> {
     };
     let log2_max_frame_num = u8::try_from(bits.ue()?.checked_add(4)?).ok()?;
     let (poc_type, log2_max_poc_lsb) = picture_order(&mut bits)?;
-    let _ref_frames = bits.ue()?;
+    let references = u8::try_from(bits.ue()?).ok()?;
     let _gaps = bits.read(1)?;
     let width_mbs = bits.ue()?.checked_add(1)?;
     let height_units = bits.ue()?.checked_add(1)?;
@@ -248,6 +253,8 @@ pub fn parse(payload: &[u8]) -> Option<Sps> {
             poc_type,
             log2_max_poc_lsb,
             separate_colour_plane,
+            references,
+            mbaff: extras.mbaff,
         },
         full_range: extras.full_range,
         matrix: extras.matrix,
@@ -427,6 +434,120 @@ fn slice_top_field_first(
     (delta != 0).then_some(delta > 0)
 }
 
+/// How the first slice of an access unit says its picture is coded (7.3.3), as far as telling the two fields of a frame
+/// coded apart goes (M6.772).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureCoding {
+    /// `frame_num`: the same in both fields of a frame.
+    pub frame_num: u32,
+    /// `None` for a frame; `Some(bottom)` for a field picture (`field_pic_flag`), `bottom_field_flag` saying which.
+    pub field: Option<bool>,
+}
+
+impl PictureCoding {
+    /// Whether a picture coded like this is the second field of the frame whose first one is `first`, the picture
+    /// decoded just before it: a field of the other parity with the same `frame_num` (3.30: the two fields of a
+    /// complementary field pair are consecutive access units).
+    #[must_use]
+    pub fn is_second_field_after(self, first: Self) -> bool {
+        matches!((first.field, self.field), (Some(before), Some(now)) if before != now)
+            && first.frame_num == self.frame_num
+    }
+}
+
+/// Whether the picture of Annex B `data` opens a GOP a player can start at (M6.772): its sequence parameter set is with
+/// it, and it is an IDR picture, an I picture (`slice_type` 2 or 7, table 7-6: a camcorder's open GOPs, which say no
+/// more than that), or has a recovery point SEI message (D.1.8, payload type 6) that says its own frame is the first
+/// right one (`recovery_frame_cnt` 0).
+#[must_use]
+pub fn opens_a_gop(data: &[u8]) -> bool {
+    let (mut sets, mut recovers) = (false, false);
+    for (kind, payload) in nal_units(data) {
+        match kind {
+            7 => sets = true,
+            6 => recovers |= recovers_at_once(payload),
+            5 => return sets,
+            1 | 2 => return sets && (recovers || is_intra_slice(payload)),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the slices of Annex B `data` are those of one picture (M6.783): each starts further on in it than the one
+/// before it (7.4.3: `first_mb_in_slice`, but in the Baseline profile's order of its own), and all of them or none are
+/// an IDR picture's (7.4.1.2.4).
+pub(crate) fn is_of_one_picture(data: &[u8]) -> bool {
+    let mut last: Option<(bool, u32)> = None;
+    nal_units(data)
+        .filter(|(kind, _)| matches!(kind, 1 | 2 | 5))
+        .all(|(kind, payload)| {
+            let Some(first_mb) = Bits::new(payload).ue() else {
+                return true;
+            };
+            let follows = last.is_none_or(|(idr, before)| idr == (kind == 5) && first_mb > before);
+            last = Some((kind == 5, first_mb));
+            follows
+        })
+}
+
+/// Whether a slice's header says it is an I slice (7.3.3: `first_mb_in_slice`, then `slice_type`).
+fn is_intra_slice(payload: &[u8]) -> bool {
+    let mut bits = Bits::new(payload);
+    bits.ue()
+        .and_then(|_| bits.ue())
+        .is_some_and(|kind| matches!(kind, 2 | 7))
+}
+
+/// Whether an SEI NAL unit's payload has a recovery point message with a `recovery_frame_cnt` of 0.
+fn recovers_at_once(payload: &[u8]) -> bool {
+    let mut bits = Bits::new(payload);
+    while let (Some(kind), Some(size)) = (sei_number(&mut bits), sei_number(&mut bits)) {
+        if kind == 6 {
+            return bits.ue() == Some(0);
+        }
+        for _ in 0..size {
+            if bits.read(8).is_none() {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// How the first picture of Annex B `data`, of a stream with the sequence parameter set `sps`, is coded (M6.772);
+/// `None` when `data` has no slice, or it ends too soon.
+#[must_use]
+pub fn picture_coding(data: &[u8], sps: &Sps) -> Option<PictureCoding> {
+    // Slices of a whole picture (types 1 and 5) and a partitioned one's first part (type 2, 7.3.2.9.1) start alike.
+    let mut from = 0usize;
+    let payload = loop {
+        let rest = data.get(from..)?;
+        let at = rest
+            .array_windows()
+            .position(|window| *window == [0, 0, 1])?;
+        let header = from.checked_add(at)?.checked_add(3)?;
+        if matches!(data.get(header)? & 0x1F, 1 | 2 | 5) {
+            break data.get(header.checked_add(1)?..)?;
+        }
+        from = header;
+    };
+    let mut bits = Bits::new(payload);
+    let _first_mb = bits.ue()?;
+    let _slice_type = bits.ue()?;
+    let _pps_id = bits.ue()?;
+    if sps.slice.separate_colour_plane {
+        let _plane = bits.read(2)?;
+    }
+    let frame_num = bits.read(sps.slice.log2_max_frame_num)?;
+    let field = if !sps.frame_mbs_only && bits.read(1)? == 1 {
+        Some(bits.read(1)? == 1)
+    } else {
+        None
+    };
+    Some(PictureCoding { frame_num, field })
+}
+
 /// Skips a scaling list of `size` entries (7.3.2.1.1.1).
 fn skip_scaling_list(bits: &mut Bits<'_>, size: u32) -> Option<()> {
     let (mut last, mut next) = (8i64, 8i64);
@@ -513,11 +634,11 @@ impl<'a> Bits<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The sequence parameter set of a 1080i High@4.1 stream (frame_mbs_only_flag 0), with emulation prevention.
-    const SPS_1080I: [u8; 41] = [
+    pub(crate) const SPS_1080I: [u8; 41] = [
         0x64, 0x00, 0x29, 0xac, 0xd1, 0x40, 0x78, 0x04, 0x4f, 0xde, 0x02, 0x84, 0x04, 0x04, 0x05,
         0x00, 0x00, 0x03, 0x03, 0xe9, 0x00, 0x00, 0xea, 0x60, 0xe6, 0xa0, 0x00, 0x17, 0xa6, 0xb0,
         0x00, 0x0b, 0xd3, 0x5a, 0x4c, 0x30, 0x0f, 0x8b, 0x16, 0x00, 0x00,
@@ -543,6 +664,8 @@ mod tests {
                     poc_type: 0,
                     log2_max_poc_lsb: 5,
                     separate_colour_plane: false,
+                    references: 4,
+                    mbaff: true,
                 },
                 full_range: false,
                 matrix: Some(1),
@@ -581,7 +704,7 @@ mod tests {
     }
 
     /// Bytes from a string of bits (spaces ignored), the last byte padded with zeros.
-    fn bits(text: &str) -> Vec<u8> {
+    pub(crate) fn bits(text: &str) -> Vec<u8> {
         let digits: Vec<u8> = text
             .bytes()
             .filter(|b| *b != b' ')
@@ -684,6 +807,97 @@ mod tests {
         let whole = stream_with_timing(4, top);
         for len in 0..whole.len() {
             let _ = top_field_first_in_annex_b(whole.get(..len).unwrap_or_default(), &sps);
+        }
+    }
+
+    /// M6.772: a slice header says whether its picture is a frame or a field, and the two fields of a frame have the
+    /// same `frame_num` and are of different parity.
+    #[test]
+    fn reads_whether_a_picture_is_a_field() {
+        let sps = parse(&SPS_1080I).expect("the 1080i SPS");
+        let coding = |rest: &str| picture_coding(&stream(false, rest), &sps);
+        let of = |frame_num, field| PictureCoding { frame_num, field };
+        assert_eq!(coding("0 1 00000"), Some(of(0, None)));
+        let (top, bottom) = (of(0, Some(false)), of(0, Some(true)));
+        assert_eq!(coding("1 0"), Some(top));
+        assert_eq!(coding("1 1"), Some(bottom));
+        assert!(bottom.is_second_field_after(top) && top.is_second_field_after(bottom));
+        assert!(!top.is_second_field_after(top));
+        assert!(!of(1, Some(true)).is_second_field_after(top));
+        assert!(!of(0, None).is_second_field_after(top));
+        assert!(!bottom.is_second_field_after(of(0, None)));
+        // A progressive stream's slices have no field flag.
+        let progressive = Sps {
+            frame_mbs_only: true,
+            ..sps
+        };
+        assert_eq!(
+            picture_coding(&stream(false, "1 1"), &progressive),
+            Some(of(0, None))
+        );
+        // No slice, and cut anywhere.
+        assert_eq!(picture_coding(&[0, 0, 1, 9, 0xF0], &sps), None);
+        let whole = stream(false, "1 1");
+        for len in 0..whole.len() {
+            let _ = picture_coding(whole.get(..len).unwrap_or_default(), &sps);
+        }
+    }
+
+    /// M6.772: the pictures a player can start at: IDR pictures, I pictures with the parameter set (a camcorder's open
+    /// GOPs), and pictures with a recovery point at their own frame.
+    #[test]
+    fn finds_the_pictures_that_open_a_gop() {
+        let sets = [0, 0, 1, 0x67, 100, 0, 41];
+        let nal = |header: u8, text: &str| [&[0, 0, 1, header][..], &bits(text)].concat();
+        // first_mb 0, then slice_type 7 (I), 2 (I) and 5 (P).
+        let (all_i, i, p) = ("1 0001000 1", "1 011 1", "1 00110 1");
+        assert!(opens_a_gop(&[&sets[..], &nal(0x65, all_i)].concat()));
+        assert!(opens_a_gop(&[&sets[..], &nal(0x41, all_i)].concat()));
+        assert!(opens_a_gop(&[&sets[..], &nal(0x41, i)].concat()));
+        assert!(!opens_a_gop(&[&sets[..], &nal(0x41, p)].concat()));
+        assert!(!opens_a_gop(&nal(0x41, all_i)));
+        assert!(!opens_a_gop(&nal(0x65, all_i)));
+        // Recovery points (type 6, one byte): recovery_frame_cnt 0 (the code 1), and 3 (00100).
+        let point = |count: &str| [&[0, 0, 1, 6, 5, 1, 0xAA, 6, 1][..], &bits(count)].concat();
+        let at_once = [&sets[..], &point("1 1"), &nal(0x41, p)].concat();
+        assert!(opens_a_gop(&at_once));
+        assert!(!opens_a_gop(
+            &[&sets[..], &point("00100 1"), &nal(0x41, p)].concat()
+        ));
+        assert!(!opens_a_gop(&[]));
+        assert!(!opens_a_gop(&sets));
+        for len in 0..at_once.len() {
+            let _ = opens_a_gop(at_once.get(..len).unwrap_or_default());
+        }
+    }
+
+    /// M6.783: slices of two pictures in one unit, as where recordings cut in the middle of a picture were joined.
+    #[test]
+    fn slices_of_another_picture_are_told() {
+        let slice = |header: u8, first_mb: &str| {
+            [&[0, 0, 1, header][..], &bits(&format!("{first_mb} 1 1"))].concat()
+        };
+        // first_mb_in_slice 0, 1, 3 and 1 again.
+        let (none, one, three) = ("1", "010", "00100");
+        let whole = [slice(0x41, none), slice(0x41, one), slice(0x41, three)].concat();
+        assert!(is_of_one_picture(&whole));
+        assert!(!is_of_one_picture(
+            &[&whole[..], &slice(0x41, three)].concat()
+        ));
+        assert!(!is_of_one_picture(
+            &[&whole[..], &slice(0x41, one)].concat()
+        ));
+        let idr = [slice(0x41, none), slice(0x65, one)].concat();
+        assert!(!is_of_one_picture(&idr));
+        assert!(is_of_one_picture(
+            &[slice(0x65, none), slice(0x65, one)].concat()
+        ));
+        assert!(is_of_one_picture(&[]));
+        for len in 0..whole.len() {
+            assert!(
+                is_of_one_picture(whole.get(..len).unwrap_or_default()),
+                "{len}"
+            );
         }
     }
 

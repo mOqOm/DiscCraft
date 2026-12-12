@@ -92,7 +92,7 @@ pub use menu::{
     Button, DEFAULT_TEXT_SIZE, LETTERBOX_MOST_BUTTONS, MAX_BUTTONS, MAX_FONT_NAME_CHARS,
     MAX_LEADING, MAX_MENU_AUDIO_SECONDS, MAX_MENU_SECONDS, MAX_MENU_TEXTS, MAX_TEXT_CHARS,
     MAX_TEXT_SIZE, MAX_TRACKING, MIN_LEADING, MIN_TEXT_SIZE, MIN_TRACKING, MenuBackground,
-    MenuText, Rect, TextAlign, TextCaps, TextFormat, auto_button_rect, frame_size,
+    MenuText, Rect, TextAlign, TextCaps, TextFormat, TextThread, auto_button_rect, frame_size,
     safe_area_guides,
 };
 pub use menu::{ButtonDefaults, ButtonKind, NO_PSD_PAGE, PopupBackground, RouteOptions, WrapMode};

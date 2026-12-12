@@ -783,6 +783,14 @@ impl DiscCraftApp {
                 Some((track, cue)) => {
                     self.select(crate::app::Selection::Timeline(id));
                     self.cue_focus = Some((id, track, cue));
+                    // M6.748: a double click also takes the playhead to the clip's start, so the Monitor shows it
+                    // there (Encore CS6; it does not start typing in it). A chapter point under it keeps it.
+                    if response.double_clicked()
+                        && interaction.selected.is_none()
+                        && let Some(start) = cue_start(&frame, track, cue)
+                    {
+                        interaction.playhead = start.clamp(0.0, frame.duration.max(0.0));
+                    }
                 }
                 None => {
                     if self.cue_focus.is_some_and(|(focused, _, _)| focused == id) {
@@ -3435,6 +3443,17 @@ fn cue_at_point(frame: &TimelineFrame<'_>, point: egui::Pos2) -> Option<(usize, 
         })
 }
 
+/// Where cue `cue` of subtitle track `track` ([`cue_at_point`]'s numbers) starts, in seconds.
+fn cue_start(frame: &TimelineFrame<'_>, track: usize, cue: usize) -> Option<f64> {
+    frame
+        .snapshot
+        .tracks
+        .iter()
+        .filter(|row| row.index == track)
+        .find_map(|row| row.cues.as_ref()?.get(cue))
+        .map(|found| found.start)
+}
+
 /// Draws a subtitle track's cues as the Craft apps draw captions: a rounded block in the caption colour per cue, with
 /// its first line.
 fn draw_cues(
@@ -3710,6 +3729,60 @@ mod tests {
 
     /// M6.299: a dragged subtitle clip moves by whole frames, stays off its neighbours and the start, keeps at least
     /// the shortest length when trimmed, and snaps to the nearest snap point within reach.
+    #[test]
+    fn a_subtitle_clip_is_double_clicked_as_in_encore() -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::{Value, json};
+        let dir = disccraft_test_support::TempDir::new("subtitle-double-click")?;
+        let srt = dir.path().join("words.srt");
+        std::fs::write(
+            &srt,
+            "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:09,000\nAgain\n",
+        )?;
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("timeline.create", json!({ "name": "Main" }));
+        let timeline = made
+            .get("timeline")
+            .and_then(Value::as_u64)
+            .ok_or("timeline")?;
+        let imported = window.run("asset.import", json!({ "path": srt }));
+        let asset = imported
+            .get("asset")
+            .and_then(Value::as_u64)
+            .ok_or("asset")?;
+        let _ = window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": timeline, "asset": asset }),
+        );
+        let id = disccraft_project::TimelineId(timeline);
+        window.app.select(crate::app::Selection::Timeline(id));
+        window
+            .app
+            .show_panel(crate::workspace::Panel::TimelineViewer);
+        let _ = window.settle();
+        // Near the end of the second clip, well past its start.
+        let label = window.text_at("Again");
+        let at = label + egui::vec2(60.0, 0.0);
+        let mut events = Vec::new();
+        for pressed in [true, false, true, false] {
+            events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let _ = window.pass(vec![egui::Event::PointerMoved(at)]);
+        let _ = window.pass(events);
+        let _ = window.settle();
+        assert_eq!(window.app.cue_focus, Some((id, 0, 1)));
+        let playhead = super::playhead_seconds(&window.ctx, id);
+        assert!(
+            (playhead - 3.0).abs() < 1e-6,
+            "the playhead is at {playhead}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_subtitle_clip_is_dragged_trimmed_and_snapped() {
         use super::{CueGrip, dragged_cue};

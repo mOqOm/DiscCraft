@@ -17,6 +17,8 @@ mod demux;
 mod demux_mkv;
 mod demux_mp4;
 mod h264_cut;
+mod h264_open;
+mod open_start;
 mod output;
 mod parental;
 mod pgs_spu;
@@ -34,9 +36,9 @@ pub use demux_mkv::H264Samples;
 pub use h264_cut::{CutPoints, TrimmedPassthrough, bd_cut_points};
 pub use prepare::{
     Estimate, HdBudget, LAYER0_MAX_SECTORS, LayerEstimate, TimelineRate, TranscodeStatus,
-    asset_goes_as_is, encode_hd_slideshow, estimate, hd_budget, hd_default_kbps, mux_bytes,
-    timeline_rates, transcode_status, transcoded_video, video_fits_as_is, video_fits_bluray_as,
-    video_fits_disc,
+    asset_goes_as_is, container_gop_starts, encode_hd_slideshow, estimate, hd_budget,
+    hd_default_kbps, mux_bytes, timeline_rates, transcode_status, transcoded_video,
+    video_fits_as_is, video_fits_bluray_as, video_fits_disc,
 };
 pub use sup::PgSegment;
 
@@ -1010,12 +1012,20 @@ pub fn passthrough_chapter_problems(project: &Project) -> Vec<String> {
         // A raw elementary stream is scanned; a program or transport stream's index already has its GOPs.
         let gops = if prepare::is_passthrough(path, project.settings.standard) {
             match disccraft_transcode::mpeg2_gop_starts(path) {
-                Ok(Some(gops)) => gops,
+                Ok(Some(mut gops)) => {
+                    // M6.771: the first GOP of a stream cut at an open one is closed on the disc.
+                    if let Some(first) = gops.first_mut()
+                        && open_start::is_closed_for_disc(path)
+                    {
+                        first.1 = true;
+                    }
+                    gops
+                }
                 _ => continue,
             }
         } else {
             match prepare::container_video(path, project.settings.standard) {
-                Some((_, gops)) => gops,
+                Some(plan) => plan.gops,
                 None => continue,
             }
         };

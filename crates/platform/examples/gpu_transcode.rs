@@ -45,6 +45,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         turn: disccraft_platform::GpuPlace::UPRIGHT,
         colours: None,
         fields: false,
+        pairs: false,
+        moments: None,
+        scale: None,
     };
     let mut transcoder = disccraft_platform::GpuTranscoder::open(codec, &config, &place)?;
     let frame = 10_000_000i64 * i64::from(fps_den) / i64::from(fps_num);

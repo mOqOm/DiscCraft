@@ -67,11 +67,13 @@ been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 |---|---|---|
 | Space | Space | **Play** / **Stop** |
 | L / J / K | L / J / K | **Play Faster** (Normal speed if stopped) / **Play Slower** (0.5× if stopped) / **Stop** |
-| + / - / \\ | + / - / \\ | **Zoom In** / **Zoom Out** / **Fit in Window** |
+| + / - / \\ | + / - / \\ | **Zoom In** / **Zoom Out** / **Fit in Window** (the Menu Viewer when it is in front, otherwise the Timeline Viewer) |
+| Ctrl+1 | ⌘1 | **Actual Size**: the Menu Viewer at 100% |
+| Ctrl+2 | ⌘2 | **Show Menu Image**: the menu without its subpicture highlights |
 | ← / → | ← / → | Back 1 Frame / Forward 1 Frame |
 | Home / End | Home / End | Go to Start of Timeline / Go to End of Timeline |
 | `*` (numeric keypad) | `*` (numeric keypad) | **Add Chapter Point** |
-| Ctrl+3 / Ctrl+4 / Ctrl+5 | ⌘3 / ⌘4 / ⌘5 | Show Subpicture: Normal / Selected / Activated |
+| Ctrl+3 / Ctrl+4 / Ctrl+5 | ⌘3 / ⌘4 / ⌘5 | Show Subpicture: Normal / Selected / Activated (until Ctrl+2 or another of them) |
 | Ctrl+6 / Ctrl+7 / Ctrl+8 | ⌘6 / ⌘7 / ⌘8 | Show Safe Area / Button Route / **Chapter Names** |
 | Ctrl+: / Shift+Ctrl+: / Alt+Ctrl+: | ⌘: / ⇧⌘: / ⌥⌘: | **Show Guides** / **Snap to Guides** / **Lock Guides** |
 | Shift+Alt+Ctrl+: | ⌥⇧⌘: | **New Guide…** |

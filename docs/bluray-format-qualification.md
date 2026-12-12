@@ -1,5 +1,7 @@
 # Blu-ray format qualification
 
+English | [日本語](bluray-format-qualification.ja.md)
+
 Use this checklist when proposing a change that preserves additional audio or video formats on Blu-ray. Compare the source,
 the authored disc and playback separately. Record the DiscCraft revision, tool versions, selected playlist, stream PIDs and
 any range or trim used in the test.

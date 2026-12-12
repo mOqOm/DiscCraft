@@ -21,6 +21,12 @@
 //! M12.58: a picture in colours the planes do not take (HDR: HLG or PQ; BT.2020) is converted by a table of its
 //! colours ([`GpuColours`]), which the kernels interpolate, the decoder giving 16-bit samples of a 10-bit source.
 //!
+//! M12.69: an interlaced picture whose fields do not stay apart (a progressive disc, another frame rate or height) is
+//! made the moments of its two fields by DiscCraft's own deinterlacer and scaler in kernels ([`GpuMoments`],
+//! `nvdec/moments.rs`), the decoder giving each frame woven and unscaled: each moment a picture at its own time, or the
+//! two woven into one frame's fields. M12.70: a progressive picture of another size than its place is scaled by the same
+//! kernels ([`GpuScale`], `nvdec/scale.rs`), not by the decoder, after it is turned and its colours are converted.
+//!
 //! The structures are zeroed blocks with their fields at the headers' offsets ([`layout`], generated from the headers
 //! by `scripts/nvenc/nvdec_layout.c`).
 
@@ -28,6 +34,12 @@ use crate::hw_video::{HwPacket, HwVideoConfig};
 
 #[cfg(windows)]
 mod layout;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod moments;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod scale;
 
 /// More decode surfaces than the stream's least (NVIDIA's guide: the least decodes correctly, a few more keep the
 /// decoder busy).
@@ -114,8 +126,23 @@ pub struct GpuPlace {
     /// M12.58: the table that converts their colours, or none (already BT.709 at 16–235).
     pub colours: Option<GpuColours>,
     /// M12.60: an interlaced stream is taken, its two fields kept apart: decoded woven (each frame's lines as the
-    /// fields have them), scaled across only (its area as high as the pictures shown) and not turned.
+    /// fields have them), scaled across only (its area as high as the pictures shown) and not turned. M12.69: with
+    /// [`GpuPlace::moments`], at another height too: each frame's lines woven from its two fields' moments.
     pub fields: bool,
+    /// M6.785: each frame coded is woven of two of a progressive stream's pictures: the times [`GpuTimes`] gives are
+    /// its fields', two in turn for each frame (the frame's time both), the top field's lines from the picture given the
+    /// first and the bottom field's from the one given the second.
+    pub pairs: bool,
+    /// M12.70: how the pictures (M12.69: the moments of their fields) are scaled into the area by the kernels, from
+    /// the size [`GpuPlace::shown`] (which must be given), turned and their colours converted before. None: by the
+    /// decoder, if the area is of another size than they are (the moments' must be of the same).
+    pub scale: Option<GpuScale>,
+    /// M12.69: an interlaced stream is taken and each frame made the moments of its two fields ([`GpuMoments`]), each
+    /// scaled into the area as a whole picture: two pictures a frame, the first field's at the frame's time and the
+    /// second's half a frame later; with [`GpuPlace::fields`], one picture a frame, the lines of its top field the top
+    /// field's moment's and those of its bottom field the other's ([`GpuPlace::scale`] must be given). Not turned and
+    /// its colours not converted; [`GpuPlace::shown`] must be given.
+    pub moments: Option<GpuMoments>,
 }
 
 impl GpuPlace {
@@ -123,8 +150,128 @@ impl GpuPlace {
     pub const UPRIGHT: [i32; 4] = [1, 0, 0, 1];
 }
 
+/// M12.69: the weights a scaler gives each output sample's source samples along an axis, the same number for each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuTaps {
+    /// The weights of each output sample.
+    pub count: u32,
+    /// Each output sample's first source sample.
+    pub first: Vec<u32>,
+    /// `count` weights for each output sample in turn (1 << 14 in all a sample).
+    pub weights: Vec<i32>,
+}
+
+impl GpuTaps {
+    /// Whether the taps are those of `outputs` samples, each of samples among `inputs` (the kernels read where they
+    /// say).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn fit(&self, inputs: u32, outputs: u32) -> bool {
+        let count = usize::try_from(self.count).unwrap_or(usize::MAX);
+        outputs > 0
+            && self.count > 0
+            && usize::try_from(outputs).ok() == Some(self.first.len())
+            && self.first.len().checked_mul(count) == Some(self.weights.len())
+            && self.first.iter().all(|first| {
+                first
+                    .checked_add(self.count)
+                    .is_some_and(|past| past <= inputs)
+            })
+    }
+}
+
+/// The largest side of a picture the kernels take.
+#[cfg_attr(not(windows), allow(dead_code))]
+const LARGEST: u32 = 0x7FFF;
+
+/// M12.69 / M12.70: how pictures are scaled into their area ([`GpuPlace::scale`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuScale {
+    /// How the luma is scaled from the size shown to the area: across and down.
+    pub luma: [GpuTaps; 2],
+    /// How the chroma is scaled (half the luma's size each way): across and down.
+    pub chroma: [GpuTaps; 2],
+}
+
+impl GpuScale {
+    /// Whether pictures `shown` large can be scaled to `area`'s size: both even, and the taps those of the two sizes.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn check(&self, shown: (u32, u32), area: (u32, u32)) -> Result<(), String> {
+        let sizes = [shown.0, shown.1, area.0, area.1];
+        let taken = |value: &u32| value.is_multiple_of(2) && (2..=LARGEST).contains(value);
+        if !sizes.iter().all(taken) {
+            return Err("GPU transcode: pictures of an even size only".to_string());
+        }
+        let [luma_across, luma_down] = &self.luma;
+        let [chroma_across, chroma_down] = &self.chroma;
+        if luma_across.fit(shown.0, area.0)
+            && luma_down.fit(shown.1, area.1)
+            && chroma_across.fit(shown.0 / 2, area.0 / 2)
+            && chroma_down.fit(shown.1 / 2, area.1 / 2)
+        {
+            Ok(())
+        } else {
+            Err("GPU transcode: the scaler's taps are not of the pictures' sizes".to_string())
+        }
+    }
+}
+
+/// M12.69: how an interlaced stream's frames are made the moments of their fields ([`GpuPlace::moments`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuMoments {
+    /// Whether the top field comes first in time (the source's order, as the other paths take it).
+    pub top_first: bool,
+    /// Half a frame of the source (100 ns): how long after the frame's time its second field's moment is.
+    pub half: i64,
+    /// The time (100 ns) the pictures wanted start at: the moments of frames well before it are not made (a clip cut
+    /// from a long recording).
+    pub from: i64,
+}
+
+impl GpuMoments {
+    /// Whether the frame shown at `time` is neither among the pictures wanted nor beside one: it and the two after it
+    /// end before [`GpuMoments::from`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn passed(&self, time: i64) -> bool {
+        time.saturating_add(self.half.max(0).saturating_mul(6)) < self.from
+    }
+
+    /// Whether pictures `shown` large can be made the moments of their fields: of an even size, at least two lines of
+    /// chroma.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn check(shown: (u32, u32)) -> Result<(), String> {
+        let even = shown.0.is_multiple_of(2) && shown.1.is_multiple_of(2);
+        if even && (2..=LARGEST).contains(&shown.0) && (4..=LARGEST).contains(&shown.1) {
+            Ok(())
+        } else {
+            Err("GPU transcode: interlaced pictures of an even size only".to_string())
+        }
+    }
+}
+
+/// M12.69: the lines of a frame's first field (`second` false) or its second: the top one's (0, 2, 4, …: `0`) or the
+/// bottom one's (`1`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn field_parity(top_first: bool, second: bool) -> u32 {
+    u32::from(top_first == second)
+}
+
+/// M12.69: the rows of a plane of `rows` rows that belong to the field of `parity` (0 the top: rows 0, 2, 4, …).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn field_rows(rows: u32, parity: u32) -> u32 {
+    rows.saturating_add(1).saturating_sub(parity.min(1)) / 2
+}
+
 /// The times (100 ns) at which to code a picture shown at the first time, the next picture shown at the second
-/// (`None`: it is the last): none, one or several.
+/// (`None`: it is the last): none, one or several. M6.785: with [`GpuPlace::pairs`], the times of the frames whose
+/// fields show it, a frame's once for each field.
 pub type GpuTimes<'a> = dyn FnMut(i64, Option<i64>) -> Vec<i64> + 'a;
 
 /// A transcode on the graphics card: the source's coded stream in, the stream's access units out (H.264 for a
@@ -221,7 +368,9 @@ mod imp {
         CUVIDSOURCEDATAPACKET__TIMESTAMP, CUVIDSOURCEDATAPACKET_SIZE, DEINTERLACE_MODE_WEAVE,
         SURFACE_FORMAT_NV12, SURFACE_FORMAT_P016,
     };
-    use super::{GpuPlace, GpuSourceCodec, GpuTimes};
+    use super::moments::Moments;
+    use super::scale::{Frames, Scaler};
+    use super::{GpuPlace, GpuSourceCodec, GpuTimes, field_rows};
     use crate::cuda::imp::{Context, Library, function};
     use crate::hw_video::{HwPacket, HwVideoConfig};
     use crate::nvenc::{Block, NvencEncoder};
@@ -296,6 +445,12 @@ mod imp {
         kernels: Option<Kernels>,
         /// M12.58: the table that converts the colours.
         table: Option<Table>,
+        /// M12.69: for an interlaced picture whose fields are made their moments, what makes them.
+        moments: Option<Moments>,
+        /// M12.70: what scales the other pictures into their place, when the decoder does not.
+        scaler: Option<Scaler>,
+        /// M12.70: a picture turned or its colours converted at its own size, before it is scaled (0: none).
+        whole: u64,
         /// Whether the decoder gives 16-bit samples (P016: a 10-bit source whose colours are converted).
         wide: bool,
         decoder: *mut c_void,
@@ -316,15 +471,49 @@ mod imp {
         turn[0] == 0
     }
 
+    /// The bytes a row of `width` samples takes in a frame the kernels write: rounded up to [`PITCH_ALIGN`].
+    fn pitch_of(width: u32) -> u32 {
+        width.div_ceil(PITCH_ALIGN).saturating_mul(PITCH_ALIGN)
+    }
+
+    /// The bytes of an NV12 frame of `pitch` bytes a row and `rows` rows of luma: those and its chroma's.
+    fn nv12_bytes(pitch: u32, rows: u32) -> usize {
+        let rows = usize::try_from(rows).unwrap_or(0);
+        let luma = usize::try_from(pitch).unwrap_or(0).saturating_mul(rows);
+        luma.saturating_add(luma / 2)
+    }
+
     impl State {
-        /// The size the decoder scales the pictures to: their place in the frame, the frame itself when the kernels do
-        /// nothing to them (the decoder puts them in their place), at their coded orientation when they turn them.
+        /// Whether the decoder's surface is the picture alone (the kernels put it into its place in the frame), not the
+        /// whole frame with the picture where it goes.
+        fn alone(&self) -> bool {
+            self.kernels.is_some() || self.place.moments.is_some() || self.place.scale.is_some()
+        }
+
+        /// The size the decoder scales the pictures to: the frame itself when the kernels do nothing to them (the
+        /// decoder puts them in their place); their place in the frame when the kernels turn them or convert their
+        /// colours; M12.69 / M12.70: the size they are shown at (not scaled) when the kernels scale them or make their
+        /// fields' moments. At their coded orientation when the kernels turn them.
         fn surface(&self) -> (u32, u32) {
+            if !self.alone() {
+                return self.target;
+            }
+            let (width, height) = self.unplaced();
+            if quarter(self.place.turn) {
+                (height, width)
+            } else {
+                (width, height)
+            }
+        }
+
+        /// The size of the pictures after the kernels turned them and converted their colours, before they are scaled:
+        /// the size shown, or when the decoder has scaled them their place's in the frame.
+        fn unplaced(&self) -> (u32, u32) {
             let [_, _, width, height] = self.place.area;
-            match self.kernels {
-                None => self.target,
-                Some(_) if quarter(self.place.turn) => (height, width),
-                Some(_) => (width, height),
+            let scaled_here = self.place.moments.is_some() || self.place.scale.is_some();
+            match self.place.shown {
+                Some(shown) if scaled_here => shown,
+                _ => (width, height),
             }
         }
 
@@ -332,6 +521,10 @@ mod imp {
         /// display area scaled to the target size, NV12 at a pitch the decoder picks), copied (M12.57: or turned into
         /// its place), and given back.
         fn take_picture(&mut self, index: i32, time: i64) -> Result<(), String> {
+            let moments = self.place.moments.as_ref();
+            if moments.is_some_and(|moments| moments.passed(time)) {
+                return Ok(());
+            }
             // SAFETY: the context is boxed by the transcoder and dropped after its parser.
             let context = unsafe { &*self.context };
             let mut process = Block::new(CUVIDPROCPARAMS_SIZE);
@@ -353,96 +546,187 @@ mod imp {
                     "NVDEC: a decoded picture could not be read (error {status})"
                 ));
             }
-            // A picture of the kernels goes to a frame of its own pitch; otherwise the frame is the decoder's surface.
-            let frame_pitch = match self.kernels {
-                Some(_) => self
-                    .target
-                    .0
-                    .div_ceil(PITCH_ALIGN)
-                    .saturating_mul(PITCH_ALIGN),
-                None => pitch,
+            // The copy runs on the card: done before the surface goes back to the decoder.
+            let taken = if self.place.moments.is_some() {
+                self.take_fields(context, (device, pitch), time)
+            } else {
+                self.take_whole(context, (device, pitch), time)
             };
-            let rows = usize::try_from(self.target.1).unwrap_or(0);
-            let luma = usize::try_from(frame_pitch)
-                .unwrap_or(0)
-                .saturating_mul(rows);
-            let bytes = luma.saturating_add(luma / 2);
-            let copied = (|| {
-                let buffer = match self.free.pop() {
-                    Some(buffer) => buffer,
-                    None if self.made.len() < MAX_HELD => {
-                        let buffer = context.alloc(bytes)?;
-                        self.made.push(buffer);
-                        buffer
-                    }
-                    None => return Err("NVDEC: too many pictures held".to_string()),
-                };
-                // The copy runs on the card: done before the surface goes back to the decoder.
-                match (self.kernels, &self.table) {
-                    (Some(kernels), Some(table)) => self.convert(
-                        context,
-                        (kernels, table),
-                        (buffer, frame_pitch),
-                        (device, pitch),
-                    )?,
-                    (Some(kernels), None) => self.turn(
-                        context,
-                        (kernels.turn_bytes, kernels.turn_pairs),
-                        (buffer, frame_pitch),
-                        (device, pitch),
-                    )?,
-                    (None, _) => context.copy(buffer, device, bytes)?,
-                }
-                self.fill_bands(context, buffer, frame_pitch)?;
-                context.synchronize()?;
-                Ok(buffer)
-            })();
             // SAFETY: the picture mapped above, unmapped once, after its copy is done.
             let _ = unsafe { (self.functions.unmap)(self.decoder, device) };
-            self.shown.push((copied?, frame_pitch, time));
+            taken
+        }
+
+        /// The frame the kernels write: the pictures' place in it and its size in device memory.
+        fn frames(&self) -> Frames {
+            Frames {
+                area: self.place.area,
+                pitch: pitch_of(self.target.0),
+                rows: self.target.1,
+            }
+        }
+
+        /// The bytes of a frame of `pitch` bytes a row: its luma and its chroma.
+        fn frame_bytes(&self, pitch: u32) -> usize {
+            nv12_bytes(pitch, self.target.1)
+        }
+
+        /// A buffer for a frame of `bytes` bytes: one free again, or a new one.
+        fn buffer(&mut self, context: &Context, bytes: usize) -> Result<u64, String> {
+            match self.free.pop() {
+                Some(buffer) => Ok(buffer),
+                None if self.made.len() < MAX_HELD => {
+                    let buffer = context.alloc(bytes)?;
+                    self.made.push(buffer);
+                    Ok(buffer)
+                }
+                None => Err("NVDEC: too many pictures held".to_string()),
+            }
+        }
+
+        /// The decoder's picture at `device` (`pitch` bytes a row), shown at `time`, copied into its place in a frame
+        /// (M12.57: or turned, M12.58: or its colours converted, M12.70: then scaled).
+        fn take_whole(
+            &mut self,
+            context: &Context,
+            (device, pitch): (u64, u32),
+            time: i64,
+        ) -> Result<(), String> {
+            // A picture of the kernels goes to a frame of its own pitch; otherwise the frame is the decoder's surface.
+            let frames = self.frames();
+            let frame_pitch = if self.alone() { frames.pitch } else { pitch };
+            let bytes = self.frame_bytes(frame_pitch);
+            let buffer = self.buffer(context, bytes)?;
+            match (&self.scaler, self.kernels) {
+                (None, None) => context.copy(buffer, device, bytes)?,
+                (None, Some(kernels)) => {
+                    self.apply(context, kernels, (buffer, frames), (device, pitch))?;
+                }
+                (Some(scaler), None) => scaler.picture(context, (device, pitch), buffer, None)?,
+                // As the processor's path does: the whole picture turned or converted, then scaled.
+                (Some(scaler), Some(kernels)) => {
+                    let whole = self.whole_frame();
+                    self.apply(context, kernels, (self.whole, whole), (device, pitch))?;
+                    scaler.picture(context, (self.whole, whole.pitch), buffer, None)?;
+                }
+            }
+            self.fill_bands(context, buffer, frame_pitch)?;
+            context.synchronize()?;
+            self.shown.push((buffer, frame_pitch, time));
             Ok(())
         }
 
+        /// M12.70: the frame of a picture turned or converted at its own size ([`State::whole`]), all of it.
+        fn whole_frame(&self) -> Frames {
+            let (width, height) = self.unplaced();
+            Frames {
+                area: [0, 0, width, height],
+                pitch: pitch_of(width),
+                rows: height,
+            }
+        }
+
+        /// M12.57: turns the decoder's picture at `surface` (its address and bytes a row) into its place in the frame
+        /// `to`; M12.58: its colours converted too when there is a table.
+        fn apply(
+            &self,
+            context: &Context,
+            kernels: Kernels,
+            to: (u64, Frames),
+            surface: (u64, u32),
+        ) -> Result<(), String> {
+            match &self.table {
+                Some(table) => self.convert(context, (kernels, table), to, surface),
+                None => self.turn(
+                    context,
+                    (kernels.turn_bytes, kernels.turn_pairs),
+                    to,
+                    surface,
+                ),
+            }
+        }
+
+        /// M12.69: the decoder's woven picture at `device` (`pitch` bytes a row), shown at `time`, kept as the frame
+        /// after the last, whose moments are made now that it is there.
+        fn take_fields(
+            &mut self,
+            context: &Context,
+            surface: (u64, u32),
+            time: i64,
+        ) -> Result<(), String> {
+            let Some(moments) = self.moments.as_mut() else {
+                return Err("GPU transcode: no kernels for the fields' moments".to_string());
+            };
+            moments.take(context, surface, time)?;
+            self.make_moments(context)?;
+            context.synchronize()
+        }
+
+        /// M12.69: the moments of the last picture whose neighbours are known, as pictures of their own (the second
+        /// field's half a frame later) or woven into one frame; the next picture's turn then.
+        fn make_moments(&mut self, context: &Context) -> Result<(), String> {
+            // Out of the state while its buffers are taken, and back.
+            let Some(mut moments) = self.moments.take() else {
+                return Ok(());
+            };
+            let made = self.moments_of(context, &moments);
+            moments.advance();
+            self.moments = Some(moments);
+            made
+        }
+
+        /// [`State::make_moments`]' pictures.
+        fn moments_of(&mut self, context: &Context, moments: &Moments) -> Result<(), String> {
+            let Some([first, second]) = moments.next() else {
+                return Ok(());
+            };
+            let pitch = self.frames().pitch;
+            let bytes = self.frame_bytes(pitch);
+            if self.place.fields {
+                let buffer = self.buffer(context, bytes)?;
+                moments.make(context, false, true, buffer)?;
+                moments.make(context, true, true, buffer)?;
+                self.fill_bands(context, buffer, pitch)?;
+                self.shown.push((buffer, pitch, first));
+                return Ok(());
+            }
+            for (is_second, time) in [(false, first), (true, second)] {
+                let buffer = self.buffer(context, bytes)?;
+                moments.make(context, is_second, false, buffer)?;
+                self.fill_bands(context, buffer, pitch)?;
+                self.shown.push((buffer, pitch, time));
+            }
+            Ok(())
+        }
+
+        /// M12.69: at the end of the stream, the moments of the last picture (nothing after it).
+        fn last_moments(&mut self) -> Result<(), String> {
+            // SAFETY: the context is boxed by the transcoder and dropped after its parser.
+            let context = unsafe { &*self.context };
+            self.make_moments(context)?;
+            context.synchronize()
+        }
+
         /// M12.57: turns the decoder's picture at `from` (`from_pitch` bytes a row, its chroma after [`State::surface`]'s
-        /// rows) into its place in the frame at `to` (`to_pitch` bytes a row), its luma and its chroma.
+        /// rows) into its place in the frame at `to`, its luma and its chroma.
         fn turn(
             &self,
             context: &Context,
             (bytes_kernel, pairs_kernel): (*mut c_void, *mut c_void),
-            (to, to_pitch): (u64, u32),
+            (to, frames): (u64, Frames),
             (from, from_pitch): (u64, u32),
         ) -> Result<(), String> {
-            let [x, y, width, height] = self.place.area;
+            let [_, _, width, height] = frames.area;
             let surface_rows = u64::from(self.surface().1);
-            let (to_pitch64, from_pitch64) = (u64::from(to_pitch), u64::from(from_pitch));
-            let to_chroma = to.saturating_add(to_pitch64.saturating_mul(u64::from(self.target.1)));
-            let from_chroma = from.saturating_add(from_pitch64.saturating_mul(surface_rows));
+            let from_chroma =
+                from.saturating_add(u64::from(from_pitch).saturating_mul(surface_rows));
             // The luma a sample a byte; the chroma a pair of bytes a sample, half as many each way.
-            for (kernel, to, from, (column, row), (columns, rows)) in [
-                (
-                    bytes_kernel,
-                    to,
-                    from,
-                    (u64::from(x), u64::from(y)),
-                    (width, height),
-                ),
-                (
-                    pairs_kernel,
-                    to_chroma,
-                    from_chroma,
-                    (u64::from(x), u64::from(y / 2)),
-                    (width / 2, height / 2),
-                ),
+            for (kernel, chroma, from, size) in [
+                (bytes_kernel, false, from, (width, height)),
+                (pairs_kernel, true, from_chroma, (width / 2, height / 2)),
             ] {
-                let place =
-                    to.saturating_add(row.saturating_mul(to_pitch64).saturating_add(column));
-                self.turn_plane(
-                    context,
-                    kernel,
-                    (place, to_pitch),
-                    (from, from_pitch),
-                    (columns, rows),
-                )?;
+                let place = frames.place(to, chroma);
+                self.turn_plane(context, kernel, place, (from, from_pitch), size)?;
             }
             Ok(())
         }
@@ -469,20 +753,18 @@ mod imp {
         }
 
         /// M12.58: converts the decoder's picture at `from` (`from_pitch` bytes a row, its chroma after
-        /// [`State::surface`]'s rows) by the table into its place in the frame at `to` (`to_pitch` bytes a row),
-        /// turned as the place says: its luma, then its chroma.
+        /// [`State::surface`]'s rows) by the table into its place in the frame at `to`, turned as the place says: its
+        /// luma, then its chroma.
         fn convert(
             &self,
             context: &Context,
             (kernels, table): (Kernels, &Table),
-            (to, mut to_pitch): (u64, u32),
+            (to, frames): (u64, Frames),
             (mut from, mut from_pitch): (u64, u32),
         ) -> Result<(), String> {
-            let [x, y, mut width, mut height] = self.place.area;
-            let (to_pitch64, from_pitch64) = (u64::from(to_pitch), u64::from(from_pitch));
-            let mut chroma =
-                from.saturating_add(from_pitch64.saturating_mul(u64::from(self.surface().1)));
-            let to_chroma = to.saturating_add(to_pitch64.saturating_mul(u64::from(self.target.1)));
+            let [_, _, mut width, mut height] = frames.area;
+            let mut chroma = from
+                .saturating_add(u64::from(from_pitch).saturating_mul(u64::from(self.surface().1)));
             let [mut m00, mut m01, mut o0, mut m10, mut m11, mut o1] = self.matrix((width, height));
             let mut wide = u32::from(self.wide);
             // The samples' values to the table's grid: 16-bit samples hold the source's bits at their top.
@@ -493,23 +775,11 @@ mod imp {
             };
             let mut scale = (table.points - 1) as f32 / full as f32;
             let (mut device, mut points) = (table.device, table.points);
-            for (kernel, mut place, (columns, rows)) in [
-                (
-                    kernels.table_luma,
-                    to.saturating_add(
-                        u64::from(y)
-                            .saturating_mul(to_pitch64)
-                            .saturating_add(u64::from(x)),
-                    ),
-                    (width, height),
-                ),
+            for (kernel, (mut place, mut to_pitch), (columns, rows)) in [
+                (kernels.table_luma, frames.place(to, false), (width, height)),
                 (
                     kernels.table_chroma,
-                    to_chroma.saturating_add(
-                        u64::from(y / 2)
-                            .saturating_mul(to_pitch64)
-                            .saturating_add(u64::from(x)),
-                    ),
+                    frames.place(to, true),
                     (width / 2, height / 2),
                 ),
             ] {
@@ -535,8 +805,8 @@ mod imp {
                 let blocks = (columns.div_ceil(BLOCK), rows.div_ceil(BLOCK));
                 // SAFETY: `table_luma` and `table_chroma` of `kernels.ptx` take exactly (u64, u32, u64, u32, u32 x 8,
                 // u64, u32, f32, u64, u32), as these values are; each thread inside the area (the chroma's: half each
-                // way) writes one sample (one pair) of the frame buffer's area, inside the frame as `open` checked,
-                // and reads the mapped surface's samples at the matrix's positions, within its size, and the table's
+                // way) writes one sample (one pair) of the frame buffer's area, inside the frame as `open` checked
+                // (or of the whole of `State::whole`), and reads the mapped surface's samples at the matrix's positions, within its size, and the table's
                 // points, clamped to its `points`³ (uploaded whole by `start`).
                 unsafe { context.launch(kernel, (blocks, (BLOCK, BLOCK)), &mut arguments)? };
             }
@@ -571,7 +841,8 @@ mod imp {
             let blocks = (columns.div_ceil(BLOCK), rows.div_ceil(BLOCK));
             // SAFETY: `turn8` and `turn16` of `kernels.ptx` take exactly (u64, u32, u64, u32, u32 x 8), as these values are; each
             // thread inside `columns` x `rows` writes one sample of the frame buffer's area (inside the frame, as
-            // `open` checked) and reads one of the mapped surface, the matrix keeping it within the surface's size.
+            // `open` checked) or of `State::whole` and reads one of the mapped surface, the matrix keeping it within
+            // the surface's size.
             unsafe { context.launch(kernel, (blocks, (BLOCK, BLOCK)), &mut arguments) }
         }
 
@@ -644,7 +915,11 @@ mod imp {
                 return Err("NVDEC: only 4:2:0 pictures are decoded here".to_string());
             }
             let interlaced = format.byte(CUVIDEOFORMAT__PROGRESSIVE_SEQUENCE) == 0;
-            if interlaced && codec != CODEC_MPEG2 && !self.place.fields {
+            if interlaced
+                && codec != CODEC_MPEG2
+                && !self.place.fields
+                && self.place.moments.is_none()
+            {
                 return Err("NVDEC: interlaced pictures are not decoded here".to_string());
             }
             let depth = u32::from(format.byte(CUVIDEOFORMAT__BIT_DEPTH_LUMA_MINUS8));
@@ -690,10 +965,12 @@ mod imp {
                     ));
                 }
             }
-            // M12.60: woven fields stay apart only at their own height (a scale up or down would mix them) and upright.
+            // M12.60: woven fields stay apart only at their own height (a scale up or down would mix them) and upright;
+            // M12.69: woven from their moments, at any.
             let [_, _, _, area_height] = self.place.area;
             if interlaced
                 && self.place.fields
+                && self.place.moments.is_none()
                 && (i32::try_from(area_height).ok() != Some(shown.1)
                     || self.place.turn != GpuPlace::UPRIGHT)
             {
@@ -749,10 +1026,12 @@ mod imp {
             create.put_u32(CUVIDDECODECREATEINFO__TARGET_HEIGHT, surface.1);
             create.put_u32(CUVIDDECODECREATEINFO__NUM_OUTPUT_SURFACES, OUTPUT_SURFACES);
             // M12.56: scaled into its area of the frame (the whole frame when it fills it); M12.57: a picture of the
-            // kernels (turned, or its colours converted) fills its own surface, put into its area afterwards.
-            let [x, y, width, height] = match self.kernels {
-                Some(_) => [0, 0, surface.0, surface.1],
-                None => self.place.area,
+            // kernels (turned, or its colours converted; M12.69: made its fields' moments; M12.70: scaled) fills its
+            // own surface, put into its area afterwards.
+            let [x, y, width, height] = if self.alone() {
+                [0, 0, surface.0, surface.1]
+            } else {
+                self.place.area
             };
             let edge = |value: u32| i16::try_from(value).unwrap_or(0).to_le_bytes();
             for (at, value) in [
@@ -904,12 +1183,23 @@ mod imp {
     /// A picture taken out of the decoder: its buffer, pitch and time.
     type Picture = (u64, u32, i64);
 
+    /// M6.785: the frame woven of two pictures ([`GpuPlace::pairs`]).
+    struct Woven {
+        /// Its buffer (freed with the pictures') and its bytes a row.
+        buffer: u64,
+        pitch: u32,
+        /// Whether its top field's lines are there (the bottom one's are to come).
+        top: bool,
+    }
+
     pub(crate) struct Transcoder {
         /// From `Box::into_raw`: the parser's user data, used through this pointer only, freed by `Drop`.
         state: *mut State,
         parser: *mut c_void,
         /// The last picture shown, coded once the next one's time is known.
         held: Option<Picture>,
+        /// M6.785: the frame being woven.
+        woven: Option<Woven>,
         encoder: Option<NvencEncoder>,
         /// Boxed: the state keeps its address.
         context: Box<Context>,
@@ -945,6 +1235,23 @@ mod imp {
             let turns = [[1, 0, 0, 1], [0, 1, -1, 0], [-1, 0, 0, -1], [0, -1, 1, 0]];
             if !turns.contains(&[a, b, c, d]) {
                 return Err("GPU transcode: pictures turned but not mirrored only".to_string());
+            }
+            // M12.69: the fields' moments are not turned, nor their colours converted.
+            if place.moments.is_some()
+                && (place.turn != GpuPlace::UPRIGHT
+                    || place.colours.is_some()
+                    || place.shown.is_none())
+            {
+                return Err(
+                    "GPU transcode: interlaced pictures upright and in BT.709 only".to_string(),
+                );
+            }
+            // M12.70: from the size the taps are for only.
+            if place.pairs && (place.fields || place.moments.is_some()) {
+                return Err("GPU transcode: frames woven of progressive pictures only".to_string());
+            }
+            if place.scale.is_some() && place.shown.is_none() {
+                return Err("GPU transcode: pictures of a known size only are scaled".to_string());
             }
             // A whole table of 8 to 10 bits.
             if let Some(colours) = &place.colours {
@@ -1003,6 +1310,9 @@ mod imp {
                 place: place.clone(),
                 kernels: None,
                 table: None,
+                moments: None,
+                scaler: None,
+                whole: 0,
                 wide: false,
                 decoder: std::ptr::null_mut(),
                 coded: (0, 0),
@@ -1017,6 +1327,7 @@ mod imp {
                 state,
                 parser: std::ptr::null_mut(),
                 held: None,
+                woven: None,
                 encoder: None,
                 context,
                 _nvcuvid: nvcuvid,
@@ -1029,7 +1340,8 @@ mod imp {
         }
 
         /// The parser and the encoder (the context current); M12.57: the kernels for a turned picture (M12.58: or one
-        /// whose colours are converted, the table uploaded).
+        /// whose colours are converted, the table uploaded; M12.69: for an interlaced one, what makes its fields'
+        /// moments; M12.70: what scales them, or the pictures of a progressive one).
         fn start(&mut self, codec: u32, config: &HwVideoConfig) -> Result<(), String> {
             // SAFETY: no parse runs; nothing else references the state.
             let place = unsafe { &(*self.state).place };
@@ -1073,6 +1385,26 @@ mod imp {
                     });
                 }
                 self.context.upload(device, &bytes)?;
+            }
+            // SAFETY: no parse runs; nothing else references the state.
+            let state = unsafe { &mut *self.state };
+            let frames = state.frames();
+            let scaler = match (&state.place.scale, state.place.shown) {
+                (Some(wanted), Some(shown)) => {
+                    Some(Scaler::open(&self.context, wanted, shown, frames)?)
+                }
+                _ => None,
+            };
+            match (&state.place.moments, state.place.shown) {
+                (Some(wanted), Some(shown)) => {
+                    let moments = Moments::open(&self.context, wanted, shown, frames, scaler)?;
+                    state.moments = Some(moments);
+                }
+                _ => state.scaler = scaler,
+            }
+            if state.scaler.is_some() && state.kernels.is_some() {
+                let whole = state.whole_frame();
+                state.whole = self.context.alloc(nv12_bytes(whole.pitch, whole.rows))?;
             }
             let mut params = Block::new(CUVIDPARSERPARAMS_SIZE);
             params.put_u32(CUVIDPARSERPARAMS__CODEC_TYPE, codec);
@@ -1153,7 +1485,55 @@ mod imp {
             Ok(())
         }
 
-        /// Codes `picture` at each time `times` gives it (`next`: the next picture's time) into `packets`.
+        /// M6.785: copies the lines of the next field of the frame being woven from the picture in `buffer`: the top
+        /// one's first, then the bottom one's, the frame whole then (its buffer).
+        fn weave(&mut self, (buffer, pitch): (u64, u32)) -> Result<Option<u64>, String> {
+            // SAFETY: outside a parse nothing else references the state.
+            let (width, rows) = unsafe { (*self.state).target };
+            let woven = match self.woven.take() {
+                Some(woven) if woven.pitch == pitch => woven,
+                Some(_) => return Err("GPU transcode: pictures of another pitch".to_string()),
+                None => {
+                    let frame = self.context.alloc(nv12_bytes(pitch, rows))?;
+                    // SAFETY: as above; `Drop` frees it.
+                    unsafe { (*self.state).made.push(frame) };
+                    Woven {
+                        buffer: frame,
+                        pitch,
+                        top: false,
+                    }
+                }
+            };
+            let parity = u32::from(woven.top);
+            let size = |value: u32| usize::try_from(value).unwrap_or(0);
+            // The luma's rows, then the chroma's: each plane's alternate between the fields from the frame's top.
+            for (above, plane) in [(0, rows), (rows, rows / 2)] {
+                let first = u64::from(pitch)
+                    .saturating_mul(u64::from(above).saturating_add(u64::from(parity)));
+                self.context.copy_rows(
+                    (
+                        woven.buffer.saturating_add(first),
+                        buffer.saturating_add(first),
+                    ),
+                    size(pitch).saturating_mul(2),
+                    (size(width), size(field_rows(plane, parity))),
+                )?;
+            }
+            let whole = woven.top;
+            let frame = woven.buffer;
+            self.woven = Some(Woven {
+                top: !whole,
+                ..woven
+            });
+            if !whole {
+                return Ok(None);
+            }
+            self.context.synchronize()?;
+            Ok(Some(frame))
+        }
+
+        /// Codes `picture` at each time `times` gives it (`next`: the next picture's time) into `packets`; M6.785: or
+        /// weaves it into the frames of those times.
         fn code(
             &mut self,
             (buffer, pitch, time): Picture,
@@ -1161,12 +1541,22 @@ mod imp {
             times: &mut GpuTimes<'_>,
             packets: &mut Vec<HwPacket>,
         ) -> Result<(), String> {
+            // SAFETY: outside a parse nothing else references the state.
+            let pairs = unsafe { (*self.state).place.pairs };
             for pts in times(time, next) {
+                let frame = if pairs {
+                    match self.weave((buffer, pitch))? {
+                        Some(frame) => frame,
+                        None => continue,
+                    }
+                } else {
+                    buffer
+                };
                 let encoder = self
                     .encoder
                     .as_mut()
                     .ok_or_else(|| "GPU transcode: no encoder".to_string())?;
-                packets.extend(encoder.encode_device(buffer, pitch, pts)?);
+                packets.extend(encoder.encode_device(frame, pitch, pts)?);
             }
             Ok(())
         }
@@ -1218,6 +1608,8 @@ mod imp {
             self.context.push()?;
             let result = (|| {
                 self.parse(&[], CUVID_PKT_ENDOFSTREAM, None)?;
+                // SAFETY: the parse has returned; nothing else references the state now.
+                unsafe { (*self.state).last_moments()? };
                 let mut packets = self.drain(times, true)?;
                 if let Some(encoder) = self.encoder.as_mut() {
                     packets.extend(encoder.finish()?);
@@ -1246,11 +1638,14 @@ mod imp {
             // The encoder lets go of the buffers before they are freed.
             self.encoder = None;
             // SAFETY: the parser is gone; nothing else references the state.
-            let (made, kernels, table) = unsafe {
+            let (made, kernels, table, moments, scaler, whole) = unsafe {
                 (
                     std::mem::take(&mut (*self.state).made),
                     (*self.state).kernels.take(),
                     (*self.state).table.take(),
+                    (*self.state).moments.take(),
+                    (*self.state).scaler.take(),
+                    std::mem::take(&mut (*self.state).whole),
                 )
             };
             for buffer in made {
@@ -1262,11 +1657,214 @@ mod imp {
             if let Some(table) = table {
                 self.context.free(table.device);
             }
+            if let Some(moments) = moments {
+                moments.close(&self.context);
+            }
+            if let Some(scaler) = scaler {
+                scaler.close(&self.context);
+            }
+            if whole != 0 {
+                self.context.free(whole);
+            }
             if pushed {
                 self.context.pop();
             }
             // SAFETY: the state from `Box::into_raw` in `open`, freed once, after the parser that used it.
             drop(unsafe { Box::from_raw(self.state) });
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    mod tests {
+        use super::super::scale::tests::{Planes, same};
+        use super::{
+            CUVID_PKT_ENDOFSTREAM, Context, Frames, GpuPlace, GpuSourceCodec, HwVideoConfig,
+            Transcoder, nv12_bytes, pitch_of,
+        };
+        use crate::hw_video::{HwCodec, scale_of};
+        use disccraft_transcode::hd::{GpuScale, reference_picture};
+
+        /// The frames the card's way makes of the H.264 `stream` for its encoder: the bytes a row and the NV12 of each.
+        fn made(
+            stream: &[u8],
+            place: &GpuPlace,
+            (width, height): (u32, u32),
+        ) -> Vec<(u32, Vec<u8>)> {
+            let config = HwVideoConfig {
+                codec: HwCodec::H264,
+                width,
+                height,
+                fps_num: 25,
+                fps_den: 1,
+                bitrate: 4_000_000,
+                max_bitrate: 8_000_000,
+                buffer_bits: 8_000_000,
+                gop: 25,
+                b_frames: 0,
+                slices: 1,
+                sar: (1, 1),
+                cbr: false,
+                fields: None,
+            };
+            let mut transcoder = Transcoder::open(GpuSourceCodec::H264, &config, place).unwrap();
+            transcoder.context.push().unwrap();
+            transcoder.parse(stream, 0, Some(0)).unwrap();
+            transcoder.parse(&[], CUVID_PKT_ENDOFSTREAM, None).unwrap();
+            // SAFETY: outside a parse nothing else references the state.
+            let shown = unsafe { std::mem::take(&mut (*transcoder.state).shown) };
+            let frames = shown
+                .iter()
+                .map(|(buffer, pitch, _)| {
+                    let bytes = nv12_bytes(*pitch, height);
+                    (*pitch, transcoder.context.download(*buffer, bytes).unwrap())
+                })
+                .collect();
+            transcoder.context.pop();
+            frames
+        }
+
+        /// `plane` (`width` x `height`) turned as the matrix `turn` of [`GpuPlace::turn`] says, and its size then.
+        fn turned(
+            plane: &[u8],
+            (width, height): (usize, usize),
+            [a, b, c, d]: [i32; 4],
+        ) -> (Vec<u8>, (usize, usize)) {
+            let (columns, rows) = if a == 0 {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            let mut out = vec![0; plane.len()];
+            let at = |along: i32, last: usize| usize::try_from(along).unwrap_or(last);
+            for y in 0..height {
+                for x in 0..width {
+                    let (px, py) = (i32::try_from(x).unwrap(), i32::try_from(y).unwrap());
+                    // Moved back into the picture: a negative factor counts from its far end.
+                    let (tx, ty) = (a * px + c * py, b * px + d * py);
+                    let column = if a + c < 0 {
+                        columns - 1 - at(-tx, 0)
+                    } else {
+                        at(tx, 0)
+                    };
+                    let row = if b + d < 0 {
+                        rows - 1 - at(-ty, 0)
+                    } else {
+                        at(ty, 0)
+                    };
+                    out[row * columns + column] = plane[y * width + x];
+                }
+            }
+            (out, (columns, rows))
+        }
+
+        /// M12.70: what the encoder gets of a coded progressive stream is the processor's path's picture to the bit: the
+        /// decoder's pictures (ffmpeg, the outside oracle, gives the same of an H.264 stream), turned or not, scaled
+        /// by the filters of "Use Maximum Render Quality", smaller and larger, black around them; a picture of its
+        /// place's own size as decoded. Nothing without an NVIDIA card or ffmpeg.
+        #[test]
+        fn the_encoders_pictures_are_the_processors() {
+            let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+                eprintln!("skipped: no ffmpeg");
+                return;
+            };
+            match Context::create() {
+                Ok(context) => context.pop(),
+                Err(_) => {
+                    eprintln!("skipped: no NVIDIA card");
+                    return;
+                }
+            }
+            let dir = disccraft_test_support::TempDir::new("gpu-scale").unwrap();
+            let (stream, raw) = (dir.path().join("in.h264"), dir.path().join("in.yuv"));
+            let (width, height) = (640usize, 360usize);
+            let run = |arguments: &[&str]| {
+                let status = std::process::Command::new(&ffmpeg)
+                    .args(["-v", "error", "-y"])
+                    .args(arguments)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "ffmpeg {arguments:?}");
+            };
+            let (stream_name, raw_name) = (stream.to_string_lossy(), raw.to_string_lossy());
+            run(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=640x360:rate=25,noise=alls=30:allf=t",
+                "-frames:v",
+                "6",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-qp",
+                "12",
+                &stream_name,
+            ]);
+            run(&["-i", &stream_name, "-f", "rawvideo", &raw_name]);
+            let (stream, raw) = (
+                std::fs::read(&stream).unwrap(),
+                std::fs::read(&raw).unwrap(),
+            );
+            let quarter = [0, 1, -1, 0];
+            let three_quarters = [0, -1, 1, 0];
+            for (turn, area, frame) in [
+                (GpuPlace::UPRIGHT, [0, 0, 640, 360], (640, 360)),
+                (GpuPlace::UPRIGHT, [0, 0, 426, 240], (426, 240)),
+                (GpuPlace::UPRIGHT, [0, 28, 320, 180], (320, 240)),
+                (GpuPlace::UPRIGHT, [0, 0, 1280, 720], (1280, 720)),
+                ([-1, 0, 0, -1], [0, 0, 426, 240], (426, 240)),
+                (quarter, [146, 0, 134, 240], (426, 240)),
+                (three_quarters, [146, 0, 134, 240], (426, 240)),
+                (three_quarters, [100, 20, 360, 640], (640, 700)),
+            ] {
+                let [_, _, columns, rows] = area;
+                let on_its_side = turn[0] == 0;
+                let shown = if on_its_side { (360, 640) } else { (640, 360) };
+                let place = GpuPlace {
+                    shown: Some(shown),
+                    area,
+                    turn,
+                    colours: None,
+                    fields: false,
+                    pairs: false,
+                    moments: None,
+                    scale: (shown != (columns, rows))
+                        .then(|| scale_of(&GpuScale::new(shown, (columns, rows), false).unwrap())),
+                };
+                let pictures = made(&stream, &place, frame);
+                assert_eq!(pictures.len(), 6, "{turn:?} {area:?}");
+                let luma = width * height;
+                for ((pitch, picture), source) in
+                    pictures.iter().zip(raw.chunks_exact(luma * 3 / 2))
+                {
+                    // A picture kept as it is has the decoder's rows, one of the kernels its own.
+                    let as_it_is = place.scale.is_none() && turn == GpuPlace::UPRIGHT;
+                    assert!(as_it_is || *pitch == pitch_of(frame.0));
+                    let frames = Frames {
+                        area,
+                        pitch: *pitch,
+                        rows: frame.1,
+                    };
+                    let (y, chroma) = source.split_at(luma);
+                    let (u, v) = chroma.split_at(luma / 4);
+                    let half = (width / 2, height / 2);
+                    let ((y, size), (u, _), (v, _)) = (
+                        turned(y, (width, height), turn),
+                        turned(u, half, turn),
+                        turned(v, half, turn),
+                    );
+                    let reference: Planes = reference_picture(
+                        [&y, &u, &v],
+                        size,
+                        (columns as usize, rows as usize),
+                        false,
+                    )
+                    .unwrap();
+                    same(picture, frames, (frame.0, [16, 128]), |_| &reference);
+                }
+            }
         }
     }
 }
@@ -1309,7 +1907,20 @@ mod imp {
 mod tests {
     #![allow(clippy::panic)]
 
-    use super::{decode_surfaces, guarded, repeated_surfaces};
+    use super::{decode_surfaces, field_parity, field_rows, guarded, repeated_surfaces};
+
+    /// M12.69: which lines a frame's fields have, the top field first and the bottom; every line of a plane belongs to
+    /// one of them, of a plane of an odd number of lines too (135 chroma lines of 270).
+    #[test]
+    fn a_frames_lines_belong_to_its_fields() {
+        assert_eq!(field_parity(true, false), 0);
+        assert_eq!(field_parity(true, true), 1);
+        assert_eq!(field_parity(false, false), 1);
+        assert_eq!(field_parity(false, true), 0);
+        assert_eq!((field_rows(480, 0), field_rows(480, 1)), (240, 240));
+        assert_eq!((field_rows(135, 0), field_rows(135, 1)), (68, 67));
+        assert_eq!((field_rows(0, 0), field_rows(0, 1)), (0, 0));
+    }
 
     /// M6.673: a later sequence header of the same size gets the decoder's own count of surfaces back, whatever it
     /// asks for, so the parser's picture indices stay below the decoder's surfaces; one that needs more than the

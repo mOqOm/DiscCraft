@@ -6,12 +6,14 @@
 //! layers, its pages, the check, the build). Each file is read once for as long as its size and modification time
 //! stay the same (Edit in PhotoCraft writes it, and the next ask reads it again); what was read is shared, not copied,
 //! by every caller on every thread, and one read serves the callers that ask for a file while it is being read.
-//! What is kept is bounded by an estimate of the read documents' pixels (the least lately used go first).
+//! What is kept is bounded by an estimate of the read documents' pixels (the least lately used go first). M6.775: what
+//! needs more documents at once than are kept (a menu of many PSDs) would have them let each other go for ever while it
+//! does not wait for their reads; one let go again and again is waited for ([`keeps_going`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use photocraft_doc::{Document, Layer, LayerContent};
 use photocraft_geom::Rect;
@@ -24,10 +26,12 @@ pub(crate) struct Loaded {
     pub(crate) canvas: Rect,
 }
 
-/// The most documents kept.
-const MOST_KEPT: usize = 16;
+/// The most documents kept (M6.775: 16 before, fewer than a menu may have on it).
+const MOST_KEPT: usize = 256;
 /// The most of their estimated pixels kept, in bytes.
 const MOST_BYTES: u64 = 512 * 1024 * 1024;
+/// How long it is remembered that a document was let go.
+const REMEMBERED: Duration = Duration::from_secs(60);
 
 /// What a file was when it was read: its size and modification time.
 type Stamp = (u64, Option<SystemTime>);
@@ -47,6 +51,26 @@ struct Entry {
 struct Cache {
     entries: HashMap<PathBuf, Entry>,
     asks: u64,
+    /// The documents let go lately: what the file was, when the last time was, and how often.
+    let_go: HashMap<PathBuf, (Stamp, Instant, u32)>,
+}
+
+impl Cache {
+    /// Lets the document at `path` go.
+    fn let_go(&mut self, path: &Path) {
+        let Some(entry) = self.entries.remove(path) else {
+            return;
+        };
+        self.let_go
+            .retain(|_, (_, when, _)| when.elapsed() < REMEMBERED);
+        let before = match self.let_go.get(path) {
+            Some((stamp, _, times)) if *stamp == entry.stamp => *times,
+            _ => 0,
+        };
+        let times = before.saturating_add(1);
+        self.let_go
+            .insert(path.to_path_buf(), (entry.stamp, Instant::now(), times));
+    }
 }
 
 fn cache() -> &'static Mutex<Cache> {
@@ -154,6 +178,39 @@ pub(crate) fn is_ready(path: &Path) -> bool {
         .is_some_and(|entry| entry.stamp == stamp && entry.slot.get().is_some_and(Result::is_ok))
 }
 
+/// M6.775: whether the document at `path` was read and let go twice and more lately, its file unchanged: reading it on
+/// another thread and looking again later would go on for ever.
+pub(crate) fn keeps_going(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    let stamp: Stamp = (metadata.len(), metadata.modified().ok());
+    cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .let_go
+        .get(path)
+        .is_some_and(|(known, when, times)| {
+            *known == stamp && *times >= 2 && when.elapsed() < REMEMBERED
+        })
+}
+
+/// For tests: lets every read document whose path has `mark` in it go, as when others took its place.
+pub(crate) fn let_go_of(mark: &str) {
+    let mut cache = cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let paths: Vec<PathBuf> = cache
+        .entries
+        .iter()
+        .filter(|(path, entry)| entry.bytes > 0 && path.to_string_lossy().contains(mark))
+        .map(|(path, _)| path.clone())
+        .collect();
+    for path in paths {
+        cache.let_go(&path);
+    }
+}
+
 /// Lets the least lately used documents go (never `keep`, the one just asked for) while more are kept than allowed.
 fn trim(cache: &mut Cache, keep: &Path) {
     loop {
@@ -168,9 +225,7 @@ fn trim(cache: &mut Cache, keep: &Path) {
             .min_by_key(|(_, entry)| entry.used)
             .map(|(path, _)| path.clone());
         match oldest {
-            Some(path) => {
-                cache.entries.remove(&path);
-            }
+            Some(path) => cache.let_go(&path),
             None => return,
         }
     }
@@ -331,7 +386,11 @@ mod tests {
         // The oldest went, but the one just asked for (0) stayed.
         assert!(cache.entries.contains_key(Path::new("0.psd")));
         assert!(!cache.entries.contains_key(Path::new("1.psd")));
-        assert!(cache.entries.contains_key(Path::new("19.psd")));
+        assert!(
+            cache
+                .entries
+                .contains_key(Path::new(&format!("{}.psd", MOST_KEPT + 3)))
+        );
         // By size: two large ones over the bound leave room for the newer.
         let mut cache = Cache::default();
         cache

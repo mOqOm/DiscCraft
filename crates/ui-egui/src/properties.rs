@@ -3934,6 +3934,15 @@ fn mismatch_text(mismatch: disccraft_build::BdMismatch) -> String {
             "{rate} Mbps on average: a Blu-ray takes up to 40",
             rate = format!("{mbps:.1}")
         ),
+        BdMismatch::Gaps => {
+            tl!("Pictures are missing in the middle (lost packets or a pause)").to_owned()
+        }
+        BdMismatch::Start => {
+            tl!(
+                "The pictures start more than a second after the sound, or at a place a disc cannot start at"
+            )
+            .to_owned()
+        }
     }
 }
 

@@ -1175,8 +1175,7 @@ fn run_move_video(session: &mut Session, params: &Value) -> CommandResult {
 /// the nearest GOP start of the clip's file (the out point also to its end), and at least one GOP stays. The clips
 /// stay butted: what follows the trimmed part moves up, the chapters in it go, and the chapter at the clip's head
 /// stays. Video that is used as it is is cut where it can be: an MPEG-2 elementary stream at its GOPs, and
-/// (M10.21) H.264 that goes on an HD Blu-ray as it is with its in point on an IDR picture and its out point on a
-/// key picture. Other video of an HD Blu-ray is encoded clip by clip, so it is trimmed to the frame asked for, and so
+/// (M10.21, M6.782) H.264 that goes on an HD Blu-ray as it is at the pictures that open its GOPs. Other video of an HD Blu-ray is encoded clip by clip, so it is trimmed to the frame asked for, and so
 /// is video transcoded for a DVD (or an SD Blu-ray, M6.409): its transcode starts a GOP on the trim's frames.
 ///
 /// Encore leaves a gap where a clip's head was and, on a head trim, also shortens the clip's end; neither is
@@ -1214,9 +1213,9 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     let gops = if transcoded {
         None
     } else {
-        session.gops.starts(&path)
+        gops_of(&mut session.gops, &session.project, &path)
     };
-    let (starts, pictures, h264) = match gops {
+    let (starts, pictures, as_it_is) = match gops {
         Some(gops) => (gops.starts.clone(), gops.pictures, None),
         None if transcoded => {
             any_frame = true;
@@ -1237,13 +1236,7 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
             let pictures = (probe.seconds * rate.as_f64()).round() as i64;
             // Video that is encoded for the disc is cut on any frame.
             any_frame = cut.is_none();
-            (
-                cut.as_ref()
-                    .map(disccraft_dvd::CutPoints::frames)
-                    .unwrap_or_default(),
-                pictures,
-                cut,
-            )
+            (Vec::new(), pictures, cut)
         }
     };
     struct Points {
@@ -1278,21 +1271,18 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
         }];
     }
     let nearest = |allowed: &dyn Fn(i64) -> bool| {
-        let mut near: Vec<i64> = points
+        let allowed = |point: i64| allowed(point) && point <= gops.pictures;
+        // An H.264 clip starts on a picture that opens a GOP: some near the one asked for are read from the file to
+        // tell.
+        let key = as_it_is
+            .as_ref()
+            .and_then(|cut| cut.nearest(asked, !out_edge, &allowed));
+        points
             .iter()
             .copied()
-            .filter(|point| allowed(*point) && *point <= gops.pictures)
-            .collect();
-        near.sort_by_key(|point| (point.saturating_sub(asked).abs(), *point));
-        match &h264 {
-            // An H.264 clip starts on an IDR picture: the nearest of the key pictures that is one (a few are
-            // read from the file to tell).
-            Some(cut) if !out_edge => near
-                .into_iter()
-                .take(MAX_IDR_TRIES)
-                .find(|point| cut.can_start(*point)),
-            _ => near.first().copied(),
-        }
+            .filter(|point| allowed(*point))
+            .chain(key)
+            .min_by_key(|point| (point.saturating_sub(asked).abs(), *point))
     };
     let (new_start, new_end) = if out_edge {
         let end = nearest(&|point| point > old_start)
@@ -1351,14 +1341,29 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     ]))
 }
 
-/// The most key pictures near an in point that are read to find an IDR picture.
-const MAX_IDR_TRIES: usize = 64;
-
 /// Whether the video of `asset` is transcoded for the project's disc, a DVD or an SD Blu-ray (its MPEG-2 is made by
 /// the build, so it is cut on any frame, and the GOPs of the file say nothing of it).
 fn transcoded_for_sd(session: &Session, asset: AssetId) -> bool {
     disccraft_dvd::BdVideoFormat::of(&session.project).is_none()
         && !disccraft_dvd::asset_goes_as_is(&session.project, asset)
+}
+
+/// Where the GOPs of the video at `path` start when it goes on the disc as it is: an elementary stream's or a program
+/// stream's read from its headers, else (M6.780) those of a transport stream, or of a program stream that starts in the
+/// middle of a GOP, on a DVD. (An HD Blu-ray's are found by [`disccraft_dvd::bd_cut_points`].)
+fn gops_of(
+    cache: &mut crate::gop::GopCache,
+    project: &disccraft_project::Project,
+    path: &std::path::Path,
+) -> Option<std::sync::Arc<crate::gop::Gops>> {
+    if let Some(gops) = cache.starts(path) {
+        return Some(gops);
+    }
+    if disccraft_dvd::BdVideoFormat::of(project).is_some() {
+        return None;
+    }
+    let (starts, pictures) = disccraft_dvd::container_gop_starts(path, project.settings.standard)?;
+    Some(std::sync::Arc::new(crate::gop::Gops { starts, pictures }))
 }
 
 /// How many frames the video of `asset` at `path` plays: the pictures of an MPEG-2 stream that goes on the disc as
@@ -1369,7 +1374,7 @@ fn file_frames(
     path: &std::path::Path,
 ) -> Result<i64, String> {
     if !transcoded_for_sd(session, asset)
-        && let Some(gops) = session.gops.starts(path)
+        && let Some(gops) = gops_of(&mut session.gops, &session.project, path)
     {
         return Ok(gops.pictures);
     }
@@ -1444,7 +1449,7 @@ fn gop_chapter_time(
         else {
             return Ok(time);
         };
-        let Some(gops) = session.gops.starts(&path) else {
+        let Some(gops) = gops_of(&mut session.gops, &session.project, &path) else {
             return Ok(time);
         };
         // The empty stretch in front of the clip has no GOP to put a chapter on.
@@ -2836,6 +2841,27 @@ mod tests {
         Ok(())
     }
 
+    /// An MPEG-2 stream that goes on an NTSC DVD as it is (720 x 480, 4:3, 29.97, 8 Mbit/s): ten closed GOPs of an I
+    /// and twelve P pictures, 130 frames (the pictures' headers and the start of a slice only).
+    fn ten_gops() -> Vec<u8> {
+        let mut bytes = vec![
+            0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24, 0x13, 0x88, 0x23, 0x80, 0, 0, 1, 0xB5, 0x14,
+            0x8A, 0, 1, 0, 0,
+        ];
+        for _ in 0..10 {
+            bytes.extend_from_slice(&[0, 0, 1, 0xB8, 0, 8, 0, 0x40]);
+            for number in 0..13_u8 {
+                let kind = if number == 0 { 1 } else { 2 };
+                // The number's ten bits, the type, the rest of the header; its coding extension; a slice.
+                let low = (number & 3) << 6 | kind << 3 | 7;
+                bytes.extend_from_slice(&[0, 0, 1, 0, number >> 2, low, 0xFF, 0xF8]);
+                bytes.extend_from_slice(&[0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF3, 0x41, 0x80]);
+                bytes.extend_from_slice(&[0, 0, 1, 1, 0x13, 0xF8]);
+            }
+        }
+        bytes
+    }
+
     /// As in Encore CS6, a chapter on an MPEG-2 elementary stream goes to the start of the GOP before it, or to
     /// the next GOP when a chapter is already there; moving a chapter snaps the same way.
     #[test]
@@ -2843,16 +2869,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("disccraft-engine-gop-{}", std::process::id()));
         fs::create_dir_all(&dir)?;
         let video = dir.join("clip.m2v");
-        // A sequence header (of a stream that goes on an NTSC DVD as it is: 720 x 480, 4:3, 29.97, 8 Mbit/s), then
-        // ten GOPs of 13 pictures (start codes only).
-        let mut bytes = vec![0_u8, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24, 0x13, 0x88, 0x20];
-        for _ in 0..10 {
-            bytes.extend_from_slice(&[0, 0, 1, 0xB8, 0, 8]);
-            for _ in 0..13 {
-                bytes.extend_from_slice(&[0, 0, 1, 0x00, 0, 0x0F]);
-            }
-        }
-        fs::write(&video, bytes)?;
+        fs::write(&video, ten_gops())?;
 
         let mut session = Session::new();
         let asset = session.project.add_asset(&video)?;
@@ -3005,16 +3022,9 @@ mod tests {
             std::env::temp_dir().join(format!("disccraft-engine-trim-{}", std::process::id()));
         fs::create_dir_all(&dir)?;
         let video = dir.join("clip.m2v");
-        // The sequence header of a stream that goes on an NTSC DVD as it is (720 x 480, 4:3, 29.97, 8 Mbit/s): its
-        // GOPs are where it is cut (a stream the build transcodes is cut on any frame, M6.409).
-        let mut bytes = vec![0_u8, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24, 0x13, 0x88, 0x20];
-        for _ in 0..10 {
-            bytes.extend_from_slice(&[0, 0, 1, 0xB8, 0, 8]);
-            for _ in 0..13 {
-                bytes.extend_from_slice(&[0, 0, 1, 0x00, 0, 0x0F]);
-            }
-        }
-        fs::write(&video, bytes)?;
+        // A stream that goes on the disc as it is: its GOPs are where it is cut (one the build transcodes is cut on
+        // any frame, M6.409).
+        fs::write(&video, ten_gops())?;
         let mut session = Session::new();
         let asset = session.project.add_asset(&video)?;
         let timeline = session.project.add_timeline(asset, None)?;
@@ -3442,16 +3452,7 @@ mod tests {
     fn a_clip_moves_and_leaves_a_gap() -> Result<(), Box<dyn Error>> {
         let dir = temp_dir("move-clip")?;
         let video = dir.join("clip.m2v");
-        // A sequence header (of a stream that goes on an NTSC DVD as it is: 720 x 480, 4:3, 29.97, 8 Mbit/s), then
-        // ten GOPs of 13 pictures (start codes only): 130 frames.
-        let mut bytes = vec![0_u8, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24, 0x13, 0x88, 0x20];
-        for _ in 0..10 {
-            bytes.extend_from_slice(&[0, 0, 1, 0xB8, 0, 8]);
-            for _ in 0..13 {
-                bytes.extend_from_slice(&[0, 0, 1, 0x00, 0, 0x0F]);
-            }
-        }
-        fs::write(&video, bytes)?;
+        fs::write(&video, ten_gops())?;
         let mut session = Session::new();
         let asset = session.project.add_asset(&video)?;
         let timeline = session.project.add_timeline(asset, None)?;
@@ -3650,16 +3651,7 @@ mod tests {
         use filmcraft_project::{MarkerKind, Project, SequenceSettings};
         let dir = temp_dir("filmcraft-markers")?;
         let video = dir.join("clip.m2v");
-        // A sequence header (of a stream that goes on an NTSC DVD as it is: 720 x 480, 4:3, 29.97, 8 Mbit/s), then
-        // ten GOPs of 13 pictures (start codes only): 130 frames.
-        let mut bytes = vec![0_u8, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24, 0x13, 0x88, 0x20];
-        for _ in 0..10 {
-            bytes.extend_from_slice(&[0, 0, 1, 0xB8, 0, 8]);
-            for _ in 0..13 {
-                bytes.extend_from_slice(&[0, 0, 1, 0x00, 0, 0x0F]);
-            }
-        }
-        fs::write(&video, bytes)?;
+        fs::write(&video, ten_gops())?;
 
         let second = filmcraft_time::TICKS_PER_SECOND;
         let mut film = Project::new("Film");

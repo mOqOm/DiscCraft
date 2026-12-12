@@ -16,6 +16,68 @@ const TICKS_PER_SECOND: i64 = 254_016_000_000;
 /// ffmpeg's `bluray:` input ignores playlists shorter than 180 seconds.
 const SECONDS: u32 = 190;
 
+/// M6.763 (GitHub PR #122): with Keep Source Video, a 2160p HEVC source with TrueHD is refused for its size before
+/// its audio is decoded, and no disc folder is made.
+#[test]
+fn keeping_source_video_refuses_uhd_before_trying_to_decode_its_audio()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(ffmpeg) = ffmpeg() else {
+        return Ok(());
+    };
+    let dir = disccraft_test_support::TempDir::new("bd-uhd-source-guard")?;
+    let source = dir.path().join("uhd.mkv");
+    let fixture = Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=3840x2160:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000",
+            "-t",
+            "0.25",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "pools=none:frame-threads=1",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-c:a",
+            "truehd",
+            "-strict",
+            "experimental",
+        ])
+        .arg(&source)
+        .output()?;
+    assert!(
+        fixture.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixture.stderr)
+    );
+    let mut project = Project::default();
+    project.settings.kind = DiscKind::BluRay;
+    project.settings.bd_video = disccraft_project::BdVideo::Hd1080p24;
+    project.settings.bd_source_video_only = true;
+    let asset = project.add_asset(&source)?;
+    project.add_timeline(asset, None)?;
+
+    let output = dir.path().join("out");
+    let error = build_bdmv(&project, &output).expect_err("the UHD source must be refused");
+    let message = error.to_string();
+    assert!(
+        message.contains("3840x2160 source cannot be copied"),
+        "{message}"
+    );
+    assert!(!output.join("BDMV").exists());
+    Ok(())
+}
+
 /// A long, DVD-compliant MPEG-2 + AC-3 pair (passed through without transcoding).
 fn long_fixture(ffmpeg: &Path) -> (PathBuf, PathBuf) {
     let video = fixtures().join("bd_long.m2v");
@@ -1460,25 +1522,22 @@ fn a_dts_file_goes_on_a_blu_ray_as_it_is() {
     }
 }
 
-/// M6.725: a 5.1 FLAC (converted) goes on a Blu-ray as 5.1 Dolby Digital: the clip and the playlist list an AC-3
-/// stream of several channels (it was stereo), and ffmpeg (a black box) reads it as six channels of 48 kHz and
-/// decodes it without errors.
-#[test]
-fn a_five_one_flac_becomes_five_one_dolby_digital_on_a_blu_ray() {
-    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
-        eprintln!("skipping: ffmpeg/ffprobe not found");
-        return;
-    };
-    let video = short_video(&ffmpeg);
-    let dir = disccraft_test_support::TempDir::new("bd-five-one").unwrap();
+/// A Blu-ray folder of a short video with a 5.1 FLAC of three seconds at `rate` (16 bits) as its English sound, in
+/// `dir`: the FLAC and the folder.
+fn five_one_flac_disc(
+    ffmpeg: &Path,
+    dir: &disccraft_test_support::TempDir,
+    rate: u32,
+) -> (PathBuf, PathBuf) {
+    let video = short_video(ffmpeg);
     let flac = dir.join("five_one.flac");
-    let ok = Command::new(&ffmpeg)
+    let ok = Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg(
+        .arg(format!(
             "aevalsrc=0.3*sin(2*PI*300*t)|0.3*sin(2*PI*500*t)|0.3*sin(2*PI*700*t)|0.3*sin(2*PI*60*t)|\
-             0.3*sin(2*PI*1100*t)|0.3*sin(2*PI*1300*t):s=48000:d=3:c=5.1",
-        )
-        .args(["-c:a", "flac"])
+             0.3*sin(2*PI*1100*t)|0.3*sin(2*PI*1300*t):s={rate}:d=3:c=5.1",
+        ))
+        .args(["-c:a", "flac", "-sample_fmt", "s16"])
         .arg(&flac)
         .status()
         .unwrap()
@@ -1495,6 +1554,20 @@ fn a_five_one_flac_becomes_five_one_dolby_digital_on_a_blu_ray() {
     p.settings.first_play = Link::Timeline { id: t, chapter: 0 };
     let out = dir.join("out");
     build_bdmv(&p, &out).unwrap();
+    (flac, out)
+}
+
+/// M6.725: a 5.1 FLAC that is converted (M6.762: one at 44.1 kHz; one at 48 kHz stays LPCM) goes on a Blu-ray as
+/// 5.1 Dolby Digital: the clip and the playlist list an AC-3 stream of several channels (it was stereo), and ffmpeg
+/// (a black box) reads it as six channels of 48 kHz and decodes it without errors.
+#[test]
+fn a_five_one_flac_becomes_five_one_dolby_digital_on_a_blu_ray() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("skipping: ffmpeg/ffprobe not found");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("bd-five-one").unwrap();
+    let (_, out) = five_one_flac_disc(&ffmpeg, &dir, 44_100);
 
     let bdmv = out.join("BDMV");
     let info =
@@ -1542,6 +1615,76 @@ fn a_five_one_flac_becomes_five_one_dolby_digital_on_a_blu_ray() {
     assert!(
         decode.status.success() && stderr.trim().is_empty(),
         "{stderr}"
+    );
+}
+
+/// M6.762 (GitHub PR #120): a 5.1 FLAC at 48 kHz used whole goes on a Blu-ray as LPCM as it is: the clip and the
+/// playlist list a multi-channel LPCM stream of 48 kHz, and ffmpeg (a black box) reads six channels whose first
+/// second is the FLAC's samples, speaker for speaker.
+#[test]
+fn a_five_one_flac_at_48_khz_stays_lpcm_on_a_blu_ray() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("skipping: ffmpeg/ffprobe not found");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("bd-five-one-lpcm").unwrap();
+    let (flac, out) = five_one_flac_disc(&ffmpeg, &dir, 48_000);
+
+    let bdmv = out.join("BDMV");
+    let info =
+        disccraft_bdmv::clpi::read_clpi(&std::fs::read(bdmv.join("CLIPINF/00001.clpi")).unwrap())
+            .unwrap();
+    let lpcm = disccraft_bdmv::StreamCoding::Lpcm {
+        audio_format: 6,
+        sample_rate: 1,
+        language: *b"eng",
+    };
+    assert!(
+        info.streams.iter().any(|stream| stream.coding == lpcm),
+        "{info:?}"
+    );
+    let playlist =
+        disccraft_bdmv::mpls::read_mpls(&std::fs::read(bdmv.join("PLAYLIST/00001.mpls")).unwrap())
+            .unwrap();
+    let audio = &playlist.items.first().unwrap().streams.audio;
+    assert_eq!(audio.len(), 1);
+    assert_eq!(audio[0].coding, lpcm);
+
+    let clip = bdmv.join("STREAM/00001.m2ts");
+    let probe = Command::new(&ffprobe)
+        .args(["-v", "error", "-select_streams", "a"])
+        .args(["-show_entries", "stream=codec_name,sample_rate,channels"])
+        .args(["-of", "compact=p=0:nk=1"])
+        .arg(&clip)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&probe.stdout);
+    assert_eq!(
+        text.lines().next().map(str::trim),
+        Some("pcm_bluray|48000|6"),
+        "{text}"
+    );
+    let pcm = |input: &Path, map: &str| {
+        let decode = Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(input)
+            .args(["-map", map, "-f", "s16le", "-c:a", "pcm_s16le", "-"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&decode.stderr);
+        assert!(
+            decode.status.success() && stderr.trim().is_empty(),
+            "{stderr}"
+        );
+        decode.stdout
+    };
+    let source = pcm(&flac, "0:a:0");
+    let disc = pcm(&clip, "0:a:0");
+    let second = 48_000 * 6 * 2;
+    assert!(source.len() >= second && disc.len() >= second);
+    assert!(
+        source[..second] == disc[..second],
+        "the first second differs"
     );
 }
 

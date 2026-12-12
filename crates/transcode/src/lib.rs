@@ -13,10 +13,16 @@
     clippy::cognitive_complexity
 )]
 
+mod cut_ends;
 mod field_type;
 mod gpu_yuv;
+mod leading;
+mod lost_pictures;
+pub use cut_ends::ends_in_a_picture;
 pub use field_type::{FieldType, field_type};
 pub use gpu_yuv::{GpuConverter, set_gpu_converter};
+pub use leading::{starts_with_unshown_pictures, units_start_90k, video_start_90k};
+pub use lost_pictures::has_lost_pictures;
 mod audio;
 pub use audio::Fold;
 mod avi;
@@ -27,8 +33,13 @@ mod dv_decoder;
 mod dv_source;
 mod dvd_planes;
 mod es_source;
+mod field_pairs;
 mod fields;
+pub use es_source::is_mpeg2_of_broken_frames;
+pub use field_pairs::{CodedFrame, coded_frames, codes_fields_apart};
+pub use file_start::{first_picture_seconds, starts_apart};
 mod file_chapters;
+mod file_start;
 pub use file_chapters::file_chapters;
 mod stream_languages;
 pub use stream_languages::audio_stream_languages;
@@ -47,10 +58,15 @@ mod embedded_subtitles;
 pub use embedded_subtitles::{
     EmbeddedFormat, EmbeddedSubtitle, embedded_subtitles, extract_embedded_subtitle, vobsub_files,
 };
+pub mod h264_in_point;
+mod h264_refs;
+mod h264_slice;
 pub mod h264_sps;
+pub mod h264_start;
 pub mod hd;
 mod media_cache;
 mod mkv_probe;
+mod open_gops;
 mod own_source;
 mod own_video;
 pub mod temp_cache;
@@ -60,11 +76,13 @@ pub use media_cache::{
 };
 mod picture;
 mod pixel_aspect;
+mod placed_sound;
 mod plane_colour;
 mod pulldown;
 mod rate;
 mod raw_ac3;
 mod resample;
+mod sample_fields;
 mod session;
 pub use pixel_aspect::{
     chosen_pixel_aspect, pixel_aspect, set_pixel_aspects, still_default_aspect, still_own_aspect,
@@ -76,9 +94,11 @@ pub mod slideshow;
 mod sound_file;
 pub use flac_pcm::BluRayFlac;
 mod source;
+mod stream_fields;
 #[cfg(test)]
 mod test_mkv;
 mod ts_audio;
+mod ts_clock;
 pub mod ts_index;
 mod ts_probe;
 mod ts_streams;
@@ -173,6 +193,10 @@ pub struct TranscodeOptions {
     pub quality: u8,
     /// How the pictures are made (Encore's rendering checkboxes).
     pub rendering: Rendering,
+    /// M6.756: where one-pass VBR keeps its scan of the frames (M6.741), which depends on all the options but the bit
+    /// rates: a scan kept there of as many frames is read instead of decoding the source once more to measure them, and
+    /// a scan made is written there. `None`: the frames are measured every time.
+    pub scan_file: Option<std::path::PathBuf>,
 }
 
 /// How a transcode makes its pictures: Encore's Transcode Settings checkboxes "Use Maximum Render Quality" and
@@ -217,6 +241,7 @@ impl Default for TranscodeOptions {
             film: false,
             quality: BEST_QUALITY,
             rendering: Rendering::default(),
+            scan_file: None,
         }
     }
 }
@@ -372,14 +397,34 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
         wide: parts.next()? == "1",
         has_audio: parts.next()? == "1",
     };
-    // What was remembered before the length of a Matroska file became its picture's is measured again.
-    (parts.next()? == VIDEO_FACTS && probe.seconds.is_finite() && probe.fps.is_finite())
-        .then_some(probe)
+    // What was remembered before the length of a Matroska file became its picture's is measured again, and before a
+    // transport stream of H.264 coded as fields was counted in frames (M6.772), or the frames of an MPEG-2 stream of
+    // 23.976 or 59.94 a second were as long as they are (M6.773), or recordings joined end to end were as long as they
+    // are together (M6.776; M6.783 in a program stream, M6.784 with times near each other), or the rate of a stream with pictures missing was that of the
+    // others (M6.777), or one that stops in the middle of a picture ended with its last whole one (M6.783).
+    let facts = parts.next()?;
+    let since: u8 = facts.parse().ok()?;
+    let known = since == VIDEO_FACTS
+        || ((2..VIDEO_FACTS).contains(&since)
+            && !ts_index::is_joined(input)
+            && (since >= 7 || !(ends_in_a_picture(input) || ts_index::is_in_pieces(input)))
+            && (since >= 6 || !sample_fields::are_in(input))
+            && (since >= 5 || !has_lost_pictures(input))
+            && (since >= 3
+                || !(field_pairs::codes_fields_apart(input) || is_mpeg2_of_broken_frames(input))));
+    (known && probe.seconds.is_finite() && probe.fps.is_finite()).then_some(probe)
 }
 
 /// The version of the video facts remembered of a file (M6.666: a Matroska file's length is its picture's, no longer
 /// its segment's): the last field of what is remembered, so facts of an older version are measured again.
-const VIDEO_FACTS: &str = "2";
+///
+/// 2 to 7 are right but for some files: before 8 recordings joined end to end whose times are near each other (M6.784),
+/// before 7 streams that stop in the middle of a picture (with that one) and
+/// program streams of recordings joined end to end (M6.783), before 6 those of H.264 with a field in each sample
+/// (M6.778, counted in fields), before 5 streams with pictures missing or damaged (M6.777), before 4 transport streams
+/// of recordings joined end to end (M6.776), and before 3 transport streams of H.264 coded as fields (M6.772, counted
+/// in fields) and MPEG-2 streams of 23.976 or 59.94 frames a second (M6.773, whose length was rounded).
+const VIDEO_FACTS: u8 = 8;
 
 /// The GOPs of an MPEG-2 video elementary stream (`.m2v`), read without decoding: when each one's first picture is
 /// shown, in seconds from the stream's first shown picture (soft pulldown counted), and whether it is closed. A DVD
@@ -953,22 +998,56 @@ impl FrameReader {
         let rgb = hd::render_fit(&fields::field_picture(&frame, top), width, height)?;
         Ok((width, height, rgb))
     }
+
+    /// Picture `index` of a disc interlaced at `fps` frames a second that shows the video with its fields two moments
+    /// ([`kept_fields`], `top_first`), twice `fps` pictures a second: field `index` as a whole picture, the first or the
+    /// second of frame `index / 2` ([`FrameReader::field_sized`]), or (M6.785) the source's frame that field is made
+    /// from, when it is progressive with about twice as many frames.
+    pub fn disc_field(
+        &self,
+        index: i64,
+        (fps, top_first): (f64, bool),
+        (width, height): (u32, u32),
+    ) -> Result<(u32, u32, Vec<u8>), TranscodeError> {
+        let frames = self.source.info().video.as_ref().map(|video| {
+            let rate = video.frame_rate;
+            rate.num as f64 / rate.den.max(1) as f64
+        });
+        if frames.is_some_and(|frames| stream_fields::is_twice_as_fast(frames, fps)) {
+            return self.frame_sized(index as f64 / (2.0 * fps), width, height);
+        }
+        let second = index.rem_euclid(2) == 1;
+        let frame = index.div_euclid(2) as f64 / fps;
+        self.field_sized(frame, width, height, top_first != second)
+    }
 }
 
-/// M6.574: whether a disc whose frames are interlaced at `rate` (numerator, denominator) frames a second, made from
-/// the video at `input`, keeps its fields apart, and which comes first (`true` the top one): interlaced video (by its
-/// headers, [`field_type`]) at that rate, as the DVD and HD encodes keep them (each field scaled on its own). `None`
-/// for progressive video, another rate, or a file that does not say.
+/// M6.574: whether the fields of a disc's frames, interlaced at `rate` (numerator, denominator) frames a second, are two
+/// moments of the video at `input`, and which comes first (`true` the top one), as the DVD and HD encodes make them:
+/// interlaced video (by its headers, [`field_type`]) at that rate keeps its fields, each scaled on its own, and
+/// progressive video of about twice as many frames gives each field a frame of its own ([`has_a_frame_a_field`]).
+/// `None`: each of the disc's frames is one of the video's.
 #[must_use]
 pub fn kept_fields(input: &Path, rate: (u32, u32)) -> Option<bool> {
-    let top_first = match field_type(input)? {
-        FieldType::UpperFirst => true,
-        FieldType::LowerFirst => false,
-        FieldType::Progressive => return None,
+    let top_first = match field_type(input) {
+        Some(FieldType::UpperFirst) => true,
+        Some(FieldType::LowerFirst) => false,
+        Some(FieldType::Progressive) | None => {
+            return has_a_frame_a_field(input, rate).then_some(true);
+        }
     };
     let fps = probe_video(input).ok()?.fps;
     let wanted = f64::from(rate.0) / f64::from(rate.1.max(1));
     ((fps - wanted).abs() < 0.01).then_some(top_first)
+}
+
+/// M6.785: whether each field of a disc interlaced at `rate` (numerator, denominator) frames a second is made from a
+/// frame of its own of the video at `input`: progressive, with about twice as many frames (59.94p or 50p footage).
+#[must_use]
+pub fn has_a_frame_a_field(input: &Path, rate: (u32, u32)) -> bool {
+    let wanted = f64::from(rate.0) / f64::from(rate.1.max(1));
+    probe_video(input).is_ok_and(|video| stream_fields::is_twice_as_fast(video.fps, wanted))
+        && matches!(field_type(input), Some(FieldType::Progressive) | None)
 }
 
 /// How many sound streams the file at `input` has (M6.418): an MKV's languages, a camcorder's two stereo pairs, …;

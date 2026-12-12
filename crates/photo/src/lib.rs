@@ -713,9 +713,13 @@ fn hide_thumbnail_layer(layer: &mut Layer) -> bool {
 ///
 /// M6.694: on a thread that does not wait for reads ([`NoWait`]: the window's pass), a document not read yet is
 /// not read here: its read starts on a thread of its own ([`prefetch`]) and the caller hears that it is still being
-/// read (the pass is drawn again when it is).
+/// read (the pass is drawn again when it is). M6.775: one that is let go each time it is read (the pass needs more
+/// documents than are kept) is read here after all.
 fn load_shared(path: &Path) -> Result<std::sync::Arc<doc_cache::Loaded>, PhotoError> {
-    if NO_WAIT.with(std::cell::Cell::get) && !doc_cache::is_ready(path) {
+    if NO_WAIT.with(std::cell::Cell::get)
+        && !doc_cache::is_ready(path)
+        && !doc_cache::keeps_going(path)
+    {
         prefetch(path);
         MISSES.with(|misses| misses.set(misses.get().wrapping_add(1)));
         return Err(PhotoError::Invalid(format!(
@@ -876,6 +880,12 @@ pub fn slow_reads_for_tests(mark: &str, delay: std::time::Duration) {
     if !delay.is_zero() {
         delays.push((mark.to_owned(), delay));
     }
+}
+
+/// M6.775, for tests: the documents read whose path has `mark` in it are let go, as when others took their place.
+#[doc(hidden)]
+pub fn let_go_for_tests(mark: &str) {
+    doc_cache::let_go_of(mark);
 }
 
 /// The document at `path` as [`load_shared`] reads it, a copy of its own to change.

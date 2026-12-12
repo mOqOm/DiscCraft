@@ -16,13 +16,28 @@ use crate::{TICKS_PER_SECOND, TranscodeError, io_error};
 #[derive(Clone)]
 pub(crate) struct Source {
     media: Arc<dyn MediaSource>,
-    /// The real display times of MPEG-2 video whose frames FilmCraft spaces evenly but the stream does not (soft
-    /// pulldown), with the media info corrected to its real length; `None` for everything else.
-    timing: Option<Arc<(Timeline, MediaInfo)>>,
+    /// The real display times of MPEG video that FilmCraft times otherwise, with the media info corrected to its real
+    /// length; `None` for everything else.
+    timing: Option<Arc<Timing>>,
     /// The file, to find the pixel aspect ratio the project chose for it (`crate::pixel_aspect`).
     path: Arc<std::path::PathBuf>,
     /// The sound stream [`Source::audio`] reads (M6.418): 0 the file's first.
     stream: usize,
+}
+
+/// How an MPEG source's video is really timed where FilmCraft times it otherwise.
+struct Timing {
+    /// Each presented frame's real start, for MPEG-2 video whose frames FilmCraft spaces evenly but the stream does
+    /// not (soft pulldown); `None` when they are evenly spaced.
+    timeline: Option<Timeline>,
+    /// The media info with the real length.
+    info: MediaInfo,
+    /// M6.769: how much later than the video's start ([`crate::leading`]) its first shown frame is, when the leading
+    /// pictures of an open GOP at the head are left out. FilmCraft counts both the pictures and the sound from
+    /// that first shown frame, everything else here (the sound taken from the file as it is, the video that goes on
+    /// the disc as it is, the graphics card's reader) from the earliest time: so both are given that much later here,
+    /// the first frame shown from the start and the sound silent up to it.
+    lead: Tick,
 }
 
 /// A time this near (in 256ths of a frame) to a frame shows that frame alone when frames are blended.
@@ -85,8 +100,13 @@ impl Source {
     pub(crate) fn open_audio_or_extracted(path: &Path) -> Result<Self, TranscodeError> {
         match Self::open_audio(path) {
             Ok(source) => Ok(source),
-            Err(error) => match crate::ts_audio::extracted(path) {
-                Some(audio) => Self::open_audio(&audio),
+            Err(error) => match crate::ts_audio::placed(path) {
+                Some(sound) => Ok(Self {
+                    media: Arc::new(sound),
+                    timing: None,
+                    path: Arc::new(path.to_path_buf()),
+                    stream: 0,
+                }),
                 None => Err(error),
             },
         }
@@ -100,14 +120,21 @@ impl Source {
     /// Borrow source metadata.
     pub(crate) fn info(&self) -> &MediaInfo {
         match &self.timing {
-            Some(timing) => &timing.1,
+            Some(timing) => &timing.info,
             None => self.media.info(),
         }
     }
 
     /// The source has a known uneven video timeline (for example, MPEG soft pulldown).
     pub(crate) fn has_uneven_video_timing(&self) -> bool {
-        self.timing.is_some()
+        self.timing
+            .as_ref()
+            .is_some_and(|timing| timing.timeline.is_some())
+    }
+
+    /// How much later than the source's start FilmCraft's is (M6.769, [`Timing::lead`]), 0 for most sources.
+    fn lead(&self) -> Tick {
+        self.timing.as_ref().map_or(Tick(0), |timing| timing.lead)
     }
 
     /// Return whether the source has the audio stream it reads.
@@ -137,12 +164,17 @@ impl Source {
 
     /// Request one decoded video frame at `time`.
     pub(crate) fn video_frame(&self, time: Tick) -> Result<Arc<VideoFrame>, TranscodeError> {
-        // With a timeline: the frame showing at `time`, asked for where FilmCraft's even spacing puts it.
+        // With a timeline: the frame showing at `time`, asked for where FilmCraft's even spacing puts it. M6.769: with
+        // leading pictures left out, the frames are that much later than FilmCraft spaces them (the first one shown
+        // from the start).
         let time = match (&self.timing, self.media.info().video.as_ref()) {
-            (Some(timing), Some(video)) => {
-                let frame = i64::try_from(timing.0.frame_at(time)).unwrap_or(i64::MAX);
-                video.frame_rate.tick_of(frame)
-            }
+            (Some(timing), Some(video)) => match &timing.timeline {
+                Some(timeline) => {
+                    let frame = i64::try_from(timeline.frame_at(time)).unwrap_or(i64::MAX);
+                    video.frame_rate.tick_of(frame)
+                }
+                None => Tick(time.0.saturating_sub(timing.lead.0).max(0)),
+            },
             _ => time,
         };
         let frame = self
@@ -172,13 +204,17 @@ impl Source {
     /// frame after it and how near it is to that one, in 256ths. `None` when it is (within an eighth of a frame)
     /// on a frame, past the last, or the frames are not evenly spaced (soft pulldown).
     pub(crate) fn between(&self, time: Tick) -> Option<(Tick, u32)> {
-        if self.timing.is_some() {
+        if self.has_uneven_video_timing() {
             return None;
         }
+        // M6.769: the frames are `lead` later than FilmCraft spaces them; before the first, it alone is shown.
+        let lead = self.lead();
+        let time = Tick(time.0.checked_sub(lead.0).filter(|time| *time >= 0)?);
         let rate = self.media.info().video.as_ref()?.frame_rate;
         let index = rate.frame_at(time);
         let (before, after) = (rate.tick_of(index), rate.tick_of(index.checked_add(1)?));
         let span = after.0.checked_sub(before.0).filter(|span| *span > 0)?;
+        let after = Tick(after.0.checked_add(lead.0)?);
         if after.0 >= self.info().duration.0 {
             return None;
         }
@@ -191,6 +227,27 @@ impl Source {
 
     /// Request decoded audio starting at `start` sample frames.
     pub(crate) fn audio(
+        &self,
+        start: i64,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Result<AudioBuffer, TranscodeError> {
+        // M6.769: FilmCraft's sound starts `lead` later than the source (silent up to there).
+        later(
+            self.lead(),
+            (start, frames, sample_rate),
+            self.audio_channels(),
+            |start, frames| self.counted_audio(start, frames, sample_rate),
+        )
+    }
+
+    /// The media it reads.
+    pub(crate) fn media(&self) -> Arc<dyn MediaSource> {
+        self.media.clone()
+    }
+
+    /// [`Source::audio`] counted from FilmCraft's start.
+    fn counted_audio(
         &self,
         start: i64,
         frames: usize,
@@ -333,10 +390,7 @@ impl Source {
                 // (M6.583).
                 (sound, None)
             } else if filmcraft_codecs::mpeg::sniff(&head) {
-                let mpeg = MpegSource::open_reader(name, reader)
-                    .map_err(|error| TranscodeError::Decode(error.to_string()))?;
-                let timing = mpeg_timing(&mpeg, path);
-                (Arc::new(mpeg), timing)
+                opened_mpeg(name, path, reader)?
             } else {
                 let reader_openers = reader_openers();
                 let extra = openers();
@@ -348,7 +402,12 @@ impl Source {
                         .ok_or_else(|| TranscodeError::Decode(error.to_string()))?,
                 };
                 // M6.732: an MP4 / QuickTime file cut short, as long as the samples it holds.
-                let media = crate::cut_short::as_held(path, media);
+                let media = if crate::cut_short::is_cut_short(path) {
+                    crate::cut_short::as_held(path, media)
+                } else {
+                    // M6.778: H.264 with a field in each sample is counted in frames.
+                    crate::sample_fields::read_as_frames(name, path, media)
+                };
                 (picture_length(path, dv_pixel_aspect(path, media)), None)
             };
 
@@ -361,6 +420,87 @@ impl Source {
         validate_duration(source.info().duration)?;
         Ok(source)
     }
+}
+
+/// An MPEG program, transport or elementary stream: what it is read as, and how its video is really timed.
+fn opened_mpeg(
+    name: &str,
+    path: &Path,
+    reader: SharedReader,
+) -> Result<(Arc<dyn MediaSource>, Option<Timing>), TranscodeError> {
+    let mpeg = match MpegSource::open_reader(name, reader) {
+        Ok(mpeg) => Arc::new(mpeg),
+        // M6.774: H.264 without an IDR picture (a recording cut out of a broadcast), read from its I pictures.
+        Err(error) => {
+            let ((media, presented), file) = crate::open_gops::open(name, path)
+                .ok_or_else(|| TranscodeError::Decode(error.to_string()))?;
+            let timing = container_timing(media.info(), &file, &presented);
+            return Ok((media, timing));
+        }
+    };
+    let media: Arc<dyn MediaSource> = mpeg.clone();
+    let Some(file) = mpeg.file() else {
+        let timing = es_timing(&*media, path);
+        return Ok((media, timing));
+    };
+    // M6.776: a transport stream of recordings joined end to end, whose clock is set anew in the middle, is read with
+    // one that runs on (M6.783: and a program stream whose sound can be taken out of it).
+    if (matches!(file.format, craft_media::mpegts::Format::Ts { .. })
+        || crate::ts_audio::are_all_taken_out(file))
+        && crate::ts_clock::is_set_anew(file)
+        && let Some(((media, presented), file)) = crate::open_gops::open(name, path)
+    {
+        let timing = container_timing(media.info(), &file, &presented);
+        return Ok((media, timing));
+    }
+    // M6.783: H.264 and HEVC cut in the middle of a picture end with the last whole one.
+    if crate::cut_ends::is_cut_for_readers(path, file)
+        && let Some(((media, presented), file)) = crate::open_gops::open(name, path)
+    {
+        let timing = container_timing(media.info(), &file, &presented);
+        return Ok((media, timing));
+    }
+    let presented = mpeg.video_pts();
+    // M6.774: H.264 with IDR pictures far apart is read from the I pictures between them; M6.772: H.264 coded as
+    // fields is counted in frames.
+    let (media, presented) = crate::open_gops::with_open_gops(name, &mpeg, path)
+        .or_else(|| crate::field_pairs::read_as_frames(&media, file, &presented, path))
+        .unwrap_or((media, presented));
+    let timing = container_timing(media.info(), file, &presented);
+    Ok((media, timing))
+}
+
+/// `frames` sample frames at `sample_rate` from `start` on, of sound that starts `by` later than `start` counts from
+/// (silent up to there; M6.774: earlier when it is negative): `read` gives those from one of its own frames on,
+/// `channels` how many it has.
+pub(crate) fn later<E>(
+    by: Tick,
+    (start, frames, sample_rate): (i64, usize, u32),
+    channels: usize,
+    read: impl Fn(i64, usize) -> Result<AudioBuffer, E>,
+) -> Result<AudioBuffer, E> {
+    let by = i128::from(by.0) * i128::from(sample_rate);
+    let by = (by + i128::from(TICKS_PER_SECOND / 2)).div_euclid(i128::from(TICKS_PER_SECOND));
+    let by = i64::try_from(by).unwrap_or(i64::MAX);
+    if by == 0 || start < 0 {
+        return read(start, frames);
+    }
+    let from = start.saturating_sub(by);
+    let silent = usize::try_from(from.saturating_neg())
+        .unwrap_or(0)
+        .min(frames);
+    if silent == 0 {
+        return read(from, frames);
+    }
+    let mut sound = if silent == frames {
+        AudioBuffer::silence(sample_rate, channels, 0)
+    } else {
+        read(0, frames - silent)?
+    };
+    for samples in &mut sound.channels {
+        let _ = samples.splice(0..0, std::iter::repeat_n(0.0, silent));
+    }
+    Ok(sound)
 }
 
 /// Whether a pixel aspect says square pixels, or says nothing (a zero side) (M6.729).
@@ -461,12 +601,10 @@ impl MediaSource for PictureLength {
     }
 }
 
-/// The real timeline of an MPEG source's MPEG-2 video and its media info with the real length, when its frames are
-/// spaced unevenly (soft pulldown): from the presentation timestamps of a program or transport stream, or the
-/// repeat_first_field flags of an elementary stream.
-/// [`mpeg_timing`] of an MPEG-2 video elementary stream opened by [`crate::es_source`] (M6.580): its pictures shown one
-/// frame apart, timed by the fields they present when that is uneven (pulldown).
-fn es_timing(media: &dyn MediaSource, path: &Path) -> Option<(Timeline, MediaInfo)> {
+/// The real timeline of an MPEG-2 video elementary stream and its media info with the real length, when its frames are
+/// spaced unevenly (soft pulldown): its pictures are shown one frame apart (M6.580), and timed by the fields they
+/// present (their repeat_first_field flags).
+fn es_timing(media: &dyn MediaSource, path: &Path) -> Option<Timing> {
     let info = media.info();
     let video = info.video.as_ref()?;
     if !video.codec.contains("MPEG") {
@@ -480,28 +618,83 @@ fn es_timing(media: &dyn MediaSource, path: &Path) -> Option<(Timeline, MediaInf
     }
     let mut info = info.clone();
     info.duration = info.duration.max(timeline.duration());
-    Some((timeline, info))
+    Some(Timing {
+        timeline: Some(timeline),
+        info,
+        lead: Tick(0),
+    })
 }
 
-fn mpeg_timing(mpeg: &MpegSource, path: &Path) -> Option<(Timeline, MediaInfo)> {
-    let info = mpeg.info();
+/// The real timeline of the video of a program or transport stream, and its media info (`info`) with the real length:
+/// from the presentation timestamps of the frames shown (`presented`; `file` is the stream's index), when pictures at
+/// its head are not shown (M6.769), or its MPEG-2 frames are spaced unevenly (soft pulldown).
+fn container_timing(
+    info: &MediaInfo,
+    file: &craft_media::mpegts::File,
+    presented: &[Option<i64>],
+) -> Option<Timing> {
     let video = info.video.as_ref()?;
-    if !video.codec.contains("MPEG") {
-        return None;
+    // M6.777: the media reader counts the pictures over the time missing ones leave too. Those after a gap that is no
+    // whole number of frames long are put at the nearest frame, as H.264's are.
+    let mut rate = video.frame_rate;
+    let mut on_frames = None;
+    if let Some(times) = presented.iter().copied().collect::<Option<Vec<i64>>>()
+        && let Some((own, even)) = crate::lost_pictures::rate_beside_gaps(&times)
+    {
+        rate = own;
+        on_frames = times.first().filter(|_| even).map(|first| {
+            crate::open_gops::placed(&times, own)
+                .into_iter()
+                .map(|frame| Some(first + crate::es_source::frame_90k(frame, (own.num, own.den))))
+                .collect::<Vec<_>>()
+        });
     }
-    let rate = video.frame_rate;
-    let timeline = if mpeg.file().is_some() {
-        Timeline::from_pts(&mpeg.video_pts())?
-    } else {
-        let pictures = pulldown::scan_elementary_stream(path).ok()??;
-        Timeline::from_fields(&pulldown::presented_fields(&pictures), rate)?
+    let presented = on_frames.as_deref().unwrap_or(presented);
+    let first = presented.first().copied().flatten();
+    // M6.769: pictures that are not shown at the head of a program or transport stream (any video codec).
+    let lead = match (first, crate::leading::video_start_90k(file)) {
+        (Some(first), Some(start)) => lead_of(first, start, rate),
+        _ => 0,
     };
-    if !timeline.is_uneven(rate) {
+    // Soft pulldown (MPEG-2): whether the frames shown are spaced unevenly, then timed from FilmCraft's start.
+    let timeline = first
+        .filter(|_| video.codec.contains("MPEG"))
+        .and_then(|first| Timeline::from_pts_since(presented, first))
+        .filter(|timeline| timeline.is_uneven(rate))
+        .and_then(|_| Timeline::from_pts_since(presented, first? - lead));
+    if timeline.is_none() && lead == 0 {
         return None;
     }
+    let lead = Tick(lead.saturating_mul(TICKS_PER_SECOND / 90_000));
     let mut info = info.clone();
-    info.duration = info.duration.max(timeline.duration());
-    Some((timeline, info))
+    if let Some(video) = info.video.as_mut() {
+        video.frame_rate = rate;
+    }
+    info.duration = match &timeline {
+        Some(timeline) => info.duration.max(timeline.duration()),
+        None => Tick(info.duration.0.saturating_add(lead.0)),
+    };
+    Some(Timing {
+        timeline,
+        info,
+        lead,
+    })
+}
+
+/// The most a file's first shown picture is waited for, 90 kHz: more is a broken clock.
+const MAX_LEAD_90K: i64 = 10 * 90_000;
+
+/// How much later (90 kHz) than the start of an MPEG program or transport stream's video ([`crate::leading`]) its
+/// first shown frame is (M6.769, [`Timing::lead`]), when it is at least half a frame at `rate` and at most
+/// [`MAX_LEAD_90K`]; otherwise 0.
+fn lead_of(first: i64, start: i64, rate: filmcraft_time::FrameRate) -> i64 {
+    let lead = first.saturating_sub(start);
+    let frame = i128::from(rate.den) * 90_000 / i128::from(rate.num.max(1));
+    if i128::from(lead) * 2 >= frame && lead <= MAX_LEAD_90K {
+        lead
+    } else {
+        0
+    }
 }
 
 fn validate_duration(duration: Tick) -> Result<(), TranscodeError> {
@@ -522,4 +715,59 @@ fn validate_duration(duration: Tick) -> Result<(), TranscodeError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{later, lead_of};
+    use filmcraft_frame::AudioBuffer;
+    use filmcraft_time::{FrameRate, Tick};
+
+    /// M6.774: ten samples (1 to 10, at ten a second) heard half a second later, half a second earlier, and as they
+    /// are.
+    #[test]
+    fn sound_is_moved_later_and_earlier() {
+        let read = |start: i64, frames: usize| -> Result<AudioBuffer, ()> {
+            let mut sound = AudioBuffer::silence(10, 2, frames);
+            for samples in &mut sound.channels {
+                for (at, sample) in (start..).zip(samples.iter_mut()) {
+                    if (0..10).contains(&at) {
+                        *sample = (at + 1) as f32;
+                    }
+                }
+            }
+            Ok(sound)
+        };
+        let half = crate::TICKS_PER_SECOND / 2;
+        let heard = |by: i64, start: i64, frames: usize| {
+            let sound = later(Tick(by), (start, frames, 10), 2, read).unwrap();
+            let [left, right]: [Vec<f32>; 2] = sound.channels.try_into().unwrap();
+            assert_eq!(left, right);
+            left
+        };
+        assert_eq!(heard(half, 0, 3), [0.0; 3]);
+        assert_eq!(heard(half, 3, 4), [0.0, 0.0, 1.0, 2.0]);
+        assert_eq!(heard(half, 13, 3), [9.0, 10.0, 0.0]);
+        assert_eq!(heard(-half, 0, 3), [6.0, 7.0, 8.0]);
+        assert_eq!(heard(-half, 3, 4), [9.0, 10.0, 0.0, 0.0]);
+        assert_eq!(heard(0, 0, 2), [1.0, 2.0]);
+    }
+
+    /// M6.769: the two B pictures before an open GOP's I picture, half a GOP of seconds, and what is not that: less
+    /// than half a frame, a time before the start, more than ten seconds (a broken clock).
+    #[test]
+    fn leading_pictures_give_the_lead() {
+        let rate = FrameRate {
+            num: 30_000,
+            den: 1001,
+        };
+        assert_eq!(lead_of(106_006, 100_000, rate), 6006);
+        assert_eq!(lead_of(101_502, 100_000, rate), 1502);
+        assert_eq!(lead_of(101_500, 100_000, rate), 0);
+        assert_eq!(lead_of(100_000, 100_000, rate), 0);
+        assert_eq!(lead_of(99_000, 100_000, rate), 0);
+        assert_eq!(lead_of(1_000_000, 100_000, rate), 900_000);
+        assert_eq!(lead_of(1_000_001, 100_000, rate), 0);
+        assert_eq!(lead_of(i64::MAX, i64::MIN, rate), 0);
+    }
 }

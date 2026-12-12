@@ -18,7 +18,7 @@ Choose **Window ▸ Build** (F2), or **File ▸ Build ▸ Folder…** / **Image�
 |---|---|
 | Format / Output | DVD / Blu-ray, **Disc** (write to a recorder's disc), Folder (`VIDEO_TS` / `BDMV`), ISO Image, and for DVD also **DDP Image** (for pressing) |
 | Build | Start the build. When pressed, it first saves the project and runs checks |
-| Source | The current project. If the output is **DVD Disc** / **Blu-ray Disc**, you can also select a previously created **Disc image** (enter its file path in the field below the list or choose it via **Browse…**) |
+| Source | The current project, or a previously created **Disc image** / **Disc folder** (the list has those the output can be made from: [14.6](#146-about-output)). Enter its path in the field below the list or choose it via **Browse…** |
 | Destination | The location to export to. If empty, it creates files in the faint text location (next to the project) ([14.2](#142-destination)) |
 | Disc Info | Usage bar, disc name, size, DVD-ROM / BD-ROM Content ([14.3](#143-disc-info)) |
 | Layer Break | Only for DVD-9. Automatic / Manual. For manual, set it via the timeline and position (timecode / frames / seconds, **Playhead**) |
@@ -155,6 +155,18 @@ until the build finishes (including key operations and file drops).
   - When the preview opens a disc and the check finds an error, the status bar says
     **The built disc has ‹n› structural errors: the Build panel's Result lists them**
   - For a Blu-ray, **Simulate** only checks the structure (there is no DVD VM to run)
+- With **Source** set to a disc made before, Build makes the output from it, and neither builds nor checks the project
+  (as Encore's Use Source)
+  - From a **Disc folder** (a folder holding `VIDEO_TS` or `BDMV`, that folder itself, or a drive with a disc in it): an
+    ISO image, a DDP image (DVD), or a disc (the image is made, then written). With a drive, the files beside
+    `VIDEO_TS` / `BDMV` (DVD-ROM / BD-ROM content) go on it too. The folder's files are not changed
+  - From a **Disc image**: a disc folder (the image's files are taken out; the progress says **Taking out the disc
+    image's files**), a DDP image (DVD), or a disc (written as it is: [14.7](#147-writing-to-a-disc))
+  - A dual-layer DVD gets its Layer Break as a project build chooses it, at a cell's start on a 16-sector block (what
+    moves is the image's copy of `VIDEO_TS.IFO`; the folder stays as it is), recorded in `<Name>.layerbreak.txt` beside
+    the image. A DDP image of a dual-layer image needs that image's Layer Break (the project's record or the one beside
+    it)
+  - **Result** shows only the size (the titles and chapters would be the project's, not that disc's)
 
 ## 14.7 Writing to a Disc
 

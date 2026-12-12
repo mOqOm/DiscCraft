@@ -74,7 +74,30 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         run: run_remove_text,
         journal: true,
     },
+    CommandSpec {
+        id: "menu.threadText",
+        label: "Thread Text",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "index": n (a horizontal paragraph text, or the last frame of a threaded text), "to"?: n (a paragraph text of its own: its text goes on at the end, on a line of its own; else a new frame of the same size), "x"?: n, "y"?: n (the new frame's top left corner; else to the right of the frame, or under it)}"#,
+        enabled: always_enabled,
+        run: run_thread_text,
+        journal: true,
+    },
+    CommandSpec {
+        id: "menu.unthreadText",
+        label: "Remove Text Threading",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "index": n (any frame of the threaded text)} → {"removed": [n] (the empty frames that went, by their index before)}"#,
+        enabled: always_enabled,
+        run: run_unthread_text,
+        journal: true,
+    },
 ];
+
+/// The space between a frame and the new frame threaded from it, in frame pixels.
+const THREAD_GAP: u16 = 16;
 
 /// Checks the text itself: not blank, and not too long.
 fn checked_text(text: String) -> Result<String, String> {
@@ -191,6 +214,7 @@ fn run_add_text(session: &mut Session, params: &Value) -> CommandResult {
         locked: false,
         vertical,
         spans: Vec::new(),
+        thread: None,
     });
     let index = u64::try_from(menu.texts.len().saturating_sub(1))
         .map_err(|_| "text index is too large".to_string())?;
@@ -236,6 +260,8 @@ fn run_place_text(session: &mut Session, params: &Value) -> CommandResult {
     }
     text.hidden = false;
     text.locked = false;
+    // A placed copy is a text of its own, not a frame of the thread it was copied from (M6.766).
+    text.thread = None;
     text.check_spans();
     let Some(menu) = session.project.menu_mut(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
@@ -314,41 +340,65 @@ fn run_set_text(session: &mut Session, params: &Value) -> CommandResult {
     let Some(menu) = session.project.menu_mut(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };
-    let Some(target) = menu.texts.get_mut(index) else {
+    let Some(frame) = menu.texts.get_mut(index) else {
+        return Err(format!("text {index} does not exist"));
+    };
+    // M6.766: a frame of a threaded text stays a horizontal paragraph text.
+    if frame.thread.is_some()
+        && (vertical == Some(true) || box_width == Some(None) || box_height == Some(None))
+    {
+        return Err(
+            "a frame of a threaded text keeps its box and stays horizontal (remove the threading first)"
+                .to_string(),
+        );
+    }
+    // Where the frame is and its box are the frame's own.
+    if let Some(box_width) = box_width {
+        frame.box_width = box_width;
+    }
+    if let Some(box_height) = box_height {
+        frame.box_height = box_height;
+    }
+    // Point text has no box, so no height either.
+    if frame.box_width.is_none() {
+        frame.box_height = None;
+    }
+    if let Some(x) = x {
+        frame.x = x;
+    }
+    if let Some(y) = y {
+        frame.y = y;
+    }
+    // The text and its formatting of a later frame of a threaded text are the first frame's, from where the frame
+    // starts (M6.766).
+    let (story, from) = disccraft_menu::story_of(menu, index);
+    let range = range.map(|range| range.start.saturating_add(from)..range.end.saturating_add(from));
+    let Some(target) = menu.texts.get_mut(story) else {
         return Err(format!("text {index} does not exist"));
     };
     if let Some(range) = &range {
         let count = target.text.chars().count();
         if range.start >= range.end || range.end > count {
+            let count = count.saturating_sub(from);
             return Err(format!(
                 "the character range must be inside the text (0 to {count}, \"from\" before \"to\")"
             ));
         }
     }
     if let Some(text) = text {
+        let text = if from > 0 {
+            let before: String = target.text.chars().take(from).collect();
+            checked_text(before + &text)?
+        } else {
+            text
+        };
         // The characters' own formatting follows the edit.
         target.retext(text);
     }
     if let Some(vertical) = vertical {
         target.vertical = vertical;
     }
-    if let Some(box_width) = box_width {
-        target.box_width = box_width;
-    }
-    if let Some(box_height) = box_height {
-        target.box_height = box_height;
-    }
-    // Point text has no box, so no height either.
-    if target.box_width.is_none() {
-        target.box_height = None;
-    }
     patch.apply(&mut target.format);
-    if let Some(x) = x {
-        target.x = x;
-    }
-    if let Some(y) = y {
-        target.y = y;
-    }
     match range {
         Some(range) => target.style_chars(range, &|style| chars.set_on(style)),
         None => {
@@ -804,18 +854,162 @@ fn run_remove_text(session: &mut Session, params: &Value) -> CommandResult {
     let Some(menu) = session.project.menu_mut(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };
+    // The first frame of a threaded text hands its text on to the next frame (M6.766).
+    if menu.remove_text(index).is_none() {
+        return Err(format!("text {index} does not exist"));
+    }
+    Ok(empty_object())
+}
+
+/// M6.766 (GitHub #97): the lines a paragraph text's box leaves out go on in another frame: a new one, or a text of
+/// its own whose text goes on after them. The frames are flowed by the session after the command.
+fn run_thread_text(session: &mut Session, params: &Value) -> CommandResult {
+    let menu_id = MenuId(req_u64(params, "menu")?);
+    let index = req_usize(params, "index")?;
+    let to = opt_u64(params, "to")?
+        .map(|to| usize::try_from(to).map_err(|_| "\"to\" is too large".to_string()))
+        .transpose()?;
+    let (width, height) = frame_size(&session.project.settings);
+    let x = opt_u64(params, "x")?
+        .map(|x| checked_position(x, "x", width))
+        .transpose()?;
+    let y = opt_u64(params, "y")?
+        .map(|y| checked_position(y, "y", height))
+        .transpose()?;
+    if to.is_some() && (x.is_some() || y.is_some()) {
+        return Err("\"x\" and \"y\" place a new frame: give them without \"to\"".to_string());
+    }
+    let Some(menu) = session.project.menu_mut(menu_id) else {
+        return Err(format!("menu {} does not exist", menu_id.0));
+    };
+    let Some(frame) = menu.texts.get(index).cloned() else {
+        return Err(format!("text {index} does not exist"));
+    };
+    if !disccraft_menu::threadable(&frame) {
+        return Err(
+            "only a horizontal paragraph text (one with a box's width and height) can go on into another frame"
+                .to_string(),
+        );
+    }
+    if disccraft_menu::next_frame(menu, index).is_some() {
+        return Err(format!("text {index} already goes on into another frame"));
+    }
+    let (id, part) = match frame.thread {
+        Some(thread) => (thread.id, thread.part.saturating_add(1)),
+        None => (disccraft_menu::new_thread_id(menu), 1),
+    };
+    let next = match to {
+        Some(to) => {
+            if to == index {
+                return Err("a text cannot go on into itself".to_string());
+            }
+            let Some(other) = menu.texts.get(to).cloned() else {
+                return Err(format!("text {to} does not exist"));
+            };
+            if !disccraft_menu::threadable(&other) {
+                return Err(format!(
+                    "text {to} is not a horizontal paragraph text (one with a box's width and height)"
+                ));
+            }
+            if other.thread.is_some() {
+                return Err(format!("text {to} is already a frame of a threaded text"));
+            }
+            // Its text goes on at the end of the threaded text, on a line of its own, with its characters' own
+            // formatting.
+            let (story, _) = disccraft_menu::story_of(menu, index);
+            let Some(head) = menu.texts.get_mut(story) else {
+                return Err(format!("text {index} does not exist"));
+            };
+            let shift = u32::try_from(head.text.chars().count().saturating_add(1))
+                .map_err(|_| "the text is too long".to_string())?;
+            let joined = checked_text(format!("{}\n{}", head.text, other.text))?;
+            head.text = joined;
+            head.spans
+                .extend(other.spans.iter().map(|span| disccraft_project::TextSpan {
+                    start: span.start.saturating_add(shift),
+                    end: span.end.saturating_add(shift),
+                    style: span.style.clone(),
+                }));
+            head.check_spans();
+            to
+        }
+        None => {
+            if menu.texts.len() >= MAX_MENU_TEXTS {
+                return Err(format!("a menu holds at most {MAX_MENU_TEXTS} texts"));
+            }
+            // The same frame, empty: to the right of it when it fits there, else under it, else on it.
+            let rect = disccraft_menu::text_rect(menu, &frame);
+            let right = rect
+                .x
+                .saturating_add(rect.w)
+                .saturating_add(THREAD_GAP)
+                .saturating_add(rect.w);
+            let below = rect
+                .y
+                .saturating_add(rect.h)
+                .saturating_add(THREAD_GAP)
+                .saturating_add(rect.h);
+            let (place_x, place_y) = if right <= width {
+                (
+                    frame.x.saturating_add(rect.w).saturating_add(THREAD_GAP),
+                    frame.y,
+                )
+            } else if below <= height {
+                (
+                    frame.x,
+                    frame.y.saturating_add(rect.h).saturating_add(THREAD_GAP),
+                )
+            } else {
+                (frame.x, frame.y)
+            };
+            let mut new = frame.clone();
+            new.text = String::new();
+            new.spans = Vec::new();
+            new.hidden = false;
+            new.locked = false;
+            new.x = x.unwrap_or(place_x).min(width.saturating_sub(1));
+            new.y = y.unwrap_or(place_y).min(height.saturating_sub(1));
+            menu.texts.push(new);
+            menu.texts.len().saturating_sub(1)
+        }
+    };
+    if let Some(first) = menu.texts.get_mut(index)
+        && first.thread.is_none()
+    {
+        first.thread = Some(disccraft_project::TextThread {
+            id,
+            part: 0,
+            from: 0,
+        });
+    }
+    if let Some(text) = menu.texts.get_mut(next) {
+        text.thread = Some(disccraft_project::TextThread { id, part, from: 0 });
+    }
+    Ok(object(&[("index", Value::from(next))]))
+}
+
+/// M6.766: the frames of a threaded text become texts of their own, each with the text it shows (the last one all
+/// the rest); a frame the text did not reach goes.
+fn run_unthread_text(session: &mut Session, params: &Value) -> CommandResult {
+    let menu_id = MenuId(req_u64(params, "menu")?);
+    let index = req_usize(params, "index")?;
+    let Some(menu) = session.project.menu_mut(menu_id) else {
+        return Err(format!("menu {} does not exist", menu_id.0));
+    };
     if index >= menu.texts.len() {
         return Err(format!("text {index} does not exist"));
     }
-    let _ = menu.texts.remove(index);
-    Ok(empty_object())
+    let Some(removed) = disccraft_menu::unthread(menu, index) else {
+        return Err(format!("text {index} is not threaded"));
+    };
+    Ok(object(&[("removed", Value::from(removed))]))
 }
 
 #[cfg(test)]
 mod tests {
     use crate::Session;
     use disccraft_project::{MenuId, TextAlign, TextCaps, TextFormat};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::error::Error;
 
     fn session_with_menu() -> Result<(Session, u64), Box<dyn Error>> {
@@ -1536,5 +1730,267 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    /// The texts of the session's first menu.
+    fn menu_texts(session: &Session) -> Vec<disccraft_project::MenuText> {
+        session
+            .project
+            .menus
+            .values()
+            .next()
+            .map(|menu| menu.texts.clone())
+            .unwrap_or_default()
+    }
+
+    /// A story long enough to fill several lines of a 200-pixel box.
+    const STORY: &str = "The quick brown fox jumps over the lazy dog and runs into the forest where the \
+        birds sing all day long and the river flows down to the sea under the bright blue sky";
+
+    /// A session with one paragraph text whose box shows only its first lines.
+    fn session_with_overset() -> Result<(Session, u64), Box<dyn Error>> {
+        let (mut session, menu) = session_with_menu()?;
+        session.execute(
+            "menu.addText",
+            &json!({"menu": menu, "text": STORY, "x": 40, "y": 30, "boxWidth": 200}),
+        )?;
+        session.execute(
+            "menu.setText",
+            &json!({"menu": menu, "index": 0, "boxHeight": 60}),
+        )?;
+        Ok((session, menu))
+    }
+
+    /// Whether every frame shows the story from where it starts, in order.
+    fn shown_in_order(session: &Session) -> Result<bool, Box<dyn Error>> {
+        shown_in_order_with(session, STORY)
+    }
+
+    /// M6.766 (GitHub #97): the lines a box leaves out go on in a new frame of the same size, to the right of it;
+    /// the first frame shows no overset mark then; edits flow again, in one undo step.
+    #[test]
+    fn overset_text_goes_on_into_a_new_frame() -> Result<(), Box<dyn Error>> {
+        let (mut session, menu) = session_with_overset()?;
+        let overset = |session: &Session, index: usize| {
+            session.project.menus.values().next().is_some_and(|menu| {
+                menu.texts
+                    .get(index)
+                    .is_some_and(|text| disccraft_menu::text_overset(menu, text))
+            })
+        };
+        assert!(overset(&session, 0));
+        let threaded = session.execute("menu.threadText", &json!({"menu": menu, "index": 0}))?;
+        assert_eq!(threaded.get("index").and_then(Value::as_u64), Some(1));
+        let texts = menu_texts(&session);
+        let (first, next) = (
+            texts.first().ok_or("no text")?,
+            texts.get(1).ok_or("no frame")?,
+        );
+        assert_eq!(first.text, STORY);
+        assert!(!next.text.is_empty() && STORY.ends_with(&next.text));
+        assert_eq!((next.box_width, next.box_height), (Some(200), Some(60)));
+        assert!(next.x > first.x && next.y == first.y);
+        assert!(shown_in_order(&session)?);
+        assert!(!overset(&session, 0));
+        // A third frame: the second one passes its overset lines on too.
+        session.execute(
+            "menu.threadText",
+            &json!({"menu": menu, "index": 1, "x": 40, "y": 200}),
+        )?;
+        assert!(shown_in_order(&session)?);
+        assert!(!overset(&session, 1));
+        let third = menu_texts(&session)
+            .get(2)
+            .cloned()
+            .ok_or("no third frame")?;
+        assert_eq!((third.x, third.y), (40, 200));
+        // A wider first box keeps more of the story: the later frames start later.
+        let before = menu_texts(&session)
+            .get(1)
+            .and_then(|text| text.thread)
+            .ok_or("not threaded")?;
+        session.execute(
+            "menu.setText",
+            &json!({"menu": menu, "index": 0, "boxWidth": 400}),
+        )?;
+        let after = menu_texts(&session)
+            .get(1)
+            .and_then(|text| text.thread)
+            .ok_or("not threaded")?;
+        assert!(after.from > before.from, "{before:?} {after:?}");
+        assert!(shown_in_order(&session)?);
+        session.execute("edit.undo", &json!({}))?;
+        assert_eq!(
+            menu_texts(&session).get(1).and_then(|text| text.thread),
+            Some(before)
+        );
+        session.execute("edit.undo", &json!({}))?;
+        session.execute("edit.undo", &json!({}))?;
+        assert_eq!(menu_texts(&session).len(), 1);
+        assert_eq!(
+            menu_texts(&session).first().and_then(|text| text.thread),
+            None
+        );
+        Ok(())
+    }
+
+    /// M6.766: a later frame's text and character formatting are the first frame's: an edit there changes the
+    /// story from where the frame starts; where the frame is and its box stay its own.
+    #[test]
+    fn a_later_frame_edits_the_story() -> Result<(), Box<dyn Error>> {
+        let (mut session, menu) = session_with_overset()?;
+        session.execute("menu.threadText", &json!({"menu": menu, "index": 0}))?;
+        let from = menu_texts(&session)
+            .get(1)
+            .and_then(|text| text.thread)
+            .map(|thread| thread.from)
+            .ok_or("not threaded")?;
+        let from = usize::try_from(from)?;
+        session.execute(
+            "menu.setText",
+            &json!({"menu": menu, "index": 1, "text": "THE END", "size": 30, "x": 300, "boxHeight": 90}),
+        )?;
+        let texts = menu_texts(&session);
+        let (first, next) = (
+            texts.first().ok_or("no text")?,
+            texts.get(1).ok_or("no frame")?,
+        );
+        let before: String = STORY.chars().take(from).collect();
+        assert_eq!(first.text, format!("{before}THE END"));
+        assert_eq!((first.size, next.size), (30, 30));
+        assert_eq!((first.x, first.box_height), (40, Some(60)));
+        assert_eq!((next.x, next.box_height), (300, Some(90)));
+        // A range of characters counts from where the frame starts.
+        let from = menu_texts(&session)
+            .get(1)
+            .and_then(|text| text.thread)
+            .map(|thread| thread.from)
+            .ok_or("not threaded")?;
+        session.execute(
+            "menu.setText",
+            &json!({"menu": menu, "index": 1, "from": 0, "to": 3, "bold": true}),
+        )?;
+        let spans = menu_texts(&session)
+            .first()
+            .map(|text| text.spans.clone())
+            .unwrap_or_default();
+        assert!(spans.iter().any(|span| span.start == from), "{spans:?}");
+        // A frame stays a horizontal paragraph text while it is threaded.
+        for bad in [
+            json!({"menu": menu, "index": 1, "vertical": true}),
+            json!({"menu": menu, "index": 0, "boxWidth": null}),
+            json!({"menu": menu, "index": 0, "boxHeight": null}),
+        ] {
+            assert!(session.execute("menu.setText", &bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    /// M6.766: deleting the first frame leaves the story to the next one; removing the threading leaves each frame
+    /// the lines it shows; texts that cannot be threaded are refused.
+    #[test]
+    fn frames_are_deleted_and_unthreaded() -> Result<(), Box<dyn Error>> {
+        let (mut session, menu) = session_with_overset()?;
+        session.execute("menu.threadText", &json!({"menu": menu, "index": 0}))?;
+        session.execute("menu.removeText", &json!({"menu": menu, "index": 0}))?;
+        let left = menu_texts(&session);
+        assert_eq!(left.len(), 1);
+        let only = left.first().ok_or("no text")?;
+        assert_eq!((only.text.as_str(), only.thread), (STORY, None));
+        session.execute("edit.undo", &json!({}))?;
+        session.execute("menu.threadText", &json!({"menu": menu, "index": 1}))?;
+        session.execute("menu.threadText", &json!({"menu": menu, "index": 2}))?;
+        assert_eq!(menu_texts(&session).len(), 4);
+        session.execute("menu.unthreadText", &json!({"menu": menu, "index": 2}))?;
+        let parts = menu_texts(&session);
+        assert!(parts.len() >= 2 && parts.len() <= 4, "{}", parts.len());
+        assert!(
+            parts
+                .iter()
+                .all(|text| text.thread.is_none() && !text.text.is_empty())
+        );
+        let words = |text: &str| {
+            text.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let joined: Vec<String> = parts.iter().flat_map(|text| words(&text.text)).collect();
+        assert_eq!(joined, words(STORY));
+        assert!(
+            session
+                .execute("menu.unthreadText", &json!({"menu": menu, "index": 0}))
+                .is_err()
+        );
+        // A point text, and a frame that already goes on, cannot.
+        session.execute(
+            "menu.addText",
+            &json!({"menu": menu, "text": "Point", "x": 10, "y": 10}),
+        )?;
+        let point = menu_texts(&session).len() - 1;
+        assert!(
+            session
+                .execute("menu.threadText", &json!({"menu": menu, "index": point}))
+                .is_err()
+        );
+        session.execute("edit.undo", &json!({}))?;
+        session.execute("edit.undo", &json!({}))?;
+        assert!(
+            session
+                .execute("menu.threadText", &json!({"menu": menu, "index": 0}))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// M6.766: threading into a paragraph text of its own puts its text at the end of the story.
+    #[test]
+    fn a_text_of_its_own_joins_the_story() -> Result<(), Box<dyn Error>> {
+        let (mut session, menu) = session_with_overset()?;
+        session.execute(
+            "menu.addText",
+            &json!({"menu": menu, "text": "Credits", "x": 400, "y": 30, "boxWidth": 200}),
+        )?;
+        session.execute(
+            "menu.setText",
+            &json!({"menu": menu, "index": 1, "boxHeight": 200}),
+        )?;
+        assert!(
+            session
+                .execute(
+                    "menu.threadText",
+                    &json!({"menu": menu, "index": 0, "to": 1, "x": 5})
+                )
+                .is_err()
+        );
+        session.execute(
+            "menu.threadText",
+            &json!({"menu": menu, "index": 0, "to": 1}),
+        )?;
+        let texts = menu_texts(&session);
+        let first = texts.first().ok_or("no text")?;
+        assert_eq!(first.text, format!("{STORY}\nCredits"));
+        assert!(
+            texts
+                .get(1)
+                .is_some_and(|text| text.text.ends_with("Credits"))
+        );
+        assert!(shown_in_order_with(&session, &first.text)?);
+        Ok(())
+    }
+
+    /// [`shown_in_order`] for another story.
+    fn shown_in_order_with(session: &Session, story: &str) -> Result<bool, Box<dyn Error>> {
+        let menu = session.project.menus.values().next().ok_or("no menu")?;
+        let mut ok = true;
+        let mut last = 0;
+        for (at, index) in disccraft_menu::frames_of(menu, 0).into_iter().enumerate() {
+            let text = menu.texts.get(index).ok_or("no frame")?;
+            let thread = text.thread.ok_or("not threaded")?;
+            let from = usize::try_from(thread.from)?;
+            let rest: String = story.chars().skip(from).collect();
+            ok &= rest == text.text && usize::from(thread.part) == at && (at == 0 || from > last);
+            last = from;
+        }
+        Ok(ok)
     }
 }

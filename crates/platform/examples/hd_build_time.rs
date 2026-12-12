@@ -2,6 +2,8 @@
 //! `cargo run --release -p disccraft-platform --example hd_build_time -- <input> <out dir> hw|cpu [vbr|vbr2] [kbps]`.
 //! With `DISCCRAFT_GPU_CONVERSION=1` it
 //! converts on the graphics card (M12.52), with `DISCCRAFT_MAX_QUALITY=1` it scales with "Use Maximum Render Quality".
+//! M12.69: `DISCCRAFT_FORMAT=<width>x<height>@<num>/<den>[i][w]` makes another format (`1280x720@60000/1001`, `i` for
+//! interlaced, `w` for an SD frame shown 16:9).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -23,11 +25,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         disccraft_transcode::RateMode::Vbr
     };
+    let format = std::env::var("DISCCRAFT_FORMAT").ok().and_then(|format| {
+        let (size, rate) = format.split_once('@')?;
+        let (width, height) = size.split_once('x')?;
+        let flags = rate.trim_start_matches(|c: char| c.is_ascii_digit() || c == '/');
+        let (num, den) = rate.trim_end_matches(['i', 'w']).split_once('/')?;
+        Some((
+            width.parse().ok()?,
+            height.parse().ok()?,
+            num.parse().ok()?,
+            den.parse().ok()?,
+            (flags.contains('i'), flags.contains('w')),
+        ))
+    });
+    let (width, height, fps_num, fps_den, (interlaced, wide)) =
+        format.unwrap_or((1920, 1080, 24000, 1001, (false, false)));
     let options = disccraft_transcode::hd::HdOptions {
-        width: 1920,
-        height: 1080,
-        fps_num: 24000,
-        fps_den: 1001,
+        width,
+        height,
+        fps_num,
+        fps_den,
         target_kbps: args
             .get(5)
             .and_then(|kbps| kbps.parse().ok())
@@ -40,8 +57,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..disccraft_transcode::Rendering::default()
         },
         mode,
-        interlaced: false,
-        wide: false,
+        interlaced,
+        wide,
     };
     std::fs::create_dir_all(out)?;
     let es = Path::new(out).join("out.h264");
@@ -56,10 +73,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let elapsed = started.elapsed().as_secs_f64();
     println!(
-        "{engine} {:?}: {frames} frames in {elapsed:.2} s = {:.1} fps, {} bytes",
+        "{engine} {:?}: {frames} frames in {elapsed:.2} s = {:.1} fps, {} bytes{}",
         mode,
         frames as f64 / elapsed,
-        std::fs::metadata(&es)?.len()
+        std::fs::metadata(&es)?.len(),
+        if disccraft_platform::gpu_transcodes() > 0 {
+            " (on the card)"
+        } else {
+            ""
+        }
     );
     Ok(())
 }

@@ -469,6 +469,22 @@ impl DiscCraftApp {
             Action::CreateSubpicture,
             target.is_some() && !self.selected_buttons.is_empty(),
         );
+        // M6.766 (beyond Encore): a paragraph text's left-out lines go on into another frame.
+        m.separator();
+        let (threadable, threaded) = target
+            .and_then(|menu| {
+                let index = self.selected_menu_text(menu)?;
+                let found = self.session.project.menu(menu)?;
+                let text = found.texts.get(index)?;
+                Some((
+                    disccraft_menu::threadable(text)
+                        && disccraft_menu::next_frame(found, index).is_none(),
+                    text.thread.is_some(),
+                ))
+            })
+            .unwrap_or_default();
+        m.action(Action::ThreadText, threadable);
+        m.action(Action::UnthreadText, threaded);
         m.separator();
         m.action(Action::SpecifyLink, self.link_dialog_target().is_some());
         m.separator();
@@ -687,7 +703,10 @@ impl DiscCraftApp {
         m.action(Action::ZoomIn, true);
         m.action(Action::ZoomOut, true);
         m.action(Action::FitInWindow, true);
+        m.action(Action::ActualSize, self.panel_front(Panel::MenuViewer));
         m.separator();
+        // M6.765: Encore の 4 つから 1 つ: ハイライトなし（Show Menu Image）か、どれかの状態のハイライト。
+        m.check(Action::ShowMenuImage, self.highlight_preview.is_none());
         let states = [
             (Action::ShowNormal, HighlightPreview::Normal),
             (Action::ShowSelected, HighlightPreview::Selected),
@@ -1058,6 +1077,8 @@ impl DiscCraftApp {
             | Action::ConvertToObject
             | Action::ConvertToReplacementLayer
             | Action::CreateSubpicture
+            | Action::ThreadText
+            | Action::UnthreadText
             | Action::SpecifyLink
             | Action::DropShadow
             | Action::FlipHorizontal
@@ -1065,10 +1086,13 @@ impl DiscCraftApp {
             | Action::Rotate180
             | Action::RotateClockwise
             | Action::RotateCounterClockwise => self.run_object_action(action),
-            Action::AddChapterPoint | Action::ZoomIn | Action::ZoomOut | Action::FitInWindow => {
-                self.run_view_action(action)
-            }
-            Action::ShowNormal
+            Action::AddChapterPoint
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::FitInWindow
+            | Action::ActualSize => self.run_view_action(action),
+            Action::ShowMenuImage
+            | Action::ShowNormal
             | Action::ShowSelected
             | Action::ShowActivated
             | Action::ShowSafeAreas
@@ -1247,6 +1271,8 @@ impl DiscCraftApp {
                     }
                 }
             }
+            Action::ThreadText => self.thread_selected_text(),
+            Action::UnthreadText => self.unthread_selected_text(),
             Action::SpecifyLink => self.open_link_dialog(),
             Action::DropShadow => self.open_shadow_dialog(),
             Action::FlipHorizontal => self.orient_selected(OrientChange::FlipHorizontal),
@@ -1282,6 +1308,55 @@ impl DiscCraftApp {
             self.selected_graphic = None;
             self.select_only_button(menu, index);
         }
+    }
+
+    /// Object ▸ Thread Text into New Frame (M6.766): the selected text's left-out lines go on in a new frame of the
+    /// same size, which is selected.
+    fn thread_selected_text(&mut self) {
+        let Some(menu) = self.edit_menu_target() else {
+            return;
+        };
+        let Some(index) = self.selected_menu_text(menu) else {
+            return;
+        };
+        if let Some(next) = self
+            .run_command(
+                "menu.threadText",
+                serde_json::json!({ "menu": menu.0, "index": index }),
+            )
+            .and_then(|value| value.get("index").and_then(serde_json::Value::as_u64))
+            .and_then(|next| usize::try_from(next).ok())
+        {
+            self.select_menu_text(menu, next);
+        }
+    }
+
+    /// Object ▸ Remove Text Threading (M6.766): the selected text stays selected, unless it was an empty frame
+    /// that went.
+    fn unthread_selected_text(&mut self) {
+        let Some(menu) = self.edit_menu_target() else {
+            return;
+        };
+        let Some(index) = self.selected_menu_text(menu) else {
+            return;
+        };
+        let removed: Vec<usize> = self
+            .run_command(
+                "menu.unthreadText",
+                serde_json::json!({ "menu": menu.0, "index": index }),
+            )
+            .and_then(|value| {
+                value.get("removed")?.as_array().map(|removed| {
+                    removed
+                        .iter()
+                        .filter_map(serde_json::Value::as_u64)
+                        .filter_map(|removed| usize::try_from(removed).ok())
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        self.selected_text = (!removed.contains(&index))
+            .then(|| index.saturating_sub(removed.iter().filter(|gone| **gone < index).count()));
     }
 
     /// オブジェクト ▸ オブジェクトに変換: 選んでいるボタンをテキストに戻す（後ろの番号から）。
@@ -1346,10 +1421,23 @@ impl DiscCraftApp {
     }
 
     fn run_view_action(&mut self, action: Action) {
+        // M6.757: Encore の表示メニューのズームは、前に出ているビューアのもの。メニュービューアなら、その拡大率を
+        // 1 段上げる / 下げる / 全体表示 / 100%。
+        if action != Action::AddChapterPoint && self.zooms_menu_viewer() {
+            self.menu_zoom = match action {
+                Action::ZoomIn => self.menu_zoom.step(true),
+                Action::ZoomOut => self.menu_zoom.step(false),
+                Action::FitInWindow => crate::monitor::MonitorZoom::Fit,
+                _ => crate::monitor::MonitorZoom::Percent(100),
+            };
+            return;
+        }
         let request = match action {
             Action::ZoomIn => ViewRequest::ZoomIn,
             Action::ZoomOut => ViewRequest::ZoomOut,
             Action::FitInWindow => ViewRequest::Fit,
+            // 100% はメニュービューアだけ。
+            Action::ActualSize => return,
             _ => ViewRequest::AddChapterPoint,
         };
 
@@ -1359,18 +1447,30 @@ impl DiscCraftApp {
             }
             self.show_panel(Panel::TimelineViewer);
         } else if !self.timeline_viewer_shown() {
-            // ズームは今のところタイムラインだけが持つ。
             return;
         }
 
         self.view_request = Some(request);
     }
 
+    /// M6.757: 表示メニューのズームがメニュービューアに効くか: メニュービューアが前に出ていて、タイムラインビューアが
+    /// 出ていないか、両方が出ていて最後に押したのがメニュービューア。
+    fn zooms_menu_viewer(&self) -> bool {
+        if !self.panel_front(Panel::MenuViewer) {
+            return false;
+        }
+        !self.timeline_viewer_shown() || self.active_panel == Some(Panel::MenuViewer)
+    }
+
     fn run_overlay_action(&mut self, action: Action) {
         match action {
-            Action::ShowNormal => self.toggle_highlight_preview(HighlightPreview::Normal),
-            Action::ShowSelected => self.toggle_highlight_preview(HighlightPreview::Selected),
-            Action::ShowActivated => self.toggle_highlight_preview(HighlightPreview::Activated),
+            // M6.765: Encore の表示メニューのこの 4 つは 1 つを選ぶ: 選んでいるものをもう一度選んでも変わらず、
+            // ハイライトを消すのは Show Menu Image（Ctrl+2）。メニュービューアのハイライトのボタンは押し直しで消える
+            // （M6.489、toggle_highlight_preview）。
+            Action::ShowMenuImage => self.highlight_preview = None,
+            Action::ShowNormal => self.highlight_preview = Some(HighlightPreview::Normal),
+            Action::ShowSelected => self.highlight_preview = Some(HighlightPreview::Selected),
+            Action::ShowActivated => self.highlight_preview = Some(HighlightPreview::Activated),
             Action::ShowSafeAreas => self.show_safe_areas = !self.show_safe_areas,
             Action::ShowRouting => self.show_routing = !self.show_routing,
             Action::ShowGuides => self.show_guides = !self.show_guides,
@@ -1544,6 +1644,119 @@ pub(crate) fn short_path(path: &std::path::Path) -> String {
 mod tests {
     use super::short_path;
     use std::path::Path;
+
+    /// M6.757: View ▸ Zoom In / Zoom Out / Fit in Window / Actual Size (Ctrl+1) change the Menu Viewer's zoom when it is
+    /// in front (and was last clicked, when the Timeline Viewer is in front too), as Encore's do the viewer in front;
+    /// the timeline's zoom otherwise (Actual Size is the Menu Viewer's only).
+    #[test]
+    fn the_view_zoom_goes_to_the_viewer_in_front() {
+        use crate::actions::Action;
+        use crate::monitor::MonitorZoom;
+        use crate::workspace::Panel;
+        let mut app = crate::DiscCraftApp::new(&egui::Context::default());
+        app.show_panel(Panel::MenuViewer);
+        app.active_panel = Some(Panel::MenuViewer);
+        assert!(app.panel_front(Panel::MenuViewer));
+        assert_eq!(app.menu_zoom, MonitorZoom::Fit);
+        let steps = [
+            (Action::ZoomIn, MonitorZoom::Percent(100)),
+            (Action::ZoomIn, MonitorZoom::Percent(200)),
+            (Action::ZoomOut, MonitorZoom::Percent(100)),
+            (Action::ZoomOut, MonitorZoom::Percent(75)),
+            (Action::FitInWindow, MonitorZoom::Fit),
+            (Action::ActualSize, MonitorZoom::Percent(100)),
+        ];
+        for (action, zoom) in steps {
+            app.run_view_action(action);
+            assert_eq!(app.menu_zoom, zoom, "{action:?}");
+            assert!(app.view_request.is_none(), "not the timeline's");
+        }
+
+        app.show_panel(Panel::TimelineViewer);
+        app.active_panel = Some(Panel::TimelineViewer);
+        app.run_view_action(Action::ActualSize);
+        assert!(app.view_request.is_none(), "no 100 % for the timeline");
+        app.run_view_action(Action::ZoomIn);
+        assert_eq!(app.view_request, Some(super::ViewRequest::ZoomIn));
+        assert_eq!(
+            app.menu_zoom,
+            MonitorZoom::Percent(100),
+            "the menu's as it was"
+        );
+    }
+
+    /// M6.765: View ▸ Show Menu Image (Ctrl+2) and Show Normal / Selected / Activated Subpicture (Ctrl+3 to 5) choose
+    /// one of four, as Encore's: choosing the one shown keeps it, and Show Menu Image takes the highlights away.
+    #[test]
+    fn the_view_menu_chooses_one_of_four_highlight_views() {
+        use crate::actions::Action;
+        use crate::menu_editor::HighlightPreview;
+        let mut app = crate::DiscCraftApp::new(&egui::Context::default());
+        assert_eq!(app.highlight_preview, None, "the menu image to begin with");
+        let steps = [
+            (Action::ShowSelected, Some(HighlightPreview::Selected)),
+            (Action::ShowSelected, Some(HighlightPreview::Selected)),
+            (Action::ShowActivated, Some(HighlightPreview::Activated)),
+            (Action::ShowMenuImage, None),
+            (Action::ShowMenuImage, None),
+            (Action::ShowNormal, Some(HighlightPreview::Normal)),
+        ];
+        for (action, shown) in steps {
+            app.run_overlay_action(action);
+            assert_eq!(app.highlight_preview, shown, "{action:?}");
+        }
+    }
+
+    /// M6.766 (GitHub #97): Object ▸ Thread Text into New Frame threads the selected paragraph text into a new frame
+    /// and selects it; Remove Text Threading leaves each frame the text it shows, and the selection where it was.
+    #[test]
+    fn the_object_menu_threads_a_text_into_a_new_frame() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::actions::Action;
+        let mut app = crate::DiscCraftApp::new(&egui::Context::default());
+        let menu = app
+            .session
+            .execute("menu.create", &serde_json::json!({"name": "Main"}))?
+            .get("menu")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("no menu")?;
+        let story = "The quick brown fox jumps over the lazy dog and runs into the forest where the birds sing";
+        app.session.execute(
+            "menu.addText",
+            &serde_json::json!({"menu": menu, "text": story, "x": 40, "y": 30, "boxWidth": 200}),
+        )?;
+        app.session.execute(
+            "menu.setText",
+            &serde_json::json!({"menu": menu, "index": 0, "boxHeight": 60}),
+        )?;
+        let menu = disccraft_project::MenuId(menu);
+        app.show_panel(crate::workspace::Panel::MenuViewer);
+        app.select_menu_text(menu, 0);
+        app.run_object_action(Action::ThreadText);
+        assert_eq!(app.selected_text, Some(1));
+        let texts = |app: &crate::DiscCraftApp| {
+            app.session
+                .project
+                .menu(menu)
+                .map(|found| found.texts.clone())
+                .unwrap_or_default()
+        };
+        assert!(texts(&app).iter().all(|text| text.thread.is_some()));
+        assert!(
+            texts(&app)
+                .get(1)
+                .is_some_and(|text| story.ends_with(&text.text))
+        );
+        app.run_object_action(Action::UnthreadText);
+        assert_eq!(app.selected_text, Some(1));
+        let texts = texts(&app);
+        assert_eq!(texts.len(), 2);
+        assert!(
+            texts
+                .iter()
+                .all(|text| text.thread.is_none() && !text.text.is_empty())
+        );
+        Ok(())
+    }
 
     /// Encore's File menu shows a recent project as `C:\Users\...\DCSUBTEST.ncor`; a short path as it is.
     /// The labels of a laid-out menu's rows (a separator as "-").

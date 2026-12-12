@@ -1,0 +1,159 @@
+// DiscCraft's kernels that scale the pictures of the GPU transcode (crates/platform/src/nvdec/scale.rs), written by hand
+// in PTX as NVIDIA's PTX ISA reference describes it (ISA 6.0 for sm_50 and later; the driver compiles it for the card it
+// runs on): M12.69 / M12.70 scale across and then down with the processor's path's arithmetic
+// (`scale_plane_filtered`, crates/transcode/src/resample.rs), so the pictures are the same to the bit. Part of DiscCraft
+// (MIT OR Apache-2.0).
+//
+.version 6.0
+.target sm_50
+.address_size 64
+
+// A plane scaled across (the first pass of `scale_plane_filtered`, resample.rs): byte x of each of the `rows` rows
+// at `from` becomes the sum of `count` samples from the output sample's first one (`firsts`) by its weights
+// (`weights`, `count` a sample, 1 << 14 in all), kept with 8 more bits than a sample (a 32-bit word at `to`). With
+// `pair` 1 the bytes are interleaved pairs (Cb and Cr), each scaled on its own; `width` is in bytes.
+.visible .entry scale_across(
+    .param .u64 to, .param .u32 to_pitch,
+    .param .u64 from, .param .u32 from_pitch,
+    .param .u32 width, .param .u32 rows, .param .u32 pair,
+    .param .u64 firsts, .param .u64 weights, .param .u32 count)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<24>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    mov.u32 %r1, %ctaid.y;
+    mov.u32 %r2, %ntid.y;
+    mov.u32 %r3, %tid.y;
+    mad.lo.u32 %r5, %r1, %r2, %r3;
+    ld.param.u32 %r6, [width];
+    ld.param.u32 %r7, [rows];
+    setp.ge.u32 %p1, %r4, %r6;
+    setp.ge.or.u32 %p2, %r5, %r7, %p1;
+    @%p2 bra DONE;
+    // The output sample %r9 and its byte of the pair %r10.
+    ld.param.u32 %r8, [pair];
+    shr.u32 %r9, %r4, %r8;
+    and.b32 %r10, %r4, %r8;
+    ld.param.u64 %rd1, [firsts];
+    mul.wide.u32 %rd2, %r9, 4;
+    add.u64 %rd1, %rd1, %rd2;
+    ld.u32 %r11, [%rd1];
+    shl.b32 %r11, %r11, %r8;
+    add.u32 %r11, %r11, %r10;
+    ld.param.u64 %rd3, [from];
+    ld.param.u32 %r12, [from_pitch];
+    mul.wide.u32 %rd4, %r5, %r12;
+    add.u64 %rd3, %rd3, %rd4;
+    cvt.u64.u32 %rd5, %r11;
+    add.u64 %rd3, %rd3, %rd5;
+    mov.u32 %r13, 1;
+    shl.b32 %r13, %r13, %r8;
+    cvt.u64.u32 %rd6, %r13;
+    ld.param.u32 %r14, [count];
+    ld.param.u64 %rd7, [weights];
+    mul.lo.u32 %r15, %r9, %r14;
+    mul.wide.u32 %rd8, %r15, 4;
+    add.u64 %rd7, %rd7, %rd8;
+    mov.u32 %r16, 32;
+    mov.u32 %r17, 0;
+TAP:
+    setp.ge.u32 %p3, %r17, %r14;
+    @%p3 bra SUM;
+    ld.u8 %r18, [%rd3];
+    ld.s32 %r19, [%rd7];
+    mad.lo.s32 %r16, %r18, %r19, %r16;
+    add.u64 %rd3, %rd3, %rd6;
+    add.u64 %rd7, %rd7, 4;
+    add.u32 %r17, %r17, 1;
+    bra TAP;
+SUM:
+    shr.s32 %r16, %r16, 6;
+    ld.param.u64 %rd9, [to];
+    ld.param.u32 %r20, [to_pitch];
+    mul.wide.u32 %rd10, %r5, %r20;
+    add.u64 %rd9, %rd9, %rd10;
+    mul.wide.u32 %rd11, %r4, 4;
+    add.u64 %rd9, %rd9, %rd11;
+    st.u32 [%rd9], %r16;
+DONE:
+    ret;
+}
+
+// The second pass, down: `rows` rows of the output at `to`, every `step`th from `first_row` (1 and 0: each; 2: one
+// field's), each byte the sum of `count` words of `scale_across`'s from the output row's first one (`firsts`) by its
+// weights, rounded to a sample.
+.visible .entry scale_down(
+    .param .u64 to, .param .u32 to_pitch,
+    .param .u64 from, .param .u32 from_pitch,
+    .param .u32 width, .param .u32 rows, .param .u32 first_row, .param .u32 step,
+    .param .u64 firsts, .param .u64 weights, .param .u32 count)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<24>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    mov.u32 %r1, %ctaid.y;
+    mov.u32 %r2, %ntid.y;
+    mov.u32 %r3, %tid.y;
+    mad.lo.u32 %r5, %r1, %r2, %r3;
+    ld.param.u32 %r6, [width];
+    ld.param.u32 %r7, [rows];
+    setp.ge.u32 %p1, %r4, %r6;
+    setp.ge.or.u32 %p2, %r5, %r7, %p1;
+    @%p2 bra DONE;
+    ld.param.u32 %r8, [first_row];
+    ld.param.u32 %r9, [step];
+    mad.lo.u32 %r10, %r5, %r9, %r8;
+    ld.param.u64 %rd1, [firsts];
+    mul.wide.u32 %rd2, %r10, 4;
+    add.u64 %rd1, %rd1, %rd2;
+    ld.u32 %r11, [%rd1];
+    ld.param.u64 %rd3, [from];
+    ld.param.u32 %r12, [from_pitch];
+    mul.wide.u32 %rd4, %r11, %r12;
+    add.u64 %rd3, %rd3, %rd4;
+    mul.wide.u32 %rd5, %r4, 4;
+    add.u64 %rd3, %rd3, %rd5;
+    cvt.u64.u32 %rd6, %r12;
+    ld.param.u32 %r14, [count];
+    ld.param.u64 %rd7, [weights];
+    mul.lo.u32 %r15, %r10, %r14;
+    mul.wide.u32 %rd8, %r15, 4;
+    add.u64 %rd7, %rd7, %rd8;
+    mov.b64 %rd12, 2097152;
+    mov.u32 %r17, 0;
+TAP:
+    setp.ge.u32 %p3, %r17, %r14;
+    @%p3 bra SUM;
+    ld.s32 %r18, [%rd3];
+    ld.s32 %r19, [%rd7];
+    mul.wide.s32 %rd13, %r18, %r19;
+    add.s64 %rd12, %rd12, %rd13;
+    add.u64 %rd3, %rd3, %rd6;
+    add.u64 %rd7, %rd7, 4;
+    add.u32 %r17, %r17, 1;
+    bra TAP;
+SUM:
+    shr.s64 %rd12, %rd12, 22;
+    max.s64 %rd12, %rd12, 0;
+    min.s64 %rd12, %rd12, 255;
+    cvt.u32.u64 %r16, %rd12;
+    ld.param.u64 %rd9, [to];
+    ld.param.u32 %r20, [to_pitch];
+    mul.wide.u32 %rd10, %r10, %r20;
+    add.u64 %rd9, %rd9, %rd10;
+    cvt.u64.u32 %rd11, %r4;
+    add.u64 %rd9, %rd9, %rd11;
+    st.u8 [%rd9], %r16;
+DONE:
+    ret;
+}

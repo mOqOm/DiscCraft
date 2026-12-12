@@ -3,8 +3,8 @@
 #   ./packaging/windows/package.ps1 -Version 0.1.0-alpha.6 -Arch x64 -BinDir target/release
 #
 # Writes disccraft-<version>-windows-<arch>.msi (WiX Toolset 5, `wix` on the path) and
-# disccraft-<version>-windows-<arch>-portable.zip (the programs and documents, nothing installed). Nothing is signed:
-# SmartScreen asks before the installer first runs.
+# disccraft-<version>-windows-<arch>-portable.zip (the programs, the GUI's symbols and the documents, nothing
+# installed). Nothing is signed: SmartScreen asks before the installer first runs.
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][ValidateSet('x64', 'arm64')][string]$Arch,
@@ -45,7 +45,14 @@ $base = "disccraft-$Version-windows-$Arch"
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid())
 $folder = Join-Path $work "$base-portable"
 New-Item -ItemType Directory -Force -Path $folder | Out-Null
-Copy-Item (Join-Path $BinDir 'disccraft.exe'), (Join-Path $BinDir 'disccraft-cli.exe') $folder
+# The program's symbols (M6.764, GitHub #104) sit beside it, so a crash record names DiscCraft's functions and lines
+# (without them most lines are `<unknown>`; Cargo.toml's release profile puts the lines in). Only the GUI writes crash
+# records, so the command line's symbols stay out. A build without them is refused.
+$programs = 'disccraft.exe', 'disccraft.pdb', 'disccraft-cli.exe'
+foreach ($program in $programs) {
+    if (-not (Test-Path (Join-Path $BinDir $program))) { throw "$program is not in $BinDir" }
+}
+Copy-Item ($programs | ForEach-Object { Join-Path $BinDir $_ }) $folder
 foreach ($doc in $docs) { Copy-Item (Join-Path $root $doc) $folder }
 Compress-Archive -Path $folder -DestinationPath (Join-Path $Out "$base-portable.zip") -Force
 
