@@ -49,6 +49,8 @@ pub struct HwVideoConfig {
     /// line) coded as two field pictures, the top one first or not, through NVIDIA's encoder interface (NVENC); `None`
     /// for progressive frames.
     pub fields: Option<bool>,
+    /// M6.1215: the colours the pictures are in, as the VUI says them (BT.709 for HD, BT.601 for SD).
+    pub colours: disccraft_transcode::hd::StreamColours,
 }
 
 /// One coded picture: an Annex B access unit and its times (100 ns units, as the encoder was given them).
@@ -200,6 +202,7 @@ pub fn gpu_transcode_factory(
             sar: config.sar,
             cbr: config.cbr,
             fields: config.fields,
+            colours: config.colours,
         },
         &crate::nvdec::GpuPlace {
             shown: Some(source.shown),
@@ -301,6 +304,7 @@ pub fn transcode_factory(
         sar: config.sar,
         cbr: config.cbr,
         fields: config.fields,
+        colours: config.colours,
     })?;
     Ok(Box::new(ForTranscodes(encoder)))
 }
@@ -433,7 +437,8 @@ mod imp {
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
         MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
         MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
-        MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+        MFVideoPrimaries_BT470_2_SysBG, MFVideoPrimaries_BT709, MFVideoPrimaries_SMPTE170M,
+        MFVideoTransFunc_709, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
         eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
         eAVEncH264VLevel4_1, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_10,
     };
@@ -558,13 +563,27 @@ mod imp {
         drained: bool,
     }
 
-    /// Marks `kind` as BT.709 video in the 16 to 235 range (the transcodes' pictures): an encoder that writes the
-    /// VUI's colour description takes it from here (the NVIDIA H.264 and HEVC encoders left it out without, M12.44).
-    fn mark_bt709(kind: &IMFMediaType) -> Result<(), String> {
+    /// Marks `kind` as video in the 16 to 235 range in the transcodes' colours (BT.709; M6.1215 SD's BT.601: SMPTE 170M's
+    /// or BT.470 System B, G's primaries, BT.601's matrix, and the transfer Media Foundation has for both, BT.709's): an
+    /// encoder that writes the VUI's colour description takes it from here (the NVIDIA H.264 and HEVC encoders left it
+    /// out without, M12.44). Media Foundation has no video format to say.
+    fn mark_colours(
+        kind: &IMFMediaType,
+        colours: disccraft_transcode::hd::StreamColours,
+    ) -> Result<(), String> {
+        let primaries = match colours.primaries {
+            5 => MFVideoPrimaries_BT470_2_SysBG,
+            6 => MFVideoPrimaries_SMPTE170M,
+            _ => MFVideoPrimaries_BT709,
+        };
+        let matrix = match colours.matrix {
+            5 | 6 => MFVideoTransferMatrix_BT601,
+            _ => MFVideoTransferMatrix_BT709,
+        };
         let marks = [
-            (&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0),
+            (&MF_MT_VIDEO_PRIMARIES, primaries.0),
             (&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0),
-            (&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0),
+            (&MF_MT_YUV_MATRIX, matrix.0),
             (&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0),
         ];
         for (key, value) in marks {
@@ -706,7 +725,7 @@ mod imp {
                         .SetUINT32(&MF_MT_MPEG2_LEVEL, level)
                         .map_err(|error| text(&error))?;
                 }
-                mark_bt709(&output)?;
+                mark_colours(&output, config.colours)?;
                 transform
                     .SetOutputType(0, &output, 0)
                     .map_err(|error| format!("output type: {}", text(&error)))?;
@@ -752,7 +771,7 @@ mod imp {
                         u32::try_from(MFVideoInterlace_Progressive.0).unwrap_or(2),
                     )
                     .map_err(|error| text(&error))?;
-                mark_bt709(&input)?;
+                mark_colours(&input, config.colours)?;
                 transform
                     .SetInputType(0, &input, 0)
                     .map_err(|error| format!("input type: {}", text(&error)))?;
@@ -1064,6 +1083,7 @@ mod buffer_tests {
             slices: 4,
             sar: (1, 1),
             fields: None,
+            colours: disccraft_transcode::hd::StreamColours::HD,
         };
         assert_eq!(super::buffer_bits(&config), 30_000_000);
         config.codec = HardwareCodec::HevcMain10;

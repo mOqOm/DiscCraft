@@ -6,8 +6,8 @@
 
 use super::held::{HeldPicture, hold_start};
 use super::opening::{
-    FRAME_PICTURE, Headers, TYPE_B, TYPE_I, headers, macroblocks, next_start_code, renumber,
-    repeat_picture, set_flags,
+    FRAME_PICTURE, Headers, TYPE_B, TYPE_I, display_extension_at, headers, macroblocks,
+    next_start_code, renumber, repeat_picture, set_flags,
 };
 use crate::encoder::{Encoder, EncoderConfig, Format};
 use crate::{Frame420, Standard};
@@ -147,28 +147,14 @@ fn still_unit(still: &Frame420, sequence: &[u8], top: bool, most: usize) -> Opti
     let is_progressive = extension.get(1)? & 0x08 != 0;
     own.copy_from_slice(extension);
     set_flags(&mut unit, &made, (top && !is_progressive, false))?;
-    if let Some(display) = display_extension(sequence) {
+    // The stream's sequence display extension, or none if it has none, for the encoder's own (M6.1219: SD has one).
+    if let Some(own) = display_extension_at(&unit) {
+        let _ = unit.drain(own).count();
+    }
+    if let Some(display) = display_extension_at(sequence).and_then(|at| sequence.get(at)) {
         let _ = unit.splice(end..end, display.iter().copied());
     }
     Some(unit)
-}
-
-/// The sequence display extension of a unit, with its start code.
-fn display_extension(unit: &[u8]) -> Option<&[u8]> {
-    let mut at = 0;
-    loop {
-        let (start, code) = next_start_code(unit, at)?;
-        let body = start.checked_add(4)?;
-        match code {
-            // (A group's or a picture's header: those of the sequence are over.)
-            0xB8 | 0x00..=0xAF => return None,
-            0xB5 if unit.get(body)? >> 4 == 2 => {
-                let (end, _) = next_start_code(unit, body)?;
-                return unit.get(start..end);
-            }
-            _ => at = body,
-        }
-    }
 }
 
 /// `frame` with as many lines as it is coded in: its last one again.

@@ -14,7 +14,8 @@ use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 
 use disccraft_project::{
-    AssetId, Capacity, DiscKind, Link, MenuId, TimelineId, VideoStandard, format_time,
+    AssetId, Capacity, DiscKind, Link, MenuColorSetKind, MenuId, TimelineId, VideoStandard,
+    format_time,
 };
 use egui::{Align, Layout, Ui};
 use serde_json::json;
@@ -114,6 +115,21 @@ impl DiscCraftApp {
     /// プロパティのシート。
     pub(crate) fn property_sheet(&mut self, ui: &mut Ui) {
         begin_sheet(ui);
+        // M6.1269: rows of different kinds chosen together in the Project panel (Encore's sheet for them).
+        let chosen = self.project_chosen();
+        let mixed = chosen
+            .windows(2)
+            .any(|pair| matches!(pair, [one, other] if std::mem::discriminant(one) != std::mem::discriminant(other)));
+        if mixed {
+            sheet_title(ui, tl!("Mixed Selection"));
+            ui.label(tl!("Objects of different types are selected"));
+            return;
+        }
+        // M6.1270: rows of one kind: the kind's sheet, for all of them (Encore's combined sheet).
+        if let Some(combined) = self.combined_rows() {
+            self.with_combined(Some(combined), |app| app.combined_sheet(ui));
+            return;
+        }
         match self.selection {
             // 何も選んでいなければディスクの設定。ディスクのパネルが別のグループで見えているときは、同じ欄を
             // 2 つ出さない（欄の id が重なる）。
@@ -136,7 +152,11 @@ impl DiscCraftApp {
                 },
             },
             Selection::Slideshow(id) => match self.focused_slide(id) {
-                Some(index) => self.slide_sheet(ui, id, index),
+                // M6.1276: slides chosen together: one sheet for all of them, as Encore's.
+                Some(index) => {
+                    let combined = self.combined_slides(id, index);
+                    self.with_combined(combined, |app| app.slide_sheet(ui, id, index));
+                }
                 None => self.slideshow_sheet(ui, id),
             },
             Selection::Playlist(id) => self.playlist_sheet(ui, id),
@@ -146,6 +166,20 @@ impl DiscCraftApp {
                 sheet_title(ui, tl!("Folder"));
                 self.name_row(ui);
             }
+        }
+    }
+
+    /// M6.1270: the sheet of several rows of one kind chosen together: the kind's own sheet for the item shown (never
+    /// a chapter's, a cue's, a button's or a slide's), whose fields stand for all of them ([`crate::combined`]).
+    fn combined_sheet(&mut self, ui: &mut Ui) {
+        match self.selection {
+            Selection::Asset(id) => self.asset_sheet(ui, id),
+            Selection::Timeline(id) => self.timeline_sheet(ui, id),
+            Selection::Menu(id) => self.menu_sheet(ui, id),
+            Selection::Slideshow(id) => self.slideshow_sheet(ui, id),
+            Selection::Playlist(id) => self.playlist_sheet(ui, id),
+            Selection::ChapterPlaylist(id) => self.chapter_playlist_sheet(ui, id),
+            Selection::Folder(_) | Selection::None => {}
         }
     }
 
@@ -218,13 +252,18 @@ impl DiscCraftApp {
         ui.divider();
 
         let title = self.session.project.settings.title_remote.clone();
-        let menus: Vec<(String, Link)> = link_targets(&self.session.project, false)
+        // M6.1265: as Encore's, a menu, a timeline from its start, a slideshow, a playlist, a chapter playlist or Stop.
+        let title_targets: Vec<(String, Link)> = link_targets(&self.session.project, false)
             .into_iter()
-            .filter(|(_, link)| matches!(link, Link::NotSet | Link::Menu { .. }))
+            .filter(|(_, link)| link.suits_title_button())
             .collect();
-        if let Some(link) =
-            self.link_row(ui, tl!("Title Button:"), Port::TitleButton, &title, &menus)
-        {
+        if let Some(link) = self.link_row(
+            ui,
+            tl!("Title Button:"),
+            Port::TitleButton,
+            &title,
+            &title_targets,
+        ) {
             self.set_title_remote(&link);
         }
         ui.divider();
@@ -265,12 +304,16 @@ impl DiscCraftApp {
         {
             languages.push((Some(code), code));
         }
-        if let Some(language) = choice_row(
+        // M6.1258: changed only by a pick in its open list, as a track heading's language (M6.1255): the list keeps the
+        // keyboard once used, and the arrows, Home, End and the wheel over it stepped the disc's language unseen. The
+        // wheel over it scrolls the panel.
+        if let Some(language) = choice_row_with(
             ui,
             tl!("Audio language:"),
             "disc_audio_language",
             settings.audio_language.as_deref(),
             &languages,
+            true,
         ) {
             let _ = self.run_command(
                 "disc.setAudioLanguage",
@@ -344,7 +387,13 @@ impl DiscCraftApp {
 
         // Encore と同じく、オーサリングモードと縦横比はラジオボタン（Blu-ray が先）。
         let kinds = [(DiscKind::BluRay, "Blu-ray"), (DiscKind::Dvd, "DVD")];
-        if let Some(kind) = radio_row(ui, tl!("Authoring mode:"), settings.kind, &kinds, true) {
+        if let Some(kind) = radio_row(
+            ui,
+            tl!("Authoring mode:"),
+            Some(settings.kind),
+            &kinds,
+            true,
+        ) {
             self.set_disc_kind(kind);
         }
 
@@ -363,7 +412,7 @@ impl DiscCraftApp {
         if let Some(wide) = radio_row(
             ui,
             tl!("Aspect ratio:"),
-            settings.widescreen,
+            Some(settings.widescreen),
             &aspects,
             true,
         ) {
@@ -463,6 +512,30 @@ impl DiscCraftApp {
             };
             let mut dvd_pick = None;
             let mut bluray_pick = None;
+            // M6.1270: assets chosen together whose settings differ: empty fields, and -- for the statuses.
+            let dvd_mixed = self.differs(|app, other| {
+                let found = app.session.project.assets.get(&AssetId(other))?;
+                Some((
+                    crate::transcode_settings::dvd_setting_name(found),
+                    app.passes_through_kinds(AssetId(other)).0,
+                ))
+            });
+            let bluray_mixed = self.differs(|app, other| {
+                let found = app.session.project.assets.get(&AssetId(other))?;
+                Some((
+                    found.bluray_transcode.clone(),
+                    found.bluray_video,
+                    found.bluray_codec,
+                    app.passes_through_kinds(AssetId(other)).1,
+                ))
+            });
+            let columns = |app: &mut Self, other: u64| app.transcode_columns(AssetId(other));
+            let dvd_status = self.told(dvd.status_label().to_owned(), |app, other| {
+                columns(app, other).map(|(state, _)| state.status_label().to_owned())
+            });
+            let bluray_status = self.told(bluray.status_label().to_owned(), |app, other| {
+                columns(app, other).map(|(_, state)| state.status_label().to_owned())
+            });
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("DVD Transcode:"));
                 if applies(dvd) {
@@ -471,7 +544,7 @@ impl DiscCraftApp {
                         ui,
                         "sheet_dvd_preset",
                         &asset,
-                        (fits, field_width(ui, 0.0)),
+                        (fits, field_width(ui, 0.0), dvd_mixed),
                     );
                 } else {
                     ui.label(dvd.setting_label());
@@ -490,7 +563,7 @@ impl DiscCraftApp {
                 .flatten();
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("DVD Transcode Status:"));
-                let status = ui.add(egui::Label::new(dvd.status_label()).wrap());
+                let status = ui.add(egui::Label::new(dvd_status).wrap());
                 if let Some(reason) = dvd_reason {
                     let _ = status.tip(reason);
                 }
@@ -503,7 +576,7 @@ impl DiscCraftApp {
                         ui,
                         "sheet_bluray_preset",
                         &asset,
-                        bluray == unneeded,
+                        (bluray == unneeded, bluray_mixed),
                     );
                 } else {
                     ui.label(bluray.setting_label());
@@ -521,7 +594,7 @@ impl DiscCraftApp {
                 .flatten();
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("Blu-ray Transcode Status:"));
-                let status = ui.add(egui::Label::new(bluray.status_label()).wrap());
+                let status = ui.add(egui::Label::new(bluray_status).wrap());
                 if let Some(reason) = reason {
                     let _ = status.tip(mismatch_text(reason));
                 }
@@ -556,26 +629,50 @@ impl DiscCraftApp {
             ui.divider();
         }
 
-        text_row(ui, tl!("Location:"), &asset.path);
-        let sound = self.asset_probe(id).audio;
+        // M6.1270: assets chosen together: Encore's << n Assets >> for where they are and for differing kinds, -- for
+        // another row that differs.
+        let assets_text = self
+            .combined
+            .as_ref()
+            .map(crate::combined::Combined::assets_text);
+        text_row(
+            ui,
+            tl!("Location:"),
+            assets_text.as_deref().unwrap_or(&asset.path),
+        );
+        let category = |app: &mut Self, other: u64| {
+            let kind = app.session.project.assets.get(&AssetId(other))?.kind;
+            let sound = app.asset_probe(AssetId(other)).audio;
+            Some(media_category(kind, sound).to_owned())
+        };
+        let mine = category(self, id.0).unwrap_or_default();
+        let shown = self.told(mine, category);
         text_row(
             ui,
             tl!("Media category:"),
-            media_category(asset.kind, sound),
+            match &assets_text {
+                Some(text) if shown == crate::combined::DIFFERS => text,
+                _ => &shown,
+            },
         );
-        text_row(
-            ui,
-            tl!("Format:"),
-            crate::project_panel::asset_kind_label(asset.kind),
-        );
-        if let Some(secs) = self.asset_probe(id).modified {
-            text_row(
-                ui,
-                tl!("Last modified:"),
-                &crate::project_panel::modified_text(secs),
-            );
+        let format = |app: &mut Self, other: u64| {
+            let kind = app.session.project.assets.get(&AssetId(other))?.kind;
+            Some(crate::project_panel::asset_kind_label(kind).to_owned())
+        };
+        let mine = format(self, id.0).unwrap_or_default();
+        let shown = self.told(mine, format);
+        text_row(ui, tl!("Format:"), &shown);
+        let modified = |app: &mut Self, other: u64| {
+            app.asset_probe(AssetId(other))
+                .modified
+                .map(crate::project_panel::modified_text)
+        };
+        if let Some(mine) = modified(self, id.0) {
+            let shown = self.told(mine, modified);
+            text_row(ui, tl!("Last modified:"), &shown);
         }
-        if asset.offline {
+        // Locate Asset… finds one asset: not in a combined sheet.
+        if asset.offline && self.combined.is_none() {
             ui.horizontal(|ui| {
                 prop_label(ui, "");
                 crate::theme::status_label(ui, crate::theme::Status::Warning, tl!("Offline"));
@@ -586,30 +683,36 @@ impl DiscCraftApp {
         }
         ui.divider();
 
-        let probe = self.asset_probe(id);
-        if let Some(seconds) = probe.seconds {
-            text_row(
-                ui,
-                tl!("Duration:"),
-                &self.duration_text_at(seconds, probe.fps),
-            );
-        }
-        if let Some(fps) = probe.fps {
-            text_row(ui, tl!("Frame rate:"), &fps_text(fps));
-        }
-        // Encore's フィールドタイプ, after the frame rate.
-        if let Some(field) = probe.field {
-            text_row(ui, tl!("Field type:"), field.label());
-        }
-        if let Ok(metadata) = std::fs::metadata(&asset.path) {
-            text_row(
-                ui,
-                tl!("Size:"),
-                &crate::build_panel::format_bytes(metadata.len()),
-            );
-        }
-        if let Some((width, height)) = probe.dimensions {
-            text_row(ui, tl!("Dimensions:"), &format!("{width}x{height}"));
+        // Each row as the asset `other` has it (none: it has no such row).
+        let rows: [(&str, AssetFact); 5] = [
+            (tl!("Duration:"), |app, other| {
+                let probe = app.asset_probe(other);
+                Some(app.duration_text_at(probe.seconds?, probe.fps))
+            }),
+            (tl!("Frame rate:"), |app, other| {
+                app.asset_probe(other).fps.map(fps_text)
+            }),
+            // Encore's フィールドタイプ, after the frame rate.
+            (tl!("Field type:"), |app, other| {
+                app.asset_probe(other)
+                    .field
+                    .map(|field| field.label().to_owned())
+            }),
+            (tl!("Size:"), |app, other| {
+                let path = app.session.project.assets.get(&other)?.path.clone();
+                let metadata = std::fs::metadata(path).ok()?;
+                Some(crate::build_panel::format_bytes(metadata.len()))
+            }),
+            (tl!("Dimensions:"), |app, other| {
+                let (width, height) = app.asset_probe(other).dimensions?;
+                Some(format!("{width}x{height}"))
+            }),
+        ];
+        for (label, fact) in rows {
+            if let Some(mine) = fact(self, id) {
+                let shown = self.told(mine, |app, other| fact(app, AssetId(other)));
+                text_row(ui, label, &shown);
+            }
         }
     }
 
@@ -631,8 +734,14 @@ impl DiscCraftApp {
             self.set_end_action(id, &link);
         }
         // 上書き: エンドアクションの先のタイトルが終わったあと、その終了アクションの代わりに行く先。
-        // エンドアクションがタイトル（タイムライン・スライドショー・再生リスト）のときだけ使える。
-        let can_override = timeline.end_action.plays_title();
+        // エンドアクションがタイトル（タイムライン・スライドショー・再生リスト）のときだけ使える。M6.1270: 複数の
+        // タイムラインを選んでいれば、どれかがそうなら使える（Encore）。
+        let can_override = self.any_chosen(id.0, |app, other| {
+            app.session
+                .project
+                .timeline(TimelineId(other))
+                .is_some_and(|found| found.end_action.plays_title())
+        });
         let current = timeline.override_link.clone().unwrap_or(Link::NotSet);
         let mut chosen = None;
         let _ = ui
@@ -652,17 +761,29 @@ impl DiscCraftApp {
             );
         }
         // M6.363: the title's own parental level, and what plays in its place when it is not raised.
-        if let Some(level) =
-            self.title_parental_level_row(ui, "timeline_parental_level", timeline.parental_level)
-        {
+        let level_mixed = self.differs(|app, other| {
+            app.session
+                .project
+                .timeline(TimelineId(other))
+                .map(|found| found.parental_level)
+        });
+        if let Some(level) = self.title_parental_level_row(
+            ui,
+            "timeline_parental_level",
+            (timeline.parental_level, level_mixed),
+        ) {
             let _ = self.run_command(
                 "timeline.setParentalLevel",
                 serde_json::json!({ "timeline": id.0, "level": level }),
             );
         }
-        let asks = timeline
-            .effective_parental_level(self.session.project.settings.parental_level)
-            .is_some();
+        let asks = self.any_chosen(id.0, |app, other| {
+            let disc = app.session.project.settings.parental_level;
+            app.session
+                .project
+                .timeline(TimelineId(other))
+                .is_some_and(|found| found.effective_parental_level(disc).is_some())
+        });
         let mut alternative = None;
         let _ = ui
             .add_enabled_ui(asks, |ui| {
@@ -709,23 +830,31 @@ impl DiscCraftApp {
                 .filter(|menu| menu.popup && menu.page_of.is_none())
                 .map(|menu| (Some(menu.id.0), menu.name.clone())),
         );
-        let current = match timeline.popup_menu {
-            disccraft_project::Link::Menu { id: menu, .. } => {
-                Some(self.session.project.menu_root(menu).0)
+        let popup_of = |app: &Self, other: u64| {
+            let project = &app.session.project;
+            match project.timeline(TimelineId(other))?.popup_menu {
+                disccraft_project::Link::Menu { id: menu, .. } => {
+                    Some(Some(project.menu_root(menu).0))
+                }
+                _ => Some(None),
             }
-            _ => None,
         };
+        let current = popup_of(self, id.0).flatten();
         let borrowed: Vec<(Option<u64>, &str)> = popups
             .iter()
             .map(|(value, name)| (*value, name.as_str()))
             .collect();
+        let at = (!self.differs(popup_of))
+            .then(|| borrowed.iter().position(|(value, _)| *value == current))
+            .flatten();
         let popup_field = ui.scope(|ui| {
-            choice_row(
+            choice_row_at(
                 ui,
                 tl!("Pop-up Menu:"),
                 "timeline_popup_menu",
-                current,
+                at,
                 &borrowed,
+                false,
             )
         });
         let _ = popup_field.response.tip(tl!(
@@ -761,11 +890,18 @@ impl DiscCraftApp {
                 |bytes| crate::build_panel::format_bytes(*bytes),
             );
         // Encore と同じく縦横比のラジオボタン。選ぶとこのタイムラインだけの設定になる。
+        let wide_of = |app: &Self, other: u64| {
+            let project = &app.session.project;
+            project
+                .timeline(TimelineId(other))
+                .map(|found| found.wide(&project.settings))
+        };
         let wide = timeline.wide(&self.session.project.settings);
+        let shown = (!self.differs(wide_of)).then_some(wide);
         if let Some(choice) = radio_row(
             ui,
             tl!("Aspect ratio:"),
-            wide,
+            shown,
             &[(false, "4:3"), (true, "16:9")],
             true,
         ) {
@@ -775,24 +911,46 @@ impl DiscCraftApp {
                 serde_json::json!({ "timeline": id.0, "aspect": aspect }),
             );
         }
+        // M6.1270: in a combined sheet a row the timelines differ in reads --.
+        let size = self.told(size, |app, other| {
+            let bytes = app.usage.as_ref()?.timelines.get(&other).copied();
+            Some(bytes.map_or_else(|| "--".to_owned(), crate::build_panel::format_bytes))
+        });
+        let video = self.told(video, |app, other| {
+            let asset = app.session.project.timeline(TimelineId(other))?.video;
+            Some(app.asset_display_name(asset))
+        });
         text_row(ui, tl!("Encoded Size:"), &size);
         text_row(ui, tl!("Video:"), &video);
         if let Some(seconds) = seconds {
-            text_row(
-                ui,
-                tl!("Duration:"),
-                &self.duration_text_at(seconds, source_fps),
-            );
+            let mine = self.duration_text_at(seconds, source_fps);
+            let shown = self.told(mine, |app, other| {
+                let asset = app.session.project.timeline(TimelineId(other))?.video;
+                let seconds = app.timeline_seconds(TimelineId(other));
+                let fps = app.asset_probe(asset).fps;
+                Some(app.duration_text_at(seconds, fps))
+            });
+            text_row(ui, tl!("Duration:"), &shown);
         }
         text_row(ui, tl!("Frame rate:"), &frame_rate_text(standard));
         text_row(ui, tl!("Dimensions:"), &format!("{width}x{height}"));
-        text_row(ui, tl!("Audio tracks:"), &timeline.audio.len().to_string());
-        text_row(
-            ui,
-            tl!("Subtitle tracks:"),
-            &timeline.subtitles.len().to_string(),
-        );
-        text_row(ui, tl!("Chapters:"), &timeline.chapters.len().to_string());
+        let count = |app: &mut Self, other: u64, of: fn(&disccraft_project::Timeline) -> usize| {
+            app.session
+                .project
+                .timeline(TimelineId(other))
+                .map(|found| of(found).to_string())
+        };
+        let counts: [(&str, fn(&disccraft_project::Timeline) -> usize); 3] = [
+            (tl!("Audio tracks:"), |found| found.audio.len()),
+            (tl!("Subtitle tracks:"), |found| found.subtitles.len()),
+            (tl!("Chapters:"), |found| found.chapters.len()),
+        ];
+        for (label, of) in counts {
+            let shown = self.told(of(&timeline).to_string(), |app, other| {
+                count(app, other, of)
+            });
+            text_row(ui, label, &shown);
+        }
         self.subtitle_color_rows(ui, id, &timeline);
     }
 
@@ -833,7 +991,10 @@ impl DiscCraftApp {
             id.0,
             timeline.subtitle_colors,
         );
-        // 字幕トラックごとのグループ。
+        // 字幕トラックごとのグループ（M6.1270: タイムラインごとにトラックが違うので、まとめたシートにはない）。
+        if self.combined.is_some() {
+            return;
+        }
         for (track, subtitle) in timeline.subtitles.iter().enumerate() {
             let mut chosen = None;
             ui.horizontal(|ui| {
@@ -1112,7 +1273,12 @@ impl DiscCraftApp {
             self.set_menu_end_action(id, &link);
         }
         // 上書き: エンドアクションの先のタイトルが終わったあとの行き先（Encore のメニューの「上書き」）。
-        let can_override = menu.end_action.plays_title();
+        let can_override = self.any_chosen(id.0, |app, other| {
+            app.session
+                .project
+                .menu(MenuId(other))
+                .is_some_and(|found| found.end_action.plays_title())
+        });
         let current = menu.override_link.clone().unwrap_or(Link::NotSet);
         let mut chosen = None;
         let _ = ui
@@ -1144,89 +1310,156 @@ impl DiscCraftApp {
             .map(|(index, button)| (index, button_title(index, &button.label)))
             .collect();
         let current = usize::try_from(menu.default_button).unwrap_or(usize::MAX);
+        let mixed = self.differs(|app, other| {
+            app.session
+                .project
+                .menu(MenuId(other))
+                .map(|found| found.default_button)
+        });
         let current_text = buttons
             .iter()
             .find(|(index, _)| *index == current)
             .map_or_else(|| tl!("None").to_owned(), |(_, text)| text.clone());
+        // M6.1272: Encore greys the field for menus whose buttons differ (it lists the buttons of one menu).
+        let same_buttons = !self.differs(|app, other| {
+            menu_of(app, other).map(|found| {
+                found
+                    .buttons
+                    .iter()
+                    .enumerate()
+                    .map(|(index, button)| button_title(index, &button.label))
+                    .collect::<Vec<_>>()
+            })
+        });
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Default button:"));
             let width = field_width(ui, 0.0);
-            let chosen = crate::select::Choice::new(tl!("Default button:"), current)
-                .options(buttons.iter().cloned())
-                .unlisted(current_text)
-                .width(width)
-                .show(ui)
-                .picked;
+            let chosen = ui
+                .add_enabled_ui(same_buttons, |ui| {
+                    crate::select::Choice::new(tl!("Default button:"), current)
+                        .options(buttons.iter().cloned())
+                        .unlisted(if mixed { String::new() } else { current_text })
+                        .mixed(mixed)
+                        .width(width)
+                        .show(ui)
+                        .picked
+                })
+                .inner;
             if let Some(index) = chosen {
                 self.set_default_button(id, index);
             }
         });
         // Encore の「オフセット」: リモコンの数字キーで数えるボタンの番号の始まり（チャプターの 2 ページ目を 7 から、など）。
-        let mut offset = menu.button_offset;
-        ui.horizontal(|ui| {
-            prop_label(ui, tl!("Offset:"));
-            let response = ui.add(
-                crate::widgets::Number::new(&mut offset)
-                    .range(0..=disccraft_project::MAX_BUTTON_OFFSET),
-            );
-            if (response.drag_stopped() || (response.changed() && !response.dragged()))
-                && offset != menu.button_offset
-            {
-                let _ = self.run_command(
-                    "menu.setButtonOffset",
-                    serde_json::json!({ "menu": id.0, "offset": offset }),
+        // M6.1272: menus chosen together with different offsets: a grey `<< n Values >>` (Encore).
+        let offset_differs = self
+            .combined
+            .as_ref()
+            .filter(|_| {
+                self.differs(|app, other| menu_of(app, other).map(|found| found.button_offset))
+            })
+            .map(crate::combined::Combined::values_text);
+        if let Some(text) = offset_differs {
+            ui.horizontal(|ui| {
+                prop_label(ui, tl!("Offset:"));
+                ui.add_enabled_ui(false, |ui| {
+                    let _ = committed_text(ui, "menu_offset_values", &text, false);
+                });
+            });
+        } else {
+            let mut offset = menu.button_offset;
+            ui.horizontal(|ui| {
+                prop_label(ui, tl!("Offset:"));
+                let response = ui.add(
+                    crate::widgets::Number::new(&mut offset)
+                        .range(0..=disccraft_project::MAX_BUTTON_OFFSET),
                 );
-            }
-        });
-        // Encore の「カラーセット」: 自動（ハイライトの色から）/ メニューの初期設定（このメニューのセット）。
-        let own = menu.color_set.is_some();
+                if (response.drag_stopped() || (response.changed() && !response.dragged()))
+                    && offset != menu.button_offset
+                {
+                    let _ = self.run_command(
+                        "menu.setButtonOffset",
+                        serde_json::json!({ "menu": id.0, "offset": offset }),
+                    );
+                }
+            });
+        }
+        // M6.1267: Encore のカラーセットとボタンのルートの自動設定はメニューに 1 つ（どのページを見ていても同じ）。
+        // DiscCraft ではどのページも同じものを持ち、ここには最初のページのものを出して、そこへ設定する。
+        let root = self.session.project.menu_root(id);
+        let first = self.session.project.menu(root).unwrap_or(&menu);
+        let (kind, auto_route) = (first.color_set_kind(), first.auto_route);
+        // M6.1270: menus chosen together that differ in these: an empty field and the mixed mark.
+        let kind_mixed =
+            self.differs(|app, other| menu_root_of(app, other).map(|found| found.color_set_kind()));
+        let route_mixed =
+            self.differs(|app, other| menu_root_of(app, other).map(|found| found.auto_route));
+        // Encore の「カラーセット」: 自動（ハイライトの色から）/ メニューの既定（M6.1275: プロジェクトに 1 つのセット）。
+        // メニューだけのセット（名前付きのセットやファイルから。カラーセットのダイアログで選ぶ）は「カスタム」と出す。
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Color Set:"));
             let width = field_width(ui, 0.0);
-            let chosen = crate::select::Choice::new(tl!("Color Set:"), own)
-                .option(false, tl!("Automatic"))
-                .option(true, tl!("Menu Default"))
+            let chosen = crate::select::Choice::new(tl!("Color Set:"), kind)
+                .option(MenuColorSetKind::Automatic, tl!("Automatic"))
+                .option(MenuColorSetKind::MenuDefault, tl!("Menu Default"))
+                .unlisted(if kind_mixed { "" } else { tl!("Custom") })
+                .mixed(kind_mixed)
                 .width(width)
                 .show(ui)
                 .picked;
-            if let Some(own_set) = chosen {
-                let set = if own_set {
-                    serde_json::to_value(menu.color_set_or_default())
-                        .unwrap_or(serde_json::Value::Null)
-                } else {
-                    serde_json::Value::Null
-                };
-                let _ = self.run_command(
-                    "menu.replaceColorSet",
-                    serde_json::json!({ "menu": id.0, "colorSet": set }),
-                );
+            // M6.1272, M6.1275: Menu Default is the project's one set: chosen for several menus together, they all
+            // take it (the shown one's colours start it when the project has none yet).
+            let params = match chosen {
+                Some(MenuColorSetKind::Automatic) => {
+                    Some(serde_json::json!({ "menu": root.0, "colorSet": null }))
+                }
+                Some(MenuColorSetKind::MenuDefault) => {
+                    Some(serde_json::json!({ "menu": root.0, "menuDefault": true }))
+                }
+                Some(MenuColorSetKind::Custom) | None => None,
+            };
+            if let Some(params) = params {
+                let _ = self.run_command("menu.replaceColorSet", params);
             }
         });
         // Encore の「ボタンのルートを自動設定」: 外すとボタンのシートで上下左右の行き先を選べる。
-        let mut auto_route = menu.auto_route;
         ui.horizontal(|ui| {
             prop_label(ui, "");
-            if ui
-                .check(&mut auto_route, tl!("Automatically Route Buttons"))
-                .changed()
-            {
+            let shown = (!route_mixed).then_some(auto_route);
+            if let (_, Some(on)) = sheet_check(ui, shown, tl!("Automatically Route Buttons")) {
                 let _ = self.run_command(
                     "menu.setAutoRoute",
-                    serde_json::json!({ "menu": id.0, "on": auto_route }),
+                    serde_json::json!({ "menu": root.0, "on": on }),
                 );
             }
         });
-        self.user_ops_row(
-            ui,
-            crate::user_ops::UserOpsTarget::Menu(id),
-            &menu.prohibited_ops,
-        );
+        // M6.1275: Encore has no Operations row for a pop-up menu (docs/encore-behavior.md 9.56); a combined sheet with a
+        // menu that is not one has it. Operations set before stay and the build uses them (a pop-up menu is a menu like
+        // the others on a DVD, and on a Blu-ray disc where a link shows it as a menu of its own).
+        let all_popups = self.combined.as_ref().map_or(menu.popup, |combined| {
+            combined
+                .ids()
+                .into_iter()
+                .all(|other| menu_of(self, other).is_some_and(|found| found.popup))
+        });
+        if !all_popups {
+            self.user_ops_row(
+                ui,
+                crate::user_ops::UserOpsTarget::Menu(id),
+                &menu.prohibited_ops,
+            );
+        }
         ui.divider();
         // Encore と同じ 4:3 / 16:9 のラジオボタン。DVD のメニューはすべて最初のメニューの縦横比になる。
+        let wide_mixed = self.differs(|app, other| {
+            app.session
+                .project
+                .menu(MenuId(other))
+                .map(|found| found.widescreen)
+        });
         if let Some(wide) = radio_row(
             ui,
             tl!("Aspect ratio:"),
-            menu.widescreen,
+            (!wide_mixed).then_some(menu.widescreen),
             &[(false, "4:3"), (true, "16:9")],
             true,
         ) {
@@ -1238,25 +1471,35 @@ impl DiscCraftApp {
         }
         ui.divider();
         // Encore の ハイライトをリッチカラーで書き出し（Blu-ray のハイライトを 256 色の絵に）。
-        let mut rich = menu.rich_highlights;
-        let changed = ui
+        let rich_mixed = self.differs(|app, other| {
+            app.session
+                .project
+                .menu(MenuId(other))
+                .map(|found| found.rich_highlights)
+        });
+        let picked = ui
             .horizontal(|ui| {
                 prop_label(ui, "");
-                ui.check(&mut rich, tl!("Export Highlights in Rich Color"))
-                    .tip(tl!(
-                        "When enabled, rich color highlights are exported for Blu-ray as 256-color images."
-                    ))
-                    .changed()
+                let shown = (!rich_mixed).then_some(menu.rich_highlights);
+                let (response, picked) =
+                    sheet_check(ui, shown, tl!("Export Highlights in Rich Color"));
+                let _ = response.tip(tl!(
+                    "When enabled, rich color highlights are exported for Blu-ray as 256-color images."
+                ));
+                picked
             })
             .inner;
-        if changed {
+        if let Some(rich) = picked {
             let _ = self.run_command(
                 "menu.setRichHighlights",
                 serde_json::json!({ "menu": id.0, "on": rich }),
             );
         }
         // ここから下は Encore ではレイヤーやパネルで決める DiscCraft の項目（ボタンの文字のフォント、背景、
-        // ハイライトの色）。
+        // ハイライトの色）。M6.1270: Encore の項目だけの、まとめたシートにはない。
+        if self.combined.is_some() {
+            return;
+        }
         ui.divider();
         if let Some(font) = self.font_row(ui, "menu_label_font", menu.label_font.as_deref()) {
             let _ = self.run_command(
@@ -1277,9 +1520,20 @@ impl DiscCraftApp {
             MenuBackground::Video { asset, .. } => Some(asset),
             _ => None,
         };
-        let shown = current
-            .and_then(|asset| videos.iter().find(|(video, _)| *video == asset))
-            .map_or_else(|| tl!("None").to_owned(), |(_, name)| name.clone());
+        // M6.1272: menus chosen together with different videos: an empty field (Encore).
+        let mixed = self.differs(|app, other| {
+            menu_of(app, other).map(|found| match found.background {
+                MenuBackground::Video { asset, .. } => Some(asset),
+                _ => None,
+            })
+        });
+        let shown = if mixed {
+            String::new()
+        } else {
+            current
+                .and_then(|asset| videos.iter().find(|(video, _)| *video == asset))
+                .map_or_else(|| tl!("None").to_owned(), |(_, name)| name.clone())
+        };
         let mut chosen: Option<Option<AssetId>> = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Video:"));
@@ -1293,6 +1547,7 @@ impl DiscCraftApp {
                         .map(|(asset, name)| (Some(*asset), name.clone())),
                 )
                 .unlisted(shown)
+                .mixed(mixed)
                 .width(width)
                 .show(ui);
             chosen = field.picked;
@@ -1302,20 +1557,28 @@ impl DiscCraftApp {
                 field.response.rect,
             );
         });
-        match chosen.filter(|choice| *choice != current) {
+        match chosen.filter(|choice| mixed || *choice != current) {
             Some(Some(asset)) => self.set_background_video(menu.id, asset, None),
-            // なし: 動かない背景に戻す。PSD から作ったメニューは PSD に（M6.402）、ほかは色に。
-            Some(None) => match menu.background {
-                MenuBackground::Video {
-                    layers: Some(document),
-                    ..
-                } => self.set_background_image(menu.id, document),
-                _ => self.set_background_color(menu.id),
-            },
+            // なし: 動かない背景に戻す。PSD から作ったメニューは PSD に（M6.402）、ほかは色に。M6.1272: chosen
+            // together, each menu its own.
+            Some(None) => {
+                let mut menus = vec![menu.id];
+                if let Some(combined) = &self.combined {
+                    menus.extend(combined.others.iter().map(|other| MenuId(*other)));
+                }
+                self.with_combined(None, |app| {
+                    for id in menus {
+                        app.still_background(id);
+                    }
+                });
+            }
             _ => {}
         }
-        if let MenuBackground::Video { asset, seconds, .. } = menu.background {
-            self.loop_row(ui, menu.id, asset, seconds);
+        // The loop's length is DiscCraft's own row (M6.1272: not in the combined sheet, which has Encore's rows).
+        if let (MenuBackground::Video { asset, seconds, .. }, None) =
+            (&menu.background, &self.combined)
+        {
+            self.loop_row(ui, menu.id, *asset, *seconds);
         }
         self.menu_audio_row(ui, menu);
         self.duration_row(ui, menu);
@@ -1325,18 +1588,40 @@ impl DiscCraftApp {
         self.loops_row(ui, menu);
     }
 
+    /// A menu with a video background back to a still one: when it was made from a PSD (M6.402), the PSD's layers but
+    /// its bottom one over black, as Encore leaves it (M6.1278: it went back to the whole PSD); else a colour.
+    fn still_background(&mut self, id: MenuId) {
+        use disccraft_project::MenuBackground;
+        match self.session.project.menu(id).map(|menu| &menu.background) {
+            Some(MenuBackground::Video {
+                layers: Some(document),
+                ..
+            }) => {
+                let document = *document;
+                self.set_background_without_video(id, document);
+            }
+            Some(MenuBackground::Video { .. }) => self.set_background_color(id),
+            _ => {}
+        }
+    }
+
     /// Encore の モーションボタン: ビデオサムネールのボタンを動かす（メニューの全部のボタン）。
     fn motion_buttons_row(&mut self, ui: &mut Ui, menu: &disccraft_project::Menu) {
-        let mut on = menu.animate_buttons;
-        let changed = ui
+        let mixed =
+            self.differs(|app, other| menu_of(app, other).map(|found| found.animate_buttons));
+        let picked = ui
             .horizontal(|ui| {
                 prop_label(ui, "");
-                ui.check(&mut on, tl!("Motion Buttons"))
-                    .tip(tl!("Set menu buttons to motion buttons"))
-                    .changed()
+                let (response, picked) = sheet_check(
+                    ui,
+                    (!mixed).then_some(menu.animate_buttons),
+                    tl!("Motion Buttons"),
+                );
+                let _ = response.tip(tl!("Set menu buttons to motion buttons"));
+                picked
             })
             .inner;
-        if changed {
+        if let Some(on) = picked {
             let _ = self.run_command(
                 "menu.setAnimateButtons",
                 serde_json::json!({ "menu": menu.id.0, "on": on }),
@@ -1347,13 +1632,21 @@ impl DiscCraftApp {
     /// Encore の ループポイント: 2 回目からはここから流す（空ならはじめから）。ビデオの背景か、モーションボタンの
     /// とき。
     fn loop_point_row(&mut self, ui: &mut Ui, menu: &disccraft_project::Menu) {
-        let video = matches!(
-            menu.background,
-            disccraft_project::MenuBackground::Video { .. }
-        ) || menu.animate_buttons;
-        let text = menu.loop_point.map_or_else(String::new, |point| {
-            disccraft_project::format_time(point, &self.session.project.settings)
+        let video = self.any_chosen(menu.id.0, |app, other| {
+            menu_of(app, other).is_some_and(|found| {
+                matches!(
+                    found.background,
+                    disccraft_project::MenuBackground::Video { .. }
+                ) || found.animate_buttons
+            })
         });
+        let mixed = self.differs(|app, other| menu_of(app, other).map(|found| found.loop_point));
+        let text = match menu.loop_point {
+            Some(point) if !mixed => {
+                disccraft_project::format_time(point, &self.session.project.settings)
+            }
+            _ => String::new(),
+        };
         let mut typed = None;
         ui.add_enabled_ui(video, |ui| {
             ui.horizontal(|ui| {
@@ -1379,11 +1672,18 @@ impl DiscCraftApp {
     /// （ビデオか音声のあるメニュー）のときだけ選べる。
     fn loops_row(&mut self, ui: &mut Ui, menu: &disccraft_project::Menu) {
         use disccraft_project::MenuLoops;
-        let motion = matches!(
-            menu.background,
-            disccraft_project::MenuBackground::Video { .. }
-        ) || menu.audio.is_some()
-            || menu.animate_buttons;
+        let motion = self.any_chosen(menu.id.0, |app, other| {
+            menu_of(app, other).is_some_and(|found| {
+                matches!(
+                    found.background,
+                    disccraft_project::MenuBackground::Video { .. }
+                ) || found.audio.is_some()
+                    || found.animate_buttons
+            })
+        });
+        // M6.1272: menus chosen together that loop differently: an empty field (Encore).
+        let mixed =
+            self.differs(|app, other| menu_of(app, other).map(|found| found.effective_loops()));
         let current = menu.effective_loops();
         let label = |loops: MenuLoops| match loops {
             MenuLoops::Once => tl!("None").to_owned(),
@@ -1407,7 +1707,8 @@ impl DiscCraftApp {
                 ];
                 if let Some(choice) = crate::select::Choice::new(tl!("Loop #:"), current)
                     .options(choices.map(|choice| (choice, label(choice))))
-                    .unlisted(label(current))
+                    .unlisted(if mixed { String::new() } else { label(current) })
+                    .mixed(mixed)
                     .width(90.0)
                     .show(ui)
                     .picked
@@ -1415,7 +1716,7 @@ impl DiscCraftApp {
                     chosen = Some(choice);
                 }
                 // Encore と同じく、ほかの回数も打ち込める。
-                if let MenuLoops::Times(times) = current {
+                if let (MenuLoops::Times(times), false) = (current, mixed) {
                     let mut value = times;
                     let response = ui.add(
                         crate::widgets::Number::new(&mut value)
@@ -1429,12 +1730,12 @@ impl DiscCraftApp {
                 }
             });
         });
-        if menu.end_action == Link::NotSet && motion {
+        if menu.end_action == Link::NotSet && motion && self.combined.is_none() {
             ui.weak(tl!(
                 "Without an end action the menu repeats (None: it stops on the last picture)."
             ));
         }
-        if let Some(loops) = chosen.filter(|loops| *loops != current) {
+        if let Some(loops) = chosen.filter(|loops| mixed || *loops != current) {
             let value = match loops {
                 MenuLoops::Once => serde_json::json!("once"),
                 MenuLoops::Forever => serde_json::json!("forever"),
@@ -1449,16 +1750,15 @@ impl DiscCraftApp {
 
     /// The menu sheet's ポップアップ tab (Encore): "Set as Blu-ray Pop-up Menu".
     fn menu_popup_rows(&mut self, ui: &mut Ui, menu: &disccraft_project::Menu) {
-        let mut popup = menu.popup;
+        // M6.1272: menus chosen together that differ in it: the mixed mark (Encore).
+        let mixed = self.differs(|app, other| menu_of(app, other).map(|found| found.popup));
         ui.horizontal(|ui| {
             prop_label(ui, "");
-            if ui
-                .check(&mut popup, tl!("Set as Blu-ray Pop-up Menu"))
-                .changed()
-            {
+            let shown = (!mixed).then_some(menu.popup);
+            if let (_, Some(on)) = sheet_check(ui, shown, tl!("Set as Blu-ray Pop-up Menu")) {
                 let _ = self.run_command(
                     "menu.setPopup",
-                    serde_json::json!({ "menu": menu.id.0, "on": popup }),
+                    serde_json::json!({ "menu": menu.id.0, "on": on }),
                 );
             }
         });
@@ -1482,12 +1782,19 @@ impl DiscCraftApp {
             .map(|(id, timeline)| (*id, timeline.name.clone()))
             .collect();
         let current = menu.popup_background.map(|background| background.timeline);
-        let shown = current
-            .and_then(|id| timelines.iter().find(|(timeline, _)| *timeline == id))
-            .map_or_else(|| tl!("None").to_owned(), |(_, name)| name.clone());
+        // M6.1272: the background is each pop-up's own (Encore greys it in the combined sheet); empty when they differ.
+        let background_mixed =
+            self.differs(|app, other| menu_of(app, other).map(|found| found.popup_background));
+        let shown = if background_mixed || mixed {
+            String::new()
+        } else {
+            current
+                .and_then(|id| timelines.iter().find(|(timeline, _)| *timeline == id))
+                .map_or_else(|| tl!("None").to_owned(), |(_, name)| name.clone())
+        };
         let mut chosen: Option<Option<disccraft_project::TimelineId>> = None;
         let mut typed: Option<String> = None;
-        ui.add_enabled_ui(menu.popup, |ui| {
+        ui.add_enabled_ui(menu.popup && self.combined.is_none(), |ui| {
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("Background Timeline:"));
                 let width = field_width(ui, 0.0);
@@ -1499,6 +1806,7 @@ impl DiscCraftApp {
                             .map(|(timeline, name)| (Some(*timeline), name.clone())),
                     )
                     .unlisted(shown.clone())
+                    .mixed(background_mixed || mixed)
                     .width(width)
                     .show(ui)
                     .picked;
@@ -1506,14 +1814,15 @@ impl DiscCraftApp {
             ui.add_enabled_ui(current.is_some(), |ui| {
                 ui.horizontal(|ui| {
                     prop_label(ui, tl!("Background Frame:"));
-                    let text = menu
-                        .popup_background
-                        .map_or_else(String::new, |background| {
+                    let text = match menu.popup_background {
+                        Some(background) if !background_mixed && !mixed => {
                             disccraft_project::format_time(
                                 background.time,
                                 &self.session.project.settings,
                             )
-                        });
+                        }
+                        _ => String::new(),
+                    };
                     typed = committed_text(
                         ui,
                         &format!("menu_popup_frame_{}", menu.id.0),
@@ -1554,14 +1863,37 @@ impl DiscCraftApp {
     /// デュレーション: 静止メニューは「静止」（ボタンが押されるまで）か秒数。過ぎるとエンドアクションへ。
     /// モーションメニューは動画の長さで、1 回流れたらエンドアクションへ（なければ繰り返す）。
     fn duration_row(&mut self, ui: &mut Ui, menu: &disccraft_project::Menu) {
-        if let disccraft_project::MenuBackground::Video { seconds, .. } = menu.background {
-            text_row(ui, tl!("Duration:"), &tlf!("{n} s (motion)", n = seconds));
+        use disccraft_project::MenuBackground;
+        let motion_length = |found: &disccraft_project::Menu| match found.background {
+            MenuBackground::Video { seconds, .. } => Some(tlf!("{n} s (motion)", n = seconds)),
+            _ => None,
+        };
+        // M6.1272: in the combined sheet, motion menus chosen with still ones read `--` (Encore's field is empty).
+        if self
+            .differs(|app, other| menu_of(app, other).map(|found| motion_length(found).is_some()))
+        {
+            text_row(ui, tl!("Duration:"), crate::combined::DIFFERS);
+            return;
+        }
+        if let Some(length) = motion_length(menu) {
+            let text = self.told(length, |app, other| {
+                menu_of(app, other).and_then(motion_length)
+            });
+            text_row(ui, tl!("Duration:"), &text);
             return;
         }
         let key = egui::Id::unique("menu_duration").with(menu.id.0);
         let mut still = menu.duration_seconds.is_none();
+        // M6.1272: menus chosen together that differ: the mixed mark, an empty number.
+        let still_mixed = self.differs(|app, other| {
+            menu_of(app, other).map(|found| found.duration_seconds.is_none())
+        });
+        let seconds_mixed =
+            self.differs(|app, other| menu_of(app, other).map(|found| found.duration_seconds));
         // Encore: モーションボタンにすると デュレーション は 15 秒になり、無限に保持する は選べなくなる（チェックは残る）。
-        let animated = menu.animate_buttons;
+        let animated = !self.any_chosen(menu.id.0, |app, other| {
+            menu_of(app, other).is_some_and(|found| !found.animate_buttons)
+        });
         // ドラッグ中の値は画面のメモリーに置き、離したときに 1 回だけ確定する（取り消しが 1 回で済むように）。
         let mut seconds = ui
             .ctx()
@@ -1575,18 +1907,20 @@ impl DiscCraftApp {
         let mut chosen = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Duration:"));
-            if ui
-                .add_enabled_ui(!animated, |ui| ui.check(&mut still, tl!("Still")))
+            let shown = (!still_mixed).then_some(still);
+            if let Some(on) = ui
+                .add_enabled_ui(!animated, |ui| sheet_check(ui, shown, tl!("Still")).1)
                 .inner
-                .changed()
             {
+                still = on;
                 chosen = Some((!still).then_some(seconds));
             }
-            if !still || animated {
+            if !still || still_mixed || animated {
                 let response = ui.add(
                     crate::widgets::Number::new(&mut seconds)
                         .range(1..=disccraft_project::MAX_MENU_SECONDS)
-                        .suffix(tl!(" s")),
+                        .suffix(tl!(" s"))
+                        .blank(seconds_mixed),
                 );
                 if response.dragged() {
                     ui.ctx().data_mut(|data| data.insert_temp(key, seconds));
@@ -1597,12 +1931,19 @@ impl DiscCraftApp {
             }
         });
         // A menu with audio plays again when the time is up (the Loop # row says so).
-        if !still && !animated && menu.audio.is_none() && menu.end_action == Link::NotSet {
+        if !still
+            && !animated
+            && menu.audio.is_none()
+            && menu.end_action == Link::NotSet
+            && self.combined.is_none()
+        {
             ui.weak(tl!(
                 "Set an end action to leave the menu when the time is up."
             ));
         }
-        if let Some(value) = chosen.filter(|value| *value != menu.duration_seconds) {
+        if let Some(value) =
+            chosen.filter(|value| still_mixed || seconds_mixed || *value != menu.duration_seconds)
+        {
             self.set_menu_duration(menu.id, value);
         }
     }
@@ -1821,14 +2162,19 @@ impl DiscCraftApp {
         }
 
         match &menu.background {
-            MenuBackground::Image { asset } => {
+            MenuBackground::Image { asset, bottom, .. } => {
+                // (The picture there already stays as it is: a PSD without its bottom layer too, M6.1278.) M6.1293: a
+                // picture in the place of a PSD's bottom layer shows as the menu's picture.
+                let shown = bottom.unwrap_or(*asset);
                 if let Some(chosen) = asset_choice(
                     ui,
                     "menu_background_image",
                     tl!("Image:"),
                     &images,
-                    Some(*asset),
-                ) {
+                    Some(shown),
+                )
+                .filter(|chosen| *chosen != shown)
+                {
                     self.set_background_image(menu.id, chosen);
                 }
             }
@@ -1866,10 +2212,15 @@ impl DiscCraftApp {
     /// オーディオ: メニューといっしょに流す音声（なし / 音声のアセット）。静止メニューは音声の長さで繰り返す。
     fn menu_audio_row(&mut self, ui: &mut Ui, menu: &disccraft_project::Menu) {
         let sounds = self.assets_of(disccraft_project::AssetKind::Audio);
-        let current = menu
-            .audio
-            .and_then(|asset| sounds.iter().find(|(id, _)| *id == asset))
-            .map_or_else(|| tl!("None").to_owned(), |(_, name)| name.clone());
+        // M6.1272: menus chosen together with different audio: an empty field (Encore).
+        let mixed = self.differs(|app, other| menu_of(app, other).map(|found| found.audio));
+        let current = if mixed {
+            String::new()
+        } else {
+            menu.audio
+                .and_then(|asset| sounds.iter().find(|(id, _)| *id == asset))
+                .map_or_else(|| tl!("None").to_owned(), |(_, name)| name.clone())
+        };
         let mut chosen: Option<Option<AssetId>> = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Audio:"));
@@ -1883,6 +2234,7 @@ impl DiscCraftApp {
                         .map(|(asset, name)| (Some(*asset), name.clone())),
                 )
                 .unlisted(current.clone())
+                .mixed(mixed)
                 .width(width)
                 .show(ui);
             chosen = shown.picked;
@@ -1893,7 +2245,7 @@ impl DiscCraftApp {
                 field.rect,
             );
         });
-        if let Some(audio) = chosen.filter(|audio| *audio != menu.audio) {
+        if let Some(audio) = chosen.filter(|audio| mixed || *audio != menu.audio) {
             self.run_command(
                 "menu.setAudio",
                 serde_json::json!({ "menu": menu.id.0, "asset": audio.map(|asset| asset.0) }),
@@ -2240,9 +2592,17 @@ impl DiscCraftApp {
             self.set_slideshow_end_action(id, &link);
         }
         self.slideshow_link_rows(ui, id, &slideshow, &targets);
-        if let Some(level) =
-            self.title_parental_level_row(ui, "slideshow_parental_level", slideshow.parental_level)
-        {
+        let level_mixed = self.differs(|app, other| {
+            app.session
+                .project
+                .slideshow(other)
+                .map(|found| found.parental_level)
+        });
+        if let Some(level) = self.title_parental_level_row(
+            ui,
+            "slideshow_parental_level",
+            (slideshow.parental_level, level_mixed),
+        ) {
             let _ = self.run_command(
                 "slideshow.setParentalLevel",
                 serde_json::json!({ "slideshow": id, "level": level }),
@@ -2273,15 +2633,71 @@ impl DiscCraftApp {
                 self.transition_duration_row(ui, id, "sheet");
             });
         });
+        self.show_transition_option_rows(ui, id, &slideshow);
+        ui.divider();
+        // M6.1272: Encore の「オーディオ」タブ: the audio list, the pick whip and list that add to it, and its check
+        // boxes (the slideshow viewer's rows).
+        ui.label(tl!("Audio"));
+        self.slideshow_audio_rows(ui, id, "sheet");
         ui.divider();
 
-        let ticks = self.slideshow_ticks(id);
-        text_row(ui, tl!("Slides:"), &slideshow.slides.len().to_string());
-        text_row(
+        let rows: [(&str, ItemFact); 2] = [
+            (tl!("Slides:"), |app, other| {
+                let found = app.session.project.slideshow(other)?;
+                Some(found.slides.len().to_string())
+            }),
+            (tl!("Total duration:"), |app, other| {
+                app.session.project.slideshow(other)?;
+                let ticks = app.slideshow_ticks(other);
+                Some(app.duration_text(ticks_to_seconds(ticks)))
+            }),
+        ];
+        for (label, fact) in rows {
+            if let Some(mine) = fact(self, id) {
+                let shown = self.told(mine, fact);
+                text_row(ui, label, &shown);
+            }
+        }
+    }
+
+    /// M6.1286: the options of the slideshow's transition (those its kind takes; none for slideshows chosen together
+    /// whose transitions differ).
+    fn show_transition_option_rows(
+        &mut self,
+        ui: &mut Ui,
+        id: u64,
+        slideshow: &disccraft_project::Slideshow,
+    ) {
+        let kind_mixed = self.differs(|app, other| {
+            app.session
+                .project
+                .slideshow(other)
+                .map(|found| found.transition)
+        });
+        if kind_mixed {
+            return;
+        }
+        let mixed = crate::transition_options::Mixed::of(|key| {
+            self.differs(|app, other| {
+                app.session
+                    .project
+                    .slideshow(other)
+                    .map(|found| key(&found.transition_options))
+            })
+        });
+        let changed = crate::transition_options::rows(
             ui,
-            tl!("Total duration:"),
-            &self.duration_text(ticks_to_seconds(ticks)),
+            &format!("slideshow {id}"),
+            slideshow.transition,
+            slideshow.transition_options,
+            mixed,
         );
+        if let Some((name, value)) = changed {
+            let mut params = serde_json::Map::new();
+            let _ = params.insert("slideshow".to_owned(), json!(id));
+            let _ = params.insert(name.to_owned(), value);
+            let _ = self.run_command("slideshow.setTransition", serde_json::Value::Object(params));
+        }
     }
 
     /// The slideshow's override and remote menu, and the operations it prohibits (M6.873; as a timeline's).
@@ -2294,8 +2710,14 @@ impl DiscCraftApp {
     ) {
         let current = slideshow.override_link.clone().unwrap_or(Link::NotSet);
         let mut chosen = None;
+        let can_override = self.any_chosen(id, |app, other| {
+            app.session
+                .project
+                .slideshow(other)
+                .is_some_and(|found| found.end_action.plays_title())
+        });
         let _ = ui
-            .add_enabled_ui(slideshow.end_action.plays_title(), |ui| {
+            .add_enabled_ui(can_override, |ui| {
                 let port = Port::SlideshowOverride(id);
                 chosen = self.link_row(ui, tl!("Override:"), port, &current, targets);
             })
@@ -2331,7 +2753,9 @@ impl DiscCraftApp {
         );
     }
 
-    /// スライドのトランジションの行: 種類（スライドショーの設定と一致 / 各種類）と、独自のときの長さ。
+    /// スライドのトランジション（そのスライドから次への切り替わり。M6.1283）の行: 種類（スライドショーの設定と一致 /
+    /// 各種類）と、独自のときの長さ。M6.1276: for slides chosen together, an empty field where they differ (Encore's).
+    /// M6.1286: and the options of its own transition.
     fn slide_transition_rows(
         &mut self,
         ui: &mut Ui,
@@ -2341,11 +2765,15 @@ impl DiscCraftApp {
         slide: &disccraft_project::Slide,
     ) {
         use disccraft_project::TransitionKind;
-        let own = slide.transition;
+        let own = slide.transition_out;
+        let kind_mixed = self.slides_differ(id, |_, other| {
+            other.transition_out.map(|transition| transition.kind)
+        });
         let mut chosen: Option<Option<TransitionKind>> = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Transition:"));
             let current_text = match own {
+                _ if kind_mixed => "",
                 Some(transition) => crate::slideshow_view::transition_label(transition.kind),
                 None => tl!("Match slideshow setting"),
             };
@@ -2359,18 +2787,20 @@ impl DiscCraftApp {
                     .map(|kind| (Some(kind), crate::slideshow_view::transition_label(kind))),
             )
             .unlisted(current_text)
+            .mixed(kind_mixed)
             .width(field_width(ui, 0.0).min(200.0))
             .show(ui)
             .picked;
         });
+        let current = own.map(|transition| transition.kind);
         match chosen {
-            Some(None) if own.is_some() => {
+            Some(None) if own.is_some() || kind_mixed => {
                 let _ = self.run_command(
                     "slideshow.setSlideTransition",
                     json!({"slideshow": id, "slide": index, "kind": serde_json::Value::Null}),
                 );
             }
-            Some(Some(kind)) if own.map(|transition| transition.kind) != Some(kind) => {
+            Some(Some(kind)) if current != Some(kind) || kind_mixed => {
                 let _ = self.run_command(
                     "slideshow.setSlideTransition",
                     json!({"slideshow": id, "slide": index, "kind": kind.as_str()}),
@@ -2379,16 +2809,22 @@ impl DiscCraftApp {
             _ => {}
         }
         // 長さ: 独自のトランジションのときだけ変えられる（一致のときはスライドショーの長さを薄く）。
-        let duration = format_time(
-            own.map_or(slideshow.transition_duration, |transition| {
-                transition.duration
-            }),
-            &self.session.project.settings,
-        );
+        let length_of = |other: &disccraft_project::Slide| {
+            other
+                .transition_out
+                .map_or(slideshow.transition_duration, |transition| {
+                    transition.duration
+                })
+        };
+        let duration = if self.slides_differ(id, |_, other| length_of(other)) {
+            String::new()
+        } else {
+            format_time(length_of(slide), &self.session.project.settings)
+        };
         let mut typed = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Transition duration:"));
-            ui.add_enabled_ui(own.is_some(), |ui| {
+            ui.add_enabled_ui(own.is_some() && !kind_mixed, |ui| {
                 ui.set_max_width(FIELD_WIDTH + 8.0);
                 typed = committed_text(
                     ui,
@@ -2405,6 +2841,31 @@ impl DiscCraftApp {
                 json!({"slideshow": id, "slide": index, "kind": transition.kind.as_str(), "timecode": text.trim()}),
             );
         }
+        // M6.1286: the options of its own transition (Encore keeps them while it matches the show's, which plays the
+        // show's).
+        if let Some(transition) = own.filter(|_| !kind_mixed) {
+            let mixed = crate::transition_options::Mixed::of(|key| {
+                self.slides_differ(id, |_, other| key(&other.transition_options))
+            });
+            let changed = crate::transition_options::rows(
+                ui,
+                &format!("slide {id} {index}"),
+                transition.kind,
+                slide.transition_options,
+                mixed,
+            );
+            if let Some((name, value)) = changed {
+                let mut params = serde_json::Map::new();
+                let _ = params.insert("slideshow".to_owned(), json!(id));
+                let _ = params.insert("slide".to_owned(), json!(index));
+                let _ = params.insert("kind".to_owned(), json!(transition.kind.as_str()));
+                let _ = params.insert(name.to_owned(), value);
+                let _ = self.run_command(
+                    "slideshow.setSlideTransition",
+                    serde_json::Value::Object(params),
+                );
+            }
+        }
     }
 
     /// スライドショービューアで選んだ、`id` のスライドショーのスライドの番号。
@@ -2414,8 +2875,25 @@ impl DiscCraftApp {
         (show == id && index < count).then_some(index)
     }
 
+    /// M6.1276: whether the slides of show `id` chosen together (the combined sheet of [`Self::combined_slides`])
+    /// differ in what `value` gives; never for one slide.
+    fn slides_differ<T: PartialEq>(
+        &self,
+        id: u64,
+        value: impl Fn(&Self, &disccraft_project::Slide) -> T,
+    ) -> bool {
+        self.differs(|app, other| {
+            let slide = usize::try_from(other)
+                .ok()
+                .and_then(|index| app.session.project.slideshow(id)?.slides.get(index));
+            slide.map(|slide| value(app, slide))
+        })
+    }
+
     /// スライド（Encore の「基本」のうち DiscCraft にあるもの: 名前、場所、形式、デュレーション、スライドショーの
-    /// 設定と一致、インポイント、アウトポイント）。
+    /// 設定と一致、インポイント、アウトポイント）。M6.1276: also for slides chosen together (Encore's, docs/encore-behavior.md
+    /// 9.7): a field they differ in is empty (a drop-down too), a check box shows the mixed mark, and what is set goes to
+    /// every chosen slide in one step; the location and the in and out points are empty.
     fn slide_sheet(&mut self, ui: &mut Ui, id: u64, index: usize) {
         sheet_title(ui, tl!("Slide"));
         let Some(slideshow) = self.session.project.slideshow(id).cloned() else {
@@ -2424,9 +2902,14 @@ impl DiscCraftApp {
         let Some(slide) = slideshow.slides.get(index).cloned() else {
             return;
         };
+        let combined = self.combined.is_some();
         let settings = self.session.project.settings.clone();
         let asset = self.session.project.assets.get(&slide.asset).cloned();
-        let name = self.session.project.slide_name(&slide);
+        let name = if self.slides_differ(id, |app, other| app.session.project.slide_name(other)) {
+            String::new()
+        } else {
+            self.session.project.slide_name(&slide)
+        };
         let mut changed_name = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Name:"));
@@ -2438,13 +2921,18 @@ impl DiscCraftApp {
                 json!({"slideshow": id, "slide": index, "name": name}),
             );
         }
+        let description = if self.slides_differ(id, |_, other| other.description.clone()) {
+            String::new()
+        } else {
+            slide.description.clone()
+        };
         let mut changed_description = None;
         ui.horizontal_top(|ui| {
             prop_label(ui, tl!("Description:"));
             changed_description = committed_text(
                 ui,
                 &format!("slide_description_{id}_{index}"),
-                &slide.description,
+                &description,
                 true,
             )
             .1;
@@ -2457,17 +2945,31 @@ impl DiscCraftApp {
         }
         ui.divider();
         if let Some(asset) = &asset {
-            text_row(ui, tl!("Location:"), &asset.path);
-            text_row(
-                ui,
-                tl!("Format:"),
-                crate::project_panel::asset_kind_label(asset.kind),
-            );
+            // Encore's Location is empty for slides chosen together.
+            let location = if combined { "" } else { asset.path.as_str() };
+            text_row(ui, tl!("Location:"), location);
+            let kind_of = |app: &Self, other: &disccraft_project::Slide| {
+                app.session
+                    .project
+                    .assets
+                    .get(&other.asset)
+                    .map(|found| found.kind)
+            };
+            let format = if self.slides_differ(id, kind_of) {
+                ""
+            } else {
+                crate::project_panel::asset_kind_label(asset.kind)
+            };
+            text_row(ui, tl!("Format:"), format);
             ui.divider();
         }
 
         // デュレーション（タイムコードで入力）と、スライドショーの設定と一致のチェック。
-        let duration = format_time(slide.duration, &settings);
+        let duration = if self.slides_differ(id, |_, other| other.duration) {
+            String::new()
+        } else {
+            format_time(slide.duration, &settings)
+        };
         let mut typed = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Duration:"));
@@ -2485,13 +2987,16 @@ impl DiscCraftApp {
                 json!({"slideshow": id, "slide": index, "timecode": text.trim()}),
             );
         }
-        let matches = slide.duration == slideshow.slide_duration;
-        let mut wanted = matches;
+        let matching =
+            |other: &disccraft_project::Slide| other.duration == slideshow.slide_duration;
+        let matches = matching(&slide);
+        let shown = (!self.slides_differ(id, |_, other| matching(other))).then_some(matches);
+        let mut wanted = None;
         ui.horizontal(|ui| {
             prop_label(ui, "");
-            let _ = ui.check(&mut wanted, tl!("Match slideshow setting"));
+            wanted = sheet_check(ui, shown, tl!("Match slideshow setting")).1;
         });
-        if wanted && !matches {
+        if wanted == Some(true) && (!matches || shown.is_none()) {
             let _ = self.run_command(
                 "slideshow.setSlideDuration",
                 json!({"slideshow": id, "slide": index, "time": slideshow.slide_duration.0}),
@@ -2499,6 +3004,7 @@ impl DiscCraftApp {
         }
         ui.divider();
         // スケール（Encore と同じ 3 択）。
+        let scale_mixed = self.slides_differ(id, |_, other| other.scale);
         let mut chosen_scale = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Scale:"));
@@ -2507,11 +3013,12 @@ impl DiscCraftApp {
                     disccraft_project::SlideScale::ALL
                         .map(|scale| (scale, slide_scale_label(scale))),
                 )
+                .mixed(scale_mixed)
                 .width(field_width(ui, 0.0).min(200.0))
                 .show(ui)
                 .picked;
         });
-        if let Some(scale) = chosen_scale.filter(|scale| *scale != slide.scale) {
+        if let Some(scale) = chosen_scale.filter(|scale| *scale != slide.scale || scale_mixed) {
             let _ = self.run_command(
                 "slideshow.setSlideScale",
                 json!({"slideshow": id, "slide": index, "scale": scale.as_str()}),
@@ -2520,85 +3027,117 @@ impl DiscCraftApp {
         ui.divider();
         // 手動で進める（Encore: このスライドは、観る人が次へ進めるまで出したまま）。スライドショー全体が手動なら
         // どのスライドも止まるので、チェックは入ったまま変えられない。
-        let whole_show = self
-            .session
-            .project
-            .slideshow(id)
-            .is_some_and(|slideshow| slideshow.manual_advance);
-        let mut manual = whole_show || slide.manual_advance;
+        let whole_show = slideshow.manual_advance;
+        let manual = if whole_show {
+            Some(true)
+        } else {
+            (!self.slides_differ(id, |_, other| other.manual_advance))
+                .then_some(slide.manual_advance)
+        };
+        let mut picked_manual = None;
         ui.horizontal(|ui| {
             prop_label(ui, "");
             let _ = ui
                 .add_enabled_ui(!whole_show, |ui| {
-                    ui.check(&mut manual, tl!("Manual advance"))
+                    let (response, picked) = sheet_check(ui, manual, tl!("Manual advance"));
+                    picked_manual = picked;
+                    response
                 })
                 .inner
                 .tip(tl!(
                     "This slide holds until the viewer presses Next or Enter"
                 ));
         });
-        if !whole_show && manual != slide.manual_advance {
+        if let (false, Some(wanted)) = (whole_show, picked_manual) {
             let _ = self.run_command(
                 "slideshow.setManualAdvance",
-                json!({"slideshow": id, "slide": index, "manual": manual}),
+                json!({"slideshow": id, "slide": index, "manual": wanted}),
             );
         }
         // 字幕を作成（Encore: スライドの名前や説明を、そのスライドの間だけ字幕として出す）。
-        let mut subtitle = slide.subtitle;
+        let subtitle_shown =
+            (!self.slides_differ(id, |_, other| other.subtitle)).then_some(slide.subtitle);
+        let mut picked_subtitle = None;
         ui.horizontal(|ui| {
             prop_label(ui, "");
-            let _ = ui
-                .check(&mut subtitle, tl!("Create Subtitle"))
-                .tip(tl!("Create a subtitle that matches the slide"));
+            let (response, picked) = sheet_check(ui, subtitle_shown, tl!("Create Subtitle"));
+            let _ = response.tip(tl!("Create a subtitle that matches the slide"));
+            picked_subtitle = picked;
         });
-        if subtitle != slide.subtitle {
+        if let Some(subtitle) = picked_subtitle {
             let _ = self.run_command(
                 "slideshow.setSlideSubtitle",
                 json!({"slideshow": id, "slide": index, "on": subtitle}),
             );
         }
-        // 次を含む: 名前 / 説明（「字幕を作成」がオンのときだけ選べる）。
-        let mut with_name = !slide.subtitle_without_name;
-        let mut with_description = slide.subtitle_description;
+        // 次を含む: 名前 / 説明（「字幕を作成」がオンのときだけ選べる）。M6.1276: each sets only its own.
+        let subtitled = self.any_chosen(index as u64, |app, other| {
+            app.session
+                .project
+                .slideshow(id)
+                .and_then(|show| show.slides.get(usize::try_from(other).ok()?))
+                .is_some_and(|other| other.subtitle)
+        });
+        let with_name = (!self.slides_differ(id, |_, other| other.subtitle_without_name))
+            .then_some(!slide.subtitle_without_name);
+        let with_description = (!self.slides_differ(id, |_, other| other.subtitle_description))
+            .then_some(slide.subtitle_description);
+        let mut picked_name = None;
+        let mut picked_description = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Include:"));
-            ui.add_enabled_ui(slide.subtitle, |ui| {
-                let _ = ui.check(&mut with_name, tl!("Name"));
-                let _ = ui.check(&mut with_description, tl!("Description"));
+            ui.add_enabled_ui(subtitled, |ui| {
+                picked_name = sheet_check(ui, with_name, tl!("Name")).1;
+                picked_description = sheet_check(ui, with_description, tl!("Description")).1;
             });
         });
-        if with_name == slide.subtitle_without_name
-            || with_description != slide.subtitle_description
-        {
+        if let Some(name) = picked_name {
             let _ = self.run_command(
                 "slideshow.setSlideSubtitle",
-                json!({"slideshow": id, "slide": index, "name": with_name, "description": with_description}),
+                json!({"slideshow": id, "slide": index, "name": name}),
+            );
+        }
+        if let Some(description) = picked_description {
+            let _ = self.run_command(
+                "slideshow.setSlideSubtitle",
+                json!({"slideshow": id, "slide": index, "description": description}),
             );
         }
         // ハイライト（Encore: 字幕のカラーグループ）。
+        let group_mixed = self.slides_differ(id, |_, other| other.subtitle_group);
         let mut chosen_group = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Highlight:"));
             let group_name = |group: u8| tlf!("Group {n}", n = group.saturating_add(1));
             let width = field_width(ui, 0.0);
+            let shown = if group_mixed {
+                String::new()
+            } else {
+                group_name(slide.subtitle_group)
+            };
             chosen_group = crate::select::Choice::new(tl!("Highlight:"), slide.subtitle_group)
                 .options(
                     (0..disccraft_project::SubtitleColorSet::GROUPS)
                         .map(|group| (group, group_name(group))),
                 )
-                .unlisted(group_name(slide.subtitle_group))
-                .enabled(slide.subtitle)
+                .unlisted(shown)
+                .mixed(group_mixed)
+                .enabled(subtitled)
                 .width(width)
                 .show(ui)
                 .picked;
         });
-        if let Some(group) = chosen_group.filter(|group| *group != slide.subtitle_group) {
+        if let Some(group) =
+            chosen_group.filter(|group| *group != slide.subtitle_group || group_mixed)
+        {
             let _ = self.run_command(
                 "slideshow.setSlideSubtitle",
                 json!({"slideshow": id, "slide": index, "group": group.saturating_add(1)}),
             );
         }
         // ストロークと整列（Encore: 字幕の縁取りと、上からの位置。100 % が下）。
+        let stroke_mixed = self.slides_differ(id, |_, other| other.subtitle_stroke);
+        let align_mixed = self.slides_differ(id, |_, other| other.subtitle_align);
         let mut chosen_stroke = None;
         let mut align = slide.subtitle_align;
         ui.horizontal(|ui| {
@@ -2609,7 +3148,8 @@ impl DiscCraftApp {
                     disccraft_project::SlideStroke::ALL
                         .map(|stroke| (stroke, slide_stroke_label(stroke))),
                 )
-                .enabled(slide.subtitle)
+                .mixed(stroke_mixed)
+                .enabled(subtitled)
                 .width(width)
                 .show(ui)
                 .picked;
@@ -2617,11 +3157,12 @@ impl DiscCraftApp {
         let mut align_done = false;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Vertical Alignment:"));
-            ui.add_enabled_ui(slide.subtitle, |ui| {
+            ui.add_enabled_ui(subtitled, |ui| {
                 let response = ui.add(
                     crate::widgets::Number::new(&mut align)
                         .range(0..=100)
-                        .suffix(" %"),
+                        .suffix(" %")
+                        .blank(align_mixed),
                 );
                 align_done = response.drag_stopped() || response.lost_focus();
                 // The value while it is being dragged or typed.
@@ -2634,96 +3175,113 @@ impl DiscCraftApp {
                 }
             });
         });
-        if let Some(stroke) = chosen_stroke.filter(|stroke| *stroke != slide.subtitle_stroke) {
+        if let Some(stroke) =
+            chosen_stroke.filter(|stroke| *stroke != slide.subtitle_stroke || stroke_mixed)
+        {
             let _ = self.run_command(
                 "slideshow.setSlideSubtitle",
                 json!({"slideshow": id, "slide": index, "stroke": stroke.as_str()}),
             );
         }
-        if align_done && align != slide.subtitle_align {
+        if align_done && (align != slide.subtitle_align || align_mixed) {
             let _ = self.run_command(
                 "slideshow.setSlideSubtitle",
                 json!({"slideshow": id, "slide": index, "align": align}),
             );
         }
         ui.divider();
-        // トランジション（Encore のスライドの「トランジション」タブ）: スライドショーの設定か、このスライドだけの
-        // もの。1 枚目には切り替わりがない。
-        if index > 0 {
+        // トランジション（Encore のスライドの「トランジション」タブ）: このスライドから次への切り替わりの、スライドショー
+        // の設定か、このスライドだけのもの。M6.1283: 最後のスライドには切り替わりがない（Encore と同じく、値は残して
+        // 薄く出す）。
+        let last = index.saturating_add(1) >= slideshow.slides.len();
+        let _ = ui.add_enabled_ui(!last, |ui| {
             self.slide_transition_rows(ui, id, index, &slideshow, &slide);
-            ui.divider();
-        }
-        // エフェクト（Encore のスライドの「エフェクト」タブ）: パンとズーム / パン / ズーム。
-        let mut effect_on = slide.effect.is_some();
-        let effect = slide.effect.unwrap_or_default();
-        let (mut pan, mut zoom) = (effect.pan, effect.zoom);
+        });
+        ui.divider();
+        // エフェクト（Encore のスライドの「エフェクト」タブ）: パンとズーム / パン / ズーム。M6.1276: for slides chosen
+        // together, the pan and the zoom can be set when all of them have it on (Encore greys them otherwise), and each
+        // sets only its own.
+        let effect_mixed = self.slides_differ(id, |_, other| other.effect.is_some());
+        let effect_shown = (!effect_mixed).then_some(slide.effect.is_some());
+        // M6.1280: while it is off, the values it keeps, greyed (as Encore's).
+        let effect = slide.pan_zoom();
+        let pan_mixed = self.slides_differ(id, |_, other| other.pan_zoom().pan);
+        let zoom_mixed = self.slides_differ(id, |_, other| other.pan_zoom().zoom);
+        let can_set = effect_shown == Some(true);
+        let mut picked_effect = None;
         ui.horizontal(|ui| {
             prop_label(ui, "");
-            let _ = ui
-                .check(&mut effect_on, tl!("Pan & Zoom"))
-                .tip(tl!("The picture moves slowly while the slide is up"));
+            let (response, picked) = sheet_check(ui, effect_shown, tl!("Pan & Zoom"));
+            let _ = response.tip(tl!("The picture moves slowly while the slide is up"));
+            picked_effect = picked;
         });
+        let mut picked_pan = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Pan:"));
             let width = field_width(ui, 0.0);
-            if let Some(choice) = crate::select::Choice::new(tl!("Pan:"), pan)
+            picked_pan = crate::select::Choice::new(tl!("Pan:"), effect.pan)
                 .options(
                     disccraft_project::SlidePan::ALL
                         .map(|choice| (choice, slide_pan_label(choice))),
                 )
-                .enabled(slide.effect.is_some())
+                .mixed(pan_mixed)
+                .enabled(can_set)
                 .width(width)
                 .show(ui)
-                .picked
-            {
-                pan = choice;
-            }
+                .picked;
         });
+        let mut picked_zoom = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Zoom:"));
             let width = field_width(ui, 0.0);
-            if let Some(choice) = crate::select::Choice::new(tl!("Zoom:"), zoom)
+            picked_zoom = crate::select::Choice::new(tl!("Zoom:"), effect.zoom)
                 .options(
                     disccraft_project::SlideZoom::ALL
                         .map(|choice| (choice, slide_zoom_label(choice))),
                 )
-                .enabled(slide.effect.is_some())
+                .mixed(zoom_mixed)
+                .enabled(can_set)
                 .width(width)
                 .show(ui)
-                .picked
-            {
-                zoom = choice;
-            }
+                .picked;
         });
-        if effect_on != slide.effect.is_some() {
+        if let Some(on) = picked_effect {
             let _ = self.run_command(
                 "slideshow.setSlideEffect",
-                json!({"slideshow": id, "slide": index, "on": effect_on}),
+                json!({"slideshow": id, "slide": index, "on": on}),
             );
-        } else if slide.effect.is_some() && (pan != effect.pan || zoom != effect.zoom) {
-            let _ = self.run_command(
-                "slideshow.setSlideEffect",
-                json!({"slideshow": id, "slide": index, "pan": pan.as_str(), "zoom": zoom.as_str()}),
-            );
+        } else if can_set {
+            if let Some(pan) = picked_pan.filter(|pan| *pan != effect.pan || pan_mixed) {
+                let _ = self.run_command(
+                    "slideshow.setSlideEffect",
+                    json!({"slideshow": id, "slide": index, "pan": pan.as_str()}),
+                );
+            }
+            if let Some(zoom) = picked_zoom.filter(|zoom| *zoom != effect.zoom || zoom_mixed) {
+                let _ = self.run_command(
+                    "slideshow.setSlideEffect",
+                    json!({"slideshow": id, "slide": index, "zoom": zoom.as_str()}),
+                );
+            }
         }
         ui.divider();
-        // M6.874: as the disc plays it (a show fitted to its audio).
+        // M6.874: as the disc plays it (a show fitted to its audio). M6.1276: empty for slides chosen together, as
+        // Encore's.
         let lengths = self.slide_ticks(id);
         let in_point = lengths
             .iter()
             .take(index)
             .fold(0_i64, |sum, length| sum.saturating_add(*length));
         let out_point = in_point.saturating_add(lengths.get(index).copied().unwrap_or(0));
-        text_row(
-            ui,
-            tl!("In point:"),
-            &format_time(disccraft_project::Tick(in_point), &settings),
-        );
-        text_row(
-            ui,
-            tl!("Out point:"),
-            &format_time(disccraft_project::Tick(out_point), &settings),
-        );
+        let point = |ticks: i64| {
+            if combined {
+                String::new()
+            } else {
+                format_time(disccraft_project::Tick(ticks), &settings)
+            }
+        };
+        text_row(ui, tl!("In point:"), &point(in_point));
+        text_row(ui, tl!("Out point:"), &point(out_point));
     }
 
     /// 再生リスト（Encore のシート: 名前 / タイムライン の一覧（ピックウィップ、▶ の リンクの指定、上へ / 下へ、
@@ -2736,14 +3294,31 @@ impl DiscCraftApp {
         let Some(playlist) = self.session.project.playlist(id).cloned() else {
             return;
         };
-        self.playlist_items_rows(ui, id, &playlist);
+        // M6.1270: playlists chosen together whose lists differ: an empty list (Encore), to which a title is added at
+        // the end of each.
+        let items_of = |app: &Self, other: u64| {
+            let found = app.session.project.playlist(other)?;
+            Some((found.items.clone(), found.item_streams.clone()))
+        };
+        let mut shown = playlist.clone();
+        if self.differs(items_of) {
+            shown.items.clear();
+            shown.item_streams.clear();
+        }
+        self.playlist_items_rows(ui, id, &shown);
         ui.divider();
 
         let targets = link_targets(&self.session.project, false);
         let port = Port::EndAction(NodeId::Playlist(id));
         let mut chosen = None;
+        let has_items = self.any_chosen(id, |app, other| {
+            app.session
+                .project
+                .playlist(other)
+                .is_some_and(|found| !found.items.is_empty())
+        });
         let _ = ui
-            .add_enabled_ui(!playlist.items.is_empty(), |ui| {
+            .add_enabled_ui(has_items, |ui| {
                 chosen =
                     self.link_row(ui, tl!("End Action:"), port, &playlist.end_action, &targets);
             })
@@ -2791,10 +3366,10 @@ impl DiscCraftApp {
                             ui.weak(tl!("Drag timelines, slideshows or chapter playlists here, or use ▶."));
                         }
                         for (index, item) in playlist.items.iter().enumerate() {
-                            let name = item
-                                .name_in(&self.session.project)
-                                .unwrap_or_else(|| tl!("(missing)").to_string());
-                            let text = format!("{} {}", index.saturating_add(1), name);
+                            let name = playlist_item_label(&self.session.project, *item);
+                            // M6.1262: with the audio and subtitle the item selects ("; A2, S3").
+                            let streams = streams_suffix(playlist.item_streams_of(index));
+                            let text = format!("{} {name}{streams}", index.saturating_add(1));
                             let response = ui.list_row(pick == Some(index), text);
                             if response.clicked() {
                                 picked = Some(index);
@@ -2843,10 +3418,22 @@ impl DiscCraftApp {
         let name = tl!("Add an item or remove the selected one");
         crate::widgets::symbol_menu(ui, "▶", name, |ui| {
             crate::widgets::submenu(ui, tl!("Specify Link"), |ui| {
-                for (name, item) in playlist_candidates(&self.session.project) {
-                    if ui.menu_item(name).clicked() {
-                        act = Some(PlaylistAct::Add(item));
+                // M6.1274: a timeline opens onto its chapters and a chapter playlist onto its entries, as a link
+                // field's ▶ does: an item can play from one, as in Encore.
+                for (name, items) in playlist_candidates(&self.session.project) {
+                    if let [(_, item)] = items.as_slice() {
+                        if ui.menu_item(name).clicked() {
+                            act = Some(PlaylistAct::Add(*item));
+                        }
+                        continue;
                     }
+                    let _ = sub_menu(ui, name, false, |ui| {
+                        for (text, item) in &items {
+                            if ui.menu_item(text.as_str()).clicked() {
+                                act = Some(PlaylistAct::Add(*item));
+                            }
+                        }
+                    });
                 }
             });
             if ui
@@ -2854,6 +3441,12 @@ impl DiscCraftApp {
                 .clicked()
             {
                 act = Some(PlaylistAct::Remove);
+            }
+            ui.divider();
+            // M6.1262: Encore's Specify Link… of a playlist adds an item in the dialog, with the audio and subtitle it
+            // selects before it plays.
+            if ui.menu_item(tl!("Specify Link…")).clicked() {
+                self.open_link_dialog_for(Port::PlaylistItems(id), &Link::NotSet);
             }
         });
         let up = pick.filter(|index| *index > 0);
@@ -2904,17 +3497,28 @@ impl DiscCraftApp {
         {
             self.set_chapter_playlist_end_action(id, &link);
         }
+        let level_mixed = self.differs(|app, other| {
+            app.session
+                .project
+                .chapter_playlist(other)
+                .map(|found| found.parental_level)
+        });
         if let Some(level) = self.title_parental_level_row(
             ui,
             "chapter_playlist_parental_level",
-            playlist.parental_level,
+            (playlist.parental_level, level_mixed),
         ) {
             let _ = self.run_command(
                 "chapterplaylist.setParentalLevel",
                 serde_json::json!({ "chapterPlaylist": id, "level": level }),
             );
         }
-        let can_override = playlist.end_action.plays_title();
+        let can_override = self.any_chosen(id, |app, other| {
+            app.session
+                .project
+                .chapter_playlist(other)
+                .is_some_and(|found| found.end_action.plays_title())
+        });
         let current = playlist.override_link.clone().unwrap_or(Link::NotSet);
         let mut chosen = None;
         let _ = ui
@@ -2950,39 +3554,47 @@ impl DiscCraftApp {
         );
         ui.divider();
 
-        let master = self.session.project.timeline(playlist.timeline).cloned();
-        let seconds = self.chapter_playlist_seconds(id);
-        let aspect = master.as_ref().map_or("--", |timeline| {
-            if timeline.wide(&self.session.project.settings) {
-                "16:9"
-            } else {
-                "4:3"
+        // Each row as the chapter playlist `other` has it (none: it has no such row); M6.1270: -- in a combined sheet
+        // when they differ.
+        let rows: [(&str, ItemFact); 6] = [
+            (tl!("Aspect ratio:"), |app, other| {
+                app.session.project.chapter_playlist(other)?;
+                Some(
+                    match master_of(app, other) {
+                        Some(timeline) if timeline.wide(&app.session.project.settings) => "16:9",
+                        Some(_) => "4:3",
+                        None => "--",
+                    }
+                    .to_owned(),
+                )
+            }),
+            (tl!("Master timeline:"), |app, other| {
+                app.session.project.chapter_playlist(other)?;
+                Some(master_of(app, other).map_or_else(
+                    || tl!("(missing)").to_owned(),
+                    |timeline| timeline.name.clone(),
+                ))
+            }),
+            (tl!("Entries:"), |app, other| {
+                let found = app.session.project.chapter_playlist(other)?;
+                Some(found.chapters.len().to_string())
+            }),
+            (tl!("Duration:"), |app, other| {
+                let seconds = app.chapter_playlist_seconds(other)?;
+                Some(app.duration_text(seconds))
+            }),
+            (tl!("Audio tracks:"), |app, other| {
+                Some(master_of(app, other)?.audio.len().max(1).to_string())
+            }),
+            (tl!("Subtitle tracks:"), |app, other| {
+                Some(master_of(app, other)?.subtitles.len().to_string())
+            }),
+        ];
+        for (label, fact) in rows {
+            if let Some(mine) = fact(self, id) {
+                let shown = self.told(mine, fact);
+                text_row(ui, label, &shown);
             }
-        });
-        text_row(ui, tl!("Aspect ratio:"), aspect);
-        text_row(
-            ui,
-            tl!("Master timeline:"),
-            &master.as_ref().map_or_else(
-                || tl!("(missing)").to_string(),
-                |timeline| timeline.name.clone(),
-            ),
-        );
-        text_row(ui, tl!("Entries:"), &playlist.chapters.len().to_string());
-        if let Some(seconds) = seconds {
-            text_row(ui, tl!("Duration:"), &self.duration_text(seconds));
-        }
-        if let Some(timeline) = &master {
-            text_row(
-                ui,
-                tl!("Audio tracks:"),
-                &timeline.audio.len().max(1).to_string(),
-            );
-            text_row(
-                ui,
-                tl!("Subtitle tracks:"),
-                &timeline.subtitles.len().to_string(),
-            );
         }
     }
 
@@ -3085,6 +3697,16 @@ impl DiscCraftApp {
             (None, Some(_)) => tl!("Custom").to_owned(),
             (None, None) => tl!("Timeline Default").to_owned(),
         };
+        // M6.1270: items chosen together whose sets differ: an empty field, and any set picked goes to all.
+        let mixed = self.differs(|app, other| {
+            let project = &app.session.project;
+            match owner {
+                "slideshow" => project.slideshow(other).map(|found| found.subtitle_colors),
+                _ => project
+                    .timeline(TimelineId(other))
+                    .map(|found| found.subtitle_colors),
+            }
+        });
         let mut pick: Option<Option<String>> = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Color Set:"));
@@ -3102,20 +3724,26 @@ impl DiscCraftApp {
                         .iter()
                         .map(|(name, _)| (Some(Some(name.clone())), name.clone())),
                 )
-                .unlisted(shown.clone())
+                .unlisted(if mixed { String::new() } else { shown.clone() })
+                .mixed(mixed)
                 .width(width)
                 .show(ui)
                 .picked
                 .flatten();
         });
         match pick {
-            Some(None) if own.is_some() => {
+            Some(None) if own.is_some() || mixed => {
                 let _ = self.run_command(command, json!({ owner: id, "groups": null }));
             }
-            Some(Some(name)) if matching.as_ref() != Some(&name) => {
+            Some(Some(name)) if mixed || matching.as_ref() != Some(&name) => {
                 let _ = self.run_command("colorset.apply", json!({ owner: id, "name": name }));
             }
             _ => {}
+        }
+        // M6.1272: the rows below are DiscCraft's (Encore has them in its Color Set dialog), for one item's colours:
+        // the combined sheet has the drop-down alone, as Encore's sheet.
+        if self.combined.is_some() {
+            return;
         }
         // 新規（今の色に名前を付けてプロジェクトに持つ）と 削除。
         let name_id = egui::Id::unique(("color_set_name", command, id));
@@ -3450,6 +4078,14 @@ impl DiscCraftApp {
 
     /// 説明の行（Encore のプロパティの「説明」。フォーカスが外れたときに確定）。
     fn description_row(&mut self, ui: &mut Ui, kind: &str, id: u64, current: &str) {
+        // M6.1270, M6.1272: Encore's text in a combined sheet whose items' descriptions differ (left as it is, it
+        // changes none of them).
+        let current =
+            if self.differs(|app, other| description_of(&app.session.project, kind, other)) {
+                tl!("<< Multiple Values >>")
+            } else {
+                current
+            };
         let mut changed = None;
         ui.horizontal_top(|ui| {
             prop_label(ui, tl!("Description:"));
@@ -3477,7 +4113,7 @@ impl DiscCraftApp {
         &mut self,
         ui: &mut Ui,
         id_source: &str,
-        current: Option<u8>,
+        (current, mixed): (Option<u8>, bool),
     ) -> Option<Option<u8>> {
         let disc = self.session.project.settings.parental_level;
         let name = |level: Option<u8>| match level {
@@ -3486,7 +4122,7 @@ impl DiscCraftApp {
             Some(0) => tl!("None").to_owned(),
             Some(level) => level.to_string(),
         };
-        let mut chosen = current;
+        let mut chosen = None;
         let _ = ui
             .horizontal(|ui| {
                 prop_label(ui, tl!("Parental level:"));
@@ -3498,12 +4134,13 @@ impl DiscCraftApp {
                             .chain((1..=8).map(Some))
                             .map(|choice| (choice, name(choice))),
                     )
-                    .unlisted(name(current))
+                    .unlisted(if mixed { String::new() } else { name(current) })
+                    .mixed(mixed)
                     .width(width)
                     .show(ui)
                     .picked
                 {
-                    chosen = choice;
+                    chosen = Some(choice);
                 }
             })
             .response
@@ -3517,7 +4154,7 @@ impl DiscCraftApp {
                     tl!("A player set to a lower level asks for its password before the title plays")
                 },
             );
-        (chosen != current).then_some(chosen)
+        chosen
     }
 
     /// Why asset `id`'s video is converted for the project's Blu-ray (HD formats), read once per asset and format.
@@ -3546,9 +4183,20 @@ impl DiscCraftApp {
     ) -> Option<Link> {
         let mut selected = None;
         let mut current_label = link_label(&self.session.project, current);
-        // Encore: the First Play field also names the disc's Set Audio / Set Subtitle (「ntsc:チャプター 1; A2, S1」).
-        if matches!(port, Port::FirstPlay) && *current != Link::NotSet {
-            current_label.push_str(&first_play_streams(&self.session.project.settings));
+        // Encore: a field whose link selects tracks also names them (「ntsc:チャプター 1; A2, S1」): the First Play's
+        // (the disc's Set Audio / Set Subtitle), an end action's and an override's (M6.1256), the Title button's and a
+        // Menu Remote's (M6.1262). A button's have their own rows below its link.
+        if *current != Link::NotSet
+            && !matches!(port, Port::Button { .. })
+            && let Some(streams) = crate::flowchart::port_streams(&self.session.project, &port)
+        {
+            current_label.push_str(&streams_suffix(streams));
+        }
+        // M6.1270: a combined sheet's field whose items link to different places reads << n Values >>, and any link
+        // picked in it goes to all of them.
+        let differing = self.differing_link(&port);
+        if let Some(text) = &differing {
+            current_label.clone_from(text);
         }
         ui.horizontal(|ui| {
             prop_label(ui, label);
@@ -3557,6 +4205,7 @@ impl DiscCraftApp {
             let mut choice = crate::select::Choice::new(label, current.clone())
                 .id_source(("link_row", format!("{port:?}")))
                 .unlisted(current_label.clone())
+                .mixed(differing.is_some())
                 .width(field_width(ui, LINK_BUTTON));
             if targets.len() > LINK_FILTER_FROM {
                 choice = choice.searchable();
@@ -3571,8 +4220,8 @@ impl DiscCraftApp {
                 }
                 group = heading;
                 let mut entry = craft_ui::contract::Entry::new(link.clone(), name.clone());
-                if link == current {
-                    // The field names the First Play's streams too.
+                if link == current && differing.is_none() {
+                    // The field names the link's streams too.
                     entry = entry.closed_label(current_label.clone());
                 }
                 choice.add_entry(entry);
@@ -3722,15 +4371,46 @@ impl DiscCraftApp {
                 }
             });
         }
-        // スライドショーと再生リスト、チャプターの再生リスト（M6.1141 まで抜けていた）はそのまま選ぶ。
+        // スライドショーと再生リストはそのまま選ぶ。
         for (text, link) in targets {
-            if matches!(
-                link,
-                Link::Slideshow { .. } | Link::Playlist { .. } | Link::ChapterPlaylist { .. }
-            ) && ui.menu_check(current == link, text.as_str()).clicked()
+            if matches!(link, Link::Slideshow { .. } | Link::Playlist { .. })
+                && ui.menu_check(current == link, text.as_str()).clicked()
             {
                 chosen = Some(link.clone());
             }
+        }
+        // チャプターの再生リスト（M6.1141 まで抜けていた）: M6.1266 から、Encore と同じく項目ごと（チャプターの名前）。
+        // 先頭は全体。項目を選べない欄（タイトルボタン）と項目のないリストは、全体をそのまま選ぶ。
+        for (id, list) in &project.chapter_playlists {
+            let items: Vec<(String, Link)> = targets
+                .iter()
+                .filter(|(_, link)| {
+                    matches!(link, Link::ChapterPlaylist { id: target, .. } if target == id)
+                })
+                .map(|(text, link)| match link {
+                    Link::ChapterPlaylist { entry: Some(_), .. } => {
+                        (link_sub_label(&project, link), link.clone())
+                    }
+                    _ => (text.clone(), link.clone()),
+                })
+                .collect();
+            if let [(text, link)] = items.as_slice() {
+                if ui.menu_check(current == link, text.as_str()).clicked() {
+                    chosen = Some(link.clone());
+                }
+                continue;
+            }
+            if items.is_empty() {
+                continue;
+            }
+            let here = matches!(current, Link::ChapterPlaylist { id: target, .. } if target == id);
+            let _ = sub_menu(ui, list.name.as_str(), here, |ui| {
+                for (text, link) in &items {
+                    if ui.menu_check(current == link, text.as_str()).clicked() {
+                        chosen = Some(link.clone());
+                    }
+                }
+            });
         }
         ui.divider();
         // Encore's "Link Back to Here" (M6.527): the field's own item, so that it comes back to where it is.
@@ -3822,7 +4502,7 @@ pub(crate) fn link_back_here(port: &Port) -> Option<Link> {
         NodeId::Timeline(id) => Link::Timeline { id, chapter: 0 },
         NodeId::Slideshow(id) => Link::Slideshow { id },
         NodeId::Playlist(id) => Link::Playlist { id },
-        NodeId::ChapterPlaylist(id) => Link::ChapterPlaylist { id },
+        NodeId::ChapterPlaylist(id) => Link::chapter_playlist(id),
         NodeId::FirstPlay => return None,
     })
 }
@@ -3943,31 +4623,60 @@ pub(crate) fn media_category(kind: disccraft_project::AssetKind, sound: bool) ->
 }
 
 /// シートの見出し（選択中のものの種類）。
-/// What a playlist can hold, with Encore's names: every timeline, slideshow and chapter playlist.
+/// What a playlist can hold, with Encore's names, as its ▶ lists them: every timeline with its chapters (M6.1274: an
+/// item plays it from one; the first is the whole timeline), every slideshow, and every chapter playlist, whole and
+/// from each of its entries (M6.1274, by their chapters' names). A title with one choice is one row of the ▶.
 fn playlist_candidates(
     project: &disccraft_project::Project,
-) -> Vec<(String, disccraft_project::PlaylistItem)> {
+) -> Vec<(String, Vec<(String, disccraft_project::PlaylistItem)>)> {
     use disccraft_project::PlaylistItem;
     let mut out = Vec::new();
     for (id, timeline) in &project.timelines {
-        out.push((
-            tlf!("Timeline: {name}", name = timeline.name),
-            PlaylistItem::Timeline(*id),
-        ));
+        let chapters = (0..timeline.chapters.len().max(1))
+            .filter_map(|index| {
+                let item = PlaylistItem::timeline_chapter(*id, u32::try_from(index).ok()?);
+                Some((link_sub_label(project, &item.link()), item))
+            })
+            .collect();
+        out.push((tlf!("Timeline: {name}", name = timeline.name), chapters));
     }
     for (id, slideshow) in &project.slideshows {
-        out.push((
-            tlf!("Slideshow: {name}", name = slideshow.name),
-            PlaylistItem::Slideshow(*id),
-        ));
+        let name = tlf!("Slideshow: {name}", name = slideshow.name);
+        out.push((name.clone(), vec![(name, PlaylistItem::Slideshow(*id))]));
     }
     for (id, playlist) in &project.chapter_playlists {
-        out.push((
-            tlf!("Chapter Playlist: {name}", name = playlist.name),
-            PlaylistItem::ChapterPlaylist(*id),
-        ));
+        let name = tlf!("Chapter Playlist: {name}", name = playlist.name);
+        let mut items = vec![(name.clone(), PlaylistItem::ChapterPlaylist(*id))];
+        for index in 0..playlist.chapters.len() {
+            let Ok(entry) = u32::try_from(index) else {
+                continue;
+            };
+            let item = PlaylistItem::ChapterPlaylistEntry { id: *id, entry };
+            items.push((link_sub_label(project, &item.link()), item));
+        }
+        out.push((name, items));
     }
     out
+}
+
+/// How a playlist's list shows item `item`: the title's name, and M6.1274 a chapter or an entry as a link field shows it
+/// (Encore's "c:Chapter 3", "c Chapter Playlist:Chapter 2"); "(missing)" for what the project does not have.
+fn playlist_item_label(
+    project: &disccraft_project::Project,
+    item: disccraft_project::PlaylistItem,
+) -> String {
+    use disccraft_project::PlaylistItem;
+    if !item.exists_in(project) {
+        return tl!("(missing)").to_string();
+    }
+    match item {
+        PlaylistItem::TimelineChapter { .. } | PlaylistItem::ChapterPlaylistEntry { .. } => {
+            link_label(project, &item.link())
+        }
+        PlaylistItem::Timeline(_)
+        | PlaylistItem::Slideshow(_)
+        | PlaylistItem::ChapterPlaylist(_) => item.name_in(project).unwrap_or_default(),
+    }
 }
 
 pub(crate) fn sheet_title(ui: &mut Ui, title: &str) {
@@ -4216,6 +4925,60 @@ fn button_title(index: usize, label: &str) -> String {
 }
 
 /// 読み取り専用の行。
+/// A read-only row of an asset's sheet as an asset has it (none: it has no such row).
+type AssetFact = fn(&mut DiscCraftApp, AssetId) -> Option<String>;
+/// The first page of the menu `id`.
+fn menu_root_of(app: &DiscCraftApp, id: u64) -> Option<&disccraft_project::Menu> {
+    let project = &app.session.project;
+    project.menu(project.menu_root(MenuId(id)))
+}
+
+/// The menu (page) `id`.
+fn menu_of(app: &DiscCraftApp, id: u64) -> Option<&disccraft_project::Menu> {
+    app.session.project.menu(MenuId(id))
+}
+
+/// The master timeline of the chapter playlist `id`.
+fn master_of(app: &DiscCraftApp, id: u64) -> Option<&disccraft_project::Timeline> {
+    let project = &app.session.project;
+    project.timeline(project.chapter_playlist(id)?.timeline)
+}
+
+/// A read-only row of a sheet as the item of the sheet's kind with the id given has it (none: it has no such row).
+type ItemFact = fn(&mut DiscCraftApp, u64) -> Option<String>;
+
+/// The description of the item `id` of `kind` (a [`crate::combined::Combined::kind`]).
+fn description_of(project: &disccraft_project::Project, kind: &str, id: u64) -> Option<String> {
+    match kind {
+        "asset" => project
+            .assets
+            .get(&AssetId(id))
+            .map(|item| item.description.clone()),
+        "timeline" => project
+            .timeline(TimelineId(id))
+            .map(|item| item.description.clone()),
+        "menu" => project
+            .menu(MenuId(id))
+            .map(|item| item.description.clone()),
+        "slideshow" => project.slideshow(id).map(|item| item.description.clone()),
+        "chapterPlaylist" => project
+            .chapter_playlist(id)
+            .map(|item| item.description.clone()),
+        _ => None,
+    }
+}
+
+/// A check box of a sheet (M6.1270): `value` is `None` in a combined sheet whose items differ in it (the mixed mark),
+/// and a click on that turns it off for all of them, as Encore's. The response and the value picked, if any.
+pub(crate) fn sheet_check(
+    ui: &mut Ui,
+    value: Option<bool>,
+    label: &str,
+) -> (egui::Response, Option<bool>) {
+    let (response, picked) = ui.check_mixed(value, label);
+    (response, picked.map(|on| value.is_some() && on))
+}
+
 pub(crate) fn text_row(ui: &mut Ui, label: &str, value: &str) {
     ui.horizontal(|ui| {
         prop_label(ui, label);
@@ -4226,10 +4989,11 @@ pub(crate) fn text_row(ui: &mut Ui, label: &str, value: &str) {
 
 /// 選択欄の行。選ばれた値を返す。
 /// A row of radio buttons (Encore's 4:3 / 16:9 and authoring mode). Returns the choice when it changes.
+/// `current` is `None` for items chosen together whose values differ (M6.1270: none is on).
 fn radio_row<T: Copy + PartialEq + Send + Sync + 'static>(
     ui: &mut Ui,
     label: &str,
-    current: T,
+    current: Option<T>,
     choices: &[(T, &str)],
     enabled: bool,
 ) -> Option<T> {
@@ -4240,10 +5004,11 @@ fn radio_row<T: Copy + PartialEq + Send + Sync + 'static>(
             selected = crate::widgets::radio_group(ui, label, current, |ui| {
                 ui.horizontal(|ui| {
                     for (value, text) in choices {
-                        let _ = crate::widgets::radio(ui, *value, *text);
+                        let _ = crate::widgets::radio(ui, Some(*value), *text);
                     }
                 });
-            });
+            })
+            .flatten();
         })
         .response
         .disabled_tip(tl!("Not available here."));
@@ -4306,13 +5071,39 @@ fn choice_row<T: Copy + PartialEq>(
     current: T,
     choices: &[(T, &str)],
 ) -> Option<T> {
+    choice_row_with(ui, label, id, current, choices, false)
+}
+
+/// A [`choice_row`] that changes, with `pick_only`, only by a pick in its open list
+/// ([`crate::select::Choice::pick_only`]).
+fn choice_row_with<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    label: &str,
+    id: &str,
+    current: T,
+    choices: &[(T, &str)],
+    pick_only: bool,
+) -> Option<T> {
     // The field chooses among the choices' places (a value may borrow, which the field cannot keep).
     let at = choices.iter().position(|(value, _)| *value == current);
+    choice_row_at(ui, label, id, at, choices, pick_only)
+}
+
+/// A [`choice_row_with`] whose current value is the choice at `at` (none: an empty field, M6.1270's items chosen
+/// together whose values differ).
+fn choice_row_at<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    label: &str,
+    id: &str,
+    at: Option<usize>,
+    choices: &[(T, &str)],
+    pick_only: bool,
+) -> Option<T> {
     let mut selected = None;
     ui.horizontal(|ui| {
         prop_label(ui, label);
         let width = field_width(ui, 0.0);
-        selected = crate::select::Choice::new(label, at)
+        let mut choice = crate::select::Choice::new(label, at)
             .id_source(id)
             .options(
                 choices
@@ -4321,7 +5112,11 @@ fn choice_row<T: Copy + PartialEq>(
                     .map(|(index, (_, text))| (Some(index), *text)),
             )
             .unlisted("")
-            .width(width)
+            .width(width);
+        if pick_only {
+            choice = choice.pick_only();
+        }
+        selected = choice
             .show(ui)
             .picked
             .flatten()
@@ -4510,19 +5305,83 @@ mod tests {
         assert_eq!(frame_rate_text(VideoStandard::Pal), "25 fps");
         assert_eq!(frame_size(VideoStandard::Pal), (720, 576));
     }
+
+    /// M6.1278 (Encore: docs/encore-behavior.md 9.18): the Motion tab's None on a menu made from a PSD leaves black in
+    /// the place of its bottom layer, its other layers over it, as Encore does (it went back to the whole PSD); Undo
+    /// gives the video back.
+    #[test]
+    fn no_video_leaves_a_psd_menu_black_under_its_layers() {
+        #![allow(clippy::unwrap_used)]
+        use disccraft_project::{MenuBackground, MenuId};
+        use serde_json::json;
+
+        let dir = disccraft_test_support::TempDir::new("psd-no-video").unwrap();
+        let psd = crate::sweep_tests::write_menu_psd(&dir);
+        let mut window = crate::ui_test::Window::new();
+        let imported = window.run("menu.import", json!({ "path": psd.to_string_lossy() }));
+        let menu = MenuId(
+            imported
+                .get("menu")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap(),
+        );
+        let background = |window: &crate::ui_test::Window| {
+            let project = &window.app.session.project;
+            project.menu(menu).unwrap().background.clone()
+        };
+        let document = background(&window).document().unwrap();
+        let video = window
+            .app
+            .session
+            .project
+            .add_asset(&dir.join("loop.m2v"))
+            .unwrap();
+        window.app.set_background_video(menu, video, Some(5));
+        let with_video = background(&window);
+        assert_eq!(with_video.document(), Some(document));
+        // The colour at (x, y) of the menu as the disc shows it, near `expected`.
+        let shows = |window: &crate::ui_test::Window, (x, y): (usize, usize), expected: [u8; 3]| {
+            let project = &window.app.session.project;
+            let drawn = disccraft_menu::render_menu(project, project.menu(menu).unwrap()).unwrap();
+            let at = (y * usize::from(drawn.width) + x) * 3;
+            let pixel = drawn.rgb.get(at..at + 3).unwrap();
+            pixel
+                .iter()
+                .zip(expected)
+                .all(|(got, want)| got.abs_diff(want) <= 2)
+        };
+
+        window.app.still_background(menu);
+        assert_eq!(
+            background(&window),
+            MenuBackground::Image {
+                asset: document,
+                without_bottom_layer: true,
+                bottom: None,
+            }
+        );
+        // Black where the PSD's Background (dark blue) was; its Star and the Play button over it.
+        assert!(shows(&window, (20, 20), [0, 0, 0]));
+        assert!(shows(&window, (60, 60), [255, 220, 0]));
+        assert!(shows(&window, (100, 330), [255, 255, 255]));
+
+        window.app.undo();
+        assert_eq!(background(&window), with_video);
+    }
 }
 
-/// What Encore CS6 appends to the First Play field for the disc's Set Audio / Set Subtitle: 「; A2, S1」 for audio
-/// track 2 and subtitle track 1, only the parts that are set (nothing when both are "no change").
-pub(crate) fn first_play_streams(settings: &disccraft_project::DiscSettings) -> String {
+/// What Encore CS6 appends to a link field for the tracks its link selects (the First Play's are the disc's Set Audio /
+/// Set Subtitle): 「; A2, S1」 for audio track 2 and subtitle track 1, 「SX」 for subtitles off (M6.1265, as Encore's
+/// fields show it), only the parts that are set (nothing when both are "no change").
+pub(crate) fn streams_suffix(streams: disccraft_project::LinkStreams) -> String {
     use disccraft_project::SubtitleDefault;
     let mut parts = Vec::new();
-    if let Some(track) = settings.audio_default {
+    if let Some(track) = streams.audio {
         parts.push(format!("A{track}"));
     }
-    match settings.subtitle_default {
+    match streams.subtitle {
         SubtitleDefault::NoChange => {}
-        SubtitleDefault::Off => parts.push("S-".to_owned()),
+        SubtitleDefault::Off => parts.push("SX".to_owned()),
         SubtitleDefault::Stream(track) => parts.push(format!("S{track}")),
     }
     if parts.is_empty() {
@@ -4534,30 +5393,47 @@ pub(crate) fn first_play_streams(settings: &disccraft_project::DiscSettings) -> 
 
 #[cfg(test)]
 mod first_play_tests {
-    use super::first_play_streams;
-    use disccraft_project::{DiscSettings, SubtitleDefault};
+    use super::streams_suffix;
+    use disccraft_project::{LinkStreams, SubtitleDefault};
 
     #[test]
     fn the_first_play_field_names_the_set_streams() {
-        let mut settings = DiscSettings::default();
-        assert_eq!(first_play_streams(&settings), "");
-        settings.audio_default = Some(2);
-        settings.subtitle_default = SubtitleDefault::Stream(1);
+        let mut streams = LinkStreams::default();
+        assert_eq!(streams_suffix(streams), "");
+        streams.audio = Some(2);
+        streams.subtitle = SubtitleDefault::Stream(1);
         // As read in Encore CS6: 「ntsc:チャプター 1; A2, S1」.
-        assert_eq!(first_play_streams(&settings), "; A2, S1");
-        settings.audio_default = None;
-        assert_eq!(first_play_streams(&settings), "; S1");
+        assert_eq!(streams_suffix(streams), "; A2, S1");
+        streams.audio = None;
+        assert_eq!(streams_suffix(streams), "; S1");
+        // M6.1265: subtitles off, as Encore's fields show it.
+        streams.subtitle = SubtitleDefault::Off;
+        assert_eq!(streams_suffix(streams), "; SX");
     }
 }
 
 /// スライドのパン（Encore のエフェクトの「パン」）の表示名。
 fn slide_pan_label(pan: disccraft_project::SlidePan) -> &'static str {
+    use disccraft_project::SlidePan;
+    // M6.1273: Encore's sixteen, by where the frame goes over the picture.
     match pan {
-        disccraft_project::SlidePan::None => tl!("None"),
-        disccraft_project::SlidePan::Left => tl!("Pan Left"),
-        disccraft_project::SlidePan::Right => tl!("Pan Right"),
-        disccraft_project::SlidePan::Up => tl!("Pan Up"),
-        disccraft_project::SlidePan::Down => tl!("Pan Down"),
+        SlidePan::None => tl!("None"),
+        SlidePan::Up => tl!("North to South"),
+        SlidePan::Right => tl!("East to West"),
+        SlidePan::Down => tl!("South to North"),
+        SlidePan::Left => tl!("West to East"),
+        SlidePan::NorthwestToSoutheast => tl!("Northwest to Southeast"),
+        SlidePan::NortheastToSouthwest => tl!("Northeast to Southwest"),
+        SlidePan::SoutheastToNorthwest => tl!("Southeast to Northwest"),
+        SlidePan::SouthwestToNortheast => tl!("Southwest to Northeast"),
+        SlidePan::NorthToCenter => tl!("North to Center"),
+        SlidePan::EastToCenter => tl!("East to Center"),
+        SlidePan::SouthToCenter => tl!("South to Center"),
+        SlidePan::WestToCenter => tl!("West to Center"),
+        SlidePan::NorthwestToCenter => tl!("Northwest to Center"),
+        SlidePan::NortheastToCenter => tl!("Northeast to Center"),
+        SlidePan::SoutheastToCenter => tl!("Southeast to Center"),
+        SlidePan::SouthwestToCenter => tl!("Southwest to Center"),
     }
 }
 

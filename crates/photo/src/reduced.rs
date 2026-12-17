@@ -3,12 +3,14 @@
 //! The readers give a picture whole: a photo of 200 megapixels takes one to two gigabytes of memory, though a disc shows at
 //! most 1920 x 1080 of them. Here a JPEG is read at a half, a quarter or an eighth of its size ([`crate::jpeg`]) and a PNG
 //! a row at a time, each pixel of the smaller picture the average of those it covers, and a TIFF some rows at a time
-//! (M6.1079); any other kind is read whole by craft-image-codecs and made smaller at once. The result is still at least as large as asked for (twice what is drawn
+//! (M6.1079), a GIF a row at a time and a WebP whole but in its own pixels (M6.1234); any other kind is read whole by
+//! craft-image-codecs and made smaller at once. The result is still at least as large as asked for (twice what is drawn
 //! of it), so the scaler that makes it the size it is shown at has the detail it works from. It is upright (Exif's
 //! orientation) and in sRGB, as the other readers give it.
 //!
 //! From the PNG specification (W3C, third edition: 4.6 and 8.1 the order of an interlaced picture's pixels, 11.3.5.4
-//! eXIf), DEFLATE (RFC 1951 3.2.5) and Exif 2.32 (CIPA DC-008 4.6.4 A, Orientation).
+//! eXIf), DEFLATE (RFC 1951 3.2.5), GIF89a (20 the image descriptor, appendix E the order of an interlaced picture's rows)
+//! and Exif 2.32 (CIPA DC-008 4.6.4 A, Orientation).
 
 use std::fs::File;
 use std::io::BufReader;
@@ -18,7 +20,7 @@ use craft_image_codecs::{CodecError, DecodeOptions, Image, Limits, TiffBands};
 use photocraft_compose::flatten;
 
 use crate::still::{Header, Kind, OwnStill, limits, own_still, srgb_pixels};
-use crate::{Image8, MAX_DIMENSION, PhotoError, file_name, image_from_rgba8, read_bytes};
+use crate::{Image8, MAX_DIMENSION, PhotoError, image_from_rgba8, read_bytes};
 
 /// The longest side of a picture read here.
 const MOST_SIDE: u32 = 65_535;
@@ -26,6 +28,10 @@ const MOST_SIDE: u32 = 65_535;
 const MOST_PIXELS: u64 = 640_000_000;
 /// The most pixels of a picture read whole ([`limits`]).
 pub(crate) const MOST_WHOLE: u64 = 200_000_000;
+/// The most pixels of a WebP (M6.1234). It cannot be read a part at a time, and its reader takes up to ten bytes a pixel
+/// (one of 48 megapixels with an alpha channel took 490 megabytes): as much as a picture of [`MOST_WHOLE`] pixels read
+/// whole at four.
+const MOST_WEBP: u64 = MOST_WHOLE * 4 / 10;
 /// The most a JPEG is made smaller while it is read.
 const MOST_JPEG_STEP: u32 = 8;
 
@@ -63,7 +69,9 @@ pub fn reduced_picture(
     }
     if header.kind == Kind::Heif {
         // Which way it is turned is known once it is read.
-        return large_whole(path, pixels, |size| Some(step(size, least(size)?)));
+        return large_whole(path, (pixels, MOST_WHOLE), |size| {
+            Some(step(size, least(size)?))
+        });
     }
     let size = header.upright((width, height));
     let step = step(size, least(size)?);
@@ -73,18 +81,30 @@ pub fn reduced_picture(
     crate::guarded(path, || Ok(in_parts(path, &header, step)))
         .ok()
         .flatten()
-        .or_else(|| large_whole(path, pixels, |read| (read == size).then_some(step)))
+        .or_else(|| {
+            let most = most_whole(header.kind);
+            large_whole(path, (pixels, most), |read| (read == size).then_some(step))
+        })
+}
+
+/// The most pixels of a picture of `kind` read whole.
+fn most_whole(kind: Kind) -> u64 {
+    if kind == Kind::Webp {
+        MOST_WEBP
+    } else {
+        MOST_WHOLE
+    }
 }
 
 /// The picture at `path`, which has `pixels` of them, read whole and made as many times smaller as `step` says for its size
 /// (upright; M6.1079: kept whole until it was drawn, each of 48 megapixels took 200 megabytes more). `None` for one that is
-/// not large.
+/// not large, or has more than `most`.
 fn large_whole(
     path: &Path,
-    pixels: u64,
+    (pixels, most): (u64, u64),
     step: impl FnOnce((u32, u32)) -> Option<u32>,
 ) -> Option<ReducedPicture> {
-    if !(LARGE_PICTURE..=MOST_WHOLE).contains(&pixels) {
+    if !(LARGE_PICTURE..=most).contains(&pixels) {
         return None;
     }
     let image = crate::guarded(path, || whole(path)).ok()?;
@@ -162,36 +182,58 @@ pub(crate) fn read(path: &Path, step: u32) -> Result<ReducedPicture, PhotoError>
         message,
     };
     let header = Header::of(path);
-    let too_large = |most: u64| {
-        let (width, height) = header.size?;
-        let large = width.max(height) > MOST_SIDE || u64::from(width) * u64::from(height) > most;
-        large.then(|| {
-            error(format!(
-                "a picture of {width} x {height} pixels is too large (at most {MOST_SIDE} each way and {} megapixels)",
-                most / 1_000_000
-            ))
-        })
-    };
+    let too_large = |most: u64| too_large(path, header.size?, most);
     if let Some(error) = too_large(MOST_PIXELS) {
         return Err(error);
     }
     // What is left of it is kept whole (M6.1078: a damaged picture of 625 megapixels, which could not be read smaller, was
-    // begun once more in its full size).
-    let made_smaller = u64::from(step.max(1)).pow(2);
-    if let Some(error) = too_large(MOST_WHOLE.saturating_mul(made_smaller)) {
+    // begun once more in its full size). A WebP is read whole all the same.
+    let most = most_whole(header.kind);
+    let made_smaller = if header.kind == Kind::Webp {
+        1
+    } else {
+        u64::from(step.max(1)).pow(2)
+    };
+    if let Some(error) = too_large(most.saturating_mul(made_smaller)) {
         return Err(error);
     }
     if let Some(picture) = in_parts(path, &header, step) {
         return Ok(picture);
     }
     // Another kind, or a file that is damaged: what its header says is all that is known of the memory it takes.
-    if let Some(error) = too_large(MOST_WHOLE) {
+    if let Some(error) = too_large(most) {
         return Err(error);
     }
     let image = whole(path)?;
     let size = (image.width, image.height);
     let image = averaged(image, step).ok_or_else(|| error("invalid image size".to_owned()))?;
     Ok(ReducedPicture { image, size })
+}
+
+/// The error for the picture at `path` of `size` (as it is stored) when a side is longer than [`MOST_SIDE`] or it has more
+/// than `most` pixels.
+fn too_large(path: &Path, (width, height): (u32, u32), most: u64) -> Option<PhotoError> {
+    let large = width.max(height) > MOST_SIDE || u64::from(width) * u64::from(height) > most;
+    large.then(|| PhotoError::Io {
+        path: path.display().to_string(),
+        message: format!(
+            "a picture of {width} x {height} pixels is too large (at most {MOST_SIDE} each way and {} megapixels)",
+            most / 1_000_000
+        ),
+    })
+}
+
+/// Refuses the picture at `path` when its headers say it is larger than is read here (M6.1234: a WebP of more than
+/// [`MOST_WEBP`] pixels): before the media reader, which reads any picture whole, takes it.
+///
+/// # Errors
+///
+/// Its size, and the most that is read.
+pub fn refuse_too_large(path: &Path) -> Result<(), PhotoError> {
+    let header = Header::of(path);
+    let size = header.size.filter(|_| header.kind == Kind::Webp);
+    size.and_then(|size| too_large(path, size, MOST_WEBP))
+        .map_or(Ok(()), Err)
 }
 
 /// The picture at `path` read whole, upright and in sRGB: by craft-image-codecs, else by PhotoCraft's reader.
@@ -218,16 +260,16 @@ fn whole(path: &Path) -> Result<Image8, PhotoError> {
         }
     }
     crate::refuse_a_lying_jpeg(path, &bytes)?;
-    let imported =
-        photocraft_io::import(file_name(path), &bytes).map_err(|error| PhotoError::Io {
-            path: path.display().to_string(),
-            message: error.to_string(),
-        })?;
-    image_from_rgba8(flatten(&imported.document).to_rgba8())
+    // M6.1216: PhotoCraft's reader waits for its turn, so it reads on a lane of its own (`apart`), as every read of it
+    // (M6.1236: `import_document`); its layers are put together there too.
+    crate::apart::apart(|| {
+        let document = crate::import_document(path, &bytes)?;
+        image_from_rgba8(flatten(&document).to_rgba8())
+    })
 }
 
-/// The JPEG, PNG or TIFF at `path`, whose headers say `header`, read a part at a time; `None` for another file, or one that
-/// is not read so.
+/// The JPEG, PNG, TIFF or GIF at `path`, whose headers say `header`, read a part at a time, or the WebP there; `None` for
+/// another file, or one that is not read so.
 pub(crate) fn in_parts(path: &Path, header: &Header, step: u32) -> Option<ReducedPicture> {
     let (width, height) = header.size?;
     let image = match header.kind {
@@ -253,6 +295,8 @@ pub(crate) fn in_parts(path: &Path, header: &Header, step: u32) -> Option<Reduce
             }
         }
         Kind::Png => png(path, step)?,
+        Kind::Gif => gif(path, step)?,
+        Kind::Webp => webp(path, step)?,
         // (Its colours are converted as it is read: those of four inks cannot be averaged first.)
         Kind::Tiff => {
             return Some(ReducedPicture {
@@ -355,6 +399,98 @@ fn png(path: &Path, step: u32) -> Option<Image8> {
     sums.finish()
 }
 
+/// The rows of a GIF's frame of `height` rows in the order they are stored: from the top, or interlaced in four passes
+/// (GIF89a appendix E: every eighth row from the first, every eighth from the fifth, every fourth from the third, every
+/// second from the second).
+fn gif_rows(height: usize, interlaced: bool) -> impl Iterator<Item = usize> {
+    let passes: &[(usize, usize)] = if interlaced {
+        &[(0, 8), (4, 8), (2, 4), (1, 2)]
+    } else {
+        &[(0, 1)]
+    };
+    passes
+        .iter()
+        .flat_map(move |&(first, every)| (first..height).step_by(every))
+}
+
+/// The GIF at `path`, each pixel of the result the average of `step` x `step` of its pixels: its first frame where it is
+/// placed on the screen (GIF89a 20), which is transparent elsewhere. The frame is decoded a row at a time (M6.1234: a
+/// damaged file that says 65,535 rows and has data for 1,080 took 140 to 490 megabytes, and was not read); the rows its
+/// data does not reach stay transparent.
+fn gif(path: &Path, step: u32) -> Option<Image8> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    let file = BufReader::with_capacity(1 << 16, File::open(path).ok()?);
+    let mut decoder = options.read_info(file).ok()?;
+    let screen = (u32::from(decoder.width()), u32::from(decoder.height()));
+    let frame = decoder.next_frame_info().ok()??;
+    let (left, top) = (usize::from(frame.left), usize::from(frame.top));
+    let (width, height) = (usize::from(frame.width), usize::from(frame.height));
+    let interlaced = frame.interlaced;
+    // (Without colours it is not a picture.)
+    decoder.palette().ok()?;
+    // An interlaced one's rows come in passes: they are added up in a picture of its own, of sixteen bytes a pixel.
+    let pixels = u64::from(screen.0.div_ceil(step)) * u64::from(screen.1.div_ceil(step));
+    if interlaced && pixels > LARGE_PICTURE {
+        return None;
+    }
+    let mut sums = Sums::new(screen, step, interlaced)?;
+    let (columns, rows) = (usize::from(decoder.width()), usize::from(decoder.height()));
+    // What of a row is on the screen.
+    let shown = width.min(columns.saturating_sub(left)) * 4;
+    let mut line = vec![0; width * 4];
+    for row in gif_rows(height, interlaced) {
+        let y = top + row;
+        // The rest is below the screen (an interlaced one's next pass may still come back up).
+        if y >= rows && !interlaced {
+            break;
+        }
+        line.fill(0);
+        let whole = decoder.fill_buffer(&mut line).unwrap_or(false);
+        if y < rows {
+            let samples = line.get(..shown)?.iter().map(|sample| f32::from(*sample));
+            sums.add(samples, 4, (left, y), 1);
+        }
+        // Where its data ends.
+        if !whole {
+            break;
+        }
+    }
+    sums.finish()
+}
+
+/// The WebP at `path`, each pixel of the result the average of `step` x `step` of its pixels. It cannot be read a part
+/// at a time: its reader gives it whole, in three bytes a pixel (four with an alpha), and that is all that is kept of it
+/// beside what the reader holds (M6.1234: as any picture it was four bytes a pixel more, a lossy photo of 48 megapixels
+/// took 330 megabytes, now 210). `None` for a moving one, one that its Exif data says is turned, and one of more than
+/// [`MOST_WEBP`] pixels.
+fn webp(path: &Path, step: u32) -> Option<Image8> {
+    let file = BufReader::with_capacity(1 << 16, File::open(path).ok()?);
+    let mut decoder = image_webp::WebPDecoder::new(file).ok()?;
+    let (width, height) = decoder.dimensions();
+    let exif = decoder.exif_metadata().ok()?.unwrap_or_default();
+    let turned = crate::still::orientation(exif.strip_prefix(b"Exif\0\0").unwrap_or(&exif));
+    if decoder.is_animated()
+        || turned.is_some_and(|turned| turned != 1)
+        || u64::from(width) * u64::from(height) > MOST_WEBP
+    {
+        return None;
+    }
+    let mut pixels = vec![0; decoder.output_buffer_size()?];
+    decoder.read_image(&mut pixels).ok()?;
+    let alpha = decoder.has_alpha();
+    let stride = usize::try_from(width).ok()? * if alpha { 4 } else { 3 };
+    let mut sums = Sums::new((width, height), step, false)?;
+    for (y, line) in pixels.chunks_exact(stride.max(1)).enumerate() {
+        if alpha {
+            sums.add(line.iter().map(|sample| f32::from(*sample)), 4, (0, y), 1);
+        } else {
+            sums.add_opaque::<3>(line, y);
+        }
+    }
+    sums.finish()
+}
+
 /// The most bytes of a strip of a TIFF: some have the whole picture in one.
 const MOST_STRIP: u64 = 1 << 30;
 /// How many pixels of a TIFF are converted at once, about.
@@ -447,15 +583,16 @@ impl Sums {
         })
     }
 
-    /// The cells the picture's row `y` is added to; `None` for one that is cut.
+    /// The cells the picture's row `y` is added to; `None` for one that is cut, or one before the rows being added up.
     fn cells_of(&mut self, y: usize) -> Option<&mut [[f32; 4]]> {
         let row = y / self.step;
-        if row >= self.height {
+        if row >= self.height || (!self.whole && row < self.row) {
             return None;
         }
-        if !self.whole && row != self.row {
+        // (Rows that nothing was added to are transparent: a GIF's frame may begin lower and end higher.)
+        while !self.whole && self.row < row {
             self.finish_row();
-            self.row = row;
+            self.row += 1;
         }
         let first = if self.whole { row * self.width } else { 0 };
         self.cells.get_mut(first..first + self.width)
@@ -557,6 +694,10 @@ impl Sums {
 
     fn finish(mut self) -> Option<Image8> {
         self.finish_row();
+        while !self.whole && self.row + 1 < self.height {
+            self.row += 1;
+            self.finish_row();
+        }
         Some(Image8 {
             width: u32::try_from(self.width).ok()?,
             height: u32::try_from(self.height).ok()?,

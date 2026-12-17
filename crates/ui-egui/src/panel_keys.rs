@@ -345,12 +345,6 @@ pub(crate) fn row_has_keys(ctx: &Context) -> bool {
     keyboard(ctx) == Keyboard::Row
 }
 
-/// Whether Shift+Ctrl+N was pressed (and takes it): a new folder in the Project panel.
-pub(crate) fn new_folder_key(ctx: &Context) -> bool {
-    let held = Modifiers::COMMAND.plus(Modifiers::SHIFT);
-    ctx.input_mut(|input| input.consume_key(held, Key::N))
-}
-
 /// The step of the first of `keys` pressed alone this pass (taken from the input: nothing behind uses it too).
 fn pressed_step(ctx: &Context, keys: &[(Key, Step)]) -> Option<Step> {
     ctx.input_mut(|input| {

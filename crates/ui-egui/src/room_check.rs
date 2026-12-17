@@ -31,6 +31,7 @@ impl DiscCraftApp {
         };
         let sizes = Sizes {
             disc: usage.estimated_bytes,
+            menus: usage.menu_bytes,
             timeline: &|id| usage.timelines.get(&id.0).copied().unwrap_or(0),
             made_anew: &|asset| self.transcode.get(&asset.0) == Some(&TranscodeState::Untranscoded),
         };

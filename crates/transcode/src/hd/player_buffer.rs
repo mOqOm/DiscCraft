@@ -594,6 +594,32 @@ pub(super) fn share_in_time(units: &[AccessUnit], buffer: Buffer, range: &Range<
     stream.share(range, &stream.own_sizes(range))
 }
 
+/// M6.1250: the most bits the units `range` of `units` may take in all for `buffer` to hold them and those behind them in time,
+/// as far as it is not full meanwhile: what it holds before them and what comes while they are decoded, less what those behind
+/// them want of it ([`super::room_for`]).
+pub(super) fn room_for(units: &[AccessUnit], buffer: Buffer, range: &Range<usize>) -> i64 {
+    let stream = Stream {
+        units,
+        firsts: &[],
+        buffer,
+    };
+    let held = stream.held_after(range.start.checked_sub(1));
+    let end = range.end.min(units.len());
+    let coming: i64 = (range.start..=end)
+        .filter(|unit| *unit < units.len())
+        .map(|unit| coming(units, unit, buffer))
+        .sum();
+    let behind = if end < units.len() {
+        stream.wanted(end)
+    } else {
+        0
+    };
+    held.saturating_add(coming)
+        .saturating_sub(behind)
+        .saturating_sub(SPARE)
+        .max(0)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -963,5 +989,43 @@ mod tests {
         let units = [unit];
         assert!(fits(&units, whole.alone()) && !fits(&units, whole));
         assert!(!fits(&units, fields.alone()));
+    }
+
+    /// M6.1250: the room a stream's units have is what the buffer holds before them and what comes while they are decoded,
+    /// less what those behind them want of it and [`SPARE`].
+    #[test]
+    fn the_room_of_units_is_what_comes_less_what_is_wanted_behind_them() {
+        // 10 Mbit, filled at 10 Mbit/s: a megabit between units a tenth of a second apart, each of a megabit.
+        let buffer = Buffer {
+            size: 10_000_000,
+            rate: 10_000_000,
+            added: 0,
+            blocks: 0,
+            field: 0,
+        };
+        let units = |sizes: &[u32]| -> Vec<AccessUnit> {
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(number, len)| AccessUnit {
+                    offset: 0,
+                    len: *len,
+                    pts: number as i64 * 9_000,
+                    dts: number as i64 * 9_000,
+                    keyframe: number == 0,
+                })
+                .collect()
+        };
+        let even = units(&[125_000; 6]);
+        // 9 Mbit held after the second; three come with the third, the fourth and the fifth; the fifth wants one.
+        assert_eq!(room_for(&even, buffer, &(2..4)), 10_500_000);
+        // At the end, nothing is wanted behind them.
+        assert_eq!(room_for(&even, buffer, &(4..6)), 10_500_000);
+        assert_eq!(room_for(&even, buffer, &(4..9)), 10_500_000);
+        // From the start, the buffer is full: ten, and three come.
+        assert_eq!(room_for(&even, buffer, &(0..3)), 11_500_000);
+        // A unit behind them larger than all that leaves none.
+        let large = units(&[125_000, 125_000, 125_000, 125_000, 3_750_000, 125_000]);
+        assert_eq!(room_for(&large, buffer, &(2..4)), 0);
     }
 }

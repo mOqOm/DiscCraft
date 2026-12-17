@@ -2,7 +2,6 @@
 
 use crate::ids::{MenuId, TimelineId};
 use crate::link::Link;
-use crate::lists::PlaylistItem;
 use crate::model::Project;
 use std::collections::BTreeSet;
 
@@ -61,7 +60,13 @@ impl Walk {
             settings.first_play_override.as_ref(),
         );
         walk.visit(project, &settings.title_remote);
-        if at_most && !matches!(settings.title_remote, Link::Menu { .. }) {
+        // The Title button that names nothing shows the first menu (M6.1265: not one that plays a title or stops).
+        if at_most
+            && matches!(
+                settings.title_remote,
+                Link::NotSet | Link::LastMenu | Link::Resume
+            )
+        {
             walk.push_first_menu(project);
         }
         while let Some(link) = walk.pending.pop() {
@@ -87,19 +92,12 @@ impl Walk {
                 let Some(playlist) = project.playlists.get(id) else {
                     return;
                 };
-                for item in &playlist.items {
-                    self.pending.push(match item {
-                        PlaylistItem::Timeline(id) => Link::Timeline {
-                            id: *id,
-                            chapter: 0,
-                        },
-                        PlaylistItem::Slideshow(id) => Link::Slideshow { id: *id },
-                        PlaylistItem::ChapterPlaylist(id) => Link::ChapterPlaylist { id: *id },
-                    });
-                }
+                // (M6.1274: an item that plays from a chapter or an entry as a link to it.)
+                self.pending
+                    .extend(playlist.items.iter().map(|item| item.link()));
                 self.push(project, &playlist.end_action);
             }
-            Link::ChapterPlaylist { id } if self.found.lists.insert(*id) => {
+            Link::ChapterPlaylist { id, .. } if self.found.lists.insert(*id) => {
                 if let Some(list) = project.chapter_playlists.get(id) {
                     if self.at_most {
                         self.push(
@@ -255,7 +253,7 @@ mod tests {
             main,
             "Chapters".to_owned(),
             None,
-            Link::ChapterPlaylist { id: chapters },
+            Link::chapter_playlist(chapters),
         )?;
         let menus = |project: &Project| -> Vec<MenuId> {
             project.reached_at_most().menus.into_iter().collect()
@@ -286,6 +284,17 @@ mod tests {
         assert_eq!(timelines(&project), [film, cut]);
         project.settings.first_play_override = Some(Link::Playlist { id: list });
         assert_eq!(timelines(&project), [film, cut, stray]);
+
+        // M6.1265: a Title button that plays a timeline leads to it, and no more to the first menu.
+        project.settings.first_play = show(main);
+        project.settings.first_play_override = None;
+        project.settings.title_remote = Link::Timeline {
+            id: stray,
+            chapter: 0,
+        };
+        assert_eq!(menus(&project), [main, page]);
+        assert_eq!(timelines(&project), [film, cut, stray]);
+        assert!(project.reached().timelines.contains(&stray));
         Ok(())
     }
 

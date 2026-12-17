@@ -85,6 +85,7 @@ pub fn clips_over_room(project: &Project) -> Vec<ClipOverRoom> {
     }
     // (With the clips' own sounds, which the build joins.)
     let project = &super::with_clip_sounds(project);
+    let _same = crate::ProjectLook::new(project);
     let timelines = project.timelines.values();
     timelines
         .filter_map(|timeline| of_title(project, timeline))

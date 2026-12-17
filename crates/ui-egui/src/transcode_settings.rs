@@ -603,7 +603,7 @@ pub(crate) fn preset_combo<P: Clone>(
     presets: &[(String, P)],
     (fits, forceable): (bool, bool),
     extra: Option<&str>,
-    width: f32,
+    (width, mixed): (f32, bool),
 ) -> Option<Picked<P>> {
     /// A row of the list.
     #[derive(Clone, Copy, PartialEq)]
@@ -626,9 +626,11 @@ pub(crate) fn preset_combo<P: Clone>(
             .position(|(name, _)| name == current)
             .map(Row::Preset)
     };
+    // M6.1270: assets chosen together whose settings differ: an empty field (Encore's combined sheet).
     let mut choice = crate::select::Choice::new(tl!("Quality Preset:"), ticked)
         .id_source(id_source)
-        .unlisted(current)
+        .unlisted(if mixed { "" } else { current })
+        .mixed(mixed)
         .width(width)
         .list_width(300.0);
     for (index, (name, _)) in presets.iter().enumerate() {
@@ -888,14 +890,14 @@ impl DiscCraftApp {
             })
     }
 
-    /// The DVD preset combo for an asset as `shown` (in the dialog or the Properties, `width` wide): what was
-    /// picked.
+    /// The DVD preset combo for an asset as `shown` (in the dialog or the Properties, `width` wide; empty when it
+    /// stands for assets whose settings differ, `mixed`): what was picked.
     pub(crate) fn dvd_preset_combo(
         &self,
         ui: &mut egui::Ui,
         id_source: &str,
         shown: &Asset,
-        (passes, width): (bool, f32),
+        (passes, width, mixed): (bool, f32, bool),
     ) -> Option<Picked<DvdPreset>> {
         let presets: Vec<(String, DvdPreset)> = dvd_presets(
             self.session.project.settings.standard,
@@ -911,7 +913,7 @@ impl DiscCraftApp {
             &presets,
             (passes, true),
             None,
-            width,
+            (width, mixed),
         )
     }
 
@@ -943,19 +945,19 @@ impl DiscCraftApp {
             &presets,
             (passes, true),
             Some(tl!("Use Project Settings")),
-            COMBO_WIDTH,
+            (COMBO_WIDTH, false),
         )
     }
 
     /// The Properties panel's Blu-ray combo (M10.42): Encore's whole list ([`bluray_list`]), a separator and
     /// Automatic (the project's settings), and "Don't Transcode" for a video that `passes` onto the disc as it is.
-    /// What was picked, if anything.
+    /// What was picked, if anything. Empty when it stands for assets whose settings differ (`mixed`, M6.1270).
     pub(crate) fn bluray_list_combo(
         &self,
         ui: &mut egui::Ui,
         id_source: &str,
         shown: &Asset,
-        passes: bool,
+        (passes, mixed): (bool, bool),
     ) -> Option<ListChoice> {
         let settings = &self.session.project.settings;
         let video = shown_bd_video(settings, shown);
@@ -1001,7 +1003,8 @@ impl DiscCraftApp {
         // As wide as the Properties panel allows (Encore's fields run to its right edge, M6.464).
         let mut choice = crate::select::Choice::new(tl!("Quality Preset:"), ticked)
             .id_source(id_source)
-            .unlisted(text)
+            .unlisted(if mixed { String::new() } else { text })
+            .mixed(mixed)
             .width(crate::properties::field_width(ui, 0.0))
             .list_width(340.0);
         for (index, entry) in rows.iter().enumerate() {
@@ -1163,7 +1166,7 @@ impl DiscCraftApp {
                             ui.horizontal(|ui| {
                                 ui.label(tl!("Quality Preset:"));
                                 if let Some(picked) =
-                                    self.dvd_preset_combo(ui, "transcode_dvd_preset", &shown, (dvd_passes, COMBO_WIDTH))
+                                    self.dvd_preset_combo(ui, "transcode_dvd_preset", &shown, (dvd_passes, COMBO_WIDTH, false))
                                 {
                                     draft.dvd = match picked {
                                         Picked::Preset(preset) => DvdDraft::of(preset),

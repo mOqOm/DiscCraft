@@ -254,6 +254,15 @@ impl Deep {
         }
     }
 
+    /// M6.1215: `sample` as an 8-bit one of a plane whose black or middle is `middle` (0 or 128), unrounded (what
+    /// [`Deep::luma`] and [`Deep::chroma`] round).
+    fn unrounded(self, sample: f32, middle: f32) -> f32 {
+        match self {
+            Self::Limited(_) => sample / self.codes(),
+            Self::Full(_) => middle + (sample - self.own(middle)) / self.codes(),
+        }
+    }
+
     /// The samples' value of the 8-bit `middle` (0 or 128).
     fn own(self, middle: f32) -> f32 {
         match self {
@@ -466,6 +475,41 @@ impl ColourMap {
             [self.luma, cb, cr].map(of),
             [self.cb.map(of), self.cr.map(of)],
         )
+    }
+
+    /// M6.1215: the map as a table the graphics card interpolates ([`crate::hd::GpuColours`]), for samples of `bits` (8 to
+    /// 10) at `range`: for each of `points`³ points of a grid spread evenly over their codes (Y' slowest, Cr fastest),
+    /// the Y'CbCr it maps the point to, unrounded. Between the points the card interpolates the map exactly (it is
+    /// affine). `None` for another depth or too few points.
+    pub(crate) fn table(&self, bits: u32, range: Range, points: u32) -> Option<Vec<f32>> {
+        if !(8..=10).contains(&bits) || points < 2 {
+            return None;
+        }
+        let deep = Deep::of(bits, range);
+        let top = ((1u32 << bits) - 1) as f32;
+        let along = |index: u32| top * index as f32 / (points - 1) as f32;
+        let ([luma, of_cb, of_cr], [cb, cr]) = self.coefficients();
+        let black = f32::from(self.black);
+        let count = usize::try_from(points)
+            .ok()?
+            .checked_pow(3)?
+            .checked_mul(3)?;
+        let mut table = Vec::with_capacity(count);
+        for y in 0..points {
+            let y = deep.unrounded(along(y), 0.0) - black;
+            for b in 0..points {
+                let b = deep.unrounded(along(b), 128.0) - 128.0;
+                for r in 0..points {
+                    let r = deep.unrounded(along(r), 128.0) - 128.0;
+                    table.extend([
+                        16.0 + luma * y + of_cb * b + of_cr * r,
+                        128.0 + cb[0] * b + cb[1] * r,
+                        128.0 + cr[0] * b + cr[1] * r,
+                    ]);
+                }
+            }
+        }
+        Some(table)
     }
 
     /// Moves a run of the two chromas.
@@ -890,6 +934,68 @@ mod tests {
                             (f64::from(*got) - expected).abs() <= 1.5,
                             "{matrix:?} {range:?} {rgb:?}: {got:?} vs {expected:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// M6.1215: a map's table for the graphics card holds at each point of its grid (Y' slowest, Cr fastest) what the
+    /// map makes of that Y'CbCr, unrounded: 8-bit and 10-bit samples, at either range; other depths are refused.
+    #[test]
+    fn a_maps_table_is_the_map_at_its_points() {
+        let hd = ColorInfo::default();
+        for (color, ten) in [
+            (hd, true),
+            (
+                ColorInfo {
+                    range: Range::Full,
+                    ..hd
+                },
+                false,
+            ),
+            (
+                ColorInfo {
+                    matrix: Matrix::Bt601,
+                    range: Range::Full,
+                    ..hd
+                },
+                false,
+            ),
+        ] {
+            let map = colour_map_to(color, Matrix::Bt601).unwrap().unwrap();
+            assert!(map.table(12, color.range, 9).is_none());
+            assert!(map.table(8, color.range, 1).is_none());
+            // 8 bits: a point every 15 codes. 10 bits at 16-235: every 33, each fourth point on an 8-bit code.
+            let depths: &[(u32, u32, usize)] = if ten {
+                &[(8, 18, 1), (10, 32, 4)]
+            } else {
+                &[(8, 18, 1)]
+            };
+            for &(bits, points, step) in depths {
+                let table = map.table(bits, color.range, points).unwrap();
+                let count = points as usize;
+                assert_eq!(table.len(), count * count * count * 3);
+                let eight = |index: usize| {
+                    let code = ((1_u32 << bits) - 1) * index as u32 / (points - 1);
+                    u8::try_from(code >> (bits - 8)).unwrap()
+                };
+                for y in (0..count).step_by(step) {
+                    for b in (0..count).step_by(step) {
+                        for r in (0..count).step_by(step) {
+                            let (mut luma, mut cb, mut cr) =
+                                (vec![eight(y); 4], [eight(b)], [eight(r)]);
+                            map.apply((&mut luma, &mut cb, &mut cr), (2, 2), false)
+                                .unwrap();
+                            let at = ((y * count + b) * count + r) * 3;
+                            for (index, out) in [luma[0], cb[0], cr[0]].into_iter().enumerate() {
+                                let wanted = table[at + index].clamp(0.0, 255.0);
+                                assert!(
+                                    (wanted - f32::from(out)).abs() <= 0.52,
+                                    "{color:?} {bits} ({y}, {b}, {r}) {index}: {wanted} {out}"
+                                );
+                            }
+                        }
                     }
                 }
             }

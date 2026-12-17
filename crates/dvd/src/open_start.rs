@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use crate::DvdError;
-use craft_media::ReadSeekSource;
 use craft_media::mpegts::{File, Unit};
 
 /// The most of a stream's video read for its first pictures: an I picture, the B pictures shown before it and the
@@ -167,7 +166,7 @@ const MOST_OF_A_GROUP: usize = 120;
 /// The recordings in stream `index` of `file` (MPEG-2 video in a program or transport stream) on the disc: the first one,
 /// and one from each of the units `joints` on. `None` when one of them cannot start there.
 pub(crate) fn recordings(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     joints: &[usize],
@@ -186,7 +185,7 @@ pub(crate) fn recordings(
 /// group, its first whole group's I picture shown in place of the pictures before that group, which refer to ones that
 /// were cut off. `None` when it cannot start a title.
 fn new_start(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     recording: Range<usize>,
@@ -234,7 +233,7 @@ fn new_start(
 
 /// [`new_start`] of a recording that starts in the middle of a group of pictures.
 fn held_units(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     recording: Range<usize>,
@@ -340,7 +339,7 @@ fn frame_90k(head: &[u8]) -> Option<i64> {
 /// The new first ones of the units `recording` of stream `index` of `file` (MPEG-2 video in a program or transport
 /// stream), when the first GOP there is an open one that can be closed: as many and as long as they were.
 fn closed_units(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     recording: Range<usize>,

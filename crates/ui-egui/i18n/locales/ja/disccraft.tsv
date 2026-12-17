@@ -22,6 +22,7 @@
 	Could not open {path}: {reason}	{path} を開けませんでした: {reason}
 	The file is not there. It was moved, renamed or deleted, or its drive is not connected.	ファイルがありません。移されたか、名前が変わったか、消されたか、ドライブがつながっていません。
 	The project was saved by a newer DiscCraft. Update DiscCraft to open it.	もっと新しい DiscCraft で保存したプロジェクトです。DiscCraft を更新すると開けます。
+	The project was saved by DiscCraft {version}, which is newer than this one. Update DiscCraft to open it.	この DiscCraft より新しい DiscCraft {version} で保存したプロジェクトです。DiscCraft を更新すると開けます。
 	The file is not a DiscCraft project, or it is damaged ({error}).	DiscCraft のプロジェクトではないか、壊れています ({error})。
 	Project Not Saved	プロジェクトを保存できませんでした
 	Could not save {path}: {reason}	{path} を保存できませんでした: {reason}
@@ -212,13 +213,29 @@
 	Pan & Zoom	パンとズーム
 	Pan:	パン:
 	Zoom:	ズーム:
-	Pan Left	左にパン
-	Pan Right	右にパン
-	Pan Up	上にパン
-	Pan Down	下にパン
+	North to South	上から下へ
+	East to West	右から左へ
+	South to North	下から上へ
+	West to East	左から右へ
+	Northwest to Southeast	左上から右下へ
+	Northeast to Southwest	右上から左下へ
+	Southeast to Northwest	右下から左上へ
+	Southwest to Northeast	左下から右上へ
+	North to Center	上から中央へ
+	East to Center	右から中央へ
+	South to Center	下から中央へ
+	West to Center	左から中央へ
+	Northwest to Center	左上から中央へ
+	Northeast to Center	右上から中央へ
+	Southeast to Center	右下から中央へ
+	Southwest to Center	左下から中央へ
 	Random Pan & Zoom	ランダムなパンとズーム
 	The picture moves slowly while the slide is up	スライド表示中に画像がゆっくり移動します
 	Apply a random pan and zoom effect to all slides	すべてのスライドにランダムなパンとズーム効果を適用します
+	Copy Attributes	スライドの設定をコピー
+	Paste Attributes	スライドの設定を貼り付け
+	Include Subtitle Clip	字幕を入れる
+	Manual Advance	手動で進める
 	Fit in Window	ウィンドウに合わせる
 	Show Menu Image	メニューの絵だけを表示
 	Show Normal Subpicture	通常のサブピクチャを表示
@@ -267,6 +284,7 @@
 	Bitrate: automatic, to fit the disc (video up to 9.8 Mbps)	ビットレート: 自動、ディスクに合わせる (ビデオは最大 9.8 Mbps)
 	Standard definition: HD sources are converted down to SD.	標準画質: HD のソースは SD に変換します。
 	Video: {codec}, {width} x {height}, {rate} fps (files that fit go on as they are)	ビデオ: {codec}、{width} x {height}、{rate} fps (合うファイルはそのまま使います)
+	Video: {codec}, {width} x {height}, {rate} fps, interlaced (files that fit go on as they are)	ビデオ: {codec}、{width} x {height}、{rate} fps、インターレース (合うファイルはそのまま使います)
 	Bitrate: {target} Mbps on average, up to {peak} (more when the disc has room, less when it is short)	ビットレート: 平均 {target} Mbps、最大 {peak} (ディスクに余裕があれば高く、足りなければ低く)
 	Format:	形式:
 	{kind} Folder	{kind} フォルダー
@@ -639,6 +657,20 @@
 	Cross Dissolve	クロスディゾルブ
 	Dip to Black	黒にディップ
 	Wipe	ワイプ
+	Gradient Wipe	グラデーションワイプ
+	Clock Wipe	時計ワイプ
+	Push	押し出し
+	Page Turn	ページめくり
+	Cross Stretch	交差引き伸ばし
+	Stretch In	引き伸ばし (イン)
+	Stretch Out	引き伸ばし (アウト)
+	Stretch Over	引き伸ばし (オーバー)
+	Cube Spin	キューブ回転
+	Tumble Away	回転して遠ざかる
+	Iris Round	円形アイリス
+	Border width:	境界線の幅:
+	Border color:	境界線の色:
+	Anti-aliasing:	アンチエイリアス:
 	Correct menu pixels to the TV screen	メニューのピクセルをテレビの画面に合わせて補正
 	Show Buttons	ボタンを表示
 	Replace Asset…	アセットを置換…
@@ -1056,6 +1088,8 @@
 	“{clip}” goes on the disc as it is and cannot be sent in time at {time} beside the timeline's sound, so the build stops: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. Convert the clip or lower its bit rate, use Dolby Digital in place of LPCM, or use fewer audio tracks.	そのままディスクに入る「{clip}」は、{time} でタイムラインの音声と一緒には送りきれず、ビルドが止まります: 要るのは {needed} Mbps、Blu-ray に入るのは {rate} Mbps までです。クリップを変換するかビットレートを下げるか、LPCM の代わりにドルビーデジタルを使うか、オーディオトラックを減らしてください。
 	“{clip}” goes on the disc as it is and takes about as much as a Blu-ray has room for beside the timeline's sound ({rate} Mbps) at {time}: the build stops there if it cannot be sent in time.	そのままディスクに入る「{clip}」は、{time} で、Blu-ray にタイムラインの音声と一緒に入る上限（{rate} Mbps）のあたりです。送りきれなければ、ビルドはそこで止まります。
 	The bit rate chosen for “{clip}” is more than a Blu-ray has room for beside the timeline's sound ({rate} Mbps at most): the build stops if the video takes it.	「{clip}」に選んだビットレートは、Blu-ray にタイムラインの音声と一緒に入る上限（{rate} Mbps）を超えています。ビデオが実際にそれだけ使うと、ビルドは止まります。
+	The timeline's sound takes {rate} (audio tracks {tracks}), and a DVD has room for less than {most} of sound beside video that is converted, so the build stops. Use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels.	タイムラインの音声は {rate}（オーディオトラック {tracks}）ですが、DVD で変換するビデオと一緒に入れられる音声は {most} 未満なので、ビルドが止まります。PCM の代わりに Dolby Digital を使うか、オーディオトラックを減らすか、PCM のチャンネルを減らしてください。
+	The timeline's sound leaves too little room for the video that is converted beside it on a DVD, so the build stops. Use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels.	タイムラインの音声が多すぎて、DVD で変換するビデオと一緒には入らないので、ビルドが止まります。PCM の代わりに Dolby Digital を使うか、オーディオトラックを減らすか、PCM のチャンネルを減らしてください。
 	Subtitle text does not fit.	字幕テキストが収まりません。
 	Subtitle overflow: subtitle track {n}, {a} to {b}	字幕のオーバーフロー: 字幕トラック {n}、{a}〜{b}
 	Subtitle overflow: slide {n}	字幕のオーバーフロー: スライド {n}
@@ -1204,6 +1238,11 @@
 	Add Audio Clip Here	ここにオーディオクリップを追加
 	(no audio assets)	(オーディオアセットなし)
 	Clear Audio Clip	オーディオクリップをクリア
+	Cut Subtitle Clip	字幕クリップを切り取り
+	Copy Subtitle Clip	字幕クリップをコピー
+	Clear Subtitle Clip	字幕クリップをクリア
+	Ripple Delete Subtitle Clip	字幕クリップをリップル削除
+	The copied subtitle clip does not fit at the playhead	コピーした字幕クリップは再生ヘッドの位置に入りません
 	Sound Stream	音声ストリーム
 	Stream {n}	ストリーム {n}
 	Select DVD-ROM Folder…	DVD-ROM フォルダーを選択…
@@ -1245,12 +1284,14 @@
 	Map Colors	色の対応付け
 	{file}: {n} subtitles	{file}: {n} 個の字幕
 	{n} pictures are not found, such as {path}	{path} など、{n} 個の画像が見つかりません
+	{n} subtitles start before the one before them ends, such as {path}	{path} など、{n} 個の字幕が、前の字幕が終わる前に始まります
+	OK leaves them out.	OK でそれらを除いて読み込みます。
 	Click the picture to pick the color of the chosen item.	画像をクリックすると、選んだ項目の色を拾います。
 	Fill / Color 1	塗り / カラー 1
 	Outline / Color 2	輪郭 / カラー 2
 	The group's fill	グループの塗り
 	The group's stroke	グループの線
-	Any other color in the pictures is transparent.	画像のほかの色は透明になります。
+	Any other color in the pictures takes the nearest of the three.	画像のほかの色は、3 つのうちいちばん近い色になります。
 	Timecode:	タイムコード:
 	The offset is not a timecode.	オフセットがタイムコードではありません。
 	Picture:	画像:
@@ -1283,7 +1324,7 @@
 	The lines past this height are not drawn (a vertical text: the columns past this width)	この高さを超える行は描きません (縦書きのテキストでは、この幅を超える列)
 	Some of the text does not fit in the box	テキストの一部がボックスに収まりません
 	Snap subtitle clips	字幕クリップをスナップ
-	A subtitle clip dragged in a timeline snaps to the edges of the subtitle clips, the chapter points and the playhead near it.	タイムラインでドラッグした字幕クリップは、近くの字幕クリップの端、チャプターポイント、再生ヘッドにスナップします。
+	A subtitle clip moved in a timeline snaps to the clips before and after it on its track: its start to the end of the one before, its end to the start of the one after.	タイムラインで動かした字幕クリップは、同じトラックの前後のクリップにスナップします。始まりは前のクリップの終わりに、終わりは後ろのクリップの始まりに付きます。
 	VBR, 2 Pass	VBR、2 パス
 	CBR, 1 Pass	CBR、1 パス
 	VBR, 1 Pass	VBR、1 パス
@@ -1826,6 +1867,7 @@ xmp:tiff	Copyright	著作権
 # Command names (the Edit menu's Undo / Redo and History, the command list)
 	Add Audio Clip	オーディオクリップを追加
 	Add Chapter	チャプターを追加
+	Add Slides	スライドを追加 (複数)
 	Add Slideshow Audio	スライドショーにオーディオを追加
 	Add Text	テキストを追加
 	Add Video Clip	ビデオクリップを追加
@@ -1839,6 +1881,7 @@ xmp:tiff	Copyright	著作権
 	Blu-ray Subtitles to Subtitle Tracks	Blu-ray の字幕を字幕トラックに
 	Change Graphic	グラフィックを変更
 	Change Graphic Order	グラフィックの順序を変更
+	Change Layer Visibility	レイヤーの表示を変更
 	Change Menu Preferences	メニューの環境設定を変更
 	Change Motion Buttons	モーションボタンを変更
 	Change Rich Color Highlights	リッチカラーのハイライトを変更
@@ -1865,12 +1908,14 @@ xmp:tiff	Copyright	著作権
 	Delete Guide	ガイドを削除
 	Delete Menu Color Set	メニューのカラーセットを削除
 	Delete Slide	スライドを削除
+	Remove Slides	スライドを削除 (複数)
 	Delete Slideshow Audio	スライドショーのオーディオを削除
 	Delete Subtitle	字幕を削除
 	Delete Subtitle Color Set	字幕のカラーセットを削除
 	Delete Text	テキストを削除
 	Delete Video Clip	ビデオクリップを削除
 	Duplicate Item	項目を複製
+	Duplicate Track	トラックを複製
 	EffectCraft Project Compositions	EffectCraft プロジェクトのコンポジション
 	Estimate Disc Usage	ディスクの使用量を見積もる
 	Export Menu Color Set	メニューのカラーセットを書き出し
@@ -1904,6 +1949,7 @@ xmp:tiff	Copyright	著作権
 	Move Flowchart Node	フローチャートのノードを移動
 	Move Guide	ガイドを移動
 	Move Item	項目を移動
+	Reorder Slides	スライドを並べ替え
 	Move Video Clip	ビデオクリップを移動
 	New Menu Color Set	新規メニューカラーセット
 	New Menu from Library	ライブラリから新規メニュー
@@ -2018,6 +2064,7 @@ xmp:tiff	Copyright	著作権
 	Set Track Language	トラックの言語を設定
 	Set User Operations	ユーザー操作を設定
 	Slideshow Audio Settings	スライドショーのオーディオの設定
+	Slideshow Render Status	スライドショーのレンダリングの状態
 	Source Chapters to Chapter Points	ソースのチャプターをチャプターポイントに
 	Subtitles in the Video to Subtitle Tracks	ビデオ内の字幕を字幕トラックに
 	Transcode Settings (Blu-ray)	トランスコード設定 (Blu-ray)
@@ -2126,6 +2173,8 @@ xmp:tiff	Copyright	著作権
 	Rendering	レンダリング中
 	Rendering {percent}%	レンダリング中 {percent}%
 	A motion menu stands still here until it is rendered	モーションメニューは、レンダリングするまで、ここでは止まったままです
+	Rendered	レンダリング済み
+	Not rendered	レンダリング前
 	The disc cannot be built as it is: {names}	このままではディスクをビルドできません: {names}
 	The drive the build writes to is full. Make room on it, or choose a Location on another drive.	ビルドの書き込み先のドライブがいっぱいです。空きを増やすか、「場所」にほかのドライブを選んでください。
 	DiscCraft may not write there, or may not read a file it needs. Choose another Location, or allow it in the folder.	そこへの書き込みか、必要なファイルの読み取りが許可されていません。別の「場所」を選ぶか、フォルダーのアクセス許可を変えてください。
@@ -2139,3 +2188,10 @@ xmp:tiff	Copyright	著作権
 	A DDP image is made for a DVD only: build a Blu-ray folder or a Blu-ray image.	DDP イメージを作れるのは DVD だけです。Blu-ray はフォルダーかイメージでビルドしてください。
 	A name in the ROM content is too long for a disc: shorten it.	ROM コンテンツに、ディスクに入れるには長すぎる名前があります。短くしてください。
 	DiscCraft met an error of its own. Please report it with the log files (Help ▸ Reveal Log Files…).	DiscCraft の内部でエラーが起きました。ログファイルを添えて報告してください (ヘルプ ▸ ログファイルを表示…)。
+	{n} items selected	{n} 個の項目が選択されています
+	Mixed Selection	種類の混ざった選択
+	Objects of different types are selected	種類の違う項目が選択されています
+	Cannot delete {folder}: {user} uses {asset}, which is in it.	{user} が中の {asset} を使用しているため、{folder} は削除できません。
+	<< {n} Values >>	<< {n} 個の値 >>
+	<< {n} Assets >>	<< {n} 個のアセット >>
+	<< Multiple Values >>	<< 異なる値 >>

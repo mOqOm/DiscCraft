@@ -10,7 +10,6 @@
 use std::fs;
 use std::path::Path;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff::{self, AvcConfig, CodecConfig, HevcConfig, Mp4File};
 use craft_media::matroska::{self, Codec, Demuxer, OpenOptions};
 use craft_media::mpegts;
@@ -35,7 +34,7 @@ pub(crate) enum CodedCodec {
 /// Where the pictures come from.
 enum Container {
     Mp4 {
-        source: ReadSeekSource<fs::File>,
+        source: fs::File,
         file: Box<Mp4File>,
         track: usize,
         timescale: i128,
@@ -44,13 +43,13 @@ enum Container {
         next: usize,
     },
     Mkv {
-        demuxer: Box<Demuxer<ReadSeekSource<fs::File>>>,
+        demuxer: Box<Demuxer<fs::File>>,
         track: usize,
         /// The time of the file's start, nanoseconds (unknown: the first picture's).
         origin: Option<i64>,
     },
     Ts {
-        source: ReadSeekSource<fs::File>,
+        source: fs::File,
         file: std::sync::Arc<mpegts::File>,
         stream: usize,
         /// The 90 kHz time of the first shown picture.
@@ -205,7 +204,7 @@ impl CodedVideo {
     }
 
     fn open_mp4(path: &Path) -> Option<Self> {
-        let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+        let source = fs::File::open(path).ok()?;
         let file = isobmff::open(&source).ok()?;
         let track = file.track_of_kind(isobmff::TrackKind::Video)?;
         let info = file.tracks.get(track)?;
@@ -253,7 +252,7 @@ impl CodedVideo {
     }
 
     fn open_mkv(path: &Path) -> Option<Self> {
-        let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+        let source = fs::File::open(path).ok()?;
         let options = OpenOptions {
             index: false,
             verify_crc: false,

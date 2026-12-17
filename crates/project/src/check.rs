@@ -381,11 +381,19 @@ impl Project {
                     ));
                 }
             }
-            Link::ChapterPlaylist { id } => {
-                if !self.chapter_playlists.contains_key(id) {
+            Link::ChapterPlaylist { id, entry } => {
+                let Some(list) = self.chapter_playlists.get(id) else {
                     problems.push(error(
                         "missingTarget",
                         format!("link targets missing chapter playlist {id}"),
+                    ));
+                    return;
+                };
+                // M6.1266: an entry of it.
+                if let (false, Some(entry)) = (list.has_entry(*entry), entry) {
+                    problems.push(error(
+                        "missingTarget",
+                        format!("chapter playlist {id} has no entry {entry}"),
                     ));
                 }
             }
@@ -765,6 +773,41 @@ mod tests {
         };
         let problems = p.check();
         assert!(has_code(&problems, "missingTarget"));
+        Ok(())
+    }
+
+    /// M6.1266: a link to an entry the chapter playlist does not have goes nowhere; one to an entry it has, or to the
+    /// whole list, is fine.
+    #[test]
+    fn a_link_to_an_entry_the_chapter_playlist_does_not_have() -> Result<(), Box<dyn Error>> {
+        let mut p = valid_project()?;
+        let list = p.add_chapter_playlist(TimelineId(2), None)?;
+        let _ = p.add_chapter_playlist_entry(list, 0, None)?;
+        let _ = p.add_chapter_playlist_entry(list, 0, None)?;
+        let missing = |p: &Project| -> Vec<String> {
+            let mut found = p.check();
+            found.retain(|problem| problem.code == "missingTarget");
+            found.into_iter().map(|problem| problem.message).collect()
+        };
+        for fine in [
+            Link::chapter_playlist(list),
+            Link::ChapterPlaylist {
+                id: list,
+                entry: Some(1),
+            },
+        ] {
+            p.settings.first_play = fine;
+            assert!(missing(&p).is_empty(), "{:?}", missing(&p));
+        }
+        p.settings.first_play = Link::ChapterPlaylist {
+            id: list,
+            entry: Some(2),
+        };
+        assert_eq!(
+            missing(&p),
+            [format!("chapter playlist {list} has no entry 2")]
+        );
+        assert!(!p.link_resolves(&p.settings.first_play));
         Ok(())
     }
 

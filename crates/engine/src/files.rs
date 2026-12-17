@@ -95,6 +95,7 @@ const UNNAMED: &[(&str, fn(&Value, &mut dyn OpenProject) -> Uses)] = &[
     ("build.transcode", of_transcode),
     ("build.revert", of_transcode),
     ("asset.transcodeStatus", of_transcode_status),
+    ("slideshow.renderStatus", of_transcode_status),
     ("asset.setMetadata", of_metadata),
     ("subtitle.readImageScript", of_image_script),
     ("subtitle.importImageScript", of_image_script),

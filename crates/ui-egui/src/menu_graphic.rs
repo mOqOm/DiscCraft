@@ -564,7 +564,7 @@ impl DiscCraftApp {
             project
                 .chapter_playlists
                 .get(&id)
-                .map(|list| (list.name.clone(), Link::ChapterPlaylist { id }))
+                .map(|list| (list.name.clone(), Link::chapter_playlist(id)))
         };
         let Some((label, link)) = dropped else {
             self.status =
@@ -598,9 +598,11 @@ impl DiscCraftApp {
     }
 
     /// The size of the still `asset` in pixels of `menu`'s frame, at its own lines and as wide as it is seen: M6.1049: a
-    /// DVD menu's pixels are not square (a fifth wider than high on an NTSC 16:9 one, two fifths on a PAL one, a ninth
-    /// narrower on an NTSC 4:3 one), and a photo put on it pixel by pixel was shown out of shape by as much. `None` when it
-    /// cannot be read. (A still has no media probe: its size is the picture's.)
+    /// DVD menu's pixels are not square (a fifth wider than high on an NTSC 16:9 one, two fifths on a PAL one, a tenth
+    /// narrower on an NTSC 4:3 one), and a photo put on it pixel by pixel was shown out of shape by as much. M6.1279: the
+    /// pixels of the middle 704 of the 720 that are the picture (702 on PAL, M6.1282; Encore's 10:11 on an NTSC 4:3
+    /// menu: a 640 x 480 photo is 640 x 436 there; 8:9 before, the whole 720 the picture). `None` when it cannot be
+    /// read. (A still has no media probe: its size is the picture's.)
     pub(crate) fn size_on_menu(&mut self, menu: MenuId, asset: AssetId) -> Option<(f64, f64)> {
         let frame = disccraft_project::frame_size(&self.session.project.settings);
         let shown = self
@@ -618,7 +620,8 @@ impl DiscCraftApp {
             disccraft_photo::picture_size(&path).ok()?
         };
         let pixel = f64::from(self.slide_pixel(asset).unwrap_or(1.0));
-        let frame_pixel = shown * f64::from(frame.1) / f64::from(frame.0.max(1));
+        let active = disccraft_project::active_width(frame);
+        let frame_pixel = shown * f64::from(frame.1) / f64::from(active.max(1));
         (width > 0 && height > 0 && frame_pixel > 0.0)
             .then(|| (f64::from(width) * pixel / frame_pixel, f64::from(height)))
     }
@@ -1011,7 +1014,8 @@ mod drop_tests {
 
 /// M6.1049: a photo placed on a menu, from the Project panel or the Library, or dropped on a replacement layer, has the
 /// shape it is seen in, whatever shape the menu's pixels are. It had the frame's shape, or its own counted in pixels that
-/// are not square (an NTSC 16:9 menu's are a fifth wider than high).
+/// are not square (an NTSC 16:9 menu's are a fifth wider than high). M6.1279: the shape it has in the middle 704 of a
+/// DVD menu's 720 pixels, the picture there.
 #[cfg(test)]
 #[test]
 fn a_photo_on_a_menu_keeps_its_shape() {
@@ -1052,9 +1056,11 @@ fn a_photo_on_a_menu_keeps_its_shape() {
             let set = json!({ "menu": menu.0, "aspect": aspect });
             let _ = window.run("menu.setAspect", set);
         }
+        // M6.1279: on a DVD, the shape of the middle 704 of the frame's 720 pixels.
+        let active = disccraft_project::active_width(frame);
         let seen = |rect: Rect| {
             let part = |length: u16, whole: u16| f64::from(length) / f64::from(whole);
-            part(rect.w, frame.0) * shown / part(rect.h, frame.1)
+            part(rect.w, active) * shown / part(rect.h, frame.1)
         };
         for (path, own) in &photos {
             let imported = window.run("asset.import", json!({ "path": path }));

@@ -1,11 +1,12 @@
-//! Encore's Menu ▸ Edit Menu Color Set… dialog: the menu's colour set (automatic, or the menu's own), with the
-//! normal group and each highlight group's selected / activated colour and opacity, and a live preview.
+//! Encore's Menu ▸ Edit Menu Color Set… dialog: the menu's colour set (automatic, the project's Menu Default, or the
+//! menu's own), with the normal group and each highlight group's selected / activated colour and opacity, and a live
+//! preview.
 
 use crate::app::{DiscCraftApp, rgb_from_f32, rgb_to_f32};
 use crate::i18n::{tl, tlf};
 use crate::widgets::CraftWidgets as _;
 use craft_ui::sections::DialogRole;
-use disccraft_project::{ColorSet, DEFAULT_NORMAL_MORE, Menu, MenuId};
+use disccraft_project::{ColorSet, DEFAULT_NORMAL_MORE, Menu, MenuColorSetKind, MenuId};
 use egui::Ui;
 use serde_json::json;
 
@@ -13,13 +14,15 @@ use serde_json::json;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ColorSetDialog {
     pub(crate) menu: MenuId,
-    /// The menu's own set (Encore's メニューの初期設定); off is the automatic set.
-    pub(crate) own: bool,
-    /// The set being edited (the automatic one while `own` is off).
+    /// The set the menu takes on OK: the automatic one, the project's Menu Default (M6.1275: its colours changed here
+    /// change every menu on it, as in Encore), or one of the menu's own (Custom).
+    pub(crate) kind: MenuColorSetKind,
+    /// The set being edited (the automatic one while `kind` is automatic).
     pub(crate) draft: ColorSet,
     /// Whether the viewer shows the draft.
     pub(crate) preview: bool,
-    /// The project's named set the draft was taken from, if any (Delete removes it).
+    /// The project's named set the draft was taken from, if any (Delete removes it). The menu takes a copy of it, a
+    /// set of its own.
     pub(crate) named: Option<String>,
     /// The name typed for New.
     pub(crate) new_name: String,
@@ -37,7 +40,7 @@ impl DiscCraftApp {
         };
         self.color_set_dialog = Some(ColorSetDialog {
             menu: menu.id,
-            own: menu.color_set.is_some(),
+            kind: menu.color_set_kind(),
             draft: menu.color_set_or_default(),
             preview: false,
             named: None,
@@ -45,14 +48,16 @@ impl DiscCraftApp {
         });
     }
 
-    /// `menu` with the dialog's draft, when the dialog previews this menu.
+    /// `menu` with the dialog's draft, when the dialog previews this menu (any of its pages: M6.1267, a menu's pages
+    /// have one colour set, as in Encore).
     pub(crate) fn color_set_preview(&self, menu: &Menu) -> Option<Menu> {
         let dialog = self.color_set_dialog.as_ref()?;
-        if !dialog.preview || dialog.menu != menu.id {
+        let project = &self.session.project;
+        if !dialog.preview || project.menu_root(dialog.menu) != project.menu_root(menu.id) {
             return None;
         }
         let mut shown = menu.clone();
-        shown.color_set = dialog.own.then_some(dialog.draft);
+        shown.color_set = (dialog.kind != MenuColorSetKind::Automatic).then_some(dialog.draft);
         Some(shown)
     }
 
@@ -84,53 +89,57 @@ impl DiscCraftApp {
                         });
                         ui.horizontal(|ui| {
                             crate::properties::prop_label(ui, tl!("Color Set:"));
-                            let shown = match (&state.named, state.own) {
-                                (Some(name), true) => name.clone(),
-                                (_, true) => tl!("Menu Default").to_owned(),
-                                (_, false) => tl!("Automatic").to_owned(),
+                            let shown = match (&state.named, state.kind) {
+                                (Some(name), _) => name.clone(),
+                                (None, MenuColorSetKind::Custom) => tl!("Custom").to_owned(),
+                                (None, MenuColorSetKind::MenuDefault) => {
+                                    tl!("Menu Default").to_owned()
+                                }
+                                (None, MenuColorSetKind::Automatic) => tl!("Automatic").to_owned(),
                             };
-                            // (own, named): Automatic, Menu Default, or a named set of the project.
+                            // (kind, named): Automatic, Menu Default, or a named set of the project (Custom).
                             let picked = crate::select::Choice::new(
                                 tl!("Color Set:"),
-                                (state.own, state.named.clone()),
+                                (state.kind, state.named.clone()),
                             )
-                            .option((false, None), tl!("Automatic"))
-                            .option((true, None), tl!("Menu Default"))
-                            .options(
-                                self.session
-                                    .project
-                                    .menu_color_sets
-                                    .keys()
-                                    .map(|name| ((true, Some(name.clone())), name.clone())),
-                            )
+                            .option((MenuColorSetKind::Automatic, None), tl!("Automatic"))
+                            .option((MenuColorSetKind::MenuDefault, None), tl!("Menu Default"))
+                            .options(self.session.project.menu_color_sets.keys().map(|name| {
+                                ((MenuColorSetKind::Custom, Some(name.clone())), name.clone())
+                            }))
                             .unlisted(shown)
                             .width(200.0)
                             .show(ui)
                             .picked;
                             match picked {
-                                Some((false, _)) => {
-                                    state.own = false;
+                                Some((MenuColorSetKind::Automatic, _)) => {
+                                    state.kind = MenuColorSetKind::Automatic;
                                     state.named = None;
                                     // The automatic set is made from the highlight colour.
                                     let mut automatic = menu.clone();
                                     automatic.color_set = None;
                                     state.draft = automatic.color_set_or_default();
                                 }
-                                Some((true, None)) => {
-                                    state.own = true;
+                                Some((MenuColorSetKind::MenuDefault, _)) => {
+                                    // M6.1275: the project's one Menu Default; the colours shown start it when the
+                                    // project has none yet.
+                                    state.kind = MenuColorSetKind::MenuDefault;
                                     state.named = None;
+                                    if let Some(set) = self.session.project.menu_default_color_set {
+                                        state.draft = set;
+                                    }
                                 }
-                                Some((true, Some(name))) => {
+                                Some((MenuColorSetKind::Custom, Some(name))) => {
                                     // The project's named sets (New): the menu takes a copy of the one chosen.
                                     if let Some(set) =
                                         self.session.project.menu_color_sets.get(&name)
                                     {
-                                        state.own = true;
+                                        state.kind = MenuColorSetKind::Custom;
                                         state.draft = *set;
                                         state.named = Some(name);
                                     }
                                 }
-                                None => {}
+                                Some((MenuColorSetKind::Custom, None)) | None => {}
                             }
                         });
                         // Encore's New / Delete (the colour sets kept in the project) and Import / Export (files).
@@ -179,7 +188,7 @@ impl DiscCraftApp {
                             self.color_set_action(&mut state, action);
                         }
                         crate::theme::dialog_body(ui, "color_set_dialog_body", 230.0, |ui| {
-                            ui.add_enabled_ui(state.own, |ui| {
+                            ui.add_enabled_ui(state.kind != MenuColorSetKind::Automatic, |ui| {
                                 color_set_fields(ui, &mut state.draft)
                             });
                         });
@@ -190,15 +199,19 @@ impl DiscCraftApp {
         match answer.accepted() {
             Some(true) => {
                 self.color_set_dialog = None;
-                let set = if state.own {
-                    serde_json::to_value(state.draft).unwrap_or(serde_json::Value::Null)
-                } else {
-                    serde_json::Value::Null
+                // M6.1275: on Menu Default the draft becomes the project's Menu Default, every menu's on it (one
+                // step to undo).
+                let set = serde_json::to_value(state.draft).unwrap_or(serde_json::Value::Null);
+                let params = match state.kind {
+                    MenuColorSetKind::Automatic => {
+                        json!({ "menu": state.menu.0, "colorSet": null })
+                    }
+                    MenuColorSetKind::MenuDefault => {
+                        json!({ "menu": state.menu.0, "colorSet": set, "menuDefault": true })
+                    }
+                    MenuColorSetKind::Custom => json!({ "menu": state.menu.0, "colorSet": set }),
                 };
-                let _ = self.run_command(
-                    "menu.replaceColorSet",
-                    json!({ "menu": state.menu.0, "colorSet": set }),
-                );
+                let _ = self.run_command("menu.replaceColorSet", params);
             }
             Some(false) => self.color_set_dialog = None,
             None => self.color_set_dialog = Some(state),
@@ -216,8 +229,9 @@ enum SetAction {
 }
 
 impl DiscCraftApp {
-    /// New (keeps the draft in the project under the typed name), Delete (the named set chosen), Import (a file's
-    /// set becomes the draft, the menu's own) and Export (the draft to a file).
+    /// New (keeps the draft in the project under the typed name, which the menu then takes a copy of), Delete (the
+    /// named set chosen; the draft stays, the menu's own), Import (a file's set becomes the draft: of the Menu Default
+    /// when that is chosen, else the menu's own) and Export (the draft to a file).
     fn color_set_action(&mut self, state: &mut ColorSetDialog, action: SetAction) {
         let set = serde_json::to_value(state.draft).unwrap_or(serde_json::Value::Null);
         match action {
@@ -230,7 +244,7 @@ impl DiscCraftApp {
                     )
                     .is_some()
                 {
-                    state.own = true;
+                    state.kind = MenuColorSetKind::Custom;
                     state.named = Some(name);
                     state.new_name.clear();
                 }
@@ -253,7 +267,8 @@ impl DiscCraftApp {
         }
     }
 
-    /// The menu colour set file chosen for Import…: its set becomes the dialog's draft.
+    /// The menu colour set file chosen for Import…: its set becomes the dialog's draft (the Menu Default's when that is
+    /// chosen, else the menu's own).
     pub(crate) fn menu_colors_import(&mut self, path: &std::path::Path) {
         let read = self.run_query(
             "menucolorset.read",
@@ -263,7 +278,9 @@ impl DiscCraftApp {
             .and_then(|read| serde_json::from_value::<ColorSet>(read.get("colorSet")?.clone()).ok())
             && let Some(state) = self.color_set_dialog.as_mut()
         {
-            state.own = true;
+            if state.kind != MenuColorSetKind::MenuDefault {
+                state.kind = MenuColorSetKind::Custom;
+            }
             state.named = None;
             state.draft = read;
         }
@@ -384,17 +401,15 @@ mod dialog_tests {
     use crate::app::Selection;
     use crate::i18n::tl;
     use craft_dialogs::{Answer, Kind, Request};
-    use disccraft_project::MenuId;
+    use disccraft_project::{MenuColorSetKind, MenuId};
     use serde_json::json;
 
-    /// M6.623: the Menu Color Set dialog (Encore's): Menu Default and New keep the draft in the project under the
-    /// name typed; Export writes it to a file and Import reads one back; Delete takes the named set away; OK gives
-    /// the menu its own set, Automatic and OK takes it away again.
+    /// M6.623: the Menu Color Set dialog (Encore's): New keeps the draft in the project under the name typed and the
+    /// menu takes a copy of it (Custom); Export writes the draft to a file and Import reads one back; Delete takes the
+    /// named set away; OK gives the menu its own set, Automatic and OK takes it away again.
     #[test]
     fn color_sets_are_kept_exported_imported_deleted_and_given_to_the_menu() {
-        let dir = std::env::temp_dir().join(format!("disccraft-color-sets-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = disccraft_test_support::TempDir::new("color-sets").unwrap();
         let file = dir.join("colors.dcmenucolors");
         let mut window = crate::ui_test::Window::new();
         let answer = file.clone();
@@ -414,7 +429,10 @@ mod dialog_tests {
 
         let _ = window.click(tl!("Automatic"));
         let _ = window.click(tl!("Menu Default"));
-        assert!(window.app.color_set_dialog.as_ref().unwrap().own);
+        assert_eq!(
+            window.app.color_set_dialog.as_ref().unwrap().kind,
+            MenuColorSetKind::MenuDefault
+        );
         window.app.color_set_dialog.as_mut().unwrap().new_name = "Studio".to_owned();
         let _ = window.settle();
         let _ = window.click(tl!("New"));
@@ -437,26 +455,18 @@ mod dialog_tests {
         let _ = window.settle();
         let state = window.app.color_set_dialog.as_ref().unwrap();
         assert!(
-            state.own && state.named.is_none(),
+            state.kind == MenuColorSetKind::Custom && state.named.is_none(),
             "an imported set is the menu's own"
         );
 
         let _ = window.click(tl!("OK"));
         assert!(window.app.color_set_dialog.is_none());
-        assert!(
-            window
-                .app
-                .session
-                .project
-                .menu(menu)
-                .unwrap()
-                .color_set
-                .is_some()
-        );
+        let made = window.app.session.project.menu(menu).unwrap();
+        assert_eq!(made.color_set_kind(), MenuColorSetKind::Custom);
 
         window.app.open_color_set_dialog();
         let _ = window.settle();
-        let _ = window.click(tl!("Menu Default"));
+        let _ = window.click(tl!("Custom"));
         let _ = window.click(tl!("Automatic"));
         let _ = window.click(tl!("OK"));
         assert!(
@@ -469,6 +479,55 @@ mod dialog_tests {
                 .color_set
                 .is_none()
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M6.1275: Encore's Menu Default is one set of the project: its colours changed in one menu's dialog change every
+    /// menu on it (one step to undo), and a menu of its own or automatic keeps its colours.
+    #[test]
+    fn menu_default_changed_in_one_menu_changes_every_menu_on_it() {
+        let mut window = crate::ui_test::Window::new();
+        let [one, two, own, automatic] = ["One", "Two", "Own", "Automatic"].map(|name| {
+            let made = window.run("menu.create", json!({ "name": name }));
+            MenuId(made["menu"].as_u64().unwrap())
+        });
+        for id in [one, two] {
+            let _ = window.run(
+                "menu.replaceColorSet",
+                json!({ "menu": id.0, "menuDefault": true }),
+            );
+        }
+        let mut blue = window
+            .app
+            .session
+            .project
+            .menu(one)
+            .unwrap()
+            .color_set_or_default();
+        blue.groups[0].selected = [0, 0, 255];
+        let _ = window.run(
+            "menu.replaceColorSet",
+            json!({ "menu": own.0, "colorSet": serde_json::to_value(blue).unwrap() }),
+        );
+        window.app.select(Selection::Menu(one));
+        window.app.open_color_set_dialog();
+        let _ = window.settle();
+        let state = window.app.color_set_dialog.as_mut().unwrap();
+        assert_eq!(state.kind, MenuColorSetKind::MenuDefault);
+        state.draft.groups[0].selected_opacity = 80;
+        let wanted = state.draft;
+        let steps = window.app.session.undo_depth();
+        let _ = window.click(tl!("OK"));
+        let project = &window.app.session.project;
+        assert_eq!(project.menu_default_color_set, Some(wanted));
+        for id in [one, two] {
+            assert_eq!(project.menu(id).unwrap().color_set, Some(wanted), "{id:?}");
+        }
+        assert_eq!(project.menu(own).unwrap().color_set, Some(blue));
+        assert_eq!(project.menu(automatic).unwrap().color_set, None);
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        window.app.undo();
+        let _ = window.settle();
+        let project = &window.app.session.project;
+        assert_ne!(project.menu(two).unwrap().color_set, Some(wanted));
     }
 }

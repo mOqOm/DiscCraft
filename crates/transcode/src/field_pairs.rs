@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use craft_media::ByteSource;
 use craft_media::mpegts::{Codec, File, Kind};
-use craft_media::{ByteSource, ReadSeekSource};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
 use filmcraft_time::FrameRate;
@@ -236,7 +236,7 @@ pub(crate) fn read_as_frames(
     path: &Path,
 ) -> Option<Frames> {
     let stream = file.find(Kind::Video, |codec| *codec == Codec::H264)?;
-    let source = ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let frames = coded_frames(&source, file, stream);
     if frames.iter().all(|frame| frame.units == 1) {
         return None;

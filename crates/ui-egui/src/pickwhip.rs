@@ -326,18 +326,23 @@ impl DiscCraftApp {
         let name = tl!(
             "Drag onto an item in the Project panel, a box in the Flowchart, a button in the Menu Viewer or a chapter marker to link it"
         );
-        let _ = whip_handle(ui, PickWhip(port))
-            .named(name, (true, false))
-            .tip(name);
+        let response = whip_handle(ui, PickWhip(port));
+        if response.drag_started() {
+            // M6.1270: a combined sheet's pick whip links every item chosen with it.
+            self.whip_combined.clone_from(&self.combined);
+        }
+        let _ = response.named(name, (true, false)).tip(name);
     }
 
     /// Draw the pick-whip handle of an asset field (M6.520): dragged onto an asset of the kind the field takes in the
     /// Project panel, it puts that asset in the field.
     pub(crate) fn asset_pick_whip(&mut self, ui: &mut Ui, slot: AssetSlot) {
         let name = tl!("Drag onto an asset in the Project panel to use it");
-        let _ = whip_handle(ui, AssetWhip(slot))
-            .named(name, (true, false))
-            .tip(name);
+        let response = whip_handle(ui, AssetWhip(slot));
+        if response.drag_started() {
+            self.whip_combined.clone_from(&self.combined);
+        }
+        let _ = response.named(name, (true, false)).tip(name);
     }
 
     /// Make `response` (a Project panel row of the asset `asset`) a target of asset fields' pick whips (M6.520): the
@@ -368,7 +373,8 @@ impl DiscCraftApp {
         if let Some(payload) = released::<AssetWhip>(response)
             && kind.is_some_and(|kind| payload.0.accepts(kind))
         {
-            self.fill_asset_slot(payload.0, asset);
+            let whip = self.whip_combined.take();
+            self.with_combined(whip, |app| app.fill_asset_slot(payload.0, asset));
             return true;
         }
         false
@@ -384,7 +390,9 @@ impl DiscCraftApp {
                 let Some(found) = project.menu(menu) else {
                     return;
                 };
-                if matches!(found.background, disccraft_project::MenuBackground::Image { asset: now } if now == asset)
+                // (M6.1293: or the picture in the place of its PSD's bottom layer.)
+                if matches!(found.background, disccraft_project::MenuBackground::Image { asset: now, .. } if now == asset)
+                    || found.background.bottom_picture() == Some(asset)
                 {
                     return;
                 }
@@ -487,13 +495,14 @@ impl DiscCraftApp {
 
 /// The link a pick whip dropped on a chapter marker or a menu's button creates for `port`: `link` (to a chapter of
 /// the timeline `node`, to a button of the menu `node`), with the command and base params (Encore: the pick whip can
-/// be dropped on a chapter marker in the Timeline panel and on a button in the Menu viewer).
+/// be dropped on a chapter marker in the Timeline panel and on a button in the Menu viewer). M6.1265: the Title button
+/// takes a timeline from its start only, as Encore's.
 pub(crate) fn exact_link_for_drop(
     port: Port,
     node: NodeId,
     link: Link,
 ) -> Option<(&'static str, Map<String, Value>, Link)> {
-    if !port_accepts(&port, node) {
+    if !port_accepts(&port, node) || (port == Port::TitleButton && !link.suits_title_button()) {
         return None;
     }
     let (command, base) = command_for_port(&port)?;
@@ -586,8 +595,9 @@ mod tests {
         }
     }
 
+    /// M6.1265: the Title button takes a menu or, as Encore's, a timeline from its start (and the other titles).
     #[test]
-    fn title_button_drop_needs_a_menu() {
+    fn title_button_drop_takes_a_menu_or_a_title() {
         let on_menu = link_for_drop(Port::TitleButton, NodeId::Menu(MenuId(3)));
         assert_eq!(
             on_menu.map(|(command, _, link)| (command, link)),
@@ -599,7 +609,15 @@ mod tests {
                 }
             ))
         );
-        assert!(link_for_drop(Port::TitleButton, NodeId::Timeline(TimelineId(1))).is_none());
+        assert_eq!(
+            link_for_drop(Port::TitleButton, NodeId::Timeline(TimelineId(1)))
+                .map(|(_, _, link)| link),
+            Some(Link::Timeline {
+                id: TimelineId(1),
+                chapter: 0
+            })
+        );
+        assert!(link_for_drop(Port::TitleButton, NodeId::FirstPlay).is_none());
     }
 
     /// M6.434: a drop target that first checks for another kind of dragged item still gets a pick whip dropped on it
@@ -645,7 +663,7 @@ mod tests {
     }
 
     /// M6.435: a pick whip dropped on a chapter marker links to that chapter, on a menu's button to that button
-    /// (Encore); the Title button still takes only a menu.
+    /// (Encore); the Title button takes a timeline's first chapter (its start) but no later one (M6.1265, as Encore's).
     #[test]
     fn a_pick_whip_on_a_chapter_or_a_button_links_to_it() {
         use super::exact_link_for_drop;
@@ -674,6 +692,19 @@ mod tests {
         assert!(
             exact_link_for_drop(Port::TitleButton, NodeId::Timeline(TimelineId(4)), chapter)
                 .is_none()
+        );
+        let start = Link::Timeline {
+            id: TimelineId(4),
+            chapter: 0,
+        };
+        assert_eq!(
+            exact_link_for_drop(
+                Port::TitleButton,
+                NodeId::Timeline(TimelineId(4)),
+                start.clone()
+            )
+            .map(|(_, _, link)| link),
+            Some(start)
         );
     }
 
@@ -909,7 +940,7 @@ mod tests {
         // sound dropped on a slideshow's audio list is added at its end, each time.
         app.fill_asset_slot(AssetSlot::MenuBackground(id), picture);
         let menu = app.session.project.menu(id).ok_or("no menu")?;
-        assert_eq!(menu.background, MenuBackground::Image { asset: picture });
+        assert_eq!(menu.background, MenuBackground::image(picture));
         app.fill_asset_slot(AssetSlot::MenuBackground(id), video);
         let menu = app.session.project.menu(id).ok_or("no menu")?;
         assert!(matches!(menu.background, MenuBackground::Video { asset, .. } if asset == video));

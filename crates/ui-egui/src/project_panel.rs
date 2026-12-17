@@ -453,13 +453,7 @@ impl DiscCraftApp {
         self.project_summary(ui);
         ui.divider();
 
-        let mut rows = self.project_rows();
-        // Encore と同じく、見出しで並べ替える（初めは名前の昇順）。
-        let sort = self.table_sort("project_grid");
-        crate::theme::sort_rows(&mut rows, sort, project_sort_key);
-        let filter = self.project_filter;
-        rows.retain(|row| filter.shows(row.selection));
-        let rows = self.folder_tree(rows);
+        let rows = self.listed_rows();
         egui::ScrollArea::both()
             .id_salt(crate::view_memory::key("project_table"))
             .auto_shrink([false, false])
@@ -498,10 +492,52 @@ impl DiscCraftApp {
                 if response.clicked() {
                     self.select(Selection::None);
                 }
+                // M6.1269: rows dropped here go to the top level (Encore).
+                if response.dnd_hover_payload::<DragRow>().is_some() {
+                    let _ = ui.painter().rect_stroke(
+                        response.rect,
+                        0.0,
+                        ui.visuals().selection.stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if let Some(payload) = crate::pickwhip::released::<DragRow>(&response) {
+                    self.move_chosen_to(payload.0, None);
+                }
                 crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
                     self.project_background_menu(ui)
                 });
             });
+    }
+
+    /// The rows of the Project panel's table as listed: sorted by the heading chosen, the kinds shown, in their folders
+    /// (not those in a closed folder).
+    fn listed_rows(&mut self) -> Vec<ProjectRow> {
+        let mut rows = self.project_rows();
+        // Encore と同じく、見出しで並べ替える（初めは名前の昇順）。
+        let sort = self.table_sort("project_grid");
+        crate::theme::sort_rows(&mut rows, sort, project_sort_key);
+        let filter = self.project_filter;
+        rows.retain(|row| filter.shows(row.selection));
+        self.folder_tree(rows)
+    }
+
+    /// M6.1269: Edit ▸ Select All in the Project panel (Encore's "Select all", Ctrl+A, of the panel's keys): every row
+    /// listed, the chosen item staying the one Properties shows when it is listed.
+    pub(crate) fn choose_all_rows(&mut self) {
+        let rows: Vec<Selection> = self
+            .listed_rows()
+            .into_iter()
+            .map(|row| row.selection)
+            .filter(|row| *row != Selection::None)
+            .collect();
+        let listed = self.listed_selection();
+        let main = if rows.contains(&listed) {
+            listed
+        } else {
+            rows.first().copied().unwrap_or(Selection::None)
+        };
+        self.choose_rows(rows, main);
     }
 
     /// 上の概要（選択中の項目のサムネール、名前、種類、デュレーション、場所）。高さは 4 行ぶんで固定し（何を選んでも
@@ -548,6 +584,13 @@ impl DiscCraftApp {
             );
 
             ui.vertical(|ui| {
+                // M6.1269: rows chosen together: how many (Encore's help: "If you select more than one asset, the text
+                // next to the thumbnail indicates the number of assets selected").
+                let chosen = self.project_chosen().len();
+                if chosen > 1 {
+                    ui.label(tlf!("{n} items selected", n = chosen));
+                    return;
+                }
                 let Some(row) = self.selected_row() else {
                     ui.label(tl!("Nothing selected"));
                     return;
@@ -707,9 +750,15 @@ impl DiscCraftApp {
 
     /// 表の本体。`stepped` はキーで選んだばかりの行（見えるところまでスクロールする）。
     fn project_table(&mut self, ui: &mut Ui, rows: &[ProjectRow], stepped: Option<Selection>) {
-        let selected = rows.iter().position(|row| {
-            row.selection != Selection::None && row.selection == self.listed_selection()
-        });
+        // M6.1269: the rows chosen (several with Ctrl or Shift, as in Encore).
+        let chosen = self.project_chosen();
+        let order: Vec<Selection> = rows.iter().map(|row| row.selection).collect();
+        let selected: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| chosen.contains(&row.selection))
+            .map(|(index, _)| index)
+            .collect();
         let fill = crate::theme::TableFill::new(ui, "project_grid");
         let mut sort = self.table_sort("project_grid");
         let columns: Vec<ProjectColumn> = ProjectColumn::SHOWN
@@ -728,7 +777,7 @@ impl DiscCraftApp {
             .collect();
         let mut edges = Vec::new();
         let mut keys = crate::list_keys::Rows::new("project_grid");
-        let table = crate::theme::table_selecting("project_grid", selected)
+        let table = crate::theme::table_selecting_many("project_grid", selected)
             .num_columns(columns.len().saturating_add(1))
             .min_col_width(32.0)
             .show(ui, |ui| {
@@ -753,9 +802,15 @@ impl DiscCraftApp {
 
                 for (index, row) in rows.iter().enumerate() {
                     if let Some(folder) = row.folder {
-                        let response =
-                            self.folder_row(ui, &fill, (&columns, &widths), row, folder, index);
-                        keys.row(ui, &response, row.selection == self.listed_selection());
+                        let response = self.folder_row(
+                            ui,
+                            &fill,
+                            (&columns, &widths),
+                            (row, &order),
+                            folder,
+                            index,
+                        );
+                        keys.row(ui, &response, chosen.contains(&row.selection));
                         if stepped == Some(row.selection) {
                             let at = ui.clip_rect().left();
                             let left =
@@ -783,10 +838,10 @@ impl DiscCraftApp {
                     let response =
                         crate::theme::table_row_draggable(ui, id, first, fill.row_end(first, last))
                             .item(|| {
-                                let chosen = row.selection == self.listed_selection();
+                                let chosen = chosen.contains(&row.selection);
                                 Item::branch(&row.name, row.kind, chosen, (row.depth, None))
                             });
-                    keys.row(ui, &response, row.selection == self.listed_selection());
+                    keys.row(ui, &response, chosen.contains(&row.selection));
                     if stepped == Some(row.selection) {
                         // Down the list only: the row reaches over the table's whole width.
                         let at = ui.clip_rect().left();
@@ -796,13 +851,20 @@ impl DiscCraftApp {
                     // 行はフォルダーへドラッグできる（Encore と同じ）。
                     if let Some(item) = selection_item_id(row.selection) {
                         response.dnd_set_drag_payload(DragRow(item));
+                        // M6.1269: dropped on an item's row, rows go into the folder it is in (Encore: the top level for
+                        // an item there).
+                        self.drop_rows_beside(ui, &response, item);
                     }
                     // M6.1194: a double-click, and Enter on the row with the keyboard, open the item in its viewer (Encore:
                     // "Open asset", "Open selected asset"); a click and Space choose it.
                     if response.double_clicked() || (response.clicked() && entered(ui, &response)) {
                         self.open_item(row.selection);
-                    } else if response.clicked() || crate::widgets::asks_menu(&response) {
-                        // 右クリックでもその行を選ぶ（Encore と同じ）。
+                    } else if response.clicked() {
+                        self.click_project_row(ui, &order, row.selection);
+                    } else if crate::widgets::asks_menu(&response)
+                        && !chosen.contains(&row.selection)
+                    {
+                        // 右クリックでもその行を選ぶ（Encore と同じ。M6.1269: 一緒に選んだ行の上ではそのまま）。
                         self.select(row.selection);
                     }
                     crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
@@ -818,12 +880,31 @@ impl DiscCraftApp {
                 }
             });
         fill.store(ui, table.response.rect);
-        // M6.1186: the keys of the row with the keyboard choose rows (M6.1197: a folder's row too).
-        let keyed = keys.pressed(ui.ctx(), false);
-        if let Some(row) = keyed.and_then(|pressed| rows.get(pressed.row()))
-            && row.selection != Selection::None
-        {
-            self.select(row.selection);
+        // M6.1186: the keys of the row with the keyboard choose rows (M6.1197: a folder's row too; M6.1269: with Shift
+        // the rows from the one chosen last, Ctrl+Space one more or one less).
+        match keys.pressed(ui.ctx(), true) {
+            Some(crate::list_keys::Pressed::Only(index)) => {
+                if let Some(row) = order.get(index).copied()
+                    && row != Selection::None
+                {
+                    self.project_anchor = Some(row);
+                    self.select(row);
+                }
+            }
+            Some(crate::list_keys::Pressed::Span { from, to }) => {
+                let span = order
+                    .get(from.min(to)..=from.max(to))
+                    .map(<[Selection]>::to_vec);
+                if let (Some(span), Some(main)) = (span, order.get(to).copied()) {
+                    self.choose_rows(span, main);
+                }
+            }
+            Some(crate::list_keys::Pressed::Flip(index)) => {
+                if let Some(row) = order.get(index).copied() {
+                    self.flip_project_row(row);
+                }
+            }
+            None => {}
         }
         let _ = self.table_sorts.insert("project_grid", sort);
         for (column, edge) in edges {
@@ -917,12 +998,12 @@ impl DiscCraftApp {
         ui: &mut Ui,
         fill: &crate::theme::TableFill,
         (columns, widths): (&[ProjectColumn], &[Option<f32>]),
-        row: &ProjectRow,
+        (row, order): (&ProjectRow, &[Selection]),
         folder: u64,
         index: usize,
     ) -> egui::Response {
         let collapsed = self.collapsed_folders.contains(&folder);
-        let chosen = row.selection == self.listed_selection();
+        let chosen = self.project_chosen().contains(&row.selection);
         let mut toggle = false;
         let mut triangle = egui::Rect::NOTHING;
         let mut committed_name: Option<String> = None;
@@ -1007,10 +1088,8 @@ impl DiscCraftApp {
         if let Some(payload) = crate::pickwhip::released::<DragRow>(&response)
             && payload.0 != folder
         {
-            let _ = self.run_command(
-                "project.moveToFolder",
-                json!({ "id": payload.0, "folder": folder }),
-            );
+            // M6.1269: with the rows chosen with it.
+            self.move_chosen_to(payload.0, Some(folder));
         }
         let on_triangle = response
             .interact_pointer_pos()
@@ -1021,7 +1100,9 @@ impl DiscCraftApp {
             // (Space chooses it, as a click.)
             self.select(row.selection);
             toggle = true;
-        } else if response.clicked() || crate::widgets::asks_menu(&response) {
+        } else if response.clicked() {
+            self.click_project_row(ui, order, row.selection);
+        } else if crate::widgets::asks_menu(&response) && !chosen {
             // 右クリックでもその行を選ぶ（項目と同じ）。
             self.select(row.selection);
         }
@@ -1049,7 +1130,7 @@ impl DiscCraftApp {
                 self.renaming_folder = Some((folder, row.name.clone()));
             }
             if ui.menu_item(tl!("Clear")).clicked() {
-                self.remove_object(Selection::Folder(folder));
+                self.remove_chosen(Selection::Folder(folder));
             }
         });
         ui.end_row();
@@ -1296,7 +1377,7 @@ impl DiscCraftApp {
                     "Delete the selected item. Links to it become not set. An asset that is in use cannot be deleted."
                 ));
             if delete.clicked() {
-                self.remove_object(selection);
+                self.remove_chosen(selection);
             }
             let asset = match self.selection {
                 Selection::Asset(id) => Some(id),
@@ -1513,6 +1594,99 @@ impl DiscCraftApp {
         match self.selection {
             Selection::Menu(menu) => Selection::Menu(self.session.project.menu_root(menu)),
             other => other,
+        }
+    }
+
+    /// M6.1269: the rows chosen in the Project panel: those chosen together with Ctrl or Shift, else the chosen item's
+    /// (none while nothing is chosen).
+    pub(crate) fn project_chosen(&self) -> Vec<Selection> {
+        let listed = self.listed_selection();
+        if self.project_picks.len() > 1 && self.project_picks.contains(&listed) {
+            return self.project_picks.clone();
+        }
+        if listed == Selection::None {
+            Vec::new()
+        } else {
+            vec![listed]
+        }
+    }
+
+    /// M6.1269, as in Encore and a list of Windows: a click on the Project panel's row `row` (`order`: the rows as
+    /// listed) chooses it alone, unless it is one of the rows chosen together; with Ctrl it is added to the rows
+    /// chosen, or taken from them; with Shift the rows from the one clicked last without Shift to it are chosen.
+    fn click_project_row(&mut self, ui: &Ui, order: &[Selection], row: Selection) {
+        let (shift, command) = ui.input(|input| (input.modifiers.shift, input.modifiers.command));
+        if shift {
+            let anchor = self
+                .project_anchor
+                .filter(|anchor| order.contains(anchor))
+                .unwrap_or_else(|| self.listed_selection());
+            let at = |pick: Selection| order.iter().position(|listed| *listed == pick);
+            let span = at(anchor)
+                .zip(at(row))
+                .and_then(|(from, to)| order.get(from.min(to)..=from.max(to)));
+            if let Some(span) = span {
+                self.choose_rows(span.to_vec(), row);
+                return;
+            }
+        } else if command {
+            self.flip_project_row(row);
+            return;
+        }
+        self.project_anchor = Some(row);
+        // As in Encore: a click on one of the rows chosen together leaves them chosen (they are dragged together); it
+        // becomes the one Properties shows.
+        let chosen = self.project_chosen();
+        if chosen.len() > 1 && chosen.contains(&row) {
+            self.choose_rows(chosen, row);
+            return;
+        }
+        self.select(row);
+    }
+
+    /// M6.1269: rows dragged onto the row of item `item` (`response`) go into the folder that item is in, as in Encore;
+    /// the row is outlined while they are over it.
+    fn drop_rows_beside(&mut self, ui: &Ui, response: &egui::Response, item: u64) {
+        if response
+            .dnd_hover_payload::<DragRow>()
+            .is_some_and(|payload| payload.0 != item)
+        {
+            let _ = ui.painter().rect_stroke(
+                response.rect,
+                0.0,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        if let Some(payload) = crate::pickwhip::released::<DragRow>(response)
+            && payload.0 != item
+        {
+            let folder = self.session.project.folder_of(item);
+            self.move_chosen_to(payload.0, folder);
+        }
+    }
+
+    /// M6.1269: Ctrl+click (and Ctrl+Space) on the Project panel's row `row`: it is added to the rows chosen, or taken
+    /// from them (the item chosen is then the last of those left).
+    fn flip_project_row(&mut self, row: Selection) {
+        let mut chosen = self.project_chosen();
+        self.project_anchor = Some(row);
+        if let Some(at) = chosen.iter().position(|pick| *pick == row) {
+            let _ = chosen.remove(at);
+            let main = chosen.last().copied().unwrap_or(Selection::None);
+            self.choose_rows(chosen, main);
+        } else {
+            chosen.push(row);
+            self.choose_rows(chosen, row);
+        }
+    }
+
+    /// M6.1269: chooses the Project panel's rows `rows` together, `main` the item chosen among them (the one Properties
+    /// shows).
+    fn choose_rows(&mut self, rows: Vec<Selection>, main: Selection) {
+        self.select(main);
+        if rows.len() > 1 {
+            self.project_picks = rows;
         }
     }
 

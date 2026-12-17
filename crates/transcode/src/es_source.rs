@@ -76,7 +76,7 @@ pub(crate) fn open(
         return Ok(None);
     }
     let units = read_h264_index(&index)?;
-    let source = EsSource::indexed(name, reader.clone(), units, codec)?;
+    let source = EsSource::indexed(name, reader.clone(), (units, Vec::new()), codec)?;
     Ok(Some(Arc::new(source)))
 }
 
@@ -97,6 +97,18 @@ pub fn is_mpeg2_of_broken_frames(path: &Path) -> bool {
         .is_ok()
         && head.starts_with(&MPEG2_SEQUENCE_HEADER)
         && matches!(head.last().map(|last| last & 0x0f), Some(1 | 7))
+}
+
+/// Whether the file at `path` is an MPEG-2 (or MPEG-1) video elementary stream, which is read here ([`open_mpeg2`]),
+/// by its sequence header (ISO/IEC 13818-2 6.2.2.1). M6.1228: before M6.1224 a picture there after an I picture without
+/// a sequence header was shown as the next GOP's, and the Timeline viewer may have remembered it.
+#[must_use]
+pub fn is_mpeg2_stream(path: &Path) -> bool {
+    let mut head = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
+        .is_ok()
+        && head == MPEG2_SEQUENCE_HEADER
 }
 
 /// The frame rate of MPEG-2 frame rate code `code` (ISO/IEC 13818-2 Table 6-4), 25 frames a second when it is not one.
@@ -137,9 +149,10 @@ fn open_mpeg2(
 /// picture of a GOP that is not closed and whose broken_link is set cannot be decoded (ITU-T H.262 6.3.8: the
 /// reference before them is not the one they were coded against, as after an edit), so they are left out and the
 /// picture before them shows on, as a player discards them; before, they were decoded from the wrong reference.
+/// M6.1224: and the units that start with a sequence header.
 fn mpeg2_units(
     stream: &disccraft_psmux::es::VideoStream,
-) -> Result<Vec<AccessUnit>, TranscodeError> {
+) -> Result<(Vec<AccessUnit>, Vec<usize>), TranscodeError> {
     let rate = mpeg2_rate(stream.sequence.frame_rate_code);
     // Display order from the parser's times (which count repeated fields), then one frame apart.
     let mut order: Vec<(i64, usize)> = stream
@@ -156,12 +169,20 @@ fn mpeg2_units(
         }
     }
     let undecodable = undecodable_leading_pictures(&stream.pictures);
-    stream
+    let kept: Vec<_> = stream
         .pictures
         .iter()
         .zip(shown_at)
         .enumerate()
         .filter(|(at, _)| !undecodable.get(*at).copied().unwrap_or(false))
+        .collect();
+    let headed = (0..)
+        .zip(&kept)
+        .filter(|(_, (_, (picture, _)))| picture.has_sequence_header)
+        .map(|(unit, _)| unit)
+        .collect();
+    let units = kept
+        .into_iter()
         .map(|(at, (picture, pts))| {
             let len = u32::try_from(picture.len)
                 .ok()
@@ -181,7 +202,8 @@ fn mpeg2_units(
                 keyframe: picture.kind == disccraft_psmux::es::PictureType::I,
             })
         })
-        .collect()
+        .collect::<Result<_, TranscodeError>>()?;
+    Ok((units, headed))
 }
 
 /// For each picture (decode order), whether it is a B picture right after the first I picture of a GOP with
@@ -214,12 +236,19 @@ pub(crate) trait Units: Send + Sync {
     fn read(&self, unit: usize) -> std::io::Result<Vec<u8>>;
     /// Whether pictures can be decoded from `unit` on.
     fn starts_at(&self, unit: usize) -> bool;
+    /// What a decoder that starts at `unit` is given in front of it: the headers it needs that are earlier in the
+    /// stream (M6.1224).
+    fn front(&self, _unit: usize) -> std::io::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
 }
 
 /// The access units of an elementary stream's index.
 struct Indexed {
     reader: SharedReader,
     units: Vec<AccessUnit>,
+    /// The units (MPEG-2) that start with a sequence header, in order.
+    headed: Vec<usize>,
 }
 
 impl Units for Indexed {
@@ -234,6 +263,41 @@ impl Units for Indexed {
     fn starts_at(&self, unit: usize) -> bool {
         self.units.get(unit).is_some_and(|unit| unit.keyframe)
     }
+
+    /// M6.1224: an MPEG-2 I picture with no sequence header (inside a GOP, or a GOP of a stream that does not repeat
+    /// the header) is given the last one before it, with its extensions (ITU-T H.262 6.2.2: a sequence header may come
+    /// before an I picture without a GOP header). A decoder started there without one gave no picture before the next
+    /// sequence header, so the picture asked for was the next GOP's.
+    fn front(&self, unit: usize) -> std::io::Result<Vec<u8>> {
+        let before = self.headed.partition_point(|headed| *headed <= unit);
+        let Some(&headed) = before.checked_sub(1).and_then(|at| self.headed.get(at)) else {
+            return Ok(Vec::new());
+        };
+        if headed == unit {
+            return Ok(Vec::new());
+        }
+        let bytes = self.read(headed)?;
+        Ok(sequence_header(&bytes).to_vec())
+    }
+}
+
+/// The sequence header in `unit`, with its extensions and user data: from its start code to the next GOP header or
+/// picture (ITU-T H.262 6.2.2: `sequence_header()`, `sequence_extension()`, `extension_and_user_data(0)`). Empty
+/// when there is none.
+fn sequence_header(unit: &[u8]) -> &[u8] {
+    let codes = || {
+        unit.windows(4).enumerate().filter_map(|(at, code)| {
+            code.strip_prefix(&[0, 0, 1])
+                .and_then(|code| Some((at, *code.first()?)))
+        })
+    };
+    let Some(start) = codes().find(|(_, code)| *code == 0xB3).map(|(at, _)| at) else {
+        return &[];
+    };
+    let end = codes()
+        .find(|(at, code)| *at > start && matches!(code, 0xB8 | 0x00))
+        .map_or(unit.len(), |(at, _)| at);
+    unit.get(start..end).unwrap_or_default()
 }
 
 /// A coded video stream, as [`EsSource`] takes it (M6.774).
@@ -285,6 +349,8 @@ struct Decoding {
     flushed: bool,
     /// Pictures it returned that were not asked for yet, in presentation order.
     ready: VecDeque<Decoded>,
+    /// What it is given in front of its first unit (M6.1224).
+    front: Vec<u8>,
     /// The last picture handed out: its time (90 kHz) and the picture.
     last: Option<(i64, Arc<VideoFrame>)>,
 }
@@ -327,7 +393,7 @@ impl EsSource {
     fn indexed(
         name: &str,
         reader: SharedReader,
-        units: Vec<AccessUnit>,
+        (units, headed): (Vec<AccessUnit>, Vec<usize>),
         codec: CodecId,
     ) -> Result<Self, TranscodeError> {
         if units.is_empty() {
@@ -365,7 +431,11 @@ impl EsSource {
                 codec,
                 container: "elementary stream",
                 length,
-                units: Box::new(Indexed { reader, units }),
+                units: Box::new(Indexed {
+                    reader,
+                    units,
+                    headed,
+                }),
                 times,
                 shown,
                 first,
@@ -482,11 +552,16 @@ impl EsSource {
     fn start(&self, key: usize) -> Result<Decoding, MediaError> {
         let decoder = TrackDecoder::new(&CodecParams::new(self.codec))
             .map_err(|error| MediaError::Decode(error.to_string()))?;
+        let front = self
+            .units
+            .front(key)
+            .map_err(|error| MediaError::Io(error.to_string()))?;
         Ok(Decoding {
             decoder,
             next: key,
             flushed: false,
             ready: VecDeque::new(),
+            front,
             last: None,
         })
     }
@@ -696,10 +771,13 @@ impl EsSource {
             }
             let decoded = match self.times.get(decoding.next) {
                 Some(time) => {
-                    let data = self
+                    let mut data = self
                         .units
                         .read(decoding.next)
                         .map_err(|error| MediaError::Io(error.to_string()))?;
+                    if !decoding.front.is_empty() {
+                        data = [std::mem::take(&mut decoding.front), data].concat();
+                    }
                     decoding.next += 1;
                     match decoding.decoder.decode(&data, *time) {
                         Err(_) if self.skips_damage && damaged < MOST_DAMAGED => {
@@ -730,7 +808,12 @@ impl EsSource {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
 
     use super::{codec_of, mpeg2_units, rate_of};
     use craft_media::CodecId;
@@ -928,7 +1011,7 @@ mod tests {
             (PictureType::I, true, false, false, 11),
             (PictureType::B, false, false, false, 10),
         ]);
-        let units = mpeg2_units(&stream).unwrap();
+        let (units, _) = mpeg2_units(&stream).unwrap();
         let offsets: Vec<u64> = units.iter().map(|unit| unit.offset).collect();
         assert_eq!(offsets, [0, 100, 200, 300, 400, 700, 800, 900, 1000, 1100]);
         // The others keep their times (25 fps: 3,600 a frame).
@@ -952,7 +1035,7 @@ mod tests {
             (PictureType::B, false, false, false, 6),
             (PictureType::B, false, false, false, 7),
         ]);
-        let units = mpeg2_units(&stream).unwrap();
+        let (units, _) = mpeg2_units(&stream).unwrap();
         let offsets: Vec<u64> = units.iter().map(|unit| unit.offset).collect();
         assert_eq!(offsets, [0, 300, 400, 500, 600, 700, 800]);
     }
@@ -1009,5 +1092,135 @@ mod tests {
         assert_eq!(rate_of(3600).num, 25);
         assert_eq!(rate_of(1501).num, 60_000);
         assert_eq!(rate_of(1800).num, 50);
+    }
+
+    /// `stream` with the sequence header and its extensions before its second GOP taken out, and (`inside`) that GOP's
+    /// header too, so that its pictures are the first GOP's (their temporal references counted on from its).
+    fn without_headers(stream: &[u8], inside: bool) -> Vec<u8> {
+        let codes: Vec<(usize, u8)> = (0..stream.len().saturating_sub(3))
+            .filter(|at| stream[*at..*at + 3] == [0, 0, 1])
+            .map(|at| (at, stream[at + 3]))
+            .collect();
+        let groups: Vec<usize> = codes
+            .iter()
+            .filter(|(_, code)| *code == 0xB8)
+            .map(|(at, _)| *at)
+            .collect();
+        let (second, third) = (groups[1], groups[2]);
+        let header = codes
+            .iter()
+            .rev()
+            .find(|(at, code)| *at < second && *code == 0xB3)
+            .unwrap()
+            .0;
+        let pictures = |from: usize, to: usize| {
+            codes
+                .iter()
+                .filter(move |(at, code)| *code == 0 && (from..to).contains(at))
+                .map(|(at, _)| *at)
+        };
+        let earlier = u16::try_from(pictures(groups[0], second).count()).unwrap();
+        let mut out = stream.to_vec();
+        if inside {
+            // ITU-T H.262 6.2.3: the temporal reference, ten bits after the picture start code.
+            for at in pictures(second, third) {
+                let reference =
+                    (u16::from(out[at + 4]) << 2 | u16::from(out[at + 5]) >> 6) + earlier;
+                out[at + 4] = (reference >> 2) as u8;
+                out[at + 5] = out[at + 5] & 0x3F | ((reference & 3) as u8) << 6;
+            }
+        }
+        let end = if inside {
+            pictures(second, third).next().unwrap()
+        } else {
+            second
+        };
+        out.drain(header..end);
+        out
+    }
+
+    /// M6.1224: an I picture inside a GOP with no GOP header before it (ITU-T H.262 6.2.2: the header is optional; rare,
+    /// found in M6.1122), and an I picture that starts a GOP with no sequence header before it, show themselves and the
+    /// pictures after them when they are asked for after a seek. The decoder started there had no sequence header, and
+    /// gave the next GOP's I picture first. (Of DiscCraft's encoder, with closed GOPs, and of ffmpeg's, with open ones,
+    /// which ffmpeg decodes to the same pictures after the headers are taken out.)
+    #[test]
+    fn pictures_from_an_i_picture_without_headers_are_its_own() {
+        use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
+        use filmcraft_frame::PixelData;
+        use filmcraft_media::{FrameRequest, MediaSource};
+        use filmcraft_time::FrameRate;
+        const FRAMES: u32 = 45;
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            gop_size: 15,
+            bitrate: 6_000_000,
+            max_bitrate: 8_000_000,
+            wide: false,
+            format: Format::Sd,
+            pulldown: false,
+        })
+        .unwrap();
+        let mut stream = Vec::new();
+        for frame in 0..FRAMES {
+            let y = (0..720 * 480u32)
+                .map(|at| u8::try_from(16 + (at * 7 + at / 720 * 13 + frame * 9) % 200).unwrap())
+                .collect();
+            let picture = disccraft_mpeg2venc::Frame420 {
+                width: 720,
+                height: 480,
+                y,
+                cb: vec![128; 360 * 240],
+                cr: vec![128; 360 * 240],
+            };
+            stream.extend(encoder.encode_frame(&picture).unwrap());
+        }
+        stream.extend(encoder.finish());
+        let dir = disccraft_test_support::TempDir::new("headless-i").unwrap();
+        let mut streams = vec![("ours", stream)];
+        if let Some(ffmpeg) = disccraft_test_support::ffmpeg() {
+            let path = dir.path().join("ffmpeg.m2v");
+            let made = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=720x480:rate=30000/1001:duration=1.5")
+                .args(["-c:v", "mpeg2video", "-b:v", "8M", "-g", "15", "-bf", "2"])
+                .args(["-f", "mpeg2video"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            streams.push(("ffmpeg", std::fs::read(&path).unwrap()));
+        } else {
+            eprintln!("ffmpeg not found: DiscCraft's stream only");
+        }
+        for ((name, stream), inside) in streams
+            .iter()
+            .flat_map(|stream| [(stream, true), (stream, false)])
+        {
+            let path = dir.path().join(format!("{name}-{inside}.m2v"));
+            std::fs::write(&path, without_headers(stream, inside)).unwrap();
+            let open = || {
+                let reader: SharedReader =
+                    Arc::new(filmcraft_media::reader::FileReader::open(&path).unwrap());
+                super::open_mpeg2("a.m2v", &path, &reader).unwrap()
+            };
+            let luma = |source: &dyn MediaSource, frame: u32| {
+                let time = FrameRate::FPS_29_97.tick_of(i64::from(frame));
+                let picture = source.video_frame(FrameRequest::full(time)).unwrap();
+                match &picture.data {
+                    PixelData::Yuv8 { planes, .. } => planes[0].clone(),
+                    _ => Arc::default(),
+                }
+            };
+            // From the start, one after another: as the stream shows them.
+            let along = open();
+            let shown: Vec<_> = (0..FRAMES).map(|frame| luma(&*along, frame)).collect();
+            assert!(shown.windows(2).all(|pair| pair[0] != pair[1]));
+            // Each one first, as after a seek.
+            let wrong: Vec<u32> = (0..FRAMES)
+                .filter(|frame| luma(&*open(), *frame) != shown[*frame as usize])
+                .collect();
+            assert!(wrong.is_empty(), "{name}, inside {inside}: {wrong:?}");
+        }
     }
 }

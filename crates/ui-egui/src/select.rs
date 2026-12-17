@@ -29,6 +29,10 @@ pub(crate) struct Choice<T> {
     /// The field's hover text, given to the field itself (M6.582: one attached to its response afterwards claimed the
     /// field's layer a second time while its list was open, and a debug build stopped).
     tooltip: Option<String>,
+    /// The value changes only by a pick in the open list ([`Choice::pick_only`]).
+    pick_only: bool,
+    /// The field stands for several values that differ ([`Choice::mixed`]).
+    mixed: bool,
 }
 
 /// What a shown [`Choice`] gives back.
@@ -54,6 +58,8 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
             id_source: None,
             enabled: true,
             tooltip: None,
+            pick_only: false,
+            mixed: false,
         }
     }
 
@@ -137,8 +143,150 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
         self
     }
 
+    /// The value changes only by a pick in the open list (M6.1255, M6.1258): no option is a stop of a step over the
+    /// closed field (the arrows, Home, End, the wheel), and the wheel over it scrolls what it is in. Once opened, the
+    /// list keeps the keyboard until a press elsewhere, so the keys and the wheel of the panel around it stepped such a
+    /// value unseen: a language, which the disc gives the players.
+    pub(crate) fn pick_only(mut self) -> Self {
+        self.pick_only = true;
+        self
+    }
+
+    /// M6.1270: when `mixed`, the field stands for several items whose values differ (a combined sheet in the
+    /// Properties panel): no option is ticked, the field shows the [`Choice::unlisted`] text (empty without one), and
+    /// any option picked is given back, the current value's too.
+    pub(crate) fn mixed(mut self, mixed: bool) -> Self {
+        self.mixed = mixed;
+        self
+    }
+
     /// Shows the field.
     pub(crate) fn show(self, ui: &mut egui::Ui) -> Chosen<T> {
+        if self.pick_only {
+            use craft_ui::runtime::env::{WheelScope, with_env};
+            with_env(
+                ui,
+                |set| set.wheel = Some(WheelScope::Scroll),
+                |ui| self.show_here(ui),
+            )
+        } else {
+            self.show_here(ui)
+        }
+    }
+
+    /// Shows the field in `ui` as it is.
+    fn show_here(self, ui: &mut egui::Ui) -> Chosen<T> {
+        let Self {
+            label,
+            current,
+            entries,
+            width,
+            unlisted,
+            list_width,
+            searchable,
+            id_source,
+            enabled,
+            tooltip,
+            pick_only,
+            mixed,
+        } = self;
+        let entries: Vec<Entry<T>> = if pick_only {
+            entries
+                .into_iter()
+                .map(|entry| entry.stepped(false))
+                .collect()
+        } else {
+            entries
+        };
+        if mixed {
+            // The options as `Some`, bound to `None`, which none of them is.
+            let lifted: Vec<Entry<Option<T>>> = entries.iter().map(lift).collect();
+            let shown = Shown {
+                label,
+                current: None,
+                entries: &lifted,
+                width,
+                unlisted: Some(unlisted.unwrap_or_default()),
+                list_width,
+                searchable,
+                id_source,
+                enabled,
+                tooltip,
+            }
+            .show(ui);
+            return Chosen {
+                response: shown.response,
+                picked: shown.picked.flatten(),
+            };
+        }
+        Shown {
+            label,
+            current,
+            entries: &entries,
+            width,
+            unlisted,
+            list_width,
+            searchable,
+            id_source,
+            enabled,
+            tooltip,
+        }
+        .show(ui)
+    }
+}
+
+/// An option of a [`Choice`] as one of a mixed choice's ([`Choice::mixed`]).
+fn lift<T: Clone>(entry: &Entry<T>) -> Entry<Option<T>> {
+    if entry.is_emphasized_separator() {
+        return Entry::emphasized_separator();
+    }
+    if entry.is_separator() {
+        return Entry::separator();
+    }
+    let Some(value) = entry.value() else {
+        return Entry::heading(entry.label().clone());
+    };
+    let mut lifted = Entry::new(Some(value.clone()), entry.label().clone())
+        .enabled(entry.is_enabled())
+        .checked(entry.is_checked())
+        .stepped(entry.is_stepped());
+    if entry.face_label() != entry.label() {
+        lifted = lifted.closed_label(entry.face_label().clone());
+    }
+    if let Some(icon) = entry.icon_spec() {
+        lifted = lifted.icon(icon.clone());
+    }
+    if let Some(reason) = entry.why_disabled() {
+        lifted = lifted.disabled_reason(reason.clone());
+    }
+    if let Some(text) = entry.description_text() {
+        lifted = lifted.description(text.clone());
+    }
+    if let Some(key) = entry.key_text() {
+        lifted = lifted.key(key);
+    }
+    if let Some(key) = entry.full_key_text() {
+        lifted = lifted.full_key(key);
+    }
+    lifted
+}
+
+/// A [`Choice`]'s field as it is shown.
+struct Shown<'a, V> {
+    label: String,
+    current: V,
+    entries: &'a [Entry<V>],
+    width: Option<f32>,
+    unlisted: Option<String>,
+    list_width: Option<f32>,
+    searchable: bool,
+    id_source: Option<egui::IdSalt>,
+    enabled: bool,
+    tooltip: Option<String>,
+}
+
+impl<V: Clone + PartialEq + Send + Sync + 'static> Shown<'_, V> {
+    fn show(self, ui: &mut egui::Ui) -> Chosen<V> {
         let Self {
             label,
             current,
@@ -152,7 +300,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
             tooltip,
         } = self;
         // A field in a disabled part of the window is disabled too, as egui's own are.
-        let mut select = Select::new(label, Bind::given(current.clone()), &entries)
+        let mut select = Select::new(label, Bind::given(current.clone()), entries)
             .enabled(enabled && ui.is_enabled());
         if let Some(text) = unlisted {
             select = select.unlisted_label(text);

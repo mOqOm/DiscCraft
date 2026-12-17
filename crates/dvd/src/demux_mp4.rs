@@ -5,7 +5,6 @@
 use std::fs;
 use std::path::Path;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff::{self, CodecConfig, Mp4File, TrackKind};
 
 use crate::DvdError;
@@ -20,7 +19,7 @@ const MAX_PARAMETER_SETS: usize = 64 * 1024;
 
 /// An opened file's H.264 track, when a Blu-ray title of `format` can carry it as it is.
 struct Fit {
-    source: ReadSeekSource<fs::File>,
+    source: fs::File,
     file: Mp4File,
     track: usize,
     config: Config,
@@ -60,7 +59,7 @@ fn config(avc: &isobmff::AvcConfig) -> Option<Config> {
 
 /// The sequence parameter set of the MP4's H.264 video track (from its `moov`); `None` for another codec or file.
 pub(crate) fn sps_of(path: &Path) -> Option<crate::demux_mkv::H264Sps> {
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let track = file.track_of_kind(TrackKind::Video)?;
     let info = file.tracks.get(track)?;
@@ -77,7 +76,7 @@ pub(crate) fn sps_of(path: &Path) -> Option<crate::demux_mkv::H264Sps> {
 fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
     let opened = fs::File::open(path).ok()?;
     let bytes = opened.metadata().ok()?.len();
-    let source = ReadSeekSource::new(opened).ok()?;
+    let source = opened;
     let file = isobmff::open(&source).ok()?;
     let track = file.track_of_kind(TrackKind::Video)?;
     let info = file.tracks.get(track)?;

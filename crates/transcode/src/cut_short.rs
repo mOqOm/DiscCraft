@@ -11,7 +11,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff::{self, TrackKind};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
@@ -64,7 +63,7 @@ fn mp4_held(path: &Path) -> Option<Held> {
     if !runs_past_its_end(&mut file, length)? {
         return None;
     }
-    let mp4 = isobmff::open(&ReadSeekSource::new(file).ok()?).ok()?;
+    let mp4 = isobmff::open(&file).ok()?;
     let end_of = |video: bool| {
         mp4.tracks
             .iter()

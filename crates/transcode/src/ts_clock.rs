@@ -13,8 +13,8 @@
 use std::cell::Cell;
 use std::fs;
 
+use craft_media::ByteSource;
 use craft_media::mpegts::{Codec, File, Format, Kind, PictureInfo, Unit};
-use craft_media::{ByteSource, ReadSeekSource};
 
 /// The times of a stream that are for showing its pictures, not for decoding them, go back by no more than this (90 kHz)
 /// within a recording, more than one in [`OFTEN`] of them.
@@ -198,7 +198,7 @@ fn follow(units: &mut [Unit], pieces: &[Piece], starts: &[usize]) {
 
 /// A file that notes where it is read first.
 struct Noted<'a> {
-    source: &'a ReadSeekSource<fs::File>,
+    source: &'a fs::File,
     at: Cell<Option<u64>>,
 }
 
@@ -213,14 +213,14 @@ impl ByteSource for Noted<'_> {
         }
         self.source.read_at(offset, buf)
     }
+
+    fn content_version(&self) -> Option<Vec<u8>> {
+        self.source.content_version()
+    }
 }
 
 /// Where in the file unit `unit` of stream `stream` starts: where reading it begins.
-fn place(
-    source: &ReadSeekSource<fs::File>,
-    file: &File,
-    (stream, unit): (usize, usize),
-) -> Option<u64> {
+fn place(source: &fs::File, file: &File, (stream, unit): (usize, usize)) -> Option<u64> {
     let noted = Noted {
         source,
         at: Cell::new(None),
@@ -232,7 +232,7 @@ fn place(
 /// The units of the sound stream `stream` at which the recordings start whose pictures start at the units `joints` of the
 /// video ([`recordings`]).
 pub(crate) fn joints_beside(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     stream: usize,
     joints: &[usize],
@@ -247,7 +247,7 @@ pub(crate) fn joints_beside(
 /// `joints` of stream `video`. Between one's last picture in the file and the next one's first there may be sound of
 /// both: it is the next one's from where its times are the furthest from going on.
 fn starts_beside(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     (video, stream): (usize, usize),
     joints: &[usize],
@@ -468,11 +468,7 @@ fn filled_in(pictures: &[(Option<PictureInfo>, Option<i64>)]) -> Vec<(Option<i64
 /// The index `file` of what is read through `source`, the recordings after the first in which start at the units `joints`
 /// of its video stream ([`recordings`]), with a clock that runs on; `None` when it runs on as it is (or there is no video
 /// to follow).
-pub(crate) fn run_on(
-    source: &ReadSeekSource<fs::File>,
-    file: &File,
-    joints: &[usize],
-) -> Option<File> {
+pub(crate) fn run_on(source: &fs::File, file: &File, joints: &[usize]) -> Option<File> {
     if joints.is_empty() {
         return None;
     }

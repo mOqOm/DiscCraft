@@ -1,7 +1,9 @@
-use crate::params::{opt_str, opt_u64, req_link, req_str, req_u64, req_usize, time_param};
+use crate::params::{
+    opt_str, opt_u64, req_link, req_str, req_u64, req_usize, time_param, with_streams,
+};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{
-    AssetId, AssetKind, AudioTrack, ClipTrim, Link, MAX_AUDIO_TRACKS, SubtitleColor,
+    AssetId, AssetKind, AudioTrack, ClipTrim, Link, LinkStreams, MAX_AUDIO_TRACKS, SubtitleColor,
     SubtitleColorSet, SubtitleGroup, SubtitleTrack, Tick, TimelineId, VideoStandard, format_time,
 };
 use serde_json::{Map, Value};
@@ -136,7 +138,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set End Action",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id, "target": Link}"#,
+        params: r#"{"timeline": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
         enabled: always_enabled,
         run: run_set_end_action,
         journal: true,
@@ -176,7 +178,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Remote Menu",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id, "target": Link}"#,
+        params: r#"{"timeline": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
         enabled: always_enabled,
         run: run_set_menu_remote,
         journal: true,
@@ -219,6 +221,16 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         params: r#"{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track)} → {"track", "tracks"}"#,
         enabled: always_enabled,
         run: run_add_subtitle_track,
+        journal: true,
+    },
+    CommandSpec {
+        id: "timeline.duplicateSubtitleTrack",
+        label: "Duplicate Track",
+        menu: &["Edit"],
+        shortcut: None,
+        params: r#"{"timeline": id, "track": index} → {"track"} (a copy of the subtitle track, its file, language, colour group and clips, after the last one)"#,
+        enabled: always_enabled,
+        run: run_duplicate_subtitle_track,
         journal: true,
     },
     CommandSpec {
@@ -356,7 +368,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Override",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id, "target": Link | null}"#,
+        params: r#"{"timeline": id, "target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
         enabled: always_enabled,
         run: run_set_override,
         journal: true,
@@ -889,10 +901,12 @@ fn clip_spans(
     session: &mut Session,
     timeline: TimelineId,
 ) -> Result<Vec<(AssetId, Tick, Tick)>, String> {
-    let found = session
-        .project
+    let (project, cache) = (&session.project, &mut session.gops);
+    let found = project
         .timeline(timeline)
         .ok_or_else(|| format!("timeline {} does not exist", timeline.0))?;
+    // (M6.1243: what each file's clips make of it is found once, not for each clip.)
+    let _same = disccraft_dvd::ProjectLook::new(project);
     let videos = found.videos();
     let trims: Vec<ClipTrim> = (0..videos.len())
         .map(|clip| found.video_trim(clip))
@@ -900,19 +914,18 @@ fn clip_spans(
     let gaps: Vec<u32> = (0..videos.len())
         .map(|clip| found.video_gap(clip))
         .collect();
-    let rate = session.project.settings.frame_rate();
+    let rate = project.settings.frame_rate();
     let mut spans = Vec::new();
     let mut frames = 0_i64;
     for ((video, trim), gap) in videos.into_iter().zip(trims).zip(gaps) {
         // The empty stretch in front of the clip.
         frames = frames.saturating_add(i64::from(gap));
-        let path = session
-            .project
+        let path = project
             .assets
             .get(&video)
             .map(|asset| asset.media_file().into_owned())
             .ok_or_else(|| format!("asset {} does not exist", video.0))?;
-        let length = file_frames(session, video, &path)?;
+        let length = frames_of(cache, project, video, &path)?;
         // The trimmed part of the clip.
         let end = trim.end.map_or(length, |end| i64::from(end).min(length));
         let length = end.saturating_sub(i64::from(trim.start));
@@ -970,6 +983,7 @@ fn run_append_video(session: &mut Session, params: &Value) -> CommandResult {
     if track.is_none() {
         tracks.as_it_is.clear();
     }
+    chapters_to_gops(session, timeline)?;
     Ok(tracks.answer(&[
         ("clip", Value::from(spans.len())),
         ("chapter", Value::from(chapter)),
@@ -1311,6 +1325,66 @@ fn follow_video_edit(
     Ok(())
 }
 
+/// M6.1217: after a video clip is appended, removed, moved or trimmed, a chapter that is now in a clip whose MPEG-2 goes on
+/// the disc as it is (one set in an empty stretch or past the end, which a clip came under) goes to a GOP of it, as one
+/// added there does ([`gop_chapter_time`]): the disc can start it at a GOP only, and the build took the nearest one, up to
+/// two frames before where the timeline showed it. One that has nowhere to go (both GOPs beside it taken) stays, and the
+/// build starts it at the GOP after it and says so (M6.1117). Chapters elsewhere stay where they are, and so do those of a
+/// project from an earlier version that is opened ([`close_up`] keeps them where the monitor showed them).
+fn chapters_to_gops(session: &mut Session, timeline: TimelineId) -> Result<(), String> {
+    // (A file that cannot be read leaves them all where they are; the check reports it.)
+    let Ok(spans) = clip_spans(session, timeline) else {
+        return Ok(());
+    };
+    let mut kept = Vec::new();
+    for (asset, start, length) in spans {
+        let path = session
+            .project
+            .assets
+            .get(&asset)
+            .map(|found| found.media_file().into_owned());
+        let as_it_is = path.is_some_and(|path| {
+            gops_of(&mut session.gops, &session.project, asset, &path).is_some()
+        });
+        if as_it_is {
+            kept.push(start.0..start.0.saturating_add(length.0));
+        }
+    }
+    let Some(found) = session.project.timeline(timeline) else {
+        return Ok(());
+    };
+    let inside = |time: &Tick| kept.iter().any(|span| span.contains(&time.0));
+    // (The first one stays at the timeline's head.)
+    let times: Vec<Tick> = found
+        .chapters
+        .iter()
+        .skip(1)
+        .map(|chapter| chapter.time)
+        .filter(inside)
+        .collect();
+    for time in times {
+        let chapters = session
+            .project
+            .timeline(timeline)
+            .map(|found| &found.chapters);
+        let Some(index) =
+            chapters.and_then(|chapters| chapters.iter().position(|chapter| chapter.time == time))
+        else {
+            continue;
+        };
+        let Ok(to) = gop_chapter_time(session, timeline, time, Some(index)) else {
+            continue;
+        };
+        if to != time && to > Tick::ZERO {
+            session
+                .project
+                .move_chapter(timeline, index, to)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 /// Keeps the clips of audio track `index` off each other once linked sounds (`true`) went with their pictures
 /// (M6.861): a sound that runs into the next one ends where that starts, as when a clip is appended. Where one of the
 /// two would be gone, or the later one sits inside the earlier, the edit is refused, as a clip added there is.
@@ -1496,6 +1570,7 @@ fn run_remove_video(session: &mut Session, params: &Value) -> CommandResult {
         })
         .collect();
     follow_video_edit(session, timeline, &before, &mapping)?;
+    chapters_to_gops(session, timeline)?;
     Ok(empty_object())
 }
 
@@ -1547,6 +1622,7 @@ fn run_move_video(session: &mut Session, params: &Value) -> CommandResult {
     // Its linked sound moves with it (M6.379).
     let mapping: Vec<Option<usize>> = (0..before.len()).map(Some).collect();
     follow_video_edit(session, timeline, &before, &mapping)?;
+    chapters_to_gops(session, timeline)?;
     let at = rate.tick_of(new_start);
     Ok(object(&[
         ("start", Value::from(at.0)),
@@ -1723,6 +1799,7 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     // moves the chapters and the subtitles, M6.820.)
     let mapping: Vec<Option<usize>> = (0..before.len()).map(Some).collect();
     follow_video_edit(session, timeline, &before, &mapping)?;
+    chapters_to_gops(session, timeline)?;
     Ok(object(&[
         ("start", Value::from(trim.start)),
         ("end", trim.end.map_or(Value::Null, Value::from)),
@@ -1897,10 +1974,20 @@ pub(crate) fn file_frames(
     asset: AssetId,
     path: &std::path::Path,
 ) -> Result<i64, String> {
-    if let Some(gops) = gops_of(&mut session.gops, &session.project, asset, path) {
+    frames_of(&mut session.gops, &session.project, asset, path)
+}
+
+/// [`file_frames`] with the session's GOPs `cache` and its `project`.
+fn frames_of(
+    cache: &mut crate::gop::GopCache,
+    project: &disccraft_project::Project,
+    asset: AssetId,
+    path: &std::path::Path,
+) -> Result<i64, String> {
+    if let Some(gops) = gops_of(cache, project, asset, path) {
         return Ok(gops.frames);
     }
-    converted_frames(&session.project, path)
+    converted_frames(project, path)
 }
 
 /// How many frames the video at `path` plays when it is converted for the disc: its length at the disc's rate.
@@ -2128,7 +2215,10 @@ fn run_set_end_action(session: &mut Session, params: &Value) -> CommandResult {
         return Err(format!("timeline {} does not exist", timeline.0));
     };
 
+    // M6.1256: the audio and subtitle it selects (Encore's Specify Link), when they are given.
+    let streams = with_streams(timeline.end_action_streams, params)?;
     timeline.end_action = target;
+    timeline.end_action_streams = streams;
     Ok(empty_object())
 }
 
@@ -2245,6 +2335,8 @@ fn run_set_menu_remote(session: &mut Session, params: &Value) -> CommandResult {
         return Err(format!("timeline {} does not exist", timeline.0));
     };
 
+    // M6.1262: the audio and subtitle it selects (Encore's Specify Link; a DVD's), when they are given.
+    timeline.menu_remote_streams = with_streams(timeline.menu_remote_streams, params)?;
     timeline.menu_remote = target;
     Ok(empty_object())
 }
@@ -2825,6 +2917,28 @@ fn subtitle_streams(
     }
 }
 
+/// M6.1268: Encore's Edit ▸ Duplicate in the Timeline panel ("Duplicate Track"): a copy of subtitle track `track`
+/// (the one the Monitor shows there) goes after the last one, showing the same clips in the same language and colour
+/// group. The two share the subtitle file until one is edited (M6.1242 gives the edited track a copy of its own).
+fn run_duplicate_subtitle_track(session: &mut Session, params: &Value) -> CommandResult {
+    let timeline = TimelineId(req_u64(params, "timeline")?);
+    let track = req_usize(params, "track")?;
+    let Some(timeline) = session.project.timeline_mut(timeline) else {
+        return Err(format!("timeline {} does not exist", timeline.0));
+    };
+    let Some(copy) = timeline.subtitles.get(track).cloned() else {
+        return Err(format!("subtitle track {track} does not exist"));
+    };
+    if timeline.subtitles.len() >= MAX_SUBTITLE_TRACKS {
+        return Err("a timeline holds at most 32 subtitle tracks".to_string());
+    }
+    timeline.subtitles.push(copy);
+    Ok(object(&[(
+        "track",
+        Value::from(timeline.subtitles.len().saturating_sub(1)),
+    )]))
+}
+
 fn run_remove_subtitle_track(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let track = req_usize(params, "track")?;
@@ -2933,6 +3047,11 @@ fn run_set_override(session: &mut Session, params: &Value) -> CommandResult {
     }
     let Some(timeline) = session.project.timeline_mut(timeline) else {
         return Err(format!("timeline {} does not exist", timeline.0));
+    };
+    // M6.1256: its audio and subtitle, when they are given; an override that is removed takes them with it.
+    timeline.override_streams = match target {
+        Some(_) => with_streams(timeline.override_streams, params)?,
+        None => LinkStreams::default(),
     };
     timeline.override_link = target;
     Ok(empty_object())
@@ -4042,6 +4161,63 @@ mod tests {
         Ok(out.sectors.concat())
     }
 
+    /// M6.1217: chapters set in the empty stretch in front of an MPEG-2 clip used as it is stay where they are put; when
+    /// the clip is moved under them they go to its GOPs, as one added there does, and undo puts them back; so does one past
+    /// the end that an appended clip comes under. (They stayed between two GOPs, and the disc started one at the nearest
+    /// GOP, up to two frames before the marker.)
+    #[test]
+    fn chapters_a_clip_is_moved_under_go_to_its_gops() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("chapters-under-a-clip")?;
+        let video = dir.path().join("clip.m2v");
+        fs::write(&video, ten_gops())?;
+        let mut session = Session::new();
+        let asset = session.project.add_asset(&video)?;
+        let timeline = session.project.add_timeline(asset, None)?;
+        let rate = session.project.settings.frame_rate();
+        let chapters = |session: &Session| -> Vec<i64> {
+            let found = session.project.timeline(timeline);
+            found
+                .iter()
+                .flat_map(|found| &found.chapters)
+                .map(|chapter| rate.frame_at(chapter.time))
+                .collect()
+        };
+        let move_to = |session: &mut Session, frame: i64| {
+            session.execute(
+                "timeline.moveVideo",
+                &serde_json::json!({"timeline": timeline.0, "clip": 0, "time": rate.tick_of(frame).0}),
+            )
+        };
+        // The clip (130 frames, a GOP every 13) 30 frames on; two chapters in the black in front of it.
+        move_to(&mut session, 30)?;
+        for frame in [20, 25] {
+            session.execute(
+                "timeline.addChapter",
+                &serde_json::json!({"timeline": timeline.0, "time": rate.tick_of(frame).0}),
+            )?;
+        }
+        assert_eq!(chapters(&session), [0, 20, 25]);
+        // On frame 22: the one still in front of it stays; the other, on the clip's third frame, goes to its first GOP.
+        move_to(&mut session, 22)?;
+        assert_eq!(chapters(&session), [0, 20, 22]);
+        session.undo()?;
+        assert_eq!(chapters(&session), [0, 20, 25]);
+        // On frame 0: both are in its GOP on frame 13, and the second goes to the next one.
+        move_to(&mut session, 0)?;
+        assert_eq!(chapters(&session), [0, 13, 26]);
+        // One past the end (as an older project may have it) is in the clip appended there, which has a chapter at its
+        // start (frame 130): it goes to that clip's GOP on frame 143.
+        session
+            .project
+            .add_chapter(timeline, rate.tick_of(150), None)?;
+        session.execute(
+            "timeline.appendVideo",
+            &serde_json::json!({"timeline": timeline.0, "asset": asset.0}),
+        )?;
+        assert_eq!(chapters(&session), [0, 13, 26, 130, 143]);
+        Ok(())
+    }
+
     /// M6.935: in a timeline with a clip that is encoded, chapters in the others, whose video goes on the disc as it is,
     /// still go to their GOPs, where the disc has them; one in the encoded clip stays where it is put.
     #[test]
@@ -4922,6 +5098,355 @@ mod tests {
         assert_eq!(current(&session), None);
         session.undo()?;
         assert!(current(&session).is_some());
+        Ok(())
+    }
+
+    /// M6.1256: an end action and an override select an audio track and a subtitle as a button does (Encore's
+    /// Specify Link): given with the link or alone, left as they are when left out, refused out of range, gone with a
+    /// removed override, and undone.
+    #[test]
+    fn end_actions_and_overrides_select_streams() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{LinkStreams, SubtitleDefault, TimelineId};
+        let dir = temp_dir("end_streams")?;
+        let video = dir.join("movie.mp4");
+        fs::write(&video, b"fake")?;
+        let mut session = Session::new();
+        let video_id = value_u64(
+            &session.execute("asset.import", &obj(&[("path", string_value(&video))]))?,
+            "asset",
+        )?;
+        let mut timelines = Vec::new();
+        for _ in 0..2 {
+            timelines.push(value_u64(
+                &session.execute("timeline.create", &obj(&[("asset", Value::from(video_id))]))?,
+                "timeline",
+            )?);
+        }
+        let (a, b) = (timelines[0], timelines[1]);
+        let to_a = obj(&[("timeline", Value::from(a))]);
+        let streams = |session: &Session| {
+            session
+                .project
+                .timeline(TimelineId(b))
+                .map(|timeline| (timeline.end_action_streams, timeline.override_streams))
+                .unwrap_or_default()
+        };
+        // As in the Encore test of docs/encore-behavior.md 9.41: b ends at a's first chapter with A3 S2, and its
+        // override goes there with A2 S3.
+        session.execute(
+            "timeline.setEndAction",
+            &obj(&[
+                ("timeline", Value::from(b)),
+                ("target", to_a.clone()),
+                ("audio", Value::from(3)),
+                ("subtitle", Value::from(2)),
+            ]),
+        )?;
+        session.execute(
+            "timeline.setOverride",
+            &obj(&[
+                ("timeline", Value::from(b)),
+                ("target", to_a.clone()),
+                ("audio", Value::from(2)),
+                ("subtitle", Value::from(3)),
+            ]),
+        )?;
+        let (end, over) = streams(&session);
+        assert_eq!(
+            end,
+            LinkStreams {
+                audio: Some(3),
+                subtitle: SubtitleDefault::Stream(2)
+            }
+        );
+        assert_eq!(
+            over,
+            LinkStreams {
+                audio: Some(2),
+                subtitle: SubtitleDefault::Stream(3)
+            }
+        );
+        // A link alone keeps them; a number alone changes only that one.
+        session.execute(
+            "timeline.setEndAction",
+            &obj(&[("timeline", Value::from(b)), ("target", to_a.clone())]),
+        )?;
+        assert_eq!(streams(&session).0, end);
+        session.execute(
+            "timeline.setEndAction",
+            &obj(&[
+                ("timeline", Value::from(b)),
+                ("target", to_a.clone()),
+                ("audio", Value::Null),
+                ("subtitle", Value::from("off")),
+            ]),
+        )?;
+        assert_eq!(
+            streams(&session).0,
+            LinkStreams {
+                audio: None,
+                subtitle: SubtitleDefault::Off
+            }
+        );
+        // Out of range: refused, nothing changes.
+        for (key, value) in [
+            ("audio", Value::from(9)),
+            ("audio", Value::from(0)),
+            ("subtitle", Value::from(33)),
+            ("subtitle", Value::from("on")),
+        ] {
+            assert!(
+                session
+                    .execute(
+                        "timeline.setOverride",
+                        &obj(&[
+                            ("timeline", Value::from(b)),
+                            ("target", to_a.clone()),
+                            (key, value)
+                        ]),
+                    )
+                    .is_err(),
+                "{key}"
+            );
+        }
+        assert_eq!(streams(&session).1, over);
+        // A removed override takes its numbers with it; undo brings them back.
+        session.execute(
+            "timeline.setOverride",
+            &obj(&[("timeline", Value::from(b)), ("target", Value::Null)]),
+        )?;
+        assert_eq!(streams(&session).1, LinkStreams::default());
+        session.undo()?;
+        assert_eq!(streams(&session).1, over);
+        session.undo()?;
+        assert_eq!(streams(&session).0, end);
+        // The other holders' commands take the same parameters.
+        let menu = value_u64(&session.execute("menu.create", &obj(&[]))?, "menu")?;
+        let slideshow = value_u64(
+            &session.execute("slideshow.create", &obj(&[]))?,
+            "slideshow",
+        )?;
+        let playlist = value_u64(&session.execute("playlist.create", &obj(&[]))?, "playlist")?;
+        let list = value_u64(
+            &session.execute(
+                "chapterplaylist.create",
+                &obj(&[("timeline", Value::from(a))]),
+            )?,
+            "chapterPlaylist",
+        )?;
+        let numbers = [("audio", Value::from(4)), ("subtitle", Value::from(5))];
+        for (command, key, id) in [
+            ("menu.setEndAction", "menu", menu),
+            ("menu.setOverride", "menu", menu),
+            ("slideshow.setEndAction", "slideshow", slideshow),
+            ("slideshow.setOverride", "slideshow", slideshow),
+            ("playlist.setEndAction", "playlist", playlist),
+            ("chapterplaylist.setEndAction", "chapterPlaylist", list),
+            ("chapterplaylist.setOverride", "chapterPlaylist", list),
+        ] {
+            let mut params = vec![(key, Value::from(id)), ("target", to_a.clone())];
+            params.extend(numbers.iter().cloned());
+            session.execute(command, &obj(&params))?;
+        }
+        let four_five = LinkStreams {
+            audio: Some(4),
+            subtitle: SubtitleDefault::Stream(5),
+        };
+        let project = &session.project;
+        let found_menu = project
+            .menu(disccraft_project::MenuId(menu))
+            .ok_or("menu")?;
+        let show = project.slideshow(slideshow).ok_or("slideshow")?;
+        let chapters = project.chapter_playlist(list).ok_or("chapter playlist")?;
+        assert_eq!(
+            [
+                found_menu.end_action_streams,
+                found_menu.override_streams,
+                show.end_action_streams,
+                show.override_streams,
+                project
+                    .playlist(playlist)
+                    .ok_or("playlist")?
+                    .end_action_streams,
+                chapters.end_action_streams,
+                chapters.override_streams,
+            ],
+            [four_five; 7]
+        );
+        Ok(())
+    }
+
+    /// M6.1262: a button's override, the disc's override, the Title button, a Menu Remote and a playlist's new item
+    /// select an audio track and a subtitle as an end action does (Encore's Specify Link): given with the link, kept by
+    /// a link alone, refused out of range, gone with a removed override or a cleared Title button, and undone.
+    #[test]
+    fn the_other_links_select_streams() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{LinkStreams, MenuId, SubtitleDefault, TimelineId};
+        let dir = temp_dir("other_link_streams")?;
+        let video = dir.join("movie.mp4");
+        fs::write(&video, b"fake")?;
+        let mut session = Session::new();
+        let video_id = value_u64(
+            &session.execute("asset.import", &obj(&[("path", string_value(&video))]))?,
+            "asset",
+        )?;
+        let a = value_u64(
+            &session.execute("timeline.create", &obj(&[("asset", Value::from(video_id))]))?,
+            "timeline",
+        )?;
+        let to_a = obj(&[("timeline", Value::from(a))]);
+        let menu = value_u64(&session.execute("menu.create", &obj(&[]))?, "menu")?;
+        let to_menu = obj(&[("menu", Value::from(menu))]);
+        session.execute(
+            "menu.addButton",
+            &obj(&[
+                ("menu", Value::from(menu)),
+                ("label", Value::from("Play")),
+                ("target", to_a.clone()),
+            ]),
+        )?;
+        let slideshow = value_u64(
+            &session.execute("slideshow.create", &obj(&[]))?,
+            "slideshow",
+        )?;
+        let playlist = value_u64(&session.execute("playlist.create", &obj(&[]))?, "playlist")?;
+        let three_off = LinkStreams {
+            audio: Some(3),
+            subtitle: SubtitleDefault::Off,
+        };
+        let numbers = [("audio", Value::from(3)), ("subtitle", Value::from("off"))];
+        let with = |pairs: &[(&str, Value)]| {
+            let mut all: Vec<(&str, Value)> = pairs.to_vec();
+            all.extend(numbers.iter().cloned());
+            obj(&all)
+        };
+        session.execute(
+            "button.setOverride",
+            &with(&[
+                ("menu", Value::from(menu)),
+                ("button", Value::from(0)),
+                ("target", to_menu.clone()),
+            ]),
+        )?;
+        session.execute(
+            "nav.setFirstPlayOverride",
+            &with(&[("target", to_menu.clone())]),
+        )?;
+        session.execute("nav.setTitleRemote", &with(&[("target", to_menu.clone())]))?;
+        session.execute(
+            "timeline.setMenuRemote",
+            &with(&[("timeline", Value::from(a)), ("target", to_menu.clone())]),
+        )?;
+        session.execute(
+            "slideshow.setMenuRemote",
+            &with(&[
+                ("slideshow", Value::from(slideshow)),
+                ("target", to_menu.clone()),
+            ]),
+        )?;
+        session.execute(
+            "playlist.addItem",
+            &with(&[
+                ("playlist", Value::from(playlist)),
+                ("timeline", Value::from(a)),
+            ]),
+        )?;
+        session.execute(
+            "playlist.addItem",
+            &obj(&[
+                ("playlist", Value::from(playlist)),
+                ("timeline", Value::from(a)),
+            ]),
+        )?;
+        let all = |session: &Session| -> Result<[LinkStreams; 7], Box<dyn Error>> {
+            let project = &session.project;
+            let button = project
+                .menu(MenuId(menu))
+                .and_then(|menu| menu.buttons.first())
+                .ok_or("button")?;
+            let list = project.playlist(playlist).ok_or("playlist")?;
+            Ok([
+                button.override_streams,
+                project.settings.first_play_override_streams,
+                project.settings.title_remote_streams,
+                project
+                    .timeline(TimelineId(a))
+                    .ok_or("a")?
+                    .menu_remote_streams,
+                project
+                    .slideshow(slideshow)
+                    .ok_or("slideshow")?
+                    .menu_remote_streams,
+                list.item_streams_of(0),
+                list.item_streams_of(1),
+            ])
+        };
+        let none = LinkStreams::default();
+        assert_eq!(
+            all(&session)?,
+            [
+                three_off, three_off, three_off, three_off, three_off, three_off, none
+            ]
+        );
+        // A link alone keeps them.
+        session.execute("nav.setTitleRemote", &obj(&[("target", to_menu.clone())]))?;
+        session.execute(
+            "timeline.setMenuRemote",
+            &obj(&[("timeline", Value::from(a)), ("target", to_menu.clone())]),
+        )?;
+        assert_eq!(all(&session)?[2..4], [three_off, three_off]);
+        // Out of range: refused, nothing added or changed.
+        for (key, value) in [("audio", Value::from(9)), ("subtitle", Value::from(33))] {
+            assert!(
+                session
+                    .execute(
+                        "playlist.addItem",
+                        &obj(&[
+                            ("playlist", Value::from(playlist)),
+                            ("timeline", Value::from(a)),
+                            (key, value.clone()),
+                        ]),
+                    )
+                    .is_err(),
+                "{key}"
+            );
+            assert!(
+                session
+                    .execute(
+                        "nav.setFirstPlayOverride",
+                        &obj(&[("target", to_menu.clone()), (key, value)]),
+                    )
+                    .is_err(),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            session
+                .project
+                .playlist(playlist)
+                .map(|list| list.items.len()),
+            Some(2)
+        );
+        assert_eq!(all(&session)?[1], three_off);
+        // A removed override and a cleared Title button take their numbers with them; undo brings them back.
+        session.execute(
+            "button.setOverride",
+            &obj(&[
+                ("menu", Value::from(menu)),
+                ("button", Value::from(0)),
+                ("target", Value::Null),
+            ]),
+        )?;
+        session.execute("nav.setFirstPlayOverride", &obj(&[("target", Value::Null)]))?;
+        session.execute(
+            "nav.setTitleRemote",
+            &obj(&[("target", Value::from("notSet"))]),
+        )?;
+        assert_eq!(all(&session)?[..3], [none, none, none]);
+        session.undo()?;
+        session.undo()?;
+        session.undo()?;
+        assert_eq!(all(&session)?[..3], [three_off, three_off, three_off]);
         Ok(())
     }
 

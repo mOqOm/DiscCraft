@@ -49,27 +49,62 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         run: run_transcode_status,
         journal: false,
     },
+    CommandSpec {
+        id: "slideshow.renderStatus",
+        label: "Slideshow Render Status",
+        menu: &["File", "Render"],
+        shortcut: None,
+        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"slideshows": [{"slideshow": id, "rendered": bool (in that build's cache for the show as it is now: File ▸ Render ▸ Slideshow, or a build; false without "path")}]}"#,
+        enabled: always_enabled,
+        run: run_render_status,
+        journal: false,
+    },
 ];
+
+/// The build the status commands speak of, when they are given its output (`output` and `path`): where its cache is.
+fn status_options(session: &Session, params: &Value) -> Result<Option<BuildOptions>, String> {
+    let Some(path) = opt_str(params, "path")?.filter(|path| !path.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let output =
+        parse_output(&opt_str(params, "output")?.unwrap_or_default()).unwrap_or(OutputKind::Folder);
+    Ok(Some(BuildOptions {
+        output,
+        path: PathBuf::from(path),
+        cache: None,
+        audio_language: None,
+        project_cache: project_cache(session, params)?,
+    }))
+}
+
+/// M6.1290: whether each slideshow is rendered into the cache of the build given (`output` and `path`), for the show as it
+/// is now: Encore's red or green line over the tiles of its slides that have their own transition or Pan & Zoom.
+fn run_render_status(session: &mut Session, params: &Value) -> CommandResult {
+    let shows = match status_options(session, params)? {
+        Some(options) => disccraft_build::rendered_slideshows(&session.project, &options),
+        None => (session.project.slideshows.keys())
+            .map(|show| (*show, false))
+            .collect(),
+    };
+    let shows = shows
+        .into_iter()
+        .map(|(show, rendered)| {
+            object(&[
+                ("slideshow", Value::from(show)),
+                ("rendered", Value::from(rendered)),
+            ])
+        })
+        .collect();
+    Ok(object(&[("slideshows", Value::Array(shows))]))
+}
 
 /// Every asset's transcode status. With the build output (`output` and `path`), transcodes already in that
 /// build's cache are reported as `"transcoded"`.
 fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult {
     // Only an existing cache counts: checking it means probing every timeline for the bitrate budget.
-    let cache = match opt_str(params, "path")?.filter(|path| !path.trim().is_empty()) {
-        Some(path) => {
-            let output = parse_output(&opt_str(params, "output")?.unwrap_or_default())
-                .unwrap_or(OutputKind::Folder);
-            Some(disccraft_build::cache_dir(&BuildOptions {
-                output,
-                path: PathBuf::from(path),
-                cache: None,
-                audio_language: None,
-                project_cache: project_cache(session, params)?,
-            }))
-            .filter(|dir| dir.is_dir())
-        }
-        None => None,
-    };
+    let cache = status_options(session, params)?
+        .map(|options| disccraft_build::cache_dir(&options))
+        .filter(|dir| dir.is_dir());
     let assets = disccraft_build::transcode_status(&session.project, cache.as_deref())
         .into_iter()
         .map(|(asset, status)| {
@@ -384,6 +419,36 @@ mod tests {
             .filter_map(|entry| entry.get("status").and_then(Value::as_str))
             .collect();
         assert_eq!(statuses, ["untranscoded", "n/a"]);
+        Ok(())
+    }
+
+    /// M6.1290: every slideshow is listed; none is rendered into a build's cache that is not there.
+    #[test]
+    fn render_status_lists_every_slideshow() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-render-status")?;
+        let mut session = Session::new();
+        let shows = [
+            session.project.add_slideshow(None)?,
+            session.project.add_slideshow(None)?,
+        ];
+        let shows_of = |result: &Value| -> Vec<(u64, bool)> {
+            let listed = result.get("slideshows").and_then(Value::as_array);
+            listed
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let show = entry.get("slideshow").and_then(Value::as_u64)?;
+                    Some((show, entry.get("rendered").and_then(Value::as_bool)?))
+                })
+                .collect()
+        };
+        let none = shows.map(|show| (show, false));
+        let result = session.execute("slideshow.renderStatus", &object(&[]))?;
+        assert_eq!(shows_of(&result), none);
+        let params = json!({ "output": "folder", "path": dir.join("disc") });
+        let result = session.execute("slideshow.renderStatus", &params)?;
+        assert_eq!(shows_of(&result), none);
         Ok(())
     }
 

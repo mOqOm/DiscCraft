@@ -82,6 +82,8 @@ pub fn run(root: &Path) -> Result<()> {
                 for crate_dir in dirs {
                     count += 1;
                     problems.extend(check_crate_dir(&crate_dir));
+                    // M9.172: and no test file that no test program declares.
+                    problems.extend(crate::test_modules::check(&crate_dir));
                 }
             }
             Err(problem) => problems.push(problem),

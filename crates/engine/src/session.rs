@@ -102,7 +102,15 @@ impl Session {
                 ProjectError::Json(_) | ProjectError::WrongFormat(_) => {
                     format!("{file}: not a DiscCraft project, or a damaged one ({error})")
                 }
-                ProjectError::UnsupportedVersion(_) => {
+                // M6.1212: with the version that saved it, when the file says so.
+                ProjectError::UnsupportedVersion {
+                    saved_by: Some(ref saved_by),
+                    ..
+                } => format!(
+                    "{file}: saved by DiscCraft {saved_by}, newer than this DiscCraft {} ({error})",
+                    disccraft_project::version::text()
+                ),
+                ProjectError::UnsupportedVersion { saved_by: None, .. } => {
                     format!("{file}: saved by a newer version of DiscCraft ({error})")
                 }
                 // It names the file itself.
@@ -284,6 +292,12 @@ impl Session {
                             disccraft_menu::flow_threads(menu);
                         }
                     }
+                    // M6.1267: a menu's colour set and Automatically Route Buttons set on any of its pages are the
+                    // whole menu's, as in Encore.
+                    self.project.follow_menu_settings(&snapshot);
+                    // M6.1275: and the menus on Menu Default share one set, as in Encore: what changes it for one
+                    // changes it for all of them.
+                    self.project.follow_menu_default(&snapshot);
                     // Reject only errors this command introduced, so a project loaded with
                     // existing errors can still be edited (and repaired). Errors Encore lets an
                     // edit make (overlapping buttons) are left to the project check and the build.
@@ -556,6 +570,37 @@ mod tests {
     use super::Session;
     use disccraft_project::{FrameRate, Link};
     use serde_json::{Map, Value};
+
+    /// M6.1212: a project of a newer schema is refused with the version that saved it, when the file says so.
+    #[test]
+    fn a_newer_project_names_the_disccraft_that_saved_it() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = disccraft_test_support::TempDir::new("session-newer")?;
+        let path = dir.join("Newer.dcproj");
+        let mut file =
+            serde_json::json!({ "format": "disccraft-project", "version": 3, "project": {} });
+        std::fs::write(&path, file.to_string())?;
+        let error = Session::open(&path).err().unwrap_or_default();
+        assert_eq!(
+            error,
+            format!(
+                "{}: saved by a newer version of DiscCraft (unsupported project schema version: 3)",
+                path.display()
+            )
+        );
+        file["savedBy"] = Value::from("0.1.0-alpha.31");
+        std::fs::write(&path, file.to_string())?;
+        let error = Session::open(&path).err().unwrap_or_default();
+        assert_eq!(
+            error,
+            format!(
+                "{}: saved by DiscCraft 0.1.0-alpha.31, newer than this DiscCraft {} (unsupported project schema version: 3)",
+                path.display(),
+                disccraft_project::version::text()
+            )
+        );
+        Ok(())
+    }
 
     /// M6.998: a command that panics reports it, the project and its history stay, and the next command runs.
     #[test]

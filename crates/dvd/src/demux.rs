@@ -186,7 +186,7 @@ fn is_container(path: &Path) -> bool {
 
 /// The file to read units from and its index, which is made once for a file and shared (`ts_index`: the index
 /// takes a reading of the whole file).
-fn open(path: &Path) -> Option<(ReadSeekSource<fs::File>, Arc<File>)> {
+fn open(path: &Path) -> Option<(fs::File, Arc<File>)> {
     disccraft_transcode::ts_index::open(path)
 }
 
@@ -218,7 +218,7 @@ fn probe_file(path: &Path, standard: VideoStandard, max_ac3_kbps: u32) -> Option
 /// [`crate::open_start::recordings`] and [`crate::h264_open::opened`] to say.)
 fn joints_fit(
     path: &Path,
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     fits: &dyn Fn(&[u8]) -> bool,
@@ -269,7 +269,7 @@ fn joints_fit(
 /// the first unit of each recording in it (another one at each of the units `joints`), or a start that can be made anew
 /// so ([`crate::open_start::recordings`]), and frame pictures only.
 fn video_plan(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     joints: &[usize],
@@ -406,7 +406,7 @@ fn first_sound(file: &File) -> Option<usize> {
 /// The first audio stream's AC-3 kept for the disc (the frames from the video's start on; `closed_up`: moved with the
 /// pictures), when it is AC-3 the disc can carry (48 kHz, at most `max_kbps`).
 fn ac3_plan(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     closed_up: Option<&ClosedUp>,
     max_kbps: u32,
@@ -472,7 +472,7 @@ struct KeptAudio {
 /// when it starts more than [`MAX_AUDIO_DELAY_90K`] after the video, no unit has a time, more than an hour of sound is
 /// missing in it ([`in_time`]), or it changes on the way ([`whole_frames`]).
 fn kept_audio_units(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     closed_up: Option<&ClosedUp>,
@@ -524,11 +524,7 @@ fn silence_like(frame: &[u8]) -> Option<Vec<u8>> {
 /// recording that stops anywhere ends in the middle of a frame, and what it is joined to starts in the middle of one.
 /// They are looked for where the times do not go on from one frame to the next, at the end, and where a frame is not as
 /// long as the first. `None` when no frame has a time, or the frames are not all made the same way.
-fn whole_frames(
-    source: &ReadSeekSource<fs::File>,
-    file: &File,
-    index: usize,
-) -> Option<Vec<(usize, i64)>> {
+fn whole_frames(source: &fs::File, file: &File, index: usize) -> Option<Vec<(usize, i64)>> {
     /// How many frames on each side of such a place are looked at.
     const BESIDE: usize = 2;
     /// How far from its time (90 kHz) a frame still goes on from the one before.
@@ -1273,7 +1269,7 @@ const BD_MAX_VIDEO_BPS: u64 = 40_000_000;
 /// unit holds both fields of its frame, and every unit starts with a frame picture or a first field of the same
 /// parity as the first unit's (a unit a field would alternate).
 fn mpeg2_plan(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     joints: &[usize],
@@ -2011,12 +2007,7 @@ const UNITS_TO_A_SEQUENCE: usize = 400;
 
 /// The first unit of the H.264 stream `index` of `file`, from unit `from` on, with a sequence parameter set: its first
 /// key picture's.
-fn first_sequence_unit(
-    source: &ReadSeekSource<fs::File>,
-    file: &File,
-    index: usize,
-    from: usize,
-) -> Option<usize> {
+fn first_sequence_unit(source: &fs::File, file: &File, index: usize, from: usize) -> Option<usize> {
     let units = from..file.streams.get(index)?.units.len();
     units.take(UNITS_TO_A_SEQUENCE).find(|unit| {
         file.read_unit(source, index, *unit)
@@ -2027,7 +2018,7 @@ fn first_sequence_unit(
 /// Whether stream `index` of `file` is H.264 a Blu-ray HD title of `format` can carry as it is.
 fn h264_fits(
     path: &Path,
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     format: BdVideoFormat,

@@ -12,7 +12,7 @@ use crate::icons::Icon;
 use crate::menu_tools::ButtonPart;
 use crate::widgets::CraftTips as _;
 use crate::workspace::Panel;
-use disccraft_menu::PsdTreeNode;
+use disccraft_menu::{PsdSetOwner, PsdTreeNode};
 use disccraft_project::{GraphicKind, Menu, MenuId, ShapeKind};
 use egui::{Color32, Rect, Sense, Ui, pos2, vec2};
 use serde_json::json;
@@ -372,6 +372,10 @@ impl DiscCraftApp {
             );
         };
         let (hidden, locked, own) = layer_state(menu, row);
+        // M6.1277: a button that draws a button set of the menu's PSD (a copy of one, M6.579) is a `(+)` set in Encore,
+        // whose eye changes nothing; one hidden by it before can be shown again.
+        let set_eye = matches!(row, LayerRow::Button(index)
+            if disccraft_menu::draws_psd_set(&self.session.project, menu, index));
         // The eye (shown / hidden), the lock, and the button mark.
         let (eye, lock, mark) = (cell(0.0), cell(1.0), cell(2.0));
         for divider in [eye, lock, mark] {
@@ -383,7 +387,7 @@ impl DiscCraftApp {
             );
         }
         if !hidden {
-            glyph(eye, Icon::Eye, if own { color } else { faint });
+            glyph(eye, Icon::Eye, if own && !set_eye { color } else { faint });
         }
         if locked {
             glyph(lock, Icon::Lock, if own { color } else { faint });
@@ -448,7 +452,7 @@ impl DiscCraftApp {
             told || pressed_on(&response, part)
         };
         if flip("eye", eye, tl!("hidden"), hidden) {
-            return own.then_some(LayerClick::ToggleHidden(row));
+            return (own && (hidden || !set_eye)).then_some(LayerClick::ToggleHidden(row));
         }
         if flip("lock", lock, tl!("locked"), locked) {
             return own.then_some(LayerClick::ToggleLocked(row));
@@ -685,6 +689,23 @@ pub(crate) fn psd_node<'a>(tree: &'a [PsdTreeNode], path: &[usize]) -> Option<&'
     }
 }
 
+/// A PSD's layer tree with the button sets `object` picks (by their page and number) as plain groups (M6.1259,
+/// [`PsdTreeNode::as_object`]).
+pub(crate) fn with_objects(
+    tree: &[PsdTreeNode],
+    object: &dyn Fn((usize, usize)) -> bool,
+) -> Vec<PsdTreeNode> {
+    tree.iter()
+        .map(|node| match node.button {
+            Some(set) if object(set) => node.as_object(),
+            _ => PsdTreeNode {
+                children: with_objects(&node.children, object),
+                ..node.clone()
+            },
+        })
+        .collect()
+}
+
 /// The button set the layer at `path` belongs to (its page and number): its own, or the nearest set it is inside.
 pub(crate) fn psd_owning_button(tree: &[PsdTreeNode], path: &[usize]) -> Option<(usize, usize)> {
     (1..=path.len())
@@ -701,8 +722,11 @@ enum PsdClick {
     ShowPage(usize),
     /// A button set, or a layer inside one: select the button (adding to the selection).
     Button((usize, usize), bool),
-    /// A button set's eye.
-    ButtonEye((usize, usize)),
+    /// The eye of a button set whose button is hidden (M6.1277: by that eye before, M10.47): show the button. A shown
+    /// set's eye changes nothing, as in Encore.
+    ShowButton((usize, usize)),
+    /// The eye of a layer that is no button set nor page (M6.1261): the layer's id, and whether it is to be hidden.
+    LayerEye(u32, bool),
     /// Another layer: the page's menu.
     Menu,
 }
@@ -753,12 +777,48 @@ impl DiscCraftApp {
         let Some(menu) = project.menu(viewed).cloned() else {
             return;
         };
-        // DiscCraft's own layers of the page, above the PSD's.
-        let psd_buttons = count_page_buttons(tree, viewed_page);
-        let mut own: Vec<LayerRow> = (psd_buttons..menu.buttons.len())
-            .rev()
-            .map(LayerRow::Button)
+        // M6.1254: each button set's button (the n-th set was taken for the n-th button, wrong once one was
+        // deleted), and the sets that went with their deleted buttons, which leave the panel as in Encore. A PSD that
+        // cannot be read: the n-th set's the n-th button, as before.
+        let owners: std::collections::HashMap<usize, Vec<PsdSetOwner>> = pages
+            .iter()
+            .filter_map(|(page, id)| {
+                let owners = disccraft_menu::psd_set_owners(project, project.menu(*id)?, *page);
+                (!owners.is_empty()).then_some((*page, owners))
+            })
             .collect();
+        let owner = |(page, number): (usize, usize)| match owners.get(&page) {
+            Some(owners) => owners.get(number).copied().unwrap_or(PsdSetOwner::Picture),
+            None => PsdSetOwner::Button(number),
+        };
+        let button_of_set = |set: (usize, usize)| match owner(set) {
+            PsdSetOwner::Button(index) => Some(index),
+            PsdSetOwner::Picture | PsdSetOwner::Object | PsdSetOwner::Deleted => None,
+        };
+        // M6.1259: a set whose button was converted to an object is a plain group, as in Encore's panel: its name
+        // without the `(+)`, its `(=n)` layers shown, no button.
+        let objects;
+        let tree = if owners
+            .values()
+            .any(|owners| owners.contains(&PsdSetOwner::Object))
+        {
+            objects = with_objects(tree, &|set| owner(set) == PsdSetOwner::Object);
+            objects.as_slice()
+        } else {
+            tree
+        };
+        // DiscCraft's own layers of the page, above the PSD's: the buttons that draw none of its sets.
+        let mut own: Vec<LayerRow> = match owners.get(&viewed_page) {
+            Some(owners) => (0..menu.buttons.len())
+                .rev()
+                .filter(|index| !owners.contains(&PsdSetOwner::Button(*index)))
+                .map(LayerRow::Button)
+                .collect(),
+            None => (count_page_buttons(tree, viewed_page)..menu.buttons.len())
+                .rev()
+                .map(LayerRow::Button)
+                .collect(),
+        };
         own.extend((0..menu.texts.len()).rev().map(LayerRow::Text));
         own.extend((0..menu.graphics.len()).rev().map(LayerRow::Graphic));
         let mut own_click = None;
@@ -785,8 +845,14 @@ impl DiscCraftApp {
             let Some(node) = psd_node(tree, &row.path) else {
                 continue;
             };
+            if psd_owning_button(tree, &row.path)
+                .is_some_and(|set| owner(set) == PsdSetOwner::Deleted)
+            {
+                continue;
+            }
             let button = node.button;
-            let state = button.and_then(|(page, index)| {
+            let state = button.and_then(|(page, number)| {
+                let index = button_of_set((page, number))?;
                 let menu = self.session.project.menu(*pages.get(&page)?)?;
                 let hidden = menu.buttons.get(index)?.hidden;
                 let selected = self.selection == Selection::Menu(menu.id)
@@ -795,6 +861,18 @@ impl DiscCraftApp {
                 Some((hidden, selected))
             });
             let shown = node.page == Some(viewed_page);
+            // M6.1261: the eye of a layer that is no button set nor page is the menu's own, as in Encore, where a
+            // button's highlight (a `(=n)` layer in its set) has none either.
+            let highlight = node.is_highlight() && psd_owning_button(tree, &row.path).is_some();
+            let eye = PsdEye {
+                visible: node
+                    .id
+                    .and_then(|id| menu.psd_layer_hidden(id))
+                    .map_or(node.visible, |hidden| !hidden),
+                flips: node
+                    .id
+                    .filter(|_| node.button.is_none() && node.page.is_none() && !highlight),
+            };
             // What a click on the row's name does.
             let choice = match (node.button, node.page) {
                 (Some(button), _) => PsdClick::Button(button, false),
@@ -807,7 +885,7 @@ impl DiscCraftApp {
                 ui,
                 &mut keys,
                 (node, &row),
-                open(&row.path, node),
+                (open(&row.path, node), eye),
                 (state, shown),
             ) {
                 clicked = Some(match click {
@@ -824,7 +902,10 @@ impl DiscCraftApp {
             // A button set's button: the menu of its page and its number there.
             let button_of = |row: &PsdKeyRow| match row {
                 PsdKeyRow::Own(LayerRow::Button(index)) => Some((viewed, *index)),
-                PsdKeyRow::Tree(_, Some((page, index))) => pages.get(page).map(|id| (*id, *index)),
+                PsdKeyRow::Tree(_, Some((page, number))) => pages
+                    .get(page)
+                    .zip(button_of_set((*page, *number)))
+                    .map(|(id, index)| (*id, index)),
                 _ => None,
             };
             let between = keyed.get(pressed.rows()).unwrap_or_default();
@@ -871,18 +952,34 @@ impl DiscCraftApp {
                     self.show_panel(Panel::MenuViewer);
                 }
             }
-            PsdClick::Button((page, index), add) => {
-                if let Some(id) = pages.get(&page) {
-                    self.select_layer(*id, LayerRow::Button(index), add);
+            PsdClick::Button((page, number), add) => {
+                match (pages.get(&page), button_of_set((page, number))) {
+                    (Some(id), Some(index)) => self.select_layer(*id, LayerRow::Button(index), add),
+                    // A set that is a picture now (its button converted to an object): the page's menu.
+                    (Some(id), None) => {
+                        self.select(Selection::Menu(*id));
+                        self.show_panel(Panel::MenuViewer);
+                    }
+                    (None, _) => {}
                 }
             }
-            PsdClick::ButtonEye((page, index)) => {
-                if let Some(found) = pages
-                    .get(&page)
-                    .and_then(|id| self.session.project.menu(*id))
-                    .cloned()
+            PsdClick::ShowButton((page, number)) => {
+                if let Some(index) = button_of_set((page, number))
+                    && let Some(found) = pages
+                        .get(&page)
+                        .and_then(|id| self.session.project.menu(*id))
+                        .cloned()
                 {
                     self.toggle_layer(&found, LayerRow::Button(index), true);
+                }
+            }
+            PsdClick::LayerEye(layer, hide) => {
+                let params = json!({"menu": viewed.0, "layer": layer, "hidden": hide});
+                if self.run_command("menu.setPsdLayerHidden", params).is_some() {
+                    self.status = tlf!(
+                        "Layer {state}",
+                        state = if hide { tl!("hidden") } else { tl!("shown") }
+                    );
                 }
             }
             PsdClick::Menu => {
@@ -892,15 +989,16 @@ impl DiscCraftApp {
         }
     }
 
-    /// Draws one row of a PSD's layer tree: the eye (the layer's own; a button set's also hidden when its button is),
-    /// the button mark, the opener of a group, an icon and the name, indented by its depth; reports a click on it.
-    /// `state`: a button set's button (hidden, selected); `shown`: a `(#)` group whose page is in the viewer.
+    /// Draws one row of a PSD's layer tree: the eye (`eye`: the layer's as the menu shows it; a button set's also hidden
+    /// when its button is, from before M6.1277), the button mark, the opener of a group, an icon and the name, indented
+    /// by its depth; reports a click on it. `state`: a button set's button (hidden, selected); `shown`: a `(#)` group
+    /// whose page is in the viewer.
     fn psd_row(
         &self,
         ui: &mut Ui,
         keys: &mut crate::list_keys::Rows,
         (node, row): (&PsdTreeNode, &PsdRow),
-        open: bool,
+        (open, eye_state): (bool, PsdEye),
         (state, shown): (Option<(bool, bool)>, bool),
     ) -> Option<PsdClick> {
         let (rect, response) = row_space(ui, ("psd", &row.path));
@@ -943,10 +1041,13 @@ impl DiscCraftApp {
                 tint,
             );
         };
-        let hidden = !node.visible || state.is_some_and(|(hidden, _)| hidden);
+        let visible = eye_state.visible;
+        let hidden = !visible || state.is_some_and(|(hidden, _)| hidden);
         if !hidden {
-            // A button set's eye is the button's (it can be flipped); another layer's is the PSD's.
-            glyph(eye, Icon::Eye, if state.is_some() { color } else { faint });
+            // A layer's eye is the menu's (M6.1261: it can be flipped, as in Encore); a button set's changes nothing,
+            // drawn darker as Encore draws it (M6.1277); a page's group's is the PSD's.
+            let flips = eye_state.flips.is_some();
+            glyph(eye, Icon::Eye, if flips { color } else { faint });
         }
         if node.button.is_some() {
             let mark = Rect::from_center_size(mark.center(), EYE_MARK);
@@ -977,8 +1078,8 @@ impl DiscCraftApp {
         };
         let icon_rect =
             Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(ICON_COLUMN, ROW));
-        glyph(icon_rect, icon, if node.visible { color } else { faint });
-        let tint = if node.visible { color } else { faint };
+        glyph(icon_rect, icon, if visible { color } else { faint });
+        let tint = if visible { color } else { faint };
         let response = paint_name(ui, response, icon_rect.max.x, &node.name, tint).item(|| {
             let marks = if hidden { tl!("hidden") } else { "" };
             let chosen = selected || shown;
@@ -1000,16 +1101,41 @@ impl DiscCraftApp {
         }
         if let Some(button) = node.button {
             if pressed_on(&response, eye) {
-                return Some(PsdClick::ButtonEye(button));
+                // M6.1277: a click on a set's eye changes nothing, nor chooses the button, as in Encore; a button hidden
+                // by it before shows again.
+                let hidden = state.is_some_and(|(hidden, _)| hidden);
+                return hidden.then_some(PsdClick::ShowButton(button));
             }
             let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
             return Some(PsdClick::Button(button, add));
+        }
+        if let Some(layer) = eye_state.flips
+            && pressed_on(&response, eye)
+        {
+            return Some(PsdClick::LayerEye(layer, visible));
         }
         if let Some(page) = node.page {
             return Some(PsdClick::ShowPage(page));
         }
         Some(PsdClick::Menu)
     }
+}
+
+/// Where the eye of a row of a PSD's layer tree is, from where its name begins (`name`: the left of the name's text
+/// and the row's middle) and how deep the row is (M6.1261, for the tests).
+#[cfg(test)]
+pub(crate) fn psd_eye_at(name: egui::Pos2, depth: usize) -> egui::Pos2 {
+    let before_name =
+        COLUMN * 3.0 + 2.0 + INDENT * depth as f32 + OPENER_WIDTH + 2.0 + ICON_COLUMN + NAME_GAP;
+    pos2(name.x - before_name + COLUMN * 0.5, name.y)
+}
+
+/// The eye of a row of a PSD's layer tree (M6.1261): whether the menu shows the layer (its own eye, or the PSD's), and
+/// the layer's id when a click flips it (a layer that is no button set nor page, and has an id).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PsdEye {
+    visible: bool,
+    flips: Option<u32>,
 }
 
 /// A row of a PSD menu's Layers panel, for the keys (M6.1186): one of DiscCraft's own layers, or one of the PSD's
@@ -1185,6 +1311,7 @@ mod tests {
 
     fn node(name: &str, children: Vec<PsdTreeNode>) -> PsdTreeNode {
         PsdTreeNode {
+            id: None,
             name: name.to_owned(),
             visible: true,
             group: !children.is_empty(),
@@ -1272,6 +1399,53 @@ mod tests {
             (count_page_buttons(&tree, 0), count_page_buttons(&tree, 1)),
             (1, 1)
         );
+    }
+
+    /// M6.1259: the sets whose buttons were converted to objects are listed as plain groups, as in Encore's panel
+    /// (docs/encore-behavior.md 9.43): named without the `(+)`, their `(=n)` layers shown, no button (a click selects
+    /// the menu); on a page too, and only the sets picked.
+    #[test]
+    fn a_set_converted_to_an_object_is_listed_as_a_plain_group() {
+        let hidden = |name: &str| PsdTreeNode {
+            visible: false,
+            ..node(name, vec![])
+        };
+        let mut play = node("(+) Play", vec![hidden("(=1)select"), node("Play", vec![])]);
+        play.button = Some((0, 0));
+        let mut next = node("(+) Next", vec![hidden("(=1) hl"), node("Next", vec![])]);
+        next.button = Some((0, 1));
+        let mut back = node("(+)Back", vec![node("in", vec![hidden("(=2) hl")])]);
+        back.button = Some((1, 0));
+        let mut page = node("(#) Page 1", vec![back]);
+        page.page = Some(1);
+        let tree = vec![play, next, page, node("Background", vec![])];
+        let listed = super::with_objects(&tree, &|set| set == (0, 0) || set == (1, 0));
+        let rows: Vec<(String, bool, Option<(usize, usize)>)> = psd_rows(&listed, &|_, _| true)
+            .iter()
+            .filter_map(|row| psd_node(&listed, &row.path))
+            .map(|node| (node.name.clone(), node.visible, node.button))
+            .collect();
+        let row = |name: &str, visible: bool, button: Option<(usize, usize)>| {
+            (name.to_owned(), visible, button)
+        };
+        assert_eq!(
+            rows,
+            [
+                row("Play", true, None),
+                row("(=1)select", true, None),
+                row("Play", true, None),
+                row("(+) Next", true, Some((0, 1))),
+                row("(=1) hl", false, None),
+                row("Next", true, None),
+                row("(#) Page 1", true, None),
+                row("Back", true, None),
+                row("in", true, None),
+                row("(=2) hl", true, None),
+                row("Background", true, None),
+            ]
+        );
+        assert_eq!(psd_owning_button(&listed, &[0, 1]), None);
+        assert_eq!(count_page_buttons(&listed, 0), 1);
     }
     use disccraft_project::{Link, Project};
 

@@ -206,7 +206,7 @@ fn in_90k(ns: i64) -> i64 {
 /// the file starts (90 kHz).
 fn in_mp4(reader: &SharedReader) -> Option<(Vec<Option<Frames>>, i64)> {
     use crate::file_start::{mp4_ns, of_mp4, track_start};
-    let file = isobmff::open(Shared(reader.clone())).ok()?;
+    let file = isobmff::open(Shared::new(reader)).ok()?;
     let sounds = file
         .tracks
         .iter()
@@ -247,7 +247,7 @@ fn in_mp4(reader: &SharedReader) -> Option<(Vec<Option<Frames>>, i64)> {
 }
 
 /// [`in_mp4`] of a Matroska file. One without any such sound is not read through for its index.
-fn in_matroska(reader: &SharedReader) -> Option<(Vec<Option<Frames>>, i64)> {
+fn in_matroska(reader: &SharedReader, whole: Option<&Path>) -> Option<(Vec<Option<Frames>>, i64)> {
     use crate::file_start::{matroska_ns, of_matroska};
     let opened = |index: bool| {
         let options = OpenOptions {
@@ -255,7 +255,7 @@ fn in_matroska(reader: &SharedReader) -> Option<(Vec<Option<Frames>>, i64)> {
             verify_crc: false,
             index_limit: None,
         };
-        matroska::open_with(Shared(reader.clone()), &options).ok()
+        matroska::open_with(Shared::of(reader, whole), &options).ok()
     };
     let is_told = |track: &matroska::Track| {
         track.kind == matroska::TrackKind::Audio
@@ -299,9 +299,12 @@ fn in_matroska(reader: &SharedReader) -> Option<(Vec<Option<Frames>>, i64)> {
 
 /// The sounds of the file `reader` (a `container`) whose channels change, in its order, and when the file starts; `None`
 /// when there are none.
-fn changing(reader: &SharedReader, container: Container) -> Option<(Vec<Option<Frames>>, i64)> {
+fn changing(
+    (reader, whole): (&SharedReader, Option<&Path>),
+    container: Container,
+) -> Option<(Vec<Option<Frames>>, i64)> {
     let (mut sounds, start) = match container {
-        Container::Matroska => in_matroska(reader)?,
+        Container::Matroska => in_matroska(reader, whole)?,
         Container::Mp4 => in_mp4(reader)?,
     };
     let count = sounds.len();
@@ -323,7 +326,7 @@ fn changing(reader: &SharedReader, container: Container) -> Option<(Vec<Option<F
 /// whose channels change read here; `general` itself when it has none.
 pub(crate) fn with_changing_sound(
     path: &Path,
-    reader: &SharedReader,
+    (reader, whole): (&SharedReader, bool),
     head: &[u8],
     general: Arc<dyn MediaSource>,
 ) -> Arc<dyn MediaSource> {
@@ -334,7 +337,7 @@ pub(crate) fn with_changing_sound(
     if crate::media_cache::fact(CHANGES, path).as_deref() == Some("0") {
         return general;
     }
-    let found = changing(reader, container);
+    let found = changing((reader, whole.then_some(path)), container);
     crate::media_cache::remember(CHANGES, path, if found.is_some() { "1" } else { "0" });
     let Some((sounds, start)) = found.filter(|(sounds, _)| sounds.len() == streams) else {
         return general;
@@ -359,7 +362,7 @@ pub(crate) fn has_changing_sound(path: &Path) -> bool {
     let reader: SharedReader = Arc::new(reader);
     let found = crate::avi::read(&reader, 0, HEAD)
         .and_then(|head| Container::of(&head))
-        .is_some_and(|container| changing(&reader, container).is_some());
+        .is_some_and(|container| changing((&reader, Some(path)), container).is_some());
     crate::media_cache::remember(CHANGES, path, if found { "1" } else { "0" });
     found
 }

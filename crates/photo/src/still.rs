@@ -201,7 +201,10 @@ impl Turn {
     /// one), and any other file.
     #[must_use]
     pub fn to_read(path: &Path) -> Option<Self> {
-        Self::of(path, &[Kind::Jpeg, Kind::Png, Kind::Tiff, Kind::Document])
+        Self::of(
+            path,
+            &[Kind::Jpeg, Kind::Png, Kind::Tiff, Kind::Gif, Kind::Document],
+        )
     }
 
     /// [`Self::to_read`] for a file that the media reader opens: it reads every picture whole.
@@ -424,6 +427,8 @@ pub(crate) enum Kind {
     Jpeg,
     Png,
     Tiff,
+    Gif,
+    Webp,
     /// HEIC or AVIF.
     Heif,
     /// A Photoshop document.
@@ -457,6 +462,10 @@ impl Header {
             Kind::Tiff
         } else if head.starts_with(b"8BPS") {
             Kind::Document
+        } else if head.starts_with(b"GIF8") {
+            Kind::Gif
+        } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+            Kind::Webp
         } else if head.get(4..8) == Some(b"ftyp")
             && matches!(
                 craft_image_codecs::detect(&head),
@@ -471,7 +480,7 @@ impl Header {
             Kind::Jpeg => orientation(&jpeg_exif(file)?),
             Kind::Png => orientation(&png_chunk(file, *b"eXIf")?),
             Kind::Tiff => orientation_in(&|at, length| file.read(at, length)),
-            Kind::Heif | Kind::Document | Kind::Other => None,
+            Kind::Gif | Kind::Webp | Kind::Heif | Kind::Document | Kind::Other => None,
         });
         let size = if kind == Kind::Heif {
             heif_size(path)
@@ -529,7 +538,7 @@ impl Header {
 }
 
 /// Exif's orientation (CIPA DC-008 4.6.4 A: tag 274), 1 to 8, in Exif data (a TIFF structure).
-fn orientation(exif: &[u8]) -> Option<u16> {
+pub(crate) fn orientation(exif: &[u8]) -> Option<u16> {
     orientation_in(&|at, length| {
         let at = usize::try_from(at).ok()?;
         exif.get(at..at.checked_add(length)?).map(<[u8]>::to_vec)
@@ -1013,17 +1022,91 @@ fn webp_profile(file: &Bytes) -> Option<Vec<u8>> {
     None
 }
 
-/// The profile of an RGB Photoshop document: image resource 1039, in the section after the header and the colour mode
-/// data.
+/// The profile of an RGB Photoshop document: image resource 1039.
 fn document_profile(file: &Bytes) -> Option<Vec<u8>> {
-    let number = |at: u64| -> Option<u64> {
-        let bytes: [u8; 4] = file.read(at, 4)?.try_into().ok()?;
-        Some(u64::from(u32::from_be_bytes(bytes)))
-    };
     // The colour mode, the header's last field: 3 is RGB.
     if file.read(24, 2)? != [0, 3] {
         return None;
     }
+    document_resource(file, 1039)
+}
+
+/// M6.1282: the shape of the pixels of the picture file `path` (the width of one over its height, as small numbers)
+/// when the file says they are not square: a PNG's `pHYs` chunk (W3C PNG third edition 11.3.5.3: how many pixels a unit
+/// holds across and down, so a pixel is as wide as one over the first and as high as one over the second), a Photoshop
+/// document's image resource 1064 (Adobe Photoshop File Formats Specification: a version of four bytes, then the width
+/// of a pixel over its height as a double). `None` when it says nothing, or square pixels, or a shape no picture has
+/// (wider or higher than four of the other). Encore CS6 takes a still's pixels so: a 720 x 480 PNG that says 10:11
+/// fills a 4:3 DVD's frame, one that says nothing or 1:1 is a picture of 3:2 in it.
+#[must_use]
+pub fn pixel_aspect(path: &Path) -> Option<(u32, u32)> {
+    stated_pixel_aspect(path).filter(|(num, den)| num != den)
+}
+
+/// M6.1285: [`pixel_aspect`], square pixels too: `Some((1, 1))` for a file that says its pixels are square (Photoshop
+/// writes resource 1064 in every document, 1.0 for square pixels), `None` for one that says nothing (as a PSD that
+/// another editor writes; M6.1296: DiscCraft states it in the PSDs it writes for a menu, [`crate::state_pixel_aspect`],
+/// and PhotoCraft keeps it).
+#[must_use]
+pub fn stated_pixel_aspect(path: &Path) -> Option<(u32, u32)> {
+    let file = Bytes::open(path)?;
+    let head = file.read(0, 8)?;
+    let (num, den) = if head == *b"\x89PNG\r\n\x1a\n" {
+        let &[x0, x1, x2, x3, y0, y1, y2, y3, _unit] =
+            png_chunk(&file, *b"pHYs")?.as_array::<9>()?;
+        let across = u64::from(u32::from_be_bytes([x0, x1, x2, x3]));
+        let down = u64::from(u32::from_be_bytes([y0, y1, y2, y3]));
+        (down, across)
+    } else if head.starts_with(b"8BPS") {
+        let data = document_resource(&file, 1064)?;
+        let &[_, _, _, _, a, b, c, d, e, f, g, h] = data.as_array::<12>()?;
+        nearest_ratio(f64::from_be_bytes([a, b, c, d, e, f, g, h]))?
+    } else {
+        return None;
+    };
+    let shape = reduced(num, den)?;
+    let (num, den) = (u64::from(shape.0), u64::from(shape.1));
+    (num <= den.saturating_mul(4) && den <= num.saturating_mul(4)).then_some(shape)
+}
+
+/// `num` over `den` with no common factor, when both are more than 0 and fit 32 bits so.
+fn reduced(num: u64, den: u64) -> Option<(u32, u32)> {
+    if num == 0 || den == 0 {
+        return None;
+    }
+    let (mut a, mut b) = (num, den);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    Some((u32::try_from(num / a).ok()?, u32::try_from(den / a).ok()?))
+}
+
+/// The ratio of two whole numbers below 1000 nearest to `value` (a Photoshop document's 0.9090909 is 10:11).
+fn nearest_ratio(value: f64) -> Option<(u64, u64)> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let mut best: Option<(f64, u64, u64)> = None;
+    for den in 1..1000u64 {
+        // `as` on a value below 1000 times the shape, which is at most four.
+        let num = (value * den as f64).round();
+        if !(1.0..1000.0).contains(&num) {
+            continue;
+        }
+        let off = (num / den as f64 - value).abs();
+        if best.is_none_or(|(least, _, _)| off < least - 1e-12) {
+            best = Some((off, num as u64, den));
+        }
+    }
+    best.map(|(_, num, den)| (num, den))
+}
+
+/// The data of a Photoshop document's image resource `id`, in the section after the header and the colour mode data.
+fn document_resource(file: &Bytes, id: u16) -> Option<Vec<u8>> {
+    let number = |at: u64| -> Option<u64> {
+        let bytes: [u8; 4] = file.read(at, 4)?.try_into().ok()?;
+        Some(u64::from(u32::from_be_bytes(bytes)))
+    };
     let section = number(26)?.checked_add(30)?;
     let end = number(section)?.checked_add(section)?.checked_add(4)?;
     let mut at = section.checked_add(4)?;
@@ -1039,7 +1122,7 @@ fn document_profile(file: &Bytes) -> Option<Vec<u8>> {
         let size_at = at.checked_add(6)?.checked_add(name)?;
         let size = number(size_at)?;
         let data = size_at.checked_add(4)?;
-        if u16::from_be_bytes([high, low]) == 1039 {
+        if u16::from_be_bytes([high, low]) == id {
             let size = usize::try_from(size).ok().filter(|&l| l <= MAX_PROFILE)?;
             return file.read(data, size);
         }
@@ -1052,6 +1135,80 @@ fn document_profile(file: &Bytes) -> Option<Vec<u8>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{MOST_TURNS, Turn, heif_size, size_in_header};
+
+    /// M6.1282: a PNG's `pHYs` (pixels a unit holds across, then down) and a Photoshop document's resource 1064 tell
+    /// the shape of their pixels; nothing, square pixels and shapes no picture has are none.
+    #[test]
+    fn a_file_tells_the_shape_of_its_pixels() {
+        let dir = disccraft_test_support::TempDir::new("photo-pixel-aspect").unwrap();
+        let png = |name: &str, phys: Option<(u32, u32)>| {
+            let chunk = |kind: &[u8], data: &[u8]| {
+                let mut bytes = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
+                bytes.extend_from_slice(kind);
+                bytes.extend_from_slice(data);
+                bytes.extend_from_slice(&[0; 4]);
+                bytes
+            };
+            let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+            let mut header = 720u32.to_be_bytes().to_vec();
+            header.extend_from_slice(&480u32.to_be_bytes());
+            header.extend_from_slice(&[8, 2, 0, 0, 0]);
+            file.extend(chunk(b"IHDR", &header));
+            if let Some((across, down)) = phys {
+                let mut data = across.to_be_bytes().to_vec();
+                data.extend_from_slice(&down.to_be_bytes());
+                data.push(0);
+                file.extend(chunk(b"pHYs", &data));
+            }
+            file.extend(chunk(b"IDAT", &[]));
+            file.extend(chunk(b"IEND", &[]));
+            let path = dir.path().join(name);
+            std::fs::write(&path, file).unwrap();
+            super::pixel_aspect(&path)
+        };
+        // Encore's files: 11 across and 10 down is a pixel of 10:11 (D1 NTSC), 33 and 40 one of 40:33.
+        assert_eq!(png("d1.png", Some((11, 10))), Some((10, 11)));
+        assert_eq!(png("wide.png", Some((33, 40))), Some((40, 33)));
+        assert_eq!(png("metres.png", Some((3150, 2835))), Some((9, 10)));
+        assert_eq!(png("none.png", None), None);
+        assert_eq!(png("square.png", Some((2835, 2835))), None);
+        assert_eq!(png("zero.png", Some((0, 10))), None);
+        assert_eq!(png("thin.png", Some((50, 10))), None);
+
+        let psd = |name: &str, aspect: f64| {
+            let mut file = b"8BPS\0\x01".to_vec();
+            file.extend_from_slice(&[0; 6]);
+            file.extend_from_slice(&3u16.to_be_bytes());
+            file.extend_from_slice(&480u32.to_be_bytes());
+            file.extend_from_slice(&720u32.to_be_bytes());
+            file.extend_from_slice(&8u16.to_be_bytes());
+            file.extend_from_slice(&3u16.to_be_bytes());
+            // No colour mode data; one resource of 12 bytes.
+            file.extend_from_slice(&0u32.to_be_bytes());
+            let mut resource = b"8BIM".to_vec();
+            resource.extend_from_slice(&1064u16.to_be_bytes());
+            resource.extend_from_slice(&[0, 0]);
+            resource.extend_from_slice(&12u32.to_be_bytes());
+            resource.extend_from_slice(&2u32.to_be_bytes());
+            resource.extend_from_slice(&aspect.to_be_bytes());
+            file.extend_from_slice(&u32::try_from(resource.len()).unwrap().to_be_bytes());
+            file.extend(resource);
+            file.extend_from_slice(&[0; 8]);
+            let path = dir.path().join(name);
+            std::fs::write(&path, file).unwrap();
+            super::pixel_aspect(&path)
+        };
+        assert_eq!(psd("d1.psd", 10.0 / 11.0), Some((10, 11)));
+        assert_eq!(psd("pal.psd", 768.0 / 702.0), Some((128, 117)));
+        assert_eq!(psd("square.psd", 1.0), None);
+        assert_eq!(psd("nan.psd", f64::NAN), None);
+        // M6.1285: square pixels that the file states, told from a file that says nothing.
+        let stated = |name: &str| super::stated_pixel_aspect(&dir.path().join(name));
+        assert_eq!(stated("square.psd"), Some((1, 1)));
+        assert_eq!(stated("square.png"), Some((1, 1)));
+        assert_eq!(stated("d1.psd"), Some((10, 11)));
+        assert_eq!((stated("none.png"), stated("nan.psd")), (None, None));
+    }
 
     /// The first bytes of a picture file of `width` x `height` in each format.
     fn headers(width: u32, height: u32) -> Vec<(&'static str, Vec<u8>)> {

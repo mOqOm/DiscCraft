@@ -7,7 +7,7 @@ use disccraft_ifo::{
 use disccraft_nav::{ChapterPlaylistNav, TitleNav};
 use disccraft_project::PlaybackOrder;
 use disccraft_psmux::mux::{AudioSource, MuxExtra, MuxInput, VobsLayout, mux_vobs_with};
-use disccraft_psmux::sink::VobFileSink;
+use disccraft_psmux::sink::{CountingSink, VobFileSink};
 
 use crate::source::{LoadedAudio, LoadedTitle, channels_u8};
 use crate::{DvdError, output, vm_commands};
@@ -44,11 +44,38 @@ pub(crate) struct BuiltExtraTitle {
     pub(crate) duration_90k: u32,
 }
 
+/// The VOBS of a title set planned for a disc image (M6.1214) and not written: where its VOBUs and cells are, and the
+/// bytes of each of its files (`VTS_xx_1.VOB` on).
+pub(crate) struct PlannedVobs {
+    pub(crate) layout: VobsLayout,
+    pub(crate) file_bytes: Vec<u64>,
+}
+
+/// What the multiplexer ends with: a stop asked for says so (M6.340).
+pub(crate) fn muxed<T>(muxed: Result<T, disccraft_psmux::mux::MuxError>) -> Result<T, DvdError> {
+    muxed.map_err(|error| {
+        if crate::stop_requested() {
+            DvdError::Unsupported(crate::STOPPED.to_string())
+        } else {
+            error.into()
+        }
+    })
+}
+
+/// How a title's VOBS is multiplexed: Progress panel ▸ Stop also ends it before its next VOBU (M6.340).
+pub(crate) fn mux_extra() -> MuxExtra<'static> {
+    MuxExtra {
+        stop: Some(crate::stop_requested),
+        ..MuxExtra::default()
+    }
+}
+
 /// Mux and write one title set. `extras` are the chapter playlists of the title, in VTS title order (their
-/// PGCs reuse the cells of the master PGC).
+/// PGCs reuse the cells of the master PGC). With `for_image` (M6.1214), the title's VOBS is planned and not written: it is
+/// written later where a disc image has it, and given back so.
 pub(crate) fn build_title_set(
     loaded: &LoadedTitle,
-    video_ts: &Path,
+    (video_ts, for_image): (&Path, bool),
     vts: u8,
     standard: Standard,
     nav: &TitleNav,
@@ -56,30 +83,28 @@ pub(crate) fn build_title_set(
         &[&ChapterPlaylistNav],
         Option<&crate::parental::ParentalPlan>,
     ),
-) -> Result<BuiltVts, DvdError> {
-    let mut sink = VobFileSink::new(video_ts, vts);
+) -> Result<(BuiltVts, Option<PlannedVobs>), DvdError> {
     let input = mux_input(loaded);
-    // Progress panel ▸ Stop also ends a title's multiplexing before its next VOBU (M6.340).
-    let extra = MuxExtra {
-        stop: Some(crate::stop_requested),
-        ..MuxExtra::default()
+    let extra = mux_extra();
+    let (layout, vob_bytes, planned) = if for_image {
+        let mut sink = CountingSink::default();
+        let layout = muxed(mux_vobs_with(&input, &extra, &mut sink))?;
+        let file_bytes = sink.file_bytes();
+        let bytes = file_bytes.iter().sum();
+        (layout, bytes, Some(file_bytes))
+    } else {
+        let mut sink = VobFileSink::new(video_ts, vts);
+        let layout = muxed(mux_vobs_with(&input, &extra, &mut sink));
+        if let Err(DvdError::Late(_)) = layout {
+            // (The title may be made again, smaller.)
+            for file in sink.files() {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+        let layout = layout?;
+        (layout, sum_sizes(&sink.files())?, None)
     };
-    let layout = mux_vobs_with(&input, &extra, &mut sink).map_err(|error| {
-        if crate::stop_requested() {
-            DvdError::Unsupported(crate::STOPPED.to_string())
-        } else {
-            error.into()
-        }
-    });
-    if let Err(DvdError::Late(_)) = layout {
-        // (The title may be made again, smaller.)
-        for file in sink.files() {
-            let _ = std::fs::remove_file(file);
-        }
-    }
-    let layout = layout?;
 
-    let vob_bytes = sum_sizes(&sink.files())?;
     let duration = layout
         .video_end_ptm
         .checked_sub(layout.video_start_ptm)
@@ -242,17 +267,22 @@ pub(crate) fn build_title_set(
     let chapters_u16 =
         u16::try_from(chapters).map_err(|_| DvdError::Invalid("too many cells".to_string()))?;
 
-    Ok(BuiltVts {
-        chapters,
-        chapters_u16,
-        vobs_sectors: layout.total_sectors,
-        duration_90k: title_duration,
-        title_set_sectors,
-        vts_attr_block: attr_block,
-        total_bytes,
-        extras: built_extras,
-        parental_mask,
-    })
+    let vobs_sectors = layout.total_sectors;
+    let planned = planned.map(|file_bytes| PlannedVobs { layout, file_bytes });
+    Ok((
+        BuiltVts {
+            chapters,
+            chapters_u16,
+            vobs_sectors,
+            duration_90k: title_duration,
+            title_set_sectors,
+            vts_attr_block: attr_block,
+            total_bytes,
+            extras: built_extras,
+            parental_mask,
+        },
+        planned,
+    ))
 }
 
 /// The cells (0-based) each program of `programs` (1-based, a chapter playlist's entries) plays: from the program's
@@ -475,7 +505,7 @@ fn build_tmap_from(
 }
 
 /// Build mux input from loaded title data.
-fn mux_input<'a>(loaded: &'a LoadedTitle) -> MuxInput<'a> {
+pub(crate) fn mux_input<'a>(loaded: &'a LoadedTitle) -> MuxInput<'a> {
     let audio = loaded
         .audio
         .iter()

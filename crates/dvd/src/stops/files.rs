@@ -66,7 +66,11 @@ fn parts(project: &Project) -> BTreeMap<AssetId, BTreeSet<Part>> {
     for menu in project.menus.values() {
         match &menu.background {
             MenuBackground::Color { .. } => {}
-            MenuBackground::Image { asset } => takes(*asset, Part::Picture),
+            MenuBackground::Image { asset, bottom, .. } => {
+                takes(*asset, Part::Picture);
+                // M6.1293: the picture in the place of its bottom layer.
+                bottom.iter().for_each(|asset| takes(*asset, Part::Picture));
+            }
             MenuBackground::Video { asset, layers, .. } => {
                 takes(*asset, Part::Video);
                 layers.iter().for_each(|asset| takes(*asset, Part::Picture));

@@ -1,11 +1,14 @@
 //! Copies of a project's items (Encore: Copy and Paste, or Duplicate, in the Project panel): a menu with its
 //! pages, a timeline, a slideshow, a playlist or a chapter playlist gets a twin with a name of its own, in the same
 //! folder. Links to other items are kept; a link the item had to itself points at the copy.
+//!
+//! M6.1242: a subtitle track whose file another track shows too gets a copy of its own before an edit
+//! ([`Project::own_subtitle_asset`]).
 
-use crate::ids::{MenuId, TimelineId};
+use crate::ids::{AssetId, MenuId, TimelineId};
 use crate::io::ProjectError;
 use crate::link::Link;
-use crate::model::Project;
+use crate::model::{Project, SubtitleCue};
 
 /// The item a copy was made of, and the copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,14 +276,65 @@ impl Project {
         copy.name = copy_name(&copy.name, &names);
         copy.id = twin;
         let retarget = |link: &mut Link| {
-            if matches!(link, Link::ChapterPlaylist { id: target } if *target == id) {
-                *link = Link::ChapterPlaylist { id: twin };
+            // M6.1266: a link to one of its own entries goes to the same entry of the copy.
+            if let Link::ChapterPlaylist { id: target, .. } = link
+                && *target == id
+            {
+                *target = twin;
             }
         };
         retarget(&mut copy.end_action);
         copy.override_link.iter_mut().for_each(retarget);
         let _ = self.chapter_playlists.insert(twin, copy);
         self.place_like(id, twin);
+        Ok(twin)
+    }
+
+    /// M6.1242: gives subtitle track `track` of `timeline` a subtitle asset of its own, a copy of the one it shows
+    /// whose subtitles are `cues` (Encore's subtitle tracks are each their own: an edit on one never changes
+    /// another). The copy shows the same file (which is not changed), is named as a copied item is ("Subtitles 2"),
+    /// and goes in the original's folder. The other tracks keep the original. Gives the copy's id.
+    ///
+    /// # Errors
+    ///
+    /// When the track or its asset does not exist, or no id is left.
+    pub fn own_subtitle_asset(
+        &mut self,
+        (timeline, track): (TimelineId, usize),
+        cues: Vec<SubtitleCue>,
+    ) -> Result<AssetId, ProjectError> {
+        let original = self
+            .timelines
+            .get(&timeline)
+            .and_then(|found| found.subtitles.get(track))
+            .map(|found| found.asset)
+            .ok_or_else(|| {
+                ProjectError::Invalid(format!("timeline {timeline} has no subtitle track {track}"))
+            })?;
+        let Some(mut copy) = self.assets.get(&original).cloned() else {
+            return Err(ProjectError::Invalid(format!(
+                "asset {} does not exist",
+                original.0
+            )));
+        };
+        let twin = AssetId(self.alloc_id()?);
+        let names: Vec<&str> = self
+            .assets
+            .values()
+            .map(|asset| asset.name.as_str())
+            .collect();
+        copy.name = copy_name(&copy.name, &names);
+        copy.id = twin;
+        copy.cues = Some(cues);
+        let _ = self.assets.insert(twin, copy);
+        if let Some(found) = self
+            .timelines
+            .get_mut(&timeline)
+            .and_then(|found| found.subtitles.get_mut(track))
+        {
+            found.asset = twin;
+        }
+        self.place_like(original.0, twin.0);
         Ok(twin)
     }
 }

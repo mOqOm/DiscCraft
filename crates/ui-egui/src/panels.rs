@@ -24,7 +24,13 @@ impl DiscCraftApp {
             return;
         };
 
-        let current = self.name_of(self.selection).unwrap_or_default();
+        // M6.1270: rows of one kind chosen together whose names differ read Encore's << n Values >>.
+        let current = match &self.combined {
+            Some(combined) if self.differs(|app, id| app.name_of(combined.selection(id))) => {
+                combined.values_text()
+            }
+            _ => self.name_of(self.selection).unwrap_or_default(),
+        };
 
         // 選択項目が変わったとき、何も打っていないときに入力欄を同期する（入力中の文字を消さない）。M6.595: 取り消しなどで
         // 名前が変わったら欄もそれを見せる（今までは古い名前のままで、次の確定がそれを書き戻した）。
@@ -58,9 +64,21 @@ impl DiscCraftApp {
         let item = self.selection;
         let for_this = |pending: &Option<crate::app::PendingText>| matches!(pending, Some(crate::app::PendingText::Name { item: typed, .. }) if *typed == item);
         if !committed && response.has_focus() && self.rename_value != current {
+            let together = self
+                .combined
+                .as_ref()
+                .map(|combined| {
+                    combined
+                        .others
+                        .iter()
+                        .map(|id| combined.selection(*id))
+                        .collect()
+                })
+                .unwrap_or_default();
             self.pending_text = Some(crate::app::PendingText::Name {
                 item,
                 text: self.rename_value.clone(),
+                together,
             });
         } else if for_this(&self.pending_text) {
             self.pending_text = None;

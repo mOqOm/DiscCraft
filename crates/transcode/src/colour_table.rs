@@ -34,6 +34,7 @@ fn code(index: u32, points: u32, bits: u32) -> u16 {
 
 /// BT.709 Y'CbCr at 16–235 of an RGB pixel of 0 to 255, unrounded (the processor's `luma_u8` and `chroma_u8` before
 /// their rounding).
+#[cfg(test)]
 fn bt709(pixel: [f32; 3]) -> [f32; 3] {
     standard(pixel, (0.2126, 0.0722))
 }
@@ -52,11 +53,32 @@ fn standard(pixel: [f32; 3], (kr, kb): (f64, f64)) -> [f32; 3] {
 }
 
 /// The table of `color` at `bits` (8 to 10): for each grid point (Y', Cb, Cr) of [`TABLE_POINTS`] code values each,
-/// Y' slowest and Cr fastest, its BT.709 Y'CbCr at 16–235 (three values, unrounded).
-/// `None` for another depth. `nits`: the brightest light of a film that says so ([`crate::bright_film`]).
-pub(crate) fn colour_table(color: ColorInfo, bits: u32, nits: Option<f32>) -> Option<Vec<f32>> {
+/// Y' slowest and Cr fastest, its Y'CbCr at 16–235 by `target`'s matrix (BT.709's, M6.1215 an SD stream's BT.601's;
+/// three values, unrounded). `None` for another depth or matrix. `nits`: the brightest light of a film that says so
+/// ([`crate::bright_film`]).
+pub(crate) fn colour_table(
+    color: ColorInfo,
+    bits: u32,
+    nits: Option<f32>,
+    target: Matrix,
+) -> Option<Vec<f32>> {
+    let weights = weights(target)?;
     let points = rgb_points(color, bits, nits)?;
-    Some(points.into_iter().flat_map(bt709).collect())
+    Some(
+        points
+            .into_iter()
+            .flat_map(|pixel| standard(pixel, weights))
+            .collect(),
+    )
+}
+
+/// The weights of red and blue in `matrix`'s luma; `None` for BT.2020's.
+fn weights(matrix: Matrix) -> Option<(f64, f64)> {
+    match matrix {
+        Matrix::Bt601 => Some((0.299, 0.114)),
+        Matrix::Bt709 => Some((0.2126, 0.0722)),
+        Matrix::Bt2020Ncl => None,
+    }
 }
 
 /// The RGB pixel (0 to 255) a disc shows for each point of [`colour_table`]'s grid.
@@ -150,9 +172,7 @@ impl Table {
     fn new(color: ColorInfo, bits: u32, target: Option<Matrix>, nits: Option<f32>) -> Option<Self> {
         let weights = match target {
             None => None,
-            Some(Matrix::Bt601) => Some((0.299, 0.114)),
-            Some(Matrix::Bt709) => Some((0.2126, 0.0722)),
-            Some(Matrix::Bt2020Ncl) => return None,
+            Some(matrix) => Some(weights(matrix)?),
         };
         // (Samples of more than 10 bits fall between a 10-bit table's codes.)
         let bits = bits.min(10);
@@ -683,7 +703,7 @@ mod tests {
     #[test]
     fn the_table_interpolates_the_conversion() {
         for color in colours() {
-            let table = colour_table(color, 10, None).unwrap();
+            let table = colour_table(color, 10, None, Matrix::Bt709).unwrap();
             assert_eq!(table.len(), (TABLE_POINTS.pow(3) * 3) as usize);
             let many = samples();
             let (mut worst, mut total) = (0.0f32, 0.0f32);
@@ -828,9 +848,9 @@ mod tests {
 
     #[test]
     fn eight_bit_tables_and_other_depths() {
-        let table = colour_table(colours()[0], 8, None).unwrap();
+        let table = colour_table(colours()[0], 8, None, Matrix::Bt709).unwrap();
         assert_eq!(table.len(), (TABLE_POINTS.pow(3) * 3) as usize);
-        assert!(colour_table(colours()[0], 12, None).is_none());
+        assert!(colour_table(colours()[0], 12, None, Matrix::Bt709).is_none());
         assert_eq!(code(0, 65, 10), 0);
         assert_eq!(code(64, 65, 10), 1023);
         assert_eq!(code(64, 65, 8), 255);
@@ -839,9 +859,16 @@ mod tests {
     /// M6.1095: films of other colours that are converted at the same time, on the same few threads, all get their tables.
     /// (A thread that made one held the lock over them, and while it waited for a part of its work it took up another film's
     /// picture, which waited for that lock.)
+    /// M6.1227: as more tables are wanted than are kept, each picture makes its table again, which on a busy machine took
+    /// a minute or more for 100 pictures a film: the films only fail when their pictures stop getting tables, not when they
+    /// are slow. (With the lock held over the making, they stopped at the first or second picture.)
     #[test]
     fn tables_are_made_at_the_same_time() {
         const FILMS: usize = 2;
+        // (Each of the wanted tables twice.)
+        const PICTURES: usize = 24;
+        // (A table took up to about 2 s with six runs of these tests at the same time, 0.1 s alone.)
+        const STALLED: std::time::Duration = std::time::Duration::from_secs(120);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2);
         let pool = Arc::new(pool.build().unwrap());
         // (More than are kept.)
@@ -850,26 +877,32 @@ mod tests {
             .flat_map(|color| [8, 10].map(|bits| (color, bits)))
             .collect();
         assert!(wanted.len() > 4);
-        let (done, ended) = std::sync::mpsc::channel();
+        let (got, getting) = std::sync::mpsc::channel();
         for film in 0..FILMS {
-            let (pool, wanted, done) = (Arc::clone(&pool), wanted.clone(), done.clone());
+            let (pool, wanted, got) = (Arc::clone(&pool), wanted.clone(), got.clone());
             let _ = std::thread::spawn(move || {
                 let target = [Matrix::Bt601, Matrix::Bt709][film];
-                for picture in 0..100 {
+                for picture in 0..PICTURES {
                     let (color, bits) = wanted[picture % wanted.len()];
                     assert!(
                         pool.install(|| table(color, bits, Some(target), None))
                             .is_some()
                     );
+                    let _ = got.send(());
                     let pause = (film * 5 + picture * 7) % 11;
                     std::thread::sleep(std::time::Duration::from_micros(pause as u64 * 300));
                 }
-                let _ = done.send(());
             });
         }
-        for film in 0..FILMS {
-            let limit = std::time::Duration::from_secs(60);
-            assert_eq!(ended.recv_timeout(limit), Ok(()), "{film} of {FILMS}");
+        drop(got);
+        for picture in 0..FILMS * PICTURES {
+            let next = getting.recv_timeout(STALLED);
+            assert_eq!(
+                next,
+                Ok(()),
+                "{picture} of {} pictures had their tables",
+                FILMS * PICTURES
+            );
         }
     }
 }

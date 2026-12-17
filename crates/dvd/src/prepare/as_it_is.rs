@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
-use craft_media::ReadSeekSource;
 use craft_media::mpegts::{Codec, Kind};
 use craft_media::{isobmff, matroska};
 use disccraft_project::ClipTrim;
@@ -214,7 +213,7 @@ fn of_mpeg2_stream(path: &Path) -> Option<Pictures> {
 
 /// An MP4 or QuickTime file's index, and which of its tracks is the video.
 fn mp4_video(path: &Path) -> Option<(isobmff::Mp4File, usize)> {
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let track = file.track_of_kind(isobmff::TrackKind::Video)?;
     Some((file, track))
@@ -242,7 +241,7 @@ fn matroska_video(path: &Path) -> Option<(matroska::MkvFile, usize)> {
         verify_crc: false,
         index_limit: None,
     };
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let file = matroska::open_with(source, &options).ok()?;
     let track = file.track_of_kind(matroska::TrackKind::Video)?;
     Some((file, track))

@@ -25,6 +25,9 @@ filmcraft-color.workspace = true
 miniz_oxide.workspace = true
 # Reads a large PNG a row at a time (M6.1045).
 png.workspace = true
+# Reads a large GIF a row at a time, a large WebP in its own pixels (M6.1234).
+gif.workspace = true
+image-webp.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 

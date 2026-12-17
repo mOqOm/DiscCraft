@@ -42,8 +42,12 @@ pub(crate) enum Selection {
 /// left with a click (a tester, 2026-12-02: names and button texts were lost unless Enter was pressed).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PendingText {
-    /// An item's name (the Name row).
-    Name { item: Selection, text: String },
+    /// An item's name (the Name row), with the other rows of its combined sheet that take it too (M6.1270).
+    Name {
+        item: Selection,
+        text: String,
+        together: Vec<Selection>,
+    },
     /// A button's text.
     ButtonText {
         menu: MenuId,
@@ -326,6 +330,17 @@ pub struct DiscCraftApp {
     pub(crate) renaming_folder: Option<(u64, String)>,
     /// 新規 ▸ で作る項目を入れるフォルダー（フォルダーの行の右クリックから作っているあいだだけ）。
     pub(crate) new_item_folder: Option<u64>,
+    /// M6.1269: the rows of the Project panel chosen together with Ctrl or Shift, as in Encore (the chosen item among
+    /// them); empty while one row or none is chosen.
+    pub(crate) project_picks: Vec<Selection>,
+    /// M6.1269: the row a Shift+click in the Project panel chooses from (the one clicked last without Shift).
+    pub(crate) project_anchor: Option<Selection>,
+    /// M6.1270: the rows of one kind chosen together whose combined sheet is being drawn (or whose link dialog or pick
+    /// whip is being applied): a command that sets something of the shown item is made for each of them too
+    /// ([`crate::combined`]).
+    pub(crate) combined: Option<crate::combined::Combined>,
+    /// M6.1270: the combined sheet's rows a pick whip dragged from it links (until the drag ends).
+    pub(crate) whip_combined: Option<crate::combined::Combined>,
     /// フローチャートのノードにサムネールを出す（Encore の「すべてのサムネールを表示」）。
     pub(crate) flow_thumbnails: bool,
     /// フローチャートでボタンを隠しているメニュー（ノードの右クリックの「ボタンを表示」を外したもの）。
@@ -356,10 +371,10 @@ pub struct DiscCraftApp {
     /// The first frame of each motion menu's video (asset, for a 16:9 menu: M6.406).
     pub(crate) first_frames:
         std::collections::HashMap<(u64, bool), Option<(std::sync::Arc<Vec<u8>>, usize, usize)>>,
-    /// Frames of videos at a time (asset, ticks, for a video thumbnail: whether the first bright frame from there),
-    /// for a pop-up menu's background and the video thumbnails in the editor.
+    /// Frames of videos at a time (asset, ticks, for a video thumbnail: what it asks for), for a pop-up menu's
+    /// background and the video thumbnails in the editor.
     pub(crate) timed_frames: std::collections::HashMap<
-        (u64, i64, Option<bool>),
+        (u64, i64, Option<crate::menu_editor::ThumbnailAsk>),
         Option<(std::sync::Arc<Vec<u8>>, usize, usize)>,
     >,
     /// モニターに出す字幕トラック（タイムラインごと）。Encore の字幕トラックの見出しの切り替えと同じく 0 本か 1 本で、
@@ -431,6 +446,12 @@ pub struct DiscCraftApp {
     pub(crate) slide_asset: Option<AssetId>,
     /// スライドショービューアで選んだスライド（スライドショーの id, 番号）。プロパティはスライドのシートになる。
     pub(crate) slide_focus: Option<(u64, usize)>,
+    /// M6.1276: the other slides chosen with `slide_focus` in its show (Ctrl / Shift+click in the slideshow viewer, as in
+    /// Encore): [`Self::chosen_slides`].
+    pub(crate) slide_picks: Vec<usize>,
+    /// M6.1280: a slide's transition and Pan & Zoom taken by Copy Attributes in the slideshow viewer, for Paste
+    /// Attributes (as Encore's, also into another slideshow).
+    pub(crate) slide_attributes: Option<disccraft_project::SlideAttributes>,
     /// 再生リストのシートで選んだ項目（再生リストの id, 番号）。
     pub(crate) playlist_item_pick: Option<(u64, usize)>,
     pub(crate) canvas_drag: Option<CanvasDrag>,
@@ -475,6 +496,8 @@ pub struct DiscCraftApp {
     pub(crate) chapter_focus: Option<(TimelineId, usize)>,
     /// タイムラインビューアで選んだ字幕（タイムライン、字幕トラック、字幕の番号）。プロパティはそのシートになる。
     pub(crate) cue_focus: Option<(TimelineId, usize, usize)>,
+    /// M6.1230: the subtitle clip Edit ▸ Copy or Cut kept, for Paste.
+    pub(crate) cue_clipboard: Option<crate::subtitle_clips::CueClip>,
     /// チャプターのシートの入力欄が表しているチャプター（タイムラインの id, 番号）。
     pub(crate) chapter_key: Option<(u64, usize)>,
     /// チャプターのシートの名前の入力欄。
@@ -520,6 +543,8 @@ pub struct DiscCraftApp {
     pub(crate) wait_refresh: bool,
     /// A refresh job starts once this is no longer set: nothing (a test holds it, to see that the window goes on).
     pub(crate) refresh_hold: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// M6.1290: whether each slideshow is rendered, for the line over its slides' tiles (worked out off this thread).
+    pub(crate) render_lines: crate::render_lines::RenderLines,
     /// M6.694: the window's pass waits for the layered documents (PSDs) it draws, and a command reads its file when
     /// asked, as before (the headless test window); otherwise a document not read yet is read on a thread of its
     /// own and drawn when it is ([`disccraft_photo::NoWait`], [`Self::after_reading`]).
@@ -751,6 +776,10 @@ impl DiscCraftApp {
             collapsed_folders: Vec::new(),
             renaming_folder: None,
             new_item_folder: None,
+            project_picks: Vec::new(),
+            project_anchor: None,
+            combined: None,
+            whip_combined: None,
             flow_hidden_buttons: Vec::new(),
             flow_zoom: 1.0,
             flow_frames: std::collections::BTreeMap::new(),
@@ -792,6 +821,8 @@ impl DiscCraftApp {
             rename_value: String::new(),
             slide_asset: None,
             slide_focus: None,
+            slide_picks: Vec::new(),
+            slide_attributes: None,
             playlist_item_pick: None,
             canvas_drag: None,
             drag_rects: Vec::new(),
@@ -823,6 +854,7 @@ impl DiscCraftApp {
             logged_status: String::new(),
             chapter_focus: None,
             cue_focus: None,
+            cue_clipboard: None,
             chapter_key: None,
             chapter_name_value: String::new(),
             chapter_in_value: String::new(),
@@ -862,6 +894,7 @@ impl DiscCraftApp {
             // Unit tests drive the window pass by pass and look at what it shows: they wait (M6.671).
             wait_refresh: cfg!(test),
             refresh_hold: None,
+            render_lines: crate::render_lines::RenderLines::default(),
             // The same for the documents a pass draws and the commands read (M6.694).
             wait_reads: cfg!(test),
             pending_reads: Vec::new(),
@@ -981,6 +1014,7 @@ impl DiscCraftApp {
             self.start_refresh(ui.ctx(), transcode_due);
         }
         self.finish_refresh(false);
+        self.poll_render_lines(ui.ctx());
 
         // The window's ground under the menu bar, in the look on screen (M6.480).
         ui.painter()
@@ -1056,6 +1090,10 @@ impl DiscCraftApp {
         crate::accessible::mark_focus(ui.ctx());
         // M6.518: the pick whip's tether goes over every panel and window, so it is drawn last.
         let _ = crate::pickwhip::draw_tether(ui.ctx());
+        // M6.1270: a combined sheet's pick whip that was let go of anywhere links nothing more.
+        if !crate::pickwhip::any_dragged(ui.ctx()) {
+            self.whip_combined = None;
+        }
         // M9.82: the control channel's input this pass carried has run; its replies, and the screenshots', go out.
         self.finish_control(ui.ctx());
         self.session.end_undo_group();
@@ -1095,17 +1133,11 @@ impl DiscCraftApp {
         self.new_project();
         self.set_disc_kind(form.kind);
         self.set_disc_standard(form.standard);
-        // A Blu-ray starts in the format picked in the dialog (HD unless SD was chosen, M6.357).
+        // A Blu-ray starts in the format picked in the dialog (HD unless SD was chosen, M6.357), its codec as Encore's
+        // New Project dialog's: the default 1080i in H.264 (M10.43 PAL's 25, M6.1247 NTSC's 29.97). `disc.setKind`
+        // gave it that already (M6.1247); another format picked has the automatic codec.
         if form.kind == DiscKind::BluRay {
-            let _ = self.run_command(
-                "disc.setBlurayVideo",
-                json!({ "video": form.bd_video.id() }),
-            );
-            // As Encore's New Project dialog (M10.43: a PAL disc's 1080i 25 in H.264).
-            let codec = form.bd_codec();
-            if !codec.is_auto() {
-                let _ = self.run_command("disc.setBlurayCodec", json!({ "codec": codec.id() }));
-            }
+            self.follow_blu_ray_form(form, true);
         }
         if form.wide {
             let _ = self.run_command("disc.setAspect", json!({ "aspect": "16:9" }));
@@ -1122,11 +1154,10 @@ impl DiscCraftApp {
         if form.kind != settings.kind {
             self.set_disc_kind(form.kind);
         }
-        if form.kind == DiscKind::BluRay && form.bd_video != settings.bd_video {
-            let _ = self.run_command(
-                "disc.setBlurayVideo",
-                json!({ "video": form.bd_video.id() }),
-            );
+        // M6.1247: a DVD made a Blu-ray has Encore's format from `disc.setKind`; the one the dialog shows goes on
+        // over it, and an untouched DVD's codec is a new project's.
+        if form.kind == DiscKind::BluRay {
+            self.follow_blu_ray_form(form, form.bd_codec.is_none());
         }
         if form.wide != settings.widescreen {
             let aspect = if form.wide { "16:9" } else { "4:3" };
@@ -1134,6 +1165,21 @@ impl DiscCraftApp {
         }
         if form.capacity != self.session.project.settings.capacity {
             self.set_capacity(form.capacity);
+        }
+    }
+
+    /// M6.1247: the project's Blu-ray format (and with `codec`, its codec) made the dialog's, with the commands that
+    /// change them, after `disc.setKind` may have given a DVD Encore's.
+    fn follow_blu_ray_form(&mut self, form: &crate::new_project::NewProjectForm, codec: bool) {
+        if form.bd_video != self.session.project.settings.bd_video {
+            let _ = self.run_command(
+                "disc.setBlurayVideo",
+                json!({ "video": form.bd_video.id() }),
+            );
+        }
+        let wanted = form.bd_codec();
+        if codec && wanted != self.session.project.settings.bd_codec {
+            let _ = self.run_command("disc.setBlurayCodec", json!({ "codec": wanted.id() }));
         }
     }
 
@@ -1504,6 +1550,7 @@ impl DiscCraftApp {
         self.bluray_subtitles = None;
         self.selection = Selection::None;
         self.project_clipboard = Selection::None;
+        self.cue_clipboard = None;
         // (Copied buttons say which project they are from, `button_edit::Clip`.)
         self.link_clipboard = None;
         self.graphic_clipboard = None;
@@ -1560,6 +1607,7 @@ impl DiscCraftApp {
         self.chapter_key = None;
         self.slide_asset = None;
         self.slide_focus = None;
+        self.slide_picks.clear();
         self.playlist_item_pick = None;
         self.canvas_drag = None;
         self.drag_rects.clear();
@@ -1577,6 +1625,7 @@ impl DiscCraftApp {
         self.check_dirty = true;
         self.transcode.clear();
         self.transcode_dirty = true;
+        self.render_lines = crate::render_lines::RenderLines::default();
     }
 
     /// M6.969: what the project that was open had begun does not end in the one that takes its place: files open in
@@ -1639,6 +1688,8 @@ impl DiscCraftApp {
         self.collapsed_folders.clear();
         self.renaming_folder = None;
         self.new_item_folder = None;
+        self.project_picks.clear();
+        self.project_anchor = None;
         self.flow_hidden_buttons.clear();
     }
 
@@ -1678,6 +1729,10 @@ impl DiscCraftApp {
     }
 
     fn validate_selection(&mut self) {
+        // M6.1269: of the rows chosen together, those still there.
+        let project = &self.session.project;
+        self.project_picks
+            .retain(|pick| selection_there(project, *pick));
         match self.selection {
             Selection::Asset(id) => {
                 if !self.session.project.assets.contains_key(&id) {
@@ -1794,12 +1849,15 @@ impl DiscCraftApp {
     /// [`Self::select`]. `show`: bring the item's viewer forward (the flowchart's click does not, as Encore's: its
     /// double-click opens the item).
     pub(crate) fn select_showing(&mut self, selection: Selection, show: bool) {
+        // M6.1269: one item chosen (the Project panel chooses several after this).
+        self.project_picks.clear();
         // フローチャートでクリックした場所は、選び直したら忘れる（フローチャートのクリックは選んだ後で覚え直す）。
         self.flow_clicked = None;
         // 項目を選び直したら（同じタイムラインやメニューでも）プロパティはその項目のシートに戻す。
         self.chapter_focus = None;
         self.cue_focus = None;
         self.slide_focus = None;
+        self.slide_picks.clear();
         self.selected_buttons.clear();
         self.selected_text = None;
         self.selected_graphic = None;
@@ -1842,8 +1900,29 @@ impl DiscCraftApp {
         self.run_command_for(id, params).ok()
     }
 
-    /// [`Self::run_command`], with the error's text (M9.74: the control channel passes it on).
+    /// [`Self::run_command`], with the error's text (M9.74: the control channel passes it on). M6.1270: in a combined
+    /// sheet a command that sets something of the shown item is made for every other chosen item too, in the same
+    /// pass (one undo step); an error of those is the status.
     pub(crate) fn run_command_for(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let copies = self
+            .combined
+            .as_ref()
+            .map(|combined| combined.spread(id, &params))
+            .unwrap_or_default();
+        let value = self.run_one_command(id, params)?;
+        let status = self.status.clone();
+        let mut failed = false;
+        for copy in copies {
+            failed |= self.run_one_command(id, copy).is_err();
+        }
+        if !failed {
+            self.status = status;
+        }
+        Ok(value)
+    }
+
+    /// Runs one command for [`Self::run_command_for`].
+    fn run_one_command(&mut self, id: &str, params: Value) -> Result<Value, String> {
         // M6.694: a command reads the documents it needs, waiting for them, inside the window's pass too (a file it
         // reads for the first time is read beforehand on a thread of its own: `after_reading`).
         let _wait = disccraft_photo::NoWait::begin(false);
@@ -1961,10 +2040,15 @@ impl DiscCraftApp {
         if self.refresh_job.is_some() {
             return;
         }
+        let transcode = transcode_due.then(|| self.transcode_params());
+        // M6.1290: what has the transcode status asked for again can change whether the slideshows are rendered too.
+        if let Some(params) = &transcode {
+            self.render_lines.ask_again(params.clone());
+        }
         let want = crate::refresh::Want {
             usage: self.usage_dirty,
             check: self.check_dirty,
-            transcode: transcode_due.then(|| self.transcode_params()),
+            transcode,
             hold: self.refresh_hold.clone(),
         };
         if !want.any() {
@@ -2320,9 +2404,10 @@ impl DiscCraftApp {
         }
     }
 
-    /// 新規 ▸ で作った項目を、フォルダーの行から作ったならそのフォルダーへ入れる。
+    /// 新規 ▸ で作った項目を、フォルダーの行から作ったならそのフォルダーへ入れる。M6.1269: そうでなければ、Encore と
+    /// 同じくプロジェクトパネルで選んでいるフォルダーの中か、選んでいる項目の隣へ（読み込んだアセットも）。
     pub(crate) fn place_new_item(&mut self, id: u64) {
-        if let Some(folder) = self.new_item_folder {
+        if let Some(folder) = self.new_item_folder.or_else(|| self.new_folder_place()) {
             let _ = self.run_command(
                 "project.moveToFolder",
                 json!({ "id": id, "folder": folder }),
@@ -2428,7 +2513,11 @@ impl DiscCraftApp {
             return;
         };
         match &pending {
-            PendingText::Name { item, text } => {
+            PendingText::Name {
+                item,
+                text,
+                together,
+            } => {
                 if self.selection == *item {
                     self.pending_text = Some(pending);
                     return;
@@ -2439,6 +2528,13 @@ impl DiscCraftApp {
                 {
                     let (command, params) = rename_command(kind, id, text);
                     let _ = self.run_command(command, params);
+                    // M6.1270: a name typed in a combined sheet goes to every row chosen with it.
+                    for other in together {
+                        if let Some((kind, id)) = selection_key_of(*other) {
+                            let (command, params) = rename_command(kind, id, text);
+                            let _ = self.run_command(command, params);
+                        }
+                    }
                 }
             }
             PendingText::ButtonText { menu, button, text } => {
@@ -2477,11 +2573,30 @@ impl DiscCraftApp {
     /// 選択中の項目の `project.rename` 用の種別と ID。
     /// 項目を丸ごと削除する（`project.remove`）。リンクは未設定に戻り、取り消しで元に戻せる。
     pub(crate) fn remove_object(&mut self, selection: Selection) {
-        // M6.1197: a folder goes, and what is in it goes up to the folder it was in (`project.removeFolder`, undone in
-        // one step).
+        // M6.1197 / M6.1269: a folder goes with what is in it, as Encore clears one (`project.removeFolder`, undone in
+        // one step); not while something outside it uses an asset in it (Encore refuses it all then).
         if let Selection::Folder(folder) = selection {
+            let project = &self.session.project;
+            if let Some((asset, user)) = project.folder_user(folder) {
+                let name = |id: u64| project.folders.get(&id).map(|item| item.name.clone());
+                let asset = project
+                    .assets
+                    .get(&asset)
+                    .map(|item| item.name.clone())
+                    .unwrap_or_default();
+                self.status = tlf!(
+                    "Cannot delete {folder}: {user} uses {asset}, which is in it.",
+                    folder = name(folder).unwrap_or_default(),
+                    user = user,
+                    asset = asset
+                );
+                return;
+            }
             if self
-                .run_command("project.removeFolder", json!({ "folder": folder }))
+                .run_command(
+                    "project.removeFolder",
+                    json!({ "folder": folder, "withContents": true }),
+                )
                 .is_some()
             {
                 if self.selection == selection {
@@ -2507,6 +2622,87 @@ impl DiscCraftApp {
                 self.select(Selection::None);
             }
             self.status = tl!("Deleted").to_string();
+        }
+    }
+
+    /// M6.1269: Delete of `selection` and, when it is among them, of every row chosen with it in the Project panel (Ctrl
+    /// or Shift, as in Encore): one step of Edit ▸ Undo, as all a pass does. An asset in use stays, and the status bar
+    /// says who uses it.
+    pub(crate) fn remove_chosen(&mut self, selection: Selection) {
+        let chosen = self.project_chosen();
+        // (A menu's row is its first page's.)
+        let row = match selection {
+            Selection::Menu(menu) => Selection::Menu(self.session.project.menu_root(menu)),
+            other => other,
+        };
+        if chosen.len() < 2 || !chosen.contains(&row) {
+            self.remove_object(selection);
+            return;
+        }
+        let mut refused = None;
+        for pick in chosen {
+            // (Gone with a folder chosen with it.)
+            if !selection_there(&self.session.project, pick) {
+                continue;
+            }
+            self.remove_object(pick);
+            if let Selection::Asset(asset) = pick
+                && self.session.project.assets.contains_key(&asset)
+            {
+                let _ = refused.get_or_insert_with(|| self.status.clone());
+            }
+        }
+        if let Some(words) = refused {
+            self.status = words;
+        }
+    }
+
+    /// M6.1269: moves the Project panel's item or folder `id` into `folder` (to the root with `None`) and, when it is
+    /// among them, every row chosen with it. A folder does not go into itself or one inside it, and what is in a folder
+    /// that moves goes along in it.
+    pub(crate) fn move_chosen_to(&mut self, id: u64, folder: Option<u64>) {
+        let chosen: Vec<u64> = self
+            .project_chosen()
+            .into_iter()
+            .filter_map(crate::project_panel::selection_item_id)
+            .collect();
+        let moving = if chosen.len() > 1 && chosen.contains(&id) {
+            chosen
+        } else {
+            vec![id]
+        };
+        let project = &self.session.project;
+        let folders: Vec<u64> = moving
+            .iter()
+            .copied()
+            .filter(|item| project.folders.contains_key(item))
+            .collect();
+        let ids: Vec<u64> = moving
+            .iter()
+            .copied()
+            .filter(|item| {
+                // Into itself, or into a folder inside it.
+                let into_itself =
+                    folder.is_some_and(|target| project.folder_is_inside(target, *item));
+                // Inside another folder that moves.
+                let parent = project
+                    .folders
+                    .get(item)
+                    .and_then(|moved| moved.parent)
+                    .or_else(|| project.folder_of(*item));
+                let carried = parent.is_some_and(|parent| {
+                    folders
+                        .iter()
+                        .any(|other| *other != *item && project.folder_is_inside(parent, *other))
+                });
+                !into_itself && !carried
+            })
+            .collect();
+        for item in ids {
+            let _ = self.run_command(
+                "project.moveToFolder",
+                json!({ "id": item, "folder": folder }),
+            );
         }
     }
 
@@ -2746,6 +2942,20 @@ impl DiscCraftApp {
         );
     }
 
+    /// A menu made from a PSD without its motion video: the PSD's layers but its bottom one, black in its place, as
+    /// Encore leaves it (M6.1278).
+    pub(crate) fn set_background_without_video(&mut self, menu_id: MenuId, document: AssetId) {
+        let (Some(menu), Some(asset)) =
+            (self.menu_id_value(&menu_id), self.asset_id_value(&document))
+        else {
+            return;
+        };
+        self.run_command(
+            "menu.setBackground",
+            crate::gui_params::background_without_video(menu, asset),
+        );
+    }
+
     pub(crate) fn set_first_play(&mut self, link: &Link) {
         self.run_link_command("nav.setFirstPlay", json!({}), link);
     }
@@ -2843,6 +3053,20 @@ impl DiscCraftApp {
             let place = crate::menu_editor::link_label(&self.session.project, link);
             self.session.note_last_step(place);
         }
+    }
+}
+
+/// M6.1269: whether what `selection` names is still in `project` (a row of the Project panel).
+fn selection_there(project: &disccraft_project::Project, selection: Selection) -> bool {
+    match selection {
+        Selection::Asset(id) => project.assets.contains_key(&id),
+        Selection::Timeline(id) => project.timeline(id).is_some(),
+        Selection::Menu(id) => project.menu(id).is_some(),
+        Selection::Slideshow(id) => project.slideshows.contains_key(&id),
+        Selection::Playlist(id) => project.playlists.contains_key(&id),
+        Selection::ChapterPlaylist(id) => project.chapter_playlists.contains_key(&id),
+        Selection::Folder(id) => project.folders.contains_key(&id),
+        Selection::None => false,
     }
 }
 
@@ -3167,6 +3391,7 @@ mod pending_text_tests {
         app.pending_text = Some(PendingText::Name {
             item: Selection::Menu(menu),
             text: "Main".to_owned(),
+            together: Vec::new(),
         });
         app.commit_pending_text();
         assert_eq!(
@@ -3182,6 +3407,105 @@ mod pending_text_tests {
         app.undo();
         assert_eq!(app.session.project.menu(menu).unwrap().name, "Menu");
         assert_eq!(label(&app), "Play");
+    }
+}
+
+#[cfg(test)]
+mod blu_ray_format_tests {
+    use crate::new_project::NewProjectForm;
+    use disccraft_project::{BdCodec, BdVideo, Capacity, DiscKind, VideoStandard};
+
+    fn format(window: &crate::ui_test::Window) -> (DiscKind, BdVideo, BdCodec) {
+        let settings = &window.app.session.project.settings;
+        (settings.kind, settings.bd_video, settings.bd_codec)
+    }
+
+    /// M6.1247: a new Blu-ray from the New Project dialog is Encore's 1080i in H.264 for either TV standard; another
+    /// format picked there has the automatic codec, as before (SD stays MPEG-2).
+    #[test]
+    fn a_new_blu_ray_is_the_dialogs() {
+        let mut window = crate::ui_test::Window::new();
+        let blu_ray = NewProjectForm {
+            kind: DiscKind::BluRay,
+            ..NewProjectForm::default()
+        };
+        window.app.apply_new_project(&blu_ray);
+        assert_eq!(
+            format(&window),
+            (DiscKind::BluRay, BdVideo::Hd1080i59, BdCodec::H264)
+        );
+        let mut pal = blu_ray.clone();
+        pal.standard = VideoStandard::Pal;
+        pal.follow_standard(VideoStandard::Ntsc);
+        window.app.apply_new_project(&pal);
+        assert_eq!(
+            format(&window),
+            (DiscKind::BluRay, BdVideo::Hd1080i50, BdCodec::H264)
+        );
+        for picked in [BdVideo::Sd, BdVideo::Hd1080p23] {
+            let mut form = blu_ray.clone();
+            form.bd_video = picked;
+            window.app.apply_new_project(&form);
+            assert_eq!(format(&window), (DiscKind::BluRay, picked, BdCodec::Auto));
+        }
+        window.app.apply_new_project(&NewProjectForm::default());
+        assert_eq!(format(&window), (DiscKind::Dvd, BdVideo::Sd, BdCodec::Auto));
+    }
+
+    /// M6.1247: Project Settings makes a DVD a Blu-ray in Encore's format of its TV standard (the dialog shows it
+    /// before OK), and one Edit ▸ Undo gives the DVD back; a format picked there goes on, SD with the automatic codec;
+    /// a Blu-ray made a DVD and a Blu-ray again keeps its own.
+    #[test]
+    fn project_settings_make_a_dvd_encores_blu_ray() {
+        let mut window = crate::ui_test::Window::new();
+        for (standard, video) in [
+            (VideoStandard::Ntsc, BdVideo::Hd1080i59),
+            (VideoStandard::Pal, BdVideo::Hd1080i50),
+        ] {
+            window.app.apply_new_project(&NewProjectForm {
+                standard,
+                ..NewProjectForm::default()
+            });
+            let dvd = window.app.session.project.settings.clone();
+            let mut form = NewProjectForm::for_project(None, &dvd);
+            assert_eq!((form.bd_video, form.bd_codec()), (video, BdCodec::H264));
+            form.kind = DiscKind::BluRay;
+            form.fit_capacity();
+            window.app.session.begin_undo_group();
+            window.app.apply_project_settings(&form);
+            window.app.session.end_undo_group();
+            assert_eq!(format(&window), (DiscKind::BluRay, video, BdCodec::H264));
+            assert_eq!(window.app.session.project.settings.capacity, Capacity::Bd25);
+            window.app.undo();
+            assert_eq!(window.app.session.project.settings, dvd);
+
+            // SD picked in the dialog.
+            form.bd_video = BdVideo::Sd;
+            window.app.apply_project_settings(&form);
+            assert_eq!(
+                format(&window),
+                (DiscKind::BluRay, BdVideo::Sd, BdCodec::Auto)
+            );
+
+            // A Blu-ray's own format comes back after a DVD.
+            let _ = window.run(
+                "disc.setBlurayVideo",
+                serde_json::json!({ "video": "1080p23.976" }),
+            );
+            let mut back = NewProjectForm::for_project(None, &window.app.session.project.settings);
+            back.kind = DiscKind::Dvd;
+            back.fit_capacity();
+            window.app.apply_project_settings(&back);
+            let mut again = NewProjectForm::for_project(None, &window.app.session.project.settings);
+            assert_eq!(again.bd_video, BdVideo::Hd1080p23);
+            again.kind = DiscKind::BluRay;
+            again.fit_capacity();
+            window.app.apply_project_settings(&again);
+            assert_eq!(
+                format(&window),
+                (DiscKind::BluRay, BdVideo::Hd1080p23, BdCodec::Auto)
+            );
+        }
     }
 }
 

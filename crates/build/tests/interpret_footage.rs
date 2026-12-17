@@ -107,9 +107,10 @@ fn a_chosen_pixel_aspect_ratio_is_how_the_build_sees_the_pictures() {
         TranscodeStatus::Transcoded
     );
     assert!(!disccraft_transcode::probe_video(&video).unwrap().wide);
-    // M6.320: a still the size of a DVD frame (720 x 480) has SD pixels, as Encore takes it (its Interpret Footage
-    // says "SD NTSC (0.9091)"): as a slide it fills the 4:3 frame. Taken as square pixels (1.5:1 shown) it is
-    // letterboxed, and the slideshow is made anew.
+    // M6.1282: a still the size of a DVD frame (720 x 480) whose file says nothing of its pixels has square ones, as
+    // Encore takes it (M6.320 gave it SD pixels, after Encore's Interpret Footage, which says "SD NTSC (0.9091)" but
+    // shows it 3:2): as a slide it is letterboxed. Taken as SD pixels it fills the 4:3 frame, and the slideshow is made
+    // anew.
     let still = dir.join("white.png");
     let made = Command::new(&ffmpeg)
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -121,7 +122,7 @@ fn a_chosen_pixel_aspect_ratio_is_how_the_build_sees_the_pictures() {
     let picture = project.add_asset(&still).unwrap();
     assert_eq!(
         disccraft_transcode::still_pixel_aspect(&still).unwrap(),
-        (8, 9)
+        (1, 1)
     );
     let show = project.add_slideshow(Some("Show".to_string())).unwrap();
     project
@@ -143,16 +144,16 @@ fn a_chosen_pixel_aspect_ratio_is_how_the_build_sees_the_pictures() {
         assert_eq!(report.titles, 2);
         out.join("VIDEO_TS/VTS_02_1.VOB")
     };
-    let slide = rows(&ffmpeg, &show_to(&project, "show-sd"));
-    assert!(slide.iter().all(|row| *row > 200), "{slide:?}");
-    // 1.5:1 in a 4:3 frame: 427 of the 480 rows, about 27 black ones above and below.
-    project
-        .set_asset_pixel_aspect(picture, Some((1, 1)))
-        .unwrap();
+    // 3:2 in a 4:3 frame whose picture is the middle 704 pixels: 436 of the 480 rows, 22 black ones above and below.
     let slide = rows(&ffmpeg, &show_to(&project, "show-square"));
     let (top, middle, bottom) = (&slide[..20], &slide[40..440], &slide[460..]);
     assert!(top.iter().chain(bottom).all(|row| *row < 40), "{slide:?}");
     assert!(middle.iter().all(|row| *row > 200), "{slide:?}");
+    project
+        .set_asset_pixel_aspect(picture, Some((8, 9)))
+        .unwrap();
+    let slide = rows(&ffmpeg, &show_to(&project, "show-sd"));
+    assert!(slide.iter().all(|row| *row > 200), "{slide:?}");
     project.set_asset_pixel_aspect(picture, None).unwrap();
 
     // A ratio that is no pixel's is refused.

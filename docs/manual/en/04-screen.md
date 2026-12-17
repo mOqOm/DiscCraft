@@ -66,7 +66,9 @@ By default, panels are arranged as follows.
 - **Project**: A list of all items (assets, timelines, menus, slideshows, playlists, chapter playlists, folders).
   Columns can be sorted, shown/hidden, and resized. **Move to Folder** moves an item into a folder or to the **Project root** (no folder).
   A click chooses a folder; a double-click, Enter or a click on its triangle opens or closes it, and **Edit ▸ Rename**
-  renames the chosen one. A new folder goes beside the chosen item or inside the chosen folder ([26.1](26-screen-reference.md#261-project-panel)).
+  renames the chosen one. A new folder goes beside the chosen item or inside the chosen folder, and so does a new menu,
+  timeline or imported asset. Ctrl+click and Shift+click choose several rows; a drag moves them into a folder, onto an
+  item's row into that item's folder, or onto the empty part of the panel to the top ([26.1](26-screen-reference.md#261-project-panel)).
   Right-click options include Open / Rename… / Set as First Play /
   Replace Asset… / Show in Explorer / Delete, etc.
 - **Menus**: A list of menus and a list of buttons for the selected menu. Right-clicking a menu offers Set as First Play

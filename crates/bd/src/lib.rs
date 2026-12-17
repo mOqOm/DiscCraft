@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use disccraft_bdmv::{index, mobj, mpls};
 use disccraft_dvd::{TitleSource, TitleStreams, load_title_streams, load_title_streams_for_hd};
 use disccraft_project::{
-    DiscKind, Link, Menu, MenuLoops, PlaylistItem, Project, TimelineId, VideoStandard,
+    DiscKind, Link, LinkStreams, Menu, MenuLoops, PlaylistItem, Project, TimelineId, VideoStandard,
 };
 
 use clip::BuiltClip;
@@ -232,6 +232,28 @@ pub fn render_slideshows(
     Ok(count)
 }
 
+/// M6.1290: whether each slideshow of `project` is rendered into `cache_dir` for the project as it is now, as
+/// [`render_slideshows`] (or a build) leaves it there: an SD MPEG-2 disc's as a DVD's
+/// ([`disccraft_dvd::rendered_slideshows`]); an HD (or SD H.264) disc's pictures as encoded at the rates the whole project
+/// gives its titles, and their sound. None is when those rates cannot be worked out.
+#[must_use]
+pub fn rendered_slideshows(project: &Project, cache_dir: &Path) -> BTreeMap<u64, bool> {
+    if !project.settings.bd_encodes_titles() {
+        return disccraft_dvd::rendered_slideshows(project, cache_dir);
+    }
+    let budget = disccraft_dvd::hd_budget(project);
+    project
+        .slideshows
+        .keys()
+        .map(|id| {
+            let rendered = budget.as_ref().is_ok_and(|budget| {
+                hd::slideshow_rendered(project, *id, cache_dir, budget.as_ref())
+            });
+            (*id, rendered)
+        })
+        .collect()
+}
+
 /// File ▸ Render ▸ Motion Menu: encodes the motion menus (`only`: one of them) into `cache_dir` as the build would
 /// (SD: as a DVD's; HD: at the disc's HD size and its menus' rate, M6.387), so the build takes them as they are and
 /// the project preview plays them. Returns how many.
@@ -327,6 +349,8 @@ fn build(
         .with_parental_clips()
         .map_err(|error| invalid(&error.to_string()))?;
     let project = &expanded;
+    // (M6.1243: what each file's clips make of it is found once, not for each clip.)
+    let _same = disccraft_dvd::ProjectLook::new(project);
     // M6.867: what would stop it once its conversions have run. (Also a source larger than HD with Keep Source Video,
     // M6.763.)
     if let Some(problem) = disccraft_dvd::refusal(project) {
@@ -419,6 +443,12 @@ fn build(
         slideshows: output.slideshow_titles.clone(),
         playlists: output.playlist_titles.clone(),
         chapter_playlists: output.chapter_playlist_titles.clone(),
+        chapter_playlist_entries: project
+            .chapter_playlists
+            .values()
+            .filter(|list| list.order == disccraft_project::PlaybackOrder::Sequential)
+            .filter_map(|list| Some((list.id, u32::try_from(list.chapters.len()).ok()?)))
+            .collect(),
         disc_age: disccraft_project::bd_parental_age(project.settings.parental_level),
     };
     let first_streams = stream_commands(
@@ -429,13 +459,19 @@ fn build(
         &project.settings.first_play,
         project.settings.first_play_override.as_ref(),
     );
+    // M6.1262: the audio and subtitle the disc's override and the Title button select (Encore's Specify Link).
+    let streams_of = |streams: LinkStreams| stream_commands(streams.audio, streams.subtitle);
+    let override_streams = streams_of(project.settings.first_play_override_streams);
+    let title_streams = streams_of(project.settings.title_remote_streams);
     let navigation = nav::build_navigation_with_top(
         (
             &project.settings.first_play,
             &first_streams,
-            first_override.as_ref(),
+            first_override
+                .as_ref()
+                .map(|link| (link, override_streams.as_slice())),
         ),
-        &project.settings.title_remote,
+        (&project.settings.title_remote, &title_streams),
         &output.navs,
         &menu_navs,
         &map,
@@ -1044,6 +1080,7 @@ fn push_title_nav(
                     &timeline.end_action,
                     timeline.override_link.as_ref(),
                 ),
+                end_streams: end_streams(timeline.end_action_streams, timeline.override_streams),
                 parental: title_parental(
                     project,
                     timeline.parental_level,
@@ -1066,6 +1103,7 @@ fn push_title_nav(
                     &slideshow.end_action,
                     slideshow.override_link.as_ref(),
                 ),
+                end_streams: end_streams(slideshow.end_action_streams, slideshow.override_streams),
                 parental: title_parental(project, slideshow.parental_level, &Link::NotSet),
                 versions: Vec::new(),
                 items: Vec::new(),
@@ -1109,9 +1147,19 @@ fn write_project_playlists(project: &Project, output: &mut BuildOutput) -> Resul
             playlist: 0,
             end_action: playlist.end_action.clone(),
             end_override: None,
+            end_streams: end_streams(playlist.end_action_streams, LinkStreams::default()),
             parental: None,
             versions: Vec::new(),
-            items: playlist.items.clone(),
+            // M6.1262: each item with the commands that select its audio and subtitle.
+            items: playlist
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let streams = playlist.item_streams_of(index);
+                    (*item, stream_commands(streams.audio, streams.subtitle))
+                })
+                .collect(),
         });
         output.playlist_titles.insert(playlist.id, title_number);
 
@@ -1175,6 +1223,7 @@ fn write_chapter_playlists(
             playlist: u32::from(number),
             end_action: playlist.end_action.clone(),
             end_override: effective_override(&playlist.end_action, playlist.override_link.as_ref()),
+            end_streams: end_streams(playlist.end_action_streams, playlist.override_streams),
             parental: title_parental(project, playlist.parental_level, &Link::NotSet),
             versions: Vec::new(),
             items: Vec::new(),
@@ -1355,7 +1404,8 @@ fn push_play_item(
 }
 
 /// A project playlist's chapters and length, as its items' titles play them (for the build report): a timeline's or
-/// slideshow's marks and clip, a chapter playlist's entries and their spans. `None` when an item has not been built.
+/// slideshow's marks and clip, a chapter playlist's entries and their spans. M6.1274: from an item's chapter or entry
+/// on. `None` when an item has not been built.
 fn playlist_extent(
     playlist: &disccraft_project::Playlist,
     project: &Project,
@@ -1365,11 +1415,17 @@ fn playlist_extent(
     let mut duration_90k = 0_u64;
 
     for item in &playlist.items {
-        match item {
-            PlaylistItem::Timeline(_) | PlaylistItem::Slideshow(_) => {
-                let title_number = match item {
-                    PlaylistItem::Timeline(id) => output.timeline_titles.get(&id.0).copied(),
-                    _ => output.slideshow_titles.get(&item.id()).copied(),
+        match *item {
+            PlaylistItem::Timeline(_)
+            | PlaylistItem::Slideshow(_)
+            | PlaylistItem::TimelineChapter { .. } => {
+                let (title_number, from) = match *item {
+                    PlaylistItem::Timeline(id) => (output.timeline_titles.get(&id.0).copied(), 0),
+                    PlaylistItem::TimelineChapter { id, chapter } => (
+                        output.timeline_titles.get(&id.0).copied(),
+                        usize::try_from(chapter).unwrap_or(usize::MAX),
+                    ),
+                    _ => (output.slideshow_titles.get(&item.id()).copied(), 0),
                 };
                 let Some(title_number) = title_number else {
                     return Ok(None);
@@ -1377,12 +1433,28 @@ fn playlist_extent(
                 let Some(built) = built_clip(output, title_number)? else {
                     return Ok(None);
                 };
-                chapters = chapters.saturating_add(built.marks.len().max(1));
-                duration_90k = add_item_duration(duration_90k, &built.play_item)?;
+                let mut play_item = built.play_item.clone();
+                if let Some(mark) = built.marks.get(from).filter(|_| from > 0) {
+                    // (Within the clip's span; `clamp` would panic on a span the wrong way round.)
+                    play_item.in_time = (*mark).max(play_item.in_time).min(play_item.out_time);
+                }
+                let marks = built.marks.len().saturating_sub(from);
+                chapters = chapters.saturating_add(marks.max(1));
+                duration_90k = add_item_duration(duration_90k, &play_item)?;
             }
-            PlaylistItem::ChapterPlaylist(id) => {
-                let Some(chapter_playlist) = project.chapter_playlists.get(id) else {
+            PlaylistItem::ChapterPlaylist(id) | PlaylistItem::ChapterPlaylistEntry { id, .. } => {
+                let Some(chapter_playlist) = project.chapter_playlists.get(&id) else {
                     return Ok(None);
+                };
+                // A random or shuffled list plays them all whatever the entry (as a link to it does).
+                let from = match *item {
+                    PlaylistItem::ChapterPlaylistEntry { entry, .. }
+                        if chapter_playlist.order
+                            == disccraft_project::PlaybackOrder::Sequential =>
+                    {
+                        usize::try_from(entry).unwrap_or(usize::MAX)
+                    }
+                    _ => 0,
                 };
                 let Some(master) = output
                     .timeline_titles
@@ -1394,7 +1466,8 @@ fn playlist_extent(
                 let Some(built) = built_clip(output, master)? else {
                     return Ok(None);
                 };
-                for play_item in chapter_span_items(built, &chapter_playlist.chapters)? {
+                let entries = chapter_playlist.chapters.get(from..).unwrap_or_default();
+                for play_item in chapter_span_items(built, entries)? {
                     chapters = chapters.saturating_add(1);
                     duration_90k = add_item_duration(duration_90k, &play_item)?;
                 }
@@ -1463,10 +1536,15 @@ fn build_menu_navs(project: &Project, start: u16) -> Result<Vec<MenuNav>, BdErro
             },
             motion,
             end_override: effective_override(&menu.end_action, menu.override_link.as_ref()),
+            end_streams: end_streams(menu.end_action_streams, menu.override_streams),
             button_overrides: menu
                 .buttons
                 .iter()
-                .map(|button| effective_override(&button.link, button.override_link.as_ref()))
+                .map(|button| {
+                    let link = effective_override(&button.link, button.override_link.as_ref())?;
+                    let streams = button.override_streams;
+                    Some((link, stream_commands(streams.audio, streams.subtitle)))
+                })
                 .collect(),
             button_prefix: menu
                 .buttons
@@ -1525,6 +1603,14 @@ fn effective_override(link: &Link, override_link: Option<&Link>) -> Option<Link>
     override_link
         .filter(|target| link.plays_title() && !target.is_not_set())
         .cloned()
+}
+
+/// The commands that select the audio and subtitle of an end action and of its override (M6.1256).
+fn end_streams(end_action: LinkStreams, end_override: LinkStreams) -> nav::EndStreams {
+    nav::EndStreams {
+        end_action: stream_commands(end_action.audio, end_action.subtitle),
+        end_override: stream_commands(end_override.audio, end_override.subtitle),
+    }
 }
 
 /// The commands that select audio track `audio` (1 to 32) and the subtitle choice (Encore's Set Audio / Set Subtitle,

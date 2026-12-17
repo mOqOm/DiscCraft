@@ -54,6 +54,12 @@ pub(crate) fn background_image(menu: u64, asset: u64) -> Value {
     json!({ "menu": menu, "asset": asset })
 }
 
+/// `menu.setBackground` of a menu made from a PSD without its video: the PSD but its bottom layer, over black
+/// (M6.1278).
+pub(crate) fn background_without_video(menu: u64, asset: u64) -> Value {
+    json!({ "menu": menu, "asset": asset, "withoutBottomLayer": true })
+}
+
 /// `menu.setColors` のパラメータ。
 #[cfg(test)]
 pub(crate) fn menu_colors(menu: u64, text: [u8; 3], highlight: [u8; 3]) -> Value {
@@ -102,7 +108,8 @@ pub(crate) fn remove_slide(slideshow: u64, index: usize) -> Value {
     json!({ "slideshow": slideshow, "slide": index })
 }
 
-/// `playlist.addItem` のパラメータ。
+/// `playlist.addItem` のパラメータ（M6.1274: タイムラインのチャプターは `"chapter"`、チャプター再生リストの項目は
+/// `"entry"` も）。
 pub(crate) fn playlist_entry(playlist: u64, item: disccraft_project::PlaylistItem) -> Value {
     use disccraft_project::PlaylistItem;
     match item {
@@ -110,6 +117,12 @@ pub(crate) fn playlist_entry(playlist: u64, item: disccraft_project::PlaylistIte
         PlaylistItem::Slideshow(id) => json!({ "playlist": playlist, "slideshow": id }),
         PlaylistItem::ChapterPlaylist(id) => {
             json!({ "playlist": playlist, "chapterPlaylist": id })
+        }
+        PlaylistItem::TimelineChapter { id, chapter } => {
+            json!({ "playlist": playlist, "timeline": id.0, "chapter": chapter })
+        }
+        PlaylistItem::ChapterPlaylistEntry { id, entry } => {
+            json!({ "playlist": playlist, "chapterPlaylist": id, "entry": entry })
         }
     }
 }

@@ -188,18 +188,40 @@ mod tests {
         std::sync::Arc::ptr_eq(&one.media(), &other.media())
     }
 
+    /// Opens as many other films as the media cache keeps opened, as the tests beside this one may do at any time: the
+    /// readers they get go to the cache's front, and the shared reader of every file before them goes from it (M6.1225).
+    fn open_others(dir: &Path) {
+        let video = video();
+        for number in 0..=crate::media_cache::MAX_OPEN {
+            let other = dir.join(format!("other-{number}.m2v"));
+            std::fs::write(&other, &video).unwrap();
+            let _ = Source::open(&other).unwrap();
+        }
+    }
+
+    /// A conversion and what plays in the window, and two conversions, have readers of their own; the window's share
+    /// one, and a conversion that begins while nothing shows the file takes the shared one. M6.1225: which reader is
+    /// the shared one is the media cache's: other files opened meanwhile (in the tests beside this one, which a busy
+    /// computer slows down) can take it out of the cache, and the next to ask is given a new one. So a reading's own
+    /// reader is compared, and whether it shares is asked of the reading, not of the reader the window was given first.
     #[test]
     fn a_conversion_and_the_window_do_not_share_a_decoder() {
         let dir = disccraft_test_support::TempDir::new("readers").unwrap();
         let film = dir.path().join("film.m2v");
         std::fs::write(&film, video()).unwrap();
+        let shares = |reading: &Reading| reading.shares && reading.own.is_none();
 
         let (shown, loader) = to_show(&film).unwrap();
         let (played, player) = to_show(&film).unwrap();
-        assert!(same(&shown, &played), "the window's go together");
+        assert!(
+            shares(&loader) && shares(&player),
+            "the window's go together"
+        );
         let (first, one) = to_convert(&film).unwrap();
         let (second, other) = to_convert(&film).unwrap();
+        assert!(!shares(&one) && !shares(&other));
         assert!(!same(&first, &shown) && !same(&second, &shown) && !same(&first, &second));
+        assert!(!same(&first, &played) && !same(&second, &played));
         drop(one);
         let (third, one) = to_convert(&film).unwrap();
         assert!(same(&third, &first), "the spare one is taken");
@@ -207,14 +229,16 @@ mod tests {
         let key = FileKey::of(&film).unwrap();
         assert!(files().iter().all(|file| file.key != key));
 
-        // The conversion begins while nothing shows the file.
+        // The conversion begins while nothing shows the file, after the shared reader went from the cache.
+        open_others(dir.path());
         let (first, one) = to_convert(&film).unwrap();
-        assert!(same(&first, &shown), "the shared one");
+        assert!(shares(&one), "the shared one");
         let (played, player) = to_show(&film).unwrap();
-        assert!(!same(&played, &first));
+        assert!(!shares(&player) && !same(&played, &first));
         drop((one, player));
-        let (played, _player) = to_show(&film).unwrap();
-        assert!(same(&played, &shown));
+        open_others(dir.path());
+        let (_, player) = to_show(&film).unwrap();
+        assert!(shares(&player));
     }
 
     #[test]

@@ -53,7 +53,7 @@
     stream_id の割り当て Table 2-22 の extended_stream_id 0xFD、stream_id_extension の割り当て Table 2-27）。
     Blu-ray が TrueHD と AC-3 のパケットに付ける stream_id_extension の値は公開されていないので、使わない（見分けるのは
     中身だけ）。トランスポートストリームを読むのは craft-media の `mpegts`（公開 API だけ。0xFD のパケットもその PID の
-    単位として返すことは、手で書いたストリームのテスト `tests/bd_truehd.rs` で確かめた）。
+    単位として返すことは、手で書いたストリームのテスト `tests/all/bd_truehd.rs` で確かめた）。
   - ETSI TS 102 366 V1.4.1（2017-09。ETSI のサイトで無料で公開されている）: 4.1（同期フレームは 1,536 サンプル）、
     4.3.1 / 4.4.1（syncinfo: 同期語 0x0B77、crc1、fscod の Table 4.1、frmsizecod）、Table 4.13（フレームの大きさ）、
     4.4.2.1（bsid は 8 以下が AC-3）、E.1.3.1.6（E-AC-3 の bsid は 16）、6.10.1（CRC の確かめ方: x^16 + x^15 + x^2 + 1、

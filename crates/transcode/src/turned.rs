@@ -7,7 +7,6 @@
 use std::fs;
 use std::path::Path;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff::{self, TrackKind};
 use craft_media::matroska::{self, OpenOptions, VideoInfo, open_with};
 
@@ -92,7 +91,7 @@ pub(crate) fn matroska_is_on_its_side(path: &Path) -> bool {
 
 /// The matrix the video of an MP4 or QuickTime file is shown by; `None` for a file that is not one with video.
 fn mp4_matrix(path: &Path) -> Option<[i32; 9]> {
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let track = file.track_of_kind(TrackKind::Video)?;
     Some(file.tracks.get(track)?.matrix)
@@ -100,7 +99,7 @@ fn mp4_matrix(path: &Path) -> Option<[i32; 9]> {
 
 /// What the Matroska file `path` says of its video, from its header.
 fn matroska_video(path: &Path) -> Option<VideoInfo> {
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,

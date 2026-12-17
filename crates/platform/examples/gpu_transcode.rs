@@ -65,6 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sar: (1, 1),
         cbr: false,
         fields: None,
+        colours: disccraft_transcode::hd::StreamColours::HD,
     };
     let place = disccraft_platform::GpuPlace {
         shown: None,

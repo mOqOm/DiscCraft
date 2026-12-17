@@ -17,6 +17,9 @@ pub(crate) struct TitleMap {
     pub(crate) playlists: BTreeMap<u64, u16>,
     /// Chapter playlist id to title number.
     pub(crate) chapter_playlists: BTreeMap<u64, u16>,
+    /// M6.1266: how many entries (one mark each) each chapter playlist that plays them in order has: a link can start
+    /// at one. A random or shuffled one is not here.
+    pub(crate) chapter_playlist_entries: BTreeMap<u64, u32>,
     /// M6.543: the age a player's parental setting (PSR13) must reach for the disc to start (the disc's parental
     /// level as [`disccraft_project::bd_parental_age`] gives it); `None` (or 0) when it asks none.
     pub(crate) disc_age: Option<u8>,
@@ -31,6 +34,8 @@ pub(crate) struct TitleNav {
     /// Where the title its end action plays goes when that one ends, instead of its own end action (Encore's
     /// override); `None` without one.
     pub(crate) end_override: Option<Link>,
+    /// The commands that select the audio and subtitle of the end action and of the override (M6.1256).
+    pub(crate) end_streams: EndStreams,
     /// M6.543: the age a player's parental setting (PSR13) must reach to play the title, and what plays in its
     /// place on one below it (not set: nothing, the player stops); `None` when it asks none.
     pub(crate) parental: Option<(u8, Link)>,
@@ -39,8 +44,9 @@ pub(crate) struct TitleNav {
     pub(crate) versions: Vec<(u8, u32)>,
     /// M6.555: a project playlist's items, whose titles it plays in turn, each as that title starts (its parental
     /// level asked, its version for the player's age) but going on to the next item rather than to its end action;
-    /// `playlist` is then unused. Empty for a title that plays its own playlist.
-    pub(crate) items: Vec<disccraft_project::PlaylistItem>,
+    /// `playlist` is then unused. Empty for a title that plays its own playlist. M6.1262: each with the commands that
+    /// select its audio and subtitle before it plays (Encore's Specify Link of a playlist's item).
+    pub(crate) items: Vec<(disccraft_project::PlaylistItem, Vec<NavCommand>)>,
 }
 
 /// Navigation information for one generated menu.
@@ -60,14 +66,36 @@ pub(crate) struct MenuNav {
     pub(crate) button_prefix: Vec<Vec<NavCommand>>,
     /// The override of the menu's end action (see [`TitleNav::end_override`]).
     pub(crate) end_override: Option<Link>,
-    /// Each button's override (empty or one per button).
-    pub(crate) button_overrides: Vec<Option<Link>>,
+    /// The commands that select the audio and subtitle of the end action and of its override (M6.1256).
+    pub(crate) end_streams: EndStreams,
+    /// Each button's override (empty or one per button), with the commands that select its audio and subtitle
+    /// (M6.1262).
+    pub(crate) button_overrides: Vec<Option<(Link, Vec<NavCommand>)>>,
     /// The button selected when the menu is entered without a button of its own (its IG names no default: the
     /// movie object selects one, so a link can choose another and a motion menu's later plays keep the viewer's).
     pub(crate) select: u16,
     /// The menu's place among its pages built as one interactive composition (M10.26); `None` for a menu of its
     /// own.
     pub(crate) pages: Option<MenuPages>,
+}
+
+/// The commands an end action and its override run just before they jump, to select the audio and subtitle streams
+/// (Encore's Specify Link, M6.1256; a SetStream as a button's, M6.163). Empty for most.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EndStreams {
+    /// Before the end action.
+    pub(crate) end_action: Vec<NavCommand>,
+    /// Before the override.
+    pub(crate) end_override: Vec<NavCommand>,
+}
+
+/// `jump` (a link's commands) after `streams` (the commands that select its audio and subtitle); a link that does
+/// nothing (the player stops) selects nothing.
+fn streams_then(streams: &[NavCommand], jump: Vec<NavCommand>) -> Vec<NavCommand> {
+    if jump.is_empty() {
+        return jump;
+    }
+    streams.iter().copied().chain(jump).collect()
 }
 
 /// A page of a menu whose pages are built as one interactive composition (M10.26, as Encore builds them): page 0
@@ -239,14 +267,26 @@ pub(crate) fn build_navigation(
     menus: &[MenuNav],
     map: &TitleMap,
 ) -> Result<Navigation, BdError> {
-    build_navigation_with_top((first_play, &[], None), &Link::NotSet, titles, menus, map)
+    build_navigation_with_top(
+        (first_play, &[], None),
+        (&Link::NotSet, &[]),
+        titles,
+        menus,
+        map,
+    )
 }
 
-/// Build index and movie-object navigation. `title_remote` (the disc's Title button) chooses the menu the
-/// remote's Top Menu key opens; when it is not a menu, the first menu is used.
+/// Build index and movie-object navigation. `title_remote` (the disc's Title button) chooses where the remote's Top
+/// Menu key goes (a menu or, M6.1265, a title), after the commands `title_streams` that select its audio and subtitle
+/// (M6.1262); when it names nothing, the first menu. The first play's override comes with the commands that select its
+/// audio and subtitle (M6.1262).
 pub(crate) fn build_navigation_with_top(
-    (first_play, first_streams, first_override): (&Link, &[NavCommand], Option<&Link>),
-    title_remote: &Link,
+    (first_play, first_streams, first_override): (
+        &Link,
+        &[NavCommand],
+        Option<(&Link, &[NavCommand])>,
+    ),
+    (title_remote, title_streams): (&Link, &[NavCommand]),
     titles: &[TitleNav],
     menus: &[MenuNav],
     map: &TitleMap,
@@ -281,6 +321,7 @@ pub(crate) fn build_navigation_with_top(
     let links = DiscLinks {
         first_play,
         title_remote,
+        title_streams,
         first_streams,
         first_override,
     };
@@ -349,8 +390,9 @@ struct NavBuilder<'a> {
     extra: Vec<MovieObject>,
     memo: BTreeMap<(u16, u32), u16>,
     menu_ids: Vec<u64>,
-    /// The overrides (Encore's 上書き) the disc uses, in the order of their numbers.
-    overrides: Vec<Link>,
+    /// The overrides (Encore's 上書き) the disc uses, in the order of their numbers, each with the commands that select
+    /// its audio and subtitle (M6.1256).
+    overrides: Vec<(Link, Vec<NavCommand>)>,
     /// The movie object that follows each override.
     override_objects: BTreeMap<usize, u16>,
     /// How many buttons each menu has.
@@ -438,7 +480,7 @@ impl<'a> NavBuilder<'a> {
         version: usize,
         chapter: Option<u32>,
     ) -> Result<Vec<NavCommand>, BdError> {
-        let (playlist, end_action, end_override, versions) = {
+        let (playlist, end_action, end_override, end_streams, versions) = {
             let title_nav = self
                 .titles
                 .get(title_index)
@@ -447,6 +489,7 @@ impl<'a> NavBuilder<'a> {
                 title_nav.playlist,
                 title_nav.end_action.clone(),
                 title_nav.end_override.clone(),
+                title_nav.end_streams.clone(),
                 title_nav.versions.clone(),
             )
         };
@@ -469,7 +512,11 @@ impl<'a> NavBuilder<'a> {
             Some(chapter) => NavCommand::play_pl_mark(playlist, chapter),
             None => NavCommand::play_pl(playlist),
         });
-        commands.extend(self.title_end_commands(&end_action, end_override.as_ref())?);
+        commands.extend(self.title_end_commands(
+            &end_action,
+            end_override.as_ref(),
+            &end_streams,
+        )?);
         Ok(commands)
     }
 
@@ -506,18 +553,22 @@ impl<'a> NavBuilder<'a> {
 
     /// M6.555: the commands of a project playlist's items: each item's title in turn, as that title starts (its
     /// parental guard, then its version for the player's age, [`version_choice`]) but without its end action. The
-    /// movie object waits on each playlist it plays and goes on with the next command when it ends.
+    /// movie object waits on each playlist it plays and goes on with the next command when it ends. M6.1274: an item
+    /// that plays a timeline from a chapter or a chapter playlist from an entry plays from that mark (PlayPLatMK), as a
+    /// link to it does ([`item_mark`]).
     fn sequence_commands(
         &mut self,
-        items: &[disccraft_project::PlaylistItem],
+        items: &[(disccraft_project::PlaylistItem, Vec<NavCommand>)],
     ) -> Result<Vec<NavCommand>, BdError> {
         use disccraft_project::PlaylistItem;
         let mut commands = Vec::new();
-        for item in items {
-            let title = match item {
+        for (item, streams) in items {
+            let title = match item.title() {
                 PlaylistItem::Timeline(id) => self.map.timelines.get(&id.0),
-                PlaylistItem::Slideshow(id) => self.map.slideshows.get(id),
-                PlaylistItem::ChapterPlaylist(id) => self.map.chapter_playlists.get(id),
+                PlaylistItem::Slideshow(id) => self.map.slideshows.get(&id),
+                PlaylistItem::ChapterPlaylist(id) => self.map.chapter_playlists.get(&id),
+                PlaylistItem::TimelineChapter { .. }
+                | PlaylistItem::ChapterPlaylistEntry { .. } => None,
             };
             let Some(nav) = title
                 .and_then(|title| usize::from(*title).checked_sub(1))
@@ -528,7 +579,13 @@ impl<'a> NavBuilder<'a> {
             let (parental, playlist, versions) =
                 (nav.parental.clone(), nav.playlist, nav.versions.clone());
             commands.extend(self.parental_guard(parental.as_ref())?);
-            commands.extend(version_choice(playlist, &versions));
+            // M6.1262: the audio and subtitle the item selects, before it plays.
+            commands.extend_from_slice(streams);
+            commands.extend(version_choice(
+                playlist,
+                &versions,
+                item_mark(*item, self.map),
+            ));
         }
         Ok(commands)
     }
@@ -580,12 +637,13 @@ impl<'a> NavBuilder<'a> {
         Ok(object_number)
     }
 
-    /// Makes override `link` the next title's (`set GPR3 = n`, its number n, and [`KEEP_GPR`]); nothing without one.
-    fn set_override(&self, link: Option<&Link>) -> Vec<NavCommand> {
+    /// Makes override `link`, with the commands `streams` that select its audio and subtitle, the next title's (`set
+    /// GPR3 = n`, its number n, and [`KEEP_GPR`]); nothing without one.
+    fn set_override(&self, link: Option<&Link>, streams: &[NavCommand]) -> Vec<NavCommand> {
         let number = self
             .overrides
             .iter()
-            .position(|known| Some(known) == link)
+            .position(|(known, chosen)| Some(known) == link && chosen.as_slice() == streams)
             .and_then(|number| u32::try_from(number).ok()?.checked_add(1));
         match number {
             Some(number) => vec![
@@ -618,13 +676,15 @@ impl<'a> NavBuilder<'a> {
         let _ = self.override_objects.insert(index, object_number);
         let slot = self.extra.len();
         self.extra.push(finish_object(Vec::new()));
-        let target = self
+        let (target, streams) = self
             .overrides
             .get(index)
             .cloned()
             .ok_or_else(|| invalid("missing override"))?;
         let mut commands = vec![NavCommand::set_reg(OVERRIDE_GPR, 0)];
-        commands.extend(after_a_title(&target, self)?);
+        // M6.1256: the audio and subtitle the override selects, before it jumps.
+        let jump = after_a_title(&target, self)?;
+        commands.extend(streams_then(&streams, jump));
         if let Some(object) = self.extra.get_mut(slot) {
             *object = finish_object(commands);
         }
@@ -632,11 +692,12 @@ impl<'a> NavBuilder<'a> {
     }
 
     /// What a title does when it ends: a pending override wins (Encore's 上書き); otherwise its own override is set
-    /// for the next title and its end action follows.
+    /// for the next title and its end action follows, after the commands that select its audio and subtitle.
     fn title_end_commands(
         &mut self,
         end_action: &Link,
         end_override: Option<&Link>,
+        end_streams: &EndStreams,
     ) -> Result<Vec<NavCommand>, BdError> {
         let mut commands = Vec::new();
         for index in 0..self.overrides.len() {
@@ -648,35 +709,45 @@ impl<'a> NavBuilder<'a> {
             commands.push(NavCommand::if_eq(OVERRIDE_GPR, number));
             commands.push(NavCommand::jump_object(u32::from(object)));
         }
-        commands.extend(self.set_override(end_override));
-        commands.extend(after_a_title(end_action, self)?);
+        commands.extend(self.set_override(end_override, &end_streams.end_override));
+        let jump = after_a_title(end_action, self)?;
+        commands.extend(streams_then(&end_streams.end_action, jump));
         Ok(commands)
     }
 }
 
-/// The overrides a disc uses (each once, in a fixed order): the first play's, the titles', the menus' end actions'
+/// The overrides a disc uses (each once, in a fixed order), each with the commands that select its audio and subtitle
+/// (M6.1256; the first play's and the buttons' since M6.1262): the first play's, the titles', the menus' end actions'
 /// and the buttons'.
 fn collect_overrides(
-    first_override: Option<&Link>,
+    first_override: Option<(&Link, &[NavCommand])>,
     titles: &[TitleNav],
     menus: &[MenuNav],
-) -> Vec<Link> {
-    let mut overrides: Vec<Link> = Vec::new();
+) -> Vec<(Link, Vec<NavCommand>)> {
+    let mut overrides: Vec<(Link, Vec<NavCommand>)> = Vec::new();
     let all = first_override
         .into_iter()
-        .chain(
-            titles
-                .iter()
-                .filter_map(|title| title.end_override.as_ref()),
-        )
+        .chain(titles.iter().filter_map(|title| {
+            let link = title.end_override.as_ref()?;
+            Some((link, title.end_streams.end_override.as_slice()))
+        }))
         .chain(menus.iter().flat_map(|menu| {
             menu.end_override
                 .iter()
-                .chain(menu.button_overrides.iter().flatten())
+                .map(|link| (link, menu.end_streams.end_override.as_slice()))
+                .chain(
+                    menu.button_overrides
+                        .iter()
+                        .flatten()
+                        .map(|(link, streams)| (link, streams.as_slice())),
+                )
         }));
-    for link in all {
-        if !overrides.contains(link) {
-            overrides.push(link.clone());
+    for (link, streams) in all {
+        if !overrides
+            .iter()
+            .any(|(known, chosen)| known == link && chosen.as_slice() == streams)
+        {
+            overrides.push((link.clone(), streams.to_vec()));
         }
     }
     overrides
@@ -686,10 +757,12 @@ fn collect_overrides(
 struct DiscLinks<'a> {
     first_play: &'a Link,
     title_remote: &'a Link,
+    /// Commands the Title button runs before its menu (its audio and subtitle, M6.1262).
+    title_streams: &'a [NavCommand],
     /// Commands the disc runs before its first play (Encore's Set Audio / Set Subtitle).
     first_streams: &'a [NavCommand],
-    /// The first play's override.
-    first_override: Option<&'a Link>,
+    /// The first play's override, with the commands that select its audio and subtitle (M6.1262).
+    first_override: Option<(&'a Link, &'a [NavCommand])>,
 }
 
 fn build_objects(
@@ -704,11 +777,14 @@ fn build_objects(
     let disc = builder.map.disc_age.map(|age| (age, Link::NotSet));
     let mut first = builder.parental_guard(disc.as_ref())?;
     first.extend_from_slice(links.first_streams);
-    first.extend(builder.set_override(links.first_override));
+    let (first_override, override_streams) = links
+        .first_override
+        .map_or((None, &[][..]), |(link, streams)| (Some(link), streams));
+    first.extend(builder.set_override(first_override, override_streams));
     first.extend(first_play_commands(links.first_play, builder)?);
     objects.push(finish_object(first));
     objects.push(finish_object(top_menu_commands(
-        links.title_remote,
+        (links.title_remote, links.title_streams),
         builder,
     )?));
 
@@ -734,7 +810,7 @@ fn first_play_commands(
     match first_play {
         Link::Timeline { id, chapter } => timeline_commands(*chapter, id.0, builder),
         Link::Playlist { id } => Ok(playlist_commands(*id, builder)),
-        Link::ChapterPlaylist { id } => Ok(chapter_playlist_commands(*id, builder)),
+        Link::ChapterPlaylist { id, entry } => chapter_playlist_commands(*id, *entry, builder),
         Link::Slideshow { id } => Ok(slideshow_commands(*id, builder)),
         // Nothing has played yet to resume: as an unset first play.
         Link::NotSet | Link::LastMenu | Link::Resume => menu_or_title_commands(builder),
@@ -751,17 +827,23 @@ fn first_play_commands(
     }
 }
 
+/// The Top Menu key: where the Title button goes (a menu, or M6.1265 a timeline from its start, a slideshow, a playlist
+/// or a chapter playlist, as Encore's can), after the commands that select its audio and subtitle (M6.1262); nothing
+/// (the player stops) for Stop; the first menu (or the first title) when it names none, or what is not on the disc.
 fn top_menu_commands(
-    title_remote: &Link,
-    builder: &NavBuilder<'_>,
+    (title_remote, title_streams): (&Link, &[NavCommand]),
+    builder: &mut NavBuilder<'_>,
 ) -> Result<Vec<NavCommand>, BdError> {
-    if let Link::Menu { id, button } = title_remote {
-        let commands = menu_commands(id.0, *button, builder)?;
-        if !commands.is_empty() {
-            return Ok(commands);
-        }
+    let commands = match title_remote {
+        Link::Stop => return Ok(Vec::new()),
+        // Encore's Title button takes neither the last menu nor Resume (an older file's): as when it names none.
+        Link::NotSet | Link::LastMenu | Link::Resume => Vec::new(),
+        link => link_commands(link, builder)?,
+    };
+    if commands.is_empty() {
+        return menu_or_title_commands(builder);
     }
-    menu_or_title_commands(builder)
+    Ok(streams_then(title_streams, commands))
 }
 
 fn menu_or_title_commands(builder: &NavBuilder<'_>) -> Result<Vec<NavCommand>, BdError> {
@@ -773,15 +855,35 @@ fn menu_or_title_commands(builder: &NavBuilder<'_>) -> Result<Vec<NavCommand>, B
     }
 }
 
+/// The mark a project playlist's item starts its title's playlist at (M6.1274): a timeline's chapter, or a chapter
+/// playlist's entry, as a link to it starts there ([`timeline_commands`], [`chapter_playlist_commands`]: a random or
+/// shuffled list, and an entry the list does not have, from its start); `None` for the start.
+fn item_mark(item: disccraft_project::PlaylistItem, map: &TitleMap) -> Option<u32> {
+    use disccraft_project::PlaylistItem;
+    match item {
+        PlaylistItem::TimelineChapter { chapter, .. } => Some(chapter).filter(|mark| *mark > 0),
+        PlaylistItem::ChapterPlaylistEntry { id, entry } => {
+            let count = map.chapter_playlist_entries.get(&id).copied();
+            Some(entry).filter(|entry| *entry > 0 && count.is_some_and(|count| *entry < count))
+        }
+        PlaylistItem::Timeline(_)
+        | PlaylistItem::Slideshow(_)
+        | PlaylistItem::ChapterPlaylist(_) => None,
+    }
+}
+
 /// M6.555: plays the version of a title for the player's age where the commands go on after it (a project
 /// playlist's item): with versions, [`VERSION_GPR`] counts those whose age the player's (PSR13) is below (the versions
-/// go down in age, the last for all ages) and the version it names plays; without, the title's own playlist.
-fn version_choice(playlist: u32, versions: &[(u8, u32)]) -> Vec<NavCommand> {
+/// go down in age, the last for all ages) and the version it names plays; without, the title's own playlist. M6.1274:
+/// from mark `mark` when the item names one (every version has the same chapters).
+fn version_choice(playlist: u32, versions: &[(u8, u32)], mark: Option<u32>) -> Vec<NavCommand> {
     let number = |index: usize| u32::try_from(index).unwrap_or(u32::MAX);
+    let play = |playlist: u32| match mark {
+        Some(mark) => NavCommand::play_pl_mark(playlist, mark),
+        None => NavCommand::play_pl(playlist),
+    };
     if versions.len() < 2 {
-        return vec![NavCommand::play_pl(
-            versions.first().map_or(playlist, |(_, top)| *top),
-        )];
+        return vec![play(versions.first().map_or(playlist, |(_, top)| *top))];
     }
     let mut commands = vec![NavCommand::set_reg(VERSION_GPR, 0)];
     for (index, (age, _)) in versions.iter().enumerate().take(versions.len() - 1) {
@@ -808,8 +910,11 @@ fn title_object(
     if !title.items.is_empty() {
         let mut commands = builder.forget_unless_kept();
         commands.extend(builder.sequence_commands(&title.items)?);
-        commands
-            .extend(builder.title_end_commands(&title.end_action, title.end_override.as_ref())?);
+        commands.extend(builder.title_end_commands(
+            &title.end_action,
+            title.end_override.as_ref(),
+            &title.end_streams,
+        )?);
         return Ok(finish_object(commands));
     }
     // M6.543: a title asks its parental level before it plays (as a DVD's does); M6.548: then plays the version of
@@ -835,7 +940,7 @@ fn link_commands(link: &Link, builder: &mut NavBuilder<'_>) -> Result<Vec<NavCom
     match link {
         Link::Timeline { id, chapter } => timeline_commands(*chapter, id.0, builder),
         Link::Playlist { id } => Ok(playlist_commands(*id, builder)),
-        Link::ChapterPlaylist { id } => Ok(chapter_playlist_commands(*id, builder)),
+        Link::ChapterPlaylist { id, entry } => chapter_playlist_commands(*id, *entry, builder),
         Link::Slideshow { id } => Ok(slideshow_commands(*id, builder)),
         Link::Menu { id, button } => menu_commands(id.0, *button, builder),
         Link::LastMenu => last_menu_commands(builder),
@@ -871,11 +976,24 @@ fn playlist_commands(id: u64, builder: &NavBuilder<'_>) -> Vec<NavCommand> {
     }
 }
 
-fn chapter_playlist_commands(id: u64, builder: &NavBuilder<'_>) -> Vec<NavCommand> {
-    if let Some(title) = builder.map.chapter_playlists.get(&id).copied() {
-        vec![NavCommand::jump_title(u32::from(title))]
-    } else {
-        Vec::new()
+/// Plays chapter playlist `id`, from entry `entry` when the link names one (M6.1266): from that entry's mark to the end of
+/// the list, as Encore's Blu-ray does (docs/encore-behavior.md 9.50). A random or shuffled list plays as it does
+/// whatever the entry (as Encore's), and so does one without that entry (Project Check stops the build first).
+fn chapter_playlist_commands(
+    id: u64,
+    entry: Option<u32>,
+    builder: &mut NavBuilder<'_>,
+) -> Result<Vec<NavCommand>, BdError> {
+    let Some(title) = builder.map.chapter_playlists.get(&id).copied() else {
+        return Ok(Vec::new());
+    };
+    let count = builder.map.chapter_playlist_entries.get(&id).copied();
+    match entry.filter(|entry| count.is_some_and(|count| *entry < count)) {
+        Some(mark @ 1..) => {
+            let object = builder.chapter_object(title, mark)?;
+            Ok(vec![NavCommand::jump_object(u32::from(object))])
+        }
+        _ => Ok(vec![NavCommand::jump_title(u32::from(title))]),
     }
 }
 
@@ -1102,8 +1220,11 @@ fn menu_end_commands(
     index: usize,
     builder: &mut NavBuilder<'_>,
 ) -> Result<Vec<NavCommand>, BdError> {
-    let mut commands = builder.set_override(menu.end_override.as_ref());
-    commands.extend(link_commands(&menu.end_action, builder)?);
+    let mut commands =
+        builder.set_override(menu.end_override.as_ref(), &menu.end_streams.end_override);
+    // M6.1256: the audio and subtitle the end action selects, before it jumps.
+    let jump = link_commands(&menu.end_action, builder)?;
+    commands.extend(streams_then(&menu.end_streams.end_action, jump));
     if menu.end_action == Link::Resume {
         // M6.848: with no title to go back to the menu comes up again, as on a DVD (playback stopped).
         let object = builder.menu_object(index)?;
@@ -1153,8 +1274,12 @@ fn build_button_commands(
                 ));
             }
             button.extend(menu.button_prefix.get(index).cloned().unwrap_or_default());
+            // M6.1262: the override with the audio and subtitle it selects.
             let own = menu.button_overrides.get(index).and_then(Option::as_ref);
-            button.extend(builder.set_override(own));
+            button.extend(builder.set_override(
+                own.map(|(link, _)| link),
+                own.map_or(&[][..], |(_, streams)| streams.as_slice()),
+            ));
             match turn_page(menu, link, builder)? {
                 Some(turn) => button.extend(turn),
                 // M6.848: a button without a command leaves its menu on screen, so Stop goes to an object that ends
@@ -1246,8 +1371,8 @@ fn index_titles(count: usize) -> Result<Vec<IndexTitle>, BdError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BdError, MenuMotion, MenuNav, MenuPages, NavCommand, PAGE_GPR, TitleMap, TitleNav,
-        build_navigation, build_navigation_with_top, invalid, page_dispatcher,
+        BdError, EndStreams, MenuMotion, MenuNav, MenuPages, NavCommand, PAGE_GPR, TitleMap,
+        TitleNav, build_navigation, build_navigation_with_top, invalid, page_dispatcher,
     };
     use disccraft_project::{Link, MenuId, TimelineId};
     use std::collections::BTreeMap;
@@ -1259,11 +1384,13 @@ mod tests {
             slideshows: BTreeMap::new(),
             playlists: BTreeMap::new(),
             chapter_playlists: BTreeMap::new(),
+            chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
         };
         let titles = vec![
             TitleNav {
                 end_override: None,
+                end_streams: EndStreams::default(),
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
@@ -1272,6 +1399,7 @@ mod tests {
             },
             TitleNav {
                 end_override: None,
+                end_streams: EndStreams::default(),
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
@@ -1303,6 +1431,67 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1266: a link to an entry of a chapter playlist plays the list from that entry's mark (one mark for each
+    /// entry), through a movie object of its own, as Encore's Blu-ray; its first entry, the whole list, a random or
+    /// shuffled list (not among those with entries) and an entry the list does not have play the list from its start.
+    #[test]
+    fn a_link_to_an_entry_plays_the_chapter_playlist_from_its_mark() -> Result<(), BdError> {
+        let mut map = TitleMap {
+            timelines: [(1_u64, 1_u16)].into_iter().collect(),
+            chapter_playlists: [(5_u64, 2_u16)].into_iter().collect(),
+            chapter_playlist_entries: [(5_u64, 3_u32)].into_iter().collect(),
+            ..TitleMap::default()
+        };
+        let title = |playlist| TitleNav {
+            end_override: None,
+            end_streams: EndStreams::default(),
+            parental: None,
+            versions: Vec::new(),
+            items: Vec::new(),
+            playlist,
+            end_action: Link::Stop,
+        };
+        let titles = vec![title(1), title(2)];
+        let entry = |entry| Link::ChapterPlaylist {
+            id: 5,
+            entry: Some(entry),
+        };
+        let first_play = |navigation: &super::Navigation| -> Result<Vec<NavCommand>, BdError> {
+            Ok(navigation
+                .objects
+                .first()
+                .ok_or_else(|| invalid("no first play"))?
+                .commands
+                .clone())
+        };
+        let navigation = build_navigation(&entry(2), &titles, &[], &map)?;
+        let commands = first_play(&navigation)?;
+        let jump = commands
+            .iter()
+            .find(|command| command.opcode() == NavCommand::jump_object(0).opcode())
+            .ok_or_else(|| invalid("no jump"))?;
+        let object = navigation
+            .objects
+            .get(usize::try_from(jump.dst()).map_err(|_| invalid("object"))?)
+            .ok_or_else(|| invalid("no entry object"))?;
+        assert!(
+            object
+                .commands
+                .iter()
+                .any(|command| command.0 == NavCommand::play_pl_mark(2, 2).0),
+            "{:?}",
+            object.commands
+        );
+        for start in [entry(0), Link::chapter_playlist(5), entry(3)] {
+            let navigation = build_navigation(&start, &titles, &[], &map)?;
+            assert_eq!(first_play(&navigation)?, vec![NavCommand::jump_title(2)]);
+        }
+        map.chapter_playlist_entries.clear();
+        let navigation = build_navigation(&entry(2), &titles, &[], &map)?;
+        assert_eq!(first_play(&navigation)?, vec![NavCommand::jump_title(2)]);
+        Ok(())
+    }
+
     /// M6.555: a project playlist's movie object plays its items' titles in turn: an item with parental versions
     /// counts in GPR 5 the versions whose age the player's (PSR13) is below and plays the one it names, an item with
     /// a parental level asks it (below it, what plays in the title's place), and each plays its own playlist.
@@ -1315,10 +1504,12 @@ mod tests {
             slideshows: BTreeMap::new(),
             playlists: [(9_u64, 3_u16)].into_iter().collect(),
             chapter_playlists: BTreeMap::new(),
+            chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
         };
         let title = |playlist, parental, versions, items| TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental,
             versions,
             items,
@@ -1333,8 +1524,8 @@ mod tests {
                 None,
                 Vec::new(),
                 vec![
-                    PlaylistItem::Timeline(TimelineId(1)),
-                    PlaylistItem::Timeline(TimelineId(2)),
+                    (PlaylistItem::Timeline(TimelineId(1)), Vec::new()),
+                    (PlaylistItem::Timeline(TimelineId(2)), Vec::new()),
                 ],
             ),
         ];
@@ -1379,10 +1570,12 @@ mod tests {
             slideshows: BTreeMap::new(),
             playlists: BTreeMap::new(),
             chapter_playlists: BTreeMap::new(),
+            chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
         };
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -1422,11 +1615,13 @@ mod tests {
             slideshows: BTreeMap::new(),
             playlists: BTreeMap::new(),
             chapter_playlists: BTreeMap::new(),
+            chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
         };
         let titles = vec![
             TitleNav {
                 end_override: None,
+                end_streams: EndStreams::default(),
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
@@ -1438,6 +1633,7 @@ mod tests {
             },
             TitleNav {
                 end_override: None,
+                end_streams: EndStreams::default(),
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
@@ -1459,6 +1655,7 @@ mod tests {
         let map = TitleMap::default();
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -1468,6 +1665,7 @@ mod tests {
         let menus = vec![
             MenuNav {
                 end_override: None,
+                end_streams: EndStreams::default(),
                 button_overrides: Vec::new(),
                 id: 7,
                 playlist: 100,
@@ -1480,6 +1678,7 @@ mod tests {
             },
             MenuNav {
                 end_override: None,
+                end_streams: EndStreams::default(),
                 button_overrides: Vec::new(),
                 id: 9,
                 playlist: 101,
@@ -1498,7 +1697,7 @@ mod tests {
 
         let navigation = build_navigation_with_top(
             (&Link::Stop, &[], None),
-            &title_remote,
+            (&title_remote, &[]),
             &titles,
             &menus,
             &map,
@@ -1536,6 +1735,7 @@ mod tests {
         let map = TitleMap::default();
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -1544,6 +1744,7 @@ mod tests {
         }];
         let menus = vec![MenuNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             button_overrides: Vec::new(),
             id: 7,
             playlist: 100,
@@ -1613,6 +1814,7 @@ mod tests {
                     chapter: 0,
                 },
                 end_override: Some(menu_link.clone()),
+                end_streams: EndStreams::default(),
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
@@ -1621,6 +1823,7 @@ mod tests {
                 playlist: 2,
                 end_action: Link::Stop,
                 end_override: None,
+                end_streams: EndStreams::default(),
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
@@ -1634,6 +1837,7 @@ mod tests {
             motion: None,
             button_prefix: Vec::new(),
             end_override: None,
+            end_streams: EndStreams::default(),
             button_overrides: Vec::new(),
             select: 0,
             pages: None,
@@ -1679,12 +1883,326 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1256: an end action and an override choose their audio and subtitle (a SetStream, as a button's) just before
+    /// they jump. Encore's test of docs/encore-behavior.md 9.41: b ends at a with A3 S2, b's override goes to a with A2
+    /// S3; c's override to a without numbers is another override; a stop chooses nothing. A menu's end action too.
+    #[test]
+    fn end_actions_and_overrides_choose_their_streams() -> Result<(), BdError> {
+        let mut map = TitleMap::default();
+        for (timeline, title) in [(5, 1), (6, 2), (7, 3)] {
+            let _ = map.timelines.insert(timeline, title);
+        }
+        let to_a = Link::Timeline {
+            id: TimelineId(5),
+            chapter: 0,
+        };
+        let (a3_s2, a2_s3, a1) = (
+            NavCommand::set_stream(Some(3), Some((true, 2))),
+            NavCommand::set_stream(Some(2), Some((true, 3))),
+            NavCommand::set_stream(Some(1), None),
+        );
+        let title =
+            |playlist, end_action: Link, end_override: Option<Link>, end_streams| TitleNav {
+                playlist,
+                end_action,
+                end_override,
+                end_streams,
+                parental: None,
+                versions: Vec::new(),
+                items: Vec::new(),
+            };
+        let titles = vec![
+            title(
+                1,
+                Link::Stop,
+                None,
+                EndStreams {
+                    end_action: vec![a1],
+                    end_override: Vec::new(),
+                },
+            ),
+            title(
+                2,
+                to_a.clone(),
+                Some(to_a.clone()),
+                EndStreams {
+                    end_action: vec![a3_s2],
+                    end_override: vec![a2_s3],
+                },
+            ),
+            title(3, to_a.clone(), Some(to_a.clone()), EndStreams::default()),
+        ];
+        let menus = vec![MenuNav {
+            id: 9,
+            playlist: 100,
+            buttons: vec![Link::Stop],
+            end_action: Link::Timeline {
+                id: TimelineId(7),
+                chapter: 0,
+            },
+            motion: None,
+            button_prefix: Vec::new(),
+            end_override: None,
+            end_streams: EndStreams {
+                end_action: vec![a1],
+                end_override: Vec::new(),
+            },
+            button_overrides: Vec::new(),
+            select: 0,
+            pages: None,
+        }];
+        let navigation = build_navigation(&Link::Stop, &titles, &menus, &map)?;
+        let object = |number: usize| {
+            navigation
+                .objects
+                .get(number)
+                .map(|object| object.commands.clone())
+                .ok_or_else(|| invalid("missing object"))
+        };
+        // Objects: first play, top menu, titles a, b and c, the menu, the dispatcher, then the overrides'.
+        let (a, b, c) = (object(2)?, object(3)?, object(4)?);
+        assert!(
+            b.ends_with(&[
+                NavCommand::set_reg(3, 1),
+                NavCommand::set_reg(6, 1),
+                a3_s2,
+                NavCommand::jump_title(1),
+            ]),
+            "{b:?}"
+        );
+        assert!(
+            c.ends_with(&[
+                NavCommand::set_reg(3, 2),
+                NavCommand::set_reg(6, 1),
+                NavCommand::jump_title(1),
+            ]),
+            "{c:?}"
+        );
+        // a stops: it chooses nothing.
+        assert!(!a.contains(&a1), "{a:?}");
+        let overrides: Vec<Vec<NavCommand>> = navigation
+            .objects
+            .iter()
+            .skip(7)
+            .map(|object| object.commands.clone())
+            .filter(|commands| commands.first() == Some(&NavCommand::set_reg(3, 0)))
+            .collect();
+        assert_eq!(
+            overrides,
+            vec![
+                vec![NavCommand::set_reg(3, 0), a2_s3, NavCommand::jump_title(1)],
+                vec![NavCommand::set_reg(3, 0), NavCommand::jump_title(1)],
+            ]
+        );
+        // The menu's end action (it moves on by itself): audio 1, then c.
+        let menu = object(5)?;
+        assert!(
+            menu.windows(2)
+                .any(|pair| pair == [a1, NavCommand::jump_title(3)]),
+            "{menu:?}"
+        );
+        Ok(())
+    }
+
+    /// M6.1262: the other links that choose an audio track and a subtitle in Encore's Specify Link (docs/encore-behavior.md
+    /// 9.46) do it with a SetStream as an end action's: the disc's override and a button's override in their override
+    /// objects, the Title button before its menu (the Top Menu key), and a project playlist's items each before it
+    /// plays.
+    #[test]
+    fn the_other_links_choose_their_streams() -> Result<(), BdError> {
+        use disccraft_project::PlaylistItem;
+        let mut map = TitleMap::default();
+        for (timeline, title) in [(5, 1), (6, 2)] {
+            let _ = map.timelines.insert(timeline, title);
+        }
+        let _ = map.playlists.insert(8, 3);
+        let (to_a, to_b) = (
+            Link::Timeline {
+                id: TimelineId(5),
+                chapter: 0,
+            },
+            Link::Timeline {
+                id: TimelineId(6),
+                chapter: 0,
+            },
+        );
+        let (a2_s3, a3_s2, a3_off, a1_off) = (
+            NavCommand::set_stream(Some(2), Some((true, 3))),
+            NavCommand::set_stream(Some(3), Some((true, 2))),
+            NavCommand::set_stream(Some(3), Some((false, 1))),
+            NavCommand::set_stream(Some(1), Some((false, 1))),
+        );
+        let title = |playlist, items| TitleNav {
+            playlist,
+            end_action: Link::Stop,
+            end_override: None,
+            end_streams: EndStreams::default(),
+            parental: None,
+            versions: Vec::new(),
+            items,
+        };
+        let titles = vec![
+            title(1, Vec::new()),
+            title(2, Vec::new()),
+            title(
+                0,
+                vec![
+                    (PlaylistItem::Timeline(TimelineId(5)), vec![a2_s3]),
+                    (PlaylistItem::Timeline(TimelineId(6)), vec![a1_off]),
+                ],
+            ),
+        ];
+        let menus = vec![MenuNav {
+            id: 9,
+            playlist: 100,
+            buttons: vec![to_a.clone(), Link::Playlist { id: 8 }],
+            end_action: Link::NotSet,
+            motion: None,
+            button_prefix: Vec::new(),
+            end_override: None,
+            end_streams: EndStreams::default(),
+            button_overrides: vec![Some((to_b.clone(), vec![a3_s2])), None],
+            select: 0,
+            pages: None,
+        }];
+        let title_remote = Link::Menu {
+            id: MenuId(9),
+            button: None,
+        };
+        let navigation = build_navigation_with_top(
+            (&to_a, &[], Some((&to_b, &[a2_s3]))),
+            (&title_remote, &[a3_off]),
+            &titles,
+            &menus,
+            &map,
+        )?;
+        let object = |number: usize| {
+            navigation
+                .objects
+                .get(number)
+                .map(|object| object.commands.clone())
+                .ok_or_else(|| invalid("missing object"))
+        };
+        // Objects: first play, top menu, titles a, b and the playlist, the menu, then the overrides'.
+        let first = object(0)?;
+        assert!(
+            first.ends_with(&[
+                NavCommand::set_reg(3, 1),
+                NavCommand::set_reg(6, 1),
+                NavCommand::jump_title(1),
+            ]),
+            "{first:?}"
+        );
+        assert_eq!(object(1)?, vec![a3_off, NavCommand::jump_object(5)]);
+        let buttons = navigation
+            .button_commands
+            .first()
+            .ok_or_else(|| invalid("missing buttons"))?;
+        assert_eq!(
+            buttons.first(),
+            Some(&vec![
+                NavCommand::set_reg(3, 2),
+                NavCommand::set_reg(6, 1),
+                NavCommand::jump_title(1),
+            ])
+        );
+        let overrides: Vec<Vec<NavCommand>> = navigation
+            .objects
+            .iter()
+            .skip(6)
+            .map(|object| object.commands.clone())
+            .filter(|commands| commands.first() == Some(&NavCommand::set_reg(3, 0)))
+            .collect();
+        assert_eq!(
+            overrides,
+            vec![
+                vec![NavCommand::set_reg(3, 0), a2_s3, NavCommand::jump_title(2)],
+                vec![NavCommand::set_reg(3, 0), a3_s2, NavCommand::jump_title(2)],
+            ]
+        );
+        let playlist = object(4)?;
+        for pair in [
+            [a2_s3, NavCommand::play_pl(1)],
+            [a1_off, NavCommand::play_pl(2)],
+        ] {
+            assert!(
+                playlist.windows(2).any(|found| found == pair),
+                "{playlist:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// M6.1265: the Top Menu key goes where the Title button does, as Encore's can: a timeline from its start or a
+    /// playlist after the SetStream of its audio and subtitle, nothing for Stop (the player stops), and the first menu
+    /// when it names nothing.
+    #[test]
+    fn the_top_menu_key_plays_a_title_or_stops() -> Result<(), BdError> {
+        let mut map = TitleMap::default();
+        for (timeline, title) in [(5, 1), (6, 2)] {
+            let _ = map.timelines.insert(timeline, title);
+        }
+        let _ = map.playlists.insert(8, 3);
+        let a3_off = NavCommand::set_stream(Some(3), Some((false, 1)));
+        let title = |playlist| TitleNav {
+            playlist,
+            end_action: Link::Stop,
+            end_override: None,
+            end_streams: EndStreams::default(),
+            parental: None,
+            versions: Vec::new(),
+            items: Vec::new(),
+        };
+        let titles = vec![title(1), title(2), title(3)];
+        let menus = vec![MenuNav {
+            id: 9,
+            playlist: 100,
+            buttons: vec![Link::Stop],
+            end_action: Link::NotSet,
+            motion: None,
+            button_prefix: Vec::new(),
+            end_override: None,
+            end_streams: EndStreams::default(),
+            button_overrides: Vec::new(),
+            select: 0,
+            pages: None,
+        }];
+        let top = |title_remote: &Link| -> Result<Vec<NavCommand>, BdError> {
+            let navigation = build_navigation_with_top(
+                (&Link::Stop, &[], None),
+                (title_remote, &[a3_off]),
+                &titles,
+                &menus,
+                &map,
+            )?;
+            navigation
+                .objects
+                .get(usize::from(navigation.top_menu))
+                .map(|object| object.commands.clone())
+                .ok_or_else(|| invalid("missing top menu object"))
+        };
+        let to_b = Link::Timeline {
+            id: TimelineId(6),
+            chapter: 0,
+        };
+        assert_eq!(top(&to_b)?, vec![a3_off, NavCommand::jump_title(2)]);
+        assert_eq!(
+            top(&Link::Playlist { id: 8 })?,
+            vec![a3_off, NavCommand::jump_title(3)]
+        );
+        assert_eq!(top(&Link::Stop)?, vec![NavCommand::nop()]);
+        // Objects: first play, top menu, the three titles, then the menu.
+        assert_eq!(top(&Link::NotSet)?, vec![NavCommand::jump_object(5)]);
+        Ok(())
+    }
+
     #[test]
     fn streams_are_chosen_before_the_first_play_and_a_buttons_link() -> Result<(), BdError> {
         let mut map = TitleMap::default();
         let _ = map.timelines.insert(5, 1);
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -1698,6 +2216,7 @@ mod tests {
         let audio_two = NavCommand::set_stream(Some(2), None);
         let menus = vec![MenuNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             button_overrides: Vec::new(),
             id: 7,
             playlist: 100,
@@ -1711,7 +2230,7 @@ mod tests {
         let subtitles_off = NavCommand::set_stream(None, Some((false, 1)));
         let navigation = build_navigation_with_top(
             (&play, &[subtitles_off], None),
-            &Link::NotSet,
+            (&Link::NotSet, &[]),
             &titles,
             &menus,
             &map,
@@ -1739,6 +2258,7 @@ mod tests {
         let map = TitleMap::default();
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -1752,6 +2272,7 @@ mod tests {
         let menus = vec![
             MenuNav {
                 end_override: None,
+                end_streams: EndStreams::default(),
                 button_overrides: Vec::new(),
                 id: 7,
                 playlist: 100,
@@ -1765,6 +2286,7 @@ mod tests {
             },
             MenuNav {
                 end_override: None,
+                end_streams: EndStreams::default(),
                 button_overrides: Vec::new(),
                 id: 9,
                 playlist: 101,
@@ -1802,6 +2324,7 @@ mod tests {
         let _ = map.timelines.insert(5, 1);
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -1810,6 +2333,7 @@ mod tests {
         }];
         let menus = vec![MenuNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             button_overrides: Vec::new(),
             id: 7,
             playlist: 100,
@@ -1843,6 +2367,7 @@ mod tests {
         let _ = map.timelines.insert(5, 1);
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -1851,6 +2376,7 @@ mod tests {
         }];
         let menu = |end_action: Link, motion: MenuMotion| MenuNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             button_overrides: Vec::new(),
             id: 7,
             playlist: 100,
@@ -1931,6 +2457,7 @@ mod tests {
         let map = TitleMap::default();
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -1940,6 +2467,7 @@ mod tests {
         let menus = vec![
             MenuNav {
                 end_override: None,
+                end_streams: EndStreams::default(),
                 button_overrides: Vec::new(),
                 id: 10,
                 playlist: 10,
@@ -1952,6 +2480,7 @@ mod tests {
             },
             MenuNav {
                 end_override: None,
+                end_streams: EndStreams::default(),
                 button_overrides: Vec::new(),
                 id: 20,
                 playlist: 20,
@@ -2001,6 +2530,7 @@ mod tests {
         let map = TitleMap::default();
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -2009,6 +2539,7 @@ mod tests {
         }];
         let menus = vec![MenuNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             button_overrides: Vec::new(),
             id: 7,
             playlist: 100,
@@ -2049,10 +2580,12 @@ mod tests {
             slideshows: BTreeMap::new(),
             playlists: BTreeMap::new(),
             chapter_playlists: BTreeMap::new(),
+            chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
         };
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -2061,6 +2594,7 @@ mod tests {
         }];
         let menu = |buttons: Vec<Link>| MenuNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             button_overrides: Vec::new(),
             id: 7,
             playlist: 20,
@@ -2114,10 +2648,12 @@ mod tests {
             slideshows: BTreeMap::new(),
             playlists: BTreeMap::new(),
             chapter_playlists: BTreeMap::new(),
+            chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
         };
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -2126,6 +2662,7 @@ mod tests {
         }];
         let menus = vec![MenuNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             button_overrides: Vec::new(),
             id: 7,
             playlist: 20,
@@ -2191,6 +2728,7 @@ mod tests {
         let map = TitleMap::default();
         let titles = vec![TitleNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
@@ -2199,6 +2737,7 @@ mod tests {
         }];
         let menus = vec![MenuNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             button_overrides: Vec::new(),
             id: 7,
             playlist: 100,
@@ -2244,12 +2783,14 @@ mod tests {
                 button: Some(0),
             },
             end_override: None,
+            end_streams: EndStreams::default(),
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
         }];
         let page = |id: u64, page: u8, buttons: Vec<Link>, motion: Option<MenuMotion>| MenuNav {
             end_override: None,
+            end_streams: EndStreams::default(),
             button_overrides: Vec::new(),
             id,
             playlist: 100,

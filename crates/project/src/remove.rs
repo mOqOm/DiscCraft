@@ -29,7 +29,7 @@ impl Target {
             (Target::Menu(target), Link::Menu { id, .. }) => *id == target,
             (Target::Slideshow(target), Link::Slideshow { id }) => *id == target,
             (Target::Playlist(target), Link::Playlist { id }) => *id == target,
-            (Target::ChapterPlaylist(target), Link::ChapterPlaylist { id }) => *id == target,
+            (Target::ChapterPlaylist(target), Link::ChapterPlaylist { id, .. }) => *id == target,
             _ => false,
         }
     }
@@ -50,9 +50,8 @@ impl Project {
             )));
         }
         for playlist in self.playlists.values_mut() {
-            playlist
-                .items
-                .retain(|item| *item != PlaylistItem::Timeline(id));
+            // (With the items that play it from a chapter: M6.1274.)
+            playlist.retain_items(|item| item.timeline() != Some(id));
         }
         for chapter_playlist in self.chapter_playlists_of(id) {
             let _ = self.remove_chapter_playlist(chapter_playlist);
@@ -87,9 +86,8 @@ impl Project {
             )));
         }
         for playlist in self.playlists.values_mut() {
-            playlist
-                .items
-                .retain(|item| *item != PlaylistItem::ChapterPlaylist(id));
+            // (With the items that play it from an entry: M6.1274.)
+            playlist.retain_items(|item| item.chapter_playlist() != Some(id));
         }
         self.clear_links(Target::ChapterPlaylist(id));
         self.drop_places(id);
@@ -140,9 +138,7 @@ impl Project {
             )));
         }
         for playlist in self.playlists.values_mut() {
-            playlist
-                .items
-                .retain(|item| *item != PlaylistItem::Slideshow(id));
+            playlist.retain_items(|item| item != PlaylistItem::Slideshow(id));
         }
         self.clear_links(Target::Slideshow(id));
         self.drop_places(id);
@@ -225,7 +221,10 @@ impl Project {
         for menu in self.menus.values() {
             let uses = menu.audio == Some(id)
                 || match &menu.background {
-                    MenuBackground::Image { asset } => backgrounds && *asset == id,
+                    // M6.1293: and the picture in the place of its bottom layer.
+                    MenuBackground::Image { asset, bottom, .. } => {
+                        backgrounds && (*asset == id || *bottom == Some(id))
+                    }
                     // The layers over the video count as the background (M6.402).
                     MenuBackground::Video { asset, layers, .. } => {
                         *asset == id || (backgrounds && *layers == Some(id))
@@ -260,6 +259,40 @@ impl Project {
                 *link = Link::NotSet;
             }
         });
+    }
+
+    /// Every link in the project, as [`Project::visit_links`] visits them (M6.1266: to read them without changing).
+    pub(crate) fn links(&self) -> Vec<&Link> {
+        let settings = &self.settings;
+        let mut links = vec![&settings.first_play, &settings.title_remote];
+        links.extend(settings.first_play_override.as_ref());
+        for menu in self.menus.values() {
+            links.push(&menu.end_action);
+            links.extend(menu.override_link.as_ref());
+            for button in &menu.buttons {
+                links.push(&button.link);
+                links.extend(button.override_link.as_ref());
+            }
+        }
+        for timeline in self.timelines.values() {
+            links.extend([
+                &timeline.end_action,
+                &timeline.menu_remote,
+                &timeline.popup_menu,
+                &timeline.parental_alternative,
+            ]);
+            links.extend(timeline.override_link.as_ref());
+        }
+        for slideshow in self.slideshows.values() {
+            links.extend([&slideshow.end_action, &slideshow.menu_remote]);
+            links.extend(slideshow.override_link.as_ref());
+        }
+        links.extend(self.playlists.values().map(|playlist| &playlist.end_action));
+        for playlist in self.chapter_playlists.values() {
+            links.push(&playlist.end_action);
+            links.extend(playlist.override_link.as_ref());
+        }
+        links
     }
 
     /// Calls `visit` with every link in the project (first play, title button, buttons, end actions, remotes).
@@ -358,9 +391,7 @@ mod tests {
         )?;
 
         let chapter_playlist = project.add_chapter_playlist(timeline, None)?;
-        project.settings.title_remote = Link::ChapterPlaylist {
-            id: chapter_playlist,
-        };
+        project.settings.title_remote = Link::chapter_playlist(chapter_playlist);
 
         project.remove_timeline(timeline)?;
 
@@ -375,6 +406,50 @@ mod tests {
             .and_then(|menu| menu.buttons.first())
             .map(|button| button.link.clone());
         assert_eq!(link, Some(Link::NotSet));
+        Ok(())
+    }
+
+    /// M6.1266: the links read without changing them are those visited to change them, in the same order.
+    #[test]
+    fn the_links_read_are_the_links_visited() -> Result<(), Box<dyn Error>> {
+        let (mut project, timeline, menu) = project_with_timeline()?;
+        let _ = project.add_slideshow(None)?;
+        let _ = project.add_playlist(None)?;
+        let _ = project.add_chapter_playlist(timeline, None)?;
+        let _ = project.add_button(menu, "play".to_owned(), None, Link::Stop)?;
+        let mut next = 0_u64;
+        project.visit_links(|link| {
+            next += 1;
+            *link = Link::Playlist { id: next };
+        });
+        let mut overrides = 0_u64;
+        let mut set_override = |link: &mut Option<Link>| {
+            overrides += 1;
+            *link = Some(Link::Slideshow { id: overrides });
+        };
+        set_override(&mut project.settings.first_play_override);
+        for menu in project.menus.values_mut() {
+            set_override(&mut menu.override_link);
+            for button in &mut menu.buttons {
+                set_override(&mut button.override_link);
+            }
+        }
+        for timeline in project.timelines.values_mut() {
+            set_override(&mut timeline.override_link);
+        }
+        for show in project.slideshows.values_mut() {
+            set_override(&mut show.override_link);
+        }
+        for list in project.chapter_playlists.values_mut() {
+            set_override(&mut list.override_link);
+        }
+        let read: Vec<Link> = project.links().into_iter().cloned().collect();
+        let mut visited = Vec::new();
+        project.visit_links(|link| visited.push(link.clone()));
+        assert_eq!(read, visited);
+        // Every place there is: the disc's three, the menu's two and its button's two, the timeline's five, the
+        // slideshow's three, the playlist's one and the chapter playlist's two.
+        assert_eq!(read.len(), 18, "{read:?}");
         Ok(())
     }
 
@@ -500,7 +575,7 @@ mod tests {
         ] {
             let id = project.add_menu(None)?;
             let menu = project.menu_mut(id).ok_or("menu")?;
-            menu.background = MenuBackground::Image { asset };
+            menu.background = MenuBackground::image(asset);
             if let Some(asset) = graphic {
                 menu.graphics.push(MenuGraphic {
                     rect: Rect {

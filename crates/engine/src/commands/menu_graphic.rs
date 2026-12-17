@@ -17,9 +17,19 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Layer Visibility / Lock",
         menu: &["Menu"],
         shortcut: None,
-        params: r#"{"menu": id, "kind": "button" | "text" | "graphic", "index": n, "hidden"?: bool, "locked"?: bool}"#,
+        params: r#"{"menu": id, "kind": "button" | "text" | "graphic", "index": n, "hidden"?: bool (not true for a button that draws a button set of the menu's PSD), "locked"?: bool}"#,
         enabled: always_enabled,
         run: run_set_layer,
+        journal: true,
+    },
+    CommandSpec {
+        id: "menu.setPsdLayerHidden",
+        label: "Change Layer Visibility",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "layer"?: id (a layer of the menu's PSD by its PSD layer id: no button set, page group, or (=n) layer in a button set), "name"?: string (without "layer": the topmost such layer of that name), "hidden": bool} → {"layer": id}"#,
+        enabled: always_enabled,
+        run: run_set_psd_layer_hidden,
         journal: true,
     },
     CommandSpec {
@@ -124,9 +134,10 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
-/// A frame coordinate parameter.
 /// Encore's Layers panel eye and lock on a button set, a text or a graphic: hidden is not drawn (in the viewer nor on
-/// the disc; a hidden button stays a button), locked cannot be picked in the menu viewer.
+/// the disc; a hidden button stays a button), locked cannot be picked in the menu viewer. A button that draws a button
+/// set of the menu's PSD is not hidden (M6.1277: that eye changes nothing in Encore); one hidden by it before can be
+/// shown again.
 fn run_set_layer(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     let kind = req_str(params, "kind")?;
@@ -137,6 +148,17 @@ fn run_set_layer(session: &mut Session, params: &Value) -> CommandResult {
         Some(_) => Err(format!("parameter \"{name}\" must be a boolean")),
     };
     let (hidden, locked) = (flag("hidden")?, flag("locked")?);
+    // M6.1277: the eye of a button set of the menu's PSD does not hide its button, as in Encore (docs/encore-behavior.md
+    // 9.45); one hidden so before (M10.47) can be shown again.
+    if kind == "button"
+        && hidden == Some(true)
+        && let Some(menu) = session.project.menu(menu_id)
+        && disccraft_menu::draws_psd_set(&session.project, menu, index)
+    {
+        return Err(format!(
+            "button {index} is a button set of the menu's PSD: its eye does not hide it (as in Encore)"
+        ));
+    }
     let Some(menu) = session.project.menu_mut(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };
@@ -163,6 +185,133 @@ fn run_set_layer(session: &mut Session, params: &Value) -> CommandResult {
         *slot_locked = locked;
     }
     Ok(empty_object())
+}
+
+/// Encore's Layers panel eye on a layer of a menu's PSD that is no button set (M6.1261, docs/encore-behavior.md 9.45):
+/// shows or hides the layer on this menu only, on all its pages (they show one PSD), whatever the PSD has; the PSD
+/// file stays as it is. A button set's eye changes nothing (M6.1277), a page's `(#)` group is the page, and
+/// the eye of a `(=n)` layer inside a button set (its highlight) is not flipped, as in Encore: none is taken here. A
+/// set whose button was converted to an object is a plain group (M6.1259), its `(=n)` layers part of the picture.
+fn run_set_psd_layer_hidden(session: &mut Session, params: &Value) -> CommandResult {
+    let menu_id = MenuId(req_u64(params, "menu")?);
+    let hidden = match params.get("hidden") {
+        Some(Value::Bool(hidden)) => *hidden,
+        _ => return Err("parameter \"hidden\" must be a boolean".to_string()),
+    };
+    let wanted = (opt_u64(params, "layer")?, opt_str(params, "name")?);
+    let menu = session
+        .project
+        .menu(menu_id)
+        .ok_or_else(|| format!("menu {} does not exist", menu_id.0))?;
+    let path = menu
+        .background
+        .document()
+        .and_then(|asset| session.project.assets.get(&asset))
+        .map(|asset| std::path::PathBuf::from(&asset.path))
+        .filter(|path| disccraft_photo::is_document(path))
+        .ok_or_else(|| format!("menu {} is not made from a PSD", menu_id.0))?;
+    let tree = disccraft_photo::psd_layer_tree(&path).map_err(|error| error.to_string())?;
+    let tree = seen_tree(session, menu_id, &tree);
+    let (node, in_set) = match wanted {
+        (Some(id), _) => psd_layer(&tree, false, &|node, _| node.id.map(u64::from) == Some(id)),
+        (None, Some(name)) => psd_layer(&tree, false, &|node, in_set| {
+            node.name == name
+                && node.button.is_none()
+                && node.page.is_none()
+                && !(in_set && node.is_highlight())
+        }),
+        (None, None) => return Err("give \"layer\" (a PSD layer id) or \"name\"".to_string()),
+    }
+    .ok_or_else(|| format!("the PSD of menu {} has no such layer", menu_id.0))?;
+    if in_set && node.is_highlight() {
+        return Err(format!(
+            "{} is a button's highlight: its eye is not flipped (as in Encore)",
+            node.name
+        ));
+    }
+    if node.button.is_some() {
+        return Err(format!(
+            "{} is a button set: its eye changes nothing (as in Encore)",
+            node.name
+        ));
+    }
+    if node.page.is_some() {
+        return Err(format!("{} is a page of the menu", node.name));
+    }
+    let layer = node
+        .id
+        .ok_or_else(|| format!("{} has no PSD layer id", node.name))?;
+    let own = !node.visible;
+    for page in session.project.menu_pages(menu_id) {
+        if let Some(menu) = session.project.menu_mut(page) {
+            menu.set_psd_layer_hidden(layer, hidden, Some(own));
+        }
+    }
+    Ok(object(&[("layer", Value::from(layer))]))
+}
+
+/// The layer tree of the PSD of the menu `menu_id` as its Layers panel has it: the button sets of buttons converted to
+/// objects plain groups, their `(=n)` layers shown (M6.1259), whose eyes are the menu's as any other group's.
+fn seen_tree(
+    session: &Session,
+    menu_id: MenuId,
+    tree: &[disccraft_photo::PsdTreeNode],
+) -> Vec<disccraft_photo::PsdTreeNode> {
+    let project = &session.project;
+    let owners: std::collections::HashMap<usize, Vec<disccraft_menu::PsdSetOwner>> = project
+        .menu_pages(menu_id)
+        .into_iter()
+        .filter_map(|id| {
+            let menu = project.menu(id)?;
+            let page = match menu.psd_page {
+                None => 0,
+                Some(disccraft_project::NO_PSD_PAGE) => return None,
+                Some(page) => usize::from(page),
+            };
+            Some((page, disccraft_menu::psd_set_owners(project, menu, page)))
+        })
+        .collect();
+    objects_as_groups(tree, &owners)
+}
+
+/// `nodes` with the button sets `owners` has as objects plain groups ([`seen_tree`]).
+fn objects_as_groups(
+    nodes: &[disccraft_photo::PsdTreeNode],
+    owners: &std::collections::HashMap<usize, Vec<disccraft_menu::PsdSetOwner>>,
+) -> Vec<disccraft_photo::PsdTreeNode> {
+    nodes
+        .iter()
+        .map(|node| {
+            let object = node.button.is_some_and(|(page, number)| {
+                owners.get(&page).and_then(|owners| owners.get(number))
+                    == Some(&disccraft_menu::PsdSetOwner::Object)
+            });
+            if object {
+                node.as_object()
+            } else {
+                disccraft_photo::PsdTreeNode {
+                    children: objects_as_groups(&node.children, owners),
+                    ..node.clone()
+                }
+            }
+        })
+        .collect()
+}
+
+/// The first layer of a PSD's layer tree (the top first, a group before its layers) that `wanted` takes, given the
+/// layer and whether it is inside a button set (`in_set` for `tree`'s own); with that.
+fn psd_layer<'a>(
+    tree: &'a [disccraft_photo::PsdTreeNode],
+    in_set: bool,
+    wanted: &dyn Fn(&disccraft_photo::PsdTreeNode, bool) -> bool,
+) -> Option<(&'a disccraft_photo::PsdTreeNode, bool)> {
+    tree.iter().find_map(|node| {
+        if wanted(node, in_set) {
+            Some((node, in_set))
+        } else {
+            psd_layer(&node.children, in_set || node.button.is_some(), wanted)
+        }
+    })
 }
 
 fn coord(params: &Value, name: &str) -> Result<Option<u16>, String> {
@@ -718,7 +867,8 @@ fn run_convert_to_button(session: &mut Session, params: &Value) -> CommandResult
     Ok(object(&[("button", Value::from(button))]))
 }
 
-/// Encore's オブジェクト ▸ オブジェクトに変換: the button goes; its text stays as a text object of the same size.
+/// Encore's オブジェクト ▸ オブジェクトに変換: the button goes; its text stays as a text object of the same size, and
+/// a PSD button's set stays as a plain group of the menu (M6.1259).
 fn run_convert_to_object(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     let index = req_usize(params, "button")?;
@@ -732,13 +882,16 @@ fn run_convert_to_object(session: &mut Session, params: &Value) -> CommandResult
         .project
         .remove_button(menu_id, index)
         .map_err(|error| error.to_string())?;
-    if button.label.trim().is_empty() {
-        return Ok(empty_object());
-    }
     let menu = session
         .project
         .menu_mut(menu_id)
         .ok_or_else(|| format!("menu {} does not exist", menu_id.0))?;
+    // A PSD button's set stays on the menu as a picture (M6.1254: as Encore's Convert to Object keeps it; Delete
+    // takes it away): a plain group whose `(=n)` layers show (M6.1259, as Encore leaves it).
+    menu.convert_psd_set(&button);
+    if button.label.trim().is_empty() {
+        return Ok(empty_object());
+    }
     menu.texts.push(MenuText {
         // The button's layer effects stay with its text (M6.342).
         effects: button.effects,

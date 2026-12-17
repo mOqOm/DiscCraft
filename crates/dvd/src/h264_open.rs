@@ -6,7 +6,6 @@
 use std::fs;
 use std::ops::Range;
 
-use craft_media::ReadSeekSource;
 use craft_media::mpegts::File;
 use disccraft_transcode::CodedFrame;
 use disccraft_transcode::h264_start::{NewStart, Place, Shift, Shifted};
@@ -90,7 +89,7 @@ pub(crate) fn decoded_in_turn(
 /// a Blu-ray title of `format` whose time 0 is `origin`: the first one, and one at each of the units `joints`. `None`
 /// when one of them cannot.
 pub(crate) fn opened(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     frames: &[CodedFrame],
@@ -167,7 +166,7 @@ pub(crate) fn opened(
 
 /// The bytes of `frame` of stream `index`: its access unit, or both of its fields'.
 pub(crate) fn read_frame(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     index: usize,
     frame: &CodedFrame,

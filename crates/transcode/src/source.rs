@@ -5,7 +5,7 @@ use filmcraft_codecs::MpegSource;
 use filmcraft_codecs::{openers, reader_openers};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::reader::{FileReader, open_reader};
-use filmcraft_media::{FrameRequest, MediaInfo, MediaKind, MediaSource, SharedReader};
+use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, SharedReader};
 use filmcraft_time::{FrameRate, Tick};
 
 use crate::file_start::CutStart;
@@ -627,11 +627,15 @@ impl Source {
             .unwrap_or("input");
 
         // (M6.1151: a transport stream of several programmes is read as the one with the largest picture.)
-        let reader = crate::programmes::of_one(path, Arc::new(reader));
+        let file: SharedReader = Arc::new(reader);
+        let reader = crate::programmes::of_one(path, Arc::clone(&file));
         let head = filmcraft_media::reader::read_range(&*reader, 0, 4096)
             .map_err(|error| io_error(path, error))?;
+        // M9.174: whether `reader` reads the file as it is (its version is then the file's, for craft-media's index stores).
+        let mut whole = Arc::ptr_eq(&reader, &file);
         // M6.1074: an FLV file is read as the MP4 file of its samples.
         let (name, reader, head) = if head.starts_with(crate::flv::SIGNATURE) {
+            whole = false;
             let refuse =
                 |problem| TranscodeError::Unsupported(format!("{}: {problem}", path.display()));
             let reader = crate::flv::as_mp4(&reader).map_err(refuse)?;
@@ -645,66 +649,83 @@ impl Source {
         // MPEG program, transport and video elementary streams: opened as FilmCraft's reader opener does, keeping
         // the source's own type for its timestamps. DV (a raw DV file, or an AVI of DV) is decoded here (M6.410).
         let mut with_the_sound = None;
-        let (media, timing): (Arc<dyn MediaSource>, _) =
-            if let Some(dv) = crate::dv_source::open(name, path, &reader, &head)? {
-                (Arc::new(dv), None)
-            } else if let Some(mpeg) = crate::avi_mpeg::open(name, &reader, &head)? {
-                // MPEG video in an AVI (M6.417).
-                (crate::own_sound::with_own_sound(&reader, &head, mpeg), None)
-            } else if let Some(es) = crate::es_source::open(name, path, &reader, &head)? {
-                // An HD Blu-ray clip's encode in the build's cache, with its index beside it (M6.573); an MPEG-2
-                // video elementary stream, read a picture at a time (M6.580) and timed by its pulldown as before.
-                let timing = es_timing(&*es, path);
-                (es, timing)
-            } else if let Some(sound) = crate::coded_words::open(name, path, &reader)? {
-                // Dolby Digital in a WAV that says it is PCM (M6.1073).
-                (sound, None)
-            } else if let Some(sound) = crate::own_sound::alone(&reader, &head, name) {
-                // G.711 or ADPCM in a WAV file, and CAF files (M6.825).
-                (sound, None)
-            } else if let Some(sound) = crate::sound_file::open(name, path, &reader, &head) {
-                // AIFF, AAC, MPEG audio, AC-3, FLAC and Ogg sound, read a block at a time instead of decoded whole
-                // (M6.583).
-                (sound, None)
-            } else if let Some(picture) = crate::still::open(name, path, &head)? {
-                // A HEIC or AVIF picture (M6.797).
-                (picture, None)
-            } else if filmcraft_codecs::mpeg::sniff(&head) {
-                opened_mpeg(name, path, reader)?
-            } else {
-                let reader_openers = reader_openers();
-                let extra = openers();
-                let media = match open_reader(name, reader.clone(), &reader_openers, &extra) {
-                    // An AVI, a Matroska or an Ogg file whose video DiscCraft decodes itself (M6.561, M6.567).
-                    // M6.797: a photo whose colours are not sRGB's, converted to it.
-                    Ok(media) => {
-                        let media = crate::own_source::with_own_video(&reader, &head, media)?;
-                        // M6.825: sound the media reader has no decoder for, or reads at a wrong rate.
-                        let media = crate::own_sound::with_own_sound(&reader, &head, media);
-                        // M6.991: sound whose channels change.
-                        let media =
-                            crate::changing_sound::with_changing_sound(path, &reader, &head, media);
-                        crate::still::in_srgb(path, media)
-                    }
-                    // An Ogg file of Theora video and no sound, which the media reader does not open (M6.567).
-                    // M6.1046: a picture that only the menus' reader takes.
-                    Err(error) => crate::own_source::alone(&reader, &head, name)?
-                        .or_else(|| crate::still::as_in_a_menu(name, path))
-                        .ok_or_else(|| TranscodeError::Decode(error.to_string()))?,
-                };
-                // M6.732: an MP4 / QuickTime file cut short, as long as the samples it holds.
-                let media = if crate::cut_short::is_cut_short(path) {
-                    crate::cut_short::as_held(path, media)
-                } else {
-                    // M6.778: H.264 with a field in each sample is counted in frames.
-                    crate::sample_fields::read_as_frames(name, path, media)
-                };
-                let media = picture_length(path, dv_pixel_aspect(path, media));
-                let whole = media.info().duration;
-                let media = to_its_picture_end(path, media);
-                with_the_sound = (media.info().duration < whole).then_some(whole);
-                (media, None)
+        let (media, timing): (Arc<dyn MediaSource>, _) = if let Some(dv) =
+            crate::dv_source::open(name, path, &reader, &head)?
+        {
+            (Arc::new(dv), None)
+        } else if let Some(mpeg) = crate::avi_mpeg::open(name, &reader, &head)? {
+            // MPEG video in an AVI (M6.417).
+            (
+                crate::own_sound::with_own_sound(&reader, None, &head, mpeg),
+                None,
+            )
+        } else if let Some(es) = crate::es_source::open(name, path, &reader, &head)? {
+            // An HD Blu-ray clip's encode in the build's cache, with its index beside it (M6.573); an MPEG-2
+            // video elementary stream, read a picture at a time (M6.580) and timed by its pulldown as before.
+            let timing = es_timing(&*es, path);
+            (es, timing)
+        } else if let Some(sound) = crate::coded_words::open(name, path, &reader)? {
+            // Dolby Digital in a WAV that says it is PCM (M6.1073).
+            (sound, None)
+        } else if let Some(sound) = crate::own_sound::alone(&reader, &head, name) {
+            // G.711 or ADPCM in a WAV file, and CAF files (M6.825).
+            (sound, None)
+        } else if let Some(sound) = crate::sound_file::open(name, path, &reader, &head) {
+            // AIFF, AAC, MPEG audio, AC-3, FLAC and Ogg sound, read a block at a time instead of decoded whole
+            // (M6.583).
+            (sound, None)
+        } else if let Some(picture) = crate::still::open(name, path, &head)? {
+            // A HEIC or AVIF picture (M6.797).
+            (picture, None)
+        } else if filmcraft_codecs::mpeg::sniff(&head) && !disccraft_photo::is_flat_picture(path) {
+            // (M6.1284: a picture by its header is not one, though the test can take it for a transport stream.)
+            opened_mpeg(name, path, reader)?
+        } else {
+            let reader_openers = reader_openers();
+            let extra = openers();
+            let opened = match open_reader(name, reader.clone(), &reader_openers, &extra) {
+                Err(error) if disccraft_photo::is_flat_picture(path) => {
+                    as_a_picture(name, &head, &reader, (&reader_openers, &extra)).ok_or(error)
+                }
+                opened => opened,
             };
+            let media = match opened {
+                // An AVI, a Matroska or an Ogg file whose video DiscCraft decodes itself (M6.561, M6.567).
+                // M6.797: a photo whose colours are not sRGB's, converted to it.
+                Ok(media) => {
+                    let whole_file = whole.then_some(path);
+                    let media =
+                        crate::own_source::with_own_video(&reader, whole_file, &head, media)?;
+                    // M6.825: sound the media reader has no decoder for, or reads at a wrong rate.
+                    let media = crate::own_sound::with_own_sound(&reader, whole_file, &head, media);
+                    // M6.991: sound whose channels change.
+                    let media = crate::changing_sound::with_changing_sound(
+                        path,
+                        (&reader, whole),
+                        &head,
+                        media,
+                    );
+                    crate::still::in_srgb(path, media)
+                }
+                // An Ogg file of Theora video and no sound, which the media reader does not open (M6.567).
+                // M6.1046: a picture that only the menus' reader takes.
+                Err(error) => crate::own_source::alone(&reader, &head, name)?
+                    .or_else(|| crate::still::as_in_a_menu(name, path))
+                    .ok_or_else(|| TranscodeError::Decode(error.to_string()))?,
+            };
+            // M6.732: an MP4 / QuickTime file cut short, as long as the samples it holds.
+            let media = if crate::cut_short::is_cut_short(path) {
+                crate::cut_short::as_held(path, media)
+            } else {
+                // M6.778: H.264 with a field in each sample is counted in frames.
+                crate::sample_fields::read_as_frames(name, path, media)
+            };
+            let media = picture_length(path, dv_pixel_aspect(path, media));
+            let whole = media.info().duration;
+            let media = to_its_picture_end(path, media);
+            with_the_sound = (media.info().duration < whole).then_some(whole);
+            (media, None)
+        };
 
         let source = Self {
             media,
@@ -722,6 +743,49 @@ impl Source {
         validate_sound(path, bytes, source.info())?;
         Ok(source)
     }
+}
+
+/// One of the media reader's readers that tell a file by its first bytes ([`reader_openers`]).
+type ReaderOpener =
+    fn(&str, &[u8], &SharedReader) -> Option<Result<Arc<dyn MediaSource>, MediaError>>;
+/// One of the media reader's readers of a whole file in memory ([`openers`]).
+type BytesOpener = fn(&str, Arc<[u8]>) -> Option<Result<Arc<dyn MediaSource>, MediaError>>;
+
+/// M6.1284: the picture `name` (by its header a PNG, a JPEG, a GIF, a BMP, a TIFF or a WebP; `head` its first bytes) as
+/// the media reader reads any picture: asked again without those of its readers (`readers`, and `whole` of a file in
+/// memory) that take the file by its first bytes and do not read it as a still. The media reader keeps to the first of its
+/// readers that takes a file, and its reader of transport streams takes some pictures for a Blu-ray's transport stream by
+/// sync bytes (0x47) a packet apart in their first bytes (a BMP of a grey of 71, the rows of a 720-wide PNG of a grid that
+/// zlib compresses to bytes that repeat), then refuses them ("no video or audio streams"). `None` when the media reader
+/// does not read it as a still then either.
+fn as_a_picture(
+    name: &str,
+    head: &[u8],
+    reader: &SharedReader,
+    (readers, whole): (&[ReaderOpener], &[BytesOpener]),
+) -> Option<Arc<dyn MediaSource>> {
+    let is_a_still = |media: &Arc<dyn MediaSource>| {
+        media.info().kind == MediaKind::Still && media.info().video.is_some()
+    };
+    // One that takes the file and reads it as something other than a still, or not at all.
+    let refuses = |opened: Option<Result<Arc<dyn MediaSource>, MediaError>>| {
+        opened.is_some_and(|opened| !opened.is_ok_and(|media| is_a_still(&media)))
+    };
+    let readers: Vec<ReaderOpener> = readers
+        .iter()
+        .copied()
+        .filter(|open| !refuses(open(name, head, reader)))
+        .collect();
+    // (Told by the same first bytes: such a reader takes a transport stream by them.)
+    let bytes: Arc<[u8]> = Arc::from(head);
+    let whole: Vec<BytesOpener> = whole
+        .iter()
+        .copied()
+        .filter(|open| !refuses(open(name, Arc::clone(&bytes))))
+        .collect();
+    open_reader(name, Arc::clone(reader), &readers, &whole)
+        .ok()
+        .filter(is_a_still)
 }
 
 /// An MPEG program, transport or elementary stream: what it is read as, and how its video is really timed.
@@ -774,8 +838,9 @@ fn opened_mpeg(
         return Ok((media, timing));
     }
     let presented = mpeg.video_pts();
-    // M6.774: H.264 with IDR pictures far apart is read from the I pictures between them; M6.772: H.264 coded as
-    // fields is counted in frames.
+    // M6.774: H.264 with IDR pictures far apart is read from the I pictures between them (M6.1239: and H.264 whose
+    // GOPs after the first are open, each leading picture from the key picture before it); M6.772: H.264 coded as fields
+    // is counted in frames.
     let placed = crate::open_gops::with_open_gops(name, &mpeg, path);
     let is_placed = placed.is_some();
     let (media, presented) = placed
@@ -1151,7 +1216,7 @@ fn end_of_its_last_picture(
     let is_mpeg = |codec: &Codec| matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video);
     let stream = file.find(Kind::Video, is_mpeg)?;
     let count = file.streams.get(stream)?.units.len();
-    let source = craft_media::ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let mut last: Option<pulldown::Picture> = None;
     for unit in (count.saturating_sub(LAST_UNITS)..count).rev() {
         let picture = pulldown::picture_in(&file.read_unit(&source, stream, unit).ok()?)?;
@@ -1377,7 +1442,7 @@ mod tests {
     use crate::test_mkv;
     use disccraft_test_support::hostile::{for_each_damage, riff_cuts};
     use filmcraft_frame::{AudioBuffer, VideoFrame};
-    use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
+    use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource};
     use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1711,5 +1776,156 @@ mod tests {
         assert_eq!(lead_of(1_000_000, 100_000, rate), 900_000);
         assert_eq!(lead_of(1_000_001, 100_000, rate), 0);
         assert_eq!(lead_of(i64::MAX, i64::MIN, rate), 0);
+    }
+
+    /// The picture `bytes` written as `name` in `dir`, as a title reads it: its kind, size, codec and pixel shape, the
+    /// pixel shape it is taken to have, and its first picture as RGBA.
+    fn read_picture(
+        dir: &std::path::Path,
+        name: &str,
+        bytes: &[u8],
+    ) -> (
+        MediaKind,
+        (u32, u32),
+        String,
+        (u32, u32),
+        (u32, u32),
+        Vec<u8>,
+    ) {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let source = Source::open(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let info = source.info();
+        let video = info.video.as_ref().unwrap();
+        let frame = source.video_frame(Tick(0)).unwrap();
+        (
+            info.kind,
+            (video.width, video.height),
+            video.codec.clone(),
+            video.par,
+            crate::pixel_aspect::still_pixel_aspect(&path).unwrap(),
+            crate::colour_table::rgba(&frame),
+        )
+    }
+
+    /// M6.1284: a picture whose first bytes have sync bytes where five packets of a transport stream would start (a BMP
+    /// of a grey of 71, 0x47; a PNG of that grey whose rows are stored, not compressed) is a picture of square pixels of
+    /// that grey. The media reader's test for MPEG took it for a Blu-ray's transport stream, and then refused it ("no video
+    /// or audio streams"); so did it a 720 x 480 PNG of a grey grid compressed as zlib does by default, at 38 greys of 256.
+    #[test]
+    fn a_picture_is_not_taken_for_a_transport_stream() {
+        use disccraft_test_support::pictures::{flat_bmp, stored_png};
+        let dir = disccraft_test_support::TempDir::new("transcode-picture-not-mpeg").unwrap();
+        for (name, bytes) in [
+            ("grey.png", stored_png(720, 480, [71; 3])),
+            ("grey.bmp", flat_bmp(720, 480, [71; 3])),
+        ] {
+            let (kind, size, _, _, aspect, rgba) = read_picture(dir.path(), name, &bytes);
+            assert_eq!(kind, MediaKind::Still, "{name}");
+            assert_eq!(size, (720, 480), "{name}");
+            assert_eq!(aspect, (1, 1), "{name}");
+            assert_eq!(rgba.len(), 720 * 480 * 4, "{name}");
+            assert!(
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == [71, 71, 71, 255]),
+                "{name}"
+            );
+        }
+    }
+
+    /// M6.1284: a picture that the media reader's test for MPEG takes for a transport stream is read as the same picture
+    /// is when it does not: of the same size and pixel shape, with the same pixels. Each of a PNG with an ICC profile
+    /// (Adobe RGB), one of 16 bits, one of a palette and a JPEG is read as it is and with a comment of "G"s (0x47, a
+    /// transport packet's sync byte) before its picture, which that test takes for one.
+    #[test]
+    fn a_picture_past_the_mpeg_test_is_read_as_before() {
+        use disccraft_test_support::pictures::{png_chunk, with_chunk_after_header};
+        let dir = disccraft_test_support::TempDir::new("transcode-picture-past-mpeg").unwrap();
+        let (width, height) = (48u32, 32u32);
+        let encoded = |colour: png::ColorType,
+                       depth: png::BitDepth,
+                       palette: Option<Vec<u8>>,
+                       data: &[u8]| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(colour);
+            encoder.set_depth(depth);
+            if let Some(palette) = palette {
+                encoder.set_palette(palette);
+            }
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(data)
+                .unwrap();
+            bytes
+        };
+        // A picture of colours that change across and down it.
+        let levels = |x: u32, y: u32| [x * 255 / width, y * 255 / height, 255 - x * 255 / width];
+        let rgb: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).flat_map(move |x| levels(x, y)))
+            .map(|level| u8::try_from(level).unwrap())
+            .collect();
+        let profiled = {
+            let profile = craft_cms::Builtin::AdobeRgbCompat
+                .profile()
+                .to_bytes()
+                .to_vec();
+            let mut chunk = b"Adobe RGB\0\0".to_vec();
+            chunk.extend(miniz_oxide::deflate::compress_to_vec_zlib(&profile, 6));
+            let plain = encoded(png::ColorType::Rgb, png::BitDepth::Eight, None, &rgb);
+            with_chunk_after_header(&plain, &png_chunk(b"iCCP", &chunk))
+        };
+        // 16 bits a sample, big-endian, the low byte apart from the high one.
+        let deep: Vec<u8> = rgb
+            .iter()
+            .enumerate()
+            .flat_map(|(at, level)| [*level, u8::try_from(at % 251).unwrap()])
+            .collect();
+        let deep = encoded(png::ColorType::Rgb, png::BitDepth::Sixteen, None, &deep);
+        let palette: Vec<u8> = (0..16u8)
+            .flat_map(|n| [n * 16, 255 - n * 16, n * 5])
+            .collect();
+        let indices: Vec<u8> = (0..width * height)
+            .map(|at| u8::try_from(at % 16).unwrap())
+            .collect();
+        let palette = encoded(
+            png::ColorType::Indexed,
+            png::BitDepth::Eight,
+            Some(palette),
+            &indices,
+        );
+        let jpeg = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../photo/tests/data/jpeg/ycc420_restart.jpg"),
+        )
+        .unwrap();
+        let comment = [b"Comment\0".as_slice(), &[b'G'; 1200]].concat();
+        let with_png_comment =
+            |png: &[u8]| with_chunk_after_header(png, &png_chunk(b"tEXt", &comment));
+        // A COM segment (ITU-T T.81 B.2.4.5) right after the SOI marker.
+        let with_jpeg_comment = |jpeg: &[u8]| {
+            let length = u16::try_from(2 + 1200).unwrap().to_be_bytes();
+            let segment = [&[0xFF, 0xFE], &length[..], &[b'G'; 1200]].concat();
+            let (start, rest) = jpeg.split_at(2);
+            [start, &segment, rest].concat()
+        };
+        for (name, plain, commented) in [
+            (
+                "profiled.png",
+                profiled.clone(),
+                with_png_comment(&profiled),
+            ),
+            ("deep.png", deep.clone(), with_png_comment(&deep)),
+            ("palette.png", palette.clone(), with_png_comment(&palette)),
+            ("restart.jpg", jpeg.clone(), with_jpeg_comment(&jpeg)),
+        ] {
+            let as_it_is = read_picture(dir.path(), name, &plain);
+            let past = read_picture(dir.path(), &format!("g-{name}"), &commented);
+            assert_eq!(as_it_is.0, MediaKind::Still, "{name}");
+            assert_eq!(past, as_it_is, "{name}");
+        }
     }
 }

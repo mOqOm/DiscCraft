@@ -2,11 +2,13 @@
 //! editing in the Monitor (add a subtitle at the current time, trim its in / out point, change its text).
 //!
 //! A subtitle asset's cues come from its file until the first edit; the edit copies them into the project (the
-//! file is left as it is) and from then on the project's cues are the asset's (`Asset::cues`).
+//! file is left as it is) and from then on the project's cues are the asset's (`Asset::cues`). M6.1242: an edit on a
+//! timeline's track whose file another track shows too first gives the track a copy of its own (`own_subtitles`), as
+//! Encore's subtitle tracks are each their own.
 
 use std::path::Path;
 
-use crate::params::{opt_str, opt_value, req_str, req_u64, req_usize};
+use crate::params::{opt_bool, opt_str, opt_value, req_str, req_u64, req_usize};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_menu::subtitle::guess_image_colors;
 use disccraft_menu::subtitle_file::{
@@ -40,7 +42,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Add Subtitle",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}"#,
+        params: r#"{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "group"?: 1-3, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick", "align"?: 0-100, "justify"?: "left" | "center" | "right", "image"?: {"path", "area", "colors"} (a picture subtitle's, as subtitle.cues lists it), "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own; a track whose file another track shows too gets a copy of its own first, the answer's "asset")}"#,
         enabled: always_enabled,
         run: run_add_cue,
         journal: true,
@@ -50,7 +52,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Change Subtitle",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}"#,
+        params: r#"{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own; a track whose file another track shows too gets a copy of its own first, the answer's "asset")}"#,
         enabled: always_enabled,
         run: run_set_cue,
         journal: true,
@@ -60,7 +62,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Delete Subtitle",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset": id, "cue": index}"#,
+        params: r#"{"asset": id, "cue": index, "ripple"?: bool (Ripple Delete: the subtitles the track shows after it move up by its length on the timeline; needs "timeline" and "track"), "timeline"?: id, "track"?: index (a track whose file another track shows too gets a copy of its own first, the answer's "asset"; left out: the file's subtitles on every track)}"#,
         enabled: always_enabled,
         run: run_remove_cue,
         journal: true,
@@ -80,7 +82,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Import Subtitles (Image Script)",
         menu: &["Timeline"],
         shortcut: None,
-        params: r##"{"path": string, "fab"?: bool, "folder"?: string, "background"?: "#rrggbb", "fill"?: "#rrggbb", "outline"?: "#rrggbb" (default: guessed from the first picture), "offset"?: ticks (Relative: added to every timecode)}"##,
+        params: r##"{"path": string, "fab"?: bool, "folder"?: string, "background"?: "#rrggbb", "fill"?: "#rrggbb", "outline"?: "#rrggbb" (default: guessed from the first picture), "offset"?: ticks (Relative: added to every timecode), "skip"?: bool (Encore's Skip All: a subtitle whose picture is not found, or that starts before the one before it ends, is left out; without it the script is refused)}"##,
         enabled: always_enabled,
         run: run_import_image_script,
         journal: true,
@@ -102,6 +104,9 @@ const DEFAULT_CUE_TICKS: i64 = 2 * 254_016_000_000;
 
 /// The longest text one subtitle holds (characters).
 const MAX_CUE_TEXT: usize = 2_000;
+
+/// The longest path of a picture subtitle's picture (bytes).
+const MAX_IMAGE_PATH: usize = 4_096;
 
 /// A subtitle asset.
 fn subtitle_asset<'a>(session: &'a Session, params: &Value) -> Result<&'a Asset, String> {
@@ -145,7 +150,8 @@ fn track_param(session: &Session, params: &Value) -> Result<SubtitleTrack, Strin
 
 /// Takes the times a track's timeline shows its subtitles at as the subtitles' own (their track then shows the whole
 /// of them), for a subtitle that is put where the timeline shows no part of the file: in an empty stretch of the video
-/// track. What was cut out of the timeline goes for good. Gives where each subtitle is now (`None`: gone).
+/// track. What was cut out of the timeline goes for good. Gives where each subtitle is now (`None`: gone). Refused for
+/// a file another track shows too (M6.1242: the edits give such a track a copy of its own first, `own_subtitles`).
 fn settle_times(session: &mut Session, params: &Value) -> Result<Vec<Option<usize>>, String> {
     let shown = track_param(session, params)?;
     let timeline = TimelineId(req_u64(params, "timeline")?);
@@ -210,6 +216,60 @@ fn opt_text(params: &Value) -> Result<Option<String>, String> {
     Ok(Some(text.replace("\r\n", "\n")))
 }
 
+/// The subtitles of `asset`'s file, as the project keeps them.
+fn file_cues(asset: &Asset, settings: &DiscSettings) -> Result<Vec<SubtitleCue>, String> {
+    Ok(read_subtitles(Path::new(&asset.path), settings)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|cue| SubtitleCue {
+            start: cue.start,
+            end: cue.end,
+            text: cue.text,
+            look: cue.look,
+            image: cue.image,
+        })
+        .collect())
+}
+
+/// M6.1242: Encore's subtitle tracks are each their own, so an edit on one never changes another. When the track
+/// `params` names (`"timeline"` and `"track"`) shows a subtitle file that another track shows too, it is given a
+/// copy of its own first ([`disccraft_project::Project::own_subtitle_asset`]: the subtitles as they are now, edited
+/// or the file's; the file stays as it is), and the edit goes to the copy: gives `params` naming the copy as
+/// `"asset"`. Without a track, or for a file no other track shows, `params` as they are. In the same command, so
+/// one undo takes back both, and a refused edit leaves no copy.
+fn own_subtitles(session: &mut Session, params: &Value) -> Result<Value, String> {
+    if opt_value(params, "timeline").is_none() {
+        return Ok(params.clone());
+    }
+    let shown = track_param(session, params)?.asset;
+    let uses = session
+        .project
+        .timelines
+        .values()
+        .flat_map(|timeline| &timeline.subtitles)
+        .filter(|other| other.asset == shown)
+        .count();
+    if uses < 2 {
+        return Ok(params.clone());
+    }
+    let timeline = TimelineId(req_u64(params, "timeline")?);
+    let track = req_usize(params, "track")?;
+    let asset = subtitle_asset(session, params)?;
+    let cues = match &asset.cues {
+        Some(cues) => cues.clone(),
+        None => file_cues(asset, &session.project.settings)?,
+    };
+    let copy = session
+        .project
+        .own_subtitle_asset((timeline, track), cues)
+        .map_err(|error| error.to_string())?;
+    let mut params = params.clone();
+    if let Some(map) = params.as_object_mut() {
+        let _ = map.insert("asset".to_string(), json!(copy.0));
+    }
+    Ok(params)
+}
+
 /// The asset's cues to edit: the project's, or (on the first edit) its file's copied into the project.
 fn editable_cues<'a>(
     session: &'a mut Session,
@@ -219,19 +279,7 @@ fn editable_cues<'a>(
     let id = asset.id;
     let copied = match &asset.cues {
         Some(_) => None,
-        None => Some(
-            read_subtitles(Path::new(&asset.path), &session.project.settings)
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .map(|cue| SubtitleCue {
-                    start: cue.start,
-                    end: cue.end,
-                    text: cue.text,
-                    look: cue.look,
-                    image: cue.image,
-                })
-                .collect(),
-        ),
+        None => Some(file_cues(asset, &session.project.settings)?),
     };
     let asset = session
         .project
@@ -248,9 +296,19 @@ fn run_add_cue(session: &mut Session, params: &Value) -> CommandResult {
     let start = opt_ticks(params, "start")?.ok_or("parameter \"start\" is required")?;
     let end = opt_ticks(params, "end")?;
     let text = opt_text(params)?.unwrap_or_default();
+    // M6.1230: a pasted or duplicated clip keeps its look and its picture.
+    let (group, stroke, align) = look_params(params)?;
+    let look = disccraft_project::CueLook {
+        group: group.flatten(),
+        stroke: stroke.flatten(),
+        align: align.flatten(),
+        justify: justify_param(params)?.flatten(),
+    };
+    let image = image_param(params)?;
     if start.0 < 0 {
         return Err("a subtitle cannot start before zero".to_string());
     }
+    let params = &own_subtitles(session, params)?;
     let track = track_param(session, params)?;
     let cues = editable_cues(session, params)?;
     if cues.len() >= MAX_SUBTITLE_CUES {
@@ -306,11 +364,11 @@ fn run_add_cue(session: &mut Session, params: &Value) -> CommandResult {
             start: from,
             end: to,
             text,
-            look: disccraft_project::CueLook::default(),
-            image: None,
+            look,
+            image,
         },
     );
-    Ok(json!({ "cue": index, "start": start.0, "end": end.0 }))
+    Ok(json!({ "cue": index, "start": start.0, "end": end.0, "asset": track.asset.0 }))
 }
 
 /// The look parameters of `subtitle.setCue`: for each of `"group"` (1 to 3), `"stroke"` and `"align"` (0 to 100),
@@ -365,15 +423,12 @@ fn look_params(
     Ok((group, stroke, align))
 }
 
-/// Changes a subtitle's in point, out point or text (Encore's Trim Subtitle In / Out Point to Here and typing in
-/// the Monitor). It must still start before it ends, and a moved point must not run into its neighbour.
-fn run_set_cue(session: &mut Session, params: &Value) -> CommandResult {
-    let mut index = req_usize(params, "cue")?;
-    let start = opt_ticks(params, "start")?;
-    let end = opt_ticks(params, "end")?;
-    let text = opt_text(params)?;
-    let look = look_params(params)?;
-    let justify = match params.get("justify") {
+/// The `"justify"` parameter: `None` when it is not given, `Some(None)` for `null` (the default), `Some(Some(_))` for
+/// a side.
+fn justify_param(
+    params: &Value,
+) -> Result<Option<Option<disccraft_project::SubtitleJustify>>, String> {
+    Ok(match params.get("justify") {
         None => None,
         Some(Value::Null) => Some(None),
         Some(value) => Some(Some(
@@ -384,7 +439,36 @@ fn run_set_cue(session: &mut Session, params: &Value) -> CommandResult {
                     "parameter \"justify\" must be left, center, right or null".to_string()
                 })?,
         )),
+    })
+}
+
+/// The `"image"` parameter (M6.1230): a picture subtitle's picture, as `subtitle.cues` lists it; `None` when it is not
+/// given or `null`.
+fn image_param(params: &Value) -> Result<Option<CueImage>, String> {
+    let image = match params.get("image") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => serde_json::from_value::<CueImage>(value.clone()).map_err(|_| {
+            "parameter \"image\" must be a picture subtitle's path, area and colors".to_string()
+        })?,
     };
+    if image.path.is_empty() || image.path.len() > MAX_IMAGE_PATH {
+        return Err(format!(
+            "a picture subtitle's path has 1 to {MAX_IMAGE_PATH} bytes"
+        ));
+    }
+    Ok(Some(image))
+}
+
+/// Changes a subtitle's in point, out point or text (Encore's Trim Subtitle In / Out Point to Here and typing in
+/// the Monitor). It must still start before it ends, and a moved point must not run into its neighbour.
+fn run_set_cue(session: &mut Session, params: &Value) -> CommandResult {
+    let mut index = req_usize(params, "cue")?;
+    let start = opt_ticks(params, "start")?;
+    let end = opt_ticks(params, "end")?;
+    let text = opt_text(params)?;
+    let look = look_params(params)?;
+    let justify = justify_param(params)?;
+    let params = &own_subtitles(session, params)?;
     let track = track_param(session, params)?;
     let cues = editable_cues(session, params)?;
     let count = cues.len();
@@ -482,21 +566,84 @@ fn run_set_cue(session: &mut Session, params: &Value) -> CommandResult {
         cues.insert(place, cue);
         index = place;
     }
-    Ok(json!({ "cue": index, "start": new_start.0, "end": new_end.0 }))
+    Ok(json!({ "cue": index, "start": new_start.0, "end": new_end.0, "asset": track.asset.0 }))
 }
 
-/// Removes a subtitle.
+/// Removes a subtitle. With `"ripple"` (M6.1230: Encore's Ripple Delete of a subtitle clip) the subtitles that the
+/// track shows after it move up by its length on the timeline, as the clips after a video clip do; the timeline's
+/// video, chapters and other tracks stay.
 fn run_remove_cue(session: &mut Session, params: &Value) -> CommandResult {
     let index = req_usize(params, "cue")?;
-    let cues = editable_cues(session, params)?;
-    if index >= cues.len() {
-        return Err(format!(
-            "no subtitle {index} (the track has {})",
-            cues.len()
-        ));
+    let ripple = opt_bool(params, "ripple")?.unwrap_or(false);
+    if ripple && opt_value(params, "timeline").is_none() {
+        return Err("a ripple delete needs \"timeline\" and \"track\"".to_string());
     }
-    let _ = cues.remove(index);
-    Ok(json!({ "cue": index }))
+    let params = &own_subtitles(session, params)?;
+    let track = track_param(session, params)?;
+    let cues = editable_cues(session, params)?;
+    let count = cues.len();
+    let cue = cues
+        .get(index)
+        .ok_or_else(|| format!("no subtitle {index} (the track has {count})"))?;
+    if !ripple {
+        let _ = cues.remove(index);
+        return Ok(json!({ "cue": index, "asset": track.asset.0 }));
+    }
+    let (start, end) = track
+        .on_timeline(cue.start, cue.end)
+        .ok_or_else(|| format!("subtitle {index} is not shown on the timeline"))?;
+    let by = end.0.saturating_sub(start.0);
+    // The ones the track shows after it, and where they go on the timeline.
+    let after: Vec<(usize, (Tick, Tick))> = cues
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| *at != index)
+        .filter_map(|(at, other)| {
+            let (from, to) = track
+                .on_timeline(other.start, other.end)
+                .filter(|(from, _)| from.0 >= end.0)?;
+            Some((
+                at,
+                (
+                    Tick(from.0.saturating_sub(by)),
+                    Tick(to.0.saturating_sub(by)),
+                ),
+            ))
+        })
+        .collect();
+    let in_file: Option<Vec<(usize, (Tick, Tick))>> = after
+        .iter()
+        .map(|&(at, (from, to))| track.in_file(from, to).map(|times| (at, times)))
+        .collect();
+    let (index, moves) = match in_file {
+        Some(moves) => (index, moves),
+        None => {
+            // One goes where the timeline shows no part of the file: the timeline's times become the subtitles' own,
+            // as when one is moved there.
+            let places = settle_times(session, params)?;
+            let place = |at: usize| places.get(at).copied().flatten();
+            let index = place(index)
+                .ok_or_else(|| format!("subtitle {index} is not shown on the timeline"))?;
+            let moves: Vec<(usize, (Tick, Tick))> = after
+                .iter()
+                .filter_map(|&(at, times)| place(at).map(|at| (at, times)))
+                .collect();
+            (index, moves)
+        }
+    };
+    let cues = editable_cues(session, params)?;
+    for (at, (from, to)) in moves {
+        if let Some(cue) = cues.get_mut(at) {
+            (cue.start, cue.end) = (from, to);
+        }
+    }
+    if index < cues.len() {
+        let _ = cues.remove(index);
+    }
+    // In order again (a moved one may have gone past one the timeline does not show); those that start together keep
+    // theirs.
+    cues.sort_by_key(|cue| cue.start.0);
+    Ok(json!({ "cue": index, "by": by, "asset": track.asset.0 }))
 }
 
 /// `{"cues": [{"cue": index, "start": seconds, "end": seconds, "text": string}], "edited": bool}`, sorted by start;
@@ -568,6 +715,25 @@ pub(crate) fn image_script_cues(
     Ok((path, cues))
 }
 
+/// What Encore's import leaves out of an image script when told to skip (M6.1268: it asks Skip, Skip All or Cancel
+/// for each): the subtitles whose picture is not found, and those that start before the last one kept ends (Encore:
+/// "Timecode overlap found in subtitle script line"). The numbers of those not found and of those overlapping.
+fn left_out(cues: &[ImageScriptCue]) -> (Vec<usize>, Vec<usize>) {
+    let mut missing = Vec::new();
+    let mut overlapping = Vec::new();
+    let mut last_end = None;
+    for (number, cue) in cues.iter().enumerate() {
+        if !cue.picture.is_file() {
+            missing.push(number);
+        } else if last_end.is_some_and(|end| cue.start < end) {
+            overlapping.push(number);
+        } else {
+            last_end = Some(cue.end);
+        }
+    }
+    (missing, overlapping)
+}
+
 /// The colours guessed from the first of `cues`' pictures that can be found.
 fn guessed_colors(cues: &[ImageScriptCue]) -> Result<ImageCueColors, String> {
     let picture = cues
@@ -580,14 +746,20 @@ fn guessed_colors(cues: &[ImageScriptCue]) -> Result<ImageCueColors, String> {
 
 /// Reads an image script ahead of importing it (Encore shows Map Colors over its first picture):
 /// `{"cues": count, "first": the first picture, "missing": [pictures not found, the first 20], "missingCount": n,
-/// "colors": the colours guessed from the first picture found}`.
+/// "overlapping": [the pictures of subtitles that start before the one before them ends, the first 20],
+/// "overlappingCount": n, "colors": the colours guessed from the first picture found}`. What `"skip"` leaves out of
+/// the import is those not found and those overlapping.
 fn run_read_image_script(session: &mut Session, params: &Value) -> CommandResult {
     let (_, cues) = image_script_cues(&session.project.settings, params)?;
-    let missing: Vec<String> = cues
-        .iter()
-        .filter(|cue| !cue.picture.is_file())
-        .map(|cue| cue.picture.to_string_lossy().into_owned())
-        .collect();
+    let (missing, overlapping) = left_out(&cues);
+    let pictures = |numbers: &[usize]| -> Vec<String> {
+        numbers
+            .iter()
+            .take(20)
+            .filter_map(|number| cues.get(*number))
+            .map(|cue| cue.picture.to_string_lossy().into_owned())
+            .collect()
+    };
     let first = cues
         .iter()
         .find(|cue| cue.picture.is_file())
@@ -595,20 +767,41 @@ fn run_read_image_script(session: &mut Session, params: &Value) -> CommandResult
     Ok(json!({
         "cues": cues.len(),
         "first": first,
-        "missing": missing.iter().take(20).collect::<Vec<_>>(),
+        "missing": pictures(&missing),
         "missingCount": missing.len(),
+        "overlapping": pictures(&overlapping),
+        "overlappingCount": overlapping.len(),
         "colors": colors_json(guessed_colors(&cues)?),
     }))
 }
 
 /// Timeline ▸ Import Subtitles ▸ Image Script / FAB Image Script: the script becomes a subtitle asset whose
-/// subtitles are its pictures, with the colours mapped as given (else guessed from the first picture). Every
-/// picture must be found. `"offset"` (Encore's Relative) moves every subtitle; those that then end before zero are
-/// left out. `{"asset": id, "cues": count, "colors": {...}}`.
+/// subtitles are its pictures, with the colours mapped as given (else guessed from the first picture). A picture
+/// that is not found, or a subtitle that starts before the one before it ends, refuses the script, or with
+/// `"skip"` (Encore's Skip All, M6.1268) is left out. `"offset"` (Encore's Relative) moves every subtitle; those
+/// that then end before zero are left out. `{"asset": id, "cues": count, "colors": {...}}`.
 fn run_import_image_script(session: &mut Session, params: &Value) -> CommandResult {
     let (path, cues) = image_script_cues(&session.project.settings, params)?;
-    if let Some(missing) = cues.iter().find(|cue| !cue.picture.is_file()) {
-        return Err(format!("picture not found: {}", missing.picture.display()));
+    let (missing, overlapping) = left_out(&cues);
+    if !opt_bool(params, "skip")?.unwrap_or(false) {
+        if let Some(cue) = missing.first().and_then(|number| cues.get(*number)) {
+            return Err(format!("picture not found: {}", cue.picture.display()));
+        }
+        if let Some(cue) = overlapping.first().and_then(|number| cues.get(*number)) {
+            return Err(format!(
+                "{} starts before the subtitle before it ends",
+                cue.picture.display()
+            ));
+        }
+    }
+    let cues: Vec<ImageScriptCue> = cues
+        .into_iter()
+        .enumerate()
+        .filter(|(number, _)| !missing.contains(number) && !overlapping.contains(number))
+        .map(|(_, cue)| cue)
+        .collect();
+    if cues.is_empty() {
+        return Err(format!("{path}: no subtitles"));
     }
     let guessed = guessed_colors(&cues)?;
     let color = |name: &str, guess: [u8; 3]| -> Result<[u8; 3], String> {
@@ -776,14 +969,13 @@ Hello
 
     /// Timeline ▸ Import Subtitles ▸ FAB Image Script / Image Script: the script is read ahead (count, first
     /// picture, guessed colours), then imported as a subtitle asset whose subtitles are pictures; the Relative
-    /// offset moves them, given colours win over the guess, a missing picture is refused, and a picture subtitle
-    /// has no text to change.
+    /// offset moves them, given colours win over the guess, a missing picture or a subtitle that starts before the
+    /// one before it ends is refused or, told to skip, left out (M6.1268, Encore's Skip All), and a picture
+    /// subtitle has no text to change.
     #[test]
     fn image_scripts_are_imported_as_picture_subtitles() -> Result<(), Box<dyn Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "disccraft-engine-image-script-{}",
-            std::process::id()
-        ));
+        let temp = disccraft_test_support::TempDir::new("engine-image-script")?;
+        let dir = temp.path();
         let pictures = dir.join("pictures");
         std::fs::create_dir_all(&pictures)?;
         // 4 x 2: three white pixels on blue... and one black.
@@ -869,7 +1061,7 @@ Hello
         // An image script: the folder from its Directory line, beside the script.
         let imported = session.execute("subtitle.importImageScript", &json!({ "path": script }))?;
         assert_eq!(imported.get("cues").and_then(Value::as_u64), Some(2));
-        // A picture that is not there is refused.
+        // A picture that is not there is refused, or left out when told to skip.
         std::fs::remove_file(pictures.join("two.png"))?;
         assert!(
             session
@@ -878,7 +1070,31 @@ Hello
         );
         let read = session.execute("subtitle.readImageScript", &json!({ "path": script }))?;
         assert_eq!(read.get("missingCount").and_then(Value::as_u64), Some(1));
-        let _ = std::fs::remove_dir_all(&dir);
+        let skipped = session.execute(
+            "subtitle.importImageScript",
+            &json!({ "path": script, "skip": true }),
+        )?;
+        assert_eq!(skipped.get("cues").and_then(Value::as_u64), Some(1));
+
+        // A subtitle that starts before the one before it ends: the same. The third starts where the first ends.
+        let overlap = dir.join("overlap.txt");
+        std::fs::write(
+            &overlap,
+            "one.png 00;00;01;00 00;00;03;00 0 0 720 480\none.png 00;00;02;00 00;00;04;00 0 0 720 480\none.png 00;00;03;00 00;00;05;00 0 0 720 480\n",
+        )?;
+        let fab = json!({ "path": overlap, "fab": true, "folder": pictures });
+        let read = session.execute("subtitle.readImageScript", &fab)?;
+        assert_eq!(
+            read.get("overlappingCount").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(read.get("missingCount").and_then(Value::as_u64), Some(0));
+        assert!(session.execute("subtitle.importImageScript", &fab).is_err());
+        let skipped = session.execute(
+            "subtitle.importImageScript",
+            &json!({ "path": overlap, "fab": true, "folder": pictures, "skip": true }),
+        )?;
+        assert_eq!(skipped.get("cues").and_then(Value::as_u64), Some(2));
         Ok(())
     }
 
@@ -1168,14 +1384,6 @@ Hello
                 .subtitles = vec![track(0, 2)];
         }
         let title = on(json!({ "start": 0, "end": SECOND, "text": "Title" }));
-        assert!(session.execute("subtitle.addCue", &title).is_err());
-        session
-            .project
-            .timeline_mut(other)
-            .ok_or("timeline")?
-            .subtitles
-            .clear();
-        session.execute("subtitle.addCue", &title)?;
         let expected = [
             (0, 0.0, 1.0),
             (1, 3.0, 4.0),
@@ -1183,12 +1391,581 @@ Hello
             (3, 8.5, 10.0),
             (4, 10.0, 11.0),
         ];
+        // M6.1242: while another timeline shows the file too, on a copy of the track's own; the other keeps the
+        // file's times. (It was refused.)
+        let copied = session.execute("subtitle.addCue", &title)?;
+        let copy = copied.get("asset").and_then(Value::as_u64).ok_or("asset")?;
+        assert_ne!(copy, asset.0);
+        let on_copy = json!({ "asset": copy, "timeline": timeline.0, "track": 0 });
+        assert_eq!(shown(&mut session, &on_copy)?, expected);
+        let on_other = json!({ "asset": asset.0, "timeline": other.0, "track": 0 });
+        assert_eq!(
+            shown(&mut session, &on_other)?,
+            [
+                (0, 3.0, 4.0),
+                (1, 6.0, 7.5),
+                (2, 8.5, 10.0),
+                (3, 10.0, 11.0)
+            ]
+        );
+        session.execute("edit.undo", &json!({}))?;
+        assert!(
+            !session
+                .project
+                .assets
+                .contains_key(&disccraft_project::AssetId(copy))
+        );
+        session
+            .project
+            .timeline_mut(other)
+            .ok_or("timeline")?
+            .subtitles
+            .clear();
+        session.execute("subtitle.addCue", &title)?;
         assert_eq!(shown(&mut session, &on(json!({})))?, expected);
         assert_eq!(shown(&mut session, &file)?, expected);
         // One step back.
         session.execute("edit.undo", &json!({}))?;
         assert_eq!(shown(&mut session, &on(json!({})))?.len(), 4);
         assert_eq!(shown(&mut session, &file)?.first(), Some(&(0, 1.0, 2.0)));
+        Ok(())
+    }
+
+    /// M6.1230's subtitles: "Hello" 1 to 2.5 s, "Again" 3 to 5 s and "Third" 6 to 8 s, on track 0 of a timeline whose
+    /// track shows the file through `spans`, and another timeline without subtitles.
+    struct Three {
+        session: Session,
+        asset: disccraft_project::AssetId,
+        timeline: disccraft_project::TimelineId,
+        other: disccraft_project::TimelineId,
+    }
+
+    impl Three {
+        fn new(dir: &disccraft_test_support::TempDir) -> Result<Self, Box<dyn Error>> {
+            let srt = dir.path().join("en.srt");
+            std::fs::write(
+                &srt,
+                "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nAgain\n\n3\n00:00:06,000 --> 00:00:08,000\nThird\n",
+            )?;
+            let mut session = Session::new();
+            let asset = session.project.add_asset(&srt)?;
+            let timeline = session.project.add_empty_timeline(None)?;
+            let other = session.project.add_empty_timeline(None)?;
+            let mut three = Self {
+                session,
+                asset,
+                timeline,
+                other,
+            };
+            three.show(three.timeline, Some(Vec::new()));
+            Ok(three)
+        }
+
+        /// Puts a track of the file showing it through `spans` on `timeline` (`None`: no subtitle track).
+        fn show(
+            &mut self,
+            timeline: disccraft_project::TimelineId,
+            spans: Option<Vec<disccraft_project::SubtitleSpan>>,
+        ) {
+            let asset = self.asset;
+            if let Some(found) = self.session.project.timeline_mut(timeline) {
+                found.subtitles = spans
+                    .map(|spans| disccraft_project::SubtitleTrack {
+                        stream: 0,
+                        asset,
+                        language: String::new(),
+                        group: 0,
+                        spans,
+                    })
+                    .into_iter()
+                    .collect();
+            }
+        }
+
+        /// The asset track 0 of `timeline` shows (M6.1242: an edit may have given it a copy of its own).
+        fn asset_of(
+            &self,
+            timeline: disccraft_project::TimelineId,
+        ) -> Option<disccraft_project::AssetId> {
+            let project = &self.session.project;
+            let track = project.timeline(timeline)?.subtitles.first()?;
+            Some(track.asset)
+        }
+
+        /// The parameters naming the track (with the asset it shows now), with `extra`.
+        fn on(&self, extra: Value) -> Value {
+            let asset = self.asset_of(self.timeline).unwrap_or(self.asset);
+            let mut params = json!({ "asset": asset.0, "timeline": self.timeline.0, "track": 0 });
+            if let (Some(map), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(extra.clone());
+            }
+            params
+        }
+
+        /// The subtitles the track shows (`file`: as the first asset has them): text, start and end in seconds.
+        fn shown(&mut self, file: bool) -> Result<Vec<(String, f64, f64)>, Box<dyn Error>> {
+            let params = if file {
+                json!({ "asset": self.asset.0 })
+            } else {
+                self.on(json!({}))
+            };
+            listed(&mut self.session, &params)
+        }
+
+        /// The texts the track shows.
+        fn track_texts(&mut self) -> Result<Vec<String>, Box<dyn Error>> {
+            let params = self.on(json!({}));
+            texts(&mut self.session, &params)
+        }
+
+        /// Ripple Delete of subtitle `cue` of the track.
+        fn ripple(&mut self, cue: u64) -> Result<Value, String> {
+            let params = self.on(json!({ "cue": cue, "ripple": true }));
+            self.session.execute("subtitle.removeCue", &params)
+        }
+
+        fn undo(&mut self) -> Result<(), String> {
+            self.session.execute("edit.undo", &json!({})).map(|_| ())
+        }
+    }
+
+    /// What `subtitle.cues` lists for `params`: text, start and end in seconds.
+    fn listed(
+        session: &mut Session,
+        params: &Value,
+    ) -> Result<Vec<(String, f64, f64)>, Box<dyn Error>> {
+        let value = session.execute("subtitle.cues", params)?;
+        let cues = value.get("cues").and_then(Value::as_array).ok_or("cues")?;
+        Ok(cues
+            .iter()
+            .filter_map(|cue| {
+                Some((
+                    cue.get("text")?.as_str()?.to_owned(),
+                    cue.get("start")?.as_f64()?,
+                    cue.get("end")?.as_f64()?,
+                ))
+            })
+            .collect())
+    }
+
+    /// The three as the file has them.
+    fn three() -> Vec<(String, f64, f64)> {
+        vec![
+            ("Hello".to_owned(), 1.0, 2.5),
+            ("Again".to_owned(), 3.0, 5.0),
+            ("Third".to_owned(), 6.0, 8.0),
+        ]
+    }
+
+    /// A stretch of the file from `start` to `end` shown `offset` later (ticks).
+    fn span(start: i64, end: Option<i64>, offset: i64) -> disccraft_project::SubtitleSpan {
+        disccraft_project::SubtitleSpan {
+            start: disccraft_project::Tick(start),
+            end: end.map(disccraft_project::Tick),
+            offset: disccraft_project::Tick(offset),
+        }
+    }
+
+    /// M6.1230: a subtitle added with a look and a picture (a pasted or duplicated subtitle clip) keeps them; a picture
+    /// that is not one is refused.
+    #[test]
+    fn a_pasted_subtitle_keeps_its_look_and_picture() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-paste")?;
+        let mut three_on = Three::new(&dir)?;
+        let image = json!({
+            "path": "one.png",
+            "area": [72, 48, 648, 432],
+            "colors": { "background": [0, 0, 255], "fill": [255, 255, 255], "outline": [0, 0, 0] },
+        });
+        let pasted = three_on.on(json!({
+            "start": 9 * SECOND, "end": 10 * SECOND, "text": "Copy", "group": 2, "stroke": "thick",
+            "align": 40, "justify": "right", "image": image,
+        }));
+        three_on.session.execute("subtitle.addCue", &pasted)?;
+        let listed = three_on
+            .session
+            .execute("subtitle.cues", &three_on.on(json!({})))?;
+        let cue = listed
+            .get("cues")
+            .and_then(|cues| cues.get(3))
+            .ok_or("no copy")?;
+        assert_eq!(cue.get("text"), Some(&json!("Copy")));
+        assert_eq!(cue.get("group"), Some(&json!(2)));
+        assert_eq!(cue.get("stroke"), Some(&json!("thick")));
+        assert_eq!(cue.get("align"), Some(&json!(40)));
+        assert_eq!(cue.get("justify"), Some(&json!("right")));
+        assert_eq!(cue.get("image"), Some(&image));
+        three_on.undo()?;
+        let colors = json!({ "background": [0, 0, 0], "fill": [0, 0, 0], "outline": [0, 0, 0] });
+        for bad in [
+            json!({ "path": "" }),
+            json!("one.png"),
+            json!({ "path": "x".repeat(5000), "area": [0, 0, 1, 1], "colors": colors }),
+        ] {
+            let params = three_on.on(json!({ "start": 9 * SECOND, "image": bad }));
+            assert!(
+                three_on
+                    .session
+                    .execute("subtitle.addCue", &params)
+                    .is_err(),
+                "{params}"
+            );
+        }
+        assert_eq!(three_on.shown(false)?, three());
+        Ok(())
+    }
+
+    /// M6.1230: Ripple Delete of a subtitle clip moves the clips after it on its track up by its length, where the
+    /// track shows them (a trimmed track's file times follow), and makes the timeline's times the subtitles' own when
+    /// one would go where the timeline shows no part of the file (M6.1242: on a copy of the track's own when the file is
+    /// on another track too); it needs the track, and one Undo puts it all back.
+    #[test]
+    fn a_ripple_delete_moves_the_subtitles_after_it_up() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-ripple")?;
+        let mut three_on = Three::new(&dir)?;
+        // Ripple Delete of "Again" (2 s): "Third" moves up 2 s.
+        let gone = three_on.ripple(1)?;
+        assert_eq!(gone.get("by").and_then(Value::as_i64), Some(2 * SECOND));
+        let rippled = [
+            ("Hello".to_owned(), 1.0, 2.5),
+            ("Third".to_owned(), 4.0, 6.0),
+        ];
+        assert_eq!(three_on.shown(false)?, rippled);
+        three_on.undo()?;
+        assert_eq!(three_on.shown(true)?, three());
+        // Not without the track; not one that is not there.
+        let alone = json!({ "asset": three_on.asset.0, "cue": 1, "ripple": true });
+        assert!(
+            three_on
+                .session
+                .execute("subtitle.removeCue", &alone)
+                .is_err()
+        );
+        assert!(three_on.ripple(3).is_err());
+
+        // The video's head trimmed off up to 2.8 s: the track shows "Again" and "Third" 2 s earlier. Ripple Delete
+        // of "Again" moves "Third" up to 2 s on the timeline, 4 s in the file; "Hello", cut off, stays.
+        let timeline = three_on.timeline;
+        three_on.show(
+            timeline,
+            Some(vec![span(SECOND * 28 / 10, None, -2 * SECOND)]),
+        );
+        let trimmed = [
+            ("Again".to_owned(), 1.0, 3.0),
+            ("Third".to_owned(), 4.0, 6.0),
+        ];
+        assert_eq!(three_on.shown(false)?, trimmed);
+        three_on.ripple(1)?;
+        assert_eq!(three_on.shown(false)?, [("Third".to_owned(), 2.0, 4.0)]);
+        let file = [
+            ("Hello".to_owned(), 1.0, 2.5),
+            ("Third".to_owned(), 4.0, 6.0),
+        ];
+        assert_eq!(three_on.shown(true)?, file);
+        three_on.undo()?;
+
+        // The file's first 3 s at 2 s, and from 5 s on at 8 s: between 5 s and 8 s the timeline shows none of it.
+        // Ripple Delete of "Hello" (1.5 s) takes "Third" (at 9 s) to 7.5 s, into that stretch.
+        let apart = vec![
+            span(0, Some(3 * SECOND), 2 * SECOND),
+            span(5 * SECOND, None, 3 * SECOND),
+        ];
+        three_on.show(timeline, Some(apart.clone()));
+        let shown = [
+            ("Hello".to_owned(), 3.0, 4.5),
+            ("Third".to_owned(), 9.0, 11.0),
+        ];
+        assert_eq!(three_on.shown(false)?, shown);
+        // M6.1242: while another track shows the file too, the track gets a copy of its own, and the file's
+        // subtitles stay as they are. (It was refused.)
+        let other = three_on.other;
+        three_on.show(other, Some(Vec::new()));
+        three_on.ripple(0)?;
+        let moved = [("Third".to_owned(), 7.5, 9.5)];
+        assert_eq!(three_on.shown(false)?, moved);
+        assert_eq!(three_on.shown(true)?, three());
+        three_on.undo()?;
+        three_on.show(other, None);
+        three_on.ripple(0)?;
+        assert_eq!(three_on.shown(false)?, moved);
+        assert_eq!(three_on.shown(true)?, moved);
+        three_on.undo()?;
+        assert_eq!(three_on.shown(true)?, three());
+        let spans = three_on
+            .session
+            .project
+            .timeline(timeline)
+            .and_then(|found| found.subtitles.first())
+            .map(|found| found.spans.clone());
+        assert_eq!(spans, Some(apart));
+        Ok(())
+    }
+
+    /// The texts `params`' subtitles show.
+    fn texts(session: &mut Session, params: &Value) -> Result<Vec<String>, Box<dyn Error>> {
+        Ok(listed(session, params)?
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect())
+    }
+
+    /// `list` as owned strings.
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    /// M6.1242: Encore's subtitle tracks are each their own. An edit on a track whose file another track shows too (a
+    /// duplicated timeline's) gives the track a copy of its own first: the subtitles as they are, named as a copied
+    /// item, showing the same file (which is not changed); the other track keeps the original. One Undo takes back the
+    /// edit with the copy, and the next edit on the track goes to its copy. (Clear took the subtitle off every track
+    /// that showed the file, and so did Ripple Delete.)
+    #[test]
+    fn an_edit_gives_a_track_its_own_copy_of_a_shared_file() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-own")?;
+        let mut three_on = Three::new(&dir)?;
+        let (timeline, other, original) = (three_on.timeline, three_on.other, three_on.asset);
+        three_on.show(other, Some(Vec::new()));
+        let on_other = json!({ "asset": original.0, "timeline": other.0, "track": 0 });
+        let all = words(&["Hello", "Again", "Third"]);
+
+        // Clear "Again" on the first timeline: the other still shows it, and the file's subtitles are as they were.
+        let cleared = three_on
+            .session
+            .execute("subtitle.removeCue", &three_on.on(json!({ "cue": 1 })))?;
+        let copy = disccraft_project::AssetId(
+            cleared
+                .get("asset")
+                .and_then(Value::as_u64)
+                .ok_or("asset")?,
+        );
+        assert_ne!(copy, original);
+        assert_eq!(three_on.asset_of(timeline), Some(copy));
+        assert_eq!(three_on.asset_of(other), Some(original));
+        let without = words(&["Hello", "Third"]);
+        assert_eq!(three_on.track_texts()?, without);
+        assert_eq!(texts(&mut three_on.session, &on_other)?, all);
+        assert_eq!(three_on.shown(true)?, three());
+        let assets = &three_on.session.project.assets;
+        let (made, kept) = (
+            assets.get(&copy).ok_or("copy")?,
+            assets.get(&original).ok_or("original")?,
+        );
+        assert_eq!(made.name, "en 2");
+        assert_eq!(made.path, kept.path);
+        assert!(kept.cues.is_none(), "the original still shows the file");
+        // The next edit goes to the copy.
+        let typed = three_on.session.execute(
+            "subtitle.setCue",
+            &three_on.on(json!({ "cue": 0, "text": "Hi" })),
+        )?;
+        assert_eq!(typed.get("asset").and_then(Value::as_u64), Some(copy.0));
+        assert_eq!(three_on.session.project.assets.len(), 2);
+        assert_eq!(texts(&mut three_on.session, &on_other)?, all);
+        // One Undo for each: the copy goes with the first edit.
+        three_on.undo()?;
+        three_on.undo()?;
+        assert!(!three_on.session.project.assets.contains_key(&copy));
+        assert_eq!(three_on.asset_of(timeline), Some(original));
+        assert_eq!(three_on.shown(false)?, three());
+
+        // Ripple Delete and Add on the first timeline: the other keeps the file's.
+        three_on.ripple(1)?;
+        let pasted = three_on.on(json!({ "start": 9 * SECOND, "text": "More" }));
+        three_on.session.execute("subtitle.addCue", &pasted)?;
+        assert_eq!(
+            three_on.shown(false)?,
+            [
+                ("Hello".to_owned(), 1.0, 2.5),
+                ("Third".to_owned(), 4.0, 6.0),
+                ("More".to_owned(), 9.0, 11.0),
+            ]
+        );
+        assert_eq!(listed(&mut three_on.session, &on_other)?, three());
+        three_on.undo()?;
+        three_on.undo()?;
+        assert_eq!(three_on.session.project.assets.len(), 1);
+        Ok(())
+    }
+
+    /// M6.1268: Encore's Edit ▸ Duplicate in the Timeline panel ("Duplicate Track"): a copy of the subtitle track goes
+    /// after the last one, with its file, language, colour group and clips; an edit on the copy gives it a file of
+    /// its own (M6.1242) and leaves the original's; one Undo takes the copy back; there is no copy of a track that is
+    /// not there, nor a 33rd track.
+    #[test]
+    fn a_subtitle_track_is_duplicated() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-duplicate")?;
+        let mut three_on = Three::new(&dir)?;
+        let timeline = three_on.timeline;
+        if let Some(track) = three_on
+            .session
+            .project
+            .timeline_mut(timeline)
+            .and_then(|found| found.subtitles.first_mut())
+        {
+            track.language = "en".to_owned();
+            track.group = 2;
+        }
+        let duplicate = json!({ "timeline": timeline.0, "track": 0 });
+        let duplicated = three_on
+            .session
+            .execute("timeline.duplicateSubtitleTrack", &duplicate)?;
+        assert_eq!(duplicated.get("track").and_then(Value::as_u64), Some(1));
+        let tracks = &three_on
+            .session
+            .project
+            .timeline(timeline)
+            .ok_or("timeline")?
+            .subtitles;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.first(), tracks.get(1));
+        // Clear "Again" on the copy: the first track still shows it.
+        let on_copy =
+            json!({ "asset": three_on.asset.0, "timeline": timeline.0, "track": 1, "cue": 1 });
+        three_on.session.execute("subtitle.removeCue", &on_copy)?;
+        assert_eq!(three_on.track_texts()?, words(&["Hello", "Again", "Third"]));
+        three_on.undo()?;
+        three_on.undo()?;
+        let count = |three_on: &Three| {
+            three_on
+                .session
+                .project
+                .timeline(timeline)
+                .map_or(0, |found| found.subtitles.len())
+        };
+        assert_eq!(count(&three_on), 1);
+        let missing = json!({ "timeline": timeline.0, "track": 1 });
+        assert!(
+            three_on
+                .session
+                .execute("timeline.duplicateSubtitleTrack", &missing)
+                .is_err()
+        );
+        for _ in 1..32 {
+            three_on
+                .session
+                .execute("timeline.duplicateSubtitleTrack", &duplicate)?;
+        }
+        assert_eq!(count(&three_on), 32);
+        assert!(
+            three_on
+                .session
+                .execute("timeline.duplicateSubtitleTrack", &duplicate)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// M6.1242: a refused edit makes no copy; an edit without a track still changes the file's subtitles on every
+    /// track; edited subtitles are copied as they are; of two tracks of one timeline, the one edited gets the copy.
+    #[test]
+    fn a_shared_file_is_copied_only_for_an_edit_on_a_track() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-own-when")?;
+        let mut three_on = Three::new(&dir)?;
+        let (timeline, other, original) = (three_on.timeline, three_on.other, three_on.asset);
+        three_on.show(other, Some(Vec::new()));
+        let on_other = json!({ "asset": original.0, "timeline": other.0, "track": 0 });
+        let all = words(&["Hello", "Again", "Third"]);
+
+        // A refused edit makes no copy.
+        let bad = three_on.on(json!({ "cue": 7, "text": "x" }));
+        assert!(three_on.session.execute("subtitle.setCue", &bad).is_err());
+        assert_eq!(three_on.session.project.assets.len(), 1);
+        // Without a track, the file's subtitles change on every track that shows it, as before.
+        let everywhere = json!({ "asset": original.0, "cue": 0, "text": "Hi" });
+        three_on.session.execute("subtitle.setCue", &everywhere)?;
+        let edited = words(&["Hi", "Again", "Third"]);
+        assert_eq!(texts(&mut three_on.session, &on_other)?, edited);
+        assert_eq!(three_on.track_texts()?, edited);
+        // Edited subtitles are copied as they are.
+        three_on
+            .session
+            .execute("subtitle.removeCue", &three_on.on(json!({ "cue": 2 })))?;
+        assert_eq!(three_on.track_texts()?, words(&["Hi", "Again"]));
+        assert_eq!(texts(&mut three_on.session, &on_other)?, edited);
+        three_on.undo()?;
+        three_on.undo()?;
+
+        // Two tracks of one timeline: the one edited gets the copy.
+        three_on.show(other, None);
+        let track = three_on
+            .session
+            .project
+            .timeline(timeline)
+            .and_then(|found| found.subtitles.first())
+            .cloned()
+            .ok_or("track")?;
+        three_on
+            .session
+            .project
+            .timeline_mut(timeline)
+            .ok_or("timeline")?
+            .subtitles
+            .push(track);
+        let second = json!({ "asset": original.0, "timeline": timeline.0, "track": 1, "cue": 0 });
+        let cleared = three_on.session.execute("subtitle.removeCue", &second)?;
+        let copy = cleared
+            .get("asset")
+            .and_then(Value::as_u64)
+            .ok_or("asset")?;
+        let tracks: Vec<u64> = three_on
+            .session
+            .project
+            .timeline(timeline)
+            .map(|found| found.subtitles.iter().map(|track| track.asset.0).collect())
+            .unwrap_or_default();
+        assert_eq!(tracks, [original.0, copy]);
+        assert_eq!(three_on.track_texts()?, all);
+        Ok(())
+    }
+
+    /// M6.1242: a track's own copy is saved and opened again with the project, and when the file moved, finding the
+    /// original finds the copy too (it shows the same file).
+    #[test]
+    fn a_tracks_own_copy_is_saved_and_found_again() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-own-saved")?;
+        let mut three_on = Three::new(&dir)?;
+        let (timeline, other, original) = (three_on.timeline, three_on.other, three_on.asset);
+        three_on.show(other, Some(Vec::new()));
+        three_on
+            .session
+            .execute("subtitle.removeCue", &three_on.on(json!({ "cue": 1 })))?;
+        let copy = three_on.asset_of(timeline).ok_or("copy")?;
+        assert_ne!(copy, original);
+        let saved = dir.path().join("own.dcproj");
+        three_on
+            .session
+            .execute("file.saveAs", &json!({ "path": saved }))?;
+        three_on
+            .session
+            .execute("file.open", &json!({ "path": saved }))?;
+        assert_eq!(three_on.asset_of(timeline), Some(copy));
+        assert_eq!(three_on.asset_of(other), Some(original));
+        let on_other = json!({ "asset": original.0, "timeline": other.0, "track": 0 });
+        assert_eq!(listed(&mut three_on.session, &on_other)?, three());
+        assert_eq!(
+            three_on.shown(false)?,
+            [
+                ("Hello".to_owned(), 1.0, 2.5),
+                ("Third".to_owned(), 6.0, 8.0)
+            ]
+        );
+
+        // The file moved into a folder: finding the original finds the copy too.
+        let moved = dir.path().join("moved");
+        std::fs::create_dir(&moved)?;
+        let file = moved.join("en.srt");
+        std::fs::rename(dir.path().join("en.srt"), &file)?;
+        let found = three_on.session.execute(
+            "asset.setPath",
+            &json!({ "asset": original.0, "path": file, "others": true }),
+        )?;
+        assert_eq!(found.get("found"), Some(&json!([copy.0])));
+        let path = std::path::absolute(&file)?.to_string_lossy().into_owned();
+        for asset in [original, copy] {
+            let found = three_on.session.project.assets.get(&asset).ok_or("asset")?;
+            assert_eq!(found.path, path);
+        }
+        assert_eq!(listed(&mut three_on.session, &on_other)?, three());
         Ok(())
     }
 }

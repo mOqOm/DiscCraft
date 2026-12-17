@@ -64,8 +64,8 @@ the other Craft apps share. The settings file's previous contents stay as its ba
 - **Still duration**: The length of slides in new Slideshows (default 6 s).
 - **Subtitle duration**: The length of subtitles added in the Monitor (default 2 s).
 - **Audio Language** / **Subtitle Language**: The language for new tracks (if empty, uses the disc's audio language).
-- **Snap subtitle clips** (Off by default): Dragged Subtitle Clips snap to the edges of nearby Subtitle Clips, Chapter
-  points, and the Playhead.
+- **Snap subtitle clips** (Off by default): A moved Subtitle Clip snaps to the clips before and after it on its track:
+  its start to the end of the one before, its end to the start of the one after (as in Encore).
 
 ## 18.4 Preview
 
@@ -93,8 +93,9 @@ folder), **Default** (reset to next to settings), and **Show in Explorer**. **Cl
 
 > **Details**
 >
-> - Only MKV and transport streams (`.m2ts` / `.ts` / `.mpg` / `.vob`) have indexes. Large files open immediately on the
->   next launch.
+> - Only MKV and transport streams (`.m2ts` / `.ts` / `.mpg` / `.vob`) have indexes. A file is read through to make them
+>   the first time it is opened, and large files open immediately on the next launch. After an update to a version that
+>   makes its indexes in a new form, such a file is read through once more the first time it is opened.
 > - Selecting a folder containing a Library opens that Library; any other folder gets a copy of your
 >   items, with their files and your own styles.
 > - The cache uses the new folder from the moment it is selected, leaving the previous folder intact.

@@ -72,8 +72,6 @@ fn a_second_of(length: FrameLength) -> usize {
 /// they were put where those before them had them, and then to the place nearest to that, up to a frame from their time in
 /// all.
 pub(crate) fn close_runs(times: &[Option<i64>], length: FrameLength) -> Vec<Run> {
-    /// How far apart (90 kHz: 2 ms) times are the same: some files round them to a millisecond.
-    const SAME: i64 = 180;
     /// How many frames are looked at, and how many of them have to say a time: of those that are left there, where a
     /// recording is shorter than that; and in sound whose times waver.
     const AHEAD: usize = 32;
@@ -127,6 +125,162 @@ pub(crate) fn close_runs(times: &[Option<i64>], length: FrameLength) -> Vec<Run>
         }
     }
     close
+}
+
+/// How far apart (90 kHz: 2 ms) times are the same: some files round them to a millisecond.
+const SAME: i64 = 180;
+
+/// M6.1203: `runs` ([`close_runs`]) of frames read from the middle of their stream, the first one at the place of a frame
+/// counted from `first` (90 kHz: when the stream's first frame is heard) that is the nearest to where its frames are on average,
+/// when their times waver (a quarter of them or more are off from where it puts them). Such a run was where the first frame
+/// read says, and the times of an MPEG-1 program stream of ffmpeg's are up to 40 ms off in turn: the sound of a clip trimmed
+/// there was that much early or late, by where its part started. (Read from the start, the run is at that first frame.)
+///
+/// M6.1295: where the times of the frames at the stream's start (`head`: when each of them is heard, `None`: after the one
+/// before) waver too, the run's average is taken as far from where its frames are as theirs is from the frames counted from
+/// `first`. When that puts the run off the frames counted from `first` by more than both averages may be unsure of, the stream has
+/// a step between (a recording joined to another, whose sound does not end on a frame) and the run is there, on the frames after
+/// the step: it was put on the frames counted from `first` too, up to half a frame (16 ms of Dolby Digital) off. Only when both
+/// parts are of [`LONG`] seconds and more: the average of a few seconds of such times is up to 8 ms off. `head` is asked only
+/// then.
+pub(crate) fn counted_from(
+    first: i64,
+    mut runs: Vec<Run>,
+    times: &[Option<i64>],
+    length: FrameLength,
+    head: impl FnOnce() -> Vec<Option<i64>>,
+) -> Vec<Run> {
+    let end = runs.get(1).map_or(times.len(), |next| {
+        usize::try_from(next.frame).unwrap_or(usize::MAX)
+    });
+    let Some(run) = runs.first_mut() else {
+        return runs;
+    };
+    let start = usize::try_from(run.frame).unwrap_or(usize::MAX);
+    let offs = offsets(times.get(start..end).unwrap_or_default(), run.at, length);
+    let Some(here) = Wavering::of(&offs, length) else {
+        return runs;
+    };
+    let average = run.at.saturating_add(here.mean);
+    let usual = here.unsure.and_then(|unsure| {
+        let at_start = at_start(first, &head(), length)?;
+        Some((at_start, unsure))
+    });
+    let Some((at_start, unsure)) = usual else {
+        run.at = counted(first, average, length);
+        return runs;
+    };
+    let at = average.saturating_sub(at_start.mean);
+    let on_count = counted(first, at, length);
+    let off = i128::from(at.saturating_sub(on_count));
+    // (More than four times as far as the two averages are unsure.)
+    let doubt = at_start.unsure.unwrap_or(i128::MAX).saturating_add(unsure);
+    let is_step = off.saturating_abs() > i128::from(SAME)
+        && off.saturating_mul(off) > doubt.saturating_mul(16);
+    run.at = if is_step { at } else { on_count };
+    runs
+}
+
+/// The place of a frame counted from `first` (90 kHz) that is the nearest to `at`.
+fn counted(first: i64, at: i64, length: FrameLength) -> i64 {
+    let frame = length.ticks(1).max(1);
+    let since = at
+        .saturating_sub(first)
+        .saturating_add(frame / 2)
+        .div_euclid(frame);
+    first.saturating_add(length.ticks(since))
+}
+
+/// How much later than counted from `at` each frame of `times` that says its time is heard, beside its number there.
+fn offsets(times: &[Option<i64>], at: i64, length: FrameLength) -> Vec<(usize, i64)> {
+    let frames = times.iter().zip(0_i64..).enumerate();
+    frames
+        .filter_map(|(number, (time, since))| {
+            let off = time
+                .as_ref()?
+                .saturating_sub(at.saturating_add(length.ticks(since)));
+            Some((number, off))
+        })
+        .collect()
+}
+
+/// M6.1295: the least number of seconds of frames whose times waver that tell where they are on average, beside a step.
+const LONG: usize = 8;
+
+/// The times of a stretch of frames that waver: how much later than counted they are heard on average, and how unsure that is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wavering {
+    /// The mean of how much later (90 kHz) each is, without the earliest and the latest eighth (of which a time that is off
+    /// once is one).
+    mean: i64,
+    /// The square of how far that mean may be from where they are, from the means of each second of them (the times of a
+    /// program stream of ffmpeg's are early for seconds and late for seconds); `None` with fewer than [`LONG`] seconds.
+    unsure: Option<i128>,
+}
+
+impl Wavering {
+    /// Of the frames of `offs` (each how much later than counted, beside its number), when a quarter of them or more are off by
+    /// more than [`SAME`].
+    fn of(offs: &[(usize, i64)], length: FrameLength) -> Option<Self> {
+        let wavers = offs.iter().filter(|(_, off)| off.saturating_abs() > SAME);
+        if offs.is_empty() || wavers.count().saturating_mul(4) < offs.len() {
+            return None;
+        }
+        let mut sorted: Vec<i64> = offs.iter().map(|(_, off)| *off).collect();
+        sorted.sort_unstable();
+        let eighth = sorted.len() / 8;
+        let kept = sorted
+            .get(eighth..sorted.len().saturating_sub(eighth))
+            .unwrap_or_default();
+        let (&low, &high) = (kept.first()?, kept.last()?);
+        let mean = mean_of(kept.iter().copied())?;
+        let second = a_second_of(length).max(1);
+        let mut seconds = std::collections::BTreeMap::<usize, Vec<i64>>::new();
+        for (number, off) in offs.iter().filter(|(_, off)| (low..=high).contains(off)) {
+            seconds.entry(number / second).or_default().push(*off);
+        }
+        let means: Vec<i64> = seconds
+            .into_values()
+            .filter_map(|offs| mean_of(offs.into_iter()))
+            .collect();
+        Some(Self {
+            mean,
+            unsure: (means.len() >= LONG).then(|| unsure(&means)).flatten(),
+        })
+    }
+}
+
+/// The mean of `values` (rounded down); `None` without any.
+fn mean_of(values: impl Iterator<Item = i64>) -> Option<i64> {
+    let (sum, count) = values.fold((0_i128, 0_i128), |(sum, count), value| {
+        (
+            sum.saturating_add(i128::from(value)),
+            count.saturating_add(1),
+        )
+    });
+    i64::try_from(sum.checked_div_euclid(count)?).ok()
+}
+
+/// The square of the standard error of the mean of `means` (at least two).
+fn unsure(means: &[i64]) -> Option<i128> {
+    let count = i128::try_from(means.len()).ok()?;
+    let mean = i128::from(mean_of(means.iter().copied())?);
+    let squares = means.iter().map(|value| {
+        let apart = i128::from(*value).saturating_sub(mean);
+        apart.saturating_mul(apart)
+    });
+    let squares = squares.fold(0_i128, i128::saturating_add);
+    squares.checked_div(count.saturating_sub(1).saturating_mul(count))
+}
+
+/// M6.1295: the times of the frames at a stream's start (`head`; `None`: after the one before), of its first run: how much later
+/// than counted from `first` (90 kHz) they are heard on average, when they waver and are of [`LONG`] seconds and more.
+fn at_start(first: i64, head: &[Option<i64>], length: FrameLength) -> Option<Wavering> {
+    let end = runs(head, length).get(1).map_or(head.len(), |next| {
+        usize::try_from(next.frame).unwrap_or(usize::MAX)
+    });
+    let offs = offsets(head.get(..end).unwrap_or_default(), first, length);
+    Wavering::of(&offs, length).filter(|head| head.unsure.is_some())
 }
 
 /// How far (90 kHz) a frame may be from where those before it put it: half of one, and a hundredth of a second.
@@ -529,7 +683,9 @@ impl MediaSource for PlacedSound {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameLength, Place, Run, SampleRuns, close_runs, parts, runs, strict_runs};
+    use super::{
+        FrameLength, Place, Run, SampleRuns, close_runs, counted_from, parts, runs, strict_runs,
+    };
     use crate::TICKS_PER_SECOND;
     use filmcraft_time::Tick;
 
@@ -706,6 +862,146 @@ mod tests {
             .chain([41 * 2880 + 1800])
             .collect();
         assert_eq!(runs(&times(&end), length).len(), 2);
+    }
+
+    /// M6.1203: frames read from the middle of a stream whose times waver are where frames counted from its first one are,
+    /// whichever of them is read first; frames whose times do not waver stay where they say, on a step of their own too.
+    #[test]
+    fn a_wavering_middle_is_counted_from_the_start() {
+        let length = FrameLength::of_ticks(2880);
+        // (ms: 0, 16, -8, 24, 8, -16, 32, 8, 0, 16) in turn, of every second or third frame, as in a program stream.
+        let waver = [0, 1440, -720, 2160, 720, -1440, 2880, 720, 0, 1440];
+        let said = |frame: i64| {
+            let turn = usize::try_from(frame).unwrap() % waver.len();
+            [0, 2]
+                .contains(&(frame % 5))
+                .then(|| frame * 2880 + waver.get(turn).copied().unwrap())
+        };
+        let first = said(0).unwrap();
+        // (M6.1295: with those of the stream's start, which waver alike, too: there is no step between.)
+        let head = || (0..320).map(said).collect::<Vec<_>>();
+        for from in [100, 102, 105, 107, 110, 112] {
+            let times: Vec<Option<i64>> = (from..from + 300).map(said).collect();
+            let close = close_runs(&times, length);
+            assert_eq!(close.len(), 1, "{from}");
+            let expected = [Run {
+                at: from * 2880,
+                frame: 0,
+            }];
+            assert_eq!(
+                counted_from(first, close.clone(), &times, length, Vec::new),
+                expected,
+                "{from}"
+            );
+            assert_eq!(
+                counted_from(first, close, &times, length, head),
+                expected,
+                "{from}"
+            );
+        }
+        // A step that stays (a recording joined to another), or a time that is off once, is no waver.
+        for (step, once) in [(1300, false), (0, true)] {
+            let times: Vec<Option<i64>> = (100..400)
+                .map(|frame| {
+                    Some(frame * 2880 + step + if once && frame == 150 { 2000 } else { 0 })
+                })
+                .collect();
+            let close = close_runs(&times, length);
+            let head = || -> Vec<Option<i64>> { panic!("the start is looked at") };
+            assert_eq!(
+                counted_from(0, close.clone(), &times, length, head),
+                close,
+                "{step}"
+            );
+        }
+    }
+
+    /// The times of frames of `length`, of every second or third one (as in a program stream), that waver by up to a frame in
+    /// turn (of 32 ms: 0, 16, -8, 24, 8, -16, 32, 8, 0, 16 ms), and are `step` later from the frame `after` on; `once`: a frame
+    /// that is off by so much more, once.
+    fn wavering(
+        length: FrameLength,
+        (after, step): (i64, i64),
+        once: Option<(i64, i64)>,
+    ) -> impl Fn(i64) -> Option<i64> {
+        let waver = [0, 1440, -720, 2160, 720, -1440, 2880, 720, 0, 1440];
+        move |frame: i64| {
+            let turn = usize::try_from(frame).unwrap() % waver.len();
+            let waver = waver.get(turn).copied().unwrap() * length.ticks(1) / 2880;
+            let step = if frame >= after { step } else { 0 };
+            let once = once
+                .filter(|(at, _)| *at == frame)
+                .map_or(0, |(_, off)| off);
+            [0, 2]
+                .contains(&(frame % 5))
+                .then(|| length.ticks(frame) + waver + step + once)
+        }
+    }
+
+    /// M6.1295: frames read from the middle of a stream whose times waver, behind a step (a recording joined to another, whose
+    /// sound does not end on a frame), are on the frames behind the step: they were on those counted from the stream's start, as
+    /// far off as the step is from them (up to half a frame). A step too small to tell from the waver, a time that is off once, and
+    /// too few seconds before or behind the step leave them counted from the start.
+    #[test]
+    fn a_wavering_middle_behind_a_step_is_on_its_own_frames() {
+        let dolby = FrameLength {
+            samples: 1_536,
+            rate: 48_000,
+        };
+        let dts = FrameLength {
+            samples: 512,
+            rate: 48_000,
+        };
+        // (Frames a second of each: 31.25 and 93.75.)
+        let seconds = |length: FrameLength, seconds: f64| {
+            (seconds * 90_000.0 / length.ticks(1) as f64) as i64
+        };
+        // Ten seconds of the start, a step at 11.2 s, and ten seconds from 12.2 s.
+        let placed = |length: FrameLength,
+                      said: &dyn Fn(i64) -> Option<i64>,
+                      (head, from, read): (f64, f64, f64)| {
+            let from = seconds(length, from) / 5 * 5;
+            let times: Vec<Option<i64>> = (from..from + seconds(length, read)).map(said).collect();
+            let close = close_runs(&times, length);
+            assert_eq!(close.len(), 1);
+            let head = || (0..seconds(length, head)).map(said).collect();
+            let found = counted_from(said(0).unwrap(), close, &times, length, head);
+            let [run] = found.as_slice() else {
+                panic!("{found:?}");
+            };
+            assert_eq!(run.frame, 0);
+            run.at - length.ticks(from)
+        };
+        let parts = (10.0, 12.2, 10.0);
+        for (length, step) in [
+            (dolby, 1_170),
+            (dolby, -900),
+            (dolby, 2_880 + 1_170),
+            (dolby, -2_880 - 400),
+            (dts, 270),
+            (dts, -400),
+        ] {
+            let said = wavering(length, (seconds(length, 11.2), step), None);
+            let off = placed(length, &said, parts);
+            // (Within a millisecond: of where they are on average.)
+            assert!(
+                (off - step).abs() <= 90,
+                "{}, {step}: {off}",
+                length.ticks(1)
+            );
+        }
+        // Left counted from the start: a step of less than 2 ms, …
+        let said = wavering(dolby, (seconds(dolby, 11.2), 150), None);
+        assert_eq!(placed(dolby, &said, parts), 0);
+        // … times that are off once at the start and behind it, …
+        for once in [(100, 90_000), (500, -50_000), (40, 1_000)] {
+            let said = wavering(dolby, (0, 0), Some(once));
+            assert_eq!(placed(dolby, &said, parts), 0, "{once:?}");
+        }
+        // … and fewer than eight seconds of the start, or of the part.
+        let said = wavering(dolby, (seconds(dolby, 11.2), 1_170), None);
+        assert_eq!(placed(dolby, &said, (6.0, 12.2, 10.0)), 0);
+        assert_eq!(placed(dolby, &said, (10.0, 12.2, 6.0)), 0);
     }
 
     #[test]

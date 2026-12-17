@@ -28,6 +28,11 @@ pub struct Sps {
     pub full_range: bool,
     /// M6.556: `matrix_coefficients` (Table E-5: 1 BT.709, 2 unspecified, 5 and 6 BT.601), when the stream says it.
     pub matrix: Option<u8>,
+    /// M6.1215: `video_format` (Table E-2: 1 PAL, 2 NTSC, 5 unspecified), when the stream says it.
+    pub video_format: Option<u8>,
+    /// M6.1215: `colour_primaries` and `transfer_characteristics` (Tables E-3 and E-4: 1 BT.709; 5 and 6 BT.601's for
+    /// 625 and 525 lines, 6 BT.601's transfer), when the stream says them.
+    pub primaries_transfer: Option<(u8, u8)>,
     /// M6.645: the pictures say how they are shown (`pic_struct_present_flag`, E.2.1): the bits of the two delays
     /// a picture timing SEI message has before its `pic_struct` (`cpb_removal_delay` and `dpb_output_delay`, D.1.3;
     /// 0 without HRD parameters).
@@ -93,6 +98,8 @@ struct Extras {
     timing: Option<(u32, u32)>,
     full_range: bool,
     matrix: Option<u8>,
+    video_format: Option<u8>,
+    primaries_transfer: Option<(u8, u8)>,
     pic_timing: Option<(u8, u8)>,
     /// M6.1034: the highest rate of the HRD parameters ([`max_rate`]).
     max_rate: Option<u64>,
@@ -150,10 +157,14 @@ fn read_extras(bits: &mut Bits<'_>, frame_mbs_only: bool, extras: &mut Extras) -
     }
     if bits.read(1)? == 1 {
         // video_format (3 bits), video_full_range_flag.
-        extras.full_range = bits.read(4)? & 1 == 1;
+        let signal = bits.read(4)?;
+        extras.video_format = u8::try_from(signal >> 1).ok();
+        extras.full_range = signal & 1 == 1;
         if bits.read(1)? == 1 {
             // colour_primaries, transfer_characteristics, matrix_coefficients.
-            extras.matrix = u8::try_from(bits.read(24)? & 0xFF).ok();
+            let [_, primaries, transfer, matrix] = bits.read(24)?.to_be_bytes();
+            extras.primaries_transfer = Some((primaries, transfer));
+            extras.matrix = Some(matrix);
         }
     }
     if bits.read(1)? == 1 {
@@ -311,6 +322,8 @@ fn read(payload: &[u8]) -> Option<(Sps, Extras)> {
         },
         full_range: extras.full_range,
         matrix: extras.matrix,
+        video_format: extras.video_format,
+        primaries_transfer: extras.primaries_transfer,
         pic_timing: extras.pic_timing,
     };
     Some((sps, extras))
@@ -764,6 +777,8 @@ pub(crate) mod tests {
                 },
                 full_range: false,
                 matrix: Some(1),
+                video_format: Some(0),
+                primaries_transfer: Some((1, 1)),
                 // HRD parameters with 13- and 7-bit delays, then pic_struct_present_flag (as ffmpeg's trace reads it).
                 pic_timing: Some((13, 7)),
             })
@@ -781,13 +796,18 @@ pub(crate) mod tests {
         0x20, 0x00, 0x00, 0x7d, 0x20, 0x00, 0x17, 0x70, 0x01, 0xe3, 0x06, 0x32, 0xc0,
     ];
 
-    /// M6.556: the VUI's video signal type is read: full range and the matrix.
+    /// M6.556: the VUI's video signal type is read: full range and the matrix (M6.1215: the video format, the primaries
+    /// and the transfer too, here unspecified).
     #[test]
     fn reads_the_range_and_matrix() {
         let sps = parse(&SPS_1080P_FULL_601);
         assert_eq!(
             sps.map(|sps| (sps.width, sps.shown, sps.full_range, sps.matrix)),
             Some((1920, (1920, 1080), true, Some(6)))
+        );
+        assert_eq!(
+            sps.map(|sps| (sps.video_format, sps.primaries_transfer)),
+            Some((Some(5), Some((2, 2))))
         );
     }
 

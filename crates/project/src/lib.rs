@@ -26,6 +26,11 @@ mod check;
 mod check_lists;
 mod check_menu;
 pub use check_menu::{has_overlapping_buttons, overlapping_buttons};
+mod document_fit;
+pub use document_fit::{
+    CanvasPlace, PsdFit, bottom_picture_place, document_menu_wide, document_rect, fit_document,
+    frame_pixel, refit_for_aspect,
+};
 mod duplicate;
 mod effects;
 pub use duplicate::Duplicate;
@@ -42,6 +47,7 @@ mod link;
 mod lists;
 mod located;
 mod menu;
+mod menu_default;
 mod model;
 mod pages;
 pub use pages::{MAX_COMPOSED_BUTTONS, MAX_COMPOSED_PAGES};
@@ -65,6 +71,7 @@ mod timecode;
 mod transition;
 pub use parental_bd::ParentalClip;
 
+mod schema;
 mod user_ops;
 pub mod version;
 mod words;
@@ -95,12 +102,14 @@ pub use library::{
     preset_rect,
 };
 pub use library_layers::{LAYER_PRESETS, LayerPreset, PresetLayer, layer_preset};
-pub use link::Link;
+pub use link::{Link, LinkStreams};
 pub use lists::{
     DEFAULT_SLIDE_DURATION, DEFAULT_SLIDE_SECONDS, DEFAULT_TRANSITION_DURATION, Playlist,
-    PlaylistItem, SHORTEST_FITTED, Slide, SlideEffect, SlidePan, SlideScale, SlideStroke,
-    SlideTransition, SlideZoom, Slideshow, TransitionKind,
+    PlaylistItem, SHORTEST_FITTED, Slide, SlideAttributes, SlideEffect, SlidePan, SlideScale,
+    SlideStroke, SlideTransition, SlideZoom, Slideshow, TransitionAntiAliasing,
+    TransitionDirection, TransitionKind, TransitionOptions,
 };
+pub use menu::{ACTIVE_WIDTH, PAL_ACTIVE_WIDTH, active_width};
 pub use menu::{AUTO_LEADING, LINE_PITCHES, MAX_LINE_PITCH, MIN_LINE_PITCH};
 pub use menu::{
     Button, DEFAULT_TEXT_SIZE, LETTERBOX_MOST_BUTTONS, MAX_BUTTONS, MAX_FONT_NAME_CHARS,
@@ -109,10 +118,13 @@ pub use menu::{
     MenuBackground, MenuText, Rect, TextAlign, TextCaps, TextFormat, TextThread, auto_button_rect,
     frame_size, safe_area_guides,
 };
-pub use menu::{ButtonDefaults, ButtonKind, NO_PSD_PAGE, PopupBackground, RouteOptions, WrapMode};
+pub use menu::{
+    ButtonDefaults, ButtonKind, ConvertedPsdSet, DeletedPsdSet, NO_PSD_PAGE, PopupBackground,
+    PsdLayerEye, RouteOptions, WrapMode,
+};
 pub use menu::{
     ColorSet, DEFAULT_ACTIVATED_COLOR, Guide, GuideOrientation, HighlightGroup, MAX_BUTTON_OFFSET,
-    MAX_MENU_GUIDES,
+    MAX_MENU_GUIDES, MenuColorSetKind,
 };
 pub use menu::{ContentBox, normalized_angle, rotated_bounds, rotated_bounds_about};
 pub use menu::{
@@ -152,7 +164,10 @@ pub use rom::{
 };
 pub use subpicture::{ColorLayer, MAX_LAYER_COLORS, MAX_SUBPICTURE_SIDE, Subpicture};
 pub use subtitle_span::{MAX_SUBTITLE_SPANS, SubtitleSpan};
-pub use temporary::temporary_folder;
+pub use temporary::{
+    create_private_dir, is_own_folder, is_private_folder, open_own_file, private_folder,
+    temporary_folder,
+};
 pub use text_span::{MAX_TEXT_SPANS, SpanStyle, TextSpan};
 pub use thumbnail::{ClipFrames, MenuThumbnail, THUMBNAIL_PARTS, ThumbnailArea, ThumbnailSource};
 pub use timecode::{format_frames, format_time, parse_time};

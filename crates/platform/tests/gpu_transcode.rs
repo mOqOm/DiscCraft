@@ -247,41 +247,41 @@ fn pattern(ffmpeg: &Path, path: &Path, (width, height, rate): (u32, u32, &str), 
     );
 }
 
-/// The luma planes of the stream `es` decoded by ffmpeg, each `width * height` bytes (as coded, 16–235).
+/// The luma planes of the stream `es` decoded by ffmpeg, each `width * height` bytes (as coded, 16–235). (M6.1232:
+/// only the luma, through a pipe: no file of all three planes.)
 fn luma_planes(ffmpeg: &Path, es: &Path, (width, height): (u32, u32)) -> Vec<Vec<u8>> {
-    let raw = es.with_extension("yuv");
-    run(
-        ffmpeg,
-        &[
-            "-i",
-            &es.to_string_lossy(),
-            "-pix_fmt",
-            "yuv420p",
-            "-f",
-            "rawvideo",
-            &raw.to_string_lossy(),
-        ],
+    let decoded = Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(es)
+        // (The plane as it is: ffmpeg's pixel format of one plane would stretch it to 0–255.)
+        .args(["-vf", "extractplanes=y", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        decoded.status.success(),
+        "ffmpeg did not decode {}",
+        es.display()
     );
-    let bytes = std::fs::read(&raw).unwrap();
     let size = usize::try_from(width * height).unwrap();
-    bytes
-        .chunks_exact(size + size / 2)
-        .map(|frame| frame[..size].to_vec())
+    decoded
+        .stdout
+        .chunks_exact(size)
+        .map(<[u8]>::to_vec)
         .collect()
 }
 
-/// The PSNR (dB) of the luma `a` against `b`.
+/// The PSNR (dB) of the luma `a` against `b`. (M6.1232: a loop of integers. The tests are built without optimisation,
+/// where each step of an iterator is a call of its own, and the tests compare a thousand frames of HD.)
 fn luma_psnr(a: &[u8], b: &[u8]) -> f64 {
-    let error: f64 = a
-        .iter()
-        .zip(b)
-        .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
-        .sum::<f64>()
-        / a.len() as f64;
-    if error == 0.0 {
+    let mut error: u64 = 0;
+    for at in 0..a.len().min(b.len()) {
+        let difference = a[at] as i32 - b[at] as i32;
+        error += (difference * difference) as u64;
+    }
+    if error == 0 {
         99.0
     } else {
-        10.0 * (255.0 * 255.0 / error).log10()
+        10.0 * (255.0 * 255.0 * a.len() as f64 / error as f64).log10()
     }
 }
 
@@ -299,21 +299,31 @@ fn on_card_and_cpu(
     on_card_and_cpu_from(ffmpeg, (source, Tick(0)), options, dir)
 }
 
-/// [`on_card_and_cpu`] of `source` from a time on.
-fn on_card_and_cpu_from(
-    ffmpeg: &Path,
+/// `source` from `start` on transcoded with `options` into `es` and `index`.
+fn transcode(
     (source, start): (&Path, Tick),
+    (es, index): (&Path, &Path),
     options: &HdOptions,
-    dir: &Path,
-) -> Option<(Planes, Planes, u64)> {
-    let transcode = |es: &Path, index: &Path| {
-        let files = (es, index);
-        transcode_h264_range(source, files, options, (start, None), None, &mut |_| {}).unwrap()
-    };
+) -> u64 {
+    transcode_h264_range(
+        source,
+        (es, index),
+        options,
+        (start, None),
+        None,
+        &mut |_| {},
+    )
+    .unwrap()
+}
+
+/// `source` from a time on transcoded with `options` on the graphics card into `card.h264` in `dir`: its frames, or
+/// `None` when the card did not take it. (M6.1232: alone, it says whether there is a card that takes such sources at
+/// all; the CPU's transcode of them had been made too, and thrown away.)
+fn on_card(source: (&Path, Tick), options: &HdOptions, dir: &Path) -> Option<u64> {
     let (es, index) = (dir.join("card.h264"), dir.join("card.idx"));
     disccraft_platform::use_for_transcodes(true);
     let before = disccraft_platform::gpu_transcodes();
-    let frames = transcode(&es, &index);
+    let frames = transcode(source, (&es, &index), options);
     let on_card = disccraft_platform::gpu_transcodes() > before;
     disccraft_platform::use_for_transcodes(false);
     if !on_card {
@@ -323,8 +333,23 @@ fn on_card_and_cpu_from(
         read_h264_index(&index).unwrap().len(),
         usize::try_from(frames).unwrap()
     );
-    let (cpu_es, cpu_index) = (dir.join("cpu.h264"), dir.join("cpu.idx"));
-    let cpu_frames = transcode(&cpu_es, &cpu_index);
+    Some(frames)
+}
+
+/// [`on_card_and_cpu`] of `source` from a time on.
+fn on_card_and_cpu_from(
+    ffmpeg: &Path,
+    source: (&Path, Tick),
+    options: &HdOptions,
+    dir: &Path,
+) -> Option<(Planes, Planes, u64)> {
+    let frames = on_card(source, options, dir)?;
+    let (es, cpu_es, cpu_index) = (
+        dir.join("card.h264"),
+        dir.join("cpu.h264"),
+        dir.join("cpu.idx"),
+    );
+    let cpu_frames = transcode(source, (&cpu_es, &cpu_index), options);
     assert_eq!(frames, cpu_frames);
     let size = (options.width, options.height);
     Some((
@@ -621,7 +646,7 @@ fn transport_streams_go_on_the_card() {
         streams.push(to);
     }
     // The MP4 says whether there is a card that takes these at all.
-    if on_card_and_cpu(&ffmpeg, &h264, &options(), &dir).is_none() {
+    if on_card((&h264, Tick(0)), &options(), &dir).is_none() {
         eprintln!("no NVIDIA card here; skipping");
         return;
     }
@@ -660,7 +685,7 @@ fn pictures_that_start_apart_from_the_sound_keep_their_times_on_the_card() {
         ],
     );
     // The MP4 says whether there is a card that takes these at all.
-    if on_card_and_cpu(&ffmpeg, Path::new(&source), &options(), &dir).is_none() {
+    if on_card((Path::new(&source), Tick(0)), &options(), &dir).is_none() {
         eprintln!("no NVIDIA card here; skipping");
         return;
     }
@@ -714,7 +739,7 @@ fn interlaced_sources_keep_their_fields_on_the_card() {
     // A progressive source into 1080i says whether the card here codes fields at all.
     let progressive = dir.join("progressive.mp4");
     pattern(&ffmpeg, &progressive, (1920, 1080, "30000/1001"), 30);
-    if on_card_and_cpu(&ffmpeg, &progressive, &interlaced, &dir).is_none() {
+    if on_card((&progressive, Tick(0)), &interlaced, &dir).is_none() {
         eprintln!("no NVIDIA card here that codes fields; skipping");
         return;
     }
@@ -940,7 +965,7 @@ fn interlaced_sources_become_moments_of_their_fields_on_the_card() {
     // Is there a card that takes the progressive source at all?
     let progressive = dir.join("progressive.mp4");
     pattern(&ffmpeg, &progressive, (1920, 1080, "30000/1001"), 12);
-    if on_card_and_cpu(&ffmpeg, &progressive, &options(), &dir).is_none() {
+    if on_card((&progressive, Tick(0)), &options(), &dir).is_none() {
         eprintln!("no NVIDIA card here; skipping");
         return;
     }
@@ -975,19 +1000,21 @@ fn interlaced_sources_become_moments_of_their_fields_on_the_card() {
         ("tff=1:bframes=0", "interleave_top", true),
         ("bff=1:bframes=0", "interleave_bottom", false),
     ] {
-        // 40 moments at 59.94, woven into 20 frames of 1080i (the first field the moment before the second).
-        let source = dir.join(format!("flat_{top_first}.m2ts"));
-        run(
-            &ffmpeg,
-            &[
+        // 40 moments at 59.94, woven into 20 frames of 1080i (the first field the moment before the second), the
+        // colours tagged with `tags`.
+        let flat = |name: &str, tags: &[&str]| {
+            let source = dir.join(format!("{name}_{top_first}.m2ts"));
+            let graph = format!(
+                "color=c=black:s=1920x1080:r=60000/1001,format=yuv420p,geq=lum='16+5*N':cb=128:cr=128,tinterlace=mode={interleave}"
+            );
+            let (frames, path) = (FRAMES.to_string(), source.to_string_lossy().into_owned());
+            let mut arguments = vec![
                 "-f",
                 "lavfi",
                 "-i",
-                &format!(
-                    "color=c=black:s=1920x1080:r=60000/1001,format=yuv420p,geq=lum='16+5*N':cb=128:cr=128,tinterlace=mode={interleave}"
-                ),
+                &graph,
                 "-frames:v",
-                &FRAMES.to_string(),
+                &frames,
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -1000,11 +1027,13 @@ fn interlaced_sources_become_moments_of_their_fields_on_the_card() {
                 order,
                 "-aspect",
                 "16:9",
-                "-f",
-                "mpegts",
-                &source.to_string_lossy(),
-            ],
-        );
+            ];
+            arguments.extend(tags);
+            arguments.extend(["-f", "mpegts", &path]);
+            run(&ffmpeg, &arguments);
+            source
+        };
+        let source = flat("flat", &[]);
         // 720p59.94: each moment in turn.
         let (card, cpu, frames) = on_card_and_cpu(&ffmpeg, &source, &p720, &dir)
             .unwrap_or_else(|| panic!("the card did not take 1080i into 720p ({order})"));
@@ -1029,8 +1058,10 @@ fn interlaced_sources_become_moments_of_their_fields_on_the_card() {
             );
         }
         // 480i29.97 (fields kept apart at other lines): the top field's lines the top field's moment, the bottom's
-        // the other's.
-        if let Some((card, cpu, frames)) = on_card_and_cpu(&ffmpeg, &source, &sd, &dir) {
+        // the other's. (M6.1215: an SD stream is BT.601; a BT.709 source's colours would be converted by a table,
+        // which the card does not take with the moments: the processor makes those. This source is BT.601.)
+        let sd_source = flat("flat601", &["-colorspace", "smpte170m"]);
+        if let Some((card, cpu, frames)) = on_card_and_cpu(&ffmpeg, &sd_source, &sd, &dir) {
             assert_eq!(frames, FRAMES as u64, "{order}");
             for (at, (a, b)) in card.iter().zip(&cpu).enumerate() {
                 for (parity, field) in [(0, "top"), (1, "bottom")] {
@@ -1159,7 +1190,7 @@ fn film_in_more_pictures_is_found_on_the_card() {
     // Is there a card that takes a source without film at all?
     let video = dir.join("video.mp4");
     pattern(&ffmpeg, &video, (1280, 720, "60000/1001"), 30);
-    if on_card_and_cpu(&ffmpeg, &video, &p720, &dir).is_none() {
+    if on_card((&video, Tick(0)), &p720, &dir).is_none() {
         eprintln!("no NVIDIA card here; skipping");
         return;
     }
@@ -1246,6 +1277,7 @@ fn encoders_dropped_on_several_threads_at_once_do_not_crash() {
         sar: (1, 1),
         cbr: false,
         fields: None,
+        colours: disccraft_transcode::hd::StreamColours::HD,
     };
     if disccraft_platform::hardware_h264_encoders().is_empty() {
         eprintln!("no hardware H.264 encoder; skipping");
@@ -1290,4 +1322,120 @@ fn encoders_dropped_on_several_threads_at_once_do_not_crash() {
         rounds.into_inner(),
         started.elapsed()
     );
+}
+
+/// M6.1215: an HD film (BT.709) made an SD Blu-ray's 480i or 576i on the card is in BT.601, as on the processor: its
+/// colours moved by a table of the processor's map, each frame the CPU's, the colour bars' luma BT.601's, and the VUI
+/// saying BT.601 with NTSC's or PAL's video format.
+#[test]
+fn an_sd_blu_ray_is_bt601_on_the_card_too() {
+    use disccraft_transcode::hd::StreamColours;
+    let _one = HARDWARE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("gpu-sd-colours").unwrap();
+    // 75 % bars: white, yellow, cyan, green, magenta, red, blue, black; their BT.601 luma.
+    let bars = [
+        "0xBFBFBF", "0xBFBF00", "0x00BFBF", "0x00BF00", "0xBF00BF", "0xBF0000", "0x0000BF",
+        "0x000000",
+    ];
+    let luma = [180.04, 161.34, 130.99, 112.29, 83.75, 65.05, 34.70, 16.0];
+    for (name, rate, (width, height), (fps_num, fps_den), colours) in [
+        (
+            "ntsc",
+            "30000/1001",
+            (720, 480),
+            (30_000, 1001),
+            StreamColours::NTSC,
+        ),
+        ("pal", "25", (720, 576), (25, 1), StreamColours::PAL),
+    ] {
+        let source = dir.join(format!("{name}.mp4"));
+        let sources: String = bars
+            .iter()
+            .enumerate()
+            .map(|(index, colour)| {
+                format!("color=c={colour}:s=240x1080:r={rate},format=rgb24[c{index}];")
+            })
+            .collect();
+        let inputs: String = (0..bars.len()).map(|index| format!("[c{index}]")).collect();
+        let graph = format!(
+            "{sources}{inputs}hstack=inputs=8,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+        );
+        let path = source.to_string_lossy().into_owned();
+        run(
+            &ffmpeg,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &graph,
+                "-frames:v",
+                "24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-qp",
+                "4",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                &path,
+            ],
+        );
+        let sd = HdOptions {
+            width,
+            height,
+            fps_num,
+            fps_den,
+            interlaced: true,
+            wide: true,
+            target_kbps: 8_000,
+            max_kbps: 15_000,
+            ..options()
+        };
+        let Some((card, cpu, frames)) = on_card_and_cpu(&ffmpeg, &source, &sd, &dir) else {
+            eprintln!("this card's encoder does not code fields; skipping");
+            return;
+        };
+        assert_eq!(frames, 24, "{name}");
+        same_frames((&card, &cpu), 720, (&[], &[]), name);
+        let (width, height) = (width as usize, height as usize);
+        let bar = width / 8;
+        for (index, wanted) in luma.iter().enumerate() {
+            for (path, plane) in [("card", &card[12]), ("cpu", &cpu[12])] {
+                let samples: Vec<f64> = (height / 4..height * 3 / 4)
+                    .flat_map(|row| {
+                        let start = row * width + bar * index;
+                        plane[start + bar / 4..start + bar * 3 / 4].to_vec()
+                    })
+                    .map(f64::from)
+                    .collect();
+                let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+                assert!(
+                    (mean - wanted).abs() <= 2.0,
+                    "{name} {path}: bar {index} {mean:.2} for {wanted}"
+                );
+            }
+        }
+        let es = std::fs::read(dir.join("card.h264")).unwrap();
+        let sps = disccraft_transcode::h264_sps::first_in_annex_b(&es).expect("an SPS");
+        assert_eq!(
+            (sps.video_format, sps.primaries_transfer, sps.matrix),
+            (
+                Some(colours.video_format),
+                Some((colours.primaries, colours.transfer)),
+                Some(colours.matrix)
+            ),
+            "{name}"
+        );
+    }
 }

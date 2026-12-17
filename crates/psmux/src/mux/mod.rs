@@ -113,6 +113,9 @@ pub trait VideoBytes: fmt::Debug {
     ///
     /// When the range is outside the stream or cannot be read.
     fn bytes(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>, MuxError>;
+    /// Lets go of what was read and of the file, until more is asked for (M6.1214: a title waits for its disc image
+    /// so). Bytes in memory stay.
+    fn let_go(&self) {}
 }
 
 impl VideoBytes for Vec<u8> {
@@ -182,6 +185,12 @@ impl FileBytes {
 impl VideoBytes for FileBytes {
     fn len(&self) -> usize {
         self.len
+    }
+
+    fn let_go(&self) {
+        if let Ok(mut file) = self.file.lock() {
+            *file = None;
+        }
     }
 
     fn bytes(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>, MuxError> {

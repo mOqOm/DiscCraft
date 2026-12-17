@@ -21,6 +21,17 @@ pub(super) fn check(project: &Project, stops: &mut Vec<BuildStop>) {
     }
 }
 
+/// M6.1246: adds the DVD's timelines whose sound leaves the video converted beside it too little: the bit rate budget
+/// refuses them before anything is converted, and the user was told of it only by the budget's words in English.
+pub(super) fn too_much_sound(project: &Project, stops: &mut Vec<BuildStop>) {
+    let found = prepare::too_much_sound(project).into_iter();
+    stops.extend(found.map(|found| BuildStop {
+        code: "tooMuchSound",
+        item: StopItem::Timeline(found.timeline),
+        text: found.problem(),
+    }));
+}
+
 /// The DVD's timelines whose streams may be more than its drive reads, by so little that only multiplexing them tells.
 #[must_use]
 pub fn barely_sent(project: &Project) -> Vec<TimelineRate> {

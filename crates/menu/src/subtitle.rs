@@ -514,11 +514,13 @@ pub(crate) fn bundled_font_has(c: char) -> bool {
     faces.iter().any(|face| face.has_char(c))
 }
 
-/// Draws a picture subtitle (Encore's image script and FAB image script) as a 2-bit subpicture. The picture's
-/// top left corner stands at the left top of its area, and what runs past the area or the frame is cut. As in
-/// Encore's Map Colors, pixels of the background colour are transparent, those of the fill and the outline colour
-/// are drawn in the colour group's fill and stroke, and any other colour is transparent (so are pixels less than
-/// half opaque).
+/// Draws a picture subtitle (Encore's image script and FAB image script) as a 2-bit subpicture. As in Encore
+/// (M6.1268, measured on its DVD build), the picture is stretched to fill its area, each pixel there taking the
+/// picture's pixel at the same fraction of its size (rounded down), larger or smaller; a picture with no area (an
+/// image script without `Display_Area`) keeps its own size from the frame's top left corner. What runs past the
+/// frame is cut. As in Encore's Map Colors, pixels of the background colour are transparent, those of the fill
+/// and the outline colour are drawn in the colour group's fill and stroke, and any other colour as the nearest of
+/// the three ([`image_pixel_value`]; pixels less than half opaque are transparent).
 ///
 /// # Errors
 ///
@@ -537,15 +539,34 @@ pub fn render_image_cue(
     let picture = disccraft_photo::load_image(std::path::Path::new(&image.path))
         .map_err(|error| MenuError::Invalid(format!("subtitle picture {}: {error}", image.path)))?;
     let [left, top, right, bottom] = image.area;
-    let width = u32::from(right.min(frame_width).saturating_sub(left)).min(picture.width);
-    let height = u32::from(bottom.min(frame_height).saturating_sub(top)).min(picture.height);
+    // The picture's size in the frame: its area's, or its own when the script gave no area.
+    let (shown_width, shown_height) = if right == u16::MAX || bottom == u16::MAX {
+        (picture.width, picture.height)
+    } else {
+        (
+            u32::from(right.saturating_sub(left)),
+            u32::from(bottom.saturating_sub(top)),
+        )
+    };
+    let width = u32::from(right.min(frame_width).saturating_sub(left)).min(shown_width);
+    let height = u32::from(bottom.min(frame_height).saturating_sub(top)).min(shown_height);
+    // The picture's column or row for one in the frame: at the same fraction of its size, rounded down.
+    let from = |at: u32, shown: u32, own: u32| {
+        (u64::from(at) * u64::from(own))
+            .checked_div(u64::from(shown))
+            .unwrap_or(0)
+    };
     // Each pixel of the part in the frame, and the box around the ones drawn.
     let mut values = Vec::new();
     let mut drawn: Option<(u32, u32, u32, u32)> = None;
     for y in 0..height {
+        let row = from(y, shown_height, picture.height);
         for x in 0..width {
-            let value = usize::try_from(u64::from(y) * u64::from(picture.width) + u64::from(x))
-                .ok()
+            let column = from(x, shown_width, picture.width);
+            let value = row
+                .checked_mul(u64::from(picture.width))
+                .and_then(|index| index.checked_add(column))
+                .and_then(|index| usize::try_from(index).ok())
                 .and_then(|index| index.checked_mul(4))
                 .and_then(|index| picture.rgba.get(index..index.saturating_add(4)))
                 .map_or(TRANSPARENT, |pixel| image_pixel_value(pixel, &image.colors));
@@ -608,9 +629,11 @@ pub fn load_picture(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), MenuE
     Ok((picture.width, picture.height, picture.rgba))
 }
 
-/// The subpicture value of one RGBA pixel of a picture subtitle: the nearest of the three mapped colours within
-/// [`IMAGE_COLOR_TOLERANCE`] (the background first on a tie), transparent for any other colour: 0 transparent,
-/// 1 the fill, 2 the outline.
+/// The subpicture value of one RGBA pixel of a picture subtitle: 0 transparent (the background), 1 the fill, 2 the
+/// outline. Every colour is taken as the nearest of the three mapped colours (by the sum of the squared differences
+/// of red, green and blue), the fill first and then the outline on a tie, as Encore maps them (M6.1268: grey, dark
+/// grey, red and yellow patches of its DVD build; a pure blue came out as its fourth colour, which is not copied).
+/// Pixels less than half opaque are transparent.
 #[must_use]
 pub fn image_pixel_value(pixel: &[u8], colors: &disccraft_project::ImageCueColors) -> u8 {
     let (Some(&red), Some(&green), Some(&blue), Some(&alpha)) =
@@ -622,19 +645,19 @@ pub fn image_pixel_value(pixel: &[u8], colors: &disccraft_project::ImageCueColor
         return TRANSPARENT;
     }
     let distance = |color: [u8; 3]| {
-        red.abs_diff(color[0])
-            .max(green.abs_diff(color[1]))
-            .max(blue.abs_diff(color[2]))
+        [(red, color[0]), (green, color[1]), (blue, color[2])]
+            .into_iter()
+            .map(|(a, b)| u32::from(a.abs_diff(b)).pow(2))
+            .sum::<u32>()
     };
+    // `min_by_key` keeps the first of equals: the fill, then the outline, then the background.
     [
-        (colors.background, TRANSPARENT),
         (colors.fill, FILL),
         (colors.outline, OUTLINE),
+        (colors.background, TRANSPARENT),
     ]
     .into_iter()
-    .map(|(color, value)| (distance(color), value))
-    .filter(|(distance, _)| *distance <= IMAGE_COLOR_TOLERANCE)
-    .min_by_key(|(distance, _)| *distance)
+    .min_by_key(|(color, _)| distance(*color))
     .map_or(TRANSPARENT, |(_, value)| value)
 }
 
@@ -2221,10 +2244,12 @@ mod style_tests {
 
 #[cfg(test)]
 mod image_tests {
-    use super::{FILL, OUTLINE, TRANSPARENT, guess_image_colors, render_image_cue};
+    use super::{
+        FILL, OUTLINE, TRANSPARENT, guess_image_colors, image_pixel_value, render_image_cue,
+    };
     use disccraft_project::{CueImage, ImageCueColors};
     use std::error::Error;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     const BLUE: [u8; 3] = [0, 0, 255];
     const WHITE: [u8; 3] = [255, 255, 255];
@@ -2260,19 +2285,45 @@ mod image_tests {
         Ok(())
     }
 
-    fn scratch(name: &str) -> Result<PathBuf, Box<dyn Error>> {
-        let dir =
-            std::env::temp_dir().join(format!("disccraft-image-cue-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+    /// M6.1268: the colours of Encore's DVD build of a picture with patches, mapped as background green, fill white
+    /// and outline black: every colour takes the nearest, the fill on a tie with the background.
+    #[test]
+    fn every_colour_takes_the_nearest_mapped_one() {
+        let colors = ImageCueColors {
+            background: [0, 255, 0],
+            fill: WHITE,
+            outline: BLACK,
+        };
+        let value = |rgb: [u8; 3]| image_pixel_value(&[rgb[0], rgb[1], rgb[2], 255], &colors);
+        for (rgb, expected) in [
+            ([200, 200, 200], FILL),
+            ([60, 60, 60], OUTLINE),
+            ([40, 215, 40], TRANSPARENT),
+            ([230, 230, 230], FILL),
+            ([240, 240, 240], FILL),
+            ([255, 0, 0], OUTLINE),
+            ([255, 255, 0], FILL),
+            ([150, 150, 150], FILL),
+            ([100, 100, 100], OUTLINE),
+            ([0, 160, 0], TRANSPARENT),
+            ([100, 255, 100], TRANSPARENT),
+        ] {
+            assert_eq!(value(rgb), expected, "{rgb:?}");
+        }
+        // Less than half opaque, or not a whole pixel: transparent.
+        assert_eq!(
+            image_pixel_value(&[255, 255, 255, 127], &colors),
+            TRANSPARENT
+        );
+        assert_eq!(image_pixel_value(&[255, 255, 255], &colors), TRANSPARENT);
     }
 
-    /// The mapped colours become the fill and the outline, the background and any other colour transparent; the
-    /// bitmap is the box around what is drawn, at the picture's place in the frame, with an even height.
+    /// The picture is stretched to fill its area (M6.1268, as Encore), larger or smaller, nearest pixel by nearest
+    /// pixel; the bitmap is the box around what is drawn, with an even height; what runs past the frame is cut.
     #[test]
-    fn a_picture_subtitle_is_drawn_in_its_mapped_colours() -> Result<(), Box<dyn Error>> {
-        let dir = scratch("draw")?;
-        let path = dir.join("sub.png");
+    fn a_picture_subtitle_fills_its_area_in_its_mapped_colours() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("image-cue-draw")?;
+        let path = dir.path().join("sub.png");
         write_picture(&path, 255)?;
         let colors = guess_image_colors(&path)?;
         // The commonest colour is the background, then the fill, then the outline.
@@ -2284,59 +2335,74 @@ mod image_tests {
                 outline: BLACK
             }
         );
+        // Twice its size: the red pixel, nearest to the outline, is drawn too.
         let image = CueImage {
             path: path.to_string_lossy().into_owned(),
-            area: [100, 400, 700, 470],
+            area: [100, 400, 180, 440],
             colors,
         };
         let bitmap = render_image_cue(&image, 720, 480)?;
-        assert_eq!((bitmap.x, bitmap.y), (109, 403));
-        // 12 rows drawn: already even.
-        assert_eq!((bitmap.width, bitmap.height), (22, 12));
-        let at = |x: usize, y: usize| bitmap.pixels.get(y * 22 + x).copied();
+        assert_eq!(
+            (bitmap.x, bitmap.y, bitmap.width, bitmap.height),
+            (118, 406, 54, 30)
+        );
+        let at = |x: usize, y: usize| bitmap.pixels.get(y * 54 + x).copied();
         assert_eq!(at(0, 0), Some(OUTLINE));
-        assert_eq!(at(1, 1), Some(FILL));
-        assert_eq!(at(21, 11), Some(OUTLINE));
-        assert!(!bitmap.pixels.contains(&TRANSPARENT));
+        assert_eq!(at(1, 1), Some(OUTLINE));
+        assert_eq!(at(2, 2), Some(FILL));
+        assert_eq!(at(43, 23), Some(OUTLINE));
+        assert_eq!(at(50, 0), Some(TRANSPARENT));
+        assert_eq!(at(52, 28), Some(OUTLINE));
+        assert_eq!(at(53, 29), Some(OUTLINE));
 
-        // Cut by the area: only the first 15 columns and 10 rows of the picture are shown; an odd height gets a
-        // transparent row.
+        // Half its size: every other column and row of the picture.
+        let half = render_image_cue(
+            &CueImage {
+                area: [0, 0, 20, 10],
+                ..image.clone()
+            },
+            720,
+            480,
+        )?;
+        assert_eq!((half.x, half.y, half.width, half.height), (5, 2, 11, 6));
+        assert_eq!(half.pixels.first(), Some(&FILL));
+        assert_eq!(half.pixels.get(10), Some(&OUTLINE));
+        assert_eq!(half.pixels.get(5 * 11), Some(&OUTLINE));
+
+        // Past the frame's bottom right corner: cut there.
         let cut = render_image_cue(
             &CueImage {
-                area: [0, 0, 15, 10],
+                area: [700, 470, 780, 510],
                 ..image.clone()
             },
             720,
             480,
         )?;
-        assert_eq!((cut.x, cut.y, cut.width, cut.height), (9, 3, 6, 8));
-        assert_eq!(cut.pixels.get(7 * 6..), Some(&[TRANSPARENT; 6][..]));
+        assert_eq!((cut.x, cut.y, cut.width, cut.height), (718, 476, 2, 4));
+        assert!(cut.pixels.iter().all(|value| *value == OUTLINE));
 
-        // The red pixel is drawn only when it is mapped; a picture with nothing mapped is refused.
-        let red = render_image_cue(
+        // No area (an image script without Display_Area): its own size from the top left corner.
+        let own = render_image_cue(
             &CueImage {
-                colors: ImageCueColors {
-                    outline: [255, 0, 0],
-                    ..colors
-                },
+                area: [0, 0, u16::MAX, u16::MAX],
                 ..image.clone()
             },
             720,
             480,
         )?;
-        // The black border is not mapped then: the white box and the red pixel make the box.
-        assert_eq!((red.x, red.y, red.width, red.height), (110, 404, 26, 14));
+        assert_eq!((own.x, own.y, own.width, own.height), (9, 3, 27, 16));
+
+        // A picture whose every colour is nearest the background is refused, as is a frame of no size.
         let nothing = CueImage {
             colors: ImageCueColors {
-                background: BLUE,
-                fill: [0, 255, 0],
-                outline: [0, 255, 0],
+                background: [128, 128, 128],
+                fill: [255, 0, 255],
+                outline: [255, 0, 255],
             },
             ..image.clone()
         };
         assert!(render_image_cue(&nothing, 720, 480).is_err());
         assert!(render_image_cue(&image, 0, 480).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -2344,8 +2410,8 @@ mod image_tests {
     /// one the picture does not use.
     #[test]
     fn a_transparent_picture_takes_its_opaque_colours() -> Result<(), Box<dyn Error>> {
-        let dir = scratch("alpha")?;
-        let path = dir.join("sub.png");
+        let dir = disccraft_test_support::TempDir::new("image-cue-alpha")?;
+        let path = dir.path().join("sub.png");
         write_picture(&path, 0)?;
         let colors = guess_image_colors(&path)?;
         assert_eq!((colors.fill, colors.outline), (WHITE, BLACK));
@@ -2353,17 +2419,17 @@ mod image_tests {
         let bitmap = render_image_cue(
             &CueImage {
                 path: path.to_string_lossy().into_owned(),
-                area: [0, 0, 720, 480],
+                area: [0, 0, 40, 20],
                 colors,
             },
             720,
             480,
         )?;
+        // The red pixel is opaque: nearest the outline, so drawn.
         assert_eq!(
             (bitmap.x, bitmap.y, bitmap.width, bitmap.height),
-            (9, 3, 22, 12)
+            (9, 3, 27, 16)
         );
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

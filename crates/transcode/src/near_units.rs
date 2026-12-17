@@ -102,6 +102,10 @@ impl<S: ByteSource> ByteSource for Blocks<S> {
         }
         Ok(())
     }
+
+    fn content_version(&self) -> Option<Vec<u8>> {
+        self.source.content_version()
+    }
 }
 
 /// Where unit `unit` of stream `stream` of `file`, which has `length` bytes, is in it: where reading it would begin.

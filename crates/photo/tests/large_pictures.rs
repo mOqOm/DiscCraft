@@ -1,4 +1,5 @@
-//! Pictures longer than a document may be (M6.1045): panoramas and large scans, made smaller while they are read.
+//! Pictures longer than a document may be (M6.1045): panoramas and large scans, made smaller while they are read. GIF and
+//! WebP pictures too (M6.1234).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,7 +12,8 @@ use std::path::{Path, PathBuf};
 use craft_cms::Builtin;
 use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
 use disccraft_photo::{
-    Image8, is_read, load_image, load_menu_background, picture_size, reduced_picture, small_picture,
+    Image8, LARGE_PICTURE, is_read, load_image, load_menu_background, picture_size,
+    reduced_picture, small_picture,
 };
 use disccraft_test_support::TempDir;
 
@@ -82,6 +84,7 @@ fn a_panorama_is_a_picture_of_a_menu() {
         ("wide.png", Format::Png),
         ("wide.jpg", Format::Jpeg),
         ("wide.tif", Format::Tiff),
+        ("wide.webp", Format::WebP),
     ] {
         let path = file(&dir, name, &encoded(&panorama, format));
         assert_eq!(picture_size(&path).unwrap(), (WIDTH, HEIGHT), "{name}");
@@ -106,7 +109,11 @@ fn a_panorama_keeps_the_colours_of_its_profile() {
         .flat_map(|row| row[(WIDTH * 3 / 2 - 60) as usize..][..120].to_vec())
         .collect();
     let small = Image::from_u8(40, HEIGHT, ChannelLayout::Rgb, small).unwrap();
-    for (name, format) in [("wide.png", Format::Png), ("wide.jpg", Format::Jpeg)] {
+    for (name, format) in [
+        ("wide.png", Format::Png),
+        ("wide.jpg", Format::Jpeg),
+        ("wide.webp", Format::WebP),
+    ] {
         let with = |image: Image| encoded(&image.with_icc(Some(profile.clone())), format);
         let wide = load_image(&file(&dir, name, &with(panorama()))).unwrap();
         let small =
@@ -129,22 +136,24 @@ fn a_panorama_keeps_its_transparent_parts() {
         pixel[4..8].copy_from_slice(&[0, 255, 0, 0]);
     }
     let image = Image::from_u8(WIDTH, HEIGHT, ChannelLayout::Rgba, pixels).unwrap();
-    let path = file(&dir, "stripes.png", &encoded(&image, Format::Png));
-    let image = load_image(&path).unwrap();
-    assert_eq!(image.width, LONGEST);
-    // (8,192 pixels of 10,000: each is of one or two columns.)
-    for quarter in 0..4 {
-        let (x, y) = (quarter % 2 * 2 + 1, quarter / 2 * 2 + 1);
-        let row = y * image.height / 4 * image.width;
-        let from = ((row + x * image.width / 4) * 4) as usize;
-        let mut alphas = 0u32;
-        for pixel in image.rgba[from..from + 400].as_chunks::<4>().0 {
-            alphas += u32::from(pixel[3]);
-            let colour = QUARTERS[quarter as usize];
-            let near = pixel.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 3);
-            assert!(near || pixel[3] < 3, "{pixel:?} for {colour:?}");
+    for (name, format) in [("stripes.png", Format::Png), ("stripes.webp", Format::WebP)] {
+        let path = file(&dir, name, &encoded(&image, format));
+        let image = load_image(&path).unwrap();
+        assert_eq!(image.width, LONGEST);
+        // (8,192 pixels of 10,000: each is of one or two columns.)
+        for quarter in 0..4 {
+            let (x, y) = (quarter % 2 * 2 + 1, quarter / 2 * 2 + 1);
+            let row = y * image.height / 4 * image.width;
+            let from = ((row + x * image.width / 4) * 4) as usize;
+            let mut alphas = 0u32;
+            for pixel in image.rgba[from..from + 400].as_chunks::<4>().0 {
+                alphas += u32::from(pixel[3]);
+                let colour = QUARTERS[quarter as usize];
+                let near = pixel.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 3);
+                assert!(near || pixel[3] < 3, "{name}: {pixel:?} for {colour:?}");
+            }
+            assert!((120..136).contains(&(alphas / 100)), "{name}: {alphas}");
         }
-        assert!((120..136).contains(&(alphas / 100)), "{alphas}");
     }
 }
 
@@ -186,6 +195,7 @@ fn a_small_picture_has_the_shape_and_the_colours() {
         ("wide.jpg", Format::Jpeg),
         ("wide.tif", Format::Tiff),
         ("wide.bmp", Format::Bmp),
+        ("wide.webp", Format::WebP),
     ] {
         let path = file(&dir, name, &encoded(&panorama, format));
         let image = small_picture(&path, 1000).unwrap();
@@ -208,6 +218,7 @@ fn a_photo_is_read_as_large_as_it_is_needed() {
         ("wide.png", Format::Png),
         ("wide.jpg", Format::Jpeg),
         ("wide.tif", Format::Tiff),
+        ("wide.webp", Format::WebP),
     ] {
         let path = file(&dir, name, &encoded(&panorama, format));
         let read = |least| reduced_picture(&path, 0, |_| Some(least));
@@ -469,4 +480,220 @@ fn a_large_picture_of_another_kind_is_given_smaller() {
     );
     let small = file(&dir, "small.bmp", &bmp(600, 400));
     assert!(reduced_picture(&small, 0, least).is_none());
+}
+
+/// A GIF of `screen` pixels whose one frame, of `size` pixels at `at`, has the first three colours of [`QUARTERS`] that
+/// `index` gives (3: transparent).
+fn gif(
+    screen: (u16, u16),
+    (at, size): ((u16, u16), (u16, u16)),
+    interlaced: bool,
+    index: impl Fn(u16, u16) -> u8,
+) -> Vec<u8> {
+    let mut encoder =
+        gif::Encoder::new(Vec::new(), screen.0, screen.1, QUARTERS.as_flattened()).unwrap();
+    // An interlaced one's rows are stored in four passes (GIF89a appendix E); the encoder writes them as they come.
+    let rows: Vec<u16> = if interlaced {
+        [(0, 8), (4, 8), (2, 4), (1, 2)]
+            .into_iter()
+            .flat_map(|(first, every)| (first..size.1).step_by(every))
+            .collect()
+    } else {
+        (0..size.1).collect()
+    };
+    let index = &index;
+    let pixels: Vec<u8> = rows
+        .into_iter()
+        .flat_map(|y| (0..size.0).map(move |x| index(x, y)))
+        .collect();
+    let frame = gif::Frame {
+        left: at.0,
+        top: at.1,
+        width: size.0,
+        height: size.1,
+        interlaced,
+        transparent: Some(3),
+        buffer: pixels.into(),
+        ..gif::Frame::default()
+    };
+    encoder.write_frame(&frame).unwrap();
+    encoder.into_inner().unwrap()
+}
+
+/// The pixel at (`x`, `y`) of `image`.
+fn pixel(image: &Image8, x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * image.width + x) * 4) as usize;
+    image.rgba[at..at + 4].try_into().unwrap()
+}
+
+/// M6.1234: a GIF read a row at a time is the one shown as any picture, made smaller: interlaced or not, its frame where
+/// it is placed on the screen, its transparent parts, and transparent around it.
+#[test]
+fn a_gif_is_read_a_row_at_a_time() {
+    let dir = TempDir::new("photo-gif-rows").unwrap();
+    // Bands of eight rows of the three colours in turn, the right half one further; a transparent square.
+    let index = |x: u16, y: u16| {
+        if (16..32).contains(&x) && (8..24).contains(&y) {
+            3
+        } else {
+            ((y / 8 + u16::from(x >= 48)) % 3) as u8
+        }
+    };
+    let least = |(width, height): (u32, u32)| Some((width / 4, height / 4));
+    for (screen, frame) in [
+        ((96, 64), ((0, 0), (96, 64))),
+        ((128, 96), ((32, 16), (64, 48))),
+    ] {
+        for interlaced in [false, true] {
+            let name = format!("{screen:?}-{interlaced}.gif");
+            let path = file(&dir, &name, &gif(screen, frame, interlaced, index));
+            let shown = load_image(&path).unwrap();
+            let picture = reduced_picture(&path, 0, least).unwrap();
+            let (width, height) = (u32::from(screen.0), u32::from(screen.1));
+            assert_eq!(picture.size, (width, height), "{name}");
+            let image = picture.image;
+            assert_eq!(
+                (image.width, image.height),
+                (width / 4, height / 4),
+                "{name}"
+            );
+            // (Each pixel is of four by four of one colour.)
+            for y in 0..height / 4 {
+                for x in 0..width / 4 {
+                    let (got, expected) = (pixel(&image, x, y), pixel(&shown, x * 4, y * 4));
+                    let same = got == expected || (got[3] == 0 && expected[3] == 0);
+                    assert!(same, "{name} ({x}, {y}): {got:?} for {expected:?}");
+                    // Where the frame is, the colour it gives there.
+                    let (left, top) = (u32::from(frame.0.0), u32::from(frame.0.1));
+                    let inside = (x * 4).checked_sub(left).zip((y * 4).checked_sub(top));
+                    let colour = inside
+                        .filter(|&(x, y)| x < u32::from(frame.1.0) && y < u32::from(frame.1.1))
+                        .map(|(x, y)| index(x as u16, y as u16))
+                        .filter(|&index| index < 3);
+                    match colour {
+                        Some(index) => assert_eq!(
+                            got,
+                            opaque(QUARTERS[usize::from(index)]),
+                            "{name} ({x}, {y})"
+                        ),
+                        None => assert_eq!(got[3], 0, "{name} ({x}, {y})"),
+                    }
+                }
+            }
+            let corner = pixel(&image, 0, 0)[3];
+            assert_eq!(corner, if frame.0 == (0, 0) { 255 } else { 0 }, "{name}");
+        }
+    }
+}
+
+/// M6.1234: a GIF that says it has more rows than its data holds is read as far as the data goes, the rest
+/// transparent. It was refused: this one at once, a file of 118 kB that says 65,535 rows after 140 megabytes ("image
+/// truncated"; as a slide, after 490 in the media reader).
+#[test]
+fn a_gif_taller_than_its_data_is_read_as_far_as_it_goes() {
+    let dir = TempDir::new("photo-gif-tall").unwrap();
+    let mut bytes = gif((1920, 1080), ((0, 0), (1920, 1080)), false, |x, y| {
+        ((x / 960 + y / 540) % 3) as u8
+    });
+    // The frame's descriptor, after the colour table and the extensions (GIF89a 18 to 23).
+    let mut at = 13 + 3 * (2 << (bytes[10] & 7));
+    while bytes[at] == 0x21 {
+        at += 2;
+        while bytes[at] != 0 {
+            at += usize::from(bytes[at]) + 1;
+        }
+        at += 1;
+    }
+    assert_eq!(bytes[at], 0x2c);
+    let rows = u16::MAX.to_le_bytes();
+    // (The separator, where it is and its width, then its height.)
+    bytes[at + 7..at + 9].copy_from_slice(&rows);
+    let frame = file(&dir, "frame.gif", &bytes);
+    bytes[8..10].copy_from_slice(&rows);
+    let tall = file(&dir, "tall.gif", &bytes);
+    assert!(bytes.len() < 200_000, "{}", bytes.len());
+    assert_eq!(picture_size(&tall).unwrap(), (1920, 65_535));
+    let red = opaque(QUARTERS[0]);
+    let near =
+        |got: [u8; 4], expected: [u8; 4]| got.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2);
+    // A thumbnail, a menu's picture and a slide.
+    let thumbnail = small_picture(&tall, 256).unwrap();
+    assert_eq!(thumbnail.height, 256);
+    let menu = load_image(&tall).unwrap();
+    assert_eq!((menu.width, menu.height), (240, LONGEST));
+    let slide = reduced_picture(&tall, LARGE_PICTURE, |_| Some((60, 2048))).unwrap();
+    assert_eq!(slide.size, (1920, 65_535));
+    assert_eq!((slide.image.width, slide.image.height), (120, 4096));
+    for image in [&thumbnail, &menu, &slide.image] {
+        // The data's 1,080 rows at the top, and below them nothing.
+        assert!(near(pixel(image, 0, 0), red), "{:?}", pixel(image, 0, 0));
+        let bottom = pixel(image, image.width - 1, image.height - 1);
+        assert_eq!(bottom[3], 0, "{bottom:?}");
+        let rows = image.height * 1080 / 65_535;
+        assert_eq!(pixel(image, 0, rows / 2)[3], 255, "{rows}");
+        assert_eq!(pixel(image, 0, rows + 2)[3], 0, "{rows}");
+    }
+    // A frame longer than the screen is cut where the screen ends.
+    let image = small_picture(&frame, 256).unwrap();
+    assert_eq!((image.width, image.height), (256, 144));
+    assert!(near(pixel(&image, 0, 0), red));
+    assert_eq!(pixel(&image, 255, 143)[3], 255);
+}
+
+/// M6.1234: a large WebP is read whole in its own pixels and given smaller at once, as a slide or a menu's picture; one
+/// of 48 megapixels took 330 megabytes.
+#[test]
+fn a_large_webp_is_given_smaller() {
+    let dir = TempDir::new("photo-large-webp").unwrap();
+    let (width, height) = (6000u32, 4000u32);
+    let pixels = (0..height)
+        .flat_map(|y| {
+            (0..width).flat_map(move |x| {
+                QUARTERS[usize::from(y >= height / 2) * 2 + usize::from(x >= width / 2)]
+            })
+        })
+        .collect();
+    let image = Image::from_u8(width, height, ChannelLayout::Rgb, pixels).unwrap();
+    let path = file(&dir, "large.webp", &encoded(&image, Format::WebP));
+    let picture = reduced_picture(&path, LARGE_PICTURE, |_| Some((1500, 1000))).unwrap();
+    assert_eq!(picture.size, (width, height));
+    assert_eq!((picture.image.width, picture.image.height), (1500, 1000));
+    assert_quarters(&picture.image, QUARTERS.map(opaque), 0, "large.webp");
+    assert!(!is_read(&path));
+    let menu = load_image(&path).unwrap();
+    assert_eq!((menu.width, menu.height), (3000, 2000));
+    assert_quarters(&menu, QUARTERS.map(opaque), 0, "large.webp");
+}
+
+/// M6.1234: a WebP of more than 80 megapixels is refused before it is read: as much memory as one of 200 read whole at
+/// four bytes a pixel (its reader takes up to ten).
+#[test]
+fn a_webp_too_large_to_read_whole_is_refused() {
+    let dir = TempDir::new("photo-huge-webp").unwrap();
+    // A lossless one's header (RFC 9649 3.2: the signature, the width and the height less one in 14 bits each).
+    let webp = |width: u32, height: u32| {
+        let bits = (width - 1) | (height - 1) << 14;
+        let body = [&[0x2f][..], &bits.to_le_bytes(), &[0; 8]].concat();
+        let chunk = [&b"VP8L"[..], &(body.len() as u32).to_le_bytes(), &body].concat();
+        let size = (4 + chunk.len()) as u32;
+        [&b"RIFF"[..], &size.to_le_bytes(), b"WEBP", &chunk].concat()
+    };
+    for (width, height, name) in [
+        (10_000, 10_000, "square.webp"),
+        (16_000, 6_000, "wide.webp"),
+    ] {
+        let path = file(&dir, name, &webp(width, height));
+        let too_large = format!("{width} x {height} pixels is too large");
+        for error in [
+            small_picture(&path, 256).unwrap_err(),
+            load_image(&path).unwrap_err(),
+        ] {
+            let error = error.to_string();
+            assert!(
+                error.contains(&too_large) && error.contains("80 megapixels"),
+                "{error}"
+            );
+        }
+        assert!(reduced_picture(&path, LARGE_PICTURE, |_| Some((100, 100))).is_none());
+    }
 }

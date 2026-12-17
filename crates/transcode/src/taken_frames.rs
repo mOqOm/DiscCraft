@@ -8,7 +8,6 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff;
 use craft_media::matroska::{self, OpenOptions};
 use craft_media::mpegts;
@@ -18,7 +17,7 @@ use crate::TranscodeError;
 use crate::avi;
 use crate::coded_words::{Unpacked, Words};
 use crate::near_units::NearUnits;
-use crate::placed_sound::{FrameLength, close_runs};
+use crate::placed_sound::{FrameLength, close_runs, counted_from};
 
 /// How many pieces (samples, packets) of a stream are looked at for its first frame.
 const TRIED: usize = 16;
@@ -83,7 +82,7 @@ pub(crate) enum Pieces {
     },
     /// The units of a stream of a transport or program stream.
     Units {
-        source: Box<ReadSeekSource<File>>,
+        source: Box<File>,
         file: Arc<mpegts::File>,
         stream: usize,
     },
@@ -185,7 +184,7 @@ fn in_90k(ns: i64) -> i64 {
 /// what `is_it` takes. (What its description says of them is not always right.)
 pub(crate) fn in_mp4(path: &Path, is_it: fn(&[u8]) -> bool) -> Option<Vec<Option<Stream>>> {
     use crate::file_start::{mp4_ns, of_mp4, track_start};
-    let source = ReadSeekSource::new(File::open(path).ok()?).ok()?;
+    let source = File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let sounds = file
         .tracks
@@ -234,7 +233,7 @@ pub(crate) fn in_matroska(path: &Path, is_it: fn(&str) -> bool) -> Option<Vec<Op
         verify_crc: false,
         index_limit: None,
     };
-    let source = ReadSeekSource::new(File::open(path).ok()?).ok()?;
+    let source = File::open(path).ok()?;
     let file = matroska::open_with(source, &options).ok()?;
     let video = file
         .track_of_kind(matroska::TrackKind::Video)
@@ -324,7 +323,7 @@ pub(crate) fn in_stream(path: &Path, file: &Arc<mpegts::File>, stream: usize) ->
         starts: 0,
         heard: 0,
         pieces: Pieces::Units {
-            source: Box::new(ReadSeekSource::new(File::open(path).ok()?).ok()?),
+            source: Box::new(File::open(path).ok()?),
             file: Arc::clone(file),
             stream,
         },
@@ -416,6 +415,19 @@ fn take_out<C: Coding>(
     }
     let length = C::length(form);
     let runs = close_runs(&heard, length);
+    // M6.1203: read from the middle, where frames that follow each other from the stream's first one are.
+    let runs = match wanted(&stream.heard) {
+        true => runs,
+        false => {
+            let first = times.get(stream.heard).copied().flatten();
+            let first = first.unwrap_or(stream.starts);
+            // M6.1295: and how the times of those at its start waver, up to where it is read.
+            let read = runs.first().map_or(first, |run| run.at);
+            let until = first.saturating_add(HEAD).min(read);
+            let head = || head_of::<C>(&mut stream, (&times, form), until, length);
+            counted_from(first, runs, &heard, length, head)
+        }
+    };
     let mut taken = Vec::with_capacity(places.len());
     for (number, (place, bytes)) in (0_u64..).zip(places) {
         let run = runs.partition_point(|run| run.frame <= number);
@@ -434,6 +446,45 @@ fn take_out<C: Coding>(
         }
     }
     Ok(taken)
+}
+
+/// M6.1295: how far from a stream's start [`counted_from`] is given its frames: more than the eight seconds it needs, which a
+/// gap may cut short.
+const HEAD: i64 = 10 * SECOND;
+
+/// M6.1295: when the frames at the start of `stream` (of `form`, the pieces of which are heard at `times`) are heard, of the pieces
+/// heard before `until` (90 kHz from the file's start; `None`: after the one before). Not past a frame of another form or twice as
+/// many frames as [`HEAD`] holds of `length`; those that cannot be read are left out.
+fn head_of<C: Coding>(
+    stream: &mut Stream,
+    (times, form): (&[Option<i64>], C::Form),
+    until: i64,
+    length: FrameLength,
+) -> Vec<Option<i64>> {
+    let most = usize::try_from(HEAD.saturating_mul(2) / length.ticks(1).max(1)).unwrap_or(0);
+    let mut frames = C::default();
+    let mut heard: Vec<Option<i64>> = Vec::new();
+    let pieces = stream.heard..stream.count;
+    let read = stream.read(pieces, |piece, bytes| {
+        let time = times.get(piece).copied().flatten();
+        if time.is_some_and(|time| time >= until) || heard.len() >= most {
+            return Ok(false);
+        }
+        for (time, frame) in frames.take(bytes, time) {
+            if C::form(&frame) != Some(form) {
+                return Ok(false);
+            }
+            heard.push(time);
+        }
+        Ok(true)
+    });
+    if read.is_err() {
+        return Vec::new();
+    }
+    if let Some(first) = heard.first_mut() {
+        let _ = first.get_or_insert(stream.starts);
+    }
+    heard
 }
 
 /// Writes the parts `clips` (in the order they go) of sound whose frames are of `form` into the file `out`, as frames one

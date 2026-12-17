@@ -2,9 +2,9 @@
 //! checked against the image, and read back from it (the title, cell and time of the video at the break).
 
 use crate::{LAYER0_MAX_SECTORS, SINGLE_LAYER_SECTORS, choose_layer_break};
-use disccraft_dvd::DvdBuildReport;
+use disccraft_dvd::{DvdBuildReport, VobsForImage};
 use disccraft_project::{Capacity, DiscKind, Project, VideoStandard};
-use disccraft_udf::image::{DvdLayout, ImageFile, dvd_iso_layout};
+use disccraft_udf::image::{DvdLayout, ImageFile, dvd_iso_layout_making};
 use disccraft_udf::tree::TreeContent;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -26,18 +26,26 @@ pub fn frame_90k(standard: VideoStandard) -> u64 {
 pub(crate) struct Placed<'a> {
     files: &'a [ImageFile],
     layout: DvdLayout,
+    /// M6.1214: the titles' VOBs that are made as the image is written (named among `files`).
+    made: &'a [VobsForImage],
 }
 
 impl<'a> Placed<'a> {
     /// `files` with `before[n]` unused sectors before file `n`, and the disc's other content `rom`, as
-    /// [`crate::write_dvd_files`] writes them.
+    /// [`crate::write_dvd_files`] writes them; the VOBs of `made` are among them, made as the image is written.
     pub(crate) fn new(
         files: &'a [ImageFile],
         before: &[u32],
-        rom: &TreeContent,
+        (rom, made): (&TreeContent, &'a [VobsForImage]),
     ) -> Result<Self, String> {
-        let layout = dvd_iso_layout(files, before, rom).map_err(|e| format!("ISO: {e}"))?;
-        Ok(Self { files, layout })
+        let runs: Vec<&[(String, u64)]> = made.iter().map(VobsForImage::files).collect();
+        let layout =
+            dvd_iso_layout_making(files, before, rom, &runs).map_err(|e| format!("ISO: {e}"))?;
+        Ok(Self {
+            files,
+            layout,
+            made,
+        })
     }
 
     /// The image's sectors.
@@ -54,6 +62,20 @@ impl<'a> Placed<'a> {
             .find(|(file, _)| file.name == vob)
             .map(|(_, sector)| *sector)
             .ok_or_else(|| format!("the image has no VIDEO_TS/{vob}"))
+    }
+
+    /// M6.1214: the start time of the VOBU at image sector `sector` (`None`: none starts there) when the sector is in the
+    /// VOBs of a title that are made as the image is written: as they were planned.
+    fn planned_vobu_start(&self, sector: u32) -> Option<Option<u32>> {
+        self.made.iter().find_map(|vobs| {
+            let first = self.vob_sector(vobs.title_set()).ok()?;
+            let bytes = vobs.files().iter().map(|(_, bytes)| *bytes).sum::<u64>();
+            let sectors = u32::try_from(bytes.div_ceil(2048)).ok()?;
+            let inside = sector
+                .checked_sub(first)
+                .filter(|inside| *inside < sectors)?;
+            Some(vobs.vobu_start_ptm(inside))
+        })
     }
 
     /// Image sector `sector`, read from the video file that goes there.
@@ -292,6 +314,10 @@ fn nav_start_ptm(image: &Placed<'_>, sector: u32) -> Result<u32, String> {
     // the PCI's general information starts after its 7 header bytes, and VOBU_S_PTM is 12 bytes into it.
     const PCI_PACKET: usize = 38;
     const S_PTM: usize = PCI_PACKET + 7 + 12;
+    if let Some(planned) = image.planned_vobu_start(sector) {
+        return planned
+            .ok_or_else(|| format!("sector {sector} of the image is not a navigation pack"));
+    }
     let pack = image.read_sector(sector)?;
     let is_nav = pack.get(..4) == Some(&[0, 0, 1, 0xBA])
         && pack.get(PCI_PACKET..PCI_PACKET + 4) == Some(&[0, 0, 1, 0xBF])

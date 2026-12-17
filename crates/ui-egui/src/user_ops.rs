@@ -27,6 +27,31 @@ pub(crate) struct UserOpsDialog {
     pub(crate) target: UserOpsTarget,
     /// 禁止する操作。
     pub(crate) prohibited: Vec<UserOp>,
+    /// M6.1270: the rows of the combined sheet the dialog was opened from, which all take what it sets.
+    pub(crate) combined: Option<crate::combined::Combined>,
+}
+
+/// The operations the item `id` of `target`'s kind prohibits (`None` when it is not there).
+fn ops_of(
+    project: &disccraft_project::Project,
+    target: UserOpsTarget,
+    id: u64,
+) -> Option<Vec<UserOp>> {
+    match target {
+        UserOpsTarget::Timeline(_) => project
+            .timeline(TimelineId(id))
+            .map(|item| item.prohibited_ops.clone()),
+        UserOpsTarget::Menu(_) => project
+            .menu(MenuId(id))
+            .map(|item| item.prohibited_ops.clone()),
+        UserOpsTarget::ChapterPlaylist(_) => project
+            .chapter_playlist(id)
+            .map(|item| item.prohibited_ops.clone()),
+        UserOpsTarget::Slideshow(_) => project
+            .slideshow(id)
+            .map(|item| item.prohibited_ops.clone()),
+        UserOpsTarget::Disc => None,
+    }
 }
 
 /// 操作の表示名。
@@ -75,6 +100,7 @@ impl DiscCraftApp {
         self.user_ops_dialog = Some(UserOpsDialog {
             target: UserOpsTarget::Disc,
             prohibited: self.session.project.settings.prohibited_ops.clone(),
+            combined: None,
         });
     }
 
@@ -89,24 +115,45 @@ impl DiscCraftApp {
         self.user_ops_dialog = Some(UserOpsDialog {
             target: UserOpsTarget::Timeline(id),
             prohibited: timeline.prohibited_ops.clone(),
+            combined: None,
         });
     }
 
     /// プロパティの「ユーザー操作:」の行（要約と 設定… ボタン）。
     pub(crate) fn user_ops_row(&mut self, ui: &mut Ui, target: UserOpsTarget, current: &[UserOp]) {
+        // M6.1270, M6.1272: a combined sheet whose items' summaries differ reads -- (Encore compares what the row
+        // reads, so two items that prohibit as many operations read the same); the list of them is in the tip only
+        // when they prohibit the same ones.
+        let shown = self.told(summary(current), |app, id| {
+            ops_of(&app.session.project, target, id).map(|ops| summary(&ops))
+        });
+        let same = self.combined.as_ref().is_none_or(|combined| {
+            combined.others.iter().all(|other| {
+                ops_of(&self.session.project, target, *other).is_some_and(|ops| {
+                    ops.len() == current.len() && ops.iter().all(|op| current.contains(op))
+                })
+            })
+        });
+        let tip = if same {
+            current
+                .iter()
+                .map(|op| op_label(*op))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("User Operations:"));
-            let _ = ui.label(summary(current)).tip(
-                current
-                    .iter()
-                    .map(|op| op_label(*op))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
+            let label = ui.label(shown);
+            if !tip.is_empty() {
+                let _ = label.tip(tip);
+            }
             if ui.push_button(tl!("Set…")).clicked() {
                 self.user_ops_dialog = Some(UserOpsDialog {
                     target,
                     prohibited: current.to_vec(),
+                    combined: self.combined.clone(),
                 });
             }
         });
@@ -176,7 +223,9 @@ impl DiscCraftApp {
                     ),
                     UserOpsTarget::Disc => ("disc.setUserOps", json!({"prohibited": names})),
                 };
-                let _ = self.run_command(command, params);
+                let _ = self.with_combined(state.combined.clone(), |app| {
+                    app.run_command(command, params)
+                });
             }
             Some(false) => self.user_ops_dialog = None,
             None => self.user_ops_dialog = Some(state),
@@ -215,6 +264,7 @@ mod tests {
             window.app.user_ops_dialog = Some(UserOpsDialog {
                 target: UserOpsTarget::Timeline(timeline),
                 prohibited: current,
+                combined: None,
             });
             let _ = window.settle();
         };

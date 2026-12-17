@@ -41,6 +41,8 @@ enum Shape {
     Many,
     /// A Blu-ray subtitle job: its `.sup` (`file`) and the clips it is taken from (`parts[].file`).
     Job,
+    /// A picture subtitle's picture (`{"path", "area", "colors"}`, as `subtitle.cues` lists it): its `path`.
+    Picture,
 }
 
 /// A command parameter that names a file or folder, and the access the command needs to it.
@@ -84,6 +86,7 @@ const RULES: &[Rule] = &[
     read("asset.locateTranscoded", "audio"),
     write("asset.saveFrame", "path"),
     read("asset.transcodeStatus", "path"),
+    read("slideshow.renderStatus", "path"),
     Rule {
         command: "timeline.import",
         key: "paths",
@@ -129,6 +132,13 @@ const RULES: &[Rule] = &[
     read("subtitle.importImageScript", "path"),
     read("subtitle.importImageScript", "folder"),
     write("subtitle.exportSrt", "path"),
+    // M6.1230: a pasted picture subtitle's picture, which the timeline, the monitor and the build read.
+    Rule {
+        command: "subtitle.addCue",
+        key: "image",
+        access: Access::Read,
+        shape: Shape::Picture,
+    },
     // Preview and building.
     read("preview.open", "path"),
     write("build.start", "path"),
@@ -152,9 +162,24 @@ const NOT_PATHS: &[(&str, &str)] = &[
     ("disc.setBlurayVideo", "video"),
     ("menu.setBackground", "video"),
     ("asset.setTranscode", "audio"),
-    // A stream number.
+    // A stream number (an end action's and an override's: M6.1256; another link's: M6.1262).
     ("button.setStreams", "audio"),
     ("preview.streams", "audio"),
+    ("timeline.setEndAction", "audio"),
+    ("timeline.setOverride", "audio"),
+    ("slideshow.setEndAction", "audio"),
+    ("slideshow.setOverride", "audio"),
+    ("playlist.setEndAction", "audio"),
+    ("chapterplaylist.setEndAction", "audio"),
+    ("chapterplaylist.setOverride", "audio"),
+    ("menu.setEndAction", "audio"),
+    ("menu.setOverride", "audio"),
+    ("button.setOverride", "audio"),
+    ("nav.setFirstPlayOverride", "audio"),
+    ("nav.setTitleRemote", "audio"),
+    ("timeline.setMenuRemote", "audio"),
+    ("slideshow.setMenuRemote", "audio"),
+    ("playlist.addItem", "audio"),
 ];
 
 /// The commands that read and write no files but the program's own and those the project has already (its assets, whose
@@ -291,6 +316,7 @@ const NO_FILES: &[&str] = &[
     "menu.setOverride",
     "menu.setPopup",
     "menu.setPopupBackground",
+    "menu.setPsdLayerHidden",
     "menu.setRichHighlights",
     "menu.setShadow",
     "menu.setText",
@@ -326,10 +352,14 @@ const NO_FILES: &[&str] = &[
     "project.setDescription",
     "slideshow.addAudioClip",
     "slideshow.addSlide",
+    "slideshow.addSlides",
     "slideshow.create",
     "slideshow.list",
+    "slideshow.moveSlides",
+    "slideshow.pasteAttributes",
     "slideshow.removeAudioClip",
     "slideshow.removeSlide",
+    "slideshow.removeSlides",
     "slideshow.setAudio",
     "slideshow.setAudioOptions",
     "slideshow.setDefaultDuration",
@@ -348,7 +378,6 @@ const NO_FILES: &[&str] = &[
     "slideshow.setSubtitleColors",
     "slideshow.setTransition",
     "slideshow.setUserOps",
-    "subtitle.addCue",
     "subtitle.cues",
     "subtitle.removeCue",
     "subtitle.setCue",
@@ -358,6 +387,7 @@ const NO_FILES: &[&str] = &[
     "timeline.addSubtitleTrack",
     "timeline.appendVideo",
     "timeline.clips",
+    "timeline.duplicateSubtitleTrack",
     "timeline.importSourceChapters",
     "timeline.list",
     "timeline.moveAudio",
@@ -565,6 +595,10 @@ impl PathGuard {
                 }
                 Ok(())
             }
+            Shape::Picture => match value.get_mut("path") {
+                Some(path) => self.replace(path, rule.access, &what),
+                None => Ok(()),
+            },
         }
     }
 
@@ -878,6 +912,10 @@ mod tests {
                 json!({ "job": { "file": inside, "parts": [{ "file": folders.outside.join("0.m2ts") }] } }),
             ),
             (
+                "subtitle.addCue",
+                json!({ "asset": 1, "start": 0, "image": { "path": folders.outside.join("one.png") } }),
+            ),
+            (
                 "flowchart.link",
                 json!({ "command": "asset.import", "params": { "path": folders.outside.join("c.mpg") }, "node": 1 }),
             ),
@@ -897,6 +935,10 @@ mod tests {
                 json!({ "output": "iso", "path": folders.write.join("disc.iso") }),
             ),
             ("disc.setLabel", json!({ "path": null })),
+            (
+                "subtitle.addCue",
+                json!({ "asset": 1, "start": 0, "text": "Hi" }),
+            ),
             ("menu.replace", json!({ "menu": 1, "preset": "x" })),
             (
                 "timeline.addChapter",
@@ -911,6 +953,45 @@ mod tests {
                 guard.check(command, &params, &mut Open::default()).is_ok(),
                 "{command} {params}"
             );
+        }
+    }
+
+    /// M6.1230: the picture of a pasted picture subtitle is read in the read roots only, and handed on resolved.
+    #[test]
+    fn a_pasted_subtitles_picture_is_read_in_the_read_roots() {
+        let folders = Folders::new("picture");
+        let guard = folders.guard();
+        let image = |path: PathBuf| {
+            json!({
+                "asset": 1,
+                "start": 0,
+                "image": {
+                    "path": path,
+                    "area": [72, 48, 648, 432],
+                    "colors": { "background": [0, 0, 255], "fill": [255, 255, 255], "outline": [0, 0, 0] },
+                },
+            })
+        };
+        let checked = guard
+            .check(
+                "subtitle.addCue",
+                &image(folders.read.join(".").join("one.png")),
+                &mut Open::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            checked["image"]["path"],
+            json!(folders.read.join("one.png").to_string_lossy())
+        );
+        assert_eq!(checked["image"]["area"], json!([72, 48, 648, 432]));
+        for path in [
+            folders.outside.join("one.png"),
+            folders.write.join("one.png"),
+        ] {
+            let refused = guard
+                .check("subtitle.addCue", &image(path), &mut Open::default())
+                .unwrap_err();
+            assert!(refused.contains("subtitle.addCue's image"), "{refused}");
         }
     }
 

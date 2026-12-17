@@ -62,7 +62,7 @@ This product includes software from craft-libs (https://github.com/storytold/cra
 or the Apache License 2.0, at your option. FilmCraft, PhotoCraft, EffectCraft and SoundCraft pull in its crates at their own
 revisions. DiscCraft uses directly craft-audio (its AC-3 encoder, which makes the transcoded soundtracks Dolby Digital, and its
 AC-3 decoder, with which a raw AC-3 file is heard in the monitor, and its streaming decoder, which reads AIFF, AAC,
-MPEG audio, AC-3 and FLAC files a block at a time; revision 799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2), craft-video (its H.264 encoder, formerly FilmCraft's
+MPEG audio, AC-3 and FLAC files a block at a time; revision 0c6cb87982fa3aa916055dd924b2b5e774e7514f, taken from the fork below), craft-video (its H.264 encoder, formerly FilmCraft's
 filmcraft-h264enc, which makes the HD Blu-ray video, and, only in a build with the transcode crate's `hevc` feature,
 its HEVC encoder for Ultra HD video; the same revision; in tests also its MPEG-2 decoder), craft-media
 (its MPEG-2 Systems, Matroska and MP4 readers, which take out video and audio that fit a disc as they are, and its
@@ -88,22 +88,24 @@ craft-fonts-build (embeds the craft-fonts faces a build is given, see below; the
 craft-gpu-yuv with craft-gpu (RGBA scaled and converted to 4:2:0 on the graphics card; the same revision), and in tests
 only craft-psd (PSD writer, the same revision) and craft-media-testkit with craft-testkit (where ffmpeg and ffprobe
 are for the tests that compare with them; the same revision), and in the build tools only craft-design-lint (the
-Crafting Apps' design-system lint, `cargo xtask design`; the same revision). craft-video, craft-media and craft-audio are taken from the fork https://github.com/mOqOm/craft-libs (revision
-addcadf6919eeb1c8ddd94843d45ec084467b15d, under the same licences), which adds to revision 382efc16c5464ec490f5563e90e3b335c69246e8 craft-libs pull requests #1992 and #2017 (H.264
-field pictures and MBAFF) by their authors, stores that keep Matroska and MPEG-2 transport stream indexes between runs, interlaced (1080i) H.264 encoding (frame pictures or field pairs, chosen per frame),
-seeks in Ogg Vorbis and Ogg Opus that land where they say (craft-libs pull requests #4662 and #4660), and one-pass H.264
-VBR that gives the first pictures and the ones after each IDR their share (craft-libs pull request #5351), and H.264 encoder
-quality work: two-pass VBR, rate-distortion quantisation, intra block size by cost, VBR that holds its rate when pictures
-repeat, the macroblock tree and a strict B-pyramid (craft-libs pull request #5470), and AC-3 encoder quality work:
-short transforms only at onsets, stereo rematrixing, dither for zero-bit mantissas and a wider coded band at the
-higher bit rates (branch ac3-quality), interlaced H.264 frames coded as MBAFF frames where their fields do not move apart
-(craft-libs pull request #7059), H.264 decoding of High 4:2:2 and High 10 (craft-libs pull request #7041, since merged
-upstream), one-pass H.264 that codes I frames as finely as the P frames after them and lowers the quantiser of still blocks
-further (branch h264-quality8), one-pass H.264 that looks over the whole clip before it shares its bits (branches
-h264-scan and h264-onepass), H.264 decoding that starts at any I picture and goes on over long gaps (the gaps by the
-author of craft-libs pull request #1957), and fixes to its media readers: program streams with bytes between their
-packets (craft-libs pull request #7300), fragmented MP4 files cut short (craft-libs pull request #7302), and transport
-streams whose PES headers go on in the next packet or that hold only a later one of their programs. Its vendored Hayro crates (with the vello and
+Crafting Apps' design-system lint, `cargo xtask design`; the same revision). The crates at revision
+0c6cb87982fa3aa916055dd924b2b5e774e7514f (with craft-ui-widgets and the other crates they use from craft-libs) are taken
+from the fork https://github.com/mOqOm/craft-libs (revision a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5, under the same
+licences), and so are the copies of craft-video, craft-media and craft-audio that FilmCraft, PhotoCraft and EffectCraft
+pull in. The fork adds to revision 0c6cb87982fa3aa916055dd924b2b5e774e7514f two commits of craft-libs' maintainer to
+craft-ui-widgets (a greyed menu item's letter does nothing, instead of reaching a shortcut behind the menu) and, to
+craft-video, craft-media and craft-audio, craft-libs pull requests that are not merged yet: H.264 decoding of field
+pictures and MBAFF frames (#8284, #8285), of reference marks after one that fails (#8312), from a picture with any
+frame_num (#8625), with the parts of a damaged picture that no slice decodes in mid-level samples (#9344), and the
+follow-ups to the High 4:2:2 / High 10 review (#7164); H.264 encoding of interlaced video as frame pictures or field
+pairs (#2537) and as MBAFF frames (#7059), two-pass VBR and quantisation by coded cost (#5470), more detail at the same
+size (#7664), one-pass rate control planned with a scan of the whole clip, within the player's buffer (#7668), that gives more of a fade from black
+to its brighter pictures (#9360) and the video format it is given in the stream (#9187); AC-3 and E-AC-3 encoding
+quality (#7011); stores that keep Matroska and MPEG-2 transport and program stream indexes between runs (#2536, #2542),
+the transport stream's program that is in the file (#8621) and the samples an MP4 cut short still holds (#8120); HEVC
+decoding that reports a damaged picture whatever the thread timing (#9326); and H.264 decoding over gaps of more than 16
+frames (craft-libs pull request #1957, by its author), and, in the fork alone, index stores that also keep the indexes
+of sources that give no version of their bytes. Its vendored Hayro crates (with the vello and
 linesweeper crates they draw with) are patched to revision a7dccb62a08887643d84b1e85b37834d6ffc2de0 (the one PhotoCraft uses) in Cargo.toml.
 
 craft-develop, a craft-libs crate PhotoCraft develops camera raw photos with, holds data derived from rawtoaces-data
