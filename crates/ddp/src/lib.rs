@@ -16,8 +16,8 @@
 )]
 
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// The image's file in the DDP folder.
@@ -392,6 +392,12 @@ pub fn finish_with(dir: &Path, layout: &Layout, change: Change<'_>) -> Result<()
     change(&moved, &mut || {
         OpenOptions::new().write(true).open(&moved)?.set_len(split)
     })?;
+    write_layer_files(dir, layout)
+}
+
+/// The control data and the DDPIDs of a dual-layer image in the layers' folders in `dir`.
+fn write_layer_files(dir: &Path, layout: &Layout) -> Result<(), DdpError> {
+    let [first, second] = LAYER_FOLDERS.map(|folder| dir.join(folder));
     std::fs::write(first.join(CONTROL_FILE), control_data(layout)?)?;
     std::fs::write(first.join(ID_FILE), ddp_id(layout)?)?;
     if let Some(id) = second_layer_id(layout)? {
@@ -400,11 +406,124 @@ pub fn finish_with(dir: &Path, layout: &Layout, change: Change<'_>) -> Result<()
     Ok(())
 }
 
+/// M6.1214: a dual-layer disc's image written straight into its layers' folders in `dir` ([`LAYER_FOLDERS`]), as
+/// [`finish`] splits a MAIN.DAT: what comes before the layer break into layer 0's MAIN.DAT, the rest into layer 1's.
+/// The image is not written whole first and copied (half the disc written again, and on the drive once more).
+pub struct LayerFiles {
+    layout: Layout,
+    /// Layer 0's MAIN.DAT and layer 1's, and where each is at.
+    files: [(File, u64); 2],
+    /// The layer break, in bytes.
+    split: u64,
+    /// Where the next byte of the image goes.
+    at: u64,
+    /// How far the image was written.
+    written: u64,
+}
+
+impl LayerFiles {
+    /// The layers' MAIN.DAT files of the image `layout` in `dir`, empty.
+    ///
+    /// # Errors
+    ///
+    /// When the layout is not a dual-layer disc's that fits ([`Layout::check`]), or the files cannot be made.
+    pub fn create(dir: &Path, layout: &Layout) -> Result<Self, DdpError> {
+        layout.check()?;
+        let Some(layer_break) = layout.layer_break else {
+            return Err(DdpError::Layout("the image has one layer".to_owned()));
+        };
+        let [first, second] = LAYER_FOLDERS.map(|folder| dir.join(folder));
+        std::fs::create_dir_all(&first)?;
+        std::fs::create_dir_all(&second)?;
+        Ok(Self {
+            layout: *layout,
+            files: [
+                (File::create(first.join(MAIN_FILE))?, 0),
+                (File::create(second.join(MAIN_FILE))?, 0),
+            ],
+            split: u64::from(layer_break) * SECTOR_BYTES,
+            at: 0,
+            written: 0,
+        })
+    }
+
+    /// Makes the folder `dir` the DDP image once the whole image is in the files: layer 1's part padded to a whole ECC
+    /// block, CONTROL.DAT and DDPID beside layer 0's, and layer 1's DDPID beside its own (as [`finish`] makes them).
+    ///
+    /// # Errors
+    ///
+    /// When the image is not all there, or a file cannot be written.
+    pub fn finish(self, dir: &Path) -> Result<(), DdpError> {
+        let image = u64::from(self.layout.sectors) * SECTOR_BYTES;
+        if self.written != image {
+            return Err(DdpError::Layout(format!(
+                "{} bytes of the image were written, not {image}",
+                self.written
+            )));
+        }
+        let sectors = self.layout.layer_sectors()?;
+        let padded = u64::from(sectors.get(1).copied().unwrap_or(0)) * SECTOR_BYTES;
+        let [(first, _), (second, _)] = self.files;
+        // Growing a file fills it with zeros.
+        second.set_len(padded)?;
+        second.sync_all()?;
+        first.sync_all()?;
+        drop((first, second));
+        write_layer_files(dir, &self.layout)
+    }
+}
+
+impl Write for LayerFiles {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.at > self.written {
+            return Err(io::Error::other("a gap in the image"));
+        }
+        let (layer, inside, room) = if self.at < self.split {
+            (0, self.at, self.split - self.at)
+        } else {
+            (1, self.at - self.split, u64::MAX)
+        };
+        let part = data
+            .get(..usize::try_from(room).unwrap_or(usize::MAX).min(data.len()))
+            .unwrap_or(data);
+        let (file, file_at) = self
+            .files
+            .get_mut(layer)
+            .ok_or_else(|| io::Error::other("no such layer"))?;
+        if *file_at != inside {
+            file.seek(SeekFrom::Start(inside))?;
+        }
+        let wrote = file.write(part)?;
+        let wrote_u64 = u64::try_from(wrote).unwrap_or(u64::MAX);
+        *file_at = inside.saturating_add(wrote_u64);
+        self.at = self.at.saturating_add(wrote_u64);
+        self.written = self.written.max(self.at);
+        Ok(wrote)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.files.iter_mut().try_for_each(|(file, _)| file.flush())
+    }
+}
+
+impl Seek for LayerFiles {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+            SeekFrom::End(by) => self.written.checked_add_signed(by),
+        }
+        .ok_or_else(|| io::Error::other("before the start of the image"))?;
+        self.at = at;
+        Ok(at)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CONTROL_SECTOR_BYTES, LAYER_FOLDERS, Layout, MAIN_FILE, control_data, ddp_id, finish,
-        second_layer_id,
+        CONTROL_SECTOR_BYTES, LAYER_FOLDERS, LayerFiles, Layout, MAIN_FILE, control_data, ddp_id,
+        finish, second_layer_id,
     };
     use std::error::Error;
 
@@ -594,6 +713,51 @@ mod tests {
             second_layer_id(&layout)?
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// M6.1214: a dual-layer image written straight into its layers' folders is what a MAIN.DAT split there is, also with
+    /// what was written over across the layer break; one not written to its end is no DDP image.
+    #[test]
+    fn a_dual_layer_image_is_written_into_its_layers() -> Result<(), Box<dyn Error>> {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = disccraft_test_support::TempDir::new("ddp-layers")?;
+        let image: Vec<u8> = (0..40 * 2048).map(|i| (i % 253) as u8 + 1).collect();
+        let layout = Layout {
+            sectors: 40,
+            layer_break: Some(32),
+        };
+        let split = dir.join("split");
+        std::fs::create_dir_all(&split)?;
+        std::fs::write(split.join(MAIN_FILE), &image)?;
+        finish(&split, &layout)?;
+
+        let written = dir.join("written");
+        let mut files = LayerFiles::create(&written, &layout)?;
+        // Zeros first, then the image over them from a sector before the break, as an image writer goes back to write
+        // over what it wrote; then the rest.
+        files.write_all(&vec![0; 34 * 2048])?;
+        files.seek(SeekFrom::Start(31 * 2048))?;
+        files.write_all(&image[31 * 2048..33 * 2048])?;
+        files.seek(SeekFrom::Start(0))?;
+        files.write_all(&image[..31 * 2048])?;
+        files.seek(SeekFrom::Start(33 * 2048))?;
+        files.write_all(&image[33 * 2048..])?;
+        files.flush()?;
+        files.finish(&written)?;
+        for folder in LAYER_FOLDERS {
+            for file in [MAIN_FILE, "CONTROL.DAT", "DDPID"] {
+                let one = std::fs::read(split.join(folder).join(file)).ok();
+                let other = std::fs::read(written.join(folder).join(file)).ok();
+                assert!(one == other, "{folder}/{file}");
+            }
+        }
+
+        let short = dir.join("short");
+        let mut files = LayerFiles::create(&short, &layout)?;
+        files.write_all(&image[..39 * 2048])?;
+        assert!(files.finish(&short).is_err());
+        assert!(LayerFiles::create(&short, &Layout::single(40)).is_err());
         Ok(())
     }
 

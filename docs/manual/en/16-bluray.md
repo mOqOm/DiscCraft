@@ -9,14 +9,19 @@
 > - Make a pop-up menu shown over the playing video ([16.1](#161-pop-up-menus))
 
 You can build the same project as a Blu-ray. Switch the authoring mode in **File ▸ Project Settings…** or the **Disc**
-panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
+panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel. A DVD made a Blu-ray takes the format
+of a new Blu-ray, as in Encore: **1920x1080 59.94i** (NTSC) or **1920x1080 50i** (PAL) with the Blu-ray codec **H.264
+(every format)** (Project Settings shows it before **OK**, and **Edit ▸ Undo** gives the DVD back). A project that was a
+Blu-ray before gets its own format and codec back. An SD Blu-ray with the codec **Automatic (MPEG-2 for SD and
+1080i)** cannot be told from a DVD that never was a Blu-ray, so it comes back in 1080i: choose **SD (MPEG-2)** again.
 
 ![Blu-ray project](../images/en/bluray/bluray-window.png)
 
 ![Blu-ray build panel](../images/en/bluray/bluray-build.png)
 
 - Blu-ray video is either SD (720×480 / 720×576) or HD. For HD, 1080p (23.976 / 24) and 720p use H.264, while 1080i
-  (59.94 / 50) uses MPEG-2.
+  (59.94 / 50) uses MPEG-2. A new project starts in 1080i with H.264, as in Encore (its Blu-ray codec is **H.264 (every
+  format)**. See [2.2](02-getting-started.md#22-new-project)).
 
   > **Details**
   >
@@ -24,7 +29,8 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
   >   The bitrate follows H.264 standards).
   > - For SD, you can use MPEG-2 like DVD, or if you choose **H.264 (every format)**, it uses 720×480 / 720×576 H.264
   >   (as interlaced frames. Pixel shape matches the title's 4:3 / 16:9 aspect ratio. The bitrate is determined
-  >   similarly to HD H.264. Menus remain MPEG-2).
+  >   similarly to HD H.264. Menus remain MPEG-2). Either way the colors are those of standard-definition video (BT.601),
+  >   as in Encore.
   > - If you choose **MPEG-2 (every format)**, 1080p and 720p also use MPEG-2 (as progressive frames at that format's
   >   frame rate. The bitrate follows MPEG-2 standards).
   > - You can also select the codec for each video (**Transcode Settings…**. See [5.1](05-assets.md#51-how-to-import)).

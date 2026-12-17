@@ -105,10 +105,11 @@ pub fn refusal(project: &Project) -> Option<String> {
     (!found.is_empty()).then(|| found.join("; "))
 }
 
-/// Everything that stops a build of `project` at its files, its clips and chapters, its layer break, or for want of
-/// something to play or to press.
+/// Everything that stops a build of `project` at its files, its clips and chapters, its layer break, its bit rates (a DVD's
+/// sound that leaves its converted video too little, M6.1246), or for want of something to play or to press.
 #[must_use]
 pub fn build_stops(project: &Project) -> Vec<BuildStop> {
+    let _same = crate::ProjectLook::new(project);
     let mut stops = Vec::new();
     nothing_there(project, &mut stops);
     // (The picture's reason first: a file may have one for its sound too.)
@@ -122,6 +123,7 @@ pub fn build_stops(project: &Project) -> Vec<BuildStop> {
         });
     }
     rate::check(project, &mut stops);
+    rate::too_much_sound(project, &mut stops);
     room::check(project, &mut stops);
     for timeline in project.timelines.values() {
         let length = timeline_frames(project, timeline).filter(|frames| *frames > 0);
@@ -726,9 +728,7 @@ mod tests {
         let menu = project.add_menu(None)?;
         let _ = project.add_button(menu, "Play".to_owned(), None, Link::NotSet)?;
         let found = project.menu_mut(menu).ok_or("no menu")?;
-        found.background = MenuBackground::Image {
-            asset: menu_picture,
-        };
+        found.background = MenuBackground::image(menu_picture);
         found.audio = Some(menu_sound);
         let unreadable = [
             sounds[0],

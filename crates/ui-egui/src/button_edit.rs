@@ -117,7 +117,7 @@ fn link_item(project: &Project, link: &Link) -> Option<(String, String)> {
         Link::Timeline { id, .. } => ("timeline", id.0, &project.timeline(*id)?.name),
         Link::Menu { id, .. } => ("menu", id.0, &project.menu(*id)?.name),
         Link::Playlist { id } => ("playlist", *id, &project.playlists.get(id)?.name),
-        Link::ChapterPlaylist { id } => {
+        Link::ChapterPlaylist { id, .. } => {
             let list = project.chapter_playlists.get(id)?;
             ("chapter playlist", *id, &list.name)
         }
@@ -299,6 +299,8 @@ impl DiscCraftApp {
             ctx.copy_text(text);
         }
         self.button_clipboard = clip;
+        // What was copied last is what Paste makes (M6.1230).
+        self.cue_clipboard = None;
         true
     }
 

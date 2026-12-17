@@ -28,13 +28,18 @@ pub fn tidy(dir: &Path) {
     }
 }
 
-/// Removes the files of `dir` last changed more than `keep` before `now`; returns how many went.
+/// Removes the files of `dir` last changed more than `keep` before `now`; returns how many went. M6.1222: nothing when
+/// `dir` is not a folder of this user's, or is a link (to a folder whose files would go).
 fn remove_older(dir: &Path, now: SystemTime, keep: Duration) -> usize {
+    if !disccraft_project::is_own_folder(dir) {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut removed = 0;
     for entry in entries.filter_map(Result::ok).take(MAX_ENTRIES) {
+        // (The entry's own: a link is no file.)
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
@@ -78,6 +83,27 @@ mod tests {
         tidy(&dir);
         assert!(dir.join("late.idx").is_file());
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// M6.1222: a cache folder that is a link (another user could make one in a temporary folder all users share) is
+    /// not tidied: the old files of the folder it leads to stay.
+    #[test]
+    fn a_linked_folder_is_not_tidied() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("temp-cache-linked")?;
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir(&elsewhere)?;
+        let now = SystemTime::now();
+        let old = std::fs::File::create(elsewhere.join("old.idx"))?;
+        old.set_modified(now - KEEP - Duration::from_secs(60))?;
+        drop(old);
+        let link = dir.join("disccraft-cut-index");
+        if disccraft_test_support::link_folder(&elsewhere, &link).is_err() {
+            return Ok(());
+        }
+        assert_eq!(remove_older(&link, now, KEEP), 0);
+        assert!(elsewhere.join("old.idx").is_file());
+        assert_eq!(remove_older(&elsewhere, now, KEEP), 1);
         Ok(())
     }
 }

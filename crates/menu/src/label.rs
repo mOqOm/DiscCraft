@@ -558,7 +558,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("label.psd");
         export_disc_label_psd(&label(), &path)?;
-        let doc = photocraft_io::import("label.psd", &std::fs::read(&path)?)?.document;
+        let doc = disccraft_photo::import_document(&path, &std::fs::read(&path)?)?;
         assert!(
             (doc.resolution_dpi - 1417.0 / (120.0 / 25.4)).abs() < 0.05,
             "{}",

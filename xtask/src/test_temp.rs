@@ -47,15 +47,21 @@ pub fn keep_records(dir: &Path, logs: &Path) -> Vec<PathBuf> {
     moved
 }
 
-/// Whether `name` is one of [`KEPT`].
+/// Whether `name` is one of [`KEPT`], or `disccraft-<user number>`: on Linux and macOS the folder of the user's own
+/// that the program makes in a temporary folder others may write in, the test's when that is not closed to them
+/// (M6.1068, M6.1222).
 fn kept(name: &str) -> bool {
-    KEPT.iter().any(|kept| {
-        if kept.ends_with('-') {
-            name.starts_with(kept)
-        } else {
-            name == *kept
-        }
-    })
+    let users = name
+        .strip_prefix("disccraft-")
+        .is_some_and(|user| !user.is_empty() && user.bytes().all(|byte| byte.is_ascii_digit()));
+    users
+        || KEPT.iter().any(|kept| {
+            if kept.ends_with('-') {
+                name.starts_with(kept)
+            } else {
+                name == *kept
+            }
+        })
 }
 
 /// Empties `dir` (what an earlier run left) and makes it again.
@@ -109,6 +115,8 @@ mod tests {
             "disccraft-sessions",
             "disccraft-sessions-old",
             "disccraft-test-settings-42",
+            "disccraft-1000",
+            "disccraft-",
             "DiscCraft",
             "wgpu-cache",
         ] {
@@ -122,6 +130,7 @@ mod tests {
             (
                 vec![
                     "DiscCraft-crash.log".to_string(),
+                    "disccraft-".to_string(),
                     "disccraft-engine-1-rename".to_string(),
                     "disccraft-sessions-old".to_string()
                 ],

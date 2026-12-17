@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::prepare::video_frames;
 use disccraft_menu::ThumbnailPicture;
-use disccraft_project::{Menu, Project};
+use disccraft_project::{Menu, Project, ThumbnailSource};
 use disccraft_transcode::{FrameReader, TranscodeError};
 use rayon::prelude::*;
 
@@ -48,6 +48,28 @@ impl ThumbnailFrame {
     }
 }
 
+/// M6.1282: the DVD title whose whole frame a video thumbnail of `source` shows: Encore CS6 stretches the title's frame
+/// over the thumbnail's area, the black bars beside the picture too (the middle 704 of the frame's 720 pixels are the
+/// picture). `None` on a Blu-ray, whose thumbnails show the picture alone ([`Project::thumbnail_title_wide`]).
+pub(crate) fn dvd_title(
+    project: &Project,
+    source: &ThumbnailSource,
+) -> Option<(disccraft_transcode::Standard, bool)> {
+    let wide = project.thumbnail_title_wide(source)?;
+    Some((
+        crate::prepare::transcode_standard(project.settings.standard),
+        wide,
+    ))
+}
+
+/// Reads its pictures as the whole frame of the DVD title of `source` ([`dvd_title`]).
+fn as_its_title(reader: FrameReader, project: &Project, source: &ThumbnailSource) -> FrameReader {
+    match dvd_title(project, source) {
+        Some((standard, wide)) => reader.as_a_dvd_title(standard, wide),
+        None => reader,
+    }
+}
+
 /// The still pictures of `menu`'s video thumbnails: the poster frame, or without one the chapter's first bright
 /// (non-black) frame (Encore). A video that cannot be read leaves its thumbnail without a picture (the menu's own
 /// pixels show there), as a missing picture should not stop a build.
@@ -64,13 +86,15 @@ pub fn still_thumbnails(project: &Project, menu: &Menu) -> Vec<ThumbnailFrame> {
                 .ok()?
                 .on_a_disc_of(crate::prepare::disc_rate(project.settings.standard))
                 .with_same_times();
+            let reader = as_its_title(reader, project, &thumbnail.source);
             let start = thumbnail.source.start.seconds();
             let time = if thumbnail.source.poster {
                 start
             } else {
                 reader.first_bright_time(start).ok()?
             };
-            // The picture without letterbox bars, stretched over the area (Encore).
+            // The picture without letterbox bars, stretched over the area (Encore's on a Blu-ray; on a DVD, the
+            // title's whole frame, M6.1282).
             let least = (u32::from(thumbnail.rect.w), u32::from(thumbnail.rect.h));
             let (width, height, rgb) = reader.pictures(&[time], least).pop()?.ok()?;
             Some(ThumbnailFrame {
@@ -197,8 +221,10 @@ impl MovingThumbnails {
             .filter_map(|thumbnail| still_frame(project, thumbnail.button, thumbnail.source.asset))
             .collect();
         let mut thumbnails: Vec<MovingThumbnail> = Vec::new();
-        // Each file's readers, and how many of them those have that are read at the same time.
-        let mut readers: HashMap<PathBuf, (Vec<Arc<FrameReader>>, usize)> = HashMap::new();
+        // Each file's readers (for each DVD title's frame, M6.1282), and how many of them those have that are read at the
+        // same time.
+        let mut readers: HashMap<(PathBuf, Option<(bool, bool)>), (Vec<Arc<FrameReader>>, usize)> =
+            HashMap::new();
         for thumbnail in all.into_iter().filter(|found| !found.source.still) {
             let Some(asset) = project.assets.get(&thumbnail.source.asset) else {
                 continue;
@@ -209,7 +235,9 @@ impl MovingThumbnails {
                 }
             }
             let file = asset.media_file().into_owned();
-            let (opened, taken) = readers.entry(file.clone()).or_default();
+            let title = dvd_title(project, &thumbnail.source)
+                .map(|(standard, wide)| (standard == disccraft_transcode::Standard::Pal, wide));
+            let (opened, taken) = readers.entry((file.clone(), title)).or_default();
             let reader = match opened.get(*taken) {
                 Some(reader) => reader.clone(),
                 None => {
@@ -217,6 +245,7 @@ impl MovingThumbnails {
                         continue;
                     };
                     let reader = reader.on_a_disc_of(rate).with_same_times();
+                    let reader = as_its_title(reader, project, &thumbnail.source);
                     // M6.1167: a film in more pictures than its own, by its own.
                     let reader = Arc::new(reader.with_the_films_own_pictures(rate, interlaced));
                     opened.push(reader.clone());

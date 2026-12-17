@@ -449,7 +449,7 @@ impl DiscCraftApp {
         note(
             ui,
             tl!(
-                "A subtitle clip dragged in a timeline snaps to the edges of the subtitle clips, the chapter points and the playhead near it."
+                "A subtitle clip moved in a timeline snaps to the clips before and after it on its track: its start to the end of the one before, its end to the start of the one after."
             ),
         );
         if prefs != self.timeline_prefs {

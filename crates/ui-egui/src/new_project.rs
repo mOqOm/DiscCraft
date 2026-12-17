@@ -41,7 +41,7 @@ pub(crate) struct NewProjectForm {
     /// A Blu-ray's video format (M6.357: HD unless the user picks SD).
     pub(crate) bd_video: BdVideo,
     /// A Blu-ray's codec: the open project's in Project Settings; `None` for a new project, whose is
-    /// [`default_bd_codec`].
+    /// [`default_bd_codec`], and (M6.1247) for a DVD whose Blu-ray settings are untouched.
     pub(crate) bd_codec: Option<BdCodec>,
     /// The tab in front.
     pub(crate) tab: NewProjectTab,
@@ -70,22 +70,22 @@ impl Default for NewProjectForm {
     }
 }
 
-/// The Blu-ray video format a new project starts with (M6.357): HD, as Encore's New Project dialog does. On an NTSC
-/// disc 1080p 23.976 (H.264), which most films and their files are; on a PAL disc 1080i 50 (MPEG-2), the
-/// format that plays 25 fps sources at their own speed. A Blu-ray had been SD until it was changed, so an HD file
-/// was converted down to SD unless the user found the setting.
+/// The Blu-ray video format a new project starts with (M6.357): HD, as Encore's New Project dialog does. A Blu-ray had
+/// been SD until it was changed, so an HD file was converted down to SD unless the user found the setting.
+///
+/// M6.1247: Encore's, 1920 x 1080 interlaced ([`BdVideo::blu_ray_default`], the format a DVD made a Blu-ray takes too):
+/// 1080i 59.94 (29.97 frames) on an NTSC disc, 1080i 50 (25 frames) on a PAL one. An NTSC disc started at 1080p 23.976,
+/// which left out pictures of 25p and 29.97p video; 59.94 fields a second show those, and film by 3:2 pulldown (each of
+/// its pictures given the fields of its time).
 pub(crate) fn default_bd_video(standard: VideoStandard) -> BdVideo {
-    match standard {
-        VideoStandard::Ntsc => BdVideo::Hd1080p23,
-        VideoStandard::Pal => BdVideo::Hd1080i50,
-    }
+    BdVideo::blu_ray_default(standard)
 }
 
-/// The Blu-ray codec a new project starts with: Encore's New Project dialog starts a PAL Blu-ray in H.264, 1920 x
-/// 1080 at 25 with the odd field first (seen 2026-11-21, M10.43), so the PAL default format is H.264 (coded as
-/// interlaced frames); anything else is automatic (an NTSC disc's 1080p 23.976 is H.264 automatically).
+/// The Blu-ray codec a new project starts with: Encore's New Project dialog starts a Blu-ray in H.264, 1920 x 1080
+/// with the odd field first, at 25 on a PAL disc (seen 2026-11-21, M10.43) and at 29.97 on an NTSC one (M6.1247), so
+/// the default format is H.264 (coded as interlaced frames); any other is automatic.
 pub(crate) fn default_bd_codec(standard: VideoStandard, video: BdVideo) -> BdCodec {
-    if standard == VideoStandard::Pal && video == default_bd_video(standard) {
+    if video == default_bd_video(standard) {
         BdCodec::H264
     } else {
         BdCodec::Auto
@@ -125,6 +125,10 @@ impl NewProjectForm {
             .and_then(Path::parent)
             .map(|folder| folder.display().to_string())
             .unwrap_or_default();
+        // M6.1247: a DVD whose Blu-ray settings are untouched shows, if made a Blu-ray here, the format it will take
+        // (Encore's, as a new project's: `disc.setKind` gives it), its codec as a new project's.
+        let mut blu_ray = settings.clone();
+        let untouched = settings.kind == DiscKind::Dvd && blu_ray.take_blu_ray_defaults();
         Self {
             name,
             location,
@@ -133,8 +137,8 @@ impl NewProjectForm {
             standard: settings.standard,
             wide: settings.widescreen,
             capacity: settings.capacity,
-            bd_video: settings.bd_video,
-            bd_codec: Some(settings.bd_codec),
+            bd_video: blu_ray.bd_video,
+            bd_codec: (!untouched).then_some(settings.bd_codec),
             tab: NewProjectTab::Basic,
             focus_name: false,
             settings: true,
@@ -460,14 +464,26 @@ pub(crate) fn transcode_summary(
             .trim_end_matches('0')
             .trim_end_matches('.')
             .to_owned();
-        return vec![
+        // M6.1247: an interlaced format says so (as Encore's summary says its field order): its rate is its frames'.
+        let video = if bd_video.interlaced() {
+            tlf!(
+                "Video: {codec}, {width} x {height}, {rate} fps, interlaced (files that fit go on as they are)",
+                codec = codec,
+                width = width,
+                height = height,
+                rate = rate
+            )
+        } else {
             tlf!(
                 "Video: {codec}, {width} x {height}, {rate} fps (files that fit go on as they are)",
                 codec = codec,
                 width = width,
                 height = height,
                 rate = rate
-            ),
+            )
+        };
+        return vec![
+            video,
             audio,
             tlf!(
                 "Bitrate: {target} Mbps on average, up to {peak} (more when the disc has room, less when it is short)",
@@ -772,6 +788,14 @@ mod tests {
             DiscKind::BluRay,
             VideoStandard::Ntsc,
             (
+                default_bd_video(VideoStandard::Ntsc),
+                super::default_bd_codec(VideoStandard::Ntsc, default_bd_video(VideoStandard::Ntsc)),
+            ),
+        );
+        let film = transcode_summary(
+            DiscKind::BluRay,
+            VideoStandard::Ntsc,
+            (
                 BdVideo::Hd1080p23,
                 super::default_bd_codec(VideoStandard::Ntsc, BdVideo::Hd1080p23),
             ),
@@ -796,10 +820,12 @@ mod tests {
         assert!(pal.first().is_some_and(|line| line.contains("720 x 576")));
         assert_eq!(ntsc.len(), 3);
         assert_eq!(pal.len(), 4);
-        // M6.357: an HD Blu-ray says its own video and rates.
+        // M6.357: an HD Blu-ray says its own video and rates; M6.1247: a new NTSC one is Encore's 1080i 29.97 H.264,
+        // and an interlaced format says so.
         assert!(
             hd.first()
-                .is_some_and(|line| line.contains("H.264, 1920 x 1080, 23.976 fps")),
+                .is_some_and(|line| line
+                    .contains("H.264, 1920 x 1080, 29.97 fps, interlaced (files that fit")),
             "{hd:?}"
         );
         assert!(
@@ -807,45 +833,93 @@ mod tests {
             "{hd:?}"
         );
         assert!(
+            film.first().is_some_and(
+                |line| line.contains("H.264, 1920 x 1080, 23.976 fps (files that fit")
+            ),
+            "{film:?}"
+        );
+        assert!(
             interlaced
                 .first()
-                .is_some_and(|line| line.contains("H.264, 1920 x 1080, 25 fps")),
+                .is_some_and(|line| line.contains("H.264, 1920 x 1080, 25 fps, interlaced")),
             "{interlaced:?}"
         );
     }
 
     /// M6.357: a new Blu-ray project is HD (by the TV standard) and follows a change of the standard until the user
-    /// picks a format; a project's settings show its own format.
+    /// picks a format; a project's settings show its own format. M6.1247: as Encore's, 1080i H.264 for either
+    /// standard: 59.94 fields (29.97 frames) a second on an NTSC disc, 50 (25) on a PAL one.
     #[test]
     fn a_new_blu_ray_is_hd() {
+        use disccraft_project::BdCodec;
         let mut form = NewProjectForm::default();
-        assert_eq!(form.bd_video, BdVideo::Hd1080p23);
+        assert_eq!(form.bd_video, BdVideo::Hd1080i59);
+        assert_eq!(form.bd_codec(), BdCodec::H264);
+        assert_eq!(BdVideo::Hd1080i59.hd(), Some((1920, 1080, 30_000, 1001)));
+        assert!(BdVideo::Hd1080i59.interlaced());
         form.standard = VideoStandard::Pal;
         form.follow_standard(VideoStandard::Ntsc);
         assert_eq!(form.bd_video, BdVideo::Hd1080i50);
         assert_eq!(default_bd_video(VideoStandard::Pal), BdVideo::Hd1080i50);
         // M10.43: as Encore's, a PAL disc's 1080i 25 is H.264; the rest automatic.
-        assert_eq!(form.bd_codec(), disccraft_project::BdCodec::H264);
-        assert_eq!(
-            super::default_bd_codec(VideoStandard::Ntsc, BdVideo::Hd1080p23),
-            disccraft_project::BdCodec::Auto
-        );
-        assert_eq!(
-            super::default_bd_codec(VideoStandard::Pal, BdVideo::Sd),
-            disccraft_project::BdCodec::Auto
-        );
-        // A format the user picked stays.
-        form.bd_video = BdVideo::Hd720p50;
+        assert_eq!(form.bd_codec(), BdCodec::H264);
+        // And back: the untouched default goes along to NTSC's.
         form.standard = VideoStandard::Ntsc;
         form.follow_standard(VideoStandard::Pal);
+        assert_eq!(form.bd_video, BdVideo::Hd1080i59);
+        assert_eq!(form.bd_codec(), BdCodec::H264);
+        for (standard, video) in [
+            (VideoStandard::Ntsc, BdVideo::Hd1080p23),
+            (VideoStandard::Ntsc, BdVideo::Hd1080i50),
+            (VideoStandard::Pal, BdVideo::Hd1080i59),
+            (VideoStandard::Pal, BdVideo::Sd),
+            (VideoStandard::Ntsc, BdVideo::Sd),
+        ] {
+            assert_eq!(
+                super::default_bd_codec(standard, video),
+                BdCodec::Auto,
+                "{standard:?} {video:?}"
+            );
+        }
+        // A format the user picked stays.
+        form.bd_video = BdVideo::Hd720p50;
+        form.standard = VideoStandard::Pal;
+        form.follow_standard(VideoStandard::Ntsc);
         assert_eq!(form.bd_video, BdVideo::Hd720p50);
+        form.bd_video = BdVideo::Hd1080p23;
+        form.standard = VideoStandard::Ntsc;
+        form.follow_standard(VideoStandard::Pal);
+        assert_eq!(form.bd_video, BdVideo::Hd1080p23);
         let settings = disccraft_project::DiscSettings {
+            kind: DiscKind::BluRay,
             bd_video: BdVideo::Sd,
             ..Default::default()
         };
+        let form = NewProjectForm::for_project(None, &settings);
         assert_eq!(
-            NewProjectForm::for_project(None, &settings).bd_video,
-            BdVideo::Sd
+            (form.bd_video, form.bd_codec()),
+            (BdVideo::Sd, BdCodec::Auto)
+        );
+        // M6.1247: a DVD whose Blu-ray settings are untouched shows the format it takes when made a Blu-ray, Encore's;
+        // one with a Blu-ray's format or codec shows its own.
+        let dvd = disccraft_project::DiscSettings {
+            standard: VideoStandard::Pal,
+            ..Default::default()
+        };
+        let form = NewProjectForm::for_project(None, &dvd);
+        assert_eq!(
+            (form.bd_video, form.bd_codec()),
+            (BdVideo::Hd1080i50, BdCodec::H264)
+        );
+        assert_eq!(form.bd_codec, None);
+        let had = disccraft_project::DiscSettings {
+            bd_codec: BdCodec::Mpeg2,
+            ..Default::default()
+        };
+        let form = NewProjectForm::for_project(None, &had);
+        assert_eq!(
+            (form.bd_video, form.bd_codec()),
+            (BdVideo::Sd, BdCodec::Mpeg2)
         );
     }
 }

@@ -97,8 +97,9 @@ fn check_menu(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
 
 /// M6.529: a menu's Resume (a button's, or its end action) goes back to a title only when the menu is shown from
 /// one. On a DVD that is a title's Menu button (its menu remote: this menu, or the last menu, as a slideshow's) or the
-/// Title button; on a Blu-ray, a pop-up over the title, or the menu the Top Menu key opens (the Title button's, else the
-/// first menu). Shown any other way, Resume does nothing there.
+/// Title button; on a Blu-ray, a pop-up over the title, or the menu the Top Menu key opens (the Title button's, the
+/// first menu when it names nothing, none when it plays a title or stops). Shown any other way, Resume does nothing
+/// there.
 fn check_resume(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
     let resumes = menu.end_action == Link::Resume
         || menu
@@ -113,14 +114,15 @@ fn check_resume(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
         |link: &Link| matches!(link, Link::Menu { id, .. } if project.menu_root(*id) == root);
     let reached = if project.settings.kind == crate::model::DiscKind::BluRay {
         let title_button = &project.settings.title_remote;
-        let top_menu = if matches!(title_button, Link::Menu { .. }) {
-            shows_this(title_button)
-        } else {
-            project
+        // M6.1265: a Title button that plays a title or stops shows no menu.
+        let top_menu = match title_button {
+            Link::Menu { .. } => shows_this(title_button),
+            Link::NotSet | Link::LastMenu | Link::Resume => project
                 .menus
                 .keys()
                 .next()
-                .is_some_and(|first| project.menu_root(*first) == root)
+                .is_some_and(|first| project.menu_root(*first) == root),
+            _ => false,
         };
         menu.popup || top_menu
     } else {
@@ -221,8 +223,10 @@ fn check_background(project: &Project, menu: &Menu, problems: &mut Vec<Problem>)
             ));
         }
     }
-    // A still background, or the PSD over a motion video (M6.402).
-    if let Some(asset) = &menu.background.document() {
+    // A still background, or the PSD over a motion video (M6.402), and the picture in the place of the PSD's bottom
+    // layer (M6.1293).
+    let pictures = [menu.background.document(), menu.background.bottom_picture()];
+    for asset in pictures.iter().flatten() {
         let valid = project
             .assets
             .get(asset)
@@ -390,16 +394,25 @@ fn check_button_link(
                 );
             }
         }
-        Link::ChapterPlaylist { id } => {
-            if !project.chapter_playlists.contains_key(id) {
-                push_missing_target(
-                    menu,
-                    index,
-                    format!("chapter playlist {id} does not exist"),
-                    problems,
-                );
-            }
-        }
+        Link::ChapterPlaylist { id, entry } => match project.chapter_playlists.get(id) {
+            None => push_missing_target(
+                menu,
+                index,
+                format!("chapter playlist {id} does not exist"),
+                problems,
+            ),
+            // M6.1266: an entry it does not have.
+            Some(list) if !list.has_entry(*entry) => push_missing_target(
+                menu,
+                index,
+                format!(
+                    "chapter playlist {id} has no entry {}",
+                    entry.unwrap_or_default()
+                ),
+                problems,
+            ),
+            Some(_) => {}
+        },
         Link::Slideshow { id } => {
             if !project.slideshows.contains_key(id) {
                 push_missing_target(
@@ -512,7 +525,7 @@ mod tests {
 
     /// M6.529: Resume on a DVD menu that no title's Menu button nor the Title button shows does nothing: a warning,
     /// gone once a title's menu remote shows it. On a Blu-ray a pop-up resumes, and so does the menu the Top Menu
-    /// key opens (with no Title button menu, the first).
+    /// key opens (with no Title button set, the first; none when it plays a title or stops, M6.1265).
     #[test]
     fn resume_needs_a_menu_shown_from_a_title() -> Result<(), Box<dyn Error>> {
         let mut project = Project::default();
@@ -581,6 +594,32 @@ mod tests {
             &problems_for(&project),
             "resumeUnreachable"
         ));
+        // M6.1265: with the first menu resuming, a Title button that names nothing opens it; one that plays a title
+        // (or stops) opens no menu.
+        if let Some(found) = project.menu_mut(first) {
+            found.end_action = Link::Resume;
+        }
+        if let Some(found) = project.menu_mut(menu) {
+            found.buttons.clear();
+        }
+        project.settings.title_remote = Link::NotSet;
+        assert!(!has_warning_code(
+            &problems_for(&project),
+            "resumeUnreachable"
+        ));
+        for title_button in [
+            Link::Timeline {
+                id: timeline,
+                chapter: 0,
+            },
+            Link::Stop,
+        ] {
+            project.settings.title_remote = title_button;
+            assert!(has_warning_code(
+                &problems_for(&project),
+                "resumeUnreachable"
+            ));
+        }
         Ok(())
     }
 
@@ -698,6 +737,7 @@ mod tests {
                     link: Link::Stop,
                     auto_activate: false,
                     override_link: None,
+                    override_streams: Default::default(),
                     highlight_group: 1,
                     sync_name: true,
                     name_from_link: false,
@@ -943,7 +983,7 @@ mod tests {
         let mut project = Project::default();
         let menu = project.add_menu(None)?;
         project.menu_mut(menu).ok_or("missing menu")?.background =
-            MenuBackground::Image { asset: AssetId(99) };
+            MenuBackground::image(AssetId(99));
 
         let problems = problems_for(&project);
         assert!(has_error_code(&problems, "missingAsset"));
@@ -956,7 +996,7 @@ mod tests {
         let mut project = Project::default();
         let menu = project.add_menu(None)?;
         let asset = project.add_asset(Path::new("movie.mp4"))?;
-        project.menu_mut(menu).ok_or("missing menu")?.background = MenuBackground::Image { asset };
+        project.menu_mut(menu).ok_or("missing menu")?.background = MenuBackground::image(asset);
 
         let problems = problems_for(&project);
         assert!(has_error_code(&problems, "missingAsset"));
@@ -969,7 +1009,7 @@ mod tests {
         let mut project = Project::default();
         let menu = project.add_menu(None)?;
         let asset = project.add_asset(Path::new("bg.png"))?;
-        project.menu_mut(menu).ok_or("missing menu")?.background = MenuBackground::Image { asset };
+        project.menu_mut(menu).ok_or("missing menu")?.background = MenuBackground::image(asset);
         project.add_button(menu, "Play".to_string(), None, Link::Stop)?;
 
         let problems = problems_for(&project);

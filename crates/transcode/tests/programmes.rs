@@ -66,7 +66,8 @@ fn stream(ffmpeg: &Path, dir: &Path, name: &str, programmes: &[Programme<'_>]) -
 
 /// The file's index as the media reader makes it on its own (and keeps it in the cache folder).
 fn own_index(path: &Path) -> File {
-    let source = craft_media::ReadSeekSource::new(std::fs::File::open(path).unwrap()).unwrap();
+    // (A file, as DiscCraft reads one: its version is what the index store knows it by.)
+    let source = std::fs::File::open(path).unwrap();
     mpegts::open(&source).unwrap()
 }
 

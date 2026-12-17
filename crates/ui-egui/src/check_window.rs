@@ -119,7 +119,6 @@ impl CheckCategory {
             "unreachableMenu" | "unreachableTimeline" | "leftOff" => Self::Orphans,
             "endActionNotSet" | "resumeOutsideMenu" => Self::EndActions,
             "resumeUnreachable" => Self::ButtonLinks,
-            "titleButtonNotMenu" => Self::TitleButton,
             "emptyPlaylist"
             | "emptySlideshow"
             | "badSlideDuration"
@@ -133,7 +132,7 @@ impl CheckCategory {
             "chapterOrder" | "firstChapter" | "tooManyChapters" | "emptyTimeline"
             | "chapterPastEnd" | "chaptersShareGop" | "chapterMoved" | "chaptersClose"
             | "trimNotAtGop" | "soundPastEnd" => Self::Chapters,
-            "timelineBitrateTooHigh" => Self::TimelineBitrate,
+            "timelineBitrateTooHigh" | "tooMuchSound" => Self::TimelineBitrate,
             "subtitleTextOverflow" | "subtitleCharacters" => Self::SubtitleOverflow,
             "subtitleSpacing" => Self::SubtitleSpacing,
             "sourceTooLarge" => Self::Media,
@@ -603,6 +602,8 @@ fn problem_text(problem: &ProblemView) -> String {
         "firstChapter" => tl!("The first chapter is not at the start.").to_owned(),
         "chapterOrder" => tl!("The chapters are out of order.").to_owned(),
         "timelineBitrateTooHigh" => bitrate_text(&problem.message),
+        // M6.1246.
+        "tooMuchSound" => sound_text(&problem.message),
         "subtitleTextOverflow" => overflow_text(&problem.message),
         "subtitleSpacing" => spacing_text(&problem.message),
         "subtitleCharacters" => characters_text(&problem.message),
@@ -782,6 +783,49 @@ fn bitrate_text(message: &str) -> String {
         ))
     };
     over().unwrap_or_else(|| tl!("The timeline's bit rate is too high.").to_owned())
+}
+
+/// M6.1246: a DVD timeline whose sound leaves the video converted beside it too little (`disccraft_dvd::TooMuchSound`): what
+/// it takes, by audio track, and the most there is room for.
+fn sound_text(message: &str) -> String {
+    let told = || {
+        let rate = number_after(message, " has sound of ");
+        let most = number_after(message, " room for less than ");
+        let tracks = words_between(message, " bits per second (", "), and a DVD ");
+        let tracks: Vec<String> = tracks
+            .split(", ")
+            .filter_map(|track| {
+                let (number, rate) = track.strip_prefix("audio track ")?.split_once(": ")?;
+                Some(format!("{number}: {}", exact_mbps(rate.parse().ok()?)))
+            })
+            .collect();
+        (rate > 0 && most > 0 && !tracks.is_empty()).then(|| {
+            tlf!(
+                "The timeline's sound takes {rate} (audio tracks {tracks}), and a DVD has room for less than {most} of sound beside video that is converted, so the build stops. Use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels.",
+                rate = exact_mbps(rate),
+                tracks = tracks.join(" / "),
+                most = exact_mbps(most)
+            )
+        })
+    };
+    told().unwrap_or_else(|| {
+        tl!(
+            "The timeline's sound leaves too little room for the video that is converted beside it on a DVD, so the build stops. Use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels."
+        )
+        .to_owned()
+    })
+}
+
+/// A bit rate in bits per second as megabits to the kilobit, up (7.68 Mbps, 4.608 Mbps): a limit not to be rounded.
+fn exact_mbps(bits: u64) -> String {
+    let kbps = bits.div_ceil(1000);
+    let fraction = format!("{:03}", kbps % 1000);
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        format!("{} Mbps", kbps / 1000)
+    } else {
+        format!("{}.{fraction} Mbps", kbps / 1000)
+    }
 }
 
 /// The whole numbers in an engine message, in order (the bytes and bit rates of the capacity problems).
@@ -1111,6 +1155,10 @@ mod tests {
                 "soundLeftOut",
                 "timeline 2 plays without the DTS sound of its video, which DiscCraft cannot decode",
             ),
+            (
+                "tooMuchSound",
+                "timeline 2 has sound of 9216000 bits per second (audio track 1: 4608000, audio track 2: 4608000), and a DVD has room for less than 7680000 beside video that is converted: use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels",
+            ),
             ("idMismatch", "asset key 3 does not match id 4"),
             ("nextId", "menu id 9 is not below next_id 4"),
             (
@@ -1205,7 +1253,48 @@ mod tests {
             text.contains("1.5 Mbps") && text.contains("2 Mbps"),
             "{text}"
         );
+        // M6.1246: the sound by audio track, and the limit to the kilobit (not 7.7); not the timeline's number.
+        let sound = |tracks: &str| {
+            view(
+                "tooMuchSound",
+                &format!(
+                    "timeline 3 has sound of 9216000 bits per second ({tracks}), and a DVD has room for less than 7680000 \
+                     beside video that is converted: use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of \
+                     fewer channels"
+                ),
+            )
+        };
+        let tracks = sound("audio track 1: 4608000, audio track 2: 4608000");
+        let text = super::problem_text(&tracks);
+        assert_eq!(
+            text,
+            "タイムラインの音声は 9.216 Mbps（オーディオトラック 1: 4.608 Mbps / 2: 4.608 Mbps）ですが、DVD で変換するビデオと\
+             一緒に入れられる音声は 7.68 Mbps 未満なので、ビルドが止まります。PCM の代わりに Dolby Digital を使うか、オーディオ\
+             トラックを減らすか、PCM のチャンネルを減らしてください。"
+        );
         set_current(Language::En);
+        assert_eq!(
+            super::problem_text(&tracks),
+            "The timeline's sound takes 9.216 Mbps (audio tracks 1: 4.608 Mbps / 2: 4.608 Mbps), and a DVD has room for \
+             less than 7.68 Mbps of sound beside video that is converted, so the build stops. Use Dolby Digital in place \
+             of PCM, or fewer audio tracks, or PCM of fewer channels."
+        );
+        // (DTS at 1509.75 kbit/s, up to the kilobit.)
+        let dts = super::problem_text(&sound("audio track 1: 1509750, audio track 2: 4608000"));
+        assert!(
+            dts.contains("(audio tracks 1: 1.51 Mbps / 2: 4.608 Mbps)"),
+            "{dts}"
+        );
+        // Of its video's own sound, which names no track.
+        let own = super::problem_text(&sound("its video's own"));
+        assert!(
+            own.starts_with("The timeline's sound leaves too little room"),
+            "{own}"
+        );
+        assert_eq!(
+            CheckCategory::of_code("tooMuchSound"),
+            CheckCategory::TimelineBitrate
+        );
     }
 
     /// Maps one code for every category and an unknown code.

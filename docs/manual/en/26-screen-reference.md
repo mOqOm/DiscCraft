@@ -35,13 +35,19 @@ in [23.5 Messages](23-troubleshooting.md#235-messages), the problems of the proj
 | **N/A** in the transcode columns | A picture, a subtitle file or another file: nothing is transcoded |
 | The chapters under a selected timeline | Columns **Chapter**, **Name**, **Timeline**, **Chapter In** (where it starts) and **Poster** (its poster frame); a click selects the chapter |
 | A double-click or Enter on an item | Opens it in its viewer, also when it was chosen already: a timeline in the Timeline Viewer, a menu in the Menu Viewer, a slideshow in the Slideshow Viewer, a chapter playlist in the Chapter Playlist Viewer, a playlist in Properties. An asset is chosen, and the preview at the top shows it. A double-click in the Menus and Timelines panels opens a menu or a timeline the same way |
-| A folder's row | A click chooses it (a right-click too); a double-click or Enter opens or closes it, and so does a click on its triangle (**▸** / **▾**), which chooses nothing. **Edit ▸ Rename** (Alt+Ctrl+R) or its **Rename…** gives it a name, typed in the row; Delete or its **Clear** takes it away, what is in it going up to the folder above (Undo puts it back). Drag it onto another folder to put it in there. **Copy** and **Duplicate** are not for a folder |
+| A folder's row | A click chooses it (a right-click too); a double-click or Enter opens or closes it, and so does a click on its triangle (**▸** / **▾**), which chooses nothing. **Edit ▸ Rename** (Alt+Ctrl+R) or its **Rename…** gives it a name, typed in the row; Delete or its **Clear** takes it away with what is in it (Undo puts it all back). While something outside the folder uses an asset in it, nothing goes, and the status bar says **Cannot delete ‹folder›: ‹user› uses ‹asset›, which is in it.** Drag it onto another folder to put it in there. **Copy** and **Duplicate** are not for a folder |
+| Where new items go | **File ▸ New ▸ Folder** (Shift+Ctrl+N, while the Project panel is the one in use), a new menu, timeline, slideshow or playlist and an imported asset go inside the chosen folder, or beside the chosen item; at the top with nothing chosen |
+| Dragging rows | Onto a folder's row: into that folder. Onto an item's row: into the folder that item is in. Onto the empty part of the panel: to the top |
+| Several rows | Ctrl+click adds a row or takes it away, Shift+click chooses the rows from the one clicked last, folders too (with the keyboard: Shift with ↑ / ↓, and Ctrl+Space). A click on one of them leaves them chosen. Delete, a drag and **Move to Folder** take them all. **Edit ▸ Select All** (Ctrl+A) chooses every row shown and **Deselect All** (Shift+Ctrl+A) none. Above the list: **‹n› items selected**; rows of different kinds show **Mixed Selection** and **Objects of different types are selected** in Properties. Rows of one kind share one sheet there, the one clicked last's: a field they differ in reads **<< ‹n› Values >>** (a description reads **<< Multiple Values >>**, a drop-down is empty, a check box shows its mixed mark, a value that is only shown reads **--**; a menu's **Offset:** is grey then, and **Default button:** is grey for menus whose buttons differ), the location of assets **<< ‹n› Assets >>**, and what is set in the sheet goes to all of them as one step of Undo (a click on a mixed check box turns it off for all). A playlist's list is shown when the lists are the same; a title added there goes to the end of each. Slideshows show an empty audio list that takes nothing, and a timeline's or slideshow's subtitle colors only their **Color Set:** |
 | The delete button | **Delete the selected item. Links to it become not set. An asset that is in use cannot be deleted.** |
 | Files dragged over the window | **Drop to import ‹n› items into the project** |
 | A project (`.dcproj`) dragged over the window | **Drop to open this project** |
 | **Same as Source Frame Rate** | In a video asset's right-click menu on an HD Blu-ray: the disc's Blu-ray video takes the video's frame rate at its size ([Matching the Disc's Frame Rate to a Video](05-assets.md#matching-the-discs-frame-rate-to-a-video)) |
 
 ## 26.2 Properties Panel
+
+While the Properties panel is the one in use, the Edit menu has only **Undo**, **Redo**, **History** and **Preferences…**:
+the rest is grey, and their keys (Delete, Ctrl+A, Ctrl+C and the others) do nothing there.
 
 ### Disc
 
@@ -82,6 +88,7 @@ in [23.5 Messages](23-troubleshooting.md#235-messages), the problems of the proj
 | **Color Set:** of a subtitle track | **Active in the Project** (the project's active set), **Custom**, **Timeline Default** |
 | **Set as Blu-ray Pop-up Menu** (a menu's pop-up tab) | **A Blu-ray pop-up menu opens over the video of the timelines that choose it as their Pop-up Menu (in the timeline's properties). On a DVD, and when this is off, it is an ordinary menu.** Below it: **To see how the pop-up looks over the video, choose one of those timelines and a frame above (the viewer only).** |
 | **Export Highlights in Rich Color** | **When enabled, rich color highlights are exported for Blu-ray as 256-color images.** |
+| A menu's **Color Set:** | **Automatic** or **Menu Default** (the project's one set: changed for one menu, it changes for every menu set to it). **Custom** shows a menu with a set of its own (a named set or an imported one from **Menu ▸ Edit Menu Color Set…**). A file of an earlier version gives **Menu Default** the set most of its menus have; menus with other colors keep them as **Custom**. A pop-up menu has no **User Operations:** row, as in Encore |
 | A menu's **Duration:** | A motion menu shows its video's length (**‹n› s (motion)**): **Without an end action the menu repeats (None: it stops on the last picture).** A still menu with a time: **Set an end action to leave the menu when the time is up.** |
 | A button's **Transition:** | **Played after the button is activated, before its link.** |
 | **Create Text Subpicture** of a button | The highlight takes the shape of the button's text (off: a frame) |
@@ -93,17 +100,19 @@ in [23.5 Messages](23-troubleshooting.md#235-messages), the problems of the proj
 
 | Item | What it does |
 |---|---|
-| **Transition:** of a slide | **Match slideshow setting** takes the slideshow's |
+| **Transition:** of a slide | **Match slideshow setting** takes the slideshow's. The cut out of the slide to the next one, so grey on the last slide |
+| Transition options (under a slide's own transition, and under the slideshow's) | Those its kind uses: **Direction:** (West to East, the diagonals and the others, eight), **Reverse** (played backwards), **Border width:** and **Border color:** (a band along the edge, in pixels), **Anti-aliasing:** (**Off** / **Low** / **Medium** / **High**), **Position:** with **X:** and **Y:** (where Zoom and Iris Round grow from, in pixels) ([7](07-slideshows.md#7-making-slideshows)) |
 | **Manual advance** of a slide | **This slide holds until the viewer presses Next or Enter** |
 | **Create Subtitle** | **Create a subtitle that matches the slide** |
 | **Pan & Zoom** | **The picture moves slowly while the slide is up** |
+| A slideshow's **Audio** | As in the Slideshow Viewer: the audio list, **Add audio…** with its pick whip, **Fit Slideshow to Audio Duration** and **Loop Audio** |
 | **Scale:** | **Scale and Apply Matte** (the whole picture, bars around it), **Scale and Crop** (filling the screen, the edges cut), **Do Not Scale** |
 
 ### Playlist
 
 | Item | What it does |
 |---|---|
-| The `▶` button | **Add an item or remove the selected one**: **Specify Link** ▸ an item adds it, **Delete** removes the selected one |
+| The `▶` button | **Add an item or remove the selected one**: **Specify Link** ▸ an item adds it (a timeline opens onto its chapters, a chapter playlist onto the whole list and its items), **Delete** removes the selected one |
 | **Remove** | **Remove the selected entry (or double-click it)** |
 | Its end action and override | Disabled with **Add an item to the playlist first** |
 | An empty playlist | **Drag timelines, slideshows or chapter playlists here, or use ▶.** |
@@ -180,10 +189,15 @@ index templates ([8.3](08-playlists.md#83-chapter-index)).
 | The marker button | **Add Chapter at Playhead** |
 | A track heading's speaker | **Hear This Track in Monitor** |
 | A subtitle track heading's eye | **Show Subtitles in Monitor** |
+| A track heading's language list | The track's language, chosen in the open list. Closed, the list is not changed by the arrow keys, Home, End or the wheel (it keeps the keyboard after it was opened, until you click elsewhere); the wheel over it scrolls the tracks up and down |
 | Right-click the ruler or a track | **Add Chapter Point Here**; on a chapter marker **Delete Chapter Point** |
-| Ctrl+wheel over the ruler or the tracks | The playhead a frame back (rolled up) or on (rolled down) a notch, and the Monitor with it; Shift+wheel scrolls sideways, Alt+wheel zooms about the pointer |
+| The wheel over the ruler or the tracks | Scrolls the timeline sideways: forward in time (rolled down) or back (rolled up), as in Encore, and so do two fingers on a trackpad; Shift+wheel scrolls the tracks up and down (Encore has no wheel for that), as the plain wheel does over the track headings; Alt+wheel zooms about the pointer |
+| Ctrl+wheel over the ruler or the tracks | The playhead a frame back (rolled up) or on (rolled down) a notch, and the Monitor with it |
 | **Add Audio Clip Here** | The project's audio, or **(no audio assets)** when there is none |
 | **Clear Video Clip** | Removes the clip and leaves its place empty |
+| **Cut Subtitle Clip** / **Copy Subtitle Clip** | On a subtitle clip: keeps it for **Edit ▸ Paste** (Cut also removes it), as **Edit ▸ Cut** / **Copy** do with the selected one |
+| **Clear Subtitle Clip** | On a subtitle clip: removes it from its track, as **Edit ▸ Clear** (Delete) does with the selected one |
+| **Ripple Delete Subtitle Clip** | On a subtitle clip: removes it and moves the subtitle clips after it on its track up, as **Edit ▸ Ripple Delete** does with the selected one |
 | **Ripple Delete** | **Removes the clip and moves the clips after it up into its place** |
 | With no timeline | **No timeline selected** |
 
@@ -211,6 +225,12 @@ index templates ([8.3](08-playlists.md#83-chapter-index)).
 | **Random Pan & Zoom** | **Apply a random pan and zoom effect to all slides** |
 | **Fit Slideshow to Audio Duration** | Shows every slide for the same time, so that the slideshow ends with its audio. The slides' own durations do not count while it is on |
 | **Loop Audio** | Plays the audio again from its start while the slides go on |
+| Several slides | Ctrl+click adds a slide or takes it away, Shift+click chooses the slides from the first chosen to the last, **Edit ▸ Select All** (Ctrl+A) all of them and **Deselect All** (Shift+Ctrl+A) or a click off the tiles none. A click on one of them leaves them chosen. A drag, Delete and **Clear** take them all. They share the slide sheet in Properties, as rows of one kind in the Project panel do ([26.1](#261-project-panel)), but without **<< ‹n› Values >>**: a field they differ in is empty |
+| **fx** at the bottom right of a tile | The slide pans and zooms (its **Pan & Zoom**, or **Random Pan & Zoom**) |
+| A small half-filled square at the top right of a tile | The slide has its own transition (the slide's **Transition:**, or **Transition** in its right-click menu) |
+| A line along the foot of a tile's picture | On a slide with its own transition or Pan & Zoom: whether the slideshow is rendered into the build's cache. Dashed red, not yet (screen readers: **Not rendered**); solid green, rendered (**Rendered**; after **File ▸ Render ▸ Slideshow** or a build). A change to the slideshow turns it red again a moment later |
+| A slide's right-click menu | For the chosen slides: **Transition** (**Match slideshow setting** or a transition; grey on the last slide alone), **Copy Attributes** (one slide with a transition of its own or Pan & Zoom on), **Paste Attributes**, **Clear**, **Edit Original** (one slide), **Include Subtitle Clip**, **Manual Advance** and **Preview from Here** ([7](07-slideshows.md#7-making-slideshows)) |
+| Pictures dragged from the Project panel | A line marks the gap they go to; let go, they are slides there, chosen. Videos and sounds are left out |
 | A slide whose picture is gone | **Image asset** |
 | With the slideshow gone | **Slideshow not found** |
 
@@ -299,7 +319,7 @@ moves the panel (**Drag the tab to move the panel**).
 | Dialog | Items |
 |---|---|
 | **New Project** | **Name and Location** (the name starts as **Untitled**; the **▾** beside the location, **Recent Folders**, is a menu of the folders used before, **No recent folders** at first); the summary lines **Audio: Dolby Digital (AC-3) 192 kbps stereo, 448 kbps 5.1 (AC-3 and WAV sources are kept)** and **Bitrate: automatic, to fit the disc (video up to 9.8 Mbps)**; Blu-ray sizes **BD100 (100 GB, BDXL 3 layers)** and **BD128 (128 GB, BDXL 4 layers)** |
-| More of **New Project** | **You can change the authoring mode and TV standard later in the disc properties.** **Leave the location empty to choose where to save later.** The summary lines also say **Video: ‹codec›, ‹width› x ‹height›, ‹rate› fps (files that fit go on as they are)**, **Video: MPEG-2, ‹width› x ‹height›, ‹rate› fps, progressive**, **Bitrate: ‹target› Mbps on average, up to ‹rate› (more when the disc has room, less when it is short)** and **Standard definition: HD sources are converted down to SD.** |
+| More of **New Project** | **You can change the authoring mode and TV standard later in the disc properties.** **Leave the location empty to choose where to save later.** The summary lines also say **Video: ‹codec›, ‹width› x ‹height›, ‹rate› fps (files that fit go on as they are)** (for 1080i: **Video: ‹codec›, ‹width› x ‹height›, ‹rate› fps, interlaced (files that fit go on as they are)**, the rate that of its frames), **Video: MPEG-2, ‹width› x ‹height›, ‹rate› fps, progressive**, **Bitrate: ‹target› Mbps on average, up to ‹rate› (more when the disc has room, less when it is short)** and **Standard definition: HD sources are converted down to SD.** |
 | The start dialog | **No recent projects** until a project is opened; a recent project's **Remove from List** |
 | **Transcode Settings** | **Don't Transcode**: **This video goes on the disc as it is: it is not transcoded**; **Automatic**: **The project's Blu-ray format and codec, at the rate that fits the disc**; the project's row: **The project's settings: its TV standard and Blu-ray format**; **New Preset** (**No presets yet** while there is none). Notes on presets that do not apply: **SD titles are made on an SD Blu-ray (the project's Blu-ray video, Transcode Defaults…)**, **HD titles are made on an HD Blu-ray (the project's Blu-ray video, Transcode Defaults…)**, **An SD Blu-ray's titles all take the project's codec (Transcode Defaults…)**, **A DVD preset is an SD Blu-ray's in MPEG-2 (Transcode Defaults…)**, **Film shown by 3:2 pulldown is a DVD's**, **The project's Blu-ray video is SD: an asset's own format is chosen on an HD Blu-ray (Transcode Defaults…)** |
 | A quality preset | **Peak**: **The highest rate a moment of the video may take**; **Quality**: **How hard the encoder looks for movement, 1 to 5: lower is faster, and the picture is a little worse at the same bit rate**; **Use Maximum Render Quality**: **Scales with a sharp filter (Lanczos): fine detail does not shimmer when made smaller and stays crisp when made larger. Slower**; **Use Frame Blending**: **When the disc's frame rate differs from the video's, a picture that falls between two frames mixes them instead of repeating one** |
@@ -311,8 +331,8 @@ moves the panel (**Drag the tab to move the panel**).
 | **Import from Blu-ray** | It starts with **Import from Blu-ray: choose the disc's drive or folder**; **Show playlists shorter than a minute**; a playlist whose clips are not there shows **Clip files are missing**, and one of HEVC video (an Ultra HD Blu-ray's, not imported) **HEVC video (Ultra HD Blu-ray) is not imported**; in the sound column, a format that is not read (such as DTS-HD LBR) shows as **‹sound› (not read)**, and Dolby TrueHD, which is read for the Dolby Digital it carries, as **‹sound› (its Dolby Digital)** |
 | More of **Import from Blu-ray** | **Make the disc's menu a menu too**: **The first menu the disc shows becomes a menu with a button for each of its buttons that plays something, at the same place, linked to the timelines of what it plays. A draft to arrange further.** Below: **The playlist's clips are laid out in order with its chapters, the sound DiscCraft reads (LPCM, AC-3) and its subtitles (PG). Encrypted discs cannot be read; a disc image is read once it is mounted as a drive.** |
 | **Image Script…** / **FAB Image Script…** | **Folder of the Pictures**; the color picks **Background** and **Fill / Color 1**; the position **Absolute** |
-| **Map Colors** (after an image script is chosen) | **Click the picture to pick the color of the chosen item.** **Any other color in the pictures is transparent.** The script: **‹file›: ‹n› subtitles**, or **‹n› pictures are not found, such as ‹path›**; an offset that cannot be read: **The offset is not a timecode.**; at the end **Read ‹n› subtitles** |
-| **Link** (Ctrl+L) | Its heading says what it sets: **Link of the button**, **End Action** or **This link** |
+| **Map Colors** (after an image script is chosen) | **Click the picture to pick the color of the chosen item.** **Any other color in the pictures takes the nearest of the three.** The script: **‹file›: ‹n› subtitles**, and **‹n› pictures are not found, such as ‹path›** or **‹n› subtitles start before the one before them ends, such as ‹path›** with **OK leaves them out.**; an offset that cannot be read: **The offset is not a timecode.**; at the end **Read ‹n› subtitles** |
+| **Link** (Ctrl+L) | Its heading says what it sets: **Link of the button**, **End Action** or **This link**. For the link of a button, an End Action, an Override, the First Play, the Title Button, a Remote Menu or a playlist's new item, **Audio:** / **Subtitle:** show below it too |
 | **Link** of several buttons | Its heading: **Link of ‹n› buttons** |
 | The **Metadata** panel | **Reload**: **Reads the file's metadata again**; the keywords: **Separate several with ;** |
 | More of the **Metadata** panel | The rating: **None**, **Rejected**, ☆, ★ to ★★★★★; a file whose metadata is beside it says **From the sidecar file ‹name›** |
@@ -351,6 +371,9 @@ The small circle beside a link field or an asset field:
 ## 26.16 Layers Panel
 
 A layer's lock is **locked** or **unlocked** (as a screen reader reads it); click the lock to change it.
+On a menu made from a PSD, the eye of a PSD layer that is no button set, page or highlight in a set shows or hides it
+on that menu ([9](09-menus.md#menu-pages)); the status bar then says **Layer hidden** or **Layer shown**. A button
+set's eye is darker and changes nothing (a button hidden by it in an earlier version shows again when it is clicked).
 The eye and the lock of a row are its **hidden** and **locked** marks for a screen reader, and a row says them after its
 name. A row takes the keyboard as a click: Enter or Space selects it, ← closes a button's set and → opens it, ↑ / ↓
 select the row above / below, and Shift with them selects the button sets from the one selected last.
@@ -368,7 +391,7 @@ The tips and notes of Preferences ([18](18-preferences.md#18-preferences)).
 | **Still duration:** | **The slide duration of new slideshows.** |
 | **Subtitle duration:** | **The length of a subtitle added in the Monitor.** |
 | **Audio language:** / **Subtitle language:** (Timelines) | **The language of new tracks (a code such as ja or en). Empty uses the disc's audio language.** |
-| **Snap subtitle clips** | **A subtitle clip dragged in a timeline snaps to the edges of the subtitle clips, the chapter points and the playhead near it.** |
+| **Snap subtitle clips** | **A subtitle clip moved in a timeline snaps to the clips before and after it on its track: its start to the end of the one before, its end to the start of the one after.** |
 | **Audio output device:** | **Where playback in the Monitor and the previews sounds, from the next time it starts. A device that is no longer there gives way to the system's default.** |
 | **Video output:** | **The picture of the title the Monitor or a preview plays, shown full screen on another display or in a window of its own. Esc in that window turns it off.** The displays: **Display ‹n›: ‹width› x ‹height›**, or **Display ‹n› (not connected)** |
 | **Media Cache Database ▸ Clean** | **Forgets the lengths, sizes and thumbnails remembered of media files; they are read again when needed**; afterwards **Media cache cleaned: ‹n› files** |

@@ -1,7 +1,6 @@
 //! Writing a layered PSD for editing a menu in PhotoCraft (or any PSD editor), like Encore's "Edit Menu in
 //! Photoshop". The document is built with PhotoCraft's document model and saved by PhotoCraft's PSD writer.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use photocraft_doc::text::{
@@ -323,6 +322,38 @@ pub struct PsdAdditions {
     pub layers: Vec<PsdLayer>,
     /// The page's buttons, bottom to top.
     pub buttons: Vec<PsdButtonAddition>,
+    /// The page's button sets to leave out of the document (M6.1254: their buttons were deleted, and Encore's Delete
+    /// takes a button's set out of the menu's PSD).
+    pub removed: Vec<PsdRemovedSet>,
+    /// The page's button sets that are written as plain groups (M6.1259: their buttons were converted to objects, and
+    /// Encore's Convert to Object leaves the set in the menu's PSD a group without its `(+)`, its `(=n)` layers shown;
+    /// docs/encore-behavior.md 9.43), each where its button had it (M6.1263, 9.48).
+    pub objects: Vec<PsdObjectSet>,
+    /// The document's layers shown or hidden otherwise than it has them (M6.1261: their eyes were set in the Layers
+    /// panel, and Encore writes the eyes into the menu's PSD), by their layer ids, anywhere in the document.
+    pub eyes: Vec<crate::LayerEye>,
+}
+
+/// A button set of the document named when it is written again ([`PsdAdditions::removed`],
+/// [`PsdAdditions::objects`]): by its PSD layer id when it has one, else by its name after the `(+)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PsdRemovedSet {
+    /// Its PSD layer id.
+    pub id: Option<u32>,
+    /// Its name after the `(+)`, for a set without an id.
+    pub name: String,
+}
+
+/// A button set of the document written as a plain group ([`PsdAdditions::objects`], M6.1259), where its button had
+/// it when it was converted.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PsdObjectSet {
+    /// The set.
+    pub set: PsdRemovedSet,
+    /// Where its layers go when its button was moved, resized, mirrored or turned before it was converted (M6.1263:
+    /// Encore's object stays where the button was, docs/encore-behavior.md 9.48), as [`PsdButtonAddition::place`];
+    /// `None`: where the PSD has them.
+    pub place: Option<SetPlace>,
 }
 
 /// The name of the `(#)` group of a page named `name` ("ページ 1" for the second page, as Encore names the pages it
@@ -639,19 +670,51 @@ pub fn write_psd_over(
     (width, height): (u32, u32),
     additions: &[PsdAdditions],
 ) -> Result<(), PhotoError> {
+    write_psd_over_at(
+        source,
+        path,
+        (width, height),
+        [0, 0, width, height],
+        additions,
+    )
+}
+
+/// [`write_psd_over`] for a document whose canvas lies over `place` (x, y, width, height) of the `width` x `height`
+/// frame the additions are drawn on (M6.1285: a PSD fitted into a DVD menu's frame at its own shape, as Encore fits
+/// it): the additions are taken from there onto the canvas, what lies outside it left out.
+///
+/// # Errors
+///
+/// As [`write_psd_over`]; also when `place` is empty.
+pub fn write_psd_over_at(
+    source: &Path,
+    path: &Path,
+    (width, height): (u32, u32),
+    place: [u32; 4],
+    additions: &[PsdAdditions],
+) -> Result<(), PhotoError> {
+    if place[2] == 0 || place[3] == 0 {
+        return Err(PhotoError::Invalid(
+            "the document lies nowhere in the frame".to_string(),
+        ));
+    }
     let (mut doc, canvas) = crate::load_document(source)?;
     let size = crate::rect_width_u32(canvas)
         .zip(crate::rect_height_u32(canvas))
         .ok_or_else(|| PhotoError::Invalid("invalid canvas size".to_string()))?;
+    // The eyes set on the menu (M6.1261), before anything is added (an added layer has no id of the document's).
+    for page in additions {
+        crate::set_eyes(&mut doc.layers, &page.eyes);
+    }
     let format = doc.pixel_format();
     let expected = canvas_bytes(width, height)?;
     let target_bytes = canvas_bytes(size.0, size.1)?;
     // The additions in the document's own size.
     let fit = |layer: &PsdLayer| -> Result<Layer, PhotoError> {
-        if size == (width, height) {
+        if size == (width, height) && place == [0, 0, width, height] {
             build_layer(layer, format, canvas, expected)
         } else {
-            let scaled = scale_layer(layer, (width, height), size, expected)?;
+            let scaled = scale_layer(layer, ((width, height), place), size, expected)?;
             build_layer(&scaled, format, canvas, target_bytes)
         }
     };
@@ -675,7 +738,8 @@ pub fn write_psd_over(
             ));
         }
         if page.page > existing {
-            // A page the document has no group for: a new group over the others, with the page's sets.
+            // A page the document has no group for (it has no sets to leave out): a new group over the others, with
+            // the page's sets.
             let mut children = Vec::new();
             lay_over(&mut children, &mut top, buttons)?;
             let name = if page.name.trim().is_empty() {
@@ -703,8 +767,19 @@ pub fn write_psd_over(
             Some(Layer {
                 content: LayerContent::Group(group),
                 ..
-            }) => lay_over(&mut group.children, &mut top, buttons)?,
-            _ => lay_over(target, &mut top, buttons)?,
+            }) => {
+                remove_sets(&mut group.children, &page.removed);
+                make_objects(&mut group.children, &page.objects)?;
+                // The eyes over the `(=n)` layers an object shows.
+                crate::set_eyes(&mut group.children, &page.eyes);
+                lay_over(&mut group.children, &mut top, buttons)?;
+            }
+            _ => {
+                remove_sets(target, &page.removed);
+                make_objects(target, &page.objects)?;
+                crate::set_eyes(target, &page.eyes);
+                lay_over(target, &mut top, buttons)?;
+            }
         }
     }
     save(&doc, path)
@@ -720,11 +795,12 @@ fn canvas_bytes(width: u32, height: u32) -> Result<usize, PhotoError> {
         .ok_or_else(|| PhotoError::Invalid("canvas too large".to_string()))
 }
 
-/// `layer`, drawn on a `from` canvas (`bytes` long), scaled to a `to` canvas: its pixels resampled, a type layer's
-/// text placed by its transform scaled too.
+/// `layer`, drawn on a `from` canvas (`bytes` long), its part `region` (x, y, width, height: where the `to` canvas
+/// lies on it, M6.1285; all of it before) scaled to the `to` canvas: its pixels resampled, a type layer's text placed
+/// by its transform moved and scaled too.
 fn scale_layer(
     layer: &PsdLayer,
-    from: (u32, u32),
+    (from, region): ((u32, u32), [u32; 4]),
     to: (u32, u32),
     bytes: usize,
 ) -> Result<PsdLayer, PhotoError> {
@@ -735,7 +811,7 @@ fn scale_layer(
                 rgba.len()
             )));
         }
-        Ok(resample_rgba(rgba, from, to))
+        Ok(resample_region(rgba, from, region, to))
     };
     Ok(match layer {
         PsdLayer::Raster {
@@ -754,16 +830,17 @@ fn scale_layer(
             text,
         } => {
             let (sx, sy) = (
-                f64::from(to.0) / f64::from(from.0.max(1)),
-                f64::from(to.1) / f64::from(from.1.max(1)),
+                f64::from(to.0) / f64::from(region[2].max(1)),
+                f64::from(to.1) / f64::from(region[3].max(1)),
             );
+            let (dx, dy) = (f64::from(region[0]), f64::from(region[1]));
             let [a, b, c, d, e, f] = text.transform;
             PsdLayer::Text {
                 name: name.clone(),
                 rgba: pixels(name, rgba)?,
                 visible: *visible,
                 text: Box::new(PsdText {
-                    transform: [a * sx, b * sy, c * sx, d * sy, e * sx, f * sy],
+                    transform: [a * sx, b * sy, c * sx, d * sy, (e - dx) * sx, (f - dy) * sy],
                     ..(**text).clone()
                 }),
             }
@@ -773,16 +850,22 @@ fn scale_layer(
             id: *id,
             children: children
                 .iter()
-                .map(|child| scale_layer(child, from, to, bytes))
+                .map(|child| scale_layer(child, (from, region), to, bytes))
                 .collect::<Result<_, _>>()?,
         },
     })
 }
 
-/// Straight-alpha RGBA of a `from` canvas resampled to a `to` canvas: each target pixel averages the source pixels
-/// its area covers (bilinear between them when it covers less than one), weighted by their alpha. A pixel that
+/// Straight-alpha RGBA of the part `region` (x, y, width, height) of a `from` canvas (all of it, or where a PSD lies in
+/// the frame the additions are drawn on, M6.1285) resampled to a `to` canvas: each target pixel averages the source
+/// pixels its area covers (bilinear between them when it covers less than one), weighted by their alpha. A pixel that
 /// covers something faint keeps at least alpha 1, so a button set's faint corner marks stay.
-fn resample_rgba(rgba: &[u8], (fw, fh): (u32, u32), (tw, th): (u32, u32)) -> Vec<u8> {
+fn resample_region(
+    rgba: &[u8],
+    (fw, fh): (u32, u32),
+    [rx, ry, rw, rh]: [u32; 4],
+    (tw, th): (u32, u32),
+) -> Vec<u8> {
     let source = Premultiplied {
         rgba,
         width: fw as usize,
@@ -790,22 +873,20 @@ fn resample_rgba(rgba: &[u8], (fw, fh): (u32, u32), (tw, th): (u32, u32)) -> Vec
     };
     let (tw, th) = (tw as usize, th as usize);
     let mut out = vec![0u8; tw.saturating_mul(th).saturating_mul(4)];
-    if source.width == 0 || source.height == 0 || tw == 0 || th == 0 {
+    if source.width == 0 || source.height == 0 || tw == 0 || th == 0 || rw == 0 || rh == 0 {
         return out;
     }
-    let scale = (
-        source.width as f32 / tw as f32,
-        source.height as f32 / th as f32,
-    );
+    let scale = (rw as f32 / tw as f32, rh as f32 / th as f32);
+    let (left, top) = (rx as f32, ry as f32);
     let shrink = scale.0 > 1.0 || scale.1 > 1.0;
     for (index, target) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (tx, ty) = ((index % tw) as f32, (index / tw) as f32);
         // The source area the target pixel covers.
         let area = (
-            tx * scale.0,
-            ty * scale.1,
-            (tx + 1.0) * scale.0,
-            (ty + 1.0) * scale.1,
+            left + tx * scale.0,
+            top + ty * scale.1,
+            left + (tx + 1.0) * scale.0,
+            top + (ty + 1.0) * scale.1,
         );
         let (sum, faint) = if shrink {
             source.average(area)
@@ -826,7 +907,7 @@ fn resample_rgba(rgba: &[u8], (fw, fh): (u32, u32), (tw, th): (u32, u32)) -> Vec
     out
 }
 
-/// Straight-alpha RGBA pixels read premultiplied, for [`resample_rgba`].
+/// Straight-alpha RGBA pixels read premultiplied, for [`resample_region`].
 struct Premultiplied<'a> {
     rgba: &'a [u8],
     width: usize,
@@ -938,6 +1019,69 @@ fn lay_over(
     Ok(())
 }
 
+/// Takes the button sets `removed` names out of `layers` (M6.1254), not looking into page groups (another page's
+/// sets): by layer id, else (a set without one) by name.
+fn remove_sets(layers: &mut Vec<Layer>, removed: &[PsdRemovedSet]) {
+    for set in removed {
+        let path = named_set_path(layers, set);
+        let Some((last, parents)) = path.as_deref().and_then(<[usize]>::split_last) else {
+            continue;
+        };
+        let siblings = if parents.is_empty() {
+            Some(&mut *layers)
+        } else {
+            children_at(layers, parents)
+        };
+        if let Some(siblings) = siblings
+            && *last < siblings.len()
+        {
+            let _ = siblings.remove(*last);
+        }
+    }
+}
+
+/// Makes the button sets `objects` names plain groups of `layers` (M6.1259, as Encore's Convert to Object leaves a
+/// set: its name without the `(+)`, its `(=n)` layers shown), not looking into page groups (another page's sets): by
+/// layer id, else (a set without one) by name, its layers where its button had them (M6.1263). Read again, such a
+/// group is no button.
+fn make_objects(layers: &mut [Layer], objects: &[PsdObjectSet]) -> Result<(), PhotoError> {
+    for PsdObjectSet { set, place } in objects {
+        let Some(path) = named_set_path(layers, set) else {
+            continue;
+        };
+        let Some((last, parents)) = path.split_last() else {
+            continue;
+        };
+        let siblings = if parents.is_empty() {
+            Some(&mut *layers)
+        } else {
+            children_at(layers, parents).map(Vec::as_mut_slice)
+        };
+        if let Some(layer) = siblings.and_then(|siblings| siblings.get_mut(*last))
+            && let Some(name) = crate::button_name(&layer.name)
+        {
+            layer.name = name;
+            crate::show_highlight_layers(layer);
+            if let (Some(place), LayerContent::Group(group)) = (place, &mut layer.content) {
+                place_set(&mut group.children, place)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where the button set `set` names is among `layers` (indexes down the groups): by layer id, else (a set without
+/// one) by name; not looking into page groups.
+fn named_set_path(layers: &[Layer], set: &PsdRemovedSet) -> Option<Vec<usize>> {
+    match set.id {
+        Some(id) => set_path(layers, &|layer| layer.psd_id == Some(id)),
+        None if !set.name.trim().is_empty() => set_path(layers, &|layer| {
+            crate::button_name(&layer.name).as_deref() == Some(set.name.trim())
+        }),
+        None => None,
+    }
+}
+
 /// Where the first button set `wanted` takes is among `layers` (indexes down the groups), not looking into page
 /// groups (another page's sets).
 fn set_path(layers: &[Layer], wanted: &dyn Fn(&Layer) -> bool) -> Option<Vec<usize>> {
@@ -972,21 +1116,126 @@ fn children_at<'a>(layers: &'a mut [Layer], path: &[usize]) -> Option<&'a mut Ve
     }
 }
 
-/// Exports `doc` as a PSD to `path`.
+/// The most bytes of image resources (and of colour mode data) [`state_pixel_aspect`] reads (Photoshop's are some
+/// kilobytes, its thumbnail and colour profile among them).
+const MOST_RESOURCES: u64 = 64 << 20;
+
+/// M6.1296: states in the Photoshop document at `path` that its pixels are `pixel` (width to height) wide, in its
+/// image resource 1064 (Adobe Photoshop File Formats Specification, Image Resource IDs: a version of four bytes, 2,
+/// then the width of a pixel over its height as a double), as Photoshop states it in every document; a 1064 the
+/// document has is replaced, its other resources and the rest of the file stay as they are. DiscCraft states it in
+/// the PSDs it writes for a menu, so that one of the frame's size keeps lying over the whole frame when it is taken in
+/// again ([`crate::stated_pixel_aspect`]: a document that says nothing is of square pixels, as in Encore).
+///
+/// # Errors
+///
+/// When the file cannot be read or written, is no Photoshop document, or its sections do not add up.
+pub fn state_pixel_aspect(path: &Path, (across, down): (u32, u32)) -> Result<(), PhotoError> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    if across == 0 || down == 0 {
+        return Err(PhotoError::Invalid("a pixel of no size".to_string()));
+    }
+    let failed = |error: std::io::Error| PhotoError::Io {
+        path: path.display().to_string(),
+        message: error.to_string(),
+    };
+    let invalid = || PhotoError::Invalid(format!("{}: no Photoshop document", path.display()));
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    let mut read = |length: u64| -> Result<Vec<u8>, PhotoError> {
+        let mut bytes = Vec::new();
+        let read = (&mut file)
+            .take(length)
+            .read_to_end(&mut bytes)
+            .map_err(failed)?;
+        if u64::try_from(read).ok() == Some(length) {
+            Ok(bytes)
+        } else {
+            Err(invalid())
+        }
+    };
+    let number = |bytes: &[u8]| -> Option<u64> {
+        let four: [u8; 4] = bytes.try_into().ok()?;
+        Some(u64::from(u32::from_be_bytes(four)))
+    };
+    // The header (26 bytes), the colour mode data (its length, then it), the image resources' length.
+    let mut head = read(30)?;
+    if !head.starts_with(b"8BPS") {
+        return Err(invalid());
+    }
+    let colours = head
+        .get(26..30)
+        .and_then(number)
+        .filter(|colours| *colours <= MOST_RESOURCES)
+        .ok_or_else(invalid)?;
+    head.extend(read(colours)?);
+    let length = read(4)?;
+    let length = number(&length)
+        .filter(|length| *length <= MOST_RESOURCES)
+        .ok_or_else(invalid)?;
+    let resources = read(length)?;
+    // The resources but 1064, as they are: `8BIM`, the number, the name (a length byte and that many, an even number
+    // in all), the size and the data (an even number of bytes).
+    let mut kept = Vec::with_capacity(resources.len() + 24);
+    let mut at = 0usize;
+    while at < resources.len() {
+        let block = resources.get(at..).ok_or_else(invalid)?;
+        let (Some(b"8BIM"), Some(&[high, low, name])) = (block.get(..4), block.get(4..7)) else {
+            return Err(invalid());
+        };
+        let size_at = 6 + ((usize::from(name) + 2) & !1);
+        let size = block
+            .get(size_at..size_at + 4)
+            .and_then(number)
+            .and_then(|size| usize::try_from(size).ok())
+            .ok_or_else(invalid)?;
+        let end = size_at
+            .checked_add(4)
+            .and_then(|end| end.checked_add(size))
+            .and_then(|end| end.checked_add(size % 2))
+            .filter(|end| *end <= block.len())
+            .ok_or_else(invalid)?;
+        if u16::from_be_bytes([high, low]) != 1064 {
+            kept.extend_from_slice(block.get(..end).ok_or_else(invalid)?);
+        }
+        at += end;
+    }
+    kept.extend_from_slice(b"8BIM");
+    kept.extend_from_slice(&1064u16.to_be_bytes());
+    kept.extend_from_slice(&[0, 0]);
+    kept.extend_from_slice(&12u32.to_be_bytes());
+    kept.extend_from_slice(&2u32.to_be_bytes());
+    kept.extend_from_slice(&(f64::from(across) / f64::from(down)).to_be_bytes());
+    let kept_length = u32::try_from(kept.len()).map_err(|_| invalid())?;
+    // Written beside the file, the rest of it copied, then put in its place.
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .ok_or_else(invalid)?;
+    name.push(".pixels");
+    let beside = path.with_file_name(name);
+    let written = (|| -> std::io::Result<()> {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&beside)?);
+        out.write_all(&head)?;
+        out.write_all(&kept_length.to_be_bytes())?;
+        out.write_all(&kept)?;
+        file.seek(SeekFrom::Start(34 + colours + length))?;
+        std::io::copy(&mut file, &mut out)?;
+        out.into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?
+            .sync_all()?;
+        drop(file);
+        std::fs::rename(&beside, path)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&beside);
+        return Err(failed(error));
+    }
+    Ok(())
+}
+
+/// Exports `doc` as a PSD to `path` (on a lane of its own, M6.1236).
 fn save(doc: &Document, path: &Path) -> Result<(), PhotoError> {
-    let display = path.display().to_string();
-    let exported = catch_unwind(AssertUnwindSafe(|| {
-        photocraft_io::export(doc, "psd", &photocraft_io::ExportOptions::default())
-    }))
-    .map_err(|_| PhotoError::Invalid("internal error while writing the PSD".to_string()))?
-    .map_err(|error| PhotoError::Io {
-        path: display.clone(),
-        message: error.to_string(),
-    })?;
-    std::fs::write(path, exported.bytes).map_err(|error| PhotoError::Io {
-        path: display,
-        message: error.to_string(),
-    })
+    crate::save_document(doc, "psd", path)
 }
 
 fn build_layer(
@@ -1194,6 +1443,71 @@ mod tests {
         rgba.repeat(width * height)
     }
 
+    /// M6.1296: a PSD written for a menu states its pixels (resource 1064), read back as stated, stated again in place
+    /// of the one it has, the document read as before; a file that is no PSD is refused and left as it is. PhotoCraft,
+    /// as a black box: a document that states its pixels, read and written again by it (the way DiscCraft writes an
+    /// edited menu back, [`super::write_psd_over`]), still states them.
+    #[test]
+    fn a_written_psd_states_its_pixels() -> Result<(), Box<dyn Error>> {
+        use super::state_pixel_aspect;
+        use crate::stated_pixel_aspect;
+        let dir = disccraft_test_support::TempDir::new("photo-state-pixels")?;
+        let path = dir.path().join("menu.psd");
+        let mut art = solid(72, 48, [0, 0, 0, 0]);
+        for (index, pixel) in art.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if (10..30).contains(&(index % 72)) && (10..20).contains(&(index / 72)) {
+                *pixel = [255, 255, 255, 255];
+            }
+        }
+        write_layered_psd(
+            &path,
+            72,
+            48,
+            &[
+                PsdLayer::Raster {
+                    name: "Background".to_owned(),
+                    rgba: solid(72, 48, [0, 60, 120, 255]),
+                    visible: true,
+                },
+                PsdLayer::Group {
+                    name: "(+) Play".to_owned(),
+                    id: None,
+                    children: vec![PsdLayer::Raster {
+                        name: "art".to_owned(),
+                        rgba: art,
+                        visible: true,
+                    }],
+                },
+            ],
+        )?;
+        assert_eq!(stated_pixel_aspect(&path), None);
+        let before = load_psd_menu(&path)?;
+        state_pixel_aspect(&path, (10, 11))?;
+        assert_eq!(stated_pixel_aspect(&path), Some((10, 11)));
+        state_pixel_aspect(&path, (512, 351))?;
+        assert_eq!(stated_pixel_aspect(&path), Some((512, 351)));
+        state_pixel_aspect(&path, (1, 1))?;
+        assert_eq!(stated_pixel_aspect(&path), Some((1, 1)));
+        assert_eq!(load_psd_menu(&path)?, before);
+        assert!(!dir.path().join("menu.psd.pixels").exists());
+
+        let text = dir.path().join("note.txt");
+        std::fs::write(&text, b"no picture")?;
+        assert!(state_pixel_aspect(&text, (10, 11)).is_err());
+        assert!(state_pixel_aspect(&path, (0, 1)).is_err());
+        assert_eq!(std::fs::read(&text)?, b"no picture");
+
+        // PhotoCraft's reading and writing again keeps it, whichever it is.
+        let again = dir.path().join("again.psd");
+        for pixel in [(10, 11), (40, 33), (1, 1)] {
+            state_pixel_aspect(&path, pixel)?;
+            super::write_psd_over(&path, &again, (72, 48), &[])?;
+            assert_eq!(stated_pixel_aspect(&again), Some(pixel));
+            assert_eq!(load_psd_menu(&again)?.buttons, before.buttons);
+        }
+        Ok(())
+    }
+
     /// M6.343: a PSD layer's layer effects (Photoshop layer styles) are in the menu read from it: a red stroke
     /// round a white square in the PSD is red round it in the menu's background.
     #[test]
@@ -1232,7 +1546,7 @@ mod tests {
             ],
         )?;
         // The square gets a stroke in PhotoCraft (as a PSD made in Photoshop with a layer style has it).
-        let mut doc = photocraft_io::import("plain.psd", &std::fs::read(&plain)?)?.document;
+        let mut doc = crate::import_document(&plain, &std::fs::read(&plain)?)?;
         let layer = doc.layers.get_mut(1).ok_or("square layer")?;
         layer.effects.enabled = true;
         layer.effects.items.push(Effect::Stroke(StrokeFx {
@@ -1243,9 +1557,7 @@ mod tests {
             overprint: false,
         }));
         let styled = dir.join("styled.psd");
-        let exported =
-            photocraft_io::export(&doc, "psd", &photocraft_io::ExportOptions::default())?;
-        std::fs::write(&styled, exported.bytes)?;
+        crate::save_document(&doc, "psd", &styled)?;
         let menu = load_psd_menu(&styled)?;
         let _ = std::fs::remove_dir_all(&dir);
         let at = |x: usize, y: usize| -> Option<[u8; 4]> {
@@ -1771,7 +2083,7 @@ mod tests {
                 text: Box::new(text),
             }],
         )?;
-        let doc = photocraft_io::import("type.psd", &std::fs::read(&path)?)?.document;
+        let doc = crate::import_document(&path, &std::fs::read(&path)?)?;
         let layer = doc.layers.first().ok_or("layer")?;
         let LayerContent::Text(typed) = &layer.content else {
             return Err("not a type layer".into());
@@ -1812,6 +2124,325 @@ mod tests {
         };
         assert_eq!(at(20, 15), Some([255, 255, 255, 255]));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// M6.1254: the sets of deleted buttons are left out of the PSD written again, by layer id (a set of the same
+    /// name with another id stays) or, without an id, by name; on a page, only in its `(#)` group.
+    #[test]
+    fn removed_sets_are_left_out() -> Result<(), Box<dyn Error>> {
+        use super::{PsdAdditions, PsdRemovedSet, write_psd_over};
+        use crate::psd_layer_tree;
+        let dir = disccraft_test_support::TempDir::new("psd-removed")?;
+        let (w, h) = (32_usize, 24_usize);
+        let raster = |name: &str| PsdLayer::Raster {
+            name: name.to_owned(),
+            rgba: solid(w, h, [255, 255, 255, 255]),
+            visible: true,
+        };
+        let set = |name: &str, id: Option<u32>| PsdLayer::Group {
+            name: format!("(+) {name}"),
+            id,
+            children: vec![raster(name)],
+        };
+        let source = dir.join("sets.psd");
+        write_layered_psd(
+            &source,
+            32,
+            24,
+            &[
+                raster("背景"),
+                set("One", Some(21)),
+                set("Two", Some(22)),
+                set("Two", Some(23)),
+                set("Named", None),
+                PsdLayer::Group {
+                    name: "(#) Page".to_owned(),
+                    id: None,
+                    children: vec![set("Named", None), set("Kept", Some(24))],
+                },
+            ],
+        )?;
+        let out = dir.join("out.psd");
+        let removed = |id: Option<u32>, name: &str| PsdRemovedSet {
+            id,
+            name: name.to_owned(),
+        };
+        write_psd_over(
+            &source,
+            &out,
+            (32, 24),
+            &[
+                PsdAdditions {
+                    page: 0,
+                    removed: vec![removed(Some(22), "Two"), removed(None, "Named")],
+                    ..PsdAdditions::default()
+                },
+                PsdAdditions {
+                    page: 1,
+                    removed: vec![removed(Some(99), "Kept")],
+                    ..PsdAdditions::default()
+                },
+            ],
+        )?;
+        let tree = psd_layer_tree(&out)?;
+        let names = |nodes: &[crate::PsdTreeNode]| -> Vec<String> {
+            nodes.iter().map(|node| node.name.clone()).collect()
+        };
+        assert_eq!(
+            names(&tree),
+            ["(#) Page", "(+) Two", "(+) One", "背景"],
+            "Two of id 22 and the top level's Named left out"
+        );
+        assert_eq!(
+            tree.first().map(|page| names(&page.children)),
+            Some(vec!["(+) Kept".to_owned(), "(+) Named".to_owned()]),
+            "the page's Named stays; Kept is not id 99"
+        );
+        Ok(())
+    }
+
+    /// M6.1259: the sets of buttons converted to objects are written as plain groups, as Encore's Convert to Object
+    /// leaves them in its copy of the PSD (docs/encore-behavior.md 9.43): by layer id or, without one, by name; named
+    /// without the `(+)`, their `(=n)` layers shown (in a group inside too) and the rest as it was; on a page, only in
+    /// its `(#)` group. Read again, they are no buttons, and their `(=n)` layers are part of the menu's picture, while
+    /// a button set's stay hidden. Before, the sets were written as they were: buttons again once read.
+    #[test]
+    fn object_sets_are_written_as_plain_groups() -> Result<(), Box<dyn Error>> {
+        use super::{PsdAdditions, PsdObjectSet, PsdRemovedSet, SetPlace, write_psd_over};
+        use crate::{PsdTreeNode, load_menu_pages, load_set_as_object, psd_layer_tree};
+        let dir = disccraft_test_support::TempDir::new("psd-objects")?;
+        let (w, h) = (32_usize, 24_usize);
+        // A layer of the canvas drawing `colour` over rows `rows` and columns `columns`.
+        let fill =
+            |rows: std::ops::Range<usize>, columns: std::ops::Range<usize>, colour: [u8; 4]| {
+                let mut rgba = vec![0_u8; w * h * 4];
+                for y in rows {
+                    for x in columns.clone() {
+                        if let Some(pixel) = rgba.get_mut((y * w + x) * 4..(y * w + x) * 4 + 4) {
+                            pixel.copy_from_slice(&colour);
+                        }
+                    }
+                }
+                rgba
+            };
+        let raster = |name: &str, rgba: Vec<u8>, visible: bool| PsdLayer::Raster {
+            name: name.to_owned(),
+            rgba,
+            visible,
+        };
+        let white = [255, 255, 255, 255];
+        // A set at columns `x`..`x + 8`: its art over rows `top`..`top + 4`, a hidden (=1) layer two rows under it.
+        let set = |name: &str, id: Option<u32>, (x, top): (usize, usize), colour: [u8; 4]| {
+            PsdLayer::Group {
+                name: format!("(+) {name}"),
+                id,
+                children: vec![
+                    raster("art", fill(top..top + 4, x..x + 8, colour), true),
+                    raster("(=1) hl", fill(top + 5..top + 7, x..x + 8, white), false),
+                ],
+            }
+        };
+        let mut one = set("One", Some(21), (2, 2), [255, 0, 0, 255]);
+        if let PsdLayer::Group { children, .. } = &mut one {
+            children.push(PsdLayer::Group {
+                name: "inner".to_owned(),
+                id: None,
+                children: vec![raster("(=2) inner", fill(9..10, 2..10, white), false)],
+            });
+        }
+        let source = dir.join("sets.psd");
+        write_layered_psd(
+            &source,
+            32,
+            24,
+            &[
+                raster("背景", fill(0..h, 0..w, [0, 0, 0, 255]), true),
+                one,
+                set("Two", Some(22), (20, 2), [0, 0, 255, 255]),
+                set("Named", None, (2, 13), [255, 255, 0, 255]),
+                PsdLayer::Group {
+                    name: "(#) Page".to_owned(),
+                    id: None,
+                    children: vec![
+                        set("Named", None, (20, 13), [0, 255, 0, 255]),
+                        set("Kept", Some(24), (12, 13), [0, 255, 255, 255]),
+                    ],
+                },
+            ],
+        )?;
+
+        // Before it is written: the set as an object shows its (=n) layers; its button's picture does not.
+        let pages = load_menu_pages(&source)?;
+        let sets = pages.buttons.first().ok_or("no sets")?;
+        let names: Vec<&str> = sets.iter().map(|set| set.name.as_str()).collect();
+        assert_eq!(names, ["One", "Two", "Named"]);
+        let at = |image: &crate::Image8, (x, y): (usize, usize)| -> Option<[u8; 4]> {
+            let i = (y * usize::try_from(image.width).ok()? + x) * 4;
+            Some([
+                *image.rgba.get(i)?,
+                *image.rgba.get(i + 1)?,
+                *image.rgba.get(i + 2)?,
+                *image.rgba.get(i + 3)?,
+            ])
+        };
+        // One by its id, Named by its name: the (=1) layer's row is the seventh of each set's place.
+        for set in [&sets[0], &sets[2]] {
+            let object = load_set_as_object(&source, 0, set, &[])?.ok_or("no object")?;
+            assert_eq!(
+                (object.width, object.height),
+                (set.bounds[2], set.bounds[3])
+            );
+            let bar = (3, 6);
+            assert_eq!(at(&object, bar), Some(white), "{}", set.name);
+            assert_eq!(at(&set.picture, bar).map(|pixel| pixel[3]), Some(0));
+        }
+        let gone = crate::PsdButtonPicture {
+            layer_id: Some(99),
+            ..sets[1].clone()
+        };
+        assert_eq!(load_set_as_object(&source, 0, &gone, &[])?, None);
+
+        let out = dir.join("out.psd");
+        let named = |id: Option<u32>, name: &str| PsdObjectSet {
+            set: PsdRemovedSet {
+                id,
+                name: name.to_owned(),
+            },
+            place: None,
+        };
+        write_psd_over(
+            &source,
+            &out,
+            (32, 24),
+            &[
+                PsdAdditions {
+                    page: 0,
+                    objects: vec![named(Some(21), "One"), named(None, "Named")],
+                    ..PsdAdditions::default()
+                },
+                PsdAdditions {
+                    page: 1,
+                    objects: vec![named(Some(99), "Kept")],
+                    ..PsdAdditions::default()
+                },
+            ],
+        )?;
+        let tree = psd_layer_tree(&out)?;
+        let names = |nodes: &[PsdTreeNode]| -> Vec<(String, bool)> {
+            nodes
+                .iter()
+                .map(|node| (node.name.clone(), node.visible))
+                .collect()
+        };
+        let top: Vec<String> = names(&tree).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(top, ["(#) Page", "Named", "(+) Two", "One", "背景"]);
+        let node = |name: &str| tree.iter().find(|node| node.name == name);
+        assert_eq!(
+            node("One").map(|one| names(&one.children)),
+            Some(vec![
+                ("inner".to_owned(), true),
+                ("(=1) hl".to_owned(), true),
+                ("art".to_owned(), true)
+            ])
+        );
+        assert_eq!(
+            node("One")
+                .and_then(|one| one.children.first())
+                .map(|inner| names(&inner.children)),
+            Some(vec![("(=2) inner".to_owned(), true)])
+        );
+        assert_eq!(
+            node("(+) Two").map(|two| names(&two.children)),
+            Some(vec![
+                ("(=1) hl".to_owned(), false),
+                ("art".to_owned(), true)
+            ])
+        );
+        let page: Vec<String> = node("(#) Page")
+            .map(|page| names(&page.children))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            page,
+            ["(+) Kept", "(+) Named"],
+            "the page's Named stays; Kept is not id 99"
+        );
+        // The layers panel's view of a converted set before it was written: the same.
+        let before = psd_layer_tree(&source)?;
+        let converted = before
+            .iter()
+            .find(|node| node.name == "(+) One")
+            .map(PsdTreeNode::as_object)
+            .ok_or("no One")?;
+        assert_eq!(
+            Some(&converted.children),
+            node("One").map(|one| &one.children)
+        );
+        assert_eq!((converted.name.as_str(), converted.button), ("One", None));
+
+        // Read again: Two is the page's only button, and One's and Named's (=n) layers are part of the picture.
+        let pages = load_menu_pages(&out)?;
+        let names: Vec<&str> = pages
+            .buttons
+            .first()
+            .into_iter()
+            .flatten()
+            .map(|set| set.name.as_str())
+            .collect();
+        assert_eq!(names, ["Two"]);
+        assert_eq!(at(&pages.shared, (5, 8)), Some(white), "One's (=1) layer");
+        assert_eq!(at(&pages.shared, (5, 9)), Some(white), "One's (=2) layer");
+        assert_eq!(
+            at(&pages.shared, (5, 19)),
+            Some(white),
+            "Named's (=1) layer"
+        );
+        let two = pages
+            .buttons
+            .first()
+            .and_then(|sets| sets.first())
+            .ok_or("no Two")?;
+        assert_eq!(
+            at(&pages.shared, (24, 8)),
+            Some([0, 0, 0, 255]),
+            "Two's (=1) layer"
+        );
+        assert_eq!(at(&two.picture, (4, 6)).map(|pixel| pixel[3]), Some(0));
+
+        // M6.1263: an object goes where its button had it (here moved 12 to the right), its (=n) layers with it.
+        let moved = dir.join("moved.psd");
+        write_psd_over(
+            &source,
+            &moved,
+            (32, 24),
+            &[PsdAdditions {
+                page: 0,
+                objects: vec![PsdObjectSet {
+                    place: Some(SetPlace {
+                        set: [1.0, 0.0, 0.0, 1.0, 12.0, 0.0],
+                        frame: None,
+                    }),
+                    ..named(Some(21), "One")
+                }],
+                ..PsdAdditions::default()
+            }],
+        )?;
+        let pages = load_menu_pages(&moved)?;
+        assert_eq!(
+            at(&pages.shared, (5, 8)),
+            Some([0, 0, 0, 255]),
+            "not where the PSD has it"
+        );
+        assert_eq!(at(&pages.shared, (17, 8)), Some(white), "its (=1) layer");
+        assert_eq!(at(&pages.shared, (17, 9)), Some(white), "its (=2) layer");
+        assert_eq!(
+            at(&pages.shared, (17, 3)),
+            Some([255, 0, 0, 255]),
+            "its art"
+        );
         Ok(())
     }
 
@@ -1858,6 +2489,9 @@ mod tests {
         )?;
         let additions = PsdAdditions {
             page: 2,
+            removed: Vec::new(),
+            objects: Vec::new(),
+            eyes: Vec::new(),
             name: "ページ 2".to_owned(),
             layers: vec![raster("added text")],
             buttons: vec![
@@ -1895,6 +2529,9 @@ mod tests {
         // A page added later (the PSD has two page groups): a new group over them, with its sets.
         let added = PsdAdditions {
             page: 3,
+            removed: Vec::new(),
+            objects: Vec::new(),
+            eyes: Vec::new(),
             name: "ページ 3".to_owned(),
             layers: Vec::new(),
             buttons: vec![PsdButtonAddition {
@@ -1921,6 +2558,9 @@ mod tests {
         // layers, the additions scaled to it.
         let half = PsdAdditions {
             page: 0,
+            removed: Vec::new(),
+            objects: Vec::new(),
+            eyes: Vec::new(),
             name: String::new(),
             layers: vec![PsdLayer::Raster {
                 name: "added".to_owned(),
@@ -1964,6 +2604,97 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1285: additions drawn on a frame the PSD lies in part of (a 32 x 24 PSD over the middle of a 40 x 24 frame,
+    /// 4 pixels of black at each side) go onto the canvas from there: what is drawn over the left half of the PSD is
+    /// over the left half of its canvas, and a type layer's place moves with it.
+    #[test]
+    fn additions_go_onto_the_part_of_the_frame_the_psd_lies_in() -> Result<(), Box<dyn Error>> {
+        use super::{PsdAdditions, PsdText, write_psd_over_at};
+        let dir = disccraft_test_support::TempDir::new("photo-psd-over-at")?;
+        let source = dir.path().join("fitted.psd");
+        write_layered_psd(
+            &source,
+            32,
+            24,
+            &[PsdLayer::Raster {
+                name: "背景".to_owned(),
+                rgba: solid(32, 24, [255, 255, 255, 255]),
+                visible: true,
+            }],
+        )?;
+        // Red over x 4 to 20 of the frame: the canvas's left half.
+        let mut rgba = vec![0u8; 40 * 24 * 4];
+        for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if (4..20).contains(&(index % 40)) {
+                pixel.copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        let added = PsdAdditions {
+            page: 0,
+            removed: Vec::new(),
+            objects: Vec::new(),
+            eyes: Vec::new(),
+            name: String::new(),
+            layers: vec![PsdLayer::Raster {
+                name: "added".to_owned(),
+                rgba,
+                visible: true,
+            }],
+            buttons: Vec::new(),
+        };
+        let written = dir.path().join("written.psd");
+        write_psd_over_at(&source, &written, (40, 24), [4, 0, 32, 24], &[added])?;
+        let image = load_image(&written)?;
+        assert_eq!((image.width, image.height), (32, 24));
+        let at = |x: usize, y: usize| {
+            let i = (y * 32 + x) * 4;
+            image.rgba.get(i..i + 3).map(<[u8]>::to_vec)
+        };
+        let (red, white) = (Some(vec![255, 0, 0]), Some(vec![255, 255, 255]));
+        assert_eq!((at(0, 5), at(15, 20)), (red.clone(), red));
+        assert_eq!((at(16, 5), at(31, 20)), (white.clone(), white));
+        // A type layer's place from the frame's (x 12) to the canvas's (x 8).
+        let text = PsdLayer::Text {
+            name: "words".to_owned(),
+            rgba: vec![0u8; 40 * 24 * 4],
+            visible: true,
+            text: Box::new(PsdText {
+                text: "Play".to_owned(),
+                style: super::PsdCharStyle {
+                    family: "Arial".to_owned(),
+                    style: None,
+                    postscript: None,
+                    size: 12.0,
+                    color: [255, 255, 255],
+                    faux_bold: false,
+                    faux_italic: false,
+                    underline: false,
+                    strikethrough: false,
+                    caps: Default::default(),
+                    script: Default::default(),
+                    tracking: 0.0,
+                    baseline_shift: 0.0,
+                },
+                runs: Vec::new(),
+                align: super::PsdTextAlign::Left,
+                vertical: false,
+                area: None,
+                transform: [1.0, 0.0, 0.0, 1.0, 12.0, 6.0],
+                antialias: Default::default(),
+                shadow: None,
+            }),
+        };
+        let scaled = super::scale_layer(&text, ((40, 24), [4, 0, 32, 24]), (32, 24), 40 * 24 * 4)?;
+        let PsdLayer::Text { text, .. } = scaled else {
+            return Err("not a type layer".into());
+        };
+        assert_eq!(text.transform, [1.0, 0.0, 0.0, 1.0, 8.0, 6.0]);
+        // A canvas that lies nowhere is refused.
+        let nowhere = dir.path().join("nowhere.psd");
+        assert!(write_psd_over_at(&source, &nowhere, (40, 24), [4, 0, 0, 24], &[]).is_err());
+        Ok(())
+    }
+
     /// M6.401: scaled up, a layer keeps its faint corner marks (alpha 1); scaled down, an area of faint pixels
     /// keeps alpha 1 at least.
     #[test]
@@ -1973,7 +2704,7 @@ mod tests {
         if let Some(alpha) = rgba.get_mut(3) {
             *alpha = 1;
         }
-        let grown = super::resample_rgba(&rgba, (4, 4), (8, 8));
+        let grown = super::resample_region(&rgba, (4, 4), [0, 0, 4, 4], (8, 8));
         assert_eq!(grown.get(3), Some(&1));
         assert!(
             grown
@@ -1983,7 +2714,7 @@ mod tests {
                 .skip(2)
                 .all(|pixel| pixel[3] <= 1)
         );
-        let shrunk = super::resample_rgba(&rgba, (4, 4), (2, 2));
+        let shrunk = super::resample_region(&rgba, (4, 4), [0, 0, 4, 4], (2, 2));
         assert_eq!(shrunk.get(3), Some(&1));
         assert_eq!(shrunk.get(7), Some(&0));
     }
@@ -2112,6 +2843,9 @@ mod tests {
             (w as u32, h as u32),
             &[PsdAdditions {
                 page: 0,
+                removed: Vec::new(),
+                objects: Vec::new(),
+                eyes: Vec::new(),
                 name: String::new(),
                 layers: Vec::new(),
                 buttons: vec![
@@ -2176,7 +2910,7 @@ mod tests {
         );
 
         // The type layer: its transform and Photoshop's block both moved and scaled.
-        let doc = photocraft_io::import("written.psd", &std::fs::read(&written)?)?.document;
+        let doc = crate::import_document(&written, &std::fs::read(&written)?)?;
         let mut typed = None;
         fn find(layers: &[photocraft_doc::Layer], out: &mut Option<photocraft_doc::TextLayer>) {
             for layer in layers {

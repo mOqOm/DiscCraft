@@ -60,6 +60,55 @@ pub(crate) struct PgsUnits {
     pub(crate) units: Vec<(i64, Vec<u8>)>,
 }
 
+/// What a track's pictures are scaled to: a frame of `frame` pixels, and where in it a composition goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fit {
+    pub(crate) frame: (u16, u16),
+    /// On a DVD's title, whether it is 16:9: M6.1282: an HD composition (square pixels) then lies where the title's
+    /// video of that size does, in the middle 704 of the frame's 720 pixels (702 on PAL, as Encore CS6 puts a picture)
+    /// and between the bars that video has; it was stretched over all of them, 2 % wider than the picture. `None`: over
+    /// the whole frame (a Blu-ray's title, and the editor, which shows the 720 pixels as the picture).
+    pub(crate) title_wide: Option<bool>,
+}
+
+impl From<(u16, u16)> for Fit {
+    fn from(frame: (u16, u16)) -> Self {
+        Self {
+            frame,
+            title_wide: None,
+        }
+    }
+}
+
+impl Fit {
+    /// Where a composition of a video of `video` pixels goes in the frame: `(x, y, width, height)`.
+    fn place(self, video: (u16, u16)) -> (f64, f64, f64, f64) {
+        let whole = (0.0, 0.0, f64::from(self.frame.0), f64::from(self.frame.1));
+        // An SD composition (a DVD's or an SD Blu-ray's, of the frame's pixels) is drawn over the frame as before.
+        let Some(wide) = self.title_wide.filter(|_| video.1 > 576) else {
+            return whole;
+        };
+        let standard = if self.frame.1 == 576 {
+            disccraft_transcode::Standard::Pal
+        } else {
+            disccraft_transcode::Standard::Ntsc
+        };
+        disccraft_transcode::place_on_a_dvd(
+            (u32::from(video.0), u32::from(video.1)),
+            (1, 1),
+            (standard, wide),
+        )
+        .map_or(whole, |(x, y, width, height)| {
+            (
+                f64::from(x),
+                f64::from(y),
+                f64::from(width),
+                f64::from(height),
+            )
+        })
+    }
+}
+
 /// One picture a track shows, scaled to the DVD's frame: from `pts` for `duration` (90 kHz), at `x`, `y`, its pixels
 /// (straight RGBA).
 pub(crate) struct Picture {
@@ -118,7 +167,7 @@ struct Partial {
     data: Vec<u8>,
 }
 
-/// Reads the PGS file `path` as subpicture units for a DVD whose frame is `frame` (720 × 480 or 576), at their times on
+/// Reads the PGS file `path` as subpicture units for a DVD whose frame is `fit`'s (720 × 480 or 576), at their times on
 /// the timeline of `track`.
 ///
 /// # Errors
@@ -126,11 +175,11 @@ struct Partial {
 /// When the file cannot be read or is not PGS.
 pub(crate) fn read_pgs_for_dvd(
     path: &Path,
-    frame: (u16, u16),
+    fit: Fit,
     track: &disccraft_project::SubtitleTrack,
 ) -> Result<PgsUnits, DvdError> {
     let segments = crate::sup::read_sup(path)?;
-    let pictures = on_timeline(pictures(&segments, frame), track);
+    let pictures = on_timeline(pictures(&segments, fit), track);
     units(&pictures).map_err(|error| DvdError::Invalid(format!("{}: {error}", path.display())))
 }
 
@@ -392,14 +441,14 @@ pub(crate) fn screen(segments: &[crate::sup::PgSegment], frame: (u16, u16)) -> O
     let last = segments
         .iter()
         .rposition(|segment| segment.data.first() == Some(&END))?;
-    compositions(segments, frame, |at| at == last)
+    compositions(segments, Fit::from(frame), |at| at == last)
         .pop()
         .and_then(|(_, picture)| picture)
 }
 
-/// The pictures the segments show, in time order, scaled to `frame`.
-fn pictures(segments: &[crate::sup::PgSegment], frame: (u16, u16)) -> Vec<Picture> {
-    let mut shown = compositions(segments, frame, |_| true);
+/// The pictures the segments show, in time order, scaled to `fit`.
+fn pictures(segments: &[crate::sup::PgSegment], fit: impl Into<Fit>) -> Vec<Picture> {
+    let mut shown = compositions(segments, fit.into(), |_| true);
     shown.sort_by_key(|(pts, _)| *pts);
     let ends: Vec<Option<i64>> = (0..shown.len())
         .map(|at| shown.get(at + 1).map(|(pts, _)| *pts))
@@ -415,11 +464,11 @@ fn pictures(segments: &[crate::sup::PgSegment], frame: (u16, u16)) -> Vec<Pictur
         .collect()
 }
 
-/// Each composition of the segments, in their order: its time and what it shows, scaled to `frame` (nothing for one
+/// Each composition of the segments, in their order: its time and what it shows, scaled to `fit` (nothing for one
 /// that clears the screen, and for one whose END segment, counted from 0, `draws` does not ask for).
 fn compositions(
     segments: &[crate::sup::PgSegment],
-    frame: (u16, u16),
+    fit: Fit,
     draws: impl Fn(usize) -> bool,
 ) -> Vec<(i64, Option<Picture>)> {
     let mut palettes: BTreeMap<u8, BTreeMap<u8, [u8; 4]>> = BTreeMap::new();
@@ -455,7 +504,7 @@ fn compositions(
                         .unwrap_or_default();
                     let hd = composition.video.1 > 576;
                     let picture = draws(at)
-                        .then(|| draw(&composition, &objects, &colours, hd, frame))
+                        .then(|| draw(&composition, &objects, &colours, hd, fit))
                         .flatten();
                     runs = runs.saturating_add(picture.as_ref().map_or(0, |one| one.rgba.0.len()));
                     shown.push((composition.pts, picture));
@@ -605,13 +654,13 @@ pub(crate) fn rgba([y, cr, cb, alpha]: [u8; 4], hd: bool) -> [u8; 4] {
     [byte(r), byte(g), byte(b), alpha]
 }
 
-/// The composition's objects drawn through the palette `colours` and scaled to `frame`; `None` when it shows nothing.
+/// The composition's objects drawn through the palette `colours` and scaled to `fit`; `None` when it shows nothing.
 fn draw(
     composition: &Composition,
     objects: &BTreeMap<u16, (u16, u16, Vec<u8>)>,
     colours: &BTreeMap<u8, [u8; 4]>,
     hd: bool,
-    frame: (u16, u16),
+    fit: Fit,
 ) -> Option<Picture> {
     let (video_width, video_height) = composition.video;
     // Each object's part shown: where it goes in the video, its size, and where in the object it starts.
@@ -687,7 +736,7 @@ fn draw(
         &canvas,
         (left, top, source_width, source_height),
         composition,
-        frame,
+        fit,
     )
 }
 
@@ -717,36 +766,40 @@ fn over(top: [u8; 4], under: [u8; 4]) -> [u8; 4] {
     ]
 }
 
-/// `canvas` (the part `left`, `top`, `width` × `height` of the composition's video) scaled to `frame`, each pixel the
-/// mean of the video's pixels it covers (colours weighted by their alpha).
+/// `canvas` (the part `left`, `top`, `width` × `height` of the composition's video) scaled to where `fit` puts the
+/// composition, each pixel the mean of the video's pixels it covers (colours weighted by their alpha).
 fn scale(
     canvas: &[[u8; 4]],
     (left, top, width, height): (u32, u32, u32, u32),
     composition: &Composition,
-    (frame_width, frame_height): (u16, u16),
+    fit: Fit,
 ) -> Option<Picture> {
     let (video_width, video_height) = composition.video;
-    let sx = f64::from(frame_width) / f64::from(video_width);
-    let sy = f64::from(frame_height) / f64::from(video_height);
+    let (frame_width, frame_height) = fit.frame;
+    let (place_x, place_y, place_width, place_height) = fit.place(composition.video);
+    let sx = place_width / f64::from(video_width);
+    let sy = place_height / f64::from(video_height);
     // `as` on values inside the frame.
-    let x0 = (f64::from(left) * sx).floor() as u32;
-    let y0 = (f64::from(top) * sy).floor() as u32;
-    let x1 = ((f64::from(left + width) * sx).ceil() as u32).min(u32::from(frame_width));
-    let y1 = ((f64::from(top + height) * sy).ceil() as u32).min(u32::from(frame_height));
+    let x0 = (place_x + f64::from(left) * sx).floor().max(0.0) as u32;
+    let y0 = (place_y + f64::from(top) * sy).floor().max(0.0) as u32;
+    let x1 = ((place_x + f64::from(left + width) * sx).ceil() as u32).min(u32::from(frame_width));
+    let y1 = ((place_y + f64::from(top + height) * sy).ceil() as u32).min(u32::from(frame_height));
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
     let mut rgba = Pixels::default();
-    // The video's pixels from `a` to `b` of the frame's (rounded to whole pixels, at least one), within the canvas.
-    let span = |a: u32, b: u32, scale: f64, origin: u32, size: u32| {
-        let from = ((f64::from(a) / scale).round() as u32).max(origin);
-        let to = ((f64::from(b) / scale).round() as u32).max(from + 1);
+    // The video's pixels from `a` to `b` of the frame's (rounded to whole pixels, at least one), within the canvas; the
+    // composition starts at `offset` of the frame.
+    let span = |a: u32, b: u32, (offset, scale): (f64, f64), origin: u32, size: u32| {
+        let at = |frame: u32| ((f64::from(frame) - offset) / scale).round().max(0.0) as u32;
+        let from = at(a).max(origin);
+        let to = at(b).max(from + 1);
         (from - origin, (to - origin).min(size))
     };
     for ty in y0..y1 {
-        let (row_from, row_to) = span(ty, ty + 1, sy, top, height);
+        let (row_from, row_to) = span(ty, ty + 1, (place_y, sy), top, height);
         for tx in x0..x1 {
-            let (column_from, column_to) = span(tx, tx + 1, sx, left, width);
+            let (column_from, column_to) = span(tx, tx + 1, (place_x, sx), left, width);
             let mut sum = [0.0f64; 4];
             let mut count = 0.0f64;
             for row in row_from..row_to {
@@ -967,7 +1020,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::{
-        Composition, PgsUnits, Shown, draw, indexed, over, parse_ods, pgs_for_title, pictures,
+        Composition, Fit, PgsUnits, Shown, draw, indexed, over, parse_ods, pgs_for_title, pictures,
         rgba, units,
     };
     use crate::sup::PgSegment;
@@ -1166,6 +1219,30 @@ mod tests {
         assert_eq!((sd[0].x, sd[0].y), (321, 400));
     }
 
+    /// M6.1282: on a DVD's title an HD track lies where the title's video does: in the middle 704 of the frame's 720
+    /// pixels on a 16:9 title (a subtitle at the picture's left edge starts at x 8, one at its right edge ends at 712),
+    /// between the letterbox bars on a 4:3 one with its letters' shape; over all 720 where no title is given (the
+    /// editor's pictures, which show the 720 pixels as the picture).
+    #[test]
+    fn an_hd_track_lies_where_the_titles_video_does() {
+        let at = |x: u16, fit: Fit| {
+            let mut one = letters(90_000, 270_000);
+            one.x = x;
+            let picture = pictures(&segments(&[one]), fit).remove(0);
+            (picture.x, picture.y, picture.width, picture.height)
+        };
+        let title = |wide| Fit {
+            frame: (720, 480),
+            title_wide: Some(wide),
+        };
+        // 208 x 704 / 1920 = 76.3 pixels; 900 x 480 / 1080 = line 400.
+        assert_eq!(at(0, title(true)), (8, 400, 77, 22));
+        assert_eq!(at(1712, title(true)), (635, 400, 77, 22));
+        // 368 lines from 56: 56 + 900 x 368 / 1080 = 362.7.
+        assert_eq!(at(0, title(false)), (0, 362, 78, 18));
+        assert_eq!(at(0, (720, 480).into()), (0, 400, 78, 22));
+    }
+
     /// M6.830: each picture of a track drawn on its own is the one drawn with all of them, also one whose display set
     /// uses the object of the set before it; nothing else of the track is read for it.
     #[test]
@@ -1249,7 +1326,7 @@ mod tests {
         };
         let objects = BTreeMap::from([(1, (4, 4, vec![1; 16]))]);
         let colours = BTreeMap::from([(1, [235, 128, 128, 255])]);
-        assert!(draw(&composition, &objects, &colours, true, (720, 480)).is_none());
+        assert!(draw(&composition, &objects, &colours, true, (720, 480).into()).is_none());
     }
 
     /// M6.809: more colours than a palette holds are put together, close ones first, and a colour comes back as it
@@ -1313,7 +1390,7 @@ mod tests {
         // Red, solid; blue, half transparent (BT.601, video range).
         let (red, blue) = ([81, 240, 90, 255], [41, 110, 240, 128]);
         let colours = BTreeMap::from([(1, red), (2, blue)]);
-        let picture = draw(&composition, &objects, &colours, false, (720, 480)).unwrap();
+        let picture = draw(&composition, &objects, &colours, false, (720, 480).into()).unwrap();
         assert_eq!((picture.width, picture.height), (4, 4));
         let expected = over(rgba(blue, false), rgba(red, false));
         assert_eq!(expected[3], 255);

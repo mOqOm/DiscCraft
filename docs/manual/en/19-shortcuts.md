@@ -33,16 +33,16 @@ been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 | Windows / Linux | Mac | Action |
 |---|---|---|
 | Ctrl+M / Ctrl+T / Ctrl+G | ⌘M / ⌘T / ⌘G | **New Menu** / **New Timeline** / **New Slideshow** |
-| Shift+Ctrl+N | ⇧⌘N | A new folder in the Project panel: beside the chosen item, inside the chosen folder, at the top with nothing chosen |
+| Shift+Ctrl+N | ⇧⌘N | **File ▸ New ▸ Folder**: a new folder in the Project panel, beside the chosen item, inside the chosen folder, at the top with nothing chosen (only while the Project panel is the one in use) |
 | Ctrl+Z / Shift+Ctrl+Z | ⌘Z / ⇧⌘Z | **Undo** / **Redo** |
-| Ctrl+X / Ctrl+C / Ctrl+V / Ctrl+D | ⌘X / ⌘C / ⌘V / ⌘D | **Cut** / **Copy** / **Paste** / **Duplicate** |
+| Ctrl+X / Ctrl+C / Ctrl+V / Ctrl+D | ⌘X / ⌘C / ⌘V / ⌘D | **Cut** / **Copy** / **Paste** / **Duplicate** (Also of the subtitle clip selected in the Timeline Viewer: Paste puts it at the playhead; Duplicate copies the subtitle track shown in the Monitor. See [11.2](11-subtitles.md#112-editing)) |
 | Shift+Ctrl+V | ⇧⌘V | **Paste as Subpicture** (The copied graphic layer becomes the selected button's subpicture) |
-| Delete | ⌦ | **Clear** |
-| Ctrl+A / Shift+Ctrl+A | ⌘A / ⇧⌘A | Select All / Deselect All |
+| Delete | ⌦ | **Clear** (Also of the clip selected in the Timeline Viewer: video, audio or subtitle. See [6.2](06-timelines.md#62-multiple-video-clips)) |
+| Ctrl+A / Shift+Ctrl+A | ⌘A / ⇧⌘A | Select All / Deselect All (of the menu's buttons; in the Project panel, of its rows; in the Slideshow Viewer, of the slides) |
 | Alt+Ctrl+R | ⌥⌘R | **Rename…** |
 | Ctrl+E | ⌘E | **Edit Original** |
 | Ctrl+W | ⌘W | **Close** (Closes the selected menu, timeline, slideshow, or chapter playlist in its viewer; the one opened there before it is shown, if any. The items remain.) |
-| Shift+Delete, Shift+Backspace | ⇧⌦, ⇧⌫ | **Ripple Delete** (Removes the video clip under the playhead in the Timeline Viewer and closes the gap behind it) |
+| Shift+Delete, Shift+Backspace | ⇧⌦, ⇧⌫ | **Ripple Delete** (Removes the selected clip in the Timeline Viewer, else the video clip under the playhead, and closes the gap behind it; a subtitle clip closes up only its track) |
 | Alt+Shift+Ctrl+R / Alt+Shift+Ctrl+H | ⌥⇧⌘R / ⌥⇧⌘H | **Replace Asset…** / **Locate Asset…** (For the asset selected in the Project panel) |
 | Shift+`*` on the numeric keypad, Shift+Ctrl+8 | ⇧`*` on the numeric keypad, ⇧⌘8 | **Set Poster Frame** (For the chapter at the playhead. Pressing only `*` on the numeric keypad, or `*` on the main keyboard, adds a chapter point) |
 | Ctrl+F | ⌘F | **Update Markers from Source (Replace All Markers)** (For the timeline in the Timeline Viewer) |
@@ -77,8 +77,9 @@ been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 | Ctrl+1 | ⌘1 | **Actual Size**: the Menu Viewer at 100% |
 | Ctrl+2 | ⌘2 | **Show Menu Image**: the menu without its subpicture highlights |
 | ← / → | ← / → | Back 1 Frame / Forward 1 Frame |
+| Wheel over the Timeline Viewer's ruler or tracks | Wheel | Scroll the timeline sideways: forward in time (rolled down) / back (rolled up), as in Encore; two fingers on a trackpad scroll it too, up and down or sideways |
 | Ctrl+wheel over the Timeline Viewer | ⌘+wheel | Back 1 Frame (rolled up) / Forward 1 Frame (rolled down), a frame a notch, as ← / → |
-| Shift+wheel / Alt+wheel over the Timeline Viewer | ⇧+wheel / ⌥+wheel | Scroll the timeline sideways / zoom in or out about the pointer |
+| Shift+wheel / Alt+wheel over the Timeline Viewer | ⇧+wheel / ⌥+wheel | Scroll the tracks up and down (Encore has no wheel for that; the plain wheel over the track headings does it too) / zoom in or out about the pointer |
 | Home / End | Home / End | Go to Start of Timeline / Go to End of Timeline |
 | Page Up / Page Down | Page Up / Page Down | Go to the previous / next chapter point, or the start or end of a video clip |
 | `*` (numeric keypad) | `*` (numeric keypad) | **Add Chapter Point** |
@@ -97,6 +98,7 @@ been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 | F11 / F12 / Ctrl+F2 / Ctrl+F3 | F11 / F12 / ⌘F2 / ⌘F3 | Project / Properties / Styles / Timelines |
 | Ctrl+F4 | ⌘F4 | Tools: Show/hide the toolbar below the menu bar (Persists to the next launch) |
 | Alt+Shift+1 to 9 | ⌥⇧1 to 9 | **Window ▸ Workspace**: the first to the ninth workspace of the list |
+| Alt+letter | — | Opens the menu of the menu bar with that letter (File F, Edit E, Object O, Menu M, Timeline T, View V, Window W, Help H; in Japanese the letter shows after the name, as in **ファイル(F)**). In the open menu, an item's letter chooses it: Alt+H and then S opens the System Compatibility Report. The arrow keys and Enter choose too. Windows and Linux |
 | Ctrl+F6 / Shift+Ctrl+F6 | ⌘F6 / ⇧⌘F6 | The keyboard goes to the next / previous panel, to its first control (Tab then goes on inside the panel) |
 | Ctrl+Shift held while DiscCraft starts | — | Asks whether to put the preferences back to their defaults; **Reset** does ([18. Preferences](18-preferences.md#18-preferences)). Windows only |
 

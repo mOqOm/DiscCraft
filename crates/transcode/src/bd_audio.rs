@@ -12,7 +12,6 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 
-use craft_media::ReadSeekSource;
 use craft_media::mpegts::{File, StreamId};
 
 use crate::{BdSubtitlePart, TranscodeError};
@@ -63,7 +62,7 @@ fn kept_frames(
 /// plays. A unit's frames after its first follow it; a unit without a time follows the frame before it.
 fn clip_frames(
     file: &File,
-    source: &ReadSeekSource<std::fs::File>,
+    source: &std::fs::File,
     stream: usize,
     (from, to): (i64, i64),
     (kind, go_on): (&Frames, &dyn Fn() -> bool),

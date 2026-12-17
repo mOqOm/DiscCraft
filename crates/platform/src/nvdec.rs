@@ -1887,6 +1887,7 @@ mod imp {
                 sar: (1, 1),
                 cbr: false,
                 fields: None,
+                colours: disccraft_transcode::hd::StreamColours::HD,
             };
             let mut transcoder = Transcoder::open(GpuSourceCodec::H264, &config, place).unwrap();
             transcoder.context.push().unwrap();

@@ -13,7 +13,12 @@ The **First Play** is what runs first when you insert the disc, and the **Title 
 the title button. The first timeline you create becomes the First Play, and the first menu the Title Button. To change them, right-click an
 item in the Project panel or the Flowchart panel and choose **Set as First Play** (**Clear First Play** on the First
 Play item's right-click takes it off) (for the Title Button, specify it in
-Properties). In the Flowchart panel, you can also drag the disc onto the item's box.
+Properties). In the Flowchart panel, you can also drag the disc onto the item's box. As in Encore, the Title Button goes
+to a menu or one of its buttons, a timeline (from its start), a slideshow, a playlist or a whole chapter playlist, or it
+stops playback (**Stop**); it cannot go to a later chapter, an item of a chapter playlist
+([8.2](08-playlists.md#82-chapter-playlist)), the **Last menu** or **Resume**. The Title Button and the disc's
+**Override** (where to go after the title the First Play plays) can also switch the audio and subtitle, chosen in
+**Specify Link…** ([6.5](06-timelines.md#65-end-action-override-remote-menu)).
 
 ## 10.2 Flowchart
 

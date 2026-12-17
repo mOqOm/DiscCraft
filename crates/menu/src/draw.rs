@@ -6,9 +6,9 @@ use disccraft_photo::{
     PsdAntialias, PsdCaps, PsdCharStyle, PsdScript, PsdShadow, PsdText, PsdTextAlign,
 };
 use disccraft_project::{
-    AssetId, Button, DropShadow, MAX_TEXT_SCALE, MAX_TEXT_SIZE, MIN_TEXT_SCALE, MIN_TEXT_SIZE,
-    Menu, MenuBackground, MenuText, Orientation, Project, Rect, SpanStyle, TextAntialias, TextCaps,
-    TextFormat, TextScript,
+    AssetId, Button, CanvasPlace, DropShadow, MAX_TEXT_SCALE, MAX_TEXT_SIZE, MIN_TEXT_SCALE,
+    MIN_TEXT_SIZE, Menu, MenuBackground, MenuText, Orientation, Project, Rect, SpanStyle,
+    TextAntialias, TextCaps, TextFormat, TextScript,
 };
 use filmcraft_text::{
     Caps, Layout, Mask, ParagraphStyle, StyleRun, TextStyle, layout, layout_rich,
@@ -38,6 +38,34 @@ pub(crate) fn new_frame(width: u16, height: u16) -> Result<Vec<u8>, MenuError> {
     Ok(vec![0u8; len])
 }
 
+/// Copies the RGB24 picture `src` into `place` of a frame `frame_w` pixels wide (`rgb`), what lies outside the frame
+/// left out (M6.1285: a PSD fitted into part of the frame).
+fn copy_rgb_into(src: &SourceImage, place: Rect, frame_w: u16, rgb: &mut [u8]) {
+    if src.channels != 3 {
+        return;
+    }
+    let (frame_w, left, top) = (
+        usize::from(frame_w),
+        usize::from(place.x),
+        usize::from(place.y),
+    );
+    let width = src.width.min(frame_w.saturating_sub(left));
+    for (row, line) in src
+        .data
+        .chunks_exact(src.width.saturating_mul(3).max(1))
+        .enumerate()
+    {
+        let start = (top.saturating_add(row))
+            .saturating_mul(frame_w)
+            .saturating_add(left)
+            .saturating_mul(3);
+        let end = start.saturating_add(width.saturating_mul(3));
+        if let (Some(to), Some(from)) = (rgb.get_mut(start..end), line.get(..width * 3)) {
+            to.copy_from_slice(from);
+        }
+    }
+}
+
 pub(crate) fn draw_background(
     project: &Project,
     menu: &Menu,
@@ -50,7 +78,21 @@ pub(crate) fn draw_background(
             fill_color(rgb, *color);
             Ok(())
         }
-        MenuBackground::Image { asset } => {
+        // M6.1278: a PSD menu whose video was taken away: black in the place of its bottom layer, the other layers
+        // over it, as Encore leaves it (docs/encore-behavior.md 9.18).
+        MenuBackground::Image {
+            without_bottom_layer: true,
+            bottom,
+            ..
+        } => {
+            fill_color(rgb, [0, 0, 0]);
+            // M6.1293: or the picture set in its place, as Encore's Set Background puts it.
+            if let Some(picture) = bottom {
+                draw_bottom_picture(project, menu, *picture, (width, height), rgb)?;
+            }
+            draw_layers_without_bottom(project, menu, width, height, rgb)
+        }
+        MenuBackground::Image { asset, .. } => {
             // A PSD whose buttons are drawn one by one (M10.27 by page, M6.517 every one): the layers that are no
             // button sets, under them.
             let pages =
@@ -62,21 +104,34 @@ pub(crate) fn draw_background(
             let made = match &pages {
                 Some(_) => Made::Part {
                     over_video: false,
+                    look: eyes_look(&layer_eyes(menu)),
                     part: Part::Shared,
                 },
                 None => Made::Background {
                     opaque: found.ignore_alpha,
                 },
             };
+            // M6.1285: a layered document where it is fitted into the frame (Encore's: at its own shape, black around
+            // it), else over the whole frame, as a picture of another kind is.
+            let place = if disccraft_photo::is_document(Path::new(&found.path)) {
+                disccraft_project::document_rect(menu, (width, height))
+            } else {
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: width,
+                    h: height,
+                }
+            };
             // M6.1012: the photo behind a menu was read, decoded and made the frame's size each time the menu was drawn.
-            let size = (usize::from(width), usize::from(height));
+            let size = (usize::from(place.w), usize::from(place.h));
             let frame = picture(Path::new(&found.path), made, size, || {
                 let source = match &pages {
                     Some(pages) => rgba_source(pages.shared.clone())?,
                     None => load_image(project, *asset, width, height)?,
                 };
-                let mut data = new_frame(width, height)?;
-                scale_bilinear(&source, width, height, &mut data);
+                let mut data = new_frame(place.w, place.h)?;
+                scale_bilinear(&source, place.w, place.h, &mut data);
                 Ok(SourceImage {
                     data,
                     width: size.0,
@@ -86,6 +141,9 @@ pub(crate) fn draw_background(
             })?;
             if rgb.len() == frame.data.len() {
                 rgb.copy_from_slice(&frame.data);
+            } else {
+                fill_color(rgb, [0, 0, 0]);
+                copy_rgb_into(&frame, place, width, rgb);
             }
             Ok(())
         }
@@ -102,7 +160,9 @@ pub(crate) fn draw_background(
 /// move and scale with the button (they stayed where the PSD had them when the button was moved or resized, the
 /// video frame away from the video). A set whose button is mirrored or turned is drawn so too (M6.535: it stayed
 /// upright while the button's highlight and video turned), its video frame turned with the button's video. A set
-/// whose button is gone stays where the PSD has it. Nothing for a menu whose background is no PSD.
+/// whose button was converted to an object is the plain group Encore leaves of it, its `(=n)` layers shown
+/// (M6.1259), where the button had it (M6.1263); one whose button was deleted is not drawn (M6.1254: as Encore).
+/// Nothing for a menu whose background is no PSD.
 pub(crate) fn draw_psd_page(
     project: &Project,
     menu: &Menu,
@@ -120,18 +180,33 @@ pub(crate) fn draw_psd_page(
     else {
         return Ok(());
     };
-    let canvas = (pages.shared.width, pages.shared.height);
+    // M6.1285: the canvas where it is fitted into the frame.
+    let canvas = CanvasPlace::of(
+        menu,
+        (pages.shared.width, pages.shared.height),
+        (width, height),
+    );
     for (number, set) in sets.iter().enumerate() {
         // M6.579: a copy of a PSD button refers to the same set and draws it at its own place.
         let buttons = set_buttons(menu, set);
         let drawn: Vec<Option<&Button>> = if buttons.is_empty() {
+            // M6.1259: a set whose button was converted to an object is a plain group of the menu now.
+            if let Some(converted) = menu.converted_psd_set(set.layer_id, &set.name) {
+                let place = object_place(converted, set, &canvas);
+                draw_object(&document, (set, page, number), place, &canvas, rgb)?;
+                continue;
+            }
+            // M6.1254: a set whose button was deleted went with it.
+            if menu.psd_set_deleted(set.layer_id, &set.name) {
+                continue;
+            }
             vec![None]
         } else {
             buttons.into_iter().map(Some).collect()
         };
         for button in drawn {
             let set = (set, page, number);
-            draw_set(&document, set, button, canvas, (width, height), rgb)?;
+            draw_set(&document, set, button, &canvas, rgb)?;
         }
     }
     Ok(())
@@ -141,14 +216,21 @@ pub(crate) fn draw_psd_page(
 struct Document<'a> {
     file: &'a Path,
     over_video: bool,
+    /// The menu's eyes on its layers ([`layer_eyes`], M6.1261).
+    eyes: Vec<disccraft_photo::LayerEye>,
+    /// [`eyes_look`] of them.
+    look: u64,
 }
 
 impl<'a> Document<'a> {
     fn of(project: &'a Project, menu: &Menu) -> Option<Self> {
         let asset = project.assets.get(&menu.background.document()?)?;
+        let eyes = layer_eyes(menu);
         Some(Self {
             file: Path::new(&asset.path),
-            over_video: matches!(menu.background, MenuBackground::Video { .. }),
+            over_video: menu.background.without_bottom_layer(),
+            look: eyes_look(&eyes),
+            eyes,
         })
     }
 
@@ -162,13 +244,26 @@ impl<'a> Document<'a> {
         frame: (u16, u16),
         rgb: &mut [u8],
     ) -> Result<(), MenuError> {
+        self.draw_made(part, || Ok(image.clone()), place, frame, rgb)
+    }
+
+    /// [`Document::draw`] of a part whose picture `image` makes when it is not kept.
+    fn draw_made(
+        &self,
+        part: Part,
+        image: impl FnOnce() -> Result<disccraft_photo::Image8, MenuError>,
+        place: Rect,
+        frame: (u16, u16),
+        rgb: &mut [u8],
+    ) -> Result<(), MenuError> {
         let size = (usize::from(place.w), usize::from(place.h));
         let made = Made::Part {
             over_video: self.over_video,
+            look: self.look,
             part,
         };
         let scaled = picture(self.file, made, size, || {
-            let source = rgba_source(image.clone())?;
+            let source = rgba_source(image()?)?;
             Ok(if (source.width, source.height) == size {
                 source
             } else {
@@ -179,32 +274,34 @@ impl<'a> Document<'a> {
         Ok(())
     }
 
-    /// [`Document::draw`] over the whole frame.
+    /// [`Document::draw`] of a part as large as the document's canvas, over the place of the canvas in the `frame`:
+    /// where `menu`'s document is fitted (M6.1285), else the whole frame.
     fn draw_whole(
         &self,
         part: Part,
         image: &disccraft_photo::Image8,
-        (w, h): (u16, u16),
+        (menu, frame): (&Menu, (u16, u16)),
         rgb: &mut [u8],
     ) -> Result<(), MenuError> {
-        self.draw(part, image, Rect { x: 0, y: 0, w, h }, (w, h), rgb)
+        let place = disccraft_project::document_rect(menu, frame);
+        self.draw(part, image, place, frame, rgb)
     }
 }
 
 /// Draws one PSD button set (the second of `set`'s numbers on the page of the first) for `button` (at its content box,
-/// turned as it is), or where the PSD has it for a set that no button is.
+/// turned as it is), or where the PSD has it, its `canvas` in the frame, for a set that no button is.
 fn draw_set(
     document: &Document<'_>,
     (set, page, number): (&disccraft_photo::PsdButtonPicture, usize, usize),
     button: Option<&Button>,
-    canvas: (u32, u32),
-    (width, height): (u16, u16),
+    canvas: &CanvasPlace,
     rgb: &mut [u8],
 ) -> Result<(), MenuError> {
     if button.is_some_and(|button| button.hidden) {
         return Ok(());
     }
-    let to_frame = |[x, y, w, h]: [u32; 4]| canvas_to_frame([x, y, w, h], canvas, (width, height));
+    let (width, height) = canvas.frame();
+    let to_frame = |bounds: [u32; 4]| canvas.to_frame(bounds);
     let (place, frame_place) = match button {
         Some(button) => (button.content_box(), button.thumbnail_placed()),
         None => (
@@ -258,6 +355,72 @@ fn draw_set(
     Ok(())
 }
 
+/// Where a PSD button set converted to an object (M6.1259) is drawn in the frame its `canvas` lies in (M6.1285), and
+/// how it is mirrored and turned there: where its button had it (M6.1263, [`ConvertedPsdSet::rect`]: moved, resized,
+/// mirrored or turned, as Encore's object stays where the button was, docs/encore-behavior.md 9.48), or, for a button
+/// that was not (or a set converted before M6.1263), where the PSD has it.
+///
+/// [`ConvertedPsdSet::rect`]: disccraft_project::ConvertedPsdSet::rect
+pub(crate) fn object_place(
+    converted: &disccraft_project::ConvertedPsdSet,
+    set: &disccraft_photo::PsdButtonPicture,
+    canvas: &CanvasPlace,
+) -> (Rect, Orientation) {
+    match converted.rect {
+        Some(rect)
+            if rect != canvas.button_rect(set.bounds) || !converted.orientation.is_identity() =>
+        {
+            (rect, converted.orientation)
+        }
+        _ => (canvas.to_frame(set.bounds), Orientation::default()),
+    }
+}
+
+/// Draws a PSD button set whose button was converted to an object (M6.1259, the second of `set`'s numbers on the
+/// page of the first) over `place`, mirrored and turned as it says ([`object_place`]), as Encore's Convert to Object
+/// leaves it (docs/encore-behavior.md 9.43): a plain group whose `(=n)` layers are part of the picture, its video
+/// frame among its layers. Drawn as a set without a button where the PSD has it when the document cannot give it so
+/// (not read yet, M6.694: the menu is drawn again when it is).
+fn draw_object(
+    document: &Document<'_>,
+    (set, page, number): (&disccraft_photo::PsdButtonPicture, usize, usize),
+    (place, orientation): (Rect, Orientation),
+    canvas: &CanvasPlace,
+    rgb: &mut [u8],
+) -> Result<(), MenuError> {
+    let (width, height) = canvas.frame();
+    let object = || {
+        disccraft_photo::load_set_as_object(document.file, page, set, &document.eyes)
+            .map_err(|error| MenuError::Invalid(error.to_string()))?
+            .ok_or_else(|| MenuError::Invalid(format!("{}: no such button set", set.name)))
+    };
+    let drawn = if orientation.is_identity() {
+        document.draw_made(
+            Part::Object(page, number),
+            object,
+            place,
+            (width, height),
+            rgb,
+        )
+    } else {
+        // M6.1263: mirrored or turned as its button was (as `draw_set` draws a turned button's set).
+        object().and_then(|image| {
+            crate::graphic::blend_oriented_into(
+                &rgba_source(image)?,
+                place,
+                orientation,
+                (width, height),
+                rgb,
+            );
+            Ok(())
+        })
+    };
+    match drawn {
+        Ok(()) => Ok(()),
+        Err(_) => draw_set(document, (set, page, number), None, canvas, rgb),
+    }
+}
+
 /// `rect` moved so that its centre is where turning it by `angle` about `pivot` takes it: turned about its own
 /// centre after that, it lies as the rect turned about `pivot` does.
 fn turned_place(rect: Rect, pivot: (f32, f32), angle: i16) -> Rect {
@@ -291,20 +454,26 @@ pub(crate) fn draw_psd_over(
     let Some(pages) = document_pages(project, menu)? else {
         return Ok(());
     };
-    if matches!(menu.background, MenuBackground::Image { .. })
-        && button_page(menu, &pages).is_none()
+    // (A PSD drawn whole, its layers above the buttons too; but not one without its bottom layer, M6.1278.)
+    if matches!(
+        menu.background,
+        MenuBackground::Image {
+            without_bottom_layer: false,
+            ..
+        }
+    ) && button_page(menu, &pages).is_none()
     {
         return Ok(());
     }
     if let (Some(over), Some(document)) = (&pages.over, Document::of(project, menu)) {
-        document.draw_whole(Part::Over, over, (width, height), rgb)?;
+        document.draw_whole(Part::Over, over, (menu, (width, height)), rgb)?;
     }
     Ok(())
 }
 
 /// The page of the menu's PSD whose button sets it shows (M6.517): the page it names, or the only page of a PSD
 /// without `(#)` groups. `None` for a menu that names no page of a PSD that has pages (drawn whole, as before).
-fn button_page(menu: &Menu, pages: &disccraft_photo::PsdPages) -> Option<usize> {
+pub(crate) fn button_page(menu: &Menu, pages: &disccraft_photo::PsdPages) -> Option<usize> {
     match menu.psd_page {
         Some(page) => Some(usize::from(page)),
         None if pages.pages.len() == 1 => Some(0),
@@ -338,18 +507,16 @@ pub(crate) fn set_buttons<'m>(
     }
 }
 
-/// A place on a `canvas` (x, y, width, height) in a `frame` the canvas is stretched over.
-fn canvas_to_frame([x, y, w, h]: [u32; 4], canvas: (u32, u32), frame: (u16, u16)) -> Rect {
-    let scale = |value: u32, from: u32, to: u16| -> u16 {
-        let scaled = u64::from(value) * u64::from(to) / u64::from(from.max(1));
-        u16::try_from(scaled).unwrap_or(u16::MAX)
-    };
-    Rect {
-        x: scale(x, canvas.0, frame.0),
-        y: scale(y, canvas.1, frame.1),
-        w: scale(w, canvas.0, frame.0).max(1),
-        h: scale(h, canvas.1, frame.1).max(1),
-    }
+/// Whether a PSD's button set went with its deleted button (M6.1254, [`Menu::deleted_psd_sets`]): no button draws
+/// it, and the menu lists it by its layer id or its name.
+pub(crate) fn set_deleted(menu: &Menu, set: &disccraft_photo::PsdButtonPicture) -> bool {
+    set_buttons(menu, set).is_empty() && menu.psd_set_deleted(set.layer_id, &set.name)
+}
+
+/// Whether a PSD's button set is an object of the menu, its button converted (M6.1259, [`Menu::converted_psd_sets`]):
+/// no button draws it, and the menu lists it by its layer id or its name.
+pub(crate) fn set_converted(menu: &Menu, set: &disccraft_photo::PsdButtonPicture) -> bool {
+    set_buttons(menu, set).is_empty() && menu.psd_set_converted(set.layer_id, &set.name)
 }
 
 /// Draws a pop-up menu made from a PSD without pages over the picture it is given in place of its background
@@ -378,13 +545,13 @@ pub(crate) fn draw_popup_buttons(
         return Ok(());
     }
     if let (Some(buttons), Some(document)) = (pages.pages.first(), Document::of(project, menu)) {
-        document.draw_whole(Part::Page(0), buttons, (width, height), rgb)?;
+        document.draw_whole(Part::Page(0), buttons, (menu, (width, height)), rgb)?;
     }
     Ok(())
 }
 
 /// Where the menu's page of its PSD background draws (M10.27), in the frame: the bounds of what the page's own
-/// layers cover, as [`draw_psd_page`] stretches them; `None` when it draws nothing.
+/// layers cover, as [`draw_psd_page`] draws them where the canvas lies (M6.1285); `None` when it draws nothing.
 pub(crate) fn psd_page_rect(
     project: &Project,
     menu: &Menu,
@@ -409,19 +576,23 @@ pub(crate) fn psd_page_rect(
         });
     }
     let (x1, y1, x2, y2) = bounds?;
-    // Stretched to the frame, rounded outwards.
-    let scale = |value: usize, from: usize, to: u16| -> u64 {
-        u64::try_from(value).unwrap_or(u64::MAX) * u64::from(to)
-            / u64::try_from(from.max(1)).unwrap_or(1)
+    // Where the canvas lies in the frame, rounded outwards.
+    let canvas = disccraft_project::document_rect(menu, (width, height));
+    let scale = |value: usize, from: usize, (at, to): (u16, u16)| -> u64 {
+        u64::from(at).saturating_add(
+            u64::try_from(value).unwrap_or(u64::MAX) * u64::from(to)
+                / u64::try_from(from.max(1)).unwrap_or(1),
+        )
     };
-    let left = scale(x1, w, width);
-    let top = scale(y1, h, height);
-    let right = scale(x2 + 1, w, width)
+    let (across, down) = ((canvas.x, canvas.w), (canvas.y, canvas.h));
+    let left = scale(x1, w, across);
+    let top = scale(y1, h, down);
+    let right = scale(x2 + 1, w, across)
         .saturating_add(1)
-        .min(u64::from(width));
-    let bottom = scale(y2 + 1, h, height)
+        .min(u64::from(canvas.x) + u64::from(canvas.w));
+    let bottom = scale(y2 + 1, h, down)
         .saturating_add(1)
-        .min(u64::from(height));
+        .min(u64::from(canvas.y) + u64::from(canvas.h));
     Some(Rect {
         x: u16::try_from(left).ok()?,
         y: u16::try_from(top).ok()?,
@@ -462,17 +633,181 @@ pub(crate) fn draw_motion_layers(
     ) {
         return Ok(());
     }
+    draw_layers_without_bottom(project, menu, width, height, rgb)
+}
+
+/// M6.1293: the still picture `picture` set in the place of the bottom layer of `menu`'s layered document, as Encore's
+/// Library ▸ Set Background puts it (docs/encore-behavior.md 9.62): white over the document's place in the frame of
+/// `frame` pixels, the picture over it at its own size and shape ([`disccraft_project::bottom_picture_place`]), cut to
+/// the place.
+fn draw_bottom_picture(
+    project: &Project,
+    menu: &Menu,
+    picture_asset: AssetId,
+    frame: (u16, u16),
+    rgb: &mut [u8],
+) -> Result<(), MenuError> {
+    let place = disccraft_project::document_rect(menu, frame);
+    let canvas = match menu.psd_fit {
+        Some(fit) => (fit.canvas[0], fit.canvas[1]),
+        // (Stretched over the frame, made before M6.1285: the document's own size.)
+        None => menu
+            .background
+            .document()
+            .and_then(|asset| project.assets.get(&asset))
+            .and_then(|found| disccraft_photo::picture_size(Path::new(&found.path)).ok())
+            .unwrap_or((u32::from(frame.0), u32::from(frame.1))),
+    };
+    let found = project
+        .assets
+        .get(&picture_asset)
+        .ok_or_else(|| MenuError::Invalid("background picture does not exist".to_string()))?;
+    let path = Path::new(&found.path);
+    let made = Made::Bottom {
+        opaque: found.ignore_alpha,
+        canvas,
+        wide: menu.widescreen,
+        frame,
+    };
+    let size = (usize::from(place.w), usize::from(place.h));
+    let drawn = picture(path, made, size, || {
+        let source = load_image(project, picture_asset, frame.0, frame.1)?;
+        let own = (
+            u32::try_from(source.width).unwrap_or(u32::MAX),
+            u32::try_from(source.height).unwrap_or(u32::MAX),
+        );
+        let pixel = disccraft_photo::pixel_aspect(path);
+        let [x, y, w, h] = disccraft_project::bottom_picture_place(menu, canvas, own, pixel, frame);
+        let mut data = new_frame(place.w, place.h)?;
+        fill_color(&mut data, [255, 255, 255]);
+        let at = [x - f64::from(place.x), y - f64::from(place.y), w, h];
+        lay_over_white(&source, at, size, &mut data)?;
+        Ok(SourceImage {
+            data,
+            width: size.0,
+            height: size.1,
+            channels: 3,
+        })
+    })?;
+    copy_rgb_into(&drawn, place, frame.0, rgb);
+    Ok(())
+}
+
+/// The most pixels across or down [`lay_over_white`] makes the part of a picture it lays: one enlarged beyond that
+/// (a few of its pixels over thousands of the frame's) is left out.
+const MOST_LAID: usize = 16_384;
+
+/// Lays the picture `src` over white (its opacity) onto `rgb`, an RGB24 picture of `size`, scaled to lie over `at` (x,
+/// y, width, height in `rgb`'s pixels, beyond it where the picture is larger): only the part of it that falls in
+/// `rgb`, made that size by [`scale_bilinear`]'s filter.
+fn lay_over_white(
+    src: &SourceImage,
+    [x, y, w, h]: [f64; 4],
+    (width, height): (usize, usize),
+    rgb: &mut [u8],
+) -> Result<(), MenuError> {
+    if src.width == 0 || src.height == 0 || !(src.channels == 3 || src.channels == 4) {
+        return Ok(());
+    }
+    let (kx, ky) = (w / src.width as f64, h / src.height as f64);
+    if !(kx.is_finite() && ky.is_finite() && kx > 0.0 && ky > 0.0 && x.is_finite() && y.is_finite())
+    {
+        return Ok(());
+    }
+    // The source's pixels that fall in `rgb`, those it cuts at its edges too.
+    let span = |at: f64, scale: f64, length: usize, whole: usize| -> Option<(usize, usize)> {
+        let from = ((0.0 - at) / scale).floor().max(0.0);
+        let to = ((length as f64 - at) / scale).ceil().min(whole as f64);
+        (to > from).then_some((from as usize, to as usize))
+    };
+    let (Some((x0, x1)), Some((y0, y1))) = (
+        span(x, kx, width, src.width),
+        span(y, ky, height, src.height),
+    ) else {
+        return Ok(());
+    };
+    let (part_w, part_h) = (x1 - x0, y1 - y0);
+    let scaled_w = ((part_w as f64 * kx).round() as usize).max(1);
+    let scaled_h = ((part_h as f64 * ky).round() as usize).max(1);
+    if scaled_w > MOST_LAID || scaled_h > MOST_LAID {
+        return Ok(());
+    }
+    // The part over white.
+    let mut part = Vec::new();
+    part.try_reserve_exact(part_w.saturating_mul(part_h).saturating_mul(3))
+        .map_err(|_| MenuError::Invalid("picture too large".to_string()))?;
+    for row in y0..y1 {
+        let start = (row * src.width + x0) * src.channels;
+        let line = src
+            .data
+            .get(start..start + part_w * src.channels)
+            .unwrap_or_default();
+        for pixel in line.chunks_exact(src.channels) {
+            let alpha = pixel.get(3).map_or(1.0, |a| f32::from(*a) / 255.0);
+            for channel in pixel.iter().take(3) {
+                part.push(to_u8(f32::from(*channel) * alpha + 255.0 * (1.0 - alpha)));
+            }
+        }
+    }
+    if part.len() != part_w * part_h * 3 {
+        return Ok(());
+    }
+    let part = SourceImage {
+        data: part,
+        width: part_w,
+        height: part_h,
+        channels: 3,
+    };
+    let (Ok(dst_w), Ok(dst_h)) = (u16::try_from(scaled_w), u16::try_from(scaled_h)) else {
+        return Ok(());
+    };
+    let mut scaled = new_frame(dst_w, dst_h)?;
+    scale_bilinear(&part, dst_w, dst_h, &mut scaled);
+    let left = (x + x0 as f64 * kx).round() as i64;
+    let top = (y + y0 as f64 * ky).round() as i64;
+    for (row, line) in scaled.chunks_exact(scaled_w * 3).enumerate() {
+        let Ok(to_y) = usize::try_from(top + row as i64) else {
+            continue;
+        };
+        if to_y >= height {
+            break;
+        }
+        for (column, pixel) in line.as_chunks::<3>().0.iter().enumerate() {
+            let Ok(to_x) = usize::try_from(left + column as i64) else {
+                continue;
+            };
+            if to_x >= width {
+                break;
+            }
+            let at = (to_y * width + to_x) * 3;
+            if let Some(to) = rgb.get_mut(at..at + 3) {
+                to.copy_from_slice(pixel);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Draws the layers of the menu's PSD without its bottom layer, which a motion video (M6.402) or black (M6.1278)
+/// takes the place of: by page, the layers the pages share (the page's own are [`draw_psd_page`]'s).
+fn draw_layers_without_bottom(
+    project: &Project,
+    menu: &Menu,
+    width: u16,
+    height: u16,
+    rgb: &mut [u8],
+) -> Result<(), MenuError> {
     let (Some(pages), Some(document)) =
         (document_pages(project, menu)?, Document::of(project, menu))
     else {
         return Ok(());
     };
-    document.draw_whole(Part::Shared, &pages.shared, (width, height), rgb)?;
+    document.draw_whole(Part::Shared, &pages.shared, (menu, (width, height)), rgb)?;
     // Shown whole: its buttons too (one by one in draw_psd_page, M6.517, but for a PSD with pages that names none).
     if button_page(menu, &pages).is_none()
         && let Some(first) = pages.pages.first()
     {
-        document.draw_whole(Part::Page(0), first, (width, height), rgb)?;
+        document.draw_whole(Part::Page(0), first, (menu, (width, height)), rgb)?;
     }
     Ok(())
 }
@@ -489,22 +824,56 @@ fn psd_pages(
     document_pages(project, menu)
 }
 
-/// The pictures by page of the menu's layered document (a PSD background, or the layers over a motion video without
-/// their bottom layer, M6.402); kept for the last few files (a menu is drawn again and again as it is edited, and a
-/// motion menu frame by frame).
+/// The eyes `menu` sets on the layers of its PSD (M6.1261, [`Menu::psd_layer_eyes`]), by layer id.
+pub(crate) fn layer_eyes(menu: &Menu) -> Vec<disccraft_photo::LayerEye> {
+    let mut eyes: Vec<disccraft_photo::LayerEye> = menu
+        .psd_layer_eyes
+        .iter()
+        .map(|eye| disccraft_photo::LayerEye {
+            id: eye.layer,
+            hidden: eye.hidden,
+        })
+        .collect();
+    eyes.sort_by_key(|eye| eye.id);
+    eyes.dedup_by_key(|eye| eye.id);
+    eyes
+}
+
+/// What tells the pictures of a PSD drawn with `eyes` ([`layer_eyes`]) from those of the PSD as it is (0) and with
+/// other eyes, for the pictures kept ([`crate::made_pictures`]).
+fn eyes_look(eyes: &[disccraft_photo::LayerEye]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if eyes.is_empty() {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    eyes.hash(&mut hasher);
+    hasher.finish().max(1)
+}
+
+/// The pictures by page of the menu's layered document (a PSD background, or the layers over a motion video or black
+/// without their bottom layer, M6.402 and M6.1278), its layers shown or hidden as the menu's eyes say (M6.1261); kept
+/// for the last few files and eyes (a menu is drawn again and again as it is edited, and a motion menu frame by
+/// frame).
 pub(crate) fn document_pages(
     project: &Project,
     menu: &Menu,
 ) -> Result<Option<Arc<disccraft_photo::PsdPages>>, MenuError> {
     type Kept = Vec<(
-        (std::path::PathBuf, u64, Option<std::time::SystemTime>, bool),
+        (
+            std::path::PathBuf,
+            u64,
+            Option<std::time::SystemTime>,
+            bool,
+            Vec<disccraft_photo::LayerEye>,
+        ),
         Arc<disccraft_photo::PsdPages>,
     )>;
     static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
     let Some(asset) = menu.background.document() else {
         return Ok(None);
     };
-    let over_video = matches!(menu.background, MenuBackground::Video { .. });
+    let over_video = menu.background.without_bottom_layer();
     let Some(asset) = project.assets.get(&asset) else {
         return Ok(None);
     };
@@ -518,20 +887,18 @@ pub(crate) fn document_pages(
         metadata.as_ref().map_or(0, std::fs::Metadata::len),
         metadata.and_then(|metadata| metadata.modified().ok()),
         over_video,
+        layer_eyes(menu),
     );
     if let Ok(kept) = KEPT.lock()
         && let Some((_, pages)) = kept.iter().find(|(known, _)| *known == key)
     {
         return Ok(Some(Arc::clone(pages)));
     }
-    let loaded = if over_video {
-        disccraft_photo::load_menu_pages_over_video(path)
-    } else {
-        disccraft_photo::load_menu_pages(path)
-    };
+    let loaded = disccraft_photo::load_menu_pages_seen(path, over_video, &key.4);
     let pages = Arc::new(loaded.map_err(|error| MenuError::Invalid(error.to_string()))?);
     if let Ok(mut kept) = KEPT.lock() {
-        kept.retain(|(known, _)| known.0 != key.0 || known.3 != key.3);
+        // (A menu and its copy with eyes of its own are drawn in turn: each keeps its own.)
+        kept.retain(|(known, _)| known.0 != key.0 || known.3 != key.3 || known.4 != key.4);
         kept.push((key, Arc::clone(&pages)));
         if kept.len() > 4 {
             let _ = kept.remove(0);

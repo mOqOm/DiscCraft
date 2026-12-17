@@ -858,6 +858,18 @@ fn motion_cache_key(
     {
         "side bars".hash(&mut hasher);
     }
+    // M6.1279: a background video lies in the middle 704 of the frame's 720 pixels on an SD disc (702 on PAL, M6.1282).
+    if hd.is_none()
+        && let MenuBackground::Video { asset, .. } = &menu.background
+        && let Some(asset) = context.project.assets.get(asset)
+        && disccraft_transcode::moved_by_the_active_width(
+            &asset.media_file(),
+            transcode_standard(context.standard),
+            context.project.menus_wide(),
+        )
+    {
+        crate::prepare::active_width_tag(context.project.settings.standard).hash(&mut hasher);
+    }
     // M6.1096: a background of HDR or wide colours was drawn as an ordinary film's.
     if let MenuBackground::Video { asset, .. } = &menu.background
         && let Some(asset) = context.project.assets.get(asset)
@@ -955,6 +967,10 @@ fn hash_button_videos(
         };
         if project.assets.get(&source.asset).is_some_and(bright) {
             (thumbnail.button, "bright film").hash(hasher);
+        }
+        // M6.1282: on a DVD it is the title's whole frame, the bars beside the picture too.
+        if !source.still && crate::thumbnails::dvd_title(project, source).is_some() {
+            (thumbnail.button, "the title's frame").hash(hasher);
         }
         // M6.863: a button's video was the timeline's first whatever clip plays at the chapter, from its file's head.
         let before = source.on_timeline.and_then(|(timeline, time)| {

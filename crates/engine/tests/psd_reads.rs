@@ -47,6 +47,8 @@ fn write_menu(path: &Path, colour: [u8; 4]) {
         ],
     )
     .unwrap();
+    // M6.1296: the frame's own pixels, as DiscCraft states them in the PSDs it writes for a menu.
+    disccraft_photo::state_pixel_aspect(path, (10, 11)).unwrap();
 }
 
 /// Importing a menu reads its PSD once, Create Subpicture reads it no more while the file is unchanged, and once

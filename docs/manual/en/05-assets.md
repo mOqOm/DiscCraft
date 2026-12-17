@@ -341,12 +341,14 @@ in slideshows and in menus.
 > - CMYK pictures for print are converted by their profile; without one, they are taken as print on coated paper.
 > - Photos taken with the camera held upright are shown upright (the Exif orientation of a JPEG or a PNG, the rotation of
 >   a HEIC).
-> - Panoramas and large scans can be used as they are: JPEG, PNG and TIFF files of up to 65,535 pixels each way and 640
->   megapixels, other pictures of up to 200 megapixels, and Photoshop and PhotoCraft documents of up to 8,192 pixels each
+> - Panoramas and large scans can be used as they are: JPEG, PNG, TIFF and GIF files of up to 65,535 pixels each way and
+>   640 megapixels, WebP of up to 80 megapixels (a larger one is refused before it is read, with its size in the
+>   message), other pictures of up to 200 megapixels, and Photoshop and PhotoCraft documents of up to 8,192 pixels each
 >   way. A photo of 24 megapixels or more is made smaller while it is read, if that leaves more pixels than the disc shows.
 > - HEIC files (`.heic`, `.heif`, `.hif`) are read as smartphones write them. The 4:2:2 `.hif` files of some cameras and
 >   files that hold a burst of pictures cannot be read: export them as JPEG and import those.
-> - The first picture of a GIF is used as an image.
+> - The first picture of a GIF is used as an image. A damaged GIF whose data is short of its size shows the rows its data
+>   holds, the rest transparent.
 
 ### Other Files
 
@@ -541,6 +543,9 @@ DVD audio is **Dolby Digital** (stereo at 192 kbit/s, 5.1 at 448 kbit/s) or **PC
 > - Converted MPEG-2 video (DVD and 1080i HD Blu-ray) is encoded with I B B P … GOPs, of up to 18 pictures on a DVD (15
 >   for PAL, 12 for film) and a little under a second on an HD Blu-ray. A new GOP (an I picture) starts where the scene
 >   changes (the new scene's pictures are not made from the scene before).
+> - Standard-definition video that is converted (DVDs and SD Blu-rays, in MPEG-2 and in H.264) is made in the colors
+>   of standard-definition video, as Encore makes it (BT.601: SMPTE 170M for NTSC, BT.601's 625-line colors for PAL),
+>   and the video says so. HD video is BT.709.
 > - Blu-ray presets (from Encore for the project format): **High Quality** (25 Mbit/s, max 30), **Long Form** (9 Mbit/s;
 >   progressive formats use 8, max 11), **Maximum Quality** (35 Mbit/s; max is 35 for H.264 and 40 for MPEG-2). Followed
 >   by **Automatic: <Format>**. MPEG-2 Long Form uses slightly less motion search effort (quality 3).
@@ -573,9 +578,11 @@ horizontally.
 > - MPEG-2 for DVD with longer GOPs than DVD-Video allows (more than 18 frames in NTSC, 15 in PAL, counted as they are
 >   shown) is transcoded too; many editing programs and converters write GOPs of half a second to a second. Where only a
 >   few are too long, up to a quarter of what plays, just those are transcoded and the rest goes onto the disc as it is
->   (video 720 pixels wide): trims and chapters snap to its GOPs, but inside the long ones they stay on any frame. Only
->   the part that plays counts: with the long ones trimmed off, the file goes onto the disc directly (such a trim snaps
->   to a GOP).
+>   (video 720 pixels wide). Of such a long GOP, the first pictures, as many as a DVD's GOP holds (from its I picture to a
+>   P picture in it, and only up to a chapter inside them), go on as they are in the file too, and only the rest is
+>   transcoded (of long GOPs one after another, the first one's). Trims and chapters snap to its GOPs, but inside the
+>   long ones they stay on any frame. Only the part that plays counts: with the long ones trimmed off, the file goes onto
+>   the disc directly (such a trim snaps to a GOP).
 >   To keep all of a file as it is, make it with shorter GOPs: 15 frames or fewer fit both. The reason
 >   appears when hovering over the asset's **DVD Transcode Status** in the Properties panel, with the length and place of
 >   the longest GOP, and in the project check.
@@ -585,8 +592,9 @@ horizontally.
 >   Chapters and jumps go to the start of a GOP, so ten seconds may pass between the places a player can go to. Select a
 >   preset to transcode the file.
 > - For still images, **Ignore alpha channel** is also available (draws colors as-is without using transparency; useful
->   for broken alpha channels). If nothing is selected, still images at DVD frame sizes (720×480, 720×486, 720×576) use
->   SD pixels; other sizes use Square Pixels.
+>   for broken alpha channels). If nothing is selected, a still image's pixels have the shape its file states (a PNG's
+>   pixel dimensions, a Photoshop document's pixel aspect ratio); a file that states none uses Square Pixels, also at
+>   DVD frame sizes (720×480, 720×576), as Encore does.
 
 ### Metadata
 

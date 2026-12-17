@@ -1,9 +1,11 @@
 //! What DiscCraft's tests that compare with ffmpeg share (AGENTS.md rule 9, M9.67): where ffmpeg and ffprobe are, and
-//! where the fixtures they make are kept; and a folder of the temporary folder that goes when the test ends
+//! where the fixtures they make are kept, made whole before any test reads them ([`make_fixture`], M6.1281); and a
+//! folder of the temporary folder that goes when the test ends
 //! ([`TempDir`], M6.629); and a Blu-ray clip's transport stream written by hand ([`m2ts`], M6.736); and
 //! the captions of a television recording ([`broadcast`], M6.1126); and the
 //! files of a small `VIDEO_TS` folder ([`dvd_files`], M6.900); and what a reader costs of the processor ([`Effort`],
-//! M6.1101). A dev-dependency only; nothing in the product uses it.
+//! M6.1101); and pictures written by hand, a PNG of stored rows and a BMP ([`pictures`], M6.1284). A dev-dependency
+//! only; nothing in the product uses it.
 //!
 //! A tool is looked for as the tests always have, `DISCCRAFT_FFMPEG` / `DISCCRAFT_FFPROBE` first; without one, through
 //! craft-libs' oracle-test search ([`craft_media_testkit::tool`]: `CRAFT_MEDIA_FFMPEG` / `CRAFT_MEDIA_FFPROBE`, the
@@ -144,6 +146,72 @@ pub fn into_place(part: &Path, path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// M6.1281: makes the fixture `path` with `make` when it is not there yet. `make` writes the file to the name it is
+/// given, beside `path` ([`temp_path`]), and tells whether it made it; that file then becomes `path` ([`into_place`]).
+/// So no test, of this program or of another one, reads a fixture that is still being written (a test of the build
+/// once read an MP4 that ffmpeg had not finished: "no moov box found"). When another test has made `path` meanwhile,
+/// that one stands. What `make` wrote goes when it fails or panics. The folder of `path` is made when it is missing.
+///
+/// # Errors
+///
+/// When the folder cannot be made, when `make` fails or writes no file, and when its file cannot be moved into place.
+pub fn make_fixture(path: &Path, make: impl FnOnce(&Path) -> bool) -> std::io::Result<()> {
+    if path.is_file() {
+        return Ok(());
+    }
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let part = Part(temp_path(path));
+    if !make(&part.0) || !part.0.is_file() {
+        return Err(std::io::Error::other(format!(
+            "the fixture {} could not be made",
+            path.display()
+        )));
+    }
+    if path.is_file() {
+        return Ok(());
+    }
+    into_place(&part.0, path)
+}
+
+/// M6.1281: writes `contents` to the fixture `path` as [`make_fixture`] makes one: beside it, then moved into place, so
+/// a test that reads it meanwhile reads all of the old or all of the new. When it holds `contents` already, it is left
+/// as it is (another test may be reading it). For the small files a test writes each time (subtitles, a tone), and the
+/// copies of a fixture that are assets of their own.
+///
+/// # Errors
+///
+/// When the folder or the file beside `path` cannot be written, or that file cannot be moved into place and `path`
+/// does not hold `contents` either.
+pub fn write_fixture(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let contents = contents.as_ref();
+    let holds = || std::fs::read(path).is_ok_and(|held| held == contents);
+    if holds() {
+        return Ok(());
+    }
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let part = Part(temp_path(path));
+    std::fs::write(&part.0, contents)?;
+    match std::fs::rename(&part.0, path) {
+        // Windows moves no file over one that is open: another test has written the same and is reading it.
+        Err(_) if holds() => Ok(()),
+        moved => moved,
+    }
+}
+
+/// A file being made beside a fixture: removed when the value goes and the file is still there (after a failure or a
+/// panic; once moved into place, there is nothing left to remove).
+struct Part(PathBuf);
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 mod dvd;
 mod effort;
 #[cfg(windows)]
@@ -155,6 +223,7 @@ pub mod broadcast;
 pub use links::{link_file, link_folder};
 pub mod hostile;
 pub mod m2ts;
+pub mod pictures;
 
 /// A new, empty folder of the temporary folder for a test (`disccraft-<name>-<process>-<n>`), removed with what is in
 /// it when the value is dropped: at the end of the test, and when it fails as well (M6.629: the tests used to leave
@@ -357,6 +426,144 @@ mod tests {
         std::fs::write(&part, b"two").unwrap();
         assert!(into_place(&part, &dir.path().join("none/b")).is_err());
         assert!(part.exists());
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// M6.1281: several threads ask for the same fixture at once and make it side by side, slowly, in pieces, as
+    /// ffmpeg writes a file; every one of them, and every reader meanwhile, sees all of it, and no part is left.
+    /// Written straight to its name (as the build's `transcoded_clips.mp4` was), a thread that found the name there
+    /// read a part of it.
+    #[test]
+    fn a_fixture_asked_for_by_several_threads_at_once_is_whole_for_each() {
+        use std::io::Write as _;
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        const MAKERS: usize = 6;
+        let dir = TempDir::new("make-fixture").unwrap();
+        let path = dir.join("made.mp4");
+        let whole: Vec<u8> = (0..1_000_000_u32)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let made = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+        let start = Barrier::new(MAKERS + 2);
+        std::thread::scope(|scope| {
+            let makers: Vec<_> = (0..MAKERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let _ = start.wait();
+                        make_fixture(&path, |part| {
+                            assert_eq!(part.extension(), path.extension());
+                            let _ = made.fetch_add(1, Ordering::Relaxed);
+                            let mut file = std::fs::File::create(part).unwrap();
+                            for piece in whole.chunks(50_000) {
+                                file.write_all(piece).unwrap();
+                                file.flush().unwrap();
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            true
+                        })
+                        .unwrap();
+                        let read = std::fs::read(&path).unwrap();
+                        assert!(read == whole, "{} bytes of {}", read.len(), whole.len());
+                    })
+                })
+                .collect();
+            for _ in 0..2 {
+                let _ = scope.spawn(|| {
+                    let _ = start.wait();
+                    while !done.load(Ordering::Relaxed) {
+                        if let Ok(read) = std::fs::read(&path) {
+                            assert!(read == whole, "{} bytes of {}", read.len(), whole.len());
+                        }
+                    }
+                });
+            }
+            // The readers stop before a maker's failure is told, so the test cannot hang on them.
+            let ended: Vec<_> = makers.into_iter().map(|maker| maker.join()).collect();
+            done.store(true, Ordering::Relaxed);
+            for maker in ended {
+                maker.unwrap();
+            }
+        });
+        assert!(made.load(Ordering::Relaxed) >= 1);
+        assert_eq!(names(&dir), ["made.mp4"]);
+        // Once there, it is not made again.
+        make_fixture(&path, |_| panic!("made again")).unwrap();
+    }
+
+    /// M6.1281: what a failed or panicking make wrote goes, and nothing takes the fixture's name; one made meanwhile
+    /// by another test stands; the folder is made.
+    #[test]
+    fn a_fixture_that_fails_leaves_nothing_and_one_made_meanwhile_stands() {
+        let dir = TempDir::new("make-fixture-fails").unwrap();
+        let path = dir.join("more").join("a.m2v");
+        let failed = make_fixture(&path, |part| {
+            std::fs::write(part, b"half").unwrap();
+            false
+        });
+        assert!(failed.is_err());
+        assert!(make_fixture(&path, |_| true).is_err(), "no file written");
+        let panicked = std::panic::catch_unwind(|| {
+            make_fixture(&path, |part| {
+                std::fs::write(part, b"half").unwrap();
+                panic!("ffmpeg could not make it");
+            })
+        });
+        assert!(panicked.is_err());
+        assert!(names(&dir.join("more")).is_empty());
+        make_fixture(&path, |part| {
+            std::fs::write(&path, b"theirs").unwrap();
+            std::fs::write(part, b"ours").unwrap();
+            true
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(names(&dir.join("more")), ["a.m2v"]);
+    }
+
+    /// M6.1281: a written fixture is replaced whole when it changes and left as it is when it does not, also while
+    /// another test holds it open (as ffmpeg does, letting no one rename it); several threads write it at once and
+    /// read all of it.
+    #[test]
+    fn a_written_fixture_is_whole_and_left_alone_when_the_same() {
+        let dir = TempDir::new("write-fixture").unwrap();
+        let path = dir.join("sub").join("a.srt");
+        write_fixture(&path, "one").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        write_fixture(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        #[cfg(windows)]
+        {
+            let held =
+                held::hold(&path, held::share::READ, std::time::Duration::from_secs(60)).unwrap();
+            write_fixture(&path, b"two").unwrap();
+            assert!(write_fixture(&path, b"three").is_err());
+            held.release();
+        }
+        let whole: Vec<u8> = (0..500_000_u32)
+            .map(|i| u8::try_from(i % 241).unwrap())
+            .collect();
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                let _ = scope.spawn(|| {
+                    write_fixture(&path, &whole).unwrap();
+                    let read = std::fs::read(&path).unwrap();
+                    assert!(read == whole, "{} bytes of {}", read.len(), whole.len());
+                });
+            }
+        });
+        assert_eq!(names(&dir.join("sub")), ["a.srt"]);
     }
 
     #[test]

@@ -358,7 +358,8 @@ pub(crate) fn write_files(dir: &Path, psd: bool) -> Vec<PathBuf> {
 /// A layered PSD made as menus are in Photoshop (M6.614): a background, a hidden layer, two button sets (one with a
 /// subpicture layer), a plain group and a page's `(#)` group with its own buttons: imported as a menu with two pages.
 /// Written once (its pages are then drawn from the menus' cache, kept by the file's time, in every run). M9.164: made
-/// once in the process, then copied: PhotoCraft's writer takes seconds on the gate's busy machine.
+/// once in the process, then copied: PhotoCraft's writer takes seconds on the gate's busy machine. It states NTSC's
+/// pixels (resource 1064), so it fills the frame.
 pub(crate) fn write_menu_psd(dir: &Path) -> PathBuf {
     static MADE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let path = dir.join("menu.psd");
@@ -445,6 +446,9 @@ fn make_menu_psd(path: &Path) {
         ],
     )
     .unwrap();
+    // As Photoshop's NTSC DV preset and DiscCraft's own PSDs state it (M6.1296): without it the frame-sized PSD is
+    // one of square pixels, letterboxed as Encore does.
+    disccraft_photo::state_pixel_aspect(path, (10, 11)).unwrap();
 }
 
 /// The first number in a command's answer under `key` (else any number in it).
@@ -2542,7 +2546,8 @@ fn the_sweeps_project_opens_the_preview() {
 
 /// M6.614: with the PSD's menu selected, the Layers panel lists the PSD's layer tree (its groups, the hidden layer, the
 /// button sets, the page's `(#)` group) and a click on the page's group shows that page; with the main menu, its page's
-/// `(#)` row: the sweep reaches both.
+/// `(#)` row: the sweep reaches both. M6.1254: a button deleted, its set is no longer listed and the next set still
+/// selects its own button. M6.1259: a button converted to an object, its set is a plain group.
 #[test]
 fn the_sweeps_menus_list_their_layers_and_pages() {
     install_panic_note();
@@ -2582,6 +2587,79 @@ fn the_sweeps_menus_list_their_layers_and_pages() {
     let pages = world.app.session.project.menu_pages(world.ids.psd_menu);
     assert_eq!(pages.len(), 2);
     assert_eq!(world.app.selection, Selection::Menu(pages[1]));
+    // M6.1254: a deleted button's set leaves the panel, as in Encore's, and the set after it is still its own
+    // button's (the n-th set was taken for the n-th button).
+    let top = world.ids.psd_menu;
+    let names = |world: &World| -> Vec<String> {
+        let menu = world.app.session.project.menu(top).unwrap();
+        let named = |index: &usize| menu.buttons.get(*index).map(|button| button.name.clone());
+        world
+            .app
+            .selected_buttons
+            .iter()
+            .filter_map(named)
+            .collect()
+    };
+    let play = world
+        .app
+        .session
+        .project
+        .menu(top)
+        .and_then(|menu| menu.buttons.iter().position(|button| button.name == "Play"))
+        .unwrap();
+    world
+        .app
+        .run_command_for(
+            "menu.removeButtons",
+            json!({ "menu": top, "buttons": [play] }),
+        )
+        .unwrap();
+    world.app.select(Selection::Menu(top));
+    let seen = texts(&mut world, Vec::new());
+    let listed: Vec<&String> = seen.iter().map(|(text, _)| text).collect();
+    assert!(!listed.iter().any(|text| *text == "(+) Play"), "{listed:?}");
+    let next = seen
+        .iter()
+        .find(|(text, _)| text == "(+) Next")
+        .map(|(_, rect)| rect.center())
+        .unwrap();
+    let _ = texts(&mut world, click(next, egui::PointerButton::Primary));
+    assert_eq!(world.app.selection, Selection::Menu(top));
+    assert_eq!(names(&world), ["Next"]);
+    // M6.1259: a button converted to an object leaves its set a plain group, as in Encore's panel: no `(+)`, and a
+    // click on it selects no button; the set after it is still its own button's.
+    world.app.session.undo().unwrap();
+    world
+        .app
+        .run_command_for(
+            "menu.convertToObject",
+            json!({ "menu": top, "button": play }),
+        )
+        .unwrap();
+    world.app.select(Selection::Menu(top));
+    let seen = texts(&mut world, Vec::new());
+    let listed: Vec<&String> = seen.iter().map(|(text, _)| text).collect();
+    assert!(!listed.iter().any(|text| *text == "(+) Play"), "{listed:?}");
+    // The panel's row named Play: where the row of Next's set starts its name (other panels may say "Play" too).
+    let next = seen
+        .iter()
+        .find(|(text, _)| text == "(+) Next")
+        .map(|(_, rect)| *rect)
+        .unwrap();
+    let row_start = next.left();
+    let object = seen
+        .iter()
+        .find(|(text, rect)| text == "Play" && (rect.left() - row_start).abs() < 1.0)
+        .map(|(_, rect)| rect.center())
+        .unwrap_or_else(|| panic!("no row named Play: {listed:?}"));
+    let _ = texts(&mut world, click(object, egui::PointerButton::Primary));
+    assert_eq!(world.app.selection, Selection::Menu(top));
+    assert!(names(&world).is_empty(), "{:?}", names(&world));
+    let _ = texts(
+        &mut world,
+        click(next.center(), egui::PointerButton::Primary),
+    );
+    assert_eq!(names(&world), ["Next"]);
     let mut world = World::new(&dir, Depth::from_env(), Pick::Menu);
     world.select(Pick::Menu);
     world.app.show_panel(crate::workspace::Panel::Layers);
@@ -2592,6 +2670,196 @@ fn the_sweeps_menus_list_their_layers_and_pages() {
         seen.iter().map(|(text, _)| text).collect::<Vec<_>>()
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M6.1261 (docs/encore-behavior.md 9.45): the eye of a PSD layer that is no button set flips it on that menu, as
+/// Encore's does: the menu is drawn without it (or with a hidden one), the row's eye follows, and Undo brings it back.
+/// The eye of a page's `(#)` group stays the PSD's. Before, a click on such an eye only chose the menu.
+#[test]
+fn the_eye_of_a_psd_layer_shows_or_hides_it_on_the_menu() {
+    install_panic_note();
+    let _sandbox = Sandbox::open();
+    let dir = disccraft_test_support::TempDir::new("sweep-psd-eyes").unwrap();
+    let none = egui::Modifiers::NONE;
+    let texts = |world: &mut World, events: Vec<egui::Event>| -> Vec<(String, egui::Rect)> {
+        let shown = world.pass(events, none, None, true);
+        assert!(shown.is_ok(), "{:?}", shown.err());
+        let shown = world.pass(Vec::new(), none, None, true);
+        shown.map(|seen| seen.texts).unwrap_or_default()
+    };
+    let mut world = World::new(&dir, Depth::from_env(), Pick::PsdMenu);
+    world.select(Pick::PsdMenu);
+    world.app.show_panel(crate::workspace::Panel::Layers);
+    let menu = world.ids.psd_menu;
+    let path = {
+        let project = &world.app.session.project;
+        let asset = project
+            .menu(menu)
+            .and_then(|menu| menu.background.document())
+            .unwrap();
+        PathBuf::from(&project.assets[&asset].path)
+    };
+    let tree = disccraft_menu::psd_layer_tree(&path).unwrap();
+    let id_of = |name: &str| tree.iter().find(|node| node.name == name).unwrap().id;
+    let (decor, hidden) = (id_of("Decor").unwrap(), id_of("Hidden").unwrap());
+    // The menu's pixel at (x, y): red, green, blue.
+    let pixel = |world: &World, x: usize, y: usize| {
+        let project = &world.app.session.project;
+        let drawn = disccraft_menu::render_menu(project, project.menu(menu).unwrap()).unwrap();
+        let at = (y * usize::from(drawn.width) + x) * 3;
+        [drawn.rgb[at], drawn.rgb[at + 1], drawn.rgb[at + 2]]
+    };
+    let star = |world: &World| pixel(world, 65, 65)[0] > 200;
+    let green = |world: &World| pixel(world, 650, 50)[1] > 150;
+    assert!(star(&world) && !green(&world), "as the PSD has them");
+    let eye = |seen: &[(String, egui::Rect)], name: &str| {
+        let rect = seen
+            .iter()
+            .find(|(text, _)| text == name)
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("{name} not listed: {seen:?}"));
+        crate::layers_panel::psd_eye_at(egui::pos2(rect.min.x, rect.center().y), 0)
+    };
+    let eyes = |world: &World| {
+        world
+            .app
+            .session
+            .project
+            .menu(menu)
+            .unwrap()
+            .psd_layer_eyes
+            .clone()
+    };
+
+    // Decor's eye hides it (the star leaves the menu); Hidden's shows it.
+    let seen = texts(&mut world, Vec::new());
+    let _ = texts(
+        &mut world,
+        click(eye(&seen, "Decor"), egui::PointerButton::Primary),
+    );
+    let menu_now = world.app.session.project.menu(menu).unwrap();
+    assert_eq!(
+        menu_now.psd_layer_hidden(decor),
+        Some(true),
+        "{:?}",
+        eyes(&world)
+    );
+    assert!(!star(&world), "Decor hidden");
+    let seen = texts(&mut world, Vec::new());
+    let _ = texts(
+        &mut world,
+        click(eye(&seen, "Hidden"), egui::PointerButton::Primary),
+    );
+    assert_eq!(
+        world
+            .app
+            .session
+            .project
+            .menu(menu)
+            .unwrap()
+            .psd_layer_hidden(hidden),
+        Some(false)
+    );
+    assert!(green(&world), "Hidden shown");
+    // Its eye again hides it as the PSD has it: nothing set for it.
+    let seen = texts(&mut world, Vec::new());
+    let _ = texts(
+        &mut world,
+        click(eye(&seen, "Hidden"), egui::PointerButton::Primary),
+    );
+    assert_eq!(
+        world
+            .app
+            .session
+            .project
+            .menu(menu)
+            .unwrap()
+            .psd_layer_hidden(hidden),
+        None
+    );
+    assert!(!green(&world));
+
+    // The page's group's eye is the PSD's: nothing changes.
+    let before = eyes(&world);
+    let seen = texts(&mut world, Vec::new());
+    let _ = texts(
+        &mut world,
+        click(eye(&seen, "(#) Episodes"), egui::PointerButton::Primary),
+    );
+    assert_eq!(eyes(&world), before);
+
+    // Undo shows Hidden again, then Decor.
+    world.app.session.undo().unwrap();
+    assert!(green(&world));
+    world.app.session.undo().unwrap();
+    world.app.session.undo().unwrap();
+    assert!(eyes(&world).is_empty(), "{:?}", eyes(&world));
+    assert!(star(&world) && !green(&world));
+}
+
+/// M6.1277 (docs/encore-behavior.md 9.45): the eye of a PSD button set changes nothing, as Encore's (drawn darker):
+/// the button is not hidden, nor chosen. A button its set's eye hid before (M10.47) stays hidden in the project, and the
+/// eye shows it again, undoably.
+#[test]
+fn a_button_sets_eye_changes_nothing_but_shows_a_button_hidden_before() {
+    install_panic_note();
+    let _sandbox = Sandbox::open();
+    let dir = disccraft_test_support::TempDir::new("sweep-psd-set-eye").unwrap();
+    let none = egui::Modifiers::NONE;
+    let texts = |world: &mut World, events: Vec<egui::Event>| -> Vec<(String, egui::Rect)> {
+        let shown = world.pass(events, none, None, true);
+        assert!(shown.is_ok(), "{:?}", shown.err());
+        let shown = world.pass(Vec::new(), none, None, true);
+        shown.map(|seen| seen.texts).unwrap_or_default()
+    };
+    let mut world = World::new(&dir, Depth::from_env(), Pick::PsdMenu);
+    world.select(Pick::PsdMenu);
+    world.app.show_panel(crate::workspace::Panel::Layers);
+    let menu = world.ids.psd_menu;
+    let play = world
+        .app
+        .session
+        .project
+        .menu(menu)
+        .and_then(|found| {
+            found
+                .buttons
+                .iter()
+                .position(|button| button.name == "Play")
+        })
+        .unwrap();
+    let hidden = |world: &World| world.app.session.project.menu(menu).unwrap().buttons[play].hidden;
+    // Play's picture on the menu (white).
+    let drawn = |world: &World| {
+        let project = &world.app.session.project;
+        let menu = disccraft_menu::render_menu(project, project.menu(menu).unwrap()).unwrap();
+        let at = (330 * usize::from(menu.width) + 100) * 3;
+        menu.rgb[at..at + 3].iter().all(|value| *value > 200)
+    };
+    let eye = |seen: &[(String, egui::Rect)]| {
+        let rect = seen
+            .iter()
+            .find(|(text, _)| text == "(+) Play")
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("(+) Play not listed: {seen:?}"));
+        crate::layers_panel::psd_eye_at(egui::pos2(rect.min.x, rect.center().y), 0)
+    };
+    assert!(drawn(&world) && !hidden(&world));
+    let chosen = world.app.selected_buttons.clone();
+    let seen = texts(&mut world, Vec::new());
+    let _ = texts(&mut world, click(eye(&seen), egui::PointerButton::Primary));
+    assert!(!hidden(&world), "the set's eye hid its button");
+    assert!(drawn(&world));
+    assert_eq!(world.app.selected_buttons, chosen, "the set's eye chose");
+
+    // A project saved before M6.1277 with Play hidden by its set's eye: the eye shows it again.
+    world.app.session.project.menu_mut(menu).unwrap().buttons[play].hidden = true;
+    assert!(!drawn(&world));
+    let seen = texts(&mut world, Vec::new());
+    let _ = texts(&mut world, click(eye(&seen), egui::PointerButton::Primary));
+    assert!(!hidden(&world) && drawn(&world), "not shown again");
+    world.app.session.undo().unwrap();
+    assert!(hidden(&world));
 }
 
 /// M6.623: the project preview's picture full screen on the first display (Encore's preview on another monitor):

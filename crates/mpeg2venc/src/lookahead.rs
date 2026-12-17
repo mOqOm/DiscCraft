@@ -563,6 +563,22 @@ pub(crate) fn plan(reference: &Small, waiting: &[&Small], room: usize) -> (usize
     (count, costs)
 }
 
+/// M6.1260: what each picture of the group of the first `count` of `waiting` (in display order, right after the reference
+/// `reference`) as B pictures and the next as a P picture costs as it is coded, as [`plan`] tells of the group it chooses.
+pub(crate) fn costs_of(reference: &Small, waiting: &[&Small], count: usize) -> Vec<f64> {
+    let count = count.min(waiting.len().saturating_sub(1));
+    let anchor = count + 1;
+    let pictures: Vec<&Small> = std::iter::once(reference)
+        .chain(waiting.iter().take(anchor).copied())
+        .collect();
+    let needed = pairs(count, pictures.len());
+    let searches = Searches::of(pictures, needed);
+    (1..anchor)
+        .map(|picture| searches.b_cost(picture, (0, anchor)))
+        .chain(std::iter::once(searches.p_cost(anchor, 0)))
+        .collect()
+}
+
 /// M6.740: what each of `pictures` costs as a B picture between `past` and `future` (an open GOP's leading B pictures,
 /// between the GOP before's last reference picture and the GOP's I picture).
 pub(crate) fn b_costs(past: &Small, future: &Small, pictures: &[&Small]) -> Vec<f64> {

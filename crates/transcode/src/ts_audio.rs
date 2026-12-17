@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::near_units::{NearUnits, read_unit};
 use crate::placed_sound::{FrameLength, PlacedSound, Run, SampleRuns, runs, strict_runs};
-use craft_media::ReadSeekSource;
 use craft_media::mpegts::{Codec, File, Kind, Stream, Unit};
 use filmcraft_media::MediaSource;
 
@@ -207,8 +206,8 @@ pub(crate) fn misplayed(
     if crate::media_cache::fact(MISPLAYED, path).as_deref() == Some("0") {
         return Vec::new();
     }
-    let source = fs::File::open(path).ok().map(ReadSeekSource::new);
-    let (Some(Ok(source)), Some(sounds)) = (source, listed(file, media)) else {
+    let source = fs::File::open(path).ok();
+    let (Some(source), Some(sounds)) = (source, listed(file, media)) else {
         return Vec::new();
     };
     let are_all_taken_out = are_all_taken_out(file);
@@ -265,7 +264,7 @@ fn is_lpcm(stream: &Stream) -> bool {
 /// Whether the media reader does not play the sound stream `stream` of the index `file` as it is: it cuts and stretches
 /// one whose times waver by those times (M6.854), AAC that lists its channels is silent (M6.855), of one whose channels
 /// change it plays the first kind's only (M6.856), and a DVD's LPCM it plays without its gaps (M6.1130).
-fn is_misplayed(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -> bool {
+fn is_misplayed(source: &fs::File, file: &File, stream: usize) -> bool {
     wavers(source, file, stream)
         || has_other_channels(source, file, stream)
         || dvd_runs(source, file, stream).is_some()
@@ -276,7 +275,7 @@ fn is_misplayed(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -
 /// (recordings joined to one file by copying, a recorder that was paused) the sound was two seconds early from there on.
 /// (A Blu-ray's LPCM it plays by the time of each packet.) `None` as well where the clock is set anew (files joined with
 /// `copy /b`): the times say nothing there, and one recording's sound does follow the other's.
-fn dvd_runs(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -> Option<SampleRuns> {
+fn dvd_runs(source: &fs::File, file: &File, stream: usize) -> Option<SampleRuns> {
     let audio = file
         .streams
         .get(stream)
@@ -288,7 +287,7 @@ fn dvd_runs(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -> Op
 /// M6.1130: the LPCM of stream `stream` of the index `file` from unit number `from` on, which are heard at `times`, in the
 /// runs that those tell; `None` for other sound.
 fn sample_runs(
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     stream: usize,
     (from, times): (usize, &mut dyn Iterator<Item = Option<i64>>),
@@ -343,7 +342,7 @@ pub(crate) fn looked_at(count: usize, sounds: usize) -> std::collections::BTreeS
 /// Whether the channels of the frames in the stream `stream` of the index `file` are not all alike (M6.856), or those of
 /// AAC are listed (M6.855). Frames over the whole of it are looked at, its first and its last among them (a recording often
 /// starts with a few seconds of the programme before).
-fn has_other_channels(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -> bool {
+fn has_other_channels(source: &fs::File, file: &File, stream: usize) -> bool {
     let Some(audio) = file.streams.get(stream) else {
         return false;
     };
@@ -379,7 +378,7 @@ fn has_other_channels(source: &ReadSeekSource<fs::File>, file: &File, stream: us
 
 /// Whether the times of the sound stream `stream` of the index `file` waver: the media reader, which starts where the
 /// stream does, plays some of its frames elsewhere than one after the other though they have no gap.
-fn wavers(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -> bool {
+fn wavers(source: &fs::File, file: &File, stream: usize) -> bool {
     let Some(audio) = file
         .streams
         .get(stream)
@@ -433,12 +432,7 @@ fn from_the_video(file: &File, audio: &Stream) -> (usize, Vec<Option<i64>>) {
 
 /// M6.855: the frame that the file of the stream `stream` of the index `file` starts at, when its frame `first` is the
 /// first one heard: an earlier one when AAC lists its channels there and not in that one (some write the list once).
-fn listed_from(
-    source: &ReadSeekSource<fs::File>,
-    file: &File,
-    stream: usize,
-    first: usize,
-) -> usize {
+fn listed_from(source: &fs::File, file: &File, stream: usize, first: usize) -> usize {
     let frame = |unit: usize| read_unit(source, file, stream, unit).ok();
     let lists = |unit: &usize| {
         frame(*unit).is_some_and(|frame| crate::aac::program_config(&frame).is_some())
@@ -463,7 +457,7 @@ fn listed_from(
 /// M6.854: how long the sound frames of stream `stream` of the index `file` are, as the header of the first one says;
 /// what most of their times tell ([`usual_length`]) for LPCM, and where their times over a second say that a frame is
 /// something else (a frame in several units).
-fn frame_length(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -> FrameLength {
+fn frame_length(source: &fs::File, file: &File, stream: usize) -> FrameLength {
     let times: Vec<Option<i64>> = file.streams.get(stream).map_or_else(Vec::new, |audio| {
         audio.units.iter().map(|unit| unit.pts).collect()
     });
@@ -526,7 +520,7 @@ pub fn stream_was_misplayed(path: &Path) -> bool {
 /// [`placed`]'s file of stream `stream` of the index `file`, the sound number `number` of it.
 fn extract(
     path: &Path,
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     (stream, number): (usize, usize),
 ) -> Option<Extracted> {

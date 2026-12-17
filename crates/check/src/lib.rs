@@ -41,12 +41,15 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
     } else {
         project
     };
+    // (M6.1243: and what each file's clips make of it is found once, not for each clip.)
+    let _same = disccraft_dvd::ProjectLook::new(project);
     let mut problems = project.check();
     // M6.1143: what nothing leads to and would stop the build is left off the disc; what is wrong with it is told all the
     // same, but stops nothing.
     let left = disccraft_dvd::left_off(project);
     let trimmed = (!left.is_empty()).then(|| disccraft_dvd::without(project, &left));
     let disc = trimmed.as_ref().unwrap_or(project);
+    let _same_disc = trimmed.as_ref().map(disccraft_dvd::ProjectLook::new);
     if trimmed.is_some() {
         let stay = disc.check();
         for problem in &mut problems {
@@ -388,6 +391,118 @@ mod tests {
             project.settings.kind = DiscKind::BluRay;
             assert!(said(&project).is_empty(), "{standard:?}");
         }
+        Ok(())
+    }
+
+    /// M6.1246: a DVD as a random-disc test made it (an NTSC film converted at 4 Mbit/s CBR, trimmed, after black, with two
+    /// audio tracks of one 5.1 WAV kept as PCM) is refused by the build's bit rate budget: the check says so as an error
+    /// of the timeline, with each track's rate and the limit, where it said only that the disc's size could not be
+    /// estimated ("too many audio tracks for the DVD mux rate"); and the build refuses it at its start in the same words.
+    /// With one of the tracks, nothing is said of the sound.
+    #[test]
+    fn sound_that_leaves_converted_video_too_little_is_told() -> Result<(), Box<dyn Error>> {
+        use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
+        use disccraft_project::{AudioTrack, ClipTrim, TranscodeMode};
+        let dir = disccraft_test_support::TempDir::new("check-too-much-sound")?;
+        // 200 grey pictures, a DVD's own MPEG-2 (converted only as its asset asks).
+        let video = dir.join("movie.m2v");
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            gop_size: 15,
+            bitrate: 2_000_000,
+            max_bitrate: 8_000_000,
+            wide: true,
+            format: Format::Sd,
+            pulldown: false,
+        })?;
+        let grey = disccraft_mpeg2venc::Frame420 {
+            width: 720,
+            height: 480,
+            y: vec![120; 720 * 480],
+            cb: vec![128; 360 * 240],
+            cr: vec![128; 360 * 240],
+        };
+        let mut stream = Vec::new();
+        for _ in 0..200 {
+            stream.extend(encoder.encode_frame(&grey)?);
+        }
+        stream.extend(encoder.finish());
+        std::fs::write(&video, stream)?;
+        // A second of 5.1 silence, 16 bits at 48 kHz.
+        let sound = dir.join("five-one.wav");
+        let bytes = 48_000_u32 * 12;
+        let mut wav = [
+            b"RIFF",
+            &[0xFF; 4][..],
+            b"WAVEfmt ",
+            &[16, 0, 0, 0, 1, 0, 6, 0],
+        ]
+        .concat();
+        wav.extend([48_000, bytes].map(u32::to_le_bytes).as_flattened());
+        wav.extend([12_u16, 16].map(u16::to_le_bytes).as_flattened());
+        wav.extend([b"data", &bytes.to_le_bytes()[..]].concat());
+        wav.resize(wav.len() + bytes as usize, 0);
+        std::fs::write(&sound, wav)?;
+
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::Dvd;
+        project.settings.standard = VideoStandard::Ntsc;
+        project.settings.widescreen = true;
+        let movie = project.add_asset(&video)?;
+        let asset = project.assets.get_mut(&movie).ok_or("movie")?;
+        asset.transcode_kbps = Some(4_000);
+        asset.transcode_mode = TranscodeMode::Cbr;
+        asset.transcode_film = true;
+        let pcm = project.add_asset(&sound)?;
+        let title = project.add_timeline(movie, None)?;
+        project.settings.first_play = Link::Timeline {
+            id: title,
+            chapter: 0,
+        };
+        let timeline = project.timeline_mut(title).ok_or("timeline")?;
+        timeline.name = "nosound".to_owned();
+        timeline.video_gaps = vec![163];
+        timeline.video_trims = vec![ClipTrim {
+            start: 153,
+            end: None,
+        }];
+        timeline.audio = vec![AudioTrack::of(pcm), AudioTrack::of(pcm)];
+        let problems = check_project(&project);
+        let told: Vec<&Problem> = problems
+            .iter()
+            .filter(|problem| problem.code == "tooMuchSound")
+            .collect();
+        let text = "has sound of 9216000 bits per second (audio track 1: 4608000, audio track 2: 4608000), and a DVD \
+                    has room for less than 7680000 beside video that is converted: use Dolby Digital in place of PCM, \
+                    or fewer audio tracks, or PCM of fewer channels";
+        let message = format!("timeline {} {text}", title.0);
+        let found = told
+            .first()
+            .map(|problem| (&problem.message, problem.severity));
+        assert_eq!(told.len(), 1, "{problems:?}");
+        assert_eq!(found, Some((&message, Severity::Error)));
+        // (Not as well that the size cannot be estimated, nor that the sound leaves the video little.)
+        assert!(
+            !problems
+                .iter()
+                .any(|problem| problem.code == "unsupportedMedia"
+                    || problem.message.contains("whose packs leave")),
+            "{problems:?}"
+        );
+        let refused = disccraft_dvd::refusal(&project).unwrap_or_default();
+        assert!(
+            refused.contains(&format!("\"nosound\" {text}")),
+            "{refused}"
+        );
+
+        project.timeline_mut(title).ok_or("timeline")?.audio.pop();
+        let problems = check_project(&project);
+        assert!(
+            !problems.iter().any(|problem| problem.code == "tooMuchSound"
+                || problem.code == "unsupportedMedia"),
+            "{problems:?}"
+        );
+        assert_eq!(disccraft_dvd::refusal(&project), None);
         Ok(())
     }
 

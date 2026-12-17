@@ -411,6 +411,9 @@ struct TimelineFrame<'a> {
     cue_move: Option<(usize, usize, f64, f64)>,
     /// The clip chosen in this timeline (outlined; Edit ▸ Clear and Ripple Delete act on it).
     picked: Option<ClipPick>,
+    /// M6.1221: the subtitle clip chosen in this timeline (outlined; Edit ▸ Clear acts on it): its subtitle track and
+    /// its place among the clips the track shows.
+    chosen_cue: Option<(usize, usize)>,
 }
 
 /// A clip chosen in the timeline viewer by clicking it (Encore: a selected clip, which Edit ▸ Clear and Ripple
@@ -454,46 +457,49 @@ impl CueGrip {
 }
 
 /// Where subtitle clip `index` of `cues` (each `(start, end)` in seconds, in order) goes when held by `grip` and
-/// dragged `shift` seconds: by whole `frame`s, snapped to the nearest of `snap`'s times within its reach (seconds)
-/// when snapping is on, kept off its neighbours and at least `shortest` seconds long. `None` for no such clip.
+/// dragged `shift` seconds: by whole `frame`s, kept off its neighbours and at least `shortest` seconds long. With
+/// snapping on (`snap`: its reach in seconds), a moved clip snaps as Encore's Snap Subtitle Clips does (M6.1268): its
+/// start to the end of the clip before it, its end to the start of the clip after it, whichever is nearer; a trimmed
+/// edge does not snap. `None` for no such clip.
 pub(crate) fn dragged_cue(
     cues: &[(f64, f64)],
     index: usize,
     grip: CueGrip,
     shift: f64,
     (frame, shortest): (f64, f64),
-    snap: Option<(&[f64], f64)>,
+    snap: Option<f64>,
 ) -> Option<(f64, f64)> {
     let (start, end) = *cues.get(index)?;
-    let before = index
+    let previous_end = index
         .checked_sub(1)
         .and_then(|previous| cues.get(previous))
-        .map_or(0.0, |previous| previous.1)
-        .max(0.0);
-    let after = cues
-        .get(index.saturating_add(1))
-        .map_or(f64::INFINITY, |next| next.0);
+        .map(|previous| previous.1);
+    let next_start = cues.get(index.saturating_add(1)).map(|next| next.0);
+    let before = previous_end.map_or(0.0, |end| end.max(0.0));
+    let after = next_start.unwrap_or(f64::INFINITY);
     let steps = if frame > 0.0 && frame.is_finite() {
         (shift / frame).round() * frame
     } else {
         shift
     };
-    // The nearest snap point to any of `edges`, as how far to go to it.
-    let pull = |edges: &[f64]| -> f64 {
-        snap.and_then(|(times, reach)| {
-            times
-                .iter()
-                .flat_map(|time| edges.iter().map(move |edge| time - edge))
-                .filter(|by| by.abs() <= reach)
-                .min_by(|a, b| a.abs().total_cmp(&b.abs()))
-        })
-        .unwrap_or(0.0)
-    };
     let length = end - start;
     match grip {
         CueGrip::Body => {
             let moved = start + steps;
-            let moved = moved + pull(&[moved, moved + length]);
+            // How far to go to the nearer neighbour within reach.
+            let pull = snap
+                .and_then(|reach| {
+                    [
+                        previous_end.map(|edge| edge - moved),
+                        next_start.map(|edge| edge - (moved + length)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|by| by.abs() <= reach)
+                    .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+                })
+                .unwrap_or(0.0);
+            let moved = moved + pull;
             let latest = (after - length).max(before);
             Some((
                 moved.max(before).min(latest),
@@ -502,14 +508,12 @@ pub(crate) fn dragged_cue(
         }
         CueGrip::In => {
             let moved = start + steps;
-            let moved = moved + pull(&[moved]);
             // A clip already shorter than the shortest is not shortened further.
             let latest = (end - shortest).max(start).max(before);
             Some((moved.max(before).min(latest), end))
         }
         CueGrip::Out => {
             let moved = end + steps;
-            let moved = moved + pull(&[moved]);
             let earliest = (start + shortest).min(end);
             Some((start, moved.max(earliest).min(after.max(earliest))))
         }
@@ -667,6 +671,7 @@ impl DiscCraftApp {
                             &mut interaction,
                         );
                     });
+                    rows_wheel(ui);
                 });
             });
         if length.is_none() {
@@ -680,8 +685,9 @@ impl DiscCraftApp {
     }
 
     /// The canvas with the ruler, the video and track bars, the chapter points and the playhead: the visible part of
-    /// the timeline, at the view's zoom and scroll (eased, following the playhead while playing; the wheel zooms
-    /// with Alt and scrolls sideways with Shift, and with Ctrl it moves the playhead a frame a notch: M6.1205).
+    /// the timeline, at the view's zoom and scroll (eased, following the playhead while playing; the wheel scrolls it
+    /// in time, as Encore's does (M6.1218), zooms with Alt, and with Ctrl moves the playhead a frame a notch:
+    /// M6.1205; with Shift it scrolls the tracks up and down, [`rows_wheel`]).
     fn timeline_scroll(
         &mut self,
         ui: &mut Ui,
@@ -739,12 +745,19 @@ impl DiscCraftApp {
                 crate::monitor_controls::step_frames(interaction.playhead, frames, fps, duration);
             ui.ctx().request_repaint();
         }
-        if craft_timeline::wheel_scroll(ui, canvas, view, duration, |x| {
+        let scrolled = craft_timeline::wheel_scroll(ui, canvas, view, duration, |x| {
             x_to_time(x, origin_x, zoom)
-        }) {
-            // The wheel was the timeline's: the rows do not scroll with it.
-            ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+        });
+        if scrolled {
             ui.ctx().request_repaint();
+        }
+        // The wheel was the timeline's: the rows do not scroll with it. M6.1218: nor with what egui eases out of its
+        // notch over the frames after it (Alt + wheel's too, which egui takes for up and down): over the canvas only
+        // Shift + wheel scrolls the rows.
+        if scrolled
+            || (ui.rect_contains_pointer(canvas) && !ui.input(|input| shift_wheel(input.modifiers)))
+        {
+            ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
         }
         let in_view = (
             x_to_time(canvas.min.x, origin_x, zoom),
@@ -789,6 +802,10 @@ impl DiscCraftApp {
                 .clip_selection
                 .filter(|(timeline, _)| *timeline == id)
                 .map(|(_, pick)| pick),
+            chosen_cue: self
+                .cue_focus
+                .filter(|(timeline, _, _)| *timeline == id)
+                .map(|(_, track, cue)| (track, cue)),
         };
         // A subtitle clip being dragged: where it would go, drawn as an outline.
         let cue_move = ui
@@ -1089,9 +1106,26 @@ impl DiscCraftApp {
         }
     }
 
+    /// M6.1221: Edit ▸ Clear on a chosen subtitle clip, and the right-click's Clear Subtitle Clip (Encore: Clear with a
+    /// subtitle clip selected): clip `cue` of those subtitle track `track` of timeline `id` shows goes from its file's
+    /// subtitles in the project (the file is not changed). It is found by its number among the file's subtitles, which
+    /// `subtitle.removeCue` takes: a track whose video was trimmed or moved shows them from another place, or not all
+    /// of them. The track stays when its last clip goes. M6.1242: only from this track, as in Encore: a track whose
+    /// file another track shows too gets a copy of its own first (the command is given the track).
+    pub(crate) fn clear_cue(&mut self, id: TimelineId, track: usize, cue: usize) {
+        let Some(number) = self
+            .track_cues(id, track)
+            .get(cue)
+            .map(|found| found.number)
+        else {
+            return;
+        };
+        let _ = self.run_track_command("subtitle.removeCue", (id, track), &json!({"cue": number}));
+    }
+
     /// Where a dragged subtitle clip would go ([`dragged_cue`]): its track, its number and its (start, end) in
-    /// seconds; snapped (Preferences ▸ Timelines ▸ Snap subtitle clips) to the other clips' edges, the chapter
-    /// points, the playhead and the start.
+    /// seconds; a moved clip snapped (Preferences ▸ Timelines ▸ Snap subtitle clips) to the clips before and after it
+    /// on its track, as in Encore (M6.1268: not to the playhead, the chapter points, other tracks or the start).
     fn cue_drag_result(
         &self,
         frame: &TimelineFrame<'_>,
@@ -1116,21 +1150,10 @@ impl DiscCraftApp {
         let step = f64::from(den.max(1)) / f64::from(num.max(1));
         // `as` is exact for a count of frames.
         let shortest = crate::subtitle_edit::min_subtitle_frames(num, den) as f64 * step;
-        let snaps: Vec<f64> = if self.timeline_prefs.snap_subtitles {
-            let mut times = vec![0.0, frame.playhead];
-            times.extend(frame.snapshot.chapters.iter().map(|chapter| chapter.time));
-            for other in frame.snapshot.tracks.iter().filter(|other| other.subtitle) {
-                for (number, found) in other.cues.iter().flat_map(|cues| cues.iter()).enumerate() {
-                    if !(other.index == track && number == cue) {
-                        times.extend([found.start, found.end]);
-                    }
-                }
-            }
-            times
-        } else {
-            Vec::new()
-        };
-        let snap = (!snaps.is_empty()).then_some((snaps.as_slice(), f64::from(CUE_SNAP) / pps));
+        let snap = self
+            .timeline_prefs
+            .snap_subtitles
+            .then_some(f64::from(CUE_SNAP) / pps);
         let shift = f64::from(now_x - pressed_x) / pps;
         let (start, end) =
             dragged_cue(&cues, cue, CueGrip::of(grip), shift, (step, shortest), snap)?;
@@ -1614,12 +1637,18 @@ impl DiscCraftApp {
                 self.add_chapter_at_playhead(id, interaction.playhead, duration);
             }
             Some(ViewRequest::Clear) => {
-                // A chosen clip is cleared (its place left empty); else the chosen chapter point (the first cannot
-                // be removed).
+                // A chosen clip is cleared (its place left empty); else the chosen subtitle clip (M6.1221: Encore's
+                // Clear with a subtitle clip selected, which the Properties panel shows); else the chosen chapter
+                // point (the first cannot be removed).
                 if let Some((_, pick)) = self.clip_selection.filter(|(timeline, _)| *timeline == id)
                 {
                     self.clip_selection = None;
                     self.clear_clip(id, pick);
+                } else if let Some((_, track, cue)) =
+                    self.cue_focus.filter(|(timeline, _, _)| *timeline == id)
+                {
+                    self.cue_focus = None;
+                    self.clear_cue(id, track, cue);
                 } else if let Some(index) = interaction.selected.filter(|index| *index > 0) {
                     let _ = self.run_command(
                         "timeline.removeChapter",
@@ -2000,12 +2029,16 @@ impl DiscCraftApp {
             let row = audio_row_at(frame, point);
             let clip = audio_clip_at(frame, point).map(|(_, clip)| clip);
             ui.data_mut(|data| data.insert_temp(audio_context_key(id.0), (row, clip)));
+            // M6.1221: and the subtitle clip, for its Clear.
+            let cue = cue_at_point(frame, point);
+            ui.data_mut(|data| data.insert_temp(cue_context_key(id.0), cue));
         } else if crate::widgets::menu_key(response) {
-            // M6.1181: from the keyboard, the menu at the playhead, of the chosen chapter point.
+            // M6.1181: from the keyboard, the menu at the playhead, of the chosen chapter point (and subtitle clip).
             let time = frame.playhead.clamp(0.0, frame.duration);
             ui.data_mut(|data| data.insert_temp(key, (time, frame.selected)));
             let none: (Option<usize>, Option<usize>) = (None, None);
             ui.data_mut(|data| data.insert_temp(audio_context_key(id.0), none));
+            ui.data_mut(|data| data.insert_temp(cue_context_key(id.0), frame.chosen_cue));
         }
 
         let Some((time, hit)) = ui.data(|data| data.get_temp::<(f64, Option<usize>)>(key)) else {
@@ -2023,6 +2056,9 @@ impl DiscCraftApp {
         let (audio_row, audio_clip) = ui
             .data(|data| data.get_temp::<(Option<usize>, Option<usize>)>(audio_context_key(id.0)))
             .unwrap_or((None, None));
+        let cue_clip = ui
+            .data(|data| data.get_temp::<Option<(usize, usize)>>(cue_context_key(id.0)))
+            .flatten();
         crate::widgets::context_menu(ui, response, tl!("Timeline"), |ui| {
             // On an audio track's row (M6.269): another clip of a sound file at this time, and Clear on a clip
             // of a track that has several.
@@ -2090,6 +2126,27 @@ impl DiscCraftApp {
                             }
                         });
                     }
+                }
+                let _ = ui.divider();
+            }
+            // M6.1221: on a subtitle clip, Clear takes it off its track (as Edit ▸ Clear does with the chosen one).
+            // M6.1230: Cut, Copy and Ripple Delete there too, in the order of Encore's menu of a clip.
+            if let Some((track, cue)) = cue_clip {
+                let clip = (id, track, cue);
+                if ui.menu_item(tl!("Cut Subtitle Clip")).clicked() {
+                    self.cut_subtitle_clip(ui.ctx(), clip);
+                }
+                if ui.menu_item(tl!("Copy Subtitle Clip")).clicked() {
+                    let _ = self.copy_subtitle_clip(ui.ctx(), clip);
+                }
+                if ui.menu_item(tl!("Clear Subtitle Clip")).clicked() {
+                    if self.cue_focus == Some(clip) {
+                        self.cue_focus = None;
+                    }
+                    self.clear_cue(id, track, cue);
+                }
+                if ui.menu_item(tl!("Ripple Delete Subtitle Clip")).clicked() {
+                    self.ripple_delete_subtitle_clip(clip);
                 }
                 let _ = ui.divider();
             }
@@ -2615,6 +2672,36 @@ pub(crate) fn playhead_seconds(ctx: &egui::Context, id: TimelineId) -> f64 {
         Some(time) if time.is_finite() && time >= 0.0 => time,
         _ => 0.0,
     }
+}
+
+/// M6.1218: Shift + wheel over the Timeline Viewer's tracks and their headings scrolls them up and down. Encore's help
+/// gives no wheel for that (its plain wheel scrolls the timeline in time: [`craft_timeline::wheel_scroll`]); egui
+/// takes Shift + wheel for sideways, which the rows do not scroll, so it is turned up and down here, before the rows'
+/// scroll area reads it. Call it last in the rows' scroll area.
+fn rows_wheel(ui: &Ui) {
+    if !ui.rect_contains_pointer(ui.clip_rect()) {
+        return;
+    }
+    ui.input_mut(|input| {
+        if shift_wheel(input.modifiers) {
+            let delta = input.smooth_scroll_delta;
+            input.smooth_scroll_delta = egui::vec2(0.0, delta.x + delta.y);
+        }
+    });
+}
+
+/// M6.1218: whether the wheel with `modifiers` held scrolls the tracks up and down: Shift alone (with Alt it zooms,
+/// with Ctrl it moves the playhead).
+fn shift_wheel(modifiers: egui::Modifiers) -> bool {
+    modifiers.shift && !modifiers.alt && !modifiers.command
+}
+
+/// Where the view of timeline `id` is going: the time at its left edge (seconds) and its zoom (points a second).
+#[cfg(test)]
+pub(crate) fn view_scroll(ctx: &egui::Context, id: TimelineId) -> Option<(f64, f64)> {
+    let key = timeline_key("timeline_view", id.0);
+    let view = ctx.data(|data| data.get_temp::<craft_timeline::View>(key))?;
+    Some((view.target_scroll, view.target_pps))
 }
 
 /// M6.1205: the whole frames the Ctrl / ⌘ + wheel over the timeline `id`'s `canvas` turned on this pass, a notch a
@@ -3362,6 +3449,12 @@ fn language_list(
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     let own = (!track.language.is_empty() && !LANGUAGES.contains(&track.language.as_str()))
         .then_some(track.language.as_str());
+    // M6.1255: the language changes only by a pick in the open list. The list keeps the keyboard after it was opened
+    // (until a press elsewhere), and a closed list stepped its value with the arrows, Home, End and the wheel: the
+    // timeline's own keys (a frame back, its end) and the wheel that scrolls the tracks over their headings changed
+    // the track's language unseen (a user's Japanese subtitle track was found Polish, `pl`, as End, to the last
+    // language, and Left Arrow, one back, make it). No entry is stepped, and the wheel over the list scrolls the tracks
+    // (M6.1258: `Choice::pick_only`, also the disc's audio language).
     crate::select::Choice::new(tl!("Language:"), track.language.clone())
         .id_source(("track_language", id_source))
         .options(
@@ -3371,6 +3464,7 @@ fn language_list(
         )
         .unlisted(shown)
         .width(rect.width() - 8.0)
+        .pick_only()
         .show(&mut child)
         .picked
 }
@@ -3422,6 +3516,12 @@ fn drop_target_key(timeline: u64) -> egui::Id {
 
 fn audio_context_key(timeline: u64) -> egui::Id {
     timeline_key("timeline_context_audio", timeline)
+}
+
+/// M6.1221: where the timeline's right-click menu keeps the subtitle clip it was opened on (its subtitle track and its
+/// place among the track's clips; the chosen one when the menu came from the keyboard).
+fn cue_context_key(timeline: u64) -> egui::Id {
+    timeline_key("timeline_context_cue", timeline)
 }
 
 /// The edge of an audio clip under `point` (within reach of it): the audio track's index, the clip's number on
@@ -3511,7 +3611,11 @@ fn draw_track_bars(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
             egui::pos2(right, frame.canvas.min.y + top + height - 1.0),
         );
         if let Some(cues) = &track.cues {
-            draw_cues(painter, frame, lane, cues);
+            let chosen = frame
+                .chosen_cue
+                .filter(|(chosen, _)| *chosen == track.index)
+                .map(|(_, cue)| cue);
+            draw_cues(painter, frame, lane, cues, chosen);
             // Being dragged: an outline where it would go.
             if let Some((moved, _, start, end)) = frame.cue_move
                 && moved == track.index
@@ -3596,8 +3700,9 @@ type CueDragState = (usize, usize, u8, f32, f32);
 /// How near (points) an edge of a subtitle clip a press trims it instead of moving it.
 const CUE_EDGE: f32 = 4.0;
 
-/// How near (points) a dragged subtitle clip's edge snaps to a snap point.
-const CUE_SNAP: f32 = 8.0;
+/// How near (points) a moved subtitle clip's edge snaps to its neighbour's (M6.1268: Encore snapped 15 frames at its
+/// first zoom, a frame a pixel, and not 16).
+const CUE_SNAP: f32 = 15.0;
 
 /// The subtitle clip under `point` and where it is held: its subtitle track, its number and the grip (an edge
 /// within [`CUE_EDGE`], else its body).
@@ -3669,10 +3774,11 @@ fn draw_cues(
     frame: &TimelineFrame<'_>,
     lane: Rect,
     cues: &[crate::subtitles::SubtitleCue],
+    chosen: Option<usize>,
 ) {
     let origin_x = frame.origin_x;
     let visible = frame.canvas.x_range();
-    for cue in cues {
+    for (index, cue) in cues.iter().enumerate() {
         let left = time_to_x(cue.start, origin_x, frame.zoom);
         let right = time_to_x(cue.end, origin_x, frame.zoom).max(left + 1.0);
         if right < visible.min || left > visible.max {
@@ -3694,6 +3800,15 @@ fn draw_cues(
                     egui::FontId::proportional(LABEL_TEXT),
                     crate::theme::ON_CONTENT,
                 );
+        }
+        // M6.1221: the chosen clip: outlined, as a chosen video or audio clip is.
+        if chosen == Some(index) {
+            let _ = painter.rect_stroke(
+                block,
+                CUE_RADIUS,
+                egui::Stroke::new(crate::theme::THICK_LINE, crate::theme::ON_CONTENT),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 }
@@ -4085,20 +4200,33 @@ mod tests {
             dragged_cue(&cues, 1, CueGrip::Out, 9.0, grid, None),
             Some((3.0, 6.0))
         );
-        // Snapped: the nearer edge goes to the snap point within reach.
-        let snaps = [5.2];
+        // Snapped (M6.1268, as Encore): a moved clip's end to the next clip's start, its start to the previous
+        // clip's end, within reach; a trimmed edge is not.
         assert_eq!(
-            dragged_cue(&cues, 1, CueGrip::Body, 1.0, grid, Some((&snaps, 0.3))),
-            Some((4.2, 5.2))
+            dragged_cue(&cues, 1, CueGrip::Body, 1.5, grid, Some(0.6)),
+            Some((5.0, 6.0))
         );
         assert_eq!(
-            dragged_cue(&cues, 1, CueGrip::Out, 1.0, grid, Some((&snaps, 0.3))),
-            Some((3.0, 5.2))
+            dragged_cue(&cues, 1, CueGrip::Body, -0.5, grid, Some(0.6)),
+            Some((2.0, 3.0))
         );
         // Out of reach: by frames only.
         assert_eq!(
-            dragged_cue(&cues, 1, CueGrip::Out, 0.5, grid, Some((&snaps, 0.3))),
-            Some((3.0, 4.5))
+            dragged_cue(&cues, 1, CueGrip::Body, 0.5, grid, Some(0.6)),
+            Some((3.5, 4.5))
+        );
+        assert_eq!(
+            dragged_cue(&cues, 1, CueGrip::Out, 1.5, grid, Some(0.6)),
+            Some((3.0, 5.5))
+        );
+        assert_eq!(
+            dragged_cue(&cues, 1, CueGrip::In, -0.5, grid, Some(0.6)),
+            Some((2.5, 4.0))
+        );
+        // The first clip has nothing before it to snap to (not the start).
+        assert_eq!(
+            dragged_cue(&cues, 0, CueGrip::Body, -0.5, grid, Some(0.6)),
+            Some((0.5, 1.5))
         );
         assert_eq!(dragged_cue(&cues, 3, CueGrip::Body, 1.0, grid, None), None);
     }

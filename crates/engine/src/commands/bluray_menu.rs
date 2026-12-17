@@ -868,7 +868,7 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
         found.auto_route = false;
         found.default_button = u32::try_from(default_button).unwrap_or(0);
         found.background = if is_still {
-            MenuBackground::Image { asset: background }
+            MenuBackground::image(background)
         } else {
             MenuBackground::Video {
                 asset: background,

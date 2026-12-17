@@ -7,7 +7,7 @@ use crate::tree::TreeContent;
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const SECTOR_SIZE: u64 = 2048;
@@ -38,6 +38,34 @@ pub struct ImageFile {
     pub name: String,
     /// Source file path.
     pub source: PathBuf,
+}
+
+/// Where the bytes of video files that are made as the image is written go ([`MadeVideo`]): written on from position 0,
+/// the first file's first byte, and written over where they were (a VOBS's navigation packs, once the VOBUs after them
+/// are known).
+pub trait MadeOut: Write + Seek {}
+
+impl<T: Write + Seek + ?Sized> MadeOut for T {}
+
+/// M6.1214: video files of a DVD image that are on no drive: their bytes are made as the image is written, where they go
+/// (a title's VOBs, one after another in the image).
+pub struct MadeVideo<'a> {
+    /// The files, named as in `VIDEO_TS`, with their sizes, in their order in the image: each but the last a whole number
+    /// of sectors, so that each starts where the one before ends.
+    pub files: Vec<(String, u64)>,
+    /// Writes their bytes, all of them, the files one after the other; or fails and says why.
+    #[expect(clippy::type_complexity, reason = "a closure that writes")]
+    pub write: Box<dyn Fn(&mut dyn MadeOut) -> Result<(), String> + 'a>,
+}
+
+/// M6.1214: what the image of a DVD that was just made is written from, so that the disc is written once and is on the
+/// drive once.
+#[derive(Default)]
+pub struct DvdMaking<'a> {
+    /// Video files that are not among the files given (they are named among them, though, in the disc's order).
+    pub made: Vec<MadeVideo<'a>>,
+    /// Told of each of the others' sources once it is in the image: it may go.
+    pub copied: Option<&'a dyn Fn(&Path)>,
 }
 
 /// Summary of a written image.
@@ -86,6 +114,8 @@ struct FileMeta {
     iso_extent: u32,
     /// Unused sectors left before the file's data (a BUP's gap, or one that moves it and the files after it).
     gap_before: u32,
+    /// Of the files that are made as the image is written ([`MadeVideo`]): which run of them, and which of its files.
+    made: Option<(usize, usize)>,
 }
 
 struct VideoItem {
@@ -263,7 +293,23 @@ pub fn dvd_iso_layout(
     before: &[u32],
     rom: &TreeContent,
 ) -> Result<DvdLayout, UdfError> {
-    let PlannedIso { metas, plan, .. } = plan_iso(video_ts, before, rom, 0)?;
+    dvd_iso_layout_making(video_ts, before, rom, &[])
+}
+
+/// [`dvd_iso_layout`] of an image with files that are made as it is written (M6.1214), as [`write_dvd_iso_making`] writes
+/// it: `made` are their runs' [`MadeVideo::files`].
+///
+/// # Errors
+///
+/// As [`dvd_iso_layout`], and when the made files are not named in `video_ts` one after another, or cannot follow each
+/// other in the image.
+pub fn dvd_iso_layout_making(
+    video_ts: &[ImageFile],
+    before: &[u32],
+    rom: &TreeContent,
+    made: &[&[(String, u64)]],
+) -> Result<DvdLayout, UdfError> {
+    let PlannedIso { metas, plan, .. } = plan_iso(video_ts, before, rom, 0, made)?;
     let starts = metas
         .iter()
         .map(|meta| checked_add_u32(plan.partition_start, meta.data_lbn, "file sector"))
@@ -283,17 +329,20 @@ struct PlannedIso {
     date: [u8; 7],
 }
 
-/// Plans the image of `video_ts` with `before[n]` unused sectors before file `n` and the content `rom`.
+/// Plans the image of `video_ts` with `before[n]` unused sectors before file `n` and the content `rom`; the files of `made`
+/// are made as it is written.
 fn plan_iso(
     video_ts: &[ImageFile],
     before: &[u32],
     rom: &TreeContent,
     unix_time: i64,
+    made: &[&[(String, u64)]],
 ) -> Result<PlannedIso, UdfError> {
-    let mut metas = prepare_files(video_ts)?;
+    let mut metas = prepare_files(video_ts, made)?;
     for (meta, sectors) in metas.iter_mut().zip(before) {
         meta.gap_before = *sectors;
     }
+    check_made_runs(&metas, made)?;
     let mut rom = RomTree::build(rom, &DVD_ROOT_NAMES)?;
     let date = iso9660::ecma_date(unix_time);
     let sizes = compute_iso_sizes(&metas, &rom, date)?;
@@ -325,14 +374,62 @@ pub fn write_dvd_iso_spaced(
     unix_time: i64,
     copied: &dyn Fn(&Path),
 ) -> Result<IsoReport, UdfError> {
+    let making = DvdMaking {
+        made: Vec::new(),
+        copied: Some(copied),
+    };
+    write_dvd_iso_making(video_ts, before, rom, (label, out, unix_time), &making)
+}
+
+/// [`write_dvd_iso_spaced`] with video files that are made as the image is written, where they go (`making`, M6.1214: a
+/// title's VOBs, which were never in a folder); they are named among `video_ts` in the disc's order, at the sources they
+/// would have in the folder, and are as large as they say. `making` is told of each of the other files once it is in the
+/// image.
+///
+/// # Errors
+///
+/// As [`write_dvd_iso_spaced`], and when a made file is not named in `video_ts`, cannot follow the one before it in the
+/// image, cannot be made, or is not as long as it said.
+pub fn write_dvd_iso_making(
+    video_ts: &[ImageFile],
+    before: &[u32],
+    rom: &TreeContent,
+    (label, out, unix_time): (&str, &Path, i64),
+    making: &DvdMaking<'_>,
+) -> Result<IsoReport, UdfError> {
     let out_path = out.to_string_lossy().into_owned();
+    let mut file = File::create(out).map_err(|e| io_error(&out_path, e))?;
+    write_dvd_iso_into(
+        video_ts,
+        before,
+        rom,
+        (label, out, unix_time),
+        (making, &mut file),
+    )
+}
+
+/// [`write_dvd_iso_making`] into `into` rather than a file of its own (M6.1214: a dual-layer DDP image's layers' files,
+/// written as it is split); `out` is the image's path, its name and the name in errors.
+///
+/// # Errors
+///
+/// As [`write_dvd_iso_making`].
+pub fn write_dvd_iso_into(
+    video_ts: &[ImageFile],
+    before: &[u32],
+    rom: &TreeContent,
+    (label, out, unix_time): (&str, &Path, i64),
+    (making, into): (&DvdMaking<'_>, &mut dyn MadeOut),
+) -> Result<IsoReport, UdfError> {
+    let out_path = out.to_string_lossy().into_owned();
+    let runs: Vec<&[(String, u64)]> = making.made.iter().map(|video| &video.files[..]).collect();
     let PlannedIso {
         metas,
         rom,
         sizes: iso_sizes,
         plan,
         date,
-    } = plan_iso(video_ts, before, rom, unix_time)?;
+    } = plan_iso(video_ts, before, rom, unix_time, &runs)?;
     let iso_bytes = build_iso_bytes(
         &iso_volume_label(label, out, unix_time),
         &plan,
@@ -342,8 +439,7 @@ pub fn write_dvd_iso_spaced(
         unix_time,
     )?;
 
-    let file = File::create(out).map_err(|e| io_error(&out_path, e))?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::new(into);
     let mut cursor = 0u64;
 
     write_iso_sectors(
@@ -364,7 +460,7 @@ pub fn write_dvd_iso_spaced(
         (&metas, &rom),
         &out_path,
     )?;
-    write_file_data(&mut writer, &mut cursor, &plan, (&metas, copied), &out_path)?;
+    write_file_data(&mut writer, &mut cursor, &plan, (&metas, making), &out_path)?;
     let refs = RootRefs {
         partition_start: plan.partition_start,
         root_fe_lbn: plan.lbns.root_fe,
@@ -389,11 +485,24 @@ pub fn write_dvd_iso_spaced(
     })
 }
 
-fn prepare_files(video_ts: &[ImageFile]) -> Result<Vec<FileMeta>, UdfError> {
+fn prepare_files(
+    video_ts: &[ImageFile],
+    made: &[&[(String, u64)]],
+) -> Result<Vec<FileMeta>, UdfError> {
     let mut metas = Vec::with_capacity(video_ts.len());
 
     for item in video_ts {
-        let size = file_size(&item.source)?;
+        let found = made.iter().enumerate().find_map(|(run, files)| {
+            let files = files.iter().enumerate();
+            files
+                .filter(|(_, (name, _))| *name == item.name)
+                .map(|(at, (_, size))| ((run, at), *size))
+                .next()
+        });
+        let size = match found {
+            Some((_, size)) => size,
+            None => file_size(&item.source)?,
+        };
         // An ISO 9660 directory record holds a 32-bit length: a longer file would be cut short there.
         if size > u64::from(u32::MAX) {
             return Err(invalid(format!(
@@ -412,10 +521,47 @@ fn prepare_files(video_ts: &[ImageFile]) -> Result<Vec<FileMeta>, UdfError> {
             data_sectors: 0,
             iso_extent: 0,
             gap_before: 0,
+            made: found.map(|(made, _)| made),
         });
     }
 
     Ok(metas)
+}
+
+/// Each run of files of `made` is named once in `metas`, its files one after the other, with nothing before any but the
+/// first, and each but the last a whole number of sectors (none empty: an empty file takes a sector of its own): then
+/// each file starts where the one before ends, and the run is written as one.
+fn check_made_runs(metas: &[FileMeta], made: &[&[(String, u64)]]) -> Result<(), UdfError> {
+    for (run, files) in made.iter().enumerate() {
+        let first = metas
+            .iter()
+            .position(|meta| meta.made == Some((run, 0)))
+            .ok_or_else(|| invalid("a file made as the image is written is not among its files"))?;
+        let count = files.len();
+        let inside = metas.get(first..first.saturating_add(count));
+        let follows = inside.is_some_and(|inside| {
+            inside.iter().enumerate().all(|(at, meta)| {
+                meta.made == Some((run, at))
+                    && (at == 0 || meta.gap_before == 0)
+                    && meta.size > 0
+                    && (at + 1 == count || meta.size % SECTOR_SIZE == 0)
+            })
+        });
+        let once = metas
+            .iter()
+            .filter(|meta| meta.made.is_some_and(|(of, _)| of == run));
+        if !follows || once.count() != count {
+            return Err(invalid(format!(
+                "the files made as the image is written ({}) do not follow each other in it",
+                files
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn file_size(path: &Path) -> Result<u64, UdfError> {
@@ -969,16 +1115,28 @@ fn write_udf_sectors<W: Write>(
     Ok(())
 }
 
-fn write_file_data<W: Write>(
+fn write_file_data<W: Write + Seek>(
     w: &mut W,
     cursor: &mut u64,
     plan: &Plan,
-    (metas, copied): (&[FileMeta], &dyn Fn(&Path)),
+    (metas, making): (&[FileMeta], &DvdMaking<'_>),
     path: &str,
 ) -> Result<(), UdfError> {
-    for meta in metas {
+    for (at, meta) in metas.iter().enumerate() {
         // Each file at its own sector (a BUP after the gap before it).
         let target = checked_add_u32(plan.partition_start, meta.data_lbn, "file sector")?;
+        if let Some((run, file)) = meta.made {
+            // A run of made files is written as one, at its first file ([`check_made_runs`]).
+            if file == 0 {
+                let video = making
+                    .made
+                    .get(run)
+                    .ok_or_else(|| invalid("a made file without its run"))?;
+                let files = metas.get(at..at.saturating_add(video.files.len()));
+                write_made_video(w, cursor, sector_bytes(target)?, (video, files), path)?;
+            }
+            continue;
+        }
         write_zeros_to(w, cursor, sector_bytes(target)?, path)?;
         copy_file(w, &meta.source, meta.size, path)?;
 
@@ -989,10 +1147,123 @@ fn write_file_data<W: Write>(
             .ok_or_else(|| invalid("file padding underflow"))?;
         write_zero_bytes(w, pad, path)?;
         *cursor = cursor.saturating_add(alloc_bytes);
-        copied(&meta.source);
+        if let Some(copied) = making.copied {
+            copied(&meta.source);
+        }
     }
 
     Ok(())
+}
+
+/// Has the files of `video` (`metas`, their places) made where they go, the first at byte `start` of the image, and fails
+/// when they are not as long as they said: all that is after them would be somewhere else than the image says.
+fn write_made_video<W: Write + Seek>(
+    w: &mut W,
+    cursor: &mut u64,
+    start: u64,
+    (video, metas): (&MadeVideo<'_>, Option<&[FileMeta]>),
+    path: &str,
+) -> Result<(), UdfError> {
+    let metas = metas.ok_or_else(|| invalid("a made file without its run"))?;
+    let names = || {
+        let names = video.files.iter().map(|(name, _)| name.as_str());
+        names.collect::<Vec<_>>().join(", ")
+    };
+    let failed = |message: String| UdfError::Io {
+        path: names(),
+        message,
+    };
+    write_zeros_to(w, cursor, start, path)?;
+    let len = metas
+        .iter()
+        .try_fold(0_u64, |sum, meta| sum.checked_add(meta.size))
+        .ok_or_else(|| invalid("made file size overflow"))?;
+    let mut window = Window {
+        out: &mut *w,
+        start,
+        len,
+        at: 0,
+        written: 0,
+    };
+    (video.write)(&mut window).map_err(failed)?;
+    window.flush().map_err(|error| failed(error.to_string()))?;
+    if window.written != len {
+        let written = window.written;
+        return Err(failed(format!("{written} bytes and not {len}")));
+    }
+    let end = checked_add_u64(start, len, "made file end")?;
+    w.seek(SeekFrom::Start(end))
+        .map_err(|e| io_error(path, e))?;
+    // The last file's sector is filled up.
+    let alloc = metas.iter().try_fold(0_u64, |sum, meta| {
+        checked_mul_u64(u64::from(meta.data_sectors), SECTOR_SIZE, "file allocation")
+            .and_then(|bytes| checked_add_u64(sum, bytes, "file allocation"))
+    })?;
+    let pad = alloc
+        .checked_sub(len)
+        .ok_or_else(|| invalid("file padding underflow"))?;
+    write_zero_bytes(w, pad, path)?;
+    *cursor = checked_add_u64(start, alloc, "made file end")?;
+    Ok(())
+}
+
+/// The part of the image `out` from byte `start` on that `len` bytes of made files go to ([`MadeOut`]): its position 0 is
+/// `start`. It is written on from where it was written to, or written over, never past `len` and with no gap; stopped when
+/// the image is to stop ([`crate::request_cancel`]).
+struct Window<'a, W: Write + Seek> {
+    out: &'a mut W,
+    start: u64,
+    len: u64,
+    /// Where the next byte goes.
+    at: u64,
+    /// How far it was written.
+    written: u64,
+}
+
+impl<W: Write + Seek> Write for Window<'_, W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if crate::cancelled() {
+            return Err(std::io::Error::other(crate::CANCELLED));
+        }
+        if self.at > self.written {
+            return Err(std::io::Error::other("a gap in a made file"));
+        }
+        let room = usize::try_from(self.len.saturating_sub(self.at)).unwrap_or(usize::MAX);
+        if room == 0 && !data.is_empty() {
+            return Err(std::io::Error::other("past the end of a made file"));
+        }
+        let wrote = self
+            .out
+            .write(data.get(..room.min(data.len())).unwrap_or(data))?;
+        self.at = self
+            .at
+            .saturating_add(u64::try_from(wrote).unwrap_or(u64::MAX));
+        self.written = self.written.max(self.at);
+        Ok(wrote)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+impl<W: Write + Seek> Seek for Window<'_, W> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+            SeekFrom::End(by) => self.len.checked_add_signed(by),
+        }
+        .filter(|at| *at <= self.len)
+        .ok_or_else(|| std::io::Error::other("outside a made file"))?;
+        let inside = self
+            .start
+            .checked_add(at)
+            .ok_or_else(|| std::io::Error::other("outside a made file"))?;
+        self.out.seek(SeekFrom::Start(inside))?;
+        self.at = at;
+        Ok(at)
+    }
 }
 
 fn write_final_anchor<W: Write>(
@@ -1431,6 +1702,7 @@ mod tests {
             data_sectors: 0x8_0001,
             iso_extent: 0,
             gap_before: 0,
+            made: None,
         };
         let fe = super::file_entry_bytes(&meta, 16, 0).unwrap();
         let u32_at = |at: usize| u32::from_le_bytes(fe[at..at + 4].try_into().unwrap());
@@ -1965,5 +2237,151 @@ mod tests {
         })();
         fs::remove_dir_all(&dir).ok();
         result
+    }
+
+    /// M6.1214: a title's VOBs that are made as the image is written, written over where they were (their navigation
+    /// packs), give the image their files from a folder give; the others may go as soon as they are in the image. Files
+    /// that do not follow each other, or are not as long as they said, give none.
+    #[test]
+    fn video_files_are_made_as_the_image_is_written() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{DvdMaking, MadeOut, MadeVideo, unused_before, write_dvd_iso_making};
+        use crate::tree::TreeContent;
+        let dir = disccraft_test_support::TempDir::new("udf-made-video")?;
+        let disc = [
+            ("VIDEO_TS.IFO", 4096_usize),
+            ("VIDEO_TS.BUP", 4096),
+            ("VTS_01_0.IFO", 2048),
+            ("VTS_01_1.VOB", 3 * 2048),
+            ("VTS_01_2.VOB", 2 * 2048 + 100),
+            ("VTS_01_0.BUP", 2048),
+        ];
+        let data = |name: &str, bytes: usize| -> Vec<u8> {
+            let seed = name.bytes().map(usize::from).sum::<usize>();
+            (0..bytes).map(|at| (at / 7 + seed) as u8).collect()
+        };
+        let video_ts: Vec<ImageFile> = disc
+            .iter()
+            .map(|(name, _)| ImageFile {
+                name: (*name).to_string(),
+                source: dir.join(name),
+            })
+            .collect();
+        let write_all = || -> std::io::Result<()> {
+            for (name, bytes) in disc {
+                fs::write(dir.join(name), data(name, bytes))?;
+            }
+            Ok(())
+        };
+        write_all()?;
+        let before = unused_before(&video_ts, &[("VTS_01_0.IFO".to_string(), 5)]);
+        let from_folder = dir.join("folder.iso");
+        super::write_dvd_iso_spaced(
+            &video_ts,
+            &before,
+            &TreeContent::default(),
+            "TEST",
+            &from_folder,
+            0,
+            &|_| {},
+        )?;
+
+        let vobs: Vec<u8> = [disc[3], disc[4]]
+            .iter()
+            .flat_map(|(name, bytes)| data(name, *bytes))
+            .collect();
+        let sizes = vec![
+            ("VTS_01_1.VOB".to_string(), 3 * 2048),
+            ("VTS_01_2.VOB".to_string(), 2 * 2048 + 100),
+        ];
+        // The first sector last, as a navigation pack is.
+        let made = |sizes: Vec<(String, u64)>, cut: usize| MadeVideo {
+            files: sizes,
+            write: Box::new({
+                let vobs = vobs.clone();
+                move |out: &mut dyn MadeOut| {
+                    let (first, rest) = vobs.split_at(2048);
+                    out.write_all(&[0; 2048])
+                        .and_then(|()| out.write_all(&rest[..rest.len() - cut]))
+                        .and_then(|_| out.seek(SeekFrom::Start(0)))
+                        .and_then(|_| out.write_all(first))
+                        .map_err(|error| error.to_string())
+                }
+            }),
+        };
+        let image = dir.join("made.iso");
+        let copied = std::cell::RefCell::new(Vec::new());
+        let gone = |file: &Path| {
+            copied.borrow_mut().push(file.to_path_buf());
+            let _ = fs::remove_file(file);
+        };
+        let image_of = |made: MadeVideo<'_>| {
+            let making = DvdMaking {
+                made: vec![made],
+                copied: Some(&gone),
+            };
+            write_dvd_iso_making(
+                &video_ts,
+                &before,
+                &TreeContent::default(),
+                ("TEST", &image, 0),
+                &making,
+            )
+        };
+        // Not one after the other, nor whole sectors before the last.
+        fs::remove_file(dir.join("VTS_01_1.VOB"))?;
+        let apart = vec![sizes[0].clone(), ("VTS_01_0.BUP".to_string(), 2048)];
+        let error = image_of(made(apart, 0)).err().ok_or("apart")?;
+        assert!(error.to_string().contains("follow each other"), "{error}");
+        fs::remove_file(dir.join("VTS_01_2.VOB"))?;
+        let uneven = vec![
+            ("VTS_01_1.VOB".to_string(), 3 * 2048 + 100),
+            ("VTS_01_2.VOB".to_string(), 2 * 2048),
+        ];
+        let error = image_of(made(uneven, 0)).err().ok_or("uneven")?;
+        assert!(error.to_string().contains("follow each other"), "{error}");
+        assert!(copied.borrow().is_empty());
+        let short = image_of(made(sizes.clone(), 1)).err().ok_or("made short")?;
+        assert!(short.to_string().contains("VTS_01_1.VOB"), "{short}");
+
+        write_all()?;
+        for name in ["VTS_01_1.VOB", "VTS_01_2.VOB"] {
+            fs::remove_file(dir.join(name))?;
+        }
+        copied.borrow_mut().clear();
+        // (Laid out while the other files are there: they go as they are in the image.)
+        let layout = |made: &[&[(String, u64)]]| {
+            super::dvd_iso_layout_making(&video_ts, &before, &TreeContent::default(), made)
+        };
+        let starts = layout(&[&sizes])?.starts;
+        assert!(
+            layout(&[&[]]).is_err(),
+            "a run without files is named nowhere"
+        );
+        let report = image_of(made(sizes, 0))?;
+        assert!(fs::read(&image)? == fs::read(&from_folder)?);
+        assert_eq!(
+            fs::metadata(&image)?.len(),
+            u64::from(report.sectors) * 2048
+        );
+        let order = [
+            "VIDEO_TS.IFO",
+            "VIDEO_TS.BUP",
+            "VTS_01_0.IFO",
+            "VTS_01_0.BUP",
+        ];
+        assert_eq!(*copied.borrow(), order.map(|name| dir.join(name)));
+        let listed = list_udf(&image)?;
+        let at = |name: &str| {
+            listed
+                .iter()
+                .find(|file| file.path == format!("VIDEO_TS/{name}"))
+        };
+        let found: Vec<u32> = disc
+            .iter()
+            .filter_map(|(name, _)| at(name))
+            .map(|file| file.sector)
+            .collect();
+        assert_eq!(starts, found);
+        Ok(())
     }
 }

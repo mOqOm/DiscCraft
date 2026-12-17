@@ -7,7 +7,6 @@
 use std::fs;
 use std::path::Path;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff::{self, Mp4File, Track};
 use craft_media::matroska::{self, Demuxer, MkvFile, OpenOptions};
 use filmcraft_time::Tick;
@@ -131,7 +130,7 @@ pub(crate) fn pictures_end(path: &Path) -> Option<i64> {
     ) {
         return None;
     }
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let number = file.track_of_kind(isobmff::TrackKind::Video)?;
     let track = file.tracks.get(number)?;
@@ -175,7 +174,7 @@ fn first_pictures(path: &Path) -> Option<FirstPictures> {
     if !is_mp4(path)? {
         return None;
     }
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let number = file.track_of_kind(isobmff::TrackKind::Video)?;
     let start = of_mp4(&file, number)?;
@@ -245,7 +244,7 @@ impl CutStart {
         if !is_mp4(path)? {
             return None;
         }
-        let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+        let source = fs::File::open(path).ok()?;
         let file = isobmff::open(&source).ok()?;
         let number = file.track_of_kind(isobmff::TrackKind::Video)?;
         let start = of_mp4(&file, number)?;
@@ -344,7 +343,7 @@ fn is_mp4(path: &Path) -> Option<bool> {
 }
 
 fn first_of_matroska(path: &Path) -> Option<FirstPictures> {
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,

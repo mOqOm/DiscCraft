@@ -9,6 +9,11 @@
 //!
 //! M6.812: so is that of film used as it is (a film DVD's VOB), as far as the joint needs it: a clip cut out of it may
 //! start or end in the middle of a frame.
+//!
+//! M6.1217: film made 23.976 pictures a second is shown for three fields and two in turn from the clip's first picture on,
+//! as the film is, and only its last pictures make up for the field or two the clip has more or less. Shared evenly over
+//! the clip, the pictures were up to two fields from their places by its end, and a chapter there, whose GOP was started
+//! on the picture of its time in the film, started one picture early: 1.5 frames.
 
 use std::fs;
 use std::io::{BufReader, Read, Result, Seek, SeekFrom, Write};
@@ -28,8 +33,8 @@ struct Picture {
 /// How the pictures of a clip share its fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Share {
-    /// Evenly: film made 23.976 pictures a second.
-    Evenly,
+    /// As film is shown, from the clip's first picture on ([`steadily`]): film made 23.976 pictures a second.
+    AsFilm,
     /// As they do already, but for a field or two at the clip's end: film used as it is, which may have stretches of 29.97
     /// pictures a second between those of 23.976.
     AsTheyDo,
@@ -37,6 +42,9 @@ pub(crate) enum Share {
 
 /// The most fields a clip is made longer or shorter by at its end: what its first and last pictures leave of a frame.
 const MOST_FIELDS: u64 = 2;
+/// M6.1217: the most fields the last pictures of film made 23.976 pictures a second make up for: what rounding its pictures
+/// and the clip's frames leaves (a picture is two fields and a half); with more, the pictures share the clip's evenly.
+const MOST_MADE_UP: u64 = 4;
 
 /// The fields picture `index` of `pictures` is shown for when they share `fields` evenly from a frame's first field on:
 /// (the first field it is shown in, the first field the next one is).
@@ -61,12 +69,30 @@ fn evenly(count: u64, fields: u64) -> Option<Vec<u64>> {
     Some(spans.collect())
 }
 
+/// M6.1217: the fields each of `count` pictures of film is shown for in a clip of `fields`: three and two in turn, as the
+/// film is ([`disccraft_mpeg2venc::encoder::pulldown_flags`]), so that each is shown at its time in the film (half a field
+/// late at the most), the last ones a field shorter or longer to make up for the rest ([`at_the_end`]). Evenly when that
+/// is more than [`MOST_MADE_UP`] fields; `None` when there are too few or too many pictures for two or three each.
+fn steadily(count: u64, fields: u64) -> Option<Vec<u64>> {
+    if count == 0 || fields < count.saturating_mul(2) || fields > count.saturating_mul(3) {
+        return None;
+    }
+    let shown: Vec<u64> = (0..count)
+        .map(|index| if index.is_multiple_of(2) { 3 } else { 2 })
+        .collect();
+    let all: u64 = shown.iter().sum();
+    if fields.abs_diff(all) > MOST_MADE_UP {
+        return evenly(count, fields);
+    }
+    Some(at_the_end(shown, fields, MOST_MADE_UP))
+}
+
 /// The fields the pictures are shown for now (`shown`), the last ones changed so that there are `fields` in all. When that
-/// is more than a field or two away, they stay as they are.
-fn at_the_end(mut shown: Vec<u64>, fields: u64) -> Vec<u64> {
+/// is more than `most` fields away, they stay as they are.
+fn at_the_end(mut shown: Vec<u64>, fields: u64, most: u64) -> Vec<u64> {
     let all: u64 = shown.iter().sum();
     let mut missing = fields.abs_diff(all);
-    if missing > MOST_FIELDS {
+    if missing > most {
         return shown;
     }
     let (from, to) = if fields > all { (2, 3) } else { (3, 2) };
@@ -101,12 +127,12 @@ pub(crate) fn pace(
     };
     let fields = frames.saturating_mul(2);
     let shown = match share {
-        Share::Evenly => evenly(u64::try_from(flags.len()).unwrap_or(u64::MAX), fields),
+        Share::AsFilm => steadily(u64::try_from(flags.len()).unwrap_or(u64::MAX), fields),
         Share::AsTheyDo => {
             let now = flags
                 .iter()
                 .map(|(_, byte)| 2 + u64::from(byte & REPEAT_FIRST_FIELD != 0));
-            Some(at_the_end(now.collect(), fields))
+            Some(at_the_end(now.collect(), fields, MOST_FIELDS))
         }
     };
     let Some(shown) = shown else {
@@ -240,8 +266,9 @@ mod tests {
         let dir = disccraft_test_support::TempDir::new("film-pace").unwrap();
         let path = dir.path().join("film.m2v");
         let bytes = stream(10);
-        // 30 pictures: as many frames as pictures, the film's own 37.5 and a frame around it, and three fields each.
-        for frames in [30_u64, 37, 38, 39, 45] {
+        // 30 pictures: the film's own 37.5 frames and up to a frame and a half around it; as many frames as pictures, and
+        // three fields each.
+        for frames in [36_u64, 37, 38, 39, 30, 45] {
             fs::write(&path, &bytes).unwrap();
             let mut file = fs::File::options()
                 .read(true)
@@ -250,17 +277,31 @@ mod tests {
                 .unwrap();
             let length = bytes.len() as u64;
             assert!(
-                pace(&mut file, (0, length), frames, Share::Evenly).unwrap(),
+                pace(&mut file, (0, length), frames, Share::AsFilm).unwrap(),
                 "{frames}"
             );
             let shown = shown(&mut file, length);
             assert_eq!(shown.len(), 30);
+            // M6.1217: as film is shown, but for the last pictures, which make up for the fields the clip has more or less.
+            let made_up = (frames * 2).abs_diff(75);
+            let as_film = made_up <= MOST_MADE_UP;
             let mut field = 0_u64;
             for (index, (top, fields)) in shown.into_iter().enumerate() {
                 assert_eq!(top, field.is_multiple_of(2), "{frames}: picture {index}");
-                // Never further from its time than half a field.
-                let time = index as f64 * frames as f64 * 2.0 / 30.0;
-                assert!((field as f64 - time).abs() <= 0.5, "{frames}: {index}");
+                let late = field as f64 - index as f64 * 2.5;
+                if !as_film {
+                    // Evenly: never further from its time than half a field.
+                    let time = index as f64 * frames as f64 * 2.0 / 30.0;
+                    assert!((field as f64 - time).abs() <= 0.5, "{frames}: {index}");
+                } else if (index as u64) + made_up * 2 <= 30 {
+                    // At its time in the film, or half a field later.
+                    assert!(
+                        (0.0..=0.5).contains(&late),
+                        "{frames}: {index} is {late} late"
+                    );
+                } else {
+                    assert!(late.abs() <= made_up as f64 + 0.5, "{frames}: {index}");
+                }
                 field += fields;
             }
             assert_eq!(field, frames * 2);
@@ -273,8 +314,35 @@ mod tests {
             .open(&path)
             .unwrap();
         for frames in [0, 29, 46] {
-            assert!(!pace(&mut file, (0, bytes.len() as u64), frames, Share::Evenly).unwrap());
+            assert!(!pace(&mut file, (0, bytes.len() as u64), frames, Share::AsFilm).unwrap());
         }
+    }
+
+    /// M6.1217: the pictures of film made 23.976 a second are shown for three fields and two in turn, as the film is, and
+    /// the last ones make up for the rest: 480 pictures of 20 s of video on a timeline of its 599 frames (1198 fields for
+    /// 1200) are each at the time of the film up to the last four, which are shown for two fields. Shared evenly, picture
+    /// 470 was shown in field 1173, two before its time.
+    #[test]
+    fn film_is_shown_at_its_times_up_to_its_last_pictures() {
+        let shown = steadily(480, 1198).unwrap();
+        let mut field = 0;
+        let mut starts = Vec::new();
+        for fields in &shown {
+            starts.push(field);
+            field += fields;
+        }
+        assert_eq!(field, 1198);
+        assert_eq!(starts[470], 1175);
+        assert_eq!(starts[471], 1178);
+        assert!((0..476).all(|picture| starts[picture] == (picture as u64 * 5).div_ceil(2)));
+        assert_eq!(&shown[476..], [2, 2, 2, 2]);
+        assert_eq!(evenly(480, 1198).unwrap()[..470].iter().sum::<u64>(), 1173);
+        // A clip of the film's own fields: as before, three and two in turn (the stream is the same byte for byte).
+        assert_eq!(steadily(30, 75), evenly(30, 75));
+        assert_eq!(steadily(30, 75).unwrap()[..4], [3, 2, 3, 2]);
+        // A clip much shorter or longer than its film: evenly.
+        assert_eq!(steadily(30, 60), evenly(30, 60));
+        assert_eq!(steadily(4, 7), None);
     }
 
     /// M6.812: film used as it is keeps its pulldown, but for the field or two its clip has too many or too few, and
@@ -333,6 +401,6 @@ mod tests {
             assert_eq!(field, frames * 2);
         }
         // A clip that is much longer on the timeline than its pictures stays as it is.
-        assert_eq!(at_the_end(own.clone(), 60), own);
+        assert_eq!(at_the_end(own.clone(), 60, MOST_FIELDS), own);
     }
 }

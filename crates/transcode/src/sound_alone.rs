@@ -6,7 +6,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff;
 use craft_media::matroska::{Demuxer, OpenOptions, TrackKind};
 use filmcraft_media::reader::{FileReader, SharedReader};
@@ -111,7 +110,7 @@ fn says_sound(mut descriptors: &[u8]) -> bool {
 }
 
 fn matroska(path: &Path) -> Option<Tracks> {
-    let source = ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -128,7 +127,7 @@ fn matroska(path: &Path) -> Option<Tracks> {
 }
 
 fn mp4(path: &Path) -> Option<Tracks> {
-    let source = ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     Some(Tracks::of(file.tracks.iter().map(
         |track| match track.kind {

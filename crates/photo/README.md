@@ -7,10 +7,13 @@ PhotoCraft 連携と、画像のファイルの読み込み。PSD / PSB / `.pcra
 - 色が sRGB でない写真と、HEIC / AVIF は `still` モジュール（M6.797）: ファイルの頭だけを見て見分け、
   craft-libs の `craft-image-codecs` でデコードし、`craft-cms` で sRGB にする（相対的な色域を維持、黒点の補正あり）。
   PhotoCraft の書類（RGB の PSD）は、書類の色のまま合成してから同じように sRGB にする。
-- 大きな JPEG、PNG、TIFF（2,400 万画素以上か、一辺が 8,192 ピクセルより長いもの）と、サムネールの元の絵は `reduced` モジュール（M6.1045）:
+- 大きな JPEG、PNG、TIFF、GIF、WebP（2,400 万画素以上か、一辺が 8,192 ピクセルより長いもの）と、サムネールの元の絵は `reduced` モジュール（M6.1045）:
   全体を広げずに、要る大きさの 2 倍を下回らない範囲で小さくしながら読む。JPEG は `jpeg` モジュールが、8 x 8 の係数の低いほうだけから
   1/2、1/4、1/8 の絵を作る（プログレッシブも）。PNG は `png` クレートで 1 行ずつ、TIFF は
-  `craft-image-codecs` の `TiffBands` で何行かずつ読み（M6.1079）、sRGB にして、覆う画素の平均を取る。ほかの形式（HEIC、AVIF、WebP など）は
+  `craft-image-codecs` の `TiffBands` で何行かずつ（M6.1079）、GIF は `gif` クレートで 1 行ずつ（M6.1234。最初のフレームを論理画面の
+  位置に置き、ほかは透明）読み、sRGB にして、覆う画素の平均を取る。WebP は `image-webp` クレートが小さく読めないので、全体をそのままの
+  画素（1 画素 3 バイト、アルファがあれば 4 バイト）で読んでから小さくする（M6.1234。読み手が自分でも 1 画素に 10 バイトほどまで使うので、
+  8,000 万画素までにして、それより大きなものは読む前に断る。スライドもメディアの読み手に渡さない）。ほかの形式（HEIC、AVIF、動く WebP など）は
   全体を読んでから小さくする: 大きなものを同時に読むのは 2 つまで。JPEG で自分で読まないもの（算術符号、12 ビット、可逆、4 色）と壊れたものも同じ。
 - HDR（PQ、HLG）と、プロファイルでなく番号（ITU-T H.273）で書かれた広い色は `wide_colours` モジュール（M6.1096）: `disccraft-transcode` が
   動画を変換するのと同じ 1 つの計算（`WideColours`）で、同じ場面の写真と動画が同じ色になる。BT.2100 の HLG と PQ を BT.709 にする
@@ -19,7 +22,7 @@ PhotoCraft 連携と、画像のファイルの読み込み。PSD / PSB / `.pcra
 
 ## 見分けに使った資料
 
-`still` が自分で読むのは、色のことと絵の大きさ（M6.998。大きすぎる絵を、デコードする前に断る）が書かれたヘッダーだけ。
+`still` が自分で読むのは、色のことと絵の大きさ（M6.998。大きすぎる絵を、デコードする前に断る）とピクセルの形（M6.1282）が書かれたヘッダーだけ。
 
 | 形式 | 資料 |
 |---|---|
@@ -29,9 +32,12 @@ PhotoCraft 連携と、画像のファイルの読み込み。PSD / PSB / `.pcra
 | TIFF の PhotometricInterpretation | TIFF 6.0 §2、§16 |
 | WebP の `ICCP` | RFC 9649 §2.7 |
 | PSD のイメージリソース 1039 | Adobe Photoshop File Formats Specification |
+| ピクセルの形（M6.1282、`pixel_aspect`）: PNG の `pHYs`、PSD のイメージリソース 1064 | W3C PNG 仕様 第 3 版 11.3.5.3、Adobe Photoshop File Formats Specification |
+| PSD のイメージリソース 1064 を書く（M6.1296、`state_pixel_aspect`: イメージリソースの区画と 1 つのリソースの並び） | Adobe Photoshop File Formats Specification（Image Resources Section、Image Resource IDs） |
 | 絵の大きさ: PNG の `IHDR`、TIFF のタグ 256 / 257、PSD のヘッダー | 上の各資料 |
 | HEIC と AVIF の絵の大きさ（`meta` / `iprp` / `ipco` / `ispe`）、TIFF の向き（タグ 274） | ISO/IEC 23008-12（HEIF。箱の並びは ISO/IEC 14496-12）、TIFF 6.0 §8 |
 | 絵の大きさ: GIF の論理画面、BMP の `BITMAPINFOHEADER`、WebP の `VP8X` / `VP8 ` / `VP8L` | GIF89a 仕様 §18、Microsoft の BITMAPINFOHEADER の説明、RFC 9649 §2.5〜2.7 と RFC 6386 §9.1 |
+| GIF のフレームの位置と、インターレースの行の順（M6.1234。デコードは `gif` クレート） | GIF89a 仕様 §20、Appendix E |
 | Exif の色空間、互換性の指標 `R03`（DCF オプション色空間 = Adobe RGB） | CIPA DC-008（Exif 2.32）4.6.3、4.6.5、4.6.7 |
 
 ## HDR と広い色に使った資料
@@ -66,12 +72,14 @@ BT.2408 は HLG を SDR にするときの基準の白を決めていない（BT
 - 同じテストの `a_still_has_the_colours_of_a_film`（M6.1096）: 24 色の `tests/data/many_colours.avif`（自分で作った数値の並びを ffmpeg の
   libaom で符号化した 10 ビット）と PNG の色の番号を書き換えて、9 通りの色を `WideColours` の値と比べる。`WideColours` の値そのものは、上の資料から
   別に書いた計算と 1 以内、SDR の BT.2020 は zscale と 0.5 以内で同じ。PQ は libplacebo の `bt.2390` と同じ形で、50 cd/m² で同じ、100〜200 cd/m² では
-  libplacebo が 10〜16 明るい（曲線の始まりが違う）。動画の側は `disccraft-transcode` の `tests/wide_colours.rs`。
+  libplacebo が 10〜16 明るい（曲線の始まりが違う）。動画の側は `disccraft-transcode` の `tests/all/wide_colours.rs`。
 - `tests/data/four_colours.heic` は Windows の HEIF エンコーダー、`four_colours.avif` は ffmpeg（libaom）で、自分で描いた
   4 色の絵から作った。ffmpeg の読む色と同じ。
 - `src/jpeg.rs` と `tests/large_pictures.rs`（M6.1045）: 小さく読んだ JPEG を、全体を読んで同じ大きさに平均した絵と比べる。
   `tests/data/jpeg/*.jpg` は、計算で描いた小さな絵を Pillow（libjpeg-turbo）で書いたもの（4:4:4、4:2:2、4:2:0、グレー、RGB のまま、
   リスタート間隔、プログレッシブ、向き 6 の細長いもの）。ほかの画像はテストが自分で描く。
+- 同じテストの GIF と WebP（M6.1234）: 1 行ずつ読んだ GIF（インターレースも、画面の中に置いたフレームも）を、ほかの読み手が全体を
+  読んだ絵と比べる。高さを 65,535 に書き換えた 1920 x 1080 の GIF は、データのある 1,080 行だけが見え、残りは透明。
 - `tests/damaged_pictures.rs`（M6.1078）: 各種の JPEG と PNG を壊したファイルで、panic も待たされることもないこと。
   `DISCCRAFT_DAMAGED_PICTURES=<1 種類のファイルの数>` で多く読む。
 - HEIF の適合試験の絵（Nokia の公開しているもの。リポジトリには入れない）の、1 枚の絵とタイルに分かれた絵 5 枚で、ffmpeg との

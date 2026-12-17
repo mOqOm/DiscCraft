@@ -89,11 +89,18 @@ fn retarget_menu(menu: &mut Menu, from: (u16, u16), to: (u16, u16)) {
         wide || from.0 > 720
     };
     let (sx, dx, sy) = mapping(from, to, wide, wide_after);
+    move_menu(menu, [sx, dx, sy, 0.0], to);
+    menu.widescreen = wide_after;
+}
+
+/// Moves everything placed on `menu` (its buttons, texts, graphics, converted PSD sets, its PSD and its guides) by
+/// `[sx, dx, sy, dy]` (x' = dx + x sx, y' = dy + y sy) into a frame of `to`; texts and shadows grow with the height.
+pub(crate) fn move_menu(menu: &mut Menu, [sx, dx, sy, dy]: [f64; 4], to: (u16, u16)) {
     let move_rect = |rect: Rect| {
         clamp(
             (
                 dx + f64::from(rect.x) * sx,
-                f64::from(rect.y) * sy,
+                dy + f64::from(rect.y) * sy,
                 f64::from(rect.w) * sx,
                 f64::from(rect.h) * sy,
             ),
@@ -122,16 +129,25 @@ fn retarget_menu(menu: &mut Menu, from: (u16, u16), to: (u16, u16)) {
         graphic.rect = move_rect(graphic.rect);
         scale_shadow(&mut graphic.shadow, sy);
     }
+    // M6.1263: a PSD button's set converted to an object stays where its button had it, as the buttons move.
+    for converted in &mut menu.converted_psd_sets {
+        if let Some(rect) = converted.rect.as_mut() {
+            *rect = move_rect(*rect);
+        }
+    }
+    // M6.1285: and the PSD fitted into the frame, its button sets with the buttons made from them.
+    if let Some(fit) = menu.psd_fit.as_mut() {
+        fit.rect = move_rect(fit.rect);
+    }
     for guide in &mut menu.guides {
         let position = f64::from(guide.position);
         guide.position = match guide.orientation {
-            crate::menu::GuideOrientation::Horizontal => position * sy,
+            crate::menu::GuideOrientation::Horizontal => dy + position * sy,
             crate::menu::GuideOrientation::Vertical => dx + position * sx,
         }
         .round()
         .clamp(0.0, f64::from(u16::MAX)) as u16;
     }
-    menu.widescreen = wide_after;
 }
 
 impl Project {
@@ -202,6 +218,22 @@ mod tests {
             h: 40,
         };
         let _ = project.add_button(menu, "Play".to_owned(), Some(rect), Link::Stop)?;
+        // M6.1263: a PSD button's set converted to an object where the button had it.
+        if let Some(found) = project.menu_mut(menu) {
+            found.converted_psd_sets.push(crate::ConvertedPsdSet {
+                set: crate::DeletedPsdSet {
+                    layer: Some(3),
+                    name: String::new(),
+                },
+                rect: Some(rect),
+                orientation: crate::Orientation::default(),
+            });
+            // M6.1285: a PSD fitted into the frame at the button's place.
+            found.psd_fit = Some(crate::PsdFit {
+                canvas: [640, 480],
+                rect,
+            });
+        }
         let wide = project.add_menu(None)?;
         let _ = project.add_button(wide, "Play".to_owned(), Some(rect), Link::Stop)?;
         if let Some(found) = project.menu_mut(wide) {
@@ -227,6 +259,24 @@ mod tests {
                 h: 90
             })
         );
+        let object = |project: &Project| {
+            project
+                .menu(menu)
+                .and_then(|m| m.converted_psd_sets.first())
+                .and_then(|converted| converted.rect)
+        };
+        assert_eq!(
+            object(&project),
+            moved(&project, menu),
+            "the object with it"
+        );
+        let fitted = |project: &Project| {
+            project
+                .menu(menu)
+                .and_then(|m| m.psd_fit)
+                .map(|fit| fit.rect)
+        };
+        assert_eq!(fitted(&project), moved(&project, menu), "the PSD with it");
         // 16:9 SD: x 8/3 x.
         assert_eq!(
             moved(&project, wide),

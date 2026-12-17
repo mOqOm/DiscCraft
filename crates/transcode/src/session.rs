@@ -272,16 +272,23 @@ fn outdated(name: &str, age: Option<Duration>, prefix: &str, kept: &str) -> bool
     same_document || age.is_some_and(|age| age > KEEP)
 }
 
-/// Removes what [`outdated`] names. Failures are left alone (a file in use stays until the next time).
+/// Removes what [`outdated`] names. Failures are left alone (a file in use stays until the next time). M6.1222: only
+/// files, and nothing when `folder` is not a folder of this user's, or is a link (to a folder whose files would go).
 fn prune(folder: &Path, prefix: &str, kept: &Path, now: SystemTime) {
     let kept_name = kept
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if !disccraft_project::is_own_folder(folder) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
     for entry in entries.filter_map(Result::ok).take(MAX_SIBLINGS) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let age = entry
             .metadata()
@@ -472,6 +479,28 @@ mod tests {
         prune(&cache, &prefix, &new, SystemTime::now());
         assert!(!old.exists() && new.exists() && other.exists());
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// M6.1222: a cache folder that is a link (another user could make one in a temporary folder all users share) is
+    /// not pruned: the files of the folder it leads to stay.
+    #[test]
+    fn a_linked_cache_is_not_pruned() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("session-linked")?;
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir(&elsewhere)?;
+        let prefix = name_prefix(&dir.join("song.scraft"));
+        let file = elsewhere.join(format!("{prefix}0001.wav"));
+        std::fs::write(&file, [0_u8; 1])?;
+        let link = dir.join("cache");
+        if disccraft_test_support::link_folder(&elsewhere, &link).is_err() {
+            return Ok(());
+        }
+        let kept = link.join(format!("{prefix}0002.wav"));
+        prune(&link, &prefix, &kept, SystemTime::now());
+        assert!(file.is_file());
+        prune(&elsewhere, &prefix, &kept, SystemTime::now());
+        assert!(!file.exists(), "in the folder itself it goes");
         Ok(())
     }
 }

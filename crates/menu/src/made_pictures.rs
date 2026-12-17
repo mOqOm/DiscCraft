@@ -21,8 +21,21 @@ pub(crate) enum Made {
     Layer { opaque: bool },
     /// A picture as its file has it (a slide in a button); `opaque` without the file's alpha channel.
     Whole { opaque: bool },
-    /// A part of a layered document (`over_video`: of one whose bottom layer gives way to a video).
-    Part { over_video: bool, part: Part },
+    /// M6.1293: a still picture over white in the place of the bottom layer of a layered document of `canvas` pixels,
+    /// in a frame of `frame` pixels that is 16:9 when `wide`; `opaque` without the file's alpha channel.
+    Bottom {
+        opaque: bool,
+        canvas: (u32, u32),
+        wide: bool,
+        frame: (u16, u16),
+    },
+    /// A part of a layered document (`over_video`: of one whose bottom layer gives way to a video; `look`: drawn with a
+    /// menu's eyes on its layers, M6.1261, 0 for none).
+    Part {
+        over_video: bool,
+        look: u64,
+        part: Part,
+    },
 }
 
 /// A part of a layered document ([`disccraft_photo::PsdPages`]).
@@ -37,6 +50,8 @@ pub(crate) enum Part {
     /// A button set of a page, and its video frame, by their numbers.
     Set(usize, usize),
     Frame(usize, usize),
+    /// A button set of a page whose button was converted to an object, as Encore leaves it (M6.1259).
+    Object(usize, usize),
 }
 
 /// A picture's file as it was when it was made, what it is of it, and the size asked for.
@@ -157,7 +172,7 @@ pub(crate) mod tests {
         let place = |x, y, w, h| Rect { x, y, w, h };
         let id = project.add_menu(None).unwrap();
         let menu = project.menus.get_mut(&id).unwrap();
-        menu.background = MenuBackground::Image { asset: background };
+        menu.background = MenuBackground::image(background);
         menu.graphics = vec![
             graphic(place(30, 40, 400, 300), Orientation::default()),
             graphic(place(300, 200, 90, 60), Orientation::default()),

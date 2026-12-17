@@ -1,11 +1,13 @@
 //! Slideshow and playlist commands.
 
 use crate::params::{
-    opt_str, opt_u64, opt_value, req_link, req_str, req_u64, req_usize, time_param,
+    opt_str, opt_u64, opt_value, req_link, req_str, req_u64, req_usize, time_param, with_streams,
 };
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{
-    AssetId, PlaylistItem, SlideScale, SlideTransition, Tick, TimelineId, TransitionKind,
+    AssetId, LinkStreams, PlaylistItem, SlideAttributes, SlideEffect, SlidePan, SlideScale,
+    SlideTransition, SlideZoom, Tick, TimelineId, TransitionAntiAliasing, TransitionDirection,
+    TransitionKind, TransitionOptions,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -45,6 +47,16 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         params: r#"{"slideshow": id, "asset": id, "seconds"?: number}"#,
         enabled: always_enabled,
         run: run_add_slide,
+        journal: true,
+    },
+    CommandSpec {
+        id: "slideshow.addSlides",
+        label: "Add Slides",
+        menu: &["Slideshow"],
+        shortcut: None,
+        params: r#"{"slideshow": id, "assets": [id] (pictures, added in this order), "before"?: index (the gap they go to: before the slide at it; without it, the end), "seconds"?: number}"#,
+        enabled: always_enabled,
+        run: run_add_slides,
         journal: true,
     },
     CommandSpec {
@@ -92,7 +104,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Slide Transition",
         menu: &["Slideshow"],
         shortcut: None,
-        params: r#"{"slideshow": id, "slide": index, "kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | null, "seconds"?: number, "timecode"?: string, "time"?: ticks}"#,
+        params: r#"{"slideshow": id, "slide": index, "kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound" | null, "seconds"?: number, "timecode"?: string, "time"?: ticks, "direction"?: "westToEast" | "eastToWest" | "northToSouth" | "southToNorth" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast", "reverse"?: bool, "borderWidth"?: 0-1000 (pixels), "borderColor"?: [r, g, b], "antiAliasing"?: "off" | "low" | "medium" | "high", "position"?: [x, y] (0-10000 pixels of the frame; Zoom's and Iris Round's centre)}"#,
         enabled: always_enabled,
         run: run_set_slide_transition,
         journal: true,
@@ -102,7 +114,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Slideshow Transition",
         menu: &["Slideshow"],
         shortcut: None,
-        params: r#"{"slideshow": id, "kind"?: "none" | "crossDissolve" | "dipToBlack" | "wipe", "seconds"?: number, "timecode"?: string, "time"?: ticks}"#,
+        params: r#"{"slideshow": id, "kind"?: "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "timecode"?: string, "time"?: ticks, "direction"?: "westToEast" | "eastToWest" | "northToSouth" | "southToNorth" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast", "reverse"?: bool, "borderWidth"?: 0-1000 (pixels), "borderColor"?: [r, g, b], "antiAliasing"?: "off" | "low" | "medium" | "high", "position"?: [x, y] (0-10000 pixels of the frame; Zoom's and Iris Round's centre)}"#,
         enabled: always_enabled,
         run: run_set_transition,
         journal: true,
@@ -122,9 +134,19 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Slide Pan and Zoom",
         menu: &["Slideshow"],
         shortcut: None,
-        params: r#"{"slideshow": id, "slide": index, "on"?: bool, "pan"?: "none" | "left" | "right" | "up" | "down", "zoom"?: "in" | "out" | "none"}"#,
+        params: r#"{"slideshow": id, "slide": index, "on"?: bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}"#,
         enabled: always_enabled,
         run: run_set_slide_effect,
+        journal: true,
+    },
+    CommandSpec {
+        id: "slideshow.pasteAttributes",
+        label: "Paste Attributes",
+        menu: &["Slideshow"],
+        shortcut: None,
+        params: r#"{"slideshow": id, "slides": [index], "transition": {"kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "time"?: ticks} | null (null: the slideshow's), "transitionOptions"?: {"direction"?, "reverse"?, "borderWidth"?, "borderColor"?, "antiAliasing"?, "position"?} (as setSlideTransition's; left out, or each one left out: the first), "panZoom": bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}"#,
+        enabled: always_enabled,
+        run: run_paste_slide_attributes,
         journal: true,
     },
     CommandSpec {
@@ -132,7 +154,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Slideshow Random Pan and Zoom",
         menu: &["Slideshow"],
         shortcut: None,
-        params: r#"{"slideshow": id, "on": bool}"#,
+        params: r#"{"slideshow": id, "on": bool, "seed"?: number (the same seed, the same picks; without it, new ones each time)}"#,
         enabled: always_enabled,
         run: run_set_random_pan_zoom,
         journal: true,
@@ -165,6 +187,26 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         params: r#"{"slideshow": id, "slide": index}"#,
         enabled: always_enabled,
         run: run_remove_slide,
+        journal: true,
+    },
+    CommandSpec {
+        id: "slideshow.removeSlides",
+        label: "Remove Slides",
+        menu: &["Slideshow"],
+        shortcut: None,
+        params: r#"{"slideshow": id, "slides": [index]}"#,
+        enabled: always_enabled,
+        run: run_remove_slides,
+        journal: true,
+    },
+    CommandSpec {
+        id: "slideshow.moveSlides",
+        label: "Reorder Slides",
+        menu: &["Slideshow"],
+        shortcut: None,
+        params: r#"{"slideshow": id, "slides": [index], "before": index}"#,
+        enabled: always_enabled,
+        run: run_move_slides,
         journal: true,
     },
     CommandSpec {
@@ -222,7 +264,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set End Action",
         menu: &["Slideshow"],
         shortcut: None,
-        params: r#"{"slideshow": id, "target": Link}"#,
+        params: r#"{"slideshow": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
         enabled: always_enabled,
         run: run_set_slideshow_end_action,
         journal: true,
@@ -232,7 +274,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Override",
         menu: &["Slideshow"],
         shortcut: None,
-        params: r#"{"slideshow": id, "target"?: Link} (where to go when the title the end action plays is over)"#,
+        params: r#"{"slideshow": id, "target"?: Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null} (where to go when the title the end action plays is over)"#,
         enabled: always_enabled,
         run: run_set_slideshow_override,
         journal: true,
@@ -242,7 +284,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Remote Menu",
         menu: &["Slideshow"],
         shortcut: None,
-        params: r#"{"slideshow": id, "target": Link} (DVD; "lastMenu" unless it is set)"#,
+        params: r#"{"slideshow": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null} (DVD; "lastMenu" unless it is set)"#,
         enabled: always_enabled,
         run: run_set_slideshow_menu_remote,
         journal: true,
@@ -282,7 +324,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Add Item",
         menu: &["Playlist"],
         shortcut: None,
-        params: r#"{"playlist": id, "timeline"?: id, "slideshow"?: id, "chapterPlaylist"?: id, "target"?: Link, "at"?: index}"#,
+        params: r#"{"playlist": id, "timeline"?: id, "chapter"?: index (the timeline's chapter to play from, from 0), "slideshow"?: id, "chapterPlaylist"?: id, "entry"?: index (the chapter playlist's item to play from, from 0), "target"?: Link, "at"?: index, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
         enabled: always_enabled,
         run: run_add_playlist_item,
         journal: true,
@@ -312,7 +354,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set End Action",
         menu: &["Playlist"],
         shortcut: None,
-        params: r#"{"playlist": id, "target": Link}"#,
+        params: r#"{"playlist": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
         enabled: always_enabled,
         run: run_set_playlist_end_action,
         journal: true,
@@ -434,6 +476,41 @@ fn run_add_slide(session: &mut Session, params: &Value) -> CommandResult {
 
     let slide = u64::try_from(index).map_err(|_| "slide index is too large".to_string())?;
     Ok(object(&[("slide", Value::from(slide))]))
+}
+
+/// M6.1280: pictures dropped on the slideshow viewer, as Encore's: a slide for each of "assets", in that order, in the
+/// gap before the slide at "before" (without it, at the end). All of them must be pictures (nothing is added
+/// otherwise). Returns the new slides' indices as `slides`.
+fn run_add_slides(session: &mut Session, params: &Value) -> CommandResult {
+    let id = req_u64(params, "slideshow")?;
+    let error = || "parameter \"assets\" must be an array of asset ids".to_string();
+    let Some(Value::Array(values)) = opt_value(params, "assets") else {
+        return Err(error());
+    };
+    let assets = values
+        .iter()
+        .map(|value| value.as_u64().map(AssetId).ok_or_else(error))
+        .collect::<Result<Vec<AssetId>, String>>()?;
+    let before = match opt_value(params, "before") {
+        None => None,
+        Some(_) => Some(req_usize(params, "before")?),
+    };
+    let duration = match opt_value(params, "seconds") {
+        Some(value) => seconds_to_tick(value)?,
+        None => session
+            .project
+            .slideshow(id)
+            .map(|slideshow| slideshow.slide_duration)
+            .ok_or_else(|| format!("slideshow {id} does not exist"))?,
+    };
+    let added = session
+        .project
+        .insert_slides(id, &assets, before, duration)
+        .map_err(|error| error.to_string())?;
+    Ok(object(&[(
+        "slides",
+        Value::Array(added.into_iter().map(Value::from).collect()),
+    )]))
 }
 
 /// A duration from "seconds" (number), "timecode" (string) or "time" (ticks).
@@ -594,28 +671,32 @@ fn run_set_slide_text(session: &mut Session, params: &Value) -> CommandResult {
     Ok(empty_object())
 }
 
-/// One slide's own transition. `"kind": null` (or no kind) makes the slide follow the show again; without a
-/// duration the slide keeps its own, or takes the show's.
+/// One slide's own transition, the cut out of it (M6.1283: as Encore's; the last slide keeps one, but it plays nowhere).
+/// `"kind": null` (or no kind) makes the slide follow the show again; without a duration the slide keeps its own, or
+/// takes the show's. The options given (M6.1286, [`options_params`]) change the slide's, which it keeps whatever its
+/// kind, as Encore's.
 fn run_set_slide_transition(session: &mut Session, params: &Value) -> CommandResult {
     let id = req_u64(params, "slideshow")?;
     let slide = req_usize(params, "slide")?;
-    let (show_duration, current) = session
+    let (show_duration, current, current_options) = session
         .project
         .slideshow(id)
         .map(|show| {
+            let own = show.slides.get(slide);
             (
                 show.transition_duration,
-                show.slides.get(slide).and_then(|slide| slide.transition),
+                own.and_then(|slide| slide.transition_out),
+                own.map(|slide| slide.transition_options)
+                    .unwrap_or_default(),
             )
         })
         .ok_or_else(|| format!("slideshow {id} does not exist"))?;
+    let options = options_params(params, current_options)?;
     let transition = match opt_str(params, "kind")? {
         None => None,
         Some(text) => {
-            let kind = TransitionKind::parse(&text).ok_or_else(|| {
-                "parameter \"kind\" must be \"none\", \"crossDissolve\", \"dipToBlack\" or \"wipe\""
-                    .to_string()
-            })?;
+            let kind =
+                TransitionKind::parse(&text).ok_or_else(|| unknown_transition("\"kind\""))?;
             let given = ["seconds", "timecode", "time"]
                 .iter()
                 .any(|name| params.get(*name).is_some_and(|value| !value.is_null()));
@@ -631,7 +712,23 @@ fn run_set_slide_transition(session: &mut Session, params: &Value) -> CommandRes
         .project
         .set_slide_transition(id, slide, transition)
         .map_err(|error| error.to_string())?;
+    if let Some(options) = options {
+        session
+            .project
+            .set_slide_transition_options(id, slide, options)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(empty_object())
+}
+
+/// M6.1283: the error for a transition's kind that is none of Encore's seventeen or "none".
+fn unknown_transition(parameter: &str) -> String {
+    format!(
+        "parameter {parameter} must be one of {}",
+        TransitionKind::ALL
+            .map(|kind| format!("\"{}\"", kind.as_str()))
+            .join(", ")
+    )
 }
 
 /// The transition and its length; a missing "kind" keeps the kind, a missing duration keeps the length.
@@ -640,13 +737,17 @@ fn run_set_transition(session: &mut Session, params: &Value) -> CommandResult {
     let current = session
         .project
         .slideshow(id)
-        .map(|slideshow| (slideshow.transition, slideshow.transition_duration))
+        .map(|slideshow| {
+            (
+                slideshow.transition,
+                slideshow.transition_duration,
+                slideshow.transition_options,
+            )
+        })
         .ok_or_else(|| format!("slideshow {id} does not exist"))?;
+    let options = options_params(params, current.2)?;
     let kind = match opt_str(params, "kind")? {
-        Some(text) => TransitionKind::parse(&text).ok_or_else(|| {
-            "parameter \"kind\" must be \"none\", \"crossDissolve\", \"dipToBlack\" or \"wipe\""
-                .to_string()
-        })?,
+        Some(text) => TransitionKind::parse(&text).ok_or_else(|| unknown_transition("\"kind\""))?,
         None => current.0,
     };
     let given = ["seconds", "timecode", "time"]
@@ -661,7 +762,128 @@ fn run_set_transition(session: &mut Session, params: &Value) -> CommandResult {
         .project
         .set_transition(id, kind, duration)
         .map_err(|error| error.to_string())?;
+    if let Some(options) = options {
+        session
+            .project
+            .set_transition_options(id, options)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(empty_object())
+}
+
+/// M6.1286: the largest "borderWidth" of a transition, in pixels (wider than any frame).
+const MAX_BORDER_WIDTH: u64 = 1000;
+
+/// M6.1286: the largest coordinate of a transition's "position", in pixels (Encore takes points outside the frame).
+const MAX_POSITION: u64 = 10_000;
+
+/// One option's parameter: its name and what it changes.
+type OptionParam = (
+    &'static str,
+    fn(&mut TransitionOptions, &Value) -> Result<(), String>,
+);
+
+/// M6.1286: Encore's options of a transition from "direction", "reverse", "borderWidth", "borderColor",
+/// "antiAliasing" and "position", over `current` (each one left out keeps its value); `None` when none is given.
+fn options_params(
+    params: &Value,
+    current: TransitionOptions,
+) -> Result<Option<TransitionOptions>, String> {
+    const PARAMS: [OptionParam; 6] = [
+        ("direction", set_direction),
+        ("reverse", set_reverse),
+        ("borderWidth", set_border_width),
+        ("borderColor", set_border_color),
+        ("antiAliasing", set_anti_aliasing),
+        ("position", set_position),
+    ];
+    let mut options = current;
+    let mut given = false;
+    for (name, set) in PARAMS {
+        if let Some(value) = opt_value(params, name) {
+            set(&mut options, value)?;
+            given = true;
+        }
+    }
+    Ok(given.then_some(options))
+}
+
+fn set_direction(options: &mut TransitionOptions, value: &Value) -> Result<(), String> {
+    options.direction = value
+        .as_str()
+        .and_then(TransitionDirection::parse)
+        .ok_or_else(|| {
+            let names: Vec<&str> = TransitionDirection::ALL
+                .into_iter()
+                .map(TransitionDirection::as_str)
+                .collect();
+            format!(
+                "parameter \"direction\" must be one of {}",
+                names.join(", ")
+            )
+        })?;
+    Ok(())
+}
+
+fn set_reverse(options: &mut TransitionOptions, value: &Value) -> Result<(), String> {
+    options.reverse = value
+        .as_bool()
+        .ok_or_else(|| "parameter \"reverse\" must be true or false".to_string())?;
+    Ok(())
+}
+
+fn set_border_width(options: &mut TransitionOptions, value: &Value) -> Result<(), String> {
+    options.border_width = value
+        .as_u64()
+        .filter(|width| *width <= MAX_BORDER_WIDTH)
+        .and_then(|width| u32::try_from(width).ok())
+        .ok_or_else(|| {
+            format!("parameter \"borderWidth\" must be a whole number from 0 to {MAX_BORDER_WIDTH}")
+        })?;
+    Ok(())
+}
+
+fn set_border_color(options: &mut TransitionOptions, value: &Value) -> Result<(), String> {
+    let error = || "parameter \"borderColor\" must be [r, g, b], each 0 to 255".to_string();
+    let parts = value
+        .as_array()
+        .filter(|parts| parts.len() == 3)
+        .ok_or_else(error)?;
+    for (slot, part) in options.border_color.iter_mut().zip(parts) {
+        *slot = part
+            .as_u64()
+            .and_then(|part| u8::try_from(part).ok())
+            .ok_or_else(error)?;
+    }
+    Ok(())
+}
+
+fn set_anti_aliasing(options: &mut TransitionOptions, value: &Value) -> Result<(), String> {
+    options.anti_aliasing = value
+        .as_str()
+        .and_then(TransitionAntiAliasing::parse)
+        .ok_or_else(|| "parameter \"antiAliasing\" must be off, low, medium or high".to_string())?;
+    Ok(())
+}
+
+fn set_position(options: &mut TransitionOptions, value: &Value) -> Result<(), String> {
+    let error = || {
+        format!(
+            "parameter \"position\" must be [x, y], each a whole number from 0 to {MAX_POSITION}"
+        )
+    };
+    let parts = value
+        .as_array()
+        .filter(|parts| parts.len() == 2)
+        .ok_or_else(error)?;
+    for (slot, part) in options.position.iter_mut().zip(parts) {
+        *slot = part
+            .as_u64()
+            .filter(|part| *part <= MAX_POSITION)
+            .and_then(|part| u32::try_from(part).ok())
+            .ok_or_else(error)?;
+    }
+    Ok(())
 }
 
 /// The colour set of a slideshow's subtitles (the slides choose a group of it with Highlight).
@@ -675,7 +897,8 @@ fn run_set_slideshow_colors(session: &mut Session, params: &Value) -> CommandRes
     Ok(empty_object())
 }
 
-/// Encore's "Pan & Zoom" of a slide: `on` false turns it off; `pan` / `zoom` set the effect (and turn it on).
+/// Encore's "Pan & Zoom" of a slide: `on` false turns it off, keeping the values (M6.1280); `pan` / `zoom` set the
+/// values (and, without `on`, turn it on).
 fn run_set_slide_effect(session: &mut Session, params: &Value) -> CommandResult {
     let id = req_u64(params, "slideshow")?;
     let index = req_usize(params, "slide")?;
@@ -687,66 +910,131 @@ fn run_set_slide_effect(session: &mut Session, params: &Value) -> CommandResult 
                 .ok_or_else(|| "parameter \"on\" must be true or false".to_string())?,
         ),
     };
-    let pan = match params.get("pan") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_str()
-                .and_then(disccraft_project::SlidePan::parse)
-                .ok_or_else(|| {
-                    "parameter \"pan\" must be none, left, right, up or down".to_string()
-                })?,
-        ),
-    };
-    let zoom = match params.get("zoom") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_str()
-                .and_then(disccraft_project::SlideZoom::parse)
-                .ok_or_else(|| "parameter \"zoom\" must be in, out or none".to_string())?,
-        ),
-    };
+    let (pan, zoom) = pan_zoom_params(params)?;
     if on.is_none() && pan.is_none() && zoom.is_none() {
         return Err("give \"on\", \"pan\" or \"zoom\"".to_string());
     }
-    let current = session
+    // M6.1280: the values kept while it is off come back when it is turned on, as in Encore.
+    let mut values = session
         .project
         .slideshow(id)
         .and_then(|show| show.slides.get(index))
         .ok_or_else(|| "slide index out of range".to_string())?
-        .effect;
-    let effect = if on == Some(false) {
-        None
-    } else {
-        let mut effect = current.unwrap_or_default();
-        if let Some(pan) = pan {
-            effect.pan = pan;
-        }
-        if let Some(zoom) = zoom {
-            effect.zoom = zoom;
-        }
-        Some(effect)
-    };
+        .pan_zoom();
+    if let Some(pan) = pan {
+        values.pan = pan;
+    }
+    if let Some(zoom) = zoom {
+        values.zoom = zoom;
+    }
     session
         .project
-        .set_slide_effect(id, index, effect)
+        .set_slide_pan_zoom(id, index, on.unwrap_or(true), values)
         .map_err(|error| error.to_string())?;
     Ok(empty_object())
 }
 
-/// Encore's "Random Pan & Zoom" of a slideshow.
+/// The "pan" and "zoom" of a slide's Pan & Zoom, each when given.
+fn pan_zoom_params(params: &Value) -> Result<(Option<SlidePan>, Option<SlideZoom>), String> {
+    let pan = match opt_value(params, "pan") {
+        None => None,
+        Some(value) => Some(value.as_str().and_then(SlidePan::parse).ok_or_else(|| {
+            let names: Vec<&str> = SlidePan::ALL.into_iter().map(SlidePan::as_str).collect();
+            format!("parameter \"pan\" must be one of {}", names.join(", "))
+        })?),
+    };
+    let zoom = match opt_value(params, "zoom") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(SlideZoom::parse)
+                .ok_or_else(|| "parameter \"zoom\" must be in, out or none".to_string())?,
+        ),
+    };
+    Ok((pan, zoom))
+}
+
+/// M6.1280: Encore's Paste Attributes on the slides at "slides": the transition ("transition": its kind and length, or
+/// null for the slideshow's; "transitionOptions": its options, M6.1286) and the Pan & Zoom ("panZoom" on or off, with
+/// the values "pan" and "zoom", kept while it is off) a slide's Copy Attributes took. The last slide, which cannot have
+/// a transition (a slide's is the cut out of it, M6.1283), is left as it is, as Encore leaves it. Returns the slides
+/// changed as `slides`.
+fn run_paste_slide_attributes(session: &mut Session, params: &Value) -> CommandResult {
+    let id = req_u64(params, "slideshow")?;
+    let slides = slide_indexes(params)?;
+    let transition = match opt_value(params, "transition") {
+        None => None,
+        Some(given) => {
+            let kind = given
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(TransitionKind::parse)
+                .ok_or_else(|| unknown_transition("\"transition\" \"kind\""))?;
+            let duration = duration_param(session, given)?;
+            Some(SlideTransition { kind, duration })
+        }
+    };
+    let pan_zoom = params
+        .get("panZoom")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "parameter \"panZoom\" must be true or false".to_string())?;
+    let (pan, zoom) = pan_zoom_params(params)?;
+    let values = SlideEffect {
+        pan: pan.unwrap_or_default(),
+        zoom: zoom.unwrap_or_default(),
+    };
+    // M6.1286: the transition's options, as Encore pastes them (all of them; left out, the first ones).
+    let options = match opt_value(params, "transitionOptions") {
+        None => TransitionOptions::default(),
+        Some(given) => options_params(given, TransitionOptions::default())?.unwrap_or_default(),
+    };
+    let attributes = SlideAttributes {
+        transition,
+        options,
+        pan_zoom,
+        values,
+    };
+    let changed = session
+        .project
+        .paste_slide_attributes(id, &slides, attributes)
+        .map_err(|error| error.to_string())?;
+    Ok(object(&[(
+        "slides",
+        Value::Array(changed.into_iter().map(Value::from).collect()),
+    )]))
+}
+
+/// Encore's "Random Pan & Zoom" of a slideshow. M6.1276, as Encore's: turned on, it writes a random pan and zoom into
+/// every slide (picked from "seed"; without it, new picks each time, as Encore's), turned off it turns every slide's
+/// pan and zoom off.
 fn run_set_random_pan_zoom(session: &mut Session, params: &Value) -> CommandResult {
     let id = req_u64(params, "slideshow")?;
     let on = params
         .get("on")
         .and_then(Value::as_bool)
         .ok_or_else(|| "parameter \"on\" must be a boolean".to_string())?;
+    let seed = match params.get("seed") {
+        None | Some(Value::Null) => fresh_seed(),
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "parameter \"seed\" must be a whole number from 0".to_string())?,
+    };
     session
         .project
-        .set_slideshow_random_pan_zoom(id, on)
+        .set_slideshow_random_pan_zoom(id, on, seed)
         .map_err(|error| error.to_string())?;
     Ok(empty_object())
+}
+
+/// A seed for new random picks: the clock's nanoseconds, with a count so two in the same moment differ.
+fn fresh_seed() -> u64 {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() as u64);
+    nanos ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 fn run_set_manual_advance(session: &mut Session, params: &Value) -> CommandResult {
@@ -778,6 +1066,51 @@ fn run_remove_slide(session: &mut Session, params: &Value) -> CommandResult {
         .map_err(|error| error.to_string())?;
 
     Ok(empty_object())
+}
+
+/// M6.1276: Delete with several slides chosen in the slideshow viewer (Encore's Remove Slides, one undo step).
+fn run_remove_slides(session: &mut Session, params: &Value) -> CommandResult {
+    let id = req_u64(params, "slideshow")?;
+    let slides = slide_indexes(params)?;
+    session
+        .project
+        .remove_slides(id, &slides)
+        .map_err(|error| error.to_string())?;
+    Ok(empty_object())
+}
+
+/// The slide indices of the parameter "slides".
+fn slide_indexes(params: &Value) -> Result<Vec<usize>, String> {
+    let error = || "parameter \"slides\" must be an array of slide indexes".to_string();
+    let Some(Value::Array(values)) = opt_value(params, "slides") else {
+        return Err(error());
+    };
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or_else(error)
+        })
+        .collect()
+}
+
+/// M6.1273: dragging slides in the slideshow viewer. The slides at `slides` go, in the show's order, to the gap before
+/// the slide now at `before` (the number of slides for the end). Returns their new indices as `slides`.
+fn run_move_slides(session: &mut Session, params: &Value) -> CommandResult {
+    let id = req_u64(params, "slideshow")?;
+    let slides = slide_indexes(params)?;
+    let before = req_usize(params, "before")?;
+
+    let places = session
+        .project
+        .move_slides(id, &slides, before)
+        .map_err(|error| error.to_string())?;
+    Ok(object(&[(
+        "slides",
+        Value::Array(places.into_iter().map(Value::from).collect()),
+    )]))
 }
 
 fn run_set_audio(session: &mut Session, params: &Value) -> CommandResult {
@@ -851,6 +1184,8 @@ fn run_set_slideshow_end_action(session: &mut Session, params: &Value) -> Comman
         return Err(format!("slideshow {id} does not exist"));
     };
 
+    // M6.1256: the audio and subtitle it selects, when they are given.
+    slideshow.end_action_streams = with_streams(slideshow.end_action_streams, params)?;
     slideshow.end_action = target;
     Ok(empty_object())
 }
@@ -871,6 +1206,11 @@ fn run_set_slideshow_override(session: &mut Session, params: &Value) -> CommandR
     let Some(slideshow) = session.project.slideshow_mut(id) else {
         return Err(format!("slideshow {id} does not exist"));
     };
+    // M6.1256: its audio and subtitle, when they are given; an override that is removed takes them with it.
+    slideshow.override_streams = match target {
+        Some(_) => with_streams(slideshow.override_streams, params)?,
+        None => LinkStreams::default(),
+    };
     slideshow.override_link = target;
     Ok(empty_object())
 }
@@ -882,6 +1222,8 @@ fn run_set_slideshow_menu_remote(session: &mut Session, params: &Value) -> Comma
     let Some(slideshow) = session.project.slideshow_mut(id) else {
         return Err(format!("slideshow {id} does not exist"));
     };
+    // M6.1262: the audio and subtitle it selects (Encore's Specify Link), when they are given.
+    slideshow.menu_remote_streams = with_streams(slideshow.menu_remote_streams, params)?;
     slideshow.menu_remote = target;
     Ok(empty_object())
 }
@@ -947,17 +1289,34 @@ fn run_create_playlist(session: &mut Session, params: &Value) -> CommandResult {
     Ok(object(&[("playlist", Value::from(id))]))
 }
 
-/// The item of `playlist.addItem`: one of "timeline" / "slideshow" / "chapterPlaylist", or "target" (a link
-/// that plays a title, as the pick whip and the link menu give it).
+/// The item of `playlist.addItem`: one of "timeline" (M6.1274: from "chapter", zero-based) / "slideshow" /
+/// "chapterPlaylist" (M6.1274: from "entry", zero-based), or "target" (a link that plays a title, as the pick whip, the
+/// link menu and the dialog give it: from its chapter or entry too).
 fn playlist_item_param(params: &Value) -> Result<PlaylistItem, String> {
-    if let Some(timeline) = opt_u64(params, "timeline")? {
-        return Ok(PlaylistItem::Timeline(TimelineId(timeline)));
+    let chapter = opt_index(params, "chapter")?;
+    let entry = opt_index(params, "entry")?;
+    let timeline = opt_u64(params, "timeline")?;
+    let list = opt_u64(params, "chapterPlaylist")?;
+    if chapter.is_some() && timeline.is_none() {
+        return Err("parameter \"chapter\" goes with \"timeline\"".to_string());
+    }
+    if entry.is_some() && (list.is_none() || timeline.is_some()) {
+        return Err("parameter \"entry\" goes with \"chapterPlaylist\"".to_string());
+    }
+    if let Some(timeline) = timeline {
+        return Ok(PlaylistItem::timeline_chapter(
+            TimelineId(timeline),
+            chapter.unwrap_or(0),
+        ));
     }
     if let Some(slideshow) = opt_u64(params, "slideshow")? {
         return Ok(PlaylistItem::Slideshow(slideshow));
     }
-    if let Some(list) = opt_u64(params, "chapterPlaylist")? {
-        return Ok(PlaylistItem::ChapterPlaylist(list));
+    if let Some(list) = list {
+        return Ok(match entry {
+            Some(entry) => PlaylistItem::ChapterPlaylistEntry { id: list, entry },
+            None => PlaylistItem::ChapterPlaylist(list),
+        });
     }
     if opt_value(params, "target").is_some() {
         let link = req_link(params, "target")?;
@@ -971,16 +1330,25 @@ fn playlist_item_param(params: &Value) -> Result<PlaylistItem, String> {
     )
 }
 
+/// An optional index parameter that fits a `u32` (a chapter's or an entry's).
+fn opt_index(params: &Value, name: &str) -> Result<Option<u32>, String> {
+    opt_u64(params, name)?
+        .map(|index| u32::try_from(index).map_err(|_| format!("parameter \"{name}\" is too large")))
+        .transpose()
+}
+
 fn run_add_playlist_item(session: &mut Session, params: &Value) -> CommandResult {
     let id = req_u64(params, "playlist")?;
     let item = playlist_item_param(params)?;
     let at = opt_u64(params, "at")?
         .map(|at| usize::try_from(at).map_err(|_| "parameter \"at\" is too large".to_string()))
         .transpose()?;
+    // M6.1262: the audio and subtitle the item selects before it plays (Encore's Specify Link of a playlist's item).
+    let streams = with_streams(LinkStreams::default(), params)?;
 
     let index = session
         .project
-        .add_playlist_entry(id, item, at)
+        .add_playlist_entry_with(id, item, at, streams)
         .map_err(|error| error.to_string())?;
 
     let item = u64::try_from(index).map_err(|_| "item index is too large".to_string())?;
@@ -1018,6 +1386,8 @@ fn run_set_playlist_end_action(session: &mut Session, params: &Value) -> Command
         return Err(format!("playlist {id} does not exist"));
     };
 
+    // M6.1256: the audio and subtitle it selects, when they are given.
+    playlist.end_action_streams = with_streams(playlist.end_action_streams, params)?;
     playlist.end_action = target;
     Ok(empty_object())
 }
@@ -1087,13 +1457,14 @@ fn to_json_value<T: Serialize>(value: &T) -> Result<Value, String> {
 mod tests {
     use crate::Session;
     use disccraft_project::{
-        PlaylistItem, SlideScale, SlideTransition, Tick, TransitionKind, has_errors,
+        PlaylistItem, SlideScale, SlideTransition, Tick, TransitionAntiAliasing,
+        TransitionDirection, TransitionKind, TransitionOptions, has_errors,
     };
+    use disccraft_test_support::TempDir;
     use serde_json::{Map, Value};
     use std::error::Error;
     use std::fs::{self, File};
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::path::Path;
 
     fn obj(entries: &[(&str, Value)]) -> Value {
         let mut map = Map::new();
@@ -1108,14 +1479,6 @@ mod tests {
             .get(key)
             .and_then(Value::as_u64)
             .ok_or_else(|| format!("missing {key}").into())
-    }
-
-    fn create_temp_dir() -> Result<PathBuf, Box<dyn Error>> {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("disccraft-m7-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        Ok(path)
     }
 
     fn run_slideshow_and_playlist(dir: &Path) -> Result<(), Box<dyn Error>> {
@@ -1228,9 +1591,88 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1274: `playlist.addItem` adds a timeline from a chapter ("chapter", or a chapter link as "target") and a
+    /// chapter playlist from an entry ("entry", or a link to it), each in one undo step; a chapter or an entry that is
+    /// not there, or one without its title, is refused.
+    #[test]
+    fn a_playlist_item_plays_from_a_chapter_or_an_entry() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let mut session = Session::new();
+        let asset = session.project.add_asset(Path::new("movie.m2v"))?;
+        let timeline = session.project.add_timeline(asset, None)?;
+        for seconds in [10, 20] {
+            let _ = session
+                .project
+                .add_chapter(timeline, Tick(254_016_000_000 * seconds), None)?;
+        }
+        let list = session.project.add_chapter_playlist(timeline, None)?;
+        for chapter in [2, 1] {
+            let _ = session
+                .project
+                .add_chapter_playlist_entry(list, chapter, None)?;
+        }
+        let playlist = session.project.add_playlist(None)?;
+        let t = timeline.0;
+        for params in [
+            json!({ "timeline": t, "chapter": 2 }),
+            json!({ "chapterPlaylist": list, "entry": 1 }),
+            json!({ "timeline": t, "chapter": 0 }),
+            json!({ "target": { "timeline": t, "chapter": 1 } }),
+            json!({ "target": { "chapterPlaylist": list, "entry": 0 } }),
+            json!({ "target": { "chapterPlaylist": list } }),
+        ] {
+            let mut params = params;
+            params["playlist"] = Value::from(playlist);
+            let _ = session.execute("playlist.addItem", &params)?;
+        }
+        let items = |session: &Session| {
+            session
+                .project
+                .playlist(playlist)
+                .map(|found| found.items.clone())
+                .unwrap_or_default()
+        };
+        let chapter = |chapter| PlaylistItem::TimelineChapter {
+            id: timeline,
+            chapter,
+        };
+        let entry = |entry| PlaylistItem::ChapterPlaylistEntry { id: list, entry };
+        assert_eq!(
+            items(&session),
+            vec![
+                chapter(2),
+                entry(1),
+                PlaylistItem::Timeline(timeline),
+                chapter(1),
+                entry(0),
+                PlaylistItem::ChapterPlaylist(list),
+            ]
+        );
+        session.undo()?;
+        assert_eq!(items(&session).len(), 5);
+        for wrong in [
+            json!({ "timeline": t, "chapter": 3 }),
+            json!({ "chapterPlaylist": list, "entry": 2 }),
+            json!({ "chapter": 1 }),
+            json!({ "slideshow": 5, "chapter": 1 }),
+            json!({ "entry": 0 }),
+            json!({ "timeline": t, "entry": 0 }),
+            json!({ "timeline": t, "chapter": 5_000_000_000_u64 }),
+        ] {
+            let mut params = wrong.clone();
+            params["playlist"] = Value::from(playlist);
+            assert!(
+                session.execute("playlist.addItem", &params).is_err(),
+                "{wrong}"
+            );
+        }
+        assert_eq!(items(&session).len(), 5);
+        Ok(())
+    }
+
     #[test]
     fn audio_clips_are_listed_and_undone() -> Result<(), Box<dyn Error>> {
-        let dir = create_temp_dir()?;
+        let dir = TempDir::new("lists-audio-clips")?;
         let first = dir.join("a.wav");
         let second = dir.join("b.wav");
         File::create(&first)?;
@@ -1289,13 +1731,355 @@ mod tests {
         );
         session.undo()?;
         assert_eq!(clips(&session), vec![a, b]);
-        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// M6.1273: slides dragged in the viewer go to the gap together, in the show's order, with one undo; a slide pans
+    /// in any of Encore's sixteen ways, and a pan it does not know is refused with the names it does.
+    #[test]
+    fn slides_are_reordered_and_pan_every_way() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("lists-slide-order")?;
+        let mut session = Session::new();
+        let slideshow = session.project.add_slideshow(None)?;
+        let mut assets = Vec::new();
+        for name in ["a.png", "b.png", "c.png", "d.png"] {
+            let image = dir.join(name);
+            File::create(&image)?;
+            let asset = session.project.add_asset(&image)?;
+            session
+                .project
+                .add_slide(slideshow, asset, Tick(254_016_000_000))?;
+            assets.push(asset);
+        }
+        let order = |session: &Session| -> Vec<usize> {
+            session
+                .project
+                .slideshow(slideshow)
+                .map(|show| {
+                    show.slides
+                        .iter()
+                        .filter_map(|slide| assets.iter().position(|asset| *asset == slide.asset))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let moved = session.execute(
+            "slideshow.moveSlides",
+            &obj(&[
+                ("slideshow", Value::from(slideshow)),
+                ("slides", serde_json::json!([3, 0])),
+                ("before", Value::from(2)),
+            ]),
+        )?;
+        assert_eq!(order(&session), vec![1, 0, 3, 2]);
+        assert_eq!(moved.get("slides"), Some(&serde_json::json!([1, 2])));
+        session.undo()?;
+        assert_eq!(order(&session), vec![0, 1, 2, 3]);
+        for wrong in [
+            serde_json::json!([4]),
+            serde_json::json!([1, 1]),
+            serde_json::json!("1"),
+        ] {
+            let refused = session.execute(
+                "slideshow.moveSlides",
+                &obj(&[
+                    ("slideshow", Value::from(slideshow)),
+                    ("slides", wrong),
+                    ("before", Value::from(0)),
+                ]),
+            );
+            assert!(refused.is_err());
+        }
+        assert_eq!(order(&session), vec![0, 1, 2, 3]);
+
+        let effect = |session: &Session| {
+            session
+                .project
+                .slideshow(slideshow)
+                .and_then(|show| show.slides.first())
+                .and_then(|slide| slide.effect)
+        };
+        for pan in disccraft_project::SlidePan::ALL {
+            session.execute(
+                "slideshow.setSlideEffect",
+                &obj(&[
+                    ("slideshow", Value::from(slideshow)),
+                    ("slide", Value::from(0)),
+                    ("pan", Value::from(pan.as_str())),
+                ]),
+            )?;
+            assert_eq!(effect(&session).map(|effect| effect.pan), Some(pan));
+        }
+        let refused = session.execute(
+            "slideshow.setSlideEffect",
+            &obj(&[
+                ("slideshow", Value::from(slideshow)),
+                ("slide", Value::from(0)),
+                ("pan", Value::from("sideways")),
+            ]),
+        );
+        let message = refused.err().unwrap_or_default();
+        assert!(message.contains("northwestToCenter"), "{message}");
+        Ok(())
+    }
+
+    /// M6.1276, as in Encore: slides chosen together are removed in one step (Remove Slides); Random Pan & Zoom writes
+    /// a pan and zoom into every slide, over its own, and one undo gives the slides theirs back; off turns them all off.
+    #[test]
+    fn slides_are_removed_together_and_take_random_pan_and_zoom() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("lists-slide-random")?;
+        let mut session = Session::new();
+        let slideshow = session.project.add_slideshow(None)?;
+        let mut assets = Vec::new();
+        for name in ["a.png", "b.png", "c.png", "d.png"] {
+            let image = dir.join(name);
+            File::create(&image)?;
+            let asset = session.project.add_asset(&image)?;
+            session
+                .project
+                .add_slide(slideshow, asset, Tick(254_016_000_000))?;
+            assets.push(asset);
+        }
+        let order = |session: &Session| -> Vec<usize> {
+            session
+                .project
+                .slideshow(slideshow)
+                .map(|show| {
+                    show.slides
+                        .iter()
+                        .filter_map(|slide| assets.iter().position(|asset| *asset == slide.asset))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let show = Value::from(slideshow);
+        session.execute(
+            "slideshow.removeSlides",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("slides", serde_json::json!([3, 1])),
+            ]),
+        )?;
+        assert_eq!(order(&session), vec![0, 2]);
+        assert_eq!(session.undo_label(), Some("Remove Slides"));
+        session.undo()?;
+        assert_eq!(order(&session), vec![0, 1, 2, 3]);
+        let refused = session.execute(
+            "slideshow.removeSlides",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("slides", serde_json::json!([0, 4])),
+            ]),
+        );
+        assert!(refused.is_err());
+        assert_eq!(order(&session), vec![0, 1, 2, 3]);
+
+        let effects = |session: &Session| -> Vec<Option<disccraft_project::SlideEffect>> {
+            session
+                .project
+                .slideshow(slideshow)
+                .map(|show| show.slides.iter().map(|slide| slide.effect).collect())
+                .unwrap_or_default()
+        };
+        session.execute(
+            "slideshow.setSlideEffect",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("slide", Value::from(1)),
+                ("pan", Value::from("up")),
+            ]),
+        )?;
+        let own = effects(&session);
+        let random = |on: bool, seed: Option<u64>| {
+            let mut params = vec![("slideshow", show.clone()), ("on", Value::from(on))];
+            params.extend(seed.map(|seed| ("seed", Value::from(seed))));
+            obj(&params)
+        };
+        session.execute("slideshow.setRandomPanZoom", &random(true, Some(5)))?;
+        let picked = effects(&session);
+        assert!(picked.iter().all(Option::is_some), "{picked:?}");
+        assert_ne!(picked, own);
+        session.undo()?;
+        assert_eq!(effects(&session), own);
+        session.execute("slideshow.setRandomPanZoom", &random(true, Some(5)))?;
+        assert_eq!(effects(&session), picked, "the same seed, the same picks");
+        session.execute("slideshow.setRandomPanZoom", &random(false, None))?;
+        assert!(effects(&session).iter().all(Option::is_none));
+        session.execute("slideshow.setRandomPanZoom", &random(true, None))?;
+        assert!(effects(&session).iter().all(Option::is_some));
+        assert!(
+            session
+                .execute(
+                    "slideshow.setRandomPanZoom",
+                    &obj(&[
+                        ("slideshow", show),
+                        ("on", Value::from(true)),
+                        ("seed", Value::from(-1))
+                    ]),
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// M6.1280: pictures dropped on the slideshow go in at the gap as one step ("Add Slides"); Paste Attributes gives
+    /// the chosen slides the copied transition and Pan & Zoom as one step, the last slide left as it is (M6.1283: a
+    /// slide's transition is the cut out of it); a slide's Pan & Zoom turned off keeps its values, and on again plays
+    /// them.
+    #[test]
+    fn pictures_are_added_at_a_gap_and_attributes_pasted() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("lists-slide-paste")?;
+        let mut session = Session::new();
+        let slideshow = session.project.add_slideshow(None)?;
+        let mut assets = Vec::new();
+        for name in ["a.png", "b.png", "c.png", "d.png", "e.wav"] {
+            let file = dir.join(name);
+            File::create(&file)?;
+            assets.push(session.project.add_asset(&file)?);
+        }
+        for asset in assets.iter().take(2) {
+            session
+                .project
+                .add_slide(slideshow, *asset, Tick(254_016_000_000))?;
+        }
+        let order = |session: &Session| -> Vec<usize> {
+            session
+                .project
+                .slideshow(slideshow)
+                .map(|show| {
+                    show.slides
+                        .iter()
+                        .filter_map(|slide| assets.iter().position(|asset| *asset == slide.asset))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let show = Value::from(slideshow);
+        let ids = |picks: &[usize]| -> Value {
+            Value::Array(
+                picks
+                    .iter()
+                    .filter_map(|pick| assets.get(*pick))
+                    .map(|asset| Value::from(asset.0))
+                    .collect(),
+            )
+        };
+        let added = session.execute(
+            "slideshow.addSlides",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("assets", ids(&[2, 3])),
+                ("before", Value::from(1)),
+            ]),
+        )?;
+        assert_eq!(added["slides"], serde_json::json!([1, 2]));
+        assert_eq!(order(&session), vec![0, 2, 3, 1]);
+        assert_eq!(session.undo_label(), Some("Add Slides"));
+        session.undo()?;
+        assert_eq!(order(&session), vec![0, 1]);
+        // A sound among them: nothing is added.
+        let refused = session.execute(
+            "slideshow.addSlides",
+            &obj(&[("slideshow", show.clone()), ("assets", ids(&[2, 4]))]),
+        );
+        assert!(refused.is_err());
+        let added = session.execute(
+            "slideshow.addSlides",
+            &obj(&[("slideshow", show.clone()), ("assets", ids(&[2, 3]))]),
+        )?;
+        assert_eq!(added["slides"], serde_json::json!([2, 3]));
+
+        let slide = |session: &Session, index: usize| {
+            session
+                .project
+                .slideshow(slideshow)
+                .and_then(|show| show.slides.get(index))
+                .cloned()
+        };
+        let pasted = session.execute(
+            "slideshow.pasteAttributes",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("slides", serde_json::json!([0, 2, 3])),
+                (
+                    "transition",
+                    serde_json::json!({ "kind": "wipe", "seconds": 1 }),
+                ),
+                ("panZoom", Value::from(false)),
+                ("pan", Value::from("southToCenter")),
+                ("zoom", Value::from("out")),
+            ]),
+        )?;
+        assert_eq!(pasted["slides"], serde_json::json!([0, 2]));
+        assert_eq!(session.undo_label(), Some("Paste Attributes"));
+        let last = slide(&session, 3).ok_or("slide")?;
+        assert_eq!(
+            (last.transition_out, last.effect, last.kept_effect),
+            (None, None, None)
+        );
+        for index in [0, 2] {
+            let pasted = slide(&session, index).ok_or("slide")?;
+            assert_eq!(
+                pasted.transition_out.map(|transition| transition.kind),
+                Some(TransitionKind::Wipe)
+            );
+            assert_eq!(pasted.effect, None);
+            assert_eq!(
+                pasted.pan_zoom().pan,
+                disccraft_project::SlidePan::SouthToCenter
+            );
+        }
+        // Turned on, the kept values play.
+        session.execute(
+            "slideshow.setSlideEffect",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("slide", Value::from(2)),
+                ("on", Value::from(true)),
+            ]),
+        )?;
+        let on = slide(&session, 2).ok_or("slide")?;
+        assert_eq!(
+            on.effect.map(|effect| (effect.pan, effect.zoom)),
+            Some((
+                disccraft_project::SlidePan::SouthToCenter,
+                disccraft_project::SlideZoom::Out
+            ))
+        );
+        // The slideshow's transition again, and Pan & Zoom on with the default values.
+        session.execute(
+            "slideshow.pasteAttributes",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("slides", serde_json::json!([2])),
+                ("transition", Value::Null),
+                ("panZoom", Value::from(true)),
+            ]),
+        )?;
+        let reset = slide(&session, 2).ok_or("slide")?;
+        assert_eq!(
+            (reset.transition_out, reset.effect),
+            (None, Some(disccraft_project::SlideEffect::default()))
+        );
+        let bad = session.execute(
+            "slideshow.pasteAttributes",
+            &obj(&[
+                ("slideshow", show),
+                ("slides", serde_json::json!([2])),
+                (
+                    "transition",
+                    serde_json::json!({ "kind": "wipe", "seconds": 60 }),
+                ),
+                ("panZoom", Value::from(true)),
+            ]),
+        );
+        assert!(bad.is_err());
         Ok(())
     }
 
     #[test]
     fn slide_scales_are_set_and_undone() -> Result<(), Box<dyn Error>> {
-        let dir = create_temp_dir()?;
+        let dir = TempDir::new("lists-slide-scales")?;
         let image = dir.join("slide.png");
         File::create(&image)?;
         let mut session = Session::new();
@@ -1329,7 +2113,7 @@ mod tests {
                 .project
                 .slideshow(slideshow)
                 .and_then(|show| show.slides.first())
-                .and_then(|slide| slide.transition)
+                .and_then(|slide| slide.transition_out)
         };
         session.execute(
             "slideshow.setSlideTransition",
@@ -1387,7 +2171,6 @@ mod tests {
                 )
                 .is_err()
         );
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -1431,6 +2214,25 @@ mod tests {
             current(&session),
             Some((TransitionKind::CrossDissolve, Tick(254_016_000_000)))
         );
+        // M6.1283: Encore's other fourteen too; an unknown one is refused with the list.
+        for kind in ["gradientWipe", "pageTurn", "cubeSpin", "irisRound"] {
+            session.execute(
+                "slideshow.setTransition",
+                &obj(&[
+                    ("slideshow", Value::from(slideshow)),
+                    ("kind", Value::from(kind)),
+                ]),
+            )?;
+            assert_eq!(current(&session).map(|(kind, _)| kind.as_str()), Some(kind));
+        }
+        let unknown = session.execute(
+            "slideshow.setTransition",
+            &obj(&[
+                ("slideshow", Value::from(slideshow)),
+                ("kind", Value::from("random")),
+            ]),
+        );
+        assert!(unknown.is_err_and(|error| error.contains("\"tumbleAway\"")));
         session.execute(
             "slideshow.setManualAdvance",
             &obj(&[
@@ -1454,9 +2256,7 @@ mod tests {
             Some(false)
         );
         // One slide's own Manual Advance: only that slide is held; the show's holds them all.
-        let dir =
-            std::env::temp_dir().join(format!("disccraft-slide-manual-{}", std::process::id()));
-        fs::create_dir_all(&dir)?;
+        let dir = TempDir::new("slide-manual")?;
         let mut pictures = Vec::new();
         for name in ["a.png", "b.png", "c.png"] {
             let path = dir.join(name);
@@ -1524,7 +2324,6 @@ mod tests {
         session.undo()?;
         session.undo()?;
         assert_eq!(held(&session), Some(vec![false, false, false]));
-        let _ = fs::remove_dir_all(&dir);
         for params in [
             obj(&[
                 ("slideshow", Value::from(slideshow)),
@@ -1540,13 +2339,149 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1286: Encore's options of a transition, a slide's and the show's, kept whatever the kind, pasted, undone.
+    #[test]
+    fn transition_options_are_set_pasted_and_undone() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("lists-transition-options")?;
+        let mut session = Session::new();
+        let slideshow = session.project.add_slideshow(None)?;
+        for name in ["a.png", "b.png", "c.png"] {
+            let file = dir.join(name);
+            File::create(&file)?;
+            let asset = session.project.add_asset(&file)?;
+            session
+                .project
+                .add_slide(slideshow, asset, Tick(254_016_000_000))?;
+        }
+        let show = Value::from(slideshow);
+        let slide_options = |session: &Session, index: usize| {
+            session
+                .project
+                .slideshow(slideshow)
+                .and_then(|show| show.slides.get(index))
+                .map(|slide| slide.transition_options)
+        };
+        session.execute(
+            "slideshow.setSlideTransition",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("slide", Value::from(0)),
+                ("kind", Value::from("wipe")),
+                ("direction", Value::from("northwestToSoutheast")),
+                ("borderWidth", Value::from(12)),
+                ("borderColor", serde_json::json!([255, 0, 255])),
+                ("antiAliasing", Value::from("medium")),
+            ]),
+        )?;
+        let set = TransitionOptions {
+            direction: TransitionDirection::NorthwestToSoutheast,
+            border_width: 12,
+            border_color: [255, 0, 255],
+            anti_aliasing: TransitionAntiAliasing::Medium,
+            ..TransitionOptions::default()
+        };
+        assert_eq!(slide_options(&session, 0), Some(set));
+        // Another kind, and only one option: the others stay, as Encore keeps them.
+        session.execute(
+            "slideshow.setSlideTransition",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("slide", Value::from(0)),
+                ("kind", Value::from("irisRound")),
+                ("reverse", Value::from(true)),
+                ("position", serde_json::json!([1000, 600])),
+            ]),
+        )?;
+        let reversed = TransitionOptions {
+            reverse: true,
+            position: [1000, 600],
+            ..set
+        };
+        assert_eq!(slide_options(&session, 0), Some(reversed));
+        session.undo()?;
+        assert_eq!(slide_options(&session, 0), Some(set));
+        // Copy and paste: all of them; left out, the first ones.
+        session.execute(
+            "slideshow.pasteAttributes",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("slides", serde_json::json!([1])),
+                (
+                    "transition",
+                    serde_json::json!({ "kind": "zoom", "seconds": 1 }),
+                ),
+                (
+                    "transitionOptions",
+                    serde_json::json!({ "borderColor": [255, 0, 255], "position": [360, 240] }),
+                ),
+                ("panZoom", Value::from(false)),
+            ]),
+        )?;
+        let pasted = TransitionOptions {
+            border_color: [255, 0, 255],
+            position: [360, 240],
+            ..TransitionOptions::default()
+        };
+        assert_eq!(slide_options(&session, 1), Some(pasted));
+        session.execute(
+            "slideshow.pasteAttributes",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("slides", serde_json::json!([0])),
+                ("transition", Value::Null),
+                ("panZoom", Value::from(false)),
+            ]),
+        )?;
+        assert_eq!(
+            slide_options(&session, 0),
+            Some(TransitionOptions::default())
+        );
+        // The show's own.
+        session.execute(
+            "slideshow.setTransition",
+            &obj(&[
+                ("slideshow", show.clone()),
+                ("direction", Value::from("southToNorth")),
+            ]),
+        )?;
+        assert_eq!(
+            session
+                .project
+                .slideshow(slideshow)
+                .map(|show| show.transition_options.direction),
+            Some(TransitionDirection::SouthToNorth)
+        );
+        for (name, value) in [
+            ("direction", Value::from("up")),
+            ("reverse", Value::from(1)),
+            ("borderWidth", Value::from(1001)),
+            ("borderWidth", Value::from(-1)),
+            ("borderColor", serde_json::json!([256, 0, 0])),
+            ("borderColor", serde_json::json!([0, 0])),
+            ("antiAliasing", Value::from("ultra")),
+            ("position", serde_json::json!([10_001, 0])),
+            ("position", serde_json::json!([0, 0, 0])),
+        ] {
+            let params = obj(&[
+                ("slideshow", show.clone()),
+                ("slide", Value::from(0)),
+                ("kind", Value::from("wipe")),
+                (name, value),
+            ]);
+            assert!(
+                session
+                    .execute("slideshow.setSlideTransition", &params)
+                    .is_err(),
+                "{params}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn slideshow_and_playlist_commands() -> Result<(), Box<dyn Error>> {
-        let dir = create_temp_dir()?;
-        let result = run_slideshow_and_playlist(&dir);
-        let _ = fs::remove_dir_all(&dir);
-        result?;
-        Ok(())
+        let dir = TempDir::new("lists-slideshow-playlist")?;
+        run_slideshow_and_playlist(&dir)
     }
 
     #[test]

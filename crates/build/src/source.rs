@@ -16,7 +16,7 @@ use crate::{
 };
 use disccraft_project::{DiscKind, Project, VideoStandard};
 use disccraft_udf::browse::{DiscFile, ImageSource, Listing, list_all, list_files};
-use disccraft_udf::image::{DVD_ROOT_NAMES, ImageFile, dvd_file_order};
+use disccraft_udf::image::{DVD_ROOT_NAMES, DvdMaking, ImageFile, dvd_file_order};
 use disccraft_udf::tree::{TreeContent, TreeFile, write_udf250_iso_with_dirs};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -415,16 +415,30 @@ fn copies_of(
 }
 
 impl ManagerCopies {
+    /// M6.1222: in DiscCraft's temporary folder (on Linux not the one all users share, where another user could make
+    /// the folder of this name first), a new folder closed to the others.
     fn new() -> Result<Self, String> {
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "disccraft-layer-break-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        Ok(Self(dir))
+        let temporary = disccraft_project::temporary_folder();
+        let mut tried = Err(format!("{}: no free name", temporary.display()));
+        // (A folder of the same name is left from an earlier run of the same process number.)
+        for _ in 0..1000 {
+            let dir = temporary.join(format!(
+                "disccraft-layer-break-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match disccraft_project::create_private_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    tried = Err(format!("{}: {error}", dir.display()));
+                    break;
+                }
+            }
+        }
+        tried
     }
 }
 
@@ -456,10 +470,10 @@ fn dvd_image(
             placing = place_files(&folder.main, &files)?;
         }
         // M6.1010: the break is settled before the image is written (it was written again for one that was moved).
-        let placed = layer::Placed::new(&placing.files, &placing.before, content)?;
+        let placed = layer::Placed::new(&placing.files, &placing.before, (content, &[]))?;
         // (The files are the user's, and stay.)
-        let kept = |_: &Path| {};
-        let before = (&placing.before[..], &kept as &dyn Fn(&Path));
+        let making = DvdMaking::default();
+        let before = (&placing.before[..], &making);
         let write = || write_dvd_files(&placing.files, content, label, image, before);
         let sectors = placed.sectors();
         if sectors <= SINGLE_LAYER_SECTORS {

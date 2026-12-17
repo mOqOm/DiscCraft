@@ -201,6 +201,13 @@ pub(crate) const WARNING_TEXT: Shade =
     Shade::new(rgb(240, 228, 66), rgb(140, 110, 0)).role(ColorToken::StatusWarnFg);
 pub(crate) const GOOD_TEXT: Shade =
     Shade::new(rgb(120, 190, 255), rgb(0, 90, 200)).role(ColorToken::StatusGoodFg);
+/// M6.1290: the line over the tile of a slide whose show is not rendered yet (Encore's red line; drawn in dashes as well, so
+/// that it is not told by its colour alone), and of one whose show is rendered (Encore's green). A suite theme's bad and
+/// good fills.
+pub(crate) const UNRENDERED_LINE: Shade =
+    Shade::new(rgb(240, 80, 80), rgb(200, 30, 30)).role(ColorToken::StatusBadSolid);
+pub(crate) const RENDERED_LINE: Shade =
+    Shade::new(rgb(80, 205, 110), rgb(20, 140, 55)).role(ColorToken::StatusGoodSolid);
 
 /// 行が言っていること（M6.481）: 問題、注意、よい結果。色と、形の違う印で示す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -544,11 +551,16 @@ pub(crate) fn table(id_salt: &str) -> egui::Grid {
 /// 一覧（[`TableFill`] と組にする表）: 選択中の行（見出しを除いた 0 始まり）を行全体の選択の色で塗る。見出しは
 /// [`TableFill`] が Encore のグラデーションで、行の区切り線は [`table_row`] が描く（M6.468）。
 pub(crate) fn table_selecting(id_salt: &str, selected: Option<usize>) -> egui::Grid {
+    table_selecting_many(id_salt, selected.into_iter().collect())
+}
+
+/// [`table_selecting`] with several rows chosen (M6.1269: the Project panel's, chosen with Ctrl or Shift).
+pub(crate) fn table_selecting_many(id_salt: &str, selected: Vec<usize>) -> egui::Grid {
     egui::Grid::new(id_salt)
         .min_col_width(48.0)
         .spacing([7.0, ROW_GAP])
         .with_row_color(move |row, _style| match row.checked_sub(1) {
-            Some(body) if Some(body) == selected => Some(SELECTION_ROW.get()),
+            Some(body) if selected.contains(&body) => Some(SELECTION_ROW.get()),
             _ => None,
         })
 }

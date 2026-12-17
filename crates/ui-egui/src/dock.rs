@@ -960,8 +960,9 @@ impl DiscContent<'_> {
     }
 
     /// タブの右クリックのメニュー（`WindowInputs` が取った右クリックで開く）: そのパネルのパネルのメニューと同じ
-    /// 項目に、Encore のタブのメニューと同じく フレームのほかのパネルを閉じる。craft-ui のタブのメニューは項目の名前が
-    /// 英語だけなので、DiscCraft が出す（M9.54）。
+    /// 項目に、Encore のタブのメニューと同じく フレームのほかのパネルを閉じる。craft-ui のタブのメニューは項目が
+    /// Encore と違うので、DiscCraft が出す（M9.54。そのころは項目の名前も英語だけだった。M9.174 の craft-libs からは
+    /// 日本語: PR #4009）。
     fn tab_menu(&mut self, ui: &mut Ui) {
         let window = ui.ctx().viewport_id();
         let Some((shown_in, panel, at, opening)) = self.app.tab_menu else {

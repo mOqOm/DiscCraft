@@ -201,11 +201,53 @@ pub fn open_address(address: &str) -> io::Result<()> {
 #[allow(unsafe_code)]
 mod imp {
     use std::io;
+    use std::marker::PhantomData;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
     use windows::Win32::UI::Shell::{AssocIsDangerous, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
+
+    /// COM started on the calling thread for as long as the guard lives (M6.1220). The shell's calls use COM
+    /// objects; on a thread that has not started COM they live in the program's multithreaded apartment, which ends
+    /// when the last thread that started it (the disc writer's, each time it lists the recorders) ends COM, and the
+    /// shell then crashed inside COM. With its own apartment the thread's objects are its own. The shell asks for a
+    /// single-threaded apartment without OLE 1.0 before `ShellExecute`.
+    struct Com {
+        /// Whether this guard started COM and so ends it: not when the thread is already in the multithreaded
+        /// apartment (it keeps that apartment alive itself) or COM could not start.
+        started: bool,
+        /// COM is per thread: the guard is not `Send`, so it ends COM on the thread that started it.
+        _thread: PhantomData<*const ()>,
+    }
+
+    impl Com {
+        fn start() -> Self {
+            // SAFETY: the reserved pointer is null as required. S_OK and S_FALSE (the thread was already in a
+            // single-threaded apartment) are each balanced by one `CoUninitialize` on this thread when the guard
+            // drops; a thread already in the multithreaded apartment gets RPC_E_CHANGED_MODE and is left as it was.
+            let started =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+                    .is_ok();
+            Self {
+                started,
+                _thread: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for Com {
+        fn drop(&mut self) {
+            if self.started {
+                // SAFETY: balances the successful `CoInitializeEx` in `start`, on the same thread (the guard is not
+                // `Send`), after every COM call made under it has returned.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
 
     /// A NUL-terminated UTF-16 copy of `text`, or `None` when it holds a NUL itself.
     fn wide(text: &std::ffi::OsStr) -> Option<Vec<u16>> {
@@ -228,8 +270,9 @@ mod imp {
         let Some(extension) = wide(&dotted) else {
             return true;
         };
+        let _com = Com::start();
         // SAFETY: `extension` is a NUL-terminated UTF-16 string that lives across the call; the function only reads
-        // it (and the registry).
+        // it (and the registry), and COM is started on this thread for the call.
         unsafe { AssocIsDangerous(PCWSTR(extension.as_ptr())) }.as_bool()
     }
 
@@ -263,9 +306,10 @@ mod imp {
                 "the path holds a NUL character",
             ));
         };
+        let _com = Com::start();
         // SAFETY: `file` is a NUL-terminated UTF-16 string that lives across the call; the other strings are null
         // (the default verb, no parameters, the default folder) and there is no owner window. The shell copies what
-        // it needs before it returns.
+        // it needs before it returns, and COM is started on this thread for the call as the shell asks.
         let result = unsafe {
             ShellExecuteW(
                 None,
@@ -296,6 +340,47 @@ mod imp {
                 "{} could not be opened (ShellExecute {code})",
                 path.display()
             ))),
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::panic)]
+    mod tests {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+        /// M6.1220: the shell is asked whether a kind of file runs code while another thread of the program starts COM's
+        /// multithreaded apartment and ends it again, over and over (as the disc writer's thread does each time it
+        /// lists the recorders). The asking thread had not started COM itself: the shell's objects lived in that
+        /// apartment, which went away under it, and the program crashed in COM (0xc0000005, one test run in 15 to 50).
+        #[test]
+        fn asking_while_another_thread_starts_and_ends_com_does_not_crash() {
+            let stop = Arc::new(AtomicBool::new(false));
+            let churn = {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        // SAFETY: no reserved pointer; the thread is in no other apartment, and each successful
+                        // start is ended on the same thread before the next.
+                        if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok() {
+                            std::thread::yield_now();
+                            // SAFETY: balances the successful CoInitializeEx just above, on the same thread.
+                            unsafe { CoUninitialize() };
+                        }
+                    }
+                })
+            };
+            let begun = std::time::Instant::now();
+            while begun.elapsed() < std::time::Duration::from_secs(3) {
+                for name in ["menu.psd", "clip.mp4", "still.png", "x.exe"] {
+                    let dangerous = super::dangerous(Path::new(name));
+                    assert_eq!(dangerous, name == "x.exe", "{name}");
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert!(churn.join().is_ok());
         }
     }
 }

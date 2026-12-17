@@ -15,7 +15,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use craft_media::ReadSeekSource;
 use craft_media::mpegts::File;
 
 /// The most indexes kept: the files of a few titles (an index is a table of a file's access units, some tens of
@@ -89,12 +88,12 @@ fn slot_of(key: &Key) -> Option<Slot> {
 /// Opens the program or transport stream `path`: the file to read its units from, and its index. `None` when the
 /// file cannot be read or is not such a stream.
 #[must_use]
-pub fn open(path: &Path) -> Option<(ReadSeekSource<fs::File>, Arc<File>)> {
+pub fn open(path: &Path) -> Option<(fs::File, Arc<File>)> {
     made(path).map(|(source, made)| (source, made.file))
 }
 
 /// [`open`] with the times the file states, where others name them (a Blu-ray's playlists, M6.776).
-pub(crate) fn open_as_clocked(path: &Path) -> Option<(ReadSeekSource<fs::File>, Arc<File>)> {
+pub(crate) fn open_as_clocked(path: &Path) -> Option<(fs::File, Arc<File>)> {
     made(path).map(|(source, made)| (source, made.as_clocked))
 }
 
@@ -170,9 +169,9 @@ pub(crate) fn is_cut(path: &Path) -> bool {
     made(path).is_some_and(|(_, made)| made.is_cut)
 }
 
-fn made(path: &Path) -> Option<(ReadSeekSource<fs::File>, Made)> {
+fn made(path: &Path) -> Option<(fs::File, Made)> {
     let key = key_of(path)?;
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let slot = slot_of(&key)?;
     let made = slot
         .get_or_init(|| {

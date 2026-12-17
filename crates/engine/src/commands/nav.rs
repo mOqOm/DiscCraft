@@ -1,6 +1,6 @@
-use crate::params::{opt_u64, req_link, req_u64};
+use crate::params::{opt_u64, req_link, req_u64, with_streams};
 use crate::{CommandResult, CommandSpec, Session};
-use disccraft_project::{FLOWCHART_LIMIT, FlowPoint, Link};
+use disccraft_project::{FLOWCHART_LIMIT, FlowPoint, Link, LinkStreams};
 use serde_json::Value;
 
 use super::{always_enabled, empty_object};
@@ -21,7 +21,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Disc Override",
         menu: &["Disc"],
         shortcut: None,
-        params: r#"{"target": Link | null}"#,
+        params: r#"{"target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
         enabled: always_enabled,
         run: run_set_first_play_override,
         journal: true,
@@ -31,7 +31,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Title Button",
         menu: &["Navigation"],
         shortcut: None,
-        params: r#"{"target": Link}"#,
+        params: r#"{"target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
         enabled: always_enabled,
         run: run_set_title_remote,
         journal: true,
@@ -159,13 +159,46 @@ fn run_set_first_play_override(session: &mut Session, params: &Value) -> Command
     {
         return Err("the override target does not exist".to_string());
     }
-    session.project.settings.first_play_override = target;
+    let settings = &mut session.project.settings;
+    // M6.1262: its audio and subtitle, when they are given; an override that is removed takes them with it.
+    settings.first_play_override_streams = match target {
+        Some(_) => with_streams(settings.first_play_override_streams, params)?,
+        None => LinkStreams::default(),
+    };
+    settings.first_play_override = target;
     Ok(empty_object())
 }
 
+/// The disc's Title button and, when they are given, the audio and subtitle it selects before it goes there (Encore's
+/// Specify Link, M6.1262); a Title button that is cleared or set to Stop takes them with it, as in Encore. It goes
+/// where Encore's can (M6.1265): a menu, a timeline from its start, a slideshow, a playlist, a whole chapter playlist or
+/// Stop; not a later chapter, an entry of a chapter playlist (M6.1266), the last menu nor Resume.
 fn run_set_title_remote(session: &mut Session, params: &Value) -> CommandResult {
     let target = req_link(params, "target")?;
-    session.project.settings.title_remote = target;
+    match target {
+        Link::LastMenu | Link::Resume => {
+            return Err("the Title button cannot go to the last menu or resume".to_string());
+        }
+        Link::Timeline { .. } if !target.suits_title_button() => {
+            return Err(
+                "the Title button goes to a timeline from its start, not to a later chapter"
+                    .to_string(),
+            );
+        }
+        Link::ChapterPlaylist { .. } if !target.suits_title_button() => {
+            return Err(
+                "the Title button goes to a whole chapter playlist, not to one of its entries"
+                    .to_string(),
+            );
+        }
+        _ => {}
+    }
+    let settings = &mut session.project.settings;
+    settings.title_remote_streams = match target {
+        Link::NotSet | Link::Stop => LinkStreams::default(),
+        _ => with_streams(settings.title_remote_streams, params)?,
+    };
+    settings.title_remote = target;
     Ok(empty_object())
 }
 
@@ -308,6 +341,190 @@ mod tests {
         assert!(session.execute("flowchart.arrange", &json!({})).is_err());
         session.execute("edit.undo", &json!({}))?;
         assert_eq!(session.project.flowchart.len(), 1);
+        Ok(())
+    }
+
+    /// M6.1265: the Title button goes where Encore's can: a menu, a timeline from its start, a slideshow, a playlist,
+    /// a chapter playlist or Stop, with the audio and subtitle it selects; a later chapter, an entry of a chapter
+    /// playlist (M6.1266), the last menu and Resume are refused and change nothing; Stop, like clearing it, drops the
+    /// numbers.
+    #[test]
+    fn the_title_button_goes_where_encores_can() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{Link, LinkStreams, SubtitleDefault, TimelineId};
+        let mut session = Session::new();
+        let asset = session
+            .project
+            .add_asset(std::path::Path::new("movie.mp4"))?
+            .0;
+        let timeline = session.execute("timeline.create", &json!({ "asset": asset }))?;
+        let timeline = timeline
+            .get("timeline")
+            .and_then(|v| v.as_u64())
+            .ok_or("timeline")?;
+        let show = session.project.add_slideshow(None)?;
+        let list = session.project.add_playlist(None)?;
+        let chapters = session
+            .project
+            .add_chapter_playlist(TimelineId(timeline), None)?;
+        let _ = session
+            .project
+            .add_chapter_playlist_entry(chapters, 0, None)?;
+        let two_off = LinkStreams {
+            audio: Some(2),
+            subtitle: SubtitleDefault::Off,
+        };
+        session.execute(
+            "nav.setTitleRemote",
+            &json!({"target": {"timeline": timeline}, "audio": 2, "subtitle": "off"}),
+        )?;
+        let settings = |session: &Session| {
+            (
+                session.project.settings.title_remote.clone(),
+                session.project.settings.title_remote_streams,
+            )
+        };
+        let start = Link::Timeline {
+            id: TimelineId(timeline),
+            chapter: 0,
+        };
+        assert_eq!(settings(&session), (start.clone(), two_off));
+        for refused in [
+            json!({"timeline": timeline, "chapter": 1}),
+            json!({"chapterPlaylist": chapters, "entry": 0}),
+            json!("lastMenu"),
+            json!("resume"),
+        ] {
+            assert!(
+                session
+                    .execute("nav.setTitleRemote", &json!({ "target": refused }))
+                    .is_err(),
+                "{refused}"
+            );
+            assert_eq!(settings(&session), (start.clone(), two_off), "{refused}");
+        }
+        for (target, link) in [
+            (json!({ "slideshow": show }), Link::Slideshow { id: show }),
+            (json!({ "playlist": list }), Link::Playlist { id: list }),
+            (
+                json!({ "chapterPlaylist": chapters }),
+                Link::chapter_playlist(chapters),
+            ),
+        ] {
+            session.execute("nav.setTitleRemote", &json!({ "target": target }))?;
+            assert_eq!(settings(&session), (link, two_off));
+        }
+        session.execute("nav.setTitleRemote", &json!({"target": "stop"}))?;
+        assert_eq!(settings(&session), (Link::Stop, LinkStreams::default()));
+        session.execute("edit.undo", &json!({}))?;
+        assert_eq!(
+            settings(&session),
+            (Link::chapter_playlist(chapters), two_off)
+        );
+        Ok(())
+    }
+
+    /// M6.1271: as in Encore (docs/encore-behavior.md 9.50 and 9.55), every link field but the Title button takes an
+    /// entry of a chapter playlist: a button's link and override, the first play and the disc's override, the Menu
+    /// Remote of a timeline and of a slideshow, and each end action and override (a chapter playlist's own entry too).
+    #[test]
+    fn every_link_field_but_the_title_button_takes_an_entry() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{Link, TimelineId};
+        let mut session = Session::new();
+        let asset = session
+            .project
+            .add_asset(std::path::Path::new("movie.mp4"))?
+            .0;
+        let timeline = session.execute("timeline.create", &json!({ "asset": asset }))?;
+        let timeline = timeline
+            .get("timeline")
+            .and_then(|v| v.as_u64())
+            .ok_or("timeline")?;
+        let chapters = session
+            .project
+            .add_chapter_playlist(TimelineId(timeline), None)?;
+        // Encore takes the same chapter twice; the link names the second entry.
+        for _ in 0..2 {
+            let _ = session
+                .project
+                .add_chapter_playlist_entry(chapters, 0, None)?;
+        }
+        let menu = session.project.add_menu(None)?;
+        let _ = session
+            .project
+            .add_button(menu, "Go".to_owned(), None, Link::Stop)?;
+        let show = session.project.add_slideshow(None)?;
+        let list = session.project.add_playlist(None)?;
+        let entry = Link::ChapterPlaylist {
+            id: chapters,
+            entry: Some(1),
+        };
+        let fields = [
+            ("nav.setFirstPlay", json!({})),
+            ("nav.setFirstPlayOverride", json!({})),
+            ("button.setLink", json!({"menu": menu.0, "button": 0})),
+            ("button.setOverride", json!({"menu": menu.0, "button": 0})),
+            ("timeline.setEndAction", json!({ "timeline": timeline })),
+            ("timeline.setOverride", json!({ "timeline": timeline })),
+            ("timeline.setMenuRemote", json!({ "timeline": timeline })),
+            ("menu.setEndAction", json!({"menu": menu.0})),
+            ("menu.setOverride", json!({"menu": menu.0})),
+            ("slideshow.setEndAction", json!({ "slideshow": show })),
+            ("slideshow.setOverride", json!({ "slideshow": show })),
+            ("slideshow.setMenuRemote", json!({ "slideshow": show })),
+            ("playlist.setEndAction", json!({ "playlist": list })),
+            (
+                "chapterplaylist.setEndAction",
+                json!({ "chapterPlaylist": chapters }),
+            ),
+            (
+                "chapterplaylist.setOverride",
+                json!({ "chapterPlaylist": chapters }),
+            ),
+        ];
+        for (command, mut params) in fields {
+            if let Some(params) = params.as_object_mut() {
+                params.insert(
+                    "target".to_owned(),
+                    json!({"chapterPlaylist": chapters, "entry": 1}),
+                );
+            }
+            session
+                .execute(command, &params)
+                .map_err(|error| format!("{command}: {error}"))?;
+        }
+        let project = &session.project;
+        let found_menu = project.menu(menu).ok_or("menu")?;
+        let button = found_menu.buttons.first().ok_or("button")?;
+        let found_timeline = project.timeline(TimelineId(timeline)).ok_or("timeline")?;
+        let found_show = project.slideshow(show).ok_or("slideshow")?;
+        let found_list = project.chapter_playlist(chapters).ok_or("list")?;
+        let held = [
+            Some(&project.settings.first_play),
+            project.settings.first_play_override.as_ref(),
+            Some(&button.link),
+            button.override_link.as_ref(),
+            Some(&found_timeline.end_action),
+            found_timeline.override_link.as_ref(),
+            Some(&found_timeline.menu_remote),
+            Some(&found_menu.end_action),
+            found_menu.override_link.as_ref(),
+            Some(&found_show.end_action),
+            found_show.override_link.as_ref(),
+            Some(&found_show.menu_remote),
+            Some(&project.playlist(list).ok_or("playlist")?.end_action),
+            Some(&found_list.end_action),
+            found_list.override_link.as_ref(),
+        ];
+        assert_eq!(held, [Some(&entry); 15]);
+        // The Title button alone refuses it (see the test above).
+        assert!(
+            session
+                .execute(
+                    "nav.setTitleRemote",
+                    &json!({"target": {"chapterPlaylist": chapters, "entry": 1}}),
+                )
+                .is_err()
+        );
         Ok(())
     }
 }

@@ -792,7 +792,7 @@ fn comparisons_html(
             )
         })
         .collect();
-    let (sections, headings) = number_headings(&sections);
+    let (sections, headings) = number_headings(&key_tables(&sections, COMPARISON_TABLE_TYPE));
     let front = comparisons_front(&words, version, &headings, pages);
     format!(
         "<!doctype html>\n<html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{title}</title><style>{BOOK_CSS}{COMPARISON_CSS}</style></head>\n<body>\n<main>\n{front}{sections}</main>\n</body></html>\n",
@@ -835,6 +835,13 @@ fn comparisons(root: &Path, version: &str) -> Result<()> {
         let page = out.join("comparisons.html");
         let printed = page.with_extension("pdf");
         let mut pages = BTreeMap::new();
+        // M15.40: nothing wider than a page, as the browser sets it.
+        std::fs::write(&page, comparisons_html(&texts, lang, version, &pages))
+            .map_err(|error| format!("{}: {error}", page.display()))?;
+        refuse_too_wide(
+            &format!("the {lang} comparisons"),
+            &too_wide(&browser, &page)?,
+        )?;
         for _ in 0..4 {
             std::fs::write(&page, comparisons_html(&texts, lang, version, &pages))
                 .map_err(|error| format!("{}: {error}", page.display()))?;
@@ -1315,7 +1322,8 @@ p.result::before { content: "✓"; color: #2e8b3e; font-weight: bold; margin-rig
 p.result strong { color: #2e8b3e; }
 table { border-collapse: collapse; width: 100%; font-size: 9.5pt; line-height: 1.6; margin: 10pt 0 14pt; }
 th, td { border: 0.75pt solid #bbb; padding: 4pt 7pt; vertical-align: top; overflow-wrap: anywhere; }
-td:first-child { white-space: nowrap; }
+/* M15.40: a first column kept on one line only where it is short (key_tables), a long one wrapping. */
+table.keys td:first-child { white-space: nowrap; }
 th { background: #eef3fb; }
 tr { break-inside: avoid; }
 table:not(:has(tr:nth-child(9))) { break-inside: avoid; }
@@ -1771,6 +1779,105 @@ fn plain_text(html: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// The width of a page's text in points: A4 (210 mm) less the side margins of [`BOOK_CSS`] (16 mm each).
+const TEXT_WIDTH: f32 = (210.0 - 2.0 * 16.0) * 72.0 / 25.4;
+
+/// The type of the book's tables in points ([`BOOK_CSS`]; a tighter chapter's are smaller).
+const BOOK_TABLE_TYPE: f32 = 9.5;
+
+/// The type of the comparisons' tables in points ([`COMPARISON_CSS`]).
+const COMPARISON_TABLE_TYPE: f32 = 8.5;
+
+/// A cell's padding in points, both sides together ([`BOOK_CSS`]; the comparisons' is less).
+const CELL_PADDING: f32 = 14.0;
+
+/// The most of [`TEXT_WIDTH`] a table's first column may take and still be kept on one line (M15.40): the keys,
+/// menu names and short settings of the shortcuts, the screen reference and the like (at most about 0.6 of it), as
+/// before, and none of the sentences of 12.1 and chapter 23, which cannot go on one line in a page at all.
+const ONE_LINE_SHARE: f32 = 0.62;
+
+/// About how wide `text` is on one line, in ems of its type: a wide (Japanese) character one, any other 0.6 (more than
+/// most Latin letters and spaces, so a column is never measured narrower than it is drawn).
+fn line_ems(text: &str) -> f32 {
+    text.chars().map(|c| if wide(c) { 1.0 } else { 0.6 }).sum()
+}
+
+/// About how wide the HTML cell `cell` is unwrapped at `type_pt`, in points: its longest line (a `<br>` starts one)
+/// and its padding.
+fn cell_width(cell: &str, type_pt: f32) -> f32 {
+    let widest = cell
+        .split("<br")
+        .enumerate()
+        .map(|(at, line)| {
+            // After a `<br`, the rest of that tag (` />`).
+            let line = if at == 0 {
+                line
+            } else {
+                line.split_once('>').map_or(line, |(_, rest)| rest)
+            };
+            line_ems(plain_text(line).trim())
+        })
+        .fold(0.0, f32::max);
+    widest * type_pt + CELL_PADDING
+}
+
+/// The tables of `html`: where each `<table>` tag is and the first cell of each of its rows (the header's first), as
+/// HTML.
+fn table_first_cells(html: &str) -> Vec<(usize, Vec<&str>)> {
+    let mut tables = Vec::new();
+    let mut from = 0;
+    while let Some(found) = html.get(from..).and_then(|rest| rest.find("<table>")) {
+        let start = from + found;
+        let end = html
+            .get(start..)
+            .and_then(|rest| rest.find("</table>"))
+            .map_or(html.len(), |end| start + end);
+        let table = html.get(start..end).unwrap_or_default();
+        let firsts = table
+            .split("<tr>")
+            .skip(1)
+            .filter_map(|row| {
+                let open = match (row.find("<th"), row.find("<td")) {
+                    (Some(th), Some(td)) => th.min(td),
+                    (Some(at), None) | (None, Some(at)) => at,
+                    (None, None) => return None,
+                };
+                let cell = row.get(open..)?;
+                let inside = cell.get(cell.find('>')? + 1..)?;
+                let close = ["</th>", "</td>"]
+                    .iter()
+                    .filter_map(|tag| inside.find(tag))
+                    .min()?;
+                inside.get(..close)
+            })
+            .collect();
+        tables.push((start, firsts));
+        from = end;
+    }
+    tables
+}
+
+/// `html` with each table whose first column goes on one line in [`ONE_LINE_SHARE`] of a page's text (every cell of
+/// it, at `type_pt`) marked `class="keys"` (M15.40). CSS keeps such a column unbroken, so that a key or a menu name
+/// does not break in the middle; a longer one wraps as the others do. Kept unbroken (every first column was, from
+/// 2026-11-25), 12.1's problems, whole sentences, pushed the table off the right of the page.
+fn key_tables(html: &str, type_pt: f32) -> String {
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut done = 0;
+    for (start, firsts) in table_first_cells(html) {
+        let short = firsts
+            .iter()
+            .all(|cell| cell_width(cell, type_pt) <= ONE_LINE_SHARE * TEXT_WIDTH);
+        if short {
+            out.push_str(html.get(done..start).unwrap_or_default());
+            out.push_str("<table class=\"keys\">");
+            done = start + "<table>".len();
+        }
+    }
+    out.push_str(html.get(done..).unwrap_or_default());
+    out
+}
+
 /// `text` as the inside of a CSS string (`"…"`).
 fn css_string(text: &str) -> String {
     text.replace('\\', "\\\\")
@@ -2186,6 +2293,7 @@ fn write_html(
         &mut chapters,
         join_japanese_lines(Parser::new_ext(&body, options).collect()).into_iter(),
     );
+    let chapters = key_tables(&chapters, BOOK_TABLE_TYPE);
     let words = book_words(lang);
     let toc = contents(&body, words.contents, pages);
     let icon = if book.with_file_name(ICON).is_file() {
@@ -2431,16 +2539,99 @@ fn browser() -> Option<PathBuf> {
     })
 }
 
-/// Prints the HTML page `page` as the PDF `target` with `browser`, without a window and with no header or footer of
-/// the browser's own (the page numbers are the page's).
-fn print_pdf(browser: &Path, page: &Path, target: &Path) -> Result<()> {
+/// The `file:` URL of the file `page`.
+fn file_url(page: &Path) -> Result<String> {
     let page = std::path::absolute(page).map_err(|error| error.to_string())?;
-    let url = format!(
+    Ok(format!(
         "file:///{}",
         page.to_string_lossy()
             .replace('\\', "/")
             .trim_start_matches('/')
-    );
+    ))
+}
+
+/// The script [`too_wide`] puts at the end of a page: the body made as wide as a page's text, then the width and the
+/// start of each block of `main` wider than that (a table whose unbroken cells take more, a line of code), one a line,
+/// in a `<pre id="too-wide">` that the browser's dump of the page shows.
+const WIDTH_PROBE: &str = r#"<script>
+document.body.style.width = "178mm";
+document.body.style.margin = "0";
+// A few pixels' leeway: a picture's frame (0.75 pt a side) stands out of its 100 % width, as it always has.
+const room = document.body.getBoundingClientRect().right + 4;
+const wide = [];
+for (const block of document.querySelectorAll(
+    "main table, main pre, main p, main li, main h1, main h2, main h3, main blockquote, main figure")) {
+  const box = block.getBoundingClientRect();
+  if (box.width > 0 && (box.right > room || block.scrollWidth > block.clientWidth + 4)) {
+    wide.push(Math.round(Math.max(box.width, block.scrollWidth) * 0.75) + " pt: "
+      + block.textContent.replace(/\s+/g, " ").trim().slice(0, 90));
+  }
+}
+const out = document.createElement("pre");
+out.id = "too-wide";
+out.textContent = wide.join("\n");
+document.body.appendChild(out);
+</script>"#;
+
+/// The blocks of the HTML page `page` wider than a page's text as `browser` lays them out (M15.40), each as its width
+/// and the start of its text: the PDF would cut them at the right of the page. The page is measured as a copy beside
+/// it with [`WIDTH_PROBE`] (so that its pictures are found), in the browser's dump of it.
+fn too_wide(browser: &Path, page: &Path) -> Result<Vec<String>> {
+    let html =
+        std::fs::read_to_string(page).map_err(|error| format!("{}: {error}", page.display()))?;
+    let (head, tail) = html.rsplit_once("</body>").unwrap_or((html.as_str(), ""));
+    let probe = page.with_file_name("width-probe.html");
+    std::fs::write(&probe, format!("{head}{WIDTH_PROBE}</body>{tail}"))
+        .map_err(|error| format!("{}: {error}", probe.display()))?;
+    let output = std::process::Command::new(browser)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--dump-dom",
+        ])
+        .arg(file_url(&probe)?)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("{}: {error}", browser.display()));
+    let _ = std::fs::remove_file(&probe);
+    let output = output?;
+    let dom = String::from_utf8_lossy(&output.stdout);
+    let start = "<pre id=\"too-wide\">";
+    let Some(at) = dom.find(start) else {
+        return Err(format!(
+            "{} did not measure the widths of {} ({})",
+            browser.display(),
+            page.display(),
+            output.status
+        ));
+    };
+    let inside = dom.get(at + start.len()..).unwrap_or_default();
+    let inside = inside
+        .get(..inside.find("</pre>").unwrap_or(inside.len()))
+        .unwrap_or_default();
+    Ok(inside
+        .lines()
+        .map(plain_text)
+        .filter(|line| !line.trim().is_empty())
+        .collect())
+}
+
+/// An error naming what of `what` the PDF would cut at the right of its pages ([`too_wide`]), when anything.
+fn refuse_too_wide(what: &str, wide: &[String]) -> Result<()> {
+    if wide.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{what}: wider than a page's text ({TEXT_WIDTH:.0} pt), so the PDF would cut it at the right:\n{}",
+        wide.join("\n")
+    ))
+}
+
+/// Prints the HTML page `page` as the PDF `target` with `browser`, without a window and with no header or footer of
+/// the browser's own (the page numbers are the page's).
+fn print_pdf(browser: &Path, page: &Path, target: &Path) -> Result<()> {
+    let url = file_url(page)?;
     let _ = std::fs::remove_file(target);
     let status = std::process::Command::new(browser)
         .args([
@@ -2474,6 +2665,18 @@ fn pdf(book: &Path, lang: &str, title: &str, version: &str) -> Result<()> {
     let target = book.with_extension("pdf");
     let browser = browser().ok_or(
         "no browser to print the PDF with: install Edge, Chrome or Chromium, or name one in DISCCRAFT_BROWSER",
+    )?;
+    // M15.40: nothing wider than a page, as the browser sets it.
+    let first = write_html(
+        book,
+        lang,
+        (title, version),
+        &BTreeMap::new(),
+        &Layout::default(),
+    )?;
+    refuse_too_wide(
+        &format!("the {lang} manual"),
+        &too_wide(&browser, &first.path)?,
     )?;
     let mut pages = BTreeMap::new();
     let mut layout = Layout::default();
@@ -2541,6 +2744,7 @@ fn pdf(book: &Path, lang: &str, title: &str, version: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::arrange;
+    use super::{BOOK_TABLE_TYPE, ONE_LINE_SHARE, TEXT_WIDTH, cell_width, key_tables};
     use super::{
         COMPARISON_LANGUAGES, COMPARISON_PARTS, COMPARISONS, align_figures, comparison_file,
         comparison_parts, comparisons_html, figure_cell, number_headings, parts, picture_label,
@@ -2555,6 +2759,56 @@ mod tests {
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
+
+    /// M15.40: a table whose first column is keys or names keeps it on one line; one whose first column holds
+    /// sentences (12.1's problems) lets it wrap, where kept on one line it ran off the right of the page.
+    #[test]
+    fn only_a_short_first_column_is_kept_on_one_line() {
+        use pulldown_cmark::{Options, Parser, html};
+        let page = |text: &str| {
+            let mut out = String::new();
+            html::push_html(&mut out, Parser::new_ext(text, Options::ENABLE_TABLES));
+            key_tables(&out, BOOK_TABLE_TYPE)
+        };
+        let keys = page(
+            "| キー | すること |\n|---|---|\n| Shift+Ctrl+I / Shift+Ctrl+K | 読み込む |\n| **ファイル ▸ 読み込み ▸ アセット…** | 開く |\n",
+        );
+        assert!(keys.contains("<table class=\"keys\">"), "{keys}");
+        let problems = page(
+            "| 問題 | すること |\n|---|---|\n| **リンクが設定されていません。** | リンクを設定する |\n\
+             | **メニューにないボタンを選ぶリンクです。メニューは既定のボタンで開きます。**（ディスクのリンクなら、前に **ファーストプレイ** か **タイトルボタン** が付く） | 直す |\n",
+        );
+        assert!(problems.contains("<table>"), "{problems}");
+        assert!(!problems.contains("class=\"keys\""), "{problems}");
+        // Both, in one page, each on its own.
+        let both = format!(
+            "{}{}",
+            keys.replace("<table class=\"keys\">", "<table>"),
+            problems
+        );
+        let marked = key_tables(&both, BOOK_TABLE_TYPE);
+        assert_eq!(marked.matches("<table class=\"keys\">").count(), 1);
+        assert!(marked.find("class=\"keys\"") < marked.rfind("<table>"));
+    }
+
+    /// M15.40: a cell's lines are measured apart (`<br>`), its tags and entities left out.
+    #[test]
+    fn a_cell_is_as_wide_as_its_longest_line() {
+        let one = cell_width(
+            "Windows: <code>%APPDATA%\\disccraft\\config.toml</code>",
+            BOOK_TABLE_TYPE,
+        );
+        let two = cell_width(
+            "Windows: <code>%APPDATA%\\disccraft\\config.toml</code><br />Other: <code>~/.config/disccraft</code>",
+            BOOK_TABLE_TYPE,
+        );
+        assert!((one - two).abs() < 0.01, "{one} {two}");
+        assert!(cell_width("あいう", 10.0) > cell_width("abc", 10.0));
+        assert!(cell_width("&amp;", 10.0) < cell_width("&amp;amp;", 10.0));
+        // Twenty-eight Japanese characters still go on one line; the problems of 12.1 do not.
+        assert!(cell_width(&"あ".repeat(28), BOOK_TABLE_TYPE) <= ONE_LINE_SHARE * TEXT_WIDTH);
+        assert!(cell_width(&"あ".repeat(40), BOOK_TABLE_TYPE) > ONE_LINE_SHARE * TEXT_WIDTH);
+    }
 
     #[test]
     fn the_comparison_tables_set_their_figures_to_the_right() {

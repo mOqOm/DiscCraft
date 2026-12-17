@@ -19,6 +19,7 @@ use disccraft_transcode::{
 
 use crate::DvdError;
 use crate::dts_track::DtsTrack;
+use crate::project_look::{ProjectLook, remembered};
 use disccraft_psmux::mux::{packed_lpcm_rate, packed_mpeg_rate, video_room};
 
 mod anew;
@@ -40,8 +41,10 @@ pub use paces::{PaceMisfit, PlayedIn, pace_misfits};
 mod over_room;
 #[cfg(test)]
 mod shared_sound;
+mod sound_room;
 pub(crate) use over_room::tracks_past;
 pub use over_room::{ClipOverRoom, OverRoom, clips_over_room, title_room_kbps};
+pub use sound_room::{TooMuchSound, is_too_much_sound, too_much_sound};
 
 /// LPCM stereo bitrate (a WAV audio track, used as it is).
 pub(crate) const LPCM_STEREO_BITRATE: u32 = 1_536_000;
@@ -74,7 +77,7 @@ const SEQUENCE_HEADER_BYTES: usize = 11;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const CACHE_VERSION: &str = "disccraft-mpeg2venc-2";
-const SLIDE_RENDER_VERSION: &str = "slides-4";
+const SLIDE_RENDER_VERSION: &str = "slides-8";
 const TICKS_PER_SECOND: i64 = 254_016_000_000;
 
 /// Bitrate budget for transcoded titles.
@@ -147,7 +150,8 @@ fn video_room_beside(project: &Project, timeline: &Timeline) -> Option<u32> {
 }
 
 /// The DVD's timelines with video to convert whose sound leaves that hardly anything, and what (M6.1037): beside PCM of
-/// seven or eight channels, only one frame of which goes in a pack, 200 kbit/s.
+/// seven or eight channels, only one frame of which goes in a pack, 200 kbit/s. Not those whose sound the build refuses
+/// ([`too_much_sound`]).
 #[must_use]
 pub fn rooms_too_small(project: &Project) -> Vec<(TimelineId, u32)> {
     if project.settings.kind != DiscKind::Dvd {
@@ -159,8 +163,18 @@ pub fn rooms_too_small(project: &Project) -> Vec<(TimelineId, u32)> {
         let room = video_room_beside(project, timeline)?;
         Some((timeline.id, room))
     });
-    rooms
+    let small: Vec<(TimelineId, u32)> = rooms
         .filter(|(_, room)| *room < MIN_VIDEO_BITRATE)
+        .collect();
+    if small.is_empty() {
+        return small;
+    }
+    // (M6.1246: of sound that the build refuses beside them, that is told, with what to do.)
+    let refused = too_much_sound(project);
+    let told = |timeline: &TimelineId| refused.iter().any(|found| found.timeline == *timeline);
+    small
+        .into_iter()
+        .filter(|(timeline, _)| !told(timeline))
         .collect()
 }
 
@@ -578,10 +592,12 @@ fn beside_the_pictures(
 /// Returns [`DvdError::Invalid`] when durations or capacity are unusable, and
 /// I/O errors when passthrough asset sizes cannot be read.
 pub(crate) fn budget(project: &Project) -> Result<Budget, DvdError> {
-    budget_with_probe(project, &|path| {
-        probe_seconds(path)
-            .map_err(|err| DvdError::Invalid(format!("probe {}: {err}", path.display())))
-    })
+    budget_with_probe(project, &budget_probe)
+}
+
+/// How long the media at `path` plays, as the build's [`budget`] reads it.
+fn budget_probe(path: &Path) -> Result<f64, DvdError> {
+    probe_seconds(path).map_err(|err| DvdError::Invalid(format!("probe {}: {err}", path.display())))
 }
 
 /// Prepare one title for muxing, using the transcode cache when needed.
@@ -758,14 +774,10 @@ pub(crate) fn prepare_slideshows(
 /// How a slide's pan and zoom (Encore's slide Effect) moves its picture in the build, and in the preview.
 #[must_use]
 pub fn slide_motion(effect: disccraft_project::SlideEffect) -> Motion {
+    let (from, to) = effect.pan.ends();
     Motion {
-        pan: match effect.pan {
-            disccraft_project::SlidePan::None => (0, 0),
-            disccraft_project::SlidePan::Left => (-1, 0),
-            disccraft_project::SlidePan::Right => (1, 0),
-            disccraft_project::SlidePan::Up => (0, -1),
-            disccraft_project::SlidePan::Down => (0, 1),
-        },
+        from,
+        to,
         zoom: match effect.zoom {
             disccraft_project::SlideZoom::In => 1,
             disccraft_project::SlideZoom::Out => -1,
@@ -819,6 +831,19 @@ fn stand_in_video(
     Ok(stand_in)
 }
 
+/// The key of the sound of a slideshow whose pictures are made elsewhere ([`prepare_slideshow_without_video`]).
+fn slideshow_sound_key(project: &Project, slideshow: &Slideshow) -> Result<u64, DvdError> {
+    let mut seed = fnv1a64(b"slideshow-sound", FNV_OFFSET);
+    seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
+    seed = fnv1a64(standard_tag(project.settings.standard).as_bytes(), seed);
+    slideshow_seed(project, slideshow, seed)
+}
+
+/// Where the sound of the show of key `seed` ([`slideshow_sound_key`]) is kept in `cache_dir`.
+fn slideshow_sound_file(cache_dir: &Path, seed: u64) -> PathBuf {
+    crate::cache::file(cache_dir, &format!("{seed:016x}.wav"))
+}
+
 /// Prepares a slideshow whose pictures are made elsewhere (an HD Blu-ray title is encoded from the slides as
 /// H.264): its sound as usual, and in place of the DVD video a short black stand-in. No MPEG-2 encode of the slides runs, where [`prepare_slideshow`] would spend
 /// the time on one that is thrown away.
@@ -835,11 +860,8 @@ pub(crate) fn prepare_slideshow_without_video(
     let standard = project.settings.standard;
     let stand_in = stand_in_video(cache_dir, standard, project.settings.widescreen)?;
 
-    let mut seed = fnv1a64(b"slideshow-sound", FNV_OFFSET);
-    seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
-    seed = fnv1a64(standard_tag(standard).as_bytes(), seed);
-    seed = slideshow_seed(project, slideshow, seed)?;
-    let audio_out = crate::cache::file(cache_dir, &format!("{seed:016x}.wav"));
+    let seed = slideshow_sound_key(project, slideshow)?;
+    let audio_out = slideshow_sound_file(cache_dir, seed);
     if !audio_out.is_file() {
         let part = crate::cache::file(cache_dir, &format!("{seed:016x}.{}.wav.part", part_tag()));
         let slides = slideshow_inputs(project, slideshow)?;
@@ -1548,11 +1570,9 @@ pub(crate) fn prepare_slideshow(
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<PreparedTitle, DvdError> {
     let key = slideshow_cache_key(project, slideshow, budget)?;
-    let video_out = crate::cache::file(cache_dir, &format!("{key}.m2v"));
-    let audio_out = crate::cache::file(cache_dir, &format!("{key}.wav"));
-    let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
-
-    if marker.is_file() && video_out.is_file() && audio_out.is_file() {
+    let files = slideshow_files(cache_dir, &key);
+    if files.iter().all(|file| file.is_file()) {
+        let [video_out, audio_out, _] = files;
         return Ok(PreparedTitle {
             video_path: video_out,
             transcoded_audio: Some(ac3_soundtrack(&audio_out)?),
@@ -1574,6 +1594,30 @@ pub(crate) fn prepare_slideshow(
         transcoded: true,
         soundtrack_delay: 0,
         audio_tracks: Vec::new(),
+    })
+}
+
+/// The files a slideshow's DVD pictures are kept in, in `cache_dir` by its key ([`slideshow_cache_key`]): the MPEG-2
+/// video, the sound, and the mark that both are whole. [`prepare_slideshow`] takes them as they are when all three are
+/// there.
+fn slideshow_files(cache_dir: &Path, key: &str) -> [PathBuf; 3] {
+    ["m2v", "wav", "ok"]
+        .map(|extension| crate::cache::file(cache_dir, &format!("{key}.{extension}")))
+}
+
+/// M6.1290: whether `slideshow` is rendered into `cache_dir` for the project as it is now (File ▸ Render ▸ Slideshow, or a
+/// build that made it): the files [`prepare_slideshow`] would take as they are, found by the same key at `budget`'s
+/// rates. Not when the key cannot be made (a slide's file is gone: the show cannot be rendered as it is).
+pub(crate) fn slideshow_rendered(
+    project: &Project,
+    slideshow: &Slideshow,
+    cache_dir: &Path,
+    budget: &Budget,
+) -> bool {
+    slideshow_cache_key(project, slideshow, budget).is_ok_and(|key| {
+        slideshow_files(cache_dir, &key)
+            .iter()
+            .all(|file| file.is_file())
     })
 }
 
@@ -1770,15 +1814,15 @@ fn max_bitrate_for_audio_bitrate(audio_bitrate: u32, kind: DiscKind) -> Result<u
                 ))
             });
     }
+    // (M6.1246: Project Check names the timelines, [`too_much_sound`].)
+    let refusal = sound_room::REFUSAL;
     let max_bitrate = MAX_MUX_VIDEO_BITRATE
         .checked_sub(audio_bitrate)
-        .ok_or_else(|| {
-            DvdError::Invalid("too many audio tracks for the DVD mux rate".to_string())
-        })?;
+        .ok_or_else(|| DvdError::Invalid(refusal.to_string()))?;
 
     if audio_bitrate >= MAX_LPCM_AUDIO_BITRATE || max_bitrate < MIN_VIDEO_BITRATE {
         return Err(DvdError::Invalid(format!(
-            "too many audio tracks for the DVD mux rate ({max_bitrate} bit/s video headroom)"
+            "{refusal} ({max_bitrate} bit/s video headroom)"
         )));
     }
 
@@ -1857,8 +1901,8 @@ fn scan_passthrough(
                 Some(plan) => plan.bytes,
                 None => file_size(path)?,
             };
-            // M6.1122: more where GOPs of it are converted, half of what these take.
-            let anew = anew::part_anew(project, path) / 2.0;
+            // M6.1122: more where GOPs of it are converted (M6.1233: up to 1.4 times what these take more).
+            let anew = anew::part_anew(project, path) * anew::TAKE_MORE;
             // `as` saturates; no more than half of a file.
             let video_bytes = video_bytes.saturating_add((video_bytes as f64 * anew) as u64);
             scan.passthrough_bits = add_bits(scan.passthrough_bits, video_bytes)?;
@@ -2696,6 +2740,10 @@ fn joined_clips(
         // M6.811: the pulldown of a film clip is its own here (the keys of the others stay as they were).
         if let Some(frames) = film_frames {
             seed = fnv1a64(format!("film:{frames}").as_bytes(), seed);
+            // M6.1217: converted film is shown three fields and two in turn from the clip's first picture on.
+            if count == Count::Pictures {
+                seed = fnv1a64(b"film as shown", seed);
+            }
         }
         // The clips of one title share a picture size and coding (a title has one: MPEG-1 video is joined only to
         // MPEG-1, M6.350); a gap's black is made at full size.
@@ -2790,7 +2838,7 @@ fn joined_clips(
             write_clip(&path, trim, index == last, &mut out)?;
             let share = match trim.1 {
                 Count::Frames => crate::film_pace::Share::AsTheyDo,
-                Count::Pictures => crate::film_pace::Share::Evenly,
+                Count::Pictures => crate::film_pace::Share::AsFilm,
             };
             pieces.push(joins::Piece {
                 bytes: from..out.stream_position().map_err(io)?,
@@ -4662,6 +4710,7 @@ pub fn timeline_rates(project: &Project) -> Vec<TimelineRate> {
     let _look = OneLook::new();
     // (With the clips' own sounds, which the build joins.)
     let project = &with_clip_sounds(project);
+    let _same = ProjectLook::new(project);
     project
         .timelines
         .values()
@@ -4762,19 +4811,37 @@ pub(crate) fn passes_through(project: &Project, path: &Path) -> bool {
 /// has a setting of its own for the disc's kind (a DVD or a Blu-ray quality preset; Encore's "Don't Transcode" is no
 /// setting), or M6.994: its pictures change where a title plays it ([`plays_other_kinds`]).
 pub(crate) fn transcode_forced(project: &Project, path: &Path) -> bool {
-    let has_preset = project.assets.values().any(|asset| {
-        asset.media_file().as_ref() == path
-            && match project.settings.kind {
-                DiscKind::Dvd => asset.transcode_kbps.is_some(),
-                DiscKind::BluRay => asset.bluray_transcode.is_some(),
-            }
-    });
+    remembered(project, "transcodeForced", path, || {
+        transcode_forced_now(project, path)
+    })
+}
+
+/// [`transcode_forced`], found now.
+fn transcode_forced_now(project: &Project, path: &Path) -> bool {
+    let has_own = |asset: &disccraft_project::Asset| match project.settings.kind {
+        DiscKind::Dvd => asset.transcode_kbps.is_some(),
+        DiscKind::BluRay => asset.bluray_transcode.is_some(),
+    };
+    let has_preset = match crate::project_look::plays_of(project) {
+        Some(plays) => {
+            let mut assets = plays.assets(path).iter();
+            assets.any(|asset| project.assets.get(asset).is_some_and(has_own))
+        }
+        None => project
+            .assets
+            .values()
+            .any(|asset| asset.media_file().as_ref() == path && has_own(asset)),
+    };
     has_preset || plays_other_kinds(project, path)
 }
 
 /// The parts of the video at `path` that the titles play: how each clip of it is trimmed, and all of it where it stands in
 /// for a chapter (a parental alternative, M13.17).
 fn played_parts(project: &Project, path: &Path) -> Vec<ClipTrim> {
+    if let Some(plays) = crate::project_look::plays_of(project) {
+        return plays.parts(path);
+    }
+    crate::project_look::walked();
     let is_it = |video: &AssetId| {
         let asset = project.assets.get(video);
         asset.is_some_and(|asset| asset.media_file().as_ref() == path)
@@ -4798,6 +4865,13 @@ fn played_parts(project: &Project, path: &Path) -> Vec<ClipTrim> {
 /// transcoded then, each shown in its own shape. A title whose clip is trimmed to the first ones takes them as they are.
 #[must_use]
 pub fn plays_other_kinds(project: &Project, path: &Path) -> bool {
+    remembered(project, "playsOtherKinds", path, || {
+        plays_other_kinds_now(project, path)
+    })
+}
+
+/// [`plays_other_kinds`], found now.
+fn plays_other_kinds_now(project: &Project, path: &Path) -> bool {
     let parts = played_parts(project, path);
     // (The file is not looked into when no title plays it.)
     if parts.is_empty() {
@@ -4820,6 +4894,13 @@ pub fn plays_other_kinds(project: &Project, path: &Path) -> bool {
 /// file says the wrong one goes on as it is once that is set. (Of SD video: on an HD Blu-ray the frame's size is the
 /// shape.)
 fn has_another_shape(project: &Project, path: &Path) -> bool {
+    remembered(project, "hasAnotherShape", path, || {
+        has_another_shape_now(project, path)
+    })
+}
+
+/// [`has_another_shape`], found now.
+fn has_another_shape_now(project: &Project, path: &Path) -> bool {
     let mut shapes = project
         .timelines
         .values()
@@ -4835,6 +4916,14 @@ fn has_another_shape(project: &Project, path: &Path) -> bool {
 
 /// Whether one of `timeline`'s clips is the video at `path`.
 fn plays(project: &Project, timeline: &Timeline, path: &Path) -> bool {
+    // (Of the project's own timeline.)
+    let own = project.timelines.get(&timeline.id);
+    if own.is_some_and(|own| std::ptr::eq(own, timeline))
+        && let Some(plays) = crate::project_look::plays_of(project)
+    {
+        return plays.in_timeline(path, timeline.id);
+    }
+    crate::project_look::walked();
     timeline.videos().iter().any(|video| {
         project
             .assets
@@ -4984,6 +5073,11 @@ impl std::fmt::Display for DvdMisfit {
 /// What keeps the video at `path`, a DVD's by its first pictures ([`is_dvd_video`]), from going on a DVD as it is in the
 /// titles that play it.
 fn dvd_misfit(project: &Project, path: &Path) -> Option<DvdMisfit> {
+    remembered(project, "dvdMisfit", path, || dvd_misfit_now(project, path))
+}
+
+/// [`dvd_misfit`], found now.
+fn dvd_misfit_now(project: &Project, path: &Path) -> Option<DvdMisfit> {
     if has_another_shape(project, path) {
         Some(DvdMisfit::Shape)
     } else if plays_other_kinds(project, path) {
@@ -5209,6 +5303,15 @@ fn cache_seed(
         wide,
     ) {
         seed = fnv1a64(b"side bars", seed);
+    }
+    // M6.1279: the picture lies in the middle 704 of the frame's 720 pixels (it was drawn over all of them); M6.1282: in
+    // the middle 702 on PAL.
+    if disccraft_transcode::moved_by_the_active_width(
+        input,
+        transcode_standard(project.settings.standard),
+        wide,
+    ) {
+        seed = fnv1a64(active_width_tag(project.settings.standard).as_bytes(), seed);
     }
     // M6.951: scaled without "Use Maximum Render Quality", the pictures came out a little dark.
     if !rendering.max_quality
@@ -5485,6 +5588,7 @@ fn marked_frames(
     film: bool,
     marks: &dyn Fn(&Timeline) -> Vec<Tick>,
 ) -> Vec<u64> {
+    crate::project_look::walked();
     let frame = frame_ticks(project.settings.standard);
     let per_frame = if film { FILM_FRAME_TICKS } else { frame };
     let ticks_of = |frames: i64| frames.saturating_mul(i64::try_from(frame).unwrap_or(i64::MAX));
@@ -5524,21 +5628,24 @@ fn marked_frames(
             let Some(begin) = begin.map(ticks_of) else {
                 continue;
             };
-            // A time on the timeline is in the file the trimmed frames later, from where the clip starts.
+            // A time on the timeline is in the file the trimmed frames later, from where the clip starts. M6.1217: of film,
+            // the pictures after the clip's first one that are shown up to then (each two fields and a half: film's pictures
+            // are shown so from the clip's first one on, [`crate::film_pace`]).
             let end = kept.map(|kept| begin.saturating_add(ticks_of(kept)));
-            let start = ticks_of(i64::from(trim.start));
+            let after =
+                |ticks: i64| nearest_frame(ticks, per_frame).saturating_add(u64::from(cuts.start));
             let mut nearest: Vec<u64> = marks
                 .iter()
                 .filter(|time| time.0 >= begin && end.is_none_or(|end| time.0 < end))
-                .map(|time| nearest_frame(time.0 - begin + start, per_frame))
+                .map(|time| after(time.0 - begin))
                 .collect();
             nearest.sort_unstable();
             // M6.1117: two chapters may be nearest to one picture: film has fewer than the disc has frames, and a file's own
             // chapters need not be a frame apart.
-            let end = cuts.end.map(u64::from).or_else(|| {
-                let end = start.saturating_add(ticks_of(kept?));
-                Some(nearest_frame(end, per_frame))
-            });
+            let end = cuts
+                .end
+                .map(u64::from)
+                .or_else(|| Some(after(ticks_of(kept?))));
             frames.extend(crate::close_chapters::more_pictures(&nearest, end));
             frames.extend(nearest);
         }
@@ -5692,8 +5799,17 @@ fn slideshow_cache_key(
     let mut seed = fnv1a64(b"slideshow", FNV_OFFSET);
     seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
     // The slide renderer's version (2: M10.6 gave tall slides their right width; 3: M6.320 a DVD-sized still has SD
-    // pixels; 4: M6.802 a GOP starts on each slide, and the slides start on the frames of their times).
+    // pixels; 4: M6.802 a GOP starts on each slide, and the slides start on the frames of their times; 5: M6.1282 a
+    // DVD-sized still that does not say its pixels has square ones, as Encore's; 6: M6.1291 the transitions step as
+    // Encore's, Iris Round reaches as far as Encore's, and bordered transitions are drawn on the screen as Encore's; 7:
+    // M6.1292 an interlaced Blu-ray's transitions are drawn field by field, a PAL DVD's and a field's bands in Encore's
+    // larger pixels, a placed frame's band on the screen, and the soft edges narrower, as Encore's; 8: M6.1294 the soft
+    // edges blend in Encore's curve, without a border in the field's lines too, and an interlaced Blu-ray's slides pan
+    // and zoom field by field).
     seed = fnv1a64(SLIDE_RENDER_VERSION.as_bytes(), seed);
+    // M6.1279: a DVD's slides lie in the middle 704 of the frame's 720 pixels (an HD Blu-ray's stay as they were), 702
+    // on PAL (M6.1282).
+    seed = fnv1a64(active_width_tag(project.settings.standard).as_bytes(), seed);
     seed = fnv1a64(standard_tag(project.settings.standard).as_bytes(), seed);
     seed = fnv1a64(budget.video_bitrate.to_string().as_bytes(), seed);
     seed = fnv1a64(budget.max_bitrate.to_string().as_bytes(), seed);
@@ -5701,6 +5817,19 @@ fn slideshow_cache_key(
     seed = slideshow_seed(project, slideshow, seed)?;
 
     Ok(format!("{seed:016x}"))
+}
+
+/// M6.1286: a transition's options as a key of the slideshow's cache.
+fn transition_options_key(options: &disccraft_project::TransitionOptions) -> String {
+    let [r, g, b] = options.border_color;
+    let [x, y] = options.position;
+    format!(
+        "options {} {} {} {r},{g},{b} {} {x},{y}",
+        options.direction.as_str(),
+        options.reverse,
+        options.border_width,
+        options.anti_aliasing.as_str()
+    )
 }
 
 /// `seed` with what a slideshow's pictures and audio are made of: the slides (files, lengths, fits, transitions),
@@ -5711,7 +5840,7 @@ fn slideshow_seed(project: &Project, slideshow: &Slideshow, seed: u64) -> Result
     seed = fnv1a64(slideshow.transition.as_str().as_bytes(), seed);
     seed = fnv1a64(slideshow.transition_duration.0.to_string().as_bytes(), seed);
 
-    for slide in &slideshow.slides {
+    for (index, slide) in slideshow.slides.iter().enumerate() {
         if slide.duration.0 < 0 {
             return Err(DvdError::Invalid("slide duration is negative".to_string()));
         }
@@ -5746,12 +5875,35 @@ fn slideshow_seed(project: &Project, slideshow: &Slideshow, seed: u64) -> Result
         if let Some((width, height)) = disccraft_transcode::chosen_pixel_aspect(path) {
             seed = fnv1a64(format!("par:{width}:{height}").as_bytes(), seed);
         }
-        match slide.transition {
+        // The transition at the cut into the slide: the own one out of the slide before (M6.1283; hashed here, where the
+        // one into the slide was before, the keys of older builds stay as they were).
+        let into = index
+            .checked_sub(1)
+            .and_then(|before| slideshow.slides.get(before))
+            .and_then(|before| before.transition_out);
+        match into {
             Some(own) => {
                 seed = fnv1a64(own.kind.as_str().as_bytes(), seed);
                 seed = fnv1a64(own.duration.0.to_string().as_bytes(), seed);
             }
             None => seed = fnv1a64(b"show", seed),
+        }
+        // M6.1286: the options of the transition at the cut (the slide before's own with its own transition, else the
+        // show's; Encore's first settings leave the keys as they were), and an Iris Round, now round on the screen.
+        if let Some(before) = index
+            .checked_sub(1)
+            .and_then(|before| slideshow.slides.get(before))
+        {
+            let (kind, options) = match before.transition_out {
+                Some(own) => (own.kind, before.transition_options),
+                None => (slideshow.transition, slideshow.transition_options),
+            };
+            if !options.is_default() {
+                seed = fnv1a64(transition_options_key(&options).as_bytes(), seed);
+            }
+            if kind == disccraft_project::TransitionKind::IrisRound {
+                seed = fnv1a64(b"iris round on the screen", seed);
+            }
         }
     }
     // The pan and zoom each slide plays with (none at all leaves the keys of older builds as they were). M6.801: slides
@@ -5761,6 +5913,8 @@ fn slideshow_seed(project: &Project, slideshow: &Slideshow, seed: u64) -> Result
             seed = fnv1a64(format!("moving {index}").as_bytes(), seed);
             seed = fnv1a64(effect.pan.as_str().as_bytes(), seed);
             seed = fnv1a64(effect.zoom.as_str().as_bytes(), seed);
+            // M6.1273: moved as Encore moves it (1.15 times, the picture's edges evenly from end to end).
+            seed = fnv1a64(b"motion 2", seed);
         }
     }
     // M6.802: after a slide the disc waits on, the transition and its pan and zoom are timed otherwise.
@@ -5853,6 +6007,15 @@ fn modified_time(metadata: &fs::Metadata) -> Result<(u64, u64), DvdError> {
 }
 
 /// Return the cache standard tag.
+/// What a cache key takes for the width of the picture in a DVD's frame of `standard` (M6.1279): PAL's 702 since
+/// M6.1282 (704 before).
+pub(crate) fn active_width_tag(standard: VideoStandard) -> &'static str {
+    match standard {
+        VideoStandard::Ntsc => "active width",
+        VideoStandard::Pal => "active width 702",
+    }
+}
+
 fn standard_tag(standard: VideoStandard) -> &'static str {
     match standard {
         VideoStandard::Ntsc => "ntsc",
@@ -5861,7 +6024,7 @@ fn standard_tag(standard: VideoStandard) -> &'static str {
 }
 
 /// Convert the project standard to the transcode standard.
-fn transcode_standard(standard: VideoStandard) -> Standard {
+pub(crate) fn transcode_standard(standard: VideoStandard) -> Standard {
     match standard {
         VideoStandard::Ntsc => Standard::Ntsc,
         VideoStandard::Pal => Standard::Pal,
@@ -5972,6 +6135,7 @@ fn transcode_slideshow_to_cache(
     let transition = Transition {
         kind: transition_kind(slideshow.transition),
         seconds: slide_seconds(slideshow.transition_duration)?,
+        options: transition_options(&slideshow.transition_options),
     };
 
     let mut progress_cb = |fraction: f32| progress(name, fraction);
@@ -6034,44 +6198,9 @@ pub fn encode_hd_slideshow(
     options: &disccraft_transcode::hd::HdOptions,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<(PathBuf, PathBuf), DvdError> {
-    let mut seed = fnv1a64(b"hd-slideshow", FNV_OFFSET);
-    seed = fnv1a64(SLIDE_RENDER_VERSION.as_bytes(), seed);
-    let format = format!(
-        "{}x{} {}/{} {} {}",
-        options.width,
-        options.height,
-        options.fps_num,
-        options.fps_den,
-        options.target_kbps,
-        options.max_kbps
-    );
-    seed = fnv1a64(format.as_bytes(), seed);
-    // 1080i coded as H.264 (M12.28) is another stream than the format's MPEG-2, and so is a progressive format coded
-    // as MPEG-2 (M10.39) than its H.264 (the keys of the others as they were).
-    if options.interlaced {
-        seed = fnv1a64(b"h264-interlaced", seed);
-    }
-    let progressive = !matches!((options.fps_num, options.fps_den), (30_000, 1001) | (25, 1));
-    if options.codec == disccraft_transcode::hd::HdCodec::Mpeg2 && progressive {
-        seed = fnv1a64(b"mpeg2-progressive", seed);
-    }
-    // An SD Blu-ray's H.264 shown 16:9 (M10.41): its pixels are another shape.
-    if options.wide {
-        seed = fnv1a64(b"wide", seed);
-    }
-    // M6.875: a GOP starts on each slide of an H.264 show (as MPEG-2's did already).
-    if options.codec != disccraft_transcode::hd::HdCodec::Mpeg2 && slideshow.slides.len() > 1 {
-        seed = fnv1a64(b"a gop a slide", seed);
-    }
-    seed = slideshow_seed(project, slideshow, seed)?;
-    let es = crate::cache::file(cache_dir, &format!("hd-{seed:016x}.h264"));
-    let index = crate::cache::file(cache_dir, &format!("hd-{seed:016x}.idx"));
-    // M6.1029: one from before with pictures a Blu-ray player gets late is made again.
-    let late = || {
-        disccraft_transcode::hd::read_h264_index(&index)
-            .is_ok_and(|units| !disccraft_transcode::hd::file_fits_the_buffer(&es, &units, options))
-    };
-    if es.is_file() && index.is_file() && !late() {
+    let seed = hd_slideshow_key(project, slideshow, options)?;
+    let (es, index) = hd_slideshow_files(cache_dir, seed);
+    if hd_slideshow_made(&es, &index, options) {
         return Ok((es, index));
     }
 
@@ -6088,6 +6217,7 @@ pub fn encode_hd_slideshow(
     let transition = Transition {
         kind: transition_kind(slideshow.transition),
         seconds: slide_seconds(slideshow.transition_duration)?,
+        options: transition_options(&slideshow.transition_options),
     };
     let label = format!("HD: {}", slideshow.name);
     if let Err(err) = render_slideshow_hd(
@@ -6115,13 +6245,149 @@ pub fn encode_hd_slideshow(
     Ok((es, index))
 }
 
-/// The renderer's transition kind for the project's.
-fn transition_kind(kind: disccraft_project::TransitionKind) -> SlideTransition {
+/// M6.1290: whether an HD Blu-ray's `slideshow` is rendered into `cache_dir` for the project as it is now (File ▸ Render ▸
+/// Slideshow, or a build that made it): its sound as [`prepare_slideshow_without_video`] keeps it, and its pictures as
+/// [`encode_hd_slideshow`] takes them as they are with `options`, found by the same keys.
+#[must_use]
+pub fn hd_slideshow_rendered(
+    project: &Project,
+    slideshow: &Slideshow,
+    cache_dir: &Path,
+    options: &disccraft_transcode::hd::HdOptions,
+) -> bool {
+    let sound = slideshow_sound_key(project, slideshow)
+        .is_ok_and(|seed| slideshow_sound_file(cache_dir, seed).is_file());
+    sound
+        && hd_slideshow_key(project, slideshow, options).is_ok_and(|seed| {
+            let (es, index) = hd_slideshow_files(cache_dir, seed);
+            hd_slideshow_made(&es, &index, options)
+        })
+}
+
+/// Where the pictures of the HD show of key `seed` ([`hd_slideshow_key`]) are kept in `cache_dir`: the elementary
+/// stream and its index.
+fn hd_slideshow_files(cache_dir: &Path, seed: u64) -> (PathBuf, PathBuf) {
+    (
+        crate::cache::file(cache_dir, &format!("hd-{seed:016x}.h264")),
+        crate::cache::file(cache_dir, &format!("hd-{seed:016x}.idx")),
+    )
+}
+
+/// Whether an HD show's stream `es` and its `index` are made, and fit a player's buffer at `options`' rates (M6.1029:
+/// one from before with pictures a Blu-ray player gets late is made again).
+fn hd_slideshow_made(
+    es: &Path,
+    index: &Path,
+    options: &disccraft_transcode::hd::HdOptions,
+) -> bool {
+    let late = || {
+        disccraft_transcode::hd::read_h264_index(index)
+            .is_ok_and(|units| !disccraft_transcode::hd::file_fits_the_buffer(es, &units, options))
+    };
+    es.is_file() && index.is_file() && !late()
+}
+
+/// The key of an HD Blu-ray slideshow's pictures in the cache: the slides, the show's settings and the format of
+/// `options`.
+fn hd_slideshow_key(
+    project: &Project,
+    slideshow: &Slideshow,
+    options: &disccraft_transcode::hd::HdOptions,
+) -> Result<u64, DvdError> {
+    let mut seed = fnv1a64(b"hd-slideshow", FNV_OFFSET);
+    seed = fnv1a64(SLIDE_RENDER_VERSION.as_bytes(), seed);
+    let format = format!(
+        "{}x{} {}/{} {} {}",
+        options.width,
+        options.height,
+        options.fps_num,
+        options.fps_den,
+        options.target_kbps,
+        options.max_kbps
+    );
+    seed = fnv1a64(format.as_bytes(), seed);
+    // 1080i coded as H.264 (M12.28) is another stream than the format's MPEG-2, and so is a progressive format coded
+    // as MPEG-2 (M10.39) than its H.264 (the keys of the others as they were).
+    if options.interlaced {
+        seed = fnv1a64(b"h264-interlaced", seed);
+    }
+    let progressive = !matches!((options.fps_num, options.fps_den), (30_000, 1001) | (25, 1));
+    if options.codec == disccraft_transcode::hd::HdCodec::Mpeg2 && progressive {
+        seed = fnv1a64(b"mpeg2-progressive", seed);
+    }
+    // An SD Blu-ray's H.264 shown 16:9 (M10.41): its pixels are another shape.
+    if options.wide {
+        seed = fnv1a64(b"wide", seed);
+    }
+    // M6.1215: an SD Blu-ray's H.264 in BT.601's colours (a show made in BT.709 before is made again).
+    if options.colours() != disccraft_transcode::hd::StreamColours::HD {
+        seed = fnv1a64(b"bt601", seed);
+    }
+    // M6.875: a GOP starts on each slide of an H.264 show (as MPEG-2's did already).
+    if options.codec != disccraft_transcode::hd::HdCodec::Mpeg2 && slideshow.slides.len() > 1 {
+        seed = fnv1a64(b"a gop a slide", seed);
+    }
+    slideshow_seed(project, slideshow, seed)
+}
+
+/// The renderer's transition kind for the project's (the preview draws it from the renderer's parts too).
+#[must_use]
+pub fn transition_kind(kind: disccraft_project::TransitionKind) -> SlideTransition {
+    use disccraft_project::TransitionKind;
     match kind {
-        disccraft_project::TransitionKind::None => SlideTransition::None,
-        disccraft_project::TransitionKind::CrossDissolve => SlideTransition::CrossDissolve,
-        disccraft_project::TransitionKind::DipToBlack => SlideTransition::DipToBlack,
-        disccraft_project::TransitionKind::Wipe => SlideTransition::Wipe,
+        TransitionKind::None => SlideTransition::None,
+        TransitionKind::CrossDissolve => SlideTransition::CrossDissolve,
+        TransitionKind::DipToBlack => SlideTransition::DipToBlack,
+        TransitionKind::Wipe => SlideTransition::Wipe,
+        TransitionKind::GradientWipe => SlideTransition::GradientWipe,
+        TransitionKind::ClockWipe => SlideTransition::ClockWipe,
+        TransitionKind::Zoom => SlideTransition::Zoom,
+        TransitionKind::Push => SlideTransition::Push,
+        TransitionKind::Slide => SlideTransition::Slide,
+        TransitionKind::PageTurn => SlideTransition::PageTurn,
+        TransitionKind::CrossStretch => SlideTransition::CrossStretch,
+        TransitionKind::Stretch => SlideTransition::Stretch,
+        TransitionKind::StretchIn => SlideTransition::StretchIn,
+        TransitionKind::StretchOut => SlideTransition::StretchOut,
+        TransitionKind::StretchOver => SlideTransition::StretchOver,
+        TransitionKind::CubeSpin => SlideTransition::CubeSpin,
+        TransitionKind::TumbleAway => SlideTransition::TumbleAway,
+        TransitionKind::IrisRound => SlideTransition::IrisRound,
+    }
+}
+
+/// M6.1286: the renderer's options of a transition for the project's (the preview draws with them too).
+#[must_use]
+pub fn transition_options(
+    options: &disccraft_project::TransitionOptions,
+) -> disccraft_transcode::transitions::Options {
+    use disccraft_project::{TransitionAntiAliasing, TransitionDirection};
+    use disccraft_transcode::transitions::{AntiAliasing, Direction, Options};
+    let direction = match options.direction {
+        TransitionDirection::NorthwestToSoutheast => Direction::NorthwestToSoutheast,
+        TransitionDirection::NorthToSouth => Direction::NorthToSouth,
+        TransitionDirection::NortheastToSouthwest => Direction::NortheastToSouthwest,
+        TransitionDirection::EastToWest => Direction::EastToWest,
+        TransitionDirection::SoutheastToNorthwest => Direction::SoutheastToNorthwest,
+        TransitionDirection::SouthToNorth => Direction::SouthToNorth,
+        TransitionDirection::SouthwestToNortheast => Direction::SouthwestToNortheast,
+        TransitionDirection::WestToEast => Direction::WestToEast,
+    };
+    let anti_aliasing = match options.anti_aliasing {
+        TransitionAntiAliasing::Off => AntiAliasing::Off,
+        TransitionAntiAliasing::Low => AntiAliasing::Low,
+        TransitionAntiAliasing::Medium => AntiAliasing::Medium,
+        TransitionAntiAliasing::High => AntiAliasing::High,
+    };
+    // `as` rounds the far numbers; they only move the edge farther out.
+    let [x, y] = options.position.map(|value| value as f32);
+    Options {
+        direction,
+        reverse: options.reverse,
+        border_width: options.border_width as f32,
+        border_color: options.border_color,
+        anti_aliasing,
+        position: [x, y],
     }
 }
 
@@ -6142,10 +6408,13 @@ fn slideshow_inputs(project: &Project, slideshow: &Slideshow) -> Result<Vec<Slid
                 disccraft_project::SlideScale::ScaleAndCrop => SlideFit::ScaleAndCrop,
                 disccraft_project::SlideScale::NoScale => SlideFit::NoScale,
             },
-            transition: match slide.transition {
+            // The slide's own transition out of it (M6.1283: as Encore's; the renderer passes over the last slide's).
+            transition: match slide.transition_out {
                 Some(own) => Some(Transition {
                     kind: transition_kind(own.kind),
                     seconds: slide_seconds(own.duration)?,
+                    // M6.1286: the slide's own options (the show's go with the show's transition).
+                    options: transition_options(&slide.transition_options),
                 }),
                 None => None,
             },
@@ -6475,11 +6744,11 @@ mod tests {
     };
     use crate::DvdError;
     use disccraft_project::{Capacity, DiscKind, Project, Tick};
+    use disccraft_test_support::TempDir;
     use std::error::Error;
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::time::SystemTime;
 
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -6491,7 +6760,8 @@ mod tests {
 
     #[test]
     fn is_passthrough_checks_sequence_header() -> Result<(), Box<dyn Error>> {
-        let path = temp_path("m2v");
+        let dir = TempDir::new("prepare-sequence-header")?;
+        let path = dir.join("video.m2v");
         write_sequence_header(&path)?;
 
         assert!(is_passthrough(&path, VideoStandard::Ntsc));
@@ -6525,13 +6795,11 @@ mod tests {
         assert_eq!(size(352, 480, 3), None);
         assert_eq!(size(640, 480, 2), None);
         assert_eq!(size(352, 288, 2), None);
-        fs::remove_file(&path).unwrap_or(());
 
-        let mp4 = temp_path("mp4");
+        let mp4 = dir.join("video.mp4");
         write_sequence_header(&mp4)?;
 
         assert!(!is_passthrough(&mp4, VideoStandard::Ntsc));
-        fs::remove_file(&mp4).unwrap_or(());
 
         Ok(())
     }
@@ -6551,7 +6819,8 @@ mod tests {
             1, 1,
         ];
         let data = vec![0xFF; 4096];
-        for (name, bytes, whole) in [
+        let dir = TempDir::new("prepare-cut-out")?;
+        for (number, (name, bytes, whole)) in [
             (
                 "a closed GOP",
                 [&sequence[..], &gop(true), &picture, &data].concat(),
@@ -6567,20 +6836,23 @@ mod tests {
                 [&picture[..], &data, &sequence, &gop(true), &picture, &data].concat(),
                 false,
             ),
-        ] {
-            let path = temp_path("m2v");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.join(format!("{number}.m2v"));
             fs::write(&path, bytes)?;
             assert_eq!(is_passthrough(&path, VideoStandard::Ntsc), whole, "{name}");
             let size = super::dvd_picture_size(&path, VideoStandard::Ntsc);
             assert_eq!(size, whole.then_some((720, 480)), "{name}");
-            fs::remove_file(&path)?;
         }
         Ok(())
     }
 
     #[test]
     fn estimate_lists_the_size_of_each_timeline() -> Result<(), Box<dyn Error>> {
-        let m2v = temp_path("m2v");
+        let dir = TempDir::new("prepare-estimate")?;
+        let m2v = dir.join("video.m2v");
         write_sequence_header(&m2v)?;
         let size = fs::metadata(&m2v)?.len();
 
@@ -6590,9 +6862,7 @@ mod tests {
         let as_is = project.add_timeline(compliant, None)?;
         let transcoded = project.add_timeline(movie, None)?;
 
-        let estimate = estimate_with_probe(&project, &|_path: &Path| Ok::<f64, DvdError>(60.0));
-        fs::remove_file(&m2v).unwrap_or(());
-        let estimate = estimate?;
+        let estimate = estimate_with_probe(&project, &|_path: &Path| Ok::<f64, DvdError>(60.0))?;
 
         let sizes: Vec<_> = estimate.timelines.clone();
         // M6.498: each with what multiplexing adds to it.
@@ -6607,11 +6877,12 @@ mod tests {
 
     #[test]
     fn transcode_status_classifies_assets() -> Result<(), Box<dyn Error>> {
-        let m2v = temp_path("m2v");
+        let dir = TempDir::new("prepare-status")?;
+        let m2v = dir.join("video.m2v");
         write_sequence_header(&m2v)?;
-        let mp3 = temp_path("mp3");
+        let mp3 = dir.join("music.mp3");
         fs::write(&mp3, b"not really mp3")?;
-        let cache = temp_path("cache");
+        let cache = dir.join("cache");
         fs::create_dir_all(&cache)?;
 
         let mut project = Project::default();
@@ -6686,10 +6957,6 @@ mod tests {
         fs::write(cache.join(format!("{key}.ok")), b"")?;
         let status = transcode_status(&project, Some(&cache));
         assert_eq!(status.get(&music), Some(&TranscodeStatus::Transcoded));
-
-        fs::remove_dir_all(&cache).unwrap_or(());
-        fs::remove_file(&m2v).unwrap_or(());
-        fs::remove_file(&mp3).unwrap_or(());
         Ok(())
     }
 
@@ -7049,7 +7316,8 @@ mod tests {
             audio_kind(Path::new("track.eac3"), DiscKind::Dvd),
             AudioKind::Transcode
         ));
-        let plus = temp_path("ac3");
+        let dir = TempDir::new("prepare-audio-kind")?;
+        let plus = dir.join("plus.ac3");
         fs::write(&plus, [0x0B, 0x77, 0x00, 0x5F, 0x3F, 0x80, 0x00, 0x00])?;
         assert!(matches!(
             audio_kind(&plus, DiscKind::Dvd),
@@ -7072,7 +7340,6 @@ mod tests {
             assert_eq!(as_it_is(DiscKind::Dvd), dvd, "{rate:#x}");
             assert!(as_it_is(DiscKind::BluRay), "{rate:#x}");
         }
-        fs::remove_file(&plus)?;
         assert!(matches!(
             audio_kind(Path::new("track.WAV"), DiscKind::Dvd),
             AudioKind::Wav
@@ -7104,6 +7371,7 @@ mod tests {
     /// speakers of a channel assignment, up to 27.648 Mbit/s as stored; a DVD none of these past its 6.144.
     #[test]
     fn a_blu_ray_keeps_more_wavs_as_lpcm() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("prepare-fine-lpcm")?;
         let wav =
             |channels: u16, rate: u32, bits: u16, mask: Option<u32>| -> Result<_, Box<dyn Error>> {
                 let mut fmt = Vec::new();
@@ -7122,7 +7390,7 @@ mod tests {
                 let mut out = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
                 out.extend_from_slice(&u32::try_from(fmt.len())?.to_le_bytes());
                 out.extend_from_slice(&fmt);
-                let path = temp_path("wav");
+                let path = dir.join(format!("{channels}-{rate}-{bits}.wav"));
                 fs::write(&path, out)?;
                 Ok(path)
             };
@@ -7154,9 +7422,6 @@ mod tests {
         assert!(super::bd_layout(3, 0b1011));
         // Speakers no assignment takes even so: converted.
         assert!(!super::bd_layout(3, 0b1_0000_1100));
-        for path in [most, five, seven, twenty, two_one, unnamed, plain] {
-            fs::remove_file(&path).unwrap_or(());
-        }
         Ok(())
     }
 
@@ -7180,7 +7445,8 @@ mod tests {
 
     #[test]
     fn slideshow_cache_key_changes_with_slide_duration() -> Result<(), Box<dyn Error>> {
-        let path = temp_path("png");
+        let dir = TempDir::new("prepare-slide-key")?;
+        let path = dir.join("slide.png");
         fs::write(&path, b"")?;
 
         let mut project = Project::default();
@@ -7214,8 +7480,57 @@ mod tests {
         };
 
         assert_ne!(key1, key2);
-        fs::remove_file(&path).unwrap_or(());
 
+        Ok(())
+    }
+
+    /// M6.1286: a transition's options change the slideshow's cache key (Encore's first settings leave it as it was),
+    /// and so does an Iris Round, now round on the screen.
+    #[test]
+    fn slideshow_cache_key_changes_with_transition_options() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("prepare-slide-options-key")?;
+        let path = dir.join("slide.png");
+        fs::write(&path, b"")?;
+        let mut project = Project::default();
+        let asset = project.add_asset(&path)?;
+        let id = project.add_slideshow(None)?;
+        for _ in 0..2 {
+            project.add_slide(id, asset, Tick(2 * TICKS_PER_SECOND))?;
+        }
+        let budget = Budget {
+            video_bitrate: 6_000_000,
+            max_bitrate: 9_800_000,
+            max_average: 9_800_000,
+            wide: false,
+            audio_bitrate: LPCM_STEREO_BITRATE,
+            mended: false,
+        };
+        let key = |project: &Project| -> Result<String, Box<dyn Error>> {
+            let slideshow = project.slideshow(id).ok_or("missing slideshow")?;
+            Ok(slideshow_cache_key(project, slideshow, &budget)?)
+        };
+        let first = key(&project)?;
+        // The first options set again: the same key.
+        project.set_transition_options(id, disccraft_project::TransitionOptions::default())?;
+        assert_eq!(key(&project)?, first);
+        let reversed = disccraft_project::TransitionOptions {
+            reverse: true,
+            ..disccraft_project::TransitionOptions::default()
+        };
+        project.set_transition_options(id, reversed)?;
+        let show_reversed = key(&project)?;
+        assert_ne!(show_reversed, first);
+        // A slide's own options play only with its own transition.
+        project.set_slide_transition_options(id, 0, reversed)?;
+        assert_eq!(key(&project)?, show_reversed);
+        project.set_transition(
+            id,
+            disccraft_project::TransitionKind::IrisRound,
+            Tick(TICKS_PER_SECOND),
+        )?;
+        let iris = key(&project)?;
+        project.set_transition_options(id, disccraft_project::TransitionOptions::default())?;
+        assert_ne!(key(&project)?, iris);
         Ok(())
     }
 
@@ -7224,7 +7539,8 @@ mod tests {
     #[test]
     fn the_cache_key_follows_the_encoding() -> Result<(), Box<dyn Error>> {
         use disccraft_project::TranscodeMode;
-        let path = temp_path("mpg");
+        let dir = TempDir::new("prepare-key-encoding")?;
+        let path = dir.join("video.mpg");
         fs::write(&path, b"video")?;
         let mut project = Project::default();
         let asset = project.add_asset(&path)?;
@@ -7259,7 +7575,6 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), 3);
-        fs::remove_file(&path).unwrap_or(());
         Ok(())
     }
 
@@ -7268,7 +7583,8 @@ mod tests {
     #[test]
     fn the_cache_key_follows_the_quality() -> Result<(), Box<dyn Error>> {
         use disccraft_project::BEST_QUALITY;
-        let path = temp_path("mpg");
+        let dir = TempDir::new("prepare-key-quality")?;
+        let path = dir.join("video.mpg");
         fs::write(&path, b"video")?;
         let mut project = Project::default();
         let asset = project.add_asset(&path)?;
@@ -7313,7 +7629,6 @@ mod tests {
             });
         }
         assert_eq!(super::quality_of(&project, &path), 3);
-        fs::remove_file(&path).unwrap_or(());
         Ok(())
     }
 
@@ -7323,7 +7638,8 @@ mod tests {
     fn a_blu_ray_keeps_its_rate_as_its_setting_says() -> Result<(), Box<dyn Error>> {
         use disccraft_project::TranscodeMode;
         use disccraft_transcode::RateMode;
-        let path = temp_path("mpg");
+        let dir = TempDir::new("prepare-bd-rate")?;
+        let path = dir.join("video.mpg");
         fs::write(&path, b"video")?;
         let mut project = Project::default();
         project.settings.kind = disccraft_project::DiscKind::BluRay;
@@ -7355,7 +7671,6 @@ mod tests {
             super::cache_key(&project, &path, &budget, (false, &[]))?,
             one
         );
-        fs::remove_file(&path).unwrap_or(());
         Ok(())
     }
 
@@ -7363,7 +7678,8 @@ mod tests {
     /// it had.
     #[test]
     fn the_cache_key_follows_the_rendering() -> Result<(), Box<dyn Error>> {
-        let path = temp_path("mpg");
+        let dir = TempDir::new("prepare-key-rendering")?;
+        let path = dir.join("video.mpg");
         fs::write(&path, b"video")?;
         let mut project = Project::default();
         let asset = project.add_asset(&path)?;
@@ -7395,7 +7711,6 @@ mod tests {
             Some(super::cache_key(&project, &path, &budget, (false, &[]))?),
             plain
         );
-        fs::remove_file(&path).unwrap_or(());
         Ok(())
     }
 
@@ -7404,7 +7719,8 @@ mod tests {
     #[test]
     fn a_pcm_soundtrack_is_counted_as_lpcm() -> Result<(), Box<dyn Error>> {
         use disccraft_project::TranscodeAudio;
-        let path = temp_path("mp4");
+        let dir = TempDir::new("prepare-pcm-sound")?;
+        let path = dir.join("video.mp4");
         fs::write(&path, b"video")?;
         let mut project = Project::default();
         let video = project.add_asset(&path)?;
@@ -7423,7 +7739,6 @@ mod tests {
         assert!(super::wants_pcm(&project, video));
         project.settings.kind = disccraft_project::DiscKind::BluRay;
         assert!(!super::wants_pcm(&project, video));
-        fs::remove_file(&path).unwrap_or(());
         Ok(())
     }
 
@@ -7433,9 +7748,10 @@ mod tests {
     fn a_track_mixing_wav_and_dolby_digital_counts_as_dolby_digital() -> Result<(), Box<dyn Error>>
     {
         use disccraft_project::AudioClip;
-        let video_path = temp_path("mp4");
+        let dir = TempDir::new("prepare-mixed-track")?;
+        let video_path = dir.join("video.mp4");
         fs::write(&video_path, b"video")?;
-        let wav_path = temp_path("wav");
+        let wav_path = dir.join("sound.wav");
         // A second of 48 kHz 16-bit stereo silence: a WAV that goes on the disc as LPCM.
         let samples = 48_000u32;
         let mut wav_bytes = Vec::new();
@@ -7453,7 +7769,7 @@ mod tests {
         wav_bytes.extend_from_slice(&(samples * 4).to_le_bytes());
         wav_bytes.resize(wav_bytes.len() + (samples * 4) as usize, 0);
         fs::write(&wav_path, &wav_bytes)?;
-        let ac3_path = temp_path("ac3");
+        let ac3_path = dir.join("sound.ac3");
         fs::write(&ac3_path, b"ac3")?;
         let mut project = Project::default();
         let video = project.add_asset(&video_path)?;
@@ -7485,9 +7801,6 @@ mod tests {
         // A WAV and a Dolby Digital clip: Dolby Digital.
         set_track(&mut project, vec![clip(ac3)]);
         assert_eq!(rate(&project)?, AC3_STEREO_BITRATE);
-        for path in [video_path, wav_path, ac3_path] {
-            fs::remove_file(&path).unwrap_or(());
-        }
         Ok(())
     }
 
@@ -7784,8 +8097,7 @@ mod tests {
     #[test]
     fn dolby_digital_clips_are_joined_without_decoding() -> Result<(), Box<dyn Error>> {
         use disccraft_project::{AudioClip, AudioTrack};
-        let dir = temp_path("ac3join");
-        fs::create_dir_all(&dir)?;
+        let dir = TempDir::new("prepare-ac3-join")?;
         // A second of a 440 Hz tone, encoded as AC-3.
         let wav = dir.join("tone.wav");
         let samples = 48_000u32;
@@ -7855,7 +8167,6 @@ mod tests {
             ..AudioTrack::of(sound)
         };
         assert!(super::ac3_clip_sequence(&project, &mixed, &dir.join("cache"))?.is_none());
-        fs::remove_dir_all(&dir).unwrap_or(());
         Ok(())
     }
 
@@ -7866,8 +8177,7 @@ mod tests {
         use disccraft_project::{AudioClip, AudioTrack};
         const CLIPS: u32 = 40;
         const LENGTH: u32 = 13;
-        let dir = temp_path("ac3late");
-        fs::create_dir_all(&dir)?;
+        let dir = TempDir::new("prepare-ac3-late")?;
         // 32 frames, each telling which one it is: a whole second of them.
         let silent =
             disccraft_ac3enc::silent_frame(2, false, 192).map_err(|err| err.to_string())?;
@@ -7928,7 +8238,6 @@ mod tests {
         // A file cut in two and left where it was is the file.
         let heard = joined(clip(0, 0), vec![clip(1, LENGTH)])?;
         assert_eq!(heard, (0..28).collect::<Vec<u8>>());
-        fs::remove_dir_all(&dir).unwrap_or(());
         Ok(())
     }
 
@@ -7937,8 +8246,7 @@ mod tests {
     /// one whole clip is made as a title, not here; `only` keeps that asset's clips.
     #[test]
     fn the_clips_of_a_joined_timeline_are_listed_once_each() -> Result<(), Box<dyn Error>> {
-        let dir = temp_path("clips");
-        fs::create_dir_all(&dir)?;
+        let dir = TempDir::new("prepare-joined-clips")?;
         let (first, second) = (dir.join("first.mp4"), dir.join("second.mp4"));
         fs::write(&first, b"not a stream that goes on the disc as it is")?;
         fs::write(&second, b"nor this")?;
@@ -7988,7 +8296,6 @@ mod tests {
             listed(&project, None),
             [(one.0, 4_000_000), (two.0, 4_000_000)]
         );
-        fs::remove_dir_all(&dir).unwrap_or(());
         Ok(())
     }
 
@@ -8035,19 +8342,6 @@ mod tests {
             "{failed}"
         );
         Ok(())
-    }
-
-    fn temp_path(ext: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-
-        std::env::temp_dir().join(format!(
-            "disccraft-prepare-{}-{}.{ext}",
-            std::process::id(),
-            nanos
-        ))
     }
 
     fn write_sequence_header(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -8185,6 +8479,7 @@ pub fn estimate(project: &Project) -> Result<Estimate, DvdError> {
     // puts nothing on the disc; the project check reports it.
     let mut counted = with_clip_sounds(project);
     counted.timelines.retain(|_, timeline| !timeline.is_empty());
+    let _same = ProjectLook::new(&counted);
     estimate_with_probe(&counted, &probe)
 }
 

@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::Path;
 
 use craft_media::mpegts::{self, File};
-use craft_media::source::{ByteSource, ReadSeekSource};
+use craft_media::source::ByteSource;
 use filmcraft_media::reader::{ByteReader, SharedReader};
 
 use crate::Answers;
@@ -124,7 +124,7 @@ pub(crate) fn head_of(path: &Path, length: u64) -> Option<Vec<u8>> {
 }
 
 /// The index of the transport or program stream `path`, read through `source`, with the programme that is taken.
-pub(crate) fn index_of(path: &Path, source: &ReadSeekSource<std::fs::File>) -> Option<File> {
+pub(crate) fn index_of(path: &Path, source: &std::fs::File) -> Option<File> {
     let index = match taken(path) {
         Some(number) => mpegts::open(&OneProgramme {
             file: source,
@@ -171,6 +171,15 @@ impl<F: ByteSource> ByteSource for OneProgramme<&F> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
         let read = |at: u64, into: &mut [u8]| self.file.read_at(at, into);
         read_alone(read, (self.file.len(), self.number), offset, buf)
+    }
+
+    /// M9.174: the file's, and the programme's: craft-media's index store keeps the index of this programme apart from
+    /// that of the whole file (or of another programme of it).
+    fn content_version(&self) -> Option<Vec<u8>> {
+        let mut version = self.file.content_version()?;
+        version.extend_from_slice(b"/programme ");
+        version.extend_from_slice(&self.number.to_be_bytes());
+        Some(version)
     }
 }
 

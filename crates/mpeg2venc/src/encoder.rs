@@ -386,6 +386,9 @@ pub struct Encoder {
     /// M6.741: each frame's costs on the small copies, by display number ([`Encoder::set_scan`]); empty without a
     /// scan.
     scan: Vec<(f32, f32)>,
+    /// M6.1260: by display number, the frames that are coded as reference pictures where they can be
+    /// ([`Encoder::set_references`]); empty: as the look-ahead finds cheapest.
+    references: Vec<bool>,
 }
 
 /// M6.741: the most frames a [`Scan`] keeps (ten hours at 60 frames a second, 8 bytes a frame): a longer sequence is
@@ -754,7 +757,7 @@ pub(crate) fn code_of_scale(scale: f64) -> u8 {
 
 /// What one coded picture took: its bits, its quantiser_scale_code and whether it was an I picture. A first pass
 /// of two records these for the second ([`Encoder::plan_second_pass`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PictureStats {
     /// The picture's bits.
     pub bits: u64,
@@ -779,6 +782,25 @@ const PLAN_BLUR: usize = 7;
 /// How much of the correction ([`TwoPassPlan::scale`]) the newest picture moves.
 const SCALE_STEP: f64 = 0.2;
 
+/// M6.1201: how many times coarser than the last picture of its type a picture of a second pass's last two GOPs may be
+/// coded to pay back what the pictures before it took beyond the plan: all the pictures of a short sequence, as a group
+/// of a Blu-ray Disc's video encoded again for a chapter, or a long GOP of a DVD's. Unbounded, the debt of one picture
+/// that took half as much again as it was meant to, near the end, fell on the last one or two: a group's last B picture
+/// went from 12 to 56 and showed 6 to 9 lower VMAF than the others. (1.5 still let it go to 18 and kept less VMAF.)
+const END_STEP: f64 = 1.25;
+
+/// M6.1250: how far (a ratio either way) the I picture of a second pass like another encode
+/// ([`Encoder::plan_second_pass_like`]) may miss the bits it was aimed at and still be kept. A chapter's group of a Blu-ray
+/// Disc's video encoded again has one I picture and few others: its first pass measured the I picture at a quantiser two to
+/// three times finer than the second one codes it at (Test Model 5 gives it a whole GOP's share), where its bits do not follow
+/// one over the quantiser, and it took 10 to 20 % more than it was meant to (or less), which the few pictures after it paid
+/// back.
+const LIKE_KEPT: f64 = 1.1;
+
+/// M6.1250: the least and the most power of the quantiser scale an I picture's bits are taken to fall with between its two
+/// measures ([`TwoPassPlan::again`]): 0.67 to 1.22 were measured.
+const LIKE_POWER: (f64, f64) = (0.5, 1.5);
+
 /// A second pass's bits for each picture (VBR 2 pass): the sequence's bits shared so that each picture's quantiser
 /// follows how hard its scene is (its complexity, first-pass bits × quantiser averaged with its neighbours of the same
 /// type, over its type's mean) to the power 1 − [`PLAN_COMPRESSION`], times its type's step as one pass has it (an I
@@ -798,6 +820,13 @@ struct TwoPassPlan {
     /// quantiser are left out (their bits do not follow it). One for each picture type (M6.660: I, P and B pictures
     /// stray from their complexities differently, and one shared by all swung with each I picture).
     scale: [f64; 3],
+    /// M6.1201: the quantiser_scale_code the last picture of each type was coded at.
+    last: [Option<u8>; 3],
+    /// M6.1250: for a plan like another encode ([`TwoPassPlan::like`], M6.1260: [`TwoPassPlan::after`]), what each picture
+    /// took in the first pass, and its quantiser_scale_code; empty otherwise.
+    first: Vec<(u64, u8)>,
+    /// M6.1260: the finest quantiser_scale_code each picture is coded at ([`TwoPassPlan::after`]); empty: any.
+    floor: Vec<Option<u8>>,
 }
 
 /// A picture's type as an index: 0 an I picture, 1 a P picture, 2 a B picture.
@@ -817,6 +846,12 @@ const PLAN_STEPS: [f64; 3] = [1.0, P_TO_I_CODE, P_TO_I_CODE * 1.2];
 
 impl TwoPassPlan {
     fn new(first: &[PictureStats], frame_bits: f64) -> Self {
+        Self::like(first, frame_bits, None)
+    }
+
+    /// M6.1250: [`TwoPassPlan::new`], and with `sizes` (an I, a P and a B picture's bits on average in another encode of the
+    /// pictures) each type's pictures take as many more bits than another's in all as those ([`like_sizes`]).
+    fn like(first: &[PictureStats], frame_bits: f64, sizes: Option<[f64; 3]>) -> Self {
         let raw: Vec<f64> = first
             .iter()
             .map(|picture| (picture.bits as f64 * f64::from(scale_of(picture.code))).max(1.0))
@@ -867,6 +902,10 @@ impl TwoPassPlan {
                 complexity / (step * (complexity / mean).powf(1.0 - PLAN_COMPRESSION))
             })
             .collect();
+        let weights = match sizes {
+            Some(sizes) => like_sizes(first, weights, sizes),
+            None => weights,
+        };
         // At most what a picture takes at the finest quantiser; what that leaves goes to the others.
         let caps: Vec<f64> = complexity
             .iter()
@@ -920,6 +959,65 @@ impl TwoPassPlan {
             kinds: first.iter().map(picture_kind).collect(),
             debt: 0.0,
             scale: [1.0; 3],
+            last: [None; 3],
+            first: match sizes {
+                Some(_) => first
+                    .iter()
+                    .map(|picture| (picture.bits, picture.code))
+                    .collect(),
+                None => Vec::new(),
+            },
+            floor: Vec::new(),
+        }
+    }
+
+    /// M6.1260: the plan of [`Encoder::plan_second_pass_as`]: each of the pictures `first` (the first pass's, in decoding
+    /// order) aimed at what the picture shown in its place took in `another` (in display order), those shared so that they
+    /// take `frame_bits` a picture together; its complexity what that took at its quantiser, and that quantiser the finest
+    /// it is coded at, where the two are of the same type (else what the first pass measured, at any quantiser). `None`
+    /// when the first pass's pictures do not follow one another as a stream's do ([`shown_order`]).
+    fn after(first: &[PictureStats], frame_bits: f64, another: &[PictureStats]) -> Option<Self> {
+        let shown = shown_order(first)?;
+        let measured = |picture: &PictureStats| {
+            (picture.bits as f64 * f64::from(scale_of(picture.code))).max(1.0)
+        };
+        let mut complexity = Vec::with_capacity(first.len());
+        let mut wanted = Vec::with_capacity(first.len());
+        let mut floor = Vec::with_capacity(first.len());
+        for (picture, shown) in first.iter().zip(shown) {
+            let other = another.get(shown);
+            let same = other.filter(|other| picture_kind(other) == picture_kind(picture));
+            complexity.push(measured(same.unwrap_or(picture)));
+            // `as` is exact enough for a picture's bits.
+            wanted.push(other.map_or(frame_bits, |other| (other.bits as f64).max(1.0)));
+            floor.push(same.map(|other| other.code));
+        }
+        let sum: f64 = wanted.iter().sum();
+        // `as` is exact for a sequence's count of pictures.
+        let total = frame_bits * first.len() as f64;
+        if !(sum > 0.0 && sum.is_finite() && total.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            complexity,
+            target: wanted.iter().map(|bits| bits * total / sum).collect(),
+            kinds: first.iter().map(picture_kind).collect(),
+            debt: 0.0,
+            scale: [1.0; 3],
+            last: [None; 3],
+            first: first
+                .iter()
+                .map(|picture| (picture.bits, picture.code))
+                .collect(),
+            floor,
+        })
+    }
+
+    /// M6.1260: `code` for picture `index`, no finer than its floor ([`TwoPassPlan::floor`]).
+    fn floored(&self, index: usize, code: u8) -> u8 {
+        match self.floor.get(index).copied().flatten() {
+            Some(floor) => code.max(floor),
+            None => code,
         }
     }
 
@@ -927,8 +1025,17 @@ impl TwoPassPlan {
     /// leaving the VBV margin free of the `available` bits; `None` past the plan. The debt is paid back over the
     /// next two GOPs' pictures (or those left), each picture in proportion to its planned bits (M6.660: an equal
     /// share for every picture took a large part of a B picture's bits and little of an I picture's, and the last
-    /// GOPs' debt was left: 2 % over the target).
+    /// GOPs' debt was left: 2 % over the target). M6.1201: with fewer pictures left than that, a picture is coded no
+    /// coarser than [`END_STEP`] times the last one of its type, and what that does not pay is left (above the target).
     fn code(&self, index: usize, budget: Budget, available: u64) -> Option<u8> {
+        let complexity = *self.complexity.get(index)?;
+        let aimed = self.aimed(index, budget, available)?;
+        let code = code_of_scale(complexity * self.scale_of(index) / aimed);
+        Some(self.floored(index, code))
+    }
+
+    /// The bits picture `index` is aimed at ([`TwoPassPlan::code`]).
+    fn aimed(&self, index: usize, budget: Budget, available: u64) -> Option<f64> {
         let complexity = *self.complexity.get(index)?;
         let target = *self.target.get(index)?;
         // `as` is exact for a GOP's few frames.
@@ -942,18 +1049,70 @@ impl TwoPassPlan {
         let aimed = target * factor.clamp(MIN_TARGET_SHARE, MAX_TARGET_SHARE);
         let available = available as f64;
         let room = (available - VBV_MARGIN * budget.vbv_bits).max(available / 2.0);
-        let aimed = aimed.min(room).max(1.0);
-        let scale = self
+        let scale = self.scale_of(index);
+        // M6.1201: with less than the window left, no coarser than END_STEP times the last picture of its type.
+        let near_end = index.saturating_add(window) > self.target.len();
+        let last = self
             .kinds
+            .get(index)
+            .and_then(|kind| self.last.get(*kind))
+            .copied()
+            .flatten()
+            .filter(|_| near_end);
+        let aimed = match last {
+            Some(last) => aimed.max(complexity * scale / (f64::from(scale_of(last)) * END_STEP)),
+            None => aimed,
+        };
+        Some(aimed.min(room).max(1.0))
+    }
+
+    /// How many times its foretold bits a picture of the type of picture `index` takes, lately ([`TwoPassPlan::scale`]).
+    fn scale_of(&self, index: usize) -> f64 {
+        self.kinds
             .get(index)
             .and_then(|kind| self.scale.get(*kind))
             .copied()
-            .unwrap_or(1.0);
-        Some(code_of_scale(complexity * scale / aimed))
+            .unwrap_or(1.0)
+    }
+
+    /// M6.1250: the quantiser_scale_code the I picture `index` of a plan like another encode is coded again at, when it took
+    /// `bits` at `code`, more than [`LIKE_KEPT`] times (either way) what it was aimed at. Its bits are taken to go as its
+    /// quantiser scale to a power, which its first pass's measure and this one tell ([`LIKE_POWER`]; one when the two are
+    /// at about the same scale). `None` when it is kept, and for any other picture.
+    fn again(
+        &self,
+        index: usize,
+        (budget, available): (Budget, u64),
+        (bits, code): (u64, u8),
+    ) -> Option<u8> {
+        if self.kinds.get(index) != Some(&0) {
+            return None;
+        }
+        let &(first_bits, first_code) = self.first.get(index)?;
+        let aimed = self.aimed(index, budget, available)?;
+        // `as` is exact enough for a picture's bits.
+        let missed = bits as f64 / aimed;
+        if (1.0 / LIKE_KEPT..=LIKE_KEPT).contains(&missed) {
+            return None;
+        }
+        let (before, now) = (f64::from(scale_of(first_code)), f64::from(scale_of(code)));
+        let power = if (now / before).ln().abs() > 0.05 && first_bits > 0 && bits > 0 {
+            ((first_bits as f64 / bits as f64).ln() / (now / before).ln())
+                .clamp(LIKE_POWER.0, LIKE_POWER.1)
+        } else {
+            1.0
+        };
+        let better = self.floored(index, code_of_scale(now * missed.powf(1.0 / power)));
+        (better != code).then_some(better)
     }
 
     /// Notes that picture `index` took `bits` at `code`.
     fn spent(&mut self, index: usize, bits: u64, code: u8) {
+        if let Some(kind) = self.kinds.get(index).copied()
+            && let Some(last) = self.last.get_mut(kind)
+        {
+            *last = Some(code);
+        }
         if let Some(target) = self.target.get(index) {
             self.debt += bits as f64 - target;
         }
@@ -968,6 +1127,61 @@ impl TwoPassPlan {
             }
         }
     }
+}
+
+/// M6.1250: `weights` of the pictures `first` with each type's in all as many times `sizes` (an I, a P and a B picture's
+/// bits) as it has pictures, shared between them as before; as they are when a type the pictures have has no size.
+fn like_sizes(first: &[PictureStats], weights: Vec<f64>, sizes: [f64; 3]) -> Vec<f64> {
+    let mut sums = [(0.0_f64, 0.0_f64); 3];
+    for (picture, weight) in first.iter().zip(&weights) {
+        if let Some((sum, count)) = sums.get_mut(picture_kind(picture)) {
+            *sum += weight;
+            *count += 1.0;
+        }
+    }
+    let known = sums.iter().zip(sizes).all(|((sum, count), size)| {
+        *count == 0.0 || (*sum > 0.0 && sum.is_finite() && size > 0.0 && size.is_finite())
+    });
+    if !known {
+        return weights;
+    }
+    first
+        .iter()
+        .zip(weights)
+        .map(|(picture, weight)| {
+            let kind = picture_kind(picture);
+            match (sums.get(kind), sizes.get(kind)) {
+                (Some((sum, count)), Some(size)) if *sum > 0.0 => weight / sum * count * size,
+                _ => weight,
+            }
+        })
+        .collect()
+}
+
+/// M6.1260: the display number of each of `pictures` (in decoding order, from the first one's): a reference picture is
+/// shown after the B pictures that follow it in decoding order, which are shown after the reference picture before it.
+/// `None` when they cannot be so (a B picture first).
+fn shown_order(pictures: &[PictureStats]) -> Option<Vec<usize>> {
+    let mut shown = vec![0; pictures.len()];
+    let mut next = 0_usize;
+    let mut at = 0_usize;
+    while at < pictures.len() {
+        if pictures.get(at)?.bidirectional {
+            return None;
+        }
+        let between = pictures
+            .iter()
+            .skip(at + 1)
+            .take_while(|picture| picture.bidirectional)
+            .count();
+        for (number, place) in shown.iter_mut().skip(at + 1).take(between).enumerate() {
+            *place = next + number;
+        }
+        *shown.get_mut(at)? = next + between;
+        next += between + 1;
+        at += between + 1;
+    }
+    Some(shown)
 }
 
 /// Picture-level rate control. Each picture type has a complexity (bits × quantiser scale, so a picture coded at scale
@@ -1564,6 +1778,7 @@ impl Encoder {
             frame_count: None,
             first_pass: false,
             scan: Vec::new(),
+            references: Vec::new(),
         })
     }
 
@@ -1724,6 +1939,53 @@ impl Encoder {
     pub fn plan_second_pass(&mut self, first: &[PictureStats]) {
         let frame_bits = self.budget().frame_bits;
         self.plan = Some(TwoPassPlan::new(first, frame_bits));
+    }
+
+    /// M6.1250: [`Encoder::plan_second_pass`] for pictures that are to look as they do in another encode of them (a chapter's
+    /// group of pictures encoded again in the place of a clip's): `sizes` are the bytes an I, a P and a B picture took in
+    /// it on average. Each type's pictures take as many more bits than another's in all as those, shared between them by
+    /// their complexities. A chapter's group had shared them by the plan's steps ([`PLAN_STEPS`]), which its first pass
+    /// measures far off in so few pictures: its B pictures came out 10 to 18 % smaller than in the clip's one-pass encode,
+    /// one quantiser_scale_code coarser. The I picture is coded again when it misses its bits by far ([`LIKE_KEPT`]).
+    pub fn plan_second_pass_like(&mut self, first: &[PictureStats], sizes: [u32; 3]) {
+        let frame_bits = self.budget().frame_bits;
+        let sizes = sizes.map(|bytes| f64::from(bytes) * 8.0);
+        self.plan = Some(TwoPassPlan::like(first, frame_bits, Some(sizes)));
+    }
+
+    /// M6.1260: codes the frames `references` says (by their display numbers, from the first one given) as reference
+    /// pictures (I or P), the others as B pictures between them, where the GOP and [`MAX_B_FRAMES`] allow; past them, as the
+    /// look-ahead finds cheapest. For pictures that are to look as they do in another encode of them ([`Encoder::plan_second_pass_as`]),
+    /// in both passes: a chapter's group of a Blu-ray Disc's video encoded again from the chapter on had its P pictures where
+    /// the clip's encode had B pictures and the other way round, and a B picture in the place of a P picture showed 5 to 7
+    /// lower VMAF.
+    pub fn set_references(&mut self, references: Vec<bool>) {
+        self.references = references;
+    }
+
+    /// M6.1260: [`Encoder::plan_second_pass`] for pictures that are to look as they do in another encode of them, coded with
+    /// its reference pictures ([`Encoder::set_references`]): `another` are its pictures in display order (from the first one
+    /// given). Each picture is aimed at the bits its own took there (their sum the sequence's bits), foretold by what that
+    /// took at its quantiser where it is of the same type, and coded no finer than that (the bits it leaves go to the
+    /// pictures after it). A chapter's group of an HD clip encoded in two passes had shared its bits by its own first pass,
+    /// which measures so few pictures far off (Test Model 5's quantisers settle over a GOP or two): its first B pictures
+    /// came out finer than in the clip and its last ones coarser. As [`Encoder::plan_second_pass`] when the first pass's
+    /// pictures do not follow one another as a stream's do.
+    pub fn plan_second_pass_as(&mut self, first: &[PictureStats], another: &[PictureStats]) {
+        let frame_bits = self.budget().frame_bits;
+        self.plan = Some(
+            TwoPassPlan::after(first, frame_bits, another)
+                .unwrap_or_else(|| TwoPassPlan::new(first, frame_bits)),
+        );
+    }
+
+    /// M6.1260: whether the frame of display number `shown` is to be a reference picture ([`Encoder::set_references`]).
+    fn is_reference(&self, shown: u64) -> bool {
+        usize::try_from(shown)
+            .ok()
+            .and_then(|shown| self.references.get(shown))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// What the last coded picture took (a first pass records it for each picture).
@@ -2052,7 +2314,8 @@ impl Encoder {
     /// How many of the frames that wait to code now (M6.647): a P picture after as many B pictures as
     /// [`lookahead::plan`] finds cheapest, or all of them. M6.740: notes what those pictures cost on the small copies,
     /// for the rate control. M6.889: no more of them than the GOP still holds ([`Encoder::max_gop`]); the others become
-    /// the next GOP's leading B pictures.
+    /// the next GOP's leading B pictures. M6.1260: up to the first of them that is to be a reference picture
+    /// ([`Encoder::set_references`]), where one is.
     fn group_frames(&mut self) -> usize {
         let all = self.pending.len();
         let first = self.pending.first().map_or(0, |(_, shown)| *shown);
@@ -2062,17 +2325,25 @@ impl Encoder {
         let room = usize::try_from(room)
             .unwrap_or(usize::MAX)
             .clamp(1, all.max(1));
+        let told = self
+            .pending
+            .iter()
+            .take(room)
+            .position(|(_, shown)| self.is_reference(*shown));
         let Some(lookahead) = &mut self.lookahead else {
-            return all;
+            return told.map_or(all, |at| at + 1);
         };
         let Some(reference) = &lookahead.reference else {
-            return all;
+            return told.map_or(all, |at| at + 1);
         };
         if lookahead.pending.len() != all {
-            return all;
+            return told.map_or(all, |at| at + 1);
         }
         let waiting: Vec<&lookahead::Small> = lookahead.pending.iter().map(AsRef::as_ref).collect();
-        let (count, costs) = lookahead::plan(reference, &waiting, room);
+        let (count, costs) = match told {
+            Some(at) => (at, lookahead::costs_of(reference, &waiting, at)),
+            None => lookahead::plan(reference, &waiting, room),
+        };
         // M6.740: what the group's pictures cost as they are coded, by their display numbers.
         lookahead
             .costs
@@ -2114,7 +2385,18 @@ impl Encoder {
             let small = small.unwrap_or_else(|| Arc::new(lookahead::Small::of(&frame)));
             return self.open_gop(&frame, &|| Arc::clone(&small), display);
         }
-        self.code_group(count)
+        // M6.1260: a group up to each frame that is to be a reference picture ([`Encoder::set_references`]).
+        let mut out = Vec::new();
+        while let Some(at) = self
+            .pending
+            .iter()
+            .position(|(_, shown)| self.is_reference(*shown))
+            .filter(|at| at.saturating_add(1) < self.pending.len())
+        {
+            out.extend(self.code_group(at + 1)?);
+        }
+        out.extend(self.code_group(self.pending.len())?);
+        Ok(out)
     }
 
     /// Codes the first `count` frames that wait: the last of them as a P picture, the ones before it as B pictures.
@@ -2239,6 +2521,17 @@ impl Encoder {
                 .saturating_mul(8);
 
             if bits <= fullness {
+                // M6.1250: the I picture of a plan like another encode, when it missed its bits by far.
+                let again = self
+                    .plan
+                    .as_ref()
+                    .filter(|_| attempts == 0)
+                    .and_then(|plan| plan.again(index, (budget, fullness), (bits, code)));
+                if let Some(better) = again.filter(|_| picture_type == PictureType::I) {
+                    attempts += 1;
+                    code = better;
+                    continue;
+                }
                 // M6.643: the first I picture of a one-pass encode, coded at a quantiser chosen before anything was
                 // known, is coded again at the one its measured complexity asks for its share when it missed by far
                 // (a hard 1080p picture took most of its GOP's bits, which the pictures after it paid back).
@@ -2728,9 +3021,14 @@ impl Encoder {
             self.params.profile_level,
             self.progressive.is_some(),
         );
-        if hd {
-            write_sequence_display_extension(writer, self.params.display);
-        }
+        // M6.1219: SD says its colours too, as Encore's SD MPEG-2 does: BT.601 (the converters' matrix for SD), with
+        // the standard's video format.
+        let colours = match (hd, self.config.standard) {
+            (true, _) => DisplayColours::HD,
+            (false, Standard::Ntsc) => DisplayColours::NTSC,
+            (false, Standard::Pal) => DisplayColours::PAL,
+        };
+        write_sequence_display_extension(writer, colours, self.params.display);
     }
 
     /// M6.1082: the encoder takes pictures of `size` (whole macroblocks), another of a DVD's than 720 x 480 or 576.
@@ -3199,14 +3497,55 @@ fn write_sequence_extension(writer: &mut BitWriter, profile_level: u32, progress
 
 /// The sequence display extension (13818-2 6.2.2.4) of an HD sequence: BT.709 primaries, transfer and matrix, and
 /// the size shown.
-fn write_sequence_display_extension(writer: &mut BitWriter, display: (u16, u16)) {
+/// What a sequence display extension says of a stream's pictures (ISO/IEC 13818-2 6.3.6, tables 6-6 to 6-9; numbered as
+/// in ITU-T H.273).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DisplayColours {
+    /// video_format: 0 component, 1 PAL, 2 NTSC.
+    video_format: u8,
+    colour_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coefficients: u8,
+}
+
+impl DisplayColours {
+    /// HD: component, BT.709.
+    const HD: Self = Self {
+        video_format: 0,
+        colour_primaries: 1,
+        transfer_characteristics: 1,
+        matrix_coefficients: 1,
+    };
+    /// 525 lines: NTSC, SMPTE 170M (BT.601's 525-line primaries, its transfer and matrix), as Encore writes.
+    const NTSC: Self = Self {
+        video_format: 2,
+        colour_primaries: 6,
+        transfer_characteristics: 6,
+        matrix_coefficients: 6,
+    };
+    /// 625 lines: PAL, BT.470 System B, G primaries (BT.601's 625-line ones) and matrix, and the transfer of SMPTE 170M,
+    /// which H.273 gives for BT.601 of 525 and 625 lines (5 assumes a display of gamma 2.8). The same as DiscCraft's
+    /// SD H.264 (M6.1215).
+    const PAL: Self = Self {
+        video_format: 1,
+        colour_primaries: 5,
+        transfer_characteristics: 6,
+        matrix_coefficients: 5,
+    };
+}
+
+fn write_sequence_display_extension(
+    writer: &mut BitWriter,
+    colours: DisplayColours,
+    display: (u16, u16),
+) {
     writer.write_start_code(0xB5);
     writer.write_bits(2, 4); // extension_start_code_identifier: sequence display extension
-    writer.write_bits(0, 3); // video_format: component
+    writer.write_bits(u32::from(colours.video_format), 3);
     writer.write_bits(1, 1); // colour_description
-    writer.write_bits(1, 8); // colour_primaries: BT.709
-    writer.write_bits(1, 8); // transfer_characteristics: BT.709
-    writer.write_bits(1, 8); // matrix_coefficients: BT.709
+    writer.write_bits(u32::from(colours.colour_primaries), 8);
+    writer.write_bits(u32::from(colours.transfer_characteristics), 8);
+    writer.write_bits(u32::from(colours.matrix_coefficients), 8);
     writer.write_bits(u32::from(display.0), 14); // display_horizontal_size
     writer.write_bits(1, 1); // marker_bit
     writer.write_bits(u32::from(display.1), 14); // display_vertical_size
@@ -3651,6 +3990,20 @@ fn encode_field_b_macroblock(
     }
     write_inter_blocks(writer, recon, x, &prediction, &levels, coding.qs);
     slice.prev_intra = false;
+}
+
+/// M6.1260: the quantiser_scale_code the first slice of `picture` (an access unit as [`Encoder`] writes it) starts with: the
+/// 5 bits after its slice_start_code (13818-2 6.2.4, a picture of no more than 2800 lines without data partitioning), which
+/// is the code the picture was coded at (31 for those coded past it, M6.950). `None` without a slice.
+#[must_use]
+pub fn slice_code(picture: &[u8]) -> Option<u8> {
+    picture
+        .windows(5)
+        .find_map(|bytes| match bytes {
+            [0, 0, 1, start, code] if (0x01..=0xAF).contains(start) => Some(code >> 3),
+            _ => None,
+        })
+        .filter(|code| *code > 0)
 }
 
 fn write_slice_header(writer: &mut BitWriter, row: usize, code: u8) {
@@ -5583,5 +5936,242 @@ mod tests {
             assert!(scale(debt, PictureType::P, held_to_rate) >= 14, "{debt}");
             assert!(scale(debt, PictureType::B, held_to_rate) >= 20, "{debt}");
         }
+    }
+
+    /// A group of a 1080i Blu-ray Disc encoded again for a chapter (twelve pictures): its first pass's pictures, and the
+    /// second pass's budget.
+    fn chapter_group() -> (Vec<super::PictureStats>, super::Budget) {
+        use super::{Budget, PictureStats};
+        let picture = |kind: char, code: u8, bits: u64| PictureStats {
+            bits,
+            code,
+            intra: kind == 'I',
+            bidirectional: kind == 'B',
+        };
+        let first = vec![
+            picture('I', 6, 3_393_776),
+            picture('P', 8, 1_488_360),
+            picture('B', 12, 119_160),
+            picture('B', 11, 184_280),
+            picture('P', 9, 847_696),
+            picture('B', 10, 291_616),
+            picture('B', 11, 197_016),
+            picture('P', 9, 742_944),
+            picture('B', 10, 333_376),
+            picture('B', 10, 361_304),
+            picture('P', 9, 706_288),
+            picture('B', 10, 356_640),
+        ];
+        let budget = Budget {
+            frame_bits: 660_000.0,
+            gop_frames: 22.0,
+            vbv_bits: 9_781_248.0,
+            b_frames: 2,
+            constant: false,
+            held_to_rate: false,
+            horizon: 750.0,
+            near: 0.0,
+        };
+        (first, budget)
+    }
+
+    /// M6.1201: [`chapter_group`] (the first pass's codes and bits and the second pass's bits as they were), whose last P
+    /// picture took half as much again as it was meant to: the last B picture, left with all the debt, is coded no coarser
+    /// than [`super::END_STEP`] times the B picture before it (it was 56 against 12, with a tenth of its bits).
+    #[test]
+    fn the_last_picture_of_a_second_pass_does_not_pay_all_the_debt() {
+        use super::{TwoPassPlan, scale_of};
+        let (first, budget) = chapter_group();
+        let second = [
+            2_452_256, 877_464, 271_488, 286_208, 840_872, 296_472, 313_104, 741_024, 333_224,
+            359_440, 1_151_776,
+        ];
+        let mut plan = TwoPassPlan::new(&first, budget.frame_bits);
+        let mut codes = Vec::new();
+        for (index, bits) in second.into_iter().enumerate() {
+            let code = plan.code(index, budget, 9_000_000).unwrap();
+            plan.spent(index, bits, code);
+            codes.push(code);
+        }
+        let last = plan.code(second.len(), budget, 9_000_000).unwrap();
+        let before = f64::from(scale_of(codes[9]));
+        assert!(
+            f64::from(scale_of(last)) <= before * 1.4,
+            "{codes:?} {last} {}",
+            plan.debt
+        );
+    }
+
+    /// M6.1250: a plan like another encode gives each picture type as many more bits than another in all as that one's
+    /// pictures took, and shares them between the type's pictures as the plan would.
+    #[test]
+    fn a_plan_like_another_encode_shares_the_types_as_it_did() {
+        use super::TwoPassPlan;
+        let (first, budget) = chapter_group();
+        let plain = TwoPassPlan::new(&first, budget.frame_bits);
+        // One I picture, four P pictures and seven B pictures.
+        let sizes = [3_000_000.0, 900_000.0, 300_000.0];
+        let like = TwoPassPlan::like(&first, budget.frame_bits, Some(sizes));
+        let of = |plan: &TwoPassPlan, kind: usize| -> f64 {
+            let kinds = plan.kinds.iter();
+            kinds
+                .zip(&plan.target)
+                .filter(|(own, _)| **own == kind)
+                .map(|(_, target)| target)
+                .sum()
+        };
+        let all: f64 = like.target.iter().sum();
+        assert!((all - budget.frame_bits * 12.0).abs() < 1.0, "{all}");
+        let (i, p, b) = (of(&like, 0), of(&like, 1), of(&like, 2));
+        assert!((i / b - 3_000_000.0 / 2_100_000.0).abs() < 1e-9, "{i} {b}");
+        assert!((p / b - 3_600_000.0 / 2_100_000.0).abs() < 1e-9, "{p} {b}");
+        // As the plan shares them: the second B picture against the first.
+        let ratio = |plan: &TwoPassPlan| plan.target[3] / plan.target[2];
+        assert!((ratio(&like) - ratio(&plain)).abs() < 1e-9);
+        assert_eq!(like.first.len(), 12);
+        assert!(plain.first.is_empty());
+        // Without a size for a type the pictures have, the plan is as it was.
+        let unknown = TwoPassPlan::like(
+            &first,
+            budget.frame_bits,
+            Some([3_000_000.0, 900_000.0, 0.0]),
+        );
+        assert_eq!(unknown.target, plain.target);
+    }
+
+    /// M6.1250: the I picture of a plan like another encode is coded again when it misses its bits by more than a tenth,
+    /// coarser when it took more and finer when it took less; no other picture, and nothing in a plain plan.
+    #[test]
+    fn the_i_picture_of_a_plan_like_another_is_coded_again_when_it_missed() {
+        use super::{TwoPassPlan, scale_of};
+        let (first, budget) = chapter_group();
+        let sizes = [3_000_000.0, 900_000.0, 300_000.0];
+        let like = TwoPassPlan::like(&first, budget.frame_bits, Some(sizes));
+        let available = 9_000_000;
+        let aimed = like.aimed(0, budget, available).unwrap();
+        let again = |plan: &TwoPassPlan, index: usize, missed: f64, code: u8| {
+            // `as` is exact enough here.
+            plan.again(index, (budget, available), ((aimed * missed) as u64, code))
+        };
+        assert_eq!(again(&like, 0, 1.05, 10), None);
+        assert_eq!(again(&like, 0, 0.95, 10), None);
+        let coarser = again(&like, 0, 1.3, 10).unwrap();
+        assert!(scale_of(coarser) > scale_of(10), "{coarser}");
+        let finer = again(&like, 0, 0.7, 10).unwrap();
+        assert!(scale_of(finer) < scale_of(10), "{finer}");
+        assert_eq!(again(&like, 1, 1.5, 10), None);
+        assert_eq!(
+            again(&TwoPassPlan::new(&first, budget.frame_bits), 0, 1.5, 10),
+            None
+        );
+    }
+
+    /// M6.1260: the display numbers of a stream's pictures in decoding order: each reference picture after the B pictures
+    /// that follow it; none for pictures that start with a B picture.
+    #[test]
+    fn pictures_are_shown_after_the_b_pictures_that_follow_them() {
+        use super::shown_order;
+        let (first, _) = chapter_group();
+        assert_eq!(
+            shown_order(&first),
+            Some(vec![0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 11, 10])
+        );
+        assert_eq!(shown_order(&first[..2]), Some(vec![0, 1]));
+        assert_eq!(shown_order(&[]), Some(Vec::new()));
+        assert_eq!(shown_order(&first[2..]), None);
+    }
+
+    /// M6.1260: a plan after another encode aims each picture at what the one shown in its place took there (their sum the
+    /// sequence's bits), foretells it by what that took at its quantiser and codes it no finer, where the two are of the
+    /// same type; a picture of another type is foretold by the first pass, at any quantiser. As a plain plan when the first
+    /// pass's pictures are not a stream's.
+    #[test]
+    fn a_plan_after_another_encode_aims_at_its_pictures_and_no_finer() {
+        use super::{PictureStats, TwoPassPlan, scale_of, shown_order};
+        let (first, budget) = chapter_group();
+        let shown = shown_order(&first).unwrap();
+        let picture = |kind: char, code: u8, bits: u64| PictureStats {
+            bits,
+            code,
+            intra: kind == 'I',
+            bidirectional: kind == 'B',
+        };
+        // In display order: the first pass's types but for picture 4 (a P picture there, a B picture here).
+        let mut another = vec![picture('B', 12, 300_000); 12];
+        for (index, shown) in shown.iter().enumerate() {
+            let own = &first[index];
+            another[*shown] = picture(
+                if own.intra {
+                    'I'
+                } else if own.bidirectional {
+                    'B'
+                } else {
+                    'P'
+                },
+                9 + (*shown % 3) as u8,
+                200_000 + 50_000 * *shown as u64,
+            );
+        }
+        another[4] = picture('P', 9, 900_000);
+        let plan = TwoPassPlan::after(&first, budget.frame_bits, &another).unwrap();
+        let all: f64 = plan.target.iter().sum();
+        assert!((all - budget.frame_bits * 12.0).abs() < 1.0, "{all}");
+        let sum: f64 = another.iter().map(|picture| picture.bits as f64).sum();
+        for (index, shown) in shown.iter().enumerate() {
+            let other = &another[*shown];
+            let wanted = other.bits as f64 * all / sum;
+            assert!((plan.target[index] - wanted).abs() < 1e-6, "{index}");
+            if *shown == 4 {
+                // (Picture 4 is a B picture in the first pass, decoded fifth.)
+                assert_eq!(index, 5);
+                assert_eq!(plan.floor[index], None);
+                let measured = first[index].bits as f64 * f64::from(scale_of(first[index].code));
+                assert!((plan.complexity[index] - measured).abs() < 1e-6);
+            } else {
+                assert_eq!(plan.floor[index], Some(other.code), "{index}");
+                let measured = other.bits as f64 * f64::from(scale_of(other.code));
+                assert!((plan.complexity[index] - measured).abs() < 1e-6, "{index}");
+            }
+        }
+        // Aimed at twice its bits, a picture is still coded at its floor; at half, coarser.
+        let available = 1_u64 << 40;
+        let times =
+            |factor: f64| TwoPassPlan::after(&first, factor * sum / 12.0, &another).unwrap();
+        let rich = times(2.0);
+        assert_eq!(rich.code(0, budget, available), Some(another[0].code));
+        let code = times(0.5).code(0, budget, available).unwrap();
+        assert!(code > another[0].code, "{code}");
+        // The I picture is coded again no finer than its floor either.
+        let aimed = rich.aimed(0, budget, available).unwrap();
+        // `as` is exact enough here.
+        let missed = ((aimed * 0.5) as u64, another[0].code);
+        assert_eq!(rich.again(0, (budget, available), missed), None);
+        // Pictures that are not a stream's: a plain plan.
+        assert!(TwoPassPlan::after(&first[2..], budget.frame_bits, &another).is_none());
+    }
+
+    /// M6.1260: the quantiser_scale_code a coded picture's first slice starts with is the one it was coded at.
+    #[test]
+    fn the_first_slice_tells_the_code_of_its_picture() {
+        use super::{Encoder, EncoderConfig, Format, slice_code};
+        use crate::Standard;
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: Standard::Ntsc,
+            gop_size: 15,
+            bitrate: 4_000_000,
+            max_bitrate: 9_800_000,
+            wide: false,
+            format: Format::Sd,
+            pulldown: false,
+        })
+        .unwrap();
+        for phase in 0..4 {
+            let data = encoder.encode_frame(&picture(phase)).unwrap();
+            let code = encoder.last_picture().unwrap().code;
+            assert_eq!(slice_code(&data), Some(code.min(31)), "{phase}");
+        }
+        assert_eq!(slice_code(&[0, 0, 1, 0, 0, 8, 0, 0, 1, 0xB5, 0x80]), None);
+        assert_eq!(slice_code(&[0, 0, 1, 0x01, 0x50, 0]), Some(10));
+        assert_eq!(slice_code(&[]), None);
     }
 }

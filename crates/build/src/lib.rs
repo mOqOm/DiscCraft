@@ -14,7 +14,8 @@
 )]
 
 use disccraft_udf::image::{
-    DVD_ROOT_NAMES, ImageFile, dvd_file_order, unused_before, write_dvd_iso_spaced,
+    DVD_ROOT_NAMES, DvdMaking, ImageFile, MadeVideo, dvd_file_order, unused_before,
+    write_dvd_iso_into, write_dvd_iso_making,
 };
 use disccraft_udf::tree::{MadeFile, Making, TreeContent, TreeFile, write_udf250_iso_making};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -37,7 +38,9 @@ pub use disccraft_dvd::video_fits_disc;
 pub use disccraft_dvd::{BdMismatch, BdVideoFormat, bd_mismatch, hd_default_kbps};
 /// What a drawn subtitle track shows at one moment, as the disc draws it (the Monitor and the preview show that).
 pub use disccraft_dvd::{CueColors, cues_drawn_at, subtitle_picture};
-use disccraft_dvd::{DvdBuildReport, DvdError, build_video_ts_with};
+use disccraft_dvd::{
+    DvdBuildReport, DvdError, VobsForImage, build_video_ts_for_image, build_video_ts_with,
+};
 /// Why a video asset that is a DVD's by its first pictures is converted for one all the same.
 pub use disccraft_dvd::{DvdMisfit, dvd_mismatch};
 /// An item a build leaves off the disc, and what stops one for certain.
@@ -49,6 +52,8 @@ pub use disccraft_dvd::{SlideMotion, slide_motion};
 /// Whether a video asset fits the project's disc as it is (a quality preset of its own transcodes it all the same), and
 /// whether it goes on it as it is.
 pub use disccraft_dvd::{asset_goes_as_is, video_fits_as_is};
+/// M6.1283: the parts of a slideshow's transitions as the build draws them (the preview draws them the same way).
+pub use disccraft_dvd::{slide_transition, slide_transition_options, slide_transitions};
 
 /// The transcode status of every asset in `project` (`disccraft_dvd::transcode_status`). On an HD Blu-ray, a
 /// video whose H.264 for the project's format is in `cache_dir` is [`TranscodeStatus::Transcoded`] (the DVD
@@ -163,6 +168,12 @@ fn menu_left_off(left: &[LeftOff], menu: disccraft_project::MenuId) -> bool {
     left.iter().any(|left| left.item == StopItem::Menu(menu))
 }
 
+/// Whether slideshow `show` is among what is left off the disc.
+fn slideshow_left_off(left: &[LeftOff], show: u64) -> bool {
+    left.iter()
+        .any(|left| left.item == StopItem::Slideshow(show))
+}
+
 /// Whether a timeline of `project` plays `asset`.
 fn plays(project: &Project, asset: disccraft_project::AssetId) -> bool {
     project.timelines.values().any(|timeline| {
@@ -189,11 +200,12 @@ pub enum OutputKind {
     /// Disc folder: `VIDEO_TS` for a DVD project, `BDMV` for a Blu-ray project.
     Folder,
     /// Disc image. DVD: UDF 1.02 + ISO 9660 bridge; the folder is built next to it (`<name>.files`) and goes once
-    /// the image is written (M6.632: the transcode cache stays there).
+    /// the image is written (M6.632: the transcode cache stays there). The titles' VOBs (a Blu-ray's large clips) are
+    /// written only where the image has them (M6.1214, M6.1052).
     Iso,
     /// DDP image of a DVD, for replication (Encore's DDP Image): a folder holding the image as `MAIN.DAT` with
-    /// `CONTROL.DAT` and `DDPID` (`disccraft_ddp`); the VIDEO_TS folder is built next to it (`<name>.files`) and
-    /// goes once the image is written.
+    /// `CONTROL.DAT` and `DDPID` (`disccraft_ddp`); the VIDEO_TS folder is built next to it (`<name>.files`), but for
+    /// the titles' VOBs (M6.1214), and goes once the image is written.
     /// Encore makes none for a Blu-ray.
     Ddp,
 }
@@ -663,6 +675,51 @@ pub fn rendered_motion_menu(
     }
 }
 
+/// M6.1290: whether each slideshow of `project` is rendered into the cache a build with `options` uses, for the project as
+/// it is now (File ▸ Render ▸ Slideshow, or a build that made it): what Encore's red or green line over a slide's tile
+/// says. The files are looked for by the keys the build looks them up by, in the project as [`render`] makes it: a show
+/// the build leaves off the disc as File ▸ Render ▸ Slideshow makes it alone. None is when there is no cache yet or the
+/// project cannot be built as it is. Working the keys out reads every slide's file and probes the project's media for the
+/// rates: ask it off the window's thread.
+#[must_use]
+pub fn rendered_slideshows(
+    project: &Project,
+    options: &BuildOptions,
+) -> std::collections::BTreeMap<u64, bool> {
+    let mut found: std::collections::BTreeMap<u64, bool> = project
+        .slideshows
+        .keys()
+        .map(|show| (*show, false))
+        .collect();
+    let cache = cache_dir(options);
+    if !cache.is_dir() {
+        return found;
+    }
+    disccraft_dvd::sync_media_choices(project);
+    let Ok((disc, left)) = for_build(project) else {
+        return found;
+    };
+    let rendered = |project: &Project| match project.settings.kind {
+        DiscKind::Dvd => disccraft_dvd::rendered_slideshows(project, &cache),
+        DiscKind::BluRay => disccraft_bd::rendered_slideshows(project, &cache),
+    };
+    found.extend(rendered(&disc));
+    let alone: Vec<u64> = found
+        .keys()
+        .copied()
+        .filter(|show| slideshow_left_off(&left, *show))
+        .collect();
+    if !alone.is_empty()
+        && let Ok(whole) = for_job(project, |_, _| true)
+    {
+        let whole = rendered(&whole);
+        for show in alone {
+            found.insert(show, whole.get(&show).copied().unwrap_or(false));
+        }
+    }
+    found
+}
+
 /// File ▸ Render: makes `what` into the cache a build with `options` uses, so the build takes it as it is.
 /// Returns how many items were made or found ready (0 for [`Render::Project`]).
 ///
@@ -684,10 +741,7 @@ pub fn render(
     let expanded = for_job(project, |_, left| match what {
         Render::Project => false,
         Render::MotionMenus(only) => only.is_some_and(|menu| menu_left_off(left, menu)),
-        Render::Slideshows(only) => only.is_some_and(|show| {
-            left.iter()
-                .any(|left| left.item == StopItem::Slideshow(show))
-        }),
+        Render::Slideshows(only) => only.is_some_and(|show| slideshow_left_off(left, show)),
     })?;
     let cache = ready_cache(options);
     let _in_use = CacheInUse::new(&cache);
@@ -1233,6 +1287,24 @@ fn build_video_ts_checked(
     }
 }
 
+/// [`build_video_ts_checked`] for a disc image (M6.1214): the titles' VOBs are not in the folder, and are given back to be
+/// written where the image has them.
+fn build_video_ts_for_image_checked(
+    project: &Project,
+    path: &Path,
+    cache: &Path,
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(DvdBuildReport, Vec<VobsForImage>), String> {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        build_video_ts_for_image(project, path, cache, &mut *progress)
+    }));
+    match result {
+        Ok(Ok(built)) => Ok(built),
+        Ok(Err(err)) => Err(dvd_error_message(project, &err)),
+        Err(_) => Err("internal error during build".to_string()),
+    }
+}
+
 fn build_dvd_iso(
     project: &Project,
     (iso, rom): (&Path, &TreeContent),
@@ -1241,8 +1313,8 @@ fn build_dvd_iso(
 ) -> Result<BuildReport, String> {
     let stem = image_stem(iso);
     let folder = image_folder(iso);
-    // M6.1102: one that fails halfway leaves none of it.
-    let dvd = build_video_ts_checked(project, &folder, cache, progress)
+    // M6.1102: one that fails halfway leaves none of it. M6.1214: the titles' VOBs are written only into the image.
+    let (dvd, vobs) = build_video_ts_for_image_checked(project, &folder, cache, progress)
         .inspect_err(|_| remove_disc_folder(&folder, &DVD_ROOT_NAMES))?;
     let mut report = report_from_dvd(&dvd, started);
     progress(STEP_IMAGE, 0.0);
@@ -1250,9 +1322,9 @@ fn build_dvd_iso(
     // M6.684: written beside the image and put in its place once whole (the layer break is found in it there).
     let part = image_part(iso);
     let (sectors, layer_break) = write_dvd_image_with_break(
-        (project, &dvd),
+        (project, &dvd, vobs),
         (&folder, rom, &disc_label(project, stem)),
-        &part,
+        (&part, None),
         &layer_break_note(iso, stem),
     )
     // M6.681: an image that could not be written leaves no disc folder beside it (the transcode cache stays).
@@ -1279,26 +1351,44 @@ const ECC_BLOCK_SECTORS: u32 = 16;
 /// [`layer::layer_break`], written to `note`) at the start of an ECC block: when the break's cell starts elsewhere, the
 /// title set holding it is moved that many sectors later (a gap left before it in the image, its start moved in
 /// `VIDEO_TS.IFO` / `.BUP`). The image is written once its break is settled (M6.1010: it was written again for a moved
-/// one). Returns the image's sectors and its layer break.
+/// one). The titles' VOBs `vobs` are made where the image has them (M6.1214). With `layers`, a DDP image's folder, a
+/// dual-layer image is not written to `image` but straight into its layers' folders there, as a finished DDP image
+/// (M6.1214: not copied out of a whole MAIN.DAT). Returns the image's sectors and its layer break.
 fn write_dvd_image_with_break(
-    (project, dvd): (&Project, &disccraft_dvd::DvdBuildReport),
+    (project, dvd, vobs): (&Project, &disccraft_dvd::DvdBuildReport, Vec<VobsForImage>),
     (folder, rom, label): (&Path, &TreeContent, &str),
-    image: &Path,
+    (image, layers): (&Path, Option<&Path>),
     note: &Path,
 ) -> Result<(u32, Option<layer::LayerBreak>), String> {
     let mut gaps: Vec<(String, u32)> = Vec::new();
     // A move can make the automatic choice another cell; a few tries settle it.
     for _ in 0..4 {
-        let files = video_ts_files(folder)?;
+        let files = video_ts_files(folder, &vobs)?;
         let before = unused_before(&files, &gaps);
-        let placed = layer::Placed::new(&files, &before, rom)?;
+        let placed = layer::Placed::new(&files, &before, (rom, &vobs))?;
         let found = layer::layer_break(project, dvd, &placed)?;
         let off = found
             .as_ref()
             .map_or(0, |found| found.sector % ECC_BLOCK_SECTORS);
         if off == 0 {
+            let split = layers.zip(found.as_ref()).map(|(dir, found)| {
+                let layout = disccraft_ddp::Layout {
+                    sectors: placed.sectors(),
+                    layer_break: Some(found.sector),
+                };
+                (dir, layout)
+            });
             let copied = once_in_the_image(folder, &DVD_ROOT_NAMES);
-            let sectors = write_dvd_files(&files, rom, label, image, (&before, &copied))?;
+            let making = DvdMaking {
+                made: vobs.into_iter().map(made_video).collect(),
+                copied: Some(&copied),
+            };
+            let sectors = match split {
+                Some(split) => {
+                    write_dvd_layers(&files, rom, label, (image, split), (&before, &making))
+                }
+                None => write_dvd_files(&files, rom, label, image, (&before, &making)),
+            }?;
             if let Some(found) = &found {
                 layer::write_note(note, found, project.settings.standard)?;
             }
@@ -1319,14 +1409,17 @@ fn write_dvd_image_with_break(
     Err("the layer break could not be put at the start of an ECC block".to_string())
 }
 
-/// The video files of the built `folder` (its VIDEO_TS), in the disc's order.
-fn video_ts_files(folder: &Path) -> Result<Vec<ImageFile>, String> {
+/// The video files of the built `folder` (its VIDEO_TS) and the titles' VOBs that are made as the image is written
+/// (`made`, M6.1214: at the paths they would have in it), in the disc's order.
+fn video_ts_files(folder: &Path, made: &[VobsForImage]) -> Result<Vec<ImageFile>, String> {
     let video_ts = folder.join("VIDEO_TS");
-    let names: Vec<String> = std::fs::read_dir(&video_ts)
+    let mut names: Vec<String> = std::fs::read_dir(&video_ts)
         .map_err(|e| format!("{}: {e}", video_ts.display()))?
         .filter_map(Result::ok)
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
+    let made_names = made.iter().flat_map(VobsForImage::files);
+    names.extend(made_names.map(|(name, _)| name.clone()));
     Ok(dvd_file_order(&names)
         .into_iter()
         .map(|name| ImageFile {
@@ -1336,23 +1429,37 @@ fn video_ts_files(folder: &Path) -> Result<Vec<ImageFile>, String> {
         .collect())
 }
 
+/// The titles' VOBs `vobs` as files of the image that are made where it has them (M6.1214).
+fn made_video(vobs: VobsForImage) -> MadeVideo<'static> {
+    let files = vobs.files().to_vec();
+    let vobs = Mutex::new(Some(vobs));
+    MadeVideo {
+        files,
+        write: Box::new(move |out| {
+            // (It goes once it is written, with what was read for it.)
+            let vobs = vobs.lock().ok().and_then(|mut vobs| vobs.take());
+            let vobs = vobs.ok_or_else(|| "written twice".to_string())?;
+            vobs.write(out).map_err(|error| error.to_string())
+        }),
+    }
+}
+
 /// Writes the DVD image of the video files `files` (named as on the disc, in the disc's order), each with `before`
-/// unused sectors before it, and the ROM content to `image`, labelled `label`; returns its size in sectors. `copied` is
-/// told of each of the files once it is in the image. An image that fails is removed: what was written of it is no image.
+/// unused sectors before it, and the ROM content to `image`, labelled `label`; returns its size in sectors. Those of
+/// `making` are made as it is written; `making` is told of each of the others once it is in the image. An image that
+/// fails is removed: what was written of it is no image.
 fn write_dvd_files(
     files: &[ImageFile],
     rom: &TreeContent,
     label: &str,
     image: &Path,
-    (before, copied): (&[u32], &dyn Fn(&Path)),
+    (before, making): (&[u32], &DvdMaking<'_>),
 ) -> Result<u32, String> {
     #[cfg(test)]
     tests::IMAGES_WRITTEN.with(|count| count.set(count.get() + 1));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let now = image_time();
     catch_unwind(AssertUnwindSafe(|| {
-        write_dvd_iso_spaced(files, before, rom, label, image, now, copied)
+        write_dvd_iso_making(files, before, rom, (label, image, now), making)
     }))
     .map_err(|_| "internal error while writing the ISO image".to_string())
     .and_then(|written| written.map_err(|e| format!("ISO: {e}")))
@@ -1362,10 +1469,49 @@ fn write_dvd_files(
     })
 }
 
-/// Builds the VIDEO_TS folder beside `dir` (`<name>.files`), then writes the DDP image into `dir`: the disc image as
-/// MAIN.DAT, then CONTROL.DAT and DDPID (Encore's DDP Image). A dual-layer disc's layer break is chosen as for an
-/// image and written beside the folder (`<name>.layerbreak.txt`); its image is split between the layers' folders
-/// (M14.4, [`disccraft_ddp::LAYER_FOLDERS`]).
+/// [`write_dvd_files`] for a dual-layer DDP image laid out as `layout`: written straight into its layers' folders in
+/// `dir` and finished there (M6.1214); `image` names it (its MAIN.DAT). What was written of one that fails is left for
+/// the caller to take away.
+fn write_dvd_layers(
+    files: &[ImageFile],
+    rom: &TreeContent,
+    label: &str,
+    (image, (dir, layout)): (&Path, (&Path, disccraft_ddp::Layout)),
+    (before, making): (&[u32], &DvdMaking<'_>),
+) -> Result<u32, String> {
+    #[cfg(test)]
+    tests::IMAGES_WRITTEN.with(|count| count.set(count.get() + 1));
+    let now = image_time();
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut layers =
+            disccraft_ddp::LayerFiles::create(dir, &layout).map_err(|e| e.to_string())?;
+        let written = write_dvd_iso_into(
+            files,
+            before,
+            rom,
+            (label, image, now),
+            (making, &mut layers),
+        )
+        .map_err(|e| format!("ISO: {e}"))?;
+        layers.finish(dir).map_err(|e| e.to_string())?;
+        Ok(written.sectors)
+    }))
+    .map_err(|_| "internal error while writing the ISO image".to_string())
+    .and_then(|written| written)
+}
+
+/// The time an image is made at, in seconds since 1970 (0 when the clock is before it).
+fn image_time() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
+/// Builds the VIDEO_TS folder beside `dir` (`<name>.files`), but for the titles' VOBs (M6.1214), then writes the DDP image
+/// into `dir`: the disc image as MAIN.DAT, the VOBs made where it has them, then CONTROL.DAT and DDPID (Encore's DDP
+/// Image). A dual-layer disc's layer break is chosen as for an image and written beside the folder
+/// (`<name>.layerbreak.txt`); its image is split between the layers' folders (M14.4, [`disccraft_ddp::LAYER_FOLDERS`]),
+/// as it is written (M6.1214).
 fn build_dvd_ddp(
     project: &Project,
     (dir, rom): (&Path, &TreeContent),
@@ -1373,7 +1519,7 @@ fn build_dvd_ddp(
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
     let name = ddp_name(dir);
-    let dvd = build_video_ts_checked(project, &work_folder(dir), cache, progress)
+    let (dvd, vobs) = build_video_ts_for_image_checked(project, &work_folder(dir), cache, progress)
         .inspect_err(|_| remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES))?;
     let mut report = report_from_dvd(&dvd, started);
     progress(STEP_IMAGE, 0.0);
@@ -1385,9 +1531,9 @@ fn build_dvd_ddp(
     let main = dir.join(disccraft_ddp::MAIN_FILE);
     let note = layer_break_note(dir, name);
     let (sectors, layer_break) = write_dvd_image_with_break(
-        (project, &dvd),
+        (project, &dvd, vobs),
         (&work_folder(dir), rom, &disc_label(project, name)),
-        &main,
+        (&main, Some(dir)),
         &note,
     )
     // M6.681: and the VIDEO_TS folder it was being made from (the transcode cache stays).
@@ -1401,7 +1547,13 @@ fn build_dvd_ddp(
     };
     let main_sectors = layout
         .main_sectors()
-        .and_then(|main_sectors| finish_ddp_image(dir, &layout).map(|()| main_sectors))
+        .and_then(|main_sectors| {
+            // M6.1214: a dual-layer image was finished in its layers' folders as it was written.
+            if layout.layer_break.is_none() {
+                finish_ddp_image(dir, &layout)?;
+            }
+            Ok(main_sectors)
+        })
         .map_err(|error| error.to_string())
         .inspect_err(|_| {
             remove_all();
@@ -1611,7 +1763,7 @@ mod tests {
     }
 
     /// M6.1052: an image has the clips of the titles where they are from the disc folder, and they were never in one: the
-    /// folder the rest is in goes file by file. A DVD's does too.
+    /// folder the rest is in goes file by file. M6.1214: a DVD's titles' VOBs too (its folder went file by file).
     #[test]
     fn an_images_clips_are_in_no_folder() -> Result<(), Box<dyn Error>> {
         use disccraft_project::{AudioTrack, Link};
@@ -1661,17 +1813,23 @@ mod tests {
             let folder = dir.join(format!("{kind:?}"));
             let _ = build(&project, &of(OutputKind::Folder, folder.clone()))?;
             let image = folder.with_extension("iso");
-            let clips = folder.with_extension("files").join("BDMV/STREAM");
+            let (streams_in, is_stream): (&str, fn(&str) -> bool) = match kind {
+                DiscKind::BluRay => ("BDMV/STREAM", |name| name.ends_with(".m2ts")),
+                DiscKind::Dvd => ("VIDEO_TS", |name| {
+                    name.contains("VTS_") && name.ends_with(".VOB") && !name.ends_with("_0.VOB")
+                }),
+            };
+            let clips = folder.with_extension("files").join(streams_in);
             let mut in_the_folder = None;
             let options = of(OutputKind::Iso, image.clone());
             let report = build_with_progress(&project, &options, &mut |step, done| {
                 if step == STEP_IMAGE && done == 0.0 {
-                    in_the_folder = std::fs::read_dir(&clips).ok().map(Iterator::count);
+                    let names = std::fs::read_dir(&clips).into_iter().flatten().flatten();
+                    let names = names.filter_map(|entry| entry.file_name().into_string().ok());
+                    in_the_folder = Some(names.filter(|name| is_stream(name)).count());
                 }
             })?;
-            if kind == DiscKind::BluRay {
-                assert_eq!(in_the_folder, Some(0));
-            }
+            assert_eq!(in_the_folder, Some(0));
             assert!(!folder.with_extension("files").exists());
             let disc = std::fs::read(&image)?;
             assert_eq!(report.total_bytes, disc.len() as u64);
@@ -1682,10 +1840,10 @@ mod tests {
                 let data = std::fs::read(folder.join(&file.path))?;
                 assert!(found == Some(&data[..]), "{}", file.path);
                 files += 1;
-                streams += u32::from(file.path.ends_with(".m2ts"));
+                streams += u32::from(is_stream(&file.path));
             }
             assert!(files > 5);
-            assert_eq!(streams, if kind == DiscKind::BluRay { 2 } else { 0 });
+            assert_eq!(streams, 2);
         }
         Ok(())
     }

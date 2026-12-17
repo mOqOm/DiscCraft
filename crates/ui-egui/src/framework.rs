@@ -276,8 +276,8 @@ pub(crate) fn host_window(ui: &mut egui::Ui) {
 /// windows of their own).
 ///
 /// - A right click on a panel's tab (as the window last drew its tabs) is taken, with its release: DiscCraft shows its
-///   own menu of that panel ([`crate::dock`]) in place of craft-ui's group menu, whose rows craft-ui names in English
-///   only.
+///   own menu of that panel ([`crate::dock`]), Encore's, in place of craft-ui's group menu, which has other rows (it
+///   named them in English only until craft-libs #4009, M9.174).
 /// - An Escape press is noted, before the runtime routes it, for [`give_back_escape`]. (FilmCraft notes it the same
 ///   way: its `note_escape`.)
 /// - A window that loses the keyboard with a menu of the bar open closes the menu (an Escape after the focus event).

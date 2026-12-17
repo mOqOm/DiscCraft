@@ -304,7 +304,7 @@ type Samples = (AvcConfig, Vec<Sample>);
 /// The video of the MP4 or QuickTime file in `reader`, and when the file starts.
 fn in_mp4(reader: &SharedReader) -> Option<(Samples, i64)> {
     use crate::file_start::{mp4_ns, of_mp4};
-    let file = isobmff::open(Shared(reader.clone())).ok()?;
+    let file = isobmff::open(Shared::new(reader)).ok()?;
     let number = file.track_of_kind(isobmff::TrackKind::Video)?;
     let track = file.tracks.get(number)?;
     let Some(CodecConfig::Avc(config)) = track.codec() else {
@@ -319,7 +319,7 @@ fn in_mp4(reader: &SharedReader) -> Option<(Samples, i64)> {
 }
 
 /// [`in_mp4`] of a Matroska file.
-fn in_matroska(reader: &SharedReader) -> Option<(Samples, i64)> {
+fn in_matroska(reader: &SharedReader, whole: &Path) -> Option<(Samples, i64)> {
     use crate::file_start::{matroska_ns, of_matroska};
     let opened = |index: bool| {
         let options = OpenOptions {
@@ -327,7 +327,7 @@ fn in_matroska(reader: &SharedReader) -> Option<(Samples, i64)> {
             verify_crc: false,
             index_limit: None,
         };
-        matroska::open_with(Shared(reader.clone()), &options).ok()
+        matroska::open_with(Shared::of(reader, Some(whole)), &options).ok()
     };
     let config = |file: &matroska::MkvFile| {
         let track = file
@@ -361,7 +361,7 @@ fn of_samples(path: &Path, is_matroska: bool) -> Option<Found> {
     const TO_SLICE: usize = 8 << 10;
     let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
     let ((config, samples), start) = if is_matroska {
-        in_matroska(&reader)?
+        in_matroska(&reader, path)?
     } else {
         in_mp4(&reader)?
     };

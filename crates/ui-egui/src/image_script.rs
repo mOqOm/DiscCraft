@@ -43,6 +43,9 @@ pub(crate) struct ImageScriptImport {
     cues: u64,
     missing: Vec<String>,
     missing_count: u64,
+    /// M6.1268: the pictures of subtitles that start before the one before them ends (Encore asks to skip them).
+    overlapping: Vec<String>,
+    overlapping_count: u64,
     picture: Option<Picture>,
     colors: ImageCueColors,
     pick: Pick,
@@ -199,14 +202,8 @@ impl DiscCraftApp {
                 })
             });
         let count = |key: &str| read.get(key).and_then(Value::as_u64).unwrap_or(0);
-        self.image_script_import = Some(ImageScriptImport {
-            timeline,
-            path,
-            fab,
-            folder,
-            cues: count("cues"),
-            missing: read
-                .get("missing")
+        let names = |key: &str| -> Vec<String> {
+            read.get(key)
                 .and_then(Value::as_array)
                 .map(|list| {
                     list.iter()
@@ -214,8 +211,18 @@ impl DiscCraftApp {
                         .map(str::to_owned)
                         .collect()
                 })
-                .unwrap_or_default(),
+                .unwrap_or_default()
+        };
+        self.image_script_import = Some(ImageScriptImport {
+            timeline,
+            path,
+            fab,
+            folder,
+            cues: count("cues"),
+            missing: names("missing"),
             missing_count: count("missingCount"),
+            overlapping: names("overlapping"),
+            overlapping_count: count("overlappingCount"),
             picture,
             colors,
             pick: Pick::Fill,
@@ -263,8 +270,12 @@ impl DiscCraftApp {
             dialog.preview = Some((dialog.colors, texture));
         }
         let offset = parse_offset(&dialog.offset, &self.session.project.settings);
-        let ready =
-            dialog.missing_count == 0 && dialog.cues > 0 && (!dialog.relative || offset.is_some());
+        // M6.1268: subtitles whose picture is not found, or that overlap the one before, are left out (Encore asks
+        // Skip, Skip All or Cancel for each); OK needs one that is not.
+        let left_out = dialog
+            .missing_count
+            .saturating_add(dialog.overlapping_count);
+        let ready = dialog.cues > left_out && (!dialog.relative || offset.is_some());
         let answer = crate::widgets::dialog("image_script_map_colors", tl!("Map Colors"))
             .button_if(tl!("OK"), craft_ui::sections::DialogRole::Accept, ready)
             .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
@@ -275,16 +286,31 @@ impl DiscCraftApp {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 ui.label(tlf!("{file}: {n} subtitles", file = name, n = dialog.cues));
+                // Warnings, as Encore's (its prompt has a warning sign): OK leaves them out.
                 if dialog.missing_count > 0 {
                     crate::theme::status_label(
                         ui,
-                        crate::theme::Status::Error,
+                        crate::theme::Status::Warning,
                         tlf!(
                             "{n} pictures are not found, such as {path}",
                             n = dialog.missing_count,
                             path = dialog.missing.first().cloned().unwrap_or_default()
                         ),
                     );
+                }
+                if dialog.overlapping_count > 0 {
+                    crate::theme::status_label(
+                        ui,
+                        crate::theme::Status::Warning,
+                        tlf!(
+                            "{n} subtitles start before the one before them ends, such as {path}",
+                            n = dialog.overlapping_count,
+                            path = dialog.overlapping.first().cloned().unwrap_or_default()
+                        ),
+                    );
+                }
+                if left_out > 0 {
+                    ui.label(tl!("OK leaves them out."));
                 }
                 let what = tl!("Click the picture to pick the color of the chosen item.");
                 ui.label(what);
@@ -366,7 +392,9 @@ impl DiscCraftApp {
                 for ((pick, _, _), color) in picks.iter().zip(colors) {
                     *dialog.color_mut(*pick) = color;
                 }
-                ui.weak(tl!("Any other color in the pictures is transparent."));
+                ui.weak(tl!(
+                    "Any other color in the pictures takes the nearest of the three."
+                ));
                 ui.divider();
                 ui.horizontal(|ui| {
                     ui.label(tl!("Timecode:"));
@@ -421,6 +449,8 @@ impl DiscCraftApp {
         );
         params.insert("fill".to_owned(), json!(hex(dialog.colors.fill)));
         params.insert("outline".to_owned(), json!(hex(dialog.colors.outline)));
+        // What the dialog said is not found or overlaps is left out (Encore's Skip).
+        params.insert("skip".to_owned(), json!(true));
         if offset != 0 {
             params.insert("offset".to_owned(), json!(offset));
         }

@@ -206,6 +206,8 @@ fn short_parts_are_the_processors(options: &HdOptions, source: &Path, out: (&Pat
             range: (Tick(254_016_000_000 / 24_000 * 1001 * 5), None),
             pictures: Some(9),
             between: true,
+            like: None,
+            like_pictures: None,
         };
         let options = HdOptions {
             mode,

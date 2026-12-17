@@ -59,11 +59,16 @@ junction (up to 99 clips per title).
 - Right-clicking a clip: **Clear Video Clip** removes the clip and leaves the space empty (subsequent clips and their
   chapters do not move). **Ripple Delete** removes the clip and shifts subsequent clips to fill the gap. You cannot
   delete the only clip in a title.
-- Clicking a clip (video or audio) selects it, indicated by a white border. Pressing **Edit ▸ Clear** (Delete) removes
-  the selected clip (for video, this is the same as Clear Video Clip; for audio, it removes the clip from the track, or
-  deletes the entire track if it was the only clip). **Edit ▸ Ripple Delete** (Shift+Delete) removes the selected video
-  clip and shifts subsequent clips. If nothing is selected, it affects the clip under the playhead. Clicking an empty
-  area or a chapter point deselects everything.
+- Clicking a clip (video, audio or subtitle) selects it, indicated by a white border. Pressing **Edit ▸ Clear** (Delete)
+  removes the selected clip (for video, this is the same as Clear Video Clip; for audio, it removes the clip from the
+  track, or deletes the entire track if it was the only clip; a subtitle clip is removed from its track, which stays even
+  when it was its last clip: [11.2](11-subtitles.md#112-editing)). **Edit ▸ Ripple Delete** (Shift+Delete) removes the
+  selected video clip and shifts subsequent clips. If nothing is selected, it affects the clip under the playhead. A
+  selected subtitle clip can also be cut, copied, pasted at the playhead and ripple deleted, which moves up only the
+  subtitle clips after it on its track, and **Edit ▸ Duplicate** copies the subtitle track shown in the Monitor, as
+  Encore's Duplicate Track ([11.2](11-subtitles.md#112-editing)). These edits change only the
+  clip's own track, also when another track shows the same subtitle file (as in Encore, each track is its own). Clicking
+  an empty area or a chapter point deselects everything.
 - For program stream (`.mpg` / `.vob`) and transport stream (`.ts` and the like) clips, chapters and trims also snap to
   GOP boundaries.
 - Chapter snapping is decided clip by clip. In a clip that is converted, a chapter stays at the frame where you set it;
@@ -174,5 +179,19 @@ fastest methods:
   red where it cannot link (Esc cancels). Hold it near the edge of a list or the Flowchart to scroll.
 - Choose **Object ▸ Specify Link…** (Ctrl+L) to select from a dialog.
 - Drag from node to node in the Flowchart.
+
+Like a button's link, the End Action and Override can also switch the audio and subtitle tracks as they jump to their
+destination. Choose them with **Audio:** (**No Change** or 1–8) and **Subtitle:** (**No Change**, **Off** or 1–32) in the
+**Specify Link…** dialog (also opened by **Specify Link…** in the field's ▶); the field then shows the numbers after the
+destination, such as "; A3, S2" ("SX" when the subtitles are turned off, as in Encore). Changing only the destination,
+from the field's list or with the pick whip, keeps the numbers, and deleting the Override removes them. The End
+Actions and Overrides of slideshows, chapter playlists and menus, and the End Actions of playlists, work the same way.
+
+As in Encore, the other links whose **Specify Link…** has **Audio:** and **Subtitle:** switch the tracks too: the
+**Remote Menu** as the remote's Menu button brings up its menu (a DVD's; a slideshow's too), a button's **Override**
+([9.2](09-menus.md#92-buttons)), the disc's **Override** and the **Title Button**
+([10.1](10-navigation.md#101-first-play-and-title-button)), and each item of a playlist as it starts
+([8.1](08-playlists.md#81-playlist)). Clearing the Title Button, or setting it to **Stop**, removes its numbers, as in
+Encore. A title's **If Not Allowed** has none (it is DiscCraft's own; Encore has no such field).
 
 ![Dragging a menu's End Action pick whip onto one of its buttons (a gold line, a gold mark on the button, a gold frame round the field)](../images/en/timelines/pick-whip.png)

@@ -334,13 +334,22 @@ impl DiscCraftApp {
         current: PlaybackOrder,
         id_source: &str,
     ) {
+        // M6.1270: chapter playlists chosen together whose orders differ: an empty field.
+        let mixed = self.differs(|app, other| {
+            app.session
+                .project
+                .chapter_playlist(other)
+                .map(|found| found.order)
+        });
         let chosen = crate::select::Choice::new(tl!("Playback:"), current)
             .id_source(("playback_order", id, id_source))
             .options(PlaybackOrder::ALL.map(|order| (order, playback_order_label(order))))
+            .unlisted("")
+            .mixed(mixed)
             .show(ui)
             .picked;
         if let Some(order) = chosen
-            && order != current
+            && (mixed || order != current)
         {
             let _ = self.run_command(
                 "chapterplaylist.setOrder",
@@ -455,7 +464,9 @@ mod tests {
             timeline: TimelineId(1),
             chapters: vec![2, 0, 2, 9],
             end_action: Link::NotSet,
+            end_action_streams: Default::default(),
             override_link: None,
+            override_streams: Default::default(),
             description: String::new(),
             prohibited_ops: Vec::new(),
             order: PlaybackOrder::Sequential,

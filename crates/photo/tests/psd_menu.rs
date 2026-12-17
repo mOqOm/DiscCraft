@@ -219,15 +219,9 @@ fn a_photocraft_document_reads_like_its_psd() {
     let bytes = std::fs::read(&psd).unwrap();
     let _ = std::fs::remove_file(&psd);
 
-    let document = photocraft_io::import("menu.psd", &bytes).unwrap().document;
-    let saved = photocraft_io::export(
-        &document,
-        "menu.pcraft",
-        &photocraft_io::ExportOptions::default(),
-    )
-    .unwrap();
+    let document = disccraft_photo::import_document(&psd, &bytes).unwrap();
     let path = std::env::temp_dir().join(format!("disccraft-photo-{}.pcraft", std::process::id()));
-    std::fs::write(&path, saved.bytes).unwrap();
+    disccraft_photo::save_document(&document, "menu.pcraft", &path).unwrap();
     assert!(disccraft_photo::is_pcraft(&path));
     assert!(disccraft_photo::is_document(&path));
     let menu = load_psd_menu(&path).unwrap();

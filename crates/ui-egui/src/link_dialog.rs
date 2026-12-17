@@ -1,8 +1,11 @@
 //! The "Specify Link" dialog (Encore's リンクの指定…, Ctrl+L): the project's targets as a grouped list, the chosen
-//! link, OK / Cancel. It sets the selected buttons' links, or the selected object's end action.
+//! link, OK / Cancel. It sets the selected buttons' links, or the selected object's end action. As in Encore, a
+//! button's, an end action's, an override's and the first play's link also choose the audio and subtitle tracks to
+//! switch to (M6.1256 for the end actions and overrides), and so do the Title button's, a Menu Remote's and a new item
+//! of a playlist (M6.1262: a playlist's ▶ ▸ Specify Link… adds one).
 
 use crate::app::{DiscCraftApp, Selection};
-use crate::flowchart::{NodeId, Port, command_for_port};
+use crate::flowchart::{NodeId, Port, command_for_port, port_streams};
 use crate::i18n::{tl, tlf};
 use crate::menu_editor::{link_label, link_targets};
 use crate::widgets::CraftWidgets as _;
@@ -28,17 +31,19 @@ pub(crate) struct LinkDialog {
     pub(crate) target: LinkTarget,
     /// The link chosen so far.
     pub(crate) chosen: Link,
-    /// The audio track the buttons select (buttons only).
+    /// The audio track the link selects (for the fields that select one: [`port_streams`]).
     pub(crate) audio: Option<u8>,
-    /// The subtitle the buttons select (buttons only).
+    /// The subtitle the link selects (as `audio`).
     pub(crate) subtitle: disccraft_project::SubtitleDefault,
     /// What the filter box above the list keeps (M6.525; the link fields' lists have one too).
     pub(crate) filter: String,
+    /// M6.1270: the rows of the combined sheet the dialog was opened from, which all take its link.
+    pub(crate) combined: Option<crate::combined::Combined>,
 }
 
 impl DiscCraftApp {
-    /// What Ctrl+L would set for the current selection, the link it starts from, and (for buttons) the audio and
-    /// subtitle it selects.
+    /// What Ctrl+L would set for the current selection, the link it starts from, and the audio and subtitle it
+    /// selects.
     pub(crate) fn link_dialog_target(
         &self,
     ) -> Option<(
@@ -84,31 +89,25 @@ impl DiscCraftApp {
             Selection::Menu(id) => (NodeId::Menu(id), project.menu(id)?.end_action.clone()),
             Selection::Asset(_) | Selection::Folder(_) | Selection::None => return None,
         };
+        let streams = port_streams(project, &Port::EndAction(node)).unwrap_or_default();
         Some((
             LinkTarget::EndAction(node),
             current,
-            None,
-            disccraft_project::SubtitleDefault::NoChange,
+            streams.audio,
+            streams.subtitle,
         ))
     }
 
     /// Opens the dialog for one link field (the ▶ menu's Specify Link…), starting from its current link.
     pub(crate) fn open_link_dialog_for(&mut self, port: Port, current: &Link) {
-        let project = &self.session.project;
-        let (audio, subtitle) = match port {
-            Port::Button { menu, index } => project
-                .menu(menu)
-                .and_then(|menu| menu.buttons.get(index))
-                .map(|button| (button.audio, button.subtitle))
-                .unwrap_or_default(),
-            _ => (None, disccraft_project::SubtitleDefault::NoChange),
-        };
+        let streams = port_streams(&self.session.project, &port).unwrap_or_default();
         self.link_dialog = Some(LinkDialog {
             target: LinkTarget::Port(port),
             chosen: current.clone(),
-            audio,
-            subtitle,
+            audio: streams.audio,
+            subtitle: streams.subtitle,
             filter: String::new(),
+            combined: self.combined.clone(),
         });
     }
 
@@ -121,6 +120,7 @@ impl DiscCraftApp {
                 audio,
                 subtitle,
                 filter: String::new(),
+                combined: None,
             });
         } else {
             self.status = tl!("Select a button or an item with an end action first").to_string();
@@ -136,24 +136,12 @@ impl DiscCraftApp {
             state.target,
             LinkTarget::Buttons(..) | LinkTarget::Port(Port::Button { .. })
         );
-        let chapters = is_button
-            || matches!(
-                state.target,
-                LinkTarget::Port(Port::MenuRemote(_) | Port::SlideshowMenuRemote(_))
-            );
-        let targets = link_targets(&self.session.project, chapters);
-        // M6.528: a menu's buttons and end action can resume the title the menu was called from.
-        let menu_link = is_button
-            || matches!(
-                state.target,
-                LinkTarget::EndAction(NodeId::Menu(_))
-                    | LinkTarget::Port(Port::EndAction(NodeId::Menu(_)))
-            );
-        let targets = if menu_link {
-            crate::properties::with_resume(&targets)
-        } else {
-            targets
-        };
+        let targets = dialog_targets(&self.session.project, &state.target);
+        // Encore's dialog offers the tracks for a button, an end action, an override, the first play, the Title button,
+        // a Menu Remote and a playlist's items (not for DiscCraft's own If Not Allowed).
+        let selects_streams = is_button
+            || dialog_port(&state.target)
+                .is_some_and(|port| port_streams(&self.session.project, &port).is_some());
         let project = self.session.project.clone();
         let answer = crate::widgets::dialog("link_dialog", tl!("Specify Link"))
             .button(tl!("OK"), DialogRole::Accept)
@@ -196,7 +184,7 @@ impl DiscCraftApp {
                     ui.label(tl!("Link:"));
                     ui.strong(link_label(&project, &state.chosen));
                 });
-                if is_button {
+                if selects_streams {
                     // Encore のダイアログの「オーディオ」「字幕」: 飛ぶときに選ぶトラック。
                     if let Some(audio) = crate::properties::audio_choice_row(
                         ui,
@@ -227,6 +215,10 @@ impl DiscCraftApp {
     }
 
     fn apply_link_dialog(&mut self, state: &LinkDialog) {
+        if self.combined.is_none() && state.combined.is_some() {
+            self.with_combined(state.combined.clone(), |app| app.apply_link_dialog(state));
+            return;
+        }
         match &state.target {
             LinkTarget::Buttons(menu, buttons) => {
                 for index in buttons {
@@ -246,28 +238,103 @@ impl DiscCraftApp {
                     );
                 }
             }
-            LinkTarget::EndAction(node) => {
-                if let Some((command, base)) = command_for_port(&Port::EndAction(*node)) {
-                    self.apply_link(command, base, &state.chosen);
-                }
-            }
-            LinkTarget::Port(port) => {
-                if let Some((command, base)) = command_for_port(port) {
-                    self.apply_link(command, base, &state.chosen);
-                }
-                if let Port::Button { menu, index } = port {
-                    let _ = self.run_command(
-                        "button.setStreams",
-                        json!({
-                            "menu": menu.0,
-                            "button": index,
-                            "audio": state.audio,
-                            "subtitle": crate::properties::subtitle_value(state.subtitle),
-                        }),
-                    );
-                }
-            }
+            LinkTarget::EndAction(node) => self.apply_port_link(&Port::EndAction(*node), state),
+            LinkTarget::Port(port) => self.apply_port_link(port, state),
         }
+    }
+
+    /// Sets one link field to the dialog's link and, where the field selects them, its audio and subtitle: a button's
+    /// with `button.setStreams`, the first play's with the disc's Set Audio / Set Subtitle, the others' (an end action's,
+    /// an override's, the Title button's, a Menu Remote's, a new playlist item's) in the same command as the link (one
+    /// undo step).
+    fn apply_port_link(&mut self, port: &Port, state: &LinkDialog) {
+        let Some((command, mut base)) = command_for_port(port) else {
+            return;
+        };
+        let audio = json!(state.audio);
+        let subtitle = crate::properties::subtitle_value(state.subtitle);
+        let current = port_streams(&self.session.project, port);
+        match port {
+            Port::Button { menu, index } => {
+                self.apply_link(command, base, &state.chosen);
+                let _ = self.run_command(
+                    "button.setStreams",
+                    json!({ "menu": menu.0, "button": index, "audio": audio, "subtitle": subtitle }),
+                );
+            }
+            Port::FirstPlay => {
+                self.apply_link(command, base, &state.chosen);
+                let current = current.unwrap_or_default();
+                if current.audio != state.audio {
+                    let _ = self.run_command("disc.setAudio", json!({ "track": audio }));
+                }
+                if current.subtitle != state.subtitle {
+                    let _ = self.run_command("disc.setSubtitle", json!({ "track": subtitle }));
+                }
+            }
+            _ if current.is_some() => {
+                let _ = base.insert("audio".to_owned(), audio);
+                let _ = base.insert("subtitle".to_owned(), subtitle);
+                self.apply_link(command, base, &state.chosen);
+            }
+            _ => self.apply_link(command, base, &state.chosen),
+        }
+    }
+}
+
+/// The targets the dialog lists for `target`: a chapter of a timeline only for a button, a Menu Remote and a playlist's
+/// item, Resume only for a menu's buttons and end action (M6.528), only titles for a playlist's item (M6.1262; M6.1274:
+/// from a timeline's chapter or a chapter playlist's entry too, as Encore's), and for the Title button only where
+/// Encore's can go (M6.1265: not the last menu; M6.1266: nor an entry).
+fn dialog_targets(
+    project: &disccraft_project::Project,
+    target: &LinkTarget,
+) -> Vec<(String, Link)> {
+    let is_button = matches!(
+        target,
+        LinkTarget::Buttons(..) | LinkTarget::Port(Port::Button { .. })
+    );
+    let chapters = is_button
+        || matches!(
+            target,
+            LinkTarget::Port(
+                Port::MenuRemote(_) | Port::SlideshowMenuRemote(_) | Port::PlaylistItems(_)
+            )
+        );
+    let targets = link_targets(project, chapters);
+    let menu_link = is_button
+        || matches!(
+            target,
+            LinkTarget::EndAction(NodeId::Menu(_))
+                | LinkTarget::Port(Port::EndAction(NodeId::Menu(_)))
+        );
+    let targets = if menu_link {
+        crate::properties::with_resume(&targets)
+    } else {
+        targets
+    };
+    match target {
+        LinkTarget::Port(Port::PlaylistItems(_)) => targets
+            .into_iter()
+            .filter(|(_, link)| {
+                disccraft_project::PlaylistItem::from_link(link)
+                    .is_some_and(|item| item.link() == *link)
+            })
+            .collect(),
+        LinkTarget::Port(Port::TitleButton) => targets
+            .into_iter()
+            .filter(|(_, link)| link.suits_title_button())
+            .collect(),
+        _ => targets,
+    }
+}
+
+/// The link field the dialog sets, when it sets one field (not a selection of buttons).
+fn dialog_port(target: &LinkTarget) -> Option<Port> {
+    match target {
+        LinkTarget::Buttons(..) => None,
+        LinkTarget::EndAction(node) => Some(Port::EndAction(*node)),
+        LinkTarget::Port(port) => Some(*port),
     }
 }
 
@@ -333,8 +400,131 @@ fn link_list(ui: &mut Ui, targets: &[(String, Link)], filter: &str, chosen: &mut
 
 #[cfg(test)]
 mod tests {
-    use super::first_kept;
+    use super::{LinkTarget, first_kept};
     use disccraft_project::{Link, MenuId, TimelineId};
+
+    /// M6.1265: the Title button's dialog lists where Encore's can go: Stop, the menus, a timeline from its start and
+    /// the other titles; not the last menu, Resume nor a later chapter, which a button's dialog lists.
+    #[test]
+    fn the_title_buttons_dialog_lists_where_encores_can_go() {
+        use super::dialog_targets;
+        use crate::flowchart::Port;
+        use disccraft_project::{Project, Tick};
+        let mut project = Project::default();
+        let asset = project.add_asset(std::path::Path::new("a.m2v")).unwrap();
+        let timeline = project.add_timeline(asset, None).unwrap();
+        project
+            .add_chapter(timeline, Tick(254_016_000_000), None)
+            .unwrap();
+        let menu = project.add_menu(None).unwrap();
+        let show = project.add_slideshow(None).unwrap();
+        let list = project.add_playlist(None).unwrap();
+        let links = |target: &LinkTarget| -> Vec<Link> {
+            dialog_targets(&project, target)
+                .into_iter()
+                .map(|(_, link)| link)
+                .collect()
+        };
+        let title = links(&LinkTarget::Port(Port::TitleButton));
+        for taken in [
+            Link::NotSet,
+            Link::Stop,
+            Link::Timeline {
+                id: timeline,
+                chapter: 0,
+            },
+            Link::Menu {
+                id: menu,
+                button: None,
+            },
+            Link::Slideshow { id: show },
+            Link::Playlist { id: list },
+        ] {
+            assert!(title.contains(&taken), "{taken:?}");
+        }
+        let later = Link::Timeline {
+            id: timeline,
+            chapter: 1,
+        };
+        for refused in [Link::LastMenu, Link::Resume, later.clone()] {
+            assert!(!title.contains(&refused), "{refused:?}");
+        }
+        let button = links(&LinkTarget::Port(Port::Button { menu, index: 0 }));
+        assert!(button.contains(&later) && button.contains(&Link::Resume));
+    }
+
+    /// M6.1266: a chapter playlist's entries are listed, by number and chapter, for a button, an end action, an override
+    /// and the first play, as in Encore; the Title button takes the whole list alone. M6.1274: a playlist's items take
+    /// the entries too, as Encore's.
+    #[test]
+    fn a_chapter_playlists_entries_are_listed_where_encore_lists_them() {
+        use super::dialog_targets;
+        use crate::flowchart::{NodeId, Port};
+        use crate::i18n::{tl, tlf};
+        use disccraft_project::{Project, Tick};
+        let mut project = Project::default();
+        let asset = project.add_asset(std::path::Path::new("a.m2v")).unwrap();
+        let timeline = project.add_timeline(asset, None).unwrap();
+        project
+            .add_chapter(timeline, Tick(254_016_000_000), None)
+            .unwrap();
+        let chapters = project.add_chapter_playlist(timeline, None).unwrap();
+        for chapter in [1, 0, 1] {
+            let _ = project
+                .add_chapter_playlist_entry(chapters, chapter, None)
+                .unwrap();
+        }
+        let menu = project.add_menu(None).unwrap();
+        let playlist = project.add_playlist(None).unwrap();
+        let whole = Link::chapter_playlist(chapters);
+        let entry = |entry| Link::ChapterPlaylist {
+            id: chapters,
+            entry: Some(entry),
+        };
+        let listed = |target: LinkTarget| -> Vec<(String, Link)> {
+            dialog_targets(&project, &target)
+                .into_iter()
+                .filter(|(_, link)| matches!(link, Link::ChapterPlaylist { .. }))
+                .collect()
+        };
+        let name = &project.chapter_playlist(chapters).unwrap().name;
+        let (one, two) = (tlf!("Chapter {n}", n = 1), tlf!("Chapter {n}", n = 2));
+        let all = vec![
+            (tlf!("Chapter Playlist: {name}", name = name), whole.clone()),
+            (format!("{name}: 1. {two}"), entry(0)),
+            (format!("{name}: 2. {one}"), entry(1)),
+            (format!("{name}: 3. {two}"), entry(2)),
+        ];
+        for target in [
+            LinkTarget::Port(Port::Button { menu, index: 0 }),
+            LinkTarget::Port(Port::ButtonOverride { menu, index: 0 }),
+            LinkTarget::Port(Port::EndAction(NodeId::Timeline(timeline))),
+            LinkTarget::Port(Port::EndAction(NodeId::ChapterPlaylist(chapters))),
+            LinkTarget::Port(Port::Override(timeline)),
+            LinkTarget::Port(Port::FirstPlay),
+            LinkTarget::Port(Port::PlaylistItems(playlist)),
+        ] {
+            assert_eq!(listed(target), all);
+        }
+        let only: Vec<Link> = listed(LinkTarget::Port(Port::TitleButton))
+            .into_iter()
+            .map(|(_, link)| link)
+            .collect();
+        assert_eq!(only, std::slice::from_ref(&whole));
+        // The field shows an entry as Encore's does, "list:chapter"; the whole list by its name.
+        assert_eq!(
+            crate::menu_editor::link_label(&project, &entry(2)),
+            format!("{name}:{two}")
+        );
+        assert_eq!(
+            crate::menu_editor::link_label(&project, &whole),
+            tlf!("Chapter Playlist: {name}", name = name)
+        );
+        assert_eq!(
+            crate::menu_editor::link_label(&project, &entry(3)),
+            format!("{name}:{}", tl!("Unknown"))
+        );
+    }
 
     /// M6.525: the dialog's filter takes the first target whose name has the typed text, nothing while it is empty.
     #[test]
@@ -366,5 +556,196 @@ mod tests {
             })
         );
         assert_eq!(first_kept(&targets, "nowhere"), None);
+    }
+
+    /// M6.1256: as in Encore, the dialog chooses the audio and subtitle of an end action, an override and the first
+    /// play too; an end action's and an override's are set with the link, in one undo step.
+    #[test]
+    fn end_actions_overrides_and_the_first_play_choose_their_tracks() {
+        use crate::app::{DiscCraftApp, Selection};
+        use crate::flowchart::Port;
+        use disccraft_project::{LinkStreams, SubtitleDefault};
+        use serde_json::json;
+
+        let mut app = DiscCraftApp::new(&egui::Context::default());
+        let mut new_menu = |name: &str| {
+            let created = app
+                .run_command("menu.create", json!({ "name": name }))
+                .unwrap();
+            MenuId(created.get("menu").and_then(|id| id.as_u64()).unwrap())
+        };
+        let (main, extras) = (new_menu("Main"), new_menu("Extras"));
+        let to_extras = Link::Menu {
+            id: extras,
+            button: None,
+        };
+
+        // The end action (Ctrl+L on the selected menu).
+        app.select(Selection::Menu(main));
+        app.open_link_dialog();
+        let mut state = app.link_dialog.clone().unwrap();
+        assert_eq!(
+            state.target,
+            LinkTarget::EndAction(super::NodeId::Menu(main))
+        );
+        assert_eq!(
+            (state.audio, state.subtitle),
+            (None, SubtitleDefault::NoChange)
+        );
+        state.chosen = to_extras.clone();
+        state.audio = Some(3);
+        state.subtitle = SubtitleDefault::Stream(2);
+        let steps = app.session.undo_depth();
+        app.apply_link_dialog(&state);
+        let menu = app.session.project.menu(main).unwrap();
+        assert_eq!(menu.end_action, to_extras);
+        assert_eq!(
+            menu.end_action_streams,
+            LinkStreams {
+                audio: Some(3),
+                subtitle: SubtitleDefault::Stream(2)
+            }
+        );
+        assert_eq!(app.session.undo_depth(), steps + 1);
+        // Opened again, it starts from them.
+        app.open_link_dialog();
+        let state = app.link_dialog.clone().unwrap();
+        assert_eq!(
+            (state.audio, state.subtitle),
+            (Some(3), SubtitleDefault::Stream(2))
+        );
+
+        // The override (its field's Specify Link…).
+        app.open_link_dialog_for(Port::MenuOverride(main), &Link::NotSet);
+        let mut state = app.link_dialog.clone().unwrap();
+        state.chosen = to_extras.clone();
+        state.audio = Some(2);
+        state.subtitle = SubtitleDefault::Off;
+        app.apply_link_dialog(&state);
+        let menu = app.session.project.menu(main).unwrap();
+        assert_eq!(menu.override_link, Some(to_extras.clone()));
+        assert_eq!(
+            menu.override_streams,
+            LinkStreams {
+                audio: Some(2),
+                subtitle: SubtitleDefault::Off
+            }
+        );
+
+        // The first play's are the disc's Set Audio / Set Subtitle.
+        app.open_link_dialog_for(Port::FirstPlay, &Link::NotSet);
+        let mut state = app.link_dialog.clone().unwrap();
+        state.chosen = to_extras.clone();
+        state.audio = Some(4);
+        app.apply_link_dialog(&state);
+        let settings = &app.session.project.settings;
+        assert_eq!(settings.first_play, to_extras);
+        assert_eq!(settings.audio_default, Some(4));
+        assert_eq!(settings.subtitle_default, SubtitleDefault::NoChange);
+
+        // One undo each: the disc's audio, the first play, the override, then the end action and its tracks.
+        for _ in 0..4 {
+            app.session.undo().unwrap();
+        }
+        let menu = app.session.project.menu(main).unwrap();
+        assert_eq!(menu.end_action, Link::NotSet);
+        assert_eq!(menu.end_action_streams, LinkStreams::default());
+        assert_eq!(menu.override_link, None);
+        assert_eq!(app.session.project.settings.audio_default, None);
+    }
+
+    /// M6.1262: as in Encore, the dialogs of the Title button, the disc's override, a button's override and a Menu
+    /// Remote choose the audio and subtitle too, set with the link in one undo step; a playlist's Specify Link… adds an
+    /// item with its own.
+    #[test]
+    fn the_other_links_choose_their_tracks() {
+        use crate::app::DiscCraftApp;
+        use crate::flowchart::{Port, port_streams};
+        use disccraft_project::{LinkStreams, PlaylistItem, SubtitleDefault};
+        use serde_json::json;
+
+        let mut app = DiscCraftApp::new(&egui::Context::default());
+        let mut created = |command: &str, key: &str, params| {
+            app.run_command(command, params)
+                .and_then(|value| value.get(key).and_then(|id| id.as_u64()))
+                .unwrap()
+        };
+        let main = MenuId(created("menu.create", "menu", json!({ "name": "Main" })));
+        let show = created("slideshow.create", "slideshow", json!({}));
+        let playlist = created("playlist.create", "playlist", json!({}));
+        app.run_command(
+            "menu.addButton",
+            json!({ "menu": main.0, "label": "Play", "target": { "slideshow": show } }),
+        )
+        .unwrap();
+        let to_main = Link::Menu {
+            id: main,
+            button: None,
+        };
+        let to_show = Link::Slideshow { id: show };
+        let a3_s2 = LinkStreams {
+            audio: Some(3),
+            subtitle: SubtitleDefault::Stream(2),
+        };
+        for (port, chosen) in [
+            (Port::TitleButton, &to_main),
+            (Port::DiscOverride, &to_show),
+            (
+                Port::ButtonOverride {
+                    menu: main,
+                    index: 0,
+                },
+                &to_main,
+            ),
+            (Port::SlideshowMenuRemote(show), &to_main),
+        ] {
+            app.open_link_dialog_for(port, &Link::NotSet);
+            let mut state = app.link_dialog.clone().unwrap();
+            assert_eq!(
+                (state.audio, state.subtitle),
+                (None, SubtitleDefault::NoChange),
+                "{port:?}"
+            );
+            state.chosen = chosen.clone();
+            state.audio = Some(3);
+            state.subtitle = SubtitleDefault::Stream(2);
+            let steps = app.session.undo_depth();
+            app.apply_link_dialog(&state);
+            assert_eq!(app.session.undo_depth(), steps + 1, "{port:?}");
+            assert_eq!(
+                port_streams(&app.session.project, &port),
+                Some(a3_s2),
+                "{port:?}"
+            );
+            // Opened again, it starts from them.
+            app.open_link_dialog_for(port, chosen);
+            let state = app.link_dialog.take().unwrap();
+            assert_eq!(
+                (state.audio, state.subtitle),
+                (Some(3), SubtitleDefault::Stream(2)),
+                "{port:?}"
+            );
+        }
+        let settings = &app.session.project.settings;
+        assert_eq!(settings.title_remote, to_main);
+        assert_eq!(settings.first_play_override, Some(to_show.clone()));
+
+        // A playlist's Specify Link… adds an item with the tracks it selects.
+        app.open_link_dialog_for(Port::PlaylistItems(playlist), &Link::NotSet);
+        let mut state = app.link_dialog.clone().unwrap();
+        assert_eq!(state.audio, None);
+        state.chosen = to_show.clone();
+        state.audio = Some(1);
+        state.subtitle = SubtitleDefault::Off;
+        app.apply_link_dialog(&state);
+        let list = app.session.project.playlist(playlist).unwrap();
+        assert_eq!(list.items, vec![PlaylistItem::Slideshow(show)]);
+        assert_eq!(
+            list.item_streams_of(0),
+            LinkStreams {
+                audio: Some(1),
+                subtitle: SubtitleDefault::Off
+            }
+        );
     }
 }

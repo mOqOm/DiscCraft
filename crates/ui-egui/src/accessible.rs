@@ -405,9 +405,10 @@ mod tests {
     )]
 
     use crate::app::Selection;
+    use crate::i18n::tl;
     use crate::ui_test::Window;
     use crate::workspace::Panel;
-    use egui::accesskit::{Action, Node, NodeId, Role};
+    use egui::accesskit::{Action, Node, NodeId, Role, Toggled};
     use egui::{Key, Modifiers};
     use serde_json::json;
 
@@ -866,7 +867,7 @@ mod tests {
 
     /// M6.1186: ↑ and ↓ on the row of the Project panel that has the keyboard choose the row above and below (they
     /// only moved the keyboard), Home and End the first and the last; the keyboard goes along. Ctrl with them moves
-    /// only the keyboard, and Ctrl+Space chooses the row it is on.
+    /// only the keyboard, and Ctrl+Space adds the row it is on to the chosen ones or takes it out (M6.1269).
     #[test]
     fn the_arrows_choose_rows() {
         let dir = disccraft_test_support::TempDir::new("arrows-choose").unwrap();
@@ -898,7 +899,12 @@ mod tests {
         assert_eq!(keyboard(&window), names[1]);
         assert_eq!(chosen_in(&window, Panel::Project), [names[0].clone()]);
         let _ = window.press(Key::Space, Modifiers::COMMAND);
-        assert_eq!(chosen_in(&window, Panel::Project), [names[1].clone()]);
+        assert_eq!(
+            chosen_in(&window, Panel::Project),
+            [names[0].clone(), names[1].clone()]
+        );
+        let _ = window.press(Key::Space, Modifiers::COMMAND);
+        assert_eq!(chosen_in(&window, Panel::Project), [names[0].clone()]);
         assert_eq!(window.app.active_panel, Some(Panel::Project));
 
         // The Library: the same, one item at a time.
@@ -1035,6 +1041,8 @@ mod tests {
         let before = menus(&window);
         let row = row_named(&window, "No Buttons, Menu").unwrap();
         window.ask_of(row, Action::Focus);
+        // Nothing chosen first: Ctrl+Space adds the row to what is chosen (M6.1269).
+        window.app.select(Selection::None);
         let _ = window.press(Key::Space, Modifiers::COMMAND);
         assert_eq!(keyboard(&window), "No Buttons, Menu");
         assert!(matches!(window.app.selection, Selection::Menu(_)));
@@ -1049,6 +1057,7 @@ mod tests {
             .position(|(_, name, _)| name == "No Buttons, Menu")
             .unwrap();
         window.ask_of(rows[at].0, Action::Focus);
+        window.app.select(Selection::None);
         let _ = window.press(Key::Space, Modifiers::COMMAND);
         let _ = window.press(Key::D, Modifiers::COMMAND);
         assert_eq!(menus(&window), before + 1, "Ctrl+D");
@@ -1229,6 +1238,403 @@ mod tests {
         let _ = window.press(Key::ArrowRight, Modifiers::NONE);
         let _ = window.press(Key::Delete, Modifiers::NONE);
         assert_eq!(count(&window), 1, "with the keyboard");
+    }
+
+    /// M6.1221: a subtitle clip clicked in the Timeline Viewer is chosen, and Delete (Edit ▸ Clear) takes it off its
+    /// track, as Encore's Clear does with a chosen subtitle clip; Ctrl+Z brings it back, and the track stays when its
+    /// last clip goes. On a track whose head the video's trim cut off, the clip that goes is the one clicked (by its
+    /// number among the file's subtitles, not among those the track shows); the right-click's Clear Subtitle Clip takes
+    /// the one under the pointer. (Only a whole subtitle track could be deleted.)
+    #[test]
+    fn delete_clears_the_chosen_subtitle_clip() {
+        let dir = disccraft_test_support::TempDir::new("subtitle-clear").unwrap();
+        let srt = dir.join("words.srt");
+        let words = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nAgain\n\n\
+                     3\n00:00:06,000 --> 00:00:08,000\nThird\n";
+        std::fs::write(&srt, words).unwrap();
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        // The keys pass the UI runtime first, as in the app.
+        window.runtime_keys = true;
+        let made = window.run("timeline.create", json!({ "name": "Main" }));
+        let timeline = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+        let asset = window.run("asset.import", json!({ "path": srt }))["asset"]
+            .as_u64()
+            .unwrap();
+        let track = json!({ "timeline": timeline.0, "asset": asset });
+        let _ = window.run("timeline.addSubtitleTrack", track);
+        window.app.select(Selection::Timeline(timeline));
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        let texts = |window: &mut Window| -> Vec<String> {
+            let cues = window.app.subtitle_cues(disccraft_project::AssetId(asset));
+            cues.iter().map(|cue| cue.text.clone()).collect()
+        };
+        let tracks = |window: &Window| {
+            let found = window.app.session.project.timeline(timeline);
+            found.map_or(0, |found| found.subtitles.len())
+        };
+        // A clip told of under the canvas: where to click it, and whether it is chosen.
+        let clip = |window: &Window, text: &str| {
+            let name = format!("{text}, Subtitle 1");
+            let told = on_canvas(window, "Main, Timeline");
+            let found = told.into_iter().find(|(_, told, _)| *told == name);
+            let (node, _, chosen) = found.unwrap_or_else(|| panic!("no clip {name:?}"));
+            (inside(window, node), chosen)
+        };
+        let clear = |window: &mut Window, text: &str| {
+            let (at, _) = clip(window, text);
+            let _ = window.click_at(at, egui::PointerButton::Primary);
+            assert!(clip(window, text).1, "{text} chosen");
+            let _ = window.press(Key::Delete, Modifiers::NONE);
+        };
+        let undo = |window: &mut Window| {
+            let _ = window.press(Key::Z, Modifiers::COMMAND);
+        };
+        clear(&mut window, "Again");
+        assert_eq!(texts(&mut window), ["Hello", "Third"]);
+        assert_eq!(window.app.cue_focus, None);
+        undo(&mut window);
+        assert_eq!(texts(&mut window), ["Hello", "Again", "Third"]);
+        // Every clip cleared: the track stays, with nothing on it.
+        for text in ["Hello", "Again", "Third"] {
+            clear(&mut window, text);
+        }
+        assert!(texts(&mut window).is_empty());
+        assert_eq!(tracks(&window), 1);
+        for _ in 0..3 {
+            undo(&mut window);
+        }
+        assert_eq!(texts(&mut window), ["Hello", "Again", "Third"]);
+        // The video's head trimmed off up to 2.8 s: the track shows "Again" and "Third", 2 s earlier, and not "Hello".
+        let second = 254_016_000_000_i64;
+        let span = disccraft_project::SubtitleSpan {
+            start: disccraft_project::Tick(second * 28 / 10),
+            end: None,
+            offset: disccraft_project::Tick(-2 * second),
+        };
+        let found = window.app.session.project.timelines.get_mut(&timeline);
+        found.unwrap().subtitles[0].spans = vec![span];
+        window.app.subtitle_cache.clear();
+        let _ = window.settle();
+        clear(&mut window, "Third");
+        assert_eq!(texts(&mut window), ["Hello", "Again"]);
+        undo(&mut window);
+        assert_eq!(texts(&mut window), ["Hello", "Again", "Third"]);
+        // The right-click's Clear Subtitle Clip: the clip under the pointer, chosen or not.
+        let (at, _) = clip(&window, "Again");
+        let _ = window.click_at(at, egui::PointerButton::Secondary);
+        let _ = window.click("Clear Subtitle Clip");
+        assert_eq!(texts(&mut window), ["Hello", "Third"]);
+    }
+
+    /// M6.1230: Edit ▸ Cut, Copy, Paste and Ripple Delete of the subtitle clip chosen in the Timeline Viewer, and
+    /// Duplicate there, by their keys. Paste puts a copy, with its look, at the playhead's frame and chooses it, and
+    /// puts none where it would start inside a clip or run into the next; Duplicate (M6.1268, Encore's Duplicate
+    /// Track) copies the subtitle track the Monitor shows after the last one, whichever clip is chosen, and shows the
+    /// copy; Ripple Delete moves the clips after it up by its length, also on a track whose video's head was trimmed
+    /// off; each is one Ctrl+Z. The right-click has Cut, Copy and Ripple Delete of the clip under the pointer. (They
+    /// did nothing to a subtitle clip.)
+    #[test]
+    fn subtitle_clips_are_cut_copied_pasted_and_ripple_deleted() {
+        let dir = disccraft_test_support::TempDir::new("subtitle-clips").unwrap();
+        let srt = dir.join("words.srt");
+        let words = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nAgain\n\n\
+                     3\n00:00:06,000 --> 00:00:08,000\nThird\n";
+        std::fs::write(&srt, words).unwrap();
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        window.runtime_keys = true;
+        let made = window.run("timeline.create", json!({ "name": "Main" }));
+        let timeline = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+        let asset = window.run("asset.import", json!({ "path": srt }))["asset"]
+            .as_u64()
+            .unwrap();
+        let track = json!({ "timeline": timeline.0, "asset": asset });
+        let _ = window.run("timeline.addSubtitleTrack", track);
+        // "Again" has a look of its own, which its copies keep.
+        let look = json!({ "asset": asset, "cue": 1, "group": 2, "justify": "right" });
+        let _ = window.run("subtitle.setCue", look);
+        window.app.select(Selection::Timeline(timeline));
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        // What the track shows: each clip's text and times (to the millisecond).
+        let shown = |window: &mut Window| -> Vec<(String, i64, i64)> {
+            let cues = window.app.track_cues(timeline, 0);
+            let ms = |seconds: f64| (seconds * 1000.0).round() as i64;
+            let shown = cues
+                .iter()
+                .map(|cue| (cue.text.clone(), ms(cue.start), ms(cue.end)));
+            shown.collect()
+        };
+        let three = || {
+            vec![
+                ("Hello".to_owned(), 1000, 2500),
+                ("Again".to_owned(), 3000, 5000),
+                ("Third".to_owned(), 6000, 8000),
+            ]
+        };
+        let choose = |window: &mut Window, text: &str| {
+            let name = format!("{text}, Subtitle 1");
+            let told = on_canvas(window, "Main, Timeline");
+            let found = told.into_iter().find(|(_, told, _)| *told == name);
+            let (node, _, _) = found.unwrap_or_else(|| panic!("no clip {name:?}"));
+            let _ = window.click_at(inside(window, node), egui::PointerButton::Primary);
+            assert!(window.app.cue_focus.is_some(), "{text} chosen");
+        };
+        let event = |window: &mut Window, event: egui::Event| {
+            let _ = window.pass(vec![event]);
+            let _ = window.settle();
+        };
+        let playhead = |window: &mut Window, seconds: f64| {
+            crate::timeline_view::set_playhead_seconds(&window.ctx, timeline, seconds);
+            let _ = window.settle();
+        };
+        let undo = |window: &mut Window| {
+            let _ = window.press(Key::Z, Modifiers::COMMAND);
+        };
+        assert_eq!(shown(&mut window), three());
+
+        // Copy "Again", Paste at 9 s: a copy on the frame there (9.009 s in NTSC), with its look, chosen.
+        choose(&mut window, "Again");
+        event(&mut window, egui::Event::Copy);
+        playhead(&mut window, 9.0);
+        event(&mut window, egui::Event::Paste(String::new()));
+        let mut expected = three();
+        expected.push(("Again".to_owned(), 9009, 11009));
+        assert_eq!(shown(&mut window), expected);
+        assert_eq!(window.app.cue_focus, Some((timeline, 0, 3)));
+        let pasted = window.app.track_cues(timeline, 0)[3].look;
+        assert_eq!(pasted.group, Some(1));
+        assert_eq!(
+            pasted.justify,
+            Some(disccraft_project::SubtitleJustify::Right)
+        );
+        undo(&mut window);
+        assert_eq!(shown(&mut window), three());
+        // Not inside "Third", nor where it would run into it.
+        for seconds in [7.0, 5.0] {
+            playhead(&mut window, seconds);
+            event(&mut window, egui::Event::Paste(String::new()));
+            assert_eq!(shown(&mut window), three(), "at {seconds} s");
+            let refused = "The copied subtitle clip does not fit at the playhead";
+            assert_eq!(window.app.status, refused);
+        }
+
+        // Duplicate: a second track with the same clips, which the Monitor shows; the first is as it was.
+        choose(&mut window, "Hello");
+        let _ = window.press(Key::D, Modifiers::COMMAND);
+        assert_eq!(shown(&mut window), three());
+        let tracks = |window: &Window| {
+            let found = window.app.session.project.timeline(timeline);
+            found.map_or(0, |found| found.subtitles.len())
+        };
+        assert_eq!(tracks(&window), 2);
+        assert_eq!(window.app.track_cues(timeline, 1).len(), 3);
+        assert_eq!(window.app.shown_subtitle(timeline), Some(1));
+        undo(&mut window);
+        assert_eq!(tracks(&window), 1);
+
+        // Cut "Again", Paste it at 12 s.
+        choose(&mut window, "Again");
+        event(&mut window, egui::Event::Cut);
+        assert_eq!(
+            shown(&mut window),
+            [
+                ("Hello".to_owned(), 1000, 2500),
+                ("Third".to_owned(), 6000, 8000)
+            ]
+        );
+        playhead(&mut window, 12.0);
+        event(&mut window, egui::Event::Paste(String::new()));
+        assert_eq!(
+            shown(&mut window).last(),
+            Some(&("Again".to_owned(), 12012, 14012))
+        );
+        undo(&mut window);
+        undo(&mut window);
+        assert_eq!(shown(&mut window), three());
+
+        // Ripple Delete (Shift+Backspace) of "Again": "Third" moves up its 2 s.
+        choose(&mut window, "Again");
+        let _ = window.press(Key::Backspace, Modifiers::SHIFT);
+        let rippled = [
+            ("Hello".to_owned(), 1000, 2500),
+            ("Third".to_owned(), 4000, 6000),
+        ];
+        assert_eq!(shown(&mut window), rippled);
+        undo(&mut window);
+        assert_eq!(shown(&mut window), three());
+
+        // The video's head trimmed off up to 2.8 s: the track shows "Again" and "Third" 2 s earlier.
+        let second = 254_016_000_000_i64;
+        let span = disccraft_project::SubtitleSpan {
+            start: disccraft_project::Tick(second * 28 / 10),
+            end: None,
+            offset: disccraft_project::Tick(-2 * second),
+        };
+        let found = window.app.session.project.timelines.get_mut(&timeline);
+        found.unwrap().subtitles[0].spans = vec![span];
+        window.app.subtitle_cache.clear();
+        let _ = window.settle();
+        choose(&mut window, "Again");
+        let _ = window.press(Key::Backspace, Modifiers::SHIFT);
+        assert_eq!(shown(&mut window), [("Third".to_owned(), 2000, 4000)]);
+        let file = window.app.subtitle_cues(disccraft_project::AssetId(asset));
+        let file: Vec<String> = file.iter().map(|cue| cue.text.clone()).collect();
+        assert_eq!(file, ["Hello", "Third"]);
+        undo(&mut window);
+
+        // The right-click: Copy, Cut and Ripple Delete of the clip under the pointer.
+        let under = |window: &mut Window, text: &str, item: &str| {
+            let name = format!("{text}, Subtitle 1");
+            let told = on_canvas(window, "Main, Timeline");
+            let found = told.into_iter().find(|(_, told, _)| *told == name);
+            let (node, _, _) = found.unwrap_or_else(|| panic!("no clip {name:?}"));
+            let _ = window.click_at(inside(window, node), egui::PointerButton::Secondary);
+            let _ = window.click(item);
+        };
+        under(&mut window, "Third", "Copy Subtitle Clip");
+        let copied = window
+            .app
+            .cue_clipboard
+            .as_ref()
+            .map(|clip| clip.text.clone());
+        assert_eq!(copied.as_deref(), Some("Third"));
+        under(&mut window, "Again", "Ripple Delete Subtitle Clip");
+        assert_eq!(shown(&mut window), [("Third".to_owned(), 2000, 4000)]);
+        under(&mut window, "Third", "Cut Subtitle Clip");
+        assert!(shown(&mut window).is_empty());
+    }
+
+    /// M6.1242: Encore's subtitle tracks are each their own. A duplicated timeline's track shows the same subtitle file,
+    /// and Delete, Ripple Delete and Paste on a clip chosen on one timeline change only that one: its track gets a copy
+    /// of the file's subtitles of its own ("words 2" in the Project panel), the next edit goes to that copy, and one
+    /// Ctrl+Z takes back an edit with the copy it made. A track whose file no other track shows is edited as before.
+    /// (Delete took the clip off both timelines, and so did Ripple Delete.)
+    #[test]
+    fn subtitle_clip_edits_stay_on_their_track() {
+        let dir = disccraft_test_support::TempDir::new("subtitle-own").unwrap();
+        let srt = dir.join("words.srt");
+        let words = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nAgain\n\n\
+                     3\n00:00:06,000 --> 00:00:08,000\nThird\n";
+        std::fs::write(&srt, words).unwrap();
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        window.runtime_keys = true;
+        let made = window.run("timeline.create", json!({ "name": "Main" }));
+        let main = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+        let asset = window.run("asset.import", json!({ "path": srt }))["asset"]
+            .as_u64()
+            .unwrap();
+        let track = json!({ "timeline": main.0, "asset": asset });
+        let _ = window.run("timeline.addSubtitleTrack", track);
+        let copied = window.run(
+            "project.duplicate",
+            json!({ "kind": "timeline", "id": main.0 }),
+        );
+        let twin = disccraft_project::TimelineId(copied["id"].as_u64().unwrap());
+        // What a timeline's track shows: each clip's text and times (to the millisecond); and its asset.
+        let shown =
+            |window: &mut Window, on: disccraft_project::TimelineId| -> Vec<(String, i64, i64)> {
+                let cues = window.app.track_cues(on, 0);
+                let ms = |seconds: f64| (seconds * 1000.0).round() as i64;
+                let shown = cues
+                    .iter()
+                    .map(|cue| (cue.text.clone(), ms(cue.start), ms(cue.end)));
+                shown.collect()
+            };
+        let asset_of = |window: &Window, on: disccraft_project::TimelineId| {
+            window.app.session.project.timeline(on).unwrap().subtitles[0]
+                .asset
+                .0
+        };
+        let assets = |window: &Window| window.app.session.project.assets.len();
+        let three = || {
+            vec![
+                ("Hello".to_owned(), 1000, 2500),
+                ("Again".to_owned(), 3000, 5000),
+                ("Third".to_owned(), 6000, 8000),
+            ]
+        };
+        let open = |window: &mut Window, on: disccraft_project::TimelineId| {
+            window.app.select(Selection::Timeline(on));
+            window.app.show_panel(Panel::TimelineViewer);
+            let _ = window.settle();
+        };
+        let choose = |window: &mut Window, canvas: &str, text: &str| {
+            let name = format!("{text}, Subtitle 1");
+            let told = on_canvas(window, canvas);
+            let found = told.into_iter().find(|(_, told, _)| *told == name);
+            let (node, _, _) = found.unwrap_or_else(|| panic!("no clip {name:?} on {canvas}"));
+            let _ = window.click_at(inside(window, node), egui::PointerButton::Primary);
+            assert!(window.app.cue_focus.is_some(), "{text} chosen");
+        };
+        let undo = |window: &mut Window| {
+            let _ = window.press(Key::Z, Modifiers::COMMAND);
+        };
+        open(&mut window, main);
+        assert_eq!(asset_of(&window, twin), asset);
+
+        // Delete "Again" on Main: the copy timeline still shows it.
+        choose(&mut window, "Main, Timeline", "Again");
+        let _ = window.press(Key::Delete, Modifiers::NONE);
+        let without = [
+            ("Hello".to_owned(), 1000, 2500),
+            ("Third".to_owned(), 6000, 8000),
+        ];
+        assert_eq!(shown(&mut window, main), without);
+        assert_eq!(shown(&mut window, twin), three());
+        let copy = asset_of(&window, main);
+        assert_ne!(copy, asset);
+        assert_eq!(asset_of(&window, twin), asset);
+        let named = &window.app.session.project.assets[&disccraft_project::AssetId(copy)].name;
+        assert_eq!(named, "words 2");
+        // The next edit goes to the same copy.
+        choose(&mut window, "Main, Timeline", "Hello");
+        let _ = window.press(Key::Delete, Modifiers::NONE);
+        assert_eq!(shown(&mut window, main), [("Third".to_owned(), 6000, 8000)]);
+        assert_eq!((asset_of(&window, main), assets(&window)), (copy, 2));
+        // Now Main 2's file is its own: an edit there makes no copy, and Main keeps what it has.
+        open(&mut window, twin);
+        choose(&mut window, "Main 2, Timeline", "Third");
+        let _ = window.press(Key::Delete, Modifiers::NONE);
+        assert_eq!(shown(&mut window, twin)[..], three()[..2]);
+        assert_eq!((asset_of(&window, twin), assets(&window)), (asset, 2));
+        assert_eq!(shown(&mut window, main), [("Third".to_owned(), 6000, 8000)]);
+        for _ in 0..3 {
+            undo(&mut window);
+        }
+        assert_eq!(shown(&mut window, main), three());
+        assert_eq!((asset_of(&window, main), assets(&window)), (asset, 1));
+
+        // Ripple Delete (Shift+Backspace) of "Again" on Main 2: "Third" moves up there only.
+        choose(&mut window, "Main 2, Timeline", "Again");
+        let _ = window.press(Key::Backspace, Modifiers::SHIFT);
+        let rippled = [
+            ("Hello".to_owned(), 1000, 2500),
+            ("Third".to_owned(), 4000, 6000),
+        ];
+        assert_eq!(shown(&mut window, twin), rippled);
+        assert_eq!(shown(&mut window, main), three());
+        undo(&mut window);
+        assert_eq!(assets(&window), 1);
+
+        // Copy "Again" and Paste it at 9 s on Main 2.
+        choose(&mut window, "Main 2, Timeline", "Again");
+        let _ = window.pass(vec![egui::Event::Copy]);
+        crate::timeline_view::set_playhead_seconds(&window.ctx, twin, 9.0);
+        let _ = window.settle();
+        let _ = window.pass(vec![egui::Event::Paste(String::new())]);
+        let _ = window.settle();
+        assert_eq!(shown(&mut window, twin).len(), 4);
+        assert_eq!(shown(&mut window, main), three());
+        undo(&mut window);
+        assert_eq!(shown(&mut window, twin), three());
+        assert_eq!(assets(&window), 1);
     }
 
     /// Where to click the thing told of as `node`: inside its top left corner.
@@ -1476,8 +1882,10 @@ mod tests {
     }
 
     /// M6.1197: the chosen folder is renamed with Edit ▸ Rename (Encore's help: "Select a folder in the Project panel,
-    /// and then choose Edit > Rename") and in its sheet in the Properties panel; Delete takes it away, what was in it
-    /// going up to the root, and Undo brings it back as it was. Copy and Duplicate are grey for it.
+    /// and then choose Edit > Rename") and in its sheet in the Properties panel; Delete takes it away with what is in it
+    /// (M6.1269, as Encore clears a folder; it went up to the root), and Undo brings it back as it was. Copy and
+    /// Duplicate are grey for it. While something outside the folder uses an asset in it, nothing goes, and the status
+    /// bar says why (Encore refuses it too).
     #[test]
     fn a_chosen_folder_is_renamed_and_cleared() {
         let dir = disccraft_test_support::TempDir::new("folder-cleared").unwrap();
@@ -1512,21 +1920,35 @@ mod tests {
         let _ = window.press(Key::Escape, Modifiers::NONE);
         assert!(window.app.renaming_folder.is_none());
 
-        // Delete in the Project panel.
+        // Delete in the Project panel: with the timeline in it.
         window.app.active_panel = Some(Panel::Project);
         let _ = window.press(Key::Delete, Modifiers::NONE);
         let project = &window.app.session.project;
         assert!(project.folders.is_empty(), "the folder went");
-        assert_eq!(
-            project.folder_of(main.0),
-            None,
-            "what was in it is at the root"
-        );
-        assert!(project.timeline(main).is_some());
+        assert!(project.timeline(main).is_none(), "with what was in it");
         assert_eq!(window.app.selection, Selection::None);
         let _ = window.press(Key::Z, Modifiers::COMMAND);
         let project = &window.app.session.project;
         assert_eq!(project.folder_of(main.0), Some(folder), "undone");
+        assert!(project.timeline(main).is_some());
+
+        // The timeline's video in the folder, the timeline outside: nothing goes.
+        let video = project.timeline(main).map(|line| line.videos()[0]).unwrap();
+        let _ = window.run(
+            "project.moveToFolder",
+            json!({ "id": video.0, "folder": folder }),
+        );
+        let _ = window.run(
+            "project.moveToFolder",
+            json!({ "id": main.0, "folder": null }),
+        );
+        window.app.select(Selection::Folder(folder));
+        window.app.active_panel = Some(Panel::Project);
+        let _ = window.press(Key::Delete, Modifiers::NONE);
+        let project = &window.app.session.project;
+        assert!(project.folders.contains_key(&folder), "in use");
+        assert!(project.assets.contains_key(&video));
+        assert!(window.app.status.contains("Main"), "{}", window.app.status);
     }
 
     /// M6.1197: a new folder goes where the chosen row is (Encore's help: "To create a folder at a specific level of the
@@ -1539,6 +1961,8 @@ mod tests {
         let (folder, main) = with_folder(&mut window);
         let new_folder = |window: &mut Window, chosen: Selection| {
             window.app.select(chosen);
+            // (From the Project panel: M6.1269, File ▸ New ▸ Folder is grey elsewhere.)
+            window.app.active_panel = Some(Panel::Project);
             let before: Vec<u64> = window.app.session.project.folders.keys().copied().collect();
             let _ = window.press(Key::N, Modifiers::COMMAND.plus(Modifiers::SHIFT));
             let _ = window.press(Key::Escape, Modifiers::NONE);
@@ -1561,6 +1985,811 @@ mod tests {
             None,
             "at the root"
         );
+    }
+
+    /// A click at `at` with `held` held (as the platform sends it: the held keys first).
+    fn click_holding(window: &mut Window, at: egui::Pos2, held: Modifiers) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: held,
+        };
+        let _ = window.pass(vec![
+            egui::Event::ModifiersChanged(held),
+            egui::Event::PointerMoved(at),
+            button(true),
+        ]);
+        let _ = window.pass(vec![button(false)]);
+        let _ = window.pass(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        let _ = window.settle();
+    }
+
+    /// M6.1269: rows of the Project panel are chosen together, as in Encore and a list of Windows: Ctrl+click adds a row
+    /// or takes it away, Shift+click chooses the rows from the one clicked last without Shift, folders too, and the
+    /// rows are told as chosen; Properties tells rows of different kinds, and a click on a chosen row keeps them
+    /// (what is then done to them: [`chosen_rows_go_together`]). (One row only could be chosen.)
+    #[test]
+    fn rows_are_chosen_together() {
+        let dir = disccraft_test_support::TempDir::new("rows-together").unwrap();
+        let (mut window, folder, main, one, two) = two_picked_menus(&dir);
+        let click = click_named_row;
+        let told = chosen_rows_told;
+        click(&mut window, "Picked A", "Menu", Modifiers::NONE);
+        assert_eq!(window.app.project_chosen(), vec![one]);
+        click(&mut window, "Picked B", "Menu", Modifiers::COMMAND);
+        assert_eq!(window.app.project_chosen(), vec![one, two], "Ctrl adds");
+        assert_eq!(window.app.selection, two);
+        assert_eq!(told(&window), ["Picked A, Menu", "Picked B, Menu"]);
+        click(&mut window, "Extras", "Folder", Modifiers::COMMAND);
+        let extras = Selection::Folder(folder);
+        assert_eq!(window.app.project_chosen(), vec![one, two, extras]);
+        click(&mut window, "Picked A", "Menu", Modifiers::COMMAND);
+        assert_eq!(
+            window.app.project_chosen(),
+            vec![two, extras],
+            "Ctrl takes it away"
+        );
+        assert_eq!(window.app.selection, extras);
+
+        // Rows of different kinds: Properties says so (Encore's "Mixed Selection").
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        let shown = |window: &Window, text: &str| window.shown.iter().any(|(item, _)| item == text);
+        assert!(shown(&window, "Mixed Selection"));
+        assert!(shown(&window, "Objects of different types are selected"));
+        window.app.show_panel(Panel::Project);
+        let _ = window.settle();
+
+        // Shift: from the row clicked last without it (Ctrl's counts) to the row clicked, as listed.
+        click(&mut window, "Picked A", "Menu", Modifiers::NONE);
+        assert_eq!(window.app.project_chosen(), vec![one], "a click alone");
+        click(&mut window, "Extras", "Folder", Modifiers::SHIFT);
+        let listed: Vec<String> = rows_in(&window, Panel::Project)
+            .into_iter()
+            .map(|(_, name, _)| name)
+            .collect();
+        let at = |name: &str| listed.iter().position(|row| row == name).unwrap();
+        let (from, to) = (at("Extras, Folder"), at("Picked A, Menu"));
+        assert_eq!(told(&window), listed[from.min(to)..=from.max(to)].to_vec());
+        assert!(
+            window
+                .app
+                .project_chosen()
+                .contains(&Selection::Timeline(main))
+        );
+        assert_eq!(window.app.selection, extras);
+        // A click on one of them leaves them chosen, as in Encore; it is the one Properties shows.
+        let span = window.app.project_chosen();
+        click(&mut window, "Picked A", "Menu", Modifiers::NONE);
+        assert_eq!(window.app.project_chosen(), span);
+        assert_eq!(window.app.selection, one);
+    }
+
+    /// The window of [`rows_are_chosen_together`] and [`chosen_rows_go_together`]: the folder "Extras" holding the
+    /// timeline "Main" (as [`with_folder`] makes them), and two menus, "Picked A" and "Picked B", at the top.
+    fn two_picked_menus(
+        dir: &disccraft_test_support::TempDir,
+    ) -> (
+        Window,
+        u64,
+        disccraft_project::TimelineId,
+        Selection,
+        Selection,
+    ) {
+        let mut window = window(dir);
+        let (folder, main) = with_folder(&mut window);
+        let made = |window: &mut Window, name: &str| {
+            let made = window.run("menu.create", json!({ "name": name }));
+            Selection::Menu(disccraft_project::MenuId(made["menu"].as_u64().unwrap()))
+        };
+        let (one, two) = (made(&mut window, "Picked A"), made(&mut window, "Picked B"));
+        let _ = window.settle();
+        (window, folder, main, one, two)
+    }
+
+    /// A click, with the keys `held`, on the name of the Project panel's row "‹name›, ‹kind›".
+    fn click_named_row(window: &mut Window, name: &str, kind: &str, held: Modifiers) {
+        let at = on_name(window, row(window, &format!("{name}, {kind}")), name);
+        click_holding(window, at, held);
+    }
+
+    /// The Project panel's rows told as chosen.
+    fn chosen_rows_told(window: &Window) -> Vec<String> {
+        let rows = rows_in(window, Panel::Project).into_iter();
+        rows.filter(|(_, _, chosen)| *chosen)
+            .map(|(_, name, _)| name)
+            .collect()
+    }
+
+    /// M6.1269, as in Encore: what is done to the Project panel's rows is done to every row chosen. Delete takes them
+    /// all (one Undo brings them back), Move to Folder moves them all (what is in a folder that moves going along in
+    /// it), and Select All and Deselect All choose every row listed and none.
+    #[test]
+    fn chosen_rows_go_together() {
+        let dir = disccraft_test_support::TempDir::new("rows-go-together").unwrap();
+        let (mut window, folder, main, one, two) = two_picked_menus(&dir);
+        let click = click_named_row;
+
+        // Delete in the Project panel: both, and one Undo.
+        click(&mut window, "Picked A", "Menu", Modifiers::NONE);
+        click(&mut window, "Picked B", "Menu", Modifiers::COMMAND);
+        window.app.active_panel = Some(Panel::Project);
+        let menus = window.app.session.project.menus.len();
+        let _ = window.press(Key::Delete, Modifiers::NONE);
+        assert_eq!(window.app.session.project.menus.len(), menus - 2);
+        assert!(window.app.project_chosen().is_empty());
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(window.app.session.project.menus.len(), menus, "one undo");
+
+        // Move to Folder: both; a folder with what is in it.
+        let _ = window.settle();
+        click(&mut window, "Picked A", "Menu", Modifiers::NONE);
+        click(&mut window, "Picked B", "Menu", Modifiers::COMMAND);
+        let id = |pick: Selection| crate::project_panel::selection_item_id(pick).unwrap();
+        window.app.move_chosen_to(id(one), Some(folder));
+        let project = &window.app.session.project;
+        assert_eq!(project.folder_of(id(one)), Some(folder));
+        assert_eq!(project.folder_of(id(two)), Some(folder));
+        let bin = window.run("project.createFolder", json!({ "name": "Bin" }))["folder"]
+            .as_u64()
+            .unwrap();
+        let _ = window.settle();
+        click(&mut window, "Extras", "Folder", Modifiers::NONE);
+        click(&mut window, "Main", "Timeline", Modifiers::COMMAND);
+        window.app.move_chosen_to(folder, Some(bin));
+        let project = &window.app.session.project;
+        assert_eq!(project.folders[&folder].parent, Some(bin));
+        assert_eq!(project.folder_of(main.0), Some(folder), "it went along");
+        window.app.select(Selection::None);
+        let _ = window.settle();
+
+        // Edit ▸ Select All and Deselect All, Ctrl+A and Shift+Ctrl+A in the panel (Encore's "Select all" and
+        // "Deselect all" of its keys): every row listed, and none.
+        window.app.active_panel = Some(Panel::Project);
+        let _ = window.press(Key::A, Modifiers::COMMAND);
+        let listed = rows_in(&window, Panel::Project);
+        assert!(listed.len() > 2);
+        assert!(listed.iter().all(|(_, _, chosen)| *chosen), "{listed:?}");
+        let _ = window.press(Key::A, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+        assert!(window.app.project_chosen().is_empty());
+    }
+
+    /// M6.1270, as in Encore: rows of one kind chosen together have one sheet in Properties (not "Mixed Selection").
+    /// A field their items differ in reads << 2 Values >> (the names, the end actions), a check box the mixed mark;
+    /// what is set in the sheet goes to every one of them in one step, and a click on the mixed mark turns it off for
+    /// all.
+    #[test]
+    fn rows_of_one_kind_share_a_sheet() {
+        let dir = disccraft_test_support::TempDir::new("rows-one-sheet").unwrap();
+        let (mut window, _, _, one, two) = two_picked_menus(&dir);
+        let id = |pick: Selection| crate::project_panel::selection_item_id(pick).unwrap();
+        let (one, two) = (id(one), id(two));
+        let _ = window.run("menu.setRichHighlights", json!({ "menu": one, "on": true }));
+        let click = click_named_row;
+        click(&mut window, "Picked A", "Menu", Modifiers::NONE);
+        click(&mut window, "Picked B", "Menu", Modifiers::COMMAND);
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        let shown = |window: &Window, text: &str| {
+            window.shown.iter().filter(|(item, _)| item == text).count()
+        };
+        assert_eq!(shown(&window, "Mixed Selection"), 0);
+        assert_eq!(shown(&window, "<< 2 Values >>"), 1, "the names differ");
+        let menu = |window: &Window, id: u64| {
+            window
+                .app
+                .session
+                .project
+                .menu(disccraft_project::MenuId(id))
+                .unwrap()
+                .clone()
+        };
+
+        // The name typed in the sheet: both, in one step.
+        let steps = window.app.session.undo_depth();
+        let _ = window.type_into("<< 2 Values >>", "Both");
+        assert_eq!(menu(&window, one).name, "Both");
+        assert_eq!(menu(&window, two).name, "Both");
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        assert_eq!(shown(&window, "<< 2 Values >>"), 0, "the same name now");
+        window.app.undo();
+        let _ = window.settle();
+        assert_eq!(menu(&window, one).name, "Picked A");
+        assert_eq!(menu(&window, two).name, "Picked B");
+
+        // A check box they differ in: the mixed mark; a click turns it off for both, in one step.
+        let rich = tl!("Export Highlights in Rich Color");
+        let check = |window: &Window| {
+            let (id, node) = window
+                .told()
+                .iter()
+                .find(|(_, node)| node.role() == Role::CheckBox && node.label() == Some(rich))
+                .unwrap();
+            (*id, node.toggled())
+        };
+        let toggled = |window: &Window| check(window).1;
+        assert_eq!(toggled(&window), Some(Toggled::Mixed));
+        let steps = window.app.session.undo_depth();
+        window.ask_of(check(&window).0, Action::Click);
+        assert!(!menu(&window, one).rich_highlights);
+        assert!(!menu(&window, two).rich_highlights);
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        assert_eq!(toggled(&window), Some(Toggled::False));
+
+        // End actions that differ read << 2 Values >> too.
+        let _ = window.run(
+            "menu.setEndAction",
+            json!({ "menu": one, "target": "stop" }),
+        );
+        let _ = window.settle();
+        assert_eq!(
+            shown(&window, "<< 2 Values >>"),
+            2,
+            "the names and the end actions"
+        );
+        // One row alone (Ctrl takes the other away): its own sheet again.
+        click(&mut window, "Picked B", "Menu", Modifiers::COMMAND);
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        assert_eq!(shown(&window, "<< 2 Values >>"), 0);
+        assert_eq!(window.app.combined_rows(), None);
+    }
+
+    /// M6.1270, as in Encore: playlists chosen together whose lists differ show an empty list; the same list is shown
+    /// as it is.
+    #[test]
+    fn a_combined_sheet_shows_what_is_the_same() {
+        let dir = disccraft_test_support::TempDir::new("one-sheet-lists").unwrap();
+        let mut window = window(&dir);
+        let main = window
+            .app
+            .session
+            .project
+            .timelines
+            .values()
+            .find(|item| item.name == "Main");
+        let main = main.unwrap().id.0;
+        let made = |window: &mut Window, name: &str, items: serde_json::Value| {
+            let made = window.run("playlist.create", json!({ "name": name, "items": items }));
+            made["playlist"].as_u64().unwrap()
+        };
+        let _ = made(&mut window, "Lists A", json!([main]));
+        let second = made(&mut window, "Lists B", json!([]));
+        let _ = window.settle();
+        click_named_row(&mut window, "Lists A", "Playlist", Modifiers::NONE);
+        click_named_row(&mut window, "Lists B", "Playlist", Modifiers::COMMAND);
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        let shown = |window: &Window, text: &str| window.shown.iter().any(|(item, _)| item == text);
+        assert!(shown(&window, "<< 2 Values >>"));
+        assert!(!shown(&window, "1 Main"), "the lists differ");
+        let _ = window.run(
+            "playlist.addItem",
+            json!({ "playlist": second, "timeline": main }),
+        );
+        let _ = window.settle();
+        assert!(shown(&window, "1 Main"), "the same list");
+    }
+
+    /// The last pass's nodes of `role` in the Properties panel.
+    fn in_properties(window: &Window, role: Role) -> Vec<(NodeId, &Node)> {
+        let bodies = window.app.panel_bodies.iter();
+        let mut bodies = bodies.filter(|(drawn, _)| *drawn == Panel::Properties);
+        let (_, body) = *bodies.next().unwrap_or_else(|| panic!("no Properties"));
+        let inside = |node: &Node| {
+            node.bounds().is_some_and(|b| {
+                body.contains(egui::pos2(b.x0 as f32, b.y0 as f32) + egui::vec2(1.0, 1.0))
+            })
+        };
+        window
+            .told()
+            .iter()
+            .filter(|(_, node)| node.role() == role && inside(node))
+            .map(|(id, node)| (*id, node))
+            .collect()
+    }
+
+    /// The check box `label` in the Properties panel: its node and its state.
+    fn check_box(window: &Window, label: &str) -> (NodeId, Option<Toggled>) {
+        let boxes = in_properties(window, Role::CheckBox);
+        let (id, node) = boxes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap_or_else(|| panic!("no check box {label:?}"));
+        (*id, node.toggled())
+    }
+
+    /// The drop-down `label` in the Properties panel.
+    fn drop_down<'a>(window: &'a Window, label: &str) -> (NodeId, &'a Node) {
+        let lists = in_properties(window, Role::ComboBox);
+        let found = lists.iter().find(|(_, node)| node.label() == Some(label));
+        *found.unwrap_or_else(|| {
+            let labels: Vec<_> = lists.iter().map(|(_, node)| node.label()).collect();
+            panic!("no drop-down {label:?}: {labels:?}")
+        })
+    }
+
+    /// M6.1272, as in Encore: menus chosen together that differ show it on every tab of their sheet, not the values
+    /// of the one clicked last. A description reads << Multiple Values >>, an offset a grey << 2 Values >>; on Motion
+    /// and Pop-up the drop-downs are empty and the check boxes show the mixed mark, and a click on one turns it off
+    /// for both in one step. An end action set in the sheet goes to both, and one Undo takes it back from both.
+    #[test]
+    fn a_combined_menu_sheet_shows_where_its_menus_differ() {
+        let dir = disccraft_test_support::TempDir::new("one-sheet-menus").unwrap();
+        let (mut window, _, _, one, two) = two_picked_menus(&dir);
+        let id = |pick: Selection| crate::project_panel::selection_item_id(pick).unwrap();
+        let (one, two) = (id(one), id(two));
+        let menu = |window: &Window, id: u64| {
+            let project = &window.app.session.project;
+            project.menu(disccraft_project::MenuId(id)).unwrap().clone()
+        };
+        let described = json!({ "kind": "menu", "id": one, "description": "First" });
+        let _ = window.run("project.setDescription", described);
+        let _ = window.run("menu.setButtonOffset", json!({ "menu": one, "offset": 3 }));
+        let _ = window.run("menu.setAnimateButtons", json!({ "menu": one, "on": true }));
+        let _ = window.run("menu.setLoops", json!({ "menu": one, "loops": 3 }));
+        let _ = window.run("menu.setPopup", json!({ "menu": one, "on": true }));
+        click_named_row(&mut window, "Picked A", "Menu", Modifiers::NONE);
+        click_named_row(&mut window, "Picked B", "Menu", Modifiers::COMMAND);
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        let shown = |window: &Window, text: &str| {
+            window.shown.iter().filter(|(item, _)| item == text).count()
+        };
+        assert_eq!(
+            shown(&window, "<< Multiple Values >>"),
+            1,
+            "the descriptions"
+        );
+        assert_eq!(
+            shown(&window, "<< 2 Values >>"),
+            2,
+            "the names and the offsets"
+        );
+        assert_eq!(
+            shown(&window, "First"),
+            0,
+            "not the first menu's description"
+        );
+
+        // The end action set in the sheet: both, and one Undo takes it back from both.
+        let steps = window.app.session.undo_depth();
+        let (end, _) = drop_down(&window, "End Action");
+        window.ask_of(end, Action::Click);
+        let _ = window.click(tl!("Stop"));
+        assert_eq!(menu(&window, one).end_action, disccraft_project::Link::Stop);
+        assert_eq!(menu(&window, two).end_action, disccraft_project::Link::Stop);
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        window.app.undo();
+        let _ = window.settle();
+        assert_eq!(
+            menu(&window, one).end_action,
+            disccraft_project::Link::NotSet
+        );
+        assert_eq!(
+            menu(&window, two).end_action,
+            disccraft_project::Link::NotSet
+        );
+
+        // Menu Default, the project's one set (Encore's, M6.1275): one menu on it, the other with a set of its own (an
+        // empty field); chosen for both, both take the project's.
+        let mut set = menu(&window, one).color_set_or_default();
+        set.groups[0].selected = [10, 20, 30];
+        let shared = json!({ "menu": one, "colorSet": serde_json::to_value(set).unwrap(), "menuDefault": true });
+        let _ = window.run("menu.replaceColorSet", shared);
+        let mut own = set;
+        own.groups[0].selected = [40, 50, 60];
+        let own = json!({ "menu": two, "colorSet": serde_json::to_value(own).unwrap() });
+        let _ = window.run("menu.replaceColorSet", own);
+        let _ = window.settle();
+        let (sets, field) = drop_down(&window, "Color Set");
+        assert_eq!(
+            field.value(),
+            Some(""),
+            "Menu Default and Custom: {field:?}"
+        );
+        window.ask_of(sets, Action::Click);
+        let _ = window.click(tl!("Menu Default"));
+        assert_eq!(menu(&window, one).color_set, Some(set));
+        assert_eq!(menu(&window, two).color_set, Some(set));
+        assert_eq!(
+            menu(&window, two).color_set_kind(),
+            disccraft_project::MenuColorSetKind::MenuDefault
+        );
+
+        // Motion: the loops an empty drop-down, Motion Buttons the mixed mark.
+        window.ask(tl!("Motion"), Action::Click);
+        let (_, loops) = drop_down(&window, "Loop #");
+        assert_eq!(loops.value(), Some(""), "{loops:?}");
+        assert_eq!(
+            check_box(&window, tl!("Motion Buttons")).1,
+            Some(Toggled::Mixed)
+        );
+        let (_, video) = drop_down(&window, "Video");
+        assert_eq!(video.value(), Some(tl!("None")), "the same video: none");
+
+        // Pop-up: the mixed mark; a click turns it off for both, in one step.
+        window.ask(tl!("Pop-up"), Action::Click);
+        let popup = tl!("Set as Blu-ray Pop-up Menu");
+        assert_eq!(check_box(&window, popup).1, Some(Toggled::Mixed));
+        let steps = window.app.session.undo_depth();
+        window.ask_of(check_box(&window, popup).0, Action::Click);
+        assert!(!menu(&window, one).popup && !menu(&window, two).popup);
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        assert_eq!(check_box(&window, popup).1, Some(Toggled::False));
+        window.ask(tl!("Basic"), Action::Click);
+    }
+
+    /// M6.1272, as in Encore's Audio tab: slideshows chosen together show an empty audio list that nothing can be
+    /// added to, and the mixed mark where their check boxes differ.
+    #[test]
+    fn a_combined_slideshow_sheet_has_its_audio() {
+        let dir = disccraft_test_support::TempDir::new("one-sheet-slideshows").unwrap();
+        let mut window = window(&dir);
+        let made = |window: &mut Window, name: &str| {
+            let made = window.run("slideshow.create", json!({ "name": name }));
+            made["slideshow"].as_u64().unwrap()
+        };
+        let (one, two) = (made(&mut window, "Shows A"), made(&mut window, "Shows B"));
+        let fit = json!({ "slideshow": one, "fit": true });
+        let _ = window.run("slideshow.setAudioOptions", fit);
+        let _ = window.settle();
+        click_named_row(&mut window, "Shows A", "Slideshow", Modifiers::NONE);
+        click_named_row(&mut window, "Shows B", "Slideshow", Modifiers::COMMAND);
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        let label = tl!("Fit Slideshow to Audio Duration");
+        assert_eq!(check_box(&window, label).1, Some(Toggled::Mixed));
+        assert_eq!(
+            check_box(&window, tl!("Loop Audio")).1,
+            Some(Toggled::False),
+            "the same"
+        );
+        let (_, add) = drop_down(&window, tl!("Add audio…"));
+        assert!(add.is_disabled(), "nothing is added to several");
+        // A click on the mixed mark: off for both, in one step.
+        let steps = window.app.session.undo_depth();
+        window.ask_of(check_box(&window, label).0, Action::Click);
+        let fits = |window: &Window, id: u64| {
+            window
+                .app
+                .session
+                .project
+                .slideshow(id)
+                .unwrap()
+                .fit_to_audio
+        };
+        assert!(!fits(&window, one) && !fits(&window, two));
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        // One slideshow alone: its list can take audio.
+        click_named_row(&mut window, "Shows B", "Slideshow", Modifiers::COMMAND);
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        assert!(!drop_down(&window, tl!("Add audio…")).1.is_disabled());
+    }
+
+    /// A slideshow of six slides (a.png to f.png, five seconds each) shown in the slideshow viewer: its id and the
+    /// slides' assets.
+    fn show_of_six(window: &mut Window) -> (u64, [disccraft_project::AssetId; 6]) {
+        let made = window.run("slideshow.create", json!({ "name": "Six Slides" }));
+        let show = made["slideshow"].as_u64().unwrap();
+        let project = &mut window.app.session.project;
+        let names = ["a.png", "b.png", "c.png", "d.png", "e.png", "f.png"];
+        let assets = names.map(|name| project.add_asset(std::path::Path::new(name)).unwrap());
+        for asset in assets {
+            let length = disccraft_project::Tick(5 * 254_016_000_000);
+            project.add_slide(show, asset, length).unwrap();
+        }
+        window.app.select(Selection::Slideshow(show));
+        window.app.show_panel(Panel::SlideshowViewer);
+        let _ = window.settle();
+        (show, assets)
+    }
+
+    /// The slideshow viewer's tiles as told ("‹name›, Slide ‹n›, ‹in point›"): what each says, where its middle is and
+    /// whether it is chosen, in order.
+    fn slide_tiles(window: &Window) -> Vec<(String, egui::Pos2, bool)> {
+        use crate::i18n::tlf;
+        let bodies = window.app.panel_bodies.iter();
+        let mut bodies = bodies.filter(|(drawn, _)| *drawn == Panel::SlideshowViewer);
+        let (_, body) = *bodies
+            .next()
+            .unwrap_or_else(|| panic!("no slideshow viewer"));
+        let is_tile = |told: &str| {
+            let kind = told.split(", ").nth(1).unwrap_or("");
+            (1..=6).any(|n| kind == tlf!("Slide {n}", n = n))
+        };
+        let mut tiles: Vec<(String, egui::Pos2, bool)> = window
+            .told()
+            .iter()
+            .filter(|(_, node)| node.role() == Role::ListItem)
+            .filter_map(|(_, node)| {
+                let b = node.bounds()?;
+                let middle = egui::pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0);
+                let told = node.label().unwrap_or("");
+                (body.contains(middle) && is_tile(told))
+                    .then(|| (told.to_owned(), middle, node.is_selected() == Some(true)))
+            })
+            .collect();
+        tiles.sort_by(|a, b| (a.1.y, a.1.x).partial_cmp(&(b.1.y, b.1.x)).unwrap());
+        tiles
+    }
+
+    /// Clicks the tile at `index` of the slideshow viewer with `held` held.
+    fn click_slide(window: &mut Window, index: usize, held: Modifiers) {
+        let at = slide_tiles(window)[index].1;
+        click_holding(window, at, held);
+    }
+
+    /// The slides of `show` by their assets' letters (a to f), in order.
+    fn slide_order(window: &Window, show: u64, assets: &[disccraft_project::AssetId; 6]) -> String {
+        let slides = &window.app.session.project.slideshow(show).unwrap().slides;
+        slides
+            .iter()
+            .map(|slide| {
+                let at = assets
+                    .iter()
+                    .position(|asset| *asset == slide.asset)
+                    .unwrap();
+                char::from(b'a' + u8::try_from(at).unwrap())
+            })
+            .collect()
+    }
+
+    /// M6.1276, as in Encore: slides are chosen together in the slideshow viewer. Ctrl+click adds one or takes it
+    /// away, Shift+click chooses every slide from the lowest chosen to the highest, a click on a chosen one keeps
+    /// them, and they are told as chosen; the chosen ones are dragged together, in order, and stay chosen; Delete takes
+    /// them away in one step and none is chosen after it; Edit ▸ Select All chooses them all and a click off the tiles
+    /// none.
+    #[test]
+    fn slides_are_chosen_together() {
+        let dir = disccraft_test_support::TempDir::new("slides-together").unwrap();
+        let mut window = window(&dir);
+        let (show, assets) = show_of_six(&mut window);
+        let chosen = |window: &Window| window.app.chosen_slides(show);
+        click_slide(&mut window, 1, Modifiers::NONE);
+        assert_eq!(chosen(&window), [1]);
+        click_slide(&mut window, 4, Modifiers::COMMAND);
+        assert_eq!(chosen(&window), [1, 4]);
+        click_slide(&mut window, 3, Modifiers::SHIFT);
+        assert_eq!(
+            chosen(&window),
+            [1, 2, 3, 4],
+            "from the lowest to the highest"
+        );
+        click_slide(&mut window, 2, Modifiers::COMMAND);
+        assert_eq!(chosen(&window), [1, 3, 4], "Ctrl+click takes one away");
+        let told: Vec<bool> = slide_tiles(&window).iter().map(|tile| tile.2).collect();
+        assert_eq!(told, [false, true, false, true, true, false]);
+        click_slide(&mut window, 3, Modifiers::NONE);
+        assert_eq!(
+            chosen(&window),
+            [1, 3, 4],
+            "a click on a chosen one keeps them"
+        );
+
+        // Dragged onto the right half of the last tile: all three to the end, in order, still chosen.
+        let tiles = slide_tiles(&window);
+        let (from, to) = (tiles[3].1, tiles[5].1 + egui::vec2(30.0, 0.0));
+        let _ = window.drag(from, to);
+        assert_eq!(slide_order(&window, show, &assets), "acfbde");
+        assert_eq!(chosen(&window), [3, 4, 5]);
+
+        // Delete: the three in one step, none chosen; Undo brings them back.
+        window.app.active_panel = Some(Panel::SlideshowViewer);
+        let steps = window.app.session.undo_depth();
+        let _ = window.press(Key::Delete, Modifiers::NONE);
+        assert_eq!(slide_order(&window, show, &assets), "acf");
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        assert!(chosen(&window).is_empty());
+        let _ = window.run("edit.undo", json!({}));
+        let _ = window.settle();
+        assert_eq!(slide_order(&window, show, &assets), "acfbde");
+
+        // Edit ▸ Select All in the viewer, then a click below the tiles.
+        window.app.active_panel = Some(Panel::SlideshowViewer);
+        let mut rows = EditRows::default();
+        window.app.edit_menu(&mut rows);
+        let select_all = crate::actions::Action::SelectAll;
+        assert!(rows.0.contains(&(select_all, true)), "{:?}", rows.0);
+        let _ = window.press(Key::A, Modifiers::COMMAND);
+        assert_eq!(chosen(&window), [0, 1, 2, 3, 4, 5]);
+        let below = slide_tiles(&window)[0].1 + egui::vec2(0.0, 150.0);
+        click_holding(&mut window, below, Modifiers::NONE);
+        assert!(chosen(&window).is_empty());
+    }
+
+    /// M6.1276, as in Encore: slides chosen together share the slide sheet. A check box they differ in shows the mixed
+    /// mark, and the pan and zoom are grey while Pan & Zoom is mixed; a change goes to every chosen slide in one step.
+    /// Random Pan & Zoom writes an effect into every slide (one step), and their tiles show Encore's "fx".
+    #[test]
+    fn chosen_slides_share_a_sheet() {
+        let dir = disccraft_test_support::TempDir::new("slides-sheet").unwrap();
+        let mut window = window(&dir);
+        let (show, _) = show_of_six(&mut window);
+        let effect = json!({ "slideshow": show, "slide": 3, "on": true, "pan": "up" });
+        let _ = window.run("slideshow.setSlideEffect", effect);
+        let _ = window.settle();
+        assert!(window.shows("fx"), "the slide that moves has the mark");
+        click_slide(&mut window, 1, Modifiers::NONE);
+        click_slide(&mut window, 3, Modifiers::COMMAND);
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        let pan_zoom = tl!("Pan & Zoom");
+        assert_eq!(check_box(&window, pan_zoom).1, Some(Toggled::Mixed));
+        // (A drop-down is told by its label without the colon.)
+        let pan = tl!("Pan:").trim_end_matches([':', '：']);
+        assert!(drop_down(&window, pan).1.is_disabled());
+        let subtitle = tl!("Create Subtitle");
+        assert_eq!(
+            check_box(&window, subtitle).1,
+            Some(Toggled::False),
+            "the same"
+        );
+
+        // Create Subtitle: on for both, in one step.
+        let steps = window.app.session.undo_depth();
+        window.ask_of(check_box(&window, subtitle).0, Action::Click);
+        let slides = |window: &Window| {
+            let project = &window.app.session.project;
+            project.slideshow(show).unwrap().slides.clone()
+        };
+        let now = slides(&window);
+        assert!(now[1].subtitle && now[3].subtitle && !now[2].subtitle);
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        // A click on the mixed Pan & Zoom: off for both.
+        window.ask_of(check_box(&window, pan_zoom).0, Action::Click);
+        assert!(slides(&window).iter().all(|slide| slide.effect.is_none()));
+
+        // Random Pan & Zoom: an effect in every slide, in one step, and the mark on every tile.
+        let steps = window.app.session.undo_depth();
+        let random = json!({ "slideshow": show, "on": true, "seed": 3 });
+        let _ = window.run("slideshow.setRandomPanZoom", random);
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        assert!(slides(&window).iter().all(|slide| slide.effect.is_some()));
+        window.app.show_panel(Panel::SlideshowViewer);
+        let _ = window.settle();
+        let marks = window.shown.iter().filter(|(text, _)| text == "fx").count();
+        assert_eq!(marks, 6);
+        // (After it, whether the show is rendered: M6.1290.)
+        let told = slide_tiles(&window);
+        assert!(
+            told.iter().all(|tile| tile.0.contains(pan_zoom)),
+            "{told:?}"
+        );
+    }
+
+    /// The Edit menu's rows of actions, and whether each can be chosen.
+    #[derive(Default)]
+    struct EditRows(Vec<(crate::actions::Action, bool)>);
+
+    impl crate::menu_model::MenuSink for EditRows {
+        fn action(&mut self, action: crate::actions::Action, enabled: bool) {
+            self.0.push((action, enabled));
+        }
+        fn action_as(&mut self, _: &str, action: crate::actions::Action, enabled: bool) {
+            self.0.push((action, enabled));
+        }
+        fn check(&mut self, _: crate::actions::Action, _: bool) {}
+        fn command(
+            &mut self,
+            _: String,
+            _: crate::menu_model::MenuCommand,
+            _: bool,
+            _: Option<bool>,
+        ) {
+        }
+        fn note(&mut self, _: &str) {}
+        fn separator(&mut self) {}
+        fn submenu(
+            &mut self,
+            _: &str,
+            _: bool,
+            build: &mut dyn FnMut(&mut dyn crate::menu_model::MenuSink),
+        ) {
+            build(self);
+        }
+    }
+
+    /// M6.1272, as in Encore: while the Properties panel is the one in use, the Edit menu has only Undo, Redo, History
+    /// and Preferences. The rows for what is chosen are grey and their keys do nothing: Delete leaves the menu chosen
+    /// in the Project panel, Ctrl+A chooses no rows.
+    #[test]
+    fn the_edit_menu_is_grey_in_properties() {
+        use crate::actions::Action as Row;
+        let dir = disccraft_test_support::TempDir::new("edit-in-properties").unwrap();
+        let (mut window, _, _, _, _) = two_picked_menus(&dir);
+        click_named_row(&mut window, "Picked A", "Menu", Modifiers::NONE);
+        let rows = |window: &Window| {
+            let mut rows = EditRows::default();
+            window.app.edit_menu(&mut rows);
+            rows.0
+        };
+        window.app.active_panel = Some(Panel::Project);
+        let open = rows(&window);
+        for row in [
+            Row::Copy,
+            Row::Duplicate,
+            Row::Rename,
+            Row::Clear,
+            Row::SelectAll,
+        ] {
+            assert!(open.contains(&(row, true)), "{row:?} in {open:?}");
+        }
+        window.app.active_panel = Some(Panel::Properties);
+        let grey = rows(&window);
+        for (row, enabled) in &grey {
+            let kept = matches!(row, Row::Undo | Row::Redo | Row::Preferences);
+            assert!(kept || !enabled, "{row:?} in {grey:?}");
+        }
+        assert!(grey.contains(&(Row::Preferences, true)), "{grey:?}");
+        let menus = window.app.session.project.menus.len();
+        let _ = window.press(Key::Delete, Modifiers::NONE);
+        assert_eq!(window.app.session.project.menus.len(), menus);
+        window.app.active_panel = Some(Panel::Properties);
+        let _ = window.press(Key::A, Modifiers::COMMAND);
+        assert_eq!(window.app.project_chosen().len(), 1);
+        // In the Project panel the keys are its own again.
+        window.app.active_panel = Some(Panel::Project);
+        let _ = window.press(Key::Delete, Modifiers::NONE);
+        assert_eq!(window.app.session.project.menus.len(), menus - 1);
+    }
+
+    /// M6.1269, as in Encore: a row dragged onto an item's row goes into the folder that item is in, and onto the
+    /// empty part of the panel to the top level; what is made or imported while a folder is chosen goes into it, and
+    /// beside the item chosen; File ▸ New ▸ Folder (Shift+Ctrl+N) is grey outside the Project panel.
+    #[test]
+    fn rows_go_where_they_are_dropped_and_made() {
+        let dir = disccraft_test_support::TempDir::new("rows-dropped").unwrap();
+        let mut window = window(&dir);
+        let (folder, main) = with_folder(&mut window);
+        let made = window.run("menu.create", json!({ "name": "Loose" }));
+        let loose = made["menu"].as_u64().unwrap();
+        let _ = window.settle();
+        let at = |window: &Window, name: &str, kind: &str| {
+            on_name(window, row(window, &format!("{name}, {kind}")), name)
+        };
+        // Onto the timeline in the folder: into the folder.
+        let (from, to) = (
+            at(&window, "Loose", "Menu"),
+            at(&window, "Main", "Timeline"),
+        );
+        let _ = window.drag(from, to);
+        assert_eq!(window.app.session.project.folder_of(loose), Some(folder));
+        // Onto the empty part of the panel: the top level.
+        let area = window
+            .told()
+            .iter()
+            .find(|(_, node)| node.role() == Role::Group && node.label() == Some("Project"));
+        let bounds = area.and_then(|(_, node)| node.bounds()).unwrap();
+        let empty = egui::pos2(bounds.x0 as f32 + 40.0, bounds.y0 as f32 + 10.0);
+        let _ = window.drag(at(&window, "Loose", "Menu"), empty);
+        assert_eq!(window.app.session.project.folder_of(loose), None);
+
+        // Made with the folder chosen: in it; with an item in it chosen: beside it.
+        let newest = |window: &Window| *window.app.session.project.menus.keys().max().unwrap();
+        window.app.active_panel = Some(Panel::Project);
+        window.app.select(Selection::Folder(folder));
+        let _ = window.press(Key::M, Modifiers::COMMAND);
+        let project = &window.app.session.project;
+        assert_eq!(project.folder_of(newest(&window).0), Some(folder));
+        window.app.select(Selection::Timeline(main));
+        window.app.active_panel = Some(Panel::Project);
+        let _ = window.press(Key::M, Modifiers::COMMAND);
+        assert_eq!(
+            window.app.session.project.folder_of(newest(&window).0),
+            Some(folder)
+        );
+
+        // File ▸ New ▸ Folder: grey, and its keys do nothing, outside the Project panel.
+        let folders = window.app.session.project.folders.len();
+        window.app.active_panel = Some(Panel::Properties);
+        let _ = window.press(Key::N, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+        assert_eq!(window.app.session.project.folders.len(), folders);
+        window.app.active_panel = Some(Panel::Project);
+        let _ = window.press(Key::N, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+        assert_eq!(window.app.session.project.folders.len(), folders + 1);
     }
 
     /// M6.1186: the keyboard's mark is round the row, tile or canvas drawn by hand that has it, while the keyboard was
@@ -1747,5 +2976,319 @@ mod tests {
         held(&mut window, ctrl);
         let event = wheel(Unit::Point, -35.0, Source::Trackpad, ctrl);
         assert_eq!(turn(&mut window, event), 3);
+    }
+
+    /// M6.1218: the plain wheel over the Timeline Viewer's tracks scrolls the timeline in time, forward when the wheel
+    /// rolls down and back when it rolls up, as Encore's help has it ("Scroll timeline forward: Scroll wheel roll
+    /// down"; "Scroll timeline backward: Scroll wheel roll up"), a notch 40 points; so do two fingers up and down a
+    /// trackpad, and sideways as before. The tracks go up and down with Shift+wheel (Encore's help gives no wheel for
+    /// that) and with the plain wheel over their headers; Alt+wheel still zooms, and leaves the tracks where they are.
+    /// (The plain wheel scrolled the tracks up and down, and Shift+wheel the timeline in time.)
+    #[test]
+    fn plain_wheel_scrolls_the_timeline_in_time() {
+        use egui::{MouseWheelSource as Source, MouseWheelUnit as Unit};
+        let dir = disccraft_test_support::TempDir::new("plain-wheel").unwrap();
+        let mut window = window(&dir);
+        let timelines = &mut window.app.session.project.timelines;
+        let main = timelines
+            .values_mut()
+            .find(|item| item.name == "Main")
+            .unwrap();
+        // Tracks enough to reach past the bottom of the viewer, so that they scroll up and down.
+        let subtitle = main.subtitles.first().cloned().unwrap();
+        main.subtitles.extend(std::iter::repeat_n(subtitle, 20));
+        let (main, video) = (main.id, main.video);
+        let probe = crate::project_panel::ProbeInfo {
+            seconds: Some(30.0),
+            ..Default::default()
+        };
+        window.app.durations.insert(video.0, probe);
+        window.ask_of(row(&window, "Main, Timeline"), Action::Click);
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        let node = canvas(&window, "Main, Timeline");
+        let top = |window: &Window| {
+            let mut told = window.told().iter();
+            let (_, node) = told.find(|(id, _)| *id == node).unwrap();
+            node.bounds().unwrap().y0
+        };
+        let at = inside(&window, node) + egui::vec2(200.0, 60.0);
+        let header = at - egui::vec2(260.0, 0.0);
+        let view = |window: &Window| crate::timeline_view::view_scroll(&window.ctx, main).unwrap();
+        let wheel = |unit, delta, source, modifiers| egui::Event::MouseWheel {
+            unit,
+            delta,
+            phase: egui::TouchPhase::Move,
+            source,
+            modifiers,
+        };
+        let turn = |window: &mut Window, at: egui::Pos2, event: egui::Event| {
+            let _ = window.pass(vec![egui::Event::PointerMoved(at), event]);
+            let _ = window.settle();
+        };
+        let held = |window: &mut Window, modifiers: Modifiers| {
+            let moved = egui::Event::PointerMoved(at);
+            let _ = window.pass(vec![moved, egui::Event::ModifiersChanged(modifiers)]);
+        };
+        let (alt, shift, none) = (Modifiers::ALT, Modifiers::SHIFT, Modifiers::NONE);
+        let tracks = top(&window);
+        let (_, fitted) = view(&window);
+        // Alt+wheel zooms in about the pointer, as before; the tracks stay.
+        held(&mut window, alt);
+        for _ in 0..3 {
+            turn(
+                &mut window,
+                at,
+                wheel(Unit::Line, egui::vec2(0.0, 3.0), Source::Wheel, alt),
+            );
+        }
+        let (scroll, pps) = view(&window);
+        assert!(pps > fitted * 4.0, "Alt+wheel zooms: {fitted} -> {pps}");
+        assert_eq!(top(&window), tracks, "Alt+wheel");
+        held(&mut window, none);
+        let moved = |window: &Window, from: f64| (view(window).0 - from) * pps;
+        // The wheel rolled down a notch: 40 points forward in time; the tracks stay.
+        let down = wheel(Unit::Line, egui::vec2(0.0, -1.0), Source::Wheel, none);
+        turn(&mut window, at, down.clone());
+        let forward = moved(&window, scroll);
+        assert!((forward - 40.0).abs() < 0.5, "rolled down: {forward}");
+        assert_eq!(top(&window), tracks, "the plain wheel");
+        // Rolled up: back.
+        let up = wheel(Unit::Line, egui::vec2(0.0, 1.0), Source::Wheel, none);
+        turn(&mut window, at, up);
+        assert!(moved(&window, scroll).abs() < 0.5, "rolled up");
+        // Two fingers on a trackpad: up (the content goes up) forward, and sideways as before.
+        let fingers = |x, y| wheel(Unit::Point, egui::vec2(x, y), Source::Trackpad, none);
+        turn(&mut window, at, fingers(0.0, -20.0));
+        assert!(
+            (moved(&window, scroll) - 20.0).abs() < 0.5,
+            "two fingers up"
+        );
+        turn(&mut window, at, fingers(30.0, 0.0));
+        assert!(
+            (moved(&window, scroll) + 10.0).abs() < 0.5,
+            "two fingers sideways"
+        );
+        assert_eq!(top(&window), tracks, "two fingers");
+        let (scroll, _) = view(&window);
+        // Shift+wheel rolled down: the tracks go up a notch, the time stays; rolled up, back.
+        held(&mut window, shift);
+        let shifted = |y| wheel(Unit::Line, egui::vec2(0.0, y), Source::Wheel, shift);
+        turn(&mut window, at, shifted(-1.0));
+        let up = tracks - top(&window);
+        assert!(
+            (up - 40.0).abs() < 1.5,
+            "Shift+wheel: the tracks went up {up}"
+        );
+        assert!(
+            moved(&window, scroll).abs() < 0.5,
+            "Shift+wheel: the time stays"
+        );
+        turn(&mut window, at, shifted(1.0));
+        let back = top(&window) - tracks;
+        // (What egui eases out of a notch can stop a fraction of a point short.)
+        assert!(
+            back.abs() < 1.5,
+            "Shift+wheel rolled up: {back} from where they were"
+        );
+        // The plain wheel over the track headers: the tracks go up and down.
+        held(&mut window, none);
+        turn(&mut window, header, down);
+        let up = tracks - top(&window);
+        assert!(
+            (up - 40.0).abs() < 1.5,
+            "over the headers: the tracks went up {up}"
+        );
+        assert!(
+            moved(&window, scroll).abs() < 0.5,
+            "over the headers: the time stays"
+        );
+        // Alt+wheel over the tracks, which are off their top now: a zoom, and they stay where they are.
+        let tracks = top(&window);
+        held(&mut window, alt);
+        turn(
+            &mut window,
+            at,
+            wheel(Unit::Line, egui::vec2(0.0, 1.0), Source::Wheel, alt),
+        );
+        assert!(view(&window).1 > pps, "Alt+wheel zooms in");
+        assert_eq!(top(&window), tracks, "Alt+wheel: the tracks stay");
+    }
+
+    /// M6.1255: a track heading's language list changes the track's language only by a pick in its open list. Once
+    /// used it keeps the keyboard until a press elsewhere, and the timeline's keys (the arrows, Home, End) leave the
+    /// language as it is then; the wheel over it scrolls the tracks up and down, as over the rest of the heading. Closed,
+    /// the list stepped the language with those keys and the wheel: a user's Japanese subtitle track was found Polish
+    /// (`pl`), as End (to the last language, `th`) and Left Arrow (one back) make it.
+    #[test]
+    fn a_track_language_changes_only_by_a_pick() {
+        use egui::{MouseWheelSource as Source, MouseWheelUnit as Unit};
+        let dir = disccraft_test_support::TempDir::new("track-language").unwrap();
+        let mut window = window(&dir);
+        let timelines = &mut window.app.session.project.timelines;
+        let main = timelines
+            .values_mut()
+            .find(|item| item.name == "Main")
+            .unwrap();
+        // Tracks enough to reach past the bottom of the viewer, so that they scroll up and down.
+        let subtitle = main.subtitles.first().cloned().unwrap();
+        main.subtitles.extend(std::iter::repeat_n(subtitle, 20));
+        let main = main.id;
+        window.ask_of(row(&window, "Main, Timeline"), Action::Click);
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        let language = |window: &Window| {
+            let timeline = window.app.session.project.timeline(main).unwrap();
+            assert_eq!(timeline.audio.len(), 1);
+            timeline.subtitles[0].language.clone()
+        };
+        // The first subtitle track's list: the second of the headings' (under the audio track's).
+        let list = |window: &Window| {
+            let told = window.told().iter();
+            let mut lists: Vec<egui::Rect> = told
+                .filter(|(_, node)| {
+                    node.role() == Role::ComboBox && node.label() == Some("Language")
+                })
+                .map(|(_, node)| {
+                    let at = node.bounds().unwrap();
+                    egui::Rect::from_min_max(
+                        egui::pos2(at.x0 as f32, at.y0 as f32),
+                        egui::pos2(at.x1 as f32, at.y1 as f32),
+                    )
+                })
+                .collect();
+            lists.sort_by(|one, other| one.min.y.total_cmp(&other.min.y));
+            lists[1].center()
+        };
+        let node = canvas(&window, "Main, Timeline");
+        let top = |window: &Window| {
+            let mut told = window.told().iter();
+            let (_, node) = told.find(|(id, _)| *id == node).unwrap();
+            node.bounds().unwrap().y0
+        };
+        assert_eq!(language(&window), "ja");
+        // A pick in the open list.
+        let at = list(&window);
+        let _ = window.click_at(at, egui::PointerButton::Primary);
+        assert!(window.shows("th"), "the list is open");
+        let _ = window.click("en");
+        assert!(!window.shows("th"), "the list is closed");
+        assert_eq!(language(&window), "en", "picked");
+        // The keys of the timeline, with the list keeping the keyboard.
+        for key in [
+            Key::End,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::Home,
+            Key::ArrowDown,
+        ] {
+            let _ = window.press(key, Modifiers::NONE);
+            assert_eq!(language(&window), "en", "after {key:?}");
+        }
+        // The wheel over the list, rolled down three notches: the tracks go up, the language stays.
+        let tracks = top(&window);
+        let down = egui::Event::MouseWheel {
+            unit: Unit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: Source::Wheel,
+            modifiers: Modifiers::NONE,
+        };
+        for _ in 0..3 {
+            let _ = window.pass(vec![egui::Event::PointerMoved(at), down.clone()]);
+        }
+        let _ = window.settle();
+        assert_eq!(language(&window), "en", "after the wheel");
+        let up = tracks - top(&window);
+        assert!(
+            up > 100.0,
+            "the wheel over the list: the tracks went up {up}"
+        );
+        // The keys still choose in the open list.
+        let at = list(&window);
+        let _ = window.click_at(at, egui::PointerButton::Primary);
+        assert!(window.shows("th"), "the list is open again");
+        let _ = window.press(Key::ArrowDown, Modifiers::NONE);
+        let _ = window.press(Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            language(&window),
+            "zh",
+            "Down Arrow and Enter in the open list"
+        );
+    }
+
+    /// M6.1258: the disc's audio language (Properties ▸ Disc with nothing selected, and the Disc panel) changes only by
+    /// a pick in its open list, as a track heading's (M6.1255). Once used the list keeps the keyboard until a press
+    /// elsewhere, and the arrows, Home, End and the wheel over it leave the language as it is; the wheel scrolls the
+    /// panel. Closed, the list stepped the language along the list with those keys and the wheel, unseen.
+    #[test]
+    fn the_disc_audio_language_changes_only_by_a_pick() {
+        use egui::{MouseWheelSource as Source, MouseWheelUnit as Unit};
+        let dir = disccraft_test_support::TempDir::new("disc-language").unwrap();
+        let mut window = window(&dir);
+        window.app.select(Selection::None);
+        window.app.show_panel(Panel::Disc);
+        let _ = window.settle();
+        let language = |window: &Window| window.app.session.project.settings.audio_language.clone();
+        let list = |window: &Window| {
+            let mut told = window.told().iter();
+            let (_, node) = told
+                .find(|(_, node)| {
+                    node.role() == Role::ComboBox && node.label() == Some("Audio language")
+                })
+                .unwrap();
+            let at = node.bounds().unwrap();
+            egui::Rect::from_min_max(
+                egui::pos2(at.x0 as f32, at.y0 as f32),
+                egui::pos2(at.x1 as f32, at.y1 as f32),
+            )
+        };
+        assert_eq!(language(&window), None);
+        // A pick in the open list.
+        let at = list(&window).center();
+        let _ = window.click_at(at, egui::PointerButton::Primary);
+        assert!(window.shows("th"), "the list is open");
+        let _ = window.click("en");
+        assert!(!window.shows("th"), "the list is closed");
+        assert_eq!(language(&window).as_deref(), Some("en"), "picked");
+        // The keys, with the list keeping the keyboard.
+        for key in [
+            Key::End,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::Home,
+            Key::ArrowDown,
+            Key::ArrowUp,
+        ] {
+            let _ = window.press(key, Modifiers::NONE);
+            assert_eq!(language(&window).as_deref(), Some("en"), "after {key:?}");
+        }
+        // The wheel over the list, rolled down three notches: the panel scrolls, the language stays.
+        let top = list(&window).top();
+        let down = egui::Event::MouseWheel {
+            unit: Unit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: Source::Wheel,
+            modifiers: Modifiers::NONE,
+        };
+        for _ in 0..3 {
+            let _ = window.pass(vec![egui::Event::PointerMoved(at), down.clone()]);
+        }
+        let _ = window.settle();
+        assert_eq!(language(&window).as_deref(), Some("en"), "after the wheel");
+        let up = top - list(&window).top();
+        assert!(up > 20.0, "the wheel over the list: the panel went up {up}");
+        // The keys still choose in the open list.
+        let at = list(&window).center();
+        let _ = window.click_at(at, egui::PointerButton::Primary);
+        assert!(window.shows("th"), "the list is open again");
+        let _ = window.press(Key::ArrowDown, Modifiers::NONE);
+        let _ = window.press(Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            language(&window).as_deref(),
+            Some("zh"),
+            "Down Arrow and Enter in the open list"
+        );
     }
 }

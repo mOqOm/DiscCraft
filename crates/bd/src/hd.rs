@@ -160,9 +160,15 @@ pub(crate) fn sd_options(
 }
 
 /// What the cache's file names say of an SD Blu-ray's H.264 besides [`format_key`] (M10.41): its lines and whether
-/// it is shown 16:9.
+/// it is shown 16:9, and (M6.1215) that its colours are BT.601's (one made in BT.709 before is made again).
 pub(crate) fn sd_key(options: &HdOptions) -> String {
-    format!("-{}{}", options.height, if options.wide { "w" } else { "" })
+    let bt601 = options.colours() != disccraft_transcode::hd::StreamColours::HD;
+    format!(
+        "-{}{}{}",
+        options.height,
+        if options.wide { "w" } else { "" },
+        if bt601 { "-601" } else { "" }
+    )
 }
 
 /// The cache's name for the coding of `timeline`'s title in format `format` and `codec`, as [`hd_title`] names it
@@ -481,7 +487,12 @@ pub(crate) fn menu_hrd(codec: HdCodec, first: &[u8], units: &[AccessUnit]) -> Op
 /// The HD format `title` is made in: a timeline's its video's own (M6.325) or the project's, a slideshow's the
 /// project's.
 pub(crate) fn title_video(project: &Project, title: &TitleStreams) -> BdVideo {
-    match title.source {
+    source_video(project, title.source)
+}
+
+/// [`title_video`] of the title from `source`.
+fn source_video(project: &Project, source: TitleSource) -> BdVideo {
+    match source {
         TitleSource::Timeline(id) => project
             .timelines
             .get(&TimelineId(id))
@@ -492,10 +503,10 @@ pub(crate) fn title_video(project: &Project, title: &TitleStreams) -> BdVideo {
     }
 }
 
-/// The codec choice `title` is made with: a timeline's its video's own (M10.39) or the project's, a slideshow's the
-/// project's.
-pub(crate) fn title_codec(project: &Project, title: &TitleStreams) -> BdCodec {
-    match title.source {
+/// The codec choice the title from `source` is made with: a timeline's its video's own (M10.39) or the project's, a
+/// slideshow's the project's.
+fn source_codec(project: &Project, source: TitleSource) -> BdCodec {
+    match source {
         TitleSource::Timeline(id) => project
             .timelines
             .get(&TimelineId(id))
@@ -513,9 +524,68 @@ pub(crate) fn title_rates(
     title: &TitleStreams,
     budget: Option<&disccraft_dvd::HdBudget>,
 ) -> (u32, u32) {
+    source_rates(project, title.source, budget)
+}
+
+/// [`title_rates`] of the title from `source`.
+fn source_rates(
+    project: &Project,
+    source: TitleSource,
+    budget: Option<&disccraft_dvd::HdBudget>,
+) -> (u32, u32) {
     budget.map_or((0, 0), |budget| {
-        budget.rates_for(title_codec(project, title).mpeg2(title_video(project, title)))
+        budget.rates_for(source_codec(project, source).mpeg2(source_video(project, source)))
     })
+}
+
+/// The options a title from `source`, shown 16:9 when `wide`, is encoded with at `rates`: in its HD format, or an SD
+/// Blu-ray's H.264 (M10.41). `None` when the disc's titles are not encoded for the Blu-ray.
+fn title_options(
+    project: &Project,
+    source: TitleSource,
+    wide: bool,
+    rates: (u32, u32),
+) -> Option<HdOptions> {
+    options(
+        source_codec(project, source),
+        source_video(project, source),
+        rates,
+    )
+    .or_else(|| sd_options(project, wide, rates))
+}
+
+/// The options a slideshow's pictures are encoded with: `options` at the width the format `video` is coded at (M10.40:
+/// 1440 for the 1440 x 1080 formats; the graphics stay the frame's 1920).
+fn slideshow_options(options: &HdOptions, video: BdVideo) -> HdOptions {
+    HdOptions {
+        width: video.video_width().unwrap_or(options.width),
+        ..options.clone()
+    }
+}
+
+/// M6.1290: whether slideshow `id` is rendered into `cache_dir` as [`hd_title`] encodes it at the rates of `budget`, and
+/// with the sound it is built with. A show's title is shown in the project's shape (as `disccraft_dvd` loads it).
+pub(crate) fn slideshow_rendered(
+    project: &Project,
+    id: u64,
+    cache_dir: &Path,
+    budget: Option<&disccraft_dvd::HdBudget>,
+) -> bool {
+    let source = TitleSource::Slideshow(id);
+    let rates = source_rates(project, source, budget);
+    let video = source_video(project, source);
+    let (Some(slideshow), Some(options)) = (
+        project.slideshows.get(&id),
+        title_options(project, source, project.settings.widescreen, rates),
+    ) else {
+        return false;
+    };
+    disccraft_dvd::hd_slideshow_rendered(
+        project,
+        slideshow,
+        cache_dir,
+        &slideshow_options(&options, video),
+    )
 }
 
 /// The part of the cache's file names that says how a title's video is coded: the format's id, then the coding
@@ -618,9 +688,7 @@ pub(crate) fn hd_title(
     let video = title_video(project, title);
     let video_format = video;
     // An HD title, or an SD Blu-ray's H.264 one (M10.41).
-    let Some(options) = options(title_codec(project, title), video, rates)
-        .or_else(|| sd_options(project, title.wide, rates))
-    else {
+    let Some(options) = title_options(project, title.source, title.wide, rates) else {
         return Ok(None);
     };
     let (width, height, fps_num, fps_den) = (
@@ -640,10 +708,7 @@ pub(crate) fn hd_title(
                 .slideshows
                 .get(&id)
                 .ok_or_else(|| invalid("slideshow does not exist"))?;
-            let encode = HdOptions {
-                width: coded_width,
-                ..options.clone()
-            };
+            let encode = slideshow_options(&options, video);
             let (es, index) = disccraft_dvd::encode_hd_slideshow(
                 project, slideshow, cache_dir, &encode, progress,
             )
@@ -854,6 +919,8 @@ pub(crate) fn hd_title(
                     range,
                     pictures: own,
                     between: false,
+                    like: None,
+                    like_pictures: None,
                 },
             });
             let _ = encodes.insert(parts.len(), Some(encode));
@@ -1448,7 +1515,7 @@ fn own_clip(
             cache_dir,
             source,
             ((&key, title_rate(project, video)), kbps, clip_coding(asset)),
-            Stretch::Pictures(pictures),
+            Stretch::Pictures(pictures, None, None),
         )?;
         let end = pictures
             .from
@@ -1464,6 +1531,8 @@ fn own_clip(
                     range: (pictures.from, Some(Tick(end))),
                     pictures: pictures.held.then_some(pictures.frames.into()),
                     between: true,
+                    like: None,
+                    like_pictures: None,
                 },
             ),
             &mut *progress,
@@ -1496,7 +1565,7 @@ fn own_clip(
                 cache_dir,
                 source,
                 ((&key, title_rate(project, video)), kbps, clip_coding(asset)),
-                Stretch::Pictures(after),
+                Stretch::Pictures(after, None, None),
             )?;
             let again = shown_again(own, (after.frames, rate), &es.with_extension("again"))?;
             again.map_or_else(|| made(after), |again| Ok(Some(again)))?
@@ -2053,11 +2122,14 @@ pub(crate) fn revert_hd(
 }
 
 /// What of a file is encoded: a clip's trimmed part (M6.810: as so many pictures; M6.1165: without so many of its first
-/// ones), or (M6.788) the pictures of a clip that cannot go on as they are.
+/// ones), or (M6.788) the pictures of a clip that cannot go on as they are (M6.1257: with the bits of MPEG-2's second pass
+/// shared between the picture types as those sizes say, [`HdPart::like`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Stretch {
     Clip(disccraft_project::ClipTrim, Option<u64>, u64),
-    Pictures(disccraft_dvd::Encoded),
+    /// The pictures, the sizes they were made like (M6.1250) and a fingerprint of the pictures they were coded as
+    /// (M6.1260, [`HdPart::like_pictures`]).
+    Pictures(disccraft_dvd::Encoded, Option<[u32; 3]>, Option<u64>),
 }
 
 /// What of [`cached_paths`]' key says that the pictures of `source` on a title of `rate` frames a second were not the right
@@ -2239,12 +2311,25 @@ pub(crate) fn cached_paths(
                 hidden.hash(&mut hasher);
             }
         }
-        Stretch::Pictures(pictures) => {
+        Stretch::Pictures(pictures, like, as_those) => {
             "pictures".hash(&mut hasher);
             pictures.from.0.hash(&mut hasher);
             pictures.frames.hash(&mut hasher);
             if pictures.held {
                 "held".hash(&mut hasher);
+            }
+            // M6.1257: pictures made like other groups (M6.1250) are other pictures (the keys of the others stay as they
+            // were). Without it a chapter's groups were taken from a build where the same pictures at the same rate had
+            // been made like the groups of the clip in another place.
+            if let Some(like) = like {
+                "like".hash(&mut hasher);
+                like.hash(&mut hasher);
+            }
+            // M6.1260: and so are pictures coded as those of the long encode were (2-pass VBR), which another place of the
+            // clip in the long encode makes others.
+            if let Some(as_those) = as_those {
+                "as those".hash(&mut hasher);
+                as_those.hash(&mut hasher);
             }
         }
     }

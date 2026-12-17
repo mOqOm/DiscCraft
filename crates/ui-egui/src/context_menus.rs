@@ -134,7 +134,8 @@ impl DiscCraftApp {
         }
         self.paste_item(ui);
         if ui.menu_item(tl!("Clear")).clicked() {
-            self.remove_object(selection);
+            // M6.1269: and the rows chosen with it in the Project panel.
+            self.remove_chosen(selection);
         }
 
         ui.divider();
@@ -552,10 +553,8 @@ impl DiscCraftApp {
                 }
             }
             if let Some(folder) = target {
-                let _ = self.run_command(
-                    "project.moveToFolder",
-                    serde_json::json!({ "id": item, "folder": folder }),
-                );
+                // M6.1269: with the rows chosen with it.
+                self.move_chosen_to(item, folder);
             }
         });
     }
@@ -630,6 +629,7 @@ impl DiscCraftApp {
         self.project_clipboard = selection;
         // What was copied last is what Paste makes.
         self.button_clipboard.buttons.clear();
+        self.cue_clipboard = None;
         let project = &self.session.project;
         let name = match selection {
             Selection::Timeline(id) => project.timeline(id).map(|item| item.name.clone()),
@@ -905,7 +905,7 @@ pub(crate) fn link_to_item(link: &disccraft_project::Link) -> Option<Selection> 
         Link::Menu { id, .. } => Some(Selection::Menu(*id)),
         Link::Slideshow { id } => Some(Selection::Slideshow(*id)),
         Link::Playlist { id } => Some(Selection::Playlist(*id)),
-        Link::ChapterPlaylist { id } => Some(Selection::ChapterPlaylist(*id)),
+        Link::ChapterPlaylist { id, .. } => Some(Selection::ChapterPlaylist(*id)),
         Link::NotSet | Link::Stop | Link::LastMenu | Link::Resume => None,
     }
 }

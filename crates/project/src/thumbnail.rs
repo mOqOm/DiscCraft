@@ -5,7 +5,6 @@
 use crate::Tick;
 use crate::ids::{AssetId, TimelineId};
 use crate::link::Link;
-use crate::lists::PlaylistItem;
 use crate::menu::{Button, Menu, Rect};
 use crate::model::{AssetKind, Project, Timeline};
 use serde::{Deserialize, Serialize};
@@ -316,21 +315,17 @@ impl Project {
                 });
             }
             Link::Playlist { id } => {
-                let first = match *self.playlists.get(id)?.items.first()? {
-                    PlaylistItem::Timeline(timeline) => Link::Timeline {
-                        id: timeline,
-                        chapter: 0,
-                    },
-                    PlaylistItem::Slideshow(id) => Link::Slideshow { id },
-                    PlaylistItem::ChapterPlaylist(id) => Link::ChapterPlaylist { id },
-                };
+                // (M6.1274: an item that plays from a chapter or an entry shows it.)
+                let first = self.playlists.get(id)?.items.first()?.link();
                 return self.thumbnail_source(&first, frames);
             }
-            Link::ChapterPlaylist { id } => {
+            Link::ChapterPlaylist { id, entry } => {
                 let list = self.chapter_playlists.get(id)?;
+                // M6.1266: a link to an entry shows the entry's chapter.
+                let entry = usize::try_from(entry.unwrap_or(0)).ok()?;
                 let first = Link::Timeline {
                     id: list.timeline,
-                    chapter: *list.chapters.first()?,
+                    chapter: *list.chapters.get(entry)?,
                 };
                 return self.thumbnail_source(&first, frames);
             }
@@ -358,6 +353,25 @@ impl Project {
             poster,
             still: false,
         })
+    }
+
+    /// M6.1282: the shape of the DVD title whose whole frame a video thumbnail of `source` shows, `true` for 16:9 (the
+    /// timeline's, the disc's for a slideshow's): Encore CS6 stretches the title's 720-wide frame over the thumbnail's
+    /// area, the black bars beside the picture too. `None` on a Blu-ray, whose thumbnails show the picture alone. The
+    /// disc and the menu editor (M6.1287) show it so.
+    #[must_use]
+    pub fn thumbnail_title_wide(&self, source: &ThumbnailSource) -> Option<bool> {
+        if self.settings.kind != crate::model::DiscKind::Dvd {
+            return None;
+        }
+        Some(
+            source
+                .on_timeline
+                .and_then(|(timeline, _)| self.timelines.get(&timeline))
+                .map_or(self.settings.widescreen, |timeline| {
+                    timeline.wide(&self.settings)
+                }),
+        )
     }
 
     /// The video thumbnails of `menu` that have a picture: each button with a thumbnail area and a link to a video
@@ -524,9 +538,17 @@ mod tests {
         assert_eq!(shown(&project, &Link::Playlist { id: list }), still);
         let chapters = project.add_chapter_playlist(timeline, None)?;
         let _ = project.add_chapter_playlist_entry(chapters, 1, None)?;
-        let first =
-            shown(&project, &Link::ChapterPlaylist { id: chapters }).map(|source| source.start);
+        let _ = project.add_chapter_playlist_entry(chapters, 0, None)?;
+        let first = shown(&project, &Link::chapter_playlist(chapters)).map(|source| source.start);
         assert_eq!(first, Some(Tick(1200)));
+        // M6.1266: an entry shows its chapter.
+        let entry = |entry| Link::ChapterPlaylist {
+            id: chapters,
+            entry: Some(entry),
+        };
+        let second = shown(&project, &entry(1)).map(|source| source.start);
+        assert_eq!(second, Some(Tick::ZERO));
+        assert_eq!(shown(&project, &entry(2)), None);
         assert_eq!(
             shown(
                 &project,

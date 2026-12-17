@@ -336,8 +336,8 @@ mod tests {
     }
 
     /// craft-i18n has the dock's panel commands and menu words by their ids (its PR #546, sent from DiscCraft): the UI
-    /// runtime's host, which has these catalogs, reads them in Japanese as soon as craft-libs asks by the id
-    /// (craft-libs issue #4004; M9.168).
+    /// runtime's host, which has these catalogs, reads them in Japanese, as craft-libs asks by the id since its PR #4009
+    /// (issue #4004; M9.168, M9.174).
     #[test]
     fn the_docks_commands_have_japanese_names_by_id() {
         const LABEL: &str = "A label no catalog knows";

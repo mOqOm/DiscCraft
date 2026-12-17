@@ -29,6 +29,8 @@ mod demux_mp4;
 mod dts_track;
 pub use dts_track::{DtsTrack, disc_dts, of_track as dts_of_track};
 mod film_pace;
+mod for_image;
+pub use for_image::VobsForImage;
 mod h264_cut;
 mod h264_open;
 mod join_pictures;
@@ -42,6 +44,8 @@ mod picture_track;
 pub use picture_track::{PictureTrack, SubtitlePicture, is_picture_track};
 pub use vobsub::vobsub_streams;
 mod prepare;
+mod project_look;
+pub use project_look::{ProjectLook, clip_walks};
 mod preview;
 mod sup;
 mod vobsub;
@@ -58,11 +62,12 @@ pub use h264_cut::{CutPoints, Encoded, TrimmedClip, TrimmedPassthrough, bd_cut_p
 pub use h264_open::{fits_a_buffer, fits_the_buffer};
 pub use prepare::{
     BdLongGop, ClipOverRoom, DvdMisfit, Estimate, HdBudget, LAYER0_MAX_SECTORS, LayerEstimate,
-    LongGop, OverRoom, PaceMisfit, PlayedIn, TimelineRate, TranscodeStatus, asset_goes_as_is,
-    bd_long_gops, clips_over_room, container_gop_starts, dvd_mismatch, encode_hd_slideshow,
-    estimate, frames_anew, hd_budget, hd_default_kbps, hd_menu_kbps, is_put_on_time, long_gop_cuts,
-    long_gops, mux_bytes, pace_misfits, plays_other_kinds, rooms_too_small, timeline_rates,
-    title_room_kbps, transcode_status, transcoded_video, video_fits_as_is, video_fits_bluray_as,
+    LongGop, OverRoom, PaceMisfit, PlayedIn, TimelineRate, TooMuchSound, TranscodeStatus,
+    asset_goes_as_is, bd_long_gops, clips_over_room, container_gop_starts, dvd_mismatch,
+    encode_hd_slideshow, estimate, frames_anew, hd_budget, hd_default_kbps, hd_menu_kbps,
+    hd_slideshow_rendered, is_put_on_time, is_too_much_sound, long_gop_cuts, long_gops, mux_bytes,
+    pace_misfits, plays_other_kinds, rooms_too_small, timeline_rates, title_room_kbps,
+    too_much_sound, transcode_status, transcoded_video, video_fits_as_is, video_fits_bluray_as,
     video_fits_disc,
 };
 pub use sup::PgSegment;
@@ -313,11 +318,16 @@ pub fn transcode_now(
 }
 
 pub use disccraft_transcode::slideshow::Motion as SlideMotion;
+/// M6.1283: the parts of the slideshow transitions, which the preview draws as the build does.
+pub use disccraft_transcode::transitions as slide_transitions;
 pub use menus::{
     loop_seconds, render_hd_motion_menus, render_motion_menus, rendered_hd_motion_menu,
     rendered_motion_menu,
 };
 pub use prepare::slide_motion;
+pub use prepare::transition_kind as slide_transition;
+/// M6.1286: the renderer's options of a transition, which the preview draws with as the build does.
+pub use prepare::transition_options as slide_transition_options;
 pub use prepare::{revert_transcodes, undecodable_videos, with_clip_sounds};
 
 /// File ▸ Render ▸ Slideshow: transcodes the slideshows (`only`: one of them) into `cache_dir`, at the rate the
@@ -334,6 +344,29 @@ pub fn render_slideshows(
 ) -> Result<usize, DvdError> {
     let budget = prepare::budget(project)?;
     prepare::prepare_slideshows(project, cache_dir, &budget, progress, only)
+}
+
+/// M6.1290: whether each slideshow of `project` is rendered into `cache_dir` for the project as it is now (File ▸ Render ▸
+/// Slideshow, or a build that made it): the files a build would take as they are, by the keys it looks them up by, at the
+/// rates the whole project gives the shows. For a DVD, or a Blu-ray with SD MPEG-2 video (an HD Blu-ray's:
+/// `disccraft_bd::rendered_slideshows`). None is when those rates cannot be worked out. Reads every slide's file and probes
+/// the project's media: ask it off the window's thread.
+#[must_use]
+pub fn rendered_slideshows(
+    project: &Project,
+    cache_dir: &Path,
+) -> std::collections::BTreeMap<u64, bool> {
+    let budget = prepare::budget(project).ok();
+    project
+        .slideshows
+        .iter()
+        .map(|(id, slideshow)| {
+            let rendered = budget.as_ref().is_some_and(|budget| {
+                prepare::slideshow_rendered(project, slideshow, cache_dir, budget)
+            });
+            (*id, rendered)
+        })
+        .collect()
 }
 
 /// Whether `timeline` plays `asset` (a video clip or an audio track).
@@ -353,6 +386,36 @@ pub fn build_video_ts_with(
     cache_dir: &Path,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<DvdBuildReport, DvdError> {
+    build(project, out_dir, cache_dir, progress, None)
+}
+
+/// [`build_video_ts_with`] for a disc image (M6.1214): the folder is whole but for the titles' VOBs (`VTS_xx_1.VOB` on),
+/// which are planned and given back, to be written where the image has them. The report is the folder's.
+///
+/// # Errors
+///
+/// As [`build_video_ts_with`].
+pub fn build_video_ts_for_image(
+    project: &Project,
+    out_dir: &Path,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(DvdBuildReport, Vec<VobsForImage>), DvdError> {
+    let mut later = Vec::new();
+    let report = build(project, out_dir, cache_dir, progress, Some(&mut later))?;
+    Ok((report, later))
+}
+
+/// [`build_video_ts_with`], or (with `later`, where the titles' VOBs go) [`build_video_ts_for_image`].
+fn build(
+    project: &Project,
+    out_dir: &Path,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(&str, f32),
+    later: Option<&mut Vec<VobsForImage>>,
+) -> Result<DvdBuildReport, DvdError> {
+    // (M6.1243: what each file's clips make of it is found once, not for each clip.)
+    let _same = ProjectLook::new(project);
     // M6.867: what would stop it once its conversions have run.
     if let Some(problem) = refusal(project) {
         return Err(DvdError::Invalid(problem));
@@ -362,6 +425,7 @@ pub fn build_video_ts_with(
         cache_dir,
         budget: prepare::budget(project)?,
         progress,
+        later,
     };
     // Transcode the titles in parallel first; the titles below then come from the cache.
     prepare::prepare_all(project, prep.cache_dir, &prep.budget, prep.progress)?;
@@ -488,6 +552,28 @@ struct PrepareCtx<'a> {
     cache_dir: &'a Path,
     budget: prepare::Budget,
     progress: &'a mut dyn FnMut(&str, f32),
+    /// M6.1214: where the titles' VOBs go when they are written into a disc image later, not into the folder now.
+    later: Option<&'a mut Vec<VobsForImage>>,
+}
+
+impl PrepareCtx<'_> {
+    /// Title set `vts` of `loaded`, built into `video_ts` ([`vts::build_title_set`]); its VOBs are kept for a disc image
+    /// when they are written there.
+    fn build_title_set(
+        &mut self,
+        loaded: source::LoadedTitle,
+        (video_ts, vts, standard): (&Path, u8, Standard),
+        nav: &TitleNav,
+        more: (&[&ChapterPlaylistNav], Option<&parental::ParentalPlan>),
+    ) -> Result<vts::BuiltVts, DvdError> {
+        let for_image = self.later.is_some();
+        let (built, planned) =
+            vts::build_title_set(&loaded, (video_ts, for_image), vts, standard, nav, more)?;
+        if let (Some(later), Some(planned)) = (self.later.as_deref_mut(), planned) {
+            later.push(VobsForImage::new(vts, planned, loaded));
+        }
+        Ok(built)
+    }
 }
 
 struct BuildAccumulator {
@@ -683,8 +769,10 @@ fn build_timeline_title_at(
         &prepared,
     )?;
     stop_between_titles()?;
-    let built = vts::build_title_set(&loaded, video_ts, vts, standard, title_nav, (extras, plan))?;
-    Ok((built, loaded.layer_break_cell))
+    let layer_break_cell = loaded.layer_break_cell;
+    let built =
+        prep.build_title_set(loaded, (video_ts, vts, standard), title_nav, (extras, plan))?;
+    Ok((built, layer_break_cell))
 }
 
 fn build_slideshow_titles(
@@ -714,7 +802,7 @@ fn build_slideshow_titles(
         let title_nav = slideshow_title_nav(nav, id)?;
         stop_between_titles()?;
         let built =
-            vts::build_title_set(&loaded, video_ts, vts, standard, &title_nav, (&[], None))?;
+            prep.build_title_set(loaded, (video_ts, vts, standard), &title_nav, (&[], None))?;
 
         let _ = record_built(
             acc,

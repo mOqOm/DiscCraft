@@ -293,14 +293,10 @@ mod tests {
                 path: path.display().to_string(),
                 message: error.to_string(),
             })?;
-            let imported =
-                photocraft_io::import("doc.psd", &bytes).map_err(|error| PhotoError::Io {
-                    path: path.display().to_string(),
-                    message: error.to_string(),
-                })?;
-            let canvas = crate::canvas_rect(&imported.document)?;
+            let doc = crate::import_document(path, &bytes)?;
+            let canvas = crate::canvas_rect(&doc)?;
             Ok(super::Loaded {
-                doc: imported.document,
+                doc,
                 canvas,
                 size: None,
             })

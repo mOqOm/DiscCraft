@@ -31,6 +31,7 @@ impl DiscCraftApp {
         self.user_ops_dialog = Some(UserOpsDialog {
             target: UserOpsTarget::Menu(menu.id),
             prohibited: menu.prohibited_ops.clone(),
+            combined: None,
         });
     }
 

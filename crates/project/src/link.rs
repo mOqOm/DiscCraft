@@ -1,4 +1,5 @@
 use crate::ids::{MenuId, TimelineId};
+use crate::model::SubtitleDefault;
 use serde::{Deserialize, Serialize};
 
 /// A navigation target used by first play, end actions, buttons, and links.
@@ -34,10 +35,14 @@ pub enum Link {
         /// Playlist id.
         id: u64,
     },
-    /// A chapter playlist.
+    /// A chapter playlist, from its start or from one of its entries (M6.1266: Encore links to an entry, which plays from
+    /// there to the end of the list; docs/encore-behavior.md 9.50).
     ChapterPlaylist {
         /// Chapter playlist id.
         id: u64,
+        /// The entry it plays from (zero-based, an index into the list's entries, so it tells repeated chapters apart);
+        /// `None` is the whole list. It follows its entry when the list changes.
+        entry: Option<u32>,
     },
     /// A slideshow.
     Slideshow {
@@ -65,6 +70,51 @@ impl Link {
                 | Self::ChapterPlaylist { .. }
         )
     }
+
+    /// Whether the disc's Title button can go there, as in Encore (M6.1265, docs/encore-behavior.md 9.49): a menu or
+    /// one of its buttons, a timeline from its start, a slideshow, a playlist, a whole chapter playlist, Stop, or
+    /// nothing. Encore refuses a later chapter of a timeline, an entry of a chapter playlist (M6.1266, 9.50), Return to
+    /// Last Menu and Resume.
+    #[must_use]
+    pub fn suits_title_button(&self) -> bool {
+        !matches!(
+            self,
+            Self::LastMenu
+                | Self::Resume
+                | Self::Timeline { chapter: 1.., .. }
+                | Self::ChapterPlaylist { entry: Some(_), .. }
+        )
+    }
+
+    /// A link to chapter playlist `id` as a whole (M6.1266).
+    #[must_use]
+    pub fn chapter_playlist(id: u64) -> Self {
+        Self::ChapterPlaylist { id, entry: None }
+    }
+}
+
+/// The audio track and the subtitle a link selects before it jumps (Encore's Specify Link "Audio" / "Subtitle"): an end
+/// action's and an override's (M6.1256), a button's override's, the disc's override's, the Title button's, a Menu
+/// Remote's and a playlist's items' (M6.1262). A button's own link's are its own fields (`Button::audio` / `subtitle`,
+/// M6.118), the disc's first play's are the disc's Set Audio / Set Subtitle. Plain numbers, as in Encore's lists: they are not tied to the
+/// tracks of the target, and removing a track changes none of them (docs/encore-behavior.md 9.41).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkStreams {
+    /// The audio track (1 to 8); `None` leaves the player's choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<u8>,
+    /// The subtitle: no change, off, or track 1 to 32.
+    #[serde(default, skip_serializing_if = "SubtitleDefault::is_no_change")]
+    pub subtitle: SubtitleDefault,
+}
+
+impl LinkStreams {
+    /// Whether it selects nothing (what a project file leaves out).
+    #[must_use]
+    pub fn is_no_change(&self) -> bool {
+        self.audio.is_none() && self.subtitle.is_no_change()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -89,6 +139,8 @@ struct LinkObj {
     playlist: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chapter_playlist: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entry: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slideshow: Option<u64>,
 }
@@ -120,6 +172,9 @@ impl TryFrom<LinkRepr> for Link {
                 if obj.button.is_some() && obj.menu.is_none() {
                     return Err("button requires menu".to_string());
                 }
+                if obj.entry.is_some() && obj.chapter_playlist.is_none() {
+                    return Err("entry requires chapterPlaylist".to_string());
+                }
 
                 if let Some(id) = obj.timeline {
                     return Ok(Link::Timeline {
@@ -137,7 +192,10 @@ impl TryFrom<LinkRepr> for Link {
                     return Ok(Link::Playlist { id });
                 }
                 if let Some(id) = obj.chapter_playlist {
-                    return Ok(Link::ChapterPlaylist { id });
+                    return Ok(Link::ChapterPlaylist {
+                        id,
+                        entry: obj.entry,
+                    });
                 }
                 if let Some(id) = obj.slideshow {
                     return Ok(Link::Slideshow { id });
@@ -170,8 +228,9 @@ impl From<Link> for LinkRepr {
                 playlist: Some(id),
                 ..Default::default()
             }),
-            Link::ChapterPlaylist { id } => LinkRepr::Obj(LinkObj {
+            Link::ChapterPlaylist { id, entry } => LinkRepr::Obj(LinkObj {
                 chapter_playlist: Some(id),
+                entry,
                 ..Default::default()
             }),
             Link::Slideshow { id } => LinkRepr::Obj(LinkObj {
@@ -198,7 +257,11 @@ mod tests {
             timeline,
             Link::Slideshow { id: 2 },
             Link::Playlist { id: 3 },
-            Link::ChapterPlaylist { id: 4 },
+            Link::chapter_playlist(4),
+            Link::ChapterPlaylist {
+                id: 4,
+                entry: Some(2),
+            },
         ];
         assert!(titles.iter().all(Link::plays_title));
         let menu = Link::Menu {
@@ -209,9 +272,45 @@ mod tests {
         assert!(!others.iter().any(Link::plays_title));
     }
 
+    /// M6.1265: the Title button takes what Encore's does: a menu or its button, a whole timeline, the other titles,
+    /// Stop or nothing; never a later chapter, Return to Last Menu nor Resume.
+    #[test]
+    fn the_title_button_takes_what_encores_does() {
+        let taken = [
+            Link::NotSet,
+            Link::Stop,
+            Link::Menu {
+                id: MenuId(5),
+                button: Some(2),
+            },
+            Link::Timeline {
+                id: TimelineId(1),
+                chapter: 0,
+            },
+            Link::Slideshow { id: 2 },
+            Link::Playlist { id: 3 },
+            Link::chapter_playlist(4),
+        ];
+        assert!(taken.iter().all(Link::suits_title_button));
+        // M6.1266: nor an entry of a chapter playlist, not even its first.
+        let refused = [
+            Link::LastMenu,
+            Link::Resume,
+            Link::Timeline {
+                id: TimelineId(1),
+                chapter: 1,
+            },
+            Link::ChapterPlaylist {
+                id: 4,
+                entry: Some(0),
+            },
+        ];
+        assert!(!refused.iter().any(Link::suits_title_button));
+    }
+
     #[test]
     fn json_round_trip() {
-        let cases: [(&str, Link); 10] = [
+        let cases: [(&str, Link); 12] = [
             ("\"notSet\"", Link::NotSet),
             ("\"stop\"", Link::Stop),
             ("\"lastMenu\"", Link::LastMenu),
@@ -238,7 +337,21 @@ mod tests {
                 },
             ),
             ("{\"playlist\":5}", Link::Playlist { id: 5 }),
-            ("{\"chapterPlaylist\":6}", Link::ChapterPlaylist { id: 6 }),
+            ("{\"chapterPlaylist\":6}", Link::chapter_playlist(6)),
+            (
+                "{\"chapterPlaylist\":6,\"entry\":0}",
+                Link::ChapterPlaylist {
+                    id: 6,
+                    entry: Some(0),
+                },
+            ),
+            (
+                "{\"chapterPlaylist\":6,\"entry\":3}",
+                Link::ChapterPlaylist {
+                    id: 6,
+                    entry: Some(3),
+                },
+            ),
             ("{\"slideshow\":7}", Link::Slideshow { id: 7 }),
         ];
 
@@ -254,5 +367,8 @@ mod tests {
     fn invalid_objects_and_names() {
         assert!(from_str::<Link>(r#"{"timeline":2,"menu":3}"#).is_err());
         assert!(from_str::<Link>("\"bogus\"").is_err());
+        // M6.1266: an entry belongs to a chapter playlist.
+        assert!(from_str::<Link>(r#"{"timeline":2,"entry":1}"#).is_err());
+        assert!(from_str::<Link>(r#"{"entry":1}"#).is_err());
     }
 }

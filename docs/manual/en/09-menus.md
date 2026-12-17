@@ -35,7 +35,9 @@ PSD layer name conventions: Groups starting with `(+)` are buttons (including `(
 > - `(%)` is a Video Thumbnail button, `(^)` is Auto Activate
 > - When the Color Set is **Automatic**, colors are taken from layers: The color of the first button layer (the last
 >   opaque pixel of each layer) becomes Highlight Group 1; the next button with a different color becomes Group 2;
->   buttons with the same color join that group; others use Group 1
+>   buttons with the same color join that group; others use Group 1. A PSD with pages (`(#)` groups) has one Color Set
+>   for the whole menu: its buttons are counted page by page, the first page first, so Group 2 can be a later page's
+>   color (as in Encore). A PSD imported as a page of a menu goes on from that menu's colors
 > - Colors without layers are 47% of a light color
 > - The button area includes all layers in the Layer Set (including hidden ones), but only the button's own highlight
 >   layer appears when selected
@@ -43,6 +45,27 @@ PSD layer name conventions: Groups starting with `(+)` are buttons (including `(
 >   DiscCraft with no subpicture or text highlight display a frame instead)
 > - Moving, resizing, flipping or rotating a button moves its Layer Set's picture with it (as in Encore). Layers above
 >   the button sets in the PSD (such as a shade over the whole menu) stay on top of the buttons
+> - A PSD keeps the shape of its pixel aspect ratio (Photoshop's **Image ▸ Pixel Aspect Ratio**) and is fitted into a
+>   DVD menu's frame (as in Encore): one of square pixels of 640×480 lies in the middle 704 with 8 pixels of black at
+>   each side (702 wide on PAL), one of square pixels of 720×480 is 436 lines high with black above and below. A PSD
+>   that does not state its pixel aspect ratio has square pixels, of the frame's size too, as in Encore (a 720×480 one
+>   is 436 lines high). A 720×480 one of D1/DV NTSC (0.9091) pixels (720×576 of 1.0940 on PAL) fills the frame; the
+>   PSDs DiscCraft writes for a menu state the frame's pixels so (and PhotoCraft keeps them), and a menu whose PSD
+>   filled the frame in an earlier version keeps it there. Its buttons,
+>   highlights and video thumbnails lie over the PSD's picture. On an HD Blu-ray menu, too, the PSD is fitted into the
+>   1920×1080 frame at its own shape (a 4:3 PSD 1440×1080 from x 240, as in Encore). A menu made from a PSD before this
+>   version keeps its PSD stretched over the frame (also when it is taken in again with **Edit Menu in PhotoCraft**;
+>   import it again or replace it with **Menu ▸ Replace Menu…** to fit it)
+> - An imported menu is 4:3 or 16:9 by the PSD's size and pixel aspect ratio, as in Encore, not by the disc's aspect
+>   ratio: a PSD of square pixels with 480 lines is 4:3 up to 744 wide and 16:9 from 748. A small 16:9 picture (such
+>   as 640×360) makes a 4:3 menu, a large 4:3 one (such as 960×720 or 1440×1080) a 16:9 menu, in a PAL project too. A
+>   PSD of the frame's size that does not state its pixel aspect ratio is 4:3, as one of square pixels. Changing the menu's **Aspect
+>   Ratio** in its properties fits the PSD anew at the new shape, as Encore does, and its buttons, text and images move
+>   with it. PSDs that state pixels that are not square (such as a 720×480 one of 0.9091), PSDs of the frame's own
+>   pixels, and PSDs of square pixels Encore keeps where they lie stay where they are (and show at a changed shape):
+>   Encore fits anew those 650 to 1199 pixels wide and under 656 lines high (such as 720×480, 854×480, 800×600 and
+>   1024×576), but for most of those 685 to 790 wide and 515 lines or more (such as 720×540 and 768×576), and keeps
+>   the others (such as 640×480, 960×720, 1280×720 and 1920×1080)
 
 Top-level groups whose names start with `(#)` become menu pages. Each such group creates a page (those lower down come
 first; the name after `(#)` is irrelevant), and the buttons within that group are the buttons for that page.
@@ -87,9 +110,22 @@ the arrows below the viewer.
 > - For menus created from PSDs, PSD layers are listed as-is (names, nested groups, visibility eyes for hidden layers,
 >   `(+)` marks for button sets). Initially, only the `(#)` group of the currently displayed page is expanded. Expanded
 >   or collapsed groups remain so when switching pages
-> - Clicking a button set or a layer within it selects that button; you can hide the button using the eye icon on the
->   set. Text, images, and buttons added in DiscCraft appear above PSD layers
+> - Clicking a button set or a layer within it selects that button. A set's eye is darker than the others and changes
+>   nothing (the button is not hidden), as in Encore; a button hidden by its set's eye in an earlier version stays
+>   hidden, and clicking that eye shows it again. Text, images, and buttons added in DiscCraft appear above PSD layers,
+>   and their eyes hide them
+> - The eye of any other PSD layer (a picture, a group or a layer in one, a layer in a button set, the background) shows
+>   or hides it on this menu only, as in Encore: the Menu Viewer, the built disc and the menu written out as a PSD
+>   follow it, **Undo** takes it back, and a duplicated menu keeps its own. The PSD file stays as it is; a PSD edited
+>   outside and taken in again (**Edit Menu in PhotoCraft**) brings its own eyes. The eye of a `(=1)`–`(=3)` layer in a
+>   button set (its highlight) does not change, as in Encore
 > - In the Links list, select a page via Menu Name ▸ **Page n**
+> - The **Color Set** (**Automatic**, **Menu Default** or **Custom**, with its colors from **Menu ▸ Edit Menu Color Set…** and the
+>   highlight colors of the menu sheet) and **Automatically Route Buttons** belong to the whole menu, as in Encore: set
+>   on any page, they go to every page, and Properties shows the same on each page. A project saved by an earlier
+>   version whose pages differ in them opens with the first page's Color Set on every page, and with **Automatically
+>   Route Buttons** off when a page had it off (the pages that had it on keep their arrows following the layout, so
+>   every arrow goes where it went)
 > - In Blu-ray, pages are combined into one menu, so switching pages only changes the buttons and page image; background
 >   video and menu audio continue without stopping. This requires pages to have the same background, audio, length, and
 >   loop settings as the first page (as created by **Add New Page**), no **End Action** of their own that differs from
@@ -124,7 +160,15 @@ the arrows below the viewer.
   check warns (Encore converts buttons exceeding 18 to objects)
 - Buttons can overlap during editing, but **highlights must not overlap when building the disc** (overlaps show red
   frames, and the project check reports "Buttons overlap.")
-- Use **Object ▸ Convert to Object** to revert a button to text
+- Use **Object ▸ Convert to Object** to revert a button to text. On a menu made from a PSD, the button's set (its text
+  and pictures) stays on the menu as a picture. As in Encore, the set becomes a plain group without its `(+)` (so in the
+  Layers panel too), and its `(=1)`–`(=3)` layers (the highlight) are shown as part of the picture. A button you moved,
+  resized, flipped or rotated keeps that place, size and orientation as an object, on the menu, on the disc and in the
+  PSD written out. The menu written out as a PSD keeps it a group, so taking the PSD in again does not make it a
+  button. **Undo** makes it a button again
+- On a menu made from a PSD, deleting a button with **Clear** (Delete) takes its set off the menu and the Layers panel
+  too, and the menu written out as a PSD leaves the set out (as in Encore). **Undo** brings it back. To split a menu with many buttons in
+  two, duplicate the menu and delete the buttons each copy does not need
 - Use **Object ▸ Convert to Replacement Layer** (Ctrl+J) to turn selected images or shapes into replacement layers
   (marked with **(!)** in the Layers panel). Dragging a still image from the Project panel onto it replaces the layer
   content (centered and sized to fit while maintaining shape; layer opacity, shadow, and rotation remain unchanged).
@@ -245,7 +289,7 @@ Button properties:
 | Item | Description |
 |---|---|
 | Link | Destination when pressed |
-| Override | Destination after the linked item ends |
+| Override | Destination after the linked item ends; it can switch the audio and subtitle too ([6.5](06-timelines.md#65-end-action-override-remote-menu)) |
 | Type | Normal / Chapter / Next / Previous |
 | Auto Activate | Button with cursor is activated without pressing Enter |
 | Audio / Subtitle | Sound/Subtitle switched to for that button |
@@ -329,7 +373,9 @@ Set Normal / Selected / Activated colors (highlight frames, text, subpictures) v
 > **Details**
 >
 > - Use **Highlight Groups** to light multiple buttons together
-> - Enter a **Name** and click **New** to save the set to the project; selectable from **Color Set** list in any menu
+> - **Menu Default** is one set for the whole project: changed in one menu, it changes in every menu set to it
+> - Enter a **Name** and click **New** to save the set to the project; selectable from the dialog's **Color Set** list in
+>   any menu, which then keeps a copy of its own (**Custom**: changing the named set later leaves the menu as it is)
 > - **Delete** removes selected set (imported menu colors remain)
 > - **Export…** saves set to file (`.dcmenucolors`); **Import…** loads sets from file into dialog (for other
 >   menus/projects)
@@ -345,17 +391,21 @@ Set Normal / Selected / Activated colors (highlight frames, text, subpictures) v
 
 Set in the menu sheet of Properties (**Basic / Motion / Pop-up**).
 
-- Background is color / image / video asset (not timeline). An image of another shape than the screen is stretched to fill it, so crop a photo to 16:9 or 4:3 first. Video makes it a Motion Menu. The Motion tab's Video and Audio can also be filled by dragging the circle on the left of the field (the pick whip) onto an asset in the Project panel (an asset of the right kind is marked gold; over anything else the line turns red). A button's transition Asset and the Basic tab's Background (a picture or a video) work the same way
+- Background is color / image / video asset (not timeline). On a menu that is no PSD's, an image of another shape than the screen is stretched to fill it, so crop a photo to 16:9 or 4:3 first (a PSD keeps its shape and is fitted into the frame, as in an imported menu). On a menu made from a PSD, an image that is no PSD takes the place of the PSD's bottom layer, as Encore's **Set Background** does: at its own size and shape in the middle of the PSD (one of its lines one of the PSD's), cut to the PSD and white where it does not reach, with the PSD's other layers and buttons over it; a motion menu loses its video so. The **Image:** field then shows that image, and **Undo** brings the PSD's own bottom layer back. Video makes it a Motion Menu. The Motion tab's Video and Audio can also be filled by dragging the circle on the left of the field (the pick whip) onto an asset in the Project panel (an asset of the right kind is marked gold; over anything else the line turns red). A button's transition Asset and the Basic tab's Background (a picture or a video) work the same way
 - Adding video to PSD-created menus replaces the bottom PSD layer (background); other layers (buttons, text,
-  decorations) remain on top. Setting Video to **None** in Motion tab restores PSD background. Editing in PhotoCraft or
-  exporting uses PSD as-is; reloading keeps video
+  decorations) remain on top. Setting Video to **None** in the Motion tab leaves black in the bottom layer's place, as
+  in Encore, with the other layers over it (a video added again takes that place again). A menu set back to **None**
+  in an earlier version keeps its PSD background. Editing in PhotoCraft or exporting uses PSD as-is; reloading keeps
+  video
 - On a menu with pages, the background, audio, duration, loops, loop point, motion buttons, aspect ratio, rich color
   highlights and user operations set on one page also go to the pages that had the same setting as that page (in Encore
-  all pages are one menu). **End Action** and **Override** are set for each page
+  all pages are one menu). **End Action** and **Override** are set for each page. The **Color Set** and **Automatically
+  Route Buttons** always go to every page ([Menu Pages](#menu-pages))
 - **Loop** (how many seconds of the video the menu uses, 1 to 30; at first as long as the video), **Loop #** (how many times it plays), **Loop Point**,
   and for a menu without a video the **Duration** (up to 254 seconds)
 - **End Action** (destination on timeout; also via Menu ▸ Set End Action…, or the right-click menu outside the menu's
-  buttons) and **Override**
+  buttons) and **Override**. Both can switch the audio and subtitle as they jump, chosen in **Specify Link…**
+  ([6.5](06-timelines.md#65-end-action-override-remote-menu))
 - Set as Pop-up Menu in **Pop-up** sheet (applies to all pages of that menu), define background timeline / background
   frame (Blu-ray; [16.1](16-bluray.md#161-pop-up-menus))
 
@@ -402,3 +452,5 @@ the menu background (Motion Menu). Full details on loops, audio, and hidden laye
 
 Set operations allowed/disallowed via remote during playback in **Menu ▸ Set Menu User Operations…**, **Timeline ▸ Set
 Timeline User Operations…** (the timeline open in the viewer) and **File ▸ Set Disc User Operations…** (DVD has 25 types of User Operations; Blu-ray uses UO Mask).
+As in Encore, the properties of a pop-up menu have no **User Operations:** row; operations set before stay and are
+built (on a DVD a pop-up menu is an ordinary menu).

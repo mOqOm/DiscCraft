@@ -331,6 +331,11 @@ const VERTICAL_ASIDE: i64 = 400;
 /// two wide buttons, the nearer one 229 px to the side at 77.9° was not taken straight, and the strip looked round to
 /// the clockwise one).
 const VERTICAL_ASIDE_ANGLE: f64 = 76.0;
+/// M10.72: up / down go straight to no button more than this far to the side (px), however near the direction (Encore
+/// CS6, docs/encore-behavior.md 9.47: down from a picture, not to a button 770 px to the side 62° off, but round to
+/// one 455 px to the side 72° off; up from a picture, not to one 914 px to the side 66° off; the reporter's menu went up
+/// to one 723 px to the side; 725 to 769 fit every measured set).
+const VERTICAL_FAR: i64 = 745;
 /// With nothing in a direction, [`Router::around`] looks round to a button behind that does not reach past the
 /// button (a tile above a bar, looked at from the bar going down) while the button's centre is no more than this
 /// many degrees off the direction, clockwise of it (M10.58, Encore CS6, 2026-11-22, docs/encore-behavior.md 9.16 and
@@ -341,9 +346,10 @@ const BEHIND_ANGLE_ANTICLOCKWISE: f64 = 121.0;
 /// How far behind the centre of the button routed (along the direction) the centre of a button looked round to
 /// may be, clockwise of the direction (M10.58: a thin bar went down to a tile 172 px above its centre and to none
 /// 192 px above; a tall picture button does not reach the row under it; M10.69, docs/encore-behavior.md 9.39: down
-/// from the bottom button of the scatter pages, to none 176 px above). Also for a button that reaches past it
-/// ([`REACH_CLOCKWISE`], M10.62).
-const BEHIND_DEPTH_CLOCKWISE: f64 = 174.0;
+/// from the bottom button of the scatter pages, to none 176 px above; M10.72, docs/encore-behavior.md 9.47: down from
+/// the lower of two buttons of a list to a button 175 px above, 468 px to the side). Also for a button that reaches
+/// past it ([`REACH_CLOCKWISE`], M10.62).
+const BEHIND_DEPTH_CLOCKWISE: f64 = 175.0;
 /// [`BEHIND_DEPTH_CLOCKWISE`] the other way round (M10.58: a tile 106 px above the bar's centre was reached, tiles
 /// 156 px above at 104° and 113° were not; M10.62, docs/encore-behavior.md 9.16: left from a tall tile to the bar
 /// under it whose centre was 129 px behind, not 139 px).
@@ -361,11 +367,36 @@ const ANGLE_TIE: f64 = 2.9;
 /// How much further than to the side the centre of a button behind (one that reaches past the button routed in the
 /// direction, as a bar under a tile) may be for [`Router::around`] to look round to it clockwise of the direction
 /// (M10.51, Encore CS6, 2026-11-22: a bar 106 to 356 px below a tile, whose angle limit fell from about 132° to
-/// 115° as it got further away; 564 of 564 routes of the bar measurement).
+/// 115° as it got further away; 564 of 564 routes of the bar measurement). M10.72: the same for any button behind
+/// (Encore CS6, docs/encore-behavior.md 9.47: down from the lower of two buttons, to a button above to the left 37.7 px
+/// further than to the side, not to one 39.3 px further, though both are within [`BEHIND_ANGLE_CLOCKWISE`]; 37.7 to
+/// 39.3 fit every measured set).
 const REACH_CLOCKWISE: f64 = 38.5;
 /// [`REACH_CLOCKWISE`] the other way round (three of the four distances measured; at the fourth, the tallest tile,
 /// [`BEHIND_DEPTH_ANTICLOCKWISE`] is what stops it, M10.62).
 const REACH_ANTICLOCKWISE: f64 = 30.0;
+/// A button's score ahead is its distance over the cosine of its angle off the direction to this power
+/// ([`Router::ahead`], and looking round ahead in [`Router::around`]): Encore CS6 favours buttons straight ahead a
+/// little more than distance over cosine (1.5 until M10.70; M10.70, Encore CS6, docs/encore-behavior.md 9.42: 1.43
+/// to 1.487 fit every measured set: right round a ring of buttons to the next one, 66° off, rather than to the one
+/// after it, 49.5° off and twice as far, only below 1.489; right from a tile to the tile it touches straight beside
+/// it rather than to the bar under both 41° off only above 1.425).
+const SCORE_POWER: f64 = 1.46;
+/// A button on the clockwise side nearer the direction than the best one ahead is taken for [`ANGLE_TIE`] only when
+/// the best one is at least this many degrees off (M10.70, Encore CS6, docs/encore-behavior.md 9.42: right from a
+/// picture to the button 8.6° up rather than to the one 7.2° down scoring 1.03 times it, and left to the one 15.8°
+/// down rather than to the one 6.4° up 1.04 times it; but right to the one 6.4° down rather than to the one 25.9° up,
+/// and to the one 5.7° down rather than to the one 27.9° up).
+const CLOCKWISE_NEARER: f64 = 20.0;
+/// When the best button ahead is on the anticlockwise side at least this many degrees off the direction and none on
+/// the clockwise side ties with it ([`ANGLE_TIE`]), the best one no more than half as far off scoring within
+/// [`STRAIGHT_TIE`] of it is taken instead (M10.70, Encore CS6, docs/encore-behavior.md 9.42: up from a list item to
+/// the item straight above 250 px away, not to the narrower one 190 px away 32.8° off; but to the one 26.1° off
+/// rather than to the one straight above scoring 1.09 times it).
+const STRAIGHT_OVER: f64 = 30.0;
+/// See [`STRAIGHT_OVER`] (M10.70: with [`SCORE_POWER`] 1.46, Encore took the straighter one at up to 1.101 times the
+/// best's score, and left one 1.133 times it; 1.11 to 1.13 fit).
+const STRAIGHT_TIE: f64 = 1.11;
 /// How much worse than the best a clockwise button's score may be for [`ANGLE_TIE`] (M10.51: Encore took one 1.14
 /// times the best, and left one 1.17 times it 0.4° round, the reporter's chapter page going down to Chapter 1).
 const SCORE_TIE: f64 = 1.16;
@@ -375,17 +406,16 @@ const SCORE_TIE: f64 = 1.16;
 /// 2026-11-22, docs/encore-behavior.md 9.21: down from a tile went to a strip ahead 1.23 times as far as the tile
 /// beside it; up from a tile beside a bar went to the tile beside it 1.55 times as near as the bar behind it).
 const LEVEL_WEIGHT: f64 = 1.4;
-/// Looking round, a button ahead counts this many times as far as it is (M10.67, Encore CS6, 2026-12-02, the rr5
-/// measurement, docs/encore-behavior.md 9.37: down from the bottom right tile of a 3 x 4 grid went to the navigation
-/// button down to the left 1.56 times as far as the tile beside it, and up from a list item to the title bar 1.75
-/// times as far as a tile level with it; M10.69, 9.39: down from a tile to a button 75° off ahead 1.95 times as far as
-/// the tile level with it; not 0.66, where buttons of the old sets stop matching).
+/// Looking round, a button ahead wholly to the side across the direction counts this many times as far as it is
+/// (M10.67, Encore CS6, 2026-12-02, the rr5 measurement, docs/encore-behavior.md 9.37: down from the bottom right
+/// tile of a 3 x 4 grid went to the navigation button down to the left 1.56 times as far as the tile beside it, and up
+/// from a list item to the title bar 1.75 times as far as a tile level with it; M10.69, 9.39: down from a tile to a
+/// button 75° off ahead 1.95 times as far as the tile level with it; not 0.66, where buttons of the old sets stop
+/// matching). One that overlaps it across the direction (a bar under a row of tiles) counts as far as it is (M10.70,
+/// docs/encore-behavior.md 9.42: down from the right-hand tile of a row went to the tile beside it, not to the bar
+/// under the whole row 1.53 times as far; and to the tile beside it, not to the 23 px strip under both 1.83 times as
+/// far; 0.92 to 1.33 fit, where 0.78 for strips thinner than 40 px stood before).
 const AHEAD_WEIGHT: f64 = 0.7;
-/// [`AHEAD_WEIGHT`] for a button thinner than [`THIN_AHEAD`] along the direction (M10.69, Encore CS6, docs/encore-behavior.md
-/// 9.39: down from a tile went to the tile level with it 252 px away, not to the 23 px strip ahead 461 px away).
-const THIN_AHEAD_WEIGHT: f64 = 0.78;
-/// See [`THIN_AHEAD_WEIGHT`] (between 23 and 64 px).
-const THIN_AHEAD: i64 = 40;
 /// Looking round, a button behind counts this many times as far as it is (M10.67, as [`AHEAD_WEIGHT`]: up from a list
 /// item went to the title bar ahead 1.31 times as far as a tile just behind it, reaching 10 px past it; M10.69,
 /// docs/encore-behavior.md 9.39: 1.5 to 2.6 fit every measured set, the middle taken: up from a list item to the title
@@ -396,6 +426,9 @@ const BEHIND_WEIGHT: f64 = 2.0;
 /// docs/encore-behavior.md 9.37 and 9.38: down from the left one of two navigation buttons at the bottom, level, went
 /// to the right one 1,180 px away, not 1,240, 1,300 or 1,440 px away; down from the right one to the left one at any
 /// distance; to a button 1,100 px to the right and 22 px higher; to one 1,225 px to the right and 256 px lower).
+/// M10.72: how far behind it is counts as far as to the side (docs/encore-behavior.md 9.47: down from a picture, to no
+/// button 1,161 px to the right and 69 px higher; 1,180 to 1,229 px fit every measured set, and anything from 0.72 to
+/// 4.5 times how far behind).
 const ANTICLOCKWISE_REACH: f64 = 1210.0;
 /// A button straight ahead hides only the ones that begin more than this far (px) beyond its far edge
 /// ([`Router::ahead_in`]; M10.67, Encore CS6, 2026-12-02, docs/encore-behavior.md 9.37: in a list whose right edges
@@ -409,11 +442,32 @@ const HIDDEN_BEYOND: i64 = 100;
 const HORIZONTAL_CONE: f64 = 62.0;
 /// See [`HORIZONTAL_CONE`] (between 402 and 562 px).
 const HORIZONTAL_ASIDE: i64 = 480;
+/// M10.71: left / right, a button beyond [`HORIZONTAL_CONE`] in a column with the one routed (each one's centre within
+/// the other's width: the next one of a list under or over it) costs this many times its distance to the power
+/// [`STACKED_DISTANCE_POWER`] over the cosine of its angle off the direction to the power [`STACKED_POWER`], and goes
+/// before the best other button ahead when that costs less than the other's score (Encore CS6, 2026-12-16,
+/// docs/encore-behavior.md 9.44: in a two-column list, left from the right-hand column to the button just under it,
+/// 91 px away 81° off, rather than to one of the other column 937 px away 16° off, but to one 545 px away 28° off or
+/// 379 px away 15° off; to the one under it 93 px away 75° off rather than to one 309 px away 45° off, but to one
+/// 483 px away 10° off; round a ring to the next one 181 px away 66° off rather than to one 369 px away 50° off;
+/// 9.17 to 9.49 fit every measured set). M10.72: up / down the same for a button beyond [`VERTICAL_CONE_COS`] no more
+/// than [`VERTICAL_ASIDE`] to the side in a row with the one routed (each one's centre within the other's height;
+/// docs/encore-behavior.md 9.47: down from a tall button to the tall one beside it 14 px lower, 91 px away 81° off,
+/// rather than to a button 702 px below, but to one 453 px below: 6.3 to 9.7; 9.17 to 9.45 fit every measured set).
+const STACKED_WEIGHT: f64 = 9.3;
+/// See [`STACKED_WEIGHT`] (with [`STACKED_POWER`], 0.68 to 0.70 fit best: Encore weighs such a button's distance less
+/// than its score would; left from a button of a list to the one just under it 91 px away rather than to the one over
+/// it 234 px away 64° off).
+const STACKED_DISTANCE_POWER: f64 = 0.7;
+/// See [`STACKED_WEIGHT`] (0.57 to 0.6 fit best).
+const STACKED_POWER: f64 = 0.6;
 /// M10.66: looking round to a button more than this far aside (px), no deeper behind than
 /// [`BEHIND_DEPTH_ANTICLOCKWISE`] on either side (Encore CS6, 2026-12-02, docs/encore-behavior.md 9.36: down from a
 /// button to one 1,012 to 1,149 px aside on its clockwise side, taken 93 and 118 px behind, not 147 or 180; the
-/// clockwise limit holds within 800 px).
-const FAR_ASIDE: f64 = 900.0;
+/// clockwise limit holds within 800 px). 900 until M10.72 (docs/encore-behavior.md 9.47: up from a button to none
+/// 888 px aside 165 px behind, down to none 888 px aside 175 px behind; up to one 791 px aside 139 px behind; 795 to
+/// 885 fit every measured set).
+const FAR_ASIDE: f64 = 840.0;
 
 /// Where a button looked round to ([`Router::around`]) is from the one routed, along the direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -439,14 +493,61 @@ struct Seen {
     squared: i128,
     /// Whether it is wholly aside across the direction (no overlap across it, and not reaching past the button).
     aside: bool,
+    /// Whether it overlaps the button routed across the direction.
+    across: bool,
     /// Its centre's angle off the direction, in degrees (0 straight ahead, 180 straight behind).
     angle: f64,
     /// Whether it partly covers the button routed.
     covers: bool,
-    /// Its thickness along the direction (px).
-    depth: i64,
     /// Its index.
     other: usize,
+}
+
+/// A button ahead, as [`best_ahead`] weighs it.
+#[derive(Clone, Copy)]
+struct Scored {
+    /// Its distance over the cosine of its angle off the direction to the power [`SCORE_POWER`].
+    score: f64,
+    /// Its centre's angle off the direction, in degrees.
+    angle: f64,
+    /// Whether it is clockwise of the direction.
+    clockwise: bool,
+    /// Its index (or place in a group).
+    other: usize,
+}
+
+/// Of `found`, the best-scoring one, the first on a tie; when that one is not on the clockwise side, the best on
+/// that side no more than [`ANGLE_TIE`] further round (and not nearer the direction unless the best one is at least
+/// [`CLOCKWISE_NEARER`] off) and within [`SCORE_TIE`] of its score instead, or else, with that one at least
+/// [`STRAIGHT_OVER`] off, the best one no more than half as far off within [`STRAIGHT_TIE`] of its score (M10.70).
+fn best_ahead(found: &[Scored]) -> Option<usize> {
+    let best = found
+        .iter()
+        .copied()
+        .min_by(|a, b| a.score.total_cmp(&b.score))?;
+    if best.clockwise {
+        return Some(best.other);
+    }
+    let nearest = |within: f64, wanted: &dyn Fn(&Scored) -> bool| {
+        found
+            .iter()
+            .copied()
+            .filter(|seen| wanted(seen) && seen.score <= best.score * within)
+            .min_by(|a, b| a.score.total_cmp(&b.score))
+    };
+    nearest(SCORE_TIE, &|seen| {
+        seen.clockwise
+            && seen.angle <= best.angle + ANGLE_TIE
+            && (seen.angle >= best.angle || best.angle >= CLOCKWISE_NEARER)
+    })
+    .or_else(|| {
+        if best.angle >= STRAIGHT_OVER {
+            nearest(STRAIGHT_TIE, &|seen| seen.angle <= best.angle / 2.0)
+        } else {
+            None
+        }
+    })
+    .map_or(Some(best.other), |seen| Some(seen.other))
 }
 
 /// Keeps of `group` those `wanted`, when there are any.
@@ -758,11 +859,13 @@ impl<'a> Router<'a> {
     }
 
     /// The nearest button ahead of `index` in `direction`: the smallest distance over the cosine of the angle off
-    /// the direction to the power 1.5 (Encore CS6 favours buttons straight ahead a little more than distance over
-    /// cosine), up / down only within [`VERTICAL_CONE_COS`] (or [`VERTICAL_ASIDE`]), not one wholly beyond the first
-    /// button the line straight ahead from the centre meets (M10.55), not a strip another button ahead holds (M10.62);
-    /// the lower number on a tie. When that one is not on the clockwise side, the best on that side within
-    /// [`ANGLE_TIE`] and [`SCORE_TIE`] of it is taken instead.
+    /// the direction to the power [`SCORE_POWER`] (Encore CS6 favours buttons straight ahead a little more than
+    /// distance over cosine), up / down only within [`VERTICAL_CONE_COS`] (or [`VERTICAL_ASIDE`]), not one wholly beyond
+    /// the first button the line straight ahead from the centre meets (M10.55), not a strip another button ahead holds
+    /// (M10.62); the lower number on a tie. When that one is not on the clockwise side, the best on that side within
+    /// [`ANGLE_TIE`] and [`SCORE_TIE`] of it is taken instead. Left / right, a button in a column with it beyond
+    /// [`HORIZONTAL_CONE`] goes before that one when it costs less ([`STACKED_WEIGHT`], M10.71); up / down, one in a
+    /// row with it beyond the cone (M10.72). Up / down never go to one more than [`VERTICAL_FAR`] to the side (M10.72).
     fn ahead(&self, index: usize, direction: Direction) -> Option<usize> {
         self.ahead_in(index, direction, true)
     }
@@ -793,8 +896,11 @@ impl<'a> Router<'a> {
             .map(|(_, b)| edges(b))
             .min_by_key(|(near, _)| *near)
             .map(|(_, far)| far);
-        // (score, angle off the direction in degrees, clockwise, button) of every button ahead.
-        let mut found: Vec<(f64, f64, bool, usize)> = Vec::new();
+        let mut found: Vec<Scored> = Vec::new();
+        // M10.71: left / right, the buttons beyond [`HORIZONTAL_CONE`] in a column with this one, weighed by
+        // [`STACKED_WEIGHT`] instead (M10.72: up / down, those in a row with it beyond the cone).
+        let mut stacked_ahead: Vec<Scored> = Vec::new();
+        let own = self.bounds.get(index);
         for (other, centre) in self.centres.iter().enumerate() {
             if other == index {
                 continue;
@@ -820,9 +926,23 @@ impl<'a> Router<'a> {
                 centre.y - from.y
             };
             let angle = (aside.abs() as f64).atan2(step).to_degrees();
+            // M10.72: up / down, a button beyond [`VERTICAL_CONE_COS`] no more than [`VERTICAL_ASIDE`] to the side in a
+            // row with this one, weighed by [`STACKED_WEIGHT`] as a button in a column is left / right.
+            let off_cone = step < VERTICAL_CONE_COS * distance;
+            let row = cone
+                && direction.vertical()
+                && off_cone
+                && aside.abs() <= VERTICAL_ASIDE
+                && self.bounds.get(other).zip(own).is_some_and(|(b, own)| {
+                    b.top <= from.y
+                        && from.y < b.bottom
+                        && own.top <= centre.y
+                        && centre.y < own.bottom
+                });
             if direction.vertical()
-                && step < VERTICAL_CONE_COS * distance
-                && (aside.abs() > VERTICAL_ASIDE || angle > VERTICAL_ASIDE_ANGLE)
+                && !row
+                && (aside.abs() > VERTICAL_FAR
+                    || (off_cone && (aside.abs() > VERTICAL_ASIDE || angle > VERTICAL_ASIDE_ANGLE)))
             {
                 continue;
             }
@@ -833,23 +953,39 @@ impl<'a> Router<'a> {
             {
                 continue;
             }
-            let score = distance / (step / distance).powf(1.5);
-            found.push((score, angle, direction.clockwise(from, centre), other));
+            let cos = step / distance;
+            let scored = Scored {
+                score: distance / cos.powf(SCORE_POWER),
+                angle,
+                clockwise: direction.clockwise(from, centre),
+                other,
+            };
+            let column = self.bounds.get(other).zip(own).is_some_and(|(b, own)| {
+                b.left <= from.x && from.x < b.right && own.left <= centre.x && centre.x < own.right
+            });
+            if (cone && !direction.vertical() && angle > HORIZONTAL_CONE && column) || row {
+                stacked_ahead.push(Scored {
+                    score: STACKED_WEIGHT * distance.powf(STACKED_DISTANCE_POWER)
+                        / cos.powf(STACKED_POWER),
+                    ..scored
+                });
+            } else {
+                found.push(scored);
+            }
         }
-        let best = found.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))?;
-        if best.2 {
-            return Some(best.3);
-        }
-        // A button on the clockwise side within [`ANGLE_TIE`] of the best one's angle is taken instead.
-        found
+        // M10.71: the cheapest of those goes before the best other one ahead when it costs less than that one's
+        // score (or when there is no other one).
+        let stacked = stacked_ahead
             .iter()
-            .copied()
-            .filter(|(score, angle, clockwise, _)| {
-                *clockwise && *angle <= best.1 + ANGLE_TIE && *score <= best.0 * SCORE_TIE
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .or(Some(best))
-            .map(|(.., other)| other)
+            .min_by(|a, b| a.score.total_cmp(&b.score));
+        let best = best_ahead(&found);
+        let best_score = best
+            .and_then(|best| found.iter().find(|seen| seen.other == best))
+            .map_or(f64::INFINITY, |seen| seen.score);
+        match stacked {
+            Some(stacked) if stacked.score < best_score => Some(stacked.other),
+            _ => best,
+        }
     }
 
     /// [`Self::ahead`], or with nothing ahead a button within reach ([`Self::within_reach`]), looked for on each side:
@@ -891,20 +1027,16 @@ impl<'a> Router<'a> {
             } else {
                 Side::Behind
             };
+            let across = source.across_overlaps(target, direction);
             found.push(Seen {
                 side,
                 gap: source.gap(target),
                 clockwise,
                 squared,
-                aside: !source.across_overlaps(target, direction)
-                    && !target.reaches_past(source, direction),
+                aside: !across && !target.reaches_past(source, direction),
+                across,
                 angle: angle_off(from, centre, direction),
                 covers: target.partly_overlaps(source),
-                depth: if direction.vertical() {
-                    target.bottom - target.top
-                } else {
-                    target.right - target.left
-                },
                 other,
             });
         }
@@ -931,11 +1063,26 @@ impl<'a> Router<'a> {
                 let score = |seen: &Seen| {
                     // `as` is exact enough for pixel distances.
                     let distance = (seen.squared as f64).sqrt();
-                    distance / seen.angle.to_radians().cos().max(f64::EPSILON).powf(1.5)
+                    distance
+                        / seen
+                            .angle
+                            .to_radians()
+                            .cos()
+                            .max(f64::EPSILON)
+                            .powf(SCORE_POWER)
                 };
-                return group
-                    .into_iter()
-                    .min_by(|a, b| score(a).total_cmp(&score(b)));
+                // M10.70: with the clockwise tie of straight ahead too.
+                let scored: Vec<Scored> = group
+                    .iter()
+                    .enumerate()
+                    .map(|(at, seen)| Scored {
+                        score: score(seen),
+                        angle: seen.angle,
+                        clockwise: seen.clockwise,
+                        other: at,
+                    })
+                    .collect();
+                return best_ahead(&scored).and_then(|at| group.get(at).copied());
             }
             let least = group.iter().map(|seen| seen.gap).min()?;
             group
@@ -952,13 +1099,10 @@ impl<'a> Router<'a> {
             let distance = (seen.squared as f64).sqrt();
             if seen.side == Side::Level {
                 distance * LEVEL_WEIGHT
+            } else if seen.side == Side::Ahead && !seen.across {
+                distance * AHEAD_WEIGHT
             } else if seen.side == Side::Ahead {
                 distance
-                    * if seen.depth < THIN_AHEAD {
-                        THIN_AHEAD_WEIGHT
-                    } else {
-                        AHEAD_WEIGHT
-                    }
             } else {
                 distance * BEHIND_WEIGHT
             }
@@ -988,12 +1132,12 @@ impl<'a> Router<'a> {
     }
 
     /// Whether [`Self::around`] looks as far round as `target` (`step` ahead of `source`'s centre and `distance`
-    /// from it; `clockwise` of the direction): a target that reaches past `source` in the direction (a bar under
-    /// a tile) while its centre is no more than [`REACH_CLOCKWISE`] / [`REACH_ANTICLOCKWISE`] further away than
-    /// it is to the side; any other (a tile above a bar, looked at from the bar going down) while its centre is
-    /// within [`BEHIND_ANGLE_CLOCKWISE`] / [`BEHIND_ANGLE_ANTICLOCKWISE`] of the direction. Either only while its
-    /// centre is no more than [`BEHIND_DEPTH_CLOCKWISE`] / [`BEHIND_DEPTH_ANTICLOCKWISE`] behind `source`'s centre
-    /// (M10.58; M10.62 for one that reaches past).
+    /// from it; `clockwise` of the direction), when it is behind: while its centre is no more than
+    /// [`REACH_CLOCKWISE`] / [`REACH_ANTICLOCKWISE`] further away than it is to the side (a target that reaches past
+    /// `source` in the direction, as a bar under a tile; M10.72 any other) and no more than [`BEHIND_DEPTH_CLOCKWISE`]
+    /// / [`BEHIND_DEPTH_ANTICLOCKWISE`] behind `source`'s centre (M10.58; M10.62 for one that reaches past), and,
+    /// unless it reaches past, within [`BEHIND_ANGLE_CLOCKWISE`] / [`BEHIND_ANGLE_ANTICLOCKWISE`] of the direction
+    /// (a tile above a bar, looked at from the bar going down).
     fn within_reach(
         &self,
         source: &Bounds,
@@ -1006,8 +1150,11 @@ impl<'a> Router<'a> {
         let step = step as f64;
         let aside = (distance * distance - step * step).max(0.0).sqrt();
         // M10.67: on the anticlockwise side, a button level with it or behind no more than [`ANTICLOCKWISE_REACH`]
-        // to the side.
-        if !clockwise && step <= LINE_TOLERANCE as f64 && aside > ANTICLOCKWISE_REACH {
+        // to the side (M10.72: counting how far behind it is too).
+        if !clockwise
+            && step <= LINE_TOLERANCE as f64
+            && aside + (-step).max(0.0) > ANTICLOCKWISE_REACH
+        {
             return false;
         }
         if step >= 0.0 {
@@ -1020,16 +1167,18 @@ impl<'a> Router<'a> {
         } else {
             (BEHIND_ANGLE_ANTICLOCKWISE, BEHIND_DEPTH_ANTICLOCKWISE)
         };
-        if target.reaches_beyond(source, direction) {
-            let reach = if clockwise {
-                REACH_CLOCKWISE
-            } else {
-                REACH_ANTICLOCKWISE
-            };
-            // M10.62: no deeper behind than a button that does not reach past it.
-            return distance - aside <= reach && -step <= most_depth;
+        let reach = if clockwise {
+            REACH_CLOCKWISE
+        } else {
+            REACH_ANTICLOCKWISE
+        };
+        // M10.62: no deeper behind than a button that does not reach past it. M10.72: and any button behind no further
+        // than [`REACH_CLOCKWISE`] / [`REACH_ANTICLOCKWISE`] beyond how far it is to the side, not only one that
+        // reaches past it.
+        if distance - aside > reach || -step > most_depth {
+            return false;
         }
-        aside.atan2(step).to_degrees() <= most_angle && -step <= most_depth
+        target.reaches_beyond(source, direction) || aside.atan2(step).to_degrees() <= most_angle
     }
 
     /// Every button's (up, down, left, right), zero-based.
@@ -1231,6 +1380,10 @@ fn candidates(bounds: &[Bounds], centres: &[Centre], own: usize, vertical: bool)
 /// - A button between two members (along the line, touching one across it) puts the line out, unless one member's
 ///   span across holds the other's (a column of a full-width bar and a button, a picture between).
 ///
+/// M10.72 (Encore CS6, docs/encore-behavior.md 9.47): a line by one edge that holds every member of a line by the
+/// other edge and more stands instead of it too (a column of tiles by their left edges and, by their right edges, the
+/// navigation button under them).
+///
 /// Also gives whether a line was put out by a button facing it, crowding it or between members of the same span
 /// across: then no line stands ([`Router::new`]).
 /// M10.68: the lines that stand: every line of three or more, and a line of two whose members are not both outside
@@ -1330,7 +1483,11 @@ fn lines(
     // 2026-11-22, docs/encore-behavior.md 9.22: a wide button's column by its left edge with the bar under it stood,
     // and the 15 px strip centred under the button, touching it, was in no column). Candidates of one kind share no
     // button.
-    // M10.64: a line by centres that holds every member of one by edges and more stands instead of it.
+    // M10.64: a line by centres that holds every member of one by edges and more stands instead of it. M10.72: so does
+    // a line by the other edges (Encore CS6, docs/encore-behavior.md 9.47: a 2 x 3 grid of tiles over two navigation
+    // buttons, the left one's right edge on the right-hand column's: the column by right edges with the navigation
+    // button stood, and with it every row and column; 10 px off, the page had no line). Candidates of one mark share
+    // no button, so only one of another mark can hold one.
     let holds = |wide: &Candidate, narrow: &Candidate| {
         wide.members.len() > narrow.members.len()
             && narrow
@@ -1342,9 +1499,7 @@ fn lines(
         .iter()
         .map(|line| {
             if line.by_edge {
-                return candidates
-                    .iter()
-                    .any(|other| !other.by_edge && holds(other, line));
+                return candidates.iter().any(|other| holds(other, line));
             }
             candidates.iter().any(|other| {
                 other.by_edge
@@ -2810,12 +2965,569 @@ mod tests {
         auto_route_with(&rects, &RouteOptions::default())
     }
 
+    /// M10.70 (Encore CS6, the reporter's menu): looking round, a button ahead that overlaps the one routed across the
+    /// direction counts as far as it is ([`AHEAD_WEIGHT`] only for those wholly to the side): down from the right-hand
+    /// tile of a row goes to the tile beside it, not to the bar under the whole row 1.53 times as far.
+    #[test]
+    fn looking_round_a_bar_under_the_row_counts_as_far_as_it_is() {
+        assert_eq!(
+            measured(&[
+                (76, 956, 341, 15),
+                (47, 515, 400, 358),
+                (0, 0, 1920, 206),
+                (0, 971, 1920, 109),
+                (964, 873, 482, 83),
+                (1446, 873, 474, 83),
+                (483, 873, 481, 83),
+                (0, 873, 483, 83),
+            ]),
+            vec![
+                (8, 4, 8, 7),
+                (3, 8, 8, 7),
+                (3, 7, 2, 6),
+                (5, 1, 7, 5),
+                (3, 4, 4, 6),
+                (3, 5, 5, 6),
+                (3, 4, 8, 4),
+                (2, 1, 1, 1),
+            ]
+        );
+    }
+
+    /// M10.70 (Encore CS6, the pages `circle6` and `circle12` of rr5, a page of the bar measurement and the reporter's
+    /// menu): the score ahead is the distance over the cosine to the power 1.46 ([`SCORE_POWER`]): left in a ring of
+    /// six to the button up to the left, right in a ring of twelve to the next one round (66° off) rather than to the
+    /// one after it (49.5° off); but right from a tile to the tile it touches straight beside it rather than to the
+    /// bar under both 41° off, and left from a chapter button to the one straight beside it rather than to the strip
+    /// under it.
+    #[test]
+    fn the_score_power_fits_rings_and_strips() -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_project::{ButtonKind, Link, Project};
+        assert_eq!(
+            measured(&[
+                (1325, 490, 220, 100),
+                (1087, 819, 220, 100),
+                (612, 819, 220, 100),
+                (375, 490, 220, 100),
+                (612, 160, 220, 100),
+                (1087, 160, 220, 100),
+            ]),
+            vec![
+                (6, 2, 6, 1),
+                (1, 3, 3, 1),
+                (4, 2, 4, 2),
+                (5, 3, 4, 3),
+                (6, 4, 4, 6),
+                (5, 1, 5, 1),
+            ]
+        );
+        let ring = measured(&[
+            (1230, 691, 160, 80),
+            (1063, 806, 160, 80),
+            (847, 839, 160, 80),
+            (640, 780, 160, 80),
+            (496, 647, 160, 80),
+            (456, 474, 160, 80),
+            (529, 308, 160, 80),
+            (696, 193, 160, 80),
+            (912, 160, 160, 80),
+            (1119, 219, 160, 80),
+            (1263, 352, 160, 80),
+            (1303, 525, 160, 80),
+        ]);
+        assert_eq!(ring.get(5), Some(&(7, 5, 5, 7)));
+        assert_eq!(ring.get(11), Some(&(11, 1, 1, 11)));
+        assert_eq!(
+            measured(&[
+                (0, 971, 1920, 109),
+                (709, 883, 257, 73),
+                (966, 883, 224, 73)
+            ]),
+            vec![(3, 1, 2, 3), (3, 1, 2, 3), (2, 1, 2, 3)]
+        );
+        let list = rects(&[
+            (76, 956, 341, 15),
+            (1465, 783, 227, 173),
+            (1196, 783, 269, 173),
+            (972, 783, 224, 173),
+            (715, 783, 257, 173),
+            (469, 783, 246, 173),
+            (211, 783, 258, 172),
+            (1692, 783, 228, 173),
+            (0, 783, 30, 173),
+            (30, 783, 181, 173),
+            (0, 971, 1920, 109),
+            (63, 511, 370, 272),
+            (0, 0, 1920, 206),
+        ]);
+        let mut project = Project::default();
+        let id = project.add_menu(None)?;
+        for rect in &list {
+            project.add_button(id, "B".to_string(), Some(*rect), Link::Stop)?;
+        }
+        let mut menu = project.menu(id).ok_or("menu")?.clone();
+        if let Some(button) = menu.buttons.get_mut(7) {
+            button.kind = ButtonKind::Next;
+        }
+        let routes = super::button_routes(&menu, &RouteOptions::default());
+        let encore = [
+            (7, 11, 10, 7),
+            (13, 8, 3, 8),
+            (13, 11, 4, 2),
+            (13, 11, 5, 3),
+            (13, 11, 6, 4),
+            (13, 11, 7, 5),
+            (12, 1, 10, 6),
+            (2, 8, 2, 8),
+            (12, 1, 9, 10),
+            (12, 1, 9, 1),
+            (4, 1, 5, 4),
+            (13, 7, 9, 6),
+            (13, 5, 12, 2),
+        ];
+        assert_eq!(routes.len(), encore.len());
+        for (index, (got, want)) in routes.iter().zip(encore).enumerate() {
+            assert_eq!(*got, want, "button {}", index + 1);
+        }
+        Ok(())
+    }
+
+    /// M10.70 (Encore CS6, the page `jitter1` of rr5): looking round ahead takes the clockwise tie of straight ahead
+    /// ([`ANGLE_TIE`]): down from the middle tile of the bottom row to the navigation button down to the left, 75.1° off,
+    /// rather than to the one down to the right 74.2° off.
+    #[test]
+    fn looking_round_ahead_keeps_the_clockwise_tie() {
+        assert_eq!(
+            measured(&[
+                (348, 148, 360, 200),
+                (760, 150, 360, 200),
+                (1199, 114, 360, 200),
+                (370, 387, 360, 200),
+                (780, 391, 360, 200),
+                (1195, 423, 360, 200),
+                (348, 644, 360, 200),
+                (802, 685, 360, 200),
+                (1188, 642, 360, 200),
+                (1560, 950, 240, 64),
+                (120, 950, 240, 64),
+            ]),
+            vec![
+                (2, 4, 11, 2),
+                (3, 5, 1, 3),
+                (2, 6, 2, 6),
+                (1, 7, 11, 5),
+                (2, 8, 4, 6),
+                (3, 9, 5, 10),
+                (4, 11, 11, 8),
+                (5, 11, 7, 9),
+                (6, 10, 8, 10),
+                (6, 11, 9, 10),
+                (7, 11, 11, 7),
+            ]
+        );
+    }
+
+    /// M10.70 (Encore CS6, the pages `c6both40` of rr6, `stagger1`, `scatter0` and `scatter9` of rr5, `hide100` and
+    /// `hide150` of rr7): with the best button ahead anticlockwise at least 30° off, the best one at most half as far
+    /// off within 1.11 times its score is taken ([`STRAIGHT_OVER`], [`STRAIGHT_TIE`]); a clockwise one that far off is
+    /// taken over the one straight ahead (the mirror image). Not 26.1° off, nor 1.133 times the score.
+    #[test]
+    fn a_much_straighter_button_beats_an_anticlockwise_one() {
+        assert_eq!(
+            measured(&[
+                (1348, 490, 220, 100),
+                (1088, 819, 220, 100),
+                (613, 819, 220, 100),
+                (353, 490, 220, 100),
+                (612, 161, 220, 100),
+                (1088, 161, 220, 100),
+            ]),
+            vec![
+                (6, 2, 6, 1),
+                (1, 3, 3, 1),
+                (5, 2, 4, 2),
+                (5, 3, 4, 3),
+                (6, 4, 4, 6),
+                (5, 2, 5, 1),
+            ]
+        );
+        assert_eq!(
+            measured(&[
+                (180, 150, 300, 170),
+                (580, 150, 300, 170),
+                (980, 150, 300, 170),
+                (1380, 150, 300, 170),
+                (350, 430, 300, 170),
+                (750, 430, 300, 170),
+                (1150, 430, 300, 170),
+                (180, 710, 300, 170),
+                (580, 710, 300, 170),
+                (980, 710, 300, 170),
+                (1380, 710, 300, 170),
+            ]),
+            vec![
+                (2, 5, 8, 2),
+                (3, 6, 1, 3),
+                (4, 7, 2, 4),
+                (3, 7, 3, 11),
+                (1, 8, 1, 6),
+                (2, 9, 5, 7),
+                (3, 10, 6, 11),
+                (5, 9, 1, 9),
+                (6, 8, 8, 10),
+                (7, 9, 9, 11),
+                (4, 10, 10, 4),
+            ]
+        );
+        let scatter = measured(&[
+            (1150, 782, 365, 87),
+            (348, 479, 328, 93),
+            (211, 721, 287, 109),
+            (765, 280, 389, 176),
+            (1332, 483, 321, 155),
+            (115, 73, 246, 104),
+            (440, 80, 277, 131),
+        ]);
+        assert_eq!(scatter.get(5), Some(&(7, 3, 3, 7)));
+        let far = measured(&[
+            (261, 643, 338, 167),
+            (645, 77, 331, 143),
+            (466, 388, 250, 72),
+            (1478, 598, 227, 119),
+        ]);
+        assert_eq!(far.first().map(|route| route.3), Some(3));
+        for (top, up) in [(635, 7), (685, 8)] {
+            let list = measured(&[
+                (180, 160, 481, 60),
+                (180, 250, 330, 60),
+                (180, 340, 269, 60),
+                (180, 430, 371, 60),
+                (1040, 205, 251, 60),
+                (1040, 295, 423, 60),
+                (1040, 385, 446, 60),
+                (1040, 475, 249, 60),
+                (1040, top, 454, 60),
+                (1040, top + 90, 427, 60),
+            ]);
+            assert_eq!(list.get(8).map(|route| route.0), Some(up), "{top}");
+        }
+    }
+
+    /// M10.71 (Encore CS6, 2026-12-16, the pages `a0` and `d0` of rr8 and the list pages of rr7, docs/encore-behavior.md
+    /// 9.44): left / right, a button beyond [`HORIZONTAL_CONE`] in a column with the one routed goes before a far one
+    /// across when it costs less ([`STACKED_WEIGHT`]): in a two-column list, left from the last but one of the right-hand
+    /// column to the last one just under it, not to the other column; from the last one to the other column, the one
+    /// over it being too far, unless the two are 50 px higher; left from the navigation button under a grid to the tile
+    /// over it, not to the tile beside that one.
+    #[test]
+    fn a_button_in_a_column_goes_before_a_far_one_across() {
+        let list = |ninth: u16| {
+            measured(&[
+                (180, 160, 481, 60),
+                (180, 250, 330, 60),
+                (180, 340, 269, 60),
+                (180, 430, 371, 60),
+                (1040, 205, 251, 60),
+                (1040, 295, 423, 60),
+                (1040, 385, 446, 60),
+                (1040, 475, 249, 60),
+                (1040, ninth, 454, 60),
+                (1040, ninth + 90, 427, 60),
+            ])
+        };
+        let head = [
+            (5, 2, 2, 5),
+            (1, 3, 3, 1),
+            (2, 4, 2, 4),
+            (3, 10, 3, 8),
+            (1, 6, 1, 6),
+            (5, 7, 5, 7),
+            (6, 8, 8, 6),
+            (6, 9, 4, 7),
+        ];
+        let mut lower = head.to_vec();
+        lower.extend([(8, 10, 10, 10), (9, 10, 4, 9)]);
+        assert_eq!(list(685), lower);
+        let mut higher = head.to_vec();
+        higher.extend([(7, 10, 8, 10), (9, 10, 8, 9)]);
+        assert_eq!(list(635), higher);
+        assert_eq!(
+            measured(&[
+                (450, 100, 480, 220),
+                (990, 100, 480, 220),
+                (450, 370, 480, 220),
+                (990, 370, 480, 220),
+                (450, 640, 480, 220),
+                (990, 640, 480, 220),
+                (1200, 930, 260, 60),
+                (1550, 930, 260, 60),
+            ]),
+            vec![
+                (2, 3, 3, 2),
+                (1, 4, 1, 8),
+                (1, 5, 1, 4),
+                (2, 6, 3, 8),
+                (3, 7, 3, 6),
+                (4, 7, 5, 8),
+                (6, 8, 6, 8),
+                (4, 7, 7, 8),
+            ]
+        );
+    }
+
+    /// M10.71 (Encore CS6, 2026-12-16, the pages `bf3`, `g60` and `g100` of rr8, `v75far`, `v75f45` and `apartfar` of
+    /// rr9, `scatter` 8 of rr5, docs/encore-behavior.md 9.44): left from a button to the one under it in a column
+    /// 91 px away 81° off, not to one across 545 px away 28° off; across 937 px away 16° off, to the one under it 120 px
+    /// down, not 160 px down; to one across 483 px away 10° off, but not 309 px away 45° off; a button beyond
+    /// [`HORIZONTAL_CONE`] that is not in a column with the one routed scores as any other.
+    #[test]
+    fn a_button_in_a_column_loses_to_a_near_one_across() {
+        let three =
+            |first: (u16, u16, u16, u16),
+             under: (u16, u16, u16, u16),
+             across: (u16, u16, u16, u16)| { measured(&[first, under, across]) };
+        let list = (1040, 685, 454, 60);
+        assert_eq!(
+            three(list, (1040, 775, 427, 60), (600, 430, 371, 60)),
+            vec![(3, 2, 3, 2), (1, 2, 3, 1), (3, 2, 3, 1)]
+        );
+        assert_eq!(
+            three(list, (1040, 805, 427, 60), (180, 430, 371, 60)),
+            vec![(3, 2, 2, 2), (1, 2, 3, 1), (3, 2, 3, 1)]
+        );
+        assert_eq!(
+            three(list, (1040, 845, 427, 60), (180, 430, 371, 60)),
+            vec![(3, 2, 3, 2), (1, 2, 3, 1), (3, 2, 3, 1)]
+        );
+        let first = (1500, 685, 200, 60);
+        assert_eq!(
+            three(first, (1500, 775, 152, 60), (1044, 606, 160, 50)),
+            vec![(3, 2, 3, 2), (1, 3, 3, 1), (1, 2, 3, 1)]
+        );
+        assert_eq!(
+            three(first, (1500, 775, 152, 60), (1301, 471, 160, 50)),
+            vec![(3, 2, 2, 2), (1, 2, 3, 1), (3, 2, 3, 1)]
+        );
+        assert_eq!(
+            three(
+                (1500, 685, 100, 60),
+                (1400, 935, 90, 60),
+                (450, 510, 160, 50)
+            ),
+            vec![(3, 2, 3, 2), (1, 2, 3, 1), (3, 2, 3, 1)]
+        );
+        assert_eq!(
+            measured(&[
+                (1444, 364, 173, 131),
+                (200, 681, 228, 97),
+                (1514, 89, 273, 93),
+                (1132, 455, 170, 205),
+                (1556, 648, 158, 112),
+            ]),
+            vec![
+                (3, 5, 4, 5),
+                (3, 2, 2, 4),
+                (3, 1, 4, 5),
+                (3, 5, 2, 1),
+                (1, 4, 4, 3)
+            ]
+        );
+    }
+
+    /// M10.72 (Encore CS6, 2026-12-16, the pages `d1` and `d0` of rr8, docs/encore-behavior.md 9.47): a 2 x 3 grid of
+    /// tiles over two navigation buttons, the left one's right edge on the right-hand column's: the column by right
+    /// edges with the navigation button stands instead of the one by left edges, and every row and column with it
+    /// (wrapping); with the navigation button 10 px to the left, no line stands.
+    #[test]
+    fn a_line_by_one_edge_holding_one_by_the_other_stands_instead() {
+        let grid = |navigation: u16| {
+            measured(&[
+                (450, 100, 480, 220),
+                (990, 100, 480, 220),
+                (450, 370, 480, 220),
+                (990, 370, 480, 220),
+                (450, 640, 480, 220),
+                (990, 640, 480, 220),
+                (navigation, 930, 260, 60),
+                (1550, 930, 260, 60),
+            ])
+        };
+        assert_eq!(
+            grid(1210),
+            vec![
+                (5, 3, 2, 2),
+                (7, 4, 1, 1),
+                (1, 5, 4, 4),
+                (2, 6, 3, 3),
+                (3, 1, 6, 6),
+                (4, 7, 5, 5),
+                (6, 2, 8, 8),
+                (8, 8, 7, 7),
+            ]
+        );
+        assert_eq!(
+            grid(1200),
+            vec![
+                (2, 3, 3, 2),
+                (1, 4, 1, 8),
+                (1, 5, 1, 4),
+                (2, 6, 3, 8),
+                (3, 7, 3, 6),
+                (4, 7, 5, 8),
+                (6, 8, 6, 8),
+                (4, 7, 7, 8),
+            ]
+        );
+    }
+
+    /// M10.72 (Encore CS6, 2026-12-16, the pages `downfar` and `downnear` of rr9, docs/encore-behavior.md 9.47): down
+    /// from a tall button to the tall one beside it, 14 px lower, rather than to a button 702 px below; but to one 453 px
+    /// below ([`STACKED_WEIGHT`] as left / right in a column).
+    #[test]
+    fn a_button_in_a_row_goes_before_a_far_one_below() {
+        let pair = |below: u16| {
+            measured(&[
+                (800, 200, 60, 300),
+                (890, 214, 60, 300),
+                (700, below, 160, 50),
+            ])
+        };
+        assert_eq!(pair(1025), vec![(2, 2, 3, 2), (1, 3, 1, 3), (1, 3, 1, 2)]);
+        assert_eq!(pair(775), vec![(2, 3, 3, 2), (1, 3, 1, 3), (1, 3, 1, 2)]);
+    }
+
+    /// M10.72 (Encore CS6, the pages `v70near`, `v63`, `v66near` and `v61` of rr9, 2026-12-16, and `scatter0` and
+    /// `scatter9` of rr5, 2026-12-02, docs/encore-behavior.md 9.47): looking round behind, down from the lower of two
+    /// buttons to the button above to the left 37.7 px further away than to the side, not to one 39.3 or 41 px further
+    /// ([`REACH_CLOCKWISE`]; left and right from scattered pictures, to none 40 and 45 px further); and on the
+    /// anticlockwise side, down to no button 1,161 px to the side and 69 px behind ([`ANTICLOCKWISE_REACH`] counting how
+    /// far behind).
+    #[test]
+    fn looking_round_behind_keeps_to_the_reach() {
+        let three = |under: (u16, u16, u16, u16), across: (u16, u16, u16, u16)| {
+            measured(&[(1500, 685, 200, 60), under, across])
+        };
+        let reached = vec![(3, 2, 3, 2), (1, 3, 3, 1), (1, 2, 3, 1)];
+        let not_reached = vec![(3, 2, 3, 2), (1, 2, 3, 1), (1, 2, 3, 1)];
+        assert_eq!(three((1500, 775, 134, 60), (1268, 646, 160, 50)), reached);
+        assert_eq!(three((1500, 775, 108, 60), (1225, 638, 160, 50)), reached);
+        assert_eq!(
+            three((1500, 775, 120, 60), (1291, 650, 160, 50)),
+            not_reached
+        );
+        assert_eq!(
+            three((1500, 775, 100, 60), (1244, 641, 160, 50)),
+            not_reached
+        );
+        assert_eq!(
+            measured(&[
+                (261, 643, 338, 167),
+                (645, 77, 331, 143),
+                (466, 388, 250, 72),
+                (1478, 598, 227, 119),
+            ]),
+            vec![(3, 1, 1, 3), (2, 3, 3, 4), (2, 1, 1, 2), (2, 1, 3, 4)]
+        );
+        let scatter = measured(&[
+            (1150, 782, 365, 87),
+            (348, 479, 328, 93),
+            (211, 721, 287, 109),
+            (765, 280, 389, 176),
+            (1332, 483, 321, 155),
+            (115, 73, 246, 104),
+            (440, 80, 277, 131),
+        ]);
+        assert_eq!(scatter.get(4), Some(&(4, 1, 4, 5)));
+    }
+
+    /// M10.72 (Encore CS6, 2026-12-02, the page `scatter9` of rr5 and page 8 of rr6, docs/encore-behavior.md 9.47): up
+    /// and down go straight to no button more than [`VERTICAL_FAR`] to the side: down from a picture, not to the button
+    /// 770 px to the side 62° off but round to the one 455 px to the side 72° off; up, not to the one 914 px to the
+    /// side 66° off but round to the one 533 px to the side 70° off.
+    #[test]
+    fn up_and_down_go_no_further_aside_than_745_px() {
+        assert_eq!(
+            measured(&[
+                (800, 200, 300, 170),
+                (780, 450, 300, 170),
+                (355, 652, 240, 64),
+                (1600, 900, 200, 80),
+            ]),
+            vec![(1, 2, 3, 4), (1, 3, 3, 4), (1, 4, 3, 2), (1, 4, 2, 4)]
+        );
+        assert_eq!(
+            measured(&[
+                (1150, 782, 365, 87),
+                (348, 479, 328, 93),
+                (211, 721, 287, 109),
+                (765, 280, 389, 176),
+                (1332, 483, 321, 155),
+                (115, 73, 246, 104),
+                (440, 80, 277, 131),
+            ]),
+            vec![
+                (5, 3, 2, 5),
+                (7, 3, 3, 4),
+                (2, 1, 6, 2),
+                (7, 1, 2, 5),
+                (4, 1, 4, 5),
+                (7, 3, 3, 7),
+                (6, 2, 6, 4),
+            ]
+        );
+    }
+
+    /// M10.70 (Encore CS6, the pages `scatter3`, `scatter4` and `scatter7` of rr5): a clockwise button nearer the
+    /// direction than the best one ahead wins the tie only when the best one is at least 20° off
+    /// ([`CLOCKWISE_NEARER`]): right to the button 8.6° up rather than to the one 7.2° down, left to the one 15.8° down
+    /// rather than to the one 6.4° up; but right to the one 6.4° down rather than to the one 25.9° up.
+    #[test]
+    fn a_nearer_clockwise_button_ties_only_past_20_degrees() {
+        assert_eq!(
+            measured(&[
+                (1499, 177, 375, 101),
+                (936, 193, 284, 253),
+                (419, 463, 256, 229),
+                (1042, 541, 385, 226),
+                (1577, 330, 270, 138),
+            ]),
+            vec![
+                (2, 5, 2, 5),
+                (1, 4, 3, 1),
+                (2, 4, 3, 4),
+                (2, 3, 3, 5),
+                (1, 4, 2, 1),
+            ]
+        );
+        let scatter = measured(&[
+            (329, 504, 385, 134),
+            (968, 539, 256, 192),
+            (340, 155, 410, 162),
+            (407, 682, 363, 195),
+            (1095, 840, 421, 128),
+            (1370, 222, 320, 146),
+            (781, 914, 255, 109),
+        ]);
+        assert_eq!(scatter.get(1), Some(&(6, 7, 4, 5)));
+        let scatter = measured(&[
+            (1456, 120, 302, 134),
+            (391, 671, 364, 168),
+            (1097, 721, 379, 210),
+            (503, 209, 190, 182),
+            (266, 364, 193, 96),
+            (992, 399, 189, 168),
+            (1510, 422, 232, 122),
+            (822, 150, 269, 62),
+        ]);
+        assert_eq!(scatter.get(1), Some(&(4, 3, 5, 3)));
+    }
+
     /// M10.69 (Encore CS6, 2026-12-02, the page `ahead195` of rr7 and the old bar measurement): looking round, a button
     /// ahead counts 0.7 times as far ([`AHEAD_WEIGHT`]): down from a tile to the button 75° off ahead, 1.95 times as
-    /// far as the tile level with it; but a thin strip 0.78 times ([`THIN_AHEAD_WEIGHT`]): down from a tile to the tile
-    /// beside it 252 px away, not to the 23 px strip under both 461 px away.
+    /// far as the tile level with it; but a strip under the tile as far as it is (M10.70; 0.78 times for a thin strip
+    /// before): down from a tile to the tile beside it 252 px away, not to the 23 px strip under both 461 px away.
     #[test]
-    fn looking_round_a_thin_strip_ahead_counts_further() {
+    fn looking_round_a_strip_under_it_counts_further() {
         assert_eq!(
             measured(&[
                 (1350, 315, 300, 170),
@@ -2833,9 +3545,12 @@ mod tests {
     }
 
     /// M10.69 (Encore CS6, 2026-12-02, the page `scatter6` of rr5): down from the bottom button goes nowhere, the one
-    /// above and to the left 176 px behind it being out of reach ([`BEHIND_DEPTH_CLOCKWISE`]).
+    /// above and to the left 176 px behind it being out of reach ([`BEHIND_DEPTH_CLOCKWISE`]). M10.72 (Encore CS6,
+    /// 2026-12-16, the pages `bf4` and `ba1` of rr8, docs/encore-behavior.md 9.47): down from the lower of two buttons
+    /// of a list to a button 175 px above, 468 px to the side; but up from a button to none 888 px to the side 165 px
+    /// behind, beyond [`FAR_ASIDE`].
     #[test]
-    fn looking_round_behind_reaches_174_px_clockwise() {
+    fn looking_round_behind_reaches_175_px_clockwise() {
         assert_eq!(
             measured(&[
                 (1399, 66, 221, 86),
@@ -2844,6 +3559,30 @@ mod tests {
                 (488, 669, 415, 101),
             ]),
             vec![(1, 4, 3, 1), (3, 4, 3, 4), (1, 2, 2, 4), (3, 4, 2, 1),]
+        );
+        assert_eq!(
+            measured(&[
+                (1040, 685, 454, 60),
+                (1040, 775, 427, 60),
+                (600, 600, 371, 60)
+            ]),
+            vec![(3, 2, 3, 2), (1, 3, 3, 1), (1, 2, 3, 1)]
+        );
+        assert_eq!(
+            measured(&[
+                (1040, 685, 454, 60),
+                (1040, 775, 427, 60),
+                (180, 600, 371, 60)
+            ]),
+            vec![(3, 2, 2, 2), (1, 2, 3, 1), (1, 2, 3, 1)]
+        );
+        assert_eq!(
+            measured(&[
+                (1040, 685, 454, 60),
+                (1040, 595, 427, 60),
+                (180, 430, 371, 60)
+            ]),
+            vec![(2, 1, 2, 2), (3, 1, 3, 1), (3, 1, 3, 2)]
         );
     }
 

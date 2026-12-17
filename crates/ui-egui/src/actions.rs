@@ -22,6 +22,9 @@ pub(crate) enum Action {
     NewPlaylist,
     /// Create a new chapter playlist of the selected timeline.
     NewChapterPlaylist,
+    /// Create a new folder in the Project panel (File ▸ New ▸ Folder, M6.1269): beside the chosen item, inside the
+    /// chosen folder.
+    NewFolder,
     /// Turn the selected text, image or shape into a button (Object ▸ Convert to Button).
     ConvertToButton,
     /// Turn the selected buttons back into plain objects (Object ▸ Convert to Object).
@@ -350,13 +353,14 @@ pub(crate) enum Trigger {
 
 impl Action {
     /// Every action, in menu order.
-    pub(crate) const ALL: [Action; 160] = [
+    pub(crate) const ALL: [Action; 161] = [
         Action::NewProject,
         Action::NewMenu,
         Action::NewTimeline,
         Action::NewSlideshow,
         Action::NewPlaylist,
         Action::NewChapterPlaylist,
+        Action::NewFolder,
         Action::ConvertToButton,
         Action::ConvertToObject,
         Action::ConvertToReplacementLayer,
@@ -522,6 +526,7 @@ impl Action {
             Self::NewSlideshow => tl!("Slideshow"),
             Self::NewPlaylist => tl!("Playlist"),
             Self::NewChapterPlaylist => tl!("Chapter Playlist"),
+            Self::NewFolder => tl!("Folder"),
             Self::ConvertToButton => tl!("Convert to Button"),
             Self::ConvertToObject => tl!("Convert to Object"),
             Self::ConvertToReplacementLayer => tl!("Convert to Replacement Layer"),
@@ -688,6 +693,8 @@ impl Action {
             Self::NewMenu => key_shortcut(Modifiers::COMMAND, Key::M),
             Self::NewTimeline => key_shortcut(Modifiers::COMMAND, Key::T),
             Self::NewSlideshow => key_shortcut(Modifiers::COMMAND, Key::G),
+            // M6.1002: Encore's Shift+Ctrl+N (matched before Ctrl+N's New Project, which it would be too).
+            Self::NewFolder => key_shortcut(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::N),
             Self::Help => key_shortcut(Modifiers::NONE, Key::F1),
             Self::NewPlaylist
             | Self::TranscodeSettings

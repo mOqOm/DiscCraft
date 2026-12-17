@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sar: (1, 1),
         cbr: false,
         fields: (kind == "h264i").then_some(true),
+        colours: disccraft_transcode::hd::StreamColours::HD,
     };
     let mut encoder = HwVideoEncoder::open(&config)?;
     println!("using {}", encoder.name());

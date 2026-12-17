@@ -58,7 +58,7 @@ mod dvd_planes;
 mod es_source;
 mod field_pairs;
 mod fields;
-pub use es_source::is_mpeg2_of_broken_frames;
+pub use es_source::{is_mpeg2_of_broken_frames, is_mpeg2_stream};
 pub use field_pairs::{CodedFrame, coded_frames, codes_fields_apart};
 pub use file_start::{first_picture_seconds, started_before_its_cut, starts_apart};
 pub use own_sound::sound_was_misread;
@@ -156,15 +156,17 @@ mod same_times;
 mod sample_fields;
 mod session;
 mod shown_order;
+pub use picture::{ACTIVE_WIDTH, PAL_ACTIVE_WIDTH, place_on_a_dvd};
 pub use pixel_aspect::{
-    chosen_pixel_aspect, is_resized, picture_size, pixel_aspect, set_pixel_aspects,
-    still_default_aspect, still_own_aspect, still_pixel_aspect, was_drawn_narrow,
+    chosen_pixel_aspect, is_resized, moved_by_the_active_width, picture_size, pixel_aspect,
+    set_pixel_aspects, still_own_aspect, still_pixel_aspect, was_drawn_narrow,
 };
 pub use session::{document_metadata, document_of, set_compositions};
 mod flac_pcm;
 pub mod slideshow;
 pub use slideshow::slide_decodes;
 mod sound_alone;
+pub mod transitions;
 pub use sound_alone::holds_sound_alone;
 mod sound_codes;
 mod sound_containers;
@@ -1129,6 +1131,8 @@ pub struct FrameReader {
     film: std::sync::Mutex<Option<film_pictures::FilmPictures>>,
     /// Where [`FrameReader::disc_field`]'s fields come from, once it is known.
     fields: std::sync::OnceLock<Option<stream_fields::FieldsFrom>>,
+    /// M6.1282: the DVD title [`FrameReader::pictures`] are the whole frame of ([`FrameReader::as_a_dvd_title`]).
+    dvd_title: Option<(Standard, bool)>,
     /// Keeps a conversion from using the same decoder while this one plays ([`FrameReader::open_to_show`]).
     _reading: Option<readers::Reading>,
 }
@@ -1145,6 +1149,7 @@ impl FrameReader {
             woven: std::sync::Mutex::new(None),
             film: std::sync::Mutex::new(None),
             fields: std::sync::OnceLock::new(),
+            dvd_title: None,
             _reading: None,
         })
     }
@@ -1159,6 +1164,7 @@ impl FrameReader {
             woven: std::sync::Mutex::new(None),
             film: std::sync::Mutex::new(None),
             fields: std::sync::OnceLock::new(),
+            dvd_title: None,
             _reading: Some(reading),
         })
     }
@@ -1172,6 +1178,7 @@ impl FrameReader {
             woven: std::sync::Mutex::new(None),
             film: std::sync::Mutex::new(None),
             fields: std::sync::OnceLock::new(),
+            dvd_title: None,
             _reading: None,
         })
     }
@@ -1289,8 +1296,17 @@ impl FrameReader {
         })
     }
 
+    /// M6.1282: [`FrameReader::pictures`] as the whole frame of a DVD's title of `standard` that is 16:9 when `wide`
+    /// (720 pixels wide): the picture where the title has it, in the middle 704 of them, and the black bars beside it.
+    /// Encore CS6's video thumbnail on a DVD's menu stretches that frame over its area, side bars and all.
+    #[must_use]
+    pub fn as_a_dvd_title(mut self, standard: Standard, wide: bool) -> Self {
+        self.dvd_title = Some((standard, wide));
+        self
+    }
+
     /// M6.815: [`FrameReader::picture`] at each of the times `seconds`, in that order: each at least `least` pixels
-    /// wide and tall where the video has them. An interlaced video's are each the moment of one field: the two fields of
+    /// wide and tall where the video has them (the whole frame of [`FrameReader::as_a_dvd_title`]). An interlaced video's are each the moment of one field: the two fields of
     /// a frame were mixed. A video playing in a menu's button asks for a few frames at a time, so that they are made
     /// smaller beside each other.
     pub fn pictures(
@@ -1302,11 +1318,14 @@ impl FrameReader {
         let mut out = Vec::with_capacity(seconds.len());
         for times in seconds.chunks(DECODED_AT_ONCE) {
             let decoded = self.moments(times);
-            out.par_extend(
-                decoded
-                    .into_par_iter()
-                    .map(|moment| picture::rgb_picture(&moment?.frame(), least)),
-            );
+            let title = self.dvd_title;
+            out.par_extend(decoded.into_par_iter().map(|moment| {
+                let frame = moment?.frame();
+                match title {
+                    Some((standard, wide)) => picture::rgb_dvd_frame(&frame, standard, wide),
+                    None => picture::rgb_picture(&frame, least),
+                }
+            }));
         }
         out
     }

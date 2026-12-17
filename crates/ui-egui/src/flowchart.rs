@@ -19,8 +19,8 @@ use crate::scroll_bars::{Axis, BAR, Span, scroll_bar};
 use crate::widgets::CraftTips as _;
 use craft_theme::ColorToken;
 use disccraft_project::{
-    AssetId, Button, FLOWCHART_DISC, FLOWCHART_LIMIT, FlowPoint, Link, Menu, MenuId, PlaylistItem,
-    Project, SubtitleDefault, Tick, TimelineId,
+    AssetId, Button, FLOWCHART_DISC, FLOWCHART_LIMIT, FlowPoint, Link, LinkStreams, Menu, MenuId,
+    PlaylistItem, Project, SubtitleDefault, Tick, TimelineId,
 };
 use egui::{
     Color32, CornerRadius, Id, Painter, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke,
@@ -349,15 +349,16 @@ pub(crate) enum Port {
     PlaylistItems(u64),
 }
 
-/// Whether a link from `port` may point at `node` (the Title button only opens menus).
+/// Whether a link from `port` may point at `node`. Every node but the disc's own, and a playlist's item list only a
+/// title (M6.1265: the Title button too, as Encore's: a timeline is linked from its start).
 pub(crate) fn port_accepts(port: &Port, node: NodeId) -> bool {
     match port {
-        Port::TitleButton => matches!(node, NodeId::Menu(_)),
         Port::PlaylistItems(_) => matches!(
             node,
             NodeId::Timeline(_) | NodeId::Slideshow(_) | NodeId::ChapterPlaylist(_)
         ),
         Port::FirstPlay
+        | Port::TitleButton
         | Port::Button { .. }
         | Port::EndAction(_)
         | Port::MenuRemote(_)
@@ -709,10 +710,19 @@ pub(crate) fn build_graph(project: &Project) -> (Vec<Node>, Vec<Edge>) {
 }
 
 /// The picture of a playlist's item (Encore: a playlist shows its first item's): a timeline's first chapter, a
-/// slideshow's first slide, a chapter playlist's first entry.
+/// slideshow's first slide, a chapter playlist's first entry; M6.1274: the chapter or the entry it plays from.
 fn item_media(project: &Project, item: PlaylistItem) -> Option<Media> {
     match item {
         PlaylistItem::Timeline(id) => Some(Media::Chapter(id, 0)),
+        PlaylistItem::TimelineChapter { id, chapter } => Some(Media::Chapter(id, chapter)),
+        PlaylistItem::ChapterPlaylistEntry { id, entry } => {
+            let playlist = project.chapter_playlists.get(&id)?;
+            let chapter = playlist
+                .chapters
+                .get(usize::try_from(entry).ok()?)
+                .copied()?;
+            Some(Media::Chapter(playlist.timeline, chapter))
+        }
         PlaylistItem::Slideshow(id) => project
             .slideshows
             .get(&id)?
@@ -727,25 +737,86 @@ fn item_media(project: &Project, item: PlaylistItem) -> Option<Media> {
     }
 }
 
-/// Encore's marks of a link on the node it leads to: the audio track and subtitle it selects (the disc's first play
-/// and buttons can), then the chapter of a timeline it plays from or the button a menu is entered at ("A2 S1 C1",
-/// "B2"; a link to the menu's default button shows that button too, as Encore's "B1" for a disc's first play). Empty
-/// when it says none of these (a playlist).
-pub(crate) fn link_badge(project: &Project, port: &Port, link: &Link) -> String {
-    let (audio, subtitle) = match port {
-        Port::FirstPlay => (
-            project.settings.audio_default,
-            project.settings.subtitle_default,
-        ),
+/// The audio and subtitle a link field selects before it jumps (Encore's Specify Link "Audio" / "Subtitle"): the disc's
+/// Set Audio / Set Subtitle for the first play, a button's own, an end action's and an override's (M6.1256), a Menu
+/// Remote's, the Title button's and a new playlist item's (M6.1262). `None` for a field that selects none (a title's If
+/// Not Allowed, which Encore does not have) or whose owner is gone.
+pub(crate) fn port_streams(project: &Project, port: &Port) -> Option<LinkStreams> {
+    match port {
+        Port::FirstPlay => Some(LinkStreams {
+            audio: project.settings.audio_default,
+            subtitle: project.settings.subtitle_default,
+        }),
         Port::Button { menu, index } => project
             .menus
             .get(menu)
             .and_then(|menu| menu.buttons.get(*index))
-            .map_or((None, SubtitleDefault::NoChange), |button| {
-                (button.audio, button.subtitle)
+            .map(|button| LinkStreams {
+                audio: button.audio,
+                subtitle: button.subtitle,
             }),
-        _ => (None, SubtitleDefault::NoChange),
-    };
+        Port::EndAction(node) => match node {
+            NodeId::Timeline(id) => project
+                .timelines
+                .get(id)
+                .map(|found| found.end_action_streams),
+            NodeId::Slideshow(id) => project
+                .slideshows
+                .get(id)
+                .map(|found| found.end_action_streams),
+            NodeId::Playlist(id) => project
+                .playlists
+                .get(id)
+                .map(|found| found.end_action_streams),
+            NodeId::ChapterPlaylist(id) => project
+                .chapter_playlists
+                .get(id)
+                .map(|found| found.end_action_streams),
+            NodeId::Menu(id) => project.menus.get(id).map(|found| found.end_action_streams),
+            NodeId::FirstPlay => None,
+        },
+        Port::Override(id) => project
+            .timelines
+            .get(id)
+            .map(|found| found.override_streams),
+        Port::MenuOverride(id) => project.menus.get(id).map(|found| found.override_streams),
+        Port::SlideshowOverride(id) => project
+            .slideshows
+            .get(id)
+            .map(|found| found.override_streams),
+        Port::ChapterPlaylistOverride(id) => project
+            .chapter_playlists
+            .get(id)
+            .map(|found| found.override_streams),
+        // M6.1262: the other links Encore's Specify Link gives the tracks too.
+        Port::TitleButton => Some(project.settings.title_remote_streams),
+        Port::DiscOverride => Some(project.settings.first_play_override_streams),
+        Port::MenuRemote(id) => project
+            .timelines
+            .get(id)
+            .map(|found| found.menu_remote_streams),
+        Port::SlideshowMenuRemote(id) => project
+            .slideshows
+            .get(id)
+            .map(|found| found.menu_remote_streams),
+        Port::ButtonOverride { menu, index } => project
+            .menus
+            .get(menu)
+            .and_then(|menu| menu.buttons.get(*index))
+            .map(|button| button.override_streams),
+        // An item list's link adds an item, which starts with none (each item's own are the playlist's).
+        Port::PlaylistItems(id) => project.playlists.get(id).map(|_| LinkStreams::default()),
+        // Not in Encore: a title's If Not Allowed (DiscCraft's own, M6.363).
+        Port::ParentalAlternative(_) => None,
+    }
+}
+
+/// Encore's marks of a link on the node it leads to: the audio track and subtitle it selects ([`port_streams`]), then
+/// the chapter of a timeline it plays from or the button a menu is entered at ("A2 S1 C1", "B2"; a link to the menu's
+/// default button shows that button too, as Encore's "B1" for a disc's first play). Empty when it says none of these
+/// (a playlist).
+pub(crate) fn link_badge(project: &Project, port: &Port, link: &Link) -> String {
+    let LinkStreams { audio, subtitle } = port_streams(project, port).unwrap_or_default();
     let mut marks = Vec::new();
     if let Some(track) = audio {
         marks.push(format!("A{track}"));
@@ -1142,7 +1213,7 @@ pub(crate) fn link_to(node: NodeId) -> Option<Link> {
         NodeId::Timeline(id) => Some(Link::Timeline { id, chapter: 0 }),
         NodeId::Slideshow(id) => Some(Link::Slideshow { id }),
         NodeId::Playlist(id) => Some(Link::Playlist { id }),
-        NodeId::ChapterPlaylist(id) => Some(Link::ChapterPlaylist { id }),
+        NodeId::ChapterPlaylist(id) => Some(Link::chapter_playlist(id)),
     }
 }
 
@@ -1540,7 +1611,7 @@ fn resolve_target(project: &Project, link: &Link) -> Option<NodeId> {
             .slideshows
             .contains_key(id)
             .then_some(NodeId::Slideshow(*id)),
-        Link::ChapterPlaylist { id } => project
+        Link::ChapterPlaylist { id, .. } => project
             .chapter_playlists
             .contains_key(id)
             .then_some(NodeId::ChapterPlaylist(*id)),
@@ -3714,6 +3785,13 @@ impl DiscCraftApp {
     /// the item its place in the tree beside the link (Encore lines up the node of the newest link), in the same
     /// step.
     pub(crate) fn apply_link(&mut self, command: &str, base: Map<String, Value>, link: &Link) {
+        // M6.1270: a pick whip dragged from a combined sheet links every item chosen there.
+        if self.combined.is_none()
+            && let Some(whip) = self.whip_combined.take()
+        {
+            self.with_combined(Some(whip), |app| app.apply_link(command, base, link));
+            return;
+        }
         let project = &self.session.project;
         let placed = resolve_target(project, link).filter(|node| placed_from_tray(project, *node));
         let steps = self.session.undo_depth();
@@ -4292,9 +4370,19 @@ mod tests {
         );
         // Under the tray, out of sight: nothing.
         assert_eq!(link_target(targets, visible, &end, at(250.0, 620.0)), None);
-        // The Title button takes only a menu.
+        // M6.1265: the Title button takes a timeline from its start, as Encore's; a playlist's items take no menu.
         assert_eq!(
             link_target(targets, visible, &Port::TitleButton, at(250.0, 20.0)),
+            Some((
+                title,
+                Link::Timeline {
+                    id: TimelineId(3),
+                    chapter: 0
+                }
+            ))
+        );
+        assert_eq!(
+            link_target(targets, visible, &Port::PlaylistItems(1), at(20.0, 10.0)),
             None
         );
     }
@@ -4414,6 +4502,22 @@ mod tests {
             menu.default_button = 1;
         }
         assert_eq!(link_badge(&project, &end, &default), "B2");
+        // M6.1256: an end action's and an override's tracks are marked too, as a button's.
+        if let Some(found) = project.timelines.get_mut(&timeline) {
+            found.end_action_streams = disccraft_project::LinkStreams {
+                audio: Some(3),
+                subtitle: SubtitleDefault::Stream(2),
+            };
+            found.override_streams = disccraft_project::LinkStreams {
+                audio: None,
+                subtitle: SubtitleDefault::Stream(3),
+            };
+        }
+        assert_eq!(link_badge(&project, &end, &third), "A3 S2 C3");
+        assert_eq!(
+            link_badge(&project, &Port::Override(timeline), &start),
+            "S3 C1"
+        );
         Ok(())
     }
 
@@ -4845,14 +4949,18 @@ mod tests {
         Ok(())
     }
 
-    /// The Title button links only to menus and uses its own command.
+    /// The Title button links to menus and (M6.1265, as Encore's) titles, not to the disc, and uses its own command.
     #[test]
-    fn title_button_port_accepts_menus_only() {
-        assert!(port_accepts(&Port::TitleButton, NodeId::Menu(MenuId(1))));
-        assert!(!port_accepts(
-            &Port::TitleButton,
-            NodeId::Timeline(TimelineId(1))
-        ));
+    fn title_button_port_accepts_menus_and_titles() {
+        for node in [
+            NodeId::Menu(MenuId(1)),
+            NodeId::Timeline(TimelineId(1)),
+            NodeId::Slideshow(2),
+            NodeId::Playlist(3),
+            NodeId::ChapterPlaylist(4),
+        ] {
+            assert!(port_accepts(&Port::TitleButton, node), "{node:?}");
+        }
         assert!(!port_accepts(&Port::TitleButton, NodeId::FirstPlay));
         assert!(port_accepts(
             &Port::FirstPlay,
@@ -4889,7 +4997,7 @@ mod tests {
         assert_eq!(link_to(NodeId::Playlist(9)), Some(Link::Playlist { id: 9 }));
         assert_eq!(
             link_to(NodeId::ChapterPlaylist(4)),
-            Some(Link::ChapterPlaylist { id: 4 })
+            Some(Link::chapter_playlist(4))
         );
     }
 

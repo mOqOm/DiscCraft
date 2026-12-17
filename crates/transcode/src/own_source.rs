@@ -222,6 +222,7 @@ struct State {
 /// When it is such a file but its frames cannot be found.
 pub(crate) fn with_own_video(
     reader: &SharedReader,
+    whole: Option<&std::path::Path>,
     head: &[u8],
     general: Arc<dyn MediaSource>,
 ) -> Result<Arc<dyn MediaSource>, TranscodeError> {
@@ -230,7 +231,7 @@ pub(crate) fn with_own_video(
     let found = if head.get(..4) == Some(b"RIFF") {
         avi_frames(reader)
     } else if head.get(..4) == Some(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        matroska_frames(reader)?.map(|(format, setup, frames, tagged)| {
+        matroska_frames(reader, whole)?.map(|(format, setup, frames, tagged)| {
             colour = tagged;
             (format, setup, frames)
         })
@@ -305,7 +306,7 @@ pub(crate) fn alone(
         start_timecode: None,
         file_size: Some(reader.len()),
     }));
-    let source = with_own_video(reader, head, silent)?;
+    let source = with_own_video(reader, None, head, silent)?;
     Ok(source.info().video.is_some().then_some(source))
 }
 
@@ -344,7 +345,7 @@ impl MediaSource for Silent {
 /// The Theora stream of an Ogg file: the format, its headers (Xiph-laced, as a Matroska track keeps them), its data
 /// packets and the video stream its headers describe. `None` for a file with no Theora stream DiscCraft can read.
 fn ogg_frames(reader: &SharedReader) -> Option<(Format, Vec<u8>, Frames, VideoStreamInfo)> {
-    let source = Shared(reader.clone());
+    let source = Shared::new(reader);
     let file = craft_media::ogg::open(&source).ok()?;
     let stream = file
         .streams
@@ -403,8 +404,9 @@ fn avi_frames(reader: &SharedReader) -> Option<(Format, Vec<u8>, Frames)> {
 /// itself, and the colours its `Colour` element gives (`None` for another file).
 fn matroska_frames(
     reader: &SharedReader,
+    whole: Option<&std::path::Path>,
 ) -> Result<Option<(Format, Vec<u8>, Frames, ContainerColour)>, TranscodeError> {
-    let source = Shared(reader.clone());
+    let source = Shared::of(reader, whole);
     // The track's codec first, from the header alone: a file of another format is not indexed here.
     let quick = OpenOptions {
         index: false,
@@ -509,15 +511,47 @@ fn after_bitmap_header(format: &[u8]) -> Vec<u8> {
 
 /// The file's reader as craft-media's readers take one.
 #[derive(Clone)]
-pub(crate) struct Shared(pub(crate) SharedReader);
+pub(crate) struct Shared {
+    pub(crate) reader: SharedReader,
+    /// The file `reader` reads whole, when it does: its version is the reader's. craft-media's index stores know a file
+    /// by it, and scan one without it again in every run (M9.174).
+    whole: Option<Arc<std::fs::File>>,
+}
+
+impl Shared {
+    /// `reader`, of nothing craft-media can keep an index of between runs.
+    pub(crate) fn new(reader: &SharedReader) -> Self {
+        Self {
+            reader: reader.clone(),
+            whole: None,
+        }
+    }
+
+    /// `reader`, which reads the file `whole` from its start to its end when that is given (and is as long).
+    pub(crate) fn of(reader: &SharedReader, whole: Option<&std::path::Path>) -> Self {
+        let whole = whole
+            .and_then(|path| std::fs::File::open(path).ok())
+            .filter(|file| file.metadata().is_ok_and(|told| told.len() == reader.len()));
+        Self {
+            reader: reader.clone(),
+            whole: whole.map(Arc::new),
+        }
+    }
+}
 
 impl craft_media::ByteSource for Shared {
     fn len(&self) -> u64 {
-        self.0.len()
+        self.reader.len()
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.0.read_at(offset, buf)
+        self.reader.read_at(offset, buf)
+    }
+
+    fn content_version(&self) -> Option<Vec<u8>> {
+        self.whole
+            .as_deref()
+            .and_then(craft_media::ByteSource::content_version)
     }
 }
 
@@ -781,7 +815,7 @@ mod tests {
             start_timecode: None,
             file_size: Some(bytes.len() as u64),
         }));
-        let source = with_own_video(&reader, &bytes[..64], general).unwrap();
+        let source = with_own_video(&reader, None, &bytes[..64], general).unwrap();
         assert_eq!(source.info().video.as_ref().unwrap().codec, "PNG");
         let first = source
             .video_frame(FrameRequest::full(rate.tick_of(0)))
@@ -833,7 +867,8 @@ mod tests {
     fn a_matroska_file_of_png_frames_shows_each_at_its_time() {
         let bytes = crate::test_mkv::usual();
         let reader: SharedReader = Arc::new(Bytes(bytes.clone()));
-        let source = with_own_video(&reader, &bytes[..4], matroska_general(bytes.len())).unwrap();
+        let source =
+            with_own_video(&reader, None, &bytes[..4], matroska_general(bytes.len())).unwrap();
         let rate = FrameRate { num: 25, den: 1 };
         let red = |level: u8| vec![level, 0, 0, 255, 0, level, 0, 255];
         for (frame, level) in [(0, 0), (1, 40), (2, 80), (4, 160)] {
@@ -857,7 +892,7 @@ mod tests {
             let effort = disccraft_test_support::Effort::start();
             let reader: SharedReader = Arc::new(Bytes(case.clone()));
             let head = case.get(..4).unwrap_or_default();
-            if let Ok(source) = with_own_video(&reader, head, matroska_general(case.len())) {
+            if let Ok(source) = with_own_video(&reader, None, head, matroska_general(case.len())) {
                 opened += 1;
                 for frame in [-1, 0, 1, 4, 5, 12, 1_000_000] {
                     let _ = source.video_frame(FrameRequest::full(rate.tick_of(frame)));

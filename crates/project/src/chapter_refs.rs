@@ -2,20 +2,23 @@
 //! (M6.428).
 //!
 //! Links (`Link::Timeline { chapter }`: buttons, end actions, first play, overrides, remotes), chapter playlist
-//! entries and parental chapters name a chapter by its index. Encore's point at the chapter marker itself: a
-//! chapter added before one, or one moved past it, does not change what they play. Before M6.428 only removing a
+//! entries, parental chapters and playlists' items (M6.1274) name a chapter by its index. Encore's point at the chapter
+//! marker itself: a chapter added before one, or one moved past it, does not change what they play. Before M6.428 only removing a
 //! chapter renumbered the chapter playlists; adding or moving one left every index where it was, so a button or a
 //! chapter playlist entry silently played the chapter that now had its old number.
 
 use crate::ids::TimelineId;
 use crate::link::Link;
+use crate::lists::PlaylistItem;
 use crate::model::Project;
 use crate::words::{Words, default_chapter_number};
 
 impl Project {
     /// Renumbers everything that names a chapter of `timeline`: `map` gives each old index its new one, `None`
     /// for a chapter that went. A link to a chapter that went is no longer set (as a link to a removed menu or
-    /// timeline); chapter playlist entries and parental chapters of it go.
+    /// timeline); chapter playlist entries and parental chapters of it go, and so do the links to those entries
+    /// (M6.1266: the links to the entries after them follow them). M6.1274: so do the playlists' items that play it,
+    /// or one of those entries (the timeline's first chapter is the whole timeline).
     pub(crate) fn remap_chapters(
         &mut self,
         timeline: TimelineId,
@@ -37,14 +40,40 @@ impl Project {
                 }
             }
         });
+        // M6.1274: a playlist's item that plays the timeline from a chapter follows it, and goes with it.
+        for playlist in self.playlists.values_mut() {
+            playlist.remap_items(|item| match item {
+                PlaylistItem::TimelineChapter { id, chapter } if id == timeline => {
+                    index(chapter).map(|new| PlaylistItem::timeline_chapter(id, new))
+                }
+                other => Some(other),
+            });
+        }
+        let mut moved: Vec<(u64, Vec<Option<usize>>)> = Vec::new();
         for playlist in self.chapter_playlists.values_mut() {
-            if playlist.timeline == timeline {
-                playlist.chapters = playlist
-                    .chapters
-                    .iter()
-                    .filter_map(|chapter| index(*chapter))
-                    .collect();
+            if playlist.timeline != timeline {
+                continue;
             }
+            // Where each entry is now.
+            let mut entries = Vec::with_capacity(playlist.chapters.len());
+            let mut kept = Vec::with_capacity(playlist.chapters.len());
+            for chapter in &playlist.chapters {
+                entries.push(index(*chapter).map(|new| {
+                    kept.push(new);
+                    kept.len().saturating_sub(1)
+                }));
+            }
+            playlist.chapters = kept;
+            if entries
+                .iter()
+                .enumerate()
+                .any(|(old, new)| *new != Some(old))
+            {
+                moved.push((playlist.id, entries));
+            }
+        }
+        for (id, entries) in moved {
+            self.remap_entry_links(id, &|old| entries.get(old).copied().flatten());
         }
         if let Some(found) = self.timelines.get_mut(&timeline) {
             found

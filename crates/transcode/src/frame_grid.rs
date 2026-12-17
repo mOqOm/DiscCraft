@@ -10,7 +10,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff;
 use craft_media::matroska::{self, Demuxer, OpenOptions, open_with};
 use filmcraft_time::{FrameRate, Tick};
@@ -207,7 +206,7 @@ fn is_counted(stored: &[Tick], rate: FrameRate) -> bool {
 
 /// When all the pictures of the MP4 or QuickTime file at `path` are shown by its own times, in order.
 fn stored_of_mp4(path: &Path) -> Option<Vec<Tick>> {
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let number = file.track_of_kind(isobmff::TrackKind::Video)?;
     let times = times_of_mp4(&file, number, usize::MAX)?;
@@ -438,7 +437,7 @@ fn head(path: &Path) -> Option<Head> {
     if is_matroska(path)? {
         return head_of_matroska(path);
     }
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let number = file.track_of_kind(isobmff::TrackKind::Video)?;
     let _ = file
@@ -478,7 +477,7 @@ fn in_order(mut times: Vec<i64>) -> Vec<i64> {
 
 /// [`head`] of a Matroska file.
 fn head_of_matroska(path: &Path) -> Option<Head> {
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,

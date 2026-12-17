@@ -56,7 +56,8 @@ fn show(images: Vec<PathBuf>, out: PathBuf) -> Job {
                 fit: SlideFit::ScaleAndMatte,
                 transition: None,
                 motion: (number % 2 == 1).then_some(Motion {
-                    pan: (1, 0),
+                    from: (1, 0),
+                    to: (-1, 0),
                     zoom: 1,
                 }),
                 opaque: false,
@@ -66,6 +67,7 @@ fn show(images: Vec<PathBuf>, out: PathBuf) -> Job {
         let transition = Transition {
             kind: SlideTransition::CrossDissolve,
             seconds: 0.2,
+            options: crate::transitions::Options::FIRST,
         };
         let (video, audio) = (out.with_extension("m2v"), out.with_extension("wav"));
         let made = crate::slideshow::render_slideshow(

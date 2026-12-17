@@ -574,6 +574,7 @@ impl MediaSource for WithOwnSound {
 /// read, or reads at a wrong rate, read by DiscCraft. `general` itself when there is none.
 pub(crate) fn with_own_sound(
     reader: &SharedReader,
+    whole: Option<&Path>,
     head: &[u8],
     general: Arc<dyn MediaSource>,
 ) -> Arc<dyn MediaSource> {
@@ -588,7 +589,7 @@ pub(crate) fn with_own_sound(
         (!streams.is_empty()).then(|| avi_sounds(reader)).flatten()
     } else if head.get(..4) == Some(&[0x1A, 0x45, 0xDF, 0xA3]) {
         has(&["A_MS/ACM", "A_ALAC"])
-            .then(|| matroska_sounds(reader))
+            .then(|| matroska_sounds(reader, whole))
             .flatten()
     } else if matches!(
         head.get(4..8),
@@ -695,7 +696,7 @@ pub fn sound_was_misread(path: &Path) -> bool {
 
 /// The sound tracks of an MP4 or QuickTime file, with the ones DiscCraft can read.
 fn mp4_sounds(reader: &SharedReader) -> Option<Vec<Option<Placed>>> {
-    let file = isobmff::open(Shared(reader.clone())).ok()?;
+    let file = isobmff::open(Shared::new(reader)).ok()?;
     let sounds = file
         .tracks
         .iter()
@@ -770,13 +771,13 @@ fn mp4_sound(reader: &SharedReader, file: &Mp4File, number: usize) -> Option<Pla
 }
 
 /// The sound tracks of a Matroska file, with the ones DiscCraft can read.
-fn matroska_sounds(reader: &SharedReader) -> Option<Vec<Option<Placed>>> {
+fn matroska_sounds(reader: &SharedReader, whole: Option<&Path>) -> Option<Vec<Option<Placed>>> {
     let options = OpenOptions {
         index: true,
         verify_crc: false,
         index_limit: None,
     };
-    let file = Arc::new(matroska::open_with(Shared(reader.clone()), &options).ok()?);
+    let file = Arc::new(matroska::open_with(Shared::of(reader, whole), &options).ok()?);
     let tracks: Vec<usize> = file
         .tracks
         .iter()
@@ -833,7 +834,7 @@ fn matroska_sound(
             }
             let frames = starts.last()?.checked_add(long)?;
             let packets = Packets::Matroska {
-                source: Shared(reader.clone()),
+                source: Shared::new(reader),
                 file: Arc::clone(file),
                 track: number,
             };

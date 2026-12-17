@@ -15,14 +15,21 @@
 //! M6.776: recordings joined end to end ([`crate::ts_clock`]) are read here too, whatever their video: each starts at
 //! its first picture a player can start at, the one before it shown until then. M6.777: and so are streams with
 //! pictures missing in the middle, or damaged ([`crate::lost_pictures`]).
+//!
+//! M6.1239: and H.264 whose GOPs after the first open with a key picture that has leading pictures (an open GOP: B
+//! pictures shown before it that refer to the GOP before it, [`Leading`]). The media reader starts at such a key
+//! picture as at an IDR picture, decodes its leading pictures from there without the pictures they refer to, and keeps
+//! them: once a picture after it had been asked for first (a thumbnail, a jump in the monitor), the leading pictures
+//! were shown so, also to a conversion that read the file in order afterwards with the same reader. Here a leading
+//! picture is always decoded from the key picture before it ([`EsSource`]).
 
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use craft_media::CodecId;
 use craft_media::mpegts::{Codec, File, Kind};
-use craft_media::{CodecId, ReadSeekSource};
 use filmcraft_codecs::MpegSource;
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource};
@@ -39,6 +46,8 @@ const KEYS_APART: i64 = 2 * 90_000 + 9_000;
 const LOOKED_THROUGH: usize = 900;
 /// How many stretches without an IDR picture are looked through before the media reader is left to read the file.
 const STRETCHES: usize = 3;
+/// How many pictures after a key picture are looked at for its leading pictures (H.264 has no more B pictures in a row).
+const LEADING: usize = 16;
 
 /// An MPEG-2 sequence header's start code (ISO/IEC 13818-2 6.2.2.1).
 const SEQUENCE_HEADER: [u8; 4] = [0, 0, 1, 0xb3];
@@ -60,7 +69,7 @@ impl Index {
 
 /// The frames of a transport stream's video, read where its index says.
 struct TsFrames {
-    source: ReadSeekSource<fs::File>,
+    source: fs::File,
     index: Index,
     stream: usize,
     codec: CodecId,
@@ -70,7 +79,7 @@ struct TsFrames {
 }
 
 impl TsFrames {
-    fn new(source: ReadSeekSource<fs::File>, index: Index) -> Option<Self> {
+    fn new(source: fs::File, index: Index) -> Option<Self> {
         let file = index.file()?;
         let stream = file.find(Kind::Video, |codec| {
             matches!(
@@ -171,6 +180,14 @@ impl TsFrames {
 }
 
 impl TsFrames {
+    /// Whether a GOP after the first opens with a key picture that has leading pictures (M6.1239).
+    fn has_leading_pictures(&self) -> bool {
+        let mut leading = Leading::default();
+        self.frames
+            .iter()
+            .any(|frame| leading.is_one(frame.pts, frame.key))
+    }
+
     /// Whether pictures are missing or damaged (M6.777).
     fn is_broken(&self) -> bool {
         self.index.file().is_some_and(|file| {
@@ -211,6 +228,42 @@ impl Units for TsFrames {
             }
             known => known == 2,
         }
+    }
+}
+
+/// Looks for the leading pictures of the key pictures after the first one, picture after picture in decoding order
+/// (M6.1239): pictures after a key picture that are shown before it, and so refer to the GOP before it (an open GOP).
+/// Those of the first key picture are not looked for: nothing comes before them (a recording that starts in the middle
+/// of a GOP).
+#[derive(Default)]
+pub(crate) struct Leading {
+    /// How many key pictures came.
+    keys: usize,
+    /// When the last key picture after the first is shown, and how many pictures came after it.
+    key: Option<(i64, usize)>,
+}
+
+impl Leading {
+    /// Whether the picture shown at `time` (`key`: a key picture), the next in decoding order, is a leading picture of
+    /// a key picture after the first.
+    pub(crate) fn is_one(&mut self, time: Option<i64>, key: bool) -> bool {
+        if key {
+            self.keys = self.keys.saturating_add(1);
+            self.key = time.filter(|_| self.keys > 1).map(|time| (time, 0));
+            return false;
+        }
+        match (&mut self.key, time) {
+            (Some((shown, after)), Some(time)) if *after < LEADING => {
+                *after += 1;
+                time < *shown
+            }
+            _ => false,
+        }
+    }
+
+    /// How many key pictures came.
+    pub(crate) fn keys(&self) -> usize {
+        self.keys
     }
 }
 
@@ -306,13 +359,14 @@ fn pictures(
 }
 
 /// `media`, a transport stream the media reader opened (`path` the file), with its H.264 pictures read from every
-/// GOP's I picture, when IDR pictures are far apart in it, or pictures are missing in it or damaged (M6.777, HEVC's
-/// too); `None` when that is not so, or the pictures have no times.
+/// GOP's I picture, when IDR pictures are far apart in it, or its GOPs after the first open with a key picture that
+/// has leading pictures (M6.1239), or pictures are missing in it or damaged (M6.777, HEVC's too); `None` when that is
+/// not so, or the pictures have no times.
 pub(crate) fn with_open_gops(name: &str, media: &Arc<MpegSource>, path: &Path) -> Option<Read> {
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let frames = TsFrames::new(source, Index::Media(media.clone()))?;
     let is_wanted = match frames.codec {
-        CodecId::H264 => frames.is_wanted() || frames.is_broken(),
+        CodecId::H264 => frames.is_wanted() || frames.has_leading_pictures() || frames.is_broken(),
         CodecId::Hevc => frames.is_broken(),
         _ => false,
     };
@@ -440,7 +494,7 @@ impl MediaSource for OpenGops {
 
 #[cfg(test)]
 mod tests {
-    use super::{placed, shown_order};
+    use super::{Leading, placed, shown_order};
     use crate::field_pairs::CodedFrame;
     use filmcraft_time::FrameRate;
 
@@ -504,5 +558,49 @@ mod tests {
         // Two pictures at one time stay two frames.
         assert_eq!(placed(&[0, 3600, 3600, 7200, 14_400], pal), [0, 1, 2, 3, 4]);
         assert_eq!(placed(&[], pal), Vec::<i64>::new());
+    }
+
+    /// M6.1239: the leading pictures of a key picture after the first are those after it in decoding order that are shown
+    /// before it; not the B pictures of a GOP shown before the P picture after them, nor those of the first key picture.
+    #[test]
+    fn leading_pictures_are_shown_before_a_later_key_picture() {
+        let leading = |pictures: &[(i64, bool)]| {
+            let mut leading = Leading::default();
+            pictures
+                .iter()
+                .any(|(time, key)| leading.is_one(Some(*time), *key))
+        };
+        // Decoding order, a frame a step: I0 P3 B1 B2 P6 B4 B5, then I9 B7 B8 (open) or I9 P12 B10 B11 (closed).
+        let gop = [
+            (0, true),
+            (3, false),
+            (1, false),
+            (2, false),
+            (6, false),
+            (4, false),
+            (5, false),
+        ];
+        let open = [gop.as_slice(), &[(9, true), (7, false), (8, false)]].concat();
+        let closed = [
+            gop.as_slice(),
+            &[(9, true), (12, false), (10, false), (11, false)],
+        ]
+        .concat();
+        assert!(leading(&open));
+        assert!(!leading(&closed));
+        assert!(!leading(&gop));
+        // A recording that starts with the leading pictures of its first key picture.
+        assert!(!leading(&[
+            (9, true),
+            (7, false),
+            (8, false),
+            (12, false),
+            (10, false)
+        ]));
+        let mut keys = Leading::default();
+        for (time, key) in open {
+            let _ = keys.is_one(Some(time), key);
+        }
+        assert_eq!(keys.keys(), 2);
     }
 }

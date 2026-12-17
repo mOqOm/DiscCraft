@@ -124,6 +124,57 @@ impl Beside {
         }
         spare
     }
+
+    /// How many bits of the pictures after `before` (in decoding order, as the multiplexer takes them) can have come at
+    /// `rate` when the first of them is decoded, where `before` goes as it did; `None` after none (a full buffer).
+    pub(super) fn buffer_after(self, before: &[Picture], rate: u32) -> Option<u64> {
+        let spare = self.spare_times(&taken(before));
+        let (last, spare) = before.last().zip(spare.last())?;
+        let time = spare.saturating_add(last.duration).saturating_sub(AHEAD);
+        Some(bytes_in(time, rate).saturating_mul(8))
+    }
+
+    /// Whether the pictures `is` are sent in time where `was` were (M6.1233): as many, in decoding order from the same
+    /// moment on, those at `made` coded anew. These are to go a little ahead of when they are decoded, and the others as
+    /// early as before but for a couple of packs, or that much ahead all the same; and the last ones as early as before,
+    /// unless they are the video's last (`to_the_end`): what is after them goes as it did.
+    pub(super) fn keeps_up(
+        self,
+        (was, is): (&[Picture], &[Picture]),
+        made: Range<usize>,
+        to_the_end: bool,
+    ) -> bool {
+        if was.len() != is.len() || made.end > is.len() {
+            return false;
+        }
+        let (was, is) = (self.spare_times(&taken(was)), self.spare_times(&taken(is)));
+        let times = was.iter().zip(&is).enumerate().skip(made.start);
+        let mut in_time = times.map(|(index, (was, is))| {
+            let least = match made.contains(&index) {
+                true => BARELY,
+                false => was.saturating_sub(PACKS).min(BARELY),
+            };
+            *is >= least
+        });
+        let last = was.last().zip(is.last());
+        let caught_up = last.is_some_and(|(was, is)| *is >= was.saturating_sub(PACKS));
+        in_time.all(|in_time| in_time) && (to_the_end || caught_up)
+    }
+}
+
+/// `pictures` as the multiplexer takes them.
+fn taken(pictures: &[Picture]) -> Vec<CodedPicture> {
+    let mut dts = START_DTS;
+    let pictures = pictures.iter().map(|picture| {
+        let coded = CodedPicture {
+            bytes: u64::try_from(picture.len).unwrap_or(u64::MAX),
+            dts,
+            gop_start: picture.gop_start,
+        };
+        dts = dts.saturating_add(picture.duration);
+        coded
+    });
+    pictures.collect()
 }
 
 /// Writes the joined video `joined`, of `pieces`, to `out`, the pictures where they meet made small enough to be sent in
@@ -840,5 +891,56 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// M6.1233: pictures made larger are in time where the multiplexer has room for them, and not where the sound takes
+    /// it; the pictures after them are to catch up.
+    #[test]
+    fn larger_pictures_are_told_whether_they_keep_up() {
+        use disccraft_psmux::es::{Picture, PictureType};
+        // Ten seconds of PAL at 4 Mbps, an I picture each half a second.
+        let pictures = |larger: &Range<usize>, by: usize| -> Vec<Picture> {
+            let picture = |index: usize| Picture {
+                offset: 0,
+                len: match (index.is_multiple_of(12), larger.contains(&index)) {
+                    (true, true) => 60_000 * by,
+                    (true, false) => 60_000,
+                    (false, true) => 15_000 * by,
+                    (false, false) => 15_000,
+                },
+                kind: PictureType::P,
+                temporal_reference: 0,
+                gop_start: index.is_multiple_of(12),
+                closed_gop: true,
+                broken_link: false,
+                has_sequence_header: false,
+                top_field_first: true,
+                repeat_first_field: false,
+                progressive_frame: true,
+                duration: super::SECOND / 25,
+                pts: 0,
+                dts: 0,
+            };
+            (0..250).map(picture).collect()
+        };
+        let was = pictures(&(0..0), 1);
+        let run = 120..144;
+        let beside = |sound| Beside {
+            sound,
+            subtitles: 0,
+        };
+        for (sound, by, keeps_up) in [
+            (0, 1, true),
+            (0, 2, true),
+            (4_500_000, 1, true),
+            (4_500_000, 2, false),
+        ] {
+            let is = pictures(&run, by);
+            let found = beside(sound).keeps_up((&was, &is), run.clone(), false);
+            assert_eq!(found, keeps_up, "{sound} {by}");
+        }
+        // Not as many.
+        let fewer = &was[1..];
+        assert!(!beside(0).keeps_up((&was, fewer), run, true));
     }
 }

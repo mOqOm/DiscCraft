@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use disccraft_project::{DiscKind, MAX_AUDIO_TRACKS, Project, Timeline, VideoStandard};
@@ -47,29 +47,48 @@ pub(crate) struct LoadedTitle {
 /// The bytes of a loaded sound: a DVD's in memory, a Blu-ray's still in their file until its clip is written (M6.1051: the
 /// sound of all its titles was in memory before the first clip was).
 pub(crate) enum SoundBytes {
-    Memory(Vec<u8>),
     File(FileBytes),
+    /// A DVD's, read whole from the file at `path` (`len` bytes). M6.1214: let go of (`None`) while its title waits for the
+    /// disc image its VOBs are written into, and read again then.
+    Read {
+        bytes: Option<Vec<u8>>,
+        path: PathBuf,
+        len: usize,
+    },
 }
+
+/// What a sound that was let go of has: nothing.
+static NO_BYTES: Vec<u8> = Vec::new();
 
 impl SoundBytes {
     fn open(path: &Path, kind: DiscKind) -> Result<Self, DvdError> {
         match kind {
-            DiscKind::Dvd => read_path(path).map(Self::Memory),
+            DiscKind::Dvd => Self::read(path),
             DiscKind::BluRay => open_path(path).map(Self::File),
         }
+    }
+
+    /// The whole file at `path`, in memory.
+    fn read(path: &Path) -> Result<Self, DvdError> {
+        let bytes = read_path(path)?;
+        Ok(Self::Read {
+            len: bytes.len(),
+            bytes: Some(bytes),
+            path: path.to_path_buf(),
+        })
     }
 
     /// A DVD's, for its multiplexer (nothing of one that is still in its file).
     pub(crate) fn in_memory(&self) -> &[u8] {
         match self {
-            Self::Memory(bytes) => bytes,
+            Self::Read { bytes, .. } => bytes.as_deref().unwrap_or_default(),
             Self::File(_) => &[],
         }
     }
 
     fn bytes(&self) -> &dyn VideoBytes {
         match self {
-            Self::Memory(bytes) => bytes,
+            Self::Read { bytes, .. } => bytes.as_ref().unwrap_or(&NO_BYTES),
             Self::File(file) => file,
         }
     }
@@ -81,12 +100,55 @@ impl SoundBytes {
         }
     }
 
+    /// M6.1214: lets go of a DVD's bytes until [`SoundBytes::wake`].
+    fn let_go(&mut self) {
+        if let Self::Read { bytes, .. } = self {
+            *bytes = None;
+        }
+    }
+
+    /// Reads the bytes that were let go of again: they must be as many as they were.
+    fn wake(&mut self) -> Result<(), DvdError> {
+        if let Self::Read {
+            bytes: bytes @ None,
+            path,
+            len,
+        } = self
+        {
+            let read = read_path(path)?;
+            if read.len() != *len {
+                return Err(changed(path));
+            }
+            *bytes = Some(read);
+        }
+        Ok(())
+    }
+
     pub(crate) fn shared(self) -> Arc<dyn VideoBytes + Send + Sync> {
         match self {
-            Self::Memory(bytes) => Arc::new(bytes),
+            Self::Read {
+                bytes: Some(bytes), ..
+            } => Arc::new(bytes),
+            Self::Read { bytes: None, .. } => Arc::new(Vec::new()),
             Self::File(file) => Arc::new(file),
         }
     }
+}
+
+/// M6.1214: the WAV file a DVD's LPCM was read from, so that its samples can be let go of while its title waits for the
+/// disc image its VOBs are written into, and read again then.
+pub(crate) struct WavFile {
+    path: PathBuf,
+    /// How many bytes of samples were let go of (`None`: they are in memory).
+    resting: Option<usize>,
+}
+
+/// The error of a sound file that is not what it was when its title was made.
+fn changed(path: &Path) -> DvdError {
+    DvdError::Invalid(format!(
+        "{}: the sound changed while the disc was made",
+        path.display()
+    ))
 }
 
 /// One loaded audio stream.
@@ -115,6 +177,8 @@ pub(crate) enum LoadedAudio {
         stream: LpcmStream,
         /// Its samples, when they are still in their file (a Blu-ray's) and not in `stream`.
         samples: Option<WavSamples>,
+        /// A DVD's WAV file, which the samples in `stream` were read from.
+        wav: Option<WavFile>,
         /// Optional ISO 639-1 language.
         language: Option<[u8; 2]>,
     },
@@ -127,6 +191,85 @@ pub(crate) enum LoadedAudio {
         /// Optional ISO 639-1 language.
         language: Option<[u8; 2]>,
     },
+}
+
+impl WavFile {
+    /// The WAV file at `path` of a disc of `kind`: a DVD's (a Blu-ray's samples stay in it, M6.1051).
+    fn of(path: &Path, kind: DiscKind) -> Option<Self> {
+        (kind == DiscKind::Dvd).then(|| Self {
+            path: path.to_path_buf(),
+            resting: None,
+        })
+    }
+}
+
+impl LoadedAudio {
+    /// M6.1214: lets go of a DVD's bytes until [`LoadedAudio::wake`] (its title waits for the disc image its VOBs are
+    /// written into).
+    fn let_go(&mut self) {
+        match self {
+            Self::Ac3 { data, .. } | Self::Dts { data, .. } | Self::Mp2 { data, .. } => {
+                data.let_go();
+            }
+            Self::Lpcm {
+                stream,
+                wav: Some(wav),
+                ..
+            } => {
+                wav.resting = Some(stream.data.len());
+                stream.data = Vec::new();
+            }
+            Self::Lpcm { wav: None, .. } => {}
+        }
+    }
+
+    /// Reads what was let go of again, as it was: an error when the file is no longer what it was.
+    fn wake(&mut self) -> Result<(), DvdError> {
+        match self {
+            Self::Ac3 { data, .. } | Self::Dts { data, .. } | Self::Mp2 { data, .. } => data.wake(),
+            Self::Lpcm {
+                stream,
+                wav: Some(wav),
+                ..
+            } => {
+                let Some(kept) = wav.resting else {
+                    return Ok(());
+                };
+                let mut read = parse_wav(&read_path(&wav.path)?)
+                    .map_err(|err| DvdError::Invalid(format!("WAV parse error: {err}")))?;
+                let same = (read.sample_rate, read.channels, read.bits, read.frame_bytes)
+                    == (
+                        stream.sample_rate,
+                        stream.channels,
+                        stream.bits,
+                        stream.frame_bytes,
+                    );
+                if !same || read.data.len() < kept {
+                    return Err(changed(&wav.path));
+                }
+                // (It ended with the video, M6.806.)
+                read.data.truncate(kept);
+                stream.data = read.data;
+                wav.resting = None;
+                Ok(())
+            }
+            Self::Lpcm { wav: None, .. } => Ok(()),
+        }
+    }
+}
+
+impl LoadedTitle {
+    /// M6.1214: lets go of what a DVD's title holds of its files (its sound, what was read of its video) while it waits for
+    /// the disc image its VOBs are written into, until [`LoadedTitle::wake`].
+    pub(crate) fn let_go(&mut self) {
+        self.audio.iter_mut().for_each(LoadedAudio::let_go);
+        self.video_data.let_go();
+    }
+
+    /// Reads the sound that was let go of again (the video is read as it is muxed).
+    pub(crate) fn wake(&mut self) -> Result<(), DvdError> {
+        self.audio.iter_mut().try_for_each(LoadedAudio::wake)
+    }
 }
 
 /// Load and validate one timeline.
@@ -429,9 +572,14 @@ fn load_subtitles(
             // M6.422: a Blu-ray's SD title takes the PGS segments themselves (`streams::subtitle_tracks`, which
             // replaces these units), so nothing is drawn for it here (this stopped such a build before).
             SubtitleFile::Pgs if project.settings.kind == DiscKind::BluRay => (Vec::new(), None),
-            // M6.541: on a DVD, each picture drawn in the DVD's four colours (`pgs_spu`).
+            // M6.541: on a DVD, each picture drawn in the DVD's four colours (`pgs_spu`); M6.1282: where the title's
+            // video lies.
             SubtitleFile::Pgs => {
-                let pgs = crate::pgs_spu::read_pgs_for_dvd(path, (720, height), track)?;
+                let fit = crate::pgs_spu::Fit {
+                    frame: (720, height),
+                    title_wide: Some(timeline.wide(&project.settings)),
+                };
+                let pgs = crate::pgs_spu::read_pgs_for_dvd(path, fit, track)?;
                 let mut units = Vec::with_capacity(pgs.units.len());
                 for (pts, mut spu) in pgs.units {
                     palette.remap(&mut spu, &pgs.palette);
@@ -982,6 +1130,7 @@ fn load_audio(
                 LoadedAudio::Lpcm {
                     stream,
                     samples,
+                    wav: WavFile::of(path, kind),
                     language,
                 }
             }
@@ -997,7 +1146,11 @@ fn load_audio(
                 }
                 LoadedAudio::Mp2 {
                     stream,
-                    data: SoundBytes::Memory(data),
+                    data: SoundBytes::Read {
+                        len: data.len(),
+                        bytes: Some(data),
+                        path: path.clone(),
+                    },
                     language,
                 }
             }
@@ -1050,6 +1203,7 @@ pub(crate) fn load_soundtrack(
         Ok(LoadedAudio::Lpcm {
             stream,
             samples,
+            wav: WavFile::of(path, kind),
             language,
         })
     }
@@ -1282,15 +1436,64 @@ mod subtitle_tests {
         Ok(())
     }
 
-    /// A picture subtitle (an image script's) goes on the disc at its place in the frame, its fill colour in the
-    /// fill.
+    /// M6.1242: a subtitle track given a copy of its own (an edit on a duplicated timeline) goes on the DVD and the
+    /// Blu-ray with the copy's subtitles; the other timeline's track keeps the file's.
+    #[test]
+    fn a_tracks_own_copy_goes_on_the_disc() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let video = project.add_asset(Path::new("movie.mp4"))?;
+        let subs = project.add_asset(Path::new("subs.srt"))?;
+        let cue = |start: i64, text: &str| SubtitleCue {
+            start: Tick(start * 254_016_000_000),
+            end: Tick((start + 1) * 254_016_000_000),
+            text: text.to_owned(),
+            look: disccraft_project::CueLook::default(),
+            image: None,
+        };
+        let three = vec![cue(1, "One"), cue(3, "Two"), cue(5, "Three")];
+        project.assets.get_mut(&subs).ok_or("asset")?.cues = Some(three.clone());
+        let mut timelines = Vec::new();
+        for _ in 0..2 {
+            let id = project.add_timeline(video, None)?;
+            project
+                .timeline_mut(id)
+                .ok_or("timeline")?
+                .subtitles
+                .push(SubtitleTrack {
+                    stream: 0,
+                    asset: subs,
+                    language: "en".to_owned(),
+                    group: 0,
+                    spans: Vec::new(),
+                });
+            timelines.push(id);
+        }
+        let (edited, other) = (timelines[0], timelines[1]);
+        let copy = project.own_subtitle_asset((edited, 0), three[..1].to_vec())?;
+        let timeline = |id| project.timeline(id).cloned().ok_or("timeline");
+        let edited = timeline(edited)?;
+        let other = timeline(other)?;
+        assert_eq!(edited.subtitles[0].asset, copy);
+        assert_eq!(other.subtitles[0].asset, subs);
+        let units = |timeline| -> Result<usize, Box<dyn std::error::Error>> {
+            let loaded = load_subtitles(&project, timeline, 0, i64::MAX, VideoStandard::Ntsc)?;
+            Ok(loaded.streams.first().map_or(0, Vec::len))
+        };
+        assert_eq!((units(&edited)?, units(&other)?), (1, 3));
+        let pictures = |timeline| -> Result<usize, Box<dyn std::error::Error>> {
+            let tracks = crate::streams::subtitle_tracks_sized(&project, timeline, 0, (720, 480))?;
+            Ok(tracks.iter().map(|track| track.cues.len()).sum())
+        };
+        assert_eq!((pictures(&edited)?, pictures(&other)?), (1, 3));
+        Ok(())
+    }
+
+    /// A picture subtitle (an image script's) goes on the disc at its place in the frame, stretched to fill its
+    /// area as Encore does (M6.1268), its fill colour in the fill.
     #[test]
     fn a_picture_subtitle_is_built_at_its_place() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "disccraft-dvd-picture-subtitle-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir)?;
+        let temp = disccraft_test_support::TempDir::new("dvd-picture-subtitle")?;
+        let dir = temp.path();
         // 30 x 10: blue, with a white box at columns 5..=24 and rows 2..=7.
         let picture = dir.join("001.png");
         let mut rgba = Vec::new();
@@ -1322,7 +1525,8 @@ mod subtitle_tests {
             look: disccraft_project::CueLook::default(),
             image: Some(disccraft_project::CueImage {
                 path: picture.to_string_lossy().into_owned(),
-                area: [100, 400, 700, 470],
+                // Twice its size.
+                area: [100, 400, 160, 420],
                 colors: disccraft_project::ImageCueColors {
                     background: [0, 0, 255],
                     fill: [255, 255, 255],
@@ -1346,10 +1550,9 @@ mod subtitle_tests {
             .and_then(|units| units.first())
             .ok_or("no subpicture")?;
         let decoded = disccraft_spu::decode_spu(&unit.data)?;
-        assert_eq!((decoded.params.x, decoded.params.y), (105, 402));
-        assert_eq!((decoded.bitmap.width, decoded.bitmap.height), (20, 6));
+        assert_eq!((decoded.params.x, decoded.params.y), (110, 404));
+        assert_eq!((decoded.bitmap.width, decoded.bitmap.height), (40, 12));
         assert!(decoded.bitmap.pixels.iter().all(|value| *value == 1));
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -1409,8 +1612,18 @@ mod subtitle_tests {
         // One second (90 kHz in the file) on the 27 MHz clock.
         assert_eq!(units[0].pts, 27_000_000);
         let decoded = disccraft_spu::decode_spu(&units[0].data)?;
-        // 900 × 0.375 and 960 × 4/9.
-        assert_eq!((decoded.params.x, decoded.params.y), (337, 426));
+        // M6.1282: where the title's video lies: on this 4:3 title the 16:9 picture is 368 lines from line 56, so 900 ×
+        // 0.375 and 56 + 960 × 368 / 1080 (960 × 4/9 = 426 before, over the whole frame).
+        assert_eq!((decoded.params.x, decoded.params.y), (337, 383));
+        // On a 16:9 title in the middle 704 pixels: 8 + 900 × 704 / 1920 = 338 and 960 × 4/9, and 2.2 % narrower.
+        let mut wide = timeline.clone();
+        wide.widescreen = Some(true);
+        let on_wide = load_subtitles(&project, &wide, 0, i64::MAX, VideoStandard::Ntsc)?;
+        let units_wide = on_wide.streams.first().ok_or("no stream")?;
+        let decoded_wide = disccraft_spu::decode_spu(&units_wide.first().ok_or("no unit")?.data)?;
+        assert!((337..=338).contains(&decoded_wide.params.x));
+        assert_eq!(decoded_wide.params.y, 426);
+        assert!(decoded_wide.bitmap.width < decoded.bitmap.width);
         let entry = |value: u8| {
             loaded.palette[usize::from(decoded.params.colors[usize::from(value)])] >> 16 & 0xFF
         };
@@ -1451,7 +1664,11 @@ mod audio_end_tests {
                 acmod: 2,
                 frames: (0..10).map(frame).collect(),
             },
-            data: SoundBytes::Memory(Vec::new()),
+            data: SoundBytes::Read {
+                bytes: Some(Vec::new()),
+                path: std::path::PathBuf::new(),
+                len: 0,
+            },
             language: None,
         };
         // The video ends in the middle of the fourth frame: that frame stays, the rest go.
@@ -1472,6 +1689,7 @@ mod audio_end_tests {
                 channel_mask: 0,
             },
             samples: None,
+            wav: None,
             language: None,
         };
         end_audio_at(&mut lpcm, 0, 13_500_000);
@@ -1502,6 +1720,7 @@ mod audio_end_tests {
             let mut audio = LoadedAudio::Lpcm {
                 stream,
                 samples,
+                wav: super::WavFile::of(&path, kind),
                 language: None,
             };
             end_audio_at(&mut audio, 0, 13_500_000);
@@ -1526,6 +1745,61 @@ mod audio_end_tests {
         assert_eq!((dvd.data.len(), stream.data.len()), (96_000, 0));
         assert_eq!(samples.len(), 96_000);
         assert!(samples.bytes(0..96_000)? == dvd.data);
+        Ok(())
+    }
+
+    /// M6.1214: a DVD's sound is let go of while its title waits for the disc image its VOBs are written into, and read
+    /// again then as it was (LPCM ended with the video); a file that changed meanwhile is an error.
+    #[test]
+    fn a_dvds_sound_is_let_go_of_and_read_again() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("sound-let-go")?;
+        let path = dir.path().join("sound.wav");
+        let samples: Vec<u8> = (0..192_000_u32).map(|byte| (byte % 251) as u8).collect();
+        let mut wav = b"RIFF\x24\xEE\x02\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xBB\0\0\0\xEE\x02\0\x04\0\x10\0data\0\xEE\x02\0".to_vec();
+        wav.extend_from_slice(&samples);
+        std::fs::write(&path, &wav)?;
+        let (stream, samples) = load_wav(&path, DiscKind::Dvd, true)??;
+        let mut lpcm = LoadedAudio::Lpcm {
+            stream,
+            samples,
+            wav: super::WavFile::of(&path, DiscKind::Dvd),
+            language: None,
+        };
+        end_audio_at(&mut lpcm, 0, 13_500_000);
+        let data = |audio: &LoadedAudio| match audio {
+            LoadedAudio::Lpcm { stream, .. } => stream.data.clone(),
+            LoadedAudio::Ac3 { data, .. } => data.in_memory().to_vec(),
+            _ => Vec::new(),
+        };
+        let kept = data(&lpcm);
+        assert_eq!(kept.len(), 96_000);
+        lpcm.let_go();
+        assert!(data(&lpcm).is_empty());
+        lpcm.wake()?;
+        assert!(data(&lpcm) == kept);
+
+        let ac3_path = dir.path().join("sound.ac3");
+        std::fs::write(&ac3_path, [1_u8, 2, 3, 4])?;
+        let mut ac3 = LoadedAudio::Ac3 {
+            stream: Ac3Stream {
+                sample_rate: 48_000,
+                bit_rate_kbps: 192,
+                channels: 2,
+                lfe: false,
+                acmod: 2,
+                frames: Vec::new(),
+            },
+            data: SoundBytes::read(&ac3_path)?,
+            language: None,
+        };
+        ac3.let_go();
+        assert!(data(&ac3).is_empty());
+        ac3.wake()?;
+        assert_eq!(data(&ac3), [1, 2, 3, 4]);
+        ac3.let_go();
+        std::fs::write(&ac3_path, [1_u8, 2, 3])?;
+        let changed = ac3.wake().err().ok_or("a changed file read")?;
+        assert!(changed.to_string().contains("changed"), "{changed}");
         Ok(())
     }
 }
