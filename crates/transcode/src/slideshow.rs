@@ -12,7 +12,8 @@ use filmcraft_time::Tick;
 use crate::audio;
 use crate::moving_slide::MovingSlide;
 use crate::picture::{
-    PIPELINE_DEPTH, TakePicture, encode_pictures, on_the_pictures_threads, picture_pool,
+    FOUR_THREE, PIPELINE_DEPTH, SIXTEEN_NINE, TakePicture, Target, active_width, disc_target,
+    encode_pictures, on_the_pictures_threads, picture_pool,
 };
 use crate::source::Source;
 use crate::{TranscodeError, TranscodeOptions, TranscodeOutput, io_error};
@@ -38,7 +39,8 @@ pub struct SlideInput {
     pub seconds: f64,
     /// How the picture fills the frame.
     pub fit: SlideFit,
-    /// The transition into this slide when it differs from the show's (ignored on the first slide).
+    /// The transition out of this slide when it differs from the show's (M6.1283: as Encore's; ignored on the last
+    /// slide).
     pub transition: Option<Transition>,
     /// Pan and zoom while the slide is up (Encore's slide effect); `None` holds the picture still.
     pub motion: Option<Motion>,
@@ -51,43 +53,62 @@ pub struct SlideInput {
 }
 
 /// A slide's pan and zoom: the picture is scaled by up to [`MOTION_SCALE`] and travels across the room that
-/// leaves.
+/// leaves, from one place to another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Motion {
-    /// The way the picture travels across the frame: -1, 0 or 1 horizontally (left / right) and vertically
-    /// (up / down).
-    pub pan: (i8, i8),
+    /// Where the frame is on the picture at the start: -1, 0 or 1 across (at its left edge, its middle, its right
+    /// edge) and down (top, middle, bottom). Encore's "West to East" goes from (-1, 0) to (1, 0), its "Northwest to
+    /// Center" from (-1, -1) to (0, 0).
+    pub from: (i8, i8),
+    /// Where the frame is on the picture at the end, as [`Motion::from`].
+    pub to: (i8, i8),
     /// 1 grows the picture (zoom in), -1 shrinks it back to its size (zoom out), 0 keeps its size.
     pub zoom: i8,
 }
 
 /// How much a slide's picture is enlarged at the far end of a zoom (and all through a pan without zoom, which
-/// needs room to travel in).
-const MOTION_SCALE: f32 = 1.12;
+/// needs room to travel in). M6.1273: 1.15, as Encore CS6's DVD of a 4:3 slide measured (the picture's width from
+/// 705 to 810 pixels; 1.12 before).
+const MOTION_SCALE: f32 = 1.15;
 
 impl Motion {
+    /// Whether the picture moves at all.
+    #[must_use]
+    pub fn moves(self) -> bool {
+        self.from != self.to || self.zoom != 0
+    }
+
     /// The scale of the picture and where its centre sits (in frame widths and heights from the frame's centre)
     /// at `t` from 0 (the first frame that shows the slide, in the transition into it when there is one) to 1 (the
-    /// last, at the end of the transition out of it: [`Show::moment`]). The frame shows the part of the slide (as fitted
-    /// into the frame) of `1 / scale` its size around that point.
+    /// last, at the end of the transition out of it: [`Show::moment_of_lead`]). The frame shows the part of the slide
+    /// (as fitted into the frame) of `1 / scale` its size around that point.
+    ///
+    /// M6.1273: as Encore moves it: the picture's place on the frame (its edges) goes evenly from where it is at the
+    /// start (at the start's scale, the frame at [`Motion::from`]) to where it is at the end, so a pan with a zoom in
+    /// starts from the whole picture and ends at the far side, enlarged.
     #[must_use]
     pub fn at(self, t: f32) -> (f32, f32, f32) {
         let t = t.clamp(0.0, 1.0);
-        let scale = match self.zoom.signum() {
-            1 => 1.0 + (MOTION_SCALE - 1.0) * t,
-            -1 => MOTION_SCALE - (MOTION_SCALE - 1.0) * t,
+        let (first, last) = match self.zoom.signum() {
+            1 => (1.0, MOTION_SCALE),
+            -1 => (MOTION_SCALE, 1.0),
             // No zoom: enlarged all the way when the picture pans, as it is otherwise.
-            _ if self.pan != (0, 0) => MOTION_SCALE,
-            _ => 1.0,
+            _ if self.from != self.to => (MOTION_SCALE, MOTION_SCALE),
+            _ => (1.0, 1.0),
         };
-        // The part of the picture the frame cannot show, as a share of the frame: the room to travel in.
-        let slack = 1.0 - 1.0 / scale;
-        // From one side to the other over the slide. The picture moving left means the view moving right.
-        let along = (2.0 * t - 1.0) * slack / 2.0;
+        let scale = first + (last - first) * t;
+        // The picture's centre on the frame, in frame sizes from its centre, with the frame at the picture's `side`:
+        // the picture sticks out the other way by all its room.
+        let middle = |side: i8, scale: f32| -f32::from(side.signum()) * (scale - 1.0) / 2.0;
+        let along = |from: i8, to: i8| {
+            let start = middle(from, first);
+            start + (middle(to, last) - start) * t
+        };
+        // The point of the picture at the frame's centre.
         (
             scale,
-            f32::from(self.pan.0.signum()) * -along,
-            f32::from(self.pan.1.signum()) * -along,
+            -along(self.from.0, self.to.0) / scale,
+            -along(self.from.1, self.to.1) / scale,
         )
     }
 }
@@ -102,7 +123,8 @@ struct Placement {
     height: u32,
 }
 
-/// A transition between consecutive slides (Encore's slideshow transitions).
+/// A transition between consecutive slides (Encore's slideshow transitions: M6.1283, all seventeen of Encore CS6 at
+/// the settings it starts them with, drawn by [`crate::transitions`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SlideTransition {
     /// A hard cut.
@@ -114,6 +136,34 @@ pub enum SlideTransition {
     DipToBlack,
     /// The next slide wipes in from the left.
     Wipe,
+    /// The next slide comes in through a ragged edge from the top left to the bottom right.
+    GradientWipe,
+    /// The next slide is uncovered by a hand that turns once round the middle from nine o'clock.
+    ClockWipe,
+    /// The next slide grows from the top left corner.
+    Zoom,
+    /// The next slide pushes the previous one out to the right.
+    Push,
+    /// The next slide slides in from the left over the previous one.
+    Slide,
+    /// The previous slide is turned over like a page from its bottom left corner.
+    PageTurn,
+    /// The next slide is stretched in from the left as the previous one is squeezed to the right.
+    CrossStretch,
+    /// The next slide is stretched in from the left over the previous one.
+    Stretch,
+    /// The next slide, stretched wide, narrows to its width as it fades in.
+    StretchIn,
+    /// As [`SlideTransition::StretchIn`] (Encore's two look the same).
+    StretchOut,
+    /// The next slide opens from a line across the middle as it narrows to its width.
+    StretchOver,
+    /// The two slides turn as two sides of a cube.
+    CubeSpin,
+    /// The previous slide tumbles away into the middle, turning once.
+    TumbleAway,
+    /// The next slide comes in through a circle that grows from the top left corner.
+    IrisRound,
 }
 
 /// The transition at every cut of a slideshow and its length. The transition is centred on the cut: half of it
@@ -125,6 +175,8 @@ pub struct Transition {
     pub kind: SlideTransition,
     /// Its length in seconds (0 or `None` means a hard cut).
     pub seconds: f64,
+    /// M6.1286: Encore's options of it (direction, reverse, border, soft edges, position).
+    pub options: crate::transitions::Options,
 }
 
 impl Transition {
@@ -132,6 +184,7 @@ impl Transition {
     pub const NONE: Transition = Transition {
         kind: SlideTransition::None,
         seconds: 0.0,
+        options: crate::transitions::Options::FIRST,
     };
 }
 
@@ -139,15 +192,6 @@ impl Transition {
 const MAX_TRANSITION_SECONDS: f64 = 10.0;
 
 const OUTPUT_WIDTH: u32 = 720;
-
-#[derive(Clone, Copy)]
-struct Target {
-    num: u128,
-    den: u128,
-}
-
-const FOUR_THREE: Target = Target { num: 4, den: 3 };
-const SIXTEEN_NINE: Target = Target { num: 16, den: 9 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Geometry {
@@ -232,7 +276,8 @@ pub fn render_slideshow_audio(
 /// Render a slideshow's pictures for an HD Blu-ray disc: H.264 of `options`' size and rate on a 16:9 frame
 /// (square pixels) to `es_out`, its access-unit index in `index_out` (as [`crate::hd::transcode_h264`] writes
 /// them). The slides are placed, held and mixed as [`render_slideshow`] does; the audio is
-/// [`render_slideshow_audio`]'s.
+/// [`render_slideshow_audio`]'s. M6.1292: on an interlaced stream ([`crate::hd::HdOptions::has_fields`]) the
+/// transitions are drawn field by field, as Encore's.
 /// Returns the number of frames.
 ///
 /// # Errors
@@ -251,8 +296,10 @@ pub fn render_slideshow_hd(
         width: options.width,
         height: options.height,
         target: SIXTEEN_NINE,
+        active: options.width,
         fps: rate,
         beside: false,
+        fields: options.has_fields(),
     };
     let encode =
         |frames: Range<u64>, encoder: &mut crate::hd::H264Frames, written: &mut dyn FnMut(u64)| {
@@ -278,7 +325,9 @@ pub fn render_slideshow_hd(
                 },
             )
         };
-    let mut encoder = crate::hd::H264Frames::new(options)?;
+    // M6.1292: an interlaced stream's two fields are two moments in the transitions, coded and their colours made as
+    // such (a moving menu's are so too).
+    let mut encoder = crate::hd::H264Frames::of_fields(options, canvas.fields.then_some(true))?;
     encoder.set_gop_starts(&slide_starts(&frame_counts))?;
     encode(0..total_frames, &mut encoder, &mut |written| {
         report_progress(progress, written, total_frames);
@@ -354,9 +403,30 @@ struct Canvas {
     width: u32,
     height: u32,
     target: Target,
+    /// How many of the `width` pixels are the screen's: a DVD's middle 704 (M6.1279; 702 on PAL, M6.1282), a pan or zoom
+    /// has the room of those.
+    active: u32,
     fps: (u64, u64),
     /// Whether they are drawn on the pictures' threads, away from the slices of an encoder that works at the same time.
     beside: bool,
+    /// M6.1292: whether each frame is two fields shown one after the other (an HD Blu-ray's 1080i), the transitions
+    /// drawn field by field as Encore's ([`field_alpha`]).
+    fields: bool,
+}
+
+impl Canvas {
+    /// The shape of the frames' pixels on the screen, width over height (M6.1286: Iris Round's circle is round there):
+    /// the frame's shape over its size.
+    fn pixel(self) -> f32 {
+        // `as` is exact enough for a shape.
+        let shape = self.target.num as f64 / self.target.den.max(1) as f64;
+        let pixel = shape * f64::from(self.height) / f64::from(self.width.max(1));
+        if pixel.is_finite() && pixel > 0.0 {
+            pixel as f32
+        } else {
+            1.0
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,16 +441,15 @@ fn encode_slideshow_video(
     progress: &mut dyn FnMut(f32),
 ) -> Result<u64, TranscodeError> {
     let standard = options.standard;
+    // M6.1279: the slides in the middle 704 pixels of the 720 (702 on PAL, M6.1282), as Encore puts them.
     let canvas = Canvas {
         width: OUTPUT_WIDTH,
         height: output_height(standard),
-        target: if options.wide {
-            SIXTEEN_NINE
-        } else {
-            FOUR_THREE
-        },
+        target: disc_target(standard, options.wide),
+        active: active_width(standard),
         fps: fps(standard),
         beside: true,
+        fields: false,
     };
     // M6.802: a closed GOP on each slide's first frame, where its cell starts.
     let options = TranscodeOptions {
@@ -529,10 +598,16 @@ fn show_slides(
         &mut dyn FnMut(&[u8], Option<usize>) -> Result<(), TranscodeError>,
     ),
 ) -> Result<(), TranscodeError> {
-    // The transition into each slide: the show's unless the slide has its own.
-    let cuts: Vec<Transition> = slides
-        .iter()
-        .map(|slide| slide.transition.unwrap_or(transition))
+    // The transition at the cut into each slide: the one out of the slide before it (M6.1283: as Encore's), the show's
+    // unless that slide has its own. None leads into the first slide.
+    let cuts: Vec<Transition> = (0..slides.len())
+        .map(|index| {
+            index
+                .checked_sub(1)
+                .and_then(|before| slides.get(before))
+                .and_then(|slide| slide.transition)
+                .unwrap_or(transition)
+        })
         .collect();
     let halves: Vec<u64> = cuts
         .iter()
@@ -567,39 +642,52 @@ fn show_slides(
             if !wanted.contains(&start.saturating_add(position)) {
                 continue;
             }
-            let now = current.drawn(show.moment(index, position), canvas)?;
+            let lead = show.cut(index).before.saturating_add(position);
+            let now = slide_fields(&current, &show, (index, lead), canvas)?;
             // Position within the transition at the cut before this slide or after it.
             let blend = if position < into.after {
                 let before = index.saturating_sub(1);
                 let at = into.before.saturating_add(position);
                 previous.as_ref().map(|slide| {
-                    let moment = show.moment(before, show.length(before).saturating_add(position));
-                    Ok::<_, TranscodeError>((slide.drawn(moment, canvas)?, true, at, into, index))
+                    let lead = show
+                        .cut(before)
+                        .before
+                        .saturating_add(show.length(before))
+                        .saturating_add(position);
+                    let drawn = slide_fields(slide, &show, (before, lead), canvas)?;
+                    Ok::<_, TranscodeError>((drawn, true, at, into, index))
                 })
             } else if frames.saturating_sub(position) <= out.before {
                 let at = position.saturating_sub(frames.saturating_sub(out.before));
                 next.as_ref().map(|slide| {
-                    let moment = show.moment_of_lead(after, at);
-                    Ok((slide.drawn(moment, canvas)?, false, at, out, after))
+                    let drawn = slide_fields(slide, &show, (after, at), canvas)?;
+                    Ok((drawn, false, at, out, after))
                 })
             } else {
                 None
             };
             match blend.transpose()? {
                 Some((other, is_from, at, taken, cut)) => {
-                    let (from, to) = if is_from {
-                        (&other, &now)
+                    // M6.1294: each field of a moving slide at its own moment.
+                    let [from, to] = if is_from {
+                        [&other, &now]
                     } else {
-                        (&now, &other)
+                        [&now, &other]
                     };
-                    let kind = cuts.get(cut).map_or(transition.kind, |cut| cut.kind);
-                    let alpha = transition_alpha(at, taken.frames());
-                    let width = usize::try_from(canvas.width).unwrap_or(0);
-                    let mixed = transition_frame(kind, from, to, alpha, width);
+                    let top = (from.top(), to.top());
+                    let bottom = (from.bottom.is_some() || to.bottom.is_some())
+                        .then(|| (from.bottom(), to.bottom()));
+                    let cut = cuts.get(cut).copied().unwrap_or(transition);
+                    let mixed = cut_frame(cut, (top, bottom), (at, taken.frames()), canvas);
                     frame(&mixed, None)?;
                 }
+                // M6.1294: a moving slide's two fields, each at its own moment, as Encore's 1080i Blu-ray.
+                None if now.bottom.is_some() => {
+                    let width = usize::try_from(canvas.width).unwrap_or(0);
+                    frame(&weave(now.top().to_vec(), now.bottom(), width), None)?;
+                }
                 // A moving slide is a new picture every frame; a still one is the same as the frame before.
-                None => frame(&now, (!current.moves()).then_some(index))?,
+                None => frame(now.top(), (!current.moves()).then_some(index))?,
             }
         }
         previous = (out.after > 0).then_some(current);
@@ -637,17 +725,20 @@ impl Show<'_> {
         self.frames.get(slide).copied().unwrap_or(0)
     }
 
-    /// How far through the frames that show it slide `slide` is at `position` frames from the cut before it: 0 at the
-    /// first, 1 at the last. M6.801: the transitions' parts that show it on the other sides of its cuts count, so a
-    /// slide that pans or zooms does it all the time it is seen (it had stood still at the cut until its own frames
-    /// began, and again from their end). M6.802: a held slide has done it all when the disc stops on it, and stays so in
-    /// the transition the viewer starts.
+    /// [`Show::moment_of_lead`] `position` frames from the cut before the slide, of the whole frame.
+    #[cfg(test)]
     fn moment(&self, slide: usize, position: u64) -> f32 {
-        self.moment_of_lead(slide, self.cut(slide).before.saturating_add(position))
+        self.moment_of_lead(slide, self.cut(slide).before.saturating_add(position), None)
     }
 
-    /// [`Show::moment`] `position` frames from the first one that shows the slide.
-    fn moment_of_lead(&self, slide: usize, position: u64) -> f32 {
+    /// How far through the frames that show it slide `slide` is `position` frames from the first one that shows it: 0
+    /// at the first, 1 at the last. M6.801: the transitions' parts that show it on the other sides of its cuts count,
+    /// so a slide that pans or zooms does it all the time it is seen (it had stood still at the cut until its own
+    /// frames began, and again from their end). M6.802: a held slide has done it all when the disc stops on it, and
+    /// stays so in the transition the viewer starts. M6.1294: of one of the frame's two fields (`Some(bottom)`, on a
+    /// canvas of fields): the fields share the slide's time evenly, the bottom one half a frame after the top one, as
+    /// Encore's 1080i Blu-ray pans and zooms (field `f` of the `n` frames that show it `f / (2 n - 1)` of the way).
+    fn moment_of_lead(&self, slide: usize, position: u64, field: Option<bool>) -> f32 {
         // Only the transition after a held slide lies whole after its cut.
         let out = self.cut(slide.saturating_add(1));
         let seen_after = if out.before == 0 { 0 } else { out.after };
@@ -660,25 +751,87 @@ impl Show<'_> {
             return 0.0;
         }
         // Frame counts of a slide are small; the float holds them exactly.
-        (position as f32 / (shown - 1) as f32).min(1.0)
+        match field {
+            None => (position as f32 / (shown - 1) as f32).min(1.0),
+            Some(bottom) => {
+                let at = position.saturating_mul(2).saturating_add(u64::from(bottom));
+                (at as f32 / shown.saturating_mul(2).saturating_sub(1) as f32).min(1.0)
+            }
+        }
     }
+}
+
+/// M6.1294: a slide's picture for a frame: on a canvas of two fields, a moving slide's two, each at its field's moment
+/// ([`Show::moment_of_lead`]).
+struct Fields<'a> {
+    /// The whole frame's picture, or the top field's.
+    top: std::borrow::Cow<'a, [u8]>,
+    /// The bottom field's, where it is another.
+    bottom: Option<std::borrow::Cow<'a, [u8]>>,
+}
+
+impl Fields<'_> {
+    fn top(&self) -> &[u8] {
+        &self.top
+    }
+
+    fn bottom(&self) -> &[u8] {
+        self.bottom.as_deref().unwrap_or(&self.top)
+    }
+}
+
+/// M6.1294: `slide`'s picture `lead` frames from the first one of `show` that shows the slide `index`; on a canvas of
+/// two fields, a moving one at each field's moment.
+fn slide_fields<'a>(
+    slide: &'a OpenSlide,
+    show: &Show<'_>,
+    (index, lead): (usize, u64),
+    canvas: Canvas,
+) -> Result<Fields<'a>, TranscodeError> {
+    if canvas.fields && slide.moves() {
+        let top = slide.drawn(show.moment_of_lead(index, lead, Some(false)), canvas)?;
+        let bottom = slide.drawn(show.moment_of_lead(index, lead, Some(true)), canvas)?;
+        return Ok(Fields {
+            top,
+            bottom: Some(bottom),
+        });
+    }
+    Ok(Fields {
+        top: slide.drawn(show.moment_of_lead(index, lead, None), canvas)?,
+        bottom: None,
+    })
+}
+
+/// M6.1294: a frame of two fields (RGB, `width` pixels a line): `top`'s even lines, `bottom`'s odd ones.
+fn weave(mut top: Vec<u8>, bottom: &[u8], width: usize) -> Vec<u8> {
+    let stride = width.saturating_mul(3).max(1);
+    for (line, (into, from)) in top
+        .chunks_mut(stride)
+        .zip(bottom.chunks(stride))
+        .enumerate()
+    {
+        if line % 2 == 1 {
+            for (value, new) in into.iter_mut().zip(from) {
+                *value = *new;
+            }
+        }
+    }
+    top
 }
 
 /// A slide ready to be shown.
 enum OpenSlide {
     /// The same picture all the time.
     Still(Vec<u8>),
-    /// One that pans or zooms.
-    Moving(MovingSlide, Motion),
+    /// One that pans or zooms, with the share of the frame's width that is the screen's ([`Canvas::active`]).
+    Moving(MovingSlide, Motion, f32),
 }
 
 impl OpenSlide {
     fn new(slide: &SlideInput, canvas: Canvas) -> Result<Self, TranscodeError> {
         let size = (canvas.width, canvas.height);
         let picture = slide_picture(&slide.image, size, canvas.target, (slide.fit, slide.opaque))?;
-        let moving = slide
-            .motion
-            .filter(|motion| motion.pan != (0, 0) || motion.zoom != 0);
+        let moving = slide.motion.filter(|motion| motion.moves());
         if let Some(motion) = moving {
             let at = picture.placement;
             let moving = MovingSlide::new(
@@ -688,7 +841,9 @@ impl OpenSlide {
                 size,
             )
             .ok_or_else(|| unsupported("failed to render slide"))?;
-            return Ok(Self::Moving(moving, motion));
+            // Frame sizes of a few thousand pixels; the float holds them.
+            let share = canvas.active as f32 / canvas.width.max(1) as f32;
+            return Ok(Self::Moving(moving, motion, share));
         }
         picture.frame(size).map(Self::Still)
     }
@@ -705,12 +860,16 @@ impl OpenSlide {
         self.at(t)
     }
 
-    /// The frame that shows it at `t` ([`Show::moment`]).
+    /// The frame that shows it at `t` ([`Show::moment_of_lead`]).
     fn at(&self, t: f32) -> Result<std::borrow::Cow<'_, [u8]>, TranscodeError> {
         match self {
             Self::Still(rgb) => Ok(rgb.into()),
-            Self::Moving(slide, motion) => slide
-                .frame(motion.at(t))
+            // M6.1279: a pan goes across the screen's width (Encore's picture keeps its edge at 712 of the 720 pixels).
+            Self::Moving(slide, motion, share) => slide
+                .frame({
+                    let (scale, x, y) = motion.at(t);
+                    (scale, x * share, y)
+                })
                 .map(Into::into)
                 .ok_or_else(|| unsupported("failed to render slide")),
         }
@@ -779,25 +938,27 @@ fn slide_picture(
     let (width, height, mut rgba, aspect) = match still {
         Some(still) => {
             let image = still.map_err(|error| TranscodeError::Decode(error.to_string()))?;
-            // A document's pixels as chosen, else Encore's for its size; a drawing (rendered at the frame's size)
-            // square.
+            // A document's pixels as chosen, else as it says (M6.1282: else square, as Encore takes them); a drawing
+            // (rendered at the frame's size) square.
             let aspect = chosen.unwrap_or_else(|| {
                 if disccraft_photo::is_svg(path) {
                     (1, 1)
                 } else {
-                    crate::pixel_aspect::still_default_aspect(image.width, image.height)
+                    crate::pixel_aspect::still_own_aspect(path, (1, 1))
                 }
             });
             (image.width, image.height, image.rgba, aspect)
         }
         None => {
+            // M6.1234: it reads any picture whole, also one too large for that here (a WebP of many megapixels).
+            disccraft_photo::refuse_too_large(path)
+                .map_err(|error| TranscodeError::Decode(error.to_string()))?;
             let source = Source::open(path)?;
             let frame = source.video_frame(Tick(0))?;
-            // A pixel shape the project chose is the frame's already; else the file's, else Encore's for its size (a
-            // DVD-sized still has SD pixels).
-            let aspect = chosen.unwrap_or_else(|| {
-                crate::pixel_aspect::still_own_aspect((frame.width, frame.height), frame.par)
-            });
+            // A pixel shape the project chose is the frame's already; else the file's, else square (M6.1282: also a
+            // DVD-sized still, as Encore takes it).
+            let aspect =
+                chosen.unwrap_or_else(|| crate::pixel_aspect::still_own_aspect(path, frame.par));
             let pixels = u64::from(frame.width).saturating_mul(u64::from(frame.height));
             if pixels >= disccraft_photo::LARGE_PICTURE {
                 crate::media_cache::let_go(path);
@@ -837,7 +998,7 @@ fn large_photo(
         disccraft_photo::LARGE_PICTURE,
         |(width, height)| {
             let aspect =
-                chosen.unwrap_or_else(|| crate::pixel_aspect::still_default_aspect(width, height));
+                chosen.unwrap_or_else(|| crate::pixel_aspect::still_own_aspect(path, (1, 1)));
             let place = placement(width, height, aspect, output, target, fit)?;
             placed = Some(place);
             Some((place.width.checked_mul(2)?, place.height.checked_mul(2)?))
@@ -898,22 +1059,93 @@ fn cut_frames(frame_counts: &[u64], wanted: &[u64], held: &[bool]) -> Vec<CutFra
     cuts
 }
 
-/// How far a transition has come at `position` of its `frames` (0 to 1, never exactly either).
-fn transition_alpha(position: u64, frames: u64) -> f32 {
-    let total = frames.saturating_add(1);
+/// How far a transition has come at `position` of its `frames` at `fps` frames a second (0 to 1).
+///
+/// M6.1291: as Encore CS6's discs measured. At a whole rate (a 25 fps PAL DVD) the first frame is still the slide going
+/// out and each frame after it moves `1 / frames` (`position / frames`); at the rates of 1001 (29.97 NTSC, and an HD
+/// Blu-ray's fields) the first two frames are still the slide going out and the rest move `1 / (frames - 1)`. Both end
+/// one step short of the slide coming in, which the frame after the transition shows. Before, every frame moved
+/// `1 / (frames + 1)` from the first (one or two frames ahead of Encore's), as a transition too short for those steps
+/// still does.
+fn transition_alpha(position: u64, frames: u64, (_, fps_den): (u64, u64)) -> f32 {
+    let (held, steps) = if fps_den == 1001 {
+        (1, frames.saturating_sub(1))
+    } else {
+        (0, frames)
+    };
     // Small integers: exact in f32.
-    (position.saturating_add(1) as f32 / total as f32).clamp(0.0, 1.0)
+    let share = if steps < 2 {
+        position.saturating_add(1) as f32 / frames.saturating_add(1) as f32
+    } else {
+        position.saturating_sub(held) as f32 / steps as f32
+    };
+    share.clamp(0.0, 1.0)
 }
 
-/// One frame of a transition from `from` to `to` (RGB, `width` pixels per row), `alpha` of the way through.
+/// M6.1292: [`transition_alpha`] of a field of a frame shown as two fields, the top one first (an HD Blu-ray's 1080i):
+/// the top field's is the frame's, the bottom field's half a frame later, half way to the next frame's. Encore's HD
+/// Blu-ray draws its transitions so, field by field (at 29.97 frames a second, field `f` from 0 of the transition's
+/// `n` frames `(f - 2) / (2n - 2)` of the way through).
+fn field_alpha(position: u64, frames: u64, fps: (u64, u64), bottom: bool) -> f32 {
+    let top = transition_alpha(position, frames, fps);
+    if bottom {
+        (top + transition_alpha(position.saturating_add(1), frames, fps)) / 2.0
+    } else {
+        top
+    }
+}
+
+/// One frame of the transition `cut` from `from` to `to` (RGB, of `canvas`' size) at `position` of its `frames`. M6.1292:
+/// on a canvas of two fields, as Encore's HD Blu-ray, each field drawn at its own moment ([`field_alpha`]) with its
+/// border's band and soft edges in the field's lines ([`crate::transitions::raster`]), and the two woven together.
+/// M6.1294: the slides' pictures for the top field (or the whole frame) and for the bottom one, another where a slide
+/// pans or zooms ([`slide_fields`]).
+fn cut_frame(
+    cut: Transition,
+    ((from, to), later): Pictures<'_>,
+    (position, frames): (u64, u64),
+    canvas: Canvas,
+) -> Vec<u8> {
+    let size = (
+        usize::try_from(canvas.width).unwrap_or(0),
+        usize::try_from(canvas.height).unwrap_or(0),
+    );
+    let look = crate::transitions::Look {
+        kind: cut.kind,
+        options: cut.options,
+        pixel: canvas.pixel(),
+        // `as` is exact for a frame's height.
+        raster: crate::transitions::raster(canvas.height as f32, canvas.fields),
+    };
+    if !canvas.fields {
+        let alpha = transition_alpha(position, frames, canvas.fps);
+        return transition_frame(look, from, to, alpha, size);
+    }
+    let [top, bottom] =
+        [false, true].map(|is_bottom| field_alpha(position, frames, canvas.fps, is_bottom));
+    let woven = transition_frame(look, from, to, top, size);
+    // M6.1294: the bottom field of a moving slide at its own moment too.
+    if bottom == top && later.is_none() {
+        return woven;
+    }
+    let (from, to) = later.unwrap_or((from, to));
+    let second = transition_frame(look, from, to, bottom, size);
+    weave(woven, &second, size.0)
+}
+
+/// M6.1294: the two slides' pictures at a cut, `(from, to)`, for the whole frame or its top field, and for its bottom
+/// field where one of them is another ([`slide_fields`]).
+type Pictures<'a> = ((&'a [u8], &'a [u8]), Option<(&'a [u8], &'a [u8])>);
+
+/// One frame of a transition from `from` to `to` (RGB, `size` pixels), `alpha` of the way through.
 fn transition_frame(
-    kind: SlideTransition,
+    look: crate::transitions::Look,
     from: &[u8],
     to: &[u8],
     alpha: f32,
-    width: usize,
+    (width, height): (usize, usize),
 ) -> Vec<u8> {
-    match kind {
+    match look.kind {
         SlideTransition::None => to.to_vec(),
         SlideTransition::CrossDissolve => blend_rgb(from, to, alpha),
         SlideTransition::DipToBlack => {
@@ -924,7 +1156,8 @@ fn transition_frame(
                 blend_rgb(&black, to, (alpha - 0.5) * 2.0)
             }
         }
-        SlideTransition::Wipe => {
+        // At Encore's first settings (M6.1286: with its options, as Encore's other ones).
+        SlideTransition::Wipe if look.options == crate::transitions::Options::FIRST => {
             let stride = width.saturating_mul(3).max(1);
             // `as` saturates; the edge is a column count.
             let edge = ((width as f32 * alpha).round() as usize)
@@ -936,6 +1169,8 @@ fn transition_frame(
                 .map(|(i, (a, b))| if i % stride < edge { *b } else { *a })
                 .collect()
         }
+        // M6.1283: Encore's other thirteen.
+        _ => crate::transitions::frame(look, from, to, alpha, (width, height)),
     }
 }
 
@@ -1110,7 +1345,11 @@ fn target_geometry(
     let left = aspect_num.checked_mul(target.den)?;
     let right = target.num.checked_mul(aspect_den)?;
 
-    let (width, height) = if left == right {
+    // M6.1279: a still the frame's size fills it as it is, as a video does (M6.644): a 720 x 480 one of 8:9 pixels is
+    // the 4:3 picture in all 720 of them, not in the middle 704.
+    let own =
+        crate::picture::is_the_frames_own((source_width, source_height), output, (left, right))?;
+    let (width, height) = if left == right || own {
         (output_width, output_height)
     } else if left > right {
         let height = scaled_height(output_height, aspect_num, aspect_den, target)?;
@@ -1468,6 +1707,35 @@ mod tests {
         }
     }
 
+    /// M6.1234: a WebP of more than 80 megapixels, which the photos' reader refuses (it is read whole, at up to ten bytes
+    /// a pixel), is not given to the media reader either, which reads it whole (one of 100 megapixels took 770 MB there).
+    /// One of 48 is not refused.
+    #[test]
+    fn a_webp_too_large_to_read_is_no_slide() {
+        #![allow(clippy::unwrap_used)]
+        let dir = disccraft_test_support::TempDir::new("slide-huge-webp").unwrap();
+        // A lossless one's header (RFC 9649 3.2: the signature, the width and the height less one in 14 bits each).
+        let webp = |width: u32, height: u32| {
+            let bits = (width - 1) | (height - 1) << 14;
+            let body = [&[0x2f][..], &bits.to_le_bytes(), &[0; 8]].concat();
+            let length = u32::try_from(body.len()).unwrap();
+            let chunk = [&b"VP8L"[..], &length.to_le_bytes(), &body].concat();
+            let size = u32::try_from(4 + chunk.len()).unwrap();
+            [&b"RIFF"[..], &size.to_le_bytes(), b"WEBP", &chunk].concat()
+        };
+        let path = dir.join("huge.webp");
+        std::fs::write(&path, webp(10_000, 10_000)).unwrap();
+        let error = super::slide_decodes(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("10000 x 10000 pixels is too large") && error.contains("80 megapixels"),
+            "{error}"
+        );
+        // (Damaged, but not refused for its size.)
+        std::fs::write(&path, webp(8_000, 6_000)).unwrap();
+        let error = super::slide_decodes(&path).unwrap_err().to_string();
+        assert!(!error.contains("too large"), "{error}");
+    }
+
     /// M6.1046: a photo that takes more than 512 MB decoded (179 megapixels, 134 with an alpha channel), which the media
     /// reader refuses, is a slide.
     #[test]
@@ -1657,7 +1925,8 @@ mod tests {
                 .unwrap_or(0)
         };
         let zoom_in = Motion {
-            pan: (0, 0),
+            from: (0, 0),
+            to: (0, 0),
             zoom: 1,
         };
         assert_eq!(frame(zoom_in, 0.0), rgb);
@@ -1666,14 +1935,16 @@ mod tests {
         assert_eq!(zoom_in.at(0.0).0, 1.0);
         assert!((zoom_in.at(1.0).0 - super::MOTION_SCALE).abs() < 1e-6);
         let zoom_out = Motion {
-            pan: (0, 0),
+            from: (0, 0),
+            to: (0, 0),
             zoom: -1,
         };
         assert_eq!(frame(zoom_out, 1.0), rgb);
 
         // The picture moving left: the view's centre goes from left of the middle to right of it.
         let left = Motion {
-            pan: (-1, 0),
+            from: (-1, 0),
+            to: (1, 0),
             zoom: 0,
         };
         let (scale, first, _) = left.at(0.0);
@@ -1681,21 +1952,171 @@ mod tests {
         assert!((scale - super::MOTION_SCALE).abs() < 1e-6);
         assert!(first < 0.0 && last > 0.0 && (first + last).abs() < 1e-6);
         let right = Motion {
-            pan: (1, 0),
+            from: (1, 0),
+            to: (-1, 0),
             zoom: 0,
         };
         assert!(right.at(0.0).1 > 0.0 && right.at(1.0).1 < 0.0);
         let up = Motion {
-            pan: (0, -1),
+            from: (0, -1),
+            to: (0, 1),
             zoom: 0,
         };
         assert!(up.at(0.0).2 < 0.0 && up.at(1.0).2 > 0.0 && up.at(0.5).1 == 0.0);
 
         let still = Motion {
-            pan: (0, 0),
+            from: (0, 0),
+            to: (0, 0),
             zoom: 0,
         };
         assert_eq!(frame(still, 0.7), rgb);
+    }
+
+    /// M6.1279: on a 4:3 DVD a 4:3 slide lies in the middle 704 of the frame's 720 pixels (x 8 to 712), as Encore's did,
+    /// a 16:9 one is 368 lines high and a 720 x 480 one of the frame's own pixels fills it; with West to East and a zoom
+    /// in it grows with its right edge kept at 712, where Encore's stayed (it went to 711 when the room was the frame's
+    /// whole width).
+    #[test]
+    fn a_dvd_slide_lies_in_the_active_width() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use super::{Motion, MovingSlide, OpenSlide, disc_target};
+        use disccraft_mpeg2venc::Standard;
+        let dvd = disc_target(Standard::Ntsc, false);
+        let place = |size: (u32, u32), par| {
+            placement(
+                size.0,
+                size.1,
+                par,
+                (720, 480),
+                dvd,
+                SlideFit::ScaleAndMatte,
+            )
+            .map(|p| (p.x, p.y, p.width, p.height))
+        };
+        assert_eq!(place((640, 480), (1, 1)), Some((8, 0, 704, 480)));
+        assert_eq!(place((960, 720), (1, 1)), Some((8, 0, 704, 480)));
+        assert_eq!(place((1920, 1080), (1, 1)), Some((0, 56, 720, 368)));
+        assert_eq!(place((720, 480), (8, 9)), Some((0, 0, 720, 480)));
+        assert_eq!(
+            placement(
+                640,
+                480,
+                (1, 1),
+                (720, 480),
+                disc_target(Standard::Ntsc, true),
+                SlideFit::ScaleAndMatte
+            )
+            .map(|p| (p.x, p.width)),
+            Some((96, 528))
+        );
+        // M6.1282: on PAL in the middle 702 (Encore: 640 x 480 from x 9.5, 702 wide), a 720 x 576 one of 16:15 pixels
+        // fills the frame.
+        let pal = |size: (u32, u32), par, wide| {
+            placement(
+                size.0,
+                size.1,
+                par,
+                (720, 576),
+                disc_target(Standard::Pal, wide),
+                SlideFit::ScaleAndMatte,
+            )
+            .map(|p| (p.x, p.y, p.width, p.height))
+        };
+        assert_eq!(pal((640, 480), (1, 1), false), Some((9, 0, 702, 576)));
+        assert_eq!(pal((1024, 576), (1, 1), true), Some((9, 0, 702, 576)));
+        assert_eq!(pal((720, 576), (16, 15), false), Some((0, 0, 720, 576)));
+
+        let white = vec![255u8; 640 * 480 * 4];
+        let moving = MovingSlide::new(&white, (640, 480), (8, 0, 704, 480), (720, 480));
+        let west_to_east_in = Motion {
+            from: (-1, 0),
+            to: (1, 0),
+            zoom: 1,
+        };
+        let slide = OpenSlide::Moving(moving.unwrap(), west_to_east_in, 704.0 / 720.0);
+        // The first and last bright columns of the middle row.
+        let lit = |t: f32| {
+            let frame = slide.at(t).unwrap();
+            let bright: Vec<usize> = (0..720)
+                .filter(|x| frame[(240 * 720 + x) * 3] > 128)
+                .collect();
+            (bright[0], bright[bright.len() - 1])
+        };
+        assert_eq!(lit(0.0), (8, 711));
+        assert_eq!(lit(0.5).1, 711);
+        assert_eq!(lit(1.0).1, 711);
+        assert!(lit(1.0).0 < 8);
+    }
+
+    /// M6.1273: the picture's edges on the frame as Encore CS6's DVD of a 4:3 grid slide showed them (in frame widths
+    /// from the frame's centre, ±0.5 at its sides): a zoom in grows the picture to 1.15 times about the middle; West to
+    /// East with a zoom in keeps the east edge on the frame's right all along; North to South with a zoom out keeps the
+    /// north edge on top; Northwest to Center with a zoom in is a zoom in about the middle; a pan without zoom goes from
+    /// edge to edge at 1.15 times.
+    #[test]
+    fn pans_and_zooms_as_encore() {
+        use super::{MOTION_SCALE, Motion};
+        // The picture's left and right (or top and bottom) edges on the frame: its centre is at `-at * scale`.
+        let edges = |motion: Motion, t: f32, down: bool| {
+            let (scale, x, y) = motion.at(t);
+            let middle = -(if down { y } else { x }) * scale;
+            (middle - scale / 2.0, middle + scale / 2.0)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!((MOTION_SCALE - 1.15).abs() < 1e-6);
+        let zoom_in = Motion {
+            from: (0, 0),
+            to: (0, 0),
+            zoom: 1,
+        };
+        let (left, right) = edges(zoom_in, 1.0, false);
+        assert!(near(left, -0.575) && near(right, 0.575));
+        let west_to_east_in = Motion {
+            from: (-1, 0),
+            to: (1, 0),
+            zoom: 1,
+        };
+        for t in [0.0, 0.25, 0.5, 1.0] {
+            assert!(near(edges(west_to_east_in, t, false).1, 0.5), "{t}");
+            let (top, bottom) = edges(west_to_east_in, t, true);
+            assert!(near(top, -bottom), "{t}");
+        }
+        assert!(near(edges(west_to_east_in, 0.0, false).0, -0.5));
+        assert!(near(
+            edges(west_to_east_in, 1.0, false).0,
+            0.5 - MOTION_SCALE
+        ));
+        let north_to_south_out = Motion {
+            from: (0, -1),
+            to: (0, 1),
+            zoom: -1,
+        };
+        for t in [0.0, 0.5, 1.0] {
+            assert!(near(edges(north_to_south_out, t, true).0, -0.5), "{t}");
+        }
+        let northwest_to_center_in = Motion {
+            from: (-1, -1),
+            to: (0, 0),
+            zoom: 1,
+        };
+        for t in [0.0, 0.3, 1.0] {
+            assert_eq!(northwest_to_center_in.at(t), zoom_in.at(t));
+        }
+        let northwest_to_center = Motion {
+            from: (-1, -1),
+            to: (0, 0),
+            zoom: 0,
+        };
+        assert!(near(edges(northwest_to_center, 0.0, false).0, -0.5));
+        assert!(near(edges(northwest_to_center, 0.0, true).0, -0.5));
+        assert_eq!(northwest_to_center.at(1.0), (MOTION_SCALE, 0.0, 0.0));
+        let north_to_south = Motion {
+            from: (0, -1),
+            to: (0, 1),
+            zoom: 0,
+        };
+        assert!(near(edges(north_to_south, 0.0, true).0, -0.5));
+        assert!(near(edges(north_to_south, 1.0, true).1, 0.5));
     }
 
     /// M6.801: a slide moves by the same step in every frame that shows it, through the transitions at its cuts too.
@@ -1713,7 +2134,7 @@ mod tests {
         for (slide, shown) in [(0, 75), (1, 115), (2, 50)] {
             let step = 1.0 / (shown - 1) as f32;
             let moments: Vec<f32> = (0..shown)
-                .map(|position| show.moment_of_lead(slide, position))
+                .map(|position| show.moment_of_lead(slide, position, None))
                 .collect();
             assert_eq!(moments.first(), Some(&0.0));
             assert_eq!(moments.last(), Some(&1.0));
@@ -1746,6 +2167,60 @@ mod tests {
         assert!(held.moment(0, 58) < 1.0);
         assert_eq!((held.moment(0, 59), held.moment(0, 89)), (1.0, 1.0));
         assert_eq!((held.moment(1, 0), held.moment(1, 89)), (0.0, 1.0));
+    }
+
+    /// M6.1294: on a canvas of two fields a moving slide's fields share its time evenly, the bottom one half a frame
+    /// after the top one, as Encore's 1080i Blu-ray pans and zooms; the two are woven into the frame, and a transition
+    /// mixes each field's own pictures.
+    #[test]
+    fn a_moving_slide_is_drawn_field_by_field() {
+        use super::{Canvas, CutFrames, Show, cut_frame, weave};
+        let show = Show {
+            cuts: vec![CutFrames::default()],
+            frames: &[60],
+        };
+        for field in 0..120_u64 {
+            let got = show.moment_of_lead(0, field / 2, Some(field % 2 == 1));
+            let want = field as f32 / 119.0;
+            assert!((got - want).abs() < 1e-6, "{field}: {got} {want}");
+        }
+        assert_eq!(show.moment_of_lead(0, 0, None), 0.0);
+        assert_eq!(show.moment_of_lead(0, 59, None), 1.0);
+        // Even lines from the first picture, odd ones from the second.
+        let woven = weave(vec![1; 2 * 3 * 4], &[2; 2 * 3 * 4], 2);
+        assert_eq!(
+            woven
+                .chunks(6)
+                .map(|line| line.to_vec())
+                .collect::<Vec<_>>(),
+            [[1; 6], [2; 6], [1; 6], [2; 6]].map(Vec::from)
+        );
+        // A Cross Dissolve half way from black to a slide that is white in the top field and grey in the bottom one.
+        let canvas = Canvas {
+            width: 4,
+            height: 4,
+            target: super::SIXTEEN_NINE,
+            active: 4,
+            fps: (25, 1),
+            beside: false,
+            fields: true,
+        };
+        let dissolve = Transition {
+            kind: SlideTransition::CrossDissolve,
+            seconds: 2.0,
+            options: crate::transitions::Options::FIRST,
+        };
+        let (black, white, grey) = (vec![0_u8; 48], vec![250_u8; 48], vec![100_u8; 48]);
+        let mixed = cut_frame(
+            dissolve,
+            ((&black, &white), Some((&black, &grey))),
+            (25, 50),
+            canvas,
+        );
+        let lines: Vec<u8> = (0..4)
+            .filter_map(|line| mixed.get(line * 12).copied())
+            .collect();
+        assert_eq!(lines, [125, 51, 125, 51]);
     }
 
     /// M6.925: two pictures mixed without a call for every sample are what rounding each gives.
@@ -1791,7 +2266,8 @@ mod tests {
                 fit: SlideFit::ScaleAndMatte,
                 transition: None,
                 motion: Some(Motion {
-                    pan: (1, 0),
+                    from: (1, 0),
+                    to: (-1, 0),
                     zoom: 0,
                 }),
                 opaque: false,
@@ -1802,12 +2278,15 @@ mod tests {
             width: 320,
             height: 180,
             target: SIXTEEN_NINE,
+            active: 320,
             fps: (10, 1),
             beside: true,
+            fields: false,
         };
         let transition = Transition {
             kind: SlideTransition::CrossDissolve,
             seconds: 1.0,
+            options: crate::transitions::Options::FIRST,
         };
         // Where each line's middle is in each frame, as the mean column weighed by its colour.
         let mut lines: [Vec<Option<f64>>; 2] = Default::default();
@@ -1842,6 +2321,57 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1284: a slide of a picture that the media reader's test for MPEG takes for a transport stream (a PNG of a grey of
+    /// 71, 0x47, stored; a BMP of it) is drawn in that grey, and the check before a build finds it can be a slide; it could
+    /// not be read.
+    #[test]
+    fn a_slide_like_a_transport_stream_is_drawn() -> Result<(), Box<dyn Error>> {
+        use super::{
+            Canvas, SlideInput, SlideTransition, Transition, for_each_frame, slide_decodes,
+        };
+        use disccraft_test_support::pictures::{flat_bmp, stored_png};
+        let dir = disccraft_test_support::TempDir::new("transcode-slide-not-mpeg")?;
+        for (name, bytes) in [
+            ("grey.png", stored_png(720, 480, [71; 3])),
+            ("grey.bmp", flat_bmp(720, 480, [71; 3])),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes)?;
+            slide_decodes(&path)?;
+            let slides = [SlideInput {
+                image: path,
+                seconds: 1.0,
+                fit: SlideFit::ScaleAndMatte,
+                transition: None,
+                motion: None,
+                opaque: false,
+                held: false,
+            }];
+            let canvas = Canvas {
+                width: 320,
+                height: 180,
+                target: SIXTEEN_NINE,
+                active: 320,
+                fps: (10, 1),
+                beside: true,
+                fields: false,
+            };
+            let transition = Transition {
+                kind: SlideTransition::None,
+                seconds: 0.0,
+                options: crate::transitions::Options::FIRST,
+            };
+            let mut middles = Vec::new();
+            for_each_frame(&slides, &[10], transition, canvas, 0..1, &mut |rgb, _| {
+                let at = (90 * 320 + 160) * 3;
+                middles.push(rgb.get(at..at + 3).unwrap_or_default().to_vec());
+                Ok(())
+            })?;
+            assert_eq!(middles, [vec![71; 3]], "{name}");
+        }
+        Ok(())
+    }
+
     /// M6.1029: the pictures from one on to another are those of the whole show, whatever slides they are drawn from.
     #[test]
     fn a_part_of_a_show_is_the_same_pictures() -> Result<(), Box<dyn Error>> {
@@ -1857,8 +2387,8 @@ mod tests {
                 image: path,
                 seconds: 1.0,
                 fit: SlideFit::ScaleAndMatte,
-                // (The third slide is cut to.)
-                transition: (level == 100).then_some(Transition::NONE),
+                // (The third slide is cut to: the second's transition out of it, M6.1283.)
+                transition: (level == 50).then_some(Transition::NONE),
                 motion: None,
                 opaque: false,
                 held: false,
@@ -1868,12 +2398,15 @@ mod tests {
             width: 32,
             height: 18,
             target: SIXTEEN_NINE,
+            active: 32,
             fps: (10, 1),
             beside: true,
+            fields: false,
         };
         let transition = Transition {
             kind: SlideTransition::CrossDissolve,
             seconds: 0.6,
+            options: crate::transitions::Options::FIRST,
         };
         let counts = [7, 10, 8, 10, 9];
         let drawn = |frames: std::ops::Range<u64>| {
@@ -2024,22 +2557,36 @@ mod tests {
     fn transitions_blend_towards_the_next_slide() {
         let from = vec![0_u8, 0, 0, 0, 0, 0];
         let to = vec![200_u8, 200, 200, 200, 200, 200];
+        let plain = crate::transitions::Look::plain;
         assert_eq!(
-            transition_frame(SlideTransition::CrossDissolve, &from, &to, 0.5, 2),
+            transition_frame(
+                plain(SlideTransition::CrossDissolve),
+                &from,
+                &to,
+                0.5,
+                (2, 1)
+            ),
             vec![100; 6]
         );
         // The wipe shows the next slide on the left of the edge.
         assert_eq!(
-            transition_frame(SlideTransition::Wipe, &from, &to, 0.5, 2),
+            transition_frame(plain(SlideTransition::Wipe), &from, &to, 0.5, (2, 1)),
             vec![200, 200, 200, 0, 0, 0]
+        );
+        // M6.1286: from the right with its options (drawn by the other transitions' renderer).
+        let mut leftwards = plain(SlideTransition::Wipe);
+        leftwards.options.direction = crate::transitions::Direction::EastToWest;
+        assert_eq!(
+            transition_frame(leftwards, &from, &to, 0.5, (2, 1)),
+            vec![0, 0, 0, 200, 200, 200]
         );
         // A dip to black is black in the middle.
         assert_eq!(
-            transition_frame(SlideTransition::DipToBlack, &from, &to, 0.5, 2),
+            transition_frame(plain(SlideTransition::DipToBlack), &from, &to, 0.5, (2, 1)),
             vec![0; 6]
         );
         assert_eq!(
-            transition_frame(SlideTransition::DipToBlack, &from, &to, 0.75, 2),
+            transition_frame(plain(SlideTransition::DipToBlack), &from, &to, 0.75, (2, 1)),
             vec![100; 6]
         );
     }
@@ -2077,7 +2624,8 @@ mod tests {
             transition_half_frames(
                 Transition {
                     kind: SlideTransition::CrossDissolve,
-                    seconds: 2.0
+                    seconds: 2.0,
+                    options: crate::transitions::Options::FIRST,
                 },
                 (25, 1)
             ),
@@ -2088,14 +2636,97 @@ mod tests {
             transition_half_frames(
                 Transition {
                     kind: SlideTransition::CrossDissolve,
-                    seconds: 2.0
+                    seconds: 2.0,
+                    options: crate::transitions::Options::FIRST,
                 },
                 (24_000, 1001)
             ),
             24
         );
-        assert!(transition_alpha(0, 30) > 0.0);
-        assert!(transition_alpha(29, 30) < 1.0);
+        // M6.1291: Encore's steps. NTSC's 60 frames: two of the slide going out, then 1/59 a frame.
+        let ntsc = (30_000, 1001);
+        assert!(transition_alpha(0, 60, ntsc).abs() < 1e-6);
+        assert!(transition_alpha(1, 60, ntsc).abs() < 1e-6);
+        assert!((transition_alpha(30, 60, ntsc) - 29.0 / 59.0).abs() < 1e-6);
+        assert!((transition_alpha(59, 60, ntsc) - 58.0 / 59.0).abs() < 1e-6);
+        // PAL's 50: one of the slide going out, then 1/50 a frame.
+        assert!(transition_alpha(0, 50, (25, 1)).abs() < 1e-6);
+        assert!((transition_alpha(1, 50, (25, 1)) - 0.02).abs() < 1e-6);
+        assert!((transition_alpha(49, 50, (25, 1)) - 0.98).abs() < 1e-6);
+        // Too short for those steps: the middle of the frames.
+        assert!((transition_alpha(0, 1, (25, 1)) - 0.5).abs() < 1e-6);
+        assert!((transition_alpha(0, 2, ntsc) - 1.0 / 3.0).abs() < 1e-6);
+    }
+
+    /// M6.1292: an HD Blu-ray's 1080i transition is drawn field by field, as Encore's: the top field at the frame's
+    /// moment, the bottom one half a step later (`(f - 2) / 118` for field `f` of 60 frames at 29.97), the two woven
+    /// together; a border's band is twice as many lines high on each field.
+    #[test]
+    fn hd_transitions_are_drawn_field_by_field() {
+        use super::{Canvas, cut_frame, field_alpha};
+        let ntsc = (30_000, 1001);
+        for field in 0..120_u64 {
+            let want = (field as f32 - 2.0).max(0.0) / 118.0;
+            let got = field_alpha(field / 2, 60, ntsc, field % 2 == 1);
+            assert!((got - want).abs() < 1e-6, "{field}: {got} {want}");
+        }
+        assert!((field_alpha(10, 50, (25, 1), true) - 10.5 / 50.0).abs() < 1e-6);
+        // A Cross Dissolve from black to white on a 1080i canvas: each frame's even lines at the top field's moment,
+        // its odd ones at the bottom field's.
+        let canvas = |fields| Canvas {
+            width: 4,
+            height: 4,
+            target: super::SIXTEEN_NINE,
+            active: 4,
+            fps: ntsc,
+            beside: false,
+            fields,
+        };
+        let (black, white) = (vec![0_u8; 48], vec![255_u8; 48]);
+        let dissolve = Transition {
+            kind: SlideTransition::CrossDissolve,
+            seconds: 2.0,
+            options: crate::transitions::Options::FIRST,
+        };
+        let woven = cut_frame(dissolve, ((&black, &white), None), (30, 60), canvas(true));
+        let near = |value: Option<&u8>, alpha: f32| {
+            value.is_some_and(|value| (f32::from(*value) - alpha * 255.0).abs() <= 0.5)
+        };
+        for (line, want) in [(0, 58.0), (1, 59.0), (2, 58.0), (3, 59.0)] {
+            assert!(
+                near(woven.get(line * 12), want / 118.0),
+                "{line}: {woven:?}"
+            );
+        }
+        let whole = cut_frame(dissolve, ((&black, &white), None), (30, 60), canvas(false));
+        assert!(whole.iter().all(|value| near(Some(value), 29.0 / 59.0)));
+        // A bordered Wipe from the north half way on a 16 x 16 canvas: 12 lines on each field's, 6 on a frame's.
+        let canvas = |fields| Canvas {
+            width: 16,
+            height: 16,
+            active: 16,
+            fps: (25, 1),
+            ..canvas(fields)
+        };
+        let wipe = Transition {
+            kind: SlideTransition::Wipe,
+            seconds: 2.0,
+            options: crate::transitions::Options {
+                direction: crate::transitions::Direction::NorthToSouth,
+                border_width: 6.0,
+                border_color: [255, 0, 255],
+                ..crate::transitions::Options::FIRST
+            },
+        };
+        let (red, blue) = ([200_u8, 0, 0].repeat(256), [0_u8, 0, 200].repeat(256));
+        let banded = |fields| {
+            let drawn = cut_frame(wipe, ((&red, &blue), None), (25, 50), canvas(fields));
+            (0..16)
+                .filter(|line| drawn.get(line * 48..line * 48 + 3) == Some(&[255, 0, 255][..]))
+                .count()
+        };
+        assert_eq!(banded(false), 6);
+        assert_eq!(banded(true), 12);
     }
 
     #[test]

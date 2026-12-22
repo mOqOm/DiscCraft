@@ -82,6 +82,16 @@ impl HighlightPreview {
     }
 }
 
+/// What a video thumbnail in the editor asks of its video's frame (`asset.frame`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ThumbnailAsk {
+    /// The first bright (non-black) frame from there (a chapter without a poster frame).
+    pub(crate) bright: bool,
+    /// M6.1287: on a DVD, the shape of the title whose whole frame it shows (`true` for 16:9), side bars and all, as
+    /// the disc shows it (M6.1282, [`disccraft_project::Project::thumbnail_title_wide`]); `None`: the picture alone.
+    pub(crate) title: Option<bool>,
+}
+
 /// ドラッグ中のボタン。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CanvasDrag {
@@ -1341,11 +1351,15 @@ impl DiscCraftApp {
                         disccraft_menu::image_rgb(&self.session.project, thumbnail.source.asset)?;
                     (std::sync::Arc::new(rgb), width, height)
                 } else {
-                    // A still thumbnail without a poster frame: the chapter's first bright frame (Encore).
+                    // A still thumbnail without a poster frame: the chapter's first bright frame (Encore). M6.1287:
+                    // on a DVD, the title's whole frame, as the disc shows it (M6.1282).
                     self.video_frame_from(
                         thumbnail.source.asset,
                         thumbnail.source.start,
-                        Some(!thumbnail.source.poster && !menu.plays_buttons()),
+                        Some(ThumbnailAsk {
+                            bright: !thumbnail.source.poster && !menu.plays_buttons(),
+                            title: self.session.project.thumbnail_title_wide(&thumbnail.source),
+                        }),
                     )?
                 };
                 Some((thumbnail.button, rgb, width, height))
@@ -1461,6 +1475,8 @@ impl DiscCraftApp {
                 thumbnail.button,
                 thumbnail.source.asset.0,
                 thumbnail.source.start.0,
+                // M6.1287: the shape of the DVD title's frame it shows.
+                self.session.project.thumbnail_title_wide(&thumbnail.source),
             )
                 .hash(&mut hasher);
         }
@@ -1489,30 +1505,36 @@ impl DiscCraftApp {
         self.video_frame_from(asset, time, None)
     }
 
-    /// The frame at `time` (`asset.frame`, remembered). A video thumbnail (`thumbnail` is `Some(bright)`) takes the
-    /// picture without letterbox bars and, when `bright`, the first bright frame from there.
+    /// The frame at `time` (`asset.frame`, remembered). A video thumbnail (`thumbnail` is `Some`) takes the picture
+    /// without letterbox bars (on a DVD the title's whole frame, M6.1287) and, when `bright`, the first bright frame
+    /// from there.
     fn video_frame_from(
         &mut self,
         asset: disccraft_project::AssetId,
         time: disccraft_project::Tick,
-        thumbnail: Option<bool>,
+        thumbnail: Option<ThumbnailAsk>,
     ) -> Option<(std::sync::Arc<Vec<u8>>, usize, usize)> {
         let key = (asset.0, time.0, thumbnail);
-        let (thumbnail, bright) = (thumbnail.is_some(), thumbnail == Some(true));
         if let Some(cached) = self.timed_frames.get(&key) {
             return cached.clone();
         }
         // Not waited for: asked again once the file is open.
-        let value = self.run_query_quiet(
-            "asset.frame",
-            serde_json::json!({
-                "asset": asset.0,
-                "seconds": time.seconds().max(0.0),
-                "bright": bright,
-                "bars": !thumbnail,
-                "wait": false,
-            }),
-        );
+        let mut asked = serde_json::json!({
+            "asset": asset.0,
+            "seconds": time.seconds().max(0.0),
+            "bright": thumbnail.is_some_and(|ask| ask.bright),
+            "bars": thumbnail.is_none(),
+            "wait": false,
+        });
+        if let (Some(wide), Some(fields)) =
+            (thumbnail.and_then(|ask| ask.title), asked.as_object_mut())
+        {
+            let _ = fields.insert(
+                "title".to_owned(),
+                serde_json::Value::from(if wide { "16:9" } else { "4:3" }),
+            );
+        }
+        let value = self.run_query_quiet("asset.frame", asked);
         if crate::project_panel::is_pending(value.as_ref()) {
             self.media_pending = true;
             return None;
@@ -1698,7 +1720,8 @@ pub(crate) fn menu_hash(menu: &Menu) -> u64 {
     hasher.finish()
 }
 
-/// Returns selectable link targets.
+/// Returns selectable link targets. A chapter playlist comes with its entries (M6.1266: Encore's ▶ and Specify Link
+/// list them for every link but the Title button's, which takes the whole list alone and filters them out).
 pub(crate) fn link_targets(project: &Project, include_chapters: bool) -> Vec<(String, Link)> {
     let mut targets = vec![
         (tl!("Not set").to_string(), Link::NotSet),
@@ -1770,11 +1793,37 @@ pub(crate) fn link_targets(project: &Project, include_chapters: bool) -> Vec<(St
     for (id, playlist) in project.chapter_playlists.iter() {
         targets.push((
             tlf!("Chapter Playlist: {name}", name = playlist.name),
-            Link::ChapterPlaylist { id: *id },
+            Link::chapter_playlist(*id),
         ));
+        // Each entry by its number, as the same chapter can be in the list more than once.
+        for index in 0..playlist.chapters.len() {
+            let Ok(entry) = u32::try_from(index) else {
+                continue;
+            };
+            let link = Link::ChapterPlaylist {
+                id: *id,
+                entry: Some(entry),
+            };
+            let label = entry_chapter_label(project, playlist, entry)
+                .unwrap_or_else(|| tl!("Unknown").to_string());
+            let number = index.saturating_add(1);
+            targets.push((format!("{}: {number}. {label}", playlist.name), link));
+        }
     }
 
     targets
+}
+
+/// The name of the chapter entry `entry` of `playlist` plays (as a timeline's chapters are named), if it has it.
+fn entry_chapter_label(
+    project: &Project,
+    playlist: &disccraft_project::ChapterPlaylist,
+    entry: u32,
+) -> Option<String> {
+    let chapter = *playlist.chapters.get(usize::try_from(entry).ok()?)?;
+    let index = usize::try_from(chapter).ok()?;
+    let found = project.timeline(playlist.timeline)?.chapters.get(index)?;
+    Some(crate::timeline_view::chapter_label(&found.name, index))
 }
 
 /// Returns a human-readable label for a link.
@@ -1790,10 +1839,16 @@ pub(crate) fn link_label(project: &Project, link: &Link) -> String {
             || tlf!("Playlist {id}", id = id),
             |playlist| tlf!("Playlist: {name}", name = playlist.name),
         ),
-        Link::ChapterPlaylist { id } => project.chapter_playlists.get(id).map_or_else(
-            || tlf!("Chapter playlist {id}", id = id),
-            |playlist| tlf!("Chapter Playlist: {name}", name = playlist.name),
-        ),
+        Link::ChapterPlaylist { id, entry } => match (project.chapter_playlists.get(id), entry) {
+            (None, _) => tlf!("Chapter playlist {id}", id = id),
+            (Some(playlist), None) => tlf!("Chapter Playlist: {name}", name = playlist.name),
+            // M6.1266: an entry as Encore's field shows it, "list:chapter".
+            (Some(playlist), Some(entry)) => {
+                let label = entry_chapter_label(project, playlist, *entry)
+                    .unwrap_or_else(|| tl!("Unknown").to_string());
+                format!("{}:{label}", playlist.name)
+            }
+        },
         Link::Slideshow { id } => project.slideshows.get(id).map_or_else(
             || tlf!("Slideshow {id}", id = id),
             |slideshow| tlf!("Slideshow: {name}", name = slideshow.name),

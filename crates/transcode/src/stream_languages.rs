@@ -10,7 +10,6 @@
 
 use std::path::Path;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff;
 use craft_media::matroska::{Demuxer, OpenOptions, TrackKind};
 
@@ -71,7 +70,7 @@ fn telling(named: Vec<String>) -> Vec<Option<String>> {
 }
 
 fn matroska(path: &Path) -> Option<Vec<String>> {
-    let source = ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -105,7 +104,7 @@ fn transport_stream(path: &Path) -> Option<Vec<String>> {
 }
 
 fn mp4(path: &Path) -> Option<Vec<String>> {
-    let source = ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     Some(
         file.tracks

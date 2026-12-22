@@ -9,7 +9,8 @@
 //! - the colours of FilmCraft's Medium theme (`src/theme.rs`), the one nearest DiscCraft's greys.
 //!
 //! What differs: FilmCraft's Timeline reaches ten minutes past its sequence (an edit grows); a disc title is its
-//! clip, so here it reaches a little past the clip. The app state FilmCraft's functions read is passed in.
+//! clip, so here it reaches a little past the clip. The app state FilmCraft's functions read is passed in. The plain
+//! wheel scrolls the Timeline in time, as Encore's Timeline Viewer does, not the tracks up and down (M6.1218).
 
 use crate::accessible::{Accessible as _, Item};
 use egui::{Color32, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
@@ -573,7 +574,7 @@ pub(crate) fn take_command_wheel(ui: &Ui, content: Rect) -> Option<f32> {
 
 /// The wheel events of this frame, read from the events themselves: egui turns Cmd + wheel into a
 /// zoom and Shift + wheel into a sideways scroll before anyone asks, and the Timeline has its own
-/// meaning for both. The modifiers are those of the events.
+/// meaning for the wheel. The modifiers are those of the events.
 pub(crate) fn wheel_input(ctx: &egui::Context) -> WheelInput {
     ctx.input(|i| {
         let mut w = WheelInput {
@@ -607,10 +608,12 @@ pub(crate) fn wheel_input(ctx: &egui::Context) -> WheelInput {
     })
 }
 
-/// Wheel input over the Timeline (FilmCraft's, as in Premiere Pro): Option / Alt + wheel or a pinch zooms about
-/// the pointer, Cmd / Ctrl + wheel, Shift + wheel and a sideways gesture scroll the Timeline sideways; the plain
-/// wheel is left to the tracks (up and down). Returns whether the wheel was the Timeline's. (DiscCraft's Timeline
-/// Viewer takes Cmd / Ctrl + wheel before it, for its playhead: [`take_command_wheel`], M6.1205.)
+/// Wheel input over the Timeline: Option / Alt + wheel or a pinch zooms about the pointer (FilmCraft's, as in
+/// Premiere Pro); the wheel scrolls the Timeline in time, as Encore's Timeline Viewer does (M6.1218: "Scroll timeline
+/// forward: Scroll wheel roll down", "Scroll timeline backward: Scroll wheel roll up"), a trackpad's fingers up and
+/// down too, and a sideways gesture sideways. Shift + wheel is left to the tracks (up and down; Encore gives no wheel
+/// for that), and DiscCraft's Timeline Viewer takes Cmd / Ctrl + wheel before it, for its playhead
+/// ([`take_command_wheel`], M6.1205). Returns whether the wheel was the Timeline's.
 pub(crate) fn wheel_scroll(
     ui: &Ui,
     content: Rect,
@@ -632,25 +635,26 @@ pub(crate) fn wheel_scroll(
         view.zoom_about(f, time_at(p.x), p.x, content.width(), clip_seconds);
         return true;
     }
-    if w.delta == egui::Vec2::ZERO {
+    if w.delta == egui::Vec2::ZERO || (w.shift && !w.command) {
         return false;
     }
-    let sideways = if w.delta.x.abs() > w.delta.y.abs() {
-        Some(w.delta.x)
-    } else if w.command || w.shift {
-        Some(w.delta.y)
+    // The way the wheel or the fingers went most: down (the content going up) is forward, as left is.
+    let d = if w.delta.x.abs() > w.delta.y.abs() {
+        w.delta.x
     } else {
-        None
+        w.delta.y
     };
-    match sideways {
-        Some(d) => {
-            let limit = max_scroll(clip_seconds, content.width(), view.pps);
-            view.target_scroll = (view.target_scroll - f64::from(d) / view.pps).clamp(0.0, limit);
-            view.scroll = view.target_scroll;
-            true
-        }
-        None => false,
+    // M6.1218: a zoom still easing keeps the time under its anchor where it was, which would take the scroll back on
+    // the next frame: it ends where it is going first.
+    if let Some((anchor_t, anchor_x)) = view.zoom_anchor.take() {
+        view.pps = view.target_pps;
+        view.target_scroll =
+            (anchor_t - f64::from(anchor_x - content.min.x) / view.target_pps).max(0.0);
     }
+    let limit = max_scroll(clip_seconds, content.width(), view.pps);
+    view.target_scroll = (view.target_scroll - f64::from(d) / view.pps).clamp(0.0, limit);
+    view.scroll = view.target_scroll;
+    true
 }
 
 /// The narrowest the zoom scroll bar's thumb gets: room for its two handles and a part between

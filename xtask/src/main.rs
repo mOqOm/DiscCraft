@@ -25,6 +25,7 @@ mod line_ends;
 mod manual;
 mod manual_coverage;
 mod sweep;
+mod test_modules;
 mod test_run;
 mod test_temp;
 

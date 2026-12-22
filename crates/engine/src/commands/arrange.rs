@@ -131,6 +131,7 @@ fn pasted_button(item: &Value) -> Result<Button, String> {
         link,
         auto_activate,
         override_link: None,
+        override_streams: Default::default(),
         highlight_group: 1,
         sync_name: true,
         name_from_link: false,
@@ -158,9 +159,10 @@ fn pasted_button(item: &Value) -> Result<Button, String> {
 fn run_remove(session: &mut Session, params: &Value) -> CommandResult {
     let menu = MenuId(req_u64(params, "menu")?);
     let buttons = index_array(params, "buttons")?;
+    // M6.1254: a PSD button's set goes with it, as Encore's Delete takes it.
     session
         .project
-        .remove_buttons(menu, &buttons)
+        .delete_buttons(menu, &buttons)
         .map_err(|error| error.to_string())?;
     Ok(empty_object())
 }

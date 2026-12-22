@@ -400,7 +400,7 @@ fn in_packets(params: &craft_audio::CodecParams, first: &[&[u8]]) -> Option<Spea
 }
 
 fn in_mp4(path: &Path, stream: usize) -> Option<Speakers> {
-    let source = craft_audio::ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let (number, track) = file
         .tracks
@@ -413,7 +413,7 @@ fn in_mp4(path: &Path, stream: usize) -> Option<Speakers> {
 }
 
 fn in_matroska(path: &Path, stream: usize) -> Option<Speakers> {
-    let source = craft_audio::ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,

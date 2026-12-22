@@ -63,6 +63,10 @@ serde_json = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
+# A large GIF a row at a time, a large WebP in its own pixels (M6.1234; both MIT OR Apache-2.0, already in the tree
+# through craft-image-codecs).
+gif = { version = "0.14", default-features = false, features = ["std"] }
+image-webp = "0.2"
 # The Windows program file's icon resource (apps/disccraft/build.rs). MIT.
 winresource = "0.1"
 # A font's PostScript name for a menu's type layers in a PSD (MIT OR Apache-2.0; the version FilmCraft's text uses,
@@ -85,6 +89,9 @@ cpal = "0.18.2"
 # XMP packets (the Metadata panel): a read-only XML tree, MIT OR Apache-2.0, already in the tree through the Craft crates.
 roxmltree = "0.21"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# The user a program runs as on Linux and macOS (`geteuid`, M6.1222), through functions that are safe to call
+# (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; already in the tree through craft-libs, PhotoCraft and the Linux window libraries).
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 # FilmCraft（MIT OR Apache-2.0）。crates.io 未公開のため git 依存で rev を固定する。
 # 帰属は NOTICE。
@@ -103,39 +110,41 @@ filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "c0c4
 # FilmCraft's project model and file format: DiscCraft reads a project's sequences and markers (chapters).
 filmcraft-project = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
 filmcraft-format = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
-# craft-libs (MIT OR Apache-2.0), at its HEAD (the Craft apps keep it there): the H.264 encoder (feature `h264-encode`,
+# craft-libs (MIT OR Apache-2.0), at its HEAD (the Craft apps keep it there), taken from the mOqOm fork's revision that
+# adds DiscCraft's open pull requests to it (M9.176: every craft-libs crate below at this one revision, but craft-cms and
+# craft-image-codecs; see the [patch] section): the H.264 encoder (feature `h264-encode`,
 # FilmCraft's former filmcraft-h264enc) makes the HD Blu-ray video, and the MPEG-2 decoder (`mpeg2-decode`) checks our
 # encoder in tests. Each crate turns on the feature it needs.
-craft-video = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2", default-features = false }
+craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5", default-features = false }
 # craft-libs' AC-3 encoder (ETSI TS 102 366), the same revision: the transcoded soundtracks become Dolby Digital, as
 # Encore makes them. Used through its public API only.
-craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2", default-features = false, features = ["ac3-encode"] }
+craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5", default-features = false, features = ["ac3-encode"] }
 # craft-libs' MPEG-2 Systems demuxer, the same revision: program and transport streams whose MPEG-2 video and AC-3
 # can go on a DVD as they are are demuxed, not transcoded.
-craft-media = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2", default-features = false, features = ["mpegts", "matroska", "isobmff"] }
+craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5", default-features = false, features = ["mpegts", "matroska", "isobmff"] }
 # craft-libs' shared UI (MIT OR Apache-2.0), the same revision: its docking (tab groups that are dragged,
 # split, floated and closed, saved as workspaces), as the other Craft apps arrange their panels.
-craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-ui = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' font embedding (MIT OR Apache-2.0), the same revision: ui-egui's build script embeds the craft-fonts faces
 # (OFL-1.1) a build is given in CRAFT_FONTS_DIR, which craft-ui's font stack puts under Encore's faces (M9.66).
-craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-fonts-build = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' translations (MIT OR Apache-2.0), the same revision: the lookup the Crafting Apps share (app rows over
 # craft-i18n's shared catalog, then English), over the catalogs in crates/ui-egui/i18n (M16.1).
-craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-i18n = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' menus (MIT OR Apache-2.0), the same revision: the menu bar the Crafting Apps share (its layouts for
 # Windows, Linux and macOS, keyboard access, mnemonics), with craft-keymap's chords for its shortcuts (M16.4).
-craft-menu = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
-craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2", features = ["egui"] }
+craft-menu = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
+craft-keymap = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5", features = ["egui"] }
 # The UI runtime craft-ui and craft-menu are built on (M9.54): the dock model (craft-behavior), the app's host
 # (craft-host: its name, words and language for the framework's own words), the window services the runtime is
 # installed with (craft-window) and the theme mode (craft-theme). The same revision.
-craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
-craft-host = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
-craft-window = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
-craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-behavior = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
+craft-host = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
+craft-window = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
+craft-theme = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' suite theme store (MIT OR Apache-2.0), the same revision: the theme selection the Craft apps share
 # (`ArtCraft/themes`) and its library (M9.81).
-craft-theme-store = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-theme-store = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 photocraft-io = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
 photocraft-doc = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
 photocraft-compose = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
@@ -146,30 +155,30 @@ photocraft-raster = { git = "https://github.com/storytold/photocraft", rev = "86
 photocraft-algo = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
 photocraft-text = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
 # PhotoCraft's PSD writer moved to craft-libs: the same revision, for writing test PSDs.
-craft-psd = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-psd = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' caption files (MIT OR Apache-2.0), the same revision: the subtitle formats DiscCraft does not read
 # itself (M6.566: ASS / SSA, Scenarist SCC, MacCaption MCC, EBU STL, TTML / DFXP, SAMI).
-craft-captions = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-captions = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' MCP server machinery (MIT OR Apache-2.0), the same revision: JSON-RPC 2.0 over stdio, the MCP lifecycle
 # and the tool argument checks the Craft apps share, behind `disccraft-cli mcp` (M9.61).
-craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-mcp-server = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' MCP roots (MIT OR Apache-2.0), the same revision: the folders `disccraft-cli mcp` may read and write
 # (`--automation-read-root` / `--automation-write-root`, M9.79), checked as the Craft apps check them.
-craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-mcp = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' automation (MIT OR Apache-2.0), the same revision: the running application's control channel
 # (`disccraft --control`: its loopback server with a session token, its UI-thread channel and its synthetic input) and
 # the client of `disccraft-cli mcp --bridge` (M9.74), as the Craft apps share them (M9.82).
-craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-automation = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' colour UI (MIT OR Apache-2.0), the same revision: the colour wells and their picker, as PhotoCraft's
 # colour buttons (M9.87).
-craft-color-ui = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-color-ui = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' design-system lint (MIT OR Apache-2.0), the same revision: `cargo xtask design` checks that clippy.toml
 # carries the Craft apps' list of banned egui widgets and raw colours, and that the screens' design findings do not
 # rise over design-lint.baseline.toml (M9.91). A build tool: nothing of it ships.
-craft-design-lint = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-design-lint = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' file signatures (MIT OR Apache-2.0), the same revision: an imported file's kind from its first bytes
 # where they name a format DiscCraft reads (M6.568), its name otherwise.
-craft-sniff = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-sniff = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' picture files and colour management (MIT OR Apache-2.0): a photo with a colour profile of its own,
 # HEIC and AVIF pictures (M6.797). The revision PhotoCraft (above) uses, so that there is one copy of them: they move
 # with it.
@@ -177,13 +186,13 @@ craft-cms = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a0
 craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0", default-features = false }
 # craft-libs' settings storage (MIT OR Apache-2.0), the same revision: DiscCraft's settings in a config.toml with
 # atomic saves, a backup, damaged-file recovery and schema migration, as the other Craft apps keep theirs (M9.62).
-craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-settings = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' file dialogs (MIT OR Apache-2.0), the same revision: native file dialogs that never hold up a frame,
 # asked for with what comes after them and answered on a later frame, as the other Craft apps show theirs (M9.64).
-craft-dialogs = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-dialogs = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' RGBA to 4:2:0 conversion with scaling on the GPU (MIT OR Apache-2.0), the same revision: the
 # transcodes' pictures converted on the graphics card when there is one (M12.52). It takes wgpu 30, the version eframe already brings.
-craft-gpu-yuv = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-gpu-yuv = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # The graphics device the transcodes' GPU conversion opens (M12.52), the version eframe uses.
 wgpu = "30"
 # Waits for wgpu's adapter and device requests (M12.52).
@@ -194,16 +203,16 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 # release and installs it (MSI, portable ZIP, AppImage…), with the update dialogs the other Craft apps show (M9.65).
 # craft-libs' platform services (MIT OR Apache-2.0), the same revision: the autosave timer and the recovery folder
 # (M9.71), the log file and the crash log (M9.73) the Craft apps share.
-craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
-craft-update = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2", features = ["ui"] }
+craft-platform = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
+craft-update = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5", features = ["ui"] }
 # craft-libs' local IPC between Craft apps (MIT OR Apache-2.0), the same revision: instance discovery, the token
 # handshake and `app.activate`, so that a second launch hands its project to the running DiscCraft (M9.72).
-craft-ipc = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-ipc = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # craft-libs' oracle-test support (MIT OR Apache-2.0), the same revision: where ffmpeg and ffprobe are for the tests
 # that compare with them, through disccraft-test-support (M9.67). Tests only.
 # What a test costs of the processor (MIT OR Apache-2.0), whatever else the machine does (M6.1101). Tests only.
 cpu-time = "1.0"
-craft-media-testkit = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+craft-media-testkit = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # EffectCraft's engine and its headless session: a project's composition is rendered to a movie through its own
 # render queue (disccraft-motion).
 effectcraft-engine = { git = "https://github.com/storytold/effectcraft", rev = "43bdbfdff5bf9e06d7d5f30ad2f66c2ee76034a7" }
@@ -223,49 +232,48 @@ todo = "warn"
 needless_range_loop = "allow"
 type_complexity = "allow"
 
-# craft-video from the mOqOm fork of craft-libs (branch `disccraft`: the pinned revision with storytold/craft-libs
-# PRs #1992 and #2017, H.264 field pictures and MBAFF, not merged yet): every craft-video in the graph (DiscCraft's
-# and the Craft apps' media readers) decodes interlaced H.264 (camcorder and broadcast 1080i). Back to the storytold
-# revision once those PRs are merged. craft-audio from the same commit (M6.584): it carries PRs #4662 and #4660, a seek
-# in Ogg Vorbis that lands where it says and an Ogg Opus seek with enough pre-roll, so DiscCraft reads Ogg sound a block
-# at a time too (every craft-audio in the graph is this one; FilmCraft's media reader builds with it). M12.61: and PR
-# #5351, H.264 one-pass VBR that no longer starves the first pictures and the ones after an IDR. M12.62: and PR #2537's
-# update, interlaced H.264 whose two fields differ coded as field pairs (moving 1080i a dB better), other frames whole.
-# M12.63: and the fork's H.264 quality work (two-pass better than one pass, rate-distortion quantisation, intra
-# 8x8 by cost, VBR that holds its rate when pictures repeat); M12.64: the macroblock tree and the middle B-frame as a
-# reference (strict B-pyramid); M12.65: the third to sixth rounds (rate-distortion transform size and P partitions,
-# one-pass lookahead and second-pass landing, B_Skip and joint bi-prediction refinement, implicit bi-prediction
-# weights, adaptive quantisation 0.15); M12.66: PR #5351's second commit, one-pass rate control that splits its bits
-# between P and B pictures as the GOP really codes them (short GOPs). M9.122: storytold/craft-libs main 382efc16 merged into
-# the fork (8ca4966e, no conflicts). M9.123: the direct crates moved to craft-libs main 799d5cfc; its changes touch none
-# of these three crates, so the fork stays on 382efc16. M9.124: and the fork's AC-3 encoder quality work (ed25213b, seven
-# commits on craft-audio: short transforms only at onsets, stereo rematrixing, dither for zero-bit mantissas, the band
-# widened at higher rates, the whole band in short blocks; ViSQOL at 192 kbit/s stereo 3.63 → 4.71, ffmpeg's 4.66).
-# M9.130: and the fork's H.264 MBAFF (branch h264-mbaff, 92473019, five commits on craft-video): interlaced frames whose
-# fields move apart over much of the picture stay field pairs, the others are MBAFF frames (each macroblock pair as a
-# frame or as fields by cost); bit-exact in ffmpeg and NVIDIA's decoder. M9.131: and the fork's H.264 4:2:2 and High 10
-# decoding (branch h264-422, 06ba7425, one commit on h264-mbaff; craft-libs#1566): 8 to 10 bits, 4:2:0 and 4:2:2,
-# interlaced too; bit-exact with ffmpeg on 68 streams. M12.68: and the fork's H.264 one-pass quality (branch h264-quality8,
-# 15435139, two commits on h264-422): with the macroblock tree, one-pass VBR and CBR plan an I picture by what it costs
-# the P picture after it (it had been planned by its intra cost, 1.5-6.5 QP coarser than the P pictures copying it), and
-# the tree's lowest quantiser offset goes from -6 to -9 (still detail).
-# M9.145: and two craft-media fixes on top (branch disccraft-media-1210, 5009e0d6): the program-stream unit reader skips
-# the zero bytes ffmpeg's VCD writer leaves between packets (filmcraft#5699), and a fragmented MP4 cut short inside a
-# moof, its last mdat or a long box header opens with the samples it holds. Pull requests craft-libs #7300 and #7302.
-# M9.147: with #7302's review fixes (a cut file lasts as long as what it holds; a cut last fragment of default-size
-# samples opens), 2e766088. M9.149: with the maintainer's review fixes (a cut track lasts until its held samples stop
-# being shown, as B pictures need; a file ending right after a cut last moof is marked cut), 01e47f4a. M9.150: a whole
-# file ending with QuickTime's four-zero-byte terminator is not taken for a cut (#7302's review), b70bdba1.
-# M6.751: and the fork's H.264 one-pass scan on top (branch h264-scan, 276854f8, one commit on craft-video):
-# `FrameScan` measures a clip before it is encoded, and one-pass CBR / VBR share its bits by what is still to come.
-# M6.768: and one more on it (branch h264-onepass, 69de3b5c): the plan keeps within the VBV buffer instead of holding
-# every second to 0.9 of the maximum rate. M6.786: and five more (branch disccraft-media-1212, addcadf6): a PES header
-# split over packets, the program of a transport stream that is in the file, a new version of the saved indexes, H.264
-# decoding from an I picture with any frame number, and upstream's #1957 (gaps of more than 16 frames, by marlinjai).
+# The mOqOm fork of craft-libs (M9.176: branch `disccraft-1217-h264start`, a883b44e): storytold/craft-libs main
+# 0c6cb879 (2026-12-15) with DiscCraft's pull requests that are still open (in craft-video, craft-media and
+# craft-audio, below) and two commits of craft-libs' maintainer from storytold/craft-libs `integration-batch-141226A`
+# (draft PR #8722; craft-ui-widgets only): a greyed menu row's letter is the open menu's and does nothing, where it
+# could fall through to a shortcut behind the menu. Every other crate of the fork is 0c6cb879's, byte for byte.
+# DiscCraft's own craft-libs dependencies (above) name the fork, so that each of those crates (craft-ui-widgets and the
+# crates it shares types and state with: craft-ui, craft-menu, craft-theme, craft-i18n…) is one copy, the fork's:
+# nothing else in the graph takes craft-libs at 0c6cb879. The patch below sends the Craft apps' own copies of
+# craft-video, craft-media and craft-audio (FilmCraft's, PhotoCraft's and EffectCraft's, at their own revisions) to the
+# fork too, so that each of these three is one copy in the graph; the apps' other craft-libs crates stay at their
+# revisions, as before (a patch by name would move every revision of a crate to the fork, PhotoCraft's PSD, PDF and SVG
+# readers with them). craft-ui-widgets is taken at no other revision, so it needs no patch. Before: craft-video,
+# craft-media and craft-audio alone from the fork (M9.174: branch `disccraft-1216`, bee21441, without the maintainer's
+# two commits and the last two of #7668 below), DiscCraft's other craft-libs crates from storytold/craft-libs 0c6cb879.
+# The fork's commits in craft-video, craft-media and craft-audio, so that every copy of these three crates in the
+# graph (DiscCraft's and the Craft apps' media readers) has them. H.264
+# decoding: field pictures (#8284) and MBAFF frames (#8285) of interlaced video, reference marking that keeps the
+# earlier marks when one fails (#8312), a start at a picture with any frame_num (#8625), damaged pictures whose
+# macroblocks have no slice or whose data breaks off filled with mid-level samples, the same with any thread count
+# (#9344), the follow-ups to the High 4:2:2 / High 10 review (#7164), and a copy of #1957 (frame_num gaps of more than
+# 16 frames, by its author). H.264 encoding: interlaced video as frame pictures or field pairs (#2537), two-pass VBR,
+# VBR on repeated pictures and luma quantised by coded cost (#5470), more detail at the same size and rate control for
+# calm and still scenes (#7664), one-pass rate control planned with a whole-clip scan (#7668; M9.176: its plan keeps
+# a busy opening within the VBV buffer again, not within 0.9 of its rate, and after a black opening prices the frames
+# by what the scan finds ahead) that gives more of a fade from black to its brighter pictures (#9360), MBAFF frames
+# (#7059), the VUI video_format it is given (#9187).
+# AC-3 and E-AC-3 encoding at ffmpeg's quality (#7011). craft-media: Matroska and transport / program stream indexes
+# kept between runs (#2536, #2542), the transport stream's program that is in the file (#8621), Track::held_samples of
+# an MP4 cut short (#8120). HEVC: a damaged picture reported from the same call whatever the thread timing (#9326).
+# Back to upstream as they are merged. One commit of the fork alone, not for upstream: craft-media's index stores also
+# keep the index of a source that gives no version of its bytes (FilmCraft's readers of transport streams and Matroska
+# files, which DiscCraft's media reader opens), under keys of their own (`mpegts2u-`, `mkv2u-`), with every check of
+# the versioned ones; it goes once #2536 and #2542 are merged and FilmCraft passes a version. Upstream since this
+# base: #4007 (Alt+letter menus take their items' letters, GitHub #98), #4009 (the dock's command names in the host's
+# language, #99), #7300, #7302, and #5351 (one-pass VBR start) with the three commits of its review (2026-12-14),
+# which the old branch did not have (one-pass VBR starts its model over after a flat opening, so a fade from black no
+# longer overshoots). Before: the branches `disccraft` (M6.584) to `disccraft-1216-vf` (M6.1226, b96e8c4f), on main
+# 382efc16 (ROADMAP M9.122 to M6.1226).
 [patch."https://github.com/storytold/craft-libs"]
-craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "addcadf6919eeb1c8ddd94843d45ec084467b15d" }
-craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "addcadf6919eeb1c8ddd94843d45ec084467b15d" }
-craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "addcadf6919eeb1c8ddd94843d45ec084467b15d" }
+craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
+craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
+craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 
 # craft-pdf (pulled in by PhotoCraft and EffectCraft) uses craft-libs' vendored Hayro trees (and the vello and
 # linesweeper crates they draw with); consumers patch the same craft-libs revision (craft-libs crates/pdf README): the one
@@ -282,17 +290,17 @@ vello_common = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb6
 vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
 # The Craft suite's egui and winit (the same reviewed fork commits as FilmCraft and the other Craft apps), so the
 # suite's shared UI crates (craft-libs) and the UI ported from them work here as there.
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
 
 # 開発ビルドとテストのデバッグ情報は行番号だけ（M6.353）。完全なデバッグ情報ではテストの実行ファイル 1 つの PDB が
 # 約 2 GB になり、16 並列のリンクがそれぞれ 11 GB を使ってメモリ（コミット 149 GB）を使い切っていた。バックトレースの

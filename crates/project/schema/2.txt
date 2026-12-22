@@ -1,0 +1,815 @@
+# The fields and variants of a project file that a reader of this schema version knows (M6.1212),
+# written by schema::tests::write_the_list_of_a_release from the release's crates/project/src.
+# Schema 2 as 0.1.0-alpha.30 reads it.
+Asset
+Asset.blurayCodec: Option<BdCodec>
+Asset.blurayTranscode: Option<BlurayTranscode>
+Asset.blurayVideo: Option<BdVideo>
+Asset.composition: Option<String>
+Asset.cues: Option<Vec<SubtitleCue>>
+Asset.description: String
+Asset.frameBlend: bool
+Asset.id: AssetId
+Asset.ignoreAlpha: bool
+Asset.kind: AssetKind
+Asset.locatedBluray: Option<LocatedTranscode>
+Asset.locatedDvd: Option<LocatedTranscode>
+Asset.maxRenderQuality: bool
+Asset.menuFile: bool
+Asset.name: String
+Asset.offline: bool
+Asset.path: String
+Asset.pixelAspect: Option<(u32, u32)>
+Asset.transcodeAudio: TranscodeAudio
+Asset.transcodeFilm: bool
+Asset.transcodeKbps: Option<u32>
+Asset.transcodeMode: TranscodeMode
+Asset.transcodePreset: Option<String>
+Asset.transcodeQuality: u8
+AssetId [transparent]
+AssetId(pub u64)
+AssetKind
+AssetKind::audio
+AssetKind::image
+AssetKind::other
+AssetKind::subtitle
+AssetKind::video
+AudioClip
+AudioClip.asset: AssetId
+AudioClip.start: u32
+AudioClip.trimEnd: Option<u32>
+AudioClip.trimStart: u32
+AudioTrack
+AudioTrack.asset: AssetId
+AudioTrack.language: String
+AudioTrack.more: Vec<AudioClip>
+AudioTrack.start: u32
+AudioTrack.stream: u32
+AudioTrack.trimEnd: Option<u32>
+AudioTrack.trimStart: u32
+BdCodec
+BdCodec::auto
+BdCodec::h264
+BdCodec::mpeg2
+BdVideo
+BdVideo::1080i50
+BdVideo::1080i59.94
+BdVideo::1080p23.976
+BdVideo::1080p24
+BdVideo::1440i50
+BdVideo::1440i59.94
+BdVideo::1440p23.976
+BdVideo::1440p24
+BdVideo::720p23.976
+BdVideo::720p24
+BdVideo::720p50
+BdVideo::720p59.94
+BdVideo::sd
+BevelEffect
+BevelEffect.angle: u16
+BevelEffect.highlight: u8
+BevelEffect.shadow: u8
+BevelEffect.size: u8
+BlurayTranscode
+BlurayTranscode.kbps: u32
+BlurayTranscode.maxKbps: u32
+BlurayTranscode.mode: TranscodeMode
+BlurayTranscode.preset: String
+BlurayTranscode.quality: u8
+Button
+Button.audio: Option<u8>
+Button.autoActivate: bool
+Button.body: Option<ContentBox>
+Button.effects: crate::effects::LayerEffects
+Button.hidden: bool
+Button.highlightGroup: u8
+Button.kind: ButtonKind
+Button.label: String
+Button.labelFontStyle: Option<String>
+Button.labelFormat: TextFormat
+Button.labelOffset: [i16; 2]
+Button.link: Link
+Button.locked: bool
+Button.name: String
+Button.nameFromLink: bool
+Button.orientation: Orientation
+Button.overrideLink: Option<Link>
+Button.overrideStreams: LinkStreams
+Button.psdLayer: Option<u32>
+Button.rect: Rect
+Button.routes: Option<[u8; 4]>
+Button.shadow: Option<DropShadow>
+Button.subpicture: Option<crate::subpicture::Subpicture>
+Button.subtitle: crate::model::SubtitleDefault
+Button.syncName: bool
+Button.textSubpicture: bool
+Button.thumbnail: Option<crate::thumbnail::ThumbnailArea>
+Button.thumbnailOffset: [i16; 2]
+Button.transition: Option<AssetId>
+ButtonDefaults [default]
+ButtonDefaults.nameFromLink: bool
+ButtonDefaults.syncName: bool
+ButtonKind
+ButtonKind::chapter
+ButtonKind::main
+ButtonKind::next
+ButtonKind::normal
+ButtonKind::previous
+ButtonSpec
+ButtonSpec.h: u16
+ButtonSpec.kind: crate::menu::ButtonKind
+ButtonSpec.label: String
+ButtonSpec.thumbnail: Option<ThumbnailArea>
+ButtonSpec.w: u16
+ButtonSpec.x: u16
+ButtonSpec.y: u16
+Capacity
+Capacity::bd100
+Capacity::bd128
+Capacity::bd25
+Capacity::bd50
+Capacity::custom
+Capacity::custom.bytes: u64
+Capacity::dvd5
+Capacity::dvd9
+Chapter
+Chapter.name: String
+Chapter.poster: Option<Tick>
+Chapter.time: Tick
+ChapterPlaylist
+ChapterPlaylist.chapters: Vec<u32>
+ChapterPlaylist.description: String
+ChapterPlaylist.endAction: Link
+ChapterPlaylist.endActionStreams: LinkStreams
+ChapterPlaylist.id: u64
+ChapterPlaylist.name: String
+ChapterPlaylist.order: PlaybackOrder
+ChapterPlaylist.overrideLink: Option<Link>
+ChapterPlaylist.overrideStreams: LinkStreams
+ChapterPlaylist.parentalLevel: Option<u8>
+ChapterPlaylist.prohibitedOps: Vec<UserOp>
+ChapterPlaylist.timeline: TimelineId
+ClipTrim
+ClipTrim.end: Option<u32>
+ClipTrim.start: u32
+ColorLayer
+ColorLayer.colors: Vec<[u8; 4]>
+ColorLayer.runs: String
+ColorSet
+ColorSet.groups: [HighlightGroup; 3]
+ColorSet.normal: NormalColor
+ColorSet.normalMore: Option<[NormalColor; 2]>
+ContentBox
+ContentBox.h: u16
+ContentBox.w: u16
+ContentBox.x: i16
+ContentBox.y: i16
+ConvertedPsdSet
+ConvertedPsdSet.orientation: Orientation
+ConvertedPsdSet.rect: Option<Rect>
+ConvertedPsdSet.set: DeletedPsdSet
+CueImage
+CueImage.area: [u16; 4]
+CueImage.colors: ImageCueColors
+CueImage.path: String
+CueLook
+CueLook.align: Option<u8>
+CueLook.group: Option<u8>
+CueLook.justify: Option<SubtitleJustify>
+CueLook.stroke: Option<crate::SlideStroke>
+DeletedPsdSet
+DeletedPsdSet.layer: Option<u32>
+DeletedPsdSet.name: String
+DiscKind
+DiscKind::bluRay
+DiscKind::dvd
+DiscSettings
+DiscSettings.audioDefault: Option<u8>
+DiscSettings.audioLanguage: Option<String>
+DiscSettings.bdCodec: BdCodec
+DiscSettings.bdRejectAudioTail: bool
+DiscSettings.bdRequireFlacLpcm: bool
+DiscSettings.bdSourceVideoOnly: bool
+DiscSettings.bdVideo: BdVideo
+DiscSettings.buttonDefaults: crate::menu::ButtonDefaults
+DiscSettings.capacity: Capacity
+DiscSettings.description: String
+DiscSettings.discLabel: Option<String>
+DiscSettings.firstPlay: Link
+DiscSettings.firstPlayOverride: Option<Link>
+DiscSettings.firstPlayOverrideStreams: LinkStreams
+DiscSettings.imageLayerBreak: Option<crate::ImageLayerBreak>
+DiscSettings.kind: DiscKind
+DiscSettings.layerBreak: Option<LayerBreakPoint>
+DiscSettings.name: String
+DiscSettings.parentalLevel: u8
+DiscSettings.prohibitedOps: Vec<crate::UserOp>
+DiscSettings.regions: Vec<u8>
+DiscSettings.romContent: Option<String>
+DiscSettings.routing: crate::menu::RouteOptions
+DiscSettings.standard: VideoStandard
+DiscSettings.subtitleDefault: SubtitleDefault
+DiscSettings.titleRemote: Link
+DiscSettings.titleRemoteStreams: LinkStreams
+DiscSettings.widescreen: bool
+DropShadow [default]
+DropShadow.angle: u16
+DropShadow.color: [u8; 3]
+DropShadow.distance: u8
+DropShadow.opacity: u8
+DropShadow.size: u8
+DropShadow.spread: u8
+FlowPoint
+FlowPoint.x: i32
+FlowPoint.y: i32
+Folder
+Folder.id: u64
+Folder.name: String
+Folder.parent: Option<u64>
+GlowEffect
+GlowEffect.color: [u8; 3]
+GlowEffect.opacity: u8
+GlowEffect.size: u8
+GlowEffect.spread: u8
+GraphicKind
+GraphicKind::image
+GraphicKind::image.asset: AssetId
+GraphicKind::shape
+GraphicKind::shape.color: [u8; 3]
+GraphicKind::shape.shape: ShapeKind
+GroupColor
+GroupColor.activated: [u8; 3]
+GroupColor.activatedOpacity: u8
+GroupColor.selected: [u8; 3]
+GroupColor.selectedOpacity: u8
+Guide
+Guide.orientation: GuideOrientation
+Guide.position: u16
+GuideOrientation
+GuideOrientation::horizontal
+GuideOrientation::vertical
+HighlightGroup
+HighlightGroup.activated: [u8; 3]
+HighlightGroup.activatedOpacity: u8
+HighlightGroup.more: Option<[GroupColor; 2]>
+HighlightGroup.sameActivated: bool
+HighlightGroup.selected: [u8; 3]
+HighlightGroup.selectedOpacity: u8
+ImageCueColors
+ImageCueColors.background: [u8; 3]
+ImageCueColors.fill: [u8; 3]
+ImageCueColors.outline: [u8; 3]
+ImageLayerBreak
+ImageLayerBreak.bytes: u64
+ImageLayerBreak.found: LayerBreak
+ImageLayerBreak.image: String
+LayerBreak
+LayerBreak.manual: bool
+LayerBreak.place: Option<LayerBreakPlace>
+LayerBreak.requested90k: Option<u64>
+LayerBreak.sector: u32
+LayerBreak.totalSectors: u32
+LayerBreakPlace
+LayerBreakPlace.cell: u8
+LayerBreakPlace.time90k: u64
+LayerBreakPlace.timeline: u64
+LayerBreakPlace.title: u8
+LayerBreakPlace.vts: u8
+LayerBreakPoint
+LayerBreakPoint.time: Tick
+LayerBreakPoint.timeline: TimelineId
+LayerEffects [default]
+LayerEffects.bevel: Option<BevelEffect>
+LayerEffects.innerGlow: Option<GlowEffect>
+LayerEffects.outerGlow: Option<GlowEffect>
+LayerEffects.overlay: Option<OverlayEffect>
+LayerEffects.stroke: Option<StrokeEffect>
+Link [try_from = "LinkRepr", into = "LinkRepr"]
+Link::chapterPlaylist
+Link::chapterPlaylist.entry: Option<u32>
+Link::chapterPlaylist.id: u64
+Link::lastMenu
+Link::menu
+Link::menu.button: Option<u32>
+Link::menu.id: MenuId
+Link::notSet
+Link::playlist
+Link::playlist.id: u64
+Link::resume
+Link::slideshow
+Link::slideshow.id: u64
+Link::stop
+Link::timeline
+Link::timeline.chapter: u32
+Link::timeline.id: TimelineId
+LinkObj [deny_unknown_fields]
+LinkObj.button: Option<u32>
+LinkObj.chapter: Option<u32>
+LinkObj.chapterPlaylist: Option<u64>
+LinkObj.entry: Option<u32>
+LinkObj.menu: Option<u64>
+LinkObj.playlist: Option<u64>
+LinkObj.slideshow: Option<u64>
+LinkObj.timeline: Option<u64>
+LinkRepr [untagged]
+LinkRepr::name(String)
+LinkRepr::obj(LinkObj)
+LinkStreams
+LinkStreams.audio: Option<u8>
+LinkStreams.subtitle: SubtitleDefault
+LocatedTranscode
+LocatedTranscode.audio: Option<String>
+LocatedTranscode.video: String
+Menu
+Menu.animateButtons: bool
+Menu.audio: Option<AssetId>
+Menu.autoRoute: bool
+Menu.background: MenuBackground
+Menu.buttonOffset: u8
+Menu.buttons: Vec<Button>
+Menu.colorSet: Option<ColorSet>
+Menu.convertedPsdSets: Vec<ConvertedPsdSet>
+Menu.defaultButton: u32
+Menu.deletedPsdSets: Vec<DeletedPsdSet>
+Menu.description: String
+Menu.durationSeconds: Option<u32>
+Menu.endAction: Link
+Menu.endActionStreams: LinkStreams
+Menu.graphics: Vec<crate::graphic::MenuGraphic>
+Menu.guides: Vec<Guide>
+Menu.highlightColor: [u8; 3]
+Menu.id: MenuId
+Menu.labelFont: Option<String>
+Menu.loopPoint: Option<crate::Tick>
+Menu.loops: Option<MenuLoops>
+Menu.name: String
+Menu.overrideLink: Option<Link>
+Menu.overrideStreams: LinkStreams
+Menu.ownColorSet: bool
+Menu.pageOf: Option<MenuId>
+Menu.popup: bool
+Menu.popupBackground: Option<PopupBackground>
+Menu.prohibitedOps: Vec<crate::UserOp>
+Menu.psdFit: Option<crate::PsdFit>
+Menu.psdLayerEyes: Vec<PsdLayerEye>
+Menu.psdPage: Option<u16>
+Menu.richHighlights: bool
+Menu.secondSubpictureColors: [Option<[u8; 3]>; 3]
+Menu.subpictureColors: [Option<[u8; 3]>; 3]
+Menu.textColor: [u8; 3]
+Menu.texts: Vec<MenuText>
+Menu.widescreen: bool
+MenuBackground [tag = "kind"]
+MenuBackground::color
+MenuBackground::color.color: [u8; 3]
+MenuBackground::image
+MenuBackground::image.asset: AssetId
+MenuBackground::image.bottomPicture: Option<AssetId>
+MenuBackground::image.withoutBottomLayer: bool
+MenuBackground::video
+MenuBackground::video.asset: AssetId
+MenuBackground::video.layers: Option<AssetId>
+MenuBackground::video.seconds: u32
+MenuGraphic
+MenuGraphic.effects: crate::effects::LayerEffects
+MenuGraphic.hidden: bool
+MenuGraphic.kind: GraphicKind
+MenuGraphic.locked: bool
+MenuGraphic.opacity: u8
+MenuGraphic.orientation: Orientation
+MenuGraphic.rect: Rect
+MenuGraphic.replacement: bool
+MenuGraphic.shadow: Option<DropShadow>
+MenuId [transparent]
+MenuId(pub u64)
+MenuLoops
+MenuLoops::forever
+MenuLoops::once
+MenuLoops::times(u16)
+MenuSpec
+MenuSpec.background: [u8; 3]
+MenuSpec.buttons: Vec<ButtonSpec>
+MenuSpec.highlight: [u8; 3]
+MenuSpec.text: [u8; 3]
+MenuText
+MenuText.boxHeight: Option<u16>
+MenuText.boxWidth: Option<u16>
+MenuText.color: Option<[u8; 3]>
+MenuText.effects: crate::effects::LayerEffects
+MenuText.font: Option<String>
+MenuText.fontStyle: Option<String>
+MenuText.format: TextFormat
+MenuText.hidden: bool
+MenuText.locked: bool
+MenuText.orientation: Orientation
+MenuText.shadow: Option<DropShadow>
+MenuText.size: u16
+MenuText.spans: Vec<crate::TextSpan>
+MenuText.text: String
+MenuText.thread: Option<TextThread>
+MenuText.vertical: bool
+MenuText.x: u16
+MenuText.y: u16
+NormalColor [default]
+NormalColor.color: [u8; 3]
+NormalColor.opacity: u8
+Orientation [default]
+Orientation.angle: i16
+Orientation.flip: bool
+Orientation.turns: u8
+OverlayEffect
+OverlayEffect.color: [u8; 3]
+OverlayEffect.opacity: u8
+ParentalChapter
+ParentalChapter.alternative: AssetId
+ParentalChapter.chapter: usize
+ParentalChapter.level: u8
+PlaybackOrder
+PlaybackOrder::random
+PlaybackOrder::sequential
+PlaybackOrder::shuffle
+Playlist
+Playlist.endAction: Link
+Playlist.endActionStreams: LinkStreams
+Playlist.id: u64
+Playlist.itemStreams: Vec<LinkStreams>
+Playlist.items: Vec<PlaylistItem>
+Playlist.name: String
+PlaylistItem [from = "PlaylistItemRepr", into = "PlaylistItemRepr"]
+PlaylistItem::chapterPlaylist(u64)
+PlaylistItem::chapterPlaylistEntry
+PlaylistItem::chapterPlaylistEntry.entry: u32
+PlaylistItem::chapterPlaylistEntry.id: u64
+PlaylistItem::slideshow(u64)
+PlaylistItem::timeline(TimelineId)
+PlaylistItem::timelineChapter
+PlaylistItem::timelineChapter.chapter: u32
+PlaylistItem::timelineChapter.id: TimelineId
+PlaylistItemObject
+PlaylistItemObject.chapter: Option<u32>
+PlaylistItemObject.chapterPlaylist: Option<u64>
+PlaylistItemObject.entry: Option<u32>
+PlaylistItemObject.slideshow: Option<u64>
+PlaylistItemObject.timeline: Option<u64>
+PlaylistItemRepr [untagged]
+PlaylistItemRepr::object(PlaylistItemObject)
+PlaylistItemRepr::timeline(u64)
+PopupBackground
+PopupBackground.time: crate::Tick
+PopupBackground.timeline: crate::ids::TimelineId
+Problem
+Problem.code: String
+Problem.message: String
+Problem.severity: Severity
+Project
+Project.assets: BTreeMap<AssetId, Asset>
+Project.chapterPlaylists: BTreeMap<u64, crate::chapter_playlist::ChapterPlaylist>
+Project.countsLastPictures: bool
+Project.endsWithPictures: bool
+Project.flowchart: BTreeMap<u64, FlowPoint>
+Project.folders: BTreeMap<u64, crate::folder::Folder>
+Project.lostPlaces: BTreeMap<String, String>
+Project.menuColorSets: BTreeMap<String, crate::ColorSet>
+Project.menuDefaultColorSet: Option<crate::ColorSet>
+Project.menus: BTreeMap<MenuId, Menu>
+Project.nextId: u64
+Project.placements: BTreeMap<u64, u64>
+Project.playlists: BTreeMap<u64, crate::lists::Playlist>
+Project.settings: DiscSettings
+Project.slideshows: BTreeMap<u64, crate::lists::Slideshow>
+Project.subtitleColorSets: BTreeMap<String, SubtitleColorSet>
+Project.timelines: BTreeMap<TimelineId, Timeline>
+PsdFit
+PsdFit.canvas: [u32; 2]
+PsdFit.rect: Rect
+PsdLayerEye
+PsdLayerEye.hidden: bool
+PsdLayerEye.layer: u32
+Rect
+Rect.h: u16
+Rect.w: u16
+Rect.x: u16
+Rect.y: u16
+RouteOptions [default]
+RouteOptions.excludeNextPrevious: bool
+RouteOptions.horizontal: bool
+RouteOptions.horizontalWrap: bool
+RouteOptions.horizontalWrapMode: WrapMode
+RouteOptions.vertical: bool
+RouteOptions.verticalWrap: bool
+RouteOptions.verticalWrapMode: WrapMode
+Severity
+Severity::error
+Severity::warning
+ShapeKind
+ShapeKind::ellipse
+ShapeKind::rectangle
+ShapeKind::roundedRectangle
+Slide
+Slide.asset: AssetId
+Slide.description: String
+Slide.duration: Tick
+Slide.effect: Option<SlideEffect>
+Slide.keptEffect: Option<SlideEffect>
+Slide.manualAdvance: bool
+Slide.name: String
+Slide.scale: SlideScale
+Slide.subtitle: bool
+Slide.subtitleAlign: u8
+Slide.subtitleDescription: bool
+Slide.subtitleGroup: u8
+Slide.subtitleStroke: SlideStroke
+Slide.subtitleWithoutName: bool
+Slide.transition: Option<SlideTransition>
+Slide.transitionOptions: TransitionOptions
+Slide.transitionOut: Option<SlideTransition>
+SlideEffect
+SlideEffect.pan: SlidePan
+SlideEffect.zoom: SlideZoom
+SlidePan
+SlidePan::down
+SlidePan::eastToCenter
+SlidePan::left
+SlidePan::none
+SlidePan::northToCenter
+SlidePan::northeastToCenter
+SlidePan::northeastToSouthwest
+SlidePan::northwestToCenter
+SlidePan::northwestToSoutheast
+SlidePan::right
+SlidePan::southToCenter
+SlidePan::southeastToCenter
+SlidePan::southeastToNorthwest
+SlidePan::southwestToCenter
+SlidePan::southwestToNortheast
+SlidePan::up
+SlidePan::westToCenter
+SlideScale
+SlideScale::noScale
+SlideScale::scaleAndCrop
+SlideScale::scaleAndMatte
+SlideStroke
+SlideStroke::extraThick
+SlideStroke::medium
+SlideStroke::none
+SlideStroke::thick
+SlideStroke::thin
+SlideTransition
+SlideTransition.duration: Tick
+SlideTransition.kind: TransitionKind
+SlideZoom
+SlideZoom::in
+SlideZoom::none
+SlideZoom::out
+Slideshow
+Slideshow.audio: Option<AssetId>
+Slideshow.audioClips: Vec<AssetId>
+Slideshow.description: String
+Slideshow.endAction: Link
+Slideshow.endActionStreams: LinkStreams
+Slideshow.fitToAudio: bool
+Slideshow.id: u64
+Slideshow.loopAudio: bool
+Slideshow.manualAdvance: bool
+Slideshow.menuRemote: Link
+Slideshow.menuRemoteStreams: LinkStreams
+Slideshow.name: String
+Slideshow.overrideLink: Option<Link>
+Slideshow.overrideStreams: LinkStreams
+Slideshow.parentalLevel: Option<u8>
+Slideshow.prohibitedOps: Vec<UserOp>
+Slideshow.randomPanZoom: bool
+Slideshow.slideDuration: Tick
+Slideshow.slides: Vec<Slide>
+Slideshow.subtitleColors: Option<crate::SubtitleColorSet>
+Slideshow.transition: TransitionKind
+Slideshow.transitionDuration: Tick
+Slideshow.transitionOptions: TransitionOptions
+SpanStyle [default]
+SpanStyle.baseline: Option<i16>
+SpanStyle.bold: Option<bool>
+SpanStyle.caps: Option<TextCaps>
+SpanStyle.color: Option<[u8; 3]>
+SpanStyle.font: Option<String>
+SpanStyle.fontStyle: Option<String>
+SpanStyle.italic: Option<bool>
+SpanStyle.size: Option<u16>
+SpanStyle.strikethrough: Option<bool>
+SpanStyle.tracking: Option<i16>
+SpanStyle.underline: Option<bool>
+StrokeEffect
+StrokeEffect.color: [u8; 3]
+StrokeEffect.opacity: u8
+StrokeEffect.size: u8
+Subpicture
+Subpicture.area: Option<crate::menu::ContentBox>
+Subpicture.colorLayers: [Option<ColorLayer>; 3]
+Subpicture.height: u16
+Subpicture.runs: String
+Subpicture.width: u16
+SubtitleColor
+SubtitleColor.opacity: u8
+SubtitleColor.rgb: [u8; 3]
+SubtitleColorSet
+SubtitleColorSet.groups: [SubtitleGroup; 3]
+SubtitleCue
+SubtitleCue.end: Tick
+SubtitleCue.image: Option<CueImage>
+SubtitleCue.look: CueLook
+SubtitleCue.start: Tick
+SubtitleCue.text: String
+SubtitleDefault
+SubtitleDefault::noChange
+SubtitleDefault::off
+SubtitleDefault::stream(u8)
+SubtitleGroup
+SubtitleGroup.antialias: Option<SubtitleColor>
+SubtitleGroup.fill: SubtitleColor
+SubtitleGroup.stroke: SubtitleColor
+SubtitleJustify
+SubtitleJustify::center
+SubtitleJustify::left
+SubtitleJustify::right
+SubtitleSpan
+SubtitleSpan.end: Option<Tick>
+SubtitleSpan.offset: Tick
+SubtitleSpan.start: Tick
+SubtitleTrack
+SubtitleTrack.asset: AssetId
+SubtitleTrack.group: u8
+SubtitleTrack.language: String
+SubtitleTrack.spans: Vec<crate::SubtitleSpan>
+SubtitleTrack.stream: u8
+TextAlign
+TextAlign::center
+TextAlign::justify
+TextAlign::left
+TextAlign::right
+TextAntialias
+TextAntialias::crisp
+TextAntialias::none
+TextAntialias::sharp
+TextAntialias::smooth
+TextAntialias::strong
+TextCaps
+TextCaps::all
+TextCaps::normal
+TextCaps::small
+TextFormat [default]
+TextFormat.align: TextAlign
+TextFormat.antialias: TextAntialias
+TextFormat.baseline: i16
+TextFormat.bold: bool
+TextFormat.caps: TextCaps
+TextFormat.hangingPunctuation: bool
+TextFormat.horizontalScale: u16
+TextFormat.italic: bool
+TextFormat.kerning: bool
+TextFormat.kinsoku: TextKinsoku
+TextFormat.kinsokuMethod: TextKinsokuMethod
+TextFormat.leading: i16
+TextFormat.linePitch: Option<u16>
+TextFormat.manualKerning: i16
+TextFormat.mojikumi: TextMojikumi
+TextFormat.script: TextScript
+TextFormat.strikethrough: bool
+TextFormat.tracking: i16
+TextFormat.tsume: u8
+TextFormat.underline: bool
+TextFormat.verticalScale: u16
+TextKinsoku
+TextKinsoku::none
+TextKinsoku::strong
+TextKinsoku::weak
+TextKinsokuMethod
+TextKinsokuMethod::pushInFirst
+TextKinsokuMethod::pushOutFirst
+TextKinsokuMethod::pushOutOnly
+TextMojikumi
+TextMojikumi::lineEndFull
+TextMojikumi::lineEndHalf
+TextMojikumi::none
+TextMojikumi::punctuationFull
+TextMojikumi::punctuationHalf
+TextScript
+TextScript::normal
+TextScript::subscript
+TextScript::superscript
+TextSpan
+TextSpan.end: u32
+TextSpan.start: u32
+TextSpan.style: SpanStyle
+TextThread
+TextThread.from: u32
+TextThread.id: u32
+TextThread.part: u16
+ThumbnailArea
+ThumbnailArea.h: u16
+ThumbnailArea.w: u16
+ThumbnailArea.x: u16
+ThumbnailArea.y: u16
+Timeline
+Timeline.audio: Vec<AudioTrack>
+Timeline.chapters: Vec<Chapter>
+Timeline.description: String
+Timeline.endAction: Link
+Timeline.endActionStreams: LinkStreams
+Timeline.id: TimelineId
+Timeline.menuRemote: Link
+Timeline.menuRemoteStreams: LinkStreams
+Timeline.moreVideo: Vec<AssetId>
+Timeline.name: String
+Timeline.overrideLink: Option<Link>
+Timeline.overrideStreams: LinkStreams
+Timeline.parentalAlternative: Link
+Timeline.parentalChapters: Vec<ParentalChapter>
+Timeline.parentalLevel: Option<u8>
+Timeline.popupMenu: Link
+Timeline.prohibitedOps: Vec<crate::UserOp>
+Timeline.subtitleColors: Option<SubtitleColorSet>
+Timeline.subtitles: Vec<SubtitleTrack>
+Timeline.video: AssetId
+Timeline.videoGaps: Vec<u32>
+Timeline.videoTrims: Vec<ClipTrim>
+Timeline.widescreen: Option<bool>
+TimelineId [transparent]
+TimelineId(pub u64)
+TranscodeAudio
+TranscodeAudio::dolbyDigital
+TranscodeAudio::pcm
+TranscodeMode
+TranscodeMode::cbr
+TranscodeMode::vbr
+TranscodeMode::vbr2Pass
+TransitionAntiAliasing
+TransitionAntiAliasing::high
+TransitionAntiAliasing::low
+TransitionAntiAliasing::medium
+TransitionAntiAliasing::off
+TransitionDirection
+TransitionDirection::eastToWest
+TransitionDirection::northToSouth
+TransitionDirection::northeastToSouthwest
+TransitionDirection::northwestToSoutheast
+TransitionDirection::southToNorth
+TransitionDirection::southeastToNorthwest
+TransitionDirection::southwestToNortheast
+TransitionDirection::westToEast
+TransitionKind
+TransitionKind::clockWipe
+TransitionKind::crossDissolve
+TransitionKind::crossStretch
+TransitionKind::cubeSpin
+TransitionKind::dipToBlack
+TransitionKind::gradientWipe
+TransitionKind::irisRound
+TransitionKind::none
+TransitionKind::pageTurn
+TransitionKind::push
+TransitionKind::slide
+TransitionKind::stretch
+TransitionKind::stretchIn
+TransitionKind::stretchOut
+TransitionKind::stretchOver
+TransitionKind::tumbleAway
+TransitionKind::wipe
+TransitionKind::zoom
+TransitionOptions
+TransitionOptions.antiAliasing: TransitionAntiAliasing
+TransitionOptions.borderColor: [u8; 3]
+TransitionOptions.borderWidth: u32
+TransitionOptions.direction: TransitionDirection
+TransitionOptions.position: [u32; 2]
+TransitionOptions.reverse: bool
+UserOp
+UserOp::angleChange
+UserOp::angleMenu
+UserOp::audioChange
+UserOp::audioMenu
+UserOp::buttonSelect
+UserOp::chapterMenu
+UserOp::chapterPlay
+UserOp::fastForward
+UserOp::goUp
+UserOp::karaokeChange
+UserOp::nextChapter
+UserOp::pause
+UserOp::previousChapter
+UserOp::resume
+UserOp::rewind
+UserOp::rootMenu
+UserOp::stillOff
+UserOp::stop
+UserOp::subtitleChange
+UserOp::subtitleMenu
+UserOp::timePlay
+UserOp::timeSearch
+UserOp::titleMenu
+UserOp::titlePlay
+UserOp::videoModeChange
+VideoStandard
+VideoStandard::ntsc
+VideoStandard::pal
+WrapMode
+WrapMode::nextLine
+WrapMode::sameLine

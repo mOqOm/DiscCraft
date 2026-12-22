@@ -144,7 +144,8 @@ pub(crate) fn parse_look(cue: &Value) -> disccraft_project::CueLook {
 }
 
 /// 字幕ファイルの名前の最後の部分が言語コードなら取り出す（`movie.en.srt` → `en`）。M6.1000: 地域の付いたもの
-/// （`movie.pt-BR.srt`）と、種類の言葉が続くもの（`movie.en.forced.srt`）も。
+/// （`movie.pt-BR.srt`）と、種類の言葉が続くもの（`movie.en.forced.srt`）も。M6.1258: ISO 639-2 の 3 文字のコードも、
+/// トラックの持つ ISO 639-1 のコードにして（`movie.jpn.sup` → `ja`、`ger` も `deu` も `de`）。
 pub(crate) fn language_from_name(path: &Path) -> Option<String> {
     let mut parts = path.file_stem()?.to_str()?.split('.');
     // The first part is the film's name.
@@ -153,8 +154,19 @@ pub(crate) fn language_from_name(path: &Path) -> Option<String> {
         !["forced", "sdh", "cc", "hi"].contains(&part.to_ascii_lowercase().as_str())
     })?;
     let code = last.split(['-', '_']).next()?;
-    (code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()))
-        .then(|| code.to_ascii_lowercase())
+    if !code.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    match code.len() {
+        2 => Some(code.to_ascii_lowercase()),
+        // M6.1258: the names DiscCraft gives the subtitles it takes out of a Blu-ray (`….1200.jpn.sup`), and those of
+        // other tools (`movie.eng.srt`), took the default language. Only a code of the table (bdmv's, as a Blu-ray's
+        // streams are read), and in one case: a word of three letters in a name (`The.Big.Cat`) is no language.
+        3 if code == code.to_ascii_lowercase() || code == code.to_ascii_uppercase() => {
+            disccraft_bdmv::iso639_1(code).map(str::to_owned)
+        }
+        _ => None,
+    }
 }
 
 /// `cues` のうち `seconds` に出ている字幕。
@@ -540,7 +552,6 @@ mod tests {
             Some("ja".to_owned())
         );
         assert_eq!(language_from_name(Path::new("movie.srt")), None);
-        assert_eq!(language_from_name(Path::new("movie.eng.srt")), None);
         // M6.1000: with a region, and with what kind of subtitles they are after it.
         let code = |name: &str| language_from_name(Path::new(name));
         assert_eq!(code("movie.pt-BR.srt").as_deref(), Some("pt"));
@@ -548,6 +559,48 @@ mod tests {
         assert_eq!(code("movie.2024.de.SDH.srt").as_deref(), Some("de"));
         assert_eq!(code("movie.forced.srt"), None);
         assert_eq!(code("My-Movie.srt"), None);
+    }
+
+    /// M6.1258: an ISO 639-2 code at the end of the name is the language too, as its ISO 639-1 code (what the tracks
+    /// hold): the names DiscCraft gives the subtitles it takes out of a Blu-ray (`….1200.jpn.sup`, numbered `-2` when
+    /// the name was taken), and the bibliographic codes beside the terminology ones. Only where a two-letter code is
+    /// read, only codes of the table, and in one case: a word of three letters is not a language.
+    #[test]
+    fn a_three_letter_code_in_the_file_name_is_the_language() {
+        let code = |name: &str| language_from_name(Path::new(name));
+        assert_eq!(code("00001.1200.jpn.sup").as_deref(), Some("ja"));
+        assert_eq!(code("00001.1201.eng-2.sup").as_deref(), Some("en"));
+        assert_eq!(code("movie.eng.srt").as_deref(), Some("en"));
+        assert_eq!(code("movie.JPN.srt").as_deref(), Some("ja"));
+        for (bibliographic, terminology, one) in [
+            ("ger", "deu", "de"),
+            ("fre", "fra", "fr"),
+            ("chi", "zho", "zh"),
+            ("dut", "nld", "nl"),
+            ("cze", "ces", "cs"),
+        ] {
+            assert_eq!(
+                code(&format!("movie.{bibliographic}.srt")).as_deref(),
+                Some(one)
+            );
+            assert_eq!(
+                code(&format!("movie.{terminology}.srt")).as_deref(),
+                Some(one)
+            );
+        }
+        // With what kind of subtitles they are after it, and with a region.
+        assert_eq!(code("movie.spa.forced.srt").as_deref(), Some("es"));
+        assert_eq!(code("movie.2024.kor.SDH.srt").as_deref(), Some("ko"));
+        assert_eq!(code("movie.por_BR.srt").as_deref(), Some("pt"));
+        // Not a language: no code of the table, none at all (`und`, `mul`), a word, the film's own name.
+        assert_eq!(code("movie.the.srt"), None);
+        assert_eq!(code("movie.und.sup"), None);
+        assert_eq!(code("movie.mul.srt"), None);
+        assert_eq!(code("movie.final.srt"), None);
+        assert_eq!(code("The.Big.Cat.srt"), None);
+        assert_eq!(code("Holiday.May.srt"), None);
+        assert_eq!(code("eng.srt"), None);
+        assert_eq!(code("movie.1200.sup"), None);
     }
 
     #[test]
@@ -659,8 +712,8 @@ mod window_tests {
 
     /// M6.641: a picture subtitle (an image script's) is drawn over the picture as the disc shows it: the picture's
     /// fill and outline colours in the colour group's, the rest transparent, at its place in the frame (scaled with
-    /// the frame) and two rows high at least (a disc's subtitle is an even number of rows); drawn once and kept, and
-    /// a picture that cannot be read draws nothing and says why.
+    /// the frame; M6.1268: stretched to fill its place, here twice its size) and an even number of rows high (as a
+    /// disc's subtitle); drawn once and kept, and a picture that cannot be read draws nothing and says why.
     #[test]
     fn a_picture_subtitle_is_drawn_in_its_groups_colours() {
         let dir = disccraft_test_support::TempDir::new("image-subtitle").unwrap();
@@ -681,7 +734,7 @@ mod window_tests {
                 .unwrap();
         }
         let fab = dir.join("fab.txt");
-        std::fs::write(&fab, "one.png 00;00;01;00 00;00;02;00 0 400 720 470\r\n").unwrap();
+        std::fs::write(&fab, "one.png 00;00;01;00 00;00;02;00 0 400 8 404\r\n").unwrap();
         let mut window = Window::new();
         let imported = window.run(
             "subtitle.importImageScript",
@@ -710,8 +763,8 @@ mod window_tests {
             (at, made)
         };
         let (at, made) = draw(&mut window, &shown);
-        // From (1, 401), three wide; one row of the picture and a transparent one under it.
-        let expected = egui::Rect::from_min_size(egui::pos2(12.0, 822.0), egui::vec2(6.0, 4.0));
+        // From (2, 402), six wide and two rows high: the bottom row of the picture, each pixel twice.
+        let expected = egui::Rect::from_min_size(egui::pos2(14.0, 824.0), egui::vec2(12.0, 4.0));
         assert!(
             (at.min - expected.min).length() < 1e-3 && (at.max - expected.max).length() < 1e-3,
             "{at:?}"
@@ -719,7 +772,7 @@ mod window_tests {
         let pictures: Vec<&egui::epaint::ImageDelta> = made
             .values()
             .flat_map(|deltas| deltas.iter())
-            .filter(|delta| delta.image.size() == [3, 2])
+            .filter(|delta| delta.image.size() == [6, 2])
             .collect();
         assert_eq!(pictures.len(), 1, "one picture made");
         let egui::ImageData::Color(picture) = &pictures[0].image;
@@ -727,15 +780,19 @@ mod window_tests {
             crate::monitor::subtitle_color(red_and_green().fill),
             crate::monitor::subtitle_color(red_and_green().stroke),
         );
-        let clear = egui::Color32::TRANSPARENT;
-        assert_eq!(picture.pixels, [fill, fill, stroke, clear, clear, clear]);
+        assert_eq!(
+            picture.pixels,
+            [
+                fill, fill, fill, fill, stroke, stroke, fill, fill, fill, fill, stroke, stroke
+            ]
+        );
         // Drawn again from what was kept.
         let (again, made) = draw(&mut window, &shown);
         assert_eq!(again, at);
         assert!(
             made.values()
                 .flat_map(|deltas| deltas.iter())
-                .all(|delta| delta.image.size() != [3, 2])
+                .all(|delta| delta.image.size() != [6, 2])
         );
         assert_eq!(window.app.drawn_subtitles.len(), 1);
 

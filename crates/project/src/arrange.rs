@@ -493,6 +493,26 @@ impl Project {
         Ok((start..start.saturating_add(count)).collect())
     }
 
+    /// Deletes several buttons (Encore's Edit ▸ Clear / Delete): [`Project::remove_buttons`], and a PSD button's set
+    /// goes with it, no longer drawn (M6.1254: it stayed on the menu as a picture, as Convert to Object leaves it).
+    pub fn delete_buttons(&mut self, menu: MenuId, indexes: &[usize]) -> Result<(), ProjectError> {
+        let target = self
+            .menu(menu)
+            .ok_or_else(|| invalid("menu does not exist"))?;
+        let deleted: Vec<Button> = checked_indexes(indexes, target.buttons.len())?
+            .into_iter()
+            .filter_map(|index| target.buttons.get(index).cloned())
+            .collect();
+        self.remove_buttons(menu, indexes)?;
+        let target = self
+            .menu_mut(menu)
+            .ok_or_else(|| invalid("menu does not exist"))?;
+        for button in &deleted {
+            target.delete_psd_set(button);
+        }
+        Ok(())
+    }
+
     /// Removes several buttons at once. The default button keeps pointing at the same button, or goes back to the
     /// first when it was removed; hand-set routes and links to a button of the menu follow theirs too.
     pub fn remove_buttons(&mut self, menu: MenuId, indexes: &[usize]) -> Result<(), ProjectError> {
@@ -862,6 +882,7 @@ mod tests {
             effects: Default::default(),
             auto_activate: false,
             override_link: None,
+            override_streams: Default::default(),
             highlight_group: 1,
             sync_name: true,
             name_from_link: false,
@@ -923,6 +944,135 @@ mod tests {
         project.remove_buttons(menu, &[1])?;
         assert_eq!(project.menu(menu).ok_or("missing menu")?.default_button, 0);
         assert!(project.remove_buttons(menu, &[5]).is_err());
+        Ok(())
+    }
+
+    /// M6.1254: deleting buttons of a menu made from a PSD notes their sets (by layer id, else by name; once each),
+    /// removing them does not, nor deleting those of a menu of another background; a set kept again leaves the list.
+    #[test]
+    fn deleted_buttons_note_their_psd_sets() -> Result<(), Box<dyn Error>> {
+        use crate::{AssetId, DeletedPsdSet, MenuBackground};
+        let mut project = Project::default();
+        let menu = menu_with(&mut project, 5)?;
+        project.delete_buttons(menu, &[0])?;
+        assert!(
+            project
+                .menu(menu)
+                .ok_or("missing menu")?
+                .deleted_psd_sets
+                .is_empty(),
+            "not a PSD's"
+        );
+        let target = project.menu_mut(menu).ok_or("missing menu")?;
+        target.background = MenuBackground::image(AssetId(7));
+        target.buttons[0].psd_layer = Some(40);
+        target.buttons[1].psd_layer = Some(40);
+        target.buttons[2].name = "Named".to_owned();
+        let kept = target.buttons[2].clone();
+        project.remove_buttons(menu, &[3])?;
+        assert!(
+            project
+                .menu(menu)
+                .ok_or("missing menu")?
+                .deleted_psd_sets
+                .is_empty(),
+            "removed, not deleted"
+        );
+        project.delete_buttons(menu, &[0, 1, 2])?;
+        let edited = project.menu_mut(menu).ok_or("missing menu")?;
+        assert_eq!(
+            edited.deleted_psd_sets,
+            [
+                DeletedPsdSet {
+                    layer: Some(40),
+                    name: String::new()
+                },
+                DeletedPsdSet {
+                    layer: None,
+                    name: "Named".to_owned()
+                }
+            ]
+        );
+        assert!(edited.psd_set_deleted(Some(40), "Other"));
+        assert!(edited.psd_set_deleted(Some(41), "Named"));
+        assert!(!edited.psd_set_deleted(Some(41), "Other"));
+        edited.convert_psd_set(&kept);
+        assert!(!edited.psd_set_deleted(None, "Named"));
+        Ok(())
+    }
+
+    /// M6.1259: converting a PSD button to an object notes its set (once; by layer id, else by name), not for a menu of
+    /// another background; the set is then no deleted one (a copy of the button converted after another was deleted,
+    /// or deleted after), and the project needs schema 2, which alpha.29 refuses (it would show the set as a button
+    /// set again).
+    #[test]
+    fn converted_buttons_note_their_psd_sets() -> Result<(), Box<dyn Error>> {
+        use crate::{AssetId, DeletedPsdSet, MenuBackground};
+        let mut project = Project::default();
+        let menu = menu_with(&mut project, 4)?;
+        let target = project.menu_mut(menu).ok_or("missing menu")?;
+        target.buttons[0].psd_layer = Some(40);
+        let first = target.buttons[0].clone();
+        target.convert_psd_set(&first);
+        assert!(target.converted_psd_sets.is_empty(), "not a PSD's");
+        assert_eq!(crate::schema::reader_version(&project), 1);
+
+        let target = project.menu_mut(menu).ok_or("missing menu")?;
+        target.background = MenuBackground::image(AssetId(7));
+        target.buttons[1].psd_layer = Some(40);
+        target.buttons[2].name = "Named".to_owned();
+        let named = target.buttons[2].clone();
+        // One copy of the set's button deleted, the other converted: the set is an object, not a deleted one.
+        project.delete_buttons(menu, &[1])?;
+        let target = project.menu_mut(menu).ok_or("missing menu")?;
+        assert!(target.psd_set_deleted(Some(40), ""));
+        target.convert_psd_set(&first);
+        let mut moved = first.clone();
+        moved.set_rect(crate::Rect {
+            x: 300,
+            y: 200,
+            w: 80,
+            h: 40,
+        });
+        target.convert_psd_set(&moved);
+        target.convert_psd_set(&named);
+        let sets: Vec<&DeletedPsdSet> = target
+            .converted_psd_sets
+            .iter()
+            .map(|converted| &converted.set)
+            .collect();
+        assert_eq!(
+            sets,
+            [
+                &DeletedPsdSet {
+                    layer: Some(40),
+                    name: String::new()
+                },
+                &DeletedPsdSet {
+                    layer: None,
+                    name: "Named".to_owned()
+                }
+            ]
+        );
+        // M6.1263: each where its button had it (a set converted again keeps its first place).
+        let places: Vec<Option<crate::Rect>> = target
+            .converted_psd_sets
+            .iter()
+            .map(|converted| converted.rect)
+            .collect();
+        assert_eq!(
+            places,
+            [Some(first.content_box()), Some(named.content_box())]
+        );
+        assert!(target.deleted_psd_sets.is_empty());
+        assert!(target.psd_set_converted(Some(40), "Other"));
+        assert!(target.psd_set_converted(None, "Named"));
+        assert!(!target.psd_set_converted(Some(41), "Other"));
+        // Deleted after it was converted (a copy of its button): it stays an object.
+        target.delete_psd_set(&first);
+        assert!(target.deleted_psd_sets.is_empty());
+        assert!(!target.psd_set_deleted(Some(40), ""));
+        assert_eq!(crate::schema::reader_version(&project), 2);
         Ok(())
     }
 

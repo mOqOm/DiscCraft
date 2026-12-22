@@ -1,8 +1,8 @@
 //! Chapter playlist commands (Encore's チャプター再生リスト).
 
-use crate::params::{opt_str, opt_u64, req_link, req_str, req_u64, req_usize};
+use crate::params::{opt_str, opt_u64, req_link, req_str, req_u64, req_usize, with_streams};
 use crate::{CommandResult, CommandSpec, Session};
-use disccraft_project::{Link, PlaybackOrder, TimelineId};
+use disccraft_project::{Link, LinkStreams, PlaybackOrder, TimelineId};
 use serde_json::Value;
 
 use super::{always_enabled, empty_object, object};
@@ -64,7 +64,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set End Action",
         menu: &["Chapter Playlist"],
         shortcut: None,
-        params: r#"{"chapterPlaylist": id, "target": Link}"#,
+        params: r#"{"chapterPlaylist": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
         enabled: always_enabled,
         run: run_set_end_action,
         journal: true,
@@ -74,7 +74,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Override",
         menu: &["Chapter Playlist"],
         shortcut: None,
-        params: r#"{"chapterPlaylist": id, "target"?: Link}"#,
+        params: r#"{"chapterPlaylist": id, "target"?: Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
         enabled: always_enabled,
         run: run_set_override,
         journal: true,
@@ -218,6 +218,8 @@ fn run_set_end_action(session: &mut Session, params: &Value) -> CommandResult {
     let Some(playlist) = session.project.chapter_playlist_mut(id) else {
         return Err(format!("chapter playlist {id} does not exist"));
     };
+    // M6.1256: the audio and subtitle it selects, when they are given.
+    playlist.end_action_streams = with_streams(playlist.end_action_streams, params)?;
     playlist.end_action = target;
     Ok(empty_object())
 }
@@ -246,6 +248,11 @@ fn run_set_override(session: &mut Session, params: &Value) -> CommandResult {
     }
     let Some(playlist) = session.project.chapter_playlist_mut(id) else {
         return Err(format!("chapter playlist {id} does not exist"));
+    };
+    // M6.1256: its audio and subtitle, when they are given; an override that is removed takes them with it.
+    playlist.override_streams = match target {
+        Some(_) => with_streams(playlist.override_streams, params)?,
+        None => LinkStreams::default(),
     };
     playlist.override_link = target;
     Ok(empty_object())

@@ -125,8 +125,13 @@ impl DiscCraftApp {
     }
 
     /// Edit ▸ Ripple Delete: the video clip under the playhead of the timeline in the viewer goes, and the clips
-    /// after it move up (Encore: Ripple Delete on the selected clip). A timeline's only clip stays.
+    /// after it move up (Encore: Ripple Delete on the selected clip). A timeline's only clip stays. M6.1230: a chosen
+    /// subtitle clip goes, and the clips after it on its track move up.
     pub(crate) fn ripple_delete_at_playhead(&mut self, ctx: &egui::Context) {
+        if let Some(chosen) = self.chosen_subtitle_clip() {
+            self.ripple_delete_subtitle_clip(chosen);
+            return;
+        }
         let Some(id) = self.viewer_timeline() else {
             return;
         };

@@ -15,6 +15,10 @@ filmcraft-time.workspace = true
 # M6.568: an imported file's kind from its first bytes.
 craft-sniff.workspace = true
 
+# M6.1222: the user DiscCraft runs as (`geteuid`), the owner its folders in temporary folders must have.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 # Where ffmpeg, ffprobe and the fixtures are for the tests that compare with them (M9.67).
 disccraft-test-support.workspace = true

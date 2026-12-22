@@ -6,7 +6,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use craft_media::ReadSeekSource;
 use craft_media::matroska::{Codec, Demuxer, OpenOptions, TrackKind};
 use disccraft_transcode::hd::AccessUnit;
 
@@ -292,7 +291,7 @@ pub(crate) fn times(frames: &[i64], late: i64, rate: (u32, u32)) -> Option<Vec<(
 
 /// An opened Matroska file's H.264 track, when a Blu-ray title of `format` can carry it as it is.
 struct Fit {
-    demuxer: Demuxer<ReadSeekSource<fs::File>>,
+    demuxer: Demuxer<fs::File>,
     track: usize,
     config: Config,
     bytes: u64,
@@ -303,7 +302,7 @@ struct Fit {
 fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
     let file = fs::File::open(path).ok()?;
     let bytes = file.metadata().ok()?.len();
-    let source = ReadSeekSource::new(file).ok()?;
+    let source = file;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -419,7 +418,7 @@ pub(crate) fn fits(path: &Path, format: BdVideoFormat) -> bool {
 /// The sequence parameter set of the Matroska file's H.264 video track (from its header); `None` for another
 /// codec or another kind of file.
 pub(crate) fn sps_of(path: &Path) -> Option<h264_sps::Sps> {
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,

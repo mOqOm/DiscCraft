@@ -6,7 +6,7 @@ use disccraft_psmux::es::mpeg2v::{PictureType, parse_video};
 use disccraft_psmux::es::wav::parse_wav;
 use disccraft_psmux::mux::{AudioSource, MuxInput, mux_vobs};
 use disccraft_psmux::sink::MemorySink;
-use disccraft_test_support::fixtures;
+use disccraft_test_support::{fixtures, write_fixture};
 
 fn fixture(name: &str) -> Option<Vec<u8>> {
     let path = fixtures().join(name);
@@ -109,8 +109,8 @@ fn ffmpeg_mux_vob() {
     assert_eq!(layout.cells.len(), 3);
     assert_eq!(layout.total_sectors as usize, sink.sectors.len());
     let out: Vec<u8> = sink.sectors.concat();
-    let path = fixtures().join("mux_test.vob");
-    std::fs::write(path, out).unwrap();
+    // M6.1281: written beside it and moved into place.
+    write_fixture(&fixtures().join("mux_test.vob"), out).unwrap();
 }
 
 /// Muxes `still.m2v` (from `cargo run -p disccraft-mpeg2venc --example still_m2v`) with a highlight subpicture and three buttons into
@@ -193,6 +193,5 @@ fn ffmpeg_menu_vob() {
     let nav = &sink.sectors[0];
     let got = read_hli(&nav[45..45 + 979]).unwrap().unwrap();
     assert_eq!(got.buttons.len(), 3);
-    let path = fixtures().join("menu_test.vob");
-    std::fs::write(path, sink.sectors.concat()).unwrap();
+    write_fixture(&fixtures().join("menu_test.vob"), sink.sectors.concat()).unwrap();
 }

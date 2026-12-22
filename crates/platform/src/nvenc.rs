@@ -322,6 +322,18 @@ mod imp {
     use super::{Block, Guid, display_aspect, has_idr, picture_struct};
     use crate::hw_video::{HwPacket, HwVideoConfig};
 
+    // M6.1215: the VUI's values are the code points of H.264's tables E-2 to E-5 (H.273), in which the stream's colours
+    // are given: the header's BT.709 ones are 1 and its unspecified video format 5, an HD stream's.
+    const _: () = {
+        let hd = disccraft_transcode::hd::StreamColours::HD;
+        assert!(
+            NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED == hd.video_format as u32
+                && NV_ENC_VUI_COLOR_PRIMARIES_BT709 == hd.primaries as u32
+                && NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709 == hd.transfer as u32
+                && NV_ENC_VUI_MATRIX_COEFFS_BT709 == hd.matrix as u32
+        );
+    };
+
     // The nested structures fit where the header puts them.
     const _: () = assert!(
         NV_ENC_CONFIG__RC_PARAMS + NV_ENC_RC_PARAMS_SIZE <= NV_ENC_CONFIG__ENCODE_CODEC_CONFIG
@@ -1120,7 +1132,8 @@ mod imp {
     /// The stream's settings over the preset's (`stream`, an NV_ENC_CONFIG): High profile at level 4.1 (the
     /// Blu-ray's), each frame coded as two fields (`fields`) or as a frame (M12.54), no B pictures, the GOP and its IDR period,
     /// the rate (peak-constrained VBR or CBR) and decoder buffer, CABAC, the slices, an access unit delimiter before
-    /// each picture, the parameter sets before each IDR, and BT.709 marked in the VUI. M6.933: no HRD parameters and no
+    /// each picture, the parameter sets before each IDR, and the colours marked in the VUI (BT.709; M6.1215 SD's BT.601,
+    /// with NTSC's or PAL's video format: `config.colours`). M6.933: no HRD parameters and no
     /// buffering period and picture timing SEI messages: the encoder's own tell a Blu-ray player the wrong times, so
     /// the disc's are written where its streams are laid out (`disccraft_transcode::h264_hrd`).
     fn set_stream(stream: &mut Block, config: &HwVideoConfig, fields: bool) {
@@ -1186,9 +1199,10 @@ mod imp {
             vui + NV_ENC_CONFIG_H264_VUI_PARAMETERS__VIDEO_SIGNAL_TYPE_PRESENT_FLAG,
             1,
         );
+        let colours = config.colours;
         stream.put_u32(
             vui + NV_ENC_CONFIG_H264_VUI_PARAMETERS__VIDEO_FORMAT,
-            NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED,
+            u32::from(colours.video_format),
         );
         stream.put_u32(
             vui + NV_ENC_CONFIG_H264_VUI_PARAMETERS__VIDEO_FULL_RANGE_FLAG,
@@ -1200,15 +1214,15 @@ mod imp {
         );
         stream.put_u32(
             vui + NV_ENC_CONFIG_H264_VUI_PARAMETERS__COLOUR_PRIMARIES,
-            NV_ENC_VUI_COLOR_PRIMARIES_BT709,
+            u32::from(colours.primaries),
         );
         stream.put_u32(
             vui + NV_ENC_CONFIG_H264_VUI_PARAMETERS__TRANSFER_CHARACTERISTICS,
-            NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709,
+            u32::from(colours.transfer),
         );
         stream.put_u32(
             vui + NV_ENC_CONFIG_H264_VUI_PARAMETERS__COLOUR_MATRIX,
-            NV_ENC_VUI_MATRIX_COEFFS_BT709,
+            u32::from(colours.matrix),
         );
     }
 

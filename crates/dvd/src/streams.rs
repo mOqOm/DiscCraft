@@ -650,6 +650,7 @@ fn convert_audio(audio: LoadedAudio) -> TitleAudio {
             stream,
             samples,
             language,
+            ..
         } => TitleAudio::Lpcm {
             stream,
             samples: samples.map_or_else(

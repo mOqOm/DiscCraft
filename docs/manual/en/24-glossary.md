@@ -795,7 +795,7 @@ A single video program on the disc. In DiscCraft, each timeline, slideshow, and 
 *タイトルボタン*
 
 The destination when the viewer presses the Title button (Top Menu button) on the remote. You set this in the disc's
-Properties, usually to the Main Menu.
+Properties, usually to the Main Menu (a title, or **Stop**, works too).
 
 → [10.1 First Play and Title Button](10-navigation.md#101-first-play-and-title-button) · Related:
 [First Play](#first-play), [Remote Menu](#remote-menu)

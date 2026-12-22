@@ -115,17 +115,7 @@ impl VobFileSink {
     }
 
     fn file_no_for_sector(&self, index: u32) -> io::Result<u32> {
-        if self.max_sectors == 0 {
-            return Err(invalid_input("max_sectors must be non-zero"));
-        }
-        let file_no = index
-            .checked_div(self.max_sectors)
-            .and_then(|v| v.checked_add(1))
-            .ok_or_else(|| invalid_input("sector index overflow"))?;
-        if file_no > 9 {
-            return Err(invalid_input("too many VOB files"));
-        }
-        Ok(file_no)
+        file_no_for_sector(self.max_sectors, index)
     }
 
     fn mark_created(&mut self, file_no: u32) {
@@ -242,6 +232,211 @@ impl SectorSink for VobFileSink {
     }
 }
 
+/// The number (1 to 9) of the `VTS_xx_n.VOB` file that holds sector `index` of a VOBS, `max_sectors` to a file.
+fn file_no_for_sector(max_sectors: u32, index: u32) -> io::Result<u32> {
+    if max_sectors == 0 {
+        return Err(invalid_input("max_sectors must be non-zero"));
+    }
+    let file_no = index
+        .checked_div(max_sectors)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| invalid_input("sector index overflow"))?;
+    if file_no > 9 {
+        return Err(invalid_input("too many VOB files"));
+    }
+    Ok(file_no)
+}
+
+/// M6.1214: a sink that keeps nothing: it counts the sectors of a title's VOBS, for one that is written later where a disc
+/// image has it ([`SeekSink`]) and is never in a folder. It refuses what [`VobFileSink`] refuses.
+#[derive(Debug)]
+pub struct CountingSink {
+    sectors: u32,
+    /// Maximum sectors per VOB file, as [`VobFileSink::max_sectors`].
+    pub max_sectors: u32,
+}
+
+impl Default for CountingSink {
+    fn default() -> Self {
+        Self {
+            sectors: 0,
+            max_sectors: VOB_FILE_MAX_SECTORS,
+        }
+    }
+}
+
+impl CountingSink {
+    /// How many sectors there are.
+    #[must_use]
+    pub fn sectors(&self) -> u32 {
+        self.sectors
+    }
+
+    /// The bytes of each of the files [`VobFileSink`] would have written them to, in file-number order.
+    #[must_use]
+    pub fn file_bytes(&self) -> Vec<u64> {
+        let most = self.max_sectors.max(1);
+        let mut left = self.sectors;
+        let mut files = Vec::new();
+        while left > 0 {
+            let sectors = left.min(most);
+            files.push(u64::from(sectors) * SECTOR as u64);
+            left -= sectors;
+        }
+        files
+    }
+}
+
+impl SectorSink for CountingSink {
+    fn write_sector(&mut self, _sector: &[u8; SECTOR]) -> io::Result<()> {
+        file_no_for_sector(self.max_sectors, self.sectors)?;
+        self.sectors = self
+            .sectors
+            .checked_add(1)
+            .ok_or_else(|| invalid_input("sector count overflow"))?;
+        Ok(())
+    }
+
+    fn overwrite_sector(&mut self, index: u32, _sector: &[u8; SECTOR]) -> io::Result<()> {
+        if index < self.sectors {
+            Ok(())
+        } else {
+            Err(invalid_input("sector index out of range"))
+        }
+    }
+
+    fn take_back(&mut self, count: u32) -> io::Result<()> {
+        self.sectors = self
+            .sectors
+            .checked_sub(count)
+            .ok_or_else(|| invalid_input("more sectors than there are"))?;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// M6.1214: a sink that writes a VOBS where a disc image has it: sector `n` goes `n` sectors after where `out` starts (its
+/// position 0), written on at the end a megabyte at a time, and written over where it is.
+pub struct SeekSink<'a, W: Write + Seek + ?Sized> {
+    out: &'a mut W,
+    /// The sectors there are, those in `held` too.
+    sectors: u32,
+    /// The last sectors appended, not written to `out` yet.
+    held: Vec<u8>,
+    /// Whether `out` is where the sectors not held yet end.
+    at_end: bool,
+}
+
+impl<'a, W: Write + Seek + ?Sized> SeekSink<'a, W> {
+    /// A sink that writes from the start of `out`.
+    pub fn new(out: &'a mut W) -> Self {
+        Self {
+            out,
+            sectors: 0,
+            held: Vec::with_capacity(WRITTEN_AT_ONCE),
+            at_end: false,
+        }
+    }
+
+    /// How many sectors there are.
+    #[must_use]
+    pub fn sectors(&self) -> u32 {
+        self.sectors
+    }
+
+    /// The sectors that were written to `out`: all but those held.
+    fn written(&self) -> u32 {
+        let held = u32::try_from(self.held.len() / SECTOR).unwrap_or(u32::MAX);
+        self.sectors.saturating_sub(held)
+    }
+
+    /// Writes what is held at the end of what was written.
+    fn write_held(&mut self) -> io::Result<()> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        if !self.at_end {
+            self.out.seek(SeekFrom::Start(offset_of(self.written())?))?;
+            self.at_end = true;
+        }
+        self.out.write_all(&self.held)?;
+        self.held.clear();
+        Ok(())
+    }
+}
+
+impl<W: Write + Seek + ?Sized> SectorSink for SeekSink<'_, W> {
+    fn write_sector(&mut self, sector: &[u8; SECTOR]) -> io::Result<()> {
+        let sectors = self
+            .sectors
+            .checked_add(1)
+            .ok_or_else(|| invalid_input("sector count overflow"))?;
+        self.held.extend_from_slice(sector);
+        self.sectors = sectors;
+        if self.held.len() >= WRITTEN_AT_ONCE {
+            self.write_held()?;
+        }
+        Ok(())
+    }
+
+    fn overwrite_sector(&mut self, index: u32, sector: &[u8; SECTOR]) -> io::Result<()> {
+        if index >= self.sectors {
+            return Err(invalid_input("sector index out of range"));
+        }
+        let written = self.written();
+        if index >= written {
+            let at = usize::try_from(index - written)
+                .ok()
+                .and_then(|at| at.checked_mul(SECTOR))
+                .ok_or_else(|| invalid_input("sector index"))?;
+            let held = self
+                .held
+                .get_mut(at..at.saturating_add(SECTOR))
+                .ok_or_else(|| invalid_input("sector index out of range"))?;
+            held.copy_from_slice(sector);
+            return Ok(());
+        }
+        self.out.seek(SeekFrom::Start(offset_of(index)?))?;
+        self.at_end = false;
+        self.out.write_all(sector)
+    }
+
+    fn take_back(&mut self, count: u32) -> io::Result<()> {
+        self.sectors = self
+            .sectors
+            .checked_sub(count)
+            .ok_or_else(|| invalid_input("more sectors than there are"))?;
+        let held = usize::try_from(count)
+            .ok()
+            .and_then(|count| count.checked_mul(SECTOR))
+            .ok_or_else(|| invalid_input("sector count"))?;
+        match self.held.len().checked_sub(held) {
+            Some(left) => self.held.truncate(left),
+            None => {
+                // (What was written past the end is written over by the sectors that come next.)
+                self.held.clear();
+                self.at_end = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.write_held()?;
+        self.out.flush()
+    }
+}
+
+/// Where sector `index` starts, in bytes.
+fn offset_of(index: u32) -> io::Result<u64> {
+    u64::from(index)
+        .checked_mul(SECTOR as u64)
+        .ok_or_else(|| invalid_input("sector offset overflow"))
+}
+
 fn invalid_input(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
@@ -250,7 +445,7 @@ fn invalid_input(msg: &str) -> io::Error {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{MemorySink, SECTOR, SectorSink, VobFileSink};
+    use super::{CountingSink, MemorySink, SECTOR, SectorSink, SeekSink, VobFileSink};
 
     /// M6.1010: the sectors written over, file after file and back again, are what they are in memory, and each file is
     /// opened once for those next to each other.
@@ -319,5 +514,75 @@ mod tests {
             let kept: Vec<u8> = memory.sectors.iter().map(|sector| sector[0]).collect();
             assert_eq!(kept, expected);
         }
+    }
+
+    /// M6.1214: a VOBS written where an image has it is what it is in memory, whatever was written over, also in what
+    /// is held to be written at once and past it, and taken back; the sectors counted come in the files a folder has.
+    #[test]
+    fn a_vobs_is_written_in_its_place() {
+        // More than a megabyte is held at once (512 sectors).
+        for (count, back) in [
+            (10_u32, 3_u32),
+            (600, 100),
+            (1300, 900),
+            (1300, 1300),
+            (2000, 0),
+        ] {
+            let mut image = std::io::Cursor::new(vec![7_u8; 3]);
+            let mut placed = SeekSink::new(&mut image);
+            let mut memory = MemorySink::default();
+            let mut counted = CountingSink {
+                max_sectors: 512,
+                ..CountingSink::default()
+            };
+            for sink in [
+                &mut placed as &mut dyn SectorSink,
+                &mut memory,
+                &mut counted,
+            ] {
+                let sector = |n: u32| [(n % 251) as u8; SECTOR];
+                for n in 0..count {
+                    sink.write_sector(&sector(n)).unwrap();
+                }
+                sink.finish().unwrap();
+                for n in [0, count / 2, count - 1] {
+                    sink.overwrite_sector(n, &sector(n + 100)).unwrap();
+                }
+                sink.take_back(back).unwrap();
+                for n in 0..back / 2 {
+                    sink.write_sector(&sector(n + 50)).unwrap();
+                    sink.overwrite_sector(0, &sector(n + 200)).unwrap();
+                }
+                assert!(sink.overwrite_sector(count * 2, &sector(0)).is_err());
+                sink.finish().unwrap();
+            }
+            let sectors = count - back + back / 2;
+            assert_eq!(placed.sectors(), sectors);
+            assert_eq!(counted.sectors(), sectors);
+            let written = image.into_inner();
+            let kept: Vec<u8> = memory.sectors.iter().flatten().copied().collect();
+            assert_eq!(written.get(..kept.len()), Some(&kept[..]), "{count} {back}");
+            let bytes = counted.file_bytes();
+            assert_eq!(
+                bytes.iter().sum::<u64>(),
+                u64::from(sectors) * SECTOR as u64
+            );
+            assert!(
+                bytes
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .all(|file| *file == 512 * SECTOR as u64)
+            );
+        }
+        // No more than VobFileSink: nine files.
+        let mut counted = CountingSink {
+            max_sectors: 2,
+            ..CountingSink::default()
+        };
+        for _ in 0..18 {
+            counted.write_sector(&[0; SECTOR]).unwrap();
+        }
+        assert!(counted.write_sector(&[0; SECTOR]).is_err());
     }
 }

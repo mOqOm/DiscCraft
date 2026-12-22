@@ -46,9 +46,10 @@ In development (0.1.0). What works now:
 - Timeline: one title from several video clips butted together (a dropped clip goes after the clips so far with a chapter at the
   join; MPEG-2 that goes on the disc as it is is trimmed at GOP starts, and sources that need converting and HD are joined at
   build time too and trimmed to the frame), chapter points, audio and subtitle tracks (a timeline's color set picks the subtitle
-  colors), end actions, remote menu, playback (Space, with audio; the speaker in the track header picks which audio track the
-  monitor plays. A video whose picture cannot be decoded still plays its sound, and the monitor says why).
-- Navigation: first play, title button, slideshows (a slide's name and description can become a subtitle), playlists, chapter
+  colors; a subtitle clip can be deleted, cut, copied and pasted on its own, as in Encore), end actions, remote menu, playback
+  (Space, with audio; the speaker in the track header picks which audio track the monitor plays. A video whose picture cannot be
+  decoded still plays its sound, and the monitor says why).
+- Navigation: first play, title button, slideshows (Encore's transitions with their options, its sixteen pans with zoom; a slide's name and description can become a subtitle), playlists, chapter
   playlists. File ▸ Preview lets you try the disc in the project preview window
   without building it (our own VM: remote d-pad, title / menu, audio / subtitle, chapter, pause. Titles play with video and audio
   and continue into their end action on completion. With transcoded video it shows the disc's quality, and interlaced video
@@ -255,9 +256,10 @@ craft-settings (the settings file, `config.toml`), craft-dialogs (native file di
 (the build embeds craft-fonts' faces, which craft-ui's font stack puts under Encore's), and in tests also craft-psd (writing PSD files
 for tests) and craft-media-testkit (finding ffmpeg and ffprobe for the tests that compare with them), and in the build tools craft-design-lint (the Craft apps' design-system lint, `cargo xtask design`). Release builds embed fonts from craft-fonts (https://github.com/storytold/craft-fonts, OFL-1.1) for the scripts the
 interface's own faces lack (Arabic, Thai, Hebrew, symbols and others); NOTICE lists them with their license.
-craft-video, craft-media and craft-audio come from DiscCraft's fork of craft-libs (https://github.com/mOqOm/craft-libs, pinned
+The craft-libs crates named above come from DiscCraft's fork of craft-libs (https://github.com/mOqOm/craft-libs, pinned
 rev), which adds work not merged into craft-libs yet, most of it sent there as pull requests: interlaced, 4:2:2 and 10-bit
-H.264, H.264 and AC-3 quality, and fixes to the media readers.
+H.264, H.264 and AC-3 quality, fixes to the media readers, and a fix to the menus by craft-libs' maintainer (a greyed item's
+letter does nothing).
 
 ## Trademarks
 

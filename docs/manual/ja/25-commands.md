@@ -40,7 +40,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `project.renameFolder` — フォルダーの名前を変更（プロジェクト）  
   `{"folder": id, "name": string}`
 - `project.removeFolder` — フォルダーを削除（プロジェクト）  
-  `{"folder": id}`
+  `{"folder": id, "withContents"?: bool (true: what is in it goes too, as in Encore; false, the default: it moves up)}`
 - `project.moveToFolder` — フォルダーに移動（プロジェクト）  
   `{"id": item or folder id, "folder": folder id | null}`
 - `project.check` — プロジェクトをチェック（プロジェクト）。取り消せない  
@@ -96,7 +96,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `asset.saveFrame` — フレームをファイルとして保存（アセット）。取り消せない  
   `{"asset": id, "seconds": f64, "path": "….png"}`
 - `asset.frame` — アセットのフレームを取り出す（アセット）。取り消せない  
-  `{"asset": id, "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}`
+  `{"asset": id, "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "title"?: "4:3" | "16:9" (on a DVD: the whole frame of a title of that shape, as a video thumbnail shows it), "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}`
 - `asset.transcodeStatus` — アセットのトランスコードの状態（アセット）。取り消せない  
   `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)}`
 
@@ -127,7 +127,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.setPosterFrame` — ポスターフレームを設定（タイムライン）  
   `{"timeline": id, "chapter": index, "time"?: ticks | null, "timecode"?: string}`
 - `timeline.setEndAction` — 終了時の動作を設定（タイムライン）  
-  `{"timeline": id, "target": Link}`
+  `{"timeline": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `timeline.setParentalLevel` — ペアレンタルレベルを設定（タイムライン）  
   `{"timeline": id, "level": null (the disc's level) | 0 (none) | 1-8}`
 - `timeline.setParentalAlternative` — 許可されないときの再生を設定（タイムライン）  
@@ -135,7 +135,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.setParentalChapter` — チャプターのペアレンタルの代替を設定（タイムライン）  
   `{"timeline": id, "chapter": from 0 (the chapter's number - 1), "level": 2-8 (players below this level play the alternative) | null (no alternative), "asset"?: id (the alternative video; needed with level)}`
 - `timeline.setMenuRemote` — リモコンメニューを設定（タイムライン）  
-  `{"timeline": id, "target": Link}`
+  `{"timeline": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `timeline.setPopupMenu` — ポップアップメニューを設定（タイムライン）  
   `{"timeline": id, "menu": id | null}`
 - `timeline.list` — タイムラインの一覧（タイムライン）。取り消せない  
@@ -144,6 +144,8 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"timeline": id, "asset": id, "language"?: string, "stream"?: number (the file's sound stream, 0 = its first)}`
 - `timeline.addSubtitleTrack` — 字幕トラックを追加（タイムライン）  
   `{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track)} → {"track", "tracks"}`
+- `timeline.duplicateSubtitleTrack` — トラックを複製（編集）  
+  `{"timeline": id, "track": index} → {"track"} (a copy of the subtitle track, its file, language, colour group and clips, after the last one)`
 - `timeline.importSourceChapters` — ソースのチャプターをチャプターポイントに（タイムライン）  
   `{"timeline": id, "replace"?: bool (replaces the chapter points there are)} → {"added", "skipped"} (the chapters in an mkv or mp4)`
 - `timeline.importSourceSubtitles` — ビデオ内の字幕を字幕トラックに（タイムライン）  
@@ -159,7 +161,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.setAspect` — タイムラインの縦横比を設定（タイムライン）  
   `{"timeline": id, "aspect": "4:3" | "16:9" | null (the disc's)}`
 - `timeline.setOverride` — 上書きを設定（タイムライン）  
-  `{"timeline": id, "target": Link | null}`
+  `{"timeline": id, "target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `timeline.setUserOps` — ユーザー操作を設定（タイムライン）  
   `{"timeline": id, "prohibited": ["fastForward", ...]}`
 - `timeline.trimAudio` — オーディオクリップをトリム（タイムライン）  
@@ -186,15 +188,15 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `subtitle.cues` — 字幕の一覧（タイムライン）。取り消せない  
   `{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)}`
 - `subtitle.addCue` — 字幕を追加（タイムライン）  
-  `{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}`
+  `{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "group"?: 1-3, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick", "align"?: 0-100, "justify"?: "left" | "center" | "right", "image"?: {"path", "area", "colors"} (a picture subtitle's, as subtitle.cues lists it), "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own; a track whose file another track shows too gets a copy of its own first, the answer's "asset")}`
 - `subtitle.setCue` — 字幕を変更（タイムライン）  
-  `{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}`
+  `{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own; a track whose file another track shows too gets a copy of its own first, the answer's "asset")}`
 - `subtitle.removeCue` — 字幕を削除（タイムライン）  
-  `{"asset": id, "cue": index}`
+  `{"asset": id, "cue": index, "ripple"?: bool (Ripple Delete: the subtitles the track shows after it move up by its length on the timeline; needs "timeline" and "track"), "timeline"?: id, "track"?: index (a track whose file another track shows too gets a copy of its own first, the answer's "asset"; left out: the file's subtitles on every track)}`
 - `subtitle.readImageScript` — 画像スクリプトを読む（タイムライン）。取り消せない  
   `{"path": string, "fab"?: bool (a FAB image script), "folder"?: string (a FAB script's pictures; default: the script's folder)}`
 - `subtitle.importImageScript` — 字幕を読み込み (画像スクリプト)（タイムライン）  
-  `{"path": string, "fab"?: bool, "folder"?: string, "background"?: "#rrggbb", "fill"?: "#rrggbb", "outline"?: "#rrggbb" (default: guessed from the first picture), "offset"?: ticks (Relative: added to every timecode)}`
+  `{"path": string, "fab"?: bool, "folder"?: string, "background"?: "#rrggbb", "fill"?: "#rrggbb", "outline"?: "#rrggbb" (default: guessed from the first picture), "offset"?: ticks (Relative: added to every timecode), "skip"?: bool (Encore's Skip All: a subtitle whose picture is not found, or that starts before the one before it ends, is left out; without it the script is refused)}`
 - `subtitle.exportSrt` — 字幕を書き出し（タイムライン）。取り消せない  
   `{"asset": id, "path": string (.txt: Encore's text script, otherwise SRT), "timeline"?: id, "track"?: index (the subtitles as that timeline shows them; left out: as the file has them)}`
 
@@ -219,6 +221,8 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"name"?: string, "slideSeconds"?: number}`
 - `slideshow.addSlide` — スライドを追加（スライドショー）  
   `{"slideshow": id, "asset": id, "seconds"?: number}`
+- `slideshow.addSlides` — スライドを追加 (複数)（スライドショー）  
+  `{"slideshow": id, "assets": [id] (pictures, added in this order), "before"?: index (the gap they go to: before the slide at it; without it, the end), "seconds"?: number}`
 - `slideshow.setSlideDuration` — スライドの長さを設定（スライドショー）  
   `{"slideshow": id, "slide": index, "seconds"?: number, "timecode"?: string, "time"?: ticks}`
 - `slideshow.setSlideScale` — スライドの拡大・縮小を設定（スライドショー）  
@@ -228,21 +232,27 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `slideshow.setSlideText` — スライドの名前と説明を設定（スライドショー）  
   `{"slideshow": id, "slide": index, "name"?: string, "description"?: string}`
 - `slideshow.setSlideTransition` — スライドのトランジションを設定（スライドショー）  
-  `{"slideshow": id, "slide": index, "kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | null, "seconds"?: number, "timecode"?: string, "time"?: ticks}`
+  `{"slideshow": id, "slide": index, "kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound" | null, "seconds"?: number, "timecode"?: string, "time"?: ticks, "direction"?: "westToEast" | "eastToWest" | "northToSouth" | "southToNorth" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast", "reverse"?: bool, "borderWidth"?: 0-1000 (pixels), "borderColor"?: [r, g, b], "antiAliasing"?: "off" | "low" | "medium" | "high", "position"?: [x, y] (0-10000 pixels of the frame; Zoom's and Iris Round's centre)}`
 - `slideshow.setTransition` — スライドショーのトランジションを設定（スライドショー）  
-  `{"slideshow": id, "kind"?: "none" | "crossDissolve" | "dipToBlack" | "wipe", "seconds"?: number, "timecode"?: string, "time"?: ticks}`
+  `{"slideshow": id, "kind"?: "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "timecode"?: string, "time"?: ticks, "direction"?: "westToEast" | "eastToWest" | "northToSouth" | "southToNorth" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast", "reverse"?: bool, "borderWidth"?: 0-1000 (pixels), "borderColor"?: [r, g, b], "antiAliasing"?: "off" | "low" | "medium" | "high", "position"?: [x, y] (0-10000 pixels of the frame; Zoom's and Iris Round's centre)}`
 - `slideshow.setSubtitleColors` — スライドショーの字幕のカラーセットを設定（スライドショー）  
   `{"slideshow": id, "groups": [{"fill": [r, g, b], "fillOpacity"?: 0-100, "stroke": [r, g, b], "strokeOpacity"?: 0-100, "antialias"?: [r, g, b], "antialiasOpacity"?: 0-100} x 3] | null}`
 - `slideshow.setSlideEffect` — スライドのパンとズームを設定（スライドショー）  
-  `{"slideshow": id, "slide": index, "on"?: bool, "pan"?: "none" | "left" | "right" | "up" | "down", "zoom"?: "in" | "out" | "none"}`
+  `{"slideshow": id, "slide": index, "on"?: bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}`
+- `slideshow.pasteAttributes` — スライドの設定を貼り付け（スライドショー）  
+  `{"slideshow": id, "slides": [index], "transition": {"kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "time"?: ticks} | null (null: the slideshow's), "transitionOptions"?: {"direction"?, "reverse"?, "borderWidth"?, "borderColor"?, "antiAliasing"?, "position"?} (as setSlideTransition's; left out, or each one left out: the first), "panZoom": bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}`
 - `slideshow.setRandomPanZoom` — スライドショーのランダムなパンとズームを設定（スライドショー）  
-  `{"slideshow": id, "on": bool}`
+  `{"slideshow": id, "on": bool, "seed"?: number (the same seed, the same picks; without it, new ones each time)}`
 - `slideshow.setManualAdvance` — スライドショーの手動で進めるを設定（スライドショー）  
   `{"slideshow": id, "manual": bool, "slide"?: index (that slide only; without it, the whole slideshow)}`
 - `slideshow.setDefaultDuration` — スライドショーのスライドの長さを設定（スライドショー）  
   `{"slideshow": id, "seconds"?: number, "timecode"?: string, "time"?: ticks}`
 - `slideshow.removeSlide` — スライドを削除（スライドショー）  
   `{"slideshow": id, "slide": index}`
+- `slideshow.removeSlides` — スライドを削除 (複数)（スライドショー）  
+  `{"slideshow": id, "slides": [index]}`
+- `slideshow.moveSlides` — スライドを並べ替え（スライドショー）  
+  `{"slideshow": id, "slides": [index], "before": index}`
 - `slideshow.setAudio` — オーディオを設定（スライドショー）  
   `{"slideshow": id, "asset"?: id | null}`
 - `slideshow.addAudioClip` — スライドショーにオーディオを追加（スライドショー）  
@@ -254,28 +264,30 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `slideshow.setParentalLevel` — ペアレンタルレベルを設定（スライドショー）  
   `{"slideshow": id, "level": null (the disc's level) | 0 (none) | 1-8}`
 - `slideshow.setEndAction` — 終了時の動作を設定（スライドショー）  
-  `{"slideshow": id, "target": Link}`
+  `{"slideshow": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `slideshow.setOverride` — 上書きを設定（スライドショー）  
-  `{"slideshow": id, "target"?: Link} (where to go when the title the end action plays is over)`
+  `{"slideshow": id, "target"?: Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null} (where to go when the title the end action plays is over)`
 - `slideshow.setMenuRemote` — リモコンメニューを設定（スライドショー）  
-  `{"slideshow": id, "target": Link} (DVD; "lastMenu" unless it is set)`
+  `{"slideshow": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null} (DVD; "lastMenu" unless it is set)`
 - `slideshow.setUserOps` — ユーザー操作を設定（スライドショー）  
   `{"slideshow": id, "prohibited": [op]}`
 - `slideshow.list` — スライドショーの一覧（スライドショー）。取り消せない  
   `{}`
+- `slideshow.renderStatus` — スライドショーのレンダリングの状態（ファイル ▸ レンダリング）。取り消せない  
+  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"slideshows": [{"slideshow": id, "rendered": bool (in that build's cache for the show as it is now: File ▸ Render ▸ Slideshow, or a build; false without "path")}]}`
 
 ## 25.9 プレイリスト (`playlist`)
 
 - `playlist.create` — プレイリストを作成（プレイリスト）  
   `{"name"?: string, "items"?: [id]}`
 - `playlist.addItem` — 項目を追加（プレイリスト）  
-  `{"playlist": id, "timeline"?: id, "slideshow"?: id, "chapterPlaylist"?: id, "target"?: Link, "at"?: index}`
+  `{"playlist": id, "timeline"?: id, "chapter"?: index (the timeline's chapter to play from, from 0), "slideshow"?: id, "chapterPlaylist"?: id, "entry"?: index (the chapter playlist's item to play from, from 0), "target"?: Link, "at"?: index, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `playlist.moveItem` — 項目を移動（プレイリスト）  
   `{"playlist": id, "from": index, "to": index}`
 - `playlist.removeItem` — 項目を削除（プレイリスト）  
   `{"playlist": id, "item": index}`
 - `playlist.setEndAction` — 終了時の動作を設定（プレイリスト）  
-  `{"playlist": id, "target": Link}`
+  `{"playlist": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `playlist.list` — プレイリストの一覧（プレイリスト）。取り消せない  
   `{}`
 
@@ -292,9 +304,9 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `chapterplaylist.setParentalLevel` — ペアレンタルレベルを設定（チャプタープレイリスト）  
   `{"chapterPlaylist": id, "level": null (the disc's level) | 0 (none) | 1-8}`
 - `chapterplaylist.setEndAction` — 終了時の動作を設定（チャプタープレイリスト）  
-  `{"chapterPlaylist": id, "target": Link}`
+  `{"chapterPlaylist": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `chapterplaylist.setOverride` — 上書きを設定（チャプタープレイリスト）  
-  `{"chapterPlaylist": id, "target"?: Link}`
+  `{"chapterPlaylist": id, "target"?: Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `chapterplaylist.setOrder` — 再生の種類を設定（チャプタープレイリスト）  
   `{"chapterPlaylist": id, "order": "sequential" | "random" | "shuffle"}`
 - `chapterplaylist.setUserOps` — ユーザー操作を設定（チャプタープレイリスト）  
@@ -329,7 +341,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `menu.create` — メニューを作成（メニュー）  
   `{"name"?: string}`
 - `menu.setBackground` — 背景を設定（メニュー）  
-  `{"menu": id, "color"?: "#RRGGBB", "asset"?: id, "video"?: id, "seconds"?: 1..30} (a menu made from a PSD keeps it over the video)`
+  `{"menu": id, "color"?: "#RRGGBB", "asset"?: id, "withoutBottomLayer"?: bool, "video"?: id, "seconds"?: 1..30} (a menu made from a PSD keeps it over the video; "withoutBottomLayer": true with a PSD's "asset" draws it without its bottom layer, black in its place, as Encore leaves such a menu without its video)`
 - `menu.setColors` — 色を設定（メニュー）  
   `{"menu": id, "text"?: "#RRGGBB", "highlight"?: "#RRGGBB"}`
 - `menu.addButton` — ボタンを追加（メニュー）  
@@ -339,7 +351,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `menu.setDefaultButton` — 既定のボタンを設定（メニュー）  
   `{"menu": id, "button": index}`
 - `menu.setOverride` — メニューの上書きを設定（メニュー）  
-  `{"menu": id, "target": Link | null}`
+  `{"menu": id, "target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `menu.setPopup` — Blu-ray ポップアップメニューとして設定（メニュー）  
   `{"menu": id, "on": bool}`
 - `menu.setPopupBackground` — ポップアップの背景を設定（メニュー）  
@@ -353,7 +365,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `menu.setAudio` — メニューのオーディオを設定（メニュー）  
   `{"menu": id, "asset": id | null}`
 - `menu.setEndAction` — メニューの終了時の動作を設定（メニュー）  
-  `{"menu": id, "target": Link}`
+  `{"menu": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `menu.setDuration` — メニューの長さを設定（メニュー）  
   `{"menu": id, "seconds": 1..254 | null}`
 - `menu.setColorSet` — メニューのカラーセットを設定（メニュー）  
@@ -365,7 +377,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `menu.list` — メニューの一覧（メニュー）。取り消せない  
   `{}`
 - `menu.replaceColorSet` — メニューのカラーセットを置換（メニュー）  
-  `{"menu": id, "colorSet": {"groups": [{"selected": [r, g, b], "activated": [r, g, b], "selectedOpacity"?: 0..100, "activatedOpacity"?: 0..100, "sameActivated"?: bool, "more"?: [{"selected": [r, g, b], "selectedOpacity"?: 0..100, "activated": [r, g, b], "activatedOpacity"?: 0..100} x 2]} x 3], "normal"?: {"color": [r, g, b], "opacity": 0..100}, "normalMore"?: [{"color": [r, g, b], "opacity": 0..100} x 2]} | null}`
+  `{"menu": id, "colorSet": {"groups": [{"selected": [r, g, b], "activated": [r, g, b], "selectedOpacity"?: 0..100, "activatedOpacity"?: 0..100, "sameActivated"?: bool, "more"?: [{"selected": [r, g, b], "selectedOpacity"?: 0..100, "activated": [r, g, b], "activatedOpacity"?: 0..100} x 2]} x 3], "normal"?: {"color": [r, g, b], "opacity": 0..100}, "normalMore"?: [{"color": [r, g, b], "opacity": 0..100} x 2]} | null (automatic), "menuDefault"?: bool (on the project's Menu Default, which "colorSet" becomes for every menu on it; without "colorSet" the menu takes it)}`
 - `menu.addText` — テキストを追加（メニュー）  
   `{"menu": id, "text": string, "x": n, "y": n, "size"?: 8..200, "color"?: "#RRGGBB", "vertical"?: bool (vertical text), "boxWidth"?: 16..4096 (paragraph text's width), "font"?: string | null, "fontStyle"?: string | null, and the character settings of menu.setText (bold, align, tracking, …)}`
 - `menu.placeText` — テキストを配置（メニュー）  
@@ -399,7 +411,9 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `menu.clearGuides` — ガイドを消去（メニュー）  
   `{"menu": id}`
 - `menu.setLayer` — レイヤーの表示 / ロックを設定（メニュー）  
-  `{"menu": id, "kind": "button" | "text" | "graphic", "index": n, "hidden"?: bool, "locked"?: bool}`
+  `{"menu": id, "kind": "button" | "text" | "graphic", "index": n, "hidden"?: bool (not true for a button that draws a button set of the menu's PSD), "locked"?: bool}`
+- `menu.setPsdLayerHidden` — レイヤーの表示を変更（メニュー）  
+  `{"menu": id, "layer"?: id (a layer of the menu's PSD by its PSD layer id: no button set, page group, or (=n) layer in a button set), "name"?: string (without "layer": the topmost such layer of that name), "hidden": bool} → {"layer": id}`
 - `menu.addImage` — 画像を配置（メニュー）  
   `{"menu": id, "asset": id, "x"?: n, "y"?: n, "w"?: n, "h"?: n, "opacity"?: 1..100}`
 - `menu.placePsdButton` — PSD のボタンを配置 (ライブラリのボタン)（メニュー）  
@@ -460,7 +474,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `button.setTransition` — ボタンのトランジションを設定（ボタン）  
   `{"menu": id, "button": index, "asset": video asset id | null}`
 - `button.setOverride` — ボタンの上書きを設定（ボタン）  
-  `{"menu": id, "button": index, "target": Link | null}`
+  `{"menu": id, "button": index, "target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `button.setLabel` — ラベルを設定（ボタン）  
   `{"menu": id, "button": index, "label": string}`
 - `button.setRoutes` — ボタンのルートを設定（ボタン）  
@@ -507,9 +521,9 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `nav.setFirstPlay` — ファーストプレイを設定（ナビゲーション）  
   `{"target": Link}`
 - `nav.setFirstPlayOverride` — ディスクの上書きを設定（ディスク）  
-  `{"target": Link | null}`
+  `{"target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `nav.setTitleRemote` — タイトルボタンを設定（ナビゲーション）  
-  `{"target": Link}`
+  `{"target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 
 ## 25.16 フローチャート (`flowchart`)
 
@@ -541,7 +555,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `disc.setSubtitle` — ディスクの字幕を設定（ディスク）  
   `{"track": 1..32 | "off" | null}`
 - `disc.setKind` — ディスクの種類を設定（ディスク）  
-  `{"kind": "dvd"|"bluRay"}`
+  `{"kind": "dvd"|"bluRay" (a DVD made a Blu-ray takes Encore's Blu-ray video, 1080i59.94 or 1080i50 in H.264, when its own is SD with the automatic codec; one it had stays)}`
 - `disc.setStandard` — テレビ方式を設定（ディスク）  
   `{"standard": "ntsc"|"pal"}`
 - `disc.setAspect` — 縦横比を設定（ディスク）  

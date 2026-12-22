@@ -359,4 +359,212 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// M6.1256: Encore's test of docs/encore-behavior.md 9.41, played on the disc's model: b ends at a's first chapter
+    /// with A3 S2, and b's override goes there again with A2 S3 when a ends. The player has those tracks as a starts
+    /// each time.
+    #[test]
+    fn end_actions_and_overrides_choose_the_tracks() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{LinkStreams, SubtitleDefault};
+        use disccraft_vm::{Location, Vm};
+        let dir = disccraft_test_support::TempDir::new("preview-end-streams")?;
+        let clip = dir.join("clip.m2v");
+        std::fs::write(&clip, b"not read by the check")?;
+        let mut project = Project::default();
+        let video = project.add_asset(&clip)?;
+        let a = project.add_timeline(video, Some("a".to_string()))?;
+        let b = project.add_timeline(video, Some("b".to_string()))?;
+        let to_a = Link::Timeline { id: a, chapter: 0 };
+        project.timeline_mut(a).ok_or("a")?.end_action = Link::Stop;
+        {
+            let found = project.timeline_mut(b).ok_or("b")?;
+            found.end_action = to_a.clone();
+            found.end_action_streams = LinkStreams {
+                audio: Some(3),
+                subtitle: SubtitleDefault::Stream(2),
+            };
+            found.override_link = Some(to_a);
+            found.override_streams = LinkStreams {
+                audio: Some(2),
+                subtitle: SubtitleDefault::Stream(3),
+            };
+        }
+        project.settings.first_play = Link::Timeline { id: b, chapter: 0 };
+        let model = super::preview_model(&project)?;
+        let mut vm = Vm::start(&model)?;
+        let a_starts = Location::Title {
+            title: 1,
+            chapter: 1,
+        };
+        assert_eq!(
+            *vm.location(),
+            Location::Title {
+                title: 2,
+                chapter: 1
+            }
+        );
+        assert_eq!(vm.audio_track(), None);
+        assert_eq!(*vm.finish_title()?, a_starts);
+        assert_eq!(vm.audio_track(), Some(3));
+        assert_eq!(vm.subtitle_track(), (true, Some(2)));
+        assert_eq!(*vm.finish_title()?, a_starts);
+        assert_eq!(vm.audio_track(), Some(2));
+        assert_eq!(vm.subtitle_track(), (true, Some(3)));
+        assert_eq!(*vm.finish_title()?, Location::Stopped);
+        Ok(())
+    }
+
+    /// M6.1262: the other links of docs/encore-behavior.md 9.46, played on the disc's model. The disc's override plays b
+    /// after a with A2 S3; the Title button shows the menu with A3 and subtitles off; the Play button's override plays b
+    /// after a with A3 S2; the List button's playlist plays a with A2 S3 and would play b with A1; and a's Menu Remote
+    /// shows the menu with A4 S4.
+    #[test]
+    fn the_other_links_choose_the_tracks() -> Result<(), Box<dyn Error>> {
+        use disccraft_vm::{Key, Location, Vm};
+        let dir = disccraft_test_support::TempDir::new("preview-link-streams")?;
+        let clip = dir.join("clip.m2v");
+        std::fs::write(&clip, b"not read by the check")?;
+        let project = other_links_project(&clip)?;
+        let model = super::preview_model(&project)?;
+        let mut vm = Vm::start(&model)?;
+        let title = |title| Location::Title { title, chapter: 1 };
+        assert_eq!(*vm.location(), title(1));
+        assert_eq!(vm.audio_track(), None);
+        // The disc's override.
+        assert_eq!(*vm.finish_title()?, title(2));
+        assert_eq!(vm.audio_track(), Some(2));
+        assert_eq!(vm.subtitle_track(), (true, Some(3)));
+        // The Title button.
+        assert_eq!(*vm.title_key()?, Location::Menu { pgcn: 1, button: 1 });
+        assert_eq!(vm.audio_track(), Some(3));
+        assert!(!vm.subtitle_track().0);
+        // The Play button's override.
+        assert_eq!(*vm.press(Key::Enter)?, title(1));
+        assert_eq!(*vm.finish_title()?, title(2));
+        assert_eq!(vm.audio_track(), Some(3));
+        assert_eq!(vm.subtitle_track(), (true, Some(2)));
+        // The playlist's first item.
+        let _ = vm.title_key()?;
+        assert_eq!(*vm.press(Key::Down)?, Location::Menu { pgcn: 1, button: 2 });
+        assert_eq!(*vm.press(Key::Enter)?, title(1));
+        assert_eq!(vm.audio_track(), Some(2));
+        assert_eq!(vm.subtitle_track(), (true, Some(3)));
+        // a's Menu Remote.
+        assert!(matches!(vm.menu_key()?, Location::Menu { pgcn: 1, .. }));
+        assert_eq!(vm.audio_track(), Some(4));
+        assert_eq!(vm.subtitle_track(), (true, Some(4)));
+        // Back in a, which goes on with its playlist: b with A1 and subtitles off.
+        assert_eq!(*vm.menu_key()?, title(1));
+        assert_eq!(*vm.finish_title()?, title(2));
+        assert_eq!(vm.audio_track(), Some(1));
+        assert!(!vm.subtitle_track().0);
+        Ok(())
+    }
+
+    /// M6.1265: the Title button goes where Encore's can, played on the disc's model: b from its start with A2 and
+    /// subtitles off, the playlist (its first item's A2 S3), or nowhere (Stop).
+    #[test]
+    fn the_title_button_plays_a_title_or_stops() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{LinkStreams, SubtitleDefault};
+        use disccraft_vm::{Location, Vm};
+        let dir = disccraft_test_support::TempDir::new("preview-title-button")?;
+        let clip = dir.join("clip.m2v");
+        std::fs::write(&clip, b"not read by the check")?;
+        let mut project = other_links_project(&clip)?;
+        let b = project.timelines.keys().nth(1).copied().ok_or("b")?;
+        let playlist = project.playlists.keys().next().copied().ok_or("playlist")?;
+        project.settings.title_remote = Link::Timeline { id: b, chapter: 0 };
+        project.settings.title_remote_streams = LinkStreams {
+            audio: Some(2),
+            subtitle: SubtitleDefault::Off,
+        };
+        let title = |title| Location::Title { title, chapter: 1 };
+        let model = super::preview_model(&project)?;
+        let mut vm = Vm::start(&model)?;
+        assert_eq!(*vm.location(), title(1));
+        assert_eq!(*vm.title_key()?, title(2));
+        assert_eq!(vm.audio_track(), Some(2));
+        assert!(!vm.subtitle_track().0);
+        project.settings.title_remote = Link::Playlist { id: playlist };
+        project.settings.title_remote_streams = LinkStreams::default();
+        let model = super::preview_model(&project)?;
+        let mut vm = Vm::start(&model)?;
+        assert_eq!(*vm.title_key()?, title(1));
+        assert_eq!(vm.audio_track(), Some(2));
+        assert_eq!(vm.subtitle_track(), (true, Some(3)));
+        project.settings.title_remote = Link::Stop;
+        let model = super::preview_model(&project)?;
+        let mut vm = Vm::start(&model)?;
+        assert_eq!(*vm.title_key()?, Location::Stopped);
+        Ok(())
+    }
+
+    /// The project of [`the_other_links_choose_the_tracks`]: timelines a and b, a menu with a Play button (to a,
+    /// overridden to b with A3 S2) and a List button (to a playlist of a with A2 S3 and b with A1, subtitles off),
+    /// the disc's override (b with A2 S3), the Title button (the menu with A3, subtitles off) and a's Menu Remote
+    /// (the menu with A4 S4).
+    fn other_links_project(clip: &std::path::Path) -> Result<Project, Box<dyn Error>> {
+        use disccraft_project::{LinkStreams, PlaylistItem, SubtitleDefault};
+        let streams = |audio, subtitle| LinkStreams {
+            audio: Some(audio),
+            subtitle,
+        };
+        let mut project = Project::default();
+        let video = project.add_asset(clip)?;
+        let a = project.add_timeline(video, Some("a".to_string()))?;
+        let b = project.add_timeline(video, Some("b".to_string()))?;
+        let menu = project.add_menu(Some("Top".to_string()))?;
+        let playlist = project.add_playlist(None)?;
+        let to_a = Link::Timeline { id: a, chapter: 0 };
+        let to_b = Link::Timeline { id: b, chapter: 0 };
+        let to_menu = Link::Menu {
+            id: menu,
+            button: None,
+        };
+        let rect = |y| Rect {
+            x: 100,
+            y,
+            w: 200,
+            h: 60,
+        };
+        let _ = project.add_button(menu, "Play".to_string(), Some(rect(100)), to_a.clone())?;
+        let _ = project.add_button(
+            menu,
+            "List".to_string(),
+            Some(rect(200)),
+            Link::Playlist { id: playlist },
+        )?;
+        let button = project
+            .menu_mut(menu)
+            .and_then(|found| found.buttons.first_mut())
+            .ok_or("button")?;
+        button.override_link = Some(to_b.clone());
+        button.override_streams = streams(3, SubtitleDefault::Stream(2));
+        let _ = project.add_playlist_entry_with(
+            playlist,
+            PlaylistItem::Timeline(a),
+            None,
+            streams(2, SubtitleDefault::Stream(3)),
+        )?;
+        let _ = project.add_playlist_entry_with(
+            playlist,
+            PlaylistItem::Timeline(b),
+            None,
+            streams(1, SubtitleDefault::Off),
+        )?;
+        for (id, remote) in [(a, to_menu.clone()), (b, Link::NotSet)] {
+            let found = project.timeline_mut(id).ok_or("timeline")?;
+            found.end_action = Link::Stop;
+            found.menu_remote = remote;
+        }
+        project.timeline_mut(a).ok_or("a")?.menu_remote_streams =
+            streams(4, SubtitleDefault::Stream(4));
+        let settings = &mut project.settings;
+        settings.first_play = to_a;
+        settings.first_play_override = Some(to_b);
+        settings.first_play_override_streams = streams(2, SubtitleDefault::Stream(3));
+        settings.title_remote = to_menu;
+        settings.title_remote_streams = streams(3, SubtitleDefault::Off);
+        Ok(project)
+    }
 }

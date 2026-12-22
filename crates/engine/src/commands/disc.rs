@@ -106,7 +106,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Disc Kind",
         menu: &["Disc"],
         shortcut: None,
-        params: r#"{"kind": "dvd"|"bluRay"}"#,
+        params: r#"{"kind": "dvd"|"bluRay" (a DVD made a Blu-ray takes Encore's Blu-ray video, 1080i59.94 or 1080i50 in H.264, when its own is SD with the automatic codec; one it had stays)}"#,
         enabled: always_enabled,
         run: run_set_kind,
         journal: true,
@@ -413,6 +413,11 @@ fn run_set_kind(session: &mut Session, params: &Value) -> CommandResult {
             DiscKind::Dvd => Capacity::Dvd5,
             DiscKind::BluRay => Capacity::Bd25,
         };
+        // M6.1247: a DVD made a Blu-ray takes Encore's Blu-ray format (1080i 59.94 or 50 in H.264) when it has none of
+        // its own; one it had before stays. Undo brings the DVD's back with the rest.
+        if kind == DiscKind::BluRay {
+            let _ = session.project.settings.take_blu_ray_defaults();
+        }
     } else {
         session.project.settings.kind = kind;
     }
@@ -917,6 +922,69 @@ mod tests {
         }
         session.execute("edit.undo", &json!({}))?;
         assert_eq!(session.project.settings.bd_codec, BdCodec::Auto);
+        Ok(())
+    }
+
+    /// M6.1247: a DVD made a Blu-ray takes Encore's Blu-ray format of its TV standard (1080i 59.94 or 50, H.264) and
+    /// HD menus, and one Edit ▸ Undo gives the DVD back as it was; a Blu-ray made a DVD and a Blu-ray again keeps its
+    /// own format and codec; `file.new` still starts a Blu-ray in SD.
+    #[test]
+    fn a_dvd_made_a_blu_ray_takes_encores_format() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{BdCodec, BdVideo, DiscKind};
+        for (standard, video) in [("ntsc", BdVideo::Hd1080i59), ("pal", BdVideo::Hd1080i50)] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"kind": "dvd", "standard": standard}))?;
+            session.execute("menu.create", &json!({"name": "Main"}))?;
+            let dvd = serde_json::to_value(&session.project)?;
+            session.execute("disc.setKind", &json!({"kind": "bluRay"}))?;
+            let settings = &session.project.settings;
+            assert_eq!(settings.kind, DiscKind::BluRay);
+            assert_eq!(
+                (settings.bd_video, settings.bd_codec),
+                (video, BdCodec::H264)
+            );
+            assert!(
+                disccraft_project::hd_frame(settings),
+                "the menus are on the HD frame"
+            );
+            session.execute("edit.undo", &json!({}))?;
+            assert_eq!(serde_json::to_value(&session.project)?, dvd);
+            assert!(!disccraft_project::hd_frame(&session.project.settings));
+
+            // A Blu-ray's own format and codec come back with it.
+            session.execute("disc.setKind", &json!({"kind": "bluRay"}))?;
+            session.execute("disc.setBlurayVideo", &json!({"video": "720p50"}))?;
+            session.execute("disc.setBlurayCodec", &json!({"codec": "mpeg2"}))?;
+            session.execute("disc.setKind", &json!({"kind": "dvd"}))?;
+            session.execute("disc.setKind", &json!({"kind": "bluRay"}))?;
+            let settings = &session.project.settings;
+            assert_eq!(
+                (settings.bd_video, settings.bd_codec),
+                (BdVideo::Hd720p50, BdCodec::Mpeg2)
+            );
+            // So does an SD one whose codec was chosen.
+            session.execute("disc.setBlurayVideo", &json!({"video": "sd"}))?;
+            session.execute("disc.setBlurayCodec", &json!({"codec": "h264"}))?;
+            session.execute("disc.setKind", &json!({"kind": "dvd"}))?;
+            session.execute("disc.setKind", &json!({"kind": "bluRay"}))?;
+            let settings = &session.project.settings;
+            assert_eq!(
+                (settings.bd_video, settings.bd_codec),
+                (BdVideo::Sd, BdCodec::H264)
+            );
+            // Setting the kind it has changes nothing.
+            session.execute("disc.setBlurayCodec", &json!({"codec": "auto"}))?;
+            session.execute("disc.setKind", &json!({"kind": "bluRay"}))?;
+            assert_eq!(session.project.settings.bd_video, BdVideo::Sd);
+
+            // `file.new` of a Blu-ray is SD, as before (M6.357).
+            session.execute("file.new", &json!({"kind": "bluRay", "standard": standard}))?;
+            let settings = &session.project.settings;
+            assert_eq!(
+                (settings.bd_video, settings.bd_codec),
+                (BdVideo::Sd, BdCodec::Auto)
+            );
+        }
         Ok(())
     }
 

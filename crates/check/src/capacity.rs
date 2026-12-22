@@ -26,6 +26,11 @@ pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
 
     match disccraft_dvd::estimate(project) {
         Ok(estimate) => check_estimate(&estimate, problems),
+        // M6.1246: sound that leaves converted video too little stops the estimate as it stops the build; the build's stop
+        // names the timeline and what to do (this said only that the size could not be estimated, in the budget's words).
+        Err(err)
+            if disccraft_dvd::is_too_much_sound(&err)
+                && !disccraft_dvd::too_much_sound(project).is_empty() => {}
         Err(err) => problems.push(capacity_error(&err)),
     }
 }

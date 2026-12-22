@@ -18,6 +18,27 @@ use disccraft_build::OutputKind;
 use disccraft_project::{Align, Arrange, Axis};
 use egui::Ui;
 
+/// M6.1272: the Edit menu's rows that are grey while the Properties panel is the one in use (Encore CS6: all but Undo,
+/// Redo, History and Preferences), whose keys then do nothing.
+pub(crate) fn greyed_in_properties(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Cut
+            | Action::Copy
+            | Action::Paste
+            | Action::PasteAsSubpicture
+            | Action::Duplicate
+            | Action::UpdateMarkersFromSource
+            | Action::RippleDelete
+            | Action::Rename
+            | Action::Clear
+            | Action::EditOriginal
+            | Action::EditMenuInPhotoCraft
+            | Action::SelectAll
+            | Action::DeselectAll
+    )
+}
+
 /// The room around each menu's name in the bar.
 const MENU_NAME_PADDING: egui::Vec2 = egui::vec2(9.0, 3.0);
 
@@ -45,8 +66,6 @@ impl DiscCraftApp {
         let pasted = pasted_text(&ctx);
         // While a menu is open or the keyboard is on the bar (Alt, F10), the keys drive the bar.
         let bar_has_keys = craft_menu::bar::is_open(&ctx) || craft_menu::bar::is_focused(&ctx);
-        // M6.1002: before Ctrl+N (New Project), which Shift+Ctrl+N would be too.
-        let new_folder = !bar_has_keys && crate::panel_keys::new_folder_key(&ctx);
         let mut pressed = if bar_has_keys {
             Vec::new()
         } else {
@@ -78,10 +97,6 @@ impl DiscCraftApp {
         if !modal && !bar_has_keys {
             self.workspace_keys(&ctx);
             self.panel_step_keys(&ctx);
-            if new_folder {
-                self.show_panel(Panel::Project);
-                self.create_folder(self.new_folder_place());
-            }
         }
 
         // The rows chosen in the menus the last frame showed come back from the UI runtime as fired commands (M9.54);
@@ -225,6 +240,9 @@ impl DiscCraftApp {
             m.action(Action::NewPlaylist, true);
             let timeline = matches!(self.selection, Selection::Timeline(_));
             m.action(Action::NewChapterPlaylist, timeline);
+            // M6.1269: as in Encore, last, and only while the Project panel is the one in use.
+            m.separator();
+            m.action(Action::NewFolder, self.active_panel == Some(Panel::Project));
         });
         m.action(Action::OpenProject, true);
         m.separator();
@@ -390,7 +408,7 @@ impl DiscCraftApp {
     }
 
     /// Encore と同じく、取り消し / クリップボード / 名前の変更 / 消去と選択 / 環境設定 の順。
-    fn edit_menu(&self, m: &mut dyn MenuSink) {
+    pub(crate) fn edit_menu(&self, m: &mut dyn MenuSink) {
         // 取り消す / やり直す操作の名前を出す（「元に戻す: ボタンを追加」「やり直せません」）。
         let undo = undo_text(self.session.undo_label(), self.session.undo_detail(), true);
         m.action_as(&undo, Action::Undo, self.session.can_undo());
@@ -399,30 +417,53 @@ impl DiscCraftApp {
         self.history_menu(m);
         m.separator();
         self.clipboard_items(m);
+        // M6.1272: as in Encore, the rows for what is chosen are grey while the Properties panel is the one in use.
+        let open = !self.in_properties();
         // Encore: ソースからマーカーを更新（すべてのマーカーを置換）。
         m.action(
             Action::UpdateMarkersFromSource,
-            self.viewer_timeline().is_some(),
+            open && self.viewer_timeline().is_some(),
         );
-        // Encore: リップル削除（タイムラインビューアの再生ヘッドの下のクリップを消して詰める）。
+        // Encore: リップル削除（タイムラインビューアの再生ヘッドの下のクリップを消して詰める）。M6.1230: 選んだ字幕クリップも。
         m.action(
             Action::RippleDelete,
-            self.viewer_timeline()
+            open && (self
+                .viewer_timeline()
                 .and_then(|id| self.session.project.timeline(id))
-                .is_some_and(|timeline| !timeline.more_video.is_empty()),
+                .is_some_and(|timeline| !timeline.more_video.is_empty())
+                || self.chosen_subtitle_clip().is_some()),
         );
         m.separator();
-        m.action(Action::Rename, self.selection != Selection::None);
+        m.action(Action::Rename, open && self.selection != Selection::None);
         m.separator();
-        m.action(Action::Clear, self.can_clear());
+        m.action(Action::Clear, open && self.can_clear());
         m.action(
             Action::EditOriginal,
-            matches!(self.selection, Selection::Asset(_)),
+            open && matches!(self.selection, Selection::Asset(_)),
         );
-        m.action(Action::EditMenuInPhotoCraft, self.viewer_menu().is_some());
+        m.action(
+            Action::EditMenuInPhotoCraft,
+            open && self.viewer_menu().is_some(),
+        );
         let menu = self.edit_menu_target().is_some();
-        m.action(Action::SelectAll, menu);
-        m.action(Action::DeselectAll, !self.selected_buttons.is_empty());
+        // M6.1269: in the Project panel, its rows (Encore's "Select all" and "Deselect all" of the panel's keys).
+        let rows = self.active_panel == Some(Panel::Project);
+        // M6.1276: in the Slideshow Viewer, its slides (as in Encore).
+        let slides = self.active_panel == Some(Panel::SlideshowViewer);
+        let any_slide = self
+            .viewer_slideshow()
+            .and_then(|show| self.session.project.slideshow(show))
+            .is_some_and(|show| !show.slides.is_empty());
+        m.action(
+            Action::SelectAll,
+            open && if slides { any_slide } else { menu || rows },
+        );
+        let deselect = if slides {
+            self.slide_focus.is_some()
+        } else {
+            !self.selected_buttons.is_empty() || (rows && self.selection != Selection::None)
+        };
+        m.action(Action::DeselectAll, open && deselect);
         m.separator();
         m.action(Action::Preferences, true);
         // The interface language: in the app menu on macOS (as the other Crafting Apps have it); on Windows and Linux
@@ -456,14 +497,30 @@ impl DiscCraftApp {
         let graphic = self
             .edit_menu_target()
             .is_some_and(|menu| self.selected_menu_graphic(menu).is_some());
-        m.action(Action::Cut, selected || graphic);
-        m.action(Action::Copy, selected || item || graphic);
-        m.action(Action::Paste, paste_buttons || paste_item);
+        // M6.1230: the subtitle clip chosen in the Timeline Viewer, and one copied for Paste there; M6.1268: Duplicate
+        // there copies the subtitle track the Monitor shows (Encore's Duplicate Track).
+        let cue = self.chosen_subtitle_clip().is_some();
+        let paste_cue = self.subtitle_paste_track().is_some();
+        let track_copy = self.subtitle_track_to_duplicate().is_some();
+        // M6.1272: grey while the Properties panel is the one in use (Encore).
+        let open = !self.in_properties();
+        m.action(Action::Cut, open && (selected || graphic || cue));
+        m.action(Action::Copy, open && (selected || item || graphic || cue));
+        m.action(
+            Action::Paste,
+            open && (paste_buttons || paste_item || paste_cue),
+        );
         m.action(
             Action::PasteAsSubpicture,
-            menu && self.graphic_clipboard.is_some() && self.selected_buttons.len() == 1,
+            open && menu && self.graphic_clipboard.is_some() && self.selected_buttons.len() == 1,
         );
-        m.action(Action::Duplicate, selected || item);
+        m.action(Action::Duplicate, open && (selected || item || track_copy));
+    }
+
+    /// M6.1272: whether the Properties panel is the one in use, where Encore's Edit menu has only Undo, Redo, History
+    /// and Preferences: the rows for what is chosen are grey, and their keys do nothing ([`greyed_in_properties`]).
+    pub(crate) fn in_properties(&self) -> bool {
+        self.active_panel == Some(Panel::Properties)
     }
 
     /// The menu bar's Object menu.
@@ -854,6 +911,10 @@ impl DiscCraftApp {
     /// 1 つのコマンドを実行する（メニューのクリックとショートカットで共通）。
     /// M6.697: as one Edit ▸ Undo, however many commands the action runs.
     pub(crate) fn run_action(&mut self, ui: &Ui, action: Action) {
+        // M6.1272: what the Edit menu greys while the Properties panel is in use, its keys too (Encore).
+        if self.in_properties() && greyed_in_properties(action) {
+            return;
+        }
         self.session.begin_undo_group();
         self.run_action_once(ui, action);
         self.session.end_undo_group();
@@ -897,6 +958,68 @@ impl DiscCraftApp {
         }
     }
 
+    /// Edit ▸ Cut, Copy, Paste and Duplicate: of a graphic layer, menu buttons, the subtitle clip chosen in the
+    /// Timeline Viewer (M6.1230; Duplicate there copies the subtitle track, M6.1268) or the item chosen in the Project
+    /// panel.
+    fn run_clipboard_action(&mut self, ui: &Ui, action: Action) {
+        match action {
+            Action::Cut => {
+                if self.copy_selected_graphic() {
+                    let _ = self.remove_selected_graphic();
+                } else if let Some(chosen) = self.chosen_subtitle_clip() {
+                    self.cut_subtitle_clip(ui.ctx(), chosen);
+                } else {
+                    self.cut_buttons(ui.ctx());
+                }
+            }
+            Action::Copy => {
+                // A graphic layer chosen in the menu (for Paste as Subpicture); else menu buttons when some
+                // are chosen; else the item chosen in the Project panel. What was copied last is what Paste makes.
+                let graphic = self.copy_selected_graphic();
+                if graphic {
+                    // Kept for Paste as Subpicture.
+                } else if self.copy_buttons(ui.ctx()) {
+                    self.project_clipboard = Selection::None;
+                } else if let Some(chosen) = self.chosen_subtitle_clip() {
+                    // M6.1230: the subtitle clip chosen in the Timeline Viewer.
+                    let _ = self.copy_subtitle_clip(ui.ctx(), chosen);
+                } else if self.copyable_item(self.selection).is_some() {
+                    self.copy_item(ui.ctx(), self.selection);
+                }
+            }
+            Action::Paste => {
+                // Buttons copied here or in another DiscCraft (the system clipboard's text) go into the menu.
+                let from_system = self
+                    .pasted_text
+                    .as_deref()
+                    .is_some_and(|text| crate::button_edit::parse_clipboard(text).is_some());
+                let item = self.copyable_item(self.project_clipboard).is_some();
+                let buttons = self.edit_menu_target().is_some()
+                    && (!self.button_clipboard.buttons.is_empty() || (from_system && !item));
+                if buttons {
+                    self.paste_buttons();
+                } else if self.subtitle_paste_track().is_some() {
+                    // M6.1230: a copied subtitle clip, at the playhead of the timeline in the viewer.
+                    self.paste_subtitle_clip(ui.ctx());
+                } else {
+                    self.duplicate_item(self.project_clipboard);
+                }
+            }
+            Action::Duplicate => {
+                let buttons =
+                    self.edit_menu_target().is_some() && !self.selected_buttons.is_empty();
+                if buttons {
+                    self.duplicate_buttons();
+                } else if let Some(track) = self.subtitle_track_to_duplicate() {
+                    self.duplicate_subtitle_track(track);
+                } else {
+                    self.duplicate_item(self.selection);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// [`Self::run_action`]'s action.
     fn run_action_once(&mut self, ui: &Ui, action: Action) {
         match action {
@@ -920,6 +1043,7 @@ impl DiscCraftApp {
             | Action::NewSlideshow
             | Action::NewPlaylist
             | Action::NewChapterPlaylist
+            | Action::NewFolder
             | Action::AddButton => self.run_create_action(action),
             Action::CreateChapterIndex => self.create_chapter_index(false),
             Action::CreateDiscLabel => self.open_disc_label(),
@@ -979,51 +1103,23 @@ impl DiscCraftApp {
             Action::Rename => self.start_rename(),
             Action::Preferences => self.prefs.open = true,
             Action::Clear => self.clear_selection(),
-            Action::Cut => {
-                if self.copy_selected_graphic() {
-                    let _ = self.remove_selected_graphic();
-                } else {
-                    self.cut_buttons(ui.ctx());
-                }
-            }
             Action::PasteAsSubpicture => self.paste_as_subpicture(),
-            Action::Copy => {
-                // A graphic layer chosen in the menu (for Paste as Subpicture); else menu buttons when some
-                // are chosen; else the item chosen in the Project panel. What was copied last is what Paste makes.
-                let graphic = self.copy_selected_graphic();
-                if graphic {
-                    // Kept for Paste as Subpicture.
-                } else if self.copy_buttons(ui.ctx()) {
-                    self.project_clipboard = Selection::None;
-                } else if self.copyable_item(self.selection).is_some() {
-                    self.copy_item(ui.ctx(), self.selection);
-                }
+            Action::Cut | Action::Copy | Action::Paste | Action::Duplicate => {
+                self.run_clipboard_action(ui, action);
             }
-            Action::Paste => {
-                // Buttons copied here or in another DiscCraft (the system clipboard's text) go into the menu.
-                let from_system = self
-                    .pasted_text
-                    .as_deref()
-                    .is_some_and(|text| crate::button_edit::parse_clipboard(text).is_some());
-                let item = self.copyable_item(self.project_clipboard).is_some();
-                let buttons = self.edit_menu_target().is_some()
-                    && (!self.button_clipboard.buttons.is_empty() || (from_system && !item));
-                if buttons {
-                    self.paste_buttons();
-                } else {
-                    self.duplicate_item(self.project_clipboard);
-                }
+            Action::SelectAll if self.active_panel == Some(Panel::Project) => {
+                self.choose_all_rows();
             }
-            Action::Duplicate => {
-                let buttons =
-                    self.edit_menu_target().is_some() && !self.selected_buttons.is_empty();
-                if buttons {
-                    self.duplicate_buttons();
-                } else {
-                    self.duplicate_item(self.selection);
-                }
+            // M6.1276: the slides of the Slideshow Viewer.
+            Action::SelectAll | Action::DeselectAll
+                if self.active_panel == Some(Panel::SlideshowViewer) =>
+            {
+                let _ = self.choose_all_slides(action == Action::SelectAll);
             }
             Action::SelectAll => self.select_all_buttons(),
+            Action::DeselectAll if self.active_panel == Some(Panel::Project) => {
+                self.select(Selection::None);
+            }
             Action::DeselectAll => self.deselect_all_buttons(),
             Action::EditMenuInPhotoCraft => {
                 if let Some(menu) = self.viewer_menu() {
@@ -1230,6 +1326,11 @@ impl DiscCraftApp {
                 self.status = tl!("Select a timeline in the Project panel first").to_string();
             }
             (Action::AddButton, Selection::Menu(menu)) => self.add_button(menu),
+            // M6.1002 / M6.1269: its name is typed in its row; as in Encore, only from the Project panel (File ▸ New ▸
+            // Folder is grey elsewhere).
+            (Action::NewFolder, _) if self.active_panel == Some(Panel::Project) => {
+                self.create_folder(self.new_folder_place());
+            }
             _ => {}
         }
     }
@@ -1452,7 +1553,8 @@ impl DiscCraftApp {
         match self.active_panel {
             // M6.1197: a folder chosen there too.
             Some(Panel::Project) if item || matches!(self.selection, Selection::Folder(_)) => {
-                self.remove_object(self.selection);
+                // M6.1269: and the rows chosen with it.
+                self.remove_chosen(self.selection);
                 return;
             }
             Some(Panel::Menus) if matches!(self.selection, Selection::Menu(_)) => {
@@ -1468,11 +1570,9 @@ impl DiscCraftApp {
                 return;
             }
             // M6.1187: the slide chosen in the Slideshow Viewer (Delete took it from the viewer before the viewer saw
-            // the key).
+            // the key). M6.1276: all the slides chosen there, in one step (Encore's Remove Slides).
             Some(Panel::SlideshowViewer) if self.slide_focus.is_some() => {
-                if let Some((slideshow, index)) = self.slide_focus.take() {
-                    self.remove_slide(slideshow, index);
-                }
+                self.remove_chosen_slides();
                 return;
             }
             _ => {}

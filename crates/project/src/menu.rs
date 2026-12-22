@@ -2,7 +2,7 @@
 
 use crate::ids::{AssetId, MenuId};
 use crate::io::ProjectError;
-use crate::link::Link;
+use crate::link::{Link, LinkStreams};
 use crate::model::{DiscSettings, Project, VideoStandard};
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,26 @@ pub enum MenuBackground {
     Image {
         /// Image asset id.
         asset: AssetId,
+        /// A layered document (PSD) drawn without its bottom layer, black in its place (M6.1278): a menu made from a
+        /// PSD whose motion video was set back to none, as Encore leaves it (docs/encore-behavior.md 9.18: the video
+        /// took the bottom layer's place, and none leaves the place black). A video given again takes the place again
+        /// ([`MenuBackground::document`]).
+        #[serde(
+            rename = "withoutBottomLayer",
+            default,
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        without_bottom_layer: bool,
+        /// M6.1293: a still picture in the place of the layered document's bottom layer (with `without_bottom_layer`),
+        /// as Encore's Library ▸ Set Background replaces a PSD menu's background layer (docs/encore-behavior.md 9.62):
+        /// at its own size and shape, one of its lines one of the document's, in the middle of the document and cut to
+        /// it, white where it does not reach; the document's other layers over it. `None`: black (M6.1278).
+        #[serde(
+            rename = "bottomPicture",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        bottom: Option<AssetId>,
     },
     /// Motion background: the first `seconds` of a video asset, looped (motion menu).
     Video {
@@ -79,18 +99,51 @@ pub enum MenuBackground {
 }
 
 impl MenuBackground {
+    /// The whole picture `asset` as a still background.
+    pub fn image(asset: AssetId) -> MenuBackground {
+        MenuBackground::Image {
+            asset,
+            without_bottom_layer: false,
+            bottom: None,
+        }
+    }
+
+    /// M6.1293: the layered document `document` with the still picture `picture` in the place of its bottom layer, as
+    /// Encore's Set Background leaves a PSD menu ([`MenuBackground::Image`]'s `bottom`).
+    pub fn document_over_picture(document: AssetId, picture: AssetId) -> MenuBackground {
+        MenuBackground::Image {
+            asset: document,
+            without_bottom_layer: true,
+            bottom: Some(picture),
+        }
+    }
+
+    /// M6.1293: the still picture in the place of the layered document's bottom layer, if one is there.
+    pub fn bottom_picture(&self) -> Option<AssetId> {
+        match self {
+            MenuBackground::Image {
+                without_bottom_layer: true,
+                bottom,
+                ..
+            } => *bottom,
+            _ => None,
+        }
+    }
+
     /// The layered document (PSD or PhotoCraft file) the menu is made from: its still background, or the layers over
-    /// its motion video (M6.402). Whether the asset is such a document is the caller's to check.
+    /// its motion video (M6.402) or over black (M6.1278). Whether the asset is such a document is the caller's to
+    /// check.
     pub fn document(&self) -> Option<AssetId> {
         match self {
-            MenuBackground::Image { asset } => Some(*asset),
+            MenuBackground::Image { asset, .. } => Some(*asset),
             MenuBackground::Video { layers, .. } => *layers,
             MenuBackground::Color { .. } => None,
         }
     }
 
     /// The background with `document` as the menu's layered document: over the motion video when there is one, else
-    /// the still background (M6.402: taking in an edited PSD keeps a motion menu's video).
+    /// the still background (M6.402: taking in an edited PSD keeps a motion menu's video; M6.1278: and the black in
+    /// the bottom layer's place of one whose video was taken away; M6.1293: and the picture set there).
     pub fn with_document(&self, document: AssetId) -> MenuBackground {
         match self {
             MenuBackground::Video { asset, seconds, .. } => MenuBackground::Video {
@@ -98,9 +151,29 @@ impl MenuBackground {
                 seconds: *seconds,
                 layers: Some(document),
             },
-            MenuBackground::Image { .. } | MenuBackground::Color { .. } => {
-                MenuBackground::Image { asset: document }
-            }
+            MenuBackground::Image {
+                without_bottom_layer,
+                bottom,
+                ..
+            } => MenuBackground::Image {
+                asset: document,
+                without_bottom_layer: *without_bottom_layer,
+                bottom: *bottom,
+            },
+            MenuBackground::Color { .. } => MenuBackground::image(document),
+        }
+    }
+
+    /// Whether the menu's layered document is drawn without its bottom layer: over its motion video (M6.402), or
+    /// over black once the video was taken away (M6.1278).
+    pub fn without_bottom_layer(&self) -> bool {
+        match self {
+            MenuBackground::Video { layers, .. } => layers.is_some(),
+            MenuBackground::Image {
+                without_bottom_layer,
+                ..
+            } => *without_bottom_layer,
+            MenuBackground::Color { .. } => false,
         }
     }
 }
@@ -136,6 +209,9 @@ pub struct Button {
     /// button Override). Used when the link plays a title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_link: Option<Link>,
+    /// The audio and subtitle the override selects before it jumps (Encore's Specify Link, M6.1262).
+    #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
+    pub override_streams: LinkStreams,
     /// Which highlight group of the menu's colour set draws this button (1 to 3; Encore's button "Highlight").
     #[serde(
         default = "default_highlight_group",
@@ -280,10 +356,16 @@ pub struct Menu {
     /// menu on screen (a motion menu loops).
     #[serde(default)]
     pub end_action: Link,
+    /// The audio and subtitle the end action selects before it jumps (Encore's Specify Link, M6.1256).
+    #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
+    pub end_action_streams: LinkStreams,
     /// Where to go when the title the end action plays has finished, instead of that title's end action
     /// (Encore's menu Override). Used when the end action plays a title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_link: Option<Link>,
+    /// The audio and subtitle the override selects before it jumps (M6.1256).
+    #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
+    pub override_streams: LinkStreams,
     /// How long a still menu stays before its end action, in seconds (1 to [`MAX_MENU_SECONDS`]). `None` holds
     /// it until a button is pressed. With audio, how long one play is (M6.899).
     #[serde(default)]
@@ -314,9 +396,16 @@ pub struct Menu {
     /// Graphic layers (images and shapes), bottom to top: over the background, under the texts and buttons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphics: Vec<crate::graphic::MenuGraphic>,
-    /// The colour set (three highlight groups); `None` uses the highlight colour for all groups.
+    /// The colour set (three highlight groups); `None` uses the highlight colour for all groups. Without
+    /// [`Menu::own_color_set`] it is the project's Menu Default (M6.1275, [`MenuColorSetKind`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_set: Option<ColorSet>,
+    /// The menu's `color_set` is its own (Encore's custom set: one taken from the project's named sets or a file, or
+    /// given to an automatic menu one colour at a time), not the project's Menu Default (M6.1275). Off, a menu with a
+    /// `color_set` is on Menu Default: it has a copy of `Project::menu_default_color_set`, which every change of either
+    /// keeps the same (`Project::follow_menu_default`), as a project file before M6.1275 had every menu's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub own_color_set: bool,
     /// Encore's "Automatically Route Buttons": the remote's arrows follow the layout. Off, each button's own
     /// `routes` apply.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
@@ -365,6 +454,112 @@ pub struct Menu {
     /// ([`NO_PSD_PAGE`] for a page added later) draws nothing over it. `None`: the PSD drawn whole, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psd_page: Option<u16>,
+    /// The button sets of its PSD whose buttons were deleted (M6.1254): Encore's Delete takes a PSD button's
+    /// picture away with it (its set leaves the menu and the PSD), while Convert to Object keeps the picture. A set
+    /// listed here that no button draws is not drawn, nor written into the menu's PSD.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_psd_sets: Vec<DeletedPsdSet>,
+    /// The button sets of its PSD whose buttons were converted to objects (M6.1259): Encore's Convert to Object
+    /// leaves a PSD button's set a plain group of the menu, its name without the `(+)` and its `(=n)` layers shown
+    /// as part of the picture (docs/encore-behavior.md 9.43), where the button had it (M6.1263, 9.48). A set listed
+    /// here that no button draws is drawn so, and written into the menu's PSD so; it is no button set any more, deleted
+    /// or not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub converted_psd_sets: Vec<ConvertedPsdSet>,
+    /// The layers of its PSD shown or hidden otherwise than the PSD has them (M6.1261): their eyes flipped in the
+    /// Layers panel, as Encore's eye shows or hides a layer of a menu's PSD on that menu only (a copy of the menu keeps
+    /// its own). The menu is drawn, built and written into its PSD so; a PSD edited outside and taken in again brings
+    /// its own eyes. Every page of a menu has the same, as they show one PSD.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub psd_layer_eyes: Vec<PsdLayerEye>,
+    /// Where the canvas of its layered document (its PSD) lies in its frame (M6.1285, [`crate::fit_document`]):
+    /// Encore keeps a PSD's pixel aspect ratio and fits it into a DVD menu's frame as it fits pictures (a 640 x 480
+    /// PSD of square pixels 704 wide from x 8), its button sets, their highlights and video frames with it
+    /// ([`crate::CanvasPlace`]). Made when a PSD is imported, replaces the menu's design or becomes its background,
+    /// or is taken in again at another size; every page of a menu has the same. `None`: a menu made from a PSD before,
+    /// whose PSD stays stretched over the whole frame (M6.401), and a menu without a document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psd_fit: Option<crate::PsdFit>,
+}
+
+/// The eye of a layer of a menu's PSD set otherwise than the PSD has it ([`Menu::psd_layer_eyes`]): the layer by its
+/// PSD layer id (`lyid`, which Photoshop, PhotoCraft and Encore give every layer), and whether it is hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PsdLayerEye {
+    /// The layer's PSD layer id.
+    pub layer: u32,
+    /// Whether the layer is hidden (else shown).
+    pub hidden: bool,
+}
+
+/// A PSD button set whose button was deleted ([`Menu::deleted_psd_sets`]) or converted to an object
+/// ([`Menu::converted_psd_sets`], M6.1259): by its PSD layer id, or, for a button from before the ids were kept
+/// (M10.49), by its name (the set's name after `(+)`, as the button had it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedPsdSet {
+    /// The set's PSD layer id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<u32>,
+    /// The set's name, for a set known by name only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+impl DeletedPsdSet {
+    /// The set `button` draws ([`Button::psd_layer`], else its name): `None` for a button that draws no set by
+    /// either.
+    pub fn of(button: &Button) -> Option<Self> {
+        match button.psd_layer {
+            Some(layer) => Some(Self {
+                layer: Some(layer),
+                name: String::new(),
+            }),
+            None if !button.name.trim().is_empty() => Some(Self {
+                layer: None,
+                name: button.name.clone(),
+            }),
+            None => None,
+        }
+    }
+
+    /// Whether it is the set with this PSD layer id and name.
+    pub fn is(&self, layer: Option<u32>, name: &str) -> bool {
+        match self.layer {
+            Some(id) => layer == Some(id),
+            None => !self.name.is_empty() && self.name == name,
+        }
+    }
+}
+
+/// A PSD button set whose button was converted to an object ([`Menu::converted_psd_sets`], M6.1259), and where the
+/// button had it then (M6.1263): Encore moves, scales, mirrors and turns a button set's layers with its button, and
+/// its Convert to Object leaves the group where they are (docs/encore-behavior.md 9.48).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertedPsdSet {
+    /// The set.
+    #[serde(flatten)]
+    pub set: DeletedPsdSet,
+    /// The box the button drew the set over when it was converted (its [`Button::content_box`], in the menu's frame).
+    /// `None` (converted before M6.1263): where the PSD has the set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<Rect>,
+    /// How the button was mirrored and turned then: the set is drawn so over [`ConvertedPsdSet::rect`].
+    #[serde(default, skip_serializing_if = "Orientation::is_identity")]
+    pub orientation: Orientation,
+}
+
+impl ConvertedPsdSet {
+    /// The set `button` draws, where it draws it ([`DeletedPsdSet::of`]).
+    pub fn of(button: &Button) -> Option<Self> {
+        Some(Self {
+            set: DeletedPsdSet::of(button)?,
+            rect: Some(button.content_box()),
+            orientation: button.orientation,
+        })
+    }
 }
 
 /// The most times a motion menu can be set to play (Encore's list goes to 1024; any number can be typed).
@@ -1386,6 +1581,81 @@ pub fn opacity_to_alpha(opacity: u8) -> u8 {
 }
 
 impl Menu {
+    /// The eye set on the layer of its PSD with this layer id ([`Menu::psd_layer_eyes`], M6.1261): whether it is
+    /// hidden, or `None` where the PSD's own eye holds.
+    pub fn psd_layer_hidden(&self, layer: u32) -> Option<bool> {
+        self.psd_layer_eyes
+            .iter()
+            .find(|eye| eye.layer == layer)
+            .map(|eye| eye.hidden)
+    }
+
+    /// Shows or hides (`hidden`) the layer of its PSD with this layer id on this menu (M6.1261). `own`: the PSD's own
+    /// eye of the layer, when known; an eye set as the PSD has it is set no longer.
+    pub fn set_psd_layer_hidden(&mut self, layer: u32, hidden: bool, own: Option<bool>) {
+        self.psd_layer_eyes.retain(|eye| eye.layer != layer);
+        if own != Some(hidden) {
+            self.psd_layer_eyes.push(PsdLayerEye { layer, hidden });
+        }
+    }
+
+    /// Whether the PSD button set with this layer id and name was deleted with its button ([`Menu::deleted_psd_sets`]),
+    /// and not converted to an object (M6.1259: a copy of its button was, and that object stays).
+    pub fn psd_set_deleted(&self, layer: Option<u32>, name: &str) -> bool {
+        self.deleted_psd_sets.iter().any(|set| set.is(layer, name))
+            && !self.psd_set_converted(layer, name)
+    }
+
+    /// Whether the PSD button set with this layer id and name is an object of the menu now, its button converted
+    /// ([`Menu::converted_psd_sets`], M6.1259).
+    pub fn psd_set_converted(&self, layer: Option<u32>, name: &str) -> bool {
+        self.converted_psd_set(layer, name).is_some()
+    }
+
+    /// The PSD button set with this layer id and name as an object of the menu, where its button had it
+    /// ([`Menu::converted_psd_sets`], M6.1263).
+    pub fn converted_psd_set(&self, layer: Option<u32>, name: &str) -> Option<&ConvertedPsdSet> {
+        self.converted_psd_sets
+            .iter()
+            .find(|converted| converted.set.is(layer, name))
+    }
+
+    /// Notes that `button`'s PSD button set goes with it (M6.1254, Delete): for a menu made from a layered
+    /// document only, and not for a set that is an object already (M6.1259: a copy of the button was converted).
+    pub fn delete_psd_set(&mut self, button: &Button) {
+        if self.background.document().is_none() {
+            return;
+        }
+        if let Some(set) = DeletedPsdSet::of(button)
+            && !self.deleted_psd_sets.contains(&set)
+            && !self
+                .converted_psd_sets
+                .iter()
+                .any(|converted| converted.set == set)
+        {
+            self.deleted_psd_sets.push(set);
+        }
+    }
+
+    /// Notes that `button`'s PSD button set stays on the menu as an object (Convert to Object): no longer one that
+    /// went with a deleted copy of the button (M6.1254), and, for a menu made from a layered document, a plain group
+    /// whose `(=n)` layers show (M6.1259, [`Menu::converted_psd_sets`]), where the button had it (M6.1263: moved,
+    /// resized, mirrored or turned, as Encore's object stays; a set converted already keeps its place).
+    pub fn convert_psd_set(&mut self, button: &Button) {
+        let Some(kept) = ConvertedPsdSet::of(button) else {
+            return;
+        };
+        self.deleted_psd_sets.retain(|set| *set != kept.set);
+        if self.background.document().is_some()
+            && !self
+                .converted_psd_sets
+                .iter()
+                .any(|converted| converted.set == kept.set)
+        {
+            self.converted_psd_sets.push(kept);
+        }
+    }
+
     /// Removes text `index` (none when there is no such text). The first frame of a threaded text (M6.766) holds
     /// its whole text: the frame after it takes it over, so the text flows from there.
     pub fn remove_text(&mut self, index: usize) -> Option<MenuText> {
@@ -1489,6 +1759,15 @@ impl Menu {
         }
     }
 
+    /// Which colour set the menu uses (Encore's Color Set: Automatic, Menu Default, or a set of its own).
+    pub fn color_set_kind(&self) -> MenuColorSetKind {
+        match (self.color_set, self.own_color_set) {
+            (None, _) => MenuColorSetKind::Automatic,
+            (Some(_), false) => MenuColorSetKind::MenuDefault,
+            (Some(_), true) => MenuColorSetKind::Custom,
+        }
+    }
+
     /// The menu's colour set: its own, or the automatic one: the highlight colour (selected) and white (activated)
     /// for all three groups, except that a PSD menu's groups 1 and 2 are in the colours of its buttons' subpicture
     /// layers, selected and activated, fully opaque (Encore's 自動). A colour without a layer is Encore's: a tint of
@@ -1539,7 +1818,8 @@ impl Menu {
     }
 
     /// The name of what `link` leads to (Encore's "Set Name from Link"): a timeline, a chapter of one, a menu, a
-    /// slideshow or a playlist. `None` for links without a named target.
+    /// slideshow, a playlist, a chapter playlist or the chapter of one of its entries (M6.1266, as a chapter of a
+    /// timeline). `None` for links without a named target.
     pub fn link_target_name(project: &Project, link: &Link) -> Option<String> {
         match link {
             Link::Timeline { id, chapter } => {
@@ -1555,10 +1835,16 @@ impl Menu {
             Link::Menu { id, .. } => project.menus.get(id).map(|menu| menu.name.clone()),
             Link::Slideshow { id } => project.slideshows.get(id).map(|show| show.name.clone()),
             Link::Playlist { id } => project.playlists.get(id).map(|list| list.name.clone()),
-            Link::ChapterPlaylist { id } => project
-                .chapter_playlists
-                .get(id)
-                .map(|list| list.name.clone()),
+            Link::ChapterPlaylist { id, entry } => {
+                let list = project.chapter_playlists.get(id)?;
+                let Some(entry) = entry else {
+                    return Some(list.name.clone());
+                };
+                let chapter = *list.chapters.get(usize::try_from(*entry).ok()?)?;
+                let index = usize::try_from(chapter).ok()?;
+                let point = project.timelines.get(&list.timeline)?.chapters.get(index)?;
+                Some(project.words.chapter_name(&point.name, index))
+            }
             Link::NotSet | Link::Stop | Link::LastMenu | Link::Resume => None,
         }
     }
@@ -1569,6 +1855,19 @@ impl Menu {
         let index = usize::from(group.clamp(1, 3).saturating_sub(1));
         set.groups.get(index).copied().unwrap_or(set.groups[0])
     }
+}
+
+/// Which colour set a menu uses ([`Menu::color_set_kind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MenuColorSetKind {
+    /// Made of the highlight colour and the PSD's layer colours ([`Menu::color_set_or_default`]).
+    Automatic,
+    /// The project's one Menu Default set, which every menu on it shares (M6.1275, as Encore's).
+    MenuDefault,
+    /// A set of the menu's own ([`Menu::own_color_set`]): one taken from the project's named sets or a file, colours
+    /// given to an automatic menu one at a time, or the Menu Default a menu of a project from before M6.1275 kept for
+    /// itself when it differs from most menus'.
+    Custom,
 }
 
 /// What a button is for (Encore's button 種類). A chapter index marks its chapter buttons and its previous /
@@ -1780,7 +2079,9 @@ impl Default for Menu {
             buttons: Vec::new(),
             default_button: 0,
             end_action: Link::NotSet,
+            end_action_streams: Default::default(),
             override_link: None,
+            override_streams: Default::default(),
             duration_seconds: None,
             texts: Vec::new(),
             prohibited_ops: Vec::new(),
@@ -1791,6 +2092,7 @@ impl Default for Menu {
             guides: Vec::new(),
             graphics: Vec::new(),
             color_set: None,
+            own_color_set: false,
             auto_route: true,
             button_offset: 0,
             popup: false,
@@ -1803,6 +2105,10 @@ impl Default for Menu {
             second_subpicture_colors: [None; 3],
             page_of: None,
             psd_page: None,
+            deleted_psd_sets: Vec::new(),
+            converted_psd_sets: Vec::new(),
+            psd_layer_eyes: Vec::new(),
+            psd_fit: None,
         }
     }
 }
@@ -1817,6 +2123,26 @@ fn no_colors(colors: &[Option<[u8; 3]>; 3]) -> bool {
 
 fn default_highlight_color() -> [u8; 3] {
     [255, 208, 0]
+}
+
+/// M6.1279: the width of the picture in an SD frame's 720 pixels: ITU-R BT.601 takes the middle 704 of them as the 4:3
+/// or 16:9 picture (Adobe's pixels of 10:11 and 40:33), and Encore CS6 puts a picture there on a DVD, 8 pixels of black
+/// at each side. What a DVD's pictures are fitted into, and what shapes a menu's pixels.
+pub const ACTIVE_WIDTH: u16 = 704;
+
+/// M6.1282: [`ACTIVE_WIDTH`] on PAL: Encore CS6 puts a 4:3 slide or video on a PAL DVD 702 pixels wide from x 9 (its
+/// PAL pixel of 1.0940 is 768 / 702).
+pub const PAL_ACTIVE_WIDTH: u16 = 702;
+
+/// The width of the picture in a frame of `(width, height)` pixels: the middle [`ACTIVE_WIDTH`] of an SD frame's 720
+/// ([`PAL_ACTIVE_WIDTH`] of a PAL one, 576 lines), all of another (an HD frame's pixels are square).
+#[must_use]
+pub fn active_width((width, height): (u16, u16)) -> u16 {
+    match (width, height) {
+        (720, 576) => PAL_ACTIVE_WIDTH,
+        (720, _) => ACTIVE_WIDTH,
+        _ => width,
+    }
 }
 
 /// Returns the menu frame size for disc settings.
@@ -1948,6 +2274,7 @@ impl Project {
             link,
             auto_activate: false,
             override_link: None,
+            override_streams: Default::default(),
             highlight_group: 1,
             sync_name: defaults.sync_name,
             name_from_link: defaults.name_from_link,

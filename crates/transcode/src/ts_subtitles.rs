@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use craft_media::ReadSeekSource;
 use craft_media::mpegts::{File, Kind as Media, StreamId, Unit};
 use craft_media::source::ByteSource;
 
@@ -85,7 +84,7 @@ enum Named {
 
 /// A recording with subtitles that can be taken out.
 pub(crate) struct Recording {
-    source: Blocks<ReadSeekSource<std::fs::File>>,
+    source: Blocks<std::fs::File>,
     file: Arc<File>,
     /// How its transport packets are laid out, and the PID of those with its programme's clock.
     layout: (usize, usize),

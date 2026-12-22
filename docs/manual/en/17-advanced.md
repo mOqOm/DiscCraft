@@ -109,7 +109,7 @@ between two of its buttons (as in staggered rows), the page has no rows or colum
 the nearest button in each direction as described below.
 Buttons containing others within their bounds (such as bands behind item arrangements) do not join rows or columns but
 move to the contained buttons. For directions with no row or column, it moves to the nearest button in that direction
-(up/down within about 68° of straight, or less than 400 px horizontally); if none exists, it moves to a horizontal
+(up/down within about 68° of straight, or less than 400 px horizontally, and never more than 745 px to the side); if none exists, it moves to a horizontal
 button (prioritizing those at the same height, then closer gaps, then clockwise: right for up, left for down). Except
 when excluding "Next" and "Previous", the top and left of the leftmost button become "Previous", and the bottom and
 right of the rightmost button become "Next". If the arrow keys still do not lead from every button to every other one
@@ -187,7 +187,10 @@ with Selected and Activated colors and opacities. Buttons choose which group to 
 4. Define colors using **Menu ▸ Edit Menu Color Set…**. Check **Preview** and move the dialog aside so you can see part
    of the button; changes to color or opacity update the menu instantly. Enabling **Use Selected Colors as Activated
    Colors** makes the pressed appearance identical to the hovered appearance.
-5. Most discs use a single color scheme throughout. Changing **Menu Default** once updates all menus using it.
+5. Most discs use a single color scheme throughout. **Menu Default** is one set for the whole project: changing it in
+   any menu changes every menu set to it (one step of Undo). A set saved with a name in the dialog, or read with
+   **Import…**, gives the menu a copy of its own, and its **Color Set** reads **Custom**; changing the named set later
+   leaves that menu as it is.
 
 To carry colors to another project, use **Export…** in the color set's dialog, which writes a file (`.dcmenucolors`),
 and **Import…** there, or save the menu as a template (Ctrl+Alt+M). Subtitle color sets have files of their own
@@ -247,9 +250,9 @@ slide.
 | Method | How To | Best For |
 |---|---|---|
 | Drag and drop | Drop a timeline, slideshow, playlist, or chapter playlist from the Project panel onto the canvas to add a button there with name and link attached. Drop a chapter marker from the Timeline Viewer onto a button in the Menu Viewer to link the button to that chapter (out of the timeline the marker stays put and carries the link) | While creating menus, when items or chapters are nearby |
-| **Link** field | Select a button and choose the destination on its sheet. The button list shows timelines themselves and their chapters. The list is grouped under a heading for each kind and opens with the current destination in view. With many destinations a filter box appears at the top: type to narrow the list (the arrow keys move through it, Enter chooses, Esc closes). The ▶ on the right has Cut / Copy / Paste / Delete and a submenu for each menu and timeline (the current destination is shown selected), **Link Back to Here** (back to the field's own item: a button's own menu with that button, a timeline from its start), **Last menu**, **Resume** (a menu's buttons and end action only: from a menu brought up with the remote's Menu button during a title, back to where the title was; on a Blu-ray pop-up menu it closes the menu and playback goes on) and **Stop**. In the Menu Viewer the same list is **Link**, at the top of a button's right-click menu, for all the selected buttons | When setting destinations for multiple buttons sequentially |
+| **Link** field | Select a button and choose the destination on its sheet. The button list shows timelines themselves and their chapters, and chapter playlists themselves and their items. The list is grouped under a heading for each kind and opens with the current destination in view. With many destinations a filter box appears at the top: type to narrow the list (the arrow keys move through it, Enter chooses, Esc closes). The ▶ on the right has Cut / Copy / Paste / Delete and a submenu for each menu, timeline and chapter playlist (the whole list and its items; the current destination is shown selected), **Link Back to Here** (back to the field's own item: a button's own menu with that button, a timeline from its start), **Last menu**, **Resume** (a menu's buttons and end action only: from a menu brought up with the remote's Menu button during a title, back to where the title was; on a Blu-ray pop-up menu it closes the menu and playback goes on) and **Stop**. In the Menu Viewer the same list is **Link**, at the top of a button's right-click menu, for all the selected buttons | When setting destinations for multiple buttons sequentially |
 | Pick whip | Drag the circle to the left of the field to an item in the Project panel, a box in the Flowchart, a chapter marker, or a menu button | When the destination is far down a long list |
-| **Object ▸ Specify Link…** (Ctrl+L) | A dialog listing all items by type. For buttons, you can also set switching audio and subtitles | When viewing the whole project in one list, or setting tracks together |
+| **Object ▸ Specify Link…** (Ctrl+L) | A dialog listing all items by type. For buttons, End Actions, Overrides, the First Play, the Title Button, Remote Menus and a playlist's new items, you can also set switching audio and subtitles (the field shows the numbers after the destination, such as "; A3, S2"; the First Play's are the disc's **Set Audio:** / **Set Subtitle:**) | When viewing the whole project in one list, or setting tracks together |
 | Flowchart | Drag from a button port to another node, or right-click a node and choose **Specify Link…** | While drawing navigation, when wanting to see destinations |
 
 ![A link field's list: the filter box at the top, a heading for each kind, the current destination shown selected](../images/en/advanced/link-list.png)

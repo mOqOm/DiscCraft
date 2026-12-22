@@ -7,6 +7,10 @@
 //! longer needs. What another app saved there and the project does not have stays (M6.1015: the subtitles and sound
 //! too). The folder's list is locked while its DiscCraft runs, so no other one takes it for a left-over; one left
 //! behind by a crash goes at a later start ([`clean_up`]), unless an autosaved copy still names it.
+//!
+//! M6.1222: what is cleared away is taken only from folders of this user's, and no link is followed: not to a folder of
+//! the temporary folder, nor to its list, nor to its `subtitles` and `menus`. (Before, on Linux, the temporary folder
+//! could be one that all users share.)
 
 use disccraft_project::Project;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +50,12 @@ fn temporary_root() -> PathBuf {
     disccraft_project::temporary_folder().join("DiscCraft")
 }
 
+/// [`temporary_root`] when it is a folder of this user's that nobody else can change, not a link (M6.1222).
+fn private_root() -> Option<PathBuf> {
+    let root = temporary_root();
+    disccraft_project::is_private_folder(&root).then_some(root)
+}
+
 fn folder_of(project: &Path, kind: &str) -> PathBuf {
     let stem = project
         .file_stem()
@@ -83,7 +93,7 @@ fn temporary(file: &Path) -> Option<(&'static str, Option<PathBuf>)> {
         .into_iter()
         .find(|kind| folder.file_name().is_some_and(|name| name == *kind))?;
     let parent = folder.parent()?;
-    let (found, root) = (real(parent)?, real(&temporary_root())?);
+    let (found, root) = (real(parent)?, real(&private_root()?)?);
     if found == root {
         return Some((kind, None));
     }
@@ -135,11 +145,13 @@ struct RunFolder {
 }
 
 impl RunFolder {
-    /// A new one. Where none can be made, writing the first file into it says why.
+    /// A new one, closed to the others. Where none can be made, writing the first file into it says why.
     fn make() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = temporary_root();
-        let _ = std::fs::create_dir_all(&root);
+        // M6.1222: closed to the others too (one an older DiscCraft left open is closed now). In one that is not this
+        // user's own, the folder gets no list: nothing in it is ever cleared away.
+        let private = disccraft_project::private_folder(&root);
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -147,9 +159,10 @@ impl RunFolder {
         loop {
             let number = NEXT.fetch_add(1, Ordering::Relaxed);
             let folder = root.join(format!("{RUN}{:x}-{time:x}-{number}", std::process::id()));
-            match std::fs::create_dir(&folder) {
+            match disccraft_project::create_private_dir(&folder) {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => return Self { folder, list: None },
+                Ok(()) if !private => return Self { folder, list: None },
                 Ok(()) => {}
             }
             let list = File::options()
@@ -163,13 +176,16 @@ impl RunFolder {
         }
     }
 
-    /// A left-over one; `None` when it has no list (it is kept for a project) or its DiscCraft still runs.
+    /// A left-over one; `None` when it has no list (it is kept for a project) or its DiscCraft still runs. M6.1222: and
+    /// when the folder or its list is not this user's, or is a link.
     fn take(folder: &Path) -> Option<Self> {
-        let list = File::options()
-            .read(true)
-            .append(true)
-            .open(folder.join(LIST))
-            .ok()?;
+        if !disccraft_project::is_own_folder(folder) {
+            return None;
+        }
+        let list = disccraft_project::open_own_file(
+            &folder.join(LIST),
+            File::options().read(true).append(true),
+        )?;
         list.try_lock().ok()?;
         Some(Self {
             folder: folder.to_path_buf(),
@@ -238,6 +254,11 @@ impl RunFolder {
         let mut in_use = false;
         for kind in [SUBTITLES, MENUS] {
             let folder = self.folder.join(kind);
+            // M6.1222: one that is a link (to another folder, with files of the names the list gives) is left as it
+            // is, and so is the session's folder then.
+            if !disccraft_project::is_own_folder(&folder) {
+                continue;
+            }
             let Ok(entries) = std::fs::read_dir(&folder) else {
                 continue;
             };
@@ -246,6 +267,7 @@ impl RunFolder {
                 let Some(name) = self.name_of(&file) else {
                     continue;
                 };
+                // (Not a link to a file elsewhere: the type of the entry itself.)
                 let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
                 if kept.contains(name.as_str()) || !is_file {
                     continue;
@@ -523,6 +545,10 @@ impl OwnFiles {
             .map(|folder| folder.folder.join(MENUS))
             .collect();
         for folder in menus {
+            // M6.1222: never through a link.
+            if !disccraft_project::is_own_folder(&folder) {
+                continue;
+            }
             let Ok(entries) = std::fs::read_dir(&folder) else {
                 continue;
             };
@@ -668,7 +694,12 @@ pub fn clean_up(needed: &dyn Fn(&str) -> bool) {
 }
 
 fn clean_up_before(time: Option<SystemTime>, needed: &dyn Fn(&str) -> bool) {
-    let (Some(time), Ok(entries)) = (time, std::fs::read_dir(temporary_root())) else {
+    // M6.1222: only in a folder of this user's that nobody else can change. One an older DiscCraft left open to the
+    // others is closed first; none is made.
+    let root = temporary_root();
+    let private =
+        std::fs::symlink_metadata(&root).is_ok() && disccraft_project::private_folder(&root);
+    let (Some(time), true, Ok(entries)) = (time, private, std::fs::read_dir(&root)) else {
         return;
     };
     for entry in entries.flatten() {
@@ -676,7 +707,11 @@ fn clean_up_before(time: Option<SystemTime>, needed: &dyn Fn(&str) -> bool) {
         let Some(name) = name.to_str().filter(|name| name.starts_with(RUN)) else {
             continue;
         };
-        let old = std::fs::metadata(folder.join(LIST))
+        // Not a link, and this user's ([`RunFolder::take`] makes sure of it again).
+        if !disccraft_project::is_own_folder(&folder) {
+            continue;
+        }
+        let old = std::fs::symlink_metadata(folder.join(LIST))
             .and_then(|list| list.modified())
             .is_ok_and(|modified| modified < time);
         if old
@@ -709,7 +744,10 @@ pub(crate) fn point(project: &mut Project, brought: &[(PathBuf, PathBuf)]) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use super::{LIST, RunFolder, clean_up_before, in_json, menu_folder_of, subtitle_folder_of};
+    use super::{
+        LIST, MAKING, RUN, RunFolder, SUBTITLES, clean_up_before, in_json, menu_folder_of,
+        subtitle_folder_of, temporary_root,
+    };
     use crate::Session;
     use disccraft_test_support::TempDir;
     use serde_json::json;
@@ -977,6 +1015,64 @@ mod tests {
         assert!(file.is_file());
         assert!(!other.exists());
         std::fs::remove_dir_all(&run).unwrap();
+    }
+
+    /// M6.1222: what clears a session's folder away follows no link. Its `subtitles` that leads to another folder
+    /// leaves that folder's files as they are, though the list names them (as begun, and as made with their times and
+    /// sizes).
+    #[test]
+    fn a_link_in_a_sessions_folder_is_not_followed() {
+        let outside = TempDir::new("own-files-outside").unwrap();
+        for name in ["film.srt", "film.idx"] {
+            std::fs::write(outside.join(name), "the user's own").unwrap();
+        }
+        let run = RunFolder::make();
+        let folder = run.folder.clone();
+        let subtitles = folder.join(SUBTITLES);
+        if disccraft_test_support::link_folder(&outside, &subtitles).is_err() {
+            // (The system lets this test make no link.)
+            drop(run);
+            std::fs::remove_dir_all(&folder).unwrap();
+            return;
+        }
+        run.making(&subtitles.join("film.srt"));
+        run.made(&subtitles.join("film.idx"));
+        run.clear(&[]);
+        for name in ["film.srt", "film.idx"] {
+            assert_eq!(
+                std::fs::read(outside.join(name)).unwrap(),
+                b"the user's own"
+            );
+        }
+        // The link stays, and so does the folder (removing it leaves the other folder's files).
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(outside.join("film.srt").is_file());
+    }
+
+    /// M6.1222: a left-over session's folder that is a link to another folder, with a list and `subtitles` there, is
+    /// not cleared away at a later start: nothing in the folder it leads to goes.
+    #[test]
+    fn a_left_over_that_is_a_link_is_left_alone() {
+        let outside = TempDir::new("own-files-elsewhere").unwrap();
+        std::fs::create_dir(outside.join(SUBTITLES)).unwrap();
+        let file = outside.join(SUBTITLES).join("film.srt");
+        std::fs::write(&file, "the user's own").unwrap();
+        let list = format!("{MAKING}\t{SUBTITLES}/film.srt\n");
+        std::fs::write(outside.join(LIST), list).unwrap();
+        let root = temporary_root();
+        assert!(disccraft_project::private_folder(&root));
+        let name = format!("{RUN}linked-{}", std::process::id());
+        let link = root.join(&name);
+        if disccraft_test_support::link_folder(&outside, &link).is_err() {
+            return;
+        }
+        let later = SystemTime::now().checked_add(Duration::from_secs(60));
+        clean_up_before(later, &|other| other != name);
+        let left = (file.is_file(), outside.join(LIST).is_file());
+        // (A link to a folder is removed as a file on Linux and macOS, as a folder on Windows.)
+        let _ = std::fs::remove_file(&link).or_else(|_| std::fs::remove_dir(&link));
+        assert_eq!(left, (true, true));
+        assert!(!link.exists());
     }
 
     /// M6.968: a file that cannot be put beside the project is told, and stays where the project uses it.

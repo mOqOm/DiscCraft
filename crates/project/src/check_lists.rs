@@ -240,18 +240,11 @@ fn check_playlist_items(
     problems: &mut Vec<Problem>,
 ) {
     for (index, item) in playlist.items.iter().enumerate() {
-        if !item.exists_in(project) {
-            let kind = match item {
-                crate::lists::PlaylistItem::Timeline(_) => "timeline",
-                crate::lists::PlaylistItem::Slideshow(_) => "slideshow",
-                crate::lists::PlaylistItem::ChapterPlaylist(_) => "chapter playlist",
-            };
+        // M6.1274: the chapter or the entry an item plays from too.
+        if let Some(missing) = item.missing_in(project) {
             problems.push(error(
                 "missingTarget",
-                format!(
-                    "playlist {id} item {index} targets missing {kind} {}",
-                    item.id()
-                ),
+                format!("playlist {id} item {index} targets missing {missing}"),
             ));
         }
     }
@@ -286,16 +279,25 @@ fn check_end_action(
         Link::Slideshow { id: target } => {
             check_slideshow_target(project, target, context, id, problems);
         }
-        Link::ChapterPlaylist { id: target } => {
-            if !project.chapter_playlists.contains_key(target) {
-                push_missing_target(
-                    context,
-                    id,
-                    format!("chapter playlist {target} does not exist"),
-                    problems,
-                );
-            }
-        }
+        Link::ChapterPlaylist { id: target, entry } => match project.chapter_playlists.get(target) {
+            None => push_missing_target(
+                context,
+                id,
+                format!("chapter playlist {target} does not exist"),
+                problems,
+            ),
+            // M6.1266: an entry it does not have.
+            Some(list) if !list.has_entry(*entry) => push_missing_target(
+                context,
+                id,
+                format!(
+                    "chapter playlist {target} has no entry {}",
+                    entry.unwrap_or_default()
+                ),
+                problems,
+            ),
+            Some(_) => {}
+        },
         Link::Stop | Link::LastMenu => {}
         // M6.528: a slideshow or a playlist plays a title; only a menu can resume the title it was called from.
         Link::Resume => problems.push(warning(
@@ -491,13 +493,17 @@ mod tests {
                 slides: Vec::new(),
                 audio: None,
                 end_action: Link::NotSet,
+                end_action_streams: Default::default(),
                 override_link: None,
+                override_streams: Default::default(),
                 menu_remote: Link::LastMenu,
+                menu_remote_streams: Default::default(),
                 prohibited_ops: Vec::new(),
                 description: String::new(),
                 slide_duration: crate::lists::DEFAULT_SLIDE_DURATION,
                 transition: crate::lists::TransitionKind::None,
                 transition_duration: crate::lists::DEFAULT_TRANSITION_DURATION,
+                transition_options: crate::TransitionOptions::default(),
                 manual_advance: false,
                 random_pan_zoom: false,
                 audio_clips: Vec::new(),
@@ -525,13 +531,17 @@ mod tests {
                 slides: Vec::new(),
                 audio: None,
                 end_action: Link::NotSet,
+                end_action_streams: Default::default(),
                 override_link: None,
+                override_streams: Default::default(),
                 menu_remote: Link::LastMenu,
+                menu_remote_streams: Default::default(),
                 prohibited_ops: Vec::new(),
                 description: String::new(),
                 slide_duration: crate::lists::DEFAULT_SLIDE_DURATION,
                 transition: crate::lists::TransitionKind::None,
                 transition_duration: crate::lists::DEFAULT_TRANSITION_DURATION,
+                transition_options: crate::TransitionOptions::default(),
                 manual_advance: false,
                 random_pan_zoom: false,
                 audio_clips: Vec::new(),
@@ -556,7 +566,9 @@ mod tests {
                 id: 2,
                 name: "P".to_string(),
                 items: Vec::new(),
+                item_streams: Vec::new(),
                 end_action: Link::NotSet,
+                end_action_streams: Default::default(),
             },
         );
 
@@ -575,7 +587,9 @@ mod tests {
                 id: 1,
                 name: "P".to_string(),
                 items: Vec::new(),
+                item_streams: Vec::new(),
                 end_action: Link::NotSet,
+                end_action_streams: Default::default(),
             },
         );
 
@@ -597,7 +611,9 @@ mod tests {
                 asset: AssetId(99),
                 duration: Tick(5000 * 254_016_000),
                 scale: crate::lists::SlideScale::ScaleAndMatte,
-                transition: None,
+                transition_out: None,
+                transition_into: None,
+                transition_options: crate::TransitionOptions::default(),
                 subtitle: false,
                 name: String::new(),
                 description: String::new(),
@@ -607,6 +623,7 @@ mod tests {
                 subtitle_align: 100,
                 subtitle_group: 0,
                 effect: None,
+                kept_effect: None,
                 manual_advance: false,
             });
 
@@ -629,7 +646,9 @@ mod tests {
                 asset: video,
                 duration: Tick(5000 * 254_016_000),
                 scale: crate::lists::SlideScale::ScaleAndMatte,
-                transition: None,
+                transition_out: None,
+                transition_into: None,
+                transition_options: crate::TransitionOptions::default(),
                 subtitle: false,
                 name: String::new(),
                 description: String::new(),
@@ -639,6 +658,7 @@ mod tests {
                 subtitle_align: 100,
                 subtitle_group: 0,
                 effect: None,
+                kept_effect: None,
                 manual_advance: false,
             });
 
@@ -661,7 +681,9 @@ mod tests {
                 asset: image,
                 duration: Tick(100 * 254_016_000),
                 scale: crate::lists::SlideScale::ScaleAndMatte,
-                transition: None,
+                transition_out: None,
+                transition_into: None,
+                transition_options: crate::TransitionOptions::default(),
                 subtitle: false,
                 name: String::new(),
                 description: String::new(),
@@ -671,6 +693,7 @@ mod tests {
                 subtitle_align: 100,
                 subtitle_group: 0,
                 effect: None,
+                kept_effect: None,
                 manual_advance: false,
             });
 
@@ -718,6 +741,55 @@ mod tests {
         let problems = problems_for(&project);
         assert!(has_error_code(&problems, "missingTarget"));
 
+        Ok(())
+    }
+
+    /// M6.1274: an item that plays from a chapter the timeline does not have, or an entry the chapter playlist does not
+    /// have, targets something missing too.
+    #[test]
+    fn playlist_item_of_a_missing_chapter_or_entry() -> Result<(), Box<dyn Error>> {
+        use crate::lists::PlaylistItem;
+        let mut project = Project::default();
+        let video = project.add_asset(std::path::Path::new("a.m2v"))?;
+        let timeline = project.add_timeline(video, None)?;
+        let chapters = project.add_chapter_playlist(timeline, None)?;
+        let _ = project.add_chapter_playlist_entry(chapters, 0, None)?;
+        let id = project.add_playlist(None)?;
+        let fine = [
+            PlaylistItem::ChapterPlaylistEntry {
+                id: chapters,
+                entry: 0,
+            },
+            PlaylistItem::Timeline(timeline),
+        ];
+        project.playlist_mut(id).ok_or("missing playlist")?.items = fine.to_vec();
+        assert!(!has_error_code(&problems_for(&project), "missingTarget"));
+        for (item, said) in [
+            (
+                PlaylistItem::TimelineChapter {
+                    id: timeline,
+                    chapter: 1,
+                },
+                format!("targets missing chapter 1 of timeline {}", timeline.0),
+            ),
+            (
+                PlaylistItem::ChapterPlaylistEntry {
+                    id: chapters,
+                    entry: 1,
+                },
+                format!("targets missing entry 1 of chapter playlist {chapters}"),
+            ),
+        ] {
+            project.playlist_mut(id).ok_or("missing playlist")?.items = vec![item];
+            let problems = problems_for(&project);
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem.code == "missingTarget"
+                        && problem.message.contains(&said)),
+                "{problems:?}"
+            );
+        }
         Ok(())
     }
 

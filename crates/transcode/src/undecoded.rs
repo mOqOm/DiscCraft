@@ -310,7 +310,7 @@ fn name_of_format(format: [u8; 4]) -> String {
 /// The kind of the sound `stream` of an MP4 or QuickTime file by its first sample: DTS there is often described as AAC
 /// (an `mp4a` entry whose object type says otherwise). And the four characters it is described by.
 fn in_mp4(path: &Path, stream: usize) -> Option<(Option<&'static str>, [u8; 4])> {
-    let source = craft_audio::ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let (track, found) = file
         .tracks

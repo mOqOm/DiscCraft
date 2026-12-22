@@ -3,6 +3,8 @@
 //! page, and links reach a page like any menu); [`crate::Menu::page_of`] ties it to its first page, which is the
 //! one the project lists show.
 
+use std::collections::BTreeMap;
+
 use crate::ids::MenuId;
 use crate::io::ProjectError;
 use crate::menu::Menu;
@@ -128,6 +130,89 @@ impl Project {
         true
     }
 
+    /// Gives every page of each menu the same menu-wide settings ([`MenuWide`]), and returns how many pages changed. A
+    /// project from before M6.1267 kept them on each page, and its pages may differ (Encore has one of each for a
+    /// menu, docs/encore-behavior.md 9.51): the colour set is the first page's; Automatically Route Buttons stays on only
+    /// when every page had it on, and when it goes off, the buttons of the pages that had it on lose the routes they
+    /// kept from before (unused while it was on), so that they still follow the layout and every page's arrows go
+    /// where they went. Run on every project read.
+    pub fn share_menu_settings(&mut self) -> usize {
+        let mut changed = 0;
+        for (root, pages) in self.page_groups() {
+            let all: Vec<MenuId> = std::iter::once(root).chain(pages).collect();
+            let Some(first) = self.menu(root).map(MenuWide::of) else {
+                continue;
+            };
+            let auto_route = all
+                .iter()
+                .filter_map(|page| self.menu(*page))
+                .all(|menu| menu.auto_route);
+            let wide = MenuWide {
+                auto_route,
+                ..first
+            };
+            for page in &all {
+                let Some(menu) = self.menu_mut(*page) else {
+                    continue;
+                };
+                if MenuWide::of(menu) == wide {
+                    continue;
+                }
+                if menu.auto_route && !wide.auto_route {
+                    for button in &mut menu.buttons {
+                        button.routes = None;
+                    }
+                }
+                wide.give(menu);
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    /// After an edit (`before` is the project as it was): the pages of a menu that no longer agree on a menu-wide
+    /// setting ([`MenuWide`]) all take those of the page that was changed or added (a PSD taken in as a page, whose
+    /// colours join the menu's), the first such page when several were, else those of the first page (M6.1267:
+    /// Encore's Color Set and Automatically Route Buttons are the menu's, whichever page shows).
+    pub fn follow_menu_settings(&mut self, before: &Project) {
+        for (root, pages) in self.page_groups() {
+            let all: Vec<MenuId> = std::iter::once(root).chain(pages).collect();
+            let wides: Vec<Option<MenuWide>> = all
+                .iter()
+                .map(|page| self.menu(*page).map(MenuWide::of))
+                .collect();
+            if wides.windows(2).all(|pair| pair[0] == pair[1]) {
+                continue;
+            }
+            let changed = all.iter().zip(&wides).find_map(|(page, wide)| {
+                let wide = wide.as_ref()?;
+                let old = before.menu(*page).map(MenuWide::of);
+                (old.as_ref() != Some(wide)).then(|| wide.clone())
+            });
+            let Some(source) = changed.or_else(|| wides.first().cloned().flatten()) else {
+                continue;
+            };
+            for page in &all {
+                if let Some(menu) = self.menu_mut(*page) {
+                    source.give(menu);
+                }
+            }
+        }
+    }
+
+    /// Each menu that has later pages, with those pages (in the project's order).
+    fn page_groups(&self) -> Vec<(MenuId, Vec<MenuId>)> {
+        let mut groups: BTreeMap<MenuId, Vec<MenuId>> = BTreeMap::new();
+        for menu in self.menus.values() {
+            if let Some(root) = menu.page_of.filter(|root| self.menus.contains_key(root))
+                && root != menu.id
+            {
+                groups.entry(root).or_default().push(menu.id);
+            }
+        }
+        groups.into_iter().collect()
+    }
+
     /// The page number of `menu`, counted from 0 as Encore does (0 for the first page).
     pub fn menu_page_number(&self, menu: MenuId) -> usize {
         self.menu_pages(menu)
@@ -160,6 +245,43 @@ impl Project {
             ..first
         };
         Ok(id)
+    }
+}
+
+/// The settings Encore has once for a menu, whichever of its pages shows (docs/encore-behavior.md 9.51), which every
+/// page of a DiscCraft menu has alike (M6.1267, [`Project::follow_menu_settings`]): the colour set (its own, the
+/// automatic one made of the highlight colour and the PSD's layer colours, [`Menu::color_set_or_default`], or the
+/// project's Menu Default, M6.1275) and Automatically Route Buttons. The end action and the override stay each page's
+/// (a page that goes on by itself, M6.898).
+#[derive(Clone, PartialEq)]
+struct MenuWide {
+    color_set: Option<crate::ColorSet>,
+    own_color_set: bool,
+    highlight_color: [u8; 3],
+    subpicture_colors: [Option<[u8; 3]>; 3],
+    second_subpicture_colors: [Option<[u8; 3]>; 3],
+    auto_route: bool,
+}
+
+impl MenuWide {
+    fn of(menu: &Menu) -> Self {
+        Self {
+            color_set: menu.color_set,
+            own_color_set: menu.own_color_set,
+            highlight_color: menu.highlight_color,
+            subpicture_colors: menu.subpicture_colors,
+            second_subpicture_colors: menu.second_subpicture_colors,
+            auto_route: menu.auto_route,
+        }
+    }
+
+    fn give(&self, menu: &mut Menu) {
+        menu.color_set = self.color_set;
+        menu.own_color_set = self.own_color_set;
+        menu.highlight_color = self.highlight_color;
+        menu.subpicture_colors = self.subpicture_colors;
+        menu.second_subpicture_colors = self.second_subpicture_colors;
+        menu.auto_route = self.auto_route;
     }
 }
 
@@ -274,6 +396,137 @@ mod tests {
         assert_eq!(groups_with(Link::Stop, Link::NotSet), Some(1));
         assert_eq!(groups_with(Link::Stop, Link::Stop), Some(1));
         assert_eq!(groups_with(Link::NotSet, Link::Stop), Some(0));
+        Ok(())
+    }
+
+    /// A colour set of one colour for every group.
+    fn one_color_set(color: [u8; 3]) -> crate::ColorSet {
+        crate::ColorSet {
+            groups: [crate::HighlightGroup::new(color, [255, 255, 255]); 3],
+            normal: crate::NormalColor::default(),
+            normal_more: None,
+        }
+    }
+
+    /// M6.1267: a project whose pages differ in their colour set or routing (saved before) opens with one for the menu,
+    /// as Encore has: the first page's colour set; the routing by hand when a page had it, the pages that routed
+    /// automatically keeping their automatic arrows. The other settings, the end action among them, stay each page's.
+    #[test]
+    fn a_project_read_gives_its_pages_one_colour_set_and_routing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let main = project.add_menu(Some("Main".to_owned()))?;
+        let second = project.add_menu_page(main)?;
+        let third = project.add_menu_page(main)?;
+        let other = project.add_menu(Some("Other".to_owned()))?;
+        for page in [main, second] {
+            let _ = project.add_button(page, "Play".to_owned(), None, Link::Stop)?;
+        }
+        let red = one_color_set([255, 0, 0]);
+        {
+            let page = project.menu_mut(second).ok_or("page")?;
+            page.color_set = Some(red);
+            page.highlight_color = [255, 0, 0];
+            page.auto_route = false;
+            page.buttons[0].routes = Some([0, 1, 0, 1]);
+            page.end_action = Link::Stop;
+        }
+        // Routes kept from before on a page that routes automatically: unused.
+        project.menu_mut(main).ok_or("page")?.buttons[0].routes = Some([1, 1, 1, 1]);
+        project.menu_mut(third).ok_or("page")?.highlight_color = [0, 0, 255];
+        // A PSD's layer colours, found page by page before (the automatic colour set's groups).
+        project.menu_mut(main).ok_or("page")?.subpicture_colors = [Some([200, 0, 0]), None, None];
+        project.menu_mut(third).ok_or("page")?.subpicture_colors = [Some([0, 200, 0]), None, None];
+        project.menu_mut(other).ok_or("menu")?.auto_route = false;
+        let first = project.menu(main).ok_or("menu")?.clone();
+
+        let read = crate::from_json(&crate::to_json(&project)?)?;
+        for page in [main, second, third] {
+            let menu = read.menu(page).ok_or("page")?;
+            assert_eq!(menu.color_set, first.color_set);
+            assert_eq!(menu.highlight_color, first.highlight_color);
+            assert_eq!(menu.subpicture_colors, [Some([200, 0, 0]), None, None]);
+            assert_eq!(menu.color_set_or_default(), first.color_set_or_default());
+            assert!(!menu.auto_route);
+        }
+        // The first page's arrows still follow its layout; the second page's routes by hand stay.
+        assert_eq!(read.menu(main).ok_or("page")?.buttons[0].routes, None);
+        assert_eq!(
+            read.menu(second).ok_or("page")?.buttons[0].routes,
+            Some([0, 1, 0, 1])
+        );
+        // Each page's own end action, and a menu of its own, keep theirs.
+        assert_eq!(read.menu(second).ok_or("page")?.end_action, Link::Stop);
+        assert_eq!(read.menu(main).ok_or("page")?.end_action, Link::NotSet);
+        assert!(!read.menu(other).ok_or("menu")?.auto_route);
+        // Nothing is left to share.
+        let mut again = read.clone();
+        assert_eq!(again.share_menu_settings(), 0);
+        assert_eq!(again, read);
+
+        // Pages that all route automatically keep it, and their routes kept from before.
+        project.menu_mut(second).ok_or("page")?.auto_route = true;
+        let read = crate::from_json(&crate::to_json(&project)?)?;
+        let menu = read.menu(main).ok_or("page")?;
+        assert!(menu.auto_route);
+        assert_eq!(menu.buttons[0].routes, Some([1, 1, 1, 1]));
+        Ok(())
+    }
+
+    /// M6.1267: an edit of a page's colour set or routing is the whole menu's (the page that was changed wins, whichever
+    /// it is); a page added takes the menu's.
+    #[test]
+    fn the_page_that_was_changed_gives_its_colours_and_routing_to_the_menu()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let main = project.add_menu(None)?;
+        let second = project.add_menu_page(main)?;
+        let other = project.add_menu(None)?;
+        let green = one_color_set([0, 255, 0]);
+
+        let before = project.clone();
+        {
+            let page = project.menu_mut(second).ok_or("page")?;
+            page.color_set = Some(green);
+            page.auto_route = false;
+        }
+        project.follow_menu_settings(&before);
+        for page in [main, second] {
+            let menu = project.menu(page).ok_or("page")?;
+            assert_eq!(menu.color_set, Some(green));
+            assert!(!menu.auto_route);
+        }
+        let menu = project.menu(other).ok_or("menu")?;
+        assert_eq!((menu.color_set, menu.auto_route), (None, true));
+
+        // The first page changed: the same the other way.
+        let before = project.clone();
+        project.menu_mut(main).ok_or("page")?.highlight_color = [1, 2, 3];
+        project.follow_menu_settings(&before);
+        assert_eq!(
+            project.menu(second).ok_or("page")?.highlight_color,
+            [1, 2, 3]
+        );
+
+        // A page added with colours that join the menu's (a PSD taken in as a page) gives them to every page.
+        let before = project.clone();
+        let third = project.add_menu_page(main)?;
+        project
+            .menu_mut(third)
+            .ok_or("page")?
+            .second_subpicture_colors = [Some([0, 0, 200]), None, None];
+        project.follow_menu_settings(&before);
+        for page in [main, second, third] {
+            let menu = project.menu(page).ok_or("page")?;
+            assert_eq!(
+                (menu.color_set, menu.highlight_color, menu.auto_route),
+                (Some(green), [1, 2, 3], false)
+            );
+            assert_eq!(
+                menu.second_subpicture_colors,
+                [Some([0, 0, 200]), None, None]
+            );
+        }
         Ok(())
     }
 }

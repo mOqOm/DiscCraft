@@ -31,7 +31,15 @@ fn why_not_opened(path: &Path, error: &str) -> String {
             "The file is not there. It was moved, renamed or deleted, or its drive is not connected."
         )
         .to_owned(),
-        Err(ProjectError::UnsupportedVersion(_)) => {
+        // M6.1212: with the version that saved it, when the file says so.
+        Err(ProjectError::UnsupportedVersion {
+            saved_by: Some(saved_by),
+            ..
+        }) => tlf!(
+            "The project was saved by DiscCraft {version}, which is newer than this one. Update DiscCraft to open it.",
+            version = saved_by
+        ),
+        Err(ProjectError::UnsupportedVersion { saved_by: None, .. }) => {
             tl!("The project was saved by a newer DiscCraft. Update DiscCraft to open it.")
                 .to_owned()
         }
@@ -265,6 +273,25 @@ mod tests {
             &mut window,
             &newer,
             tl!("The project was saved by a newer DiscCraft. Update DiscCraft to open it."),
+        );
+        // M6.1212: one that says which DiscCraft saved it is told with that version.
+        let named = dir.join("Named.dcproj");
+        let file = json!({
+            "format": "disccraft-project", "version": 3, "savedBy": "0.1.0-alpha.31", "project": {}
+        });
+        std::fs::write(&named, file.to_string()).unwrap();
+        let ctx = window.ctx.clone();
+        window.app.confirm_or_run(
+            &ctx,
+            crate::confirm::PendingAction::OpenRecent(named.clone()),
+        );
+        told(
+            &mut window,
+            &named,
+            &tlf!(
+                "The project was saved by DiscCraft {version}, which is newer than this one. Update DiscCraft to open it.",
+                version = "0.1.0-alpha.31"
+            ),
         );
         let good = dir.join("Good.dcproj");
         let _ = disccraft_engine::Session::new().save(Some(&good)).unwrap();

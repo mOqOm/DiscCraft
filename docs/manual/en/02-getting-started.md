@@ -45,11 +45,14 @@ The **New Project** dialog has two tabs: **Basic** and **Advanced**.
 - You can change the TV standard later in the disc's properties. Where the clips are cut, where the sounds are, and the
   chapters move to the nearest frame at the same time.
 - The default TV standard can be changed in [Preferences](18-preferences.md#18-preferences).
-- New Blu-ray projects are HD (NTSC is 1920 x 1080 at 23.976 fps, PAL is H.264 1080i at 25 fps. Both match the New
-  Project dialog in Encore). Files that match the format are placed on the disc as is; files that do not match are
-  converted (by default, average 12 Mbps H.264, and average 25 Mbps MPEG-2 for 1080i. If there is room on the disc,
-  these are raised to use available space—H.264 up to 25 Mbps, MPEG-2 up to 32 Mbps—and lowered if they do not fit). If
-  you set the Blu-ray video format to **SD (MPEG-2)**, HD assets are downscaled and converted to SD.
+- New Blu-ray projects are HD, as in Encore's New Project dialog: H.264, 1920 x 1080 interlaced (**1920x1080 59.94i**,
+  29.97 frames a second, for NTSC; **1920x1080 50i**, 25 frames, for PAL), with the Blu-ray codec **H.264 (every
+  format)**. The fields show every picture of video at 25 or 29.97 pictures a second, and film (23.976) by 3:2
+  pull-down; for a disc of film alone, **1920x1080 23.976p** keeps its pictures whole. Files that match the format are
+  placed on the disc as is; files that do not match are converted (by default, average 12 Mbps for H.264 and 25 Mbps
+  for MPEG-2. If there is room on the disc, these are raised to use available space—H.264 up to 25 Mbps, MPEG-2 up to
+  32 Mbps—and lowered if they do not fit). If you set the Blu-ray video format to **SD (MPEG-2)**, HD assets are
+  downscaled and converted to SD.
 - Pressing **OK** creates `<Location>/<Name>.dcproj` immediately and starts editing.
 
 Items that can be changed later: Authoring mode, Blu-ray video format, aspect ratio, and capacity via **File ▸ Project
@@ -67,6 +70,53 @@ The project (`.dcproj`) is a JSON text file. Assets are not copied; they are ref
 another location, they become "Offline," so use **Replace Asset…** to specify the new location. Show it one file, and it
 finds the others that moved with it.
 
+The file also says which version of DiscCraft saved it. An older version opens a project as long as it can keep all
+of it. A project that holds something an older version would lose is saved as one for the version that keeps it, and
+the older version refuses it instead of losing a part of it. From 0.1.0-alpha.30 on, the message names the version that
+saved the project ([23.5](23-troubleshooting.md#235-messages)). This keeps projects whole in 0.1.0-alpha.29 and later.
+What needs it now are these projects (they are saved as ones for alpha.30 and later, so alpha.29 does not open them):
+
+- a project in which buttons of a menu made from a PSD were deleted or converted to objects (alpha.29 would show the
+  deleted buttons' sets again, and write the converted buttons' sets out as button sets)
+- a project in which an End Action or an Override chooses the audio or subtitle to switch to
+  ([6.5](06-timelines.md#65-end-action-override-remote-menu); alpha.29 would lose those numbers)
+- a project in which a button's Override, the disc's Override, the Title Button, a Remote Menu or an item of a playlist
+  chooses the audio or subtitle to switch to ([6.5](06-timelines.md#65-end-action-override-remote-menu); alpha.29 would
+  lose those numbers too)
+- a project in which the eyes of layers of a menu made from a PSD were changed in the Layers panel
+  ([9](09-menus.md#menu-pages); alpha.29 would show the layers as the PSD has them)
+- a project in which a link goes to an item of a chapter playlist ([8.2](08-playlists.md#82-chapter-playlist); alpha.29
+  would not read the link)
+- a project in which an item of a playlist plays from a chapter of a timeline or from an item of a chapter playlist
+  ([8.1](08-playlists.md#81-playlist); alpha.29 would not read the item)
+- a project with a menu whose **Color Set** is **Custom**, or with a **Menu Default** no menu uses
+  ([17.5](17-advanced.md#175-setting-highlight-colors-per-button); alpha.29 would take the menu's own set for its Menu
+  Default, and lose the project's)
+- a project with a menu made from a PSD whose video was set back to **None**, black in its bottom layer's place
+  ([9.5](09-menus.md#95-backgrounds-and-motion-menus); alpha.29 would show the PSD's bottom layer again)
+- a project with a menu made from a PSD whose background is a still picture in its bottom layer's place
+  ([9.5](09-menus.md#95-backgrounds-and-motion-menus); alpha.29 would show the PSD's own bottom layer)
+- a project with a menu whose PSD is fitted into part of the frame, as a PSD imported from 0.1.0-alpha.30 on is when it
+  does not fill the frame ([9.1](09-menus.md#91-how-to-create-them); alpha.29 would stretch the PSD over the frame, away
+  from its buttons)
+- a project with a slide that has a transition of its own, with a transition other than Cross Dissolve, Dip to Black and
+  Wipe, or with a transition's options other than Encore's first ones ([7](07-slideshows.md); alpha.29 would not read
+  the new transitions, and would lose the slides' own transitions and the options)
+- a project with a slide that uses one of the twelve pans added in alpha.30 or keeps its **Pan** and **Zoom** while its
+  Pan & Zoom is off, or with **Random Pan & Zoom** on beside a slide whose Pan & Zoom is off ([7](07-slideshows.md);
+  alpha.29 would not read the new pans, would lose the kept ones, and would give that slide a random pan and zoom)
+
+0.1.0-alpha.28 also opens projects saved by alpha.29 and later, but loses these parts of them without a word:
+
+- subtitles that followed a trimmed, cleared or moved video clip ([11](11-subtitles.md)) go back to the file's own
+  times, and a subtitle track of a VobSub's second or later language shows the first
+- text that goes on in another frame (**Object ▸ Thread Text into New Frame**) falls apart into separate texts
+- a slideshow's own **Override**, **Remote Menu** and **User Operations** ([7](07-slideshows.md))
+- **Require LPCM for FLAC** ([16](16-bluray.md#require-lpcm-for-flac))
+- a layered document (PSD) in the Project panel that is used only as a menu's background leaves the Project panel
+
+Keep a copy of such a project before you open it in alpha.28.
+
 Files that DiscCraft makes for the project go into folders beside it:
 
 | Folder | Contents |
@@ -75,7 +125,13 @@ Files that DiscCraft makes for the project go into folders beside it:
 | `<Project>.subtitles` | Subtitles and DTS sound taken out of videos and discs |
 | `<Project>.cache` | Converted video and audio ([14.6](14-build.md#146-about-output)). It is only there to save time: what is missing is converted again |
 
-What was made before the first save is put there when you save. When you move the project to another folder or another
+What was made before the first save is kept in `DiscCraft` in the temporary folder, and is put there when you save. The
+temporary folder is the user's own `%TEMP%` on Windows. On Linux and macOS it is the system's temporary folder (on Linux
+`TMPDIR`, else `/var/tmp`; on macOS that of `TMPDIR`) when that is the user's alone, else a folder of the user's
+alone in it, `disccraft-<user number>`, or, when another user has made that one first, `~/.cache/disccraft/temporary`
+(in `XDG_CACHE_HOME` when that is set). It is never a folder shared with other users. What a DiscCraft that ended
+unexpectedly left there goes at a later start (only what is in the user's own folders, without following links). When
+you move the project to another folder or another
 PC, take `.menus` and `.subtitles` along with it, and the assets too.
 
 ## 2.4 Where Settings Are Stored

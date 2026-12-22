@@ -54,7 +54,9 @@ The control bar at the bottom contains the following items, from left to right.
   > - While a slide remains, audio stops just as it does on disc. It resumes from where it stopped when the next chapter
   >   begins.
   > - Slides move with Pan & Zoom, just like on disc. "Scale to Crop" fills the entire screen.
-  > - Transitions between slides (Cross Dissolve, Dip to Black, Wipe) span across cuts, just as they do in the build.
+  > - Transitions between slides (every kind, from Cross Dissolve to Iris Round) span across cuts, just as they do in the build.
+  >   Their Direction, Reverse, border, Position and Anti-aliasing (how soft the edges are) options are as in the build
+  >   too.
   > - If you turn on the subtitle stream, slides created with **Create Subtitle** display their name (and description)
   >   as subtitles, just like on disc.
   > - A Chapter Playlist set to **Shuffle** plays all items once each in a random order. **Random** selects a random

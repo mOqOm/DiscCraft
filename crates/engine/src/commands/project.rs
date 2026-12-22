@@ -1,4 +1,4 @@
-use crate::params::{opt_str, opt_u64, req_str, req_u64};
+use crate::params::{opt_bool, opt_str, opt_u64, req_str, req_u64};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{AssetId, MenuId, Severity, TimelineId};
 use serde_json::Value;
@@ -71,7 +71,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Delete Folder",
         menu: &["Project"],
         shortcut: None,
-        params: r#"{"folder": id}"#,
+        params: r#"{"folder": id, "withContents"?: bool (true: what is in it goes too, as in Encore; false, the default: it moves up)}"#,
         enabled: always_enabled,
         run: run_remove_folder,
         journal: true,
@@ -341,10 +341,14 @@ fn run_rename_folder(session: &mut Session, params: &Value) -> CommandResult {
 
 fn run_remove_folder(session: &mut Session, params: &Value) -> CommandResult {
     let id = req_u64(params, "folder")?;
-    session
-        .project
-        .remove_folder(id)
-        .map_err(|error| error.to_string())?;
+    // M6.1269: Encore's Clear of a folder takes what is in it too (refused while something outside uses an asset in
+    // it).
+    let removed = if opt_bool(params, "withContents")?.unwrap_or(false) {
+        session.project.remove_folder_with_contents(id)
+    } else {
+        session.project.remove_folder(id)
+    };
+    removed.map_err(|error| error.to_string())?;
     Ok(empty_object())
 }
 
@@ -450,6 +454,25 @@ mod tests {
         session.execute("project.removeFolder", &json!({"folder": folder}))?;
         assert!(session.project.folders.is_empty());
         assert_eq!(session.project.folder_of(menu), None);
+        assert!(session.project.menus.contains_key(&MenuId(menu)));
+        // M6.1269: with what is in it, as Encore clears a folder; one undo puts both back.
+        let folder = session
+            .execute("project.createFolder", &json!({"name": "Menus"}))?
+            .get("folder")
+            .and_then(Value::as_u64)
+            .ok_or("folder id")?;
+        session.execute(
+            "project.moveToFolder",
+            &json!({"id": menu, "folder": folder}),
+        )?;
+        session.execute(
+            "project.removeFolder",
+            &json!({"folder": folder, "withContents": true}),
+        )?;
+        assert!(session.project.folders.is_empty());
+        assert!(!session.project.menus.contains_key(&MenuId(menu)));
+        session.undo()?;
+        assert_eq!(session.project.folder_of(menu), Some(folder));
         Ok(())
     }
 

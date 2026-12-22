@@ -6,7 +6,6 @@
 use std::fs;
 use std::path::Path;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff;
 use craft_media::matroska::{self, Demuxer, OpenOptions};
 
@@ -78,7 +77,7 @@ fn look(input: &Path) -> bool {
 fn spaces(path: &Path) -> Option<Spaces> {
     let mut head = [0u8; 8];
     std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
-    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let source = fs::File::open(path).ok()?;
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         let options = OpenOptions {
             index: false,
@@ -108,7 +107,7 @@ fn spaces(path: &Path) -> Option<Spaces> {
 
 /// [`spaces`] of a Matroska file, by its pictures at a few places in it: to know all of their times, the whole file
 /// would have to be read. One without cues is read at its start only (the others would be looked for through the file).
-fn matroska_spaces(mut demuxer: Demuxer<ReadSeekSource<fs::File>>) -> Option<Spaces> {
+fn matroska_spaces(mut demuxer: Demuxer<fs::File>) -> Option<Spaces> {
     let track = demuxer.file().track_of_kind(matroska::TrackKind::Video)?;
     let length = demuxer
         .duration_ns()

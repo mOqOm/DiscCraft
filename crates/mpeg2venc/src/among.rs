@@ -3,7 +3,10 @@
 //! shown as it was: the fields of each picture (the pulldown of film, which field comes first) and what a sequence header
 //! says, which is the same in all of a stream but for the quantiser matrices (ISO/IEC 13818-2, 6.1.1.6).
 
-use crate::opening::{FRAME_PICTURE, Headers, TYPE_I, headers, next_start_code, set_flags, units};
+use crate::opening::{
+    FRAME_PICTURE, Headers, TYPE_I, display_extension_at, headers, next_start_code, set_flags,
+    units,
+};
 
 /// How a picture is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +128,8 @@ fn set_progressive(unit: &mut [u8], found: &Headers, progressive: bool) -> Optio
 
 /// Has the pictures of `stream`, whole GOPs as [`crate::Encoder`] makes them, shown as `shown` says, in the order they are
 /// shown in, and its sequence headers say what `like` says, the sequence header (with its extensions) of the stream they
-/// stand in; their quantiser matrices and their profile stay their own. `None` when there are not as many pictures, or a header is missing.
+/// stand in, and its sequence display extension, or none (in the bytes of their own: `stream` keeps its length); their
+/// quantiser matrices and their profile stay their own. `None` when there are not as many pictures, or a header is missing.
 #[must_use]
 pub fn show_as(stream: &mut [u8], shown: &[Shown], like: &[u8]) -> Option<()> {
     /// The bytes of a sequence header up to its matrices, and of a sequence extension.
@@ -146,6 +150,13 @@ pub fn show_as(stream: &mut [u8], shown: &[Shown], like: &[u8]) -> Option<()> {
         at = body;
     }
     let (sequence, extension) = (sequence?, extension?);
+    // M6.1219: its sequence display extension, which the new pictures' takes the place of (the encoder writes one for SD
+    // too), up to its last field: 61 bits with the colours, 37 without (6.2.2.4).
+    let display = display_extension_at(like).and_then(|at| {
+        let theirs = like.get(at)?;
+        let described = theirs.get(4)? & 0x01 != 0;
+        theirs.get(..if described { 12 } else { 9 })
+    });
 
     let lengths: Vec<usize> = units(stream, usize::MAX)
         .iter()
@@ -183,6 +194,15 @@ pub fn show_as(stream: &mut [u8], shown: &[Shown], like: &[u8]) -> Option<()> {
             *own.first_mut()? = first;
             let level = own.get_mut(1)?;
             *level = (*level & 0x0F) | (second & 0xF0);
+            // In the same bytes, as the stream may be changed where it is: what is left over, and all of them when the
+            // stream has none, are zero bytes before the next start code (5.2.3, next_start_code()).
+            if let Some(at) = display_extension_at(unit) {
+                let own = unit.get_mut(at)?;
+                own.fill(0);
+                if let Some(theirs) = display.filter(|theirs| theirs.len() <= own.len()) {
+                    own.get_mut(..theirs.len())?.copy_from_slice(theirs);
+                }
+            }
         }
     }
     (before.checked_add(pictures)? == shown.len()).then_some(())
@@ -193,7 +213,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::{Gop, Shown, one_frame_each, show_as};
+    use crate::bitwriter::BitWriter;
     use crate::encoder::{Encoder, EncoderConfig, Format, GopStart};
+    use crate::opening::display_extension_at;
     use crate::{Frame420, Standard};
 
     /// GOPs of twelve flat pictures, open but the first; film with `pulldown`.
@@ -315,21 +337,83 @@ mod tests {
     #[test]
     fn each_picture_is_decoded_for_one_frame() {
         let film = gops(true, false);
-        // A sequence display extension behind the sequence extension.
+        // The encoder's sequence display extension (SD has one since M6.1219), and another behind it.
         let gop = &film[1];
+        let own = display_extension_at(gop).unwrap();
         let at = Gop::of(gop).unwrap().group;
         let display = [0, 0, 1, 0xB5, 0x2B, 5, 5, 5, 0x2D, 0x02, 0x1E, 0];
         let with: Vec<u8> = [&gop[..at], &display, &gop[at..]].concat();
         assert_eq!(Gop::of(&with).unwrap().shown, Gop::of(gop).unwrap().shown);
         for progressive in [false, true] {
             let made = one_frame_each(&with, progressive).unwrap();
-            assert_eq!(made.len(), gop.len());
+            assert_eq!(made.len(), gop.len() - own.len());
             let found = Gop::of(&made).unwrap();
             assert_eq!((found.shown.len(), found.leading), (12, 2));
             assert!(found.shown.iter().all(|picture| picture.fields() == 2));
         }
-        let interlaced = gops(false, false);
-        let made = one_frame_each(&interlaced[0], false).unwrap();
-        assert!(made == interlaced[0]);
+        let interlaced = &gops(false, false)[0];
+        let made = one_frame_each(interlaced, false).unwrap();
+        let own = display_extension_at(interlaced).unwrap();
+        assert!(made == [&interlaced[..own.start], &interlaced[own.end..]].concat());
+    }
+
+    /// A sequence display extension: `colours` (primaries, transfer, matrix) when it says them.
+    fn display_extension(format: u32, colours: Option<[u32; 3]>, size: (u32, u32)) -> Vec<u8> {
+        let mut writer = BitWriter::new();
+        writer.write_start_code(0xB5);
+        writer.write_bits(2, 4);
+        writer.write_bits(format, 3);
+        writer.write_bit(colours.is_some());
+        for value in colours.into_iter().flatten() {
+            writer.write_bits(value, 8);
+        }
+        writer.write_bits(size.0, 14);
+        writer.write_bit(true);
+        writer.write_bits(size.1, 14);
+        writer.finish()
+    }
+
+    /// M6.1219: the encoder's SD says NTSC and BT.601 (SMPTE 170M); the new pictures' sequence display extension says what
+    /// the others' does, in the same bytes (the stream is changed where it is on the disc), or there is none when they
+    /// have none. Done twice, it is the same.
+    #[test]
+    fn the_new_pictures_display_extension_is_the_others() {
+        let (film, plain) = (gops(true, false), gops(false, false).concat());
+        let shown: Vec<Shown> = film
+            .iter()
+            .flat_map(|gop| Gop::of(gop).unwrap().shown)
+            .collect();
+        let own = display_extension_at(&plain).unwrap();
+        assert_eq!(
+            plain[own.clone()],
+            display_extension(2, Some([6, 6, 6]), (720, 480))
+        );
+        let group = Gop::of(&film[0]).unwrap().group;
+        let header = &film[0][..group];
+        let theirs = display_extension_at(header).unwrap();
+        let like = |display: &[u8]| [&header[..theirs.start], display].concat();
+        let without_colours = display_extension(1, None, (704, 480));
+        let with_colours = display_extension(5, Some([1, 1, 1]), (540, 480));
+        for display in [&without_colours[..], &with_colours, &[]] {
+            let like = like(display);
+            let mut made = plain.clone();
+            show_as(&mut made, &shown, &like).unwrap();
+            assert_eq!(made.len(), plain.len());
+            for unit in crate::opening::units(&made, usize::MAX) {
+                let Some(at) = crate::opening::headers(unit).unwrap().sequence else {
+                    continue;
+                };
+                let found = display_extension_at(unit).map(|at| &unit[at]);
+                let padded = found.map(|found| {
+                    let (start, rest) = found.split_at(display.len());
+                    assert!(rest.iter().all(|byte| *byte == 0));
+                    start
+                });
+                assert_eq!(padded.unwrap_or_default(), display, "{at}");
+            }
+            let mut again = made.clone();
+            show_as(&mut again, &shown, &like).unwrap();
+            assert!(again == made);
+        }
     }
 }

@@ -115,7 +115,7 @@ impl PictureTrack {
                             .collect(),
                     )
                 } else {
-                    let pgs = crate::pgs_spu::read_pgs_for_dvd(path, frame, track)?;
+                    let pgs = crate::pgs_spu::read_pgs_for_dvd(path, frame.into(), track)?;
                     (pgs.palette, pgs.units)
                 };
                 Ok(Self::of_units(palette, units))

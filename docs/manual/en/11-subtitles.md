@@ -15,8 +15,9 @@
   rest of the subtitle before them, as other players read them. Text in an older encoding of another language
   (Windows-1252, Windows-1251, GBK, Big5, EUC-KR and so on) is recognized.
 - The track's language is the one at the end of the file's name (`movie.en.srt`, `movie.pt-BR.srt`,
-  `movie.en.forced.srt`), else the subtitle language of the preferences ([18.3](18-preferences.md#183-timeline)), the
-  disc's or the interface's. It can be chosen before the track is added.
+  `movie.en.forced.srt`, or a three-letter code: `movie.jpn.sup`, `movie.ger.srt`), else the subtitle language of the
+  preferences ([18.3](18-preferences.md#183-timeline)), the disc's or the interface's. It can be chosen before the track
+  is added.
 - Formatting inside the file is left out (italics, colors, the tags of WebVTT), except for a subtitle's place: `{\an1}`
   to `{\an9}` in an SRT file (`{\an8}` puts it at the top of the picture), the alignment of ASS / SSA, and `line:`,
   `position:` and `align:` in WebVTT. It becomes the nearest place that a DiscCraft subtitle can have.
@@ -32,7 +33,13 @@
   >   `Number Start End File`.
   > - Click the first image with **Map Colors** to choose the colors for **Background** (transparent), **Fill / Color
   >   1** (drawn with the group's fill), and **Outline / Color 2** (the group's stroke).
-  > - Other colors become transparent, so images with three distinct colors and sharp edges look best.
+  > - Any other color takes the nearest of the three, as in Encore, so images with three distinct colors and sharp edges
+  >   look best.
+  > - Each image is stretched or shrunk to fill its place, as in Encore: the line's box in a FAB Image Script, the
+  >   `Display_Area` in an Image Script (without one, an image keeps its own size from the top left corner of the
+  >   picture).
+  > - Lines whose image is not found, and lines that start before the line before them ends, are counted in **Map
+  >   Colors**, and **OK** imports the script without them (Encore asks to skip each of them).
   > - Selecting **Relative** shifts only the timecodes of all subtitles by a specified amount (use `-` at the beginning
   >   to shift earlier).
   > - Image subtitles appear in the timeline by their file names, and the text cannot be edited.
@@ -117,9 +124,41 @@ seconds at the playhead position (it cannot be placed if there is less than 2 se
 In the timeline, dragging a subtitle clip moves it along the track, and dragging the left or right end trims it.
 Movement occurs in frame units, stopping at the beginning of adjacent clips, and clips cannot become shorter than 13
 frames (clips originally shorter remain their length). The destination is shown with an outline, and Ctrl+Z undoes the
-move. Turning on **Snap subtitle clips** (Preferences ▸ Timeline; default is Off) makes the moving end snap to the ends
-of nearby subtitle clips, chapter points, or the playhead. When pressing on a chapter point line, the chapter moves as
-before.
+move. Turning on **Snap subtitle clips** (Preferences ▸ Timeline; default is Off) makes a moved clip snap to the clips
+before and after it on its track, as in Encore: its start to the end of the one before, its end to the start of the one
+after (trimming does not snap). When pressing on a chapter point line, the chapter moves as before.
+
+Click a subtitle clip to select it (a white border), and press **Edit ▸ Clear** (Delete) to remove it, as in Encore; you
+can also right-click a clip and choose **Clear Subtitle Clip**. Ctrl+Z brings it back. The track stays when its last
+clip goes. The subtitle is taken out of the track's subtitles in the project (the file itself is not changed).
+
+As in Encore, each subtitle track is its own: an edit on one track never changes another. When another track shows the
+same subtitle file (a duplicated timeline's track, for instance), the track you edit first gets a copy of the file's
+subtitles of its own. The copy appears in the Project panel with a number after the name (**English 2** for **English**), in the folder of
+the original, and the other track keeps the subtitles it had. This goes for every edit of a subtitle clip: moving and
+trimming it, its text and look, the Monitor's subtitle buttons and the **Edit** commands below. The same Ctrl+Z that
+takes back the edit takes back the copy. The copy is saved with the project, goes on the disc for its track, and is
+found along with the original when you point the original at the moved file (**Replace Asset…** or **Locate
+Asset…**).
+
+The other **Edit** commands work on the selected subtitle clip as well (each is undone with one Ctrl+Z; Encore greys out
+Cut, Copy and Paste for a subtitle clip):
+
+- **Copy** (Ctrl+C) keeps the clip: its text, length, look (**Highlight**, **Stroke**, the place and the side) and
+  picture. **Cut** (Ctrl+X) also removes it, as Clear does. What you copied last is what Paste makes.
+- **Paste** (Ctrl+V) puts a copy at the playhead (on its frame), where **Add Subtitle** would put a new one: on the
+  track of the selected subtitle clip, else on the track it was copied from, else on the track shown in the Monitor.
+  Subtitle clips never overlap, so a copy that would start inside a clip or run into the next one is not placed (the
+  status bar says **The copied subtitle clip does not fit at the playhead**).
+- **Duplicate** (Ctrl+D) in the Timeline Viewer copies the subtitle track shown in the Monitor (else the first),
+  whichever clip is selected, as Encore's Duplicate Track does: the copy, with the same clips and language, goes below
+  the last subtitle track and is shown in the Monitor. With the timeline selected in the Project panel, Duplicate copies
+  the timeline.
+- **Ripple Delete** (Shift+Delete) removes the clip and moves the subtitle clips after it on its track up by its length.
+  The video, the chapters and the other tracks stay where they are.
+
+The pasted clip becomes the selected one. A clip's right-click menu has **Cut Subtitle Clip**, **Copy
+Subtitle Clip** and **Ripple Delete Subtitle Clip** for the clip under the pointer.
 
 ## 11.3 Appearance
 

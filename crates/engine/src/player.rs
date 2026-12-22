@@ -415,8 +415,9 @@ impl FrameSource {
 
 /// The name a Timeline viewer picture is remembered under (letters and digits, as the cache asks): its size and
 /// where it was looked for, in milliseconds; and that the video at `path` is shown mirrored (M6.959: its pictures were
-/// remembered as they are coded) or has HDR or wide colours (M6.1096: they were remembered in an ordinary video's). Opens
-/// the file when its colours are not known yet.
+/// remembered as they are coded) or has HDR or wide colours (M6.1096: they were remembered in an ordinary video's), or
+/// is an MPEG-2 video elementary stream (M6.1228: from an I picture without a sequence header to the next GOP, the next
+/// GOP's picture was remembered before M6.1224). Opens the file when its colours are not known yet.
 fn timeline_picture_kind(
     path: &std::path::Path,
     (seconds, until): (f64, f64),
@@ -442,8 +443,13 @@ fn timeline_picture_kind(
     } else {
         ""
     };
+    let stream = if disccraft_transcode::is_mpeg2_stream(path) {
+        "e"
+    } else {
+        ""
+    };
     format!(
-        "tlpic{width}x{height}a{}b{}{mirrored}{wide}",
+        "tlpic{width}x{height}a{}b{}{mirrored}{wide}{stream}",
         ms(seconds),
         ms(until)
     )
@@ -1435,22 +1441,20 @@ mod tests {
             return Some(video);
         }
         let ffmpeg = disccraft_test_support::ffmpeg()?;
-        std::fs::create_dir_all(&fixtures).ok()?;
-        let part = fixtures.join(format!("mpeg4_part2_ac3.{}.mkv", std::process::id()));
-        let made = std::process::Command::new(ffmpeg)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc2=size=640x480:rate=25")
-            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
-            .args([
-                "-t", "2", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "ac3", "-b:a", "192k",
-            ])
-            .arg(&part)
-            .status()
-            .ok()?;
-        if !made.success() || std::fs::rename(&part, &video).is_err() {
-            let _ = std::fs::remove_file(&part);
-            return None;
-        }
+        // M6.1281: made beside it under a name of this thread's, and moved into place.
+        disccraft_test_support::make_fixture(&video, |part| {
+            std::process::Command::new(ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=640x480:rate=25")
+                .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+                .args([
+                    "-t", "2", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "ac3", "-b:a", "192k",
+                ])
+                .arg(part)
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .ok()?;
         Some(video)
     }
 

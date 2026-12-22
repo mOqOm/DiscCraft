@@ -17,7 +17,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use craft_audio::Speaker;
-use craft_media::ReadSeekSource;
 use craft_media::isobmff::{self, CodecConfig, Track, TrackKind};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
@@ -144,7 +143,7 @@ pub fn has_named_mono_groups(path: &Path) -> bool {
 
 /// [`known`], from the file. `None` when it cannot be read.
 fn look(path: &Path) -> Option<Known> {
-    let source = ReadSeekSource::new(File::open(path).ok()?).ok()?;
+    let source = File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     if !file.is_quicktime {
         return Some(Known::default());

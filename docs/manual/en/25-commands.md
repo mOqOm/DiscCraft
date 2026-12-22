@@ -44,7 +44,7 @@ prints, made from DiscCraft's commands.
 - `project.renameFolder` — Rename Folder (Project)  
   `{"folder": id, "name": string}`
 - `project.removeFolder` — Delete Folder (Project)  
-  `{"folder": id}`
+  `{"folder": id, "withContents"?: bool (true: what is in it goes too, as in Encore; false, the default: it moves up)}`
 - `project.moveToFolder` — Move to Folder (Project)  
   `{"id": item or folder id, "folder": folder id | null}`
 - `project.check` — Check Project (Project); not undoable  
@@ -100,7 +100,7 @@ prints, made from DiscCraft's commands.
 - `asset.saveFrame` — Save Frame as File (Assets); not undoable  
   `{"asset": id, "seconds": f64, "path": "….png"}`
 - `asset.frame` — Get Asset Frame (Assets); not undoable  
-  `{"asset": id, "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}`
+  `{"asset": id, "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "title"?: "4:3" | "16:9" (on a DVD: the whole frame of a title of that shape, as a video thumbnail shows it), "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}`
 - `asset.transcodeStatus` — Asset Transcode Status (Assets); not undoable  
   `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)}`
 
@@ -131,7 +131,7 @@ prints, made from DiscCraft's commands.
 - `timeline.setPosterFrame` — Set Poster Frame (Timeline)  
   `{"timeline": id, "chapter": index, "time"?: ticks | null, "timecode"?: string}`
 - `timeline.setEndAction` — Set End Action (Timeline)  
-  `{"timeline": id, "target": Link}`
+  `{"timeline": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `timeline.setParentalLevel` — Set Parental Level (Timeline)  
   `{"timeline": id, "level": null (the disc's level) | 0 (none) | 1-8}`
 - `timeline.setParentalAlternative` — Set If Not Allowed (Timeline)  
@@ -139,7 +139,7 @@ prints, made from DiscCraft's commands.
 - `timeline.setParentalChapter` — Set Chapter Parental Alternative (Timeline)  
   `{"timeline": id, "chapter": from 0 (the chapter's number - 1), "level": 2-8 (players below this level play the alternative) | null (no alternative), "asset"?: id (the alternative video; needed with level)}`
 - `timeline.setMenuRemote` — Set Remote Menu (Timeline)  
-  `{"timeline": id, "target": Link}`
+  `{"timeline": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `timeline.setPopupMenu` — Set Pop-up Menu (Timeline)  
   `{"timeline": id, "menu": id | null}`
 - `timeline.list` — List Timelines (Timeline); not undoable  
@@ -148,6 +148,8 @@ prints, made from DiscCraft's commands.
   `{"timeline": id, "asset": id, "language"?: string, "stream"?: number (the file's sound stream, 0 = its first)}`
 - `timeline.addSubtitleTrack` — Add Subtitle Track (Timeline)  
   `{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track)} → {"track", "tracks"}`
+- `timeline.duplicateSubtitleTrack` — Duplicate Track (Edit)  
+  `{"timeline": id, "track": index} → {"track"} (a copy of the subtitle track, its file, language, colour group and clips, after the last one)`
 - `timeline.importSourceChapters` — Source Chapters to Chapter Points (Timeline)  
   `{"timeline": id, "replace"?: bool (replaces the chapter points there are)} → {"added", "skipped"} (the chapters in an mkv or mp4)`
 - `timeline.importSourceSubtitles` — Subtitles in the Video to Subtitle Tracks (Timeline)  
@@ -163,7 +165,7 @@ prints, made from DiscCraft's commands.
 - `timeline.setAspect` — Set Timeline Aspect Ratio (Timeline)  
   `{"timeline": id, "aspect": "4:3" | "16:9" | null (the disc's)}`
 - `timeline.setOverride` — Set Override (Timeline)  
-  `{"timeline": id, "target": Link | null}`
+  `{"timeline": id, "target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `timeline.setUserOps` — Set User Operations (Timeline)  
   `{"timeline": id, "prohibited": ["fastForward", ...]}`
 - `timeline.trimAudio` — Trim Audio Clip (Timeline)  
@@ -190,15 +192,15 @@ prints, made from DiscCraft's commands.
 - `subtitle.cues` — List Subtitles (Timeline); not undoable  
   `{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)}`
 - `subtitle.addCue` — Add Subtitle (Timeline)  
-  `{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}`
+  `{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "group"?: 1-3, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick", "align"?: 0-100, "justify"?: "left" | "center" | "right", "image"?: {"path", "area", "colors"} (a picture subtitle's, as subtitle.cues lists it), "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own; a track whose file another track shows too gets a copy of its own first, the answer's "asset")}`
 - `subtitle.setCue` — Change Subtitle (Timeline)  
-  `{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}`
+  `{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own; a track whose file another track shows too gets a copy of its own first, the answer's "asset")}`
 - `subtitle.removeCue` — Delete Subtitle (Timeline)  
-  `{"asset": id, "cue": index}`
+  `{"asset": id, "cue": index, "ripple"?: bool (Ripple Delete: the subtitles the track shows after it move up by its length on the timeline; needs "timeline" and "track"), "timeline"?: id, "track"?: index (a track whose file another track shows too gets a copy of its own first, the answer's "asset"; left out: the file's subtitles on every track)}`
 - `subtitle.readImageScript` — Read Image Script (Timeline); not undoable  
   `{"path": string, "fab"?: bool (a FAB image script), "folder"?: string (a FAB script's pictures; default: the script's folder)}`
 - `subtitle.importImageScript` — Import Subtitles (Image Script) (Timeline)  
-  `{"path": string, "fab"?: bool, "folder"?: string, "background"?: "#rrggbb", "fill"?: "#rrggbb", "outline"?: "#rrggbb" (default: guessed from the first picture), "offset"?: ticks (Relative: added to every timecode)}`
+  `{"path": string, "fab"?: bool, "folder"?: string, "background"?: "#rrggbb", "fill"?: "#rrggbb", "outline"?: "#rrggbb" (default: guessed from the first picture), "offset"?: ticks (Relative: added to every timecode), "skip"?: bool (Encore's Skip All: a subtitle whose picture is not found, or that starts before the one before it ends, is left out; without it the script is refused)}`
 - `subtitle.exportSrt` — Export Subtitles (Timeline); not undoable  
   `{"asset": id, "path": string (.txt: Encore's text script, otherwise SRT), "timeline"?: id, "track"?: index (the subtitles as that timeline shows them; left out: as the file has them)}`
 
@@ -223,6 +225,8 @@ prints, made from DiscCraft's commands.
   `{"name"?: string, "slideSeconds"?: number}`
 - `slideshow.addSlide` — Add Slide (Slideshow)  
   `{"slideshow": id, "asset": id, "seconds"?: number}`
+- `slideshow.addSlides` — Add Slides (Slideshow)  
+  `{"slideshow": id, "assets": [id] (pictures, added in this order), "before"?: index (the gap they go to: before the slide at it; without it, the end), "seconds"?: number}`
 - `slideshow.setSlideDuration` — Set Slide Duration (Slideshow)  
   `{"slideshow": id, "slide": index, "seconds"?: number, "timecode"?: string, "time"?: ticks}`
 - `slideshow.setSlideScale` — Set Slide Scale (Slideshow)  
@@ -232,21 +236,27 @@ prints, made from DiscCraft's commands.
 - `slideshow.setSlideText` — Set Slide Name and Description (Slideshow)  
   `{"slideshow": id, "slide": index, "name"?: string, "description"?: string}`
 - `slideshow.setSlideTransition` — Set Slide Transition (Slideshow)  
-  `{"slideshow": id, "slide": index, "kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | null, "seconds"?: number, "timecode"?: string, "time"?: ticks}`
+  `{"slideshow": id, "slide": index, "kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound" | null, "seconds"?: number, "timecode"?: string, "time"?: ticks, "direction"?: "westToEast" | "eastToWest" | "northToSouth" | "southToNorth" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast", "reverse"?: bool, "borderWidth"?: 0-1000 (pixels), "borderColor"?: [r, g, b], "antiAliasing"?: "off" | "low" | "medium" | "high", "position"?: [x, y] (0-10000 pixels of the frame; Zoom's and Iris Round's centre)}`
 - `slideshow.setTransition` — Set Slideshow Transition (Slideshow)  
-  `{"slideshow": id, "kind"?: "none" | "crossDissolve" | "dipToBlack" | "wipe", "seconds"?: number, "timecode"?: string, "time"?: ticks}`
+  `{"slideshow": id, "kind"?: "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "timecode"?: string, "time"?: ticks, "direction"?: "westToEast" | "eastToWest" | "northToSouth" | "southToNorth" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast", "reverse"?: bool, "borderWidth"?: 0-1000 (pixels), "borderColor"?: [r, g, b], "antiAliasing"?: "off" | "low" | "medium" | "high", "position"?: [x, y] (0-10000 pixels of the frame; Zoom's and Iris Round's centre)}`
 - `slideshow.setSubtitleColors` — Set Slideshow Subtitle Color Set (Slideshow)  
   `{"slideshow": id, "groups": [{"fill": [r, g, b], "fillOpacity"?: 0-100, "stroke": [r, g, b], "strokeOpacity"?: 0-100, "antialias"?: [r, g, b], "antialiasOpacity"?: 0-100} x 3] | null}`
 - `slideshow.setSlideEffect` — Set Slide Pan and Zoom (Slideshow)  
-  `{"slideshow": id, "slide": index, "on"?: bool, "pan"?: "none" | "left" | "right" | "up" | "down", "zoom"?: "in" | "out" | "none"}`
+  `{"slideshow": id, "slide": index, "on"?: bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}`
+- `slideshow.pasteAttributes` — Paste Attributes (Slideshow)  
+  `{"slideshow": id, "slides": [index], "transition": {"kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "time"?: ticks} | null (null: the slideshow's), "transitionOptions"?: {"direction"?, "reverse"?, "borderWidth"?, "borderColor"?, "antiAliasing"?, "position"?} (as setSlideTransition's; left out, or each one left out: the first), "panZoom": bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}`
 - `slideshow.setRandomPanZoom` — Set Slideshow Random Pan and Zoom (Slideshow)  
-  `{"slideshow": id, "on": bool}`
+  `{"slideshow": id, "on": bool, "seed"?: number (the same seed, the same picks; without it, new ones each time)}`
 - `slideshow.setManualAdvance` — Set Slideshow Manual Advance (Slideshow)  
   `{"slideshow": id, "manual": bool, "slide"?: index (that slide only; without it, the whole slideshow)}`
 - `slideshow.setDefaultDuration` — Set Slideshow Slide Duration (Slideshow)  
   `{"slideshow": id, "seconds"?: number, "timecode"?: string, "time"?: ticks}`
 - `slideshow.removeSlide` — Delete Slide (Slideshow)  
   `{"slideshow": id, "slide": index}`
+- `slideshow.removeSlides` — Remove Slides (Slideshow)  
+  `{"slideshow": id, "slides": [index]}`
+- `slideshow.moveSlides` — Reorder Slides (Slideshow)  
+  `{"slideshow": id, "slides": [index], "before": index}`
 - `slideshow.setAudio` — Set Audio (Slideshow)  
   `{"slideshow": id, "asset"?: id | null}`
 - `slideshow.addAudioClip` — Add Slideshow Audio (Slideshow)  
@@ -258,28 +268,30 @@ prints, made from DiscCraft's commands.
 - `slideshow.setParentalLevel` — Set Parental Level (Slideshow)  
   `{"slideshow": id, "level": null (the disc's level) | 0 (none) | 1-8}`
 - `slideshow.setEndAction` — Set End Action (Slideshow)  
-  `{"slideshow": id, "target": Link}`
+  `{"slideshow": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `slideshow.setOverride` — Set Override (Slideshow)  
-  `{"slideshow": id, "target"?: Link} (where to go when the title the end action plays is over)`
+  `{"slideshow": id, "target"?: Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null} (where to go when the title the end action plays is over)`
 - `slideshow.setMenuRemote` — Set Remote Menu (Slideshow)  
-  `{"slideshow": id, "target": Link} (DVD; "lastMenu" unless it is set)`
+  `{"slideshow": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null} (DVD; "lastMenu" unless it is set)`
 - `slideshow.setUserOps` — Set User Operations (Slideshow)  
   `{"slideshow": id, "prohibited": [op]}`
 - `slideshow.list` — List Slideshows (Slideshow); not undoable  
   `{}`
+- `slideshow.renderStatus` — Slideshow Render Status (File ▸ Render); not undoable  
+  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"slideshows": [{"slideshow": id, "rendered": bool (in that build's cache for the show as it is now: File ▸ Render ▸ Slideshow, or a build; false without "path")}]}`
 
 ## 25.9 Playlists (`playlist`)
 
 - `playlist.create` — Create Playlist (Playlist)  
   `{"name"?: string, "items"?: [id]}`
 - `playlist.addItem` — Add Item (Playlist)  
-  `{"playlist": id, "timeline"?: id, "slideshow"?: id, "chapterPlaylist"?: id, "target"?: Link, "at"?: index}`
+  `{"playlist": id, "timeline"?: id, "chapter"?: index (the timeline's chapter to play from, from 0), "slideshow"?: id, "chapterPlaylist"?: id, "entry"?: index (the chapter playlist's item to play from, from 0), "target"?: Link, "at"?: index, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `playlist.moveItem` — Move Item (Playlist)  
   `{"playlist": id, "from": index, "to": index}`
 - `playlist.removeItem` — Delete Item (Playlist)  
   `{"playlist": id, "item": index}`
 - `playlist.setEndAction` — Set End Action (Playlist)  
-  `{"playlist": id, "target": Link}`
+  `{"playlist": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `playlist.list` — List Playlists (Playlist); not undoable  
   `{}`
 
@@ -296,9 +308,9 @@ prints, made from DiscCraft's commands.
 - `chapterplaylist.setParentalLevel` — Set Parental Level (Chapter Playlist)  
   `{"chapterPlaylist": id, "level": null (the disc's level) | 0 (none) | 1-8}`
 - `chapterplaylist.setEndAction` — Set End Action (Chapter Playlist)  
-  `{"chapterPlaylist": id, "target": Link}`
+  `{"chapterPlaylist": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `chapterplaylist.setOverride` — Set Override (Chapter Playlist)  
-  `{"chapterPlaylist": id, "target"?: Link}`
+  `{"chapterPlaylist": id, "target"?: Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `chapterplaylist.setOrder` — Set Playback Type (Chapter Playlist)  
   `{"chapterPlaylist": id, "order": "sequential" | "random" | "shuffle"}`
 - `chapterplaylist.setUserOps` — Set User Operations (Chapter Playlist)  
@@ -333,7 +345,7 @@ prints, made from DiscCraft's commands.
 - `menu.create` — Create Menu (Menu)  
   `{"name"?: string}`
 - `menu.setBackground` — Set Background (Menu)  
-  `{"menu": id, "color"?: "#RRGGBB", "asset"?: id, "video"?: id, "seconds"?: 1..30} (a menu made from a PSD keeps it over the video)`
+  `{"menu": id, "color"?: "#RRGGBB", "asset"?: id, "withoutBottomLayer"?: bool, "video"?: id, "seconds"?: 1..30} (a menu made from a PSD keeps it over the video; "withoutBottomLayer": true with a PSD's "asset" draws it without its bottom layer, black in its place, as Encore leaves such a menu without its video)`
 - `menu.setColors` — Set Colors (Menu)  
   `{"menu": id, "text"?: "#RRGGBB", "highlight"?: "#RRGGBB"}`
 - `menu.addButton` — Add Button (Menu)  
@@ -343,7 +355,7 @@ prints, made from DiscCraft's commands.
 - `menu.setDefaultButton` — Set Default Button (Menu)  
   `{"menu": id, "button": index}`
 - `menu.setOverride` — Set Menu Override (Menu)  
-  `{"menu": id, "target": Link | null}`
+  `{"menu": id, "target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `menu.setPopup` — Set as Blu-ray Pop-up Menu (Menu)  
   `{"menu": id, "on": bool}`
 - `menu.setPopupBackground` — Set Pop-up Background (Menu)  
@@ -357,7 +369,7 @@ prints, made from DiscCraft's commands.
 - `menu.setAudio` — Set Menu Audio (Menu)  
   `{"menu": id, "asset": id | null}`
 - `menu.setEndAction` — Set Menu End Action (Menu)  
-  `{"menu": id, "target": Link}`
+  `{"menu": id, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `menu.setDuration` — Set Menu Duration (Menu)  
   `{"menu": id, "seconds": 1..254 | null}`
 - `menu.setColorSet` — Set Menu Color Set (Menu)  
@@ -369,7 +381,7 @@ prints, made from DiscCraft's commands.
 - `menu.list` — List Menus (Menu); not undoable  
   `{}`
 - `menu.replaceColorSet` — Replace Menu Color Set (Menu)  
-  `{"menu": id, "colorSet": {"groups": [{"selected": [r, g, b], "activated": [r, g, b], "selectedOpacity"?: 0..100, "activatedOpacity"?: 0..100, "sameActivated"?: bool, "more"?: [{"selected": [r, g, b], "selectedOpacity"?: 0..100, "activated": [r, g, b], "activatedOpacity"?: 0..100} x 2]} x 3], "normal"?: {"color": [r, g, b], "opacity": 0..100}, "normalMore"?: [{"color": [r, g, b], "opacity": 0..100} x 2]} | null}`
+  `{"menu": id, "colorSet": {"groups": [{"selected": [r, g, b], "activated": [r, g, b], "selectedOpacity"?: 0..100, "activatedOpacity"?: 0..100, "sameActivated"?: bool, "more"?: [{"selected": [r, g, b], "selectedOpacity"?: 0..100, "activated": [r, g, b], "activatedOpacity"?: 0..100} x 2]} x 3], "normal"?: {"color": [r, g, b], "opacity": 0..100}, "normalMore"?: [{"color": [r, g, b], "opacity": 0..100} x 2]} | null (automatic), "menuDefault"?: bool (on the project's Menu Default, which "colorSet" becomes for every menu on it; without "colorSet" the menu takes it)}`
 - `menu.addText` — Add Text (Menu)  
   `{"menu": id, "text": string, "x": n, "y": n, "size"?: 8..200, "color"?: "#RRGGBB", "vertical"?: bool (vertical text), "boxWidth"?: 16..4096 (paragraph text's width), "font"?: string | null, "fontStyle"?: string | null, and the character settings of menu.setText (bold, align, tracking, …)}`
 - `menu.placeText` — Place Text (Menu)  
@@ -403,7 +415,9 @@ prints, made from DiscCraft's commands.
 - `menu.clearGuides` — Clear Guides (Menu)  
   `{"menu": id}`
 - `menu.setLayer` — Set Layer Visibility / Lock (Menu)  
-  `{"menu": id, "kind": "button" | "text" | "graphic", "index": n, "hidden"?: bool, "locked"?: bool}`
+  `{"menu": id, "kind": "button" | "text" | "graphic", "index": n, "hidden"?: bool (not true for a button that draws a button set of the menu's PSD), "locked"?: bool}`
+- `menu.setPsdLayerHidden` — Change Layer Visibility (Menu)  
+  `{"menu": id, "layer"?: id (a layer of the menu's PSD by its PSD layer id: no button set, page group, or (=n) layer in a button set), "name"?: string (without "layer": the topmost such layer of that name), "hidden": bool} → {"layer": id}`
 - `menu.addImage` — Place Image (Menu)  
   `{"menu": id, "asset": id, "x"?: n, "y"?: n, "w"?: n, "h"?: n, "opacity"?: 1..100}`
 - `menu.placePsdButton` — Place PSD Button (Library Button) (Menu)  
@@ -464,7 +478,7 @@ prints, made from DiscCraft's commands.
 - `button.setTransition` — Set Button Transition (Button)  
   `{"menu": id, "button": index, "asset": video asset id | null}`
 - `button.setOverride` — Set Button Override (Button)  
-  `{"menu": id, "button": index, "target": Link | null}`
+  `{"menu": id, "button": index, "target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `button.setLabel` — Set Label (Button)  
   `{"menu": id, "button": index, "label": string}`
 - `button.setRoutes` — Set Button Routes (Button)  
@@ -511,9 +525,9 @@ prints, made from DiscCraft's commands.
 - `nav.setFirstPlay` — Set First Play (Navigation)  
   `{"target": Link}`
 - `nav.setFirstPlayOverride` — Set Disc Override (Disc)  
-  `{"target": Link | null}`
+  `{"target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 - `nav.setTitleRemote` — Set Title Button (Navigation)  
-  `{"target": Link}`
+  `{"target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}`
 
 ## 25.16 The Flowchart (`flowchart`)
 
@@ -545,7 +559,7 @@ prints, made from DiscCraft's commands.
 - `disc.setSubtitle` — Set Disc Subtitle (Disc)  
   `{"track": 1..32 | "off" | null}`
 - `disc.setKind` — Set Disc Kind (Disc)  
-  `{"kind": "dvd"|"bluRay"}`
+  `{"kind": "dvd"|"bluRay" (a DVD made a Blu-ray takes Encore's Blu-ray video, 1080i59.94 or 1080i50 in H.264, when its own is SD with the automatic codec; one it had stays)}`
 - `disc.setStandard` — Set TV Standard (Disc)  
   `{"standard": "ntsc"|"pal"}`
 - `disc.setAspect` — Set Aspect Ratio (Disc)  

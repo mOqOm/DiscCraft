@@ -41,34 +41,23 @@ pub fn chosen_pixel_aspect(path: &Path) -> Option<(u32, u32)> {
         .map(|(_, aspect)| *aspect)
 }
 
-/// The pixel aspect ratio Encore takes a still whose file says none to have, by its size: a DVD frame's (720 x 480
-/// or 486, 720 x 576) has SD pixels (Encore's Interpret Footage of a 720 x 480 PNG: "SD NTSC (0.9091)"), so it
-/// lies on a 4:3 DVD frame pixel for pixel: the 4:3 frame's own pixel here (8:9 NTSC, 16:15 PAL; Adobe's 0.9091
-/// counts 704 of the 720 pixels as the picture, which would leave the still a few lines short of the frame). Any
-/// other size has square pixels.
+/// The pixel aspect ratio the still `path` is taken to have when the project chose none: what the media reader read
+/// from it (`read`), else what its file says ([`disccraft_photo::pixel_aspect`]: a PNG's `pHYs`, a Photoshop
+/// document's pixel aspect ratio), else square, whatever its size. M6.1282: Encore CS6 takes a still so: a 720 x 480
+/// PNG that says nothing, or square pixels, is a picture of 3:2 on a 4:3 DVD (720 x 436 between bars) and on its menus,
+/// though its Interpret Footage names "SD NTSC (0.9091)"; one that says 10:11 fills the frame, one that says 40:33 is
+/// 16:9. M6.320 had given every still of a DVD frame's size SD pixels, and the reader leaves a PNG's `pHYs` out.
 #[must_use]
-pub fn still_default_aspect(width: u32, height: u32) -> (u32, u32) {
-    match (width, height) {
-        (720, 480) => (8, 9),
-        (720, 486) => (9, 10),
-        (720, 576) => (16, 15),
-        _ => (1, 1),
-    }
-}
-
-/// The pixel aspect ratio a still of `width` x `height` whose file says `file` is taken to have when the project
-/// chose none: what the file says, else Encore's default for its size.
-#[must_use]
-pub fn still_own_aspect((width, height): (u32, u32), file: (u32, u32)) -> (u32, u32) {
-    if file.0 > 0 && file.1 > 0 && file != (1, 1) {
-        file
+pub fn still_own_aspect(path: &Path, read: (u32, u32)) -> (u32, u32) {
+    if read.0 > 0 && read.1 > 0 && read != (1, 1) {
+        read
     } else {
-        still_default_aspect(width, height)
+        disccraft_photo::pixel_aspect(path).unwrap_or((1, 1))
     }
 }
 
-/// The pixel aspect ratio the still `input` has of its own (what its file says, else Encore's default for its
-/// size), whatever is chosen for it.
+/// The pixel aspect ratio the still `input` has of its own (what its file says, else square), whatever is chosen for
+/// it.
 ///
 /// # Errors
 ///
@@ -80,7 +69,7 @@ pub fn still_pixel_aspect(input: &Path) -> Result<(u32, u32), TranscodeError> {
         .video
         .as_ref()
         .ok_or_else(|| TranscodeError::Unsupported("not a picture".to_string()))?;
-    Ok(still_own_aspect((video.width, video.height), video.par))
+    Ok(still_own_aspect(input, video.par))
 }
 
 /// The pixel aspect ratio the video file `input` says its pictures have (width over height of a pixel; square
@@ -110,6 +99,16 @@ pub fn pixel_aspect(input: &Path) -> Result<(u32, u32), TranscodeError> {
 pub fn was_drawn_narrow(input: &Path, standard: crate::Standard, wide: bool) -> bool {
     picture_shape(input)
         .is_some_and(|(size, par)| crate::picture::was_drawn_narrow(size, par, (standard, wide)))
+}
+
+/// M6.1279: whether the pictures of the video at `input` go elsewhere on a disc of `standard`, on a title that is 16:9
+/// when `wide`, now that a picture lies in the middle [`crate::ACTIVE_WIDTH`] of the frame's 720 pixels: they were drawn
+/// over all of them (or between bars of the old size). The conversions' caches make them again.
+#[must_use]
+pub fn moved_by_the_active_width(input: &Path, standard: crate::Standard, wide: bool) -> bool {
+    picture_shape(input).is_some_and(|(size, par)| {
+        crate::picture::moved_by_the_active_width(size, par, (standard, wide))
+    })
 }
 
 /// M6.951: whether the pictures of the video at `input` are made another size for a disc of `standard`, on a title that is
@@ -151,27 +150,17 @@ fn picture_shape(input: &Path) -> Option<((u32, u32), (u32, u32))> {
 
 #[cfg(test)]
 mod tests {
-    use super::{chosen_pixel_aspect, set_pixel_aspects, still_default_aspect, still_own_aspect};
+    use super::{chosen_pixel_aspect, set_pixel_aspects, still_own_aspect};
     use std::path::Path;
 
-    /// M6.320: a still the size of a DVD frame has SD pixels (Encore's "SD NTSC (0.9091)" for 720 x 480); others
-    /// square; a file that says its own shape keeps it.
+    /// M6.1282: a still whose file says nothing has square pixels, whatever its size (M6.320 gave one of a DVD frame's
+    /// size SD pixels); what the reader read of it stays.
     #[test]
-    fn a_dvd_sized_still_has_sd_pixels() {
-        // Each a 4:3 picture.
-        for ((width, height), (num, den)) in [
-            ((720, 480), (8, 9)),
-            ((720, 486), (9, 10)),
-            ((720, 576), (16, 15)),
-        ] {
-            assert_eq!(still_default_aspect(width, height), (num, den));
-            assert_eq!(width * num * 3, height * den * 4);
-        }
-        assert_eq!(still_default_aspect(640, 480), (1, 1));
-        assert_eq!(still_default_aspect(1920, 1080), (1, 1));
-        assert_eq!(still_own_aspect((720, 480), (1, 1)), (8, 9));
-        assert_eq!(still_own_aspect((720, 480), (40, 33)), (40, 33));
-        assert_eq!(still_own_aspect((640, 480), (0, 1)), (1, 1));
+    fn a_still_that_says_nothing_has_square_pixels() {
+        let none = Path::new("no such picture.png");
+        assert_eq!(still_own_aspect(none, (1, 1)), (1, 1));
+        assert_eq!(still_own_aspect(none, (0, 1)), (1, 1));
+        assert_eq!(still_own_aspect(none, (40, 33)), (40, 33));
     }
 
     #[test]

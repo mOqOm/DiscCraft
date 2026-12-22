@@ -12,7 +12,11 @@ use disccraft_transcode::h264_sps::{first_in_annex_b, top_field_first_in_annex_b
 
 /// A 1920 x 1080 NV12 frame: a luma ramp moved by `frame`, grey chroma.
 fn picture(frame: usize) -> Vec<u8> {
-    let (width, height) = (1920, 1080);
+    picture_of((1920, 1080), frame)
+}
+
+/// [`picture`] of `width` x `height`.
+fn picture_of((width, height): (usize, usize), frame: usize) -> Vec<u8> {
     let mut nv12 = Vec::with_capacity(width * height * 3 / 2);
     for row in 0..height {
         nv12.extend(
@@ -48,6 +52,7 @@ fn nvidia_codes_each_frame_as_its_two_fields() {
             sar: (1, 1),
             cbr: false,
             fields: Some(top_first),
+            colours: disccraft_transcode::hd::StreamColours::HD,
         };
         let mut encoder = match HwVideoEncoder::open(&config) {
             Ok(encoder) => encoder,
@@ -85,6 +90,72 @@ fn nvidia_codes_each_frame_as_its_two_fields() {
         assert_eq!(
             top_field_first_in_annex_b(&packets[0].data, &sps),
             Some(top_first)
+        );
+    }
+}
+
+/// M6.1215: the VUI says the stream's colours: an SD Blu-ray's BT.601 with NTSC's or PAL's video format (480 lines
+/// SMPTE 170M's primaries, transfer and matrix, 6, 6, 6; 576 lines BT.470 System B, G's primaries and matrix, 5, 6, 5),
+/// an HD stream's BT.709 (1, 1, 1) with the video format unspecified (5), as before, all at 16-235.
+#[test]
+fn nvidia_says_the_streams_colours() {
+    use disccraft_transcode::hd::StreamColours;
+    for ((width, height), (fps_num, fps_den), colours) in [
+        ((720, 480), (30_000, 1001), StreamColours::NTSC),
+        ((720, 576), (25, 1), StreamColours::PAL),
+        ((1920, 1080), (30_000, 1001), StreamColours::HD),
+    ] {
+        let config = HwVideoConfig {
+            codec: HwCodec::H264,
+            width,
+            height,
+            fps_num,
+            fps_den,
+            bitrate: 8_000_000,
+            max_bitrate: 15_000_000,
+            buffer_bits: 15_000_000,
+            gop: 12,
+            b_frames: 0,
+            slices: 4,
+            sar: (1, 1),
+            cbr: false,
+            fields: Some(true),
+            colours,
+        };
+        let mut encoder = match HwVideoEncoder::open(&config) {
+            Ok(encoder) => encoder,
+            Err(why) => {
+                eprintln!("no NVIDIA encoder that codes fields here; skipping ({why})");
+                return;
+            }
+        };
+        let size = (width as usize, height as usize);
+        let mut packets = Vec::new();
+        for frame in 0..4 {
+            let pts = i64::try_from(frame).unwrap() * 10_000_000 * i64::from(fps_den)
+                / i64::from(fps_num);
+            packets.extend(
+                encoder
+                    .encode(&picture_of(size, frame), pts, false)
+                    .unwrap(),
+            );
+        }
+        packets.extend(encoder.finish().unwrap());
+        let sps = first_in_annex_b(&packets[0].data).expect("parameter sets before the first IDR");
+        assert_eq!(
+            (
+                sps.video_format,
+                sps.primaries_transfer,
+                sps.matrix,
+                sps.full_range
+            ),
+            (
+                Some(colours.video_format),
+                Some((colours.primaries, colours.transfer)),
+                Some(colours.matrix),
+                false
+            ),
+            "{height}"
         );
     }
 }

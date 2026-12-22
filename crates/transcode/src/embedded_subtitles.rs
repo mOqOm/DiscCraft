@@ -29,7 +29,6 @@ use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff;
 use craft_media::matroska::{ContentEncoding, Demuxer, OpenOptions, Track, TrackKind};
 
@@ -474,8 +473,8 @@ fn mp4_text_tracks(file: &isobmff::Mp4File) -> Vec<usize> {
         .collect()
 }
 
-pub(crate) fn open_mp4(path: &Path) -> Option<(ReadSeekSource<std::fs::File>, isobmff::Mp4File)> {
-    let source = ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+pub(crate) fn open_mp4(path: &Path) -> Option<(std::fs::File, isobmff::Mp4File)> {
+    let source = std::fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     Some((source, file))
 }
@@ -589,7 +588,7 @@ fn extract_mp4_text(path: &Path, stream: usize, folder: &Path) -> Result<PathBuf
 /// `stream`.
 fn extract_mp4_vobsub(
     path: &Path,
-    (source, file, index): (&ReadSeekSource<std::fs::File>, &isobmff::Mp4File, usize),
+    (source, file, index): (&std::fs::File, &isobmff::Mp4File, usize),
     (stream, folder): (usize, &Path),
 ) -> Result<PathBuf, TranscodeError> {
     let fail = |message: String| TranscodeError::Decode(format!("{}: {message}", path.display()));
@@ -785,7 +784,7 @@ fn push_pts(out: &mut Vec<u8>, pts: u64) {
     out.push(0x01 | ((pts << 1) & 0xFE) as u8);
 }
 
-pub(crate) fn open(path: &Path, index: bool) -> Option<Demuxer<ReadSeekSource<std::fs::File>>> {
+pub(crate) fn open(path: &Path, index: bool) -> Option<Demuxer<std::fs::File>> {
     let mut head = [0u8; 4];
     std::fs::File::open(path)
         .and_then(|mut file| file.read_exact(&mut head))
@@ -793,7 +792,7 @@ pub(crate) fn open(path: &Path, index: bool) -> Option<Demuxer<ReadSeekSource<st
     if head != [0x1A, 0x45, 0xDF, 0xA3] {
         return None;
     }
-    let source = ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let options = OpenOptions {
         index,
         verify_crc: false,

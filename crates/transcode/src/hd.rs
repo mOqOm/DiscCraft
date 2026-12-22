@@ -22,7 +22,7 @@ use filmcraft_time::Tick;
 use crate::decoded_room::{DecodedRoom, Needs, Work, photo_of};
 use crate::film_on_card::{Decoded, FilmOnCard};
 use crate::film_pictures::{FilmPictures, Shots, picture_at};
-use crate::plane_colour::{PlanePicture, colour_map};
+use crate::plane_colour::PlanePicture;
 use crate::resample::{Samples, Shrink};
 use crate::source::Source;
 use crate::stream_fields::FieldsFrom;
@@ -83,6 +83,71 @@ pub enum HdCodec {
     /// BT.709 colour, the 8-bit pictures carried at 10 bits. Annex B with an access unit delimiter before every
     /// picture and the parameter sets before every IDR picture. One pass (a two-pass encode is made in one).
     Hevc,
+}
+
+/// M6.1215: the colours a stream's pictures are made in and its VUI says (H.264 E.2.1, in H.273's code points), always at
+/// 16–235.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamColours {
+    /// `video_format`: 1 PAL, 2 NTSC, 5 unspecified.
+    pub video_format: u8,
+    /// `colour_primaries`: 1 BT.709, 5 BT.470 System B, G (625 lines), 6 SMPTE 170M (525 lines).
+    pub primaries: u8,
+    /// `transfer_characteristics`: 1 BT.709, 6 BT.601 (the same curve).
+    pub transfer: u8,
+    /// `matrix_coefficients`: 1 BT.709; 5 BT.470 System B, G and 6 SMPTE 170M, both BT.601's.
+    pub matrix: u8,
+}
+
+impl StreamColours {
+    /// An HD stream's: BT.709, the video format unspecified.
+    pub const HD: Self = Self {
+        video_format: 5,
+        primaries: 1,
+        transfer: 1,
+        matrix: 1,
+    };
+
+    /// A stream of 480 lines: NTSC's video format and SMPTE 170M's primaries, transfer and matrix (BT.601 for 525
+    /// lines), as Encore's standard-definition MPEG-2 says them.
+    pub const NTSC: Self = Self {
+        video_format: 2,
+        primaries: 6,
+        transfer: 6,
+        matrix: 6,
+    };
+
+    /// A stream of 576 lines: PAL's video format, BT.470 System B, G's primaries and matrix and BT.601's transfer (BT.601
+    /// for 625 lines).
+    pub const PAL: Self = Self {
+        video_format: 1,
+        primaries: 5,
+        transfer: 6,
+        matrix: 5,
+    };
+
+    /// The matrix the pictures are converted by.
+    pub(crate) fn conversion(self) -> filmcraft_color::Matrix {
+        if self.matrix == 1 {
+            filmcraft_color::Matrix::Bt709
+        } else {
+            filmcraft_color::Matrix::Bt601
+        }
+    }
+}
+
+impl HdOptions {
+    /// M6.1215: the colours of the stream: a standard-definition frame's (720 x 480 or 720 x 576, an SD Blu-ray's H.264)
+    /// BT.601's, as Encore's and Adobe's encoders make them and as players take a picture of that size to be when it does not
+    /// say; any other's BT.709's (they had been for SD too).
+    #[must_use]
+    pub fn colours(&self) -> StreamColours {
+        match (self.codec, self.width, self.height) {
+            (HdCodec::H264, 720, 480) => StreamColours::NTSC,
+            (HdCodec::H264, 720, 576) => StreamColours::PAL,
+            _ => StreamColours::HD,
+        }
+    }
 }
 
 /// One coded picture from either encoder, its times counted in frames.
@@ -173,6 +238,8 @@ pub struct HardwareConfig {
     /// M12.51: `Some(top_first)` for an interlaced format's H.264: each frame (its two fields interleaved) coded as
     /// two field pictures, the top one first or not; `None` for progressive frames.
     pub fields: Option<bool>,
+    /// M6.1215: the colours the pictures are in, to say in the VUI ([`HdOptions::colours`]).
+    pub colours: StreamColours,
 }
 
 /// Makes a [`HardwareVideo`] encoder for an HD stream, or says why it cannot.
@@ -290,7 +357,8 @@ pub struct GpuColours {
     pub bits: u32,
     /// The grid's points along each axis.
     pub points: u32,
-    /// For each point (Y' slowest, Cr fastest), its BT.709 Y'CbCr at 16–235: `points`³ x 3 values.
+    /// For each point (Y' slowest, Cr fastest), its Y'CbCr in the stream's colours at 16–235 (BT.709's, M6.1215 an SD
+    /// stream's BT.601's): `points`³ x 3 values.
     pub table: Vec<f32>,
 }
 
@@ -308,7 +376,8 @@ pub struct GpuSource {
     /// M12.57: how its pictures are turned to be shown: a, b, c, d of the matrix taking a coded sample (x, y) to
     /// (a x + c y, b x + d y), each -1, 0 or 1 (an MP4 track's; `[1, 0, 0, 1]`: not turned).
     pub turn: [i32; 4],
-    /// M12.58: the table that converts its colours (HDR, BT.2020), or none (already BT.709 at 16–235).
+    /// M12.58: the table that converts its colours (HDR, BT.2020; M6.1215: for an SD stream, BT.709 and full range too), or
+    /// none (already in the stream's colours at 16–235).
     pub colours: Option<GpuColours>,
     /// M12.60: an interlaced source whose two fields stay apart in the frames coded as fields (the same lines, the
     /// same rate, [`fields_from`]): decoded woven and scaled across only. M12.69: with [`GpuSource::moments`], at
@@ -543,6 +612,7 @@ fn hardware_config(
         },
         sar: output_pixel_aspect(options.width, options.height, options.wide),
         fields: hardware_fields(options, codec, kept),
+        colours: options.colours(),
     }
 }
 
@@ -765,6 +835,15 @@ enum HdStats {
     Mpeg2(Vec<disccraft_mpeg2venc::encoder::PictureStats>),
 }
 
+/// What a part's pictures encoded again are to look like: another encode of them (MPEG-2's two passes).
+#[derive(Debug, Clone, Copy)]
+enum Like<'a> {
+    /// M6.1250: the bytes an I, a P and a B picture took in it on average ([`HdPart::like`]).
+    Sizes([u32; 3]),
+    /// M6.1260: each of its pictures ([`HdPart::like_pictures`]).
+    Pictures(&'a [disccraft_mpeg2venc::encoder::PictureStats]),
+}
+
 /// The pictures of a Blu-ray's MPEG-2 GOP of `second` pictures a second (M6.889): an I picture and as many B B P groups as
 /// stay under a second, the longest a Blu-ray's GOP may be (the GOPs are closed: each ends with a P picture). Against half a
 /// second, as on a DVD, VMAF rose by 0.56 at 18 Mbit/s and 0.25 at 28 on average over seven 1080p clips (at most 0.91), and
@@ -895,7 +974,7 @@ fn mpeg2_frame(
 
 impl HdEncoder {
     fn new(options: &HdOptions) -> Result<Self, TranscodeError> {
-        Self::with_pass(options, HdPass::Single, None)
+        Self::with_pass(options, (HdPass::Single, None), None)
     }
 
     /// The registered hardware encoder for a video's H.264 (M12.40; M12.51 an interlaced format's as fields, `kept`
@@ -953,10 +1032,13 @@ impl HdEncoder {
     /// An encoder for `pass` of a two-pass encode; `fields`: of pictures whose two fields were taken at different
     /// moments, the top one first or not ([`fields_from`]), which MPEG-2 codes with its field tools (M12.36) and both
     /// codecs mark in that order (M12.42: a source whose bottom field comes first stays so). H.264 codes the
-    /// interlaced formats' frames as interlaced frames either way.
+    /// interlaced formats' frames as interlaced frames either way. M6.1250: MPEG-2's second pass shares its bits between
+    /// the picture types as `like` (an I, a P and a B picture's bytes in another encode, [`HdPart::like`]). M6.1260: or
+    /// aims at each of another encode's pictures, and both passes code its reference pictures as such
+    /// ([`HdPart::like_pictures`]).
     fn with_pass(
         options: &HdOptions,
-        pass: HdPass,
+        (pass, like): (HdPass, Option<Like<'_>>),
         fields: Option<bool>,
     ) -> Result<Self, TranscodeError> {
         match options.codec {
@@ -981,8 +1063,22 @@ impl HdEncoder {
                 if let Some(top_first) = fields {
                     encoder.set_interlaced(top_first);
                 }
+                if let Some(Like::Pictures(pictures)) = like {
+                    encoder.set_references(
+                        pictures
+                            .iter()
+                            .map(|picture| !picture.bidirectional)
+                            .collect(),
+                    );
+                }
                 match &pass {
-                    HdPass::Second(HdStats::Mpeg2(first)) => encoder.plan_second_pass(first),
+                    HdPass::Second(HdStats::Mpeg2(first)) => match like {
+                        Some(Like::Sizes(sizes)) => encoder.plan_second_pass_like(first, sizes),
+                        Some(Like::Pictures(pictures)) => {
+                            encoder.plan_second_pass_as(first, pictures);
+                        }
+                        None => encoder.plan_second_pass(first),
+                    },
                     // M6.740: the first pass measures with Test Model 5's rate control, as before.
                     HdPass::First => encoder.set_first_pass(),
                     HdPass::Single | HdPass::Second(_) => {}
@@ -1516,7 +1612,7 @@ fn source_range(total: Tick, range: (Tick, Option<Tick>)) -> (Tick, Tick) {
 }
 
 /// A part of an input to encode ([`transcode_h264_part`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HdPart {
     /// Where it starts and ends in the input's time (`None`: at the input's end).
     pub range: (Tick, Option<Tick>),
@@ -1527,6 +1623,16 @@ pub struct HdPart {
     /// others: the rate control of a graphics card takes longer than that to settle (the first pictures of so short a part
     /// took the bits of the others, 44 dB and then 29).
     pub between: bool,
+    /// M6.1250: the bytes an I, a P and a B picture took on average in the encode the part's pictures are to look like (a
+    /// chapter's group encoded again): MPEG-2's second pass shares its bits between the types as those. Its target may then be
+    /// above the peak, in two passes: the caller sees that the buffer holds what it takes.
+    pub like: Option<[u32; 3]>,
+    /// M6.1260: the pictures of the encode the part's pictures are to look like (a chapter's group of a clip encoded in
+    /// two passes), in display order from the part's first: what each took, its quantiser_scale_code and its type. MPEG-2
+    /// codes the same pictures as reference pictures, and its second pass aims each at what its own took, no finer than
+    /// that took it ([`disccraft_mpeg2venc::encoder::Encoder::plan_second_pass_as`]). Its target may be above the peak, as
+    /// with [`HdPart::like`] (instead of which it is taken).
+    pub like_pictures: Option<Vec<disccraft_mpeg2venc::encoder::PictureStats>>,
 }
 
 /// [`transcode_h264`] of a part of the input: from `range.0` to `range.1` of its time (`None`: to its end). The
@@ -1557,7 +1663,16 @@ pub fn transcode_h264_part(
     scan_file: Option<&Path>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<u64, TranscodeError> {
-    validate_options(options)?;
+    // M6.1250: MPEG-2's second pass of a part between pictures that are there already (M6.1260: its pictures').
+    let like = match (&part.like_pictures, part.like) {
+        (Some(pictures), _) => Some(Like::Pictures(pictures)),
+        (None, Some(sizes)) => Some(Like::Sizes(sizes)),
+        (None, None) => None,
+    }
+    .filter(|_| {
+        part.between && options.mode == crate::RateMode::Vbr2Pass && options.codec == HdCodec::Mpeg2
+    });
+    validate_options(options, like.is_some())?;
     let (source, _reading) = crate::readers::to_convert(input)?;
     let source = source
         .on_a_disc_of((options.fps_num, options.fps_den))
@@ -1566,7 +1681,7 @@ pub fn transcode_h264_part(
     transcode_part(
         &source,
         out,
-        options,
+        (options, like),
         (start, frames, !part.between),
         scan_file,
         progress,
@@ -1614,7 +1729,7 @@ fn frames_of(
 fn transcode_part(
     source: &Source,
     (es_out, index_out): (&Path, &Path),
-    options: &HdOptions,
+    (options, like): (&HdOptions, Option<Like<'_>>),
     (range_start, frames, hardware): (Tick, u64, bool),
     scan_file: Option<&Path>,
     progress: &mut dyn FnMut(f32),
@@ -1726,7 +1841,8 @@ fn transcode_part(
     let two_pass =
         options.mode == crate::RateMode::Vbr2Pass && frames > 1 && options.codec != HdCodec::Hevc;
     let pass = if two_pass {
-        let mut first = HdEncoder::with_pass(options, HdPass::First, kept)?;
+        // (M6.1260: with the reference pictures of the encode it is to look like.)
+        let mut first = HdEncoder::with_pass(options, (HdPass::First, like), kept)?;
         let mut nowhere = std::io::sink();
         let mut discarded = PacketWriter::new(&mut nowhere, es_out);
         encode_range(
@@ -1785,7 +1901,7 @@ fn transcode_part(
 
     let file = File::create(es_out).map_err(|error| io_error(es_out, error))?;
     let mut writer = BufWriter::new(file);
-    let mut encoder = HdEncoder::with_pass(options, pass, kept)?;
+    let mut encoder = HdEncoder::with_pass(options, (pass, like), kept)?;
     encoder.set_frame_count(frames);
     if let Some(scan) = scan {
         encoder.set_scan(scan)?;
@@ -1881,6 +1997,15 @@ pub fn share_in_time(units: &[AccessUnit], options: &HdOptions, range: &Range<us
     })
 }
 
+/// M6.1250: the most bits the access units `range` of `units` may take in all for a player's buffer to hold them, and those
+/// behind them, in time at the maximum bit rate of `options`, as far as the buffer is not full meanwhile. `None` for a codec
+/// this does not tell (HEVC).
+#[must_use]
+pub fn room_for(units: &[AccessUnit], options: &HdOptions, range: &Range<usize>) -> Option<u64> {
+    let buffer = title_buffer(options)?;
+    u64::try_from(player_buffer::room_for(units, buffer, range)).ok()
+}
+
 /// The buffer of a player for a title's clips encoded with `options`, each of whose pictures is as small as it has to be by
 /// itself.
 fn title_buffer(options: &HdOptions) -> Option<player_buffer::Buffer> {
@@ -1926,7 +2051,7 @@ pub fn keep_h264_to_the_buffer(
     options: &HdOptions,
     part: &HdPart,
 ) -> Result<bool, TranscodeError> {
-    validate_options(options)?;
+    validate_options(options, false)?;
     let mut units = read_h264_index(index)?;
     if file_fits_the_buffer(es, &units, options) {
         return Ok(false);
@@ -2291,30 +2416,53 @@ fn gpu_pass(
         Some((nits, picture)) => (Some(*nits), picture),
         None => (None, &first),
     };
-    let colours = match colour_map(samples.color) {
+    let bits = match &samples.data {
+        PixelData::Yuv8 {
+            chroma: Chroma::C420,
+            alpha: None,
+            ..
+        } => Some(8),
+        PixelData::Yuv16 {
+            chroma: Chroma::C420,
+            alpha: None,
+            bits,
+            ..
+        } => Some(*bits),
+        _ => None,
+    };
+    // M6.1215: in the stream's colours (an SD stream's BT.601).
+    let matrix = options.colours().conversion();
+    let points = crate::colour_table::TABLE_POINTS;
+    let colours = match crate::plane_colour::colour_map_to(samples.color, matrix) {
         Some(None) => None,
-        Some(Some(_)) => return Ok(None),
-        None => {
-            let bits = match &samples.data {
-                PixelData::Yuv8 {
-                    chroma: Chroma::C420,
-                    alpha: None,
-                    ..
-                } => 8,
-                PixelData::Yuv16 {
-                    chroma: Chroma::C420,
-                    alpha: None,
-                    bits,
-                    ..
-                } => *bits,
-                _ => return Ok(None),
+        // An HD stream's: BT.601 and full range on the processor (M12.55).
+        Some(Some(_)) if matrix == filmcraft_color::Matrix::Bt709 => return Ok(None),
+        // M6.1215: an SD stream's (most often of an HD source, BT.709) by a table of the map the processor makes.
+        Some(Some(map)) => {
+            let Some(bits) = bits else {
+                return Ok(None);
             };
-            let Some(table) = crate::colour_table::colour_table(samples.color, bits, nits) else {
+            let range = samples.color.range;
+            let Some(table) = map.table(bits, range, points) else {
                 return Ok(None);
             };
             Some(GpuColours {
                 bits,
-                points: crate::colour_table::TABLE_POINTS,
+                points,
+                table,
+            })
+        }
+        None => {
+            let Some(bits) = bits else {
+                return Ok(None);
+            };
+            let Some(table) = crate::colour_table::colour_table(samples.color, bits, nits, matrix)
+            else {
+                return Ok(None);
+            };
+            Some(GpuColours {
+                bits,
+                points,
                 table,
             })
         }
@@ -3013,7 +3161,7 @@ pub fn encode_h264_black(
     index_out: &Path,
     options: &HdOptions,
 ) -> Result<u64, TranscodeError> {
-    validate_options(options)?;
+    validate_options(options, false)?;
     if frames == 0 || frames > MAX_BLACK_FRAMES {
         return Err(TranscodeError::Unsupported(
             "a gap must be between one frame and three hours".to_string(),
@@ -3048,7 +3196,7 @@ pub fn encode_h264_black(
 /// constant quantiser fine enough for text. With [`HdCodec::Mpeg2`], an MPEG-2 sequence of one I picture, ended by
 /// its sequence end code.
 pub fn encode_h264_still(rgb: &[u8], options: &HdOptions) -> Result<Vec<u8>, TranscodeError> {
-    validate_options(options)?;
+    validate_options(options, false)?;
     let expected = usize::try_from(options.width)
         .ok()
         .and_then(|width| width.checked_mul(usize::try_from(options.height).ok()?))
@@ -3154,8 +3302,8 @@ impl H264Frames {
     ///
     /// When the options are out of range or the encoder cannot start.
     pub fn of_fields(options: &HdOptions, top_first: Option<bool>) -> Result<Self, TranscodeError> {
-        validate_options(options)?;
-        let encoder = HdEncoder::with_pass(options, HdPass::Single, top_first)?;
+        validate_options(options, false)?;
+        let encoder = HdEncoder::with_pass(options, (HdPass::Single, None), top_first)?;
         Ok(Self {
             encoder,
             top_first,
@@ -3214,7 +3362,7 @@ impl H264Frames {
         }
         self.encoder = match self.quantiser {
             Some(quantiser) => HdEncoder::at_quantiser(&self.options, quantiser, self.top_first)?,
-            None => HdEncoder::with_pass(&self.options, HdPass::Single, self.top_first)?,
+            None => HdEncoder::with_pass(&self.options, (HdPass::Single, None), self.top_first)?,
         };
         self.first = self.next;
         Ok(())
@@ -3428,8 +3576,9 @@ pub fn read_unit(file: &mut File, offset: u64, len: u32) -> std::io::Result<Vec<
     Ok(bytes)
 }
 
-/// Validate HD options.
-fn validate_options(options: &HdOptions) -> Result<(), TranscodeError> {
+/// Validate HD options. M6.1250: the target may be above the peak when `over` (a chapter's group encoded again in two passes,
+/// [`HdPart::like`], M6.1260: [`HdPart::like_pictures`]).
+fn validate_options(options: &HdOptions, over: bool) -> Result<(), TranscodeError> {
     if options.width == 0
         || options.height == 0
         || !options.width.is_multiple_of(2)
@@ -3446,7 +3595,10 @@ fn validate_options(options: &HdOptions) -> Result<(), TranscodeError> {
             "frame rate must be positive".to_string(),
         ));
     }
-    if options.target_kbps == 0 || options.max_kbps == 0 || options.target_kbps > options.max_kbps {
+    if options.target_kbps == 0
+        || options.max_kbps == 0
+        || (options.target_kbps > options.max_kbps && !over)
+    {
         return Err(TranscodeError::Unsupported(
             "bitrate must be positive and target <= max".to_string(),
         ));
@@ -3564,6 +3716,17 @@ fn encoder_config(options: &HdOptions) -> EncoderConfig {
         u16::try_from(wide).unwrap_or(1),
         u16::try_from(tall).unwrap_or(1),
     );
+    // M6.1215: the colours the pictures are made in (an SD stream's BT.601; the encoder's own BT.709 otherwise). M6.1226:
+    // and an SD stream's video format, NTSC or PAL, as NVENC writes it; HD leaves the encoder's own (5, unspecified).
+    let colours = options.colours();
+    config.color = craft_video::h264::ColorConfig {
+        primaries: colours.primaries,
+        transfer: colours.transfer,
+        matrix: colours.matrix,
+        full_range: false,
+    };
+    config.video_format =
+        (colours.video_format != StreamColours::HD.video_format).then_some(colours.video_format);
     config
 }
 
@@ -3648,13 +3811,15 @@ fn plane_planes(frame: &VideoFrame, options: &HdOptions) -> Option<YuvPlanes> {
 
 /// The stream's planes made from the decoded picture's own, without turning it into RGB and back: brought to 8-bit
 /// 4:2:0 ([`crate::plane_colour::plane_picture`], M12.50), as they are when the picture fills the stream's frame ([`direct_planes`],
-/// M12.46) or scaled in the planes ([`scaled_planes`], M12.49), and their colours moved to BT.709 at 16–235
-/// ([`crate::plane_colour::ColourMap`], M12.50) where there are fewer pixels: before a picture is made larger, after one
-/// is made smaller. With `fields` (M6.653, under "Use Maximum Render Quality" only) an interlaced picture whose fields
-/// stay apart, each scaled from its own lines ([`crate::resample::scale_plane_fields_filtered`]); made smaller as
-/// `shrink` says (M6.767: [`Shrink::Whole`] for a field's moment, whose lines are woven with the other field's). `None`:
-/// the picture is rendered through RGB (RGB, odd sizes or places). HDR and BT.2020 colours (4:4:4 too) are
-/// BT.709's first, by a table (M12.71, [`crate::colour_table::standard_picture`]), but for `fields`.
+/// M12.46) or scaled in the planes ([`scaled_planes`], M12.49), and their colours moved to the stream's at 16–235 (BT.709,
+/// M6.1215 an SD stream's BT.601: [`HdOptions::colours`]) ([`crate::plane_colour::ColourMap`], M12.50) where there are
+/// fewer pixels: before a picture is made larger, after one is made smaller (M6.1215: an SD stream's luma then takes its
+/// part of the chroma from the source's, [`sd_luma_part`]). With `fields` (M6.653, under "Use Maximum Render Quality"
+/// only) an interlaced picture whose fields stay apart, each scaled from its own lines
+/// ([`crate::resample::scale_plane_fields_filtered`]); made smaller as `shrink` says (M6.767: [`Shrink::Whole`] for a
+/// field's moment, whose lines are woven with the other field's). `None`: the picture is rendered through RGB (RGB, odd
+/// sizes or places). HDR and BT.2020 colours (4:4:4 too) are the stream's first, by a table (M12.71,
+/// [`crate::colour_table::standard_picture`]), but for `fields`.
 fn plane_planes_as(
     frame: &VideoFrame,
     options: &HdOptions,
@@ -3663,10 +3828,11 @@ fn plane_planes_as(
     if fields && !options.rendering.max_quality {
         return None;
     }
-    let Some(map) = colour_map(frame.color) else {
+    let matrix = options.colours().conversion();
+    let Some(map) = crate::plane_colour::colour_map_to(frame.color, matrix) else {
         // M12.71: HDR and BT.2020, by a table of the conversion through RGB.
         let standard = (!fields)
-            .then(|| crate::colour_table::standard_picture(frame, filmcraft_color::Matrix::Bt709))
+            .then(|| crate::colour_table::standard_picture(frame, matrix))
             .flatten()?;
         return plane_planes_as(&standard, options, (fields, shrink));
     };
@@ -3692,23 +3858,73 @@ fn plane_planes_as(
         };
     }
     let after = map.filter(|_| before.is_none());
+    let mut part = None;
     let mut planes = match direct_planes(picture, frame, options) {
         Ok(planes) => planes,
-        Err(picture) => scaled_planes(
-            &picture,
-            frame,
-            options,
-            (after.map_or(16, |map| map.black), fields, shrink),
-        )?,
+        Err(picture) => {
+            let planes = scaled_planes(
+                &picture,
+                frame,
+                options,
+                (after.map_or(16, |map| map.black), fields, shrink),
+            )?;
+            part = after
+                .filter(|map| map.mixes() && matrix == filmcraft_color::Matrix::Bt601)
+                .and_then(|map| sd_luma_part(&map, &picture, frame, options, (fields, shrink)));
+            planes
+        }
     };
     if let Some(map) = after {
         let size = (
             usize::try_from(options.width).ok()?,
             usize::try_from(options.height).ok()?,
         );
-        map.apply((&mut planes.y, &mut planes.u, &mut planes.v), size, fields)?;
+        let samples = (
+            planes.y.as_mut_slice(),
+            planes.u.as_mut_slice(),
+            planes.v.as_mut_slice(),
+        );
+        match &part {
+            Some(part) => map.apply_with_part(samples, part, size)?,
+            None => map.apply(samples, size, fields)?,
+        }
     }
     Some(planes)
+}
+
+/// M6.1215: the part of the chroma that each luma sample of an SD stream's picture takes when its matrix changes after it
+/// is made smaller ([`plane_planes_as`]; most often an HD picture in BT.709): the source's chroma's, scaled into the
+/// picture's place as its luma is ([`crate::dvd_planes::scaled_part`]), as a DVD's (M6.575), which the conversion through
+/// RGB has (each pixel's own colour). Taken from the smaller picture's 4:2:0 chroma, colour edges would blur into the
+/// luma. (An HD stream's pictures as before: a BT.601 picture larger than its frame is rare.) `None`: taken so.
+fn sd_luma_part(
+    map: &crate::plane_colour::ColourMap,
+    picture: &PlanePicture<'_>,
+    frame: &VideoFrame,
+    options: &HdOptions,
+    (fields, shrink): (bool, Shrink),
+) -> Option<Vec<u8>> {
+    let geometry = target_geometry(
+        frame.width,
+        frame.height,
+        frame.par,
+        options.width,
+        (options.height, options.wide),
+    )?;
+    let size = |value: u32| usize::try_from(value).ok();
+    let place = (
+        size(geometry.x)?,
+        size(geometry.y)?,
+        size(geometry.width)?,
+        size(geometry.height)?,
+    );
+    crate::dvd_planes::scaled_part(
+        map,
+        picture,
+        (size(options.width)?, size(options.height)?),
+        place,
+        (options.rendering.max_quality, fields, shrink),
+    )
 }
 
 /// The decoded picture's own planes (8-bit 4:2:0, [`crate::plane_colour::plane_picture`]) when the picture already fills the stream's
@@ -3961,8 +4177,8 @@ pub(crate) fn scale_plane_bilinear_as(
     Some(())
 }
 
-/// `frame` scaled into the stream's frame and converted to BT.709 at 16–235 on the graphics card (M12.52), when
-/// [`crate::gpu_yuv::convert_placed`] takes it; `None`: rendered on the CPU.
+/// `frame` scaled into the stream's frame and converted to BT.709 at 16–235 (M6.1215: an SD stream's BT.601) on the
+/// graphics card (M12.52), when [`crate::gpu_yuv::convert_placed`] takes it; `None`: rendered on the CPU.
 fn gpu_planes(frame: &VideoFrame, options: &HdOptions) -> Option<YuvPlanes> {
     if !crate::gpu_yuv::gpu_conversion() {
         return None;
@@ -3978,7 +4194,7 @@ fn gpu_planes(frame: &VideoFrame, options: &HdOptions) -> Option<YuvPlanes> {
         frame,
         (geometry.x, geometry.y, geometry.width, geometry.height),
         (options.width, options.height),
-        true,
+        options.colours().conversion() == filmcraft_color::Matrix::Bt709,
     )?;
     let width = usize::try_from(options.width).ok()?;
     Some(YuvPlanes {
@@ -4548,7 +4764,7 @@ fn write_rgb(rgb: &mut [u8], output_width: u32, y: u32, x: u32, pixel: [u8; 3]) 
     Some(())
 }
 
-/// Convert RGB24 to YUV 4:2:0 BT.709 limited range.
+/// Convert RGB24 to YUV 4:2:0 at limited range, BT.709 (M6.1215: an SD stream's BT.601, [`HdOptions::colours`]).
 fn rgb_to_yuv(rgb: &[u8], options: &HdOptions) -> Result<YuvPlanes, TranscodeError> {
     rgb_to_yuv_as(rgb, options, false)
 }
@@ -4578,9 +4794,10 @@ fn rgb_to_yuv_as(
     let mut u = vec![0u8; uv_size];
     let mut v = vec![0u8; uv_size];
 
-    fill_luma(&mut y, rgb, width, height)
+    let weights = Weights::of(options.colours().conversion());
+    fill_luma(&mut y, rgb, (width, height), weights)
         .ok_or_else(|| TranscodeError::Unsupported("failed to build luma plane".to_string()))?;
-    fill_chroma(&mut u, &mut v, rgb, (width, height), fields)
+    fill_chroma(&mut u, &mut v, rgb, (width, height), (fields, weights))
         .ok_or_else(|| TranscodeError::Unsupported("failed to build chroma planes".to_string()))?;
 
     Ok(YuvPlanes {
@@ -4603,9 +4820,14 @@ fn convert_workers(rows: usize) -> usize {
         .clamp(1, (rows / CONVERT_ROWS_PER_WORKER).max(1))
 }
 
-/// Fill the luma plane (BT.709, [`luma_u8`]), the rows shared out among threads.
-fn fill_luma(y: &mut [u8], rgb: &[u8], width: usize, height: usize) -> Option<()> {
-    fill_luma_on(y, rgb, (width, height), convert_workers(height))
+/// Fill the luma plane (by `weights`, [`luma_u8`]), the rows shared out among threads.
+fn fill_luma(
+    y: &mut [u8],
+    rgb: &[u8],
+    (width, height): (usize, usize),
+    weights: Weights,
+) -> Option<()> {
+    fill_luma_on(y, rgb, (width, height), (convert_workers(height), weights))
 }
 
 /// [`fill_luma`] on `workers` threads. Each luma value depends on its own pixel only, so the plane is the same
@@ -4614,7 +4836,7 @@ fn fill_luma_on(
     y: &mut [u8],
     rgb: &[u8],
     (width, height): (usize, usize),
-    workers: usize,
+    (workers, weights): (usize, Weights),
 ) -> Option<()> {
     let row_bytes = width.checked_mul(3)?;
     let rgb = rgb.get(..row_bytes.checked_mul(height)?)?;
@@ -4628,7 +4850,7 @@ fn fill_luma_on(
             .zip(input.chunks_exact(row_bytes))
         {
             for (value, &[r, g, b]) in out_row.iter_mut().zip(in_row.as_chunks::<3>().0) {
-                *value = luma_u8([r, g, b]);
+                *value = luma_u8([r, g, b], weights);
             }
         }
     };
@@ -4655,13 +4877,13 @@ fn fill_chroma(
     v: &mut [u8],
     rgb: &[u8],
     (width, height): (usize, usize),
-    fields: bool,
+    (fields, weights): (bool, Weights),
 ) -> Option<()> {
     fill_chroma_on(
         (u, v),
         rgb,
         (width, height),
-        fields,
+        (fields, weights),
         convert_workers(height / 2),
     )
 }
@@ -4671,7 +4893,7 @@ fn fill_chroma_on(
     (u, v): (&mut [u8], &mut [u8]),
     rgb: &[u8],
     (width, height): (usize, usize),
-    fields: bool,
+    (fields, weights): (bool, Weights),
     workers: usize,
 ) -> Option<()> {
     let chroma_width = width / 2;
@@ -4725,7 +4947,7 @@ fn fill_chroma_on(
                 let own = between([r00, g00, b00], [r10, g10, b10]);
                 let after = between([r01, g01, b01], [r11, g11, b11]);
                 let [r, g, b] = around(before.unwrap_or(own), own, after);
-                let (cb, cr) = chroma_u8([r, g, b]);
+                let (cb, cr) = chroma_u8([r, g, b], weights);
                 *cb_out = cb;
                 *cr_out = cr;
                 before = Some(after);
@@ -4768,11 +4990,16 @@ fn around(before: [u16; 3], own: [u16; 3], after: [u16; 3]) -> [f64; 3] {
 /// The luma plane as it was filled before M12.41, one pixel at a time (the reference the faster one is checked
 /// against).
 #[cfg(test)]
-fn fill_luma_reference(y: &mut [u8], rgb: &[u8], width: usize, height: usize) -> Option<()> {
+fn fill_luma_reference(
+    y: &mut [u8],
+    rgb: &[u8],
+    (width, height): (usize, usize),
+    weights: Weights,
+) -> Option<()> {
     for row in 0..height {
         for col in 0..width {
             let pixel = get_rgb(rgb, width, col, row)?;
-            let value = luma_u8(pixel);
+            let value = luma_u8(pixel, weights);
             let index = row.checked_mul(width)?.checked_add(col)?;
             *y.get_mut(index)? = value;
         }
@@ -4788,7 +5015,7 @@ fn fill_chroma_reference(
     v: &mut [u8],
     rgb: &[u8],
     (width, height): (usize, usize),
-    fields: bool,
+    (fields, weights): (bool, Weights),
 ) -> Option<()> {
     let chroma_width = width / 2;
     let chroma_height = height / 2;
@@ -4812,7 +5039,7 @@ fn fill_chroma_reference(
                     }
                 }
             }
-            let (cb, cr) = chroma_u8(sums);
+            let (cb, cr) = chroma_u8(sums, weights);
             let index = cy.checked_mul(chroma_width)?.checked_add(cx)?;
             *u.get_mut(index)? = cb;
             *v.get_mut(index)? = cr;
@@ -4835,19 +5062,57 @@ fn get_rgb(rgb: &[u8], width: usize, x: usize, y: usize) -> Option<[u8; 3]> {
     Some(pixel)
 }
 
-/// Compute BT.709 limited-range luma.
-fn luma_u8(pixel: [u8; 3]) -> u8 {
+/// A matrix's weights of red, green and blue in the luma, and what divides blue less the luma and red less the luma
+/// (each `2 (1 - weight)`) in the chromas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Weights {
+    r: f64,
+    g: f64,
+    b: f64,
+    cb: f64,
+    cr: f64,
+}
+
+/// BT.709's (as the conversion had them before M6.1215).
+const BT709: Weights = Weights {
+    r: 0.2126,
+    g: 0.7152,
+    b: 0.0722,
+    cb: 1.8556,
+    cr: 1.5748,
+};
+
+/// M6.1215: BT.601's, an SD stream's.
+const BT601: Weights = Weights {
+    r: 0.299,
+    g: 0.587,
+    b: 0.114,
+    cb: 1.772,
+    cr: 1.402,
+};
+
+impl Weights {
+    fn of(matrix: filmcraft_color::Matrix) -> Self {
+        match matrix {
+            filmcraft_color::Matrix::Bt601 => BT601,
+            filmcraft_color::Matrix::Bt709 | filmcraft_color::Matrix::Bt2020Ncl => BT709,
+        }
+    }
+}
+
+/// Compute limited-range luma by `weights`.
+fn luma_u8(pixel: [u8; 3], weights: Weights) -> u8 {
     let [r, g, b] = pixel;
-    let luma = 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+    let luma = weights.r * f64::from(r) + weights.g * f64::from(g) + weights.b * f64::from(b);
     let value = 16.0 + 219.0 * luma / 255.0;
     round_clamp_u8(value)
 }
 
-/// Compute BT.709 limited-range chroma from averaged RGB (0 to 255, not rounded).
-fn chroma_u8([rf, gf, bf]: [f64; 3]) -> (u8, u8) {
-    let yprime = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
-    let cb = 128.0 + 224.0 * (bf - yprime) / (1.8556 * 255.0);
-    let cr = 128.0 + 224.0 * (rf - yprime) / (1.5748 * 255.0);
+/// Compute limited-range chroma by `weights` from averaged RGB (0 to 255, not rounded).
+fn chroma_u8([rf, gf, bf]: [f64; 3], weights: Weights) -> (u8, u8) {
+    let yprime = weights.r * rf + weights.g * gf + weights.b * bf;
+    let cb = 128.0 + 224.0 * (bf - yprime) / (weights.cb * 255.0);
+    let cr = 128.0 + 224.0 * (rf - yprime) / (weights.cr * 255.0);
     (round_clamp_u8(cb), round_clamp_u8(cr))
 }
 
@@ -4985,7 +5250,7 @@ mod tests {
         plane_planes, read_h264_index, render_rgb_frame, rgb_to_yuv, rgb_to_yuv_as, scaled_planes,
         second_pass_mean, target_geometry, write_h264_index,
     };
-    use super::{GpuScale, gpu_fields, gpu_scale, half_frame};
+    use super::{BT601, BT709, GpuScale, gpu_fields, gpu_scale, half_frame};
     use crate::plane_colour::plane_picture;
 
     /// [`direct_planes`] of `frame`'s own planes (`None`: not taken, or not filling the stream's frame).
@@ -5625,6 +5890,196 @@ mod tests {
         }
     }
 
+    /// RGB colour bars (75 %: white, yellow, cyan, green, magenta, red, blue, black), each `width / 8` wide.
+    const BARS: [[u8; 3]; 8] = [
+        [191, 191, 191],
+        [191, 191, 0],
+        [0, 191, 191],
+        [0, 191, 0],
+        [191, 0, 191],
+        [191, 0, 0],
+        [0, 0, 191],
+        [0, 0, 0],
+    ];
+
+    /// The Y'CbCr at 16-235 of an RGB pixel by the matrix whose luma takes `kr` of red and `kb` of blue, unrounded.
+    fn bar_colour([r, g, b]: [u8; 3], (kr, kb): (f64, f64)) -> [f64; 3] {
+        let [r, g, b] = [r, g, b].map(|value| f64::from(value) / 255.0);
+        let luma = kr * r + (1.0 - kr - kb) * g + kb * b;
+        [
+            16.0 + 219.0 * luma,
+            128.0 + 224.0 * (b - luma) / (2.0 * (1.0 - kb)),
+            128.0 + 224.0 * (r - luma) / (2.0 * (1.0 - kr)),
+        ]
+    }
+
+    /// The middle of each bar of `planes` (`width` x `height`), on the middle line: its Y', Cb and Cr.
+    fn bar_samples(planes: &YuvPlanes, (width, height): (usize, usize)) -> Vec<[u8; 3]> {
+        let bar = width / 8;
+        (0..8)
+            .map(|index| {
+                let x = bar * index + bar / 2;
+                let (y, row) = (height / 2, height / 4);
+                [
+                    planes.y[y * planes.y_stride + x],
+                    planes.u[row * planes.uv_stride + x / 2],
+                    planes.v[row * planes.uv_stride + x / 2],
+                ]
+            })
+            .collect()
+    }
+
+    /// M6.1215: an SD Blu-ray's H.264 (720 x 480, 720 x 576) is made in BT.601 and says so in its VUI (480 lines:
+    /// SMPTE 170M's primaries, transfer and matrix; 576 lines: BT.470 System B, G's primaries and matrix); HD, and
+    /// MPEG-2, stay BT.709. RGB colour bars come out with BT.601's values, rendered or from a BT.709 picture's planes;
+    /// a BT.601 picture of the stream's size goes through as it is, a BT.709 one is converted.
+    #[test]
+    fn an_sd_streams_colours_are_bt601() {
+        use super::StreamColours;
+        use filmcraft_color::{ColorInfo, Matrix, Range};
+        use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+        let ntsc = options_of(720, 480);
+        let pal = HdOptions {
+            fps_num: 25,
+            fps_den: 1,
+            interlaced: true,
+            ..options_of(720, 576)
+        };
+        assert_eq!(ntsc.colours(), StreamColours::NTSC);
+        assert_eq!(pal.colours(), StreamColours::PAL);
+        for (width, height) in [(1920, 1080), (1440, 1080), (1280, 720), (720, 486)] {
+            assert_eq!(options_of(width, height).colours(), StreamColours::HD);
+        }
+        let mpeg2 = HdOptions {
+            codec: super::HdCodec::Mpeg2,
+            ..ntsc.clone()
+        };
+        assert_eq!(mpeg2.colours(), StreamColours::HD);
+
+        let (bt601, bt709) = ((0.299, 0.114), (0.2126, 0.0722));
+        let hd = options_of(1920, 1080);
+        // Rendered RGB: by the stream's matrix.
+        for (options, weights) in [(&ntsc, bt601), (&pal, bt601), (&hd, bt709)] {
+            let (width, height) = (options.width as usize, options.height as usize);
+            let rgb: Vec<u8> = (0..width * height)
+                .flat_map(|index| BARS[(index % width) * 8 / width])
+                .collect();
+            let planes = rgb_to_yuv(&rgb, options).unwrap();
+            for (index, sample) in bar_samples(&planes, (width, height))
+                .into_iter()
+                .enumerate()
+            {
+                let wanted = bar_colour(BARS[index], weights).map(|value| value.round() as u8);
+                assert_eq!(sample, wanted, "{}: bar {index}", options.height);
+            }
+        }
+
+        // A BT.709 picture's planes made an SD stream's: BT.601's values (within the rounding of the picture's).
+        let (w, h) = (1920_usize, 1080_usize);
+        let source = |plane: usize, (width, height): (usize, usize)| {
+            std::sync::Arc::new(
+                (0..width * height)
+                    .map(|index| {
+                        let colour = BARS[(index % width) * 8 / width];
+                        bar_colour(colour, bt709)[plane].round() as u8
+                    })
+                    .collect::<Vec<u8>>(),
+            )
+        };
+        let frame = VideoFrame {
+            width: 1920,
+            height: 1080,
+            data: PixelData::Yuv8 {
+                planes: [
+                    source(0, (w, h)),
+                    source(1, (w / 2, h / 2)),
+                    source(2, (w / 2, h / 2)),
+                ],
+                chroma: Chroma::C420,
+                alpha: None,
+            },
+            color: ColorInfo::default(),
+            par: (1, 1),
+            pts: filmcraft_time::Tick(0),
+        };
+        for options in [&ntsc, &pal] {
+            // (A 16:9 picture filling a 16:9 frame.)
+            let wide = HdOptions {
+                wide: true,
+                ..options.clone()
+            };
+            let (width, height) = (options.width as usize, options.height as usize);
+            let planes = plane_planes(&frame, &wide).expect("the planes take it");
+            for (index, sample) in bar_samples(&planes, (width, height))
+                .into_iter()
+                .enumerate()
+            {
+                let wanted = bar_colour(BARS[index], bt601);
+                for (plane, (ours, wanted)) in sample.iter().zip(wanted).enumerate() {
+                    assert!(
+                        (f64::from(*ours) - wanted).abs() <= 1.5,
+                        "{height}: bar {index}, plane {plane}: {ours} for {wanted}"
+                    );
+                }
+            }
+        }
+
+        // A BT.601 picture of an SD stream's size as it is; a BT.709 one converted.
+        let sd = ColorInfo {
+            matrix: Matrix::Bt601,
+            range: Range::Limited,
+            ..ColorInfo::default()
+        };
+        let own = yuv_frame((720, 480), Chroma::C420, sd, (8, 9));
+        let planes = direct(&own, &ntsc).expect("as it is");
+        let PixelData::Yuv8 {
+            planes: [y, u, v], ..
+        } = &own.data
+        else {
+            panic!("a Y'CbCr frame")
+        };
+        assert_eq!((&planes.y, &planes.u, &planes.v), (&**y, &**u, &**v));
+        let converted = plane_planes(&own, &ntsc).unwrap();
+        assert_eq!((&converted.y, &converted.u), (&**y, &**u));
+        let other = yuv_frame((720, 480), Chroma::C420, ColorInfo::default(), (8, 9));
+        let converted = plane_planes(&other, &ntsc).unwrap();
+        assert_ne!((&converted.y, &converted.u), (&**y, &**u));
+    }
+
+    /// M6.1215: the VUI of an SD stream's H.264 says BT.601 (480 lines SMPTE 170M's 6, 6, 6; 576 lines 5, 6, 5) at
+    /// 16-235; an HD stream's BT.709 (1, 1, 1), as before.
+    #[test]
+    fn an_sd_streams_vui_says_bt601() {
+        for (options, colours, format) in [
+            (options_of(720, 480), (6, (6, 6)), 2),
+            (
+                HdOptions {
+                    fps_num: 25,
+                    fps_den: 1,
+                    ..options_of(720, 576)
+                },
+                (5, (5, 6)),
+                1,
+            ),
+            (options_of(1920, 1080), (1, (1, 1)), 5),
+        ] {
+            let pixels = (options.width * options.height * 3) as usize;
+            let still = super::encode_h264_still(&vec![128; pixels], &options).unwrap();
+            let sps = crate::h264_sps::first_in_annex_b(&still).expect("an SPS");
+            assert_eq!(
+                (sps.matrix, sps.primaries_transfer, sps.full_range),
+                (Some(colours.0), Some(colours.1), false),
+                "{}",
+                options.height
+            );
+            // M6.1226: NTSC and PAL, as NVENC writes them; HD leaves the encoder's own unspecified (its bytes are
+            // those of before: the setting is not given).
+            assert_eq!(sps.video_format, Some(format), "{}", options.height);
+            let given = super::encoder_config(&options).video_format;
+            assert_eq!(given, (format != 5).then_some(format), "{}", options.height);
+        }
+    }
+
     /// M12.41: the colour conversion shared out among threads makes the same planes as the one that went one pixel
     /// at a time, for any number of threads, odd sizes and both chroma line orders (frame and fields).
     #[test]
@@ -5638,30 +6093,34 @@ mod tests {
         };
         for (width, height) in [(1, 1), (2, 2), (3, 5), (17, 9), (64, 130), (321, 241)] {
             let rgb: Vec<u8> = (0..width * height * 3).map(|_| next()).collect();
-            let mut expected = vec![0; width * height];
-            fill_luma_reference(&mut expected, &rgb, width, height).unwrap();
-            let size = (width / 2) * (height / 2);
-            for workers in [1, 2, 3, 7, 64] {
-                let mut luma = vec![0; width * height];
-                fill_luma_on(&mut luma, &rgb, (width, height), workers).unwrap();
-                assert_eq!(luma, expected, "{width}x{height} on {workers}");
-                for fields in [false, true] {
-                    let (mut u, mut v) = (vec![0; size], vec![0; size]);
-                    fill_chroma_reference(&mut u, &mut v, &rgb, (width, height), fields).unwrap();
-                    let (mut cb, mut cr) = (vec![0; size], vec![0; size]);
-                    fill_chroma_on((&mut cb, &mut cr), &rgb, (width, height), fields, workers)
-                        .unwrap();
-                    assert_eq!(
-                        (cb, cr),
-                        (u, v),
-                        "{width}x{height} fields {fields} on {workers}"
-                    );
+            // M6.1215: by either matrix.
+            for weights in [BT709, BT601] {
+                let mut expected = vec![0; width * height];
+                fill_luma_reference(&mut expected, &rgb, (width, height), weights).unwrap();
+                let size = (width / 2) * (height / 2);
+                for workers in [1, 2, 3, 7, 64] {
+                    let mut luma = vec![0; width * height];
+                    fill_luma_on(&mut luma, &rgb, (width, height), (workers, weights)).unwrap();
+                    assert_eq!(luma, expected, "{width}x{height} on {workers}");
+                    for fields in [false, true] {
+                        let (mut u, mut v) = (vec![0; size], vec![0; size]);
+                        let how = (fields, weights);
+                        fill_chroma_reference(&mut u, &mut v, &rgb, (width, height), how).unwrap();
+                        let (mut cb, mut cr) = (vec![0; size], vec![0; size]);
+                        fill_chroma_on((&mut cb, &mut cr), &rgb, (width, height), how, workers)
+                            .unwrap();
+                        assert_eq!(
+                            (cb, cr),
+                            (u, v),
+                            "{width}x{height} fields {fields} on {workers}"
+                        );
+                    }
                 }
             }
         }
         // A picture shorter than its size says is refused, as before.
         let mut luma = vec![0; 4];
-        assert!(fill_luma_on(&mut luma, &[0; 9], (2, 2), 2).is_none());
+        assert!(fill_luma_on(&mut luma, &[0; 9], (2, 2), (2, BT709)).is_none());
     }
     use crate::TICKS_PER_SECOND;
     use craft_video::h264::{
@@ -5907,7 +6366,10 @@ mod tests {
             .collect();
         let options = test_options(4, 8);
         let fields = rgb_to_yuv_as(&rgb, &options, true).unwrap();
-        let (red, blue) = (chroma_u8([255.0, 0.0, 0.0]), chroma_u8([0.0, 0.0, 255.0]));
+        let (red, blue) = (
+            chroma_u8([255.0, 0.0, 0.0], BT709),
+            chroma_u8([0.0, 0.0, 255.0], BT709),
+        );
         for line in 0..4 {
             let expected = if line % 2 == 0 { red } else { blue };
             assert_eq!(
@@ -6290,6 +6752,23 @@ mod tests {
             ..mpeg2_options(25, 1)
         };
         assert!(super::H264Frames::new(&fast).is_err());
+    }
+
+    /// M6.1250: a target above the peak is taken only for a part encoded again like another encode.
+    #[test]
+    fn a_target_above_the_peak_is_taken_only_when_asked() {
+        let options = HdOptions {
+            codec: super::HdCodec::Mpeg2,
+            target_kbps: 45_000,
+            ..options_of(1920, 1080)
+        };
+        assert!(super::validate_options(&options, false).is_err());
+        assert!(super::validate_options(&options, true).is_ok());
+        let none = HdOptions {
+            target_kbps: 0,
+            ..options
+        };
+        assert!(super::validate_options(&none, true).is_err());
     }
 }
 

@@ -2,11 +2,16 @@
 //! reads most of the file) are kept in the cache folder, an open in a later run takes them from there, and the
 //! cache's Clean removes them. Needs the `h264_1080i.mkv` fixture (made by the Blu-ray tests with ffmpeg); skipped
 //! without.
+//!
+//! M9.174: craft-media knows the tables of a source that says which version of its bytes it holds (a file) by that
+//! version. DiscCraft's own reads of the file read the file itself. The media reader's (FilmCraft's, which opens it to show
+//! its pictures) gives no version: the fork of craft-libs keeps its tables too, apart (`mkv2u-`), until FilmCraft passes
+//! a version.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use disccraft_test_support::fixtures;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// One test: the cache folder and the index store are the process's.
@@ -25,13 +30,6 @@ fn matroska_indexes_are_kept_in_the_cache() {
     let cache = dir.join("cache");
     disccraft_transcode::enable_probe_cache(&cache);
 
-    // Opened as media: its index goes to the cache folder.
-    disccraft_transcode::warm(&video);
-    let start = Instant::now();
-    while disccraft_transcode::warming(&video) || !disccraft_transcode::media_open(&video) {
-        assert!(start.elapsed() < Duration::from_secs(60), "never opened");
-        std::thread::sleep(Duration::from_millis(20));
-    }
     let indexes = || -> Vec<PathBuf> {
         std::fs::read_dir(cache.join("mkv-index"))
             .map(|entries| {
@@ -43,11 +41,41 @@ fn matroska_indexes_are_kept_in_the_cache() {
             })
             .unwrap_or_default()
     };
-    let kept = indexes();
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    let written = std::fs::metadata(&kept[0]).unwrap().modified().unwrap();
+    let kept = |prefix: &str| -> PathBuf {
+        let named: Vec<PathBuf> = indexes()
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(prefix))
+            })
+            .collect();
+        assert_eq!(named.len(), 1, "{prefix}: {:?}", indexes());
+        named[0].clone()
+    };
+    let written = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
 
-    // A later open (as the next run's) takes the tables from there: the same tables, nothing written again.
+    // Opened as media (FilmCraft's reader, which gives no version of the file): its tables are kept apart.
+    disccraft_transcode::warm(&video);
+    let start = Instant::now();
+    while disccraft_transcode::warming(&video) || !disccraft_transcode::media_open(&video) {
+        assert!(start.elapsed() < Duration::from_secs(60), "never opened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let unversioned = kept("mkv2u-");
+    assert_eq!(indexes().len(), 1, "{:?}", indexes());
+    // Read by DiscCraft itself (the kinds of its pictures, from its sample tables): its index, known by the file's
+    // version, goes to the cache folder too.
+    let _ = disccraft_transcode::other_kinds(&video);
+    let versioned = kept("mkv2-");
+    assert_eq!(indexes().len(), 2, "{:?}", indexes());
+    let (media_written, own_written) = (written(&unversioned), written(&versioned));
+
+    // The media reader's own open (a new reader, as the next run's) shows the file's pictures from its kept tables.
+    let reader = disccraft_transcode::FrameReader::open_own(&video).unwrap();
+    assert!(reader.frame(0.0).is_ok());
+    assert_eq!(written(&unversioned), media_written);
+    // A later open by DiscCraft takes the tables from there: the same tables, nothing written again.
     let file = std::fs::File::open(&video).unwrap();
     let opened = craft_media::matroska::open(file).unwrap();
     assert!(opened.indexed);
@@ -57,13 +85,11 @@ fn matroska_indexes_are_kept_in_the_cache() {
         .find(|track| track.kind == craft_media::matroska::TrackKind::Video)
         .unwrap();
     assert_eq!(video_track.samples.len(), 90);
-    assert_eq!(
-        std::fs::metadata(&kept[0]).unwrap().modified().unwrap(),
-        written
-    );
+    assert_eq!(written(&versioned), own_written);
+    assert_eq!(indexes().len(), 2, "{:?}", indexes());
 
     // Clean (Encore's Media Cache Database) takes them away.
-    assert!(disccraft_transcode::clear_probe_cache() >= 1);
+    assert!(disccraft_transcode::clear_probe_cache() >= 2);
     assert!(indexes().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

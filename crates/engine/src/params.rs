@@ -1,4 +1,4 @@
-use disccraft_project::{DiscSettings, Link, Tick, parse_time};
+use disccraft_project::{DiscSettings, Link, LinkStreams, SubtitleDefault, Tick, parse_time};
 use serde_json::Value;
 
 /// Returns a required unsigned integer parameter.
@@ -58,6 +58,49 @@ pub(crate) fn req_link(params: &Value, name: &str) -> Result<Link, String> {
     let value = get(params, name)?;
     serde_json::from_value::<Link>(value.clone())
         .map_err(|error| format!("parameter \"{name}\" must be a valid link: {error}"))
+}
+
+/// The optional "audio" and "subtitle" parameters of a link (Encore's Specify Link: a button's, M6.118; an end
+/// action's or an override's, M6.1256), each `None` when it is left out: "audio" 1 to 8 or `null` (no change),
+/// "subtitle" 1 to 32, "off" or `null` (no change).
+pub(crate) fn streams_params(
+    params: &Value,
+) -> Result<(Option<Option<u8>>, Option<SubtitleDefault>), String> {
+    let audio = match params.get("audio") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => Some(Some(
+            value
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| (1..=8).contains(n))
+                .ok_or_else(|| "parameter \"audio\" must be 1 to 8 or null".to_string())?,
+        )),
+    };
+    let subtitle = match params.get("subtitle") {
+        None => None,
+        Some(Value::Null) => Some(SubtitleDefault::NoChange),
+        Some(Value::String(text)) if text == "off" => Some(SubtitleDefault::Off),
+        Some(value) => Some(SubtitleDefault::Stream(
+            value
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| (1..=32).contains(n))
+                .ok_or_else(|| {
+                    "parameter \"subtitle\" must be 1 to 32, \"off\" or null".to_string()
+                })?,
+        )),
+    };
+    Ok((audio, subtitle))
+}
+
+/// `streams` with the "audio" and "subtitle" parameters that are given ([`streams_params`]).
+pub(crate) fn with_streams(streams: LinkStreams, params: &Value) -> Result<LinkStreams, String> {
+    let (audio, subtitle) = streams_params(params)?;
+    Ok(LinkStreams {
+        audio: audio.unwrap_or(streams.audio),
+        subtitle: subtitle.unwrap_or(streams.subtitle),
+    })
 }
 
 /// Returns a required JSON value parameter.

@@ -10,8 +10,10 @@ use super::gops::{LongGop, file_gops, long_ones};
 use super::joins::{self, Beside, Made, Piece};
 use super::{FNV_OFFSET, fnv1a64, played_parts};
 use crate::DvdError;
+use crate::source::START_DTS;
 use disccraft_mpeg2venc::{Gop, Shown, close_start, one_frame_each, show_as, without_leading};
 use disccraft_project::{ClipTrim, DiscKind, Project, VideoStandard};
+use disccraft_psmux::es::{Picture, PictureType, parse_cut_video_reader};
 use disccraft_transcode::{
     Answers, Groups, RateMode, TranscodeError, TranscodeOptions, transcode_pictures,
 };
@@ -39,10 +41,29 @@ pub(crate) struct Few {
 /// The sequence end code.
 const END: [u8; 4] = [0, 0, 1, 0xB7];
 
+/// How much more than the bytes they are given (a part in a hundred) the pictures of a run are coded in first, in turn,
+/// where they are still sent in time (M6.1233): coded once more they lose some of their detail, and the more so with a
+/// GOP after them whose first pictures they take. (With 60 % more the file's long GOP of a 5 Mbps video lost 1.9 of
+/// VMAF there, not 4.9.)
+const MORE: [u64; 3] = [160, 130, 110];
+
+/// How much more than they took the GOPs that are converted may take on the disc, a part of that: a quarter more and their
+/// new I pictures, about a fifth more, make it half; with the most of [`MORE`], 1.6 times that (M6.1233).
+pub(super) const TAKE_MORE: f64 = 1.4;
+
+/// How much of the video before a run and after it, in seconds, the multiplexer is seen to send to tell whether the run
+/// can take more: its buffer holds less than half a second.
+const AROUND: i64 = 10;
+
 /// The GOPs longer than a DVD allows that the titles of `project` play of the video at `path`, when they are few enough to be
 /// converted alone, and the titles neither cut the video nor have a chapter where no GOP starts: video that is converted as
 /// a whole has one everywhere.
 pub(crate) fn few(project: &Project, path: &Path) -> Option<Few> {
+    crate::project_look::remembered(project, "few", path, || few_now(project, path))
+}
+
+/// [`few`], found now.
+fn few_now(project: &Project, path: &Path) -> Option<Few> {
     let standard = project.settings.standard;
     if project.settings.kind != DiscKind::Dvd {
         return None;
@@ -171,12 +192,127 @@ pub fn frames_anew(project: &Project, path: &Path) -> Vec<i64> {
 struct Run {
     /// Which of the stream's.
     gops: Range<usize>,
-    /// Their pictures as they are shown, with those that the GOP after them shows before its first one.
+    /// Their pictures that are coded anew as they are shown, with those that the GOP after them shows before its first
+    /// one: those after the [`Head`].
     shown: Vec<Shown>,
     /// Which of these start a GOP.
     starts: Vec<usize>,
     /// The bytes they are to take.
     bytes: u64,
+    /// Those that they may take where they are sent in time ([`MORE`]): what all of them would take, but for those of the
+    /// [`Head`], which takes no more than it did.
+    room: u64,
+    /// The first pictures of the first GOP, which go on the disc as they are.
+    head: Option<Head>,
+}
+
+/// The first pictures of a GOP that is too long, up to the one before an I or a P picture in it, which go on the disc as
+/// they are, the GOP ending with them; those after them are coded anew from an I picture (M6.1235). They are the first ones
+/// both in the order they are coded and in the order they are shown: pictures of the file's that are not coded twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Head {
+    /// How many there are.
+    pictures: usize,
+    /// Their bytes, with the headers in front of them.
+    bytes: usize,
+    /// The fields they are shown for.
+    fields: i64,
+}
+
+/// The [`Head`] of the GOP `gop` (its bytes from its headers on), shown as `shown` says: the longest one of no more than
+/// `most` fields with none of `marks` (in fields from its first picture shown) inside it, where a GOP is to start. `like`:
+/// the sequence header that holds there. `None` when it has none.
+fn head(gop: &[u8], shown: &[Shown], (marks, most): (&[i64], i64), like: &[u8]) -> Option<Head> {
+    let coded = pictures(gop, like)?;
+    if coded.len() != shown.len() {
+        return None;
+    }
+    let mut fields = 0_i64;
+    let (mut bytes, mut last_shown) = (0_usize, None);
+    let mut found = None;
+    for (count, picture) in coded.iter().enumerate() {
+        // Those before an I or a P picture, when they are the first ones shown too (no B picture after them is shown
+        // before them).
+        let marked = marks.iter().any(|mark| (1..fields).contains(mark));
+        if count > 0
+            && picture.kind != PictureType::B
+            && last_shown == Some(count.saturating_sub(1))
+            && fields <= most
+            && !marked
+        {
+            found = Some(Head {
+                pictures: count,
+                bytes,
+                fields,
+            });
+        }
+        let at = usize::from(picture.temporal_reference);
+        last_shown = last_shown.max(Some(at));
+        fields = fields.saturating_add(shown.get(at).map_or(2, |picture| picture.fields()));
+        bytes = bytes.saturating_add(picture.len);
+    }
+    found
+}
+
+/// The video about a run, its pictures as the multiplexer takes them (M6.1233).
+struct Around {
+    /// Those before it, of the video made so far.
+    before: Vec<Picture>,
+    /// The file's from its first GOP on: of its GOPs, the one after them, and more.
+    was: Vec<Picture>,
+    /// Where in `was` its GOPs end, and the one after them.
+    ends: (usize, usize),
+    /// `was` goes on to the end of the video.
+    to_the_end: bool,
+}
+
+impl Around {
+    /// Whether the run's pictures `made` coded anew, with the GOP after them, `next`, when it does not go on as it is, are
+    /// sent in time where the file's were ([`Beside::keeps_up`]). `like`: the stream's sequence header there.
+    fn fits(&self, beside: Beside, (made, next): (&[u8], Option<&[u8]>), like: &[u8]) -> bool {
+        let Some(made) = pictures(made, like) else {
+            return false;
+        };
+        let (gops_end, next_end) = self.ends;
+        let next = match next {
+            Some(next) => pictures(next, like),
+            None => self.was.get(gops_end..next_end).map(<[Picture]>::to_vec),
+        };
+        let (Some(next), Some(rest)) = (next, self.was.get(next_end..)) else {
+            return false;
+        };
+        let start = self.before.len();
+        let end = start.saturating_add(made.len());
+        let was = [self.before.as_slice(), &self.was].concat();
+        let is = [self.before.as_slice(), &made, &next, rest].concat();
+        beside.keeps_up((&was, &is), start..end, self.to_the_end)
+    }
+}
+
+/// The pictures of `data`, of a stream from a GOP on (an open one too), in decoding order: `like` is the sequence header
+/// that holds there, for where it has none of its own. `None` when they cannot be told.
+fn pictures(data: &[u8], like: &[u8]) -> Option<Vec<Picture>> {
+    let parse = |data: &[u8]| parse_cut_video_reader(data, START_DTS).ok();
+    if data.starts_with(&[0, 0, 1, 0xB3]) {
+        return parse(data).map(|video| video.pictures);
+    }
+    let mut pictures = parse(&[like, data].concat())?.pictures;
+    if let Some(first) = pictures.first_mut() {
+        first.len = first.len.saturating_sub(like.len());
+    }
+    Some(pictures)
+}
+
+/// The bytes `bytes` of `file`, the one at `path`.
+fn read(mut file: &File, path: &Path, bytes: Range<u64>) -> Result<Vec<u8>, DvdError> {
+    let mut data = Vec::new();
+    file.seek(SeekFrom::Start(bytes.start))
+        .and_then(|_| {
+            let length = bytes.end.saturating_sub(bytes.start);
+            file.take(length).read_to_end(&mut data)
+        })
+        .map_err(|error| crate::io_error(path, error))?;
+    Ok(data)
 }
 
 /// What a stream is made of.
@@ -212,15 +348,7 @@ impl<'a> Stream<'a> {
     }
 
     fn read(&self, bytes: Range<u64>) -> Result<Vec<u8>, DvdError> {
-        let mut file = &self.file;
-        let mut data = Vec::new();
-        file.seek(SeekFrom::Start(bytes.start))
-            .and_then(|_| {
-                let length = bytes.end.saturating_sub(bytes.start);
-                file.take(length).read_to_end(&mut data)
-            })
-            .map_err(|error| crate::io_error(self.path, error))?;
-        Ok(data)
+        read(&self.file, self.path, bytes)
     }
 
     /// Where the headers of GOP `gop` start, a sequence header or its group header; the end after the last one.
@@ -303,7 +431,7 @@ pub(super) fn converted(
     let metadata = std::fs::metadata(&stream).map_err(|error| crate::io_error(&stream, error))?;
     let (secs, nanos) = super::modified_time(&metadata)?;
     let what = format!(
-        "gops anew 1:{}:{}:{secs}:{nanos}:{:?}:{:?}:{most}:{}:{}:{}",
+        "gops anew 3:{}:{}:{secs}:{nanos}:{:?}:{:?}:{most}:{}:{}:{}",
         super::absolute_path_string(&stream),
         metadata.len(),
         few.gops,
@@ -372,9 +500,11 @@ impl Conversion {
         let (joined, mended) = (file("part"), file("part"));
         let io = |error: std::io::Error| crate::io_error(&joined, error);
         let mut out = BufWriter::with_capacity(1 << 20, File::create(&joined).map_err(io)?);
+        let written = File::open(&joined).map_err(io)?;
         let mut pieces: Vec<Piece> = Vec::new();
         let mut anew: Vec<(usize, &Run, Vec<u8>)> = Vec::new();
-        let (mut at, mut from) = (0_u64, 0_u64);
+        // Where the GOP `from_gop` of the stream is, that the rest is copied from.
+        let (mut at, mut from, mut from_gop) = (0_u64, 0_u64, 0_usize);
         let all = runs.len().saturating_add(1);
         for (number, run) in runs.iter().enumerate() {
             if disccraft_transcode::stop_requested() {
@@ -383,15 +513,45 @@ impl Conversion {
             // `as`: a file has few of them.
             progress(number as f32 / all as f32);
             let start = stream.start(run.gops.start)?;
-            let copied = copy(&stream, from..start, &mut out)?;
+            let copy_at = at;
+            // (With the head of their first GOP.)
+            let kept = run
+                .head
+                .map_or(0, |head| u64::try_from(head.bytes).unwrap_or(u64::MAX));
+            let copied = copy(&stream, from..start.saturating_add(kept), &mut out)?;
             if copied > 0 {
                 pieces.push(piece(&mut at, copied, None));
             }
             let like = stream.header(run.gops.start)?;
             let source = file("m2v");
-            let (data, options, first) = self.encoded(&stream, run, &source)?;
-            let mut data = data;
-            show_as(&mut data, &run.shown, &like).ok_or_else(|| wrong(path))?;
+            // The GOP after them, closed, and with a header of its own: the quantiser matrices are others here.
+            let after = stream.start(run.gops.end)?;
+            let next = match after < stream.end {
+                true => self.after(&stream, run)?,
+                false => (None, after),
+            };
+            // What is before them in the video made so far: from the GOP of the file that much earlier, or the last of
+            // those made before them.
+            out.flush().map_err(io)?;
+            let earlier = self.fields(AROUND);
+            let befores = stream.groups.before.get(from_gop..run.gops.start);
+            let skipped = befores.unwrap_or_default().partition_point(|before| {
+                let first = stream.groups.before.get(run.gops.start).copied();
+                first.unwrap_or(0).saturating_sub(*before) > earlier
+            });
+            let made_last = anew.last().and_then(|(piece, _, _)| pieces.get(*piece));
+            let back = match (skipped, made_last) {
+                (0, Some(made)) => made.bytes.start,
+                _ => {
+                    let gop = stream.start(from_gop.saturating_add(skipped))?;
+                    copy_at.saturating_add(gop.saturating_sub(from))
+                }
+            };
+            let before = read(&written, &joined, back..at)?;
+            let around = self.around(&stream, run, (&before, &like));
+            let next_data = next.0.as_deref();
+            let around = around.as_ref().map(|around| (around, next_data));
+            let (data, options, first) = self.encoded(&stream, run, (&source, &like), around)?;
             out.write_all(&data).map_err(io)?;
             let made = Made {
                 input: source,
@@ -401,16 +561,12 @@ impl Conversion {
             let length = u64::try_from(data.len()).unwrap_or(u64::MAX);
             anew.push((pieces.len(), run, like));
             pieces.push(piece(&mut at, length, Some(made)));
-            // The GOP after them, closed, and with a header of its own: the quantiser matrices are others here.
-            from = stream.start(run.gops.end)?;
-            if from < stream.end {
-                let (next, after) = self.after(&stream, run)?;
-                if let Some(next) = next {
-                    out.write_all(&next).map_err(io)?;
-                    let length = u64::try_from(next.len()).unwrap_or(u64::MAX);
-                    pieces.push(piece(&mut at, length, None));
-                    from = after;
-                }
+            (from, from_gop) = (after, run.gops.end);
+            if let (Some(next), after) = next {
+                out.write_all(&next).map_err(io)?;
+                let length = u64::try_from(next.len()).unwrap_or(u64::MAX);
+                pieces.push(piece(&mut at, length, None));
+                (from, from_gop) = (after, run.gops.end.saturating_add(1));
             }
         }
         let copied = copy(&stream, from..u64::MAX, &mut out)?;
@@ -536,7 +692,7 @@ impl Conversion {
             }
         }
         let intra = u64::try_from(gop.first_bytes).unwrap_or(u64::MAX);
-        let mut shown = gop.shown;
+        let mut shown = gop.shown.clone();
         let mut end = first.saturating_add(1);
         while let Some(start) = starts.get(end) {
             let Some((next, length)) = found(end)? else {
@@ -555,29 +711,63 @@ impl Conversion {
         }
         let before = starts.get(first).copied().unwrap_or(0);
         let marks = few.marks.iter();
-        let marks = marks.map(|frame| frame.saturating_mul(2).saturating_sub(before));
-        let starts = gop_starts(&shown, marks, LongGop::most(self.standard));
-        // As many bytes as they took, and those of the I pictures they have more now; a quarter more, for what is lost each
-        // time pictures are coded.
-        let more = starts.len().saturating_add(1);
-        let more = more.saturating_sub(end.saturating_sub(first));
-        let more = u64::try_from(more).unwrap_or(0).saturating_mul(intra);
-        let bytes = bytes.saturating_add(more);
+        let marks: Vec<i64> = marks
+            .map(|frame| frame.saturating_mul(2).saturating_sub(before))
+            .collect();
+        let most = LongGop::most(self.standard);
+        // (The start of the video is closed as it is coded anew.)
+        let head = match first > 0 || gop.leading == 0 {
+            true => {
+                let like = stream.header(first)?;
+                head(&stream.gop(first)?, &gop.shown, (&marks, most), &like)
+            }
+            false => None,
+        };
+        // As many bytes as they took, and those of the I pictures they have more now (all of them after a head); a quarter
+        // more, for what is lost each time pictures are coded.
+        let had = end.saturating_sub(first);
+        let taking = |starts: &[usize], had: usize, bytes: u64| {
+            let more = starts.len().saturating_add(1).saturating_sub(had);
+            let bytes =
+                bytes.saturating_add(u64::try_from(more).unwrap_or(0).saturating_mul(intra));
+            bytes.saturating_add(bytes / 4)
+        };
+        let all = taking(&gop_starts(&shown, marks.iter().copied(), most), had, bytes);
+        let Some(head) = head else {
+            return Ok(Some(Run {
+                gops: first..end,
+                starts: gop_starts(&shown, marks.into_iter(), most),
+                shown,
+                bytes: all,
+                room: all,
+                head: None,
+            }));
+        };
+        let shown: Vec<Shown> = shown.get(head.pictures..).unwrap_or_default().to_vec();
+        let marks = marks.iter().map(|mark| mark.saturating_sub(head.fields));
+        let starts = gop_starts(&shown, marks, most);
+        let kept = u64::try_from(head.bytes).unwrap_or(u64::MAX);
+        let after_head = taking(&starts, had.saturating_sub(1), bytes.saturating_sub(kept));
         Ok(Some(Run {
             gops: first..end,
+            bytes: after_head,
+            room: all.saturating_sub(kept).max(after_head),
             shown,
             starts,
-            bytes: bytes.saturating_add(bytes / 4),
+            head: Some(head),
         }))
     }
 
-    /// The pictures of `run` coded anew, with the options they were and the number of the first one in `source`, the stream
-    /// made here of what they are decoded from.
+    /// The pictures of `run` coded anew, shown as they were ([`show_as`] of the stream's header `like`), with the options
+    /// they were coded with and the number of the first one in `source`, the stream made here of what they are decoded from.
+    /// `around`: the video about them, and the GOP after them as it goes on the disc when it does not as it is; with it
+    /// they take more where they are sent in time all the same ([`MORE`]).
     fn encoded(
         &self,
         stream: &Stream<'_>,
         run: &Run,
-        source: &Path,
+        (source, like): (&Path, &[u8]),
+        around: Option<(&Around, Option<&[u8]>)>,
     ) -> Result<(Vec<u8>, TranscodeOptions, u64), DvdError> {
         let bad = || wrong(stream.path);
         let repeats = run.shown.iter().any(|picture| picture.repeats);
@@ -621,6 +811,8 @@ impl Conversion {
         data.extend(END);
         std::fs::write(source, &data).map_err(|error| crate::io_error(source, error))?;
 
+        // (After the head of the first GOP.)
+        let first = first.saturating_add(run.head.map_or(0, |head| head.pictures));
         let number = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
         let place = |picture: &usize| number(first.saturating_add(*picture));
         let mut options = TranscodeOptions {
@@ -632,11 +824,40 @@ impl Conversion {
             mode: RateMode::Vbr2Pass,
             ..TranscodeOptions::default()
         };
-        options.video_bitrate = joins::bit_rate(run.bytes, run.shown.len(), &options);
+        let rate = joins::bit_rate(run.bytes, run.shown.len(), &options);
         let pictures = number(first)..number(first.saturating_add(run.shown.len()));
+        let shown = |mut data: Vec<u8>| -> Result<Vec<u8>, DvdError> {
+            show_as(&mut data, &run.shown, like).ok_or_else(bad)?;
+            Ok(data)
+        };
+        if let Some((around, next)) = around {
+            // From what can have come of them when the first is decoded: the buffer may not be full there.
+            let buffer = self.beside.buffer_after(&around.before, self.most);
+            let mut tried = None;
+            let room = joins::bit_rate(run.room, run.shown.len(), &options);
+            for share in MORE {
+                // (No more than the highest rate.)
+                let more = u64::from(room).saturating_mul(share) / 100;
+                let more = u32::try_from(more).unwrap_or(u32::MAX).min(self.most);
+                if more <= rate || tried == Some(more) {
+                    continue;
+                }
+                tried = Some(more);
+                options.video_bitrate = more;
+                let data = match transcode_pictures(source, pictures.clone(), &options, buffer) {
+                    Ok(data) => shown(data)?,
+                    Err(TranscodeError::Encode(_)) => continue,
+                    Err(error) => return Err(super::transcode_error(stream.path, &error)),
+                };
+                if around.fits(self.beside, (&data, next), like) {
+                    return Ok((data, options, pictures.start));
+                }
+            }
+        }
+        options.video_bitrate = rate;
         loop {
             match transcode_pictures(source, pictures.clone(), &options, None) {
-                Ok(data) => return Ok((data, options, pictures.start)),
+                Ok(data) => return Ok((shown(data)?, options, pictures.start)),
                 // (They cannot be coded so small.)
                 Err(TranscodeError::Encode(_)) if options.video_bitrate < self.most => {
                     options.video_bitrate = options.video_bitrate.saturating_mul(2).min(self.most);
@@ -644,6 +865,67 @@ impl Conversion {
                 Err(error) => return Err(super::transcode_error(stream.path, &error)),
             }
         }
+    }
+
+    /// How many fields there are in `seconds`.
+    fn fields(&self, seconds: i64) -> i64 {
+        let second = match self.standard {
+            VideoStandard::Ntsc => 60,
+            VideoStandard::Pal => 50,
+        };
+        seconds.saturating_mul(second)
+    }
+
+    /// The video about `run` of `stream` ([`Around`]): `before` it, of the video made so far, from a GOP on; `like`: the
+    /// stream's sequence header there. `None` when its pictures cannot be told.
+    fn around(
+        &self,
+        stream: &Stream<'_>,
+        run: &Run,
+        (before, like): (&[u8], &[u8]),
+    ) -> Option<Around> {
+        let before = match before.is_empty() {
+            true => Vec::new(),
+            false => pictures(before, like)?,
+        };
+        // The file's, up to the GOP that much after them.
+        let starts = &stream.groups.before;
+        let last = starts
+            .get(run.gops.end)
+            .copied()
+            .unwrap_or(stream.groups.fields);
+        let after = starts.get(run.gops.end..).unwrap_or_default();
+        let after =
+            after.partition_point(|start| start.saturating_sub(last) <= self.fields(AROUND));
+        let end = run.gops.end.saturating_add(after.max(1));
+        let bytes = stream.start(run.gops.start).ok()?..stream.start(end).ok()?;
+        let was = pictures(&stream.read(bytes).ok()?, like)?;
+        let gops = was
+            .iter()
+            .enumerate()
+            .filter(|(_, picture)| picture.gop_start);
+        let gops: Vec<usize> = gops.map(|(at, _)| at).collect();
+        let count = end
+            .min(stream.groups.offsets.len())
+            .saturating_sub(run.gops.start);
+        if gops.len() != count || gops.first() != Some(&0) {
+            return None;
+        }
+        // (The head of the first GOP is in what is before them.)
+        let kept = run.head.map_or(0, |head| head.pictures);
+        let at = |gop: usize| {
+            let at = gops.get(gop).copied().unwrap_or(was.len());
+            at.checked_sub(kept)
+        };
+        let length = run.gops.len();
+        let ends = (at(length)?, at(length.saturating_add(1))?);
+        let was = was.get(kept..)?.to_vec();
+        Some(Around {
+            ends,
+            to_the_end: end >= stream.groups.offsets.len(),
+            before,
+            was,
+        })
     }
 
     /// The GOP after `run`, when it does not go on as it is, and where the one after it starts: closed, the pictures shown
@@ -744,6 +1026,24 @@ mod tests {
         })
     }
 
+    /// A moving picture with fine detail all over it, which takes all the bits it is given.
+    fn busy(index: usize, height: u16) -> Result<disccraft_mpeg2venc::Frame420, Box<dyn Error>> {
+        let lines = usize::from(height);
+        let luma = |at: usize| {
+            let (x, y) = (at % 720 + index * 3, at / 720);
+            let hash = (x * 7919 + y * 104_729) ^ (x * y + 12_345);
+            let grain = (hash.wrapping_mul(2_654_435_761) >> 13) % 48;
+            u8::try_from(60 + (x / 4 + y / 3) % 100 + grain)
+        };
+        Ok(disccraft_mpeg2venc::Frame420 {
+            width: 720,
+            height,
+            y: (0..720 * lines).map(luma).collect::<Result<_, _>>()?,
+            cb: vec![120; 360 * lines / 2],
+            cr: vec![130; 360 * lines / 2],
+        })
+    }
+
     /// Moving pictures with B pictures in open GOPs of twelve, those numbered `joined` made one with the one before each:
     /// longer than a DVD allows, with I pictures in it, as another encoder may make them.
     fn moving(
@@ -751,6 +1051,16 @@ mod tests {
         gops: usize,
         joined: &[usize],
         pulldown: bool,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        joined_gops(standard, (gops, joined), pulldown, picture)
+    }
+
+    /// [`moving`] of the pictures `picture` makes.
+    fn joined_gops(
+        standard: VideoStandard,
+        (gops, joined): (usize, &[usize]),
+        pulldown: bool,
+        picture: fn(usize, u16) -> Result<disccraft_mpeg2venc::Frame420, Box<dyn Error>>,
     ) -> Result<Vec<u8>, Box<dyn Error>> {
         let (coded_as, height) = match standard {
             VideoStandard::Ntsc => (disccraft_mpeg2venc::Standard::Ntsc, 480),
@@ -883,6 +1193,78 @@ mod tests {
             check((&path, &made), standard, &[gone])?;
             // Made once.
             assert_eq!(convert(&project, &path, dir.path())?, made);
+        }
+        Ok(())
+    }
+
+    /// M6.1233: a long GOP of a busy picture is coded anew in more than the bytes it is given (a quarter more than it took,
+    /// and its new I pictures) where the multiplexer sends it in time all the same; not where the sound beside it leaves
+    /// no room. (M6.1235: those after its head, which goes as it is.)
+    #[test]
+    fn a_long_gop_takes_more_where_the_buffer_holds_it() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("gops-anew-more")?;
+        let standard = VideoStandard::Pal;
+        let path = dir.path().join("busy.m2v");
+        std::fs::write(&path, joined_gops(standard, (12, &[8]), false, busy)?)?;
+        let (project, _, _) = playing(&path, standard)?;
+        let gops = gops_in(&path)?;
+        let long = u64::try_from(gops[7].len())?;
+        let was = std::fs::metadata(&path)?.len();
+        let mut grown = Vec::new();
+        for (name, sound) in [("room", 0), ("full", 6_000_000)] {
+            let cache = dir.path().join(name);
+            let beside = Beside {
+                sound,
+                subtitles: 0,
+            };
+            let stream = (path.as_path(), path.clone());
+            let made = converted(&project, stream, (8_000_000, beside), &cache, &mut |_| {})?;
+            check((&path, &made), standard, &[7])?;
+            let is = std::fs::metadata(&made)?.len();
+            grown.push(is.saturating_sub(was) * 100 / long);
+        }
+        assert!(grown[0] >= 40, "{grown:?}");
+        assert!(grown[1] <= 25, "{grown:?}");
+        Ok(())
+    }
+
+    /// M6.1235: the first pictures of a long GOP go on the disc as they are, up to the one before an I or a P picture, as
+    /// many as a GOP of a DVD shows; and up to a chapter in them, where a GOP starts. The others are coded anew.
+    #[test]
+    fn the_head_of_a_long_gop_goes_as_it_is() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("gops-anew-head")?;
+        let standard = VideoStandard::Pal;
+        let path = dir.path().join("busy.m2v");
+        std::fs::write(&path, joined_gops(standard, (12, &[8]), false, busy)?)?;
+        let (mut project, _, timeline) = playing(&path, standard)?;
+        let gops = gops_in(&path)?;
+        let long = &gops[7];
+        // The bytes of its first pictures in the order they are coded.
+        let coded = super::pictures(long, &[]).ok_or("no pictures")?;
+        let head = |count: usize| {
+            &long[..coded[..count]
+                .iter()
+                .map(|picture| picture.len)
+                .sum::<usize>()]
+        };
+        let has = |data: &[u8], part: &[u8]| data.windows(part.len()).any(|place| place == part);
+        let start = few(&project, &path).ok_or("not few")?.gops[0].start;
+        // Fifteen frames: the two pictures before its I picture, and up to the I picture of the GOP that was joined to it.
+        // With a chapter nine frames in, up to the P picture before it; seven frames in, up to the P picture before that.
+        for (chapter, kept) in [(None, 15), (Some(start + 9), 9), (Some(start + 7), 6)] {
+            if let Some(frame) = chapter {
+                let at = project.settings.frame_rate().tick_of(frame);
+                let _ = project.add_chapter(timeline, at, None)?;
+            }
+            let made = convert(&project, &path, dir.path())?;
+            check((&path, &made), standard, &[7])?;
+            let data = std::fs::read(&made)?;
+            assert!(has(&data, head(kept)), "{chapter:?}");
+            assert!(!has(&data, head(kept + 1)), "{chapter:?}");
+            if let Some(frame) = chapter {
+                let starts = file_gops(&made, standard).ok_or("no GOPs")?.starts;
+                assert!(starts.contains(&frame), "{starts:?}");
+            }
         }
         Ok(())
     }

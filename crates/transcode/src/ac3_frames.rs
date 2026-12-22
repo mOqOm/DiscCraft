@@ -13,7 +13,6 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 
-use craft_media::ReadSeekSource;
 use craft_media::matroska::{self, OpenOptions};
 use craft_media::mpegts::{Codec, StreamId};
 use disccraft_psmux::es::ac3::first_frame_format;
@@ -203,7 +202,7 @@ fn names_ac3(path: &Path) -> Option<bool> {
         verify_crc: false,
         index_limit: None,
     };
-    let source = ReadSeekSource::new(File::open(path).ok()?).ok()?;
+    let source = File::open(path).ok()?;
     let file = matroska::open_with(source, &options).ok()?;
     let mut tracks = file.tracks.iter();
     Some(tracks.any(|track| is_ac3_name(&track.codec_id)))
@@ -702,6 +701,107 @@ mod tests {
                 assert!((30..=32).contains(&count), "{name}, {kbps}: {count}");
             }
         }
+    }
+
+    /// M6.1203: a part from the middle of a program stream whose sound's times waver (as those of an MPEG-1 program stream of
+    /// ffmpeg's do) starts exactly where its frames are in the stream, from wherever they are first read. It was as early or
+    /// late as the time of the first piece read near it said.
+    #[test]
+    fn a_part_of_wavering_times_is_where_the_stream_has_it() {
+        let Some((dir, sound)) = material("ac3-waver") else {
+            return;
+        };
+        // Every third frame 8 ms late, and every third one 8 ms early.
+        let waver = "setts=ts=TS+0.008/TB*(eq(mod(N\\,3)\\,1)-eq(mod(N\\,3)\\,2))";
+        ffmpeg(
+            &dir,
+            &format!("-i v.mkv -i s.ac3 -c copy -bsf:a {waver} w.mpg"),
+        );
+        let path = dir.join("w.mpg");
+        let out = dir.join("out.ac3");
+        for from in [2_500, 2_600, 2_700, 2_800, 3_000, 3_100].map(|ms: i64| ms * 90) {
+            let part = SoundClip {
+                from,
+                ..whole(&path)
+            };
+            let delay = write_ac3(&[part], &out).unwrap();
+            let written = frames(&fs::read(&out).unwrap());
+            // The first frame that starts in the part (or a millisecond before it), at its time.
+            let first = (from - 90 + FRAME - 1).div_euclid(FRAME);
+            let own = sound.get(usize::try_from(first).unwrap()).unwrap();
+            assert_eq!(
+                (delay, written.first() == Some(own)),
+                (first * FRAME - from, true),
+                "from {from}"
+            );
+        }
+    }
+
+    /// M6.1295: a part of such a program stream that starts after a step in its sound (the sound of a recording joined to
+    /// another, which does not end on a frame) starts where its frames are, behind the step. It was on the frames counted from the
+    /// stream's start, as early or late as the step is off them (up to half a frame). A part before the step stays where it was.
+    #[test]
+    fn a_part_of_wavering_times_behind_a_step_is_where_the_stream_has_it() {
+        if disccraft_test_support::ffmpeg().is_none() {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        }
+        let dir = TempDir::new("ac3-waver-step").unwrap();
+        ffmpeg(
+            &dir,
+            "-f lavfi -i anoisesrc=r=48000:d=40:a=0.3:seed=5 -ac 6 -c:a ac3 -b:a 384k s.ac3",
+        );
+        ffmpeg(
+            &dir,
+            "-f lavfi -i testsrc2=s=320x240:r=25:d=40 -c:v mpeg2video -g 12 v.mkv",
+        );
+        let sound = frames(&fs::read(dir.join("s.ac3")).unwrap());
+        assert_eq!(sound.len(), 1250);
+        // The frames from the 400th (12.8 s) on are `step` ms later, and their times waver as in the test above.
+        let out = dir.join("out.ac3");
+        let mut wrong = Vec::new();
+        for step in [13, -10, 45, 0] {
+            let waver = format!(
+                "setts=ts=TS+0.008/TB*(eq(mod(N\\,3)\\,1)-eq(mod(N\\,3)\\,2))+gte(N\\,400)*({})/TB",
+                f64::from(step) / 1000.0
+            );
+            ffmpeg(
+                &dir,
+                &format!("-i v.mkv -i s.ac3 -c copy -bsf:a {waver} w.mpg"),
+            );
+            let path = dir.join("w.mpg");
+            let after = i64::from(step) * 90;
+            for (from, to) in [
+                (20_000, None),
+                (20_500, Some(26_500)),
+                (31_000, None),
+                (2_500, Some(10_000)),
+            ] {
+                let (from, to) = (from * 90, to.map(|ms: i64| ms * 90));
+                let part = SoundClip {
+                    from,
+                    to,
+                    ..whole(&path)
+                };
+                let delay = write_ac3(&[part], &out).unwrap();
+                let written = frames(&fs::read(&out).unwrap());
+                // The first frame that starts in the part (or a millisecond before it), at its time.
+                let late = if from > 400 * FRAME { after } else { 0 };
+                let first = (from - 90 - late + FRAME - 1).div_euclid(FRAME);
+                let own = sound.get(usize::try_from(first).unwrap()).unwrap();
+                let expected = first * FRAME + late - from;
+                if (delay - expected).abs() > 90 || written.first() != Some(own) {
+                    // How much later than its time the first frame written is heard.
+                    let found = sound
+                        .iter()
+                        .position(|frame| written.first() == Some(frame));
+                    let off = found.map(|found| delay - (found as i64 * FRAME + late - from));
+                    let off = off.map(|off| off as f64 / 90.0);
+                    wrong.push(format!("step {step} ms, from {from}: {off:?} ms off"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The frames of a stream are found however it is cut into pieces, without the damaged ones.

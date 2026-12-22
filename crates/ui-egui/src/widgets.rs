@@ -495,6 +495,9 @@ pub(crate) struct Number<'a, N: egui::emath::Numeric> {
     decimals: Option<usize>,
     /// 0 stands for automatic: the field shows the Craft apps' "Auto", and an emptied field is 0.
     zero_is_auto: bool,
+    /// M6.1272: the field is empty (the chosen items of a combined sheet differ), and a number put into it is a change
+    /// even when it is the value the field holds.
+    blank: bool,
 }
 
 impl<'a, N: egui::emath::Numeric> Number<'a, N> {
@@ -508,7 +511,15 @@ impl<'a, N: egui::emath::Numeric> Number<'a, N> {
             unit: None,
             decimals: None,
             zero_is_auto: false,
+            blank: false,
         }
+    }
+
+    /// M6.1272: an empty field when `blank` (the chosen items of a combined sheet differ); a number put into it is a
+    /// change even when it is the value the field holds.
+    pub(crate) fn blank(mut self, blank: bool) -> Self {
+        self.blank = blank;
+        self
     }
 
     /// 0 stands for automatic (shown as the Craft apps' "Auto"; an emptied field is 0).
@@ -553,7 +564,7 @@ impl<N: egui::emath::Numeric> egui::Widget for Number<'_, N> {
         use craft_ui::text::NumberField;
         let enabled = ui.is_enabled();
         let current = self.value.to_f64();
-        let shown = (!(self.zero_is_auto && current == 0.0)).then_some(current);
+        let shown = (!self.blank && !(self.zero_is_auto && current == 0.0)).then_some(current);
         // An accessible name for every field (M6.582, as `Text`'s): its own, else "Value".
         let label = if self.label.trim().is_empty() {
             crate::i18n::tl!("Value").to_owned()
@@ -604,7 +615,7 @@ impl<N: egui::emath::Numeric> egui::Widget for Number<'_, N> {
             if let Some(range) = &self.range {
                 next = clamp(next, range);
             }
-            if next != *self.value {
+            if next != *self.value || self.blank {
                 *self.value = next;
                 response.mark_changed();
             }

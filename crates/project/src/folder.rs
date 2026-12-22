@@ -94,6 +94,83 @@ impl Project {
         Ok(())
     }
 
+    /// Removes a folder with everything in it, at any depth, as Encore clears a folder (M6.1269): the folders in it,
+    /// the timelines, menus, slideshows and playlists, as [`Project::remove_timeline`] and the others remove them,
+    /// then the assets. Nothing changes while something outside the folder uses an asset in it
+    /// ([`Project::folder_user`]).
+    pub fn remove_folder_with_contents(&mut self, id: u64) -> Result<(), ProjectError> {
+        let mut trial = self.clone();
+        if let Some((asset, user)) = trial.clear_folder(id)? {
+            return Err(ProjectError::Invalid(format!(
+                "asset {asset} in the folder is used by {user}"
+            )));
+        }
+        *self = trial;
+        Ok(())
+    }
+
+    /// What keeps folder `id` from [`Project::remove_folder_with_contents`]: an asset in it that something outside
+    /// the folder uses, and the name of that user (`None` when nothing does, or when there is no such folder).
+    pub fn folder_user(&self, id: u64) -> Option<(crate::ids::AssetId, String)> {
+        let mut trial = self.clone();
+        trial.clear_folder(id).ok().flatten()
+    }
+
+    /// [`Project::remove_folder_with_contents`] on this project, whatever it leaves when an asset of the folder is
+    /// in use (that asset and its user).
+    fn clear_folder(
+        &mut self,
+        id: u64,
+    ) -> Result<Option<(crate::ids::AssetId, String)>, ProjectError> {
+        use crate::ids::{AssetId, MenuId, TimelineId};
+        if !self.folders.contains_key(&id) {
+            return Err(ProjectError::Invalid("folder does not exist".to_string()));
+        }
+        let folders: Vec<u64> = self
+            .folders
+            .keys()
+            .copied()
+            .filter(|folder| self.folder_is_inside(*folder, id))
+            .collect();
+        let items: Vec<u64> = self
+            .placements
+            .iter()
+            .filter(|(_, folder)| folders.contains(folder))
+            .map(|(item, _)| *item)
+            .collect();
+        // What uses assets first: a timeline in the folder frees the assets it plays.
+        for item in &items {
+            let item = *item;
+            let _ = if self.timelines.contains_key(&TimelineId(item)) {
+                self.remove_timeline(TimelineId(item))
+            } else if self.menus.contains_key(&MenuId(item)) {
+                self.remove_menu(MenuId(item))
+            } else if self.slideshows.contains_key(&item) {
+                self.remove_slideshow(item)
+            } else if self.playlists.contains_key(&item) {
+                self.remove_playlist(item)
+            } else if self.chapter_playlists.contains_key(&item) {
+                self.remove_chapter_playlist(item)
+            } else {
+                Ok(())
+            };
+        }
+        for item in &items {
+            let asset = AssetId(*item);
+            if !self.assets.contains_key(&asset) {
+                continue;
+            }
+            if let Some(user) = self.asset_user(asset) {
+                return Ok(Some((asset, user)));
+            }
+            self.remove_asset(asset)?;
+        }
+        for folder in folders {
+            let _ = self.folders.remove(&folder);
+        }
+        Ok(None)
+    }
+
     /// Moves an item (an asset, timeline, menu, slideshow, playlist or folder) into `folder`, or to the root
     /// with `None`. A folder cannot move into itself or one of its own folders.
     pub fn move_to_folder(&mut self, item: u64, folder: Option<u64>) -> Result<(), ProjectError> {
@@ -147,7 +224,7 @@ impl Project {
     }
 
     /// Whether `folder` is `ancestor` or sits (at any depth) inside it.
-    fn folder_is_inside(&self, folder: u64, ancestor: u64) -> bool {
+    pub fn folder_is_inside(&self, folder: u64, ancestor: u64) -> bool {
         let mut current = Some(folder);
         // Bounded by the folder count, so a damaged file cannot loop forever.
         for _ in 0..=self.folders.len() {
@@ -189,6 +266,44 @@ mod tests {
         project.remove_folder(root)?;
         assert_eq!(project.folder_of(menu.0), None);
         assert!(project.placements.is_empty());
+        Ok(())
+    }
+
+    /// M6.1269: as Encore clears a folder, what is in it goes with it (the folders in it too), in one change; nothing
+    /// goes while something outside it uses an asset in it.
+    #[test]
+    fn a_folder_goes_with_what_is_in_it() -> Result<(), Box<dyn Error>> {
+        use crate::TimelineId;
+        use std::path::Path;
+        let mut project = Project::default();
+        let video = project.add_asset(Path::new("a.m2v"))?;
+        let other = project.add_asset(Path::new("b.m2v"))?;
+        let timeline = project.add_timeline(video, Some("A".to_string()))?;
+        let menu = project.add_menu(Some("Main".to_string()))?;
+        let outer = project.add_folder(Some("Outer".to_string()), None)?;
+        let inner = project.add_folder(Some("Inner".to_string()), Some(outer))?;
+        project.move_to_folder(video.0, Some(outer))?;
+        project.move_to_folder(timeline.0, Some(inner))?;
+        project.move_to_folder(other.0, Some(inner))?;
+        // The timeline outside: the video it plays keeps the folder.
+        project.move_to_folder(timeline.0, None)?;
+        let before = project.clone();
+        assert_eq!(
+            project.folder_user(outer).map(|(asset, _)| asset),
+            Some(video)
+        );
+        assert!(project.remove_folder_with_contents(outer).is_err());
+        assert_eq!(project, before);
+        // In the folder too: it goes, with the video it plays and the folder inside.
+        project.move_to_folder(timeline.0, Some(inner))?;
+        assert_eq!(project.folder_user(outer), None);
+        project.remove_folder_with_contents(outer)?;
+        assert!(project.folders.is_empty());
+        assert!(project.assets.is_empty());
+        assert!(!project.timelines.contains_key(&TimelineId(timeline.0)));
+        assert!(project.menus.contains_key(&menu));
+        assert!(project.placements.is_empty());
+        assert!(project.remove_folder_with_contents(outer).is_err());
         Ok(())
     }
 }

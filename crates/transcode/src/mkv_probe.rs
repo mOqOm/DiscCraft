@@ -5,7 +5,6 @@
 
 use std::path::Path;
 
-use craft_media::ReadSeekSource;
 use craft_media::matroska::{Codec, MkvFile, OpenOptions, TrackKind, ebml, element_ids, open_with};
 
 use crate::VideoProbe;
@@ -33,7 +32,7 @@ pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {
         return None;
     }
     std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).ok()?;
-    let source = ReadSeekSource::new(file).ok()?;
+    let source = file;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -100,7 +99,7 @@ pub(crate) fn picture_length_ns(path: &Path) -> Option<u64> {
         verify_crc: false,
         index_limit: None,
     };
-    let mkv = open_with(ReadSeekSource::new(header).ok()?, &options).ok()?;
+    let mkv = open_with(header, &options).ok()?;
     // M6.734: a file of sound alone, as long as its sound.
     let track = mkv
         .track_of_kind(TrackKind::Video)
@@ -367,14 +366,19 @@ impl LastBlocks {
                 return cut.then_some(());
             };
             match id {
-                element_ids::TIMESTAMP => time = i64::try_from(ebml::uint(body)).ok()?,
+                // (A value longer than eight bytes is none: the cluster's time stays the start's.)
+                element_ids::TIMESTAMP => {
+                    if let Some(value) = ebml::uint(body) {
+                        time = i64::try_from(value).ok()?;
+                    }
+                }
                 element_ids::SIMPLE_BLOCK => self.note(body, time, number, frame),
                 element_ids::BLOCK_GROUP => {
                     let (mut block, mut duration) = (None, None);
                     for (id, child) in Children::of(body) {
                         match id {
                             element_ids::BLOCK => block = Some(child?),
-                            element_ids::BLOCK_DURATION => duration = Some(ebml::uint(child?)),
+                            element_ids::BLOCK_DURATION => duration = ebml::uint(child?),
                             _ => {}
                         }
                     }

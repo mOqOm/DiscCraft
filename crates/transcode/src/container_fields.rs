@@ -20,7 +20,7 @@
 //! interlaced ([`can_have_fields`]): 720p footage, 24p.
 //!
 //! What each value means was checked with files of known order that ffmpeg (a black box) made: ProRes in MOV, Matroska
-//! and MXF, and the others in what holds them (`tests/field_type.rs`). Not read: DNxHD's own frame header (a MOV of it
+//! and MXF, and the others in what holds them (`tests/all/field_type.rs`). Not read: DNxHD's own frame header (a MOV of it
 //! may have no `fiel`, and an MXF no `FieldDominance`), and HEVC whose fields are coded as pictures of their own.
 
 use std::fs::File;
@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use craft_media::isobmff::{self, CodecConfig};
 use craft_media::matroska::{self, Codec, Demuxer, OpenOptions};
-use craft_media::{ByteSource, ReadSeekSource, mxf};
+use craft_media::{ByteSource, mxf};
 use filmcraft_media::reader::{FileReader, SharedReader};
 
 use crate::field_type::{self, FieldType, Found};
@@ -297,7 +297,7 @@ fn start_of(source: &impl ByteSource, offset: u64, size: u64, most: u64) -> Vec<
 
 /// The first video track of the MP4 or QuickTime file `path`.
 fn of_mp4(path: &Path) -> Option<Track> {
-    let source = ReadSeekSource::new(File::open(path).ok()?).ok()?;
+    let source = File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let track = file
         .tracks
@@ -358,7 +358,7 @@ const MOST_PACKETS: usize = 4096;
 
 /// The first video track of the Matroska file `path`.
 fn of_matroska(path: &Path) -> Option<Track> {
-    let source = ReadSeekSource::new(File::open(path).ok()?).ok()?;
+    let source = File::open(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -422,7 +422,7 @@ fn of_matroska(path: &Path) -> Option<Track> {
 /// line by line, 4 progressive frames cut into fields (2 is one field of each frame); `FieldDominance` 2 is the second
 /// field first. The first field is the one 1080i, 576i and 480i usually show first ([`usual_order`]).
 fn of_mxf(path: &Path) -> Option<Track> {
-    let source = ReadSeekSource::new(File::open(path).ok()?).ok()?;
+    let source = File::open(path).ok()?;
     let file = mxf::open(&source).ok()?;
     let track = file
         .tracks

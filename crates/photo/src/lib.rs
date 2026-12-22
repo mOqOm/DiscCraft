@@ -38,16 +38,21 @@ pub mod taps;
 mod wide_colours;
 mod write;
 
-pub use reduced::{LARGE_PICTURE, ReducedPicture, reduced_picture, small_picture};
+pub use apart::{import_document, save_document};
+pub use reduced::{
+    LARGE_PICTURE, ReducedPicture, reduced_picture, refuse_too_large, small_picture,
+};
 pub use still::{
     OwnStill, Turn, is_flat_picture, is_heif_of_other_light, is_turned_png, own_still,
+    pixel_aspect, stated_pixel_aspect,
 };
 pub use svg::{is_svg, linked_pictures, render_svg_fill, render_svg_fit};
 pub use wide_colours::{WideColours, brighter_light};
 pub use write::{
     MaskedGroup, PsdAdditions, PsdAntialias, PsdButtonAddition, PsdCaps, PsdCharStyle, PsdLayer,
-    PsdScript, PsdShadow, PsdText, PsdTextAlign, SetPlace, page_group_name, write_layered_psd,
-    write_masked_psd, write_psd_over,
+    PsdObjectSet, PsdRemovedSet, PsdScript, PsdShadow, PsdText, PsdTextAlign, SetPlace,
+    page_group_name, state_pixel_aspect, write_layered_psd, write_masked_psd, write_psd_over,
+    write_psd_over_at,
 };
 
 /// Errors returned by this crate.
@@ -186,6 +191,8 @@ pub struct PsdButtonPicture {
 /// One layer of a PSD's layer tree, as Encore's Layers panel lists it (M10.47).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PsdTreeNode {
+    /// The layer's PSD layer id (`lyid`; M6.1261: the eye set on a menu names the layer by it).
+    pub id: Option<u32>,
     /// The layer's name as the PSD has it.
     pub name: String,
     /// Whether it is shown (the eye).
@@ -199,6 +206,38 @@ pub struct PsdTreeNode {
     pub button: Option<(usize, usize)>,
     /// The group's layers, the top one first.
     pub children: Vec<PsdTreeNode>,
+}
+
+impl PsdTreeNode {
+    /// A button set as Encore's Object ▸ Convert to Object leaves it (M6.1259, docs/encore-behavior.md 9.43): a plain
+    /// group named as its button was (without the `(+)`), its `(=n)` layers shown, no button. Any other layer as it is.
+    #[must_use]
+    pub fn as_object(&self) -> PsdTreeNode {
+        let mut node = self.clone();
+        if let Some(name) = button_name(&self.name).filter(|_| self.group) {
+            node.name = name;
+            node.button = None;
+            show_tree_highlights(&mut node.children);
+        }
+        node
+    }
+
+    /// Whether it is a `(=1)`–`(=3)` layer, a button's highlight while it is inside a button set (M6.1261: Encore's
+    /// Layers panel does not flip the eye of one there).
+    #[must_use]
+    pub fn is_highlight(&self) -> bool {
+        is_highlight_name(&self.name)
+    }
+}
+
+/// Shows the `(=n)` layers among `nodes` and in their groups (M6.1259).
+fn show_tree_highlights(nodes: &mut [PsdTreeNode]) {
+    for node in nodes {
+        if is_highlight_name(&node.name) {
+            node.visible = true;
+        }
+        show_tree_highlights(&mut node.children);
+    }
 }
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -242,8 +281,8 @@ pub fn load_image(path: &Path) -> Result<Image8, PhotoError> {
     })
 }
 
-/// Read a PSD / PSB as a menu background: every visible layer except the highlight layers (`(=1)`, `(=2)`, `(=3)`),
-/// which are subpictures, not part of the picture.
+/// Read a PSD / PSB as a menu background: every visible layer except the button sets' highlight layers (`(=1)`,
+/// `(=2)`, `(=3)`), which are subpictures, not part of the picture (one in no button set is, M6.1259).
 pub fn load_menu_background(path: &Path) -> Result<Image8, PhotoError> {
     let loaded = load_shared(path)?;
     let (doc, canvas) = (&loaded.doc, loaded.canvas);
@@ -335,6 +374,7 @@ fn tree_node(
 ) -> PsdTreeNode {
     let LayerContent::Group(group) = &layer.content else {
         return PsdTreeNode {
+            id: layer.psd_id,
             name: layer.name.clone(),
             visible: layer.visible,
             group: false,
@@ -370,6 +410,7 @@ fn tree_node(
         .collect();
     children.reverse();
     PsdTreeNode {
+        id: layer.psd_id,
         name: layer.name.clone(),
         visible: layer.visible,
         group: true,
@@ -543,6 +584,142 @@ pub fn load_menu_pages_over_video(path: &Path) -> Result<PsdPages, PhotoError> {
     menu_pages(&doc, canvas)
 }
 
+/// A button set of page `page` of the menu document at `path` (`set`, as [`load_menu_pages`] gives it) as Encore's
+/// Object ▸ Convert to Object leaves it (M6.1259, docs/encore-behavior.md 9.43): a plain group whose `(=n)` layers are
+/// shown and drawn as part of the picture, its video frame (`(%)`) among its layers as the document stacks them; over
+/// the set's [`PsdButtonPicture::bounds`], with the layers `eyes` names (M6.1261) shown or hidden as it says. `None` when
+/// the document has no such set (any more).
+///
+/// # Errors
+///
+/// As [`load_psd_menu`].
+pub fn load_set_as_object(
+    path: &Path,
+    page: usize,
+    set: &PsdButtonPicture,
+    eyes: &[LayerEye],
+) -> Result<Option<Image8>, PhotoError> {
+    let loaded = load_shared(path)?;
+    let (doc, canvas) = (&loaded.doc, loaded.canvas);
+    let sets = page_set_layers(doc, page);
+    let wanted = |layer: &&Layer| match set.layer_id {
+        Some(id) => layer.psd_id == Some(id),
+        None => button_name(&layer.name).as_deref() == Some(set.name.as_str()),
+    };
+    let found: Vec<&Layer> = sets.iter().filter(wanted).collect();
+    // Sets of one name without ids: the one at the set's place.
+    let layer = match found.as_slice() {
+        [only] => Some(*only),
+        many => many
+            .iter()
+            .copied()
+            .find(|layer| button_rect(layer, canvas).and_then(rect_array) == Some(set.bounds)),
+    };
+    let Some(layer) = layer else {
+        return Ok(None);
+    };
+    let [x, y, w, h] = set.bounds;
+    let corner = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
+    let rect = Rect {
+        x0: corner(x),
+        y0: corner(y),
+        x1: corner(x.saturating_add(w)),
+        y1: corner(y.saturating_add(h)),
+    };
+    let mut object = layer.clone();
+    show_highlight_layers(&mut object);
+    // M6.1261: the eyes the menu set on the group and its layers, over what Convert to Object shows.
+    set_eyes(std::slice::from_mut(&mut object), eyes);
+    if !object.visible {
+        let bytes = usize::try_from(w)
+            .ok()
+            .zip(usize::try_from(h).ok())
+            .and_then(|(w, h)| w.checked_mul(h)?.checked_mul(4));
+        return Ok(bytes.map(|bytes| Image8 {
+            width: w,
+            height: h,
+            rgba: vec![0; bytes],
+        }));
+    }
+    let colours = still::DocumentColours::of(doc);
+    Ok(crop_buffer(&render_layer(&object, canvas), rect).map(|image| colours.shown(image)))
+}
+
+/// The button sets of page `page` of `doc` (0 the top level's, n the n-th shown `(#)` group's), bottom to top, as
+/// [`load_menu_pages`] reads them.
+fn page_set_layers(doc: &Document, page: usize) -> Vec<Layer> {
+    let Some(group) = page.checked_sub(1) else {
+        let paged = doc.layers.iter().any(is_page_group);
+        return collect_button_layers(&doc.layers, paged);
+    };
+    match doc
+        .layers
+        .iter()
+        .filter(|layer| is_page_group(layer))
+        .nth(group)
+        .map(|layer| &layer.content)
+    {
+        Some(LayerContent::Group(group)) => collect_button_layers(&group.children, false),
+        _ => Vec::new(),
+    }
+}
+
+/// A layer of a document whose eye a menu sets otherwise than the document has it (M6.1261: Encore's Layers panel
+/// shows or hides any layer of a menu's PSD on that menu): the layer by its PSD layer id (`lyid`), and whether it is
+/// hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LayerEye {
+    /// The layer's PSD layer id.
+    pub id: u32,
+    /// Whether the layer is hidden.
+    pub hidden: bool,
+}
+
+/// [`load_menu_pages`] (`over_video`: [`load_menu_pages_over_video`]) with the layers `eyes` names shown or hidden as
+/// it says (M6.1261), whatever the document has them; a layer it names that the document does not have is left out.
+///
+/// # Errors
+///
+/// As [`load_psd_menu`].
+pub fn load_menu_pages_seen(
+    path: &Path,
+    over_video: bool,
+    eyes: &[LayerEye],
+) -> Result<PsdPages, PhotoError> {
+    if eyes.is_empty() {
+        return if over_video {
+            load_menu_pages_over_video(path)
+        } else {
+            load_menu_pages(path)
+        };
+    }
+    let (mut doc, canvas) = load_document(path)?;
+    set_eyes(&mut doc.layers, eyes);
+    // The video takes the bottom layer's place whatever its eye says (as in load_menu_pages_over_video).
+    if over_video
+        && let Some(bottom) = doc.layers.first_mut()
+        && !matches!(bottom.content, LayerContent::Group(_))
+    {
+        bottom.visible = false;
+    }
+    menu_pages(&doc, canvas)
+}
+
+/// Shows or hides the layers among `layers` and in their groups that `eyes` names (M6.1261).
+pub(crate) fn set_eyes(layers: &mut [Layer], eyes: &[LayerEye]) {
+    for layer in layers {
+        if let Some(eye) = layer
+            .psd_id
+            .and_then(|id| eyes.iter().find(|eye| eye.id == id))
+        {
+            layer.visible = !eye.hidden;
+        }
+        if let LayerContent::Group(group) = &mut layer.content {
+            set_eyes(&mut group.children, eyes);
+        }
+    }
+}
+
 fn menu_pages(doc: &Document, canvas: Rect) -> Result<PsdPages, PhotoError> {
     let colours = still::DocumentColours::of(doc);
     let render = |keep: &dyn Fn(usize, &Layer) -> bool| -> Result<Image8, PhotoError> {
@@ -564,7 +741,7 @@ fn menu_pages(doc: &Document, canvas: Rect) -> Result<PsdPages, PhotoError> {
                 }
             }
         }
-        hide_highlights_in_layers(&mut doc.layers);
+        hide_set_highlights(&mut doc.layers);
         let image = image_from_rgba8(flatten(&doc).to_rgba8())?;
         validate_image_size(&image, canvas)?;
         Ok(colours.shown(image))
@@ -816,20 +993,16 @@ fn load_shared(path: &Path) -> Result<std::sync::Arc<doc_cache::Loaded>, PhotoEr
         }
         let bytes = read_bytes(path)?;
         refuse_a_lying_jpeg(path, &bytes)?;
-        let name = file_name(path);
         let started = std::time::Instant::now();
         if let Some(delay) = test_read_delay(path) {
             std::thread::sleep(delay);
         }
-        let imported = photocraft_io::import(name, &bytes);
+        let imported = import_document(path, &bytes);
         note_read(path, started.elapsed());
-        let imported = imported.map_err(|error| PhotoError::Io {
-            path: path.display().to_string(),
-            message: error.to_string(),
-        })?;
-        let canvas = canvas_rect(&imported.document)?;
+        let doc = imported?;
+        let canvas = canvas_rect(&doc)?;
         Ok(doc_cache::Loaded {
-            doc: imported.document,
+            doc,
             canvas,
             size: None,
         })
@@ -1225,7 +1398,7 @@ fn validate_image_size(image: &Image8, canvas: Rect) -> Result<(), PhotoError> {
 
 fn render_background(doc: &Document, canvas: Rect) -> Result<Image8, PhotoError> {
     let mut doc = doc.clone();
-    hide_highlights_in_layers(&mut doc.layers);
+    hide_set_highlights(&mut doc.layers);
 
     let image = image_from_rgba8(flatten(&doc).to_rgba8())?;
     validate_image_size(&image, canvas)?;
@@ -1304,6 +1477,32 @@ fn hide_highlight_layer(layer: &mut Layer) {
 
     if let LayerContent::Group(group) = &mut layer.content {
         hide_highlights_in_layers(&mut group.children);
+    }
+}
+
+/// Hides the highlight layers (`(=n)`) of the button sets among `layers` and in their groups, which are subpictures,
+/// not part of the picture. One in no button set is a layer like any other, shown as its eye says (M6.1259: the
+/// `(=n)` layers Encore's Convert to Object shows in the plain group it leaves of a set, docs/encore-behavior.md 9.43;
+/// they were hidden wherever they were).
+fn hide_set_highlights(layers: &mut [Layer]) {
+    for layer in layers {
+        if is_button_name(&layer.name) {
+            hide_highlight_layer(layer);
+        } else if let LayerContent::Group(group) = &mut layer.content {
+            hide_set_highlights(&mut group.children);
+        }
+    }
+}
+
+/// Shows the highlight layers (`(=n)`) of `layer` and of the groups in it (M6.1259: a set converted to an object).
+fn show_highlight_layers(layer: &mut Layer) {
+    if is_highlight_name(&layer.name) {
+        layer.visible = true;
+    }
+    if let LayerContent::Group(group) = &mut layer.content {
+        for child in &mut group.children {
+            show_highlight_layers(child);
+        }
     }
 }
 

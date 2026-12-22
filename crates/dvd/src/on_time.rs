@@ -20,7 +20,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Range;
 
-use craft_media::ReadSeekSource;
 use craft_media::mpegts::{File, Stream};
 use disccraft_mpeg2venc::{Frame420, HeldPicture};
 use disccraft_project::VideoStandard;
@@ -119,7 +118,7 @@ struct End {
 /// what is held in between, or `None` when there is nothing to do, or it cannot be. `still` gives the picture the file shows
 /// at a time (90 kHz); a black one is held where it has none.
 pub(crate) fn evened(
-    (source, file): (&ReadSeekSource<fs::File>, &File),
+    (source, file): (&fs::File, &File),
     index: usize,
     recordings: &[Recording],
     start: i64,
@@ -205,7 +204,7 @@ fn groups_of(shown: &[Shown]) -> Option<Vec<Range<usize>>> {
 /// [`disccraft_mpeg2venc::hold_within`]): the rest of the group was early by as much. `None` where there is no such place,
 /// or nothing can be done there.
 fn held_within(
-    (source, file): (&ReadSeekSource<fs::File>, &File),
+    (source, file): (&fs::File, &File),
     index: usize,
     recordings: &[Recording],
     (start, standard): (i64, VideoStandard),
@@ -310,7 +309,7 @@ fn timed(
 /// M6.1190: whether [`evened`] shows some of the pictures of `recordings` (as there) for longer in the middle of a group of
 /// pictures; `None` when that is not known.
 pub(crate) fn holds_within(
-    (source, file): (&ReadSeekSource<fs::File>, &File),
+    (source, file): (&fs::File, &File),
     index: usize,
     recordings: &[Recording],
     start: i64,
@@ -321,7 +320,7 @@ pub(crate) fn holds_within(
 
 /// The TV standard of the video stream `index` of `file` whose `recordings` go on a disc.
 fn stream_standard(
-    (source, file): (&ReadSeekSource<fs::File>, &File),
+    (source, file): (&fs::File, &File),
     index: usize,
     recordings: &[Recording],
 ) -> Option<VideoStandard> {

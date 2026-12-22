@@ -135,7 +135,7 @@ pub(crate) fn dv_handler(code: &[u8]) -> bool {
 pub(crate) fn quicktime_pixel_aspect(path: &Path) -> Option<(u32, u32)> {
     use craft_media::isobmff::{self, TrackKind};
     use std::io::{Read, Seek, SeekFrom};
-    let source = craft_media::ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let track = file.tracks.get(file.track_of_kind(TrackKind::Video)?)?;
     let entry = track.entries.first()?;
@@ -231,7 +231,7 @@ fn is_mxf_dv(head: &[u8]) -> bool {
 /// it is, in craft-media's MXF demuxer's table. `None` without such a track or with no frames listed.
 fn mxf_frames(path: &Path) -> Option<Vec<(u64, u32)>> {
     use craft_media::mxf::{Codec, TrackKind};
-    let source = craft_media::ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let file = craft_media::mxf::open(&source).ok()?;
     let track = file
         .tracks
@@ -275,7 +275,7 @@ fn is_matroska_dv(head: &[u8]) -> bool {
 /// its frames are compressed or encrypted.
 fn matroska_frames(path: &Path) -> Option<Vec<(u64, u32)>> {
     use craft_media::matroska::{Codec, Demuxer, OpenOptions};
-    let source = craft_media::ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let options = OpenOptions {
         index: true,
         verify_crc: false,

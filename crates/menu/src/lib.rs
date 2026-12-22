@@ -31,7 +31,7 @@ mod text_block;
 mod thread;
 mod wrap;
 
-use disccraft_project::frame_size;
+use disccraft_project::{CanvasPlace, frame_size};
 use thiserror::Error;
 
 pub use disccraft_photo::{PsdTreeNode, psd_layer_tree};
@@ -787,13 +787,22 @@ pub fn export_menu_psd(
             .zip(psd_page_numbers(&pages, count))
             .map(|(page, number)| menu_psd_additions(project, page, number, paged, (width, height)))
             .collect();
-        return disccraft_photo::write_psd_over(
+        // M6.1285: the additions, drawn on the frame, onto the canvas where it lies in the frame.
+        let canvas = disccraft_project::document_rect(first, (width, height));
+        disccraft_photo::write_psd_over_at(
             &source,
             path,
             (u32::from(width), u32::from(height)),
+            [canvas.x, canvas.y, canvas.w, canvas.h].map(u32::from),
             &additions,
         )
-        .map_err(|error| MenuError::Invalid(error.to_string()));
+        .map_err(|error| MenuError::Invalid(error.to_string()))?;
+        // M6.1296: (PhotoCraft keeps the pixels the document states.)
+        return match written_pixel(first, &source, (width, height)) {
+            Some(pixel) => disccraft_photo::state_pixel_aspect(path, pixel)
+                .map_err(|error| MenuError::Invalid(error.to_string())),
+            None => Ok(()),
+        };
     }
     let (width, height, mut layers) = if paged {
         let mut alone = first.clone();
@@ -807,7 +816,32 @@ pub fn export_menu_psd(
         layers.push(page_psd_group(project, page, number, (width, height)));
     }
     disccraft_photo::write_layered_psd(path, u32::from(width), u32::from(height), &layers)
+        .map_err(|error| MenuError::Invalid(error.to_string()))?;
+    // M6.1296: the frame's own pixels, so that it lies over the whole frame again when it is taken in (a PSD that
+    // states none is of square pixels, as in Encore).
+    let pixel = disccraft_project::frame_pixel((width, height), first.widescreen);
+    disccraft_photo::state_pixel_aspect(path, pixel)
         .map_err(|error| MenuError::Invalid(error.to_string()))
+}
+
+/// M6.1296: the pixels to state in the PSD written over `menu`'s layered document at `source` in a frame of `frame`
+/// pixels: the frame's own (as Encore states them in a menu's PSD) when the document is of the frame's size and lies
+/// over the whole frame (of the frame's pixels, or one that stated none, taken in before M6.1296), so that it lies
+/// there again when it is taken in; `None` to keep what the document states (PhotoCraft keeps it), as it lies.
+fn written_pixel(menu: &Menu, source: &std::path::Path, frame: (u16, u16)) -> Option<(u32, u32)> {
+    let canvas = match menu.psd_fit {
+        Some(fit) => (fit.canvas[0], fit.canvas[1]),
+        None => disccraft_photo::picture_size(source).ok()?,
+    };
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        w: frame.0,
+        h: frame.1,
+    };
+    (canvas == (u32::from(frame.0), u32::from(frame.1))
+        && disccraft_project::document_rect(menu, frame) == whole)
+        .then(|| disccraft_project::frame_pixel(frame, menu.widescreen))
 }
 
 /// The page of its PSD each page of a menu (`pages`, the first first) is written into, for a PSD of `count` pages
@@ -913,36 +947,145 @@ fn menu_psd_additions(
         name: project.words.page(page),
         layers,
         buttons,
+        removed: deleted_sets(project, menu, page),
+        objects: converted_sets(project, menu, page, (width, height)),
+        eyes: draw::layer_eyes(menu),
     }
 }
 
-/// Where a PSD button set's place on the canvas (`bounds`: x, y, width, height) is in a `frame` the `canvas` is
-/// stretched over: the rectangle of the button made from it (at least 8 pixels a side, inside the frame).
-pub fn psd_rect_in_frame(
-    [x, y, w, h]: [u32; 4],
-    (canvas_w, canvas_h): (u32, u32),
-    (frame_w, frame_h): (u16, u16),
-) -> Rect {
-    let scale = |value: u32, from: u32, to: u16| -> u16 {
-        let scaled = u64::from(value) * u64::from(to) / u64::from(from.max(1));
-        u16::try_from(scaled).unwrap_or(u16::MAX)
+/// What became of a button set of the menu's PSD, for its Layers panel (M6.1254).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsdSetOwner {
+    /// The menu's button that draws it (the first, when copies of it draw it too, M6.579).
+    Button(usize),
+    /// No button: a picture of the menu (a set left without its button otherwise, before M6.1254 a deleted one).
+    Picture,
+    /// Its button was converted to an object: a plain group of the menu now, its `(=n)` layers shown, as Encore's
+    /// Convert to Object leaves it (M6.1259, [`PsdTreeNode::as_object`]).
+    Object,
+    /// It went with its deleted button, as in Encore: no longer on the menu.
+    Deleted,
+}
+
+/// The [`PsdSetOwner`] of each button set of page `page` of the menu's PSD, in the order [`psd_layer_tree`] numbers
+/// them (M6.1254: the Layers panel took the n-th set for the n-th button, wrong once a button was deleted); empty for
+/// a menu not made from a layered document, or one that cannot be read.
+pub fn psd_set_owners(project: &Project, menu: &Menu, page: usize) -> Vec<PsdSetOwner> {
+    let Ok(Some(pages)) = draw::document_pages(project, menu) else {
+        return Vec::new();
     };
-    let x = scale(x, canvas_w, frame_w).min(frame_w.saturating_sub(8));
-    let y = scale(y, canvas_h, frame_h).min(frame_h.saturating_sub(8));
-    let w = scale(w, canvas_w, frame_w)
-        .max(8)
-        .min(frame_w.saturating_sub(x));
-    let h = scale(h, canvas_h, frame_h)
-        .max(8)
-        .min(frame_h.saturating_sub(y));
-    Rect { x, y, w, h }
+    pages
+        .buttons
+        .get(page)
+        .into_iter()
+        .flatten()
+        .map(|set| match draw::set_buttons(menu, set).first() {
+            Some(button) => menu
+                .buttons
+                .iter()
+                .position(|other| std::ptr::eq(other, *button))
+                .map_or(PsdSetOwner::Picture, PsdSetOwner::Button),
+            None if menu.psd_set_converted(set.layer_id, &set.name) => PsdSetOwner::Object,
+            None if menu.psd_set_deleted(set.layer_id, &set.name) => PsdSetOwner::Deleted,
+            None => PsdSetOwner::Picture,
+        })
+        .collect()
+}
+
+/// Whether the button `index` of `menu` draws a button set of the menu's PSD: the one made from it, or a copy of that
+/// button (M6.579). Such a button is a `(+)` set in Encore's Layers panel, whose eye does not hide it (M6.1277,
+/// docs/encore-behavior.md 9.45); false for a menu not made from a layered document, or one that cannot be read.
+#[must_use]
+pub fn draws_psd_set(project: &Project, menu: &Menu, index: usize) -> bool {
+    let Some(button) = menu.buttons.get(index) else {
+        return false;
+    };
+    let Ok(Some(pages)) = draw::document_pages(project, menu) else {
+        return false;
+    };
+    let Some(page) = draw::button_page(menu, &pages) else {
+        return false;
+    };
+    pages.buttons.get(page).into_iter().flatten().any(|set| {
+        draw::set_buttons(menu, set)
+            .iter()
+            .any(|drawn| std::ptr::eq(*drawn, button))
+    })
+}
+
+/// The button sets of page `page` of the menu's PSD (as [`menu_psd_additions`] numbers it) that went with their
+/// deleted buttons (M6.1254): left out of the PSD written for the menu, as Encore's Delete takes a set out of its
+/// copy of the PSD.
+fn deleted_sets(
+    project: &Project,
+    menu: &Menu,
+    page: usize,
+) -> Vec<disccraft_photo::PsdRemovedSet> {
+    if menu.deleted_psd_sets.is_empty() {
+        return Vec::new();
+    }
+    let Ok(Some(pages)) = draw::document_pages(project, menu) else {
+        return Vec::new();
+    };
+    pages
+        .buttons
+        .get(page)
+        .into_iter()
+        .flatten()
+        .filter(|set| draw::set_deleted(menu, set))
+        .map(|set| disccraft_photo::PsdRemovedSet {
+            id: set.layer_id,
+            name: set.name.clone(),
+        })
+        .collect()
+}
+
+/// The button sets of page `page` of the menu's PSD (as [`menu_psd_additions`] numbers it) whose buttons were
+/// converted to objects (M6.1259): written into the PSD for the menu as plain groups, their `(=n)` layers shown, as
+/// Encore's Convert to Object leaves them in its copy of the PSD, their layers where the buttons had them on the menu's
+/// `frame` (M6.1263: moved, resized, mirrored or turned, as the menu draws them, [`draw::object_place`]).
+fn converted_sets(
+    project: &Project,
+    menu: &Menu,
+    page: usize,
+    frame: (u16, u16),
+) -> Vec<disccraft_photo::PsdObjectSet> {
+    if menu.converted_psd_sets.is_empty() {
+        return Vec::new();
+    }
+    let Ok(Some(pages)) = draw::document_pages(project, menu) else {
+        return Vec::new();
+    };
+    let canvas = CanvasPlace::of(menu, (pages.shared.width, pages.shared.height), frame);
+    pages
+        .buttons
+        .get(page)
+        .into_iter()
+        .flatten()
+        .filter(|set| draw::set_converted(menu, set))
+        .map(|set| disccraft_photo::PsdObjectSet {
+            set: disccraft_photo::PsdRemovedSet {
+                id: set.layer_id,
+                name: set.name.clone(),
+            },
+            place: menu
+                .converted_psd_set(set.layer_id, &set.name)
+                .and_then(|converted| {
+                    let placed = draw::object_place(converted, set, &canvas);
+                    // The video frame is one of the group's layers now: it goes with them.
+                    place_at(set, placed, (false, None), &canvas)
+                }),
+        })
+        .collect()
 }
 
 /// Whether the layered document `menu` follows (its PSD) shows the menu as DiscCraft has it, so that it can be
 /// opened for editing as it is (else it is written out with [`export_menu_psd`]): no button has text of its own, no
-/// button set was moved or resized since (M6.589), and a menu of one page has no texts or graphics added (they are
-/// written into its PSD, and taking the PSD in again lets it show them: M6.589, the graphics of a menu opened as its
-/// PSD were lost); every page of a menu of pages shows a page of the PSD (its texts and graphics stay in DiscCraft).
+/// button set was moved or resized since (M6.589), no button set went with its deleted button (M6.1254: taken in
+/// again, it was a button again) or is an object now (M6.1259: so too), no layer's eye was set otherwise (M6.1261),
+/// and a menu of one page has no texts or graphics added (they are written into its PSD, and taking the PSD in again
+/// lets it show them: M6.589, the graphics of a menu opened as its PSD were lost); every page of a menu of pages shows
+/// a page of the PSD (its texts and graphics stay in DiscCraft).
 pub fn document_shows_menu(project: &Project, menu: &Menu) -> bool {
     let pages: Vec<&Menu> = project
         .menu_pages(menu.id)
@@ -961,6 +1104,9 @@ pub fn document_shows_menu(project: &Project, menu: &Menu) -> bool {
         set_places(project, page, number, frame)
             .iter()
             .any(Option::is_some)
+            || !deleted_sets(project, page, number).is_empty()
+            || !converted_sets(project, page, number, frame).is_empty()
+            || !page.psd_layer_eyes.is_empty()
     });
     let added = if pages.len() > 1 {
         !pages.iter().all(|page| {
@@ -991,7 +1137,7 @@ fn set_places(
     let Some(sets) = pages.buttons.get(page) else {
         return places;
     };
-    let canvas = (pages.shared.width, pages.shared.height);
+    let canvas = CanvasPlace::of(menu, (pages.shared.width, pages.shared.height), frame);
     for set in sets {
         let Some(button) = draw::set_buttons(menu, set).into_iter().next() else {
             continue;
@@ -1004,7 +1150,7 @@ fn set_places(
             continue;
         };
         if let Some(slot) = places.get_mut(index) {
-            *slot = set_place(set, button, canvas, frame);
+            *slot = set_place(set, button, &canvas);
         }
     }
     places
@@ -1017,22 +1163,31 @@ fn set_places(
 fn set_place(
     set: &disccraft_photo::PsdButtonPicture,
     button: &disccraft_project::Button,
-    canvas: (u32, u32),
-    frame: (u16, u16),
+    canvas: &CanvasPlace,
 ) -> Option<disccraft_photo::SetPlace> {
-    let content = button.content_box();
-    let orientation = button.orientation;
-    let moved = content != psd_rect_in_frame(set.bounds, canvas, frame);
-    let frame_moved = button.thumbnail_offset != [0, 0];
+    place_at(
+        set,
+        (button.content_box(), button.orientation),
+        (button.thumbnail_offset != [0, 0], button.thumbnail_placed()),
+        canvas,
+    )
+}
+
+/// [`set_place`] for a set drawn over `content` (frame pixels) and mirrored and turned by `orientation` there, its
+/// video frame over `video` (`frame_moved`: moved on its own; `None`: with the set's other layers), its `canvas` in
+/// the frame (M6.1285). `None` when it is where the PSD has it.
+fn place_at(
+    set: &disccraft_photo::PsdButtonPicture,
+    (content, orientation): (Rect, disccraft_project::Orientation),
+    (frame_moved, video): (bool, Option<Rect>),
+    canvas: &CanvasPlace,
+) -> Option<disccraft_photo::SetPlace> {
+    let moved = content != canvas.button_rect(set.bounds);
     if !moved && !frame_moved && orientation.is_identity() {
         return None;
     }
-    // Canvas pixels to frame pixels and back.
-    let (kx, ky) = (
-        f64::from(canvas.0) / f64::from(frame.0.max(1)),
-        f64::from(canvas.1) / f64::from(frame.1.max(1)),
-    );
-    let to_canvas = [kx, 0.0, 0.0, ky, 0.0, 0.0];
+    // Frame pixels back to canvas pixels.
+    let to_canvas = canvas.frame_to_canvas();
     let from = set.bounds.map(f64::from);
     let (w, h) = (f64::from(content.w), f64::from(content.h));
     let (cx, cy) = (
@@ -1066,7 +1221,7 @@ fn set_place(
     }
     let into_box = maps::then([1.0, 0.0, 0.0, 1.0, cx - w * 0.5, cy - h * 0.5], upright);
     let set_map = maps::then(to_canvas, maps::then(free_turn, into_box));
-    let frame_map = match (set.frame.as_ref(), button.thumbnail_placed()) {
+    let frame_map = match (set.frame.as_ref(), video) {
         (Some((bounds, _)), Some(place)) => {
             let to = [
                 f64::from(place.x),
@@ -1325,7 +1480,7 @@ mod tests {
         // Made from a PSD: no frame for either.
         let psd = project.add_asset(std::path::Path::new("missing-menu.psd"))?;
         let mut from_psd = menu.clone();
-        from_psd.background = MenuBackground::Image { asset: psd };
+        from_psd.background = MenuBackground::image(psd);
         for index in 0..2 {
             let layer = button_highlight(&project, &from_psd, index)?;
             assert!(
@@ -3523,7 +3678,7 @@ mod tests {
         let asset = project.add_asset(&svg)?;
         let menu_id = project.add_menu(None)?;
         project.add_button(menu_id, "Play".to_string(), None, Link::Stop)?;
-        project.menu_mut(menu_id).ok_or("menu")?.background = MenuBackground::Image { asset };
+        project.menu_mut(menu_id).ok_or("menu")?.background = MenuBackground::image(asset);
         let menu = project.menu(menu_id).ok_or("menu")?.clone();
 
         let rendered = render_menu(&project, &menu)?;

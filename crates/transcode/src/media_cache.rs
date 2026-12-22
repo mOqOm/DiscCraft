@@ -20,7 +20,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use crate::source::Source;
 
 /// How many opened sources are kept.
-const MAX_OPEN: usize = 8;
+pub(crate) const MAX_OPEN: usize = 8;
 /// The most remembered facts; the oldest are dropped when the file is next loaded.
 const MAX_FACTS: usize = 4000;
 

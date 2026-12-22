@@ -15,7 +15,8 @@
 //! - In a transport stream, its PES packet. The next PES packet starts in a transport packet of its own, so the last one
 //!   of a PES packet is filled up with stuffing bytes (ISO/IEC 13818-1 2.4.3.5: the adaptation field's) unless its bytes
 //!   just fit, which one in 184 does. One that ends in a packet without stuffing is cut, or is whole by that chance:
-//!   H.264 and HEVC are decoded to tell ([`is_damaged`]).
+//!   H.264 and HEVC are decoded to tell ([`is_damaged`]): the decoder refuses the cut picture, or it gives no picture
+//!   for it (M6.1245: craft-video's HEVC decoder, which works on threads of its own, now and then said nothing of it).
 //! - In MPEG-1 and MPEG-2 video, its slices: each names its row of macroblocks (ISO/IEC 13818-2 6.2.4), and the last one
 //!   of a picture is as far down as those of the pictures before it. They go down row by row: one that goes back up, or
 //!   leaves rows out, is of what the recording is joined to, which starts in the middle of a picture. One cut in its last
@@ -28,8 +29,8 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use craft_media::CodecParams;
 use craft_media::mpegts::{Codec, File, Format, Kind, StreamId, Unit};
-use craft_media::{CodecParams, ReadSeekSource};
 use craft_video::TrackDecoder;
 
 use crate::h264_sps::{self, PictureCoding};
@@ -70,7 +71,7 @@ fn video(file: &File) -> Option<usize> {
 /// recording ends with a whole picture.
 pub(crate) fn cuts(
     path: &Path,
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &File,
     joints: &[usize],
 ) -> Option<(usize, Vec<Cut>)> {
@@ -158,7 +159,7 @@ pub(crate) fn cuts(
 /// then where the recordings after the first start without them.
 pub(crate) fn take_out(
     path: &Path,
-    source: &ReadSeekSource<fs::File>,
+    source: &fs::File,
     file: &mut File,
     joints: &mut [usize],
 ) -> bool {
@@ -204,14 +205,12 @@ pub fn ends_in_a_picture(path: &Path) -> bool {
 /// decoder passes over damage.)
 pub(crate) fn is_cut_for_readers(path: &Path, file: &File) -> bool {
     stops_readers(file)
-        && fs::File::open(path)
-            .and_then(ReadSeekSource::new)
-            .is_ok_and(|source| {
-                let joints = video(file)
-                    .and_then(|stream| file.streams.get(stream))
-                    .map_or_else(Vec::new, |stream| crate::ts_clock::joints_of(&stream.units));
-                cuts(path, &source, file, &joints).is_some_and(|(_, cuts)| !cuts.is_empty())
-            })
+        && fs::File::open(path).is_ok_and(|source| {
+            let joints = video(file)
+                .and_then(|stream| file.streams.get(stream))
+                .map_or_else(Vec::new, |stream| crate::ts_clock::joints_of(&stream.units));
+            cuts(path, &source, file, &joints).is_some_and(|(_, cuts)| !cuts.is_empty())
+        })
 }
 
 /// Whether the media reader's decoder of the video in `file` stops at damage.
@@ -239,6 +238,29 @@ fn starts_a_group(unit: &Unit, codec: &Codec, read: &dyn Fn() -> Option<Vec<u8>>
     unit.key || (*codec == Codec::H264 && read().is_some_and(|bytes| h264_sps::opens_a_gop(&bytes)))
 }
 
+/// What decoding the last pictures of a recording tells: craft-video's decoder, or in the tests one that answers as it is
+/// told.
+trait Decoding {
+    /// Takes the bytes of a unit, decoded at `time`: how many pictures came; `None` when it was refused.
+    fn decode(&mut self, bytes: &[u8], time: i64) -> Option<usize>;
+    /// The pictures that were left: how many; `None` when that was refused.
+    fn flush(&mut self) -> Option<usize>;
+}
+
+impl Decoding for TrackDecoder {
+    fn decode(&mut self, bytes: &[u8], time: i64) -> Option<usize> {
+        TrackDecoder::decode(self, bytes, time)
+            .ok()
+            .map(|pictures| pictures.len())
+    }
+
+    fn flush(&mut self) -> Option<usize> {
+        TrackDecoder::flush(self)
+            .ok()
+            .map(|pictures| pictures.len())
+    }
+}
+
 /// Whether the last of `units` (H.264 or HEVC, a recording's) cannot be decoded: those from the start of the group of
 /// pictures before its own on are, so that the ones it refers to are there.
 fn is_damaged(units: &[Unit], codec: &Codec, read: &dyn Fn(usize) -> Option<Vec<u8>>) -> bool {
@@ -256,17 +278,55 @@ fn is_damaged(units: &[Unit], codec: &Codec, read: &dyn Fn(usize) -> Option<Vec<
     let Some(first) = starts.next().or(own) else {
         return true;
     };
-    let Ok(mut decoder) = TrackDecoder::new(&CodecParams::new(codec.codec_id())) else {
+    let decoder = || {
+        TrackDecoder::new(&CodecParams::new(codec.codec_id()))
+            .ok()
+            .map(|decoder| Box::new(decoder) as Box<dyn Decoding>)
+    };
+    let one_each = *codec == Codec::Hevc || is_a_frame(last, read);
+    is_damaged_from((first, last), read, &decoder, one_each)
+}
+
+/// Whether unit `last` of a recording cannot be decoded after those from unit `first` on by the decoders `decoder` makes
+/// (`read` gives a unit's bytes): it is refused, or what is left is. M6.1245: or, when each unit is a picture of its own
+/// (`one_each`), it gives no picture. Which unit a decoder that works on threads of its own refuses depends on how soon
+/// they get to it, and craft-video's HEVC decoder now and then refused none (once in a few hundred times when four
+/// decoded at once): a picture that was cut was taken to be whole.
+fn is_damaged_from(
+    (first, last): (usize, usize),
+    read: &dyn Fn(usize) -> Option<Vec<u8>>,
+    decoder: &dyn Fn() -> Option<Box<dyn Decoding>>,
+    one_each: bool,
+) -> bool {
+    // How many pictures the units from the first one to before `end` give; `None` when the last of them, or what was
+    // left, was refused.
+    let pictures = |end: usize| -> Option<usize> {
+        let mut decoder = decoder()?;
+        let mut count = 0_usize;
+        for unit in first..end {
+            let time = i64::try_from(unit).unwrap_or(i64::MAX);
+            match read(unit).and_then(|bytes| decoder.decode(&bytes, time)) {
+                Some(pictures) => count = count.saturating_add(pictures),
+                None if unit.saturating_add(1) == end => return None,
+                None => {}
+            }
+        }
+        Some(count.saturating_add(decoder.flush()?))
+    };
+    let Some(with) = pictures(last.saturating_add(1)) else {
         return true;
     };
-    let mut decode = |unit: usize| {
-        let time = i64::try_from(unit).unwrap_or(i64::MAX);
-        read(unit).is_some_and(|bytes| decoder.decode(&bytes, time).is_ok())
-    };
-    for unit in first..last {
-        let _ = decode(unit);
-    }
-    !decode(last) || decoder.flush().is_err()
+    one_each && pictures(last).is_some_and(|without| with <= without)
+}
+
+/// Whether unit `unit` of an H.264 stream is a frame (not a field), as its slice header says.
+fn is_a_frame(unit: usize, read: &dyn Fn(usize) -> Option<Vec<u8>>) -> bool {
+    let sps = (unit.saturating_sub(TO_A_KEY)..=unit)
+        .rev()
+        .find_map(|unit| h264_sps::first_in_annex_b(&read(unit)?));
+    sps.zip(read(unit))
+        .and_then(|(sps, bytes)| h264_sps::picture_coding(&bytes, &sps))
+        .is_some_and(|coding| coding.field.is_none())
 }
 
 /// How many of the last of `units` are in the PES packet that is decoded at `time`: at least one.
@@ -779,8 +839,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::{
-        End, Packets, Started, Times, ends_in_a_slice, for_each_packet, is_filled_up, reach,
-        shown_to,
+        Decoding, End, Packets, Started, Times, ends_in_a_slice, for_each_packet, is_damaged_from,
+        is_filled_up, reach, shown_to,
     };
 
     /// Units shown and decoded at these frames (3600 each).
@@ -789,6 +849,72 @@ mod tests {
             .iter()
             .map(|(shown, decoded)| (Some(shown * 3600), Some(decoded * 3600)))
             .collect()
+    }
+
+    /// A decoder that answers as it is told: a unit's first byte is how many pictures it gives (`b'r'`: it is refused),
+    /// of which it holds two back until the end, as one that puts B pictures in order does.
+    struct Told {
+        held: usize,
+        /// Whether the end is refused.
+        refuses_the_end: bool,
+    }
+
+    impl Decoding for Told {
+        fn decode(&mut self, bytes: &[u8], _: i64) -> Option<usize> {
+            match bytes.first() {
+                Some(b'r') => None,
+                count => {
+                    self.held += count.map_or(0, |count| usize::from(*count));
+                    let given = self.held.saturating_sub(2);
+                    self.held -= given;
+                    Some(given)
+                }
+            }
+        }
+
+        fn flush(&mut self) -> Option<usize> {
+            (!self.refuses_the_end).then_some(self.held)
+        }
+    }
+
+    /// M6.1245: whether the last of `units` is damaged, decoded from the first one on by [`Told`] decoders.
+    fn damaged(units: &[&[u8]], refuses_the_end: bool, one_each: bool) -> bool {
+        let units: Vec<Vec<u8>> = units.iter().map(|unit| unit.to_vec()).collect();
+        let read = |unit: usize| units.get(unit).cloned();
+        let decoder = || {
+            Some(Box::new(Told {
+                held: 0,
+                refuses_the_end,
+            }) as Box<dyn Decoding>)
+        };
+        is_damaged_from((0, units.len() - 1), &read, &decoder, one_each)
+    }
+
+    #[test]
+    fn a_cut_last_picture_is_damaged_when_the_decoder_refuses_nothing() {
+        let whole: [&[u8]; 5] = [&[1], &[1], &[1], &[1], &[1]];
+        assert!(!damaged(&whole, false, true));
+        assert!(!damaged(&whole, false, false));
+        // The cut picture gives none, and nothing is refused (craft-video's HEVC decoder now and then, M6.1244): before,
+        // it was taken to be whole.
+        let cut: [&[u8]; 5] = [&[1], &[1], &[1], &[1], &[0]];
+        assert!(damaged(&cut, false, true));
+        // As before: refused, or its end is.
+        let refused: [&[u8]; 5] = [&[1], &[1], &[1], &[1], b"r"];
+        assert!(damaged(&refused, false, true));
+        assert!(damaged(&refused, false, false));
+        assert!(damaged(&whole, true, true));
+        assert!(damaged(&whole, true, false));
+        // A first field gives no picture of its own: there the decoder alone tells.
+        assert!(!damaged(&cut, false, false));
+        // A unit before the last one that is refused does not count, nor one alone.
+        let earlier: [&[u8]; 5] = [&[1], b"r", &[1], &[1], &[1]];
+        assert!(!damaged(&earlier, false, true));
+        assert!(!damaged(&[&[1]], false, true));
+        assert!(damaged(&[&[0]], false, true));
+        // Without a decoder, as before.
+        let read = |_: usize| Some(vec![1]);
+        assert!(is_damaged_from((0, 2), &read, &|| None, true));
     }
 
     #[test]

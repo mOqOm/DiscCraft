@@ -13,6 +13,17 @@
 Choose **File ▸ New ▸ Playlist**, give it a name, and drag items (timelines, slideshows) into the Properties panel. You
 can move items up or down, delete them, or double-click to open them. Buttons in menus can link to playlists.
 
+As in Encore, **Specify Link…** in the ▶ beside the list adds an item in the **Specify Link…** dialog, where **Audio:**
+and **Subtitle:** choose the tracks to switch to before that item plays. The list shows them after the item's name,
+such as "; A2, S3". To change them, delete the item and add it again.
+
+As in Encore, an item can also play a timeline from one of its chapters, or a chapter playlist from one of its items.
+In the ▶'s **Specify Link**, a timeline opens onto its chapters and a chapter playlist onto the whole list and its
+items; the **Specify Link…** dialog lists them too. The list shows such an item as "name:Chapter 3". The disc plays
+the title from there, then the next item. An item of a **Random** or **Shuffle** chapter playlist plays the list as it
+does (as Encore's Blu-ray). The item follows its chapter or item when you add or move chapters or items; when you
+delete that chapter or item, the playlist's item goes too, with the audio and subtitle it chose.
+
 ![Playlist properties](../images/en/playlists/properties-playlist.png)
 
 While a playlist plays, the end of each timeline or slideshow leads to the next item, not to its own end action. After
@@ -35,6 +46,13 @@ timeline in the order they will play (allowing you to watch extras in any order)
   **Up / Down** to reorder.
 - You can change the link target of an item or include chapters from a different timeline.
 - You can preview in the Chapter Playlist viewer.
+- As in Encore, a link can go to the whole chapter playlist or to one of its items. In a link field's ▶ the chapter
+  playlist opens onto the whole list followed by its items, each by its chapter's name; the field's list and
+  **Specify Link…** show the items as "name: 2. Chapter 3". The field then shows "name:Chapter 3". The disc plays from
+  that item to the end of the list, then the list's end action. Such a link follows its item when you add, move or
+  remove items (a link to a removed item is no longer set). A **Random** or **Shuffle** list plays as it does whatever the
+  item (as Encore's Blu-ray). The **Title Button** takes the whole list only, as in Encore
+  ([10.1](10-navigation.md#101-first-play-and-title-button)).
 
 <!-- new-page -->
 ## 8.3 Chapter Index

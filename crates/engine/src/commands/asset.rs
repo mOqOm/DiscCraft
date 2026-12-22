@@ -205,7 +205,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Get Asset Frame",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"asset": id, "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}"#,
+        params: r#"{"asset": id, "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "title"?: "4:3" | "16:9" (on a DVD: the whole frame of a title of that shape, as a video thumbnail shows it), "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}"#,
         enabled: always_enabled,
         run: run_frame,
         journal: false,
@@ -293,6 +293,28 @@ fn run_frame(session: &mut Session, params: &Value) -> CommandResult {
     // starts black first shows something), for a first chapter that has no poster of its own.
     let poster = matches!(params.get("poster"), Some(Value::Bool(true))) && seconds <= 0.0;
     let bars = !matches!(params.get("bars"), Some(Value::Bool(false)));
+    // M6.1287: "title" ("4:3" or "16:9"): on a DVD, the whole frame of a title of that shape (720 pixels wide, the
+    // black bars beside the picture too), as the disc's video thumbnail stretches it over its area (M6.1282); elsewhere
+    // the picture alone ("bars": false).
+    let title = match opt_str(params, "title")?.as_deref() {
+        None => None,
+        Some("4:3") => Some(false),
+        Some("16:9") => Some(true),
+        Some(other) => {
+            return Err(format!(
+                "parameter \"title\" must be \"4:3\" or \"16:9\", not \"{other}\""
+            ));
+        }
+    };
+    let title = title
+        .filter(|_| session.project.settings.kind == disccraft_project::DiscKind::Dvd)
+        .map(|wide| {
+            let standard = match session.project.settings.standard {
+                disccraft_project::VideoStandard::Ntsc => disccraft_transcode::Standard::Ntsc,
+                disccraft_project::VideoStandard::Pal => disccraft_transcode::Standard::Pal,
+            };
+            (standard, wide)
+        });
     let media = asset.media_file();
     let path: &Path = &media;
     if !wait(params) && !disccraft_transcode::media_open(path) {
@@ -315,14 +337,15 @@ fn run_frame(session: &mut Session, params: &Value) -> CommandResult {
     // "width" and "height": the box the picture is letterboxed or pillarboxed into (M6.406: a 16:9 menu's
     // background); else the 720 x 480 frame of a 4:3 screen.
     let boxed = opt_u64(params, "width")?.zip(opt_u64(params, "height")?);
-    let (width, height, rgb) = match (bars, boxed) {
-        (true, Some((width, height))) => reader.frame_sized(
+    let (width, height, rgb) = match (title, bars, boxed) {
+        (Some((standard, wide)), _, _) => reader.as_a_dvd_title(standard, wide).picture(seconds),
+        (None, true, Some((width, height))) => reader.frame_sized(
             seconds,
             u32::try_from(width).unwrap_or(u32::MAX),
             u32::try_from(height).unwrap_or(u32::MAX),
         ),
-        (true, None) => reader.frame(seconds),
-        (false, _) => reader.picture(seconds),
+        (None, true, None) => reader.frame(seconds),
+        (None, false, _) => reader.picture(seconds),
     }
     .map_err(|error| error.to_string())?;
     let (width, height, rgb) = downscale_rgb(width, height, &rgb, 3, FRAME_EDGE)
@@ -1605,6 +1628,32 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1284: a picture that the media reader's test for MPEG took for a transport stream (a PNG of a grey of 71, 0x47,
+    /// stored; a BMP of it) has the square pixels of a picture that says nothing in Interpret Footage; it had none (the
+    /// file could not be read).
+    #[test]
+    fn a_picture_like_a_transport_stream_has_its_pixel_aspect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_test_support::pictures::{flat_bmp, stored_png};
+        let dir = disccraft_test_support::TempDir::new("engine-picture-not-mpeg")?;
+        for (name, bytes) in [
+            ("grey.png", stored_png(720, 480, [71; 3])),
+            ("grey.bmp", flat_bmp(720, 480, [71; 3])),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes)?;
+            let mut session = Session::default();
+            let id = session
+                .execute("asset.import", &json!({"path": path.to_string_lossy()}))?
+                .get("asset")
+                .and_then(Value::as_u64)
+                .ok_or("no asset id")?;
+            let found = session.execute("asset.pixelAspect", &json!({"asset": id}))?;
+            assert_eq!(found.get("file"), Some(&json!([1, 1])), "{name}");
+        }
+        Ok(())
+    }
+
     /// M6.797: the pictures of phones and of the web come in as pictures, with a thumbnail.
     #[test]
     fn pictures_of_phones_and_of_the_web_are_imported() -> Result<(), Box<dyn std::error::Error>> {
@@ -2231,22 +2280,20 @@ mod tests {
             return Some(video);
         }
         let ffmpeg = disccraft_test_support::ffmpeg()?;
-        std::fs::create_dir_all(&fixtures).ok()?;
-        let part = fixtures.join(format!("mpeg4_part2_ac3.a{}.mkv", std::process::id()));
-        let made = std::process::Command::new(ffmpeg)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc2=size=640x480:rate=25")
-            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
-            .args([
-                "-t", "2", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "ac3", "-b:a", "192k",
-            ])
-            .arg(&part)
-            .status()
-            .ok()?;
-        if !made.success() || std::fs::rename(&part, &video).is_err() {
-            let _ = std::fs::remove_file(&part);
-            return None;
-        }
+        // M6.1281: made beside it under a name of this thread's, and moved into place.
+        disccraft_test_support::make_fixture(&video, |part| {
+            std::process::Command::new(ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=640x480:rate=25")
+                .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+                .args([
+                    "-t", "2", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "ac3", "-b:a", "192k",
+                ])
+                .arg(part)
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .ok()?;
         Some(video)
     }
 
@@ -2482,5 +2529,98 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// M6.1287: a video thumbnail in the menu editor asks for the frame as the disc shows it: on a DVD the whole frame
+    /// of its title ("title"), the black bars beside the picture too (M6.1282), on a Blu-ray the picture alone.
+    #[test]
+    fn a_frame_is_given_as_the_whole_frame_of_a_dvd_title() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use disccraft_transcode::hd::{H264Frames, HdCodec, HdOptions};
+        let dir = disccraft_test_support::TempDir::new("title-frame")?;
+        let path = dir.path().join("white.m2v");
+        let options = HdOptions {
+            width: 1280,
+            height: 720,
+            fps_num: 60_000,
+            fps_den: 1001,
+            target_kbps: 8_000,
+            max_kbps: 15_000,
+            codec: HdCodec::Mpeg2,
+            quality: 1,
+            rendering: disccraft_transcode::Rendering::default(),
+            mode: disccraft_transcode::RateMode::Vbr,
+            interlaced: false,
+            wide: true,
+        };
+        let mut encoder = H264Frames::of_fields(&options, None)?;
+        for _ in 0..4 {
+            encoder.push_rgb(&[235; 1280 * 720 * 3])?;
+        }
+        std::fs::write(&path, encoder.finish()?.0)?;
+        let mut session = Session::new();
+        let imported = session.execute("asset.import", &json!({"path": path.to_string_lossy()}))?;
+        let id = imported.get("asset").cloned().ok_or("no asset")?;
+        let bright = |value: u64| value > 200;
+        let dark = |value: u64| value < 40;
+        // The picture alone.
+        let (width, height, marks) = title_frame(&mut session, &id, json!({}))?;
+        let alone = (width, height);
+        assert!(height < 480, "{alone:?}");
+        assert!(marks.iter().all(|value| bright(*value)), "{marks:?}");
+        // A 16:9 title's frame: the picture in the middle 704, black at its sides.
+        let (width, height, marks) = title_frame(&mut session, &id, json!({"title": "16:9"}))?;
+        assert_eq!((width, height), (720, 480));
+        assert!(
+            dark(marks[0]) && bright(marks[1]) && dark(marks[2]) && bright(marks[3]),
+            "{marks:?}"
+        );
+        // A 4:3 title's: letterboxed, black above.
+        let (_, _, marks) = title_frame(&mut session, &id, json!({"title": "4:3"}))?;
+        assert!(
+            bright(marks[0]) && bright(marks[1]) && dark(marks[3]),
+            "{marks:?}"
+        );
+        assert!(title_frame(&mut session, &id, json!({"title": "2:1"})).is_err());
+        // A Blu-ray's thumbnail shows the picture alone.
+        session.project.settings.kind = disccraft_project::DiscKind::BluRay;
+        let (width, height, _) = title_frame(&mut session, &id, json!({"title": "16:9"}))?;
+        assert_eq!((width, height), alone);
+        Ok(())
+    }
+
+    /// `asset.frame` of video `id` at its start, the picture alone, with the `extra` parameters: the size, and the
+    /// brightness of the middle row's pixels near the left, in the middle and near the right, and of the middle
+    /// column's near the top.
+    fn title_frame(
+        session: &mut Session,
+        id: &Value,
+        extra: Value,
+    ) -> Result<(u64, u64, Vec<u64>), Box<dyn std::error::Error>> {
+        let mut asked = json!({"asset": id, "seconds": 0.0, "bars": false});
+        if let (Some(asked), Some(extra)) = (asked.as_object_mut(), extra.as_object()) {
+            asked.extend(extra.clone());
+        }
+        let frame = session.execute("asset.frame", &asked)?;
+        let number = |key: &str| frame.get(key).and_then(Value::as_u64).ok_or("no size");
+        let (width, height) = (number("width")?, number("height")?);
+        let rgb = frame
+            .get("rgb")
+            .and_then(Value::as_array)
+            .ok_or("no pixels")?;
+        let at = |x: u64, y: u64| {
+            let index = usize::try_from((y * width + x) * 3).unwrap_or(usize::MAX);
+            rgb.get(index).and_then(Value::as_u64).unwrap_or(0)
+        };
+        Ok((
+            width,
+            height,
+            vec![
+                at(2, height / 2),
+                at(width / 2, height / 2),
+                at(width - 3, height / 2),
+                at(width / 2, 2),
+            ],
+        ))
     }
 }

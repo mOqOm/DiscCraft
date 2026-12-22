@@ -13,7 +13,6 @@ use std::ops::Range;
 use std::path::Path;
 
 use craft_audio::Speaker;
-use craft_media::ReadSeekSource;
 use craft_media::isobmff::{self, CodecConfig, TrackKind, boxes};
 
 use crate::dts::Container;
@@ -235,7 +234,7 @@ fn of_streams(path: &Path) -> Vec<Vec<u32>> {
         return told.split('|').map(labels).collect();
     }
     let look = || {
-        let source = ReadSeekSource::new(File::open(path).ok()?).ok()?;
+        let source = File::open(path).ok()?;
         let file = isobmff::open(&source).ok()?;
         let tracks = file.tracks.iter();
         let sounds: Vec<(u32, u32)> = tracks

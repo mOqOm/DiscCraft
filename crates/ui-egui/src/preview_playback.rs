@@ -97,6 +97,10 @@ struct SlidePlay {
     looks: Vec<(Option<disccraft_build::SlideMotion>, bool, Option<f32>)>,
     /// The transition at the cut before each slide (its own, or the show's) and its length, seconds.
     cuts: Vec<(TransitionKind, f64)>,
+    /// M6.1286: the options of each of those transitions.
+    cut_options: Vec<disccraft_project::TransitionOptions>,
+    /// M6.1286: the size of the frame the build draws the slides on (pixels), which the options are in.
+    canvas: (f32, f32),
     /// The slideshow, and the slide on screen.
     show: u64,
     index: usize,
@@ -345,6 +349,9 @@ pub(crate) struct SlideBlend {
     pub(crate) texture: egui::TextureHandle,
     pub(crate) view: SlideView,
     pub(crate) current_is_to: bool,
+    /// M6.1286: its options, and the size of the frame the build draws it on (pixels), which they are in.
+    pub(crate) options: disccraft_project::TransitionOptions,
+    pub(crate) canvas: (f32, f32),
 }
 
 /// Where a transition is at one moment of the show, as the build makes it.
@@ -439,7 +446,8 @@ fn transition_at(show: Cuts<'_>, index: usize, position: f64) -> Option<CutAt> {
 }
 
 /// Draws a slideshow's picture for one moment: the slide (see [`draw_slide`]), or while a transition runs the two
-/// slides as the build mixes them (a cross dissolve, a dip to black, or a wipe in from the left).
+/// slides as the build mixes them (a cross dissolve, a dip to black, or M6.1283 one of Encore's other transitions:
+/// [`draw_transition`]).
 pub(crate) fn draw_slides(
     painter: &egui::Painter,
     frame: egui::Rect,
@@ -475,13 +483,410 @@ pub(crate) fn draw_slides(
                 draw_slide(painter, frame, to.0, to.1, (shade, frame));
             }
         }
-        TransitionKind::Wipe => {
-            draw_slide(painter, frame, from.0, from.1, whole);
-            let edge = frame.min.x + frame.width() * alpha;
-            let wiped = egui::Rect::from_min_max(frame.min, egui::pos2(edge, frame.max.y));
-            draw_slide(painter, frame, to.0, to.1, (crate::theme::NO_TINT, wiped));
+        _ => draw_transition(painter, frame, (from, to), blend, alpha),
+    }
+}
+
+/// A slide's picture and how it is shown.
+type Shown<'a> = (&'a egui::TextureHandle, SlideView);
+
+/// The cells across and down a frame turned in perspective is drawn in (each one flat).
+const PERSPECTIVE_CELLS: u32 = 16;
+
+/// M6.1283: draws Encore's other transitions from the parts the build draws them with
+/// ([`disccraft_build::slide_transitions`], M6.1286 in the pixels of the frame the build draws on, `blend.canvas`, with
+/// its options): the slides' frames placed (moved, squeezed, or turned in perspective) over black, or the slide
+/// underneath with shapes of the slides over it (and Page Turn's page), then the border's band. Each frame's black (its
+/// picture's matte) comes with it, as on the disc. M6.1291: Anti-Aliasing's soft edges as the build blends them, the
+/// mesh's colours fading across each edge (the placed frames' cells cut where the blend bends, the shapes' edges with
+/// bands that blend in the other slide, the border's band in strips).
+fn draw_transition(
+    painter: &egui::Painter,
+    frame: egui::Rect,
+    (from, to): (Shown<'_>, Shown<'_>),
+    blend: &SlideBlend,
+    alpha: f32,
+) {
+    use disccraft_build::slide_transitions::{self as parts, Side};
+    let (width, height) = blend.canvas;
+    if !(width > 0.0 && height > 0.0 && frame.width() > 0.0 && frame.height() > 0.0) {
+        return;
+    }
+    let size = (width, height);
+    let screen = Screen {
+        frame,
+        scale: egui::vec2(frame.width() / width, frame.height() / height),
+    };
+    let look = parts::Look {
+        kind: disccraft_build::slide_transition(blend.kind),
+        options: disccraft_build::slide_transition_options(&blend.options),
+        // The frame's pixels as wide as the screen shows them (Iris Round's circle is round there).
+        pixel: screen.scale.x / screen.scale.y,
+        // M6.1292: a border's band in Encore's pixels for the frame (a PAL DVD's larger); the preview shows whole frames.
+        raster: parts::raster(height, false),
+    };
+    let slide = |side: Side| match side {
+        Side::From => from,
+        Side::To => to,
+    };
+    let painter = painter.with_clip_rect(frame.intersect(painter.clip_rect()));
+    if let Some(layers) = parts::placed(look, alpha, size) {
+        for layer in &layers {
+            let cover = parts::cover(&look, layer, size);
+            draw_placed(&painter, screen, slide(layer.side), layer, cover.as_ref());
+        }
+        draw_border(&painter, screen, look, (alpha, size));
+        return;
+    }
+    let (texture, view) = slide(parts::base(look));
+    draw_slide(
+        &painter,
+        frame,
+        texture,
+        view,
+        (crate::theme::NO_TINT, frame),
+    );
+    let shapes = parts::shapes(look, alpha, size);
+    // In their order (a page over what it turns from), each run of one slide's shapes in one mesh: their frames' black
+    // first, then the slide's picture where it lies on its frame.
+    let mut at = 0;
+    while let Some(first) = shapes.get(at) {
+        let run = shapes
+            .get(at..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|shape| shape.side == first.side)
+            .count()
+            .max(1);
+        let group = shapes.get(at..at.saturating_add(run)).unwrap_or_default();
+        draw_shapes(&painter, screen, slide(first.side), group);
+        at = at.saturating_add(run);
+    }
+    // M6.1291: the soft edges over them, each slide's in one mesh.
+    let feathers = parts::feathers(look, alpha, size);
+    for side in [Side::From, Side::To] {
+        let points: Vec<&[[f32; 3]]> = feathers
+            .iter()
+            .filter(|feather| feather.side == side)
+            .map(|feather| feather.points.as_slice())
+            .collect();
+        if !points.is_empty() {
+            draw_feathers(&painter, (screen, size), slide(side), &points);
         }
     }
+    draw_border(&painter, screen, look, (alpha, size));
+}
+
+/// M6.1286: where the frame the build draws on (pixels) is on the screen.
+#[derive(Clone, Copy)]
+struct Screen {
+    /// The frame on the screen.
+    frame: egui::Rect,
+    /// Points of the screen per pixel, across and down.
+    scale: egui::Vec2,
+}
+
+impl Screen {
+    /// Where the frame's point `[x, y]` (pixels) is on the screen.
+    fn at(self, [x, y]: [f32; 2]) -> egui::Pos2 {
+        self.frame.min + egui::vec2(x * self.scale.x, y * self.scale.y)
+    }
+
+    /// The part `rect` of the screen in the frame's pixels.
+    fn pixels_of(self, rect: egui::Rect) -> egui::Rect {
+        let pixel = |pos: egui::Pos2| {
+            let along = pos - self.frame.min;
+            egui::pos2(along.x / self.scale.x, along.y / self.scale.y)
+        };
+        egui::Rect::from_min_max(pixel(rect.min), pixel(rect.max))
+    }
+}
+
+/// Draws `shapes`, all of one slide (`shown`), over what is there: their frame's black, then the picture on it.
+fn draw_shapes(
+    painter: &egui::Painter,
+    screen: Screen,
+    (texture, view): Shown<'_>,
+    shapes: &[disccraft_build::slide_transitions::Shape],
+) {
+    let place = |shape: &disccraft_build::slide_transitions::Shape, point: [f32; 2]| {
+        screen.at(shape.fold.map_or(point, |fold| fold.mirror(point)))
+    };
+    let mut black = egui::Mesh::default();
+    for shape in shapes {
+        fan(
+            &mut black,
+            shape.points.iter().map(|point| {
+                (
+                    place(shape, *point),
+                    egui::epaint::WHITE_UV,
+                    crate::theme::PICTURE_BLACK,
+                )
+            }),
+        );
+    }
+    painter.add(egui::Shape::mesh(black));
+    let Some(shown) = slide_rect(screen.frame, texture.size_vec2(), view) else {
+        return;
+    };
+    // Where the picture lies on its frame, in the frame's pixels.
+    let lies = screen.pixels_of(shown);
+    if lies.width() <= 0.0 || lies.height() <= 0.0 {
+        return;
+    }
+    let uv = |[x, y]: [f32; 2]| {
+        egui::pos2(
+            (x - lies.min.x) / lies.width(),
+            (y - lies.min.y) / lies.height(),
+        )
+    };
+    let mut picture = egui::Mesh::with_texture(texture.id());
+    for shape in shapes {
+        let cut = disccraft_build::slide_transitions::clip_to(
+            &shape.points,
+            (lies.min.x, lies.min.y, lies.max.x, lies.max.y),
+        );
+        fan(
+            &mut picture,
+            cut.iter()
+                .map(|point| (place(shape, *point), uv(*point), crate::theme::NO_TINT)),
+        );
+    }
+    painter.add(egui::Shape::mesh(picture));
+}
+
+/// M6.1291: draws soft edges' bands of one slide (`shown`), each point `[x, y, share]` of the frame's pixels with how
+/// much of the slide shows there: its picture where the picture lies on its frame, the frame's black elsewhere (the
+/// two cut apart, so that neither fades over the other).
+fn draw_feathers(
+    painter: &egui::Painter,
+    (screen, (width, height)): (Screen, (f32, f32)),
+    (texture, view): Shown<'_>,
+    bands: &[&[[f32; 3]]],
+) {
+    use disccraft_build::slide_transitions::clip_to;
+    // Where the picture lies on its frame, in the frame's pixels; none for an empty picture.
+    let lies = slide_rect(screen.frame, texture.size_vec2(), view)
+        .map(|shown| (shown, screen.pixels_of(shown)))
+        .filter(|(_, lies)| lies.width() > 0.0 && lies.height() > 0.0);
+    // The frame's black: the strips of it round the picture, or all of it.
+    let mattes = match lies {
+        Some((_, lies)) => vec![
+            (0.0, 0.0, width, lies.min.y),
+            (0.0, lies.max.y, width, height),
+            (0.0, lies.min.y, lies.min.x, lies.max.y),
+            (lies.max.x, lies.min.y, width, lies.max.y),
+        ],
+        None => vec![(0.0, 0.0, width, height)],
+    };
+    let mut black = egui::Mesh::default();
+    let mut picture = egui::Mesh::with_texture(texture.id());
+    for band in bands {
+        for matte in &mattes {
+            fan(
+                &mut black,
+                clip_to(band, *matte).iter().map(|[x, y, share]| {
+                    (
+                        screen.at([*x, *y]),
+                        egui::epaint::WHITE_UV,
+                        faded(crate::theme::PICTURE_BLACK, *share),
+                    )
+                }),
+            );
+        }
+        if let Some((shown, lies)) = lies {
+            let uv = |pos: egui::Pos2| {
+                egui::pos2(
+                    (pos.x - shown.min.x) / shown.width(),
+                    (pos.y - shown.min.y) / shown.height(),
+                )
+            };
+            let cut = clip_to(band, (lies.min.x, lies.min.y, lies.max.x, lies.max.y));
+            fan(
+                &mut picture,
+                cut.iter().map(|[x, y, share]| {
+                    let pos = screen.at([*x, *y]);
+                    (pos, uv(pos), faded(crate::theme::NO_TINT, *share))
+                }),
+            );
+        }
+    }
+    painter.add(egui::Shape::mesh(black));
+    painter.add(egui::Shape::mesh(picture));
+}
+
+/// `color` (premultiplied) `share` (0 to 1) as opaque as it is.
+fn faded(color: egui::Color32, share: f32) -> egui::Color32 {
+    // `as` saturates; a share of a byte (0 for what is not a number).
+    color.gamma_multiply_u8((share.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// M6.1286: the band of a transition's border, in its colour, over the slides.
+fn draw_border(
+    painter: &egui::Painter,
+    screen: Screen,
+    look: disccraft_build::slide_transitions::Look,
+    (alpha, size): (f32, (f32, f32)),
+) {
+    use disccraft_build::slide_transitions as parts;
+    let Some((_, [r, g, b])) = parts::border_width(&look) else {
+        return;
+    };
+    let color = crate::theme::rgb(r, g, b);
+    let mut band = egui::Mesh::default();
+    // M6.1291: each point with how much of the colour covers what is there (less across soft edges).
+    for points in parts::border_bands(look, alpha, size) {
+        fan(
+            &mut band,
+            points.iter().map(|[x, y, share]| {
+                (
+                    screen.at([*x, *y]),
+                    egui::epaint::WHITE_UV,
+                    faded(color, *share),
+                )
+            }),
+        );
+    }
+    painter.add(egui::Shape::mesh(band));
+}
+
+/// Adds the convex polygon `points` (each a place on the screen and on the texture, and its colour) to `mesh`, fanned
+/// from its first.
+fn fan(
+    mesh: &mut egui::Mesh,
+    points: impl Iterator<Item = (egui::Pos2, egui::Pos2, egui::Color32)>,
+) {
+    let Ok(first) = u32::try_from(mesh.vertices.len()) else {
+        return;
+    };
+    for (pos, uv, color) in points {
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
+    }
+    let count = u32::try_from(mesh.vertices.len())
+        .unwrap_or(first)
+        .saturating_sub(first);
+    for corner in 1..count.saturating_sub(1) {
+        mesh.add_triangle(first, first + corner, first + corner + 1);
+    }
+}
+
+/// Draws a slide's frame where a transition places it ([`disccraft_build::slide_transitions::Placed`]): its black
+/// where its picture does not lie, and its picture, in cells when it is turned in perspective. M6.1291: with `cover`,
+/// its soft edges (Anti-Aliasing) as the build blends them: the cells cut where the blend starts and ends (beyond the
+/// frame's edge too), each corner as opaque as the frame covers it there.
+fn draw_placed(
+    painter: &egui::Painter,
+    screen: Screen,
+    (texture, view): Shown<'_>,
+    layer: &disccraft_build::slide_transitions::Placed,
+    cover: Option<&disccraft_build::slide_transitions::Cover>,
+) {
+    let frame = screen.frame;
+    let opacity = layer.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 || frame.width() <= 0.0 || frame.height() <= 0.0 {
+        return;
+    }
+    let cells = if layer.is_flat() {
+        1
+    } else {
+        PERSPECTIVE_CELLS
+    };
+    // Where the picture lies on its frame (0 to 1), cut to the frame; none for an empty picture.
+    let shown = slide_rect(frame, texture.size_vec2(), view);
+    let part = shown.and_then(|shown| {
+        let share = |x: f32, y: f32| {
+            (
+                (x - frame.min.x) / frame.width(),
+                (y - frame.min.y) / frame.height(),
+            )
+        };
+        let (u0, v0) = share(shown.min.x, shown.min.y);
+        let (u1, v1) = share(shown.max.x, shown.max.y);
+        let part = [u0.max(0.0), v0.max(0.0), u1.min(1.0), v1.min(1.0)];
+        (part[2] > part[0] && part[3] > part[1]).then_some((shown, part))
+    });
+    // The lines across and down the frame its cells end at: the cells', the picture's sides, and where a soft edge's
+    // blend bends.
+    let [mut across, mut down] =
+        cover.map_or_else(|| [Vec::new(), Vec::new()], |cover| cover.bends());
+    // `as` is exact for a few cells.
+    let step = |at: u32| at as f32 / cells as f32;
+    across.extend((0..=cells).map(step));
+    down.extend((0..=cells).map(step));
+    if let Some((_, [u0, v0, u1, v1])) = part {
+        across.extend([u0, u1]);
+        down.extend([v0, v1]);
+    }
+    let lines = |mut values: Vec<f32>| {
+        values.retain(|value| value.is_finite());
+        values.sort_by(f32::total_cmp);
+        values.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+        values
+    };
+    let (across, down) = (lines(across), lines(down));
+    // Where the frame's point `(u, v)` is on the screen, and how much of the frame shows there.
+    let corner = |u: f32, v: f32| {
+        let point = layer.at((u, v))?;
+        let share = opacity * cover.map_or(1.0, |cover| cover.at(point));
+        Some((screen.at(point), share))
+    };
+    let mut black = egui::Mesh::default();
+    let mut picture = egui::Mesh::with_texture(texture.id());
+    for (top, bottom) in down.iter().zip(down.iter().skip(1)) {
+        for (left, right) in across.iter().zip(across.iter().skip(1)) {
+            let spots = [
+                (*left, *top),
+                (*right, *top),
+                (*right, *bottom),
+                (*left, *bottom),
+            ];
+            let mut placed = Vec::with_capacity(spots.len());
+            for (u, v) in spots {
+                // The frame seen edge on: nothing to draw.
+                let Some(at) = corner(u, v) else {
+                    return;
+                };
+                placed.push((u, v, at));
+            }
+            // Whether the cell shows the picture or the frame's black: beyond the frame's edge, as the edge shows.
+            let middle = |a: f32, b: f32| ((a + b) / 2.0).clamp(0.0, 1.0);
+            let (u, v) = (middle(*left, *right), middle(*top, *bottom));
+            match part {
+                Some((shown, [u0, v0, u1, v1]))
+                    if (u0..=u1).contains(&u) && (v0..=v1).contains(&v) =>
+                {
+                    let uv = |u: f32, v: f32| {
+                        let place = egui::pos2(
+                            frame.min.x + u.clamp(u0, u1) * frame.width(),
+                            frame.min.y + v.clamp(v0, v1) * frame.height(),
+                        );
+                        egui::pos2(
+                            (place.x - shown.min.x) / shown.width(),
+                            (place.y - shown.min.y) / shown.height(),
+                        )
+                    };
+                    fan(
+                        &mut picture,
+                        placed.iter().map(|(u, v, (pos, share))| {
+                            (*pos, uv(*u, *v), faded(crate::theme::NO_TINT, *share))
+                        }),
+                    );
+                }
+                _ => fan(
+                    &mut black,
+                    placed.iter().map(|(_, _, (pos, share))| {
+                        (
+                            *pos,
+                            egui::epaint::WHITE_UV,
+                            faded(crate::theme::PICTURE_BLACK, *share),
+                        )
+                    }),
+                ),
+            }
+        }
+    }
+    painter.add(egui::Shape::mesh(black));
+    painter.add(egui::Shape::mesh(picture));
 }
 
 /// Where a slide's picture of `size` is drawn for `frame` (see [`draw_slide`]); `None` for an empty picture.
@@ -1437,26 +1842,39 @@ impl DiscCraftApp {
                 )
             })
             .collect();
-        // The transition at each cut, as the build makes it.
-        let cuts = found
-            .slides
-            .iter()
-            .map(|slide| {
-                let (kind, length) = slide
-                    .transition
-                    .map_or((found.transition, found.transition_duration), |own| {
-                        (own.kind, own.duration)
-                    });
+        // The transition at each cut, as the build makes it: the one out of the slide before (M6.1283, as Encore's),
+        // with its options (M6.1286: the slide's own with its own transition, else the show's).
+        let (cuts, cut_options) = (0..found.slides.len())
+            .map(|index| {
+                let before = index
+                    .checked_sub(1)
+                    .and_then(|before| found.slides.get(before));
+                let (kind, length, options) = before
+                    .and_then(|slide| Some((slide.transition_out?, slide.transition_options)))
+                    .map_or(
+                        (
+                            found.transition,
+                            found.transition_duration,
+                            found.transition_options,
+                        ),
+                        |(own, options)| (own.kind, own.duration, options),
+                    );
                 (
-                    kind,
-                    crate::timeline_view::ticks_to_seconds(length.0).max(0.0),
+                    (
+                        kind,
+                        crate::timeline_view::ticks_to_seconds(length.0).max(0.0),
+                    ),
+                    options,
                 )
             })
-            .collect();
+            .unzip();
+        let (width, height) = disccraft_project::frame_size(&self.session.project.settings);
         playback.slides = Some(SlidePlay {
             slides,
             looks,
             cuts,
+            cut_options,
+            canvas: (f32::from(width), f32::from(height)),
             show,
             index: first,
             offset: from,
@@ -1629,6 +2047,8 @@ impl DiscCraftApp {
                     .get(cut.other)
                     .copied()
                     .unwrap_or((None, false, None));
+                // The cut is before the slide coming in.
+                let coming = if cut.current_is_to { index } else { cut.other };
                 Some(SlideBlend {
                     kind: cut.kind,
                     alpha: cut.alpha,
@@ -1640,6 +2060,8 @@ impl DiscCraftApp {
                         pixel,
                     },
                     current_is_to: cut.current_is_to,
+                    options: play.cut_options.get(coming).copied().unwrap_or_default(),
+                    canvas: play.canvas,
                 })
             });
         }
@@ -1737,9 +2159,12 @@ mod tests {
             subtitles: Vec::new(),
             chapters: vec![chapter(0)],
             end_action: disccraft_project::Link::NotSet,
+            end_action_streams: Default::default(),
             menu_remote: disccraft_project::Link::NotSet,
+            menu_remote_streams: Default::default(),
             popup_menu: disccraft_project::Link::NotSet,
             override_link: None,
+            override_streams: Default::default(),
             description: String::new(),
             prohibited_ops: Vec::new(),
             widescreen: None,
@@ -2119,7 +2544,7 @@ mod slide_view_tests {
         assert!((at(0.0).max.x - 400.0).abs() < 0.5, "{:?}", at(0.0));
         assert!((at(1.0).min.x - 0.0).abs() < 0.5, "{:?}", at(1.0));
         // Grown all the way through, centred up and down.
-        assert!((at(0.5).height() - 300.0 * 1.12).abs() < 0.5);
+        assert!((at(0.5).height() - 300.0 * 1.15).abs() < 0.5);
         assert!((at(0.5).center().y - 150.0).abs() < 0.5);
         assert!(slide_rect(frame, egui::Vec2::ZERO, still).is_none());
         // M6.321: a 720 x 480 still of SD pixels (8:9) fills a 4:3 frame, as on the disc; of square ones it is
@@ -2269,6 +2694,86 @@ mod picture_time_tests {
         assert!((from + shift - (file_from + offset)).abs() < 1e-9);
         // Never before the encode's start.
         assert_eq!(picture_times(3.0, offset, Some(4.0)).0, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod soft_edge_tests {
+    use super::{SlideBlend, SlideView, draw_slides};
+    use disccraft_project::{TransitionAntiAliasing, TransitionKind, TransitionOptions};
+
+    /// M6.1291: with Anti-Aliasing the preview fades the slides across a transition's edges as the build blends them:
+    /// corners of its meshes are partly opaque (a Wipe's, a Clock Wipe's and an Iris Round's bands, a Slide's and a
+    /// Zoom's frame, a border's strips). With hard edges every corner is opaque.
+    #[test]
+    fn soft_edges_fade_in_the_preview() {
+        let ctx = egui::Context::default();
+        let picture = |name: &str, level: u8| {
+            ctx.load_texture(
+                name,
+                egui::ColorImage::filled([16, 12], crate::theme::gray(level)),
+                egui::TextureOptions::LINEAR,
+            )
+        };
+        let (from, to) = (picture("from", 60), picture("to", 200));
+        let fading = |kind: TransitionKind, anti_aliasing: TransitionAntiAliasing, border: u32| {
+            let blend = SlideBlend {
+                kind,
+                alpha: 0.4,
+                texture: to.clone(),
+                view: SlideView::default(),
+                current_is_to: false,
+                options: TransitionOptions {
+                    anti_aliasing,
+                    border_width: border,
+                    position: [200, 100],
+                    ..TransitionOptions::default()
+                },
+                canvas: (720.0, 480.0),
+            };
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let frame =
+                    egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(720.0, 480.0));
+                draw_slides(
+                    ui.painter(),
+                    frame,
+                    (&from, SlideView::default()),
+                    Some(&blend),
+                );
+            });
+            // No renderer takes the pictures here.
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Mesh(mesh) => Some(
+                        mesh.vertices
+                            .iter()
+                            .filter(|vertex| (1..255).contains(&vertex.color.a()))
+                            .count(),
+                    ),
+                    _ => None,
+                })
+                .sum::<usize>()
+        };
+        for kind in [
+            TransitionKind::Wipe,
+            TransitionKind::ClockWipe,
+            TransitionKind::IrisRound,
+            TransitionKind::Slide,
+            TransitionKind::Zoom,
+        ] {
+            assert!(
+                fading(kind, TransitionAntiAliasing::High, 0) > 0,
+                "{kind:?}"
+            );
+            assert!(
+                fading(kind, TransitionAntiAliasing::Low, 12) > 0,
+                "{kind:?}"
+            );
+            assert_eq!(fading(kind, TransitionAntiAliasing::Off, 12), 0, "{kind:?}");
+        }
     }
 }
 

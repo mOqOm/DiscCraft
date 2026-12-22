@@ -7,8 +7,11 @@ use std::path::{Component, Path, PathBuf};
 
 /// File format marker.
 pub const FORMAT: &str = "disccraft-project";
-/// Current schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+/// The newest schema version this build reads. A project is written as the oldest one that keeps all of it
+/// (M6.1212, [`crate::schema`]): 1, which 0.1.0-alpha.29 reads, unless it holds something alpha.29 would drop (2: a
+/// PSD menu's deleted or converted button sets, M6.1254 and M6.1259; the audio and subtitle of an end action, an
+/// override or another link, M6.1256 and M6.1262; the eyes set on a PSD menu's layers, M6.1261).
+pub const SCHEMA_VERSION: u32 = 2;
 /// Maximum accepted project file size in bytes.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -30,8 +33,13 @@ pub enum ProjectError {
     #[error("wrong project format: {0}")]
     WrongFormat(String),
     /// File schema version is newer than supported.
-    #[error("unsupported project schema version: {0}")]
-    UnsupportedVersion(u32),
+    #[error("unsupported project schema version: {version}")]
+    UnsupportedVersion {
+        /// The file's schema version.
+        version: u32,
+        /// The DiscCraft that saved it, as the file says (M6.1212; none from a file before).
+        saved_by: Option<String>,
+    },
     /// File is larger than [`MAX_FILE_BYTES`].
     #[error("project file is too large: {0} bytes")]
     TooLarge(u64),
@@ -49,6 +57,15 @@ pub enum ProjectError {
 /// What the envelope says when the project's `menuFile` marks are right as they are: every file saved since M6.865.
 const MENU_FILES_KNOWN: &str = "menuFilesKnown";
 
+/// The envelope's DiscCraft that saved the file (M6.1212): [`crate::version::text`].
+const SAVED_BY: &str = "savedBy";
+
+/// The project's Menu Default colour set (M6.1275, [`Project::menu_default_color_set`]).
+const MENU_DEFAULT_COLOR_SET: &str = "menuDefaultColorSet";
+
+/// The longest [`SAVED_BY`] read from a file.
+const MAX_SAVED_BY: usize = 64;
+
 /// Serialize a project to the canonical JSON envelope.
 pub fn to_json(p: &Project) -> Result<String, ProjectError> {
     pretty(&envelope(p)?)
@@ -56,10 +73,20 @@ pub fn to_json(p: &Project) -> Result<String, ProjectError> {
 
 /// The canonical JSON envelope of a project.
 fn envelope(p: &Project) -> Result<Value, ProjectError> {
-    let project = serde_json::to_value(p).map_err(|e| ProjectError::Json(e.to_string()))?;
+    let mut project = serde_json::to_value(p).map_err(|e| ProjectError::Json(e.to_string()))?;
+    // M6.1275: the menus on Menu Default carry the project's set (read back by `Project::share_menu_default`), so a
+    // file has it only when no menu is on it: a project whose menus are all on it stays one alpha.29 reads.
+    if !p.writes_menu_default()
+        && let Some(fields) = project.as_object_mut()
+    {
+        let _ = fields.remove(MENU_DEFAULT_COLOR_SET);
+    }
     let mut root = Map::new();
     root.insert("format".to_string(), Value::String(FORMAT.to_string()));
-    root.insert("version".to_string(), Value::from(SCHEMA_VERSION));
+    root.insert(
+        "version".to_string(),
+        Value::from(crate::schema::reader_version(p)),
+    );
     root.insert(MENU_FILES_KNOWN.to_string(), Value::Bool(true));
     root.insert("project".to_string(), project);
     Ok(Value::Object(root))
@@ -76,7 +103,7 @@ pub fn from_json(s: &str) -> Result<Project, ProjectError> {
 }
 
 /// [`from_json`] from an already parsed envelope.
-fn from_value(mut value: Value) -> Result<Project, ProjectError> {
+fn from_value(value: Value) -> Result<Project, ProjectError> {
     let format = value
         .get("format")
         .and_then(Value::as_str)
@@ -89,18 +116,39 @@ fn from_value(mut value: Value) -> Result<Project, ProjectError> {
         .get("version")
         .and_then(Value::as_u64)
         .ok_or_else(|| ProjectError::WrongFormat("missing version".to_string()))?;
-    if version > u64::from(SCHEMA_VERSION) {
-        return Err(ProjectError::UnsupportedVersion(version as u32));
+    let version = u32::try_from(version).unwrap_or(u32::MAX);
+    if version > SCHEMA_VERSION {
+        return Err(ProjectError::UnsupportedVersion {
+            version,
+            saved_by: saved_by(&value),
+        });
     }
-    let version = version as u32;
 
-    migrate(&mut value, version)?;
+    migrate(&value, version)?;
 
     let project = value
         .get("project")
         .cloned()
         .ok_or_else(|| ProjectError::WrongFormat("missing project".to_string()))?;
-    serde_json::from_value(project).map_err(|e| ProjectError::Json(e.to_string()))
+    let mut project: Project =
+        serde_json::from_value(project).map_err(|e| ProjectError::Json(e.to_string()))?;
+    // M6.1267: a menu's pages have one colour set and one Automatically Route Buttons, as in Encore; a file whose pages
+    // differ (saved before) is read so ([`Project::share_menu_settings`]).
+    let _ = project.share_menu_settings();
+    // M6.1275: the menus' Menu Default is one set of the project, as in Encore; the menus on it carry it, and a file
+    // from before, whose menus each kept their own, is read so ([`Project::share_menu_default`]).
+    let _ = project.share_menu_default();
+    // M6.1276: in a file of schema 1, Random Pan & Zoom gave the slides without a pan and zoom of their own one when the
+    // disc was built; now it writes them into the slides (as Encore's), so those are written in, and the show plays
+    // as it did. (A project that has the switch on beside such a slide is written as schema 2: `schema::NEWER`.)
+    if version < 2 {
+        project.write_random_pan_zoom();
+    }
+    // M6.1283: a slide's transition is the cut out of it, as in Encore; a file from before gave the slide the one into it
+    // (`transition`, in files of schema 1 and in the version 2 ones of the builds before), which goes onto the slide
+    // before ([`Project::move_slide_transitions_out`]), so the show plays as it did.
+    project.move_slide_transitions_out();
+    Ok(project)
 }
 
 /// Atomically save a project to a path. Each asset's path is also written relative to the project file's folder
@@ -109,6 +157,9 @@ fn from_value(mut value: Value) -> Result<Project, ProjectError> {
 /// had when the project was opened ([`Project::lost_places`]).
 pub fn save(p: &Project, path: &Path) -> Result<(), ProjectError> {
     let mut value = envelope(p)?;
+    if let Some(root) = value.as_object_mut() {
+        let _ = root.insert(SAVED_BY.to_string(), Value::from(crate::version::text()));
+    }
     if let Some(project) = value.get_mut("project").and_then(Value::as_object_mut) {
         let _ = project.remove(LOST_PLACES);
     }
@@ -511,10 +562,32 @@ fn resolve_relative(base: &Path, relative: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn migrate(_value: &mut Value, version: u32) -> Result<(), ProjectError> {
+/// The DiscCraft that saved the envelope `value`, as it says (M6.1212: from a file, so at most [`MAX_SAVED_BY`]
+/// characters, without control characters).
+fn saved_by(value: &Value) -> Option<String> {
+    let text: String = value
+        .get(SAVED_BY)?
+        .as_str()?
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_SAVED_BY)
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// A newer schema adds only what [`crate::schema::NEWER`] names, which older files lack: nothing to change yet
+/// (schema 2 adds optional fields: M6.1254, a PSD menu's deleted button sets; M6.1259, those converted to objects;
+/// M6.1256 and M6.1262, the audio and subtitle of an end action, an override or another link; M6.1261, the eyes set on
+/// a PSD menu's layers). M6.1276: a file of schema 1 gets its Random Pan & Zoom written into its slides after it is read
+/// (`Project::write_random_pan_zoom`).
+fn migrate(value: &Value, version: u32) -> Result<(), ProjectError> {
     match version {
-        1 => Ok(()),
-        other => Err(ProjectError::UnsupportedVersion(other)),
+        1 | 2 => Ok(()),
+        other => Err(ProjectError::UnsupportedVersion {
+            version: other,
+            saved_by: saved_by(value),
+        }),
     }
 }
 
@@ -539,8 +612,128 @@ fn io_error(path: &Path, error: std::io::Error) -> ProjectError {
 mod tests {
     use super::{ProjectError, from_json, load, relative_path, resolve_relative, save, to_json};
     use crate::Project;
+    use serde_json::{Value, json};
     use std::error::Error;
     use std::fs;
+
+    /// M6.1276: a file of schema 1 with Random Pan & Zoom on gets the picks its build gave the slides without a pan and
+    /// zoom of their own written into them, so the show plays as it did; one of schema 2 is read as it is (a slide whose
+    /// pan and zoom is off stays still), and such a project is written as schema 2.
+    #[test]
+    fn random_pan_and_zoom_of_schema_1_is_written_into_the_slides() -> Result<(), Box<dyn Error>> {
+        use crate::{SlideEffect, SlidePan, SlideZoom};
+        let file = |version: u32| {
+            json!({
+                "format": "disccraft-project",
+                "version": version,
+                "project": {
+                    "assets": {
+                        "5": { "id": 5, "name": "photo.jpg", "path": "C:/media/photo.jpg", "kind": "image", "offline": true }
+                    },
+                    "slideshows": {
+                        "6": {
+                            "id": 6, "name": "Photos", "randomPanZoom": true, "endAction": "lastMenu",
+                            "slides": [
+                                { "asset": 5, "duration": 1270080000_u64 },
+                                { "asset": 5, "duration": 1270080000_u64, "effect": { "pan": "up", "zoom": "none" } },
+                                { "asset": 5, "duration": 1270080000_u64 }
+                            ]
+                        }
+                    },
+                    "nextId": 7
+                }
+            })
+        };
+        let effects = |project: &Project| -> Vec<Option<SlideEffect>> {
+            project.slideshow(6).map_or_else(Vec::new, |show| {
+                show.slides.iter().map(|slide| slide.effect).collect()
+            })
+        };
+        let own = SlideEffect {
+            pan: SlidePan::Up,
+            zoom: SlideZoom::None,
+        };
+
+        let old = from_json(&file(1).to_string())?;
+        assert_eq!(
+            effects(&old),
+            [
+                Some(SlideEffect::random(0)),
+                Some(own),
+                Some(SlideEffect::random(2))
+            ]
+        );
+        let new = from_json(&file(2).to_string())?;
+        assert_eq!(effects(&new), [None, Some(own), None]);
+        let written: Value = serde_json::from_str(&to_json(&new)?)?;
+        assert_eq!(written["version"], 2);
+        Ok(())
+    }
+
+    /// M6.1283: a file from before gave a slide the transition into it; read now, each goes onto the slide before as the
+    /// transition out of it (the cut stays where it was), the first slide's is dropped (it never played), and the
+    /// project is written with `transitionOut` only (schema 2). Read again, it stays as it is.
+    #[test]
+    fn a_slide_s_transition_into_it_goes_onto_the_slide_before() -> Result<(), Box<dyn Error>> {
+        use crate::{SlideTransition, Tick, TransitionKind};
+        let file = |version: u32| {
+            json!({
+                "format": "disccraft-project",
+                "version": version,
+                "project": {
+                    "assets": {
+                        "5": { "id": 5, "name": "photo.jpg", "path": "C:/media/photo.jpg", "kind": "image", "offline": true }
+                    },
+                    "slideshows": {
+                        "6": {
+                            "id": 6, "name": "Photos", "endAction": "lastMenu",
+                            "slides": [
+                                { "asset": 5, "duration": 1270080000_u64,
+                                  "transition": { "kind": "dipToBlack", "duration": 254016000000_u64 } },
+                                { "asset": 5, "duration": 1270080000_u64 },
+                                { "asset": 5, "duration": 1270080000_u64,
+                                  "transition": { "kind": "wipe", "duration": 508032000000_u64 } },
+                                { "asset": 5, "duration": 1270080000_u64,
+                                  "transition": { "kind": "crossDissolve", "duration": 254016000000_u64 } }
+                            ]
+                        }
+                    },
+                    "nextId": 7
+                }
+            })
+        };
+        let outs = |project: &Project| -> Vec<Option<SlideTransition>> {
+            project.slideshow(6).map_or_else(Vec::new, |show| {
+                show.slides
+                    .iter()
+                    .map(|slide| slide.transition_out)
+                    .collect()
+            })
+        };
+        let wipe = SlideTransition {
+            kind: TransitionKind::Wipe,
+            duration: Tick(508_032_000_000),
+        };
+        let dissolve = SlideTransition {
+            kind: TransitionKind::CrossDissolve,
+            duration: Tick(254_016_000_000),
+        };
+        for version in [1, 2] {
+            let read = from_json(&file(version).to_string())?;
+            assert_eq!(outs(&read), [None, Some(wipe), Some(dissolve), None]);
+            let written: Value = serde_json::from_str(&to_json(&read)?)?;
+            assert_eq!(written["version"], 2);
+            let slides = &written["project"]["slideshows"]["6"]["slides"];
+            assert_eq!(slides[1]["transitionOut"]["kind"], "wipe");
+            assert!(
+                slides
+                    .as_array()
+                    .is_some_and(|all| all.iter().all(|slide| slide.get("transition").is_none()))
+            );
+            assert_eq!(from_json(&written.to_string())?, read);
+        }
+        Ok(())
+    }
 
     #[test]
     fn json_round_trip() -> Result<(), Box<dyn Error>> {
@@ -551,12 +744,60 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1212: the file says which DiscCraft saved it; the project's JSON elsewhere (recovery copies, the motion menus'
+    /// cache names) does not, so it stays the same from one version to the next.
+    #[test]
+    fn a_saved_file_names_the_disccraft_that_saved_it() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("project-saved-by")?;
+        let path = dir.join("named.dcproj");
+        save(&Project::default(), &path)?;
+        let file: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        assert_eq!(file["savedBy"], crate::version::text());
+        assert_eq!(file["version"], 1);
+        assert_eq!(load(&path)?, Project::default());
+        let json: Value = serde_json::from_str(&to_json(&Project::default())?)?;
+        assert_eq!(json.get("savedBy"), None);
+        Ok(())
+    }
+
     #[test]
     fn version_and_format_errors() -> Result<(), Box<dyn Error>> {
-        let version_err = from_json(r#"{"format":"disccraft-project","version":2,"project":{}}"#);
-        assert!(matches!(
+        // This build reads schema 2 (M6.1254, M6.1256); 3 is newer.
+        let version_err = from_json(r#"{"format":"disccraft-project","version":3,"project":{}}"#);
+        assert_eq!(
             version_err,
-            Err(ProjectError::UnsupportedVersion(2))
+            Err(ProjectError::UnsupportedVersion {
+                version: 3,
+                saved_by: None
+            })
+        );
+        // M6.1212: a file says which DiscCraft saved it; a long or odd name is cut.
+        for (saved_by, said) in [
+            (json!("0.1.0-alpha.31"), Some("0.1.0-alpha.31".to_string())),
+            (json!(" 0.2.0\n\u{1b}[31m "), Some("0.2.0[31m".to_string())),
+            (json!("x".repeat(1000)), Some("x".repeat(64))),
+            (json!(""), None),
+            (json!(31), None),
+        ] {
+            let file = json!({
+                "format": "disccraft-project", "version": 99, "savedBy": saved_by, "project": {}
+            });
+            assert_eq!(
+                from_json(&file.to_string()),
+                Err(ProjectError::UnsupportedVersion {
+                    version: 99,
+                    saved_by: said
+                })
+            );
+        }
+        let beyond =
+            json!({ "format": "disccraft-project", "version": 1_u64 << 40, "project": {} });
+        assert!(matches!(
+            from_json(&beyond.to_string()),
+            Err(ProjectError::UnsupportedVersion {
+                version: u32::MAX,
+                ..
+            })
         ));
 
         let format_err = from_json(r#"{"format":"x","version":1,"project":{}}"#);

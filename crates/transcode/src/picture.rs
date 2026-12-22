@@ -28,11 +28,49 @@ pub(crate) struct Target {
 }
 
 pub(crate) const FOUR_THREE: Target = Target { num: 4, den: 3 };
+/// M6.1279: the width of the picture in a DVD's frame of 720 pixels ([`disccraft_project::ACTIVE_WIDTH`]): Encore CS6
+/// puts a 4:3 picture on a 4:3 DVD, and a 16:9 one on a 16:9 DVD, in the middle 704 of them, 8 pixels of black at each
+/// side (its DVD of a 640 x 480 video, of a 1280 x 720 one, of 4:3 and 16:9 slides, of 640 x 480 and 720 x 540 PSD
+/// menus). DiscCraft filled all 720, the picture 2 % too wide.
+pub const ACTIVE_WIDTH: u32 = disccraft_project::ACTIVE_WIDTH as u32;
+/// M6.1282: [`ACTIVE_WIDTH`] on a PAL DVD ([`disccraft_project::PAL_ACTIVE_WIDTH`]): Encore CS6 puts a 4:3 slide or video
+/// 702 pixels wide from x 9 there (its PAL pixel of 1.0940 is 768 / 702).
+pub const PAL_ACTIVE_WIDTH: u32 = disccraft_project::PAL_ACTIVE_WIDTH as u32;
+/// The shape of a 4:3 DVD's whole frame when its middle [`ACTIVE_WIDTH`] pixels are the 4:3 picture: 4:3 x 720 / 704
+/// (M6.1279). Encore fits every picture into the whole frame at this shape: a 16:9 one on a 4:3 DVD is 720 wide and 368
+/// lines high (360 before), a 4:3 one 704 wide.
+pub(crate) const DISC_FOUR_THREE: Target = Target { num: 15, den: 11 };
+/// [`DISC_FOUR_THREE`] for a 16:9 DVD: 16:9 x 720 / 704. A 4:3 picture on it is 528 wide (540 before).
+pub(crate) const DISC_SIXTEEN_NINE: Target = Target { num: 20, den: 11 };
+/// [`DISC_FOUR_THREE`] on a PAL DVD, whose picture is the middle [`PAL_ACTIVE_WIDTH`] pixels: 4:3 x 720 / 702 (M6.1282).
+pub(crate) const PAL_FOUR_THREE: Target = Target { num: 160, den: 117 };
+/// [`DISC_SIXTEEN_NINE`] on a PAL DVD: 16:9 x 720 / 702 (M6.1282).
+pub(crate) const PAL_SIXTEEN_NINE: Target = Target { num: 640, den: 351 };
 /// One over the largest difference between a frame-sized picture's shape and the frame's that still counts as the
 /// frame's own (M6.644): 1/30, beyond the 720/704 of the two ways of counting a DVD pixel (2.3 %), far below the
 /// difference between 4:3 and 16:9.
 const SAME_FRAME_SHARE: u128 = 30;
 pub(crate) const SIXTEEN_NINE: Target = Target { num: 16, den: 9 };
+
+/// The shape of the whole frame of a DVD (or its menu) of `standard` that is 16:9 when `wide`, with the picture in the
+/// middle [`active_width`] pixels (M6.1279; PAL's own since M6.1282): what its pictures are fitted into.
+pub(crate) fn disc_target(standard: Standard, wide: bool) -> Target {
+    match (standard, wide) {
+        (Standard::Ntsc, false) => DISC_FOUR_THREE,
+        (Standard::Ntsc, true) => DISC_SIXTEEN_NINE,
+        (Standard::Pal, false) => PAL_FOUR_THREE,
+        (Standard::Pal, true) => PAL_SIXTEEN_NINE,
+    }
+}
+
+/// How many of the 720 pixels of a DVD's frame of `standard` are its picture: [`ACTIVE_WIDTH`], or [`PAL_ACTIVE_WIDTH`]
+/// on PAL (M6.1282).
+pub(crate) fn active_width(standard: Standard) -> u32 {
+    match standard {
+        Standard::Ntsc => ACTIVE_WIDTH,
+        Standard::Pal => PAL_ACTIVE_WIDTH,
+    }
+}
 
 /// Rectangle where source content is placed in the DVD frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,11 +444,7 @@ fn each_picture(
     picture: &mut TakePicture<'_>,
 ) -> Result<(), TranscodeError> {
     let standard = options.standard;
-    let target = if options.wide {
-        SIXTEEN_NINE
-    } else {
-        FOUR_THREE
-    };
+    let target = disc_target(standard, options.wide);
     let output_height = output_height(standard);
     let film = options.film && standard == Standard::Ntsc;
     let rate = if film {
@@ -975,15 +1009,11 @@ pub(crate) fn target_geometry(
 
     let left = aspect_num.checked_mul(target.den)?;
     let right = target.num.checked_mul(aspect_den)?;
-    // M6.644: a picture the size of the frame whose shape is the frame's up to how its pixels are counted fills it as
-    // it is: ITU-R BT.601 takes 704 of the 720 pixels as the 4:3 or 16:9 picture (Adobe's and DV's 10:11 and 40:33,
-    // PAL's 59:54 and 118:81), DiscCraft all 720 (8:9, 32:27). Such a 16:9 clip had been made 2 % narrower in
-    // height, scaled down and letterboxed by a few lines; Encore keeps it as it is too.
-    let same_frame = source_width == OUTPUT_WIDTH
-        && source_height == output_height
-        && left.abs_diff(right).checked_mul(SAME_FRAME_SHARE)? <= right;
-
-    if same_frame {
+    if is_the_frames_own(
+        (source_width, source_height),
+        (OUTPUT_WIDTH, output_height),
+        (left, right),
+    )? {
         return Some(Geometry {
             x: 0,
             y: 0,
@@ -996,6 +1026,19 @@ pub(crate) fn target_geometry(
         (OUTPUT_WIDTH, output_height),
         (left, right),
     )
+}
+
+/// Whether a picture of `source` pixels, its shape over the frame's `left` to `right`, is the `output` frame's own and
+/// fills it as it is (M6.644): one the frame's size whose shape is the frame's up to how its pixels are counted. ITU-R
+/// BT.601 takes 704 of the 720 pixels as the 4:3 or 16:9 picture (Adobe's and DV's 10:11 and 40:33, PAL's 59:54 and
+/// 118:81), a DVD's frame of 8:9 or 32:27 pixels all 720. Such a 16:9 clip had been made 2 % narrower in height, scaled
+/// down and letterboxed by a few lines; Encore keeps it as it is too (and a 720 x 480 menu of 10:11 pixels).
+pub(crate) fn is_the_frames_own(
+    source: (u32, u32),
+    output: (u32, u32),
+    (left, right): (u128, u128),
+) -> Option<bool> {
+    Some(source == output && left.abs_diff(right).checked_mul(SAME_FRAME_SHARE)? <= right)
 }
 
 /// Where a picture of `source` pixels goes in a frame of `output` pixels, between black bars where its shape, over the
@@ -1055,6 +1098,39 @@ pub(crate) fn was_drawn_narrow(
         && target_geometry(width, height, par, lines, target)
             .is_some_and(|geometry| geometry.width == OUTPUT_WIDTH);
     across < frame && !fills
+}
+
+/// M6.1282: where a picture of `size` pixels of the shape `par` lies in the frame of a DVD of `standard`, on a title that
+/// is 16:9 when `wide`, as a title's video of it does: `(x, y, width, height)` (the middle 704 of the 720 pixels for one
+/// of the title's shape). `None` for a picture of no pixels.
+#[must_use]
+pub fn place_on_a_dvd(
+    (width, height): (u32, u32),
+    par: (u32, u32),
+    (standard, wide): (Standard, bool),
+) -> Option<(u32, u32, u32, u32)> {
+    target_geometry(
+        width,
+        height,
+        par,
+        output_height(standard),
+        disc_target(standard, wide),
+    )
+    .map(|geometry| (geometry.x, geometry.y, geometry.width, geometry.height))
+}
+
+/// Whether a picture of `size` pixels of the shape `par` goes elsewhere in the frame of a disc of `standard`, on a title
+/// that is 16:9 when `wide`, since its picture is in the middle [`ACTIVE_WIDTH`] pixels (M6.1279): it was drawn over
+/// all 720 of them, or at the old shape between bars.
+pub(crate) fn moved_by_the_active_width(
+    (width, height): (u32, u32),
+    par: (u32, u32),
+    (standard, wide): (Standard, bool),
+) -> bool {
+    let shown = if wide { SIXTEEN_NINE } else { FOUR_THREE };
+    let lines = output_height(standard);
+    target_geometry(width, height, par, lines, shown)
+        != target_geometry(width, height, par, lines, disc_target(standard, wide))
 }
 
 /// Whether a picture of `size` pixels of the shape `par` is another size in the frame of a disc of `standard`, on a title
@@ -1243,7 +1319,9 @@ fn write_rgb(rgb: &mut [u8], output_width: usize, y: u32, x: u32, pixel: [u8; 3]
     Some(())
 }
 
-/// The frame at `time` as letterboxed RGB24 at the NTSC DVD frame size (720 x 480, 4:3).
+/// The frame at `time` as letterboxed RGB24 at the NTSC DVD frame size (720 x 480, 4:3): for the Monitor and the
+/// thumbnails, which show the 720 pixels as the 4:3 picture (not in the middle [`ACTIVE_WIDTH`] of them as on a disc,
+/// M6.1279: a screen of square pixels shows the picture at its shape so).
 pub(crate) fn rgb_frame_at(source: &Source, time: Tick) -> Result<Vec<u8>, TranscodeError> {
     let frame = source.video_frame(time)?;
     render_source_frame(&frame, output_height(Standard::Ntsc), FOUR_THREE)
@@ -1260,7 +1338,8 @@ pub(crate) fn dvd_frame_size(standard: Standard) -> (u32, u32) {
 }
 
 /// `frame` in the 720-wide frame of `standard`, letterboxed or pillarboxed for a 16:9 screen when `wide` (an anamorphic
-/// widescreen menu, M6.406: it was always for a 4:3 one) or a 4:3 one, by the filter of "Use Maximum Render Quality"; an
+/// widescreen menu, M6.406: it was always for a 4:3 one) or a 4:3 one, the picture in the middle [`ACTIVE_WIDTH`] pixels
+/// as a title's (M6.1279), by the filter of "Use Maximum Render Quality"; an
 /// interlaced one whose `fields` stay apart with each of them scaled on its own.
 pub(crate) fn render_dvd_frame(
     frame: &VideoFrame,
@@ -1268,13 +1347,28 @@ pub(crate) fn render_dvd_frame(
     wide: bool,
     fields: bool,
 ) -> Result<Vec<u8>, TranscodeError> {
-    let target = if wide { SIXTEEN_NINE } else { FOUR_THREE };
+    let target = disc_target(standard, wide);
     let output_height = output_height(standard);
     if fields {
         render_fields(frame, output_height, target)
     } else {
         render_frame_with(frame, output_height, target, true)
     }
+}
+
+/// M6.1282: `frame` in the whole frame of a DVD's title of `standard` that is 16:9 when `wide`, as (width, height,
+/// RGB24): [`render_dvd_frame`] of one picture.
+pub(crate) fn rgb_dvd_frame(
+    frame: &VideoFrame,
+    standard: Standard,
+    wide: bool,
+) -> Result<(u32, u32, Vec<u8>), TranscodeError> {
+    let (width, height) = dvd_frame_size(standard);
+    Ok((
+        width,
+        height,
+        render_dvd_frame(frame, standard, wide, false)?,
+    ))
 }
 
 /// `frame`, a whole picture, without the letterbox or pillarbox bars of [`rgb_frame_at`], as (width, height, RGB24): as
@@ -1306,7 +1400,10 @@ pub(crate) fn rgb_picture(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-    use super::{FOUR_THREE, GopPlanner, SHORT_GOP, SIXTEEN_NINE, output_height, target_geometry};
+    use super::{
+        DISC_FOUR_THREE, DISC_SIXTEEN_NINE, FOUR_THREE, GopPlanner, PAL_FOUR_THREE,
+        PAL_SIXTEEN_NINE, SHORT_GOP, SIXTEEN_NINE, output_height, target_geometry,
+    };
     use disccraft_mpeg2venc::Standard;
     use disccraft_mpeg2venc::encoder::GopStart;
 
@@ -1538,6 +1635,139 @@ mod tests {
         assert_eq!(geometry.height, 480);
         assert_eq!(geometry.x, 0);
         assert_eq!(geometry.y, 0);
+        Ok(())
+    }
+
+    /// M6.1279: on a disc, a picture lies in the middle 704 of the frame's 720 pixels as Encore CS6 puts it (its DVDs of
+    /// a 640 x 480 video, a 1280 x 720 one and 4:3 and 16:9 slides): the whole frame is the shape of 4:3 or 16:9 times
+    /// 720 / 704, and a picture is fitted into it. One the frame's own still fills it as it is, and a 704-wide one the
+    /// disc's shape keeps its pixels.
+    #[test]
+    fn a_picture_lies_in_the_active_width_on_a_disc() -> Result<(), String> {
+        for (target, shown, active) in [
+            (DISC_FOUR_THREE, (4, 3), 704),
+            (DISC_SIXTEEN_NINE, (16, 9), 704),
+            (PAL_FOUR_THREE, (4, 3), 702),
+            (PAL_SIXTEEN_NINE, (16, 9), 702),
+        ] {
+            assert_eq!(target.num * shown.1 * active, shown.0 * target.den * 720);
+        }
+        let placed = |size: (u32, u32), par, lines, target| {
+            target_geometry(size.0, size.1, par, lines, target)
+                .map(|g| (g.x, g.y, g.width, g.height))
+        };
+        for (size, par, lines, target, place) in [
+            // Encore: x 8 to 712, all the lines.
+            ((640, 480), (1, 1), 480, DISC_FOUR_THREE, (8, 0, 704, 480)),
+            ((720, 540), (1, 1), 480, DISC_FOUR_THREE, (8, 0, 704, 480)),
+            (
+                (1280, 720),
+                (1, 1),
+                480,
+                DISC_SIXTEEN_NINE,
+                (8, 0, 704, 480),
+            ),
+            (
+                (1920, 1080),
+                (1, 1),
+                480,
+                DISC_SIXTEEN_NINE,
+                (8, 0, 704, 480),
+            ),
+            // Encore: 720 wide, 368 lines from line 56.
+            (
+                (1920, 1080),
+                (1, 1),
+                480,
+                DISC_FOUR_THREE,
+                (0, 56, 720, 368),
+            ),
+            // Encore: 528 wide from 96.
+            (
+                (640, 480),
+                (1, 1),
+                480,
+                DISC_SIXTEEN_NINE,
+                (96, 0, 528, 480),
+            ),
+            // M6.1282: PAL's 702 (Encore: from x 9), to the nearest four pixels for the decoded planes, and 443 lines
+            // to the nearest four.
+            ((768, 576), (1, 1), 576, PAL_FOUR_THREE, (8, 0, 704, 576)),
+            (
+                (1920, 1080),
+                (1, 1),
+                576,
+                PAL_SIXTEEN_NINE,
+                (8, 0, 704, 576),
+            ),
+            ((1920, 1080), (1, 1), 576, PAL_FOUR_THREE, (0, 66, 720, 444)),
+            // The frame's own, its pixels counted either way.
+            ((720, 480), (8, 9), 480, DISC_FOUR_THREE, (0, 0, 720, 480)),
+            ((720, 480), (10, 11), 480, DISC_FOUR_THREE, (0, 0, 720, 480)),
+            (
+                (720, 480),
+                (32, 27),
+                480,
+                DISC_SIXTEEN_NINE,
+                (0, 0, 720, 480),
+            ),
+            (
+                (720, 480),
+                (40, 33),
+                480,
+                DISC_SIXTEEN_NINE,
+                (0, 0, 720, 480),
+            ),
+            ((720, 576), (16, 15), 576, PAL_FOUR_THREE, (0, 0, 720, 576)),
+            ((720, 576), (59, 54), 576, PAL_FOUR_THREE, (0, 0, 720, 576)),
+            (
+                (720, 576),
+                (64, 45),
+                576,
+                PAL_SIXTEEN_NINE,
+                (0, 0, 720, 576),
+            ),
+            // 704 wide: as it is, in the middle.
+            (
+                (704, 480),
+                (40, 33),
+                480,
+                DISC_SIXTEEN_NINE,
+                (8, 0, 704, 480),
+            ),
+            ((704, 480), (10, 11), 480, DISC_FOUR_THREE, (8, 0, 704, 480)),
+        ] {
+            assert_eq!(
+                placed(size, par, lines, target),
+                Some(place),
+                "{size:?} {par:?} {lines}"
+            );
+        }
+        assert!(super::moved_by_the_active_width(
+            (640, 480),
+            (1, 1),
+            (Standard::Ntsc, false)
+        ));
+        assert!(super::moved_by_the_active_width(
+            (1920, 1080),
+            (1, 1),
+            (Standard::Pal, true)
+        ));
+        assert!(super::moved_by_the_active_width(
+            (1920, 1080),
+            (1, 1),
+            (Standard::Ntsc, false)
+        ));
+        assert!(!super::moved_by_the_active_width(
+            (720, 480),
+            (8, 9),
+            (Standard::Ntsc, false)
+        ));
+        assert!(!super::moved_by_the_active_width(
+            (720, 576),
+            (64, 45),
+            (Standard::Pal, true)
+        ));
         Ok(())
     }
 

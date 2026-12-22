@@ -148,6 +148,25 @@ pub(crate) fn next_start_code(data: &[u8], at: usize) -> Option<(usize, u8)> {
     Some((found, *data.get(found.checked_add(3)?)?))
 }
 
+/// Where the sequence display extension of `unit` is: from its start code up to the next start code (with the zero bytes
+/// before it), or to the end. Only one among the sequence's headers counts, before a group's or a picture's header.
+pub(crate) fn display_extension_at(unit: &[u8]) -> Option<std::ops::Range<usize>> {
+    let mut at = 0;
+    loop {
+        let (start, code) = next_start_code(unit, at)?;
+        let body = start.checked_add(4)?;
+        match code {
+            // (A group's or a picture's header: those of the sequence are over.)
+            0xB8 | 0x00..=0xAF => return None,
+            0xB5 if unit.get(body)? >> 4 == 2 => {
+                let end = next_start_code(unit, body).map_or(unit.len(), |(end, _)| end);
+                return Some(start..end);
+            }
+            _ => at = body,
+        }
+    }
+}
+
 /// [`close_start`] of the stream's first pictures `units` (decoding order, each with the headers before it): the new
 /// bytes of those changed. With `whole` there are no others.
 pub(crate) fn close_first_gop(units: &[&[u8]], whole: bool) -> Option<Vec<Vec<u8>>> {

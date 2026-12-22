@@ -4,7 +4,6 @@
 
 use std::path::Path;
 
-use craft_media::ReadSeekSource;
 use craft_media::isobmff;
 use craft_media::matroska::{Demuxer, OpenOptions};
 
@@ -40,7 +39,7 @@ pub fn file_chapters(path: &Path) -> Vec<(f64, String)> {
 }
 
 fn matroska(path: &Path) -> Option<Vec<(f64, String)>> {
-    let source = ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -70,7 +69,7 @@ fn matroska(path: &Path) -> Option<Vec<(f64, String)>> {
 }
 
 fn mp4(path: &Path) -> Option<Vec<(f64, String)>> {
-    let source = ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let source = std::fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     if file.timescale == 0 {
         return None;

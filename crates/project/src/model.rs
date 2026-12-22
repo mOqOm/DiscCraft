@@ -1,6 +1,6 @@
 use crate::ids::{AssetId, MenuId, TimelineId};
 use crate::io::ProjectError;
-use crate::link::Link;
+use crate::link::{Link, LinkStreams};
 use filmcraft_time::{FrameRate, Tick};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -118,10 +118,16 @@ pub struct DiscSettings {
     /// Title-remote link.
     #[serde(default)]
     pub title_remote: Link,
+    /// The audio and subtitle the Title button selects before it goes to its menu (Encore's Specify Link, M6.1262).
+    #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
+    pub title_remote_streams: LinkStreams,
     /// Where to go when the title the first play leads to has finished, instead of that title's end action
     /// (Encore's disc Override). Used when the first play plays a title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_play_override: Option<Link>,
+    /// The audio and subtitle the disc's override selects before it jumps (Encore's Specify Link, M6.1262).
+    #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
+    pub first_play_override_streams: LinkStreams,
     /// 16:9 (anamorphic) titles instead of 4:3. Menus stay 4:3.
     #[serde(default)]
     pub widescreen: bool,
@@ -315,6 +321,17 @@ impl BdVideo {
         BdVideo::Hd720p24,
     ];
 
+    /// The format a Blu-ray starts with on a disc of TV standard `standard`, as Encore's project does (M6.1247):
+    /// 1920 x 1080 interlaced, 59.94 fields (29.97 frames) a second for NTSC and 50 (25) for PAL, coded as H.264
+    /// ([`DiscSettings::take_blu_ray_defaults`]). The model's own default stays SD ([`BdVideo::Sd`]).
+    #[must_use]
+    pub fn blu_ray_default(standard: VideoStandard) -> Self {
+        match standard {
+            VideoStandard::Ntsc => BdVideo::Hd1080i59,
+            VideoStandard::Pal => BdVideo::Hd1080i50,
+        }
+    }
+
     /// Whether the format is interlaced 1080 lines (59.94i / 50i, 1920 or 1440 wide): its frames, 29.97 or 25 a
     /// second, are coded as interlaced pictures (MPEG-2 automatically, or H.264).
     pub fn interlaced(self) -> bool {
@@ -447,6 +464,18 @@ impl DiscSettings {
     #[must_use]
     pub fn bd_encodes_titles(&self) -> bool {
         self.kind == DiscKind::BluRay && (self.bd_video.hd().is_some() || self.bd_sd_h264())
+    }
+
+    /// M6.1247: a DVD made a Blu-ray takes the Blu-ray format of Encore's project, [`BdVideo::blu_ray_default`] in
+    /// H.264, when it has none of its own yet: SD with the automatic codec, the settings of every DVD project. A format
+    /// or a codec it had before (a Blu-ray made a DVD and a Blu-ray again) stays. Whether a change was made.
+    pub fn take_blu_ray_defaults(&mut self) -> bool {
+        if !(self.bd_video.is_sd() && self.bd_codec.is_auto()) {
+            return false;
+        }
+        self.bd_video = BdVideo::blu_ray_default(self.standard);
+        self.bd_codec = BdCodec::H264;
+        true
     }
 }
 
@@ -943,15 +972,18 @@ pub struct SubtitleCue {
 pub struct CueImage {
     /// The picture file (JPG, GIF, PNG, TIF or BMP).
     pub path: String,
-    /// Where it stands: left, top, right and bottom in the frame's pixels. The picture's top left corner is put
-    /// at the left top; what runs past the right or the bottom is cut.
+    /// Where it stands: left, top, right and bottom in the frame's pixels (the right and the bottom just past
+    /// it). The picture is stretched to fill it, nearest pixel by nearest pixel, as Encore does (M6.1268); with
+    /// `u16::MAX` for the right or the bottom (an image script with no `Display_Area`) it keeps its own size from
+    /// the left top. What runs past the frame is cut.
     pub area: [u16; 4],
     /// Which of its colours are the background, the fill and the outline.
     pub colors: ImageCueColors,
 }
 
 /// Encore's Map Colors for picture subtitles: the picture's colour taken as the background (transparent), as the
-/// fill (Color 1) and as the outline (Color 2). Any other colour of the picture is transparent.
+/// fill (Color 1) and as the outline (Color 2). Any other colour of the picture is taken as the nearest of the
+/// three, as in Encore (M6.1268).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageCueColors {
@@ -1579,9 +1611,15 @@ pub struct Timeline {
     /// Action at timeline end.
     #[serde(default)]
     pub end_action: Link,
+    /// The audio and subtitle the end action selects before it jumps (Encore's Specify Link, M6.1256).
+    #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
+    pub end_action_streams: LinkStreams,
     /// Menu remote target.
     #[serde(default)]
     pub menu_remote: Link,
+    /// The audio and subtitle the menu remote selects before it jumps (Encore's Specify Link, M6.1262; DVD).
+    #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
+    pub menu_remote_streams: LinkStreams,
     /// Encore's timeline "Set Pop-up Menu" (M6.579): the Blu-ray pop-up menu the remote's Pop-up Menu key opens
     /// over this title (a menu set as a Blu-ray pop-up menu). Not set: the remote menu when that is a pop-up menu
     /// (the rule before), else no pop-up ([`Project::timeline_popup`]).
@@ -1593,6 +1631,9 @@ pub struct Timeline {
     /// Optional override link.
     #[serde(default)]
     pub override_link: Option<Link>,
+    /// The audio and subtitle the override selects before it jumps (M6.1256).
+    #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
+    pub override_streams: LinkStreams,
     /// Free description (kept in the project only).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
@@ -1807,6 +1848,13 @@ pub struct Project {
     /// name. A menu takes a copy of one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub menu_color_sets: BTreeMap<String, crate::ColorSet>,
+    /// The menus' Menu Default colour set: one for the project, as Encore's (M6.1275). The menus on it (a `color_set`
+    /// without [`Menu::own_color_set`]) all have it, and changing it for one changes it for all of them
+    /// ([`Project::follow_menu_default`]). It starts as the colours of the first menu put on it, and stays when no menu
+    /// uses it any more. A file has it only then (the menus on it have it otherwise, so that a project whose menus are
+    /// all on Menu Default, automatic or none still opens in alpha.29); [`Project::share_menu_default`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_default_color_set: Option<crate::ColorSet>,
     #[serde(default = "default_next_id")]
     pub next_id: u64,
     /// Whether the clips without an out point are as long as their files with the last pictures of an MP4 that holds
@@ -1917,6 +1965,7 @@ impl Default for Project {
             placements: BTreeMap::new(),
             subtitle_color_sets: BTreeMap::new(),
             menu_color_sets: BTreeMap::new(),
+            menu_default_color_set: None,
             flowchart: BTreeMap::new(),
             next_id: 1,
             counts_last_pictures: true,
@@ -2125,10 +2174,13 @@ impl Project {
                     poster: None,
                 }],
                 end_action: Link::NotSet,
+                end_action_streams: Default::default(),
                 // Encore CS6: a new timeline's Menu Remote is "Return to Last Menu".
                 menu_remote: Link::LastMenu,
+                menu_remote_streams: Default::default(),
                 popup_menu: Link::NotSet,
                 override_link: None,
+                override_streams: Default::default(),
                 prohibited_ops: Vec::new(),
                 description: String::new(),
                 widescreen: None,
@@ -2823,6 +2875,46 @@ mod render_quality_tests {
 
 #[cfg(test)]
 mod tests {
+    /// M6.1247: a DVD's settings (SD, the automatic codec) take Encore's Blu-ray format of their TV standard, 1080i in
+    /// H.264; a format or a codec of a Blu-ray before stays, and the model's own default is still SD.
+    #[test]
+    fn a_dvd_takes_encores_blu_ray_format() {
+        use super::{BdCodec, BdVideo, DiscSettings, VideoStandard};
+        assert_eq!(BdVideo::default(), BdVideo::Sd);
+        assert_eq!(BdCodec::default(), BdCodec::Auto);
+        for (standard, video) in [
+            (VideoStandard::Ntsc, BdVideo::Hd1080i59),
+            (VideoStandard::Pal, BdVideo::Hd1080i50),
+        ] {
+            let mut settings = DiscSettings {
+                standard,
+                ..Default::default()
+            };
+            assert!(settings.take_blu_ray_defaults());
+            assert_eq!(
+                (settings.bd_video, settings.bd_codec),
+                (video, BdCodec::H264)
+            );
+            assert_eq!(BdVideo::blu_ray_default(standard), video);
+            // Once it has them, they stay.
+            assert!(!settings.take_blu_ray_defaults());
+        }
+        for (video, codec) in [
+            (BdVideo::Hd720p50, BdCodec::Auto),
+            (BdVideo::Hd1080p23, BdCodec::Mpeg2),
+            (BdVideo::Sd, BdCodec::H264),
+            (BdVideo::Sd, BdCodec::Mpeg2),
+        ] {
+            let mut settings = DiscSettings {
+                bd_video: video,
+                bd_codec: codec,
+                ..Default::default()
+            };
+            assert!(!settings.take_blu_ray_defaults(), "{video:?} {codec:?}");
+            assert_eq!((settings.bd_video, settings.bd_codec), (video, codec));
+        }
+    }
+
     /// M6.701: "Same as Source Frame Rate" keeps the format's size and takes the source's exact rate: 23.976 is not
     /// 24, a 29.97 or 25 frames/s source at 1080 lines takes the interlaced format at that rate (1440-wide stays
     /// 1440-wide), and a rate no format has at that size (50 or 59.94 at 1080, 30, 0) or an SD disc has none.

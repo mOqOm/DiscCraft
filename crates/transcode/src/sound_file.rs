@@ -105,7 +105,7 @@ impl Held {
         match self {
             Self::File(path, ext) => open_decoder(path, ext.as_deref()),
             Self::Part(part, ext) => {
-                let source = crate::own_source::Shared(part.clone());
+                let source = crate::own_source::Shared::new(part);
                 Decoder::open(source, Some(ext), &DecodeOptions::default()).map_err(decode_error)
             }
         }

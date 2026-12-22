@@ -96,6 +96,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Select a timeline first** | Select a timeline in the Project panel (or open one in the Timeline Viewer) first |
 | **No timeline selected** | The Timeline Viewer has no timeline open |
 | **A timeline's only clip cannot be removed** | A timeline needs a video; delete the timeline itself instead |
+| **The copied subtitle clip does not fit at the playhead** | **Paste** of a subtitle clip: the playhead is inside a clip, or the copy would run into the next one; move the playhead to a gap long enough ([11.2](11-subtitles.md#112-editing)) |
 | **Open a menu first** | Open a menu in the Menu Viewer first (double-click it in the Project panel) |
 | **A menu from the Library is made with New Menu or Replace Menu** | A menu preset cannot be placed into a menu: use **New Menu** or **Replace** |
 | **The menu has no image or shape layers** | **Add the Menu's Layers as a Layer Set** needs pictures or shapes in the menu |
@@ -146,6 +147,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Could not open ‹path›: ‹reason›** | The project was not opened, and the one that was open stays. The **Project Not Opened** dialog says the same, with one of these reasons or the system's own: |
 | **The file is not there. It was moved, renamed or deleted, or its drive is not connected.** | Connect the drive, or open the project where it is now |
 | **The project was saved by a newer DiscCraft. Update DiscCraft to open it.** | This version does not know the file's format |
+| **The project was saved by DiscCraft ‹version›, which is newer than this one. Update DiscCraft to open it.** | The same, when the file says which version saved it: that version or a later one opens it ([2.3](02-getting-started.md#23-saving)) |
 | **The file is not a DiscCraft project, or it is damaged (‹error›).** | The file holds something else, or only a part of a project. Open a copy of it, if you have one |
 | **Could not save ‹path›: ‹reason›** | Nothing is lost yet: the changes are still in the window. Save under another name or in another folder with **File ▸ Save As…** |
 | **Other files found that had moved with it: ‹n›** | You showed one file with **Replace Asset…**, and other assets were found in the new place too |

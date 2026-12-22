@@ -102,7 +102,7 @@ impl<'a> Joined<'a> {
                 let of = found.len().max(1) as f32;
                 let made = pictures_again(
                     (encode, pictures.clone()),
-                    &options,
+                    (&options, (None, None)),
                     title,
                     &mut |fraction| progress(&encode.label, (number as f32 + fraction) / of),
                 )?;

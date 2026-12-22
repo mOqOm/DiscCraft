@@ -42,6 +42,8 @@ pub fn short_of_room(
 pub struct Sizes<'a> {
     /// The disc.
     pub disc: u64,
+    /// The menus, of the disc (M6.1214: a DVD's are in its folder until they are in its image).
+    pub menus: u64,
     /// Each timeline's titles, about.
     pub timeline: &'a dyn Fn(TimelineId) -> u64,
     /// Whether a video is converted by the build (its conversion is not in the cache yet).
@@ -71,7 +73,7 @@ pub fn writes_of(
     vec![
         (
             options.path.clone(),
-            room_needed(project.settings.kind, options, sizes.disc),
+            room_needed(project.settings.kind, options, (sizes.disc, sizes.menus)),
         ),
         (cache.to_path_buf(), transcodes),
     ]
@@ -90,6 +92,7 @@ pub fn build_writes(project: &Project, options: &BuildOptions) -> Vec<(PathBuf, 
     let status = transcode_status(project, Some(&cache));
     let sizes = Sizes {
         disc: estimate.estimated_bytes,
+        menus: estimate.menu_bytes,
         timeline: &|id| {
             let mut found = estimate.timelines.iter().filter(|(of, _)| *of == id);
             found.next().map_or(0, |(_, bytes)| *bytes)
@@ -99,21 +102,31 @@ pub fn build_writes(project: &Project, options: &BuildOptions) -> Vec<(PathBuf, 
     writes_of(project, options, &cache, &sizes)
 }
 
-/// The largest file of a disc folder that is in its image too for a moment (M6.1052): a DVD's VOB file, and a Blu-ray's clip
-/// that is not written straight into the image.
-const fn largest_twice(kind: DiscKind) -> u64 {
+/// The most bytes of the disc folder and of the image of a disc of `kind` that are on the drive at once while the image is
+/// written, for a disc of `disc` bytes whose menus take `menus` of them; and of the folder before. A Blu-ray's clips that
+/// are not written straight into its image (M6.1052) are in both for a moment, one at a time. M6.1214: a DVD's titles'
+/// VOBs are only in its image, and so its folder has its menus (VIDEO_TS.VOB) and the IFOs, which are taken out of it as
+/// they are in the image: the menus are on the drive twice while the image has little else.
+fn image_room(kind: DiscKind, (disc, menus): (u64, u64)) -> (u64, u64) {
     match kind {
-        DiscKind::Dvd => 1 << 30,
-        DiscKind::BluRay => crate::LEAST_APART,
+        DiscKind::Dvd => (disc.max(menus.saturating_mul(2)), menus),
+        DiscKind::BluRay => (disc.saturating_add(clip_in_both().min(disc)), disc),
     }
 }
 
+/// The largest clip of a Blu-ray's folder that is in its image too for a moment: one that is not written straight into it
+/// (M6.1052).
+const fn clip_in_both() -> u64 {
+    crate::LEAST_APART
+}
+
 /// How many bytes the output of a build of a disc of `kind` with `options` needs where it is written, for one of `disc`
-/// bytes (its transcodes not counted). M6.1083: the image that is there stays until the new one is whole (a DDP image goes
-/// once the folder of the new one is made), so it makes no room; only what a build that ended with the program left beside
-/// it does. A disc folder takes the place of the one before, not of the transcodes that are kept in it.
-fn room_needed(kind: DiscKind, options: &BuildOptions, disc: u64) -> u64 {
-    let image = disc.saturating_add(largest_twice(kind).min(disc));
+/// bytes whose menus take `menus` of them (its transcodes not counted). M6.1083: the image that is there stays until the
+/// new one is whole (a DDP image goes once the folder of the new one is made), so it makes no room; only what a build that
+/// ended with the program left beside it does. A disc folder takes the place of the one before, not of the transcodes that
+/// are kept in it.
+fn room_needed(kind: DiscKind, options: &BuildOptions, (disc, menus): (u64, u64)) -> u64 {
+    let (image, folder) = image_room(kind, (disc, menus));
     let of_disc = |folder: &Path| {
         let names = DVD_ROOT_NAMES.iter().chain(&BD_ROOT_NAMES);
         names.fold(0_u64, |sum, name| {
@@ -128,7 +141,7 @@ fn room_needed(kind: DiscKind, options: &BuildOptions, disc: u64) -> u64 {
             image.saturating_sub(left)
         }
         OutputKind::Ddp => {
-            let there = image.saturating_sub(bytes_at(path)).max(disc);
+            let there = image.saturating_sub(bytes_at(path)).max(folder);
             there.saturating_sub(of_disc(&work_folder(path)))
         }
     }
@@ -224,8 +237,9 @@ mod tests {
     }
 
     /// M6.1083: the image that is there stays until the new one is whole, so a build in its place needs a disc's room (it was
-    /// taken for room that the build gets back), and a DVD's needs one of its VOB files more. A disc folder takes the place
-    /// of the one before, not of the transcodes kept in it.
+    /// taken for room that the build gets back). M6.1214: a DVD's needs no more (it needed one of its VOB files more, which
+    /// were in its folder and its image), unless its menus are more than half of it: they are in both at once. A disc folder
+    /// takes the place of the one before, not of the transcodes kept in it.
     #[test]
     fn an_image_that_is_there_makes_no_room() -> Result<(), Box<dyn std::error::Error>> {
         const VOB: u64 = 1 << 30;
@@ -234,7 +248,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
             std::fs::write(path, vec![0; bytes])
         };
-        let needs = |output: OutputKind, name: &str, disc: u64| {
+        let needs_for = |kind: DiscKind, output: OutputKind, name: &str, disc: (u64, u64)| {
             let options = BuildOptions {
                 output,
                 path: dir.join(name),
@@ -242,39 +256,52 @@ mod tests {
                 audio_language: None,
                 project_cache: None,
             };
-            room_needed(DiscKind::Dvd, &options, disc)
+            room_needed(kind, &options, disc)
         };
-        assert_eq!(needs(OutputKind::Folder, "new", 4 * VOB), 4 * VOB);
-        assert_eq!(needs(OutputKind::Iso, "new.iso", 4 * VOB), 5 * VOB);
-        assert_eq!(needs(OutputKind::Ddp, "new", 4 * VOB), 5 * VOB);
-        assert_eq!(needs(OutputKind::Iso, "new.iso", 1_000), 2_000);
+        let needs = |output: OutputKind, name: &str, disc: (u64, u64)| {
+            needs_for(DiscKind::Dvd, output, name, disc)
+        };
+        let menus = 1_000_000;
+        assert_eq!(needs(OutputKind::Folder, "new", (4 * VOB, menus)), 4 * VOB);
+        assert_eq!(needs(OutputKind::Iso, "new.iso", (4 * VOB, menus)), 4 * VOB);
+        assert_eq!(needs(OutputKind::Ddp, "new", (4 * VOB, menus)), 4 * VOB);
+        assert_eq!(needs(OutputKind::Iso, "new.iso", (1_000, 700)), 1_400);
+        // A Blu-ray's clips that are not written straight into its image are in its folder too, one at a time.
+        let blu_ray = needs_for(DiscKind::BluRay, OutputKind::Iso, "new.iso", (4 * VOB, 0));
+        assert_eq!(blu_ray, 4 * VOB + crate::LEAST_APART);
 
         let image = dir.join("disc.iso");
         write(image.clone(), 900)?;
-        assert_eq!(needs(OutputKind::Iso, "disc.iso", 4 * VOB), 5 * VOB);
+        assert_eq!(
+            needs(OutputKind::Iso, "disc.iso", (4 * VOB, menus)),
+            4 * VOB
+        );
         // What a build left that ended with the program.
         write(
             crate::image_folder(&image).join("VIDEO_TS/VTS_01_1.VOB"),
             300,
         )?;
         write(crate::image_part(&image), 200)?;
-        assert_eq!(needs(OutputKind::Iso, "disc.iso", 4 * VOB), 5 * VOB - 500);
+        assert_eq!(
+            needs(OutputKind::Iso, "disc.iso", (4 * VOB, menus)),
+            4 * VOB - 500
+        );
 
         let folder = dir.join("disc");
         write(folder.join("VIDEO_TS/VTS_01_1.VOB"), 400)?;
         write(folder.join("BDMV/STREAM/00001.m2ts"), 100)?;
         write(folder.join("disc.cache/0123.m2v"), 5_000)?;
-        assert_eq!(needs(OutputKind::Folder, "disc", 1_000), 500);
+        assert_eq!(needs(OutputKind::Folder, "disc", (1_000, 100)), 500);
         write(folder.join("AUDIO_TS/large.AOB"), 800)?;
-        assert_eq!(needs(OutputKind::Folder, "disc", 1_000), 0);
+        assert_eq!(needs(OutputKind::Folder, "disc", (1_000, 100)), 0);
 
-        // The old master goes before the new one is written, and after its folder is.
+        // The old master goes before the new one is written, and after its folder (the menus) is.
         let ddp = dir.join("master");
         write(crate::work_folder(&ddp).join("VIDEO_TS/VTS_01_1.VOB"), 300)?;
         write(ddp.join("DDPID"), 100)?;
-        assert_eq!(needs(OutputKind::Ddp, "master", 1_000), 1_600);
+        assert_eq!(needs(OutputKind::Ddp, "master", (1_000, 400)), 600);
         write(ddp.join("IMAGE.DAT"), 4_000)?;
-        assert_eq!(needs(OutputKind::Ddp, "master", 1_000), 700);
+        assert_eq!(needs(OutputKind::Ddp, "master", (1_000, 400)), 100);
         Ok(())
     }
 }

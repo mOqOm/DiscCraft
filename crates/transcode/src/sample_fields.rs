@@ -5,6 +5,11 @@
 //! The samples are put together as frames ([`crate::field_pairs`]), and decoded by craft-video's decoder
 //! ([`crate::es_source`]) from the IDR pictures and the I pictures with their parameter set between them, of which such
 //! a recording often has but one and all the others. The sound stays the media reader's.
+//!
+//! M6.1239: so is H.264 whose GOPs after the first open with a key picture that has leading pictures (an open GOP,
+//! [`crate::open_gops::Leading`]), each leading picture from the key picture before it. The media reader starts at such
+//! a key picture as at an IDR picture, decodes its leading pictures from there without the pictures they refer to, and
+//! keeps them: once a picture after it had been asked for first, they were shown so.
 
 use std::fs;
 use std::path::Path;
@@ -13,7 +18,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use craft_media::isobmff::{self, CodecConfig, Mp4File};
 use craft_media::matroska::{self, Demuxer, MkvFile, OpenOptions};
-use craft_media::{ByteSource, CodecId, ReadSeekSource};
+use craft_media::{ByteSource, CodecId};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
 use filmcraft_time::{TICKS_PER_SECOND, Tick};
@@ -23,9 +28,15 @@ use crate::es_source::{Coded, EsSource, Units, frame_90k};
 use crate::field_pairs::{near_rate, second_fields};
 use crate::file_start::{self, matroska_ns, mp4_ns};
 use crate::h264_sps::{self, Sps};
+use crate::open_gops::Leading;
 
 /// How many samples from the start on are looked at for the two fields of a frame.
 const LOOKED_AT: usize = 60;
+/// How many blocks of a Matroska file's video from the start on are looked through for an open GOP (M6.1239): ten
+/// seconds and more at every rate, after the first key picture.
+const LOOKED_THROUGH: usize = 900;
+/// How many key pictures after the first are looked at for leading pictures in a Matroska file.
+const KEYS_LOOKED_AT: usize = 3;
 /// How much of a sample is read to see how its picture is coded: the NAL units before its first slice (parameter sets,
 /// a broadcast's captions) and that one's header.
 const HEAD: usize = 8 << 10;
@@ -39,6 +50,15 @@ fn options(index: bool) -> OpenOptions {
     }
 }
 
+/// What a file's H.264 samples are looked at for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// The two fields of a frame in two samples (M6.778).
+    Fields,
+    /// A key picture after the first with leading pictures (M6.1239).
+    OpenGops,
+}
+
 /// The configuration of an H.264 track whose frames may be coded as fields: its sequence parameter set, and how its
 /// samples are made Annex B.
 struct Config {
@@ -48,9 +68,11 @@ struct Config {
 }
 
 impl Config {
-    fn of(avc: &isobmff::AvcConfig) -> Option<Self> {
+    /// That of a track whose samples are looked at for `look`: one of frames only has no fields to look for.
+    fn of(avc: &isobmff::AvcConfig, look: Look) -> Option<Self> {
         let sps = avc.sps.first()?;
-        let sps = h264_sps::parse(sps.get(1..)?).filter(|sps| !sps.frame_mbs_only)?;
+        let sps = h264_sps::parse(sps.get(1..)?)
+            .filter(|sps| look == Look::OpenGops || !sps.frame_mbs_only)?;
         let (length_size, sets) = avc_sets(avc)?;
         Some(Self {
             sps,
@@ -68,7 +90,7 @@ enum File {
 
 /// The samples of a file's H.264 track.
 struct Samples {
-    source: ReadSeekSource<fs::File>,
+    source: fs::File,
     file: File,
     track: usize,
     config: Config,
@@ -77,9 +99,10 @@ struct Samples {
 }
 
 impl Samples {
-    /// Those of the MP4 / QuickTime file `path`, when its track plays from its first picture on.
-    fn of_mp4(path: &Path) -> Option<Self> {
-        let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    /// Those of the MP4 / QuickTime file `path`, when its track plays from its first picture on (M6.1239: and, looked at
+    /// for open GOPs, when it has one after the first).
+    fn of_mp4(path: &Path, look: Look) -> Option<Self> {
+        let source = fs::File::open(path).ok()?;
         let file = isobmff::open(&source).ok()?;
         let track = file.track_of_kind(isobmff::TrackKind::Video)?;
         let info = file.tracks.get(track)?;
@@ -89,7 +112,7 @@ impl Samples {
         let CodecConfig::Avc(avc) = &entry.codec else {
             return None;
         };
-        let config = Config::of(avc)?;
+        let config = Config::of(avc, look)?;
         let cuts = info.edits.iter().filter(|edit| edit.media_time >= 0);
         if cuts.count() > 1 {
             return None;
@@ -103,18 +126,29 @@ impl Samples {
                 in_90k(mp4_ns(time, info.timescale)?.checked_sub(start)?)
             })
             .collect::<Option<Vec<i64>>>()?;
-        Some(Self {
+        let samples = Self {
             source,
             file: File::Mp4(Box::new(file)),
             track,
             config,
             times,
-        })
+        };
+        if look == Look::OpenGops {
+            let mut leading = Leading::default();
+            let open = (0..samples.times.len()).any(|sample| {
+                leading.is_one(samples.times.get(sample).copied(), samples.is_key(sample))
+            });
+            if !open {
+                return None;
+            }
+        }
+        Some(samples)
     }
 
-    /// Those of the Matroska file `path`, when it has two samples of one frame near its start.
-    fn of_matroska(path: &Path) -> Option<Self> {
-        let open = || ReadSeekSource::new(fs::File::open(path).ok()?).ok();
+    /// Those of the Matroska file `path`, when it has two samples of one frame near its start (M6.1239: looked at for
+    /// open GOPs, a leading picture of a key picture after the first).
+    fn of_matroska(path: &Path, look: Look) -> Option<Self> {
+        let open = || fs::File::open(path).ok();
         let mut demuxer = Demuxer::with_options(open()?, options(false)).ok()?;
         let track = demuxer.file().track_of_kind(matroska::TrackKind::Video)?;
         let info = demuxer.tracks().get(track)?;
@@ -125,24 +159,41 @@ impl Samples {
         if !info.encodings.is_empty() {
             return None;
         }
-        let config = Config::of(&isobmff::AvcConfig::parse(avcc).ok()?)?;
+        let config = Config::of(&isobmff::AvcConfig::parse(avcc).ok()?, look)?;
         // The file's places are looked for (it is read through) only when it is such a file.
         let mut before: Option<h264_sps::PictureCoding> = None;
+        let mut leading = Leading::default();
         let mut seen = 0;
         loop {
             let packet = demuxer.next_packet().ok()??;
             if packet.track != track {
                 continue;
             }
-            let data = annex_b(&packet.data, config.length_size, None)?;
-            let now = h264_sps::picture_coding(&data, &config.sps);
-            if matches!((before, now), (Some(first), Some(now)) if now.is_second_field_after(first))
-            {
-                break;
+            match look {
+                Look::Fields => {
+                    let data = annex_b(&packet.data, config.length_size, None)?;
+                    let now = h264_sps::picture_coding(&data, &config.sps);
+                    if matches!((before, now), (Some(first), Some(now)) if now.is_second_field_after(first))
+                    {
+                        break;
+                    }
+                    before = now;
+                }
+                Look::OpenGops => {
+                    if leading.is_one(Some(packet.pts_ns), packet.keyframe) {
+                        break;
+                    }
+                    if leading.keys() > KEYS_LOOKED_AT {
+                        return None;
+                    }
+                }
             }
-            before = now;
             seen += 1;
-            if seen >= LOOKED_AT {
+            let most = match look {
+                Look::Fields => LOOKED_AT,
+                Look::OpenGops => LOOKED_THROUGH,
+            };
+            if seen >= most {
                 return None;
             }
         }
@@ -164,18 +215,18 @@ impl Samples {
         })
     }
 
-    fn of(path: &Path) -> Option<Self> {
+    fn of(path: &Path, look: Look) -> Option<Self> {
         let mut head = [0u8; 8];
         std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
         if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-            return Self::of_matroska(path);
+            return Self::of_matroska(path, look);
         }
         // The boxes such a file starts with.
         matches!(
             head.get(4..),
             Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
         )
-        .then(|| Self::of_mp4(path))?
+        .then(|| Self::of_mp4(path, look))?
     }
 
     /// Sample `sample`, its NAL units behind start codes.
@@ -254,17 +305,19 @@ struct Frames {
 }
 
 impl Frames {
-    /// The frames of `path`'s samples when some are two samples; `None` for any other file, and for one whose times do
-    /// not say the order of its frames (several with the same one: ffmpeg, copying such a Matroska file once more).
-    fn of(path: &Path) -> Option<Self> {
-        let samples = Samples::of(path)?;
+    /// The frames of `path`'s samples when some are two samples (M6.1239: or, looked at for open GOPs, when it has one
+    /// after the first); `None` for any other file, and for one whose times do not say the order of its frames (several
+    /// with the same one: ffmpeg, copying such a Matroska file once more).
+    fn of(path: &Path, look: Look) -> Option<Self> {
+        let samples = Samples::of(path, look)?;
         let times: Vec<Option<i64>> = samples.times.iter().copied().map(Some).collect();
         let seconds = second_fields(&times, &|sample| samples.head(sample));
-        if !seconds.contains(&true) {
+        if look == Look::Fields && !seconds.contains(&true) {
             return None;
         }
         let mut frames: Vec<(usize, usize)> = Vec::with_capacity(times.len());
-        for (sample, second) in seconds.into_iter().enumerate() {
+        for sample in 0..times.len() {
+            let second = seconds.get(sample).copied().unwrap_or(false);
             match frames.last_mut().filter(|_| second) {
                 Some(frame) => frame.1 += 1,
                 None => frames.push((sample, 1)),
@@ -272,7 +325,14 @@ impl Frames {
         }
         let starts = frames
             .iter()
-            .map(|(sample, _)| AtomicU8::new(if samples.is_key(*sample) { 2 } else { 0 }))
+            .map(|(sample, _)| {
+                AtomicU8::new(match (samples.is_key(*sample), look) {
+                    (true, _) => 2,
+                    // A file with open GOPs says which its key pictures are.
+                    (false, Look::OpenGops) => 1,
+                    (false, Look::Fields) => 0,
+                })
+            })
             .collect();
         let frames = Self {
             samples,
@@ -328,7 +388,8 @@ impl Units for Frames {
 }
 
 /// `media`, which the media reader opened from the MP4, QuickTime or Matroska file `path`, read in frames when its
-/// H.264 has a field in each sample; as it is otherwise.
+/// H.264 has a field in each sample (M6.1239: and each leading picture from the key picture before it when its GOPs
+/// after the first are open); as it is otherwise.
 pub(crate) fn read_as_frames(
     name: &str,
     path: &Path,
@@ -339,18 +400,26 @@ pub(crate) fn read_as_frames(
         .video
         .as_ref()
         .is_some_and(|video| video.codec.contains("264") || video.codec.contains("AVC"));
-    if !is_h264 || !are_in(path) {
+    if !is_h264 {
         return media;
     }
-    in_frames(name, path, &media).unwrap_or(media)
+    let look = if are_in(path) {
+        Look::Fields
+    } else if has_open_gops(path) {
+        Look::OpenGops
+    } else {
+        return media;
+    };
+    in_frames(name, path, &media, look).unwrap_or(media)
 }
 
 fn in_frames(
     name: &str,
     path: &Path,
     media: &Arc<dyn MediaSource>,
+    look: Look,
 ) -> Option<Arc<dyn MediaSource>> {
-    let frames = Frames::of(path)?;
+    let frames = Frames::of(path, look)?;
     let shown = frames.shown();
     let (first, last) = (shown.first()?.0, shown.last()?.0);
     let apart = last.checked_sub(first)? as f64 / shown.len().checked_sub(1)?.max(1) as f64;
@@ -442,7 +511,19 @@ pub fn are_in(path: &Path) -> bool {
     if let Some(known) = crate::media_cache::fact(FACT, path) {
         return known == "1";
     }
-    let answer = Frames::of(path).is_some();
+    let answer = Frames::of(path, Look::Fields).is_some();
+    crate::media_cache::remember(FACT, path, if answer { "1" } else { "0" });
+    answer
+}
+
+/// Whether `path` is an MP4, QuickTime or Matroska file whose H.264 has a GOP after the first that opens with a key
+/// picture with leading pictures (M6.1239). The answer is remembered.
+fn has_open_gops(path: &Path) -> bool {
+    const FACT: &str = "open gops";
+    if let Some(known) = crate::media_cache::fact(FACT, path) {
+        return known == "1";
+    }
+    let answer = Samples::of(path, Look::OpenGops).is_some();
     crate::media_cache::remember(FACT, path, if answer { "1" } else { "0" });
     answer
 }

@@ -268,8 +268,8 @@ fn scaled(
 /// The luma's part of `picture`'s chroma for `map` ([`ColourMap::luma_part`]) scaled into `place` of an `ow` x `oh`
 /// luma plane as the luma is ([`scaled`]: M6.795, filtered too under "Use Maximum Render Quality", each chroma sample
 /// from where it lies; bilinear otherwise; with `fields` from the chroma lines of each line's own field), none (128)
-/// around it.
-fn scaled_part(
+/// around it. M6.1215: an SD Blu-ray's H.264 takes it too ([`crate::hd`]).
+pub(crate) fn scaled_part(
     map: &ColourMap,
     picture: &PlanePicture<'_>,
     (ow, oh): (usize, usize),

@@ -89,6 +89,10 @@ impl Project {
             .menu_mut(menu)
             .ok_or_else(|| invalid("menu does not exist"))?;
         target.background = design.background;
+        // The eyes were set on the old design's PSD (M6.1261), and it lay where it was fitted (M6.1285: the caller
+        // fits a new PSD).
+        target.psd_layer_eyes.clear();
+        target.psd_fit = None;
         if let Some((text, highlight)) = design.colors {
             target.text_color = text;
             target.highlight_color = highlight;

@@ -36,7 +36,7 @@ inside it too.
 
 | Option | What it allows |
 |---|---|
-| `--automation-read-root <FOLDER>` | Reading: opening projects, importing media, menus' PSDs, subtitles, color sets, Blu-ray discs, the ROM content and the disc label, and the Project Preview of a built disc |
+| `--automation-read-root <FOLDER>` | Reading: opening projects, importing media, menus' PSDs, subtitles (and the picture of a pasted picture subtitle), color sets, Blu-ray discs, the ROM content and the disc label, and the Project Preview of a built disc |
 | `--automation-write-root <FOLDER>` | Writing: saving the project, building (the disc, the image and the transcode cache), and exporting frames, subtitles and color sets |
 
 - Without either option the server stops with an error before it serves anything, and a folder that does not exist

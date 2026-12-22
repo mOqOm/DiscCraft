@@ -9,6 +9,7 @@ pub fn human_summary(project: &Project) -> Result<String, String> {
     write_header(project, &mut out)?;
     write_assets(project, &mut out)?;
     write_timelines(project, &mut out)?;
+    write_playlists(project, &mut out)?;
     write_check(project, &mut out)?;
 
     if out.ends_with('\n') {
@@ -84,6 +85,34 @@ fn write_timelines(project: &Project, out: &mut String) -> Result<(), String> {
                 chapter.name
             )
             .map_err(|error| error.to_string())?;
+        }
+    }
+
+    Ok(())
+}
+
+/// The playlists, each with its items as links name them (M6.1274: an item plays a timeline from a chapter or a chapter
+/// playlist from an entry too).
+fn write_playlists(project: &Project, out: &mut String) -> Result<(), String> {
+    if project.playlists.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "Playlists ({})", project.playlists.len()).map_err(|error| error.to_string())?;
+
+    for playlist in project.playlists.values() {
+        writeln!(
+            out,
+            "  [{}] {}  items: {}  end action: {}",
+            playlist.id,
+            playlist.name,
+            playlist.items.len(),
+            link_label(&playlist.end_action)
+        )
+        .map_err(|error| error.to_string())?;
+
+        for (index, item) in playlist.items.iter().enumerate() {
+            writeln!(out, "    {}  {}", index + 1, link_label(&item.link()))
+                .map_err(|error| error.to_string())?;
         }
     }
 
@@ -180,7 +209,14 @@ fn link_label(link: &Link) -> String {
             None => format!("menu [{}]", id.0),
         },
         Link::Playlist { id } => format!("playlist [{}]", id),
-        Link::ChapterPlaylist { id } => format!("chapter playlist [{}]", id),
+        Link::ChapterPlaylist { id, entry } => match entry {
+            Some(entry) => format!(
+                "chapter playlist [{}] entry {}",
+                id,
+                entry.saturating_add(1)
+            ),
+            None => format!("chapter playlist [{}]", id),
+        },
         Link::Slideshow { id } => format!("slideshow [{}]", id),
     }
 }
@@ -199,5 +235,44 @@ fn severity_label(severity: Severity) -> &'static str {
     match severity {
         Severity::Error => "error",
         Severity::Warning => "warning",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use disccraft_project::{PlaylistItem, Project, Tick};
+    use std::error::Error;
+    use std::path::Path;
+
+    /// M6.1274: the summary lists the playlists' items, a timeline's chapter and a chapter playlist's entry by number.
+    #[test]
+    fn the_summary_lists_playlist_items_from_chapters_and_entries() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(Path::new("a.m2v"))?;
+        let timeline = project.add_timeline(asset, None)?;
+        let _ = project.add_chapter(timeline, Tick(254_016_000_000 * 10), None)?;
+        let list = project.add_chapter_playlist(timeline, None)?;
+        for chapter in [1, 0] {
+            let _ = project.add_chapter_playlist_entry(list, chapter, None)?;
+        }
+        let playlist = project.add_playlist(Some("All".to_owned()))?;
+        for item in [
+            PlaylistItem::TimelineChapter {
+                id: timeline,
+                chapter: 1,
+            },
+            PlaylistItem::ChapterPlaylistEntry { id: list, entry: 1 },
+            PlaylistItem::Timeline(timeline),
+        ] {
+            let _ = project.add_playlist_entry(playlist, item, None)?;
+        }
+        let summary = super::human_summary(&project)?;
+        let t = timeline.0;
+        let expected = format!(
+            "Playlists (1)\n  [{playlist}] All  items: 3  end action: not set\n    1  timeline [{t}] chapter 2\n    \
+             2  chapter playlist [{list}] entry 2\n    3  timeline [{t}] chapter 1\n"
+        );
+        assert!(summary.contains(&expected), "{summary}");
+        Ok(())
     }
 }
