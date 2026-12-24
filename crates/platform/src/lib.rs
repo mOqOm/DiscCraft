@@ -15,6 +15,8 @@ pub mod awake;
 #[cfg(target_os = "linux")]
 mod awake_desktop;
 pub mod burn;
+pub mod cpu_time;
+pub mod crash;
 mod cuda;
 pub mod default_app;
 pub mod disk_room;
@@ -34,10 +36,14 @@ pub mod taskbar;
 pub mod window_libraries;
 
 pub use awake::{Awake, awake_during, stay_awake};
-pub use burn::{BurnError, BurnRequest, BurnStep, LayerBoundary, Media, MediaKind, Recorder};
+pub use burn::{
+    BurnError, BurnRequest, BurnStep, LayerBoundary, Media, MediaKind, Recorder, WRITING_STOPPED,
+};
 #[cfg(not(windows))]
 pub use default_app::open_address;
-pub use default_app::{open_with_default_app, opens_kind, show_in_file_manager};
+pub use default_app::{
+    NotOpened, not_opened, open_with_default_app, opens_kind, show_in_file_manager,
+};
 pub use displays::{Display, displays, keep_on_top};
 pub use file_panel::no_file_panel;
 pub use foreground::allow_foreground;
@@ -52,4 +58,4 @@ pub use memory::{bound_transcodes_by_memory, installed_memory_bytes};
 pub use nvdec::{
     GpuColours, GpuMoments, GpuPlace, GpuScale, GpuSourceCodec, GpuTaps, GpuTranscoder,
 };
-pub use priority::{decode_what_is_shown_first, give_way, raise_this_thread};
+pub use priority::{at_full_speed, decode_what_is_shown_first, give_way, raise_this_thread};

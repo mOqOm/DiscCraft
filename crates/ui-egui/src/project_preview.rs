@@ -295,7 +295,7 @@ impl DiscCraftApp {
     /// ファイル ▸ プレビュー: ビルドせずに、プロジェクトのディスクをファーストプレイから（`start` があれば
     /// そのメニュー / タイトルから）別の窓でプレビューする。
     pub(crate) fn open_project_preview(&mut self, start: Value) {
-        self.playback = None;
+        self.stop_playback();
         self.preview_playback = None;
         self.preview_paused = false;
         self.preview_resume = None;
@@ -722,7 +722,8 @@ impl DiscCraftApp {
         }
         let play = self.preview_motion.as_mut()?;
         let player = play.player.as_ref()?;
-        if let Some(frame) = player.take_frame() {
+        let (frame, status) = player.poll();
+        if let Some(frame) = frame {
             let (width, height) = (frame.width as usize, frame.height as usize);
             if frame.rgb.len() == width * height * 3 {
                 let image = egui::ColorImage::from_rgb([width, height], &frame.rgb);
@@ -738,7 +739,7 @@ impl DiscCraftApp {
                 }
             }
         }
-        match player.status() {
+        match status {
             disccraft_engine::PlayerStatus::Playing => {}
             // One play done: again from the loop point.
             disccraft_engine::PlayerStatus::Ended => {
@@ -746,7 +747,10 @@ impl DiscCraftApp {
                 let _ = play.start(play.loop_from);
             }
             disccraft_engine::PlayerStatus::Failed(error) => {
-                self.status = error;
+                self.status = tlf!(
+                    "Cannot play: {message}",
+                    message = crate::undecoded::error_words(&error)
+                );
                 play.player = None;
                 play.out = None;
             }
@@ -1161,11 +1165,19 @@ impl DiscCraftApp {
         }
         if let Some((title, chapter)) = state.title {
             let name = title_name(self.previewed(), project, title);
+            // M6.1406: in the frames of its timeline's title (a chapter playlist's master's), as the Timeline Viewer
+            // counts them.
+            let disc = self.previewed();
+            let (num, den) = title_timeline(disc, title).map_or_else(
+                || crate::timeline_view::frame_rate(disc.settings.standard),
+                |id| crate::timeline_view::timecode_rate(disc, id),
+            );
             let time = match self.preview_position() {
-                Some(seconds) if self.preview_paused => {
-                    tlf!("Paused {time}", time = self.duration_text(seconds))
-                }
-                Some(seconds) => self.duration_text(seconds),
+                Some(seconds) if self.preview_paused => tlf!(
+                    "Paused {time}",
+                    time = crate::timeline_view::timecode(seconds, num, den)
+                ),
+                Some(seconds) => crate::timeline_view::timecode(seconds, num, den),
                 None => String::new(),
             };
             return [
@@ -1461,12 +1473,19 @@ impl DiscCraftApp {
         }
         let (title, _) = self.preview.title?;
         match title_kind(self.previewed(), title)? {
-            // (A button's transition is a title of the disc, no item of the project.)
-            TitleKind::Timeline(id) => self
-                .session
-                .project
-                .timeline(id)
-                .map(|_| (Selection::Timeline(id), self.preview_position())),
+            // (A button's transition is a title of the disc, no item of the project. M6.1375: a slideshow or a chapter
+            // playlist with nothing to play is a timeline there, with its number.)
+            TitleKind::Timeline(id) => {
+                let project = &self.session.project;
+                if project.timeline(id).is_some() {
+                    Some((Selection::Timeline(id), self.preview_position()))
+                } else if project.slideshow(id.0).is_some() {
+                    Some((Selection::Slideshow(id.0), None))
+                } else {
+                    let list = project.chapter_playlists.get(&id.0);
+                    list.map(|_| (Selection::ChapterPlaylist(id.0), None))
+                }
+            }
             TitleKind::Slideshow(id) => Some((Selection::Slideshow(id), None)),
             TitleKind::ChapterPlaylist(id) => Some((Selection::ChapterPlaylist(id), None)),
         }
@@ -1643,6 +1662,19 @@ fn transport_button(ui: &mut Ui, icon: Icon, enabled: bool, tip: &str) -> bool {
 }
 
 /// 題番号のタイトルの名前。番号は `disc`（ディスクにあるとおりのプロジェクト）のもの、名前は `project` の今のもの。
+/// M6.1406: the timeline whose title's frames the times of title `title` of `disc` count: its own, or a chapter
+/// playlist's master (none for a slideshow's).
+fn title_timeline(
+    disc: &disccraft_project::Project,
+    title: u8,
+) -> Option<disccraft_project::TimelineId> {
+    match title_kind(disc, title)? {
+        TitleKind::Timeline(id) => Some(id),
+        TitleKind::ChapterPlaylist(id) => disc.chapter_playlists.get(&id).map(|list| list.timeline),
+        TitleKind::Slideshow(_) => None,
+    }
+}
+
 fn title_name(
     disc: &disccraft_project::Project,
     project: &disccraft_project::Project,
@@ -1768,10 +1800,10 @@ fn menu_sound(
     menu: &disccraft_project::Menu,
 ) -> Option<(std::path::PathBuf, Option<f64>)> {
     let asset = project.assets.get(&menu.audio?)?;
-    Some((
-        std::path::PathBuf::from(asset.path.as_str()),
-        menu.motion_seconds().map(f64::from),
-    ))
+    // (M6.1401: as much of it as the disc has.)
+    let until = disccraft_build::menu_play_seconds(project, menu.id)
+        .or_else(|| menu.motion_seconds().map(f64::from));
+    Some((std::path::PathBuf::from(asset.path.as_str()), until))
 }
 
 #[cfg(test)]
@@ -2114,7 +2146,7 @@ mod rendered_menu_tests {
         assert!(window.shows("Motion (not rendered)"));
         let _ = window.click("Render");
         let started = Instant::now();
-        while !window.shows("Motion") && started.elapsed() < Duration::from_secs(300) {
+        while !window.shows("Motion") && started.elapsed() < disccraft_test_support::LONGEST_WAIT {
             std::thread::sleep(Duration::from_millis(20));
             let _ = window.pass(Vec::new());
         }
@@ -2124,7 +2156,7 @@ mod rendered_menu_tests {
         let player = play.player_of(play.path.clone().unwrap(), 0.0, Some(48_000));
         let feed = player.audio().expect("the menu's sound");
         let mut heard = false;
-        while !heard && started.elapsed() < Duration::from_secs(300) {
+        while !heard && started.elapsed() < disccraft_test_support::LONGEST_WAIT {
             let mut samples = vec![0.0_f32; 960];
             feed.fill(&mut samples, 2);
             heard = samples.iter().any(|sample| sample.abs() > 0.01);
@@ -2142,11 +2174,11 @@ mod left_off_tests {
     use crate::i18n::Language;
     use crate::monitor::RemoteKey;
     use crate::ui_test::Window;
-    use disccraft_project::{MenuId, TimelineId};
+    use disccraft_project::{Link, MenuBackground, MenuId, Tick, TimelineId};
     use serde_json::json;
 
-    /// A window with a film of two seconds, and a menu that plays it, the disc's first. With `unused`, there are a timeline
-    /// without video and a menu without buttons before them that nothing leads to.
+    /// A window with a film of two seconds, and a menu that plays it, the disc's first. With `unused`, there are a slideshow
+    /// and a menu whose picture is gone before them, which nothing leads to.
     fn window(
         dir: &std::path::Path,
         kind: &str,
@@ -2159,9 +2191,14 @@ mod left_off_tests {
         let _ = window.run("disc.setKind", json!({ "kind": kind }));
         let mut bare = MenuId(0);
         if unused {
-            let _ = window.run("timeline.create", json!({ "name": "Unused" }));
-            let made = window.run("menu.create", json!({ "name": "Bare" }));
-            bare = MenuId(made["menu"].as_u64().unwrap());
+            let project = &mut window.app.session.project;
+            let gone = project.add_asset(&dir.join("gone.png")).unwrap();
+            let show = project.add_slideshow(Some("Unused".to_owned())).unwrap();
+            project
+                .add_slide(show, gone, Tick(254_016_000_000))
+                .unwrap();
+            bare = project.add_menu(Some("Bare".to_owned())).unwrap();
+            project.menu_mut(bare).unwrap().background = MenuBackground::image(gone);
         }
         let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
         let film = json!({ "asset": asset, "name": "Film" });
@@ -2224,6 +2261,52 @@ mod left_off_tests {
         }
     }
 
+    /// M6.1375: a menu without buttons and a slideshow without slides are on the disc: the preview shows the one, where the
+    /// arrows and Enter do nothing and the Title button leads on, and plays the other under its name, to its end action.
+    #[test]
+    fn a_menu_without_buttons_and_an_empty_slideshow_are_shown() {
+        for kind in ["dvd", "bluRay"] {
+            let dir = disccraft_test_support::TempDir::new("preview-empty").unwrap();
+            let (mut window, _, main, _) = window(dir.path(), kind, false);
+            let project = &mut window.app.session.project;
+            let bare = project.add_menu(Some("Bare".to_owned())).unwrap();
+            let blank = project.add_slideshow(Some("Blank".to_owned())).unwrap();
+            project.slideshows.get_mut(&blank).unwrap().end_action = Link::Menu {
+                id: main,
+                button: None,
+            };
+            let shown = |window: &Window| window.app.preview_info_lines()[0].1.clone();
+
+            window.app.preview_from(Selection::Menu(bare));
+            let _ = window.settle();
+            for key in [RemoteKey::Down, RemoteKey::Enter] {
+                window.app.send_remote(key);
+                let _ = window.pass(Vec::new());
+                assert_eq!(shown(&window), "Bare", "{kind}: {}", window.app.status);
+            }
+            assert!(window.app.menu_texture.is_some(), "{kind}");
+            window.app.send_remote(RemoteKey::Title);
+            let _ = window.pass(Vec::new());
+            assert_eq!(shown(&window), "Main", "{kind}");
+
+            window.app.preview_from(Selection::Slideshow(blank));
+            let _ = window.pass(Vec::new());
+            assert_eq!(shown(&window), "Blank", "{kind}: {}", window.app.status);
+            let here = window.app.preview_here();
+            assert_eq!(here, Some((Selection::Slideshow(blank), None)), "{kind}");
+            let started = std::time::Instant::now();
+            while shown(&window) != "Main" {
+                assert!(
+                    started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "{kind}: {}",
+                    window.app.status
+                );
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                let _ = window.pass(Vec::new());
+            }
+        }
+    }
+
     /// M6.1168: a button's transition plays, under its name, and then the film its button leads to: the title the disc has
     /// for it is none of the project's, and the preview stood on black.
     #[test]
@@ -2244,7 +2327,11 @@ mod left_off_tests {
         assert_eq!(item, None, "no item of the project");
         let started = std::time::Instant::now();
         while window.app.preview_playback_timeline() != Some(film) {
-            assert!(started.elapsed().as_secs() < 120, "{}", window.app.status);
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{}",
+                window.app.status
+            );
             std::thread::sleep(std::time::Duration::from_millis(15));
             let _ = window.pass(Vec::new());
         }

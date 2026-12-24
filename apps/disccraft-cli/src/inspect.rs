@@ -1,6 +1,4 @@
-use disccraft_project::{
-    AssetKind, Capacity, DiscKind, Link, Project, Severity, VideoStandard, format_time,
-};
+use disccraft_project::{AssetKind, Capacity, DiscKind, Link, Project, Severity, VideoStandard};
 use std::fmt::Write;
 
 pub fn human_summary(project: &Project) -> Result<String, String> {
@@ -81,7 +79,8 @@ fn write_timelines(project: &Project, out: &mut String) -> Result<(), String> {
                 out,
                 "    {}  {}  {}",
                 index + 1,
-                format_time(chapter.time, &project.settings),
+                // (M6.1406: in the title's frames, as the window and the commands count them.)
+                disccraft_build::timeline_timecode(project, timeline.id, chapter.time),
                 chapter.name
             )
             .map_err(|error| error.to_string())?;

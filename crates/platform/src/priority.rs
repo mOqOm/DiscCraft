@@ -4,6 +4,19 @@
 //! Windows: `SetPriorityClass` with `BELOW_NORMAL_PRIORITY_CLASS`, and `SetThreadPriority` with `THREAD_PRIORITY_HIGHEST`, which
 //! in a program of that class is as high as another program's usual one (kernel32, as the Windows API documentation describes
 //! them). Elsewhere nothing is done: a program there may lower its priority but not raise it again.
+//!
+//! M6.1342: Windows also judges by itself which programs to slow down to save power, unless a program says; one that is slowed
+//! down gets only the slower processors of a computer that has two kinds. [`full_speed`] says for a program that it is not to
+//! be (`SetProcessInformation` with `ProcessPowerThrottling`, the execution speed's throttling turned off: the "HighQoS" of
+//! the documentation).
+//!
+//! M6.1350: DiscCraft itself is one of them as soon as its window, or the console it runs in, is minimized or behind
+//! another: measured on Windows 11, on mains power, hardly any of a build's work ran on the faster processors then, and it
+//! took from 1.3 to over 3 times as long. [`at_full_speed`] says so for DiscCraft while something runs that the user started
+//! and waits for, on battery too: it is over sooner, and a disc being written must not run out of data. What DiscCraft
+//! prepares by itself is left to Windows, and so is everything when nothing runs.
+
+use std::sync::{Mutex, PoisonError};
 
 /// Lets the program's threads come after other programs' from now on, or no longer: whether the system took it. A priority
 /// that somebody gave the program, in the Task Manager, stays.
@@ -22,6 +35,51 @@ pub fn decode_what_is_shown_first() {
     disccraft_transcode::front::set_raise(|| raise_this_thread(true));
 }
 
+/// Has the system not slow the program with the number `process` (the system's process id) down to save power from now on:
+/// whether it took it (Windows). The programs that program starts are not included.
+pub fn full_speed(process: u32) -> bool {
+    imp::full_speed(process)
+}
+
+/// How many [`FullSpeed`]s there are, and whether the first of them turned the throttling off.
+static AT_FULL_SPEED: Mutex<(usize, bool)> = Mutex::new((0, false));
+
+/// While one is there the system does not slow DiscCraft down to save power: [`at_full_speed`].
+#[derive(Debug)]
+#[must_use = "it lasts as long as this is kept"]
+pub struct FullSpeed(());
+
+/// Has the system not slow DiscCraft down to save power until what this gives, and every other one there is, is dropped
+/// (Windows; however the work ends: a panic drops it too); then the system judges by itself again. To be held by the work
+/// itself, on its thread. What somebody chose for the program, the Task Manager's efficiency mode, stays.
+pub fn at_full_speed() -> FullSpeed {
+    let mut held = AT_FULL_SPEED.lock().unwrap_or_else(PoisonError::into_inner);
+    if held.0 == 0 {
+        held.1 = imp::own_full_speed(true);
+    }
+    held.0 = held.0.saturating_add(1);
+    FullSpeed(())
+}
+
+impl Drop for FullSpeed {
+    fn drop(&mut self) {
+        let mut held = AT_FULL_SPEED.lock().unwrap_or_else(PoisonError::into_inner);
+        held.0 = held.0.saturating_sub(1);
+        if held.0 == 0 && std::mem::take(&mut held.1) {
+            let _ = imp::own_full_speed(false);
+        }
+    }
+}
+
+/// Whether something holds a [`FullSpeed`] now.
+pub fn is_at_full_speed() -> bool {
+    AT_FULL_SPEED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        > 0
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
@@ -33,8 +91,62 @@ mod imp {
     pub(super) const USUAL: i32 = 0;
     pub(super) const HIGHEST: i32 = 2;
 
+    /// `PROCESS_SET_INFORMATION`.
+    const SET_INFORMATION: u32 = 0x0200;
+    /// `ProcessPowerThrottling` of `PROCESS_INFORMATION_CLASS`.
+    pub(super) const POWER_THROTTLING: i32 = 4;
+
+    /// `PROCESS_POWER_THROTTLING_STATE`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct PowerThrottling {
+        /// `PROCESS_POWER_THROTTLING_CURRENT_VERSION`: 1.
+        pub(super) version: u32,
+        /// What the program decides itself: `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` is 1,
+        /// `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` (since Windows 11) 4.
+        pub(super) control: u32,
+        /// Which of those are on.
+        pub(super) state: u32,
+    }
+
+    /// The execution speed is not to be throttled.
+    pub(super) const NOT_THROTTLED: PowerThrottling = PowerThrottling {
+        version: 1,
+        control: 1,
+        state: 0,
+    };
+
+    /// The same, said of another program: its timers are not made coarser either. That tells it from what a DiscCraft holds for
+    /// itself, which ends sooner: `cargo xtask test` says this of a test program while its first tests run already.
+    pub(super) const TOLD_FROM_OUTSIDE: PowerThrottling = PowerThrottling {
+        version: 1,
+        control: 1 | 4,
+        state: 0,
+    };
+
+    /// The system judges by itself (as it does until a program says something).
+    pub(super) const AS_THE_SYSTEM_JUDGES: PowerThrottling = PowerThrottling {
+        version: 1,
+        control: 0,
+        state: 0,
+    };
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, process: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn SetProcessInformation(
+            process: isize,
+            class: i32,
+            information: *const PowerThrottling,
+            size: u32,
+        ) -> i32;
+        fn GetProcessInformation(
+            process: isize,
+            class: i32,
+            information: *mut PowerThrottling,
+            size: u32,
+        ) -> i32;
         fn GetCurrentProcess() -> isize;
         fn GetPriorityClass(process: isize) -> u32;
         fn SetPriorityClass(process: isize, class: u32) -> i32;
@@ -66,6 +178,56 @@ mod imp {
         }
     }
 
+    /// The size of a [`PowerThrottling`], as the functions take it.
+    const SIZE: u32 = size_of::<PowerThrottling>() as u32;
+
+    pub(super) fn full_speed(process: u32) -> bool {
+        // SAFETY: the handle is the one just opened (0 when it could not be) and is closed once; the structures are
+        // constants of the size given, and only read during the calls.
+        unsafe {
+            let handle = OpenProcess(SET_INFORMATION, 0, process);
+            if handle == 0 {
+                return false;
+            }
+            // (Windows 10 does not know of the timers.)
+            let set = [TOLD_FROM_OUTSIDE, NOT_THROTTLED]
+                .iter()
+                .any(|told| SetProcessInformation(handle, POWER_THROTTLING, told, SIZE) != 0);
+            CloseHandle(handle);
+            set
+        }
+    }
+
+    /// Turns this program's throttling off, or leaves it to the system again: whether it did. Only from the other of the two:
+    /// what somebody else chose stays.
+    pub(super) fn own_full_speed(yes: bool) -> bool {
+        let (from, to) = if yes {
+            (AS_THE_SYSTEM_JUDGES, NOT_THROTTLED)
+        } else {
+            (NOT_THROTTLED, AS_THE_SYSTEM_JUDGES)
+        };
+        // SAFETY: the handle is a constant that stands for the calling process and is not closed; the structure is a constant
+        // of the size given, and only read during the call.
+        throttling() == from
+            && unsafe {
+                SetProcessInformation(GetCurrentProcess(), POWER_THROTTLING, &to, SIZE) != 0
+            }
+    }
+
+    /// What was decided of this program's power throttling.
+    pub(super) fn throttling() -> PowerThrottling {
+        let mut state = PowerThrottling {
+            version: 1,
+            ..PowerThrottling::default()
+        };
+        // SAFETY: the handle is a constant that stands for the calling process; the structure is this function's own, of the
+        // size given, and filled in during the call.
+        unsafe {
+            GetProcessInformation(GetCurrentProcess(), POWER_THROTTLING, &mut state, SIZE);
+        }
+        state
+    }
+
     /// The program's class and the calling thread's priority in it.
     #[cfg(test)]
     pub(super) fn now() -> (u32, i32) {
@@ -86,11 +248,77 @@ mod imp {
     }
 
     pub(super) fn raise_this_thread(_yes: bool) {}
+
+    pub(super) fn full_speed(_process: u32) -> bool {
+        false
+    }
+
+    pub(super) fn own_full_speed(_yes: bool) -> bool {
+        false
+    }
 }
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{give_way, imp, raise_this_thread};
+    use super::{at_full_speed, full_speed, give_way, imp, is_at_full_speed, raise_this_thread};
+
+    /// M6.1342: the execution speed's throttling is turned off for the program asked for; there is none with the number 0.
+    #[test]
+    fn a_program_is_not_throttled_any_more() {
+        assert!(full_speed(std::process::id()));
+        let told = imp::throttling();
+        assert!(told.control & 1 == 1 && told.state == 0, "{told:?}");
+        assert!(!full_speed(0));
+    }
+
+    /// M6.1350: DiscCraft's own throttling is off while any work holds it off, and the system's to judge after the last, also
+    /// when that ends with a panic; what somebody chose for the program before stays. In a program of its own: the state is
+    /// the whole program's, the other tests hold it too, and `cargo xtask test` turns it off from outside.
+    #[test]
+    fn the_throttling_is_off_while_something_asks_for_full_speed() {
+        const ALONE: &str = "DISCCRAFT_TEST_FULL_SPEED";
+        if std::env::var_os(ALONE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("priority::tests::the_throttling_is_off_while_something_asks_for_full_speed")
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(output.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        assert_eq!(imp::throttling().control, 0);
+        let first = at_full_speed();
+        assert_eq!(imp::throttling(), imp::NOT_THROTTLED);
+        let second = std::thread::spawn(at_full_speed).join().unwrap();
+        drop(first);
+        assert_eq!(imp::throttling(), imp::NOT_THROTTLED);
+        assert!(is_at_full_speed());
+        drop(second);
+        assert_eq!(imp::throttling(), imp::AS_THE_SYSTEM_JUDGES);
+        assert!(!is_at_full_speed());
+
+        let failed = std::panic::catch_unwind(|| {
+            let _held = at_full_speed();
+            assert_eq!(imp::throttling(), imp::AS_THE_SYSTEM_JUDGES, "on purpose");
+        });
+        assert!(failed.is_err());
+        assert_eq!(imp::throttling(), imp::AS_THE_SYSTEM_JUDGES);
+
+        // Turned off from outside, while the work goes on (as `cargo xtask test` does) or before it: it stays off after it.
+        let held = at_full_speed();
+        assert!(full_speed(std::process::id()));
+        let told = imp::throttling();
+        drop(held);
+        if told == imp::TOLD_FROM_OUTSIDE {
+            assert_eq!(imp::throttling(), told);
+        }
+        assert!(full_speed(std::process::id()));
+        drop(at_full_speed());
+        assert_eq!(imp::throttling(), told);
+    }
 
     #[test]
     fn the_program_gives_way_and_its_window_does_not() {

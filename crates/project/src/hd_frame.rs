@@ -94,7 +94,8 @@ fn retarget_menu(menu: &mut Menu, from: (u16, u16), to: (u16, u16)) {
 }
 
 /// Moves everything placed on `menu` (its buttons, texts, graphics, converted PSD sets, its PSD and its guides) by
-/// `[sx, dx, sy, dy]` (x' = dx + x sx, y' = dy + y sy) into a frame of `to`; texts and shadows grow with the height.
+/// `[sx, dx, sy, dy]` (x' = dx + x sx, y' = dy + y sy) into a frame of `to`; texts and shadows grow with the height, and
+/// texts with a frame scale of their own (M6.1345) as much wider as the move stretches across.
 pub(crate) fn move_menu(menu: &mut Menu, [sx, dx, sy, dy]: [f64; 4], to: (u16, u16)) {
     let move_rect = |rect: Rect| {
         clamp(
@@ -110,6 +111,27 @@ pub(crate) fn move_menu(menu: &mut Menu, [sx, dx, sy, dy]: [f64; 4], to: (u16, u
     for button in &mut menu.buttons {
         button.set_rect(move_rect(button.rect));
         scale_shadow(&mut button.shadow, sy);
+    }
+    // M6.1345: a text (or a button's text) with a frame scale of its own stretches with what it is placed on, as
+    // Encore's texts, which it writes into the menu's document, do; one from before M6.1345 is drawn as the menu's
+    // aspect ratio says, as before.
+    let ratio = sx / sy;
+    if ratio.is_finite() && ratio > 0.0 {
+        let rescale = |scale: &mut Option<u16>| {
+            if let Some(value) = scale.as_mut() {
+                // Within the u16 range after the clamp, so the cast is exact.
+                *value = (f64::from(*value) * ratio).round().clamp(
+                    f64::from(crate::menu::MIN_FRAME_SCALE),
+                    f64::from(crate::menu::MAX_FRAME_SCALE),
+                ) as u16;
+            }
+        };
+        for text in &mut menu.texts {
+            rescale(&mut text.frame_scale);
+        }
+        for button in &mut menu.buttons {
+            rescale(&mut button.label_frame_scale);
+        }
     }
     for text in &mut menu.texts {
         let at = move_rect(Rect {
@@ -132,21 +154,36 @@ pub(crate) fn move_menu(menu: &mut Menu, [sx, dx, sy, dy]: [f64; 4], to: (u16, u
     // M6.1263: a PSD button's set converted to an object stays where its button had it, as the buttons move.
     for converted in &mut menu.converted_psd_sets {
         if let Some(rect) = converted.rect.as_mut() {
-            *rect = move_rect(*rect);
+            let moved = move_rect(*rect);
+            // M6.1324: its video frame's own move scales with it, as a button's does (`Button::set_rect`).
+            if let Some(thumbnail) = converted.thumbnail.as_mut() {
+                let by = |new: u16, old: u16| f64::from(new) / f64::from(old.max(1));
+                let (bx, by) = (by(moved.w, rect.w), by(moved.h, rect.h));
+                // Finite ratios of u16 sides; `as` saturates.
+                let scaled = |value: i16, by: f64| (f64::from(value) * by).round() as i16;
+                thumbnail.offset = [
+                    scaled(thumbnail.offset[0], bx),
+                    scaled(thumbnail.offset[1], by),
+                ];
+            }
+            *rect = moved;
         }
     }
     // M6.1285: and the PSD fitted into the frame, its button sets with the buttons made from them.
     if let Some(fit) = menu.psd_fit.as_mut() {
         fit.rect = move_rect(fit.rect);
     }
+    // M6.1469: a guide off the picture (above or left of it too) moves with it.
     for guide in &mut menu.guides {
-        let position = f64::from(guide.position);
-        guide.position = match guide.orientation {
-            crate::menu::GuideOrientation::Horizontal => dy + position * sy,
-            crate::menu::GuideOrientation::Vertical => dx + position * sx,
+        let place = f64::from(guide.place());
+        let limit = f64::from(crate::menu::MAX_GUIDE_PLACE);
+        let moved = match guide.orientation {
+            crate::menu::GuideOrientation::Horizontal => dy + place * sy,
+            crate::menu::GuideOrientation::Vertical => dx + place * sx,
         }
         .round()
-        .clamp(0.0, f64::from(u16::MAX)) as u16;
+        .clamp(-limit, limit) as i32;
+        *guide = crate::menu::Guide::at(guide.orientation, moved);
     }
 }
 
@@ -155,7 +192,16 @@ impl Project {
     /// from HD (an SD-to-SD change, such as NTSC to PAL, leaves the menus as they are).
     pub fn retarget_menus(&mut self, before: &DiscSettings) {
         let (from, to) = (frame_size(before), frame_size(&self.settings));
-        if from == to || !(from.0 > 720 || to.0 > 720) {
+        if from.0 > 720 || to.0 > 720 {
+            self.fit_menus(before);
+        }
+    }
+
+    /// M6.1414: [`Self::retarget_menus`] between two SD frames too: a pop-up menu drawn over a title of the other TV
+    /// standard than its disc's fills that one's frame.
+    pub fn fit_menus(&mut self, before: &DiscSettings) {
+        let (from, to) = (frame_size(before), frame_size(&self.settings));
+        if from == to {
             return;
         }
         for menu in self.menus.values_mut() {
@@ -227,11 +273,14 @@ mod tests {
                 },
                 rect: Some(rect),
                 orientation: crate::Orientation::default(),
+                thumbnail: None,
             });
             // M6.1285: a PSD fitted into the frame at the button's place.
             found.psd_fit = Some(crate::PsdFit {
                 canvas: [640, 480],
                 rect,
+                nearest: false,
+                exact_width: None,
             });
         }
         let wide = project.add_menu(None)?;
@@ -304,6 +353,84 @@ mod tests {
                 h: 40
             })
         );
+        Ok(())
+    }
+
+    /// M6.1345: a text made now gets Encore's frame scale (1 / the pixel aspect ratio: NTSC 11/10 on 4:3 and 33/40 on
+    /// 16:9, PAL 702/768 and 702/1024, HD 1), and keeps it when the menu's aspect ratio changes; moved to HD and back,
+    /// it stretches with the menu, so a 4:3 text comes back as a 16:9 menu's; a text from before M6.1345 keeps none.
+    #[test]
+    fn a_text_s_frame_scale_is_encore_s_and_moves_with_its_menu()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{MenuText, VideoStandard, drawn_frame_scale, new_frame_scale};
+        let pal = DiscSettings {
+            standard: VideoStandard::Pal,
+            ..DiscSettings::default()
+        };
+        let scales = [
+            new_frame_scale(&DiscSettings::default(), false),
+            new_frame_scale(&DiscSettings::default(), true),
+            new_frame_scale(&pal, false),
+            new_frame_scale(&pal, true),
+            new_frame_scale(&hd(), false),
+            new_frame_scale(&hd(), true),
+        ];
+        assert_eq!(scales, [11_000, 8_250, 9_141, 6_855, 10_000, 10_000]);
+        // Drawn: its own within reason, or before M6.1345 1 on 4:3 and 3/4 on 16:9.
+        assert!((drawn_frame_scale(Some(11_000), true) - 1.1).abs() < 1e-6);
+        assert!((drawn_frame_scale(None, false) - 1.0).abs() < 1e-6);
+        assert!((drawn_frame_scale(None, true) - 0.75).abs() < 1e-6);
+        assert!((drawn_frame_scale(Some(0), false) - 0.25).abs() < 1e-6);
+        assert!((drawn_frame_scale(Some(u16::MAX), false) - 4.0).abs() < 1e-6);
+
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        let menu = project.add_menu(None)?;
+        let _ = project.add_button(menu, "Play".to_owned(), None, Link::Stop)?;
+        let found = project.menu_mut(menu).ok_or("menu")?;
+        let mut text: MenuText =
+            serde_json::from_value(serde_json::json!({ "text": "Film", "x": 100, "y": 40 }))?;
+        text.frame_scale = Some(11_000);
+        found.texts.push(text.clone());
+        text.frame_scale = None;
+        found.texts.push(text);
+        // Made on 4:3, it stays so on 16:9.
+        found.widescreen = true;
+        let scales = |project: &Project| {
+            project
+                .menu(menu)
+                .map(|m| {
+                    (
+                        m.texts.iter().map(|t| t.frame_scale).collect::<Vec<_>>(),
+                        m.buttons.first().and_then(|b| b.label_frame_scale),
+                    )
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(scales(&project), (vec![Some(11_000), None], Some(11_000)));
+
+        // To HD: across 8/3 and down 9/4.
+        let before = project.settings.clone();
+        project.settings.bd_video = BdVideo::Hd1080p23;
+        project.retarget_menus(&before);
+        assert_eq!(scales(&project), (vec![Some(13_037), None], Some(13_037)));
+        let before = project.settings.clone();
+        project.settings.bd_video = BdVideo::Sd;
+        project.retarget_menus(&before);
+        assert_eq!(scales(&project), (vec![Some(11_000), None], Some(11_000)));
+
+        // A 4:3 menu's text made on it goes to HD as Encore's 4:3 picture in the middle of the frame (across 2, down
+        // 9/4), and comes back on a 16:9 menu, as a text made on one.
+        project.menu_mut(menu).ok_or("menu")?.widescreen = false;
+        let before = project.settings.clone();
+        project.settings.bd_video = BdVideo::Hd1080p23;
+        project.retarget_menus(&before);
+        assert_eq!(scales(&project), (vec![Some(9_778), None], Some(9_778)));
+        let before = project.settings.clone();
+        project.settings.bd_video = BdVideo::Sd;
+        project.retarget_menus(&before);
+        assert_eq!(scales(&project), (vec![Some(8_250), None], Some(8_250)));
+        assert!(project.menu(menu).is_some_and(|m| m.widescreen));
         Ok(())
     }
 }

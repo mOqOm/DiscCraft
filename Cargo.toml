@@ -195,7 +195,7 @@ craft-dialogs = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f
 craft-gpu-yuv = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # The graphics device the transcodes' GPU conversion opens (M12.52), the version eframe uses.
 wgpu = "30"
-# Waits for wgpu's adapter and device requests (M12.52).
+# Waits for wgpu's adapter and device requests (M12.52, M6.1355).
 pollster = "0.4"
 # D-Bus (MIT): a Linux desktop asked to keep the display on (M6.1092), the version the file dialogs already bring.
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
@@ -215,8 +215,10 @@ cpu-time = "1.0"
 craft-media-testkit = { git = "https://github.com/mOqOm/craft-libs", rev = "a883b44e1f37f9631cbcf7d0061244fd2cc1c8b5" }
 # EffectCraft's engine and its headless session: a project's composition is rendered to a movie through its own
 # render queue (disccraft-motion).
-effectcraft-engine = { git = "https://github.com/storytold/effectcraft", rev = "43bdbfdff5bf9e06d7d5f30ad2f66c2ee76034a7" }
-effectcraft-host = { git = "https://github.com/storytold/effectcraft", rev = "43bdbfdff5bf9e06d7d5f30ad2f66c2ee76034a7" }
+# M9.181: the merge of effectcraft#4706 (8e6e4bb8, 2026-12-16), whose SAM2 takes candle 0.11.1 and so no zip 7.4
+# (GitHub's Dependabot warnings, issue #105); before, 43bdbfdf (2026-12-08).
+effectcraft-engine = { git = "https://github.com/storytold/effectcraft", rev = "8e6e4bb8e6b1e9e219e7639120c6c23d1ed6cf44" }
+effectcraft-host = { git = "https://github.com/storytold/effectcraft", rev = "8e6e4bb8e6b1e9e219e7639120c6c23d1ed6cf44" }
 soundcraft-engine = { git = "https://github.com/storytold/soundcraft", rev = "19565eaff5ef256f4299004d12f4027f0e39d93d" }
 soundcraft-dsp = { git = "https://github.com/storytold/soundcraft", rev = "19565eaff5ef256f4299004d12f4027f0e39d93d" }
 
@@ -354,7 +356,8 @@ opt-level = 3
 # disccraft.pdb を一緒に配る（PDB がないとほとんどの行が `<unknown>`）。依存クレートにも付けると PDB は 2 つで 1.3 GB
 # （圧縮して約 400 MB）になるので付けない: その中は近くの公開関数の名前だけが出る（自分のクレートだけなら disccraft.pdb は
 # 177 MB、圧縮して約 51 MB）。Linux と macOS は strip で今までどおり取り除き、記号の表からの関数の名前だけが出る
-# （プログラムの大きさは変わらない）。
+# （プログラムの大きさは変わらない）。取り除いた行は、リリースのワークフローが disccraft-symbols-… に残す（M6.1360）:
+# 記録にある場所（`disccraft.exe+0x…`）を、`cargo xtask symbolicate` がそれか disccraft.pdb で引く。
 [profile.release]
 debug = "line-tables-only"
 strip = "debuginfo"

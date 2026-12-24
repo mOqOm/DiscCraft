@@ -1,15 +1,14 @@
-//! M6.1143 check: a slideshow without slides, a timeline whose file is gone and a menu without buttons that nothing on the
-//! disc leads to are left off it: a DVD and a Blu-ray are built all the same (each stopped the whole build), they are the
-//! discs of the project without those items, and the report names what was left off. An item that nothing leads to and
-//! that builds is on the disc; one that something leads to stops the build. Such a menu can still be rendered for the
-//! preview.
+//! M6.1143 check: a slideshow, a timeline and a menu whose files are gone and that nothing on the disc leads to are left off
+//! it: a DVD and a Blu-ray are built all the same (each stopped the whole build), they are the discs of the project
+//! without those items, and the report names what was left off. An item that nothing leads to and that builds is on the
+//! disc; one that something leads to stops the build. A menu that nothing leads to can still be rendered for the preview.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use disccraft_build::{
     BuildOptions, BuildReport, OutputKind, Render, build, render, rendered_motion_menu,
 };
-use disccraft_project::{DiscKind, Link, MenuId, Project, Rect, Tick};
+use disccraft_project::{DiscKind, Link, MenuBackground, MenuId, Project, Rect, Tick};
 use disccraft_test_support::TempDir;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -95,10 +94,10 @@ fn files(folder: &Path) -> BTreeMap<String, (u64, Vec<u8>)> {
     found
 }
 
-/// M6.1168: what the project's check refuses for a DVD only (here a button a few pixels wide) stops no Blu-ray, and not the
-/// preview of one either.
+/// M6.1168: what the project's check has against a menu (here a button a few pixels wide) stops no Blu-ray, and (M6.1375) no
+/// DVD, and not the preview of one either.
 #[test]
-fn the_preview_opens_what_a_blu_ray_is_built_of() {
+fn the_preview_opens_what_a_disc_is_built_of() {
     for kind in [DiscKind::Dvd, DiscKind::BluRay] {
         let dir = TempDir::new("narrow-button").unwrap();
         let (mut project, main) = film(dir.path(), kind);
@@ -113,8 +112,8 @@ fn the_preview_opens_what_a_blu_ray_is_built_of() {
             .unwrap();
         let built = built(&project, dir.path(), "disc");
         let previewed = disccraft_dvd::preview_model(&project);
-        assert_eq!(built.is_ok(), kind == DiscKind::BluRay, "{built:?}");
-        assert_eq!(previewed.is_ok(), built.is_ok(), "{previewed:?}");
+        assert!(built.is_ok(), "{kind:?} {built:?}");
+        assert!(previewed.is_ok(), "{kind:?} {previewed:?}");
     }
 }
 
@@ -135,12 +134,17 @@ fn what_nothing_leads_to_does_not_stop_the_build() {
         let alone = built(&project, dir.path(), "alone").unwrap();
         assert_eq!(alone.left_off, []);
 
-        let _ = project.add_slideshow(Some("Blank".to_string())).unwrap();
+        let white = project.add_asset(&dir.join("white.png")).unwrap();
+        let blank = project.add_slideshow(Some("Blank".to_string())).unwrap();
+        project
+            .add_slide(blank, white, Tick(254_016_000_000))
+            .unwrap();
         let gone = project.add_asset(&dir.join("gone.m2v")).unwrap();
         let _ = project
             .add_timeline(gone, Some("Lost".to_string()))
             .unwrap();
         let bare = project.add_menu(Some("Bare".to_string())).unwrap();
+        project.menu_mut(bare).unwrap().background = MenuBackground::image(white);
         let report = built(&project, dir.path(), "disc").unwrap();
         let named: Vec<String> = report.left_off.iter().map(|left| left.named()).collect();
         let expected = ["timeline \"Lost\"", "slideshow \"Blank\"", "menu \"Bare\""];
@@ -155,7 +159,7 @@ fn what_nothing_leads_to_does_not_stop_the_build() {
             assert!(Some(file) == without.get(name), "{kind:?} {name} differs");
         }
 
-        // A menu whose buttons overlap stops a DVD, so it is left off one; the user can have it rendered all the same.
+        // A menu whose buttons overlap can be rendered, though nothing leads to it.
         let over = project.add_menu(Some("Over".to_string())).unwrap();
         let rect = Rect {
             x: 100,
@@ -179,7 +183,7 @@ fn what_nothing_leads_to_does_not_stop_the_build() {
         let rendered = rendered_motion_menu(&project, &options, over);
         assert!(rendered.is_some_and(|path| path.is_file()), "{kind:?}");
 
-        // Something leads to the menu: it stops the build, by its name.
+        // Something leads to the menu: it stops the build, by the name of its picture.
         let more = Link::Menu {
             id: bare,
             button: None,
@@ -188,7 +192,7 @@ fn what_nothing_leads_to_does_not_stop_the_build() {
             .add_button(main, "More".to_string(), None, more)
             .unwrap();
         let refused = built(&project, dir.path(), "refused").unwrap_err();
-        assert!(refused.contains("\"Bare\""), "{kind:?} {refused}");
+        assert!(refused.contains("\"white\""), "{kind:?} {refused}");
         assert!(!dir.join("refused").join("VIDEO_TS").exists());
     }
 }

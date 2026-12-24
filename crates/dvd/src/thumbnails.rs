@@ -76,35 +76,63 @@ fn as_its_title(reader: FrameReader, project: &Project, source: &ThumbnailSource
 pub fn still_thumbnails(project: &Project, menu: &Menu) -> Vec<ThumbnailFrame> {
     project
         .menu_thumbnails(menu, &|video| video_frames(project, video))
-        .into_iter()
-        .filter_map(|thumbnail| {
-            if thumbnail.source.still {
-                return still_frame(project, thumbnail.button, thumbnail.source.asset);
-            }
-            let asset = project.assets.get(&thumbnail.source.asset)?;
-            let reader = FrameReader::open(&asset.media_file())
-                .ok()?
-                .on_a_disc_of(crate::prepare::disc_rate(project.settings.standard))
-                .with_same_times();
-            let reader = as_its_title(reader, project, &thumbnail.source);
-            let start = thumbnail.source.start.seconds();
-            let time = if thumbnail.source.poster {
-                start
-            } else {
-                reader.first_bright_time(start).ok()?
-            };
-            // The picture without letterbox bars, stretched over the area (Encore's on a Blu-ray; on a DVD, the
-            // title's whole frame, M6.1282).
-            let least = (u32::from(thumbnail.rect.w), u32::from(thumbnail.rect.h));
-            let (width, height, rgb) = reader.pictures(&[time], least).pop()?.ok()?;
-            Some(ThumbnailFrame {
-                button: thumbnail.button,
-                rgb,
-                width: usize::try_from(width).ok()?,
-                height: usize::try_from(height).ok()?,
-            })
-        })
+        .iter()
+        .filter_map(|thumbnail| still_picture(project, thumbnail))
         .collect()
+}
+
+/// M6.1330: the still picture a video thumbnail of `source` shows, made at least `least` large as a thumbnail's area
+/// makes it: the picture a button converted to an object keeps in its frame
+/// ([`disccraft_project::ConvertedThumbnail::pixels`]). `None` when it cannot be read.
+pub fn source_picture(
+    project: &Project,
+    source: &ThumbnailSource,
+    least: (u16, u16),
+) -> Option<ThumbnailFrame> {
+    let thumbnail = disccraft_project::MenuThumbnail {
+        button: 0,
+        rect: disccraft_project::Rect {
+            x: 0,
+            y: 0,
+            w: least.0,
+            h: least.1,
+        },
+        source: *source,
+        kept: true,
+    };
+    still_picture(project, &thumbnail)
+}
+
+/// The still picture of video thumbnail `thumbnail` ([`still_thumbnails`]).
+fn still_picture(
+    project: &Project,
+    thumbnail: &disccraft_project::MenuThumbnail,
+) -> Option<ThumbnailFrame> {
+    if thumbnail.source.still {
+        return still_frame(project, thumbnail.button, thumbnail.source.asset);
+    }
+    let asset = project.assets.get(&thumbnail.source.asset)?;
+    let reader = FrameReader::open(&asset.media_file())
+        .ok()?
+        .on_a_disc_of(crate::prepare::disc_rate(project.settings.standard))
+        .with_same_times();
+    let reader = as_its_title(reader, project, &thumbnail.source);
+    let start = thumbnail.source.start.seconds();
+    let time = if thumbnail.source.poster {
+        start
+    } else {
+        reader.first_bright_time(start).ok()?
+    };
+    // The picture without letterbox bars, stretched over the area (Encore's on a Blu-ray; on a DVD, the title's whole
+    // frame, M6.1282).
+    let least = (u32::from(thumbnail.rect.w), u32::from(thumbnail.rect.h));
+    let (width, height, rgb) = reader.pictures(&[time], least).pop()?.ok()?;
+    Some(ThumbnailFrame {
+        button: thumbnail.button,
+        rgb,
+        width: usize::try_from(width).ok()?,
+        height: usize::try_from(height).ok()?,
+    })
 }
 
 /// A still picture (a slideshow's first slide) for `button`'s thumbnail.
@@ -215,17 +243,21 @@ impl MovingThumbnails {
     /// fields when `interlaced` (a video that cannot be read leaves its thumbnail still and empty).
     pub(crate) fn open(project: &Project, menu: &Menu, rate: (u32, u32), interlaced: bool) -> Self {
         let all = project.menu_thumbnails(menu, &|video| video_frames(project, video));
+        // (M6.1324: and the pictures kept in the frames of buttons converted to objects, which do not move.)
         let stills = all
             .iter()
-            .filter(|thumbnail| thumbnail.source.still)
-            .filter_map(|thumbnail| still_frame(project, thumbnail.button, thumbnail.source.asset))
+            .filter(|thumbnail| thumbnail.source.still || thumbnail.kept)
+            .filter_map(|thumbnail| still_picture(project, thumbnail))
             .collect();
         let mut thumbnails: Vec<MovingThumbnail> = Vec::new();
         // Each file's readers (for each DVD title's frame, M6.1282), and how many of them those have that are read at the
         // same time.
         let mut readers: HashMap<(PathBuf, Option<(bool, bool)>), (Vec<Arc<FrameReader>>, usize)> =
             HashMap::new();
-        for thumbnail in all.into_iter().filter(|found| !found.source.still) {
+        for thumbnail in all
+            .into_iter()
+            .filter(|found| !found.source.still && !found.kept)
+        {
             let Some(asset) = project.assets.get(&thumbnail.source.asset) else {
                 continue;
             };
@@ -260,14 +292,15 @@ impl MovingThumbnails {
                 .source
                 .end
                 .map_or(whole, |end| end.seconds().min(whole));
-            let button = menu.buttons.get(thumbnail.button);
+            // (M6.1324: past the buttons, the video frames of buttons converted to objects.)
+            let button = menu.thumbnail_holder(thumbnail.button);
             thumbnails.push(MovingThumbnail {
                 button: thumbnail.button,
                 fields: interlaced && reader.has_two_moments(rate),
                 late: reader.field_lateness(),
                 reader,
                 least: (u32::from(thumbnail.rect.w), u32::from(thumbnail.rect.h)),
-                drawn: button.and_then(|button| disccraft_menu::thumbnail_size(project, button)),
+                drawn: button.and_then(|button| disccraft_menu::thumbnail_size(project, &button)),
                 start,
                 frames: frames_of(end - start, rate),
                 rate,

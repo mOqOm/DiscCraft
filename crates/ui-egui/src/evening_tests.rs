@@ -181,9 +181,11 @@ fn the_preview_closes_with_its_project() {
     assert!(window.app.project_preview.is_none());
 }
 
-/// Passes until `done`, at most 10 s.
+/// Passes until `done`, at most [`disccraft_test_support::LONGEST_WAIT`] (M6.1369: it was 500 passes, about 10 s,
+/// which a busy machine can take).
 fn until(window: &mut Window, done: impl Fn(&Window) -> bool) -> bool {
-    for _ in 0..500 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
         let _ = window.pass(Vec::new());
         if done(window) {
             return true;
@@ -340,7 +342,8 @@ fn photos_saved_in_another_app_are_shown_anew() {
     window.app.show_panel(Panel::MenuViewer);
     let ctx = window.ctx.clone();
     let thumbnail = move |window: &mut Window, asset| {
-        for _ in 0..500 {
+        let started = std::time::Instant::now();
+        while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
             if let Some(texture) = window.app.asset_thumbnail(&ctx, asset) {
                 return texture.size();
             }
@@ -469,7 +472,8 @@ fn the_computer_stays_awake_for_a_job() {
         (Awake::Working, (true, true))
     );
     end.send(()).unwrap();
-    for _ in 0..200 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
         let _ = window.hidden_pass();
         if awake(&window) == Awake::No {
             assert_eq!(gives_way(&window), (false, false));
@@ -480,8 +484,8 @@ fn the_computer_stays_awake_for_a_job() {
     panic!("still kept awake: {}", window.app.status);
 }
 
-/// M6.1145: a video put behind a menu makes the menu as long as it is (it was 10 seconds whatever the video), at most 30;
-/// a length of one's own stays.
+/// M6.1145: a video put behind a menu makes the menu as long as it is (it was 10 seconds whatever the video; M6.1401: and at
+/// most 30); a length of one's own stays.
 #[test]
 fn a_menu_is_as_long_as_the_video_behind_it() {
     let dir = disccraft_test_support::TempDir::new("menu-length").unwrap();
@@ -497,7 +501,7 @@ fn a_menu_is_as_long_as_the_video_behind_it() {
         let menu = window.app.session.project.menu(id).unwrap();
         menu.motion_seconds()
     };
-    for (length, expected) in [(8, 8), (14, 14), (40, 30)] {
+    for (length, expected) in [(8, 8), (14, 14), (40, 40)] {
         let path = dir.join(format!("loop{length}.m2v"));
         video(&path, length);
         let asset = window.run("asset.import", json!({ "path": path }));

@@ -6,7 +6,7 @@
 
 use crate::DiscCraftApp;
 use crate::app::Selection;
-use crate::flowchart::{NodeId, link_to};
+use crate::flowchart::{NodeId, Port, link_to};
 use crate::i18n::{tl, tlf};
 use crate::widgets::CraftMenuRows as _;
 use crate::widgets::CraftTips as _;
@@ -124,7 +124,7 @@ impl DiscCraftApp {
 
         // Encore と同じく、ファーストプレイの項目は「ファーストプレイを解除」になる。
         ui.divider();
-        self.first_play_items(ui, selection, false);
+        self.first_play_items(ui, selection);
 
         ui.divider();
         // 切り取りは Encore でも灰色。コピーは項目を覚え、貼り付けはその複製を作る（アセットは複製しない）。
@@ -285,10 +285,6 @@ impl DiscCraftApp {
                 self.select(selection);
             }
             self.flow_auto_layout_item(ui, node);
-            if ui.menu_item(tl!("Rename…")).clicked() {
-                self.select(selection);
-                self.start_rename();
-            }
             if let Selection::Menu(id) = selection {
                 // Encore の「ボタンを表示」: 外すとノードのボタンのポートを畳む。
                 let shown = !self.flow_hidden_buttons.contains(&id);
@@ -311,83 +307,48 @@ impl DiscCraftApp {
             self.flow_auto_layout_item(ui, node);
             ui.divider();
         }
-        // リンクの指定: ディスクはファーストプレイ、ほかはエンドアクション。
-        let project = &self.session.project;
-        let (current, targets) = match node {
-            NodeId::FirstPlay => (
-                project.settings.first_play.clone(),
-                crate::menu_editor::link_targets(project, false),
-            ),
-            NodeId::Menu(id) => (
-                project
-                    .menu(id)
-                    .map(|menu| menu.end_action.clone())
-                    .unwrap_or(disccraft_project::Link::NotSet),
-                crate::menu_editor::link_targets(project, true),
-            ),
-            NodeId::Timeline(id) => (
-                project
-                    .timeline(id)
-                    .map(|timeline| timeline.end_action.clone())
-                    .unwrap_or(disccraft_project::Link::NotSet),
-                crate::menu_editor::link_targets(project, false),
-            ),
-            NodeId::Slideshow(id) => (
-                project
-                    .slideshow(id)
-                    .map(|slideshow| slideshow.end_action.clone())
-                    .unwrap_or(disccraft_project::Link::NotSet),
-                crate::menu_editor::link_targets(project, false),
-            ),
-            NodeId::Playlist(id) => (
-                project
-                    .playlist(id)
-                    .map(|playlist| playlist.end_action.clone())
-                    .unwrap_or(disccraft_project::Link::NotSet),
-                crate::menu_editor::link_targets(project, false),
-            ),
-            NodeId::ChapterPlaylist(id) => (
-                project
-                    .chapter_playlist(id)
-                    .map(|playlist| playlist.end_action.clone())
-                    .unwrap_or(disccraft_project::Link::NotSet),
-                crate::menu_editor::link_targets(project, false),
-            ),
-        };
-        let mut chosen = None;
-        crate::widgets::submenu(ui, tl!("Specify Link"), |ui| {
-            let port = if node == NodeId::FirstPlay {
-                crate::flowchart::Port::FirstPlay
-            } else {
-                crate::flowchart::Port::EndAction(node)
+        // リンクの指定…: ディスクはファーストプレイ、ほかはエンドアクション。M6.1374: Encore と同じく Specify Link の
+        // ダイアログを開く（encore-behavior.md 9.25。それまでは行き先のサブメニューだった）。
+        if ui.menu_item(tl!("Specify Link…")).clicked() {
+            let project = &self.session.project;
+            let (port, current) = match node {
+                NodeId::FirstPlay => (Port::FirstPlay, Some(project.settings.first_play.clone())),
+                NodeId::Menu(id) => (
+                    Port::EndAction(node),
+                    project.menu(id).map(|menu| menu.end_action.clone()),
+                ),
+                NodeId::Timeline(id) => (
+                    Port::EndAction(node),
+                    project
+                        .timeline(id)
+                        .map(|timeline| timeline.end_action.clone()),
+                ),
+                NodeId::Slideshow(id) => (
+                    Port::EndAction(node),
+                    project
+                        .slideshow(id)
+                        .map(|slideshow| slideshow.end_action.clone()),
+                ),
+                NodeId::Playlist(id) => (
+                    Port::EndAction(node),
+                    project
+                        .playlist(id)
+                        .map(|playlist| playlist.end_action.clone()),
+                ),
+                NodeId::ChapterPlaylist(id) => (
+                    Port::EndAction(node),
+                    project
+                        .chapter_playlist(id)
+                        .map(|playlist| playlist.end_action.clone()),
+                ),
             };
-            chosen = self.link_menu(
-                ui,
-                &current,
-                &targets,
-                crate::properties::link_back_here(&port),
-            );
-            if chosen.is_some() {}
-        });
-        if let Some(link) = chosen {
-            match node {
-                NodeId::FirstPlay => self.set_first_play(&link),
-                NodeId::Menu(id) => self.set_menu_end_action(id, &link),
-                NodeId::Timeline(id) => self.set_end_action(id, &link),
-                NodeId::Slideshow(id) => self.set_slideshow_end_action(id, &link),
-                NodeId::Playlist(id) => self.set_playlist_end_action(id, &link),
-                NodeId::ChapterPlaylist(id) => self.set_chapter_playlist_end_action(id, &link),
-            }
+            self.open_link_dialog_for(port, &current.unwrap_or(disccraft_project::Link::NotSet));
         }
         if selection == Selection::None {
             return;
         }
-        ui.divider();
-        self.first_play_items(ui, selection, true);
-        ui.divider();
-        if ui.menu_item(tl!("Clear")).clicked() {
-            self.remove_object(selection);
-        }
+        // M6.1305: only Encore's items (DiscCraft had added 名前の変更… / ファーストプレイに設定 / 消去, which the
+        // Project panel and the Edit menu have).
         ui.divider();
         if ui.menu_item(tl!("Preview from Here")).clicked() {
             self.preview_from(selection);
@@ -397,7 +358,7 @@ impl DiscCraftApp {
     /// The right-click menu of a row of the Menus or Timelines panel, as Encore has it (M6.338): ファーストプレイに
     /// 設定 (を解除) / コピー / 消去 / 名前の変更… / (a menu: メニューを PhotoCraft で編集) / 開く / ここからプレビューする.
     pub(crate) fn tab_item_menu(&mut self, ui: &mut Ui, selection: Selection) {
-        self.first_play_items(ui, selection, false);
+        self.first_play_items(ui, selection);
         ui.divider();
         if ui.menu_item(tl!("Copy")).clicked() {
             self.copy_item(ui.ctx(), selection);
@@ -560,13 +521,11 @@ impl DiscCraftApp {
     }
 
     /// 「ファーストプレイに設定」（ファーストプレイの項目では「ファーストプレイを解除」。Encore と同じ）。
-    /// ファーストプレイに設定 / を解除 (`indent`: behind the check mark column, in a menu that has one).
-    fn first_play_items(&mut self, ui: &mut Ui, selection: Selection, indent: bool) {
+    fn first_play_items(&mut self, ui: &mut Ui, selection: Selection) {
         let link = selection_node(selection).and_then(link_to);
         let is_first_play = link
             .as_ref()
             .is_some_and(|link| same_target(link, &self.session.project.settings.first_play));
-        let _ = indent;
         if is_first_play {
             if ui.menu_item(tl!("Clear First Play")).clicked() {
                 self.set_first_play(&disccraft_project::Link::NotSet);
@@ -694,41 +653,33 @@ impl DiscCraftApp {
     }
 
     /// The items of 新規 ▸ (the Project panel's right-click menus and its New button): Menu, Timeline, Slideshow,
-    /// Playlist, Chapter Playlist, Folder. A timeline needs a video: the chosen video asset, or one picked from the
-    /// list. A chapter playlist needs a timeline: the right-clicked one, or one picked from the list.
+    /// Playlist, Chapter Playlist, Folder. A timeline is of the chosen asset, as File ▸ New ▸ Timeline's, or empty. A
+    /// chapter playlist needs a timeline: the right-clicked one, or one picked from the list.
     pub(crate) fn new_items(
         &mut self,
         ui: &mut Ui,
         asset: Option<disccraft_project::AssetId>,
         timeline: Option<TimelineId>,
     ) {
-        // Encore の並び: フォルダーが先頭。From a folder's right-click into it, else where the chosen row is (M6.1197).
-        if ui.menu_item(tl!("Folder")).clicked() {
+        // Encore の並び: フォルダーが先頭。From a folder's right-click into it, else where the chosen row is (M6.1197); its
+        // name is asked for first (M6.1304, as Encore's "Folder...").
+        if ui.menu_item(tl!("Folder…")).clicked() {
             self.create_folder(self.new_item_folder.or(self.new_folder_place()));
         }
         if ui.menu_item(tl!("Menu")).clicked() {
             self.create_menu();
         }
-        let videos: Vec<(disccraft_project::AssetId, String)> = self
-            .session
-            .project
-            .assets
-            .values()
-            .filter(|asset| asset.kind == disccraft_project::AssetKind::Video)
-            .map(|asset| (asset.id, asset.name.clone()))
-            .collect();
-        let chosen_video = asset.filter(|id| videos.iter().any(|(video, _)| video == id));
-        match chosen_video {
-            Some(video) => {
-                if ui.menu_item(tl!("Timeline")).clicked() {
-                    self.create_timeline(video);
-                }
-            }
-            // M6.579: with no video chosen, an empty timeline (Encore), to drag videos onto.
-            None => {
-                if ui.menu_item(tl!("Timeline")).clicked() {
-                    self.create_empty_timeline();
-                }
+        if ui.menu_item(tl!("Pop-up Menu")).clicked() {
+            self.create_popup_menu();
+        }
+        // As File ▸ New ▸ Timeline (Ctrl+T): of the chosen asset, a video's, a sound's or a picture's timeline (M6.1387:
+        // a sound or a picture right-clicked made an empty one); with nothing chosen, or a subtitle file, an empty
+        // timeline (M6.579, Encore's), to drag videos onto.
+        let chosen = asset.filter(|id| self.session.project.assets.contains_key(id));
+        if ui.menu_item(tl!("Timeline")).clicked() {
+            match chosen {
+                Some(asset) => self.create_timeline(asset),
+                None => self.create_empty_timeline(),
             }
         }
         if ui.menu_item(tl!("Slideshow")).clicked() {
@@ -779,7 +730,7 @@ impl DiscCraftApp {
             return;
         }
         if let Err(error) = disccraft_platform::show_in_file_manager(path) {
-            self.status = error.to_string();
+            self.status = crate::photocraft::not_opened_words(&error);
         }
     }
 

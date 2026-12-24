@@ -20,13 +20,16 @@ pub use ass_place::AssPlaces;
 mod built_layer_break;
 pub use built_layer_break::{ImageLayerBreak, LayerBreak, LayerBreakPlace};
 mod chapter_index;
+mod chapter_parts;
 mod chapter_playlist;
 mod chapter_refs;
 mod check;
 mod check_lists;
 mod check_menu;
+mod color_set_file;
 pub use check_menu::{has_overlapping_buttons, overlapping_buttons};
 mod document_fit;
+mod faults;
 pub use document_fit::{
     CanvasPlace, PsdFit, bottom_picture_place, document_menu_wide, document_rect, fit_document,
     frame_pixel, refit_for_aspect,
@@ -41,14 +44,22 @@ mod ids;
 mod in_place;
 pub use in_place::{finish_cached, finish_file, part_of, part_tag, rename, retried};
 mod io;
+mod kept_picture;
+pub use kept_picture::{KeptPicture, MAX_KEPT_HEIGHT, MAX_KEPT_WIDTH};
 mod library;
 mod library_layers;
 mod link;
 mod lists;
 mod located;
+mod main_title;
 mod menu;
 mod menu_default;
+mod menu_named_sets;
+mod subtitle_named_sets;
+pub use subtitle_named_sets::SubtitleSetHolder;
 mod model;
+mod names;
+pub use names::free_name;
 mod pages;
 pub use pages::{MAX_COMPOSED_BUTTONS, MAX_COMPOSED_PAGES};
 mod parental_bd;
@@ -83,6 +94,10 @@ pub use chapter_index::FillChapterIndexError;
 pub use chapter_index::{CHAPTERS_PER_PAGE, ChapterIndexLabels, MAX_SINGLE_PAGE, chapter_grid};
 pub use chapter_playlist::{ChapterPlaylist, MAX_CHAPTER_PLAYLIST_ENTRIES, PlaybackOrder};
 pub use check::{Problem, Severity, has_errors};
+pub use color_set_file::{
+    ColorSetFileError, ENCORE_COLOR_SET_ID, encore_color_set_file, encore_subtitle_color_set_file,
+    is_xml_color_set, read_encore_color_set, read_encore_subtitle_color_set,
+};
 pub use effects::{
     BevelEffect, GlowEffect, LayerEffects, MAX_EFFECT_SIZE, OverlayEffect, StrokeEffect,
 };
@@ -113,25 +128,30 @@ pub use menu::{ACTIVE_WIDTH, PAL_ACTIVE_WIDTH, active_width};
 pub use menu::{AUTO_LEADING, LINE_PITCHES, MAX_LINE_PITCH, MIN_LINE_PITCH};
 pub use menu::{
     Button, DEFAULT_TEXT_SIZE, LETTERBOX_MOST_BUTTONS, MAX_BUTTONS, MAX_FONT_NAME_CHARS,
-    MAX_LEADING, MAX_LOOP_SECONDS, MAX_MENU_AUDIO_SECONDS, MAX_MENU_SECONDS, MAX_MENU_TEXTS,
-    MAX_TEXT_CHARS, MAX_TEXT_SIZE, MAX_TRACKING, MIN_LEADING, MIN_TEXT_SIZE, MIN_TRACKING,
-    MenuBackground, MenuText, Rect, TextAlign, TextCaps, TextFormat, TextThread, auto_button_rect,
-    frame_size, safe_area_guides,
+    MAX_LEADING, MAX_MENU_SECONDS, MAX_MENU_TEXTS, MAX_MOVING_MENU_SECONDS, MAX_TEXT_CHARS,
+    MAX_TEXT_SIZE, MAX_TRACKING, MIN_LEADING, MIN_TEXT_SIZE, MIN_TRACKING, MOST_MENU_BUTTONS,
+    MenuBackground, MenuText, OLD_MAX_LOOP_SECONDS, Rect, TextAlign, TextCaps, TextFormat,
+    TextThread, auto_button_rect, frame_size, safe_area_guides,
 };
 pub use menu::{
-    ButtonDefaults, ButtonKind, ConvertedPsdSet, DeletedPsdSet, NO_PSD_PAGE, PopupBackground,
-    PsdLayerEye, RouteOptions, WrapMode,
+    ButtonDefaults, ButtonKind, ConvertedPsdSet, ConvertedThumbnail, DeletedPsdSet,
+    MAX_LAYER_PLACE_OFF, MAX_LAYER_PLACE_SIDE, NO_PSD_PAGE, PopupBackground, PsdLayerEye,
+    PsdLayerPlace, RouteOptions, WrapMode,
 };
 pub use menu::{
     ColorSet, DEFAULT_ACTIVATED_COLOR, Guide, GuideOrientation, HighlightGroup, MAX_BUTTON_OFFSET,
-    MAX_MENU_GUIDES, MenuColorSetKind,
+    MAX_GUIDE_PLACE, MAX_MENU_GUIDES, MenuColorSetKind,
 };
 pub use menu::{ContentBox, normalized_angle, rotated_bounds, rotated_bounds_about};
 pub use menu::{
-    DEFAULT_NORMAL_MORE, GroupColor, NormalColor, opacity_to_alpha, opacity_to_contrast, tint,
+    DEFAULT_NORMAL_MORE, GroupColor, HIGHLIGHT_GROUPS, NormalColor, layer_contrast,
+    opacity_to_alpha, opacity_to_contrast, tint,
 };
 pub use menu::{
     DropShadow, MAX_BASELINE, MAX_SHADOW_DISTANCE, MAX_SHADOW_SIZE, MIN_BASELINE, Orientation,
+};
+pub use menu::{
+    FRAME_SCALE_UNIT, MAX_FRAME_SCALE, MIN_FRAME_SCALE, drawn_frame_scale, new_frame_scale,
 };
 pub use menu::{MAX_MENU_LOOPS, MOTION_BUTTONS_SECONDS, MenuLoops};
 pub use menu::{
@@ -140,22 +160,24 @@ pub use menu::{
 };
 pub use menu::{MAX_TEXT_SCALE, MIN_TEXT_SCALE, TextAntialias, TextScript};
 pub use model::BdVideo;
-pub use model::NO_VIDEO;
 pub use model::{
     Asset, AssetKind, AudioClip, AudioTrack, Capacity, Chapter, DiscKind, DiscSettings,
     IMAGE_EXTENSIONS, MAX_AUDIO_CLIPS, MAX_AUDIO_TRACKS, Menu, Project, SubtitleColor,
     SubtitleColorSet, SubtitleDefault, SubtitleGroup, SubtitleTrack, Timeline, VideoStandard,
 };
 pub use model::{
-    BEST_QUALITY, BdCodec, BlurayTranscode, MAX_TRANSCODE_KBPS, MIN_QUALITY, MIN_TRANSCODE_KBPS,
-    TranscodeAudio, TranscodeMode,
+    BD_AC3_KBPS, BD_GOP_M_FRAMES, BEST_QUALITY, BdCodec, BlurayTranscode, DVD_AC3_KBPS, FieldOrder,
+    GOP_M_FRAMES, MAX_BD_GOP_N_FRAMES, MAX_GOP_N_FRAMES, MAX_TRANSCODE_KBPS, MIN_QUALITY,
+    MIN_TRANSCODE_KBPS, TranscodeAudio, TranscodeMode, bd_gop_most, dvd_gop_most,
 };
 pub use model::{
     ClipTrim, CueImage, CueLook, ImageCueColors, LocatedTranscode, MAX_COLOR_SET_NAME,
-    MAX_COLOR_SETS, MAX_SUBTITLE_CUES, MAX_TIMELINE_CLIPS, SubtitleCue, SubtitleJustify,
+    MAX_COLOR_SETS, MAX_SUBTITLE_CUES, MAX_SUBTITLE_TRACKS, MAX_TIMELINE_CLIPS, SubtitleCue,
+    SubtitleJustify,
 };
 pub use model::{FLOWCHART_DISC, FLOWCHART_LIMIT, FlowPoint, LayerBreakPoint};
 pub use model::{MAX_PARENTAL_CHAPTERS, ParentalChapter, ParentalVariant, bd_parental_age};
+pub use model::{NO_SOUND, NO_VIDEO};
 pub use quantize::{diffuse_colors, reduce_colors};
 pub use reach::Reached;
 pub use replace::{DesignButton, MenuDesign};
@@ -170,6 +192,8 @@ pub use temporary::{
 };
 pub use text_span::{MAX_TEXT_SPANS, SpanStyle, TextSpan};
 pub use thumbnail::{ClipFrames, MenuThumbnail, THUMBNAIL_PARTS, ThumbnailArea, ThumbnailSource};
-pub use timecode::{format_frames, format_time, parse_time};
+pub use timecode::{
+    counts_drop_frame, format_frames, format_time, format_time_at, parse_time, parse_time_at,
+};
 pub use user_ops::{UserOp, dvd_uop_mask, normalized_ops};
 pub use words::{Words, default_chapter_number};

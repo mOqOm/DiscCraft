@@ -63,7 +63,9 @@ inside it too.
   opened, and again when the disc is built, as the folder may have changed. With `--bridge`, the ROM content set in the
   window must therefore lie inside a read root as well. (The window itself and the other `disccraft-cli` commands follow
   your own links as before.)
-- Not covered: DiscCraft's own files (settings, caches, the temporary folder). The check is made before a command runs:
+- Not covered: DiscCraft's own files (settings, caches, the temporary folder). The server keeps what it learns of media
+  files in DiscCraft's media cache, as the window does ([20](20-command-line.md#20-command-line-and-scripts));
+  `disccraft_inspect`, a read-only tool, writes nothing there. The check is made before a command runs:
   it does not hold another program on the computer that changes the folders while the command runs.
 
 ## 21.2 Driving the running DiscCraft (--bridge)

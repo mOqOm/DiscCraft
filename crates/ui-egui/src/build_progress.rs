@@ -266,6 +266,11 @@ impl DiscCraftApp {
         self.progress_watch.busy = true;
     }
 
+    /// M6.1355: the window is a new one, whose taskbar button was told nothing yet.
+    pub(crate) fn taskbar_button_is_new(&mut self) {
+        self.progress_watch.told = None;
+    }
+
     /// Tells the taskbar button how far the job is, when that changed; when a job has just ended, lights the button
     /// unless the window is in front.
     pub(crate) fn update_taskbar(&mut self, ctx: &Context, running: bool) {
@@ -312,9 +317,11 @@ impl DiscCraftApp {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::{Told, seconds_left};
     use crate::app::DiscCraftApp;
+    use crate::build_panel::BuildJob;
     use disccraft_platform::taskbar::TaskbarProgress;
 
     /// The time left is the pace so far carried to the end; none too early to tell.
@@ -349,5 +356,69 @@ mod tests {
         let ctx = egui::Context::default();
         let app = DiscCraftApp::new(&ctx);
         assert!(!app.job_running());
+    }
+
+    /// M6.1350: a build, and a check of a built disc, has the system not slow DiscCraft down while it goes on, and no
+    /// longer once it ended: well, cancelled or failed, or with a panic. In a program of its own: the other tests' jobs hold
+    /// it too.
+    #[test]
+    fn a_job_runs_at_full_speed_and_gives_it_back_however_it_ends() {
+        use disccraft_platform::priority::is_at_full_speed;
+        use std::time::{Duration, Instant};
+        const ALONE: &str = "DISCCRAFT_TEST_FULL_SPEED";
+        if std::env::var_os(ALONE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("build_progress::tests::a_job_runs_at_full_speed_and_gives_it_back_however_it_ends")
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(output.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        let wait = |done: &mut dyn FnMut() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                assert!(
+                    started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "it never ended"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(!is_at_full_speed());
+        for end in ["Build cancelled", "a panic on purpose"] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let (go, wait_for_go) = std::sync::mpsc::channel::<()>();
+            let mut job = BuildJob::default();
+            job.start(
+                disccraft_project::Project::default(),
+                disccraft_build::BuildOptions {
+                    output: disccraft_build::OutputKind::Folder,
+                    path: std::path::PathBuf::from("nowhere"),
+                    cache: None,
+                    audio_language: None,
+                    project_cache: None,
+                },
+                move |_, _, _| {
+                    let _ = tell.send(is_at_full_speed());
+                    let _ = wait_for_go.recv();
+                    assert!(!end.contains("panic"), "{end}");
+                    Err(end.to_owned())
+                },
+                true,
+            );
+            assert_eq!(told.recv(), Ok(true), "{end}");
+            // A second one beside it, done first: the build goes on as before.
+            let dir = disccraft_test_support::TempDir::new("no-disc").unwrap();
+            let mut check = crate::disc_check::DiscCheck::start(dir.path().to_path_buf(), false);
+            wait(&mut || check.poll());
+            assert!(is_at_full_speed(), "{end}");
+            drop(go);
+            wait(&mut || job.poll().is_some());
+            assert!(!is_at_full_speed(), "{end}");
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! What a hardware player's decoder needs of the packs, read from their bytes (M6.910 and on).
 
-use super::{AudioSource, MuxError, MuxInput, SubpictureUnit, VobsLayout, mux_vobs};
+use super::{AudioSource, MuxError, MuxExtra, MuxInput, SubpictureUnit, VobsLayout, mux_vobs_with};
 use crate::es::ac3::Ac3Frame;
 use crate::es::mpeg2v::{Picture, SequenceInfo};
 use crate::es::{Ac3Stream, DtsStream, LpcmStream, MpaStream, PictureType, VideoStream};
@@ -90,9 +90,19 @@ fn mux(
     subpictures: Vec<Vec<SubpictureUnit>>,
     cell_starts: Vec<i64>,
 ) -> Result<(VobsLayout, MemorySink), MuxError> {
+    mux_left(video, (audio, subpictures), cell_starts, &[])
+}
+
+/// [`mux`] with cells a player may leave for another place ([`MuxExtra::left_cells`]).
+fn mux_left(
+    video: &VideoStream,
+    (audio, subpictures): (Vec<AudioSource<'_>>, Vec<Vec<SubpictureUnit>>),
+    cell_starts: Vec<i64>,
+    left_cells: &[usize],
+) -> Result<(VobsLayout, MemorySink), MuxError> {
     let bytes = vec![0_u8; video.pictures.iter().map(|picture| picture.len).sum()];
     let mut sink = MemorySink::default();
-    let layout = mux_vobs(
+    let layout = mux_vobs_with(
         &MuxInput {
             video,
             video_data: &bytes,
@@ -102,6 +112,10 @@ fn mux(
             cell_starts,
             vob_id: 1,
             ntsc: true,
+        },
+        &MuxExtra {
+            left_cells,
+            ..MuxExtra::default()
         },
         &mut sink,
     )?;
@@ -177,7 +191,7 @@ fn the_first_packet_of_each_stream_tells_its_buffer_size() -> Result<(), MuxErro
                 stream: &sound,
                 data: &bytes,
             },
-            AudioSource::Lpcm(&pcm),
+            AudioSource::Lpcm(&pcm, &pcm.data),
         ],
         vec![vec![unit(2, 5000), unit(20, 3000)], vec![unit(4, 100)]],
         vec![0],
@@ -490,7 +504,7 @@ fn sound_is_sent_when_its_buffer_has_room() -> Result<(), MuxError> {
     let (small, large) = (mpeg(672), mpeg(1_152));
     let bytes = vec![0; 1_152 * 104];
     let audio = vec![
-        AudioSource::Lpcm(&lpcm),
+        AudioSource::Lpcm(&lpcm, &lpcm.data),
         AudioSource::Mpeg {
             stream: &small,
             data: &bytes,
@@ -521,6 +535,251 @@ fn sound_is_sent_when_its_buffer_has_room() -> Result<(), MuxError> {
     Ok(())
 }
 
+/// How much of `stream` (`head` bytes before its frames in each packet) its decoder's buffer held at the most, frames of
+/// `frame` bytes heard one each `lasts` from [`FIRST_PTS`]; and that none of it came after it was to be heard.
+fn most_held(
+    packets: &[Packet],
+    (stream, head): (u8, usize),
+    (frame, lasts): (usize, i64),
+) -> usize {
+    let (mut sent, mut most) = (0, 0);
+    for packet in packets.iter().filter(|packet| packet.stream == stream) {
+        let begins = FIRST_PTS + (sent / frame) as i64 * lasts;
+        assert!(packet.scr <= begins, "{stream:X} is late");
+        sent += packet.payload.len() - head;
+        let heard = (packet.scr - FIRST_PTS).div_euclid(lasts) + 1;
+        most = most.max(sent.saturating_sub(usize::try_from(heard).unwrap_or(0) * frame));
+    }
+    assert!(sent > 0);
+    most
+}
+
+/// The bytes of `stream`'s frames in the sectors before `sector`.
+fn sent_before(sink: &MemorySink, (stream, head): (u8, usize), sector: u32) -> usize {
+    sink.sectors
+        .iter()
+        .take(sector as usize)
+        .filter(|sector| sector[17] != 0xBB)
+        .map(packet)
+        .filter(|packet| packet.stream == stream)
+        .map(|packet| packet.payload.len() - head)
+        .sum()
+}
+
+/// Six seconds of video in GOPs of half a second, the I pictures of `large` bytes and the others of `small`; three cells
+/// of four GOPs; 96 kHz 24-bit LPCM and 384 kbit/s MPEG audio.
+fn sound_at_cell_ends(
+    (large, small): (usize, usize),
+    left_cells: &[usize],
+) -> Result<(VobsLayout, MemorySink), MuxError> {
+    let mut video = video(&[15; 12], 1);
+    let mut at = 0;
+    for picture in &mut video.pictures {
+        picture.len = if picture.gop_start { large } else { small };
+        picture.offset = at;
+        at += picture.len;
+    }
+    let lpcm = LpcmStream {
+        sample_rate: 96_000,
+        channels: 2,
+        bits: 24,
+        data: vec![0; 960 * 3_900],
+        frame_bytes: 960,
+        channel_mask: 0,
+    };
+    let mpeg = MpaStream {
+        sample_rate: 48_000,
+        bit_rate_kbps: 384,
+        channels: 2,
+        frames: (0..270)
+            .map(|index| Ac3Frame {
+                offset: index * 1_152,
+                len: 1_152,
+                pts: FIRST_PTS + index as i64 * 648_000,
+            })
+            .collect(),
+    };
+    let bytes = vec![0; 1_152 * 270];
+    let audio = vec![
+        AudioSource::Lpcm(&lpcm, &lpcm.data),
+        AudioSource::Mpeg {
+            stream: &mpeg,
+            data: &bytes,
+        },
+    ];
+    let starts = vec![0, 60 * FRAME, 120 * FRAME];
+    mux_left(&video, (audio, Vec::new()), starts, left_cells)
+}
+
+/// The LPCM and the MPEG audio: stream, header bytes, frame bytes, how long a frame lasts, the decoder's buffer.
+const SOUNDS: [(u8, usize, usize, i64, usize); 2] = [
+    (0xA0, 7, 960, 45_000, 58 * 1024),
+    (0xC1, 0, 1_152, 648_000, 4096),
+];
+
+/// M6.1379: at the end of a cell a player may leave for another place, the sound that waits for room in its decoder's
+/// buffer (M6.919) is all in the cell, still within the buffer and in time; at the end of another cell some of it is in
+/// the next cell's first VOBU, as before.
+#[test]
+fn a_cells_sound_is_in_it_where_a_player_may_go_elsewhere() -> Result<(), MuxError> {
+    let (layout, sink) = sound_at_cell_ends((20_000, 6_000), &[0])?;
+    let packets = packets(&sink);
+    for (stream, head, frame, lasts, size) in SOUNDS {
+        assert!(
+            most_held(&packets, (stream, head), (frame, lasts)) <= size,
+            "{stream:X}"
+        );
+        // The bytes of the frames heard before the end of the cell, and those sent in it.
+        let heard = |cell: usize| {
+            let end = i64::from(layout.cells[cell + 1].start_ptm) * 300 - FIRST_PTS;
+            usize::try_from((end + lasts - 1) / lasts).unwrap_or(0) * frame
+        };
+        let sent =
+            |cell: usize| sent_before(&sink, (stream, head), layout.cells[cell + 1].first_sector);
+        assert!(
+            sent(0) >= heard(0),
+            "{stream:X}: {} of {}",
+            sent(0),
+            heard(0)
+        );
+        assert!(
+            sent(1) < heard(1),
+            "{stream:X}: {} of {}",
+            sent(1),
+            heard(1)
+        );
+    }
+    Ok(())
+}
+
+/// M6.1379: where the next cell's first pictures leave no time for the end of a cell's sound in it, the cell is as it
+/// was.
+#[test]
+fn a_cells_sound_goes_on_as_before_where_the_next_pictures_leave_no_time() -> Result<(), MuxError> {
+    let (layout, sink) = sound_at_cell_ends((100_000, 8_000), &[0, 1])?;
+    let (_, before) = sound_at_cell_ends((100_000, 8_000), &[])?;
+    assert!(sink.sectors == before.sectors);
+    let (stream, head, frame, lasts, _) = SOUNDS[0];
+    let end = i64::from(layout.cells[1].start_ptm) * 300 - FIRST_PTS;
+    let heard = usize::try_from((end + lasts - 1) / lasts).unwrap_or(0) * frame;
+    assert!(sent_before(&sink, (stream, head), layout.cells[1].first_sector) < heard);
+    Ok(())
+}
+
+/// Six seconds of video as in [`sound_at_cell_ends`], with sound that goes ahead of its buffer's room (its buffer has
+/// room for 0.2 s of it, M6.919): 448 kbit/s Dolby Digital, 16-bit 48 kHz LPCM and 768 kbit/s DTS.
+fn sound_sent_ahead(
+    (large, small): (usize, usize),
+    left_cells: &[usize],
+) -> Result<(VobsLayout, MemorySink), MuxError> {
+    let mut video = video(&[15; 12], 1);
+    let mut at = 0;
+    for picture in &mut video.pictures {
+        picture.len = if picture.gop_start { large } else { small };
+        picture.offset = at;
+        at += picture.len;
+    }
+    let (dolby, pcm) = (ac3(190, 1_792), lpcm(3_650));
+    let dts = DtsStream {
+        sample_rate: 48_000,
+        bit_rate_kbps: 768,
+        channels: 2,
+        lfe: false,
+        frame_samples: 512,
+        frames: ac3(570, 1_024)
+            .frames
+            .into_iter()
+            .enumerate()
+            .map(|(index, frame)| Ac3Frame {
+                pts: FIRST_PTS + index as i64 * 288_000,
+                ..frame
+            })
+            .collect(),
+    };
+    let (dolby_bytes, dts_bytes) = (vec![0_u8; 190 * 1_792], vec![0_u8; 570 * 1_024]);
+    let audio = vec![
+        AudioSource::Ac3 {
+            stream: &dolby,
+            data: &dolby_bytes,
+        },
+        AudioSource::Lpcm(&pcm, &pcm.data),
+        AudioSource::Dts {
+            stream: &dts,
+            data: &dts_bytes,
+        },
+    ];
+    let starts = vec![0, 60 * FRAME, 120 * FRAME];
+    mux_left(&video, (audio, Vec::new()), starts, left_cells)
+}
+
+/// The Dolby Digital, the LPCM and the DTS of [`sound_sent_ahead`]: stream, header bytes, frame bytes, how long a frame
+/// lasts.
+const SENT_AHEAD: [(u8, usize, usize, i64); 3] = [
+    (0x80, 4, 1_792, 864_000),
+    (0xA1, 7, 320, 45_000),
+    (0x8A, 4, 1_024, 288_000),
+];
+
+/// The bytes of the frames of a sound of `SENT_AHEAD` heard before the start of `cell`.
+fn heard_before(layout: &VobsLayout, cell: usize, (frame, lasts): (usize, i64)) -> usize {
+    let end = i64::from(layout.cells[cell].start_ptm) * 300 - FIRST_PTS;
+    usize::try_from((end + lasts - 1) / lasts).unwrap_or(0) * frame
+}
+
+/// M6.1440: the sound that goes ahead of its buffer's room has, at the end of a cell a player may leave for another
+/// place, what is heard before the cell's end in the cell, and nothing heard after it, its frames whole: in the next
+/// cell its first frame starts its first packet. At the end of another cell some of it is in the next cell, as before
+/// (of the LPCM and the DTS: Dolby Digital's frames run on from one packet into the next anyway).
+#[test]
+fn sound_sent_ahead_is_in_a_cell_a_player_may_leave() -> Result<(), MuxError> {
+    let (layout, sink) = sound_sent_ahead((20_000, 6_000), &[0])?;
+    for (stream, head, frame, lasts) in SENT_AHEAD {
+        let sent =
+            |cell: usize| sent_before(&sink, (stream, head), layout.cells[cell].first_sector);
+        let heard = |cell: usize| heard_before(&layout, cell, (frame, lasts));
+        assert_eq!(sent(1), heard(1), "{stream:X}");
+        assert!(
+            stream == 0x80 || sent(2) < heard(2),
+            "{stream:X}: {} of {}",
+            sent(2),
+            heard(2)
+        );
+    }
+    let first = sink
+        .sectors
+        .iter()
+        .skip(layout.cells[1].first_sector as usize)
+        .filter(|sector| sector[17] != 0xBB)
+        .map(packet)
+        .find(|packet| packet.stream == 0x80)
+        .unwrap();
+    assert!(first.timed);
+    assert_eq!(first.payload[2..4], [0, 1]);
+    Ok(())
+}
+
+/// M6.1440: where the next cell's first pictures leave no time for the end of a cell's sound that goes ahead of its
+/// buffer's room, the cell is as it was; and where the pictures come late anyway, they come late as before.
+#[test]
+fn sound_sent_ahead_goes_on_as_before_where_the_next_pictures_leave_no_time() -> Result<(), MuxError>
+{
+    let (layout, sink) = sound_sent_ahead((215_000, 8_000), &[0, 1])?;
+    let (_, before) = sound_sent_ahead((215_000, 8_000), &[])?;
+    assert!(sink.sectors == before.sectors);
+    let (stream, head, frame, lasts) = SENT_AHEAD[1];
+    let sent = sent_before(&sink, (stream, head), layout.cells[1].first_sector);
+    assert!(sent < heard_before(&layout, 1, (frame, lasts)));
+    for (large, small) in [(200_000, 16_000), (230_000, 12_000), (240_000, 4_000)] {
+        assert!(matches!(
+            sound_sent_ahead((large, small), &[]),
+            Err(MuxError::Late(_))
+        ));
+        let late = sound_sent_ahead((large, small), &[0, 1]);
+        assert!(matches!(late, Err(MuxError::Late(_))), "{large} {small}");
+    }
+    Ok(())
+}
+
 /// M6.919: where the pictures take nearly all that the sound leaves of the mux rate, the sound goes as far ahead as it
 /// did, over its buffer, instead of coming late.
 #[test]
@@ -541,7 +800,12 @@ fn sound_comes_first_where_the_pictures_leave_no_time() -> Result<(), MuxError> 
             picture.offset = at;
             at += picture.len;
         }
-        let (_, sink) = mux(&video, vec![AudioSource::Lpcm(&lpcm)], Vec::new(), vec![0])?;
+        let (_, sink) = mux(
+            &video,
+            vec![AudioSource::Lpcm(&lpcm, &lpcm.data)],
+            Vec::new(),
+            vec![0],
+        )?;
         let sent: usize = packets(&sink)
             .iter()
             .filter(|packet| packet.stream == 0xA0)
@@ -571,7 +835,7 @@ fn the_first_frame_is_where_the_audio_header_says() -> Result<(), MuxError> {
     };
     let (_, sink) = mux(
         &video,
-        vec![ac3, AudioSource::Lpcm(&pcm)],
+        vec![ac3, AudioSource::Lpcm(&pcm, &pcm.data)],
         Vec::new(),
         vec![0],
     )?;

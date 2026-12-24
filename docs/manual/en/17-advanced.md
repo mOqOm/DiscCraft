@@ -110,9 +110,10 @@ the nearest button in each direction as described below.
 Buttons containing others within their bounds (such as bands behind item arrangements) do not join rows or columns but
 move to the contained buttons. For directions with no row or column, it moves to the nearest button in that direction
 (up/down within about 68° of straight, or less than 400 px horizontally, and never more than 745 px to the side); if none exists, it moves to a horizontal
-button (prioritizing those at the same height, then closer gaps, then clockwise: right for up, left for down). Except
-when excluding "Next" and "Previous", the top and left of the leftmost button become "Previous", and the bottom and
-right of the rightmost button become "Next". If the arrow keys still do not lead from every button to every other one
+button (prioritizing those at the same height, then closer gaps, then clockwise: right for up, left for down). When
+excluding "Next" and "Previous", the top and left of the leftmost button become "Previous", and the bottom and
+right of the rightmost button become "Next", and with two other buttons, one moving to a horizontal button goes to one
+at the same height only when that one is numbered before it (as in Encore). If the arrow keys still do not lead from every button to every other one
 (a row that only goes round in itself, for example), a route is added between the nearest buttons (DiscCraft
 specific).
 
@@ -124,8 +125,8 @@ specific).
 3. Set the numbers first. The **Number** field on the button sheet reorders its position in the list. Since arrows point
    to numbers, assigning them left-to-right and top-to-bottom makes subsequent work easier. The menu's **Offset**
    determines where the remote control's number keys start counting from.
-4. Drag the arrows of the cross diagram to the buttons you want to lead to (the button it will lead to is framed in
-   gold). Releasing on an empty area of the canvas removes that route. Untouched directions remain automatic.
+4. Drag the arrows of the cross diagram to the buttons you want to lead to (the button it will lead to lights
+   up). Releasing on an empty area of the canvas removes that route. Untouched directions remain automatic.
 5. Hide the routing display and test it. Press **File ▸ Preview** (Alt+Ctrl+Space) and use the arrow keys.
 
 ![Button routing cross diagram](../images/en/advanced/routing.png)
@@ -161,8 +162,8 @@ Here is how to make one:
 
 Advisory:
 
-- Hidden buttons are still buttons. They take up space, their highlights must not overlap with others, and they count
-  toward the limit of 36 buttons per menu.
+- Hidden buttons are still buttons. They take up space, their highlights had better not overlap with others, and they count
+  toward the 36 buttons that a menu of a DVD has.
 - Keep them within bounds. Buttons outside the bounds appear in the project check and cannot be reached via remote
   control.
 - A transparent button without a link is an error that never appears on screen. Run **Check Project…** (Shift+Ctrl+L)
@@ -175,8 +176,8 @@ Advisory:
 ## 17.5 Setting Highlight Colors Per Button
 
 Menu highlights are subpictures, meaning images drawn on or near a button when the cursor is over it (Selected) and when
-pressed (Activated). Menus have a color set (Normal Group and Highlight Groups 1–3). Each group has three colors, each
-with Selected and Activated colors and opacities. Buttons choose which group to use.
+pressed (Activated). Menus have a color set (Normal Group and Highlight Groups 1 and 2). Each group has three colors,
+each with Selected and Activated colors and opacities. Buttons choose which group to use.
 
 1. Select the menu and change **Color Set** from **Automatic** to **Menu Default**. Automatic creates unique colors for
    each menu; this is fine for one menu but results in inconsistency if you have six.
@@ -189,12 +190,12 @@ with Selected and Activated colors and opacities. Buttons choose which group to 
    Colors** makes the pressed appearance identical to the hovered appearance.
 5. Most discs use a single color scheme throughout. **Menu Default** is one set for the whole project: changing it in
    any menu changes every menu set to it (one step of Undo). A set saved with a name in the dialog, or read with
-   **Import…**, gives the menu a copy of its own, and its **Color Set** reads **Custom**; changing the named set later
-   leaves that menu as it is.
+   **Import…**, is shared the same way, as in Encore: the menus that choose it (in the dialog or in **Color Set:** in
+   Properties) all change with it, and when it is deleted they go to **Menu Default**.
 
-To carry colors to another project, use **Export…** in the color set's dialog, which writes a file (`.dcmenucolors`),
-and **Import…** there, or save the menu as a template (Ctrl+Alt+M). Subtitle color sets have files of their own
-(`.dccolors`, [11.3](11-subtitles.md#113-appearance)).
+To carry colors to another project, use **Export…** in the color set's dialog, which writes an Encore color set file
+(`.cs`, which Encore reads too), and **Import…** there, or save the menu as a template (Ctrl+Alt+M). Subtitle color sets go to
+the same kind of file ([11.3](11-subtitles.md#113-appearance)).
 
 ![Menu Color Set dialog](../images/en/advanced/color-set.png)
 
@@ -209,9 +210,10 @@ effort.
 2. Select the menu and open the **Motion** tab on its sheet. Choose the video in **Video**. The first frame
    appears behind the buttons, and buttons and shapes remain intact. For menus created from PSDs, the video replaces the
    bottom-most layer of the PSD, with other layers remaining on top of the video.
-3. Set **Loop** (seconds of video used for the menu, 1 to 30; at first the length of the video), **Loop #** (**None** to play once, a number,
+3. Set **Loop** (seconds of video used for the menu, up to 6 hours; at first the length of the video), **Loop #** (**None** to play once, a number,
    or **Infinite**), and **Loop Point** if you do not want it to start from the beginning. The menu is as long as its
-   **Loop**; only a menu without a video has a **Duration** to set (up to 254 seconds). As some players stop for a moment
+   **Loop**; only a menu without a video has a **Duration** to set (up to 6 hours with a sound
+   or motion buttons, 18 hours without). As some players stop for a moment
    at each repeat, a short loop is on the disc several times in a row: on a DVD until it makes 10 seconds or more (two
    times for 8 seconds), on a Blu-ray Disc about 30 seconds of a loop shorter than 20 seconds (four times for 8 seconds,
    three for 10, two for 15). It plays as often as **Loop #** says, and takes that much more room.
@@ -220,7 +222,27 @@ effort.
    pressed.
 5. **Audio** is sound that continues playing while the menu is displayed. A still menu repeats after its **Duration**
    (longer sound is cut there, and silence follows shorter sound). Without one (**Still** ticked) it repeats at the
-   length of the sound, or after 120 seconds when the sound is longer.
+   length of the sound (the sound of a menu with a video is cut at its **Loop**).
+
+> **Long Menus and the Room on a DVD**
+>
+> Each second of a moving menu (one with a video, a sound or motion buttons) takes room for its picture and its sound. It is
+> in the estimate of the Build panel, and leaves less for the titles. The picture of a menu that does not move under its
+> sound counts as large as the build codes it (the first seconds of it are coded for that): a plain one takes less than its
+> sound, a detailed photo up to the bit rate of the menus' video. The menus of a DVD with the same aspect ratio are
+> in one file together, of 1 GB. At the usual quality it holds about 18 minutes of menus with a video and a sound. With more
+> than that,
+>
+> - the bit rate of the menus' video is lowered first (to 2 Mbps for menus with a video, to 1 Mbps for those whose picture
+>   does not move: about 37 minutes of video with sound, or 50 minutes of sound over a still picture, are all there)
+> - and what does not fit even so is cut off the longest menus. The project check tells beforehand which menu it is, and how
+>   much of it there is ([12.1](12-check.md#121-problems-and-what-to-do))
+>
+> The menus of a Blu-ray Disc have no such limit (one menu is up to 6 hours).
+>
+> Up to 0.1.0-alpha.30 the sound of a menu without a duration was cut after 2 minutes, and its video after 30 seconds. In
+> projects from then, the sound plays to its end too, and a menu whose **Loop** is 30 seconds (the most there was) and whose
+> video is longer gets the length of the video when the project is opened. To keep the 30 seconds, set **Loop** to 30 once it is open, and save.
 
 **Adding Motion with EffectCraft**
 
@@ -249,10 +271,10 @@ slide.
 
 | Method | How To | Best For |
 |---|---|---|
-| Drag and drop | Drop a timeline, slideshow, playlist, or chapter playlist from the Project panel onto the canvas to add a button there with name and link attached. Drop a chapter marker from the Timeline Viewer onto a button in the Menu Viewer to link the button to that chapter (out of the timeline the marker stays put and carries the link) | While creating menus, when items or chapters are nearby |
+| Drag and drop | Drop a timeline, slideshow, playlist, chapter playlist or another menu from the Project panel onto the canvas to add a button there, linked to it: the Library's default button, with its own text ([9.1](09-menus.md#91-how-to-create-them)). A video makes a new timeline too. Drop a chapter marker from the Timeline Viewer onto a button in the Menu Viewer to link the button to that chapter (out of the timeline the marker stays put and carries the link) | While creating menus, when items or chapters are nearby |
 | **Link** field | Select a button and choose the destination on its sheet. The button list shows timelines themselves and their chapters, and chapter playlists themselves and their items. The list is grouped under a heading for each kind and opens with the current destination in view. With many destinations a filter box appears at the top: type to narrow the list (the arrow keys move through it, Enter chooses, Esc closes). The ▶ on the right has Cut / Copy / Paste / Delete and a submenu for each menu, timeline and chapter playlist (the whole list and its items; the current destination is shown selected), **Link Back to Here** (back to the field's own item: a button's own menu with that button, a timeline from its start), **Last menu**, **Resume** (a menu's buttons and end action only: from a menu brought up with the remote's Menu button during a title, back to where the title was; on a Blu-ray pop-up menu it closes the menu and playback goes on) and **Stop**. In the Menu Viewer the same list is **Link**, at the top of a button's right-click menu, for all the selected buttons | When setting destinations for multiple buttons sequentially |
 | Pick whip | Drag the circle to the left of the field to an item in the Project panel, a box in the Flowchart, a chapter marker, or a menu button | When the destination is far down a long list |
-| **Object ▸ Specify Link…** (Ctrl+L) | A dialog listing all items by type. For buttons, End Actions, Overrides, the First Play, the Title Button, Remote Menus and a playlist's new items, you can also set switching audio and subtitles (the field shows the numbers after the destination, such as "; A3, S2"; the First Play's are the disc's **Set Audio:** / **Set Subtitle:**) | When viewing the whole project in one list, or setting tracks together |
+| **Object ▸ Specify Link…** (Ctrl+L) | A dialog listing all items by type. For buttons, End Actions, Overrides, the First Play, the Title Button, Remote Menus and a playlist's new items, you can also set switching audio and subtitles (the field shows the numbers after the destination, such as ", A3, S2"; the First Play's are the disc's **Set Audio:** / **Set Subtitle:**) | When viewing the whole project in one list, or setting tracks together |
 | Flowchart | Drag from a button port to another node, or right-click a node and choose **Specify Link…** | While drawing navigation, when wanting to see destinations |
 
 ![A link field's list: the filter box at the top, a heading for each kind, the current destination shown selected](../images/en/advanced/link-list.png)
@@ -277,10 +299,11 @@ tree of boxes, with links becoming lines entering their respective boxes one by 
   in the Tray are orphans.
 - Use **Auto Layout** / **Auto Layout All** to tidy box arrangements. Manually placed boxes stay where moved until you
   press **Auto Layout** for that box.
-- Right-clicking a node offers **Open** / **Specify Link…** / **Rename…** / **Set as First Play** / **Preview from
-  Here** (starts preview from that item).
+- Right-clicking a node offers **Open** / **Specify Link** / **Preview from Here** (starts preview from that item).
+  Rename and set the First Play in the Project panel.
 - Turn on **Show All Thumbnails** (right-click an empty part of the Flowchart) to display images in boxes. This is the
-  fastest way to identify which menu is which.
+  fastest way to identify which menu is which. The pictures of the chapters are made one at a time in the background, for
+  the boxes in sight: those of a large project fill in while you work, and a box scrolled to gets its picture then.
 
 Discs with broken playback are usually caused by missing End Actions or orphans. Both appear in the project check
 ([Chapter 12](12-check.md#12-checking-the-project)) and look like boxes without lines in the Flowchart.
@@ -289,27 +312,31 @@ Discs with broken playback are usually caused by missing End Actions or orphans.
 
 ## 17.9 Linking by Dragging
 
-As in Encore, links and routes can be made by dragging. Every drag shows gold where a drop links and red where it
-cannot, and Esc cancels it (letting go afterwards changes nothing). **Edit ▸ Undo** (Ctrl+Z) takes back a wrong link.
+As in Encore, links and routes can be made by dragging. Every drag marks where a drop links (a route lights up its
+destination button), a link's pointer shows a no-entry sign where a drop cannot link, and Esc cancels it (letting go
+afterwards changes nothing).
+**Edit ▸ Undo** (Ctrl+Z) takes back a wrong link.
 
 **A pick whip over a destination**
 
-Press the circle on the left of a link field (the pick whip) and drag: a line runs from the circle to the pointer. Over
-an item in the Project panel, a box in the Flowchart, a chapter marker or a menu button the line turns gold and the
-destination is marked gold; let go there to link ([6.5](06-timelines.md#65-end-action-override-remote-menu)). Over
-something that cannot be a destination (an audio asset, the disc and the like) the line turns red and the pointer shows
-that it cannot drop; letting go there changes nothing.
+Press the circle on the left of a link field (the pick whip) and drag: a line runs from the circle to the pointer, its
+colour mixed with what lies under it as Encore's is. Over an item in the Project panel, a box in the Flowchart, a
+chapter marker or a menu button the destination is marked (a row shaded and framed, a box edged in gold, a marker's
+flag framed in black, a button lit and framed); let go there to link
+([6.5](06-timelines.md#65-end-action-override-remote-menu)). Over something that cannot be a destination (an audio
+asset, the disc, a timeline's clips, a menu off its buttons and the like) the pointer shows a no-entry sign; letting go
+there changes nothing.
 
-![A menu's End Action pick whip held over the disc in the Flowchart (it cannot link there, so the line is red)](../images/en/advanced/drag-refused.png)
+![A menu's End Action pick whip held over the disc in the Flowchart (it cannot link there, so the pointer shows a no-entry sign)](../images/en/advanced/drag-refused.png)
 
 **A box onto a box in the Flowchart**
 
 Pressing a box in the Flowchart selects its item, which the Properties panel shows. Drag it on to another box: the box
 you pressed stays where it is, a line runs from the right end of its name to the pointer, and the item's name appears
-beside the pointer. Over a box a drop links to, the line and the box's edge turn gold. Let go, and the pressed item's
+beside the pointer. Over a box a drop links to, the box's edge turns gold. Let go, and the pressed item's
 end action becomes the item of the box you dropped it on ([10.2](10-navigation.md#102-flowchart)).
 
-![The Main Menu's box dragged onto the Chapters menu's box (a gold line and edge, the name beside the pointer; the Properties panel shows the Main Menu)](../images/en/advanced/drag-box.png)
+![The Main Menu's box dragged onto the Chapters menu's box (the line and a gold edge, the name beside the pointer; the Properties panel shows the Main Menu)](../images/en/advanced/drag-box.png)
 
 The disc's box can be dragged the same way: the item of the box you drop it on becomes the First Play
 ([10.1](10-navigation.md#101-first-play-and-title-button)).
@@ -319,10 +346,10 @@ The disc's box can be dragged the same way: the item of the box you drop it on b
 **A route's arrow onto another button**
 
 Turn off **Automatically Route Buttons** for the menu and show the routes with **View ▸ Show Button Routing** (Ctrl+7).
-Drag an arrow onto another button: while you drag, that button is marked gold, and when you let go that arrow key goes
+Drag an arrow onto another button: while you drag, that button lights up (as in Encore), and when you let go that arrow key goes
 to that button ([17.3](#173-setting-routing-and-numbers-manually)).
 
-![The first button's Down arrow dragged onto the fourth button (the destination is marked gold)](../images/en/advanced/drag-route.png)
+![The first button's Down arrow dragged onto the fourth button (the destination button lights up)](../images/en/advanced/drag-route.png)
 
 **The Menu Viewer tab's ▼**
 
@@ -360,4 +387,4 @@ Listed here so you are not frustrated searching for them.
 | Writing to discs on macOS and Linux | No (Windows can write to recorder discs). Writes folders, ISOs, and DDP Images for DVDs |
 | Copy protection (CSS, AACS) | No. Only Region Code flags |
 | BD-J menus | No. Blu-ray uses HDMV |
-| GOP header marks on the scale and Alt+GOP stepping | No. For MPEG-2 passed through unchanged, chapter points and trims automatically snap to GOP starts (converted video can cut at any frame) |
+| GOP header marks on the scale | No. With Alt, the Monitor's step buttons go to the previous or next GOP ([26.7](26-screen-reference.md#267-monitor)). For MPEG-2 passed through unchanged, chapter points and trims automatically snap to GOP starts (converted video can cut at any frame) |

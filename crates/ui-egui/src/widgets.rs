@@ -206,6 +206,7 @@ impl CraftTips for egui::Response {
             info.selected = on.then_some(true);
             info
         });
+        crate::accessible::note_button_focus(&self);
         self
     }
 
@@ -330,8 +331,10 @@ fn fold_column<R>(
             .label(name)
             .enabled(ui.is_enabled())
             .show(ui);
+        // M6.1445: the heading takes a click but not the keyboard: the triangle is the fold's one stop of Tab; the
+        // heading was a second stop, with no mark of the keyboard.
         if ui
-            .add(egui::Label::new(heading).sense(egui::Sense::click()))
+            .add(egui::Label::new(heading).sense(egui::Sense::CLICK))
             .clicked()
         {
             shown = !shown;
@@ -564,7 +567,8 @@ impl<N: egui::emath::Numeric> egui::Widget for Number<'_, N> {
         use craft_ui::text::NumberField;
         let enabled = ui.is_enabled();
         let current = self.value.to_f64();
-        let shown = (!self.blank && !(self.zero_is_auto && current == 0.0)).then_some(current);
+        let automatic = !self.blank && self.zero_is_auto && current == 0.0;
+        let shown = (!self.blank && !automatic).then_some(current);
         // An accessible name for every field (M6.582, as `Text`'s): its own, else "Value".
         let label = if self.label.trim().is_empty() {
             crate::i18n::tl!("Value").to_owned()
@@ -582,7 +586,8 @@ impl<N: egui::emath::Numeric> egui::Widget for Number<'_, N> {
         field = field
             .step(if whole { speed.max(1.0).round() } else { speed })
             .scrub_step(speed);
-        if let Some(unit) = self.unit.filter(|unit| !unit.is_empty()) {
+        // M6.1364: "Auto" alone, as a number's unit does not go with it ("Auto Mbps" was shown).
+        if let Some(unit) = self.unit.filter(|unit| !unit.is_empty() && !automatic) {
             field = field.unit(unit);
         }
         if let Some(decimals) = self.decimals {
@@ -592,9 +597,13 @@ impl<N: egui::emath::Numeric> egui::Widget for Number<'_, N> {
         }
         let output = field.show(ui);
         let edit = output.edit;
-        // M6.595: as a text field's ([`Text::show`]).
+        // M6.595: as a text field's ([`Text::show`]), and M6.1445 in a dialog.
         if edit.submitted {
-            release_keyboard(ui.ctx());
+            if in_dialog(ui.ctx()) {
+                field_entered(ui.ctx());
+            } else {
+                release_keyboard(ui.ctx());
+            }
         }
         let has_focus = craft_ui::runtime::focus::has(ui.ctx(), edit.response.id);
         note_field(
@@ -701,6 +710,14 @@ pub(crate) fn clean_field_has_keys(ctx: &egui::Context) -> bool {
     };
     // Noted in this pass or the one before (shortcuts are read before the panels draw).
     clean.pass + 1 >= ctx.cumulative_pass_nr() && craft_ui::runtime::focus::has(ctx, clean.id)
+}
+
+/// M6.1453: whether a text or number field is being typed in: the keyboard is on a Craft field, whose stop holds a
+/// draft (DiscCraft draws no egui text field). Not a Craft check box, colour well or button, which keep the keyboard
+/// after a click (the window's arena holds egui's focus for them): an edit that waits while a field is typed in waited
+/// on them until the keyboard went elsewhere.
+pub(crate) fn typing_in_a_field(ctx: &egui::Context) -> bool {
+    craft_ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| rec.stop.text)
 }
 
 /// `value` kept to `range`.
@@ -939,8 +956,14 @@ impl<'a> Text<'a> {
         }
         // M6.595: Enter commits a one-line field and hands the keyboard back, so that Ctrl+Z after it undoes the change
         // and not the typing still held by the field.
+        // M6.1445: in a dialog the Enter is its default button's ([`CraftDialog::show`]), and the keyboard stays in the
+        // dialog.
         if edit.submitted && self.lines.is_none() {
-            release_keyboard(ui.ctx());
+            if in_dialog(ui.ctx()) {
+                field_entered(ui.ctx());
+            } else {
+                release_keyboard(ui.ctx());
+            }
             // M6.618: and the Enter is the field's alone. The field gives the keyboard up in this pass, so a later
             // part of the window took the same Enter too (an open preview's remote pressed its highlighted button).
             let _ =
@@ -1142,6 +1165,53 @@ fn ran_as_clicked(output: craft_ui::menu::MenuItemOutput) -> egui::Response {
     response
 }
 
+/// M6.1445: whether the part being drawn is in the body of a [`dialog`] (a field's Enter is the dialog's default
+/// button).
+fn in_dialog(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<usize>(dialog_body_id()))
+        .is_some_and(|depth| depth > 0)
+}
+
+/// Where [`in_dialog`] keeps how many dialog bodies are being drawn.
+fn dialog_body_id() -> egui::Id {
+    egui::Id::unique("disccraft dialog body")
+}
+
+/// Where a field of the dialog being drawn notes that Enter was pressed in it ([`field_entered`]).
+fn field_enter_id() -> egui::Id {
+    egui::Id::unique("disccraft dialog field enter")
+}
+
+/// M6.1445: Enter was pressed in a one-line field of the dialog being drawn, and the field committed what it holds: the
+/// dialog answers with its default button ([`CraftDialog::show`]). Not in craft-ui's measuring run of the body.
+fn field_entered(ctx: &egui::Context) {
+    if !craft_ui::runtime::measure::active(ctx) {
+        ctx.data_mut(|data| data.insert_temp(field_enter_id(), true));
+    }
+}
+
+/// One more dialog body being drawn while it lives ([`in_dialog`]).
+struct DialogBody(egui::Context);
+
+impl DialogBody {
+    fn enter(ctx: &egui::Context) -> Self {
+        ctx.data_mut(|data| {
+            let depth = data.get_temp_mut_or_default::<usize>(dialog_body_id());
+            *depth = depth.saturating_add(1);
+        });
+        Self(ctx.clone())
+    }
+}
+
+impl Drop for DialogBody {
+    fn drop(&mut self) {
+        self.0.data_mut(|data| {
+            let depth = data.get_temp_mut_or_default::<usize>(dialog_body_id());
+            *depth = depth.saturating_sub(1);
+        });
+    }
+}
+
 /// What a shown [`dialog`] answers in this pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DialogAnswer {
@@ -1254,6 +1324,15 @@ impl<'a> CraftDialog<'a> {
             side,
             footer,
         } = self;
+        // M6.1445: Enter in a field picks the default button (OK), as in a Windows dialog and the Craft apps': the
+        // first `Accept` button, while it takes clicks. DiscCraft's fields keep their Enter (`submits`, M6.618), and
+        // craft-ui's own Enter for the default button did not come from a field in DiscCraft's window: Enter in New
+        // Project's name, the interval of chapter points, a color set's name or a link's search did nothing.
+        let default_button = buttons.iter().position(|button| {
+            button.role() == craft_ui::sections::DialogRole::Accept && button.is_enabled()
+        });
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(field_enter_id(), false));
         let mut open = true;
         let mut shown = Dialog::new(title).opened(Bind::bound(&mut open));
         if let Some(note) = note {
@@ -1282,6 +1361,8 @@ impl<'a> CraftDialog<'a> {
                 // ids of that run too: debug builds marked the dialog's widgets as a second use of their ids on the
                 // frame it opened. The measuring run has ids of its own (a measuring run moves no focus and keeps
                 // nothing, so its widgets' state is of no use to the run that shows).
+                // M6.1445: a modal dialog's fields give their Enter to its default button; a modeless one's keep it.
+                let _body = (!modeless).then(|| DialogBody::enter(ui.ctx()));
                 if craft_ui::runtime::measure::active(ui.ctx()) {
                     ui.push_id("disccraft measuring run", |ui| body(ui));
                 } else {
@@ -1289,12 +1370,40 @@ impl<'a> CraftDialog<'a> {
                 }
             })
             .output;
-        ui.ctx().data_mut(|data| {
+        let ctx = ui.ctx().clone();
+        let pass = ctx.cumulative_pass_nr();
+        // M6.1445: Esc cancels the dialog while one of DiscCraft's own controls in it has the keyboard (Preferences'
+        // list of pages, a button drawn as a picture): craft-ui leaves the Escape of a control not its own to that
+        // control, and egui only took the keyboard off it. What had the keyboard is read from the last pass, as egui
+        // let go of it before this one began; not when a part of the dialog took the Escape.
+        let own_key = dialog_rect_id(area).with("own control has the keyboard");
+        let had_own = ctx
+            .data(|data| data.get_temp::<u64>(own_key))
+            .is_some_and(|seen| seen.saturating_add(1) >= pass);
+        let layer = output.response.layer_id;
+        let has_own = ctx
+            .memory(|memory| memory.focused())
+            .and_then(|focused| ctx.read_response(focused))
+            .is_some_and(|focused| focused.layer_id == layer);
+        let entered = ctx.data_mut(|data| {
             data.insert_temp(dialog_rect_id(area), output.response.rect);
+            data.insert_temp(dialog_rect_id(area).with("pass"), pass);
+            if has_own {
+                data.insert_temp(own_key, pass);
+            }
+            data.remove_temp::<bool>(field_enter_id()).unwrap_or(false)
         });
-        match output.picked {
+        let picked = output
+            .picked
+            .or_else(|| default_button.filter(|_| entered && open));
+        let escaped = || {
+            !modeless
+                && had_own
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        };
+        match picked {
             Some(index) => DialogAnswer::Picked(index),
-            None if !open || output.closed.is_some() => DialogAnswer::Closed,
+            None if !open || output.closed.is_some() || escaped() => DialogAnswer::Closed,
             None => DialogAnswer::Open,
         }
     }
@@ -1310,6 +1419,16 @@ impl DialogAnswer {
             DialogAnswer::Open => None,
         }
     }
+}
+
+/// M6.1445: where the Craft dialog named `area` stands, when the window's last pass showed it.
+#[cfg(test)]
+pub(crate) fn dialog_shown(ctx: &egui::Context, area: &str) -> Option<egui::Rect> {
+    let id = dialog_rect_id(area);
+    let pass = ctx.data(|data| data.get_temp::<u64>(id.with("pass")))?;
+    (pass.saturating_add(1) >= ctx.cumulative_pass_nr())
+        .then(|| ctx.data(|data| data.get_temp::<egui::Rect>(id)))
+        .flatten()
 }
 
 /// Where the manual's capture script finds the rect of the Craft dialog named `area` ([`dialog`]).
@@ -1713,6 +1832,53 @@ mod tests {
         assert_eq!(DialogAnswer::Closed.accepted(), Some(false));
         assert_eq!(DialogAnswer::Picked(1).accepted(), Some(false));
         assert_eq!(DialogAnswer::Open.accepted(), None);
+    }
+
+    /// Every text a pass painted.
+    fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, texts)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        shapes
+            .iter()
+            .for_each(|clipped| walk(&clipped.shape, &mut texts));
+        texts
+    }
+
+    /// M6.1364: an automatic field shows "Auto" alone, without the unit of a number ("Auto Mbps" in Edit Quality
+    /// Presets' Minimum Bitrate); a number shows its unit.
+    #[test]
+    fn an_automatic_number_shows_no_unit() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let shown = |mut rate: f64| {
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let _ = ui.add(
+                        Number::new(&mut rate)
+                            .range(0.0..=9.8)
+                            .zero_is_auto()
+                            .fixed_decimals(1)
+                            .label("Minimum Bitrate:")
+                            .suffix(" Mbps"),
+                    );
+                });
+                output.textures_delta.clear();
+                texts = painted_texts(&output.shapes);
+            }
+            texts.join(" ")
+        };
+        let auto = shown(0.0);
+        assert!(!auto.contains("Mbps"), "{auto:?}");
+        assert!(!auto.trim().is_empty(), "{auto:?}");
+        let rate = shown(1.5);
+        assert!(rate.contains("1.5") && rate.contains("Mbps"), "{rate:?}");
     }
 
     #[test]

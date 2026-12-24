@@ -234,3 +234,124 @@ fn a_chapter_in_a_gap_starts_a_group_too() {
     assert!(pictures[..32].iter().all(|picture| *picture < 5.0));
     assert!(pictures[32] > 10.0);
 }
+
+/// M6.1383: the numbers (`idr_pic_id`) of the IDR pictures of the stream's video, each with the number of its packet in
+/// decoding order, as ffmpeg's `trace_headers` reads them.
+fn idr_numbers(ffmpeg: &Path, stream: &Path) -> Vec<(usize, u32)> {
+    let traced = Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "trace", "-i"])
+        .arg(stream)
+        .args([
+            "-map",
+            "0:v",
+            "-c",
+            "copy",
+            "-bsf:v",
+            "trace_headers",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    let mut packet = 0_usize;
+    let mut found: Vec<(usize, u32)> = Vec::new();
+    for line in String::from_utf8_lossy(&traced.stderr).lines() {
+        if !line.contains("trace_headers") {
+            continue;
+        }
+        if line.contains("Packet:") {
+            packet += 1;
+        } else if line.contains("idr_pic_id")
+            && let Some(value) = line
+                .rsplit('=')
+                .next()
+                .and_then(|value| value.trim().parse().ok())
+            && found.last().is_none_or(|(last, _)| *last != packet)
+        {
+            found.push((packet, value));
+        }
+    }
+    found
+}
+
+/// M6.1383: a chapter one picture after the start of a group (the clip's second picture, and a chapter right after
+/// another one), and one on the clip's last picture, start groups of their own too: before, each started with the picture
+/// before it, a picture early. The picture before it, or the chapter's own, is a group alone: H.264's is numbered apart
+/// from the IDR pictures beside it. And in the black in front of a clip, a chapter a picture after its start and one a
+/// picture before its end.
+#[test]
+fn a_chapter_a_picture_after_the_start_of_a_group_starts_one_too() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("chapters-a-picture-on").unwrap();
+    let video = steps(&ffmpeg, &dir);
+    // Frames 1, 70, 71 and 239 of the timeline are pictures 1, 56, 57 and 191 of the disc.
+    let chapters = [1, 56, 57, 191];
+    for codec in [BdCodec::H264, BdCodec::Mpeg2] {
+        let name = format!("{codec:?}");
+        let out = dir.path().join(format!("bd-{name}"));
+        let cache = dir.path().join(format!("cache-{name}"));
+        let stream = out.join("BDMV/STREAM/00001.m2ts");
+        let build = |frames: &[i64]| {
+            let (project, _) = project(&video, (codec, None), frames);
+            build_bdmv_with(&project, &out, &cache, &mut |_, _| {}).unwrap();
+            (shown(&ffmpeg, &stream), groups(&ffprobe, &stream))
+        };
+        let (plain, regular) = build(&[]);
+        let (pictures, starts) = build(&[1, 70, 71, 239]);
+        for chapter in chapters {
+            assert!(!regular.contains(&chapter), "{name}: {regular:?}");
+            assert!(starts.contains(&chapter), "{name}: {starts:?}");
+        }
+        assert!(starts.contains(&0), "{name}: {starts:?}");
+        assert_eq!(pictures.len() as i64, PICTURES, "{name}");
+        for (at, (picture, plain)) in pictures.iter().zip(&plain).enumerate() {
+            assert!(
+                (picture - plain).abs() < 0.5,
+                "{name}: picture {at} is {picture}, {plain} without chapters"
+            );
+        }
+        if codec == BdCodec::H264 {
+            let numbers = idr_numbers(&ffmpeg, &stream);
+            assert!(numbers.len() >= starts.len(), "{numbers:?}");
+            for pair in numbers.windows(2) {
+                let [(a, first), (b, second)] = pair else {
+                    continue;
+                };
+                assert!(*b > a + 1 || first != second, "{numbers:?}");
+            }
+        }
+    }
+
+    // In the black of a gap of 40 frames (32 pictures): frames 1 and 39 are pictures 1 and 31.
+    let (mut project, timeline) = project(&video, (BdCodec::H264, None), &[1, 39]);
+    project.timeline_mut(timeline).unwrap().video_gaps = vec![40];
+    let out = dir.path().join("bd-gap");
+    build_bdmv_with(
+        &project,
+        &out,
+        &dir.path().join("cache-gap"),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    let stream = out.join("BDMV/STREAM/00001.m2ts");
+    let starts = groups(&ffprobe, &stream);
+    for start in [0, 1, 31, 32] {
+        assert!(starts.contains(&start), "{starts:?}");
+    }
+    let pictures = shown(&ffmpeg, &stream);
+    assert_eq!(pictures.len() as i64, PICTURES + 32);
+    assert!(pictures[..32].iter().all(|picture| *picture < 5.0));
+    assert!(pictures[32] > 10.0);
+    let numbers = idr_numbers(&ffmpeg, &stream);
+    assert!(numbers.len() >= starts.len(), "{numbers:?}");
+    for pair in numbers.windows(2) {
+        let [(a, first), (b, second)] = pair else {
+            continue;
+        };
+        assert!(*b > a + 1 || first != second, "{numbers:?}");
+    }
+}

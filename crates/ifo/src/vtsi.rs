@@ -3,7 +3,7 @@ use crate::attr::{AudioAttr, VideoAttr};
 use crate::bytes::{Reader, SECTOR, Writer, u32_from_usize};
 use crate::menu;
 use crate::pgc::{self, Cell, Pgc};
-use crate::vtsm::{VtsMenus, read_vtsm_pgci_ut, write_vtsm_pgci_ut};
+use crate::vtsm::{MenuAttributes, VtsMenus, read_vtsm_pgci_ut, write_vtsm_pgci_ut};
 
 /// Where the VTSI_MAT DiscCraft writes ends (its end address 0x3FF): after its last field.
 const VTSI_MAT_END: usize = 0x400;
@@ -253,13 +253,18 @@ pub fn write_vtsi(v: &Vtsi) -> Result<Vec<u8>, IfoError> {
     w.put_u32(0x0DC, 0);
 
     // The menus of the title set are made by DiscCraft at full size, whatever the title's own picture size is.
-    // (MPEG-2 also when the title is MPEG-1.)
-    let menu_video = VideoAttr {
-        resolution: crate::Resolution::Full,
-        mpeg1: false,
-        ..v.video
-    };
-    w.put_slice(0x100, &menu_video.to_bytes());
+    // (MPEG-2 also when the title is MPEG-1.) M6.1301: menus with their own attributes have those.
+    match v.menus.as_ref().and_then(|menus| menus.attributes) {
+        Some(attributes) => write_menu_attributes(&mut w, &attributes),
+        None => {
+            let menu_video = VideoAttr {
+                resolution: crate::Resolution::Full,
+                mpeg1: false,
+                ..v.video
+            };
+            w.put_slice(0x100, &menu_video.to_bytes());
+        }
+    }
     w.put_slice(0x200, &v.video.to_bytes());
 
     w.put_u16(
@@ -365,6 +370,35 @@ pub fn write_vtsi(v: &Vtsi) -> Result<Vec<u8>, IfoError> {
     w.put_u32(0x0E4, u32_from_usize(vobu_ptr)?);
 
     Ok(w.into_bytes())
+}
+
+/// M6.1301: the title set's menus' own attributes at VTSI_MAT 0x100 to 0x15B, as the VMGM's are in the VMGI_MAT: the
+/// video, one audio stream or none, and one subpicture stream (2-bit run lengths, no language) or none.
+fn write_menu_attributes(w: &mut Writer, attributes: &MenuAttributes) {
+    w.put_slice(0x100, &attributes.video.to_bytes());
+    match &attributes.audio {
+        Some(audio) => {
+            w.put_u16(0x102, 1);
+            w.put_slice(0x104, &audio.to_bytes());
+        }
+        None => w.put_u16(0x102, 0),
+    }
+    w.put_u16(0x154, u16::from(attributes.subpicture));
+}
+
+/// M6.1301: the attributes of the title set's menus with a menu VOBS (0x100 to 0x15B): a VTSM has one audio stream at
+/// most and one subpicture stream at most; a count over that takes the first.
+fn read_menu_attributes(r: &Reader<'_>) -> Result<MenuAttributes, IfoError> {
+    let video = VideoAttr::from_bytes(read_array2(r, 0x100)?)?;
+    let audio = match r.u16(0x102)? {
+        0 => None,
+        _ => Some(AudioAttr::from_bytes(read_array8(r, 0x104)?)?),
+    };
+    Ok(MenuAttributes {
+        video,
+        audio,
+        subpicture: r.u16(0x154)? > 0,
+    })
 }
 
 /// Read a VTSI file and reconstruct the M2 model.
@@ -531,6 +565,7 @@ fn read_menus(
     let vobu = table_start(r, r.u32(0x0DC)?, ifo_sectors)?;
     menus.vobu_starts = menu::read_vobu_admap(r, vobu, "VTSM_VOBU_ADMAP")?.0;
     menus.vobs_sectors = menu_vobs;
+    menus.attributes = Some(read_menu_attributes(r)?);
     Ok(Some(menus))
 }
 
@@ -1323,7 +1358,7 @@ mod tests {
     use crate::bytes::{Reader, SECTOR};
     use crate::menu::CellAddress;
     use crate::pgc::{Cell, Pgc};
-    use crate::vtsm::{VtsMenuPgc, VtsMenus};
+    use crate::vtsm::{MenuAttributes, VtsMenuPgc, VtsMenus};
 
     fn sample_vtsi() -> Vtsi {
         Vtsi {
@@ -1494,6 +1529,21 @@ mod tests {
             }],
             vobu_starts: vec![0],
             vobs_sectors: 30,
+            // M6.1301: 16:9 menus with sound for a 4:3 title.
+            attributes: Some(MenuAttributes {
+                video: VideoAttr {
+                    wide: true,
+                    ..v.video
+                },
+                audio: Some(AudioAttr {
+                    coding: AudioCoding::Lpcm,
+                    channels: 2,
+                    language: None,
+                    bits: 16,
+                    sample_rate: 48_000,
+                }),
+                subpicture: true,
+            }),
         });
         v
     }
@@ -1520,6 +1570,10 @@ mod tests {
         let pointers = [0x0C8, 0x0CC, 0x0D0, 0x0D4, 0x0D8, 0x0DC, 0x0E0, 0x0E4]
             .map(|at| r.u32(at).unwrap_or(0));
         assert_eq!(pointers, [1, 2, 3, 4, 5, 6, 7, 8]);
+        // M6.1301: the menus' own attributes: 16:9 (the title's 4:3 at 0x200), one audio stream, one subpicture stream.
+        assert_eq!(data.get(0x100..0x102), Some(&[0x4E, 0x00][..]));
+        assert_eq!(data.get(0x200..0x202), Some(&[0x43, 0x00][..]));
+        assert_eq!((r.u16(0x102)?, r.u16(0x154)?), (1, 1));
         assert_eq!(read_vtsi(&data)?, v);
         Ok(())
     }

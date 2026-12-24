@@ -206,15 +206,16 @@ fn film_cut_inside_a_gop_stays_converted() {
     let _ = run("timeline.setAspect", wide("4:3"));
     let found = run("asset.transcodeStatus", json!({}));
     assert_eq!(status(found), (json!("untranscoded"), json!("cut")));
-    // Cut on a frame (8 frames of the timeline in: the file's 30th) while the other end is not at a GOP yet.
+    // Cut on a frame (30 frames of the timeline in: the file's 30th, the clip staying where it is, M6.1307) while the other
+    // end is not at a GOP yet.
     assert_eq!(
-        run("timeline.trimVideo", trim("in", 8)),
+        run("timeline.trimVideo", trim("in", 30)),
         json!({"start": 30, "end": 43})
     );
     let found = run("asset.transcodeStatus", json!({}));
     assert_eq!(status(found), (json!("untranscoded"), json!("cut")));
     assert_eq!(
-        run("timeline.trimVideo", trim("out", 14)),
+        run("timeline.trimVideo", trim("out", 44)),
         json!({"start": 30, "end": 45})
     );
     let found = run("asset.transcodeStatus", json!({}));
@@ -294,10 +295,11 @@ fn film_is_as_long_converted() {
     let _ = run("timeline.setAspect", wide("4:3"));
     let status = run("asset.transcodeStatus", json!({}));
     assert_eq!(status["assets"][0]["dvdReason"]["code"], json!("cut"));
+    // (M6.1307: 22 frames of empty track in front of the clip, which stays where it was, and its 40.)
     let clips = run("timeline.clips", json!({ "timeline": timeline }));
     assert_eq!(
         (clips["duration"].as_i64().unwrap() + FRAME / 2) / FRAME,
-        40
+        22 + 40
     );
 }
 
@@ -332,4 +334,65 @@ fn video_of_another_rate_is_as_long_as_it_is_shown() {
         let timeline = timeline_of(&mut session, setup, &path);
         assert_eq!(chapter_and_length(&mut session, &timeline, 40), (40, 60));
     }
+}
+
+/// M6.1308: Step Backward and Step Forward of the monitor with Alt held go to the previous and the next GOP, as in Encore
+/// CS6: those of MPEG-2 that goes on the disc as it is, inside the clip's trim, with its ends. Video converted for the disc
+/// has none of the file's, and the monitor steps one frame there.
+#[test]
+fn alt_steps_go_to_the_gops() {
+    let dir = TempDir::new("gop-steps").unwrap();
+    let path = dir.join("gops.m2v");
+    // 45 frames, a GOP every 15.
+    std::fs::write(&path, stream((Standard::Ntsc, Format::Sd, false), 45, 15)).unwrap();
+    let mut session = Session::new();
+    let new = [("file.new", json!({"kind": "dvd", "standard": "ntsc"}))];
+    let timeline = timeline_of(&mut session, &new, &path);
+    let mut step = |frame: i64, forward: bool| {
+        let to = session
+            .execute(
+                "timeline.stepGop",
+                &json!({"timeline": timeline, "time": frame * FRAME, "forward": forward}),
+            )
+            .unwrap();
+        to["time"].as_i64().map(|ticks| (ticks + FRAME / 2) / FRAME)
+    };
+    assert_eq!(step(0, true), Some(15));
+    assert_eq!(step(15, true), Some(30));
+    assert_eq!(step(31, true), Some(45));
+    assert_eq!(step(45, true), None);
+    assert_eq!(step(31, false), Some(30));
+    assert_eq!(step(30, false), Some(15));
+    assert_eq!(step(7, false), Some(0));
+    assert_eq!(step(0, false), Some(0));
+    // Trimmed at its second GOP: the file's frames 15 to 45 at 15 to 45 of the timeline, after the gap the trim leaves
+    // (M6.1307, as in Encore): the gap in front of the clip steps one frame, its GOPs are at 15 and 30, its end at 45.
+    let trim = json!({"timeline": timeline, "clip": 0, "edge": "in", "time": 15 * FRAME});
+    let _ = session.execute("timeline.trimVideo", &trim).unwrap();
+    let mut step = |frame: i64, forward: bool| {
+        let to = session
+            .execute(
+                "timeline.stepGop",
+                &json!({"timeline": timeline, "time": frame * FRAME, "forward": forward}),
+            )
+            .unwrap();
+        to["time"].as_i64().map(|ticks| (ticks + FRAME / 2) / FRAME)
+    };
+    assert_eq!(step(0, true), None);
+    assert_eq!(step(15, true), Some(30));
+    assert_eq!(step(31, true), Some(45));
+    assert_eq!(step(29, false), Some(15));
+
+    // 25 pictures a second on an NTSC DVD: converted, so the monitor steps one frame.
+    let path = dir.join("pal.m2v");
+    std::fs::write(&path, stream((Standard::Pal, Format::Sd, false), 50, 12)).unwrap();
+    let mut session = Session::new();
+    let timeline = timeline_of(&mut session, &new, &path);
+    let to = session
+        .execute(
+            "timeline.stepGop",
+            &json!({"timeline": timeline, "time": 20 * FRAME, "forward": true}),
+        )
+        .unwrap();
+    assert_eq!(to, json!({"time": null}));
 }

@@ -417,6 +417,24 @@ pub(crate) fn screens(segments: &[crate::sup::PgSegment]) -> Vec<ScreenAt> {
         .collect()
 }
 
+/// M6.1354: when each picture that `segments` show is on the screen (90 kHz, [`screens`]), but for the last when no later
+/// display set takes it off (it has no end of its own: [`screens`] gives it five seconds).
+pub(crate) fn shown_times(segments: &[crate::sup::PgSegment]) -> Vec<(i64, i64)> {
+    let last = segments
+        .iter()
+        .filter_map(|segment| {
+            let (&kind, rest) = segment.data.split_first()?;
+            (kind == PCS).then_some(())?;
+            parse_pcs(segment.pts, rest.get(2..)?).map(|composition| composition.pts)
+        })
+        .max();
+    screens(segments)
+        .into_iter()
+        .filter(|screen| last.is_some_and(|last| screen.from < last))
+        .map(|screen| (screen.from, screen.to))
+        .collect()
+}
+
 /// The picture that `segments`, those of a [`ScreenAt`], come to, scaled to `frame`. `None` when it shows nothing, or
 /// when so much would have to be read for it that a window that draws it would stand still (no disc has that).
 pub(crate) fn screen(segments: &[crate::sup::PgSegment], frame: (u16, u16)) -> Option<Picture> {
@@ -1309,6 +1327,17 @@ mod tests {
             }
             for found in super::screens(&segments) {
                 let _ = super::screen(&segments[found.segments], (720, 480));
+            }
+            // M6.1363: when they show, whatever times the file gives them.
+            for times in [[0, 0, 0], [90_000, 45_000, 0], [i64::MIN, i64::MAX, -1]] {
+                for (at, segment) in segments.iter_mut().enumerate() {
+                    segment.pts = times[at % 3];
+                }
+                assert!(
+                    super::shown_times(&segments)
+                        .iter()
+                        .all(|(from, to)| from < to)
+                );
             }
         });
         let shown = |x: u16| Shown {

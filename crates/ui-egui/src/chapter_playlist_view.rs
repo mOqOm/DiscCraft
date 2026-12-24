@@ -11,7 +11,7 @@ use crate::project_panel::chapter_entry;
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 
-use disccraft_project::{ChapterPlaylist, PlaybackOrder, Timeline, format_time};
+use disccraft_project::{ChapterPlaylist, PlaybackOrder, Timeline, format_time_at};
 use egui::{Ui, vec2};
 
 /// The timeline's table's part of the tables' width (it has three columns, the playlist's four).
@@ -75,7 +75,9 @@ impl DiscCraftApp {
 
         ui.divider();
         ui.horizontal(|ui| {
-            ui.label(tlf!("Duration: {time}", time = self.duration_text(total)));
+            // (M6.1406: in its master timeline's title's frames.)
+            let time = self.timeline_seconds_text(timeline.id, total);
+            ui.label(tlf!("Duration: {time}", time = time));
             ui.add_space(crate::theme::GROUP_GAP);
             ui.label(tl!("Playback:"));
             self.playback_order_combo(ui, id, playlist.order, "viewer");
@@ -99,7 +101,8 @@ impl DiscCraftApp {
     /// 左の表: マスタータイムラインのチャプター。行のどこを押しても選び（M6.425: 行全体が選択の色。Shift+クリックで
     /// 範囲、Ctrl+クリックで 1 つずつ足す・外す、表の上での Ctrl+A ですべて）、ダブルクリックでその行を右に加える。
     fn master_chapter_table(&mut self, ui: &mut Ui, id: u64, timeline: &Timeline) {
-        let settings = self.session.project.settings.clone();
+        // (M6.1406: in its title's frames.)
+        let rate = crate::title_formats::timeline_timecode_rate(&self.session.project, timeline);
         let picks = self.picked_chapters(id);
         let mut clicked = None;
         let mut added = None;
@@ -121,7 +124,7 @@ impl DiscCraftApp {
                             let first = ui.label(index.saturating_add(1).to_string()).rect;
                             let name = crate::timeline_view::chapter_label(&chapter.name, index);
                             let _ = crate::theme::label_within(ui, &name, room);
-                            let last = ui.label(format_time(chapter.time, &settings)).rect;
+                            let last = ui.label(format_time_at(chapter.time, rate)).rect;
                             let row = crate::theme::table_row(
                                 ui,
                                 egui::Id::unique("master_chapter_row").with((id, index)),
@@ -214,7 +217,8 @@ impl DiscCraftApp {
         playlist: &ChapterPlaylist,
         timeline: &Timeline,
     ) {
-        let settings = self.session.project.settings.clone();
+        // (M6.1406: in its master timeline's title's frames.)
+        let rate = crate::title_formats::timeline_timecode_rate(&self.session.project, timeline);
         let selected = self
             .chapter_entry_pick
             .filter(|(list, _)| *list == id)
@@ -249,9 +253,9 @@ impl DiscCraftApp {
                             |point| crate::timeline_view::chapter_label(&point.name, index),
                         );
                         let _ = crate::theme::label_within(ui, &name, room);
-                        let last = ui
-                            .label(point.map_or_else(String::new, |point| {
-                                format_time(point.time, &settings)
+                        let last =
+                            ui.label(point.map_or_else(String::new, |point| {
+                                format_time_at(point.time, rate)
                             }))
                             .rect;
                         let row = crate::theme::table_row(

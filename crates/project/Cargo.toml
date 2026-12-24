@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# M6.1330: the picture kept in a converted button's video frame, written into the project file as a PNG.
+png.workspace = true
 thiserror.workspace = true
 filmcraft-time.workspace = true
 # M6.568: an imported file's kind from its first bytes.

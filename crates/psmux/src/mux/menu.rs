@@ -19,8 +19,9 @@ pub struct MenuVobInput<'a> {
     /// For a 16:9 menu shown letterboxed on a 4:3 television, the highlights placed on its letterboxed picture:
     /// one subpicture unit for sub stream 0x21 (the PGC's letterbox stream), with the HLI's letterbox group.
     pub letterbox_spu: Option<&'a [u8]>,
-    /// Highlight information to write into the NAV pack.
-    pub hli: &'a Hli,
+    /// Highlight information to write into the NAV pack; `None` for a menu without buttons (M6.1375: Encore CS6 writes
+    /// one without it, HLI_SS 0).
+    pub hli: Option<&'a Hli>,
     /// VOB id written into NAV packs.
     pub vob_id: u16,
     /// True for NTSC, false for PAL.
@@ -477,13 +478,12 @@ fn write_pci_gi(
         .get_mut(PCI_DATA..pci_end)
         .ok_or_else(|| invalid("PCI data out of range"))?;
 
+    let Some(hli) = input.hli else {
+        return Ok(());
+    };
     let hli = Hli {
         start_ptm: s_ptm,
-        buttons: input.hli.buttons.clone(),
-        letterbox: input.hli.letterbox.clone(),
-        default_button: input.hli.default_button,
-        button_offset: input.hli.button_offset,
-        color_sets: input.hli.color_sets,
+        ..hli.clone()
     };
     write_hli(&hli, pci)
 }
@@ -750,6 +750,7 @@ mod tests {
                 test_button(1, 2, 3, 3),
             ],
             letterbox: Vec::new(),
+            wide: false,
             default_button: 1,
             button_offset: 0,
             color_sets: [[0u8; 8]; 3],
@@ -790,7 +791,7 @@ mod tests {
             video_data: &video_data,
             spu: &spu,
             letterbox_spu: None,
-            hli: &hli,
+            hli: Some(&hli),
             vob_id: 1,
             ntsc: true,
             first_sector: 0,
@@ -836,7 +837,7 @@ mod tests {
             .get(PCI_DATA..PCI_DATA + PCI_DATA_LEN)
             .ok_or_else(|| MuxError::Invalid("missing PCI data".to_string()))?;
         let got = read_hli(pci)?.ok_or_else(|| MuxError::Invalid("missing HLI".to_string()))?;
-        if got != *input.hli {
+        if Some(&got) != input.hli {
             return Err(MuxError::Invalid("HLI mismatch".to_string()));
         }
 
@@ -932,12 +933,13 @@ mod tests {
         let letterbox: Vec<u8> = (0u8..=255).cycle().take(2000).collect();
         let mut hli = test_hli(0);
         hli.letterbox = hli.buttons.clone();
+        hli.wide = true;
         let input = MenuVobInput {
             video: &video,
             video_data: &video_data,
             spu: &spu,
             letterbox_spu: Some(&letterbox),
-            hli: &hli,
+            hli: Some(&hli),
             vob_id: 1,
             ntsc: true,
             first_sector: 0,
@@ -1001,7 +1003,7 @@ mod tests {
                 video_data: &video_data,
                 spu: &[1; 100],
                 letterbox_spu: None,
-                hli: &hli,
+                hli: Some(&hli),
                 vob_id: 1,
                 ntsc,
                 first_sector: 0,
@@ -1032,7 +1034,7 @@ mod tests {
             video_data: &video_data,
             spu: &spu,
             letterbox_spu: None,
-            hli: &hli,
+            hli: Some(&hli),
             vob_id: 1,
             ntsc: true,
             first_sector: 0,

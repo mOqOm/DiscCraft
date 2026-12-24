@@ -17,7 +17,7 @@ const PSI_INTERVAL: u64 = 2_700_000;
 const PCR_INTERVAL: u64 = 1_080_000;
 const VIDEO_WINDOW: u64 = 13_500_000;
 const AUDIO_WINDOW: u64 = 6_750_000;
-const GRAPHICS_WINDOW: u64 = 27_000_000;
+pub(crate) const GRAPHICS_WINDOW: u64 = 27_000_000;
 const TICKS_PER_90KHZ: u64 = 300;
 const PACKET_TIME_NUMERATOR: u64 = 192 * 8 * 27_000_000;
 /// The packets of the tables in front of an entry point: the PAT, the PMT and the PCR.
@@ -50,7 +50,7 @@ const LONGEST_LEAD: u64 = 40_500_000;
 const TS_PAYLOAD: u64 = 184;
 
 /// How long before its decoding time (27 MHz) a PES packet of sound or graphics is to be in: 10 ms.
-const IN_TIME: u64 = 270_000;
+pub(crate) const IN_TIME: u64 = 270_000;
 
 /// The packets that are left of a PES packet.
 enum Packets {

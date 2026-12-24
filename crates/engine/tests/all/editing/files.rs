@@ -67,7 +67,7 @@ fn video_with_sound(pictures: usize, frames: usize) -> Vec<u8> {
 }
 
 /// `seconds` of silence, 16 bits stereo at 48 kHz.
-fn sound(seconds: u32) -> Vec<u8> {
+pub fn sound(seconds: u32) -> Vec<u8> {
     let bytes = 48_000 * 4 * seconds;
     let mut wav = Vec::new();
     wav.extend_from_slice(b"RIFF");

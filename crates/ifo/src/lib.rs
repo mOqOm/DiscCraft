@@ -47,4 +47,4 @@ pub use vmgi::{
     MenuPgc, ParentalTable, TitleEntry, VmgMenus, Vmgi, read_vmgi, vmgi_sectors, write_vmgi,
 };
 pub use vtsi::{BlockPlace, PgcCategory, TimeMap, Vtsi, read_vtsi, vts_attr_block, write_vtsi};
-pub use vtsm::{ROOT_MENU, VtsMenuPgc, VtsMenus};
+pub use vtsm::{MenuAttributes, ROOT_MENU, VtsMenuPgc, VtsMenus};

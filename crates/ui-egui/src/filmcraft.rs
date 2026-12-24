@@ -202,7 +202,7 @@ impl DiscCraftApp {
 /// A FilmCraft export running in the background (New Timeline from FilmCraft Sequence).
 pub(crate) struct FilmExport {
     /// The export's outcome, sent once.
-    receiver: std::sync::mpsc::Receiver<Result<(), String>>,
+    receiver: std::sync::mpsc::Receiver<Result<(), FilmFailure>>,
     /// The movie being written.
     output: std::path::PathBuf,
     /// The FilmCraft project and the sequence exported.
@@ -257,12 +257,46 @@ pub(crate) fn export_args(project: &str, sequence: u64, output: &std::path::Path
     ]
 }
 
+/// Why a FilmCraft export made no movie (M6.1439: said in the window's language when it is taken, [`FilmFailure::words`]; it
+/// was said in English, made on the export's thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FilmFailure {
+    /// `filmcraft-cli` could not be started: the system's words.
+    NotStarted(String),
+    /// It ended without the movie: what it wrote of why (FilmCraft's words), if anything.
+    Failed(String),
+    /// Its thread ended without an answer.
+    Stopped,
+}
+
+impl FilmFailure {
+    /// What the status bar says of it.
+    pub(crate) fn words(&self) -> String {
+        match self {
+            Self::NotStarted(error) => {
+                tlf!("FilmCraft could not be started: {error}", error = error)
+            }
+            Self::Failed(message) if message.is_empty() => {
+                tl!("FilmCraft could not export the sequence.").to_owned()
+            }
+            Self::Failed(message) => tlf!(
+                "FilmCraft could not export the sequence: {message}",
+                message = message
+            ),
+            Self::Stopped => tl!(
+                "DiscCraft met an error of its own. Please report it with the log files (Help ▸ Reveal Log Files…)."
+            )
+            .to_owned(),
+        }
+    }
+}
+
 /// Runs the export and reports how it went.
 fn run_export(
     cli: &std::path::Path,
     args: &[String],
     output: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<(), FilmFailure> {
     let mut command = std::process::Command::new(cli);
     let _ = command.args(args).stdin(std::process::Stdio::null());
     #[cfg(windows)]
@@ -271,19 +305,21 @@ fn run_export(
         // CREATE_NO_WINDOW: no console window flashes up beside the GUI.
         let _ = command.creation_flags(0x0800_0000);
     }
+    // M6.1350: a program without a window of its own is slowed down with the one that started it.
     let result = command
-        .output()
-        .map_err(|error| format!("{}: {error}", cli.display()))?;
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|export| {
+            let _ = disccraft_platform::priority::full_speed(export.id());
+            export.wait_with_output()
+        })
+        .map_err(|error| FilmFailure::NotStarted(format!("{}: {error}", cli.display())))?;
     if result.status.success() && output.is_file() {
         Ok(())
     } else {
         let message = String::from_utf8_lossy(&result.stderr);
-        let message = message.trim();
-        Err(if message.is_empty() {
-            "FilmCraft: the export failed".to_owned()
-        } else {
-            format!("FilmCraft: {message}")
-        })
+        Err(FilmFailure::Failed(message.trim().to_owned()))
     }
 }
 
@@ -370,12 +406,10 @@ impl DiscCraftApp {
                 self.film_export = Some(export);
                 return;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err("FilmCraft: the export stopped".to_owned())
-            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(FilmFailure::Stopped),
         };
-        if let Err(message) = outcome {
-            self.status = message;
+        if let Err(failure) = outcome {
+            self.status = failure.words();
             return;
         }
         let imported = self.run_command(
@@ -418,7 +452,10 @@ impl DiscCraftApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{SequenceChoice, export_args, file_stem_of, first_choice, parse_sequences};
+    use super::{
+        FilmFailure, SequenceChoice, export_args, file_stem_of, first_choice, parse_sequences,
+        run_export,
+    };
 
     fn sequence(name: &str, chapters: u64) -> SequenceChoice {
         SequenceChoice {
@@ -504,5 +541,30 @@ mod tests {
         assert_eq!(params.get("format"), Some(&serde_json::json!("h264")));
         assert_eq!(params.get("wait"), Some(&serde_json::json!(true)));
         Ok(())
+    }
+
+    /// M6.1439: why an export made no movie is said in the window's language, FilmCraft's and the system's words inside
+    /// (it was "FilmCraft: the export failed", "FilmCraft: the export stopped" and the system's words alone, in English).
+    #[test]
+    fn a_failed_export_is_told_in_the_windows_language() {
+        use crate::i18n::{Language, set_current, tl};
+        set_current(Language::Ja);
+        let cli = std::path::Path::new("nowhere/filmcraft-cli-missing");
+        let failed = run_export(cli, &[], std::path::Path::new("nowhere/out.mp4"));
+        let Err(FilmFailure::NotStarted(error)) = failed else {
+            panic!("{failed:?}");
+        };
+        assert!(error.starts_with("nowhere"), "{error}");
+        let words = FilmFailure::NotStarted(error.clone()).words();
+        assert!(words.contains(&error) && !words.is_ascii(), "{words}");
+        let plain = FilmFailure::Failed(String::new()).words();
+        assert_eq!(plain, tl!("FilmCraft could not export the sequence."));
+        assert!(!plain.is_ascii(), "{plain}");
+        let told = FilmFailure::Failed("no sequence 21".to_owned()).words();
+        assert!(
+            told.ends_with("no sequence 21") && !told.is_ascii(),
+            "{told}"
+        );
+        assert!(!FilmFailure::Stopped.words().is_ascii());
     }
 }

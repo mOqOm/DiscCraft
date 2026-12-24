@@ -118,6 +118,7 @@ impl Project {
         for page in self.menu_pages(menu) {
             if let Some(page) = self.menu_mut(page) {
                 page.own_color_set = false;
+                page.color_set_name = None;
                 page.color_set = Some(shared);
             }
         }

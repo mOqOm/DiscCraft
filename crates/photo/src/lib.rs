@@ -31,6 +31,7 @@ pub struct Image8 {
 mod apart;
 mod doc_cache;
 mod jpeg;
+mod places;
 mod reduced;
 mod still;
 mod svg;
@@ -39,6 +40,9 @@ mod wide_colours;
 mod write;
 
 pub use apart::{import_document, save_document};
+pub use places::{
+    LayerAlpha, LayerPlace, MAX_PRESS_PIXELS, PsdLayerBox, psd_layer_alpha, psd_layer_boxes,
+};
 pub use reduced::{
     LARGE_PICTURE, ReducedPicture, reduced_picture, refuse_too_large, small_picture,
 };
@@ -49,10 +53,10 @@ pub use still::{
 pub use svg::{is_svg, linked_pictures, render_svg_fill, render_svg_fit};
 pub use wide_colours::{WideColours, brighter_light};
 pub use write::{
-    MaskedGroup, PsdAdditions, PsdAntialias, PsdButtonAddition, PsdCaps, PsdCharStyle, PsdLayer,
-    PsdObjectSet, PsdRemovedSet, PsdScript, PsdShadow, PsdText, PsdTextAlign, SetPlace,
-    page_group_name, state_pixel_aspect, write_layered_psd, write_masked_psd, write_psd_over,
-    write_psd_over_at,
+    MaskedGroup, PsdAdditions, PsdAntialias, PsdButtonAddition, PsdCaps, PsdCharStyle,
+    PsdFramePicture, PsdLayer, PsdObjectSet, PsdRemovedSet, PsdScript, PsdShadow, PsdText,
+    PsdTextAlign, SetPlace, page_group_name, state_pixel_aspect, write_flat_psd, write_layered_psd,
+    write_masked_psd, write_psd_over, write_psd_over_at,
 };
 
 /// Errors returned by this crate.
@@ -121,12 +125,16 @@ pub struct PsdSubpicture {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// Each pixel the number of the topmost subpicture layer drawn there (half opaque or more; the layer's own
-    /// colour does not matter), 0 where none is.
+    /// Each pixel the number of the topmost subpicture layer drawn there (with an alpha of 64 or more, whatever the
+    /// layer's opacity, as Encore takes it, M6.1346; the layer's own colour does not matter), 0 where none is.
     pub values: Vec<u8>,
     /// The colour of each subpicture layer (`(=1)` to `(=3)`): its last opaque pixel, as Encore takes it. Encore's
     /// automatic colour set uses them.
     pub colors: [Option<[u8; 3]>; 3],
+    /// The opacity (0 to 255) of the layer each of [`PsdSubpicture::colors`] was taken from, 255 where there is none
+    /// (M6.1464: Encore's automatic colour set draws a colour of a layer below 100 % fainter, and tells such colours
+    /// apart).
+    pub opacities: [u8; 3],
     /// Each subpicture layer (`(=1)` to `(=3)`) as it is, in its own colours over the button's area: straight-alpha
     /// RGBA, `width * height * 4` bytes, the layers of one number laid over each other (M6.335: a Blu-ray menu's
     /// rich-colour highlights show them); `None` where the button has no such layer.
@@ -291,8 +299,26 @@ pub fn load_menu_background(path: &Path) -> Result<Image8, PhotoError> {
 
 /// Read a menu PSD that follows the Encore-compatible layer naming.
 pub fn load_psd_menu(path: &Path) -> Result<PsdMenu, PhotoError> {
+    load_psd_menu_placed(path, &[])
+}
+
+/// [`load_psd_menu`] with the layers `places` names moved and stretched there (M6.1331, [`LayerPlace`]): the buttons over
+/// their sets as they are then.
+///
+/// # Errors
+///
+/// As [`load_psd_menu`], and when a layer cannot be moved.
+pub fn load_psd_menu_placed(path: &Path, places: &[LayerPlace]) -> Result<PsdMenu, PhotoError> {
     let loaded = load_shared(path)?;
-    let (doc, canvas) = (&loaded.doc, loaded.canvas);
+    let placed;
+    let (doc, canvas) = if places.is_empty() {
+        (&loaded.doc, loaded.canvas)
+    } else {
+        let mut doc = loaded.doc.clone();
+        places::set_places(&mut doc.layers, loaded.canvas, places)?;
+        placed = doc;
+        (&placed, loaded.canvas)
+    };
     let background = render_background(doc, canvas)?;
     let mut buttons = Vec::new();
     let paged = doc.layers.iter().any(is_page_group);
@@ -521,12 +547,16 @@ pub enum LibraryFileKind {
     LayerSet,
     /// A replacement layer: a layered document of one `(!)` layer and nothing else.
     Replacement,
+    /// M6.1324: a background: a layered document of one layer that is its Background (no transparency channel, as
+    /// Photoshop keeps a flat picture), which Encore's Library lists as a background (docs/encore-behavior.md 9.79
+    /// D24); a layer with a transparency channel is a picture, however opaque.
+    Background,
 }
 
 /// What the file at `path` is as a Library item (M6.403, Encore's kinds by contents): a layered document (PSD, PSB,
 /// PhotoCraft) with button sets is a menu, or a button when one button set is all it has; one without is a layer set
-/// when it is one group, a replacement layer when it is one `(!)` layer, else a picture; any other file is a picture.
-/// The size and the name of the file do not count.
+/// when it is one group, a replacement layer when it is one `(!)` layer, a background when it is one Background layer
+/// (M6.1324), else a picture; any other file is a picture. The size and the name of the file do not count.
 ///
 /// # Errors
 ///
@@ -551,8 +581,24 @@ pub fn library_file_kind(path: &Path) -> Result<LibraryFileKind, PhotoError> {
     Ok(match only {
         Some(layer) if group(layer) => LibraryFileKind::LayerSet,
         Some(layer) if layer.name.trim_start().starts_with("(!)") => LibraryFileKind::Replacement,
+        Some(_) if doc.background().is_some() => LibraryFileKind::Background,
         _ => LibraryFileKind::Image,
     })
+}
+
+/// M6.1324: whether the file at `path` is a flat picture that Encore's Set Background takes as a picture: no layered
+/// document, or one whose only layer is its Background ([`LibraryFileKind::Background`]); a document that cannot be
+/// read is none.
+pub fn is_background_picture(path: &Path) -> bool {
+    !is_document(path) || matches!(library_file_kind(path), Ok(LibraryFileKind::Background))
+}
+
+/// M6.1324: whether the bottom layer of the layered document at `path` is its Background (no transparency channel, as
+/// Photoshop keeps it): Encore's Set Background puts a picture in its place, and under a bottom layer of another kind
+/// adds the picture as a Background layer of its own (docs/encore-behavior.md 9.79 D24). `false` for a document that
+/// cannot be read and for any other file.
+pub fn bottom_is_background(path: &Path) -> bool {
+    is_document(path) && load_shared(path).is_ok_and(|loaded| loaded.doc.background().is_some())
 }
 
 /// The pictures of the menu PSD at `path` by page (M10.27, Encore's `(#)` groups): what every page shows and what
@@ -588,7 +634,9 @@ pub fn load_menu_pages_over_video(path: &Path) -> Result<PsdPages, PhotoError> {
 /// Object ▸ Convert to Object leaves it (M6.1259, docs/encore-behavior.md 9.43): a plain group whose `(=n)` layers are
 /// shown and drawn as part of the picture, its video frame (`(%)`) among its layers as the document stacks them; over
 /// the set's [`PsdButtonPicture::bounds`], with the layers `eyes` names (M6.1261) shown or hidden as it says. `None` when
-/// the document has no such set (any more).
+/// the document has no such set (any more). `without_frame` (M6.1324) leaves the video frame out, for an object whose
+/// frame is drawn on its own (where its button had moved it, the linked video in it, as Encore leaves it). The layers
+/// `places` names moved and stretched there (M6.1331).
 ///
 /// # Errors
 ///
@@ -597,11 +645,13 @@ pub fn load_set_as_object(
     path: &Path,
     page: usize,
     set: &PsdButtonPicture,
-    eyes: &[LayerEye],
+    (eyes, places): (&[LayerEye], &[LayerPlace]),
+    without_frame: bool,
 ) -> Result<Option<Image8>, PhotoError> {
     let loaded = load_shared(path)?;
     let (doc, canvas) = (&loaded.doc, loaded.canvas);
-    let sets = page_set_layers(doc, page);
+    let mut sets = page_set_layers(doc, page);
+    places::set_places(&mut sets, canvas, places)?;
     let wanted = |layer: &&Layer| match set.layer_id {
         Some(id) => layer.psd_id == Some(id),
         None => button_name(&layer.name).as_deref() == Some(set.name.as_str()),
@@ -630,6 +680,9 @@ pub fn load_set_as_object(
     show_highlight_layers(&mut object);
     // M6.1261: the eyes the menu set on the group and its layers, over what Convert to Object shows.
     set_eyes(std::slice::from_mut(&mut object), eyes);
+    if without_frame {
+        let _ = hide_thumbnail_layer(&mut object);
+    }
     if !object.visible {
         let bytes = usize::try_from(w)
             .ok()
@@ -686,7 +739,21 @@ pub fn load_menu_pages_seen(
     over_video: bool,
     eyes: &[LayerEye],
 ) -> Result<PsdPages, PhotoError> {
-    if eyes.is_empty() {
+    load_menu_pages_placed(path, over_video, eyes, &[])
+}
+
+/// [`load_menu_pages_seen`] with the layers `places` names moved and stretched there (M6.1331, [`LayerPlace`]).
+///
+/// # Errors
+///
+/// As [`load_psd_menu`], and when a layer cannot be moved.
+pub fn load_menu_pages_placed(
+    path: &Path,
+    over_video: bool,
+    eyes: &[LayerEye],
+    places: &[LayerPlace],
+) -> Result<PsdPages, PhotoError> {
+    if eyes.is_empty() && places.is_empty() {
         return if over_video {
             load_menu_pages_over_video(path)
         } else {
@@ -695,6 +762,7 @@ pub fn load_menu_pages_seen(
     }
     let (mut doc, canvas) = load_document(path)?;
     set_eyes(&mut doc.layers, eyes);
+    places::set_places(&mut doc.layers, canvas, places)?;
     // The video takes the bottom layer's place whatever its eye says (as in load_menu_pages_over_video).
     if over_video
         && let Some(bottom) = doc.layers.first_mut()
@@ -1519,12 +1587,13 @@ fn force_visible(layer: &mut Layer) {
 /// The artwork of each button (`(+)` group) of the Encore-style menu PSD at `path`, in the order
 /// [`load_psd_menu`] gives the buttons: the button's place on the canvas (x, y, width, height), and the shape of
 /// what its set shows without its `(=n)` highlight layers — colour 1 where the artwork is half opaque or more.
-/// `None` for a button that shows nothing of its own. Encore's Create Subpicture makes a `(=1)` layer of this.
+/// `None` for a button that shows nothing of its own. Encore's Create Subpicture makes a `(=1)` layer of this. The
+/// layers `places` names moved and stretched there (M6.1331).
 ///
 /// # Errors
 ///
-/// When the file cannot be read as a PSD.
-pub fn psd_button_artwork(path: &Path) -> Result<PsdArtwork, PhotoError> {
+/// When the file cannot be read as a PSD, or a layer cannot be moved.
+pub fn psd_button_artwork(path: &Path, places: &[LayerPlace]) -> Result<PsdArtwork, PhotoError> {
     let loaded = load_shared(path)?;
     let (doc, canvas) = (&loaded.doc, loaded.canvas);
     let size = rect_width_u32(canvas)
@@ -1533,7 +1602,10 @@ pub fn psd_button_artwork(path: &Path) -> Result<PsdArtwork, PhotoError> {
     let mut out = Vec::new();
     // As load_psd_menu numbers them: with pages, the first page's.
     let paged = doc.layers.iter().any(is_page_group);
-    for layer in collect_button_layers(&doc.layers, paged) {
+    let mut sets = collect_button_layers(&doc.layers, paged);
+    // M6.1331: the layers moved with the Direct Selection tool where they were moved.
+    places::set_places(&mut sets, canvas, places)?;
+    for layer in sets {
         let Some(button) = build_button(layer.clone(), canvas) else {
             continue;
         };
@@ -1563,6 +1635,7 @@ pub fn psd_button_artwork(path: &Path) -> Result<PsdArtwork, PhotoError> {
                 height: button.height,
                 values,
                 colors: [None; 3],
+                opacities: [u8::MAX; 3],
                 layers: Default::default(),
             })
         });
@@ -1642,8 +1715,14 @@ fn button_rect(layer: &Layer, canvas: Rect) -> Option<Rect> {
     covered(button_bbox(layer, canvas), highlight)
 }
 
-/// The button's subpicture over `rect`: each `(=n)` layer, bottom to top, marks the pixels it draws half opaque
-/// or more with `n` (the top layer wins where they overlap, as Encore flattens them). `None` when nothing is drawn.
+/// M6.1346: the alpha from which a `(=n)` layer's pixel is the subpicture's colour `n`, as Encore CS6 takes it
+/// (docs/encore-behavior.md 9.87, 9.91: a layer whose alpha runs 0 to 255 is coloured from 64 on).
+const SUBPICTURE_ALPHA: u8 = 64;
+
+/// The button's subpicture over `rect`: each `(=n)` layer, bottom to top, marks the pixels it draws with an alpha of
+/// [`SUBPICTURE_ALPHA`] or more with `n` (the top layer wins where they overlap, as Encore flattens them), whatever
+/// the layer's opacity (M6.1346: Encore colours a layer at 20 % opacity as one at 100 %). `None` when nothing is
+/// drawn.
 fn build_subpicture(layers: &[Layer], rect: Rect, canvas: Rect) -> Option<PsdSubpicture> {
     let width = rect_width_u32(rect)?;
     let height = rect_height_u32(rect)?;
@@ -1652,6 +1731,7 @@ fn build_subpicture(layers: &[Layer], rect: Rect, canvas: Rect) -> Option<PsdSub
         .checked_mul(usize::try_from(height).ok()?)?;
     let mut values = vec![0_u8; len];
     let mut colors = [None; 3];
+    let mut opacities = [u8::MAX; 3];
     let mut own: [Option<Vec<u8>>; 3] = Default::default();
     for layer in layers {
         let Some(value) = highlight_value(&layer.name) else {
@@ -1659,32 +1739,45 @@ fn build_subpicture(layers: &[Layer], rect: Rect, canvas: Rect) -> Option<PsdSub
         };
         let mut clone = layer.clone();
         force_visible(&mut clone);
-        let buffer = render_layer(&clone, canvas);
-        let Some(image) = crop_buffer_to_image(&buffer, rect, canvas) else {
+        // At full opacity: what Encore colours. As it is drawn: its rich-colour picture, which keeps its opacity.
+        let mut whole = clone.clone();
+        whole.opacity = 1.0;
+        let Some(full) = crop_buffer_to_image(&render_layer(&whole, canvas), rect, canvas) else {
             continue;
         };
-        let pixels = image.rgba.as_chunks::<4>().0;
+        let shown = if clone.opacity < 1.0 {
+            crop_buffer_to_image(&render_layer(&clone, canvas), rect, canvas)
+        } else {
+            None
+        };
+        let pixels = full.rgba.as_chunks::<4>().0;
         for (slot, pixel) in values.iter_mut().zip(pixels) {
-            if pixel[3] >= 128 {
+            if pixel[3] >= SUBPICTURE_ALPHA {
                 *slot = value;
             }
         }
         if let Some(layer) = own.get_mut(usize::from(value - 1)) {
+            let rgba = shown.as_ref().map_or(&full.rgba, |image| &image.rgba);
             match layer {
-                Some(below) => lay_over(below, &image.rgba),
-                None => *layer = Some(image.rgba.clone()),
+                Some(below) => lay_over(below, rgba),
+                None => *layer = Some(rgba.clone()),
             }
         }
         // Encore takes a layer's colour from its last opaque pixel (M6.336: a gradient left to right gives the
-        // rightmost colour, top to bottom the lowest).
+        // rightmost colour, top to bottom the lowest), and its opacity from the layer (M6.1464).
         if let Some(color) = colors.get_mut(usize::from(value - 1))
             && color.is_none()
         {
             *color = pixels
                 .iter()
                 .rfind(|pixel| pixel[3] == u8::MAX)
-                .or_else(|| pixels.iter().rfind(|pixel| pixel[3] >= 128))
+                .or_else(|| pixels.iter().rfind(|pixel| pixel[3] >= SUBPICTURE_ALPHA))
                 .map(|pixel| [pixel[0], pixel[1], pixel[2]]);
+            if color.is_some()
+                && let Some(opacity) = opacities.get_mut(usize::from(value - 1))
+            {
+                *opacity = layer_opacity(clone.opacity);
+            }
         }
     }
     values
@@ -1695,8 +1788,15 @@ fn build_subpicture(layers: &[Layer], rect: Rect, canvas: Rect) -> Option<PsdSub
             height,
             values,
             colors,
+            opacities,
             layers: own.map(|layer| layer.filter(|rgba| rgba_has_alpha(rgba))),
         })
+}
+
+/// A layer's opacity (0 to 1) as a PSD keeps it, 0 to 255.
+fn layer_opacity(opacity: f32) -> u8 {
+    // In 0 to 255 after the clamp (a float cast saturates in any case).
+    (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// Lays straight-alpha RGBA `top` over `below` (the same size), as one layer over another.
@@ -2310,7 +2410,10 @@ mod tests {
         assert!(super::is_reading(&path) || super::is_read(&path));
         let started = std::time::Instant::now();
         while !super::is_read(&path) {
-            assert!(started.elapsed().as_secs() < 30, "the read ends");
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "the read ends"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         // M6.1192: this test's own reads, not the process's (the other tests read beside it: 26 for 24 once).
@@ -2378,7 +2481,10 @@ mod tests {
             super::prefetch(path);
         }
         while paths.iter().any(|path| super::is_reading(path)) {
-            assert!(asked.elapsed().as_secs() < 60, "the reads end");
+            assert!(
+                asked.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "the reads end"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let took = asked.elapsed();

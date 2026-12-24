@@ -767,6 +767,247 @@ fn a_wide_menu_has_letterbox_highlights() -> Result<(), Box<dyn Error>> {
     result
 }
 
+/// M6.1301: menus of both aspect ratios. The first menu's (4:3) are in the VMGM, the 16:9 ones in title set 2's menus as
+/// Encore puts them (`VTS_02_0.VOB`, its VTSM attributes 16:9 with the menus' sound), each at its own aspect ratio and
+/// with its highlight's button groups for it (M6.1312); the
+/// disc reads back as `disc_model` has it, passes the structural check, and plays: the first play into a 16:9 menu,
+/// buttons between the domains (through hidden PGCs that select a stream or a button), the MENU key during a title of
+/// set 1 and of set 2, the TITLE key, a title's end, the last menu and resuming. GPRM11 is 0 wherever the disc stops.
+#[test]
+fn menus_of_both_aspect_ratios_each_play_at_theirs() -> Result<(), Box<dyn Error>> {
+    let fixtures = fixtures();
+    let m2v = fixtures.join("ntsc.m2v");
+    if !m2v.is_file() {
+        println!("skipped: no fixtures");
+        return Ok(());
+    }
+    let _guard = FIXTURE_LOCK.lock().map_err(|_| "fixture lock poisoned")?;
+    let dir = temp_dir("both_aspects");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let wav = dir.join("song.wav");
+    fs::write(&wav, silent_wav(48_000))?;
+
+    let mut project = Project::default();
+    let video = project.add_asset(&m2v)?;
+    let song = project.add_asset(&wav)?;
+    let first = project.add_timeline(video, Some("First".to_string()))?;
+    let second = project.add_timeline(video, Some("Second".to_string()))?;
+    project.add_chapter(second, Tick(5 * TICKS_PER_SECOND), None)?;
+    let four = project.add_menu(Some("Four".to_string()))?;
+    let wide = project.add_menu(Some("Wide".to_string()))?;
+    let other = project.add_menu(Some("Other".to_string()))?;
+    let to = |id, button| Link::Menu { id, button };
+    for (label, link) in [
+        (
+            "Second",
+            Link::Timeline {
+                id: second,
+                chapter: 0,
+            },
+        ),
+        ("Wide", to(wide, None)),
+        ("Other", to(other, Some(1))),
+    ] {
+        project.add_button(four, label.to_string(), None, link)?;
+    }
+    for (label, link) in [
+        (
+            "First",
+            Link::Timeline {
+                id: first,
+                chapter: 0,
+            },
+        ),
+        ("Four", to(four, Some(1))),
+        ("Other", to(other, None)),
+        ("Last", Link::LastMenu),
+        ("Resume", Link::Resume),
+    ] {
+        project.add_button(wide, label.to_string(), None, link)?;
+    }
+    for (label, link) in [
+        ("Back", to(wide, None)),
+        (
+            "Chapter",
+            Link::Timeline {
+                id: second,
+                chapter: 1,
+            },
+        ),
+    ] {
+        project.add_button(other, label.to_string(), None, link)?;
+    }
+    {
+        // Its first button selects the audio track (a hidden PGC), the menu has sound (LPCM in the title set's menus).
+        let menu = project.menu_mut(wide).ok_or("menu")?;
+        menu.widescreen = true;
+        menu.audio = Some(song);
+        menu.buttons[0].audio = Some(0);
+    }
+    project.menu_mut(other).ok_or("menu")?.widescreen = true;
+    for (id, end, remote) in [
+        (first, to(wide, None), to(other, None)),
+        (second, Link::LastMenu, to(wide, None)),
+    ] {
+        let timeline = project.timeline_mut(id).ok_or("timeline")?;
+        timeline.end_action = end;
+        timeline.menu_remote = remote;
+    }
+    project.settings.first_play = to(wide, None);
+    project.settings.title_remote = to(other, None);
+
+    let out = dir.join("out");
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        build_video_ts(&project, &out)?;
+        let video_ts = out.join("VIDEO_TS");
+        let attrs = |name: &str, at: usize| -> Result<Vec<u8>, Box<dyn Error>> {
+            let data = fs::read(video_ts.join(name))?;
+            Ok(data.get(at..at + 2).ok_or("short IFO")?.to_vec())
+        };
+        // The VMGM 4:3; as Encore, the 16:9 menus in set 2's menus, with one audio and one subpicture stream; set 1 has
+        // its root menu alone.
+        assert_eq!(attrs("VIDEO_TS.IFO", 0x100)?, [0x43, 0x00]);
+        assert_eq!(attrs("VTS_02_0.IFO", 0x100)?, [0x4E, 0x00]);
+        assert_eq!(attrs("VTS_02_0.IFO", 0x102)?, [0x00, 0x01]);
+        assert_eq!(attrs("VTS_02_0.IFO", 0x154)?, [0x00, 0x01]);
+        assert_eq!(attrs("VIDEO_TS.IFO", 0x102)?, [0x00, 0x00]);
+        assert!(video_ts.join("VTS_02_0.VOB").is_file());
+        assert!(!video_ts.join("VTS_01_0.VOB").exists());
+        // Each menu's video at its own aspect ratio (the sequence header's aspect ratio code: 2 is 4:3, 3 is 16:9).
+        let aspects = |name: &str| -> Result<Vec<u8>, Box<dyn Error>> {
+            let data = fs::read(video_ts.join(name))?;
+            let mut found = Vec::new();
+            for at in data
+                .windows(8)
+                .enumerate()
+                .filter_map(|(at, bytes)| bytes.starts_with(&[0, 0, 1, 0xB3]).then_some(at))
+            {
+                let code = data.get(at + 7).ok_or("short header")? >> 4;
+                if !found.contains(&code) {
+                    found.push(code);
+                }
+            }
+            Ok(found)
+        };
+        assert_eq!(aspects("VIDEO_TS.VOB")?, [2]);
+        assert_eq!(aspects("VTS_02_0.VOB")?, [3]);
+        // M6.1312: the 4:3 menu's highlight has one button group for a normal (4:3) picture, as Encore writes it (BTN_MD
+        // `0x1000`; it was `0x1100`, wide); the 16:9 menus' are for wide and letterbox (`0x2120`).
+        let modes = |name: &str| -> Result<Vec<u16>, Box<dyn Error>> {
+            let data = fs::read(video_ts.join(name))?;
+            let mut found = Vec::new();
+            for sector in data.as_chunks::<2048>().0 {
+                let pci = &sector[0x2D..0x2D + 979];
+                if sector[0x26..0x2A] != [0, 0, 1, 0xBF] || pci[0x60..0x62] == [0, 0] {
+                    continue;
+                }
+                let mode = u16::from_be_bytes([pci[0x6E], pci[0x6F]]);
+                if !found.contains(&mode) {
+                    found.push(mode);
+                }
+            }
+            Ok(found)
+        };
+        assert_eq!(modes("VIDEO_TS.VOB")?, [0x1000]);
+        assert_eq!(modes("VTS_02_0.VOB")?, [0x2120]);
+
+        let model = load_video_ts(&video_ts)?;
+        let disc = disccraft_dvd::disc_model(&project)?;
+        if disc != model {
+            return Err(format!(
+                "disc model differs from the disc:
+{disc:?}
+{model:?}"
+            )
+            .into());
+        }
+        assert_ne!(disccraft_dvd::preview_model(&project)?, model);
+        let report = disccraft_vm::verify_disc(&out);
+        assert_eq!(report.errors(), 0, "{:?}", report.lines(&out));
+
+        let mut vm = Vm::start(&model)?;
+        let wide_at = |button| Location::VtsMenu {
+            vts: 2,
+            pgcn: 2,
+            button,
+        };
+        let other_at = |button| Location::VtsMenu {
+            vts: 2,
+            pgcn: 3,
+            button,
+        };
+        let four_at = |button| Location::Menu { pgcn: 1, button };
+        let title = |title, chapter| Location::Title { title, chapter };
+        let check = |vm: &Vm, want: Location| -> Result<(), Box<dyn Error>> {
+            expect_location(vm.location(), &want)?;
+            assert_eq!(vm.gprm(11), Some(0), "GPRM11 at {want:?}");
+            Ok(())
+        };
+        // Presses Down or Up until `button` is highlighted, then Enter.
+        let enter = |vm: &mut Vm, button: u8| -> Result<(), Box<dyn Error>> {
+            for _ in 0..8 {
+                let on = match *vm.location() {
+                    Location::Menu { button, .. } | Location::VtsMenu { button, .. } => button,
+                    _ => return Err(format!("not in a menu: {:?}", vm.location()).into()),
+                };
+                if on == button {
+                    vm.press(Key::Enter)?;
+                    return Ok(());
+                }
+                vm.press(if on < button { Key::Down } else { Key::Up })?;
+            }
+            Err(format!("button {button} not reached: {:?}", vm.location()).into())
+        };
+        // The first play into the 16:9 menu; its first button selects the track and plays the first title.
+        check(&vm, wide_at(1))?;
+        enter(&mut vm, 1)?;
+        check(&vm, title(1, 1))?;
+        // The MENU key during set 1's title: its menu remote (the other 16:9 menu), and back.
+        vm.menu_key()?;
+        check(&vm, other_at(1))?;
+        vm.menu_key()?;
+        check(&vm, title(1, 1))?;
+        // Its end: the 16:9 menu; to the 4:3 menu's second button.
+        vm.finish_title()?;
+        check(&vm, wide_at(1))?;
+        enter(&mut vm, 2)?;
+        check(&vm, four_at(2))?;
+        // The TITLE key: the other 16:9 menu; the second chapter of the second title.
+        vm.title_key()?;
+        check(&vm, other_at(1))?;
+        enter(&mut vm, 2)?;
+        check(&vm, title(2, 2))?;
+        // The MENU key during set 2's title: the 16:9 menu; Resume goes back.
+        vm.menu_key()?;
+        check(&vm, wide_at(1))?;
+        enter(&mut vm, 5)?;
+        check(&vm, title(2, 2))?;
+        // Its end: the last menu (the 16:9 one); its Last button is that menu again.
+        vm.finish_title()?;
+        check(&vm, wide_at(1))?;
+        enter(&mut vm, 4)?;
+        check(&vm, wide_at(1))?;
+        // The 4:3 menu to the other 16:9 menu's second button, and from there back to the 16:9 menu.
+        enter(&mut vm, 2)?;
+        check(&vm, four_at(2))?;
+        enter(&mut vm, 3)?;
+        check(&vm, other_at(2))?;
+        enter(&mut vm, 1)?;
+        check(&vm, wide_at(1))?;
+        // The 4:3 menu, the second title, whose end is the last menu: the 4:3 one.
+        enter(&mut vm, 2)?;
+        check(&vm, four_at(2))?;
+        enter(&mut vm, 1)?;
+        check(&vm, title(2, 1))?;
+        vm.finish_title()?;
+        check(&vm, four_at(1))?;
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
 /// The private stream 1 sub streams in a run of VOB sectors, in order of first appearance.
 fn sub_streams(sectors: &[u8]) -> Vec<u8> {
     let mut found = Vec::new();

@@ -249,8 +249,9 @@ fn encoded_h264_says_what_buffer_it_needs() {
 }
 
 /// M6.933: encodes in the cache from before NVIDIA's encoder was told to say nothing of the buffer: what it said (here: the
-/// periods that start with the later groups of pictures are missing) is replaced, or taken out beside a clip that goes on
-/// the disc as it is.
+/// periods that start with the later groups of pictures are missing) is replaced. M6.1384: beside a clip that goes on the
+/// disc as it is and says its buffer, the title says one buffer through both (before, the encode's was taken out), and not
+/// a bit of the clip's pictures changes.
 #[test]
 fn what_an_encode_said_of_its_buffer_is_replaced() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -305,18 +306,25 @@ fn what_an_encode_said_of_its_buffer_is_replaced() {
         .unwrap();
     let both = build(&p, "both");
     assert_eq!(both.len(), 2 * FRAMES);
-    assert!(both.get(FRAMES..).unwrap() == first);
-    let own = both.get(..FRAMES).unwrap();
-    let sps = h264_sps::first_in_annex_b(own.first().unwrap()).unwrap();
-    assert_eq!(sps.pic_timing, Some((0, 0)));
+    let (own, clip) = both.split_at(FRAMES);
+    assert!(own == first);
+    let pictures = |units: &[Vec<u8>]| {
+        let nals = units.iter().flat_map(|unit| nals(unit));
+        nals.filter(|nal| matches!(kind(nal), 1 | 5))
+            .map(<[u8]>::to_vec)
+            .collect::<Vec<_>>()
+    };
+    assert!(pictures(clip) == pictures(&first));
     let periods = |units: &[Vec<u8>]| {
         let nals = units.iter().flat_map(|unit| nals(unit));
         nals.filter(|nal| nal.starts_with(&[6, 0])).count()
     };
-    assert_eq!(periods(own), 0);
+    assert_eq!(periods(clip), periods(&first));
     assert!(periods(&first) > 1);
+    let sps = h264_sps::first_in_annex_b(clip.first().unwrap()).unwrap();
+    assert_eq!(sps.pic_timing, Some((18, 18)));
     assert!(
-        own.iter()
+        clip.iter()
             .all(|unit| h264_sps::top_field_first_in_annex_b(unit, &sps) == Some(true))
     );
 }

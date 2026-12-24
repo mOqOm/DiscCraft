@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(120);
+const WAIT: Duration = disccraft_test_support::LONGEST_WAIT;
 
 /// A video of 30 pictures.
 fn video() -> Vec<u8> {

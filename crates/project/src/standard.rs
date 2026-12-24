@@ -197,6 +197,7 @@ mod tests {
                 time: NTSC.tick_of(frame),
                 name: String::new(),
                 poster: Some(NTSC.tick_of(frame + 30)),
+                ..Default::default()
             })
             .collect();
         timeline.audio = vec![AudioTrack {
@@ -305,6 +306,7 @@ mod tests {
                 time: Tick(time),
                 name: String::new(),
                 poster: Some(Tick(time)),
+                ..Default::default()
             });
         }
         project.set_standard(VideoStandard::Pal);

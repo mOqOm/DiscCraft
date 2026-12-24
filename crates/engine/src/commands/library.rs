@@ -26,7 +26,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "New Menu from Library",
         menu: &["Library"],
         shortcut: None,
-        params: r#"{"preset"?: string, "spec"?: MenuSpec, "name"?: string, "labels"?: [string]}"#,
+        params: r#"{"preset"?: string, "spec"?: MenuSpec, "name"?: string, "base"?: string, "labels"?: [string], "popup"?: bool}"#,
         enabled: always_enabled,
         run: run_new_menu,
         journal: true,
@@ -120,32 +120,53 @@ fn string_array(params: &Value, name: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// A new menu from a built-in preset ("preset") or from a spec ("spec": a user's library item).
+/// A new menu from a built-in preset ("preset") or from a spec ("spec": a user's library item), named "name", or
+/// else "base" (the item's name as the window shows it; the preset's, or "Menu") numbered as Encore numbers a new menu
+/// (M6.1450: [`Session::new_menu_name`]).
 fn run_new_menu(session: &mut Session, params: &Value) -> CommandResult {
-    let name = opt_str(params, "name")?.filter(|name| !name.trim().is_empty());
+    let popup = super::menu::opt_popup(params)?;
+    let given = opt_str(params, "name")?.filter(|name| !name.trim().is_empty());
+    let base = opt_str(params, "base")?.filter(|base| !base.trim().is_empty());
     let labels = string_array(params, "labels")?;
-    let menu = match (opt_str(params, "preset")?, params.get("spec")) {
+    let preset = opt_str(params, "preset")?;
+    let base = base.unwrap_or_else(|| {
+        let item = preset.as_deref().and_then(disccraft_project::library_item);
+        item.map_or_else(
+            || session.project.words.menu_name().to_owned(),
+            |item| item.name.to_owned(),
+        )
+    });
+    let numbered = given.is_none();
+    let name = given.unwrap_or_else(|| session.new_menu_name(&base));
+    let menu = match (preset, params.get("spec")) {
         (Some(preset), None) => session
             .project
-            .add_menu_from_preset(&preset, name, &labels)
+            .add_menu_from_preset(&preset, Some(name.clone()), &labels)
             .map_err(|error| error.to_string())?,
         (None, Some(spec)) => {
             let spec: MenuSpec = serde_json::from_value(spec.clone())
                 .map_err(|error| format!("parameter \"spec\" is not a menu spec: {error}"))?;
-            if spec.buttons.len() > 36 {
-                return Err("a menu spec holds at most 36 buttons".to_string());
-            }
+            super::menu::check_spec_buttons(&spec)?;
             session
                 .project
-                .add_menu_from_spec(
-                    name.unwrap_or_else(|| session.project.words.menu_name().to_owned()),
-                    &spec,
-                    &labels,
-                )
+                .add_menu_from_spec(name.clone(), &spec, &labels)
                 .map_err(|error| error.to_string())?
         }
         _ => return Err("give exactly one of \"preset\" or \"spec\"".to_string()),
     };
+    if numbered {
+        session.note_menu_name(&name);
+    }
+    // M6.1452: an empty menu has guides on the safe areas' lines, as `menu.create`'s (Encore's Blank Menu has).
+    let frame = disccraft_project::frame_size(&session.project.settings);
+    if let Some(menu) = session.project.menu_mut(menu)
+        && menu.buttons.is_empty()
+    {
+        menu.guides = disccraft_project::safe_area_guides(frame);
+    }
+    if popup && let Some(menu) = session.project.menu_mut(menu) {
+        menu.popup = true;
+    }
     Ok(object(&[("menu", Value::from(menu.0))]))
 }
 

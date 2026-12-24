@@ -20,3 +20,12 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 disccraft-test-support.workspace = true
 # `cargo xtask design`: the Craft apps' design-system lint (M9.91).
 craft-design-lint.workspace = true
+# `cargo xtask symbolicate`: the lines that places in a crash record are of (M6.1360), from Linux' and macOS' symbols
+# (DWARF) and Windows' (PDB).
+addr2line = { version = "0.27", default-features = false, features = ["std", "loader"] }
+object = { version = "0.40", default-features = false, features = ["std", "read"] }
+pdb-addr2line = "0.12"
+rustc-demangle = "0.1"
+
+[dev-dependencies]
+disccraft-platform.workspace = true

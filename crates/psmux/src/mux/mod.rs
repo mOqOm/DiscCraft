@@ -2,7 +2,7 @@
 
 use crate::es::{Ac3Stream, LpcmStream, PictureType, VideoStream, to_90k};
 use crate::sink::{MemorySink, SectorSink};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 
@@ -17,8 +17,8 @@ mod schedule;
 mod spu_time;
 
 pub use rate::{
-    CodedPicture, Sent, packed_dts_rate, packed_lpcm_rate, packed_mpeg_rate, rate_of_packs, sent,
-    spare_times, time_of_packs, video_room,
+    CodedPicture, Sent, Subpicture, packed_dts_rate, packed_lpcm_rate, packed_mpeg_rate,
+    rate_of_packs, sent, spare_times, subpicture_packs, time_of_packs, video_room,
 };
 
 /// Muxer error.
@@ -75,8 +75,9 @@ pub enum AudioSource<'a> {
         /// DTS elementary stream bytes.
         data: &'a [u8],
     },
-    /// DVD LPCM stream parsed from WAV.
-    Lpcm(&'a LpcmStream),
+    /// DVD LPCM stream parsed from WAV, and its samples as [`LpcmStream::data`] has them (which need not be there; M6.1401:
+    /// a long menu's are read from its file).
+    Lpcm(&'a LpcmStream, &'a dyn VideoBytes),
     /// MPEG-1 Layer II stream and its elementary-stream bytes (MPEG audio streams 0xC0 to 0xC7: the frames go
     /// in the PES packets as they are, without a private-stream header).
     Mpeg {
@@ -352,6 +353,13 @@ pub struct MuxExtra<'a> {
     pub base_sector: u32,
     /// Asked before each VOBU (a build's Stop): `true` ends the multiplexing with [`STOPPED`] (M6.340).
     pub stop: Option<fn() -> bool>,
+    /// M6.1379: the cells (0-based) after which a player may go on elsewhere than to the next cell (to a chapter
+    /// playlist's next entry, at a chapter's end action, in a parental block's version). What is heard of the sound
+    /// before such a cell's end is sent in the cell's last VOBU, and not in the next cell's first, when the VOBUs after
+    /// it are still in time so; they go as before where not. That was where a sound waits for room in its decoder's
+    /// buffer (M6.919); M6.1440: also where it goes ahead of it, and no frame heard after the cell's end starts in the
+    /// cell.
+    pub left_cells: &'a [usize],
 }
 
 /// The message of the error the multiplexing ends with when [`MuxExtra::stop`] asks it to.
@@ -373,6 +381,8 @@ struct Held<'a> {
     sector: u32,
     scr: (i128, i128),
     sectors: MemorySink,
+    /// Whether the VOBU has the sound of its cell to the cell's end (M6.1379).
+    whole: bool,
 }
 
 /// About two seconds: a decoder's buffers hold no more than one.
@@ -409,9 +419,16 @@ pub fn mux_vobs_with(
         .flat_map(|(index, cell)| (cell.start_gop..cell.end_gop).map(move |gop| (index, cell, gop)))
         .collect();
     let mut small_buffer = schedule::has_small_buffer(&audio_states);
+    // M6.1440: whether the cells a player may leave have their sound to their ends in them (M6.1379).
+    let mut whole_ends = extra
+        .left_cells
+        .iter()
+        .any(|&cell| cell.saturating_add(1) < cells.len());
     let mut held: VecDeque<Held<'_>> = VecDeque::new();
     // The VOBUs from this one on have their sound sent as its decoder's buffer has room for it.
     let mut keep_from = 0;
+    // M6.1379: the last VOBUs of cells whose sound to the cell's end left the VOBUs after them no time.
+    let mut not_whole = BTreeSet::new();
     let mut written = 0;
     while let Some(&(cell_idx, cell, gop_idx)) = vobus.get(records.len()) {
         if extra.stop.is_some_and(|stop| stop()) {
@@ -422,7 +439,19 @@ pub fn mux_vobs_with(
         let append_seq_end = gop_idx + 1 == gops.len() && !input.video.has_sequence_end;
         let at = records.len();
         let keep = small_buffer && at >= keep_from;
-        if small_buffer {
+        // The last VOBU of a cell a player may leave has what is heard before the next cell (M6.1379).
+        let until = match vobus.get(at + 1) {
+            Some(&(next_cell, _, next_gop))
+                if whole_ends
+                    && next_cell != cell_idx
+                    && extra.left_cells.contains(&cell_idx)
+                    && !not_whole.contains(&at) =>
+            {
+                gops.get(next_gop).map(|next| next.display_start)
+            }
+            _ => None,
+        };
+        if small_buffer || whole_ends {
             held.push_back(Held {
                 audio: audio_states.clone(),
                 subpictures: subpicture_states.clone(),
@@ -431,6 +460,7 @@ pub fn mux_vobs_with(
                 sector: total_sectors,
                 scr: (prev_scr, rem),
                 sectors: MemorySink::default(),
+                whole: until.is_some(),
             });
             if held.len() > HELD_VOBUS
                 && let Some(first) = held.pop_front()
@@ -458,35 +488,40 @@ pub fn mux_vobs_with(
             rem,
             records.is_empty(),
             &mut video_buffer,
-            keep,
+            schedule::Keep { room: keep, until },
         );
         let (record, new_total, new_prev, new_rem) = match vobu {
-            // So much is due at once here that the sound has to come before, as far ahead as any other.
-            Err(MuxError::Late(_)) if keep => {
-                let first = held
-                    .pop_front()
-                    .ok_or_else(|| invalid("no VOBU to go back to"))?;
-                held.clear();
-                keep_from = at + 1;
-                records.truncate(first.at);
-                audio_states = first.audio;
-                subpicture_states = first.subpictures;
-                video_buffer = first.video_buffer;
-                total_sectors = first.sector;
-                (prev_scr, rem) = first.scr;
-                continue;
-            }
-            // The whole of it is so dense that the sound has to be ahead of it from the start.
-            Err(MuxError::Late(_)) if small_buffer => {
-                sink.take_back(written)?;
-                small_buffer = false;
-                held.clear();
-                records.clear();
-                audio_states = schedule::init_audio_states(input)?;
-                subpicture_states = schedule::init_subpicture_states(input)?;
-                video_buffer = schedule::VideoBuffer::default();
-                total_sectors = extra.base_sector;
-                (prev_scr, rem) = (0, 0);
+            Err(MuxError::Late(_)) if small_buffer || whole_ends => {
+                match going_back(&mut held, (&mut not_whole, &mut keep_from), (at, keep)) {
+                    Some(first) => {
+                        records.truncate(first.at);
+                        audio_states = first.audio;
+                        subpicture_states = first.subpictures;
+                        video_buffer = first.video_buffer;
+                        total_sectors = first.sector;
+                        (prev_scr, rem) = first.scr;
+                    }
+                    // The whole of it is so dense that the sound has to be ahead of it from the start; or, where it is
+                    // already, that the ends of the cells go as they did before M6.1440 (late even so: then the error).
+                    None => {
+                        sink.take_back(written)?;
+                        written = 0;
+                        if small_buffer {
+                            small_buffer = false;
+                        } else {
+                            whole_ends = false;
+                        }
+                        not_whole.clear();
+                        keep_from = 0;
+                        held.clear();
+                        records.clear();
+                        audio_states = schedule::init_audio_states(input)?;
+                        subpicture_states = schedule::init_subpicture_states(input)?;
+                        video_buffer = schedule::VideoBuffer::default();
+                        total_sectors = extra.base_sector;
+                        (prev_scr, rem) = (0, 0);
+                    }
+                }
                 continue;
             }
             vobu => vobu?,
@@ -508,6 +543,32 @@ pub fn mux_vobs_with(
     nav::backfill(input, &records, &cells, extra.highlight, &units, sink)?;
     sink.finish()?;
     Ok(layout)
+}
+
+/// Where the multiplexing goes back to when VOBU `at` came late, with sound whose decoder's buffer is small (M6.919):
+/// to the last VOBU that had the sound of its cell to the cell's end, which then goes as before (M6.1379); else, where
+/// the VOBUs are `keep`t to their sound's room, to the first that is `held`, the VOBUs to `at` sending it as far ahead
+/// as any other (their cells' ends are tried whole again); else nowhere (`None`).
+fn going_back<'a>(
+    held: &mut VecDeque<Held<'a>>,
+    (not_whole, keep_from): (&mut BTreeSet<usize>, &mut usize),
+    (at, keep): (usize, bool),
+) -> Option<Held<'a>> {
+    // The end of a cell's sound left the VOBUs after it no time.
+    if let Some(whole) = held.iter().rposition(|held| held.whole) {
+        let first = held.split_off(whole).pop_front()?;
+        not_whole.insert(first.at);
+        return Some(first);
+    }
+    // So much is due at once here that the sound has to come before, as far ahead as any other.
+    if !keep {
+        return None;
+    }
+    let first = held.pop_front()?;
+    held.clear();
+    *keep_from = at.saturating_add(1);
+    not_whole.retain(|&vobu| vobu < first.at);
+    Some(first)
 }
 
 /// Writes what was held in memory, and returns how many sectors that were.
@@ -1841,7 +1902,12 @@ mod tests {
             frame_bytes: 320,
             channel_mask: 0,
         };
-        let input = basic_input(&video, &video_data, vec![AudioSource::Lpcm(&lpcm)], vec![0]);
+        let input = basic_input(
+            &video,
+            &video_data,
+            vec![AudioSource::Lpcm(&lpcm, &lpcm.data)],
+            vec![0],
+        );
         let mut sink = MemorySink::default();
         let _layout = mux_vobs(&input, &mut sink)?;
 

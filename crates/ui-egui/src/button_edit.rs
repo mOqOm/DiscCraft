@@ -464,7 +464,7 @@ impl DiscCraftApp {
     }
 
     /// ボタンを動かした / 広げた / 回した結果、メニューのボタンが重なったら（Encore と同じく重ねられる）、
-    /// ステータスバーで知らせる。DVD はビルドの前に直す必要がある（プロジェクトをチェックの「重なったボタン」）。
+    /// ステータスバーで知らせる（プロジェクトをチェックの「重なったボタン」）。M6.1375: DVD も Encore と同じくそのまま作れる。
     pub(crate) fn explain_overlap(&mut self) {
         let Selection::Menu(menu) = self.selection else {
             return;
@@ -476,7 +476,8 @@ impl DiscCraftApp {
             .is_some_and(disccraft_project::has_overlapping_buttons)
         {
             self.status =
-                tl!("Buttons overlap: fix them before building a DVD (Check Project)").to_string();
+                tl!("Buttons overlap: some DVD players may not select them well (Check Project)")
+                    .to_string();
         }
     }
 

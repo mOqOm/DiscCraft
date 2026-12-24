@@ -61,6 +61,7 @@ fn an_hd_transcode_makes_hevc_main_10() {
         mode: RateMode::Vbr2Pass,
         interlaced: false,
         wide: true,
+        preset: Default::default(),
     };
     let (es, index) = (dir.join("out.hevc"), dir.join("out.idx"));
     let frames = transcode_h264(&source, &es, &index, &options, &mut |_| {}).unwrap();

@@ -95,7 +95,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Transcode Settings",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"asset": id, "kbps": number | null (null: automatic), "mode"?: "vbr" | "vbr2Pass" | "cbr" (VBR 1 pass / VBR 2 pass / CBR), "audio"?: "dolbyDigital" | "pcm" (the DVD's sound), "preset"?: string | null (the name of the DVD quality preset chosen), "film"?: bool (23.976 film shown by 3:2 pulldown, for an NTSC DVD; with its own rate only), "quality"?: 1-5 (how hard the encoder looks for movement: 5 for high quality, 2 for low; with its own rate only; left out: unchanged, 5 when automatic)}"#,
+        params: r#"{"asset": id, "kbps": number | null (null: automatic), "mode"?: "vbr" | "vbr2Pass" | "cbr" (VBR 1 pass / VBR 2 pass / CBR), "audio"?: "dolbyDigital" | "pcm" (the DVD's sound), "preset"?: string | null (the name of the DVD quality preset chosen), "film"?: bool (23.976 film shown by 3:2 pulldown, for an NTSC DVD; with its own rate only), "quality"?: 1-5 (how hard the encoder looks for movement: 5 for high quality, 2 for low; with its own rate only; left out: unchanged, 5 when automatic), "gopM"?: 2-8 | null (Encore's M Frames: up to M - 1 B pictures between reference pictures; null: 3), "gopN"?: 1-18 | null (Encore's N Frames: the frames of a GOP; made no longer than the DVD takes, 15 PAL, 14 film; null: DiscCraft's), "audioKbps"?: 64 | 80 | 96 | 112 | 128 | 160 | 192 | 224 | 256 | 320 | 384 | 448 | null (the rate of the Dolby Digital made of its sound; 5.1 at least 160; null: by its channels), "minKbps"?: 1000-40000 | null (Encore's Minimum Bitrate: the least rate VBR keeps to, no more than the target; a still that takes less at the finest quantiser stays under it; null: none), "fieldOrder"?: "progressive" | "upper" | "lower" | null (Encore's Field Order: None (Progressive), Upper, Lower; a source in the other order has its fields swapped and moved half a line, a progressive one stays progressive pictures; null: Automatic (based on source)) (the last five with its own rate only; left out: unchanged, null when automatic)}"#,
         enabled: always_enabled,
         run: run_set_transcode,
         journal: true,
@@ -105,7 +105,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Transcode Settings (Blu-ray)",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"asset": id, "kbps": number | null (null: automatic), "maxKbps"?: number (the peak; left out: kbps), "preset"?: string (the name of a quality preset), "video"?: "1080p23.976" | "1080p24" | "1080i59.94" | "1080i50" | "1440p23.976" | "1440p24" | "1440i59.94" | "1440i50" | "720p59.94" | "720p50" | "720p23.976" | "720p24" | null (the format of this video's title on an HD Blu-ray; null: the project settings, codec included; left out: unchanged), "codec"?: "h264" | "mpeg2" | null (the codec of this video's title on an HD Blu-ray; null: the project's; left out: unchanged), "quality"?: 1-5 (MPEG-2 quality; 3 for long-form presets; left out: 5), "mode"?: "vbr" | "vbr2Pass" | "cbr" (how the rate is kept; left out: vbr)}"#,
+        params: r#"{"asset": id, "kbps": number | null (null: automatic), "maxKbps"?: number (the peak; left out: kbps), "preset"?: string (the name of a quality preset), "video"?: "1080p23.976" | "1080p24" | "1080i59.94" | "1080i50" | "1440p23.976" | "1440p24" | "1440i59.94" | "1440i50" | "720p59.94" | "720p50" | "720p23.976" | "720p24" | null (the format of this video's title on an HD Blu-ray; null: the project settings, codec included; left out: unchanged), "codec"?: "h264" | "mpeg2" | null (the codec of this video's title on an HD Blu-ray; null: the project's; left out: unchanged), "quality"?: 1-5 (MPEG-2 quality; 3 for long-form presets; left out: 5), "mode"?: "vbr" | "vbr2Pass" | "cbr" (how the rate is kept; left out: vbr), "gopM"?: 2 | 3 | null (Encore's M Frames; the CPU's H.264 and MPEG-2 only; null: 3), "gopN"?: 1-60 | null (Encore's N Frames; made no longer than the Blu-ray takes: a second of its frame rate, two of H.264 whose peak is 15000 kbit/s or less; null: DiscCraft's), "audioKbps"?: 64 | 80 | 96 | 112 | 128 | 160 | 192 | 224 | 256 | 320 | 384 | 448 | 512 | 576 | 640 | null (the rate of the Dolby Digital made of its sound; 5.1 at least 160; null: by its channels), "minKbps"?: 1000-40000 | null (Encore's Minimum Bitrate, MPEG-2's only: the least rate VBR keeps to, no more than the target; null: none), "fieldOrder"?: "upper" | "lower" | null (Encore's Field Order of an interlaced format; a source in the other order has its fields swapped and moved half a line; a progressive format stays progressive; null: Automatic (based on source)) (the last five with its own rate only; left out: none)}"#,
         enabled: always_enabled,
         run: run_set_bluray_transcode,
         journal: true,
@@ -205,7 +205,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Get Asset Frame",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"asset": id, "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "title"?: "4:3" | "16:9" (on a DVD: the whole frame of a title of that shape, as a video thumbnail shows it), "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}"#,
+        params: r#"{"asset": id (a video, or a picture: placed on the disc's frame as a still clip shows it), "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "title"?: "4:3" | "16:9" (on a DVD: the whole frame of a title of that shape, as a video thumbnail shows it), "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}"#,
         enabled: always_enabled,
         run: run_frame,
         journal: false,
@@ -271,7 +271,134 @@ fn run_save_frame(session: &mut Session, params: &Value) -> CommandResult {
     ]))
 }
 
+/// The picture `asset.frame` gives ([`Session::asset_frame`]): where it was taken and its pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FramePicture {
+    /// The asset it is of.
+    pub asset: u64,
+    /// Where in the file it was taken (a bright or poster frame moves it).
+    pub seconds: f64,
+    /// Its size, at most 720 on a side.
+    pub width: u32,
+    /// Its height.
+    pub height: u32,
+    /// RGB24, row by row.
+    pub rgb: Vec<u8>,
+}
+
+/// What `asset.frame` gives ([`Session::asset_frame`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameAnswer {
+    /// The picture.
+    Picture(FramePicture),
+    /// Not waited for: the file is still being opened (in the background); asked again later.
+    Pending,
+}
+
+/// M6.1397: what `asset.frame` asks ([`Session::frame_asked`]): answered at once, or a picture to make on any thread.
+#[derive(Debug)]
+pub enum FrameAsked {
+    /// The answer, at once (the file is still being opened: [`FrameAnswer::Pending`]).
+    Answered(FrameAnswer),
+    /// The picture to make ([`FrameMaking::make`]): its file is read and decoded where that does not hold the window.
+    ToMake(FrameMaking),
+}
+
+/// M6.1397: a picture of `asset.frame` to make ([`FrameMaking::make`]), with all it needs of the project: made on a
+/// thread of its own, the window's thread does not wait for its file to be read and decoded.
+#[derive(Debug, Clone)]
+pub struct FrameMaking(Making);
+
+/// What [`FrameMaking`] makes.
+#[derive(Debug, Clone)]
+enum Making {
+    /// A video's frame.
+    Video {
+        id: u64,
+        path: std::path::PathBuf,
+        seconds: f64,
+        bright: bool,
+        poster: bool,
+        bars: bool,
+        boxed: Option<(u64, u64)>,
+        title: Option<(disccraft_transcode::Standard, bool)>,
+    },
+    /// A picture asset's, as a still clip shows it.
+    Still {
+        id: u64,
+        path: std::path::PathBuf,
+        seconds: f64,
+        standard: disccraft_transcode::Standard,
+        wide: bool,
+        ignore_alpha: bool,
+    },
+}
+
+impl FrameMaking {
+    /// The picture, made on this thread. A fault in the reader of the file is its error.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read, or has no picture there.
+    pub fn make(&self) -> Result<FrameAnswer, String> {
+        MADE.with(|count| count.set(count.get().saturating_add(1)));
+        let made = std::panic::AssertUnwindSafe(|| make_frame(&self.0));
+        std::panic::catch_unwind(made).unwrap_or_else(|_| {
+            Err("asset.frame: internal error while reading the file".to_owned())
+        })
+    }
+}
+
+thread_local! {
+    /// How many pictures [`run_frame`] gave as numbers in JSON on this thread ([`frames_in_json`]).
+    static IN_JSON: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many pictures of `asset.frame` were made on this thread ([`frames_made_here`]).
+    static MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// M6.1397: how many pictures of `asset.frame` have been made (read and decoded) on this thread: only counted, for the
+/// tests that the window's thread makes none of the Flowchart's.
+pub fn frames_made_here() -> u64 {
+    MADE.with(std::cell::Cell::get)
+}
+
+/// How many pictures `asset.frame` has given on this thread as a list of numbers in JSON (a picture of 720 x 480 is a
+/// million of them): only counted, for the tests that the window, which asks [`Session::asset_frame`], makes none.
+pub fn frames_in_json() -> u64 {
+    IN_JSON.with(std::cell::Cell::get)
+}
+
+/// `asset.frame`: [`frame_answer`] in JSON.
 fn run_frame(session: &mut Session, params: &Value) -> CommandResult {
+    let id = req_u64(params, "asset")?;
+    match frame_answer(session, params)? {
+        FrameAnswer::Pending => Ok(pending(id)),
+        FrameAnswer::Picture(picture) => {
+            IN_JSON.with(|count| count.set(count.get().saturating_add(1)));
+            // M6.1376: the pixels are moved into the answer, not copied (a million values).
+            let mut map = Map::new();
+            let _ = map.insert("asset".to_owned(), Value::from(picture.asset));
+            let _ = map.insert("seconds".to_owned(), Value::from(picture.seconds));
+            let _ = map.insert("width".to_owned(), Value::from(picture.width));
+            let _ = map.insert("height".to_owned(), Value::from(picture.height));
+            let bytes: Vec<Value> = picture.rgb.into_iter().map(Value::from).collect();
+            let _ = map.insert("rgb".to_owned(), Value::Array(bytes));
+            Ok(Value::Object(map))
+        }
+    }
+}
+
+/// The picture of `asset.frame`'s `params`, without making it JSON: made on this thread.
+pub(crate) fn frame_answer(session: &Session, params: &Value) -> Result<FrameAnswer, String> {
+    match frame_asked(session, params)? {
+        FrameAsked::Answered(answer) => Ok(answer),
+        FrameAsked::ToMake(making) => making.make(),
+    }
+}
+
+/// What `asset.frame`'s `params` ask: what of the project the picture is made with ([`FrameAsked::ToMake`]), or the answer
+/// at once.
+pub(crate) fn frame_asked(session: &Session, params: &Value) -> Result<FrameAsked, String> {
     let id = req_u64(params, "asset")?;
     let seconds = params
         .get("seconds")
@@ -282,8 +409,13 @@ fn run_frame(session: &mut Session, params: &Value) -> CommandResult {
         .assets
         .get(&AssetId(id))
         .ok_or_else(|| format!("asset.frame: unknown asset: {id}"))?;
+    // M6.1336: a picture (a still clip's) gives itself as a still clip of the first Scale shows it: placed on the disc's
+    // frame (4:3, or 16:9 for a 16:9 "title" or a wider box), at any time.
+    if asset.kind == AssetKind::Image {
+        return still_picture(session, id, params, seconds);
+    }
     if asset.kind != AssetKind::Video {
-        return Err("asset.frame: not a video asset".to_string());
+        return Err("asset.frame: not a video or picture asset".to_string());
     }
 
     // "bright": the first bright (non-black) frame from there (a still video thumbnail without a poster frame).
@@ -318,9 +450,63 @@ fn run_frame(session: &mut Session, params: &Value) -> CommandResult {
     let media = asset.media_file();
     let path: &Path = &media;
     if !wait(params) && !disccraft_transcode::media_open(path) {
-        disccraft_transcode::warm(path);
-        return Ok(pending(id));
+        // (M6.1419: kept open while other files are opened, as one of the last few.)
+        disccraft_transcode::warm_to_show(path);
+        return Ok(FrameAsked::Answered(FrameAnswer::Pending));
     }
+    Ok(FrameAsked::ToMake(FrameMaking(Making::Video {
+        id,
+        path: path.to_path_buf(),
+        seconds,
+        bright,
+        poster,
+        bars,
+        boxed: opt_u64(params, "width")?.zip(opt_u64(params, "height")?),
+        title,
+    })))
+}
+
+/// The picture [`FrameMaking::make`] makes.
+fn make_frame(making: &Making) -> Result<FrameAnswer, String> {
+    let (id, path, seconds, bright, poster, bars, boxed, title) = match making {
+        Making::Still {
+            id,
+            path,
+            seconds,
+            standard,
+            wide,
+            ignore_alpha,
+        } => {
+            let (width, height, rgb) = disccraft_transcode::slideshow::still_frame(
+                path,
+                (*standard, *wide),
+                (
+                    disccraft_transcode::slideshow::SlideFit::ScaleAndMatte,
+                    *ignore_alpha,
+                ),
+            )
+            .map_err(|error| error.to_string())?;
+            let (width, height, rgb) = downscale_rgb(width, height, &rgb, 3, FRAME_EDGE)
+                .ok_or_else(|| "asset.frame: cannot scale the frame".to_string())?;
+            return Ok(FrameAnswer::Picture(FramePicture {
+                asset: *id,
+                seconds: *seconds,
+                width,
+                height,
+                rgb,
+            }));
+        }
+        Making::Video {
+            id,
+            path,
+            seconds,
+            bright,
+            poster,
+            bars,
+            boxed,
+            title,
+        } => (*id, path, *seconds, *bright, *poster, *bars, *boxed, *title),
+    };
     let reader = disccraft_transcode::FrameReader::open(path).map_err(|error| error.to_string())?;
     let seconds = if bright {
         reader
@@ -336,7 +522,6 @@ fn run_frame(session: &mut Session, params: &Value) -> CommandResult {
     };
     // "width" and "height": the box the picture is letterboxed or pillarboxed into (M6.406: a 16:9 menu's
     // background); else the 720 x 480 frame of a 4:3 screen.
-    let boxed = opt_u64(params, "width")?.zip(opt_u64(params, "height")?);
     let (width, height, rgb) = match (title, bars, boxed) {
         (Some((standard, wide)), _, _) => reader.as_a_dvd_title(standard, wide).picture(seconds),
         (None, true, Some((width, height))) => reader.frame_sized(
@@ -350,15 +535,43 @@ fn run_frame(session: &mut Session, params: &Value) -> CommandResult {
     .map_err(|error| error.to_string())?;
     let (width, height, rgb) = downscale_rgb(width, height, &rgb, 3, FRAME_EDGE)
         .ok_or_else(|| "asset.frame: cannot scale the frame".to_string())?;
+    Ok(FrameAnswer::Picture(FramePicture {
+        asset: id,
+        seconds,
+        width,
+        height,
+        rgb,
+    }))
+}
 
-    let bytes: Vec<Value> = rgb.into_iter().map(Value::from).collect();
-    Ok(object(&[
-        ("asset", Value::from(id)),
-        ("seconds", Value::from(seconds)),
-        ("width", Value::from(width)),
-        ("height", Value::from(height)),
-        ("rgb", Value::Array(bytes)),
-    ]))
+/// M6.1336: [`run_frame`] for picture asset `id`: the picture placed on the disc's frame with Scale and Apply Matte (a
+/// still clip's first Scale), 16:9 for `"title": "16:9"` or a box wider than 3:2, at most [`FRAME_EDGE`] on a side.
+fn still_picture(
+    session: &Session,
+    id: u64,
+    params: &Value,
+    seconds: f64,
+) -> Result<FrameAsked, String> {
+    let asset = session
+        .project
+        .assets
+        .get(&AssetId(id))
+        .ok_or_else(|| format!("asset.frame: unknown asset: {id}"))?;
+    let standard = match session.project.settings.standard {
+        disccraft_project::VideoStandard::Ntsc => disccraft_transcode::Standard::Ntsc,
+        disccraft_project::VideoStandard::Pal => disccraft_transcode::Standard::Pal,
+    };
+    let boxed = opt_u64(params, "width")?.zip(opt_u64(params, "height")?);
+    let wide = opt_str(params, "title")?.as_deref() == Some("16:9")
+        || boxed.is_some_and(|(width, height)| width.saturating_mul(2) > height.saturating_mul(3));
+    Ok(FrameAsked::ToMake(FrameMaking(Making::Still {
+        id,
+        path: asset.media_file().into_owned(),
+        seconds,
+        standard,
+        wide,
+        ignore_alpha: asset.ignore_alpha,
+    })))
 }
 
 /// サムネールの最大辺（ピクセル）。
@@ -405,6 +618,12 @@ fn pending(id: u64) -> Value {
 
 /// A remembered thumbnail (width, height, RGB24); `None` for the mark of a video that gave no picture.
 fn thumbnail_from_blob(id: u64, blob: &[u8]) -> Option<Value> {
+    let (size, rgb) = blob_parts(blob)?;
+    picture_of(id, size, rgb)
+}
+
+/// A remembered thumbnail's size and RGB24 pixels; `None` for the mark of a video that gave no picture.
+fn blob_parts(blob: &[u8]) -> Option<((u32, u32), &[u8])> {
     let width = u32::from_le_bytes(blob.get(0..4)?.try_into().ok()?);
     let height = u32::from_le_bytes(blob.get(4..8)?.try_into().ok()?);
     let rgb = blob.get(8..)?;
@@ -414,10 +633,38 @@ fn thumbnail_from_blob(id: u64, blob: &[u8]) -> Option<Value> {
             .checked_mul(3)?,
     )
     .ok()?;
-    if rgb.len() != expected {
-        return None;
+    (rgb.len() == expected).then_some(((width, height), rgb))
+}
+
+/// M6.1419: the thumbnail of the video at `path` as it is remembered between runs, or made of its first picture (and
+/// remembered): on the thread that asks, which opens the file when it is not open, and finds out its colours
+/// ([`thumbnail_kind`]).
+pub(crate) fn video_thumbnail(path: &Path) -> Result<crate::small_pictures::Small, String> {
+    let kind = thumbnail_kind(path);
+    if let Some(blob) = disccraft_transcode::cached_blob(kind, path) {
+        if let Some(((width, height), rgb)) = blob_parts(&blob) {
+            return Ok(crate::small_pictures::Small {
+                width,
+                height,
+                rgb: rgb.to_vec(),
+            });
+        }
+        if blob == no_thumbnail_mark() {
+            return Err("asset.thumbnail: the video has no picture to show".to_string());
+        }
     }
-    picture_of(id, (width, height), rgb)
+    let (width, height, rgb) = disccraft_transcode::first_frame(path).map_err(|error| {
+        disccraft_transcode::store_blob(kind, path, &no_thumbnail_mark());
+        error.to_string()
+    })?;
+    let (width, height, rgb) = downscale_rgb(width, height, &rgb, 3, THUMBNAIL_EDGE)
+        .ok_or_else(|| "asset.thumbnail: cannot downscale the frame".to_string())?;
+    let mut blob = Vec::with_capacity(rgb.len().saturating_add(8));
+    blob.extend_from_slice(&width.to_le_bytes());
+    blob.extend_from_slice(&height.to_le_bytes());
+    blob.extend_from_slice(&rgb);
+    disccraft_transcode::store_blob(kind, path, &blob);
+    Ok(crate::small_pictures::Small { width, height, rgb })
 }
 
 /// The answer with a picture of RGB24 pixels; `None` for an empty one.
@@ -439,20 +686,27 @@ fn picture_of(id: u64, (width, height): (u32, u32), rgb: &[u8]) -> Option<Value>
 /// The video and audio assets whose files are still being opened (each is opened on a thread of its own from
 /// here on): a long file takes seconds to open, and the interface asks about it only once this is empty.
 /// `"opening"` lists those being opened whose length and size are known already (from the file's header, or
-/// remembered): only their pictures are waited for.
+/// remembered): only their pictures are waited for; and the stills and videos whose thumbnails are being made (M6.1046,
+/// M6.1419). M6.1441: `"warming"`, those of `"opening"` whose files are being opened (the window's estimate and check
+/// wait for them).
 fn run_pending(session: &mut Session, _params: &Value) -> CommandResult {
+    // M6.1419: each file is looked at once (it was three times: the window asks this in every pass while a file is read).
+    let _look = disccraft_transcode::OneLook::new();
     let mut ids = Vec::new();
     let mut opening = Vec::new();
+    let mut warming = Vec::new();
     for asset in session.project.assets.values() {
-        // M6.1046: a still whose small picture is being made.
-        if asset.kind == AssetKind::Image && crate::small_pictures::making(&asset.media_file()) {
+        let media = asset.media_file();
+        let path: &Path = &media;
+        // M6.1046: a still whose small picture is being made; M6.1419: or a video whose thumbnail is.
+        let making = matches!(asset.kind, AssetKind::Image | AssetKind::Video)
+            && crate::small_pictures::making(path);
+        if asset.kind == AssetKind::Image && making {
             opening.push(Value::from(asset.id.0));
         }
         if !matches!(asset.kind, AssetKind::Video | AssetKind::Audio) {
             continue;
         }
-        let media = asset.media_file();
-        let path: &Path = &media;
         // M6.668: an MPEG-2 video's GOPs are read ahead too, so a timeline's length and its chapter points do not
         // wait for the file to be read through.
         if asset.kind == AssetKind::Video {
@@ -460,14 +714,31 @@ fn run_pending(session: &mut Session, _params: &Value) -> CommandResult {
         }
         if !disccraft_transcode::probe_ready(path) {
             disccraft_transcode::warm(path);
+            // M6.1468: and a program or transport stream's own index (a reading of all of it, as the opening and the GOPs'
+            // are) beside them, on a thread of its own (`"warming"` meanwhile), so that the estimate and the check the
+            // window makes once they are done find it made. Of a project opened (its files not imported, which looks at
+            // how long their sound plays: M6.1394), it was made after one of them (the reading of a program stream's GOPs,
+            // for its pictures of another kind: M6.1399), or by the estimate, one reading after the other: for a DVD of a
+            // 30-minute program stream, the estimate and the check came 2.7 s after the project was opened, now 1.6 s.
+            if asset.kind == AssetKind::Video {
+                disccraft_transcode::ts_index::read_ahead(path);
+            }
             ids.push(Value::from(asset.id.0));
-        } else if disccraft_transcode::warming(path) {
+        } else if disccraft_transcode::warming(path)
+            || asset.kind == AssetKind::Video && !disccraft_transcode::field_type_ready(path)
+        {
+            // M6.1441: the file itself being opened (not only its thumbnail being made). M6.1443: or how its frames are
+            // scanned being read, which `asset.probe` answers "pending" for too.
+            opening.push(Value::from(asset.id.0));
+            warming.push(Value::from(asset.id.0));
+        } else if making {
             opening.push(Value::from(asset.id.0));
         }
     }
     Ok(object(&[
         ("pending", Value::Array(ids)),
         ("opening", Value::Array(opening)),
+        ("warming", Value::Array(warming)),
     ]))
 }
 
@@ -509,7 +780,7 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
         && !wait(params)
         && !disccraft_transcode::media_open(path)
     {
-        disccraft_transcode::warm(path);
+        disccraft_transcode::warm_to_show(path);
         return Ok(pending(id));
     }
     if video {
@@ -526,23 +797,23 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
                 return Err("asset.thumbnail: the video has no picture to show".to_string());
             }
         }
-        if !wait(params) && !disccraft_transcode::media_open(path) {
-            disccraft_transcode::warm(path);
+        // M6.1419: made on a thread of its own when the caller does not wait (the window), and kept there. It was made by
+        // the pass that found the file open, and only a few files stay open: with more read by the window's other
+        // questions meanwhile (the check, the transcode status), its file was seldom still open when it was asked again,
+        // so the Project panel's picture stayed unmade and every pass asked about every file of the project.
+        let Some(made) = crate::small_pictures::video(path, wait(params)) else {
             return Ok(pending(id));
-        }
+        };
+        return match made.as_ref() {
+            Ok(small) => picture_of(id, (small.width, small.height), &small.rgb)
+                .ok_or_else(|| "asset.thumbnail: an empty picture".to_string()),
+            Err(error) => Err(error.clone()),
+        };
     }
     let (width, height, data, stride) = match asset.kind {
         AssetKind::Video => {
-            let (width, height, rgb) = disccraft_transcode::first_frame(path).map_err(|error| {
-                if video {
-                    disccraft_transcode::store_blob(
-                        thumbnail_kind(path),
-                        path,
-                        &no_thumbnail_mark(),
-                    );
-                }
-                error.to_string()
-            })?;
+            let (width, height, rgb) =
+                disccraft_transcode::first_frame(path).map_err(|error| error.to_string())?;
             (width, height, rgb, 3_usize)
         }
         _ => return Err("asset.thumbnail: not a video or image asset".to_string()),
@@ -550,13 +821,6 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
 
     let (width, height, rgb) = downscale_rgb(width, height, &data, stride, edge)
         .ok_or_else(|| "asset.thumbnail: cannot downscale the frame".to_string())?;
-    if video {
-        let mut blob = Vec::with_capacity(rgb.len().saturating_add(8));
-        blob.extend_from_slice(&width.to_le_bytes());
-        blob.extend_from_slice(&height.to_le_bytes());
-        blob.extend_from_slice(&rgb);
-        disccraft_transcode::store_blob(thumbnail_kind(path), path, &blob);
-    }
 
     let bytes: Vec<Value> = rgb.into_iter().map(Value::from).collect();
     Ok(object(&[
@@ -746,7 +1010,110 @@ pub(super) fn add_file(session: &mut Session, path: &Path) -> Result<AssetId, St
     if let Some(asset) = project.assets.get_mut(&id).filter(|_| is_sound_alone(path)) {
         asset.kind = AssetKind::Audio;
     }
+    mark_sound(project, id);
+    // (M6.1456: what is made of it in the same command hears its sound as the mark says.)
+    session.sync_compositions();
     Ok(id)
+}
+
+/// M6.1394: marks the video `id` of `project`, a program stream or a QuickTime movie, as one whose sound plays on after its
+/// pictures when it goes on so ([`disccraft_project::Asset::sound_past_pictures`], M6.1380); others are not read for it. On
+/// the window's thread, which does not wait, the file is read on a thread of its own, and the mark waits for it
+/// ([`settle_sound_marks`]).
+pub(crate) fn mark_sound(project: &mut disccraft_project::Project, id: AssetId) {
+    mark_moved_sound(project, id);
+    let Some(asset) = project.assets.get_mut(&id) else {
+        return;
+    };
+    asset.sound_past_pictures = false;
+    asset.sound_unknown = false;
+    let media = asset.media_file().into_owned();
+    if asset.kind != AssetKind::Video || !AssetKind::sound_may_pass_pictures(&media) {
+        return;
+    }
+    match sound_mark(&media) {
+        Some(past) => asset.sound_past_pictures = past,
+        None => asset.sound_unknown = true,
+    }
+}
+
+/// M6.1394: whether the sound of the video file `path` plays on after its pictures, when that is known
+/// ([`disccraft_transcode::sound_past_pictures`]; `None` on a thread that does not wait, while it is being read).
+fn sound_mark(path: &Path) -> Option<bool> {
+    let before = disccraft_transcode::not_waited();
+    let past = disccraft_transcode::sound_past_pictures(path).is_some();
+    (disccraft_transcode::not_waited() == before).then_some(past)
+}
+
+/// M6.1456: marks the video `id` of `project`, a recording whose sound moved to another PID on the way, as one whose sound is
+/// heard as one ([`disccraft_project::Asset::joins_moved_sound`]): not when a timeline plays a stream its sound moved to (one
+/// made before, with a track of each stream, when another file is put in its place). On the window's thread a file that is not
+/// open yet is opened on a thread of its own, and the mark waits for it ([`settle_sound_marks`]).
+fn mark_moved_sound(project: &mut disccraft_project::Project, id: AssetId) {
+    let Some(asset) = project.assets.get_mut(&id) else {
+        return;
+    };
+    asset.joins_moved_sound = false;
+    asset.moved_unknown = false;
+    if asset.kind != AssetKind::Video {
+        return;
+    }
+    let media = asset.media_file().into_owned();
+    let moved = disccraft_transcode::moved_sound_now(&media);
+    let joins = moved.map(|moved| moved && !plays_where_it_moved(project, id, &media));
+    if let Some(asset) = project.assets.get_mut(&id) {
+        match joins {
+            Some(joins) => asset.joins_moved_sound = joins,
+            None => asset.moved_unknown = true,
+        }
+    }
+}
+
+/// Whether an audio track of `project` plays, of the video `id` whose file is `path`, a sound stream that its sound moved to.
+fn plays_where_it_moved(project: &disccraft_project::Project, id: AssetId, path: &Path) -> bool {
+    let chains = disccraft_transcode::moved_streams(path);
+    let later: Vec<usize> = chains
+        .iter()
+        .flat_map(|chain| chain.iter().skip(1).copied())
+        .collect();
+    let tracks = project
+        .timelines
+        .values()
+        .flat_map(|timeline| &timeline.audio);
+    tracks
+        .filter(|track| later.contains(&(track.stream as usize)))
+        .any(|track| track.clips().iter().any(|(_, clip)| clip.asset == id))
+}
+
+/// M6.1394: gives the videos of `project` whose mark waited for their sound to be read ([`mark_sound`]) the mark, of those
+/// whose sound is known now; whether any changed. (M6.1456: and the mark of the sound that moved.)
+pub(crate) fn settle_sound_marks(project: &mut disccraft_project::Project) -> bool {
+    let mut settled = false;
+    let waiting: Vec<AssetId> = project
+        .assets
+        .values()
+        .filter(|asset| asset.moved_unknown)
+        .map(|asset| asset.id)
+        .collect();
+    for id in waiting {
+        mark_moved_sound(project, id);
+        settled |= project
+            .assets
+            .get(&id)
+            .is_some_and(|asset| !asset.moved_unknown);
+    }
+    for asset in project
+        .assets
+        .values_mut()
+        .filter(|asset| asset.sound_unknown)
+    {
+        if let Some(past) = sound_mark(&asset.media_file()) {
+            asset.sound_past_pictures = past;
+            asset.sound_unknown = false;
+            settled = true;
+        }
+    }
+    settled
 }
 
 /// Points an asset at another file of the same kind (Encore's アセットを置き換え / アセットを検索). With `others`, the
@@ -773,6 +1140,8 @@ fn run_set_path(session: &mut Session, params: &Value) -> CommandResult {
     project
         .relink_asset(id, Path::new(&path))
         .map_err(|error| error.to_string())?;
+    // M6.1394: the other file's sound is read for the mark again.
+    mark_sound(project, id);
     if !others {
         return Ok(empty_object());
     }
@@ -889,8 +1258,9 @@ fn run_set_pixel_aspect(session: &mut Session, params: &Value) -> CommandResult 
     Ok(empty_object())
 }
 
-/// The pixel aspect ratio of an asset's pictures: `{"file": [width, height] | null, "chosen": [width, height] |
-/// null}` (the file's own, `null` when the file cannot be opened as video, and the project's choice).
+/// The pixel aspect ratio of an asset's pictures: `{"file": [width, height] | null, "named": [width, height] | null,
+/// "chosen": [width, height] | null}` (the file's own, `null` when the file cannot be opened as video; the one Encore's
+/// Interpret Footage names its own, [`named_pixel_aspect`]; and the project's choice).
 fn run_pixel_aspect(session: &mut Session, params: &Value) -> CommandResult {
     let id = AssetId(req_u64(params, "asset")?);
     let asset = session
@@ -906,11 +1276,36 @@ fn run_pixel_aspect(session: &mut Session, params: &Value) -> CommandResult {
         disccraft_transcode::pixel_aspect(&asset.media_file())
     };
     let file = own.ok().map_or(Value::Null, pair);
+    let named =
+        disccraft_transcode::named_pixels(&asset.media_file(), asset.kind == AssetKind::Image)
+            .ok()
+            .map_or(Value::Null, |named| {
+                pair(named_pixel_aspect(named, session.project.settings.standard))
+            });
     Ok(object(&[
         ("file", file),
+        ("named", named),
         ("chosen", asset.pixel_aspect.map_or(Value::Null, pair)),
         ("ignoreAlpha", Value::Bool(asset.ignore_alpha)),
     ]))
+}
+
+/// M6.1297: the pixel aspect ratio Encore CS6's Interpret Footage names an asset's own in a project of `standard`
+/// ("Use the Asset's Pixel Aspect Ratio: SD NTSC (0.9091)"): square, or standard definition's at 4:3 or 16:9 of the
+/// project's standard, whatever the file's standard (a still of PAL's pixels is named SD NTSC in an NTSC project).
+fn named_pixel_aspect(
+    named: disccraft_transcode::NamedPixels,
+    standard: disccraft_project::VideoStandard,
+) -> (u32, u32) {
+    use disccraft_project::VideoStandard::{Ntsc, Pal};
+    use disccraft_transcode::NamedPixels::{Square, Standard, Wide};
+    match (named, standard) {
+        (Square, _) => (1, 1),
+        (Standard, Ntsc) => (10, 11),
+        (Wide, Ntsc) => (40, 33),
+        (Standard, Pal) => (128, 117),
+        (Wide, Pal) => (512, 351),
+    }
 }
 
 /// Encore's Interpret Footage ▸ Ignore Alpha Channel for a picture: its pixels are all opaque in menus and slides.
@@ -951,6 +1346,18 @@ fn run_set_transcode(session: &mut Session, params: &Value) -> CommandResult {
             })
         })
         .transpose()?;
+    // M6.1322 (read before anything is set).
+    let gop_m = listed_param(
+        params,
+        "gopM",
+        &disccraft_project::GOP_M_FRAMES.map(u32::from),
+    )?
+    .map(|m| m.and_then(|m| u8::try_from(m).ok()));
+    let gop_n = gop_n_param(params, disccraft_project::MAX_GOP_N_FRAMES)?;
+    let audio_kbps = listed_param(params, "audioKbps", &disccraft_project::DVD_AC3_KBPS)?;
+    let min_kbps = min_kbps_param(params)?;
+    // M6.1332.
+    let field_order = field_order_param(params, true)?;
     session
         .project
         .set_asset_transcode(id, kbps)
@@ -986,8 +1393,102 @@ fn run_set_transcode(session: &mut Session, params: &Value) -> CommandResult {
         } else {
             disccraft_project::BEST_QUALITY
         };
+        // M6.1322: the preset's GOP and Dolby Digital rate, only with a rate of its own: automatic is DiscCraft's.
+        let own = asset.transcode_kbps.is_some();
+        asset.transcode_gop_m = gop_m.unwrap_or(asset.transcode_gop_m).filter(|_| own);
+        asset.transcode_gop_n = gop_n.unwrap_or(asset.transcode_gop_n).filter(|_| own);
+        asset.transcode_audio_kbps = audio_kbps
+            .unwrap_or(asset.transcode_audio_kbps)
+            .filter(|_| own);
+        // M6.1328: and its least rate.
+        asset.transcode_min_kbps = min_kbps.unwrap_or(asset.transcode_min_kbps).filter(|_| own);
+        // M6.1332: and the order of its fields.
+        asset.transcode_field_order = field_order
+            .unwrap_or(asset.transcode_field_order)
+            .filter(|_| own);
     }
     Ok(empty_object())
+}
+
+/// M6.1332: the `fieldOrder` parameter: Encore's Field Order, "upper", "lower" or (`progressive`, a DVD's) "progressive",
+/// or null; as [`listed_param`].
+fn field_order_param(
+    params: &Value,
+    progressive: bool,
+) -> Result<Option<Option<disccraft_project::FieldOrder>>, String> {
+    use disccraft_project::FieldOrder;
+    match params.get("fieldOrder") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => value
+            .as_str()
+            .and_then(FieldOrder::from_id)
+            .filter(|order| progressive || *order != FieldOrder::Progressive)
+            .map(|order| Some(Some(order)))
+            .ok_or_else(|| {
+                if progressive {
+                    "parameter \"fieldOrder\" must be \"progressive\", \"upper\", \"lower\" or null"
+                        .to_string()
+                } else {
+                    "parameter \"fieldOrder\" must be \"upper\", \"lower\" or null".to_string()
+                }
+            }),
+    }
+}
+
+/// M6.1328: the `minKbps` parameter: Encore's Minimum Bitrate, [`disccraft_project::MIN_TRANSCODE_KBPS`] to
+/// [`disccraft_project::MAX_TRANSCODE_KBPS`] kbit/s, or null; as [`listed_param`].
+fn min_kbps_param(params: &Value) -> Result<Option<Option<u32>>, String> {
+    use disccraft_project::{MAX_TRANSCODE_KBPS, MIN_TRANSCODE_KBPS};
+    match params.get("minKbps") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => value
+            .as_u64()
+            .and_then(|kbps| u32::try_from(kbps).ok())
+            .filter(|kbps| (MIN_TRANSCODE_KBPS..=MAX_TRANSCODE_KBPS).contains(kbps))
+            .map(|kbps| Some(Some(kbps)))
+            .ok_or_else(|| {
+                format!(
+                    "parameter \"minKbps\" must be {MIN_TRANSCODE_KBPS} to {MAX_TRANSCODE_KBPS} kbit/s, or null"
+                )
+            }),
+    }
+}
+
+/// M6.1322: a parameter that is one of `listed`, or null: `None` when it is left out, `Some(None)` when null.
+fn listed_param(params: &Value, name: &str, listed: &[u32]) -> Result<Option<Option<u32>>, String> {
+    match params.get(name) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| listed.contains(value))
+            .map(|value| Some(Some(value)))
+            .ok_or_else(|| {
+                let listed: Vec<String> = listed.iter().map(u32::to_string).collect();
+                format!(
+                    "parameter \"{name}\" must be {}, or null",
+                    listed.join(", ")
+                )
+            }),
+    }
+}
+
+/// M6.1322: the `gopN` parameter: Encore's N Frames, 1 to `most` (a DVD's [`disccraft_project::MAX_GOP_N_FRAMES`],
+/// M6.1328: a Blu-ray's [`disccraft_project::MAX_BD_GOP_N_FRAMES`]), or null; as [`listed_param`].
+fn gop_n_param(params: &Value, most: u8) -> Result<Option<Option<u8>>, String> {
+    match params.get("gopN") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => value
+            .as_u64()
+            .and_then(|frames| u8::try_from(frames).ok())
+            .filter(|frames| (1..=most).contains(frames))
+            .map(|frames| Some(Some(frames)))
+            .ok_or_else(|| format!("parameter \"gopN\" must be 1 to {most} frames, or null")),
+    }
 }
 
 /// The `quality` parameter: Encore's quality, [`disccraft_project::MIN_QUALITY`] to
@@ -1078,6 +1579,19 @@ fn run_set_bluray_transcode(session: &mut Session, params: &Value) -> CommandRes
         )),
         Some(_) => return Err("parameter \"codec\" must be h264, mpeg2 or null".to_string()),
     };
+    // M6.1328: Encore's GOP Settings, Audio ▸ Bitrate and Minimum Bitrate of a Blu-ray preset.
+    let gop_m = listed_param(
+        params,
+        "gopM",
+        &disccraft_project::BD_GOP_M_FRAMES.map(u32::from),
+    )?
+    .flatten()
+    .and_then(|m| u8::try_from(m).ok());
+    let gop_n = gop_n_param(params, disccraft_project::MAX_BD_GOP_N_FRAMES)?.flatten();
+    let audio_kbps = listed_param(params, "audioKbps", &disccraft_project::BD_AC3_KBPS)?.flatten();
+    let min_kbps = min_kbps_param(params)?.flatten();
+    // M6.1332: Encore's Field Order of a Blu-ray preset.
+    let field_order = field_order_param(params, false)?.flatten();
     let asset = session
         .project
         .assets
@@ -1093,6 +1607,13 @@ fn run_set_bluray_transcode(session: &mut Session, params: &Value) -> CommandRes
         quality,
         mode,
     });
+    // (With a rate of its own only.)
+    let own = asset.bluray_transcode.is_some();
+    asset.bluray_gop_m = gop_m.filter(|_| own);
+    asset.bluray_gop_n = gop_n.filter(|_| own);
+    asset.bluray_audio_kbps = audio_kbps.filter(|_| own);
+    asset.bluray_min_kbps = min_kbps.filter(|_| own);
+    asset.bluray_field_order = field_order.filter(|_| own);
     if let Some(video) = video {
         asset.bluray_video = video;
         // Use Project Settings: the project's codec too.
@@ -1250,8 +1771,21 @@ fn run_probe(session: &mut Session, params: &Value) -> CommandResult {
                 && !disccraft_transcode::media_open(path)
                 && may_have_several(path)
         };
-        if !disccraft_transcode::probe_ready(path) || unindexed_stream() || uncounted() {
+        // (M6.1394: and a video whose sound may play on after its pictures, while that is read: M6.1380.)
+        let sound_unread = || {
+            (asset.sound_past_pictures || asset.sound_unknown)
+                && disccraft_transcode::look_at_sound_end(path)
+        };
+        if !disccraft_transcode::probe_ready(path)
+            || unindexed_stream()
+            || uncounted()
+            || sound_unread()
+        {
             disccraft_transcode::warm(path);
+            return Ok(pending(id));
+        }
+        // M6.1443: and how its frames are scanned, which reads the start and the end of the file.
+        if asset.kind == AssetKind::Video && !disccraft_transcode::field_type_ready(path) {
             return Ok(pending(id));
         }
     }
@@ -1263,7 +1797,9 @@ fn run_probe(session: &mut Session, params: &Value) -> CommandResult {
     match asset.kind {
         AssetKind::Video => {
             if let Ok(probe) = disccraft_transcode::probe_video(&asset.media_file()) {
-                seconds = Some(probe.seconds);
+                // (M6.1393: a movie whose last picture is held after its pictures, as long as it is shown.)
+                let held = disccraft_dvd::held_seconds(&session.project, AssetId(id));
+                seconds = Some(held.unwrap_or(probe.seconds));
                 let _ = fields.insert("width".to_string(), Value::from(probe.width));
                 let _ = fields.insert("height".to_string(), Value::from(probe.height));
                 let _ = fields.insert("wide".to_string(), Value::from(probe.wide));
@@ -1273,7 +1809,19 @@ fn run_probe(session: &mut Session, params: &Value) -> CommandResult {
                     let streams =
                         disccraft_transcode::audio_stream_count(&asset.media_file()).max(1);
                     let _ = fields.insert("audioStreams".to_string(), Value::from(streams));
+                    // M6.1456: the streams of sound that moved to another PID on the way, heard as one (each chain's,
+                    // the first heard as all of them).
+                    let joined = disccraft_transcode::joined_streams(&asset.media_file());
+                    if !joined.is_empty() {
+                        let _ = fields.insert("joinedStreams".to_string(), Value::from(joined));
+                    }
                     // M6.421: the language the file names for each stream (ISO 639-1, null for none).
+                    // M6.1380: how long its sound plays when it goes on after its pictures (Encore's Duration of a
+                    // program stream or a QuickTime movie is the longest stream's).
+                    let sound = disccraft_dvd::sound_past_pictures(&session.project, AssetId(id));
+                    if let Some(sound) = sound.and_then(Number::from_f64) {
+                        let _ = fields.insert("soundSeconds".to_string(), Value::Number(sound));
+                    }
                     let languages = super::timeline::stream_languages(&asset.media_file());
                     if !languages.is_empty() {
                         let _ = fields.insert(
@@ -1288,7 +1836,8 @@ fn run_probe(session: &mut Session, params: &Value) -> CommandResult {
                     }
                 }
                 // M6.422: the subtitle tracks inside the file that can be taken out.
-                let embedded = disccraft_transcode::embedded_subtitles(&asset.media_file());
+                // M6.1374: a Blu-ray's clip's in the languages of the disc's clip information.
+                let embedded = super::source_subtitles::embedded_subtitles(&asset.media_file());
                 if !embedded.is_empty() {
                     let streams: Vec<Value> = embedded
                         .iter()
@@ -1628,6 +2177,84 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1297: Interpret Footage names a still's pixels as Encore CS6 does, for the project's standard: a 720 x 480 PNG
+    /// that says nothing, or 1:1, is SD NTSC (0.9091) in an NTSC project and SD PAL (1.0940) in a PAL one (its own, the
+    /// shape it is drawn at, stays square), one that says 40:33 SD NTSC Widescreen; a 640 x 480 one that says nothing is
+    /// square, and one that says PAL's 128:117 is SD NTSC in an NTSC project.
+    #[test]
+    fn interpret_footage_names_a_stills_pixels_as_encore_does()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_test_support::pictures::{png_chunk, stored_png, with_chunk_after_header};
+        let dir = disccraft_test_support::TempDir::new("engine-named-pixels")?;
+        // pHYs: pixels a metre across, then down (a pixel `num` wide and `den` high), metres.
+        let stating = |(num, den): (u32, u32)| {
+            let mut data = (den * 100).to_be_bytes().to_vec();
+            data.extend((num * 100).to_be_bytes());
+            data.push(1);
+            png_chunk(b"pHYs", &data)
+        };
+        let ntsc = disccraft_project::VideoStandard::Ntsc;
+        let pal = disccraft_project::VideoStandard::Pal;
+        for (name, (width, height), stated, standard, file, named) in [
+            ("plain.png", (720, 480), None, ntsc, [1, 1], [10, 11]),
+            ("plain.png", (720, 480), None, pal, [1, 1], [128, 117]),
+            (
+                "square.png",
+                (720, 480),
+                Some((1, 1)),
+                ntsc,
+                [1, 1],
+                [10, 11],
+            ),
+            (
+                "wide.png",
+                (720, 480),
+                Some((40, 33)),
+                ntsc,
+                [40, 33],
+                [40, 33],
+            ),
+            (
+                "wide.png",
+                (720, 480),
+                Some((40, 33)),
+                pal,
+                [40, 33],
+                [512, 351],
+            ),
+            ("small.png", (640, 480), None, ntsc, [1, 1], [1, 1]),
+            (
+                "pal.png",
+                (640, 480),
+                Some((128, 117)),
+                ntsc,
+                [128, 117],
+                [10, 11],
+            ),
+            ("hd.png", (1920, 1080), Some((4, 3)), pal, [4, 3], [1, 1]),
+        ] {
+            let path = dir.path().join(format!("{width}-{name}"));
+            let plain = stored_png(width, height, [90, 90, 90]);
+            let bytes = match stated {
+                Some(stated) => with_chunk_after_header(&plain, &stating(stated)),
+                None => plain,
+            };
+            std::fs::write(&path, bytes)?;
+            let mut session = Session::default();
+            session.project.settings.standard = standard;
+            let id = session
+                .execute("asset.import", &json!({"path": path.to_string_lossy()}))?
+                .get("asset")
+                .and_then(Value::as_u64)
+                .ok_or("no asset id")?;
+            let found = session.execute("asset.pixelAspect", &json!({"asset": id}))?;
+            let case = format!("{name} {width}x{height} {standard:?}");
+            assert_eq!(found.get("file"), Some(&json!(file)), "{case}");
+            assert_eq!(found.get("named"), Some(&json!(named)), "{case}");
+        }
+        Ok(())
+    }
+
     /// M6.1284: a picture that the media reader's test for MPEG took for a transport stream (a PNG of a grey of 71, 0x47,
     /// stored; a BMP of it) has the square pixels of a picture that says nothing in Interpret Footage; it had none (the
     /// file could not be read).
@@ -1928,6 +2555,221 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1322: an asset's own GOP and Dolby Digital rate for a DVD, with a rate of its own: kept when left out, gone
+    /// with null or without a rate; values Encore does not offer are refused; undone in one step. M6.1340: an M of 2 to
+    /// 8.
+    #[test]
+    fn a_transcode_setting_has_its_gop_and_sound_rate() -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = Session::default();
+        let id = session
+            .project
+            .add_asset(std::path::Path::new("clip.mp4"))?;
+        let own = |session: &Session| {
+            session.project.assets.get(&id).map(|asset| {
+                (
+                    asset.transcode_gop_m,
+                    asset.transcode_gop_n,
+                    asset.transcode_audio_kbps,
+                )
+            })
+        };
+        let _ = session.execute(
+            "asset.setTranscode",
+            &json!({"asset": id.0, "kbps": 6000, "gopM": 2, "gopN": 12, "audioKbps": 256}),
+        )?;
+        assert_eq!(own(&session), Some((Some(2), Some(12), Some(256))));
+        let _ = session.execute("asset.setTranscode", &json!({"asset": id.0, "kbps": 7000}))?;
+        assert_eq!(own(&session), Some((Some(2), Some(12), Some(256))));
+        let _ = session.execute(
+            "asset.setTranscode",
+            &json!({"asset": id.0, "kbps": 7000, "gopM": null, "audioKbps": null}),
+        )?;
+        assert_eq!(own(&session), Some((None, Some(12), None)));
+        let _ = session.execute("edit.undo", &json!({}))?;
+        assert_eq!(own(&session), Some((Some(2), Some(12), Some(256))));
+        for bad in [
+            json!({"asset": id.0, "kbps": 6000, "gopM": 1}),
+            json!({"asset": id.0, "kbps": 6000, "gopM": 9}),
+            json!({"asset": id.0, "kbps": 6000, "gopN": 0}),
+            json!({"asset": id.0, "kbps": 6000, "gopN": 19}),
+            json!({"asset": id.0, "kbps": 6000, "gopN": "12"}),
+            json!({"asset": id.0, "kbps": 6000, "audioKbps": 200}),
+            json!({"asset": id.0, "kbps": 6000, "audioKbps": 640}),
+        ] {
+            assert!(
+                session.execute("asset.setTranscode", &bad).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(own(&session), Some((Some(2), Some(12), Some(256))));
+        // M6.1340: Encore's M of up to 8 on a DVD (a Blu-ray's stays 2 or 3).
+        for m in 4..=8 {
+            let _ = session.execute(
+                "asset.setTranscode",
+                &json!({"asset": id.0, "kbps": 6000, "gopM": m, "gopN": 16}),
+            )?;
+            assert_eq!(own(&session), Some((Some(m), Some(16), Some(256))));
+        }
+        // Automatic: DiscCraft's GOP and the rate of the sound's channels.
+        let _ = session.execute(
+            "asset.setTranscode",
+            &json!({"asset": id.0, "kbps": null, "gopN": 9}),
+        )?;
+        assert_eq!(own(&session), Some((None, None, None)));
+        Ok(())
+    }
+
+    /// M6.1328: an asset's least rate for a DVD and, for a Blu-ray, its GOP, Dolby Digital rate and least rate: kept with
+    /// a rate of its own, none when automatic; a Blu-ray's N up to 60 and Dolby Digital up to 640 kbit/s.
+    #[test]
+    fn a_transcode_setting_has_its_least_rate_and_a_blu_ray_its_gop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = Session::default();
+        let id = session
+            .project
+            .add_asset(std::path::Path::new("clip.mp4"))?;
+        let least = |session: &Session| {
+            session
+                .project
+                .assets
+                .get(&id)
+                .and_then(|asset| asset.transcode_min_kbps)
+        };
+        let _ = session.execute(
+            "asset.setTranscode",
+            &json!({"asset": id.0, "kbps": 6000, "minKbps": 2000}),
+        )?;
+        assert_eq!(least(&session), Some(2000));
+        let _ = session.execute("asset.setTranscode", &json!({"asset": id.0, "kbps": 7000}))?;
+        assert_eq!(least(&session), Some(2000));
+        for bad in [json!(999), json!(40001), json!("2000")] {
+            let params = json!({"asset": id.0, "kbps": 6000, "minKbps": bad});
+            assert!(
+                session.execute("asset.setTranscode", &params).is_err(),
+                "{params}"
+            );
+        }
+        let _ = session.execute("asset.setTranscode", &json!({"asset": id.0, "kbps": null}))?;
+        assert_eq!(least(&session), None);
+
+        let bluray = |session: &Session| {
+            session.project.assets.get(&id).map(|asset| {
+                (
+                    asset.bluray_gop_m,
+                    asset.bluray_gop_n,
+                    asset.bluray_audio_kbps,
+                    asset.bluray_min_kbps,
+                )
+            })
+        };
+        let _ = session.execute(
+            "asset.setBlurayTranscode",
+            &json!({"asset": id.0, "kbps": 25000, "maxKbps": 30000, "gopM": 2, "gopN": 48, "audioKbps": 640, "minKbps": 1500}),
+        )?;
+        assert_eq!(
+            bluray(&session),
+            Some((Some(2), Some(48), Some(640), Some(1500)))
+        );
+        let _ = session.execute("edit.undo", &json!({}))?;
+        assert_eq!(bluray(&session), Some((None, None, None, None)));
+        let _ = session.execute("edit.redo", &json!({}))?;
+        assert_eq!(
+            bluray(&session),
+            Some((Some(2), Some(48), Some(640), Some(1500)))
+        );
+        for bad in [
+            json!({"asset": id.0, "kbps": 25000, "gopM": 4}),
+            json!({"asset": id.0, "kbps": 25000, "gopN": 61}),
+            json!({"asset": id.0, "kbps": 25000, "audioKbps": 700}),
+            json!({"asset": id.0, "kbps": 25000, "minKbps": 500}),
+        ] {
+            assert!(
+                session.execute("asset.setBlurayTranscode", &bad).is_err(),
+                "{bad}"
+            );
+        }
+        // A setting without them is DiscCraft's; automatic has none.
+        let _ = session.execute(
+            "asset.setBlurayTranscode",
+            &json!({"asset": id.0, "kbps": 25000}),
+        )?;
+        assert_eq!(bluray(&session), Some((None, None, None, None)));
+        let _ = session.execute(
+            "asset.setBlurayTranscode",
+            &json!({"asset": id.0, "kbps": null, "gopN": 12}),
+        )?;
+        assert_eq!(bluray(&session), Some((None, None, None, None)));
+        Ok(())
+    }
+
+    /// M6.1332: an asset's field order (Encore's Field Order of a preset): a DVD's progressive, upper or lower, a Blu-ray's
+    /// upper or lower; kept with a rate of its own, none when automatic, undone as one step.
+    #[test]
+    fn a_transcode_setting_has_its_field_order() -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_project::FieldOrder;
+        let mut session = Session::default();
+        let id = session
+            .project
+            .add_asset(std::path::Path::new("clip.mp4"))?;
+        let orders = |session: &Session| {
+            session
+                .project
+                .assets
+                .get(&id)
+                .map(|asset| (asset.transcode_field_order, asset.bluray_field_order))
+        };
+        for order in FieldOrder::ALL {
+            let _ = session.execute(
+                "asset.setTranscode",
+                &json!({"asset": id.0, "kbps": 6000, "fieldOrder": order.id()}),
+            )?;
+            assert_eq!(orders(&session), Some((Some(order), None)));
+        }
+        // Left out: unchanged; null: automatic.
+        let _ = session.execute("asset.setTranscode", &json!({"asset": id.0, "kbps": 7000}))?;
+        assert_eq!(orders(&session), Some((Some(FieldOrder::Lower), None)));
+        let _ = session.execute(
+            "asset.setTranscode",
+            &json!({"asset": id.0, "kbps": 7000, "fieldOrder": null}),
+        )?;
+        assert_eq!(orders(&session), Some((None, None)));
+        let _ = session.execute("edit.undo", &json!({}))?;
+        assert_eq!(orders(&session), Some((Some(FieldOrder::Lower), None)));
+        for bad in [json!("top"), json!(1), json!("Upper")] {
+            let params = json!({"asset": id.0, "kbps": 6000, "fieldOrder": bad});
+            assert!(
+                session.execute("asset.setTranscode", &params).is_err(),
+                "{params}"
+            );
+        }
+        // Automatic has none.
+        let _ = session.execute(
+            "asset.setTranscode",
+            &json!({"asset": id.0, "kbps": null, "fieldOrder": "upper"}),
+        )?;
+        assert_eq!(orders(&session), Some((None, None)));
+
+        // A Blu-ray's: upper or lower (a progressive format stays progressive).
+        let _ = session.execute(
+            "asset.setBlurayTranscode",
+            &json!({"asset": id.0, "kbps": 25000, "fieldOrder": "lower"}),
+        )?;
+        assert_eq!(orders(&session), Some((None, Some(FieldOrder::Lower))));
+        let params = json!({"asset": id.0, "kbps": 25000, "fieldOrder": "progressive"});
+        assert!(
+            session
+                .execute("asset.setBlurayTranscode", &params)
+                .is_err()
+        );
+        assert_eq!(orders(&session), Some((None, Some(FieldOrder::Lower))));
+        let _ = session.execute(
+            "asset.setBlurayTranscode",
+            &json!({"asset": id.0, "kbps": null, "fieldOrder": "upper"}),
+        )?;
+        assert_eq!(orders(&session), Some((None, None)));
+        Ok(())
+    }
+
     #[test]
     fn a_transcode_setting_has_its_encoding() -> Result<(), Box<dyn std::error::Error>> {
         use disccraft_project::TranscodeMode;
@@ -1954,9 +2796,23 @@ mod tests {
             bluray_video: None,
             bluray_codec: None,
             transcode_quality: disccraft_project::BEST_QUALITY,
+            transcode_gop_m: None,
+            transcode_gop_n: None,
+            transcode_audio_kbps: None,
+            transcode_min_kbps: None,
+            transcode_field_order: None,
+            bluray_min_kbps: None,
+            bluray_gop_m: None,
+            bluray_gop_n: None,
+            bluray_audio_kbps: None,
+            bluray_field_order: None,
             max_render_quality: false,
             frame_blend: false,
             menu_file: false,
+            sound_past_pictures: false,
+            sound_unknown: false,
+            joins_moved_sound: false,
+            moved_unknown: false,
         };
         let _ = session.project.assets.insert(AssetId(5), video);
         let setting = |session: &Session| {
@@ -2213,9 +3069,23 @@ mod tests {
             bluray_video: None,
             bluray_codec: None,
             transcode_quality: disccraft_project::BEST_QUALITY,
+            transcode_gop_m: None,
+            transcode_gop_n: None,
+            transcode_audio_kbps: None,
+            transcode_min_kbps: None,
+            transcode_field_order: None,
+            bluray_min_kbps: None,
+            bluray_gop_m: None,
+            bluray_gop_n: None,
+            bluray_audio_kbps: None,
+            bluray_field_order: None,
             max_render_quality: false,
             frame_blend: false,
             menu_file: false,
+            sound_past_pictures: false,
+            sound_unknown: false,
+            joins_moved_sound: false,
+            moved_unknown: false,
         };
         let _ = session.project.assets.insert(AssetId(99), video);
         assert!(
@@ -2255,9 +3125,23 @@ mod tests {
             bluray_video: None,
             bluray_codec: None,
             transcode_quality: disccraft_project::BEST_QUALITY,
+            transcode_gop_m: None,
+            transcode_gop_n: None,
+            transcode_audio_kbps: None,
+            transcode_min_kbps: None,
+            transcode_field_order: None,
+            bluray_min_kbps: None,
+            bluray_gop_m: None,
+            bluray_gop_n: None,
+            bluray_audio_kbps: None,
+            bluray_field_order: None,
             max_render_quality: false,
             frame_blend: false,
             menu_file: false,
+            sound_past_pictures: false,
+            sound_unknown: false,
+            joins_moved_sound: false,
+            moved_unknown: false,
         };
         let _ = session.project.assets.insert(AssetId(7), asset);
 
@@ -2341,7 +3225,7 @@ mod tests {
                 break;
             }
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(60),
+                start.elapsed() < disccraft_test_support::LONGEST_WAIT,
                 "a DVD would have to convert it"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2432,12 +3316,12 @@ mod tests {
                     break answer;
                 }
                 waited = true;
-                assert!(start.elapsed() < std::time::Duration::from_secs(60));
+                assert!(start.elapsed() < disccraft_test_support::LONGEST_WAIT);
                 std::thread::sleep(std::time::Duration::from_millis(5));
             };
             assert!(waited, "made beside the window");
             let lists = session.execute("asset.pending", &json!({}))?;
-            assert_eq!(lists, json!({"pending": [], "opening": []}));
+            assert_eq!(lists, json!({"pending": [], "opening": [], "warming": []}));
             let number = |key: &str| made.get(key).and_then(Value::as_u64);
             assert_eq!(
                 (number("width"), number("height")),
@@ -2450,6 +3334,137 @@ mod tests {
             let first: Vec<u64> = rgb.iter().take(3).filter_map(Value::as_u64).collect();
             assert_eq!(first, colour);
         }
+        Ok(())
+    }
+
+    /// A program stream of `pictures` flat NTSC pictures of MPEG-2 video and a second of Dolby Digital silence.
+    fn program_stream(pictures: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
+        use disccraft_psmux::{es, mux, sink};
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            gop_size: 12,
+            bitrate: 2_000_000,
+            max_bitrate: 4_000_000,
+            wide: false,
+            format: Format::Sd,
+            pulldown: false,
+        })?;
+        let frame = disccraft_mpeg2venc::Frame420 {
+            width: 720,
+            height: 480,
+            y: vec![90; 720 * 480],
+            cb: vec![128; 360 * 240],
+            cr: vec![128; 360 * 240],
+        };
+        let mut video = Vec::new();
+        for _ in 0..pictures {
+            video.extend(encoder.encode_frame(&frame)?);
+        }
+        video.extend(encoder.finish());
+        let sound = disccraft_ac3enc::silent_frame(2, false, 192)?.repeat(32);
+        let parsed = es::mpeg2v::parse_video(&video, 8_100_000)?;
+        let start = parsed.pictures.first().ok_or("no picture")?.pts;
+        let mut out = sink::MemorySink::default();
+        mux::mux_vobs(
+            &mux::MuxInput {
+                video: &parsed,
+                video_data: &video,
+                audio: vec![mux::AudioSource::Ac3 {
+                    stream: &es::ac3::parse_ac3(&sound, start)?,
+                    data: &sound,
+                }],
+                audio_start_pts: start,
+                subpictures: Vec::new(),
+                cell_starts: vec![0],
+                vob_id: 1,
+                ntsc: true,
+            },
+            &mut out,
+        )?;
+        Ok(out.sectors.concat())
+    }
+
+    /// M6.1468: DiscCraft's own index of a program stream in a project just opened is made while the file is opened, beside
+    /// the media reader's opening and the reading of its GOPs, so that the estimate and the check the window makes once they
+    /// are done find it made. The reading of the GOPs made it after them (for the pictures of another kind, M6.1399): while
+    /// they were read, there was none. (An import makes it at once, to know how long the sound plays: M6.1394. Of a file
+    /// without sound, the opening made it after the media reader's, to know how many channels its sound has.)
+    #[test]
+    fn a_program_stream_is_indexed_while_its_gops_are_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("indexed-as-opened")?;
+        let mark = "indexed-as-opened";
+        let video = dir.path().join(format!("{mark}.mpg"));
+        std::fs::write(&video, program_stream(30)?)?;
+        // Its GOPs are read as slowly as a long file's, until this test says.
+        disccraft_transcode::slow_group_reads_for_tests(mark, disccraft_test_support::LONGEST_WAIT);
+        // A project opened, as `Session::open` has it: its files put in it before any is read.
+        let mut session = Session::new();
+        let asset = session.project.add_asset(&video)?;
+        let _ = session.project.add_timeline(asset, None)?;
+        let start = std::time::Instant::now();
+        let mut indexed = false;
+        while start.elapsed() < std::time::Duration::from_secs(60) {
+            // (As the window asks, each time it is drawn.)
+            let _ = session.execute("asset.pending", &json!({}))?;
+            if disccraft_transcode::ts_index::is_made(&video) {
+                indexed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let reading = disccraft_transcode::reading_groups(&video);
+        disccraft_transcode::slow_group_reads_for_tests(mark, std::time::Duration::ZERO);
+        assert!(indexed, "not indexed while its GOPs were read");
+        assert!(reading, "its GOPs were read before it was indexed");
+        Ok(())
+    }
+
+    /// M6.1443: how a video's frames are scanned, read from the start and the end of its file, is not waited for either: a
+    /// video just opened is still "pending" until it is known (the window read up to 8 MB of each file in the pass that
+    /// listed it).
+    #[test]
+    fn the_fields_of_a_video_are_read_beside_the_window() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures/ntsc.m2v");
+        if !fixture.is_file() {
+            eprintln!("ntsc.m2v fixture not found; skipping");
+            return Ok(());
+        }
+        let dir = disccraft_test_support::TempDir::new("fields-beside")?;
+        let video = dir.path().join("fields-beside.m2v");
+        std::fs::copy(&fixture, &video)?;
+        let mut session = Session::new();
+        let imported =
+            session.execute("asset.import", &json!({"path": video.to_string_lossy()}))?;
+        let id = imported
+            .get("asset")
+            .and_then(Value::as_u64)
+            .ok_or("no asset")?;
+        let asked = json!({"asset": id, "wait": false});
+        let start = std::time::Instant::now();
+        // (Asked for until it is open: the tests beside this one can push it out of the few kept open.)
+        while !disccraft_transcode::probe_ready(&video) || disccraft_transcode::warming(&video) {
+            disccraft_transcode::warm(&video);
+            assert!(start.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let first = session.execute("asset.probe", &asked)?;
+        assert_eq!(first.get("pending"), Some(&Value::Bool(true)), "{first}");
+        let probe = loop {
+            let answer = session.execute("asset.probe", &asked)?;
+            if answer.get("pending").is_none() {
+                break answer;
+            }
+            assert!(start.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(probe.get("fieldType").is_some(), "{probe}");
+        // Known, it is told at once; so it is to one that waits.
+        let waited = session.execute("asset.probe", &json!({"asset": id}))?;
+        assert_eq!(waited, probe);
         Ok(())
     }
 
@@ -2496,7 +3511,7 @@ mod tests {
         let start = std::time::Instant::now();
         let (probe, thumbnail, shown) = loop {
             let lists = session.execute("asset.pending", &json!({}))?;
-            if lists == json!({"pending": [], "opening": []}) {
+            if lists == json!({"pending": [], "opening": [], "warming": []}) {
                 let probe = session.execute("asset.probe", &json!({"asset": id, "wait": false}))?;
                 let thumbnail =
                     session.execute("asset.thumbnail", &json!({"asset": id, "wait": false}))?;
@@ -2508,7 +3523,7 @@ mod tests {
                     break (probe, thumbnail, shown);
                 }
             }
-            assert!(start.elapsed() < std::time::Duration::from_secs(60));
+            assert!(start.elapsed() < disccraft_test_support::LONGEST_WAIT);
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert_eq!(
@@ -2525,7 +3540,7 @@ mod tests {
         assert!(gone.get("pending").is_none(), "{gone}");
         assert_eq!(
             session.execute("asset.pending", &json!({}))?,
-            json!({"pending": [], "opening": []})
+            json!({"pending": [], "opening": [], "warming": []})
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
@@ -2552,6 +3567,7 @@ mod tests {
             mode: disccraft_transcode::RateMode::Vbr,
             interlaced: false,
             wide: true,
+            preset: Default::default(),
         };
         let mut encoder = H264Frames::of_fields(&options, None)?;
         for _ in 0..4 {

@@ -336,6 +336,10 @@ pub(crate) fn burn_error_text(error: &BurnError) -> String {
             "A writing stopped on this DVD+R DL before: the drive calls it blank, but its first layer is fixed at {layer0} sectors, so part of it may be written. Use a blank DVD+R DL.",
             layer0 = layer0
         ),
+        // (M6.1439: the writing's thread ended without an answer: DiscCraft's own error. It said the English with "(0x00000000)".)
+        BurnError::System { code: 0, message } if message == disccraft_platform::WRITING_STOPPED => {
+            crate::undecoded::internal_words().to_owned()
+        }
         BurnError::System { .. } => error.to_string(),
     }
 }
@@ -570,12 +574,14 @@ impl DiscCraftApp {
             .name("disccraft-burn".to_owned())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // (M6.1350.)
+                    let _held = disccraft_platform::at_full_speed();
                     drives.burn(&request, report, stop)
                 }))
                 .unwrap_or_else(|_| {
                     Err(BurnError::System {
                         code: 0,
-                        message: "the disc writing stopped unexpectedly".to_owned(),
+                        message: disccraft_platform::WRITING_STOPPED.to_owned(),
                     })
                 });
                 let _ = tx.send(result);
@@ -602,7 +608,7 @@ impl DiscCraftApp {
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(Err(BurnError::System {
                     code: 0,
-                    message: "the disc writing stopped unexpectedly".to_owned(),
+                    message: disccraft_platform::WRITING_STOPPED.to_owned(),
                 })),
             },
             None => return,
@@ -800,6 +806,25 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    /// M6.1439: a writing whose thread ended without an answer is DiscCraft's own error, said in the window's language (it
+    /// was the English, with "(0x00000000)"); the system's words for its own errors stay.
+    #[test]
+    fn a_writing_that_stopped_is_told_in_the_windows_language() {
+        use disccraft_platform::BurnError;
+        crate::i18n::set_current(crate::i18n::Language::Ja);
+        let stopped = super::burn_error_text(&BurnError::System {
+            code: 0,
+            message: disccraft_platform::WRITING_STOPPED.to_owned(),
+        });
+        assert_eq!(stopped, crate::undecoded::internal_words());
+        assert!(!stopped.is_ascii(), "{stopped}");
+        let system = super::burn_error_text(&BurnError::System {
+            code: 5,
+            message: "the system's own words".to_owned(),
+        });
+        assert_eq!(system, "the system's own words (0x00000005)");
     }
 
     /// M6.504: the Source's image is whole sectors; a DVD image past one layer needs its layer break for a

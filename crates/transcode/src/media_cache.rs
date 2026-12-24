@@ -11,8 +11,8 @@
 //! - A file can be opened ahead on a thread of its own ([`warm`]) while the caller asks [`probe_ready`] instead
 //!   of waiting.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -21,6 +21,8 @@ use crate::source::Source;
 
 /// How many opened sources are kept.
 pub(crate) const MAX_OPEN: usize = 8;
+/// The most files kept open for one that asks about them again ([`WANTED`]).
+const MOST_WANTED: usize = 4;
 /// The most remembered facts; the oldest are dropped when the file is next loaded.
 const MAX_FACTS: usize = 4000;
 
@@ -30,11 +32,35 @@ pub(crate) struct FileKey {
     path: PathBuf,
     len: u64,
     modified_nanos: u128,
+    /// M6.1449: whether its sound that moved to another PID is heard as one (`crate::moved_sound`): what is kept of it
+    /// while the program runs is kept apart from what is of the file's streams as they are.
+    joined: bool,
 }
 
 thread_local! {
     /// The files this thread has looked at while a [`OneLook`] is held.
     static LOOKED_AT: RefCell<Option<HashMap<PathBuf, Option<FileKey>>>> = const { RefCell::new(None) };
+    /// How many times this thread has asked the system what a file is ([`file_stats`]).
+    static STATS: Cell<u64> = const { Cell::new(0) };
+    /// M6.1431: the number of the [`OneLook`] this thread holds ([`OneLook::current`]).
+    static LOOK: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// M6.1431: how many [`OneLook`]s have begun in this process (each is numbered by it).
+static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// M6.1412: how many times this thread has asked the system for a media file's size and time (a stat), for tests and
+/// measures: on a network drive or a disk that has gone to sleep one can take seconds, and the window's thread is to ask
+/// none in a pass once the files are read.
+#[must_use]
+pub fn file_stats() -> u64 {
+    STATS.get()
+}
+
+/// `std::fs::metadata` of `path`, counted ([`file_stats`]).
+pub(crate) fn stat(path: &Path) -> Option<std::fs::Metadata> {
+    STATS.set(STATS.get().saturating_add(1));
+    std::fs::metadata(path).ok()
 }
 
 /// While one is held, this thread looks only once at whether a media file has changed (M6.1011). Held by a question
@@ -57,7 +83,58 @@ impl OneLook {
             }
             began
         });
+        if began {
+            LOOK.set(Some(
+                LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ));
+        }
         Self { began }
+    }
+
+    /// M6.1431: the number of the look this thread holds, one of its own for each (one inside another is that one's);
+    /// `None` without one. What is worked out of a whole project can be kept while it is the same: the estimate and the
+    /// check that the window makes together asked the same of the project and its files (half a minute for 1,000 files).
+    #[must_use]
+    pub fn current() -> Option<u64> {
+        LOOK.get()
+    }
+
+    /// M6.1441: what the look this thread holds has seen of the files so far, for other threads to go on looking at them
+    /// as this one did ([`CarriedLook::hold`]); `None` without a look. A question about a whole project shared out among
+    /// threads asks each file once on each, and sees it as the thread that shared it out saw it.
+    #[must_use]
+    pub fn carried() -> Option<CarriedLook> {
+        let number = LOOK.get()?;
+        let looked = LOOKED_AT.with_borrow(Clone::clone)?;
+        Some(CarriedLook { number, looked })
+    }
+}
+
+/// M6.1441: a [`OneLook`] taken to another thread ([`OneLook::carried`]).
+#[derive(Clone, Debug)]
+pub struct CarriedLook {
+    /// The look's number ([`OneLook::current`]).
+    number: u64,
+    /// What it had seen of the files.
+    looked: HashMap<PathBuf, Option<FileKey>>,
+}
+
+impl CarriedLook {
+    /// Has this thread hold the look carried until what this gives is dropped: the files are as that look saw them, and
+    /// its number is this thread's ([`OneLook::current`]). A thread that holds a look of its own goes on with that.
+    #[must_use]
+    pub fn hold(&self) -> OneLook {
+        let began = LOOKED_AT.with_borrow_mut(|looked| {
+            let began = looked.is_none();
+            if began {
+                *looked = Some(self.looked.clone());
+            }
+            began
+        });
+        if began {
+            LOOK.set(Some(self.number));
+        }
+        OneLook { began }
     }
 }
 
@@ -71,6 +148,7 @@ impl Drop for OneLook {
     fn drop(&mut self) {
         if self.began {
             LOOKED_AT.set(None);
+            LOOK.set(None);
         }
     }
 }
@@ -91,17 +169,27 @@ impl FileKey {
     }
 
     fn now(path: &Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
+        let metadata = stat(path)?;
         let modified_nanos = metadata
             .modified()
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |since| since.as_nanos());
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         Some(Self {
-            path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+            joined: crate::moved_sound::is_joined_file(&path),
+            path,
             len: metadata.len(),
             modified_nanos,
         })
+    }
+
+    /// M6.1477: the file whether or not its sound that moved is heard as one, for what is the same either way.
+    pub(crate) fn apart(self) -> Self {
+        Self {
+            joined: false,
+            ..self
+        }
     }
 
     /// One line of text for the key (`None` when the path has a tab or a line break).
@@ -120,8 +208,27 @@ pub(crate) type Slot = Arc<Mutex<Option<Source>>>;
 
 static OPEN: Mutex<Vec<(FileKey, Slot)>> = Mutex::new(Vec::new());
 
+/// M6.1419: the last files opened ahead for their pictures ([`warm_to_show`]), the last last, at most [`MOST_WANTED`]: the
+/// window asks for them again without waiting, and its pictures are made only of a file that is open. While other files
+/// are opened, these are let go last: once a project's files were read, the window's check and transcode status opened all
+/// of them again, more than stay open, and the window found its file let go again in every pass, and asked for it again.
+static WANTED: Mutex<VecDeque<FileKey>> = Mutex::new(VecDeque::new());
+
+/// The file `key` is opened ahead for its pictures ([`WANTED`]).
+fn want(key: &FileKey) {
+    let Ok(mut wanted) = WANTED.lock() else {
+        return;
+    };
+    wanted.retain(|other| other != key);
+    wanted.push_back(key.clone());
+    while wanted.len() > MOST_WANTED {
+        let _ = wanted.pop_front();
+    }
+}
+
 /// The slot of the file `key`, the most recently used last; the least recently used is dropped past
-/// [`MAX_OPEN`] (whoever still holds its source keeps it).
+/// [`MAX_OPEN`] (whoever still holds its source keeps it), M6.1419: one opened ahead for its pictures ([`WANTED`]) after
+/// the others.
 pub(crate) fn slot(key: &FileKey) -> Slot {
     let Ok(mut open) = OPEN.lock() else {
         return Arc::new(Mutex::new(None));
@@ -135,7 +242,15 @@ pub(crate) fn slot(key: &FileKey) -> Slot {
     let slot: Slot = Arc::new(Mutex::new(None));
     open.push((key.clone(), Arc::clone(&slot)));
     if open.len() > MAX_OPEN {
-        let _ = open.remove(0);
+        let wanted = WANTED
+            .lock()
+            .map(|wanted| wanted.clone())
+            .unwrap_or_default();
+        let at = open
+            .iter()
+            .position(|(other, _)| !wanted.contains(other))
+            .unwrap_or(0);
+        let _ = open.remove(at);
     }
     slot
 }
@@ -151,16 +266,29 @@ pub(crate) fn let_go(path: &Path) {
     }
 }
 
+/// M6.1427: closes the media file `path` when it is kept open (the project that used it was closed): until DiscCraft quit, its
+/// folder could not be moved or renamed, nor its drive ejected. What still reads it keeps it until it is done; asked for
+/// again, it is opened again. By its path alone, whatever its size and time: the file is not looked at (on a network drive
+/// or a disk gone to sleep that can take seconds, and a project closed may have hundreds).
+pub fn close_media(path: &Path) {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut open) = OPEN.lock() {
+        open.retain(|(other, _)| other.path != path);
+    }
+}
+
 /// Whether `path` is open already (not being opened: that is not ready yet).
 fn is_open(path: &Path) -> bool {
-    let Some(key) = FileKey::of(path) else {
-        return false;
-    };
+    FileKey::of(path).is_some_and(|key| is_open_file(&key))
+}
+
+/// [`is_open`] of the file `key`.
+fn is_open_file(key: &FileKey) -> bool {
     let Ok(open) = OPEN.lock() else {
         return false;
     };
     open.iter()
-        .find(|(other, _)| *other == key)
+        .find(|(other, _)| other == key)
         .is_some_and(|(_, slot)| slot.try_lock().is_ok_and(|source| source.is_some()))
 }
 
@@ -180,7 +308,10 @@ static FACTS: LazyLock<Mutex<Facts>> = LazyLock::new(Mutex::default);
 /// runs of the program. Without this call nothing is written (tests and one-off tools), and what is found is known
 /// until the program ends.
 pub fn enable_probe_cache(dir: &Path) {
-    if std::fs::create_dir_all(dir).is_err() {
+    // M6.1457: a folder that cannot be made or written is not used, without a word (the command line uses the
+    // application's): what is found is known until the program ends, and sound taken out of a transport stream goes to
+    // the temporary folder, as without one. (Taken out into a folder it could not write, it was not there.)
+    if std::fs::create_dir_all(dir).is_err() || !can_write(dir) {
         return;
     }
     let file = dir.join("media-facts.tsv");
@@ -200,7 +331,9 @@ pub fn enable_probe_cache(dir: &Path) {
             .iter()
             .map(|(key, value)| format!("{key}\t{value}\n"))
             .collect();
-        let _ = std::fs::write(&file, text);
+        // M6.1457: written whole under another name first. (Written in place, a line another program added meanwhile,
+        // the application and the command line keeping one cache, could go into the middle of it.)
+        write_whole(&file, text.as_bytes());
     }
     if let Ok(mut facts) = FACTS.lock() {
         *facts = Facts {
@@ -218,6 +351,65 @@ pub fn enable_probe_cache(dir: &Path) {
     craft_media::mpegts::set_index_store(Some(std::sync::Arc::new(IndexFiles {
         dir: dir.join(TS_INDEX_DIR),
     })));
+}
+
+/// Whether a file can be made in the folder `dir` (one is made and taken away again).
+fn can_write(dir: &Path) -> bool {
+    let probe = disccraft_project::part_of(&dir.join("written"));
+    let written = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    written
+}
+
+/// Writes `bytes` to `file` under another name first, then puts it in place (M6.1457: the application and the command
+/// line may keep one cache at the same time, and one of them reads what the other writes); nothing on an error.
+fn write_whole(file: &Path, bytes: &[u8]) {
+    let part = disccraft_project::part_of(file);
+    if std::fs::write(&part, bytes).is_err() || disccraft_project::finish_file(&part, file).is_err()
+    {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
+/// M6.1457: how many [`NoCacheWrites`] are held.
+static UNWRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// M6.1457: while one is held, on any thread, nothing is written to the probe cache's folder: what is found is known
+/// until the program ends, as without a folder, and sound taken out of a transport stream goes to the temporary folder.
+/// What is kept there is read as before. A tool that says it changes nothing holds one (the MCP server's
+/// `disccraft_inspect`).
+#[derive(Debug)]
+pub struct NoCacheWrites(());
+
+impl NoCacheWrites {
+    /// Holds writes back until this is dropped.
+    #[must_use]
+    pub fn new() -> Self {
+        let _ = UNWRITTEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Default for NoCacheWrites {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for NoCacheWrites {
+    fn drop(&mut self) {
+        let _ = UNWRITTEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether the probe cache's folder may be written now ([`NoCacheWrites`]).
+fn may_write() -> bool {
+    UNWRITTEN.load(std::sync::atomic::Ordering::SeqCst) == 0
+}
+
+/// The probe cache's folder, when it may be written now ([`NoCacheWrites`]).
+pub(crate) fn writable_cache_dir() -> Option<PathBuf> {
+    cache_dir().filter(|_| may_write())
 }
 
 /// The folder in the probe cache the Matroska indexes are kept in.
@@ -281,7 +473,7 @@ impl IndexFiles {
 
     /// Keeps `index` under `key` (written whole under another name first), then trims the folder.
     fn save_index(&self, key: &str, index: &[u8]) {
-        let Some(file) = self.file(key) else {
+        let Some(file) = self.file(key).filter(|_| may_write()) else {
             return;
         };
         if std::fs::create_dir_all(&self.dir).is_err() || index.len() as u64 > INDEX_BYTES {
@@ -450,7 +642,7 @@ fn keep(key: String, value: &str) {
         return;
     }
     use std::io::Write;
-    let Some(file) = &facts.file else {
+    let Some(file) = facts.file.as_ref().filter(|_| may_write()) else {
         return;
     };
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -458,7 +650,9 @@ fn keep(key: String, value: &str) {
         .append(true)
         .open(file)
     {
-        let _ = writeln!(file, "{key}\t{value}");
+        // M6.1457: the line in one write, which the system puts at the end whole: written a part at a time, the lines of
+        // two programs keeping one cache (the application and the command line) could go into one another.
+        let _ = file.write_all(format!("{key}\t{value}\n").as_bytes());
     }
 }
 
@@ -480,8 +674,9 @@ pub fn store_blob(kind: &str, path: &Path, bytes: &[u8]) {
     if !kind.chars().all(|c| c.is_ascii_alphanumeric()) {
         return;
     }
-    if let Some(file) = blob_path(kind, path) {
-        let _ = std::fs::write(file, bytes);
+    if let Some(file) = blob_path(kind, path).filter(|_| may_write()) {
+        // M6.1457: whole (another program reading it does not find it half written).
+        write_whole(&file, bytes);
     }
 }
 
@@ -501,7 +696,11 @@ pub fn probe_ready(path: &Path) -> bool {
 /// Whether the media file `path` is open, so its pictures can be read without the wait of opening it.
 #[must_use]
 pub fn media_open(path: &Path) -> bool {
-    crate::session::is_document(path) || is_open(path) || refused(path)
+    if crate::session::is_document(path) {
+        return true;
+    }
+    // (A file that is not there has nothing to wait for.)
+    FileKey::of(path).is_none_or(|key| is_open_file(&key) || refused_file(&key))
 }
 
 static WARMING: Mutex<Option<HashSet<FileKey>>> = Mutex::new(None);
@@ -540,12 +739,25 @@ pub fn open_again(path: &Path) {
 /// Opens the media file `path` on a thread of its own and remembers what it is, so that asking about it later
 /// does not wait. Does nothing when it is open, being opened, or cannot be read.
 pub fn warm(path: &Path) {
+    warm_file(path, false);
+}
+
+/// M6.1419: [`warm`] for pictures of the file, asked for again once it is open ([`media_open`]): it stays open while others
+/// are opened (one of the last few: [`WANTED`]), also when it was being opened already.
+pub fn warm_to_show(path: &Path) {
+    warm_file(path, true);
+}
+
+fn warm_file(path: &Path, to_show: bool) {
     if media_open(path) {
         return;
     }
     let Some(key) = FileKey::of(path) else {
         return;
     };
+    if to_show {
+        want(&key);
+    }
     {
         let Ok(mut warming) = WARMING.lock() else {
             return;
@@ -561,10 +773,57 @@ pub fn warm(path: &Path) {
         .spawn(move || {
             // (A timeline of photos asks for all of them at once.)
             let _turn = disccraft_photo::Turn::to_open(&path);
+            slower_opens::wait(&path);
             open_guarded(&done, || open_and_ask(&path));
         });
     if spawned.is_err() {
         warmed(&key);
+    }
+}
+
+pub use slower_opens::slow_opens_for_tests;
+
+/// M6.1416, for tests: an opening by [`warm`] (M6.1422: or a fact found by [`find_fact`]) that takes as long as a long file's
+/// on a network drive or a busy machine.
+mod slower_opens {
+    use std::path::Path;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    /// The marks of the files opened slower, and how much.
+    static SLOWER: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+    /// The delay a test asked for the file at `path` (its path has the mark in it).
+    fn delay(path: &Path) -> Option<Duration> {
+        let slower = SLOWER.lock().unwrap_or_else(PoisonError::into_inner);
+        if slower.is_empty() {
+            return None;
+        }
+        let path = path.to_string_lossy();
+        let found = slower.iter().find(|(mark, _)| path.contains(mark.as_str()));
+        found.map(|(_, delay)| *delay)
+    }
+
+    /// Before `path` is opened: as much later as a test says (until the delay is over, or the test ends it).
+    pub(super) fn wait(path: &Path) {
+        let started = Instant::now();
+        while let Some(left) = delay(path).map(|delay| delay.saturating_sub(started.elapsed())) {
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+    }
+
+    /// M6.1416, for tests: the files whose path has `mark` in it are opened `delay` later by [`super::warm`] (M6.1422: and
+    /// their facts found so by [`super::find_fact`]); a zero delay ends it, also for those being opened.
+    #[doc(hidden)]
+    pub fn slow_opens_for_tests(mark: &str, delay: Duration) {
+        let mut slower = SLOWER.lock().unwrap_or_else(PoisonError::into_inner);
+        slower.retain(|(known, _)| known != mark);
+        if !delay.is_zero() {
+            slower.push((mark.to_owned(), delay));
+        }
     }
 }
 
@@ -593,34 +852,131 @@ fn open_guarded(key: &FileKey, open: impl FnOnce() -> bool) {
 fn open_and_ask(path: &Path) -> bool {
     // (M6.1073: that of DTS, which is not opened, may be counted frame by frame.)
     let _ = crate::dts_seconds(path);
-    let opened = crate::source::Source::open(path).is_ok()
-        || crate::source::Source::open_audio(path).is_ok();
-    let video = crate::probe_video(path).is_ok();
-    let audio = crate::probe_audio_seconds(path).is_ok();
+    let source =
+        crate::source::Source::open(path).or_else(|_| crate::source::Source::open_audio(path));
+    let opened = source.is_ok();
+    // M6.1431: what follows is asked of the source opened here, also when other files opened meanwhile let it go.
+    let _held = source.ok().and_then(crate::source::Held::new);
+    // M6.1431: what a Blu-ray's playlist told of a file (`crate::tell_video`) is not the file's: one that does not open
+    // is not waited for. Its pictures were "being opened" for as long as DiscCraft ran.
+    let video = crate::probe_video(path).is_ok() && !crate::is_told("video", path);
+    let audio = crate::probe_audio_seconds(path).is_ok() && !crate::is_told("audio", path);
+    // M6.1441: what the project check asks of each file once it is read is found while it is open: the check opened each
+    // again for it, twice (whether its sound decodes, and how many channels it is converted to), 2,000 times for 1,000
+    // files just imported.
+    if opened {
+        let _ = crate::undecoded_streams(path);
+        let _ = crate::converted_channels(path, 0);
+        // (M6.1477: and what an edit that makes a timeline of it asks.)
+        let _ = crate::audio_stream_count(path);
+    }
     opened
         || ((video || audio)
             && crate::mkv_probe::quick(path).is_none()
             && !crate::ts_probe::looks_like_ts(path))
 }
 
-/// Whether the media file `path` is being opened by [`warm`].
+/// Whether the media file `path` is being opened by [`warm`], or (M6.1415) a fact of it is being found by [`find_fact`].
 #[must_use]
 pub fn warming(path: &Path) -> bool {
     let Some(key) = FileKey::of(path) else {
         return false;
     };
-    WARMING
+    let opening = WARMING
         .lock()
         .ok()
         .and_then(|warming| warming.as_ref().map(|set| set.contains(&key)))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    opening
+        || FINDING
+            .lock()
+            .ok()
+            .and_then(|finding| {
+                let finding = finding.as_ref()?;
+                Some(finding.iter().any(|(found, _)| *found == key))
+            })
+            .unwrap_or(false)
+}
+
+/// M6.1415: the files a fact is being found of by [`find_fact`], with the fact's kind.
+static FINDING: Mutex<Option<HashSet<(FileKey, &'static str)>>> = Mutex::new(None);
+
+/// M6.1415: finds the fact `kind` of the media file `path` by `find` on a thread of its own, once at a time for each file
+/// and kind: for the window, whose pass does not wait on a file. [`warming`] is true of the file meanwhile, so what waits
+/// for the files being read waits for it too. `find` remembers what it found ([`remember`]); a panic in it is caught.
+/// False when there is nothing to find it of (no such file): then nothing is begun.
+pub(crate) fn find_fact(path: &Path, kind: &'static str, find: fn(&Path)) -> bool {
+    let Some(key) = FileKey::of(path) else {
+        return false;
+    };
+    let found = (key, kind);
+    {
+        let Ok(mut finding) = FINDING.lock() else {
+            return false;
+        };
+        if !finding
+            .get_or_insert_with(HashSet::new)
+            .insert(found.clone())
+        {
+            return true;
+        }
+    }
+    let path = path.to_path_buf();
+    let done = found.clone();
+    let spawned = std::thread::Builder::new()
+        .name("media-fact".to_string())
+        .spawn(move || {
+            slower_opens::wait(&path);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| find(&path)));
+            fact_found(&done);
+        });
+    if spawned.is_err() {
+        fact_found(&found);
+        return false;
+    }
+    true
+}
+
+/// A fact of [`find_fact`] is not being found any more.
+fn fact_found(found: &(FileKey, &'static str)) {
+    if let Ok(mut finding) = FINDING.lock()
+        && let Some(finding) = finding.as_mut()
+    {
+        let _ = finding.remove(found);
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{FileKey, WARMING, open_again, open_guarded, refused_file, warming};
+    use super::{
+        FileKey, OPEN, WARMING, close_media, file_stats, open_again, open_guarded, refused_file,
+        slot, warming,
+    };
     use std::collections::HashSet;
+
+    /// M6.1427: a file closed goes from those kept open by its path, also when it has changed since it was opened, and
+    /// without a look at it (a project closed may have hundreds, on a drive that takes seconds to answer).
+    #[test]
+    fn a_closed_file_goes_from_those_kept_open_without_a_look_at_it() {
+        let dir = disccraft_test_support::TempDir::new("close-media").unwrap();
+        let file = dir.path().join("clip.mkv");
+        std::fs::write(&file, b"one").unwrap();
+        let _ = slot(&FileKey::of(&file).unwrap());
+        let absolute = std::path::absolute(&file).unwrap();
+        let kept = || {
+            OPEN.lock()
+                .unwrap()
+                .iter()
+                .any(|(other, _)| other.path == absolute)
+        };
+        assert!(kept());
+        std::fs::write(&file, b"changed since").unwrap();
+        let stats = file_stats();
+        close_media(&file);
+        assert_eq!(file_stats(), stats, "looked at");
+        assert!(!kept());
+    }
 
     #[test]
     fn a_file_whose_reader_panics_is_not_opened_for_ever() {
@@ -650,5 +1006,116 @@ mod tests {
         let key = FileKey::of(&good).unwrap();
         open_guarded(&key, || true);
         assert!(!warming(&good) && !refused_file(&key));
+    }
+
+    /// M6.1431: a file a Blu-ray's playlist told the length of (a damaged clip) that does not open is not waited for: its
+    /// pictures were "being opened" for as long as DiscCraft ran.
+    #[test]
+    fn a_told_file_that_does_not_open_is_not_waited_for() {
+        let dir = disccraft_test_support::TempDir::new("warm-told").unwrap();
+        let file = dir.path().join("00001.m2ts");
+        std::fs::write(&file, vec![0x5a_u8; 64 * 1024]).unwrap();
+        crate::tell_video(
+            &file,
+            &crate::VideoProbe {
+                seconds: 10.0,
+                width: 1920,
+                height: 1080,
+                fps: 29.97,
+                wide: true,
+                has_audio: false,
+            },
+        );
+        assert!(crate::probe_video(&file).is_ok(), "told");
+        super::warm(&file);
+        let began = std::time::Instant::now();
+        while warming(&file) {
+            assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(super::media_open(&file), "its pictures are waited for");
+        assert!(refused_file(&FileKey::of(&file).unwrap()));
+    }
+
+    /// M6.1441: while a thread holds the first source it opens, its file is asked of that source, also once it has been
+    /// let go of those kept open (the others opened meanwhile); and opened again once it is not held.
+    #[test]
+    fn the_first_source_opened_is_held() {
+        use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
+        let dir = disccraft_test_support::TempDir::new("held-first").unwrap();
+        let file = dir.path().join("clip.m2v");
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            gop_size: 6,
+            bitrate: 4_000_000,
+            max_bitrate: 8_000_000,
+            wide: false,
+            format: Format::Sd,
+            pulldown: false,
+        })
+        .unwrap();
+        let frame = disccraft_mpeg2venc::Frame420 {
+            width: 720,
+            height: 480,
+            y: vec![100; 720 * 480],
+            cb: vec![128; 360 * 240],
+            cr: vec![128; 360 * 240],
+        };
+        let mut stream: Vec<u8> = (0..6)
+            .flat_map(|_| encoder.encode_frame(&frame).unwrap())
+            .collect();
+        stream.extend(encoder.finish());
+        std::fs::write(&file, stream).unwrap();
+        let opened = || crate::source::OPENED_HERE.get();
+        let before = opened();
+        {
+            let _held = crate::source::Held::first();
+            assert!(crate::source::Source::open(&file).is_ok());
+            close_media(&file);
+            assert!(crate::source::Source::open(&file).is_ok());
+            assert_eq!(opened() - before, 1, "held");
+        }
+        close_media(&file);
+        assert!(crate::source::Source::open(&file).is_ok());
+        assert_eq!(opened() - before, 2, "let go");
+    }
+
+    /// M6.1441: a look carried to another thread sees the files there as it saw them, without asking the system again,
+    /// and has its number; a thread with a look of its own goes on with that one, and one without a look sees the files as
+    /// they are.
+    #[test]
+    fn a_look_carried_to_another_thread_sees_the_files_as_it_did() {
+        let dir = disccraft_test_support::TempDir::new("carried-look").unwrap();
+        let file = dir.path().join("clip.m2v");
+        std::fs::write(&file, b"one").unwrap();
+        let look = super::OneLook::new();
+        let seen = FileKey::of(&file).unwrap();
+        std::fs::write(&file, b"longer").unwrap();
+        let carried = super::OneLook::carried().unwrap();
+        let number = super::OneLook::current();
+        std::thread::scope(|scope| {
+            let held = scope.spawn(|| {
+                let _look = carried.hold();
+                let stats = file_stats();
+                let key = FileKey::of(&file).unwrap();
+                (key, file_stats() - stats, super::OneLook::current())
+            });
+            assert_eq!(held.join().unwrap(), (seen.clone(), 0, number));
+            let own = scope.spawn(|| {
+                let _own = super::OneLook::new();
+                let mine = super::OneLook::current();
+                let _carried = carried.hold();
+                (
+                    FileKey::of(&file).unwrap(),
+                    super::OneLook::current() == mine,
+                )
+            });
+            let (key, mine) = own.join().unwrap();
+            assert!(key != seen && mine, "its own look");
+            let without = scope.spawn(|| FileKey::of(&file).unwrap());
+            assert!(without.join().unwrap() != seen);
+        });
+        drop(look);
+        assert!(super::OneLook::carried().is_none());
     }
 }

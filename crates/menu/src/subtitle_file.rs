@@ -13,8 +13,10 @@
 //! (2005), "Structure of image scripts", "Structure of FAB image scripts" and "Importing image-based subtitle
 //! scripts" (the colour mapping); no other reader of these scripts was looked at (AGENTS.md rule 3).
 
-use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::SystemTime;
 
 use disccraft_project::{DiscSettings, Tick, format_time, parse_time};
 
@@ -126,13 +128,69 @@ pub fn track_cues(
         .collect())
 }
 
+/// The most subtitle files whose cues [`read_subtitles`] keeps; past that, all are forgotten.
+const KEPT_FILES: usize = 1_000;
+
+/// The cues read of each subtitle file, by its path, size and modification time, with the settings they were read
+/// with (M6.1376).
+type Kept = HashMap<(PathBuf, u64, Option<SystemTime>), (DiscSettings, Arc<Vec<Cue>>)>;
+
+static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
+
+thread_local! {
+    /// How many times this thread has read a subtitle file ([`subtitle_file_reads`]).
+    static FILE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has read a subtitle file through [`read_subtitles`] (for tests, M6.1376: a file read
+/// again that stays as it is is not).
+#[must_use]
+pub fn subtitle_file_reads() -> u64 {
+    FILE_READS.get()
+}
+
 /// Reads a subtitle file into cues sorted by start time. Timecodes in a text script use the project's frame rate.
+///
+/// M6.1376: what is read of a file is kept while it stays as it is (its size and modification time) and the settings
+/// are the same. The window, the project check and the estimate ask a timeline's subtitles over and over, and read the
+/// file each time: after an edit of a project of 200 timelines, each with a subtitle track, the Project panel read
+/// 200 files to give their lengths.
 pub fn read_subtitles(path: &Path, settings: &DiscSettings) -> Result<Vec<Cue>, MenuError> {
     let display = path.display();
     let metadata =
         std::fs::metadata(path).map_err(|e| MenuError::Invalid(format!("{display}: {e}")))?;
+    let key = (
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+        metadata.len(),
+        metadata.modified().ok(),
+    );
+    let known = KEPT.lock().ok().and_then(|kept| {
+        let (read_with, cues) = kept.get(&key)?;
+        (read_with == settings).then(|| Arc::clone(cues))
+    });
+    if let Some(cues) = known {
+        return Ok(cues.as_ref().clone());
+    }
+    let cues = read_subtitles_now(path, settings, metadata.len())?;
+    if let Ok(mut kept) = KEPT.lock() {
+        if kept.len() >= KEPT_FILES {
+            kept.clear();
+        }
+        let _ = kept.insert(key, (settings.clone(), Arc::new(cues.clone())));
+    }
+    Ok(cues)
+}
+
+/// [`read_subtitles`] from the file, which is `length` bytes long.
+fn read_subtitles_now(
+    path: &Path,
+    settings: &DiscSettings,
+    length: u64,
+) -> Result<Vec<Cue>, MenuError> {
+    FILE_READS.set(FILE_READS.get().saturating_add(1));
+    let display = path.display();
     let limit = u64::try_from(MAX_SRT_BYTES).unwrap_or(u64::MAX);
-    if metadata.len() > limit {
+    if length > limit {
         return Err(MenuError::Invalid(format!(
             "{display}: subtitle file is too large"
         )));
@@ -1209,6 +1267,42 @@ mod tests {
             SubtitleFormat::detect(Path::new("a.txt"), "00:00:01:00 00:00:02:00 x"),
             SubtitleFormat::TextScript
         );
+    }
+
+    /// M6.1376: a subtitle file read again while it stays as it is, with the same settings, is not read again (after
+    /// each edit of a project of 200 timelines with a subtitle track each, the window read all 200 files).
+    #[test]
+    fn a_file_asked_again_is_not_read_again() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("subs-again")?;
+        let path = dir.join("cues.txt");
+        std::fs::write(&path, "00:00:01:00 00:00:02:00 One\n")?;
+        let ntsc = DiscSettings::default();
+        let first = read_subtitles(&path, &ntsc)?;
+        assert_eq!(first.len(), 1);
+        let before = super::subtitle_file_reads();
+        for _ in 0..50 {
+            assert_eq!(read_subtitles(&path, &ntsc)?, first);
+        }
+        assert_eq!(
+            super::subtitle_file_reads() - before,
+            0,
+            "the file was read again"
+        );
+        // A text script's frames are read again at another rate, and a file that changes is read again.
+        let pal = DiscSettings {
+            standard: VideoStandard::Pal,
+            ..DiscSettings::default()
+        };
+        assert_eq!(read_subtitles(&path, &pal)?.len(), 1);
+        assert_eq!(super::subtitle_file_reads() - before, 1);
+        std::fs::write(&path, "00:00:01:00 00:00:03:00 Two words\n")?;
+        let changed = read_subtitles(&path, &ntsc)?;
+        assert_eq!(
+            changed.first().map(|cue| cue.text.as_str()),
+            Some("Two words")
+        );
+        assert_eq!(super::subtitle_file_reads() - before, 2);
+        Ok(())
     }
 
     #[test]

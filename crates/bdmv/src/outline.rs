@@ -10,6 +10,9 @@ use crate::{BdmvError, Reader};
 
 /// The most play items and marks read from one playlist (a disc allows 999 of each).
 const MAX_ENTRIES: u16 = 999;
+/// Where a playlist's UO mask table is: past the header (40 bytes), the AppInfoPlayList's length (4), a reserved byte,
+/// the playback type and the playback count (2).
+const PLAYLIST_UO_MASK_AT: usize = 48;
 
 /// One play item: a stretch of one clip.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +33,9 @@ pub struct OutlineItem {
     pub audio: Vec<OutlineStream>,
     /// Its presentation graphics and text subtitle streams, in their order (M6.429).
     pub subtitles: Vec<OutlineStream>,
+    /// M6.1447: the user operations it prohibits while it plays (its UO mask table, field 0 in the most significant
+    /// bit); 0 when it is not there.
+    pub uo_mask: u64,
 }
 
 /// How a play item ends (M6.1025, its still_mode and still_time).
@@ -119,6 +125,9 @@ pub struct Outline {
     pub marks: Vec<OutlineMark>,
     /// Sub-paths: each its type and the clip of its first sub-play item (M6.430).
     pub sub_paths: Vec<OutlineSubPath>,
+    /// M6.1447: the user operations the playlist prohibits (its AppInfoPlayList's UO mask table, field 0 in the most
+    /// significant bit); 0 when it is not there.
+    pub uo_mask: u64,
 }
 
 /// A playlist's sub-path (M6.430).
@@ -203,7 +212,15 @@ pub fn read_outline(data: &[u8]) -> Result<Outline, BdmvError> {
         items,
         marks: read_marks(data, marks_at)?,
         sub_paths,
+        uo_mask: uo_mask(&mut Reader::at(data, PLAYLIST_UO_MASK_AT)).unwrap_or(0),
     })
+}
+
+/// A UO mask table (8 bytes).
+fn uo_mask(r: &mut Reader<'_>) -> Option<u64> {
+    let high = r.u32().ok()?;
+    let low = r.u32().ok()?;
+    Some((u64::from(high) << 32) | u64::from(low))
 }
 
 fn address(value: u32) -> Result<usize, BdmvError> {
@@ -240,15 +257,20 @@ fn read_items(
         let multi_angle = flags & 0x0010 != 0;
         // The streams are not needed for the times: a play item whose table cannot be read has none listed.
         let (video, audio, subtitles) = streams(body, multi_angle).unwrap_or_default();
+        let (uo_mask, still) = match uo_mask(&mut item) {
+            Some(uo_mask) => (uo_mask, still(&mut item).unwrap_or_default()),
+            None => (0, OutlineStill::None),
+        };
         items.push(OutlineItem {
             clip,
             in_time,
             out_time,
             multi_angle,
-            still: still(&mut item).unwrap_or_default(),
+            still,
             video,
             audio,
             subtitles,
+            uo_mask,
         });
     }
     // The sub-paths follow; one that cannot be read leaves out those after it, not the play items.
@@ -262,10 +284,11 @@ fn read_items(
     Ok((items, sub_paths))
 }
 
-/// The still of a play item, whose reader is just past its OUT_time: the UO mask table (8), PlayItem_random_access_flag
-/// (1 bit) and reserved (7 bits), still_mode (1: 1 for a time, 2 without an end), still_time (2, seconds).
+/// The still of a play item, whose reader is just past its UO mask table (8, which follows its OUT_time):
+/// PlayItem_random_access_flag (1 bit) and reserved (7 bits), still_mode (1: 1 for a time, 2 without an end),
+/// still_time (2, seconds).
 fn still(item: &mut Reader<'_>) -> Option<OutlineStill> {
-    item.skip(8 + 1).ok()?;
+    item.skip(1).ok()?;
     let (mode, seconds) = (item.u8().ok()?, item.u16().ok()?);
     Some(match mode {
         1 => OutlineStill::Seconds(seconds),
@@ -405,6 +428,53 @@ pub fn clip_presentation(data: &[u8]) -> Result<(u32, u32), BdmvError> {
     Ok((start, end))
 }
 
+/// The streams of a clip (M6.1374): each one's coding type, language (`und` when it has none: video) and PID, from the
+/// ProgramInfo of its clip information file (`BDMV/CLIPINF/*.clpi`), of any coding type ([`crate::clpi::read_clpi`]
+/// reads back only those DiscCraft writes, and refuses a file with others: Dolby TrueHD, DTS-HD, text subtitles). The
+/// file: `HDMV`, version (4), SequenceInfo start address (4), ProgramInfo start address (4), …; the ProgramInfo:
+/// length (4), reserved (1), number of programs (1), then for each: SPN_program_sequence_start (4), program_map_PID
+/// (2), number of streams (1), number of groups (1), and for each stream its PID (2) and StreamCodingInfo: a length
+/// byte and that many bytes, laid out as a play item's stream attributes ([`streams`]).
+pub fn clip_streams(data: &[u8]) -> Result<Vec<OutlineStream>, BdmvError> {
+    let mut r = Reader::at(data, 0);
+    if r.bytes(4)? != b"HDMV" {
+        return Err(BdmvError(
+            "not a clip information file (no HDMV)".to_string(),
+        ));
+    }
+    r.skip(8)?;
+    let at = address(r.u32()?)?;
+    let mut r = Reader::at(data, at);
+    let _length = r.u32()?;
+    r.skip(1)?;
+    let programs = r.u8()?;
+    let mut found = Vec::new();
+    for _ in 0..programs {
+        r.skip(6)?;
+        let count = r.u8()?;
+        r.skip(1)?;
+        for _ in 0..count {
+            let pid = r.u16()?;
+            let length = usize::from(r.u8()?);
+            let attributes = r.bytes(length)?;
+            let coding = attributes.first().copied().unwrap_or(0);
+            let language = match coding {
+                0x80..=0x86 | 0xA1 | 0xA2 | 0x92 => attributes.get(2..5),
+                0x90 | 0x91 => attributes.get(1..4),
+                _ => None,
+            };
+            found.push(OutlineStream {
+                coding,
+                language: language
+                    .and_then(|bytes| <[u8; 3]>::try_from(bytes).ok())
+                    .unwrap_or(*b"und"),
+                pid: Some(pid),
+            });
+        }
+    }
+    Ok(found)
+}
+
 /// The PlayListMark: length (4), number of marks (2), each 14 bytes: reserved (1), mark_type (1),
 /// ref_to_PlayItem_id (2), mark_time_stamp (4), entry_ES_PID (2), duration (4).
 fn read_marks(data: &[u8], at: usize) -> Result<Vec<OutlineMark>, BdmvError> {
@@ -434,7 +504,7 @@ fn read_marks(data: &[u8], at: usize) -> Result<Vec<OutlineMark>, BdmvError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{OutlineChapter, read_outline};
+    use super::{OutlineChapter, OutlineStill, read_outline};
     use crate::mpls::{PlayItem, PlayList, PlayListMark, write_mpls};
 
     /// 45 kHz.
@@ -470,6 +540,7 @@ mod tests {
         let outline = read_outline(&write_mpls(&playlist).unwrap()).unwrap();
         assert_eq!(outline.version, "0200");
         assert_eq!(outline.items.len(), 2);
+        assert_eq!(outline.uo_mask, 0);
         assert_eq!(outline.items[1].clip, "00002");
         assert_eq!(outline.length(), u64::from(90 * S));
         let s = u64::from(S);
@@ -490,6 +561,36 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// M6.1447: the user operations a playlist prohibits, and those one of its play items prohibits.
+    #[test]
+    fn the_operations_a_playlist_prohibits_are_read() {
+        let playlist = PlayList {
+            items: vec![PlayItem {
+                clip: *b"00001",
+                in_time: 0,
+                out_time: 10 * S,
+                still_mode: 1,
+                still_time: 5,
+                ..PlayItem::default()
+            }],
+            uo_mask: (1 << 63) | (1 << 59),
+            ..PlayList::default()
+        };
+        let mut file = write_mpls(&playlist).unwrap();
+        let outline = read_outline(&file).unwrap();
+        assert_eq!(outline.uo_mask, (1 << 63) | (1 << 59));
+        assert_eq!(outline.items[0].uo_mask, 0);
+        assert_eq!(outline.items[0].still, OutlineStill::Seconds(5));
+        // The play item's own table: past the PlayList's length, a reserved field, its two counts, the item's
+        // length, and the item's fields up to its OUT_time.
+        let playlist_at = u32::from_be_bytes(file[8..12].try_into().unwrap()) as usize;
+        let at = playlist_at + 4 + 2 + 2 + 2 + 2 + 20;
+        file[at..at + 8].copy_from_slice(&(1u64 << 52).to_be_bytes());
+        let outline = read_outline(&file).unwrap();
+        assert_eq!(outline.items[0].uo_mask, 1 << 52);
+        assert_eq!(outline.items[0].still, OutlineStill::Seconds(5));
     }
 
     /// A playlist as other authoring tools make it, built by hand from the field tables: a sub-path, a
@@ -661,6 +762,78 @@ mod tests {
         for cut in 0..clip.len() {
             let _ = super::clip_presentation(&clip[..cut]);
         }
+    }
+
+    /// M6.1374: a clip's streams and their languages from its clip information file: those DiscCraft writes, and those
+    /// of other discs that DiscCraft's own reader refuses (Dolby TrueHD, text subtitles); every cut is read or refused.
+    #[test]
+    fn a_clips_streams_are_read_from_its_clip_information() {
+        use crate::clpi::{ClipInfo, read_clpi, write_clpi};
+        use crate::{Stream, StreamCoding};
+        let clip = write_clpi(&ClipInfo {
+            streams: vec![
+                Stream {
+                    pid: 0x1011,
+                    coding: StreamCoding::H264Video {
+                        video_format: 6,
+                        frame_rate: 1,
+                        aspect: 3,
+                    },
+                },
+                Stream {
+                    pid: 0x1100,
+                    coding: StreamCoding::Ac3 {
+                        audio_format: 3,
+                        sample_rate: 1,
+                        language: *b"jpn",
+                    },
+                },
+                Stream {
+                    pid: 0x1200,
+                    coding: StreamCoding::Pgs { language: *b"eng" },
+                },
+            ],
+            ..ClipInfo::default()
+        })
+        .unwrap();
+        let read = |data: &[u8]| -> Vec<(u16, u8, String)> {
+            let streams = super::clip_streams(data).unwrap();
+            let named = streams.iter().map(|stream| {
+                let pid = stream.pid.unwrap_or_default();
+                (pid, stream.coding, stream.language_code())
+            });
+            named.collect()
+        };
+        assert_eq!(
+            read(&clip),
+            [
+                (0x1011, 0x1B, "und".to_owned()),
+                (0x1100, 0x81, "jpn".to_owned()),
+                (0x1200, 0x90, "eng".to_owned()),
+            ]
+        );
+        for cut in 0..clip.len() {
+            let _ = super::clip_streams(&clip[..cut]);
+        }
+        assert!(super::clip_streams(b"XPLS0200").is_err());
+
+        // Another disc's: Dolby TrueHD, PG and text subtitles (character code, then the language).
+        let mut other = b"HDMV0200".to_vec();
+        other.extend_from_slice(&0_u32.to_be_bytes());
+        other.extend_from_slice(&16_u32.to_be_bytes());
+        other.extend_from_slice(&[0, 0, 0, 30, 0, 1, 0, 0, 0, 0, 0x01, 0x00, 3, 0]);
+        other.extend_from_slice(&[0x11, 0x00, 5, 0x83, 0x61, b'f', b'r', b'a']);
+        other.extend_from_slice(&[0x12, 0x00, 5, 0x90, b'd', b'e', b'u', 0]);
+        other.extend_from_slice(&[0x18, 0x00, 5, 0x92, 0x01, b'i', b't', b'a']);
+        assert!(read_clpi(&other).is_err());
+        assert_eq!(
+            read(&other),
+            [
+                (0x1100, 0x83, "fra".to_owned()),
+                (0x1200, 0x90, "deu".to_owned()),
+                (0x1800, 0x92, "ita".to_owned()),
+            ]
+        );
     }
 
     #[test]

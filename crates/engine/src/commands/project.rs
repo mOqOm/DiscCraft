@@ -258,7 +258,26 @@ fn run_set_description(session: &mut Session, params: &Value) -> CommandResult {
 }
 
 fn run_usage(session: &mut Session, _params: &Value) -> CommandResult {
+    // M6.1431: its questions are all of the files as they are now (as the check's): each file is looked at once. The
+    // estimate asked the system for the size and time of each of 1,000 files a thousand times.
+    let _look = disccraft_transcode::OneLook::new();
+    // M6.1370: one look at the project for the estimate and each clip's share, which ask the same of its files.
+    let _same = disccraft_dvd::ProjectLook::new(&session.project);
     let e = disccraft_check::usage(&session.project)?;
+    // M6.1357: about what each clip takes (the Encoded of a clip's sheet in Properties, as Encore's).
+    let clips: Vec<Value> = session
+        .project
+        .timelines
+        .values()
+        .map(|timeline| {
+            let sizes = disccraft_dvd::clip_sizes(&session.project, timeline, e.video_bitrate);
+            serde_json::json!({
+                "timeline": timeline.id.0,
+                "videos": sizes.videos,
+                "audio": sizes.sounds,
+            })
+        })
+        .collect();
     Ok(serde_json::json!({
         "capacityBytes": e.capacity_bytes,
         "estimatedBytes": e.estimated_bytes,
@@ -282,6 +301,7 @@ fn run_usage(session: &mut Session, _params: &Value) -> CommandResult {
             .iter()
             .map(|(id, bytes)| serde_json::json!({ "timeline": id.0, "bytes": bytes }))
             .collect::<Vec<_>>(),
+        "clips": clips,
     }))
 }
 
@@ -392,7 +412,8 @@ mod tests {
                 .project
                 .menu(MenuId(copy))
                 .map(|menu| menu.name.clone()),
-            Some("Top 2".to_owned())
+            // M6.1444: as Encore names a copy (it was "Top 2").
+            Some("Top copy".to_owned())
         );
         assert_eq!(session.project.menus.len(), 2);
         // Assets are not copied, nor what is not there.

@@ -100,10 +100,31 @@ fn paint_body(
     height: u16,
     sink: &mut Sink<'_>,
 ) {
+    let whole = (0, 0, usize::from(width), usize::from(height));
+    paint_body_within(project, graphic, (width, height), whole, sink);
+}
+
+/// [`paint_body`] over the pixels of `within` only (`(x0, y0, x1, y1)`, exclusive ends).
+fn paint_body_within(
+    project: &Project,
+    graphic: &MenuGraphic,
+    (width, height): (u16, u16),
+    within: (usize, usize, usize, usize),
+    sink: &mut Sink<'_>,
+) {
     let opacity = f32::from(graphic.opacity.clamp(1, 100)) / 100.0;
-    let Some(area) = frame_area(drawn_rect(graphic), width, height) else {
+    let Some(drawn) = frame_area(drawn_rect(graphic), width, height) else {
         return;
     };
+    let area = (
+        drawn.0.max(within.0),
+        drawn.1.max(within.1),
+        drawn.2.min(within.2),
+        drawn.3.min(within.3),
+    );
+    if area.0 >= area.2 || area.1 >= area.3 {
+        return;
+    }
     let place = Placement::new(graphic.rect, graphic.orientation);
     match graphic.kind {
         GraphicKind::Image { asset } => {
@@ -134,20 +155,21 @@ fn paint_body(
     }
 }
 
-/// Which pixels of `area` (frame pixels, row by row) a graphic covers at least half: the shape a layer gives when
-/// it is pasted as a button's subpicture (Encore's Edit ▸ Paste as Subpicture). Its opacity and shadow do not
-/// count. `None` when the area or the frame is empty.
-pub fn graphic_coverage(
+/// How opaque a graphic draws each pixel of `area` (frame pixels, row by row; alpha of 255): what a layer gives when
+/// it is pasted as a button's subpicture (Encore's Edit ▸ Paste as Subpicture). Its opacity and shadow do not count.
+/// Only the pixels of `area` are drawn. `None` when the area or the frame is empty. M6.1386: the alpha itself (before,
+/// whether it was [`SUBPICTURE_ALPHA`] or more), as the button reaches as far as any pixel above 0 in Encore.
+pub fn graphic_alpha(
     project: &Project,
     graphic: &MenuGraphic,
     area: Rect,
     (width, height): (u16, u16),
-) -> Option<Vec<bool>> {
+) -> Option<Vec<u8>> {
     let (w, h) = (usize::from(area.w), usize::from(area.h));
     if w == 0 || h == 0 || width == 0 || height == 0 {
         return None;
     }
-    let mut covered = vec![false; w.checked_mul(h)?];
+    let mut alpha = vec![0_u8; w.checked_mul(h)?];
     let solid = MenuGraphic {
         opacity: 100,
         shadow: None,
@@ -156,23 +178,28 @@ pub fn graphic_coverage(
     let (left, top) = (usize::from(area.x), usize::from(area.y));
     {
         let mut sink = |x: usize, y: usize, _color: [u8; 3], coverage: f32| {
-            if coverage < 0.5 {
-                return;
-            }
             let (Some(dx), Some(dy)) = (x.checked_sub(left), y.checked_sub(top)) else {
                 return;
             };
+            let value = if coverage.is_finite() { coverage } else { 0.0 };
+            // Between 0 and 255 once clamped; `as` saturates.
+            let value = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
             if dx < w
                 && dy < h
-                && let Some(slot) = dy.checked_mul(w).and_then(|row| covered.get_mut(row + dx))
+                && let Some(slot) = dy.checked_mul(w).and_then(|row| alpha.get_mut(row + dx))
             {
-                *slot = true;
+                *slot = (*slot).max(value);
             }
         };
-        paint_body(project, &solid, width, height, &mut sink);
+        let within = (left, top, left.checked_add(w)?, top.checked_add(h)?);
+        paint_body_within(project, &solid, (width, height), within, &mut sink);
     }
-    Some(covered)
+    Some(alpha)
 }
+
+/// The least alpha (of 255) of a pixel a pasted layer makes subpicture: Encore's Paste as Subpicture of a layer whose
+/// alpha runs 0 to 255 marked the pixels from 64 on, and of bands of 56 and 72 the band of 72 (M6.1339).
+pub const SUBPICTURE_ALPHA: u8 = 64;
 
 /// The frame rectangle a graphic covers: its box, turned by its free angle about its centre.
 pub(crate) fn drawn_rect(graphic: &MenuGraphic) -> Rect {

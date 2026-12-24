@@ -3,7 +3,9 @@
 //! after every edit (the estimate alone twice: the check measures the capacity too), so each edit, chapter, trim or
 //! undo held the window that long. The window keeps showing what it had until the answers come, and is drawn again
 //! then; an edit made meanwhile is worked out after them, so what is shown once the edits stop is for the project as
-//! it is. What the user asks for (Update, Check Project) is still worked out at once.
+//! it is. M6.1376: so is what the user asks for (Refresh Usage, Check Project), which was worked out at once and held the
+//! window almost four seconds in a project of 2,000 clips; it is said in the status bar when it comes. (The check before a
+//! build is still worked out at once: the build waits for it.)
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +67,8 @@ pub(crate) fn start(
     want: Want,
     ctx: &egui::Context,
 ) -> Job {
+    #[cfg(test)]
+    STARTED.set(STARTED.get().saturating_add(1));
     let (send, answers) = mpsc::channel();
     let asked = want.clone();
     let ctx = ctx.clone();
@@ -91,6 +95,9 @@ pub(crate) fn start(
 /// The answers for `want`, from a session of its own holding the snapshot (a panic is an answer that says so).
 fn work(project: Project, path: Option<PathBuf>, want: &Want) -> Answers {
     let worked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // M6.1431: one look at the files for the three, which ask the same of the project (what the build leaves off the
+        // disc, found once): the estimate and the check each found it, 10 to 30 seconds for 1,000 timelines.
+        let _look = disccraft_engine::OneLook::new();
         let mut session = disccraft_engine::Session::new();
         session.project = project;
         session.path = path;
@@ -108,6 +115,18 @@ fn work(project: Project, path: Option<PathBuf>, want: &Want) -> Answers {
         }
     }));
     worked.unwrap_or_else(|_| failed(want, "the check of the project stopped unexpectedly"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// M6.1441: how many jobs this thread (a window's) has started.
+    static STARTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// M6.1441, for tests: how many jobs this thread (a window's) has started ([`start`]).
+#[cfg(test)]
+pub(crate) fn started() -> u32 {
+    STARTED.get()
 }
 
 /// Answers that all say `error`.

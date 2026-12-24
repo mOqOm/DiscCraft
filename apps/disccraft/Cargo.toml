@@ -13,10 +13,12 @@ disccraft-ui-egui.workspace = true
 eframe.workspace = true
 # M9.65: on Windows the update helper is a copy of this program started with `--finish-update`.
 craft-update.workspace = true
-
-# M6.1091: the libraries the window needs are looked for before it opens.
-[target.'cfg(target_os = "linux")'.dependencies]
+# M6.1091: the libraries the window needs are looked for before it opens (Linux). M6.1360: a refused allocation is
+# recorded, and a crash made to happen to try the records.
 disccraft-platform.workspace = true
+
+[dev-dependencies]
+disccraft-test-support.workspace = true
 
 # The icon of the program file on Windows (assets/app-icon/disccraft.ico; build.rs).
 [target.'cfg(windows)'.build-dependencies]

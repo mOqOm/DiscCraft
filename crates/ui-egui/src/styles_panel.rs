@@ -65,7 +65,8 @@ impl UserStyles {
     }
 
     pub(crate) fn save(&self) -> Result<(), String> {
-        let path = styles_path().ok_or_else(|| "no library folder".to_string())?;
+        let path =
+            styles_path().ok_or_else(|| tl!("the system has no folder for settings").to_owned())?;
         self.save_to(&path)
     }
 
@@ -290,7 +291,7 @@ impl DiscCraftApp {
         }
         self.styles.selected = Some(self.styles.user.styles.len().saturating_sub(1));
         if let Err(error) = self.styles.user.save() {
-            self.status = error;
+            self.status = tlf!("Could not save the styles: {error}", error = error);
         }
     }
 
@@ -414,7 +415,7 @@ impl DiscCraftApp {
                 let _ = self.styles.user.styles.remove(index);
                 self.styles.selected = None;
                 if let Err(error) = self.styles.user.save() {
-                    self.status = error;
+                    self.status = tlf!("Could not save the styles: {error}", error = error);
                 }
             }
         });

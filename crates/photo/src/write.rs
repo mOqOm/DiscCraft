@@ -40,6 +40,13 @@ pub enum PsdLayer {
         /// The text and how it is set.
         text: Box<PsdText>,
     },
+    /// M6.1324: the document's Background (only as its bottom layer): pixels covering the whole canvas, straight-alpha
+    /// RGBA, `width * height * 4` bytes, written as Photoshop keeps a Background, without a transparency channel and
+    /// with its transparency and position locked.
+    Background {
+        /// The pixels.
+        rgba: Vec<u8>,
+    },
     /// A group of layers, bottom to top.
     Group {
         /// Group name.
@@ -216,6 +223,20 @@ pub fn write_layered_psd(
     save(&doc, path)
 }
 
+/// M6.1324: writes `rgba` (straight-alpha RGBA, `width * height * 4` bytes) to `path` as a flat PSD: its one layer the
+/// document's Background (written without a transparency channel, as Photoshop keeps a flat picture), which Encore's
+/// Library lists as a background (`LibraryFileKind::Background`).
+///
+/// # Errors
+///
+/// As [`write_layered_psd`].
+pub fn write_flat_psd(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), PhotoError> {
+    let background = PsdLayer::Background {
+        rgba: rgba.to_vec(),
+    };
+    write_layered_psd(path, width, height, &[background])
+}
+
 /// A document of one layer, `image` (M6.797: a picture read by [`crate::own_still`], kept as the others are).
 pub(crate) fn one_layer(name: &str, image: Image8) -> Result<Document, PhotoError> {
     let (width, height) = (image.width, image.height);
@@ -332,6 +353,10 @@ pub struct PsdAdditions {
     /// The document's layers shown or hidden otherwise than it has them (M6.1261: their eyes were set in the Layers
     /// panel, and Encore writes the eyes into the menu's PSD), by their layer ids, anywhere in the document.
     pub eyes: Vec<crate::LayerEye>,
+    /// The document's layers moved and stretched elsewhere than it has them (M6.1331: with the Direct Selection tool,
+    /// whose moves Encore writes into the menu's PSD), by their layer ids, anywhere in the document. Every page of a
+    /// menu has the same; the first page's that has any are taken.
+    pub places: Vec<crate::LayerPlace>,
 }
 
 /// A button set of the document named when it is written again ([`PsdAdditions::removed`],
@@ -354,6 +379,19 @@ pub struct PsdObjectSet {
     /// Encore's object stays where the button was, docs/encore-behavior.md 9.48), as [`PsdButtonAddition::place`];
     /// `None`: where the PSD has them.
     pub place: Option<SetPlace>,
+    /// M6.1330: the picture its video frame keeps (Encore's object keeps the picture its frame showed), painted into
+    /// its `(%)` layer before the layers are placed; `None`: the layer as it is.
+    pub frame_picture: Option<PsdFramePicture>,
+}
+
+/// M6.1330: the picture painted into the video frame (`(%)` layer) of a set written as a plain group
+/// ([`PsdObjectSet::frame_picture`]): the layer's pixels become these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsdFramePicture {
+    /// Where it goes in the document (x, y, width, height): the frame layer's box.
+    pub bounds: [u32; 4],
+    /// Its RGBA pixels, of the box's size.
+    pub rgba: Vec<u8>,
 }
 
 /// The name of the `(#)` group of a page named `name` ("ページ 1" for the second page, as Encore names the pages it
@@ -417,7 +455,7 @@ fn finite_map(m: [f64; 6]) -> Option<Affine> {
 }
 
 /// The map of canvas points over `from` onto `to` (scale, then move); `None` when the boxes are empty or not finite.
-fn box_map(from: [f64; 4], to: [f64; 4]) -> Option<Affine> {
+pub(crate) fn box_map(from: [f64; 4], to: [f64; 4]) -> Option<Affine> {
     let [fx, fy, fw, fh] = from;
     let [tx, ty, tw, th] = to;
     if fw <= 0.0 || fh <= 0.0 || tw <= 0.0 || th <= 0.0 {
@@ -493,7 +531,7 @@ fn place_layers(
 /// Moves and scales one layer (a group with all it holds) by `map`, as PhotoCraft's Free Transform does: pixels
 /// resampled, type and smart objects by their transform, shapes and vector masks by their paths, linked masks with
 /// the layer.
-fn place_layer(layer: &mut Layer, map: &Affine) -> Result<(), PhotoError> {
+pub(crate) fn place_layer(layer: &mut Layer, map: &Affine) -> Result<(), PhotoError> {
     if is_identity(map) {
         return Ok(());
     }
@@ -706,6 +744,10 @@ pub fn write_psd_over_at(
     for page in additions {
         crate::set_eyes(&mut doc.layers, &page.eyes);
     }
+    // And the layers where they were moved (M6.1331), once: the button sets are compared with their buttons so.
+    if let Some(page) = additions.iter().find(|page| !page.places.is_empty()) {
+        crate::places::set_places(&mut doc.layers, canvas, &page.places)?;
+    }
     let format = doc.pixel_format();
     let expected = canvas_bytes(width, height)?;
     let target_bytes = canvas_bytes(size.0, size.1)?;
@@ -769,14 +811,14 @@ pub fn write_psd_over_at(
                 ..
             }) => {
                 remove_sets(&mut group.children, &page.removed);
-                make_objects(&mut group.children, &page.objects)?;
+                make_objects(&mut group.children, &page.objects, format)?;
                 // The eyes over the `(=n)` layers an object shows.
                 crate::set_eyes(&mut group.children, &page.eyes);
                 lay_over(&mut group.children, &mut top, buttons)?;
             }
             _ => {
                 remove_sets(target, &page.removed);
-                make_objects(target, &page.objects)?;
+                make_objects(target, &page.objects, format)?;
                 crate::set_eyes(target, &page.eyes);
                 lay_over(target, &mut top, buttons)?;
             }
@@ -845,6 +887,9 @@ fn scale_layer(
                 }),
             }
         }
+        PsdLayer::Background { rgba } => PsdLayer::Background {
+            rgba: pixels("Background", rgba)?,
+        },
         PsdLayer::Group { name, id, children } => PsdLayer::Group {
             name: name.clone(),
             id: *id,
@@ -1042,10 +1087,19 @@ fn remove_sets(layers: &mut Vec<Layer>, removed: &[PsdRemovedSet]) {
 
 /// Makes the button sets `objects` names plain groups of `layers` (M6.1259, as Encore's Convert to Object leaves a
 /// set: its name without the `(+)`, its `(=n)` layers shown), not looking into page groups (another page's sets): by
-/// layer id, else (a set without one) by name, its layers where its button had them (M6.1263). Read again, such a
-/// group is no button.
-fn make_objects(layers: &mut [Layer], objects: &[PsdObjectSet]) -> Result<(), PhotoError> {
-    for PsdObjectSet { set, place } in objects {
+/// layer id, else (a set without one) by name, its layers where its button had them (M6.1263), its video frame with
+/// the picture it keeps (M6.1330, in the document's pixel format `format`). Read again, such a group is no button.
+fn make_objects(
+    layers: &mut [Layer],
+    objects: &[PsdObjectSet],
+    format: PixelFormat,
+) -> Result<(), PhotoError> {
+    for PsdObjectSet {
+        set,
+        place,
+        frame_picture,
+    } in objects
+    {
         let Some(path) = named_set_path(layers, set) else {
             continue;
         };
@@ -1062,12 +1116,55 @@ fn make_objects(layers: &mut [Layer], objects: &[PsdObjectSet]) -> Result<(), Ph
         {
             layer.name = name;
             crate::show_highlight_layers(layer);
+            if let (Some(picture), LayerContent::Group(group)) = (frame_picture, &mut layer.content)
+            {
+                let _ = paint_frame(&mut group.children, picture, format)?;
+            }
             if let (Some(place), LayerContent::Group(group)) = (place, &mut layer.content) {
                 place_set(&mut group.children, place)?;
             }
         }
     }
     Ok(())
+}
+
+/// M6.1330: paints `picture` into the first video frame (`(%)` layer) among `layers` (down the groups), as a pixel layer
+/// of the document's format `format` that keeps the layer's name, eye, mask and style; whether there was one.
+fn paint_frame(
+    layers: &mut [Layer],
+    picture: &PsdFramePicture,
+    format: PixelFormat,
+) -> Result<bool, PhotoError> {
+    for layer in layers {
+        if crate::is_thumbnail_name(&layer.name) {
+            let [x, y, w, h] = picture.bounds;
+            let corner = |at: u32, side: u32| -> Result<(i32, i32), PhotoError> {
+                let from =
+                    i32::try_from(at).map_err(|_| PhotoError::Invalid("frame place".into()))?;
+                let to = at
+                    .checked_add(side)
+                    .and_then(|end| i32::try_from(end).ok())
+                    .ok_or_else(|| PhotoError::Invalid("frame size".into()))?;
+                Ok((from, to))
+            };
+            let ((x0, x1), (y0, y1)) = (corner(x, w)?, corner(y, h)?);
+            let mut fresh = Layer::raster(layer.name.clone(), format);
+            if let Some(surface) = fresh.surface_mut() {
+                surface
+                    .try_write_interleaved(Rect { x0, y0, x1, y1 }, &picture.rgba)
+                    .map_err(|error| PhotoError::Invalid(format!("frame picture: {error:?}")))?;
+            }
+            layer.content = fresh.content;
+            layer.fill_cache = None;
+            return Ok(true);
+        }
+        if let LayerContent::Group(group) = &mut layer.content
+            && paint_frame(&mut group.children, picture, format)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Where the button set `set` names is among `layers` (indexes down the groups): by layer id, else (a set without
@@ -1245,6 +1342,18 @@ fn build_layer(
     expected: usize,
 ) -> Result<Layer, PhotoError> {
     match layer {
+        PsdLayer::Background { rgba } => {
+            let raster = PsdLayer::Raster {
+                name: "Background".to_owned(),
+                rgba: rgba.clone(),
+                visible: true,
+            };
+            let mut background = build_layer(&raster, format, canvas, expected)?;
+            // Photoshop's Background: its transparency and position locked.
+            background.locks.transparency = true;
+            background.locks.position = true;
+            Ok(background)
+        }
         PsdLayer::Raster {
             name,
             rgba,
@@ -1905,6 +2014,7 @@ mod tests {
     /// M6.403 (Encore's Library ▸ Add Item…, docs/encore-behavior.md 9.18): a file's Library kind by its contents.
     #[test]
     fn a_files_library_kind_is_told_by_its_contents() -> Result<(), Box<dyn Error>> {
+        use super::write_flat_psd;
         use crate::{LibraryFileKind, library_file_kind};
         let dir = std::env::temp_dir().join(format!("disccraft-psd-kinds-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
@@ -1968,6 +2078,15 @@ mod tests {
             write_layered_psd(&path, 16, 12, &layers)?;
             assert_eq!(library_file_kind(&path)?, kind, "{name}");
         }
+        // M6.1324: a flat PSD (its one layer its Background) is a background, as in Encore's Library; one opaque layer
+        // with a transparency channel stays a picture.
+        let flat = dir.join("flat.psd");
+        write_flat_psd(&flat, 16, 12, &[90; 16 * 12 * 4])?;
+        assert_eq!(library_file_kind(&flat)?, LibraryFileKind::Background);
+        assert!(crate::is_background_picture(&flat) && crate::bottom_is_background(&flat));
+        let plain = dir.join("plain.psd");
+        assert!(!crate::is_background_picture(&plain) && !crate::bottom_is_background(&plain));
+        assert!(crate::is_background_picture(&dir.join("photo.png")));
         // Any other file is a picture (it is not read).
         assert_eq!(
             library_file_kind(&dir.join("photo.png"))?,
@@ -2288,7 +2407,8 @@ mod tests {
         };
         // One by its id, Named by its name: the (=1) layer's row is the seventh of each set's place.
         for set in [&sets[0], &sets[2]] {
-            let object = load_set_as_object(&source, 0, set, &[])?.ok_or("no object")?;
+            let object =
+                load_set_as_object(&source, 0, set, (&[], &[]), false)?.ok_or("no object")?;
             assert_eq!(
                 (object.width, object.height),
                 (set.bounds[2], set.bounds[3])
@@ -2301,7 +2421,10 @@ mod tests {
             layer_id: Some(99),
             ..sets[1].clone()
         };
-        assert_eq!(load_set_as_object(&source, 0, &gone, &[])?, None);
+        assert_eq!(
+            load_set_as_object(&source, 0, &gone, (&[], &[]), false)?,
+            None
+        );
 
         let out = dir.join("out.psd");
         let named = |id: Option<u32>, name: &str| PsdObjectSet {
@@ -2310,6 +2433,7 @@ mod tests {
                 name: name.to_owned(),
             },
             place: None,
+            frame_picture: None,
         };
         write_psd_over(
             &source,
@@ -2492,6 +2616,7 @@ mod tests {
             removed: Vec::new(),
             objects: Vec::new(),
             eyes: Vec::new(),
+            places: Vec::new(),
             name: "ページ 2".to_owned(),
             layers: vec![raster("added text")],
             buttons: vec![
@@ -2532,6 +2657,7 @@ mod tests {
             removed: Vec::new(),
             objects: Vec::new(),
             eyes: Vec::new(),
+            places: Vec::new(),
             name: "ページ 3".to_owned(),
             layers: Vec::new(),
             buttons: vec![PsdButtonAddition {
@@ -2561,6 +2687,7 @@ mod tests {
             removed: Vec::new(),
             objects: Vec::new(),
             eyes: Vec::new(),
+            places: Vec::new(),
             name: String::new(),
             layers: vec![PsdLayer::Raster {
                 name: "added".to_owned(),
@@ -2634,6 +2761,7 @@ mod tests {
             removed: Vec::new(),
             objects: Vec::new(),
             eyes: Vec::new(),
+            places: Vec::new(),
             name: String::new(),
             layers: vec![PsdLayer::Raster {
                 name: "added".to_owned(),
@@ -2846,6 +2974,7 @@ mod tests {
                 removed: Vec::new(),
                 objects: Vec::new(),
                 eyes: Vec::new(),
+                places: Vec::new(),
                 name: String::new(),
                 layers: Vec::new(),
                 buttons: vec![

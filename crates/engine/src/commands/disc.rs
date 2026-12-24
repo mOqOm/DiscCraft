@@ -106,7 +106,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Disc Kind",
         menu: &["Disc"],
         shortcut: None,
-        params: r#"{"kind": "dvd"|"bluRay" (a DVD made a Blu-ray takes Encore's Blu-ray video, 1080i59.94 or 1080i50 in H.264, when its own is SD with the automatic codec; one it had stays)}"#,
+        params: r#"{"kind": "dvd"|"bluRay" (a DVD made a Blu-ray takes Encore's Blu-ray video, 1080i59.94 or 1080i50 in H.264, when its own is SD with the automatic codec and it never was a Blu-ray; one it had stays)}"#,
         enabled: always_enabled,
         run: run_set_kind,
         journal: true,
@@ -414,9 +414,13 @@ fn run_set_kind(session: &mut Session, params: &Value) -> CommandResult {
             DiscKind::BluRay => Capacity::Bd25,
         };
         // M6.1247: a DVD made a Blu-ray takes Encore's Blu-ray format (1080i 59.94 or 50 in H.264) when it has none of
-        // its own; one it had before stays. Undo brings the DVD's back with the rest.
-        if kind == DiscKind::BluRay {
-            let _ = session.project.settings.take_blu_ray_defaults();
+        // its own; one it had before stays (M6.1304: SD with the automatic codec too, once it was a Blu-ray). Undo
+        // brings the DVD's back with the rest.
+        match kind {
+            DiscKind::BluRay => {
+                let _ = session.project.settings.take_blu_ray_defaults();
+            }
+            DiscKind::Dvd => session.project.settings.was_blu_ray = true,
         }
     } else {
         session.project.settings.kind = kind;
@@ -984,6 +988,21 @@ mod tests {
                 (settings.bd_video, settings.bd_codec),
                 (BdVideo::Sd, BdCodec::Auto)
             );
+            // M6.1304: made a DVD and a Blu-ray again, it stays SD with the automatic codec too, as Encore keeps a
+            // project's Blu-ray settings (it took Encore's 1080i, as a DVD that never was a Blu-ray does).
+            session.execute("disc.setKind", &json!({"kind": "dvd"}))?;
+            assert!(session.project.settings.was_blu_ray);
+            session.execute("disc.setKind", &json!({"kind": "bluRay"}))?;
+            let settings = &session.project.settings;
+            assert_eq!(
+                (settings.bd_video, settings.bd_codec),
+                (BdVideo::Sd, BdCodec::Auto)
+            );
+            // Undo gives the Blu-ray before it was a DVD back, as it was.
+            session.execute("edit.undo", &json!({}))?;
+            session.execute("edit.undo", &json!({}))?;
+            assert!(!session.project.settings.was_blu_ray);
+            assert_eq!(session.project.settings.kind, DiscKind::BluRay);
         }
         Ok(())
     }

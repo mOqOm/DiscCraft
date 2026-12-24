@@ -481,13 +481,16 @@ mod tests {
             "the list keeps the keys when a viewer came forward"
         );
 
-        // Shift+Ctrl+N: a folder there (Ctrl+N's New Project took it), its name asked for.
+        // Shift+Ctrl+N: a folder there (Ctrl+N's New Project took it), its name asked for first (M6.1304: in the New
+        // Folder Name dialog, as Encore's).
         let _ = window.press(Key::N, Modifiers::COMMAND.plus(Modifiers::SHIFT));
-        assert_eq!(window.app.session.project.folders.len(), 1);
-        assert!(window.app.renaming_folder.is_some());
+        assert!(window.app.folder_name_dialog.is_some());
+        assert!(window.app.session.project.folders.is_empty());
         assert!(window.app.welcome.new_project.is_none());
-        let _ = window.press(Key::Escape, Modifiers::NONE);
-        assert!(window.app.renaming_folder.is_none(), "the name stays");
+        let _ = window.settle();
+        let _ = window.click("OK");
+        assert!(window.app.folder_name_dialog.is_none());
+        assert_eq!(window.app.session.project.folders.len(), 1);
     }
 
     /// M6.1002: Page Up and Page Down go to the chapters and the clip's end (a timeline of 30 s with chapters at 0, 10
@@ -577,7 +580,14 @@ mod tests {
     fn a_tool_key_held_is_a_tool_for_a_while() {
         use crate::menu_text::Tool;
         let mut window = Window::new();
-        window.app.show_tools = false;
+        window.app.toggle_panel(crate::workspace::Panel::Tools);
+        assert!(
+            !window
+                .app
+                .dock
+                .layout()
+                .contains(&crate::workspace::Panel::Tools)
+        );
         let key = |key: Key, pressed: bool| egui::Event::Key {
             key,
             physical_key: None,

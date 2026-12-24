@@ -11,14 +11,23 @@
 
 The **First Play** is what runs first when you insert the disc, and the **Title Button** is where it goes when you press
 the title button. The first timeline you create becomes the First Play, and the first menu the Title Button. To change them, right-click an
-item in the Project panel or the Flowchart panel and choose **Set as First Play** (**Clear First Play** on the First
+item in the Project panel and choose **Set as First Play** (**Clear First Play** on the First
 Play item's right-click takes it off) (for the Title Button, specify it in
 Properties). In the Flowchart panel, you can also drag the disc onto the item's box. As in Encore, the Title Button goes
 to a menu or one of its buttons, a timeline (from its start), a slideshow, a playlist or a whole chapter playlist, or it
-stops playback (**Stop**); it cannot go to a later chapter, an item of a chapter playlist
+stops playback (**Stop**); it cannot go to a chapter (as in Encore, the field's ▶ lists each timeline's chapters but
+takes none of them, and a pick whip onto a chapter marker sets nothing: the timeline's row in **Specify Link…** or its
+box in the Flowchart sets its start), an item of a chapter playlist
 ([8.2](08-playlists.md#82-chapter-playlist)), the **Last menu** or **Resume**. The Title Button and the disc's
 **Override** (where to go after the title the First Play plays) can also switch the audio and subtitle, chosen in
 **Specify Link…** ([6.5](06-timelines.md#65-end-action-override-remote-menu)).
+
+Below the Title Button, the disc's **Main Timeline:** names the main title, as in Encore: the first timeline you create
+until you choose another timeline or a whole chapter playlist (with the pick whip, the ▶, which lists each timeline's
+chapters and each chapter playlist's items but sets the whole timeline or list, or **Specify Link…**; it cannot be
+cleared). On a DVD the main timeline is title 1 and the other titles follow in their order (its title set keeps its
+place); a chapter playlist, and the main timeline on a Blu-ray, change no title's number. When you delete it, the
+title the First Play plays becomes the main timeline.
 
 ## 10.2 Flowchart
 
@@ -56,16 +65,18 @@ from the disc.
   menu on a timeline sets it as the timeline's End Action; dropping on the disc sets it as First Play). Dropping the
   disc on a box makes that item the First Play. Dropping a timeline onto a button row in a menu makes that button its
   End Action (dropping the disc there starts the disc at that button). The box you press is selected (Properties shows
-  it) and stays where it is, a line runs from the right end of its name to the pointer (gold where a drop links, red
-  over a box it does not link to), and its name shows beside the pointer. After the drop, the box you pressed stays put on the screen, and the new link's
+  it) and stays where it is, a line runs from the right end of its name to the pointer (over a box it does not link
+  to, the pointer shows a no-entry sign), and its name shows beside the pointer. After the drop, the box you pressed stays put on the screen, and the new link's
   target lines up level with where the link leaves. Dropping an item from the Tray into empty space
   places it there with its links (using **Auto Layout** on that box returns it to the Tray). If linked from somewhere,
   it enters the tree next to that link.
 - Dragging from a button row or the right edge of a box's name onto a menu, timeline, slideshow, or playlist (a faint
   copy is also acceptable) creates a link (the box being linked turns gold when dropped). The pick whip in the
   Properties panel can also be dropped onto boxes.
-- Right-click options include Open / Specify Link / Rename / Set as First Play, etc. Turning off **Show Buttons** on a
-  menu's box folds up its button rows
+- A box's right-click offers **Open** / **Auto Layout** / **Specify Link…** / **Preview from Here**, and on a menu's box
+  **Show Buttons** and **Edit Menu in PhotoCraft** too, as in Encore (renaming, First Play and deleting are in the
+  Project panel). **Specify Link…** opens the **Specify Link** dialog for the disc's First Play, or for the item's End
+  Action. Turning off **Show Buttons** on a menu's box folds up its button rows
 - Hovering the pointer over a box shows the full name and the destination of any End Action hidden by lines (Stop, Last
   Menu).
 - **Show All Thumbnails** displays images in the boxes. Turning this off leaves only names in the boxes (images

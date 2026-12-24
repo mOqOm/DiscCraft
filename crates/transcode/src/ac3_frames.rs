@@ -6,6 +6,9 @@
 //! M6.1153: that beside Dolby TrueHD, in a film copied from a Blu-ray, too: one film's was before ([`crate::true_hd_ac3`]), but
 //! not that of films joined, or of a film with a part cut out.
 //!
+//! M6.1455: that of a recording whose sound moved to another PID on the way and is heard as one ([`crate::moved_sound`]): the
+//! frames of each of its streams one after the other, at their times, when all are of one form (else it is converted).
+//!
 //! A track can be taken out when its frames are all of one form. Dolby Digital Plus (E-AC-3) is not: no DVD carries it, and
 //! a Blu-ray only beside Dolby Digital.
 
@@ -22,7 +25,8 @@ use crate::bd_ac3::{self, Syncframe};
 use crate::dts::Container;
 use crate::placed_sound::FrameLength;
 use crate::taken_frames::{
-    CHUNK, Coding, Pieces, SoundClip, Stream, in_avi, in_matroska, in_mp4, in_stream, write,
+    CHUNK, Coding, Pieces, SoundClip, Stream, in_avi, in_matroska, in_mp4, in_stream, in_streams,
+    write,
 };
 use crate::undecoded::Carried;
 use crate::{Answers, TranscodeError};
@@ -163,11 +167,26 @@ fn streams(path: &Path) -> Option<Vec<Option<Stream>>> {
             let (_, file) = crate::ts_index::open(path)?;
             // (M6.1153: that beside Dolby TrueHD is in between its units: they have no AC-3 syncframe whose check words fit.)
             let beside = beside_true_hd(path);
-            let streams = crate::undecoded::in_order(path, &file).into_iter();
-            let streams = streams.map(|number| {
-                let stream = file.streams.get(number?)?;
+            let order = crate::undecoded::in_order(path, &file);
+            let joined = crate::moved_sound::joined_streams(path);
+            let streams = order.iter().enumerate().map(|(listed, number)| {
+                // (M6.1455: sound that moved, heard as one, is the units of each of its streams after each other.)
+                if let Some(chain) = joined.iter().find(|chain| chain.first() == Some(&listed)) {
+                    let numbers = chain.iter().map(|one| order.get(*one).copied().flatten());
+                    let numbers: Vec<usize> = numbers.collect::<Option<_>>()?;
+                    let is_ac3 = |number: &usize| {
+                        file.streams
+                            .get(*number)
+                            .is_some_and(|stream| stream.codec == Codec::Ac3)
+                    };
+                    return numbers
+                        .iter()
+                        .all(is_ac3)
+                        .then(|| in_streams(path, &file, &numbers))?;
+                }
+                let stream = file.streams.get((*number)?)?;
                 let is_ac3 = stream.codec == Codec::Ac3 || beside.contains(&stream.id);
-                is_ac3.then(|| in_stream(path, &file, number?))?
+                is_ac3.then(|| in_stream(path, &file, (*number)?))?
             });
             Some(streams.collect())
         }
@@ -217,11 +236,19 @@ fn form_of(mut stream: Stream) -> Option<Ac3Form> {
         Pieces::Raw { .. } => return Some(form),
         Pieces::Samples { places, prefix, .. } if !stream.times.is_empty() => (places, prefix),
         // (An AVI's chunks end anywhere in a frame too.)
-        Pieces::Samples { .. } | Pieces::Units { .. } => {
-            // (Two after each other, as a frame may start in one and end in the next.)
+        Pieces::Samples { .. } | Pieces::Units { .. } | Pieces::Chained { .. } => {
+            // (Two after each other, as a frame may start in one and end in the next. M6.1455: and the first two of each stream
+            // of sound heard as one, which may be of another form.)
             let heard = stream.heard;
-            let looked = (heard..stream.count)
-                .filter(|unit| unit.saturating_sub(heard).checked_rem(step) < Some(2));
+            let later = stream.later_starts();
+            let is_first = |unit: usize| {
+                later
+                    .iter()
+                    .any(|first| unit.checked_sub(*first).is_some_and(|after| after < 2))
+            };
+            let looked = (heard..stream.count).filter(|unit| {
+                unit.saturating_sub(heard).checked_rem(step) < Some(2) || is_first(*unit)
+            });
             let mut frames = Syncframes::default();
             let mut alike = true;
             let look = |_: usize, bytes: &[u8]| {
@@ -255,7 +282,8 @@ fn form_of(mut stream: Stream) -> Option<Ac3Form> {
 /// What the Dolby Digital in the sound stream `stream` (as DiscCraft numbers a file's sound streams) of the MKV, MP4 or
 /// QuickTime file, of the transport or program stream, or of the AC-3 file, at `path` is, when its frames can be taken out
 /// ([`write_ac3`]): all of one form.
-/// `None` for other sound. The answer is remembered.
+/// `None` for other sound. M6.1455: of sound that moved to another PID on the way and is heard as one (`crate::moved_sound`),
+/// the frames of all of its streams, when they are all of one form. The answer is remembered.
 #[must_use]
 pub fn ac3_sound(path: &Path, stream: usize) -> Option<Ac3Form> {
     static KNOWN: Answers<(), Vec<Option<Ac3Form>>> = Answers::new();
@@ -267,10 +295,16 @@ pub fn ac3_sound(path: &Path, stream: usize) -> Option<Ac3Form> {
                 _ => return Some(Vec::new()),
             }
         }
-        // ("ac3 inside" was told before M6.1153, without the one beside Dolby TrueHD.)
-        let fact = match beside_true_hd(path).is_empty() {
-            true => "ac3 inside",
-            false => "ac3 inside 2",
+        // ("ac3 inside" was told before M6.1153, without the one beside Dolby TrueHD. M6.1455: and of sound that moved, heard
+        // as one, apart.)
+        let fact = match (
+            beside_true_hd(path).is_empty(),
+            crate::moved_sound::is_joined(path),
+        ) {
+            (true, false) => "ac3 inside",
+            (false, false) => "ac3 inside 2",
+            (true, true) => "ac3 inside joined",
+            (false, true) => "ac3 inside 2 joined",
         };
         if let Some(told) = crate::media_cache::fact(fact, path) {
             return Some(told.split('|').map(Ac3Form::heard).collect());

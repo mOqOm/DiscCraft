@@ -1,15 +1,19 @@
 //! M10.41: an SD Blu-ray in H.264 (Encore's NTSC SD H.264 presets). With the disc's codec set to H.264, each title is
-//! H.264 of 720 x 480 coded as interlaced frames (top field first) at 29.97, its pixels shaped for 4:3 or 16:9 as the
-//! title is (8:9 or 32:27 across the whole width, as a DVD's); the clips say 480i, 29.97 and the title's aspect; the
-//! menu stays the SD disc's MPEG-2; ffmpeg decodes every clip without an error and sees the subtitles at 720 x 480.
-//! M6.1215: the titles' colours are BT.601's, and say so.
-//! Needs the `ntsc.m2v` fixture and ffmpeg; skipped without.
+//! H.264 of 720 x 480 coded as interlaced frames (an interlaced source's top field first, as it was) at 29.97, its
+//! pixels shaped for 4:3 or 16:9 as the title is (M6.1313: saying the format's 10:11 or 40:33, as Encore's; it had said
+//! 8:9 or 32:27, a DVD's frame's whole width); the clips say 480i, 29.97 and the title's aspect; the menu stays the SD
+//! disc's MPEG-2; ffmpeg decodes every clip without an error and sees the subtitles at 720 x 480. M6.1215: the titles'
+//! colours are BT.601's, and say so. M6.1313: an SD Blu-ray's slideshow is drawn field by field, an NTSC one's bottom
+//! field first, in H.264 and MPEG-2. Needs the `ntsc.m2v` fixture and ffmpeg; skipped without (the slideshow only
+//! ffmpeg).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use disccraft_bd::build_bdmv;
-use disccraft_project::{BdCodec, ClipTrim, DiscKind, Link, Project, SubtitleTrack};
-use disccraft_test_support::{ffmpeg, ffprobe, fixtures, write_fixture};
+use disccraft_project::{
+    BdCodec, ClipTrim, DiscKind, Link, Project, SubtitleTrack, Tick, TransitionKind, VideoStandard,
+};
+use disccraft_test_support::{TempDir, ffmpeg, ffprobe, fixtures, pictures, write_fixture};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -144,8 +148,10 @@ fn an_sd_blu_ray_can_be_h264() {
             .any(|line| line.starts_with("mpeg2video,720,480,")),
         "{found:?}"
     );
-    // The titles: H.264 of 720 x 480, interlaced, 29.97, 4:3 and 16:9 across the whole width.
-    for shape in ["8:9", "32:27"] {
+    // The titles: H.264 of 720 x 480, interlaced, 29.97, 4:3 and 16:9 (M6.1316: the picture placed as on a DVD, in the
+    // middle 704 of the 720 pixels; it had been fitted into all 720). M6.1313: their pixels the format's (they had said
+    // 8:9 and 32:27, which a Blu-ray's SD video may not); the source's top field still first.
+    for shape in ["10:11", "40:33"] {
         let wanted = format!("h264,720,480,{shape},tt,30000/1001,30");
         assert!(found.contains(&wanted), "{wanted} in {found:?}");
     }
@@ -193,5 +199,59 @@ fn an_sd_blu_ray_can_be_h264() {
     );
     if std::env::var_os("DISCCRAFT_KEEP_OUTPUT").is_none() {
         let _ = std::fs::remove_dir_all(&out);
+    }
+}
+
+/// M6.1313: an SD Blu-ray's slideshow of two slides with a Cross Dissolve, in H.264 and in MPEG-2: as Encore's, an NTSC
+/// one is coded bottom field first (it had been top field first, and its MPEG-2 whole frames as a DVD's), a PAL one top
+/// field first, and the H.264 says the format's pixels (10:11 on NTSC 4:3, 12:11 on PAL). ffmpeg decodes each clip
+/// without an error.
+#[test]
+fn an_sd_blu_ray_slideshow_has_encores_fields() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("ffmpeg / ffprobe not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("bd-sd-show-fields").unwrap();
+    let white = dir.join("white.png");
+    let grey = dir.join("grey.png");
+    std::fs::write(&white, pictures::stored_png(64, 48, [250, 250, 250])).unwrap();
+    std::fs::write(&grey, pictures::stored_png(64, 48, [60, 60, 60])).unwrap();
+    for (standard, codec, wanted) in [
+        (VideoStandard::Ntsc, BdCodec::H264, "h264,10:11,bb"),
+        (VideoStandard::Ntsc, BdCodec::Auto, "mpeg2video,bb"),
+        (VideoStandard::Pal, BdCodec::H264, "h264,12:11,tt"),
+    ] {
+        let mut p = Project::default();
+        p.settings.kind = DiscKind::BluRay;
+        p.settings.standard = standard;
+        p.settings.bd_codec = codec;
+        let show = p.add_slideshow(Some("Show".to_string())).unwrap();
+        p.slideshows.get_mut(&show).unwrap().transition = TransitionKind::CrossDissolve;
+        for picture in [&white, &grey] {
+            let asset = p.add_asset(picture).unwrap();
+            // Three seconds, longer than the show's transition.
+            p.add_slide(show, asset, Tick(3 * 254_016_000_000)).unwrap();
+        }
+        p.settings.first_play = Link::Slideshow { id: show };
+        let out = dir.join(format!("{standard:?}-{codec:?}"));
+        build_bdmv(&p, &out).unwrap();
+        let clips: Vec<PathBuf> = std::fs::read_dir(out.join("BDMV/STREAM"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let entries = if codec == BdCodec::H264 {
+            "codec_name,sample_aspect_ratio,field_order"
+        } else {
+            "codec_name,field_order"
+        };
+        let found: Vec<String> = clips
+            .iter()
+            .map(|clip| {
+                decodes(&ffmpeg, clip);
+                probe(&ffprobe, clip, "v:0", entries)
+            })
+            .collect();
+        assert_eq!(found, [wanted], "{standard:?} {codec:?}");
     }
 }

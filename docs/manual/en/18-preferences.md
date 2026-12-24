@@ -33,6 +33,10 @@ the other Craft apps share. The settings file's previous contents stay as its ba
 - **Playback Quality** (High / Draft / Automatic): The image size when playing titles in the Monitor. High uses the
   disc's frame size, Draft uses half that size, and Automatic (default) halves only HD larger than 1280 × 720 (so
   1080-line titles play smoothly).
+- **Reset Warning Dialogs**: Shows again the warnings turned off with **Don't show again** (the DVD build's **Features
+  Not Supported on DVD**, [14.1](14-build.md#141-build-panel); **Too Many Buttons** for a menu imported into a DVD project,
+  [9.2](09-menus.md#92-buttons); **Edit Still Duration** for a picture put on a timeline,
+  [6.1](06-timelines.md#61-creation)). Grey while none is turned off.
 - **Autosave** (Off / every 5, 10, 15, 30 or 60 minutes; every 10 minutes at first): Keeps a copy of a project with
   unsaved changes at this interval. If DiscCraft ends unexpectedly, the next start shows **Recover Unsaved Work**:
   **Recover** opens what was in it (unsaved, saving to the original file), **Discard** deletes the copy, and closing the
@@ -44,14 +48,25 @@ the other Craft apps share. The settings file's previous contents stay as its ba
 
 ## 18.2 Audio/Video Output
 
-- **Audio Output Device**: The device that plays sound for the Monitor and Preview. Choose System default or one of the
-  output devices (takes effect when playback starts next; if a selected device is missing, it falls back to the default
-  device).
-- **Video Output**: Displays the video from the title playing in the Monitor or Preview on another display in full
-  screen, or in **A window of its own** (Off / A window of its own / Connected displays). Pressing Esc in that window
-  turns it off.
-- **Disable video output when in the background** (On by default): Hides the output windows while no DiscCraft window is
-  in the foreground.
+As in Encore, the page has two groups.
+
+- **Audio Out**: **Audio Output Device…** opens **Audio Hardware Settings**, where you choose how playback in the
+  Monitor and Preview sounds. Its one tab, **Output** (DiscCraft records nothing, so it has no input tab), has:
+  - **Enable Devices**: The device that plays the sound: **System default** or one of the output devices (one at a time).
+    A device that is no longer there falls back to the system's default.
+  - **Buffer Size**: **Samples:** sets how much sound the device holds ahead; **Default** gives it back to the device's
+    own size (**The device's own**, at first). A larger buffer plays more smoothly on a busy computer and starts the
+    sound later.
+
+  **OK** keeps the choice, **Cancel** leaves things as they were. Both take effect when playback starts next.
+- **Video Out**:
+  - **Audio Device:** The same device as **Enable Devices** in **Audio Hardware Settings** (System default or one of the
+    output devices); choosing it here changes it there too.
+  - **Video Device:** Displays the video from the title playing in the Monitor or Preview on another display in full
+    screen, or in **A window of its own** (Off / A window of its own / Connected displays). Pressing Esc in that window
+    turns it off.
+  - **Disable video output when in the background.** (On by default): Hides the output windows while no DiscCraft
+    window is in the foreground.
 
 > **Details**
 >
@@ -61,11 +76,14 @@ the other Craft apps share. The settings file's previous contents stay as its ba
 
 ## 18.3 Timeline
 
-- **Still duration**: The length of slides in new Slideshows (default 6 s).
+- **Still duration**: The length of slides in new Slideshows, and the length a picture put on a timeline starts at in **Edit Still Duration** (default 6 s). **OK** in that dialog keeps the seconds you typed here.
 - **Subtitle duration**: The length of subtitles added in the Monitor (default 2 s).
 - **Audio Language** / **Subtitle Language**: The language for new tracks (if empty, uses the disc's audio language).
-- **Snap subtitle clips** (Off by default): A moved Subtitle Clip snaps to the clips before and after it on its track:
-  its start to the end of the one before, its end to the start of the one after (as in Encore).
+- **Snap subtitle clips:** (**Disabled** or **Enabled**, a drop-down list as in Encore; **Disabled** by default): When
+  enabled, a moved Subtitle Clip snaps to the clips before and after it on its track: its start to the end of the one
+  before, its end to the start of the one after (as in Encore). Clips dragged together, and a single video or audio clip,
+  snap whatever this is ([6.2](06-timelines.md#62-multiple-video-clips)); with it on, subtitle clips dragged together
+  snap to the other subtitle clips too.
 
 ## 18.4 Preview
 
@@ -151,7 +169,16 @@ which computer builds it).
   it. A picture of another size than the disc's is scaled on the card with the processor's filter, that of **Use
   Maximum Render Quality** (even when that is off for the clip). 4K 10-bit HEVC to 1080p goes from 20 frames a second
   to about 300, 1080i (H.264 at 24 Mbit/s) to 720p from about 100 to about 600. Other video (MPEG-2, for example) goes
-  the usual way.
+  the usual way. Video that the processor decodes (such other video, and all video on other makers' graphics cards)
+  is encoded by hardware at 90 % of its target bitrate, or at 97 % when it is 36 seconds or longer, or 5 seconds or
+  longer on NVIDIA's encoder (at 90 %, a longer one came out 7 to 12 % smaller than its target, and one of 5 to 36
+  seconds on NVIDIA's up to 14 % smaller, up to 21 % with a target that is its max, as **Maximum Quality**'s 35
+  Mbit/s with a max of 35). A hardware encoder's video can come out larger than its target
+  bitrate (in one pass, NVIDIA's came out 2 to 16 % larger in a clip of 12 seconds that cuts to harder pictures, up to
+  1 % in a minute). When it is more than 1 % larger, it is encoded once more at a lower bitrate (up to twice more; that
+  video takes about twice as long), so the size estimate counts it as at most 1 % larger ([chapter 16](16-bluray.md)).
+  On NVIDIA's encoder, a video of 5 to 36 seconds whose target is its max has its max lowered with the bitrate it is
+  given, and one encoded once more is given no less than 90 % of its target.
 - **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**. Balanced by default. Selectable only when the
   hardware encoder is used): How the hardware encoder weighs speed against picture quality. Measured on NVIDIA's
   encoder with a Blu-ray's 1080p (15 Mbit/s), Best Quality made 205 frames a second, Balanced 292 and Fastest 318,

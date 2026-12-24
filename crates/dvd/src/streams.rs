@@ -69,6 +69,34 @@ pub struct SubtitleCue {
     pub colors: [[u8; 4]; 3],
 }
 
+/// M6.1408: `cue` as a subtitle of a Blu-ray's presentation graphics shown from `start` to `end` (90 kHz), in a frame
+/// `height` lines high. Palette: 0 transparent, 1 the letters, 2 their stroke, 3 the anti-alias colour. The build's, and
+/// what Project Check counts of a title's subtitles (`crate::subtitle_load`).
+#[must_use]
+pub fn pgs_subtitle(
+    cue: &SubtitleCue,
+    (start, end): (u64, u64),
+    height: u16,
+) -> disccraft_pgs::Subtitle {
+    let [[fr, fg, fb, fa], [sr, sg, sb, sa], [ar, ag, ab, aa]] = cue.colors;
+    disccraft_pgs::Subtitle {
+        forced: false,
+        start,
+        end,
+        x: cue.bitmap.x,
+        y: cue.bitmap.y,
+        width: cue.bitmap.width,
+        height: cue.bitmap.height,
+        pixels: cue.bitmap.pixels.clone(),
+        palette: vec![
+            disccraft_pgs::rgba_to_entry(0, [0, 0, 0, 0], height),
+            disccraft_pgs::rgba_to_entry(1, [fr, fg, fb, fa], height),
+            disccraft_pgs::rgba_to_entry(2, [sr, sg, sb, sa], height),
+            disccraft_pgs::rgba_to_entry(3, [ar, ag, ab, aa], height),
+        ],
+    }
+}
+
 /// One subtitle track of a title.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleTrack {
@@ -143,7 +171,8 @@ fn load_titles(
     let standard = project.settings.standard;
     for timeline in project.timelines.values() {
         let source = TitleSource::Timeline(timeline.id.0);
-        let title = if timeline_video {
+        // M6.1321: an HD title of an SD Blu-ray is encoded by the Blu-ray build, as an HD disc's.
+        let title = if timeline_video && !crate::hd_on_sd(project, timeline) {
             let prepared = prepare::prepare_title(project, timeline, cache_dir, &budget, progress)?;
             let loaded = source::load_title(project, timeline, standard, &prepared)?;
             let mut title = convert(source, loaded);
@@ -228,15 +257,17 @@ pub struct SubtitleOverflow {
     pub id: u64,
     /// A timeline's subtitle track (from 1); 0 for a slideshow.
     pub track: usize,
-    /// The subtitle in its track, or the slide in its show (from 1).
+    /// The track's first such subtitle, or the slide in its show (from 1).
     pub number: usize,
-    /// A timeline subtitle's in and out points.
+    /// A timeline track's: the in point of its first such subtitle and the out point of its last.
     pub span: Option<(Tick, Tick)>,
 }
 
 /// The subtitles of timelines and slideshows whose text does not fit the subtitle area (see
-/// [`disccraft_menu::subtitle::cue_overflows`]), for the disc's standard-definition frame; one entry a subtitle,
-/// as Encore's check lists them. Subtitle files that cannot be read are left out (the build reports those).
+/// [`disccraft_menu::subtitle::cue_overflows`]), for the disc's standard-definition frame. M6.1470
+/// (docs/encore-behavior.md 9.118, measured in the VM): as Encore's check lists them, one entry a subtitle track, from
+/// the first such subtitle's in point to the last one's out point (those between that fit are in it), the timeline's
+/// last track first; one a slide. Subtitle files that cannot be read are left out (the build reports those).
 #[must_use]
 pub fn overflowing_subtitles(project: &Project) -> Vec<SubtitleOverflow> {
     let height = if project.settings.standard == VideoStandard::Ntsc {
@@ -245,9 +276,13 @@ pub fn overflowing_subtitles(project: &Project) -> Vec<SubtitleOverflow> {
         576
     };
     let overflows = |text: &str| disccraft_menu::subtitle::cue_overflows(text, 720, height);
+    // M6.1306: a subtitle with its own text frame runs out of that frame.
+    let cue_overflows = |cue: &disccraft_menu::subtitle::Cue| {
+        disccraft_menu::subtitle::cue_overflows_in(&cue.text, cue.look.own_frame(), 720, height)
+    };
     let mut found = Vec::new();
     for timeline in project.timelines.values() {
-        for (track_index, track) in timeline.subtitles.iter().enumerate() {
+        for (track_index, track) in timeline.subtitles.iter().enumerate().rev() {
             let Some(asset) = project.assets.get(&track.asset) else {
                 continue;
             };
@@ -256,17 +291,31 @@ pub fn overflowing_subtitles(project: &Project) -> Vec<SubtitleOverflow> {
             else {
                 continue;
             };
+            let mut overflow: Option<SubtitleOverflow> = None;
             for (cue_index, cue) in &cues {
-                if overflows(&cue.text) {
-                    found.push(SubtitleOverflow {
-                        kind: "timeline",
-                        id: timeline.id.0,
-                        track: track_index.saturating_add(1),
-                        number: cue_index.saturating_add(1),
-                        span: Some((cue.start, cue.end)),
-                    });
+                if !cue_overflows(cue) {
+                    continue;
+                }
+                match &mut overflow {
+                    Some(SubtitleOverflow {
+                        span: Some((start, end)),
+                        ..
+                    }) => {
+                        *start = (*start).min(cue.start);
+                        *end = (*end).max(cue.end);
+                    }
+                    _ => {
+                        overflow = Some(SubtitleOverflow {
+                            kind: "timeline",
+                            id: timeline.id.0,
+                            track: track_index.saturating_add(1),
+                            number: cue_index.saturating_add(1),
+                            span: Some((cue.start, cue.end)),
+                        });
+                    }
                 }
             }
+            found.extend(overflow);
         }
     }
     for (id, slideshow) in &project.slideshows {
@@ -393,22 +442,42 @@ pub struct SubtitleGap {
 /// frame gaps for Blu-ray discs": an error when the gap is less than five frames).
 pub const MIN_SUBTITLE_GAP_FRAMES: u32 = 5;
 
+/// M6.1354: the frame rate (frames a second, as a numerator and a denominator) the gaps between the subtitles of
+/// `timeline` are counted in, when they need [`MIN_SUBTITLE_GAP_FRAMES`]: as in Encore, a Blu-ray title whose frame is
+/// not 720x480 (an HD title, a PAL one). `None` for a DVD's, and a 720x480 one's, which need no gap.
+#[must_use]
+pub fn subtitle_gap_rate(project: &Project, timeline: &Timeline) -> Option<(u32, u32)> {
+    if project.settings.kind != disccraft_project::DiscKind::BluRay {
+        return None;
+    }
+    // (Each title's frame: M6.1321, an HD title of an SD disc's is HD.)
+    // (M6.1414: or SD of either TV standard on any disc.)
+    let (size, (num, den)) =
+        crate::title_bd_video(project, timeline).coded(project.settings.standard);
+    (size != (720, 480)).then_some((num, den.max(1)))
+}
+
+/// M6.1354: the whole frames of `rate` (frames a second, as a numerator and a denominator) in a gap of `seconds` between
+/// two subtitles, as [`close_subtitles`] counts them: a tiny bit is added against the rounding of exact frame times, and
+/// subtitles that overlap have none.
+#[must_use]
+pub fn subtitle_gap_frames(seconds: f64, (num, den): (u32, u32)) -> u32 {
+    let rate = f64::from(num) / f64::from(den.max(1));
+    // `as` saturates.
+    (seconds * rate + 1e-6).floor().max(0.0) as u32
+}
+
 /// The subtitles of a Blu-ray project's timelines that follow the one before by fewer than
 /// [`MIN_SUBTITLE_GAP_FRAMES`] frames. As in Encore this is asked of Blu-ray timelines whose frame is not
-/// 720x480 (HD titles, and PAL ones); a DVD needs no gap. Subtitle files that cannot be read are left out.
+/// 720x480 (HD titles, and PAL ones: [`subtitle_gap_rate`]); a DVD needs no gap. Subtitle files that cannot be read are
+/// left out.
 #[must_use]
 pub fn close_subtitles(project: &Project) -> Vec<SubtitleGap> {
-    if project.settings.kind != disccraft_project::DiscKind::BluRay {
-        return Vec::new();
-    }
-    let rate = match project.settings.bd_video.hd() {
-        Some((_, _, num, den)) => f64::from(num) / f64::from(den.max(1)),
-        None if project.settings.standard == VideoStandard::Pal => 25.0,
-        // 720x480.
-        None => return Vec::new(),
-    };
     let mut found = Vec::new();
     for timeline in project.timelines.values() {
+        let Some((num, den)) = subtitle_gap_rate(project, timeline) else {
+            continue;
+        };
         for (track_index, track) in timeline.subtitles.iter().enumerate() {
             let Some(asset) = project.assets.get(&track.asset) else {
                 continue;
@@ -424,9 +493,7 @@ pub fn close_subtitles(project: &Project) -> Vec<SubtitleGap> {
                     continue;
                 };
                 let seconds = later.start.seconds() - earlier.end.seconds();
-                // Whole frames between the two (a tiny bit added against rounding of exact frame times);
-                // `as` saturates, and subtitles that overlap have none.
-                let frames = (seconds * rate + 1e-6).floor().max(0.0) as u32;
+                let frames = subtitle_gap_frames(seconds, (num, den));
                 if frames < MIN_SUBTITLE_GAP_FRAMES {
                     found.push(SubtitleGap {
                         timeline: timeline.id.0,
@@ -504,14 +571,19 @@ pub fn subtitle_tracks_sized(
         let cues = disccraft_menu::subtitle_file::track_cues(track, asset, &project.settings)
             .map_err(|e| DvdError::Invalid(e.to_string()))?;
         let mut drawn = Vec::with_capacity(cues.len());
-        let set = timeline.subtitle_colors.unwrap_or_default();
+        let set = project.subtitle_colors_or_default(timeline.subtitle_colors);
         // A subtitle added in the Monitor and not typed yet has nothing to show; a picture subtitle (an image
-        // script's) is its picture, at its place in the frame.
-        for (_, cue) in cues {
-            if !disccraft_menu::subtitle::cue_shows(&cue) {
-                continue;
+        // script's) is its picture, at its place in the frame. (M6.1408: drawn on several threads.)
+        let shown = cues.into_iter().map(|(_, cue)| cue);
+        let shown: Vec<_> = shown.filter(disccraft_menu::subtitle::cue_shows).collect();
+        let pictures = crate::parallel::each(&shown, |cue| {
+            draw(cue, (&set, track.group), (width, height))
+        });
+        for picture in pictures {
+            // M6.1303: a picture subtitle all of its background colour shows nothing.
+            if let Some(picture) = picture? {
+                drawn.push(picture);
             }
-            drawn.push(draw(&cue, (&set, track.group), (width, height))?);
         }
         // M6.805: display sets follow one another, so subtitles that are on the screen at the same time go in one.
         let rendered = crate::cue_layout::one_at_a_time(drawn, height)
@@ -559,7 +631,7 @@ pub fn slide_subtitles_sized(
             576
         },
     ));
-    let colors = slideshow.subtitle_colors.unwrap_or_default();
+    let colors = project.subtitle_colors_or_default(slideshow.subtitle_colors);
     // M6.874: as built, stretched or shrunk to the audio (the last slide's subtitle was as long as the slide itself).
     let durations = prepare::effective_slide_durations(project, slideshow)?;
     // Where each slide starts: its cell, or — when the cells are not one a slide — the durations added up.

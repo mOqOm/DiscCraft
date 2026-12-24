@@ -13,11 +13,12 @@ use std::sync::{Arc, Mutex};
 
 use craft_media::isobmff::{self, AvcConfig, CodecConfig};
 use craft_media::matroska::{self, OpenOptions};
-use craft_media::mpegts::{Codec, Kind as Stream};
+use craft_media::mpegts::{Codec, File as Index, Kind as Stream, StreamId};
 use disccraft_psmux::es::mpeg2v::FrameCounter;
 use filmcraft_media::reader::{FileReader, SharedReader};
 
 use crate::h264_sps::{self, Sps};
+use crate::kinds_seen::{Of, Seen};
 use crate::long_groups::{self, LongGroups, Picture};
 use crate::media_cache::FileKey;
 use crate::own_source::Shared;
@@ -72,14 +73,14 @@ impl Mpeg2Kind {
 }
 
 /// What the pictures from a key picture on are.
-enum Kind {
+pub(crate) enum Kind {
     Mpeg2(Mpeg2Kind),
     H264(Box<Sps>),
 }
 
 impl Kind {
     /// Whether a disc's video can go on with pictures of the kind `next`.
-    fn goes_on_with(&self, next: &Self) -> bool {
+    pub(crate) fn goes_on_with(&self, next: &Self) -> bool {
         match (self, next) {
             (Self::Mpeg2(own), Self::Mpeg2(next)) => own == next,
             (Self::H264(own), Self::H264(next)) => own.goes_on_with(next),
@@ -145,13 +146,90 @@ fn parts(times: &[f64], kind: &dyn Fn(usize) -> Option<Kind>) -> Vec<(f64, f64)>
 /// GOPs longer than a second ([`crate::long_groups`]).
 type Found = (Vec<(f64, f64)>, LongGroups);
 
+/// The video stream of the index `file` that is looked at.
+fn video_of(file: &Index) -> Option<usize> {
+    file.find(Stream::Video, |codec| {
+        // (MPEG-2 in an MPEG-1 system stream, as `ffmpeg -c copy` to a .mpg makes it, is listed as MPEG-1.)
+        matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video | Codec::H264)
+    })
+}
+
+/// M6.1410: [`parts`] of the video of the index `file`, from where the reading that made it saw the kind of its pictures
+/// change ([`crate::kinds_seen`]): each change at the first picture after the one before it with the time stamp of its
+/// packet, which `as_clocked` (the same index with the times the file states) has. `None` when they cannot be placed among
+/// its pictures, or none were seen: its key pictures are looked at then. Of recordings joined one after the other
+/// (`is_joined`), whose clocks may say the same times again, only times said once are placed.
+pub(crate) fn parts_seen(
+    file: &Index,
+    as_clocked: &Index,
+    seen: &Seen,
+    is_joined: bool,
+) -> Option<Vec<(f64, f64)>> {
+    /// The time stamps' bits (ISO/IEC 13818-1 2.4.3.7).
+    const STAMPS: i64 = 1 << 33;
+    let index = video_of(file)?;
+    let stream = file.streams.get(index)?;
+    let stated = as_clocked.streams.get(index)?;
+    let of = match stream.id {
+        StreamId::Pid(pid) => Of::Pid(pid),
+        StreamId::Ps { stream_id, .. } => Of::Ps(stream_id),
+        #[allow(unreachable_patterns)]
+        _ => return None,
+    };
+    let changes = seen.get(&of)?.as_ref()?;
+    if is_joined {
+        let mut said = std::collections::HashMap::<i64, u32>::new();
+        for pts in stated.units.iter().filter_map(|unit| unit.pts) {
+            let times = said.entry(pts.rem_euclid(STAMPS)).or_default();
+            *times = times.saturating_add(1);
+        }
+        let is_once = |pts: &i64| said.get(&pts.rem_euclid(STAMPS)) == Some(&1);
+        if !changes.iter().all(|(pts, _, _)| is_once(pts)) {
+            return None;
+        }
+    }
+    let start = stream.units.iter().filter_map(|unit| unit.pts).min()?;
+    // (The key pictures [`of_stream`] looks at.)
+    let is_key = |unit: &craft_media::mpegts::Unit| {
+        unit.key && unit.picture.is_none_or(|picture| picture.sequence_header)
+    };
+    let mut from = 0_usize;
+    let mut placed = Vec::with_capacity(changes.len());
+    for (pts, after, kind) in changes {
+        let is_its = |unit: &craft_media::mpegts::Unit| {
+            unit.pts
+                .is_some_and(|own| own.rem_euclid(STAMPS) == pts.rem_euclid(STAMPS))
+        };
+        let found = from.saturating_add(stated.units.get(from..)?.iter().position(is_its)?);
+        let units = stated.units.get(from..)?;
+        let at = found.saturating_sub(from);
+        from = if *after {
+            from.saturating_add(at.saturating_add(units.get(at..)?.iter().position(is_key)?))
+        } else {
+            from.saturating_add(units.get(..=at)?.iter().rposition(is_key)?)
+        };
+        let time = stream.units.get(from)?.pts?.checked_sub(start)? as f64 / 90_000.0;
+        placed.push((time, kind));
+    }
+    let ((_, first), rest) = placed.split_first()?;
+    let mut parts = Vec::new();
+    let mut since = None;
+    for (time, kind) in rest {
+        if first.goes_on_with(kind) == since.is_some() {
+            match since.take() {
+                Some(since) => parts.push((since, *time)),
+                None => since = Some(*time),
+            }
+        }
+    }
+    parts.extend(since.map(|since| (since, f64::INFINITY)));
+    Some(parts)
+}
+
 /// Those of a program or transport stream.
 fn of_stream(path: &Path) -> Option<Found> {
     let (source, file) = crate::ts_index::open(path)?;
-    let index = file.find(Stream::Video, |codec| {
-        // (MPEG-2 in an MPEG-1 system stream, as `ffmpeg -c copy` to a .mpg makes it, is listed as MPEG-1.)
-        matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video | Codec::H264)
-    })?;
+    let index = video_of(&file)?;
     let stream = file.streams.get(index)?;
     let start = stream.units.iter().filter_map(|unit| unit.pts).min()?;
     let (keys, times): (Vec<usize>, Vec<f64>) = stream
@@ -165,14 +243,20 @@ fn of_stream(path: &Path) -> Option<Found> {
         .unzip();
     let is_h264 = stream.codec == Codec::H264;
     let read = |unit: usize| file.read_unit(&source, index, unit).ok();
-    let others = parts(&times, &|key| {
-        let unit = read(*keys.get(key)?)?;
-        if is_h264 {
-            Some(Kind::H264(Box::new(h264_sps::first_in_annex_b(&unit)?)))
-        } else {
-            Mpeg2Kind::first_in(&unit).map(Kind::Mpeg2)
-        }
-    });
+    // M6.1410: as the reading that made the index saw them, all of them; else as some of the key pictures say.
+    let others = crate::ts_index::kinds_seen(path).map_or_else(
+        || {
+            parts(&times, &|key| {
+                let unit = read(*keys.get(key)?)?;
+                if is_h264 {
+                    Some(Kind::H264(Box::new(h264_sps::first_in_annex_b(&unit)?)))
+                } else {
+                    Mpeg2Kind::first_in(&unit).map(Kind::Mpeg2)
+                }
+            })
+        },
+        |seen| seen.to_vec(),
+    );
     let pictures: Option<Vec<Picture>> = stream
         .units
         .iter()
@@ -213,11 +297,20 @@ pub(crate) struct Changes {
     from: Option<f64>,
 }
 
+/// More of a sequence header's bytes than one with its matrices and its extension has.
+const HEADER: usize = 192;
+
 impl Changes {
+    /// M6.1448: whether [`Self::see`] does nothing with the bytes that end no start code (none of a sequence header is
+    /// wanted), so that those [`FrameCounter::quiet`] tells of can be passed over at once.
+    pub(crate) fn quiet(&self) -> bool {
+        self.header
+            .as_ref()
+            .is_none_or(|(bytes, _)| bytes.len() >= HEADER)
+    }
+
     /// Takes the stream's next byte, which `counter` has taken and has ended the start code `code` with.
     pub(crate) fn see(&mut self, byte: u8, code: Option<u8>, counter: &FrameCounter) {
-        /// More than a sequence header with its matrices and its extension.
-        const HEADER: usize = 192;
         if code == Some(0xB3) && self.header.is_none() {
             self.header = Some((vec![0, 0, 1], counter.frames()));
         }
@@ -271,7 +364,20 @@ impl Changes {
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return None,
             };
-            for &byte in buffer.get(..read)? {
+            let mut rest = buffer.get(..read)?;
+            while let Some((&byte, after)) = rest.split_first() {
+                // M6.1448: the bytes between the start codes at once.
+                let quiet = if changes.quiet() {
+                    counter.quiet(rest)
+                } else {
+                    0
+                };
+                if let Some((passed, left)) = rest.split_at_checked(quiet).filter(|_| quiet > 0) {
+                    counter.pass(passed);
+                    rest = left;
+                    continue;
+                }
+                rest = after;
                 let code = counter.feed(byte);
                 changes.see(byte, code, &counter);
             }
@@ -460,6 +566,10 @@ pub fn other_kinds(path: &Path) -> Arc<[(f64, f64)]> {
     if let Some(known) = known {
         return known;
     }
+    // M6.1399: not read here while its GOPs are, for an edit that is put off (that read finds this too).
+    if crate::mpeg2_groups::put_off_for(path) {
+        return Arc::from([]);
+    }
     // (An elementary stream is read through for its GOPs, which tells this too, M6.1033.)
     let groups = crate::mpeg2_groups::is_elementary(path)
         .then(|| crate::mpeg2_groups::groups(path))
@@ -598,6 +708,54 @@ mod tests {
         // (A frame rate that does not exist.)
         let none = Changes::of(&[0, 0, 1, 0xB3, 0, 0, 1, 0][..]);
         assert_eq!(none, Some(vec![]));
+    }
+
+    /// M6.1448: the slices after the pictures, passed over at once, change nothing of the parts found, in whatever pieces
+    /// the stream is read.
+    #[test]
+    fn slices_change_nothing_of_the_parts() {
+        let read = |slice: &[u8]| {
+            let parts = [(2_u8, 12_usize), (3, 13), (2, 5)]
+                .iter()
+                .flat_map(|(shape, frames)| {
+                    let mut bytes = header((720, 576), shape << 4 | 3, 10, Some([0x14, 0x88, 0]));
+                    for _ in 1..*frames {
+                        bytes.extend([0, 0, 1, 0, 0, 0x0F, 0xFF, 0xF8]);
+                        bytes.extend(slice);
+                    }
+                    bytes
+                });
+            parts.skip(1).collect::<Vec<_>>()
+        };
+        let slice: Vec<u8> = [0, 0, 1, 1]
+            .into_iter()
+            .chain([0, 1, 1, 0, 7, 1].repeat(3_000))
+            .collect();
+        let bare = Changes::of(&read(&[])[..]);
+        assert!(
+            bare.as_ref().is_some_and(|parts| parts.len() == 1),
+            "{bare:?}"
+        );
+        let sliced = read(&slice);
+        assert_eq!(Changes::of(&sliced[..]), bare);
+        // (Read a byte, and seven bytes, at a time.)
+        struct Pieces<'a>(&'a [u8], usize);
+        impl std::io::Read for Pieces<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let size = self.1.min(buffer.len()).min(self.0.len());
+                let (some, rest) = self.0.split_at(size);
+                buffer[..size].copy_from_slice(some);
+                self.0 = rest;
+                Ok(size)
+            }
+        }
+        for piece in [1, 7] {
+            assert_eq!(
+                Changes::of(Pieces(&sliced, piece)),
+                bare,
+                "in pieces of {piece}"
+            );
+        }
     }
 
     /// A file is asked for its GOPs first, which tell of the changes too; one that has none is read for them alone.

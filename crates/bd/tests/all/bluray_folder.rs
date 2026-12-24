@@ -629,6 +629,8 @@ fn an_hd_title_joins_trimmed_clips() {
     p.settings.kind = DiscKind::BluRay;
     p.settings.bd_video = disccraft_project::BdVideo::Hd720p23;
     let v = p.add_asset(&video).unwrap();
+    // (In the disc's format: SD video's titles are SD by themselves, M6.1414.)
+    p.assets.get_mut(&v).unwrap().bluray_video = Some(disccraft_project::BdVideo::Hd720p23);
     let t = p.add_timeline(v, Some("Main".to_string())).unwrap();
     // The first clip is 599 frames of 1001/30000 s.
     let _ = p
@@ -720,6 +722,8 @@ fn a_1080i_disc_is_mpeg2_hd() {
     p.settings.kind = DiscKind::BluRay;
     p.settings.bd_video = disccraft_project::BdVideo::Hd1080i59;
     let v = p.add_asset(&video).unwrap();
+    // (In the disc's format: SD video's titles are SD by themselves, M6.1414.)
+    p.assets.get_mut(&v).unwrap().bluray_video = Some(disccraft_project::BdVideo::Hd1080i59);
     let t = p.add_timeline(v, Some("Main".to_string())).unwrap();
     let _ = p
         .append_timeline_video(t, v, Tick(599 * 8_475_667_200))
@@ -848,6 +852,8 @@ fn a_1080i_disc_can_be_interlaced_h264() {
     p.settings.bd_video = disccraft_project::BdVideo::Hd1080i59;
     p.settings.bd_codec = disccraft_project::BdCodec::H264;
     let v = p.add_asset(&video).unwrap();
+    // (In the disc's format: SD video's titles are SD by themselves, M6.1414.)
+    p.assets.get_mut(&v).unwrap().bluray_video = Some(disccraft_project::BdVideo::Hd1080i59);
     let t = p.add_timeline(v, Some("Main".to_string())).unwrap();
     let _ = p
         .append_timeline_video(t, v, Tick(599 * 8_475_667_200))
@@ -1856,6 +1862,9 @@ fn hd_titles_of_one_clip_encode_it_once() {
     p.settings.kind = DiscKind::BluRay;
     p.settings.bd_video = disccraft_project::BdVideo::Hd720p59;
     let v = p.add_asset(&video).unwrap();
+    // The fixture is 720p24 H.264 that fits a Blu-ray: since M6.1326 it goes on as it is in its own 720p24 (Encore CS6
+    // keeps a format's size and rate), so the disc's 720p59.94 is chosen as its own format here, which encodes it.
+    p.assets.get_mut(&v).unwrap().bluray_video = Some(disccraft_project::BdVideo::Hd720p59);
     let first = p.add_timeline(v, Some("One".to_string())).unwrap();
     let _ = p.add_timeline(v, Some("Two".to_string())).unwrap();
     p.settings.first_play = Link::Timeline {

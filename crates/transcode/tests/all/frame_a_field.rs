@@ -12,6 +12,9 @@
 //! M6.956: interlaced footage of another rate (50i on an NTSC disc, 59.94i on a PAL one) gives each field the moment of
 //! its field shown at that time: 50 or 60 moments a second had come down to 30 or 25.
 //!
+//! M6.1316: an NTSC SD Blu-ray (720 x 480 interlaced, H.264 and the MPEG-2 of a DVD's conversion) makes those fields the
+//! bottom one first, as Encore's: they had been the top one first.
+//!
 //! The Project Preview's pictures (`FrameReader::disc_field`) are the same frames. The H.264 is decoded with ffmpeg
 //! (that part skipped without it).
 
@@ -22,8 +25,9 @@ use std::path::{Path, PathBuf};
 use disccraft_test_support::{TempDir, ffmpeg};
 use disccraft_transcode::hd::{H264Frames, HdCodec, HdOptions, transcode_h264};
 use disccraft_transcode::{
-    FrameReader, RateMode, Rendering, Standard, TranscodeOptions, has_a_frame_a_field,
-    has_moments_of_another_rate, is_paced_by_fields, kept_fields, transcode,
+    FieldType, FrameReader, RateMode, Rendering, Standard, TranscodeOptions, field_type,
+    has_a_frame_a_field, has_moments_of_another_rate, is_paced_by_fields, kept_fields,
+    makes_its_fields, makes_its_fields_bottom_first, transcode,
 };
 
 const WIDTH: usize = 1280;
@@ -50,6 +54,42 @@ fn footage(dir: &Path, rate: (u32, u32)) -> PathBuf {
     }
     let path = dir.join(format!("footage-{}.m2v", rate.0));
     std::fs::write(&path, stream.finish().unwrap().0).unwrap();
+    path
+}
+
+/// M6.1332: the same bar, 29.97 whole frames a second (1280 x 720 as a progressive sequence, which no HD format of a
+/// Blu-ray is, so the encoder is set up here).
+fn whole_footage(dir: &Path) -> PathBuf {
+    use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format, FrameRate};
+    let mut encoder = Encoder::new(EncoderConfig {
+        standard: disccraft_mpeg2venc::Standard::Ntsc,
+        gop_size: 15,
+        bitrate: 20_000_000,
+        max_bitrate: 25_000_000,
+        wide: true,
+        format: Format::Hd720,
+        pulldown: false,
+    })
+    .unwrap();
+    encoder.set_progressive(FrameRate::Fps29_97).unwrap();
+    let mut video = Vec::new();
+    for index in 0..FRAMES {
+        let mut y = vec![16_u8; WIDTH * HEIGHT];
+        for row in y.as_chunks_mut::<WIDTH>().0 {
+            row[bar(index)..bar(index) + 16].fill(235);
+        }
+        let frame = disccraft_mpeg2venc::Frame420 {
+            width: 1280,
+            height: 720,
+            y,
+            cb: vec![128; WIDTH * HEIGHT / 4],
+            cr: vec![128; WIDTH * HEIGHT / 4],
+        };
+        video.extend(encoder.encode_frame(&frame).unwrap());
+    }
+    video.extend(encoder.finish());
+    let path = dir.join("whole-29.m2v");
+    std::fs::write(&path, video).unwrap();
     path
 }
 
@@ -91,6 +131,7 @@ fn hd(
         mode: RateMode::Vbr,
         interlaced,
         wide: false,
+        preset: Default::default(),
     }
 }
 
@@ -106,6 +147,11 @@ fn dvd(standard: Standard, film: bool, rendering: Rendering) -> TranscodeOptions
         quality: 3,
         rendering,
         scan_file: None,
+        made_fields: disccraft_transcode::MadeFields::TopFirst,
+        gop: Default::default(),
+        min_bitrate: 0,
+        field_order: None,
+        held_to: None,
     }
 }
 
@@ -507,6 +553,286 @@ fn each_field_of_a_blu_ray_shows_a_frame_of_its_own() {
         });
         each_shows("bd.h264", &[(frame, bars)], own);
     }
+}
+
+/// M6.1316: on an NTSC SD Blu-ray the fields made of the 59.94p footage's frames and of the 50i footage's moments are
+/// the bottom one first, as Encore makes them (docs/encore-behavior.md 9.65): the bottom field of frame `n` shows what the
+/// top one did (source frame `2 n` of the 59.94p), and the stream says so, in the MPEG-2 that the DVD's conversion makes
+/// for it and in its H.264, whose picture lies in the middle 704 of the 720 pixels as a DVD's. Before, the top field
+/// came first, and the H.264's picture was fitted into all 720 (its bar 2 % further right).
+#[test]
+fn an_ntsc_sd_blu_ray_makes_its_fields_the_bottom_one_first() {
+    let dir = TempDir::new("frame-a-field-sd-bd").unwrap();
+    let fast = footage(dir.path(), (60_000, 1001));
+    let interlaced = interlaced_footage(dir.path(), PAL);
+    let own = |frame: usize, bottom: bool| 2 * frame + usize::from(!bottom);
+    let moment =
+        |frame: usize, bottom: bool| ((2 * frame + usize::from(!bottom)) * 1001 + 60) / 1200;
+    let bottom_first = TranscodeOptions {
+        made_fields: disccraft_transcode::MadeFields::BottomFirst,
+        ..dvd(Standard::Ntsc, false, Rendering::default())
+    };
+    let sd = HdOptions {
+        wide: true,
+        ..hd(HdCodec::H264, (720, 480), NTSC, true)
+    };
+    let mut h264 = Vec::new();
+    for (name, source, shown) in [
+        ("59.94p", &fast, &own as &dyn Fn(usize, bool) -> usize),
+        ("50i", &interlaced, &moment),
+    ] {
+        assert!(makes_its_fields(source, NTSC), "{name}");
+        let mpeg2 = dir.path().join(format!("{name}.m2v"));
+        let sound = dir.path().join(format!("{name}.wav"));
+        transcode(source, &mpeg2, &sound, &bottom_first, &mut |_| {}).unwrap();
+        assert_eq!(field_type(&mpeg2), Some(FieldType::LowerFirst), "{name}");
+        // (The 50i's first moment has no field before it.)
+        let found = fields_of(&mpeg2, NTSC, &[2, 7, 12, 17], true);
+        each_shows(&format!("{name} MPEG-2"), &found, shown);
+        let coded = dir.path().join(format!("{name}.h264"));
+        let index = dir.path().join(format!("{name}.idx"));
+        transcode_h264(source, &coded, &index, &sd, &mut |_| {}).unwrap();
+        assert_eq!(field_type(&coded), Some(FieldType::LowerFirst), "{name}");
+        h264.push((name, coded, shown));
+    }
+
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping the H.264's pictures");
+        return;
+    };
+    for (name, coded, shown) in h264 {
+        let decoded = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "h264", "-i"])
+            .arg(&coded)
+            .args(["-vf", r"select=eq(n\,7)+eq(n\,17)", "-frames:v", "2"])
+            .args(["-fps_mode", "passthrough", "-f", "rawvideo"])
+            .args(["-pix_fmt", "gray", "-"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            decoded.stdout.len(),
+            2 * 720 * 480,
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        for (frame, luma) in [7, 17].into_iter().zip(decoded.stdout.chunks(720 * 480)) {
+            // Rows 240 (the top field's) and 241; the picture's 1280 columns in columns 8 to 712: the bar's middle there
+            // made the picture's, and its left edge 7.5 columns before.
+            let bars = [240, 241].map(|row| {
+                let line = &luma[row * 720..(row + 1) * 720];
+                let columns: Vec<usize> = (0..720).filter(|x| line[*x] > 125).collect();
+                if columns.is_empty() {
+                    return (usize::MAX / 4, 0);
+                }
+                let middle = columns.iter().sum::<usize>() as f64 / columns.len() as f64;
+                let left = (middle + 0.5 - 8.0) * 1280.0 / 704.0 - 0.5 - 7.5;
+                (left.round() as usize, (columns.len() * 1280 + 352) / 704)
+            });
+            each_shows(&format!("{name} H.264"), &[(frame, bars)], shown);
+        }
+    }
+}
+
+/// M6.1319: an NTSC DVD makes the fields of the 59.94p footage's frames the bottom one first, as Encore makes them
+/// (docs/encore-behavior.md 9.65), and those of the 50i footage's moments the top one first, as Encore's too: the bottom
+/// field of frame `n` shows source frame `2 n` of the 59.94p. Both had been the top one first.
+#[test]
+fn a_dvd_makes_a_progressive_source_s_fields_the_bottom_one_first() {
+    // M6.1319: Encore's NTSC and PAL DVDs both (docs/encore-behavior.md 9.65).
+    let dir = TempDir::new("frame-a-field-dvd").unwrap();
+    let fast = footage(dir.path(), (60_000, 1001));
+    let fifty = footage(dir.path(), (50, 1));
+    let interlaced = interlaced_footage(dir.path(), PAL);
+    let own = |frame: usize, bottom: bool| 2 * frame + usize::from(!bottom);
+    let moment =
+        |frame: usize, bottom: bool| ((2 * frame + usize::from(bottom)) * 1001 + 60) / 1200;
+    for (name, standard, rate, source, shown, order) in [
+        (
+            "59.94p",
+            Standard::Ntsc,
+            NTSC,
+            &fast,
+            &own as &dyn Fn(usize, bool) -> usize,
+            FieldType::LowerFirst,
+        ),
+        (
+            "50i",
+            Standard::Ntsc,
+            NTSC,
+            &interlaced,
+            &moment,
+            FieldType::UpperFirst,
+        ),
+        (
+            "50p",
+            Standard::Pal,
+            PAL,
+            &fifty,
+            &own,
+            FieldType::LowerFirst,
+        ),
+    ] {
+        let options = TranscodeOptions {
+            made_fields: disccraft_transcode::MadeFields::PicturesBottomFirst,
+            ..dvd(standard, false, Rendering::default())
+        };
+        let made = options.made_fields;
+        let bottom_first = order == FieldType::LowerFirst;
+        assert_eq!(
+            makes_its_fields_bottom_first(source, rate, made),
+            bottom_first,
+            "{name}"
+        );
+        let mpeg2 = dir.path().join(format!("{name}.m2v"));
+        let sound = dir.path().join(format!("{name}.wav"));
+        transcode(source, &mpeg2, &sound, &options, &mut |_| {}).unwrap();
+        assert_eq!(field_type(&mpeg2), Some(order), "{name}");
+        // (The 50i's first moment has no field before it.)
+        let found = fields_of(&mpeg2, rate, &[2, 7, 12, 17], true);
+        each_shows(&format!("{name} MPEG-2"), &found, shown);
+    }
+}
+
+/// (top_field_first, progressive_frame) of each picture of the MPEG-2 video `video`.
+fn picture_flags(video: &Path) -> Vec<(bool, bool)> {
+    let bytes = std::fs::read(video).unwrap();
+    (0..bytes.len().saturating_sub(9))
+        .filter(|at| bytes[*at..*at + 4] == [0, 0, 1, 0xB5] && bytes[at + 4] >> 4 == 8)
+        .map(|at| (bytes[at + 7] >> 7 == 1, bytes[at + 8] >> 7 == 1))
+        .collect()
+}
+
+/// M6.1332: a quality preset's own field order (Encore's Field Order) on an NTSC DVD. The 1080i footage (the top field
+/// first) made Lower has its fields turned round: the bottom field shows the first moment, and the pictures say so; made
+/// Upper it is as it was; made None (Progressive) each frame is one moment, its first field's. The 59.94p footage made
+/// Upper has the earlier picture in the top field (a DVD's own order is the bottom one first), made None the picture at the
+/// frame's time. The 29.97p footage stays whole frames, only marked the bottom field first. On a 1080i Blu-ray in MPEG-2
+/// the 1080i footage made Lower is turned round too. The Project Preview's order is the order chosen.
+#[test]
+fn a_presets_field_order_is_the_streams() {
+    use disccraft_project::FieldOrder;
+    use disccraft_transcode::chosen_fields_top_first;
+    let dir = TempDir::new("frame-a-field-order").unwrap();
+    let interlaced = interlaced_footage(dir.path(), NTSC);
+    let fast = footage(dir.path(), (60_000, 1001));
+    let whole = whole_footage(dir.path());
+    let frames = [2_usize, 7, 12, 17];
+    let made = disccraft_transcode::MadeFields::PicturesBottomFirst;
+    let make = |name: &str, input: &Path, order: FieldOrder| {
+        let options = TranscodeOptions {
+            made_fields: made,
+            field_order: Some(order),
+            ..dvd(Standard::Ntsc, false, Rendering::default())
+        };
+        let video = dir.path().join(format!("{name}.m2v"));
+        let sound = dir.path().join(format!("{name}.wav"));
+        transcode(input, &video, &sound, &options, &mut |_| {}).unwrap();
+        let flags = picture_flags(&video);
+        assert!(flags.len() >= 20, "{name}: {flags:?}");
+        (video, flags)
+    };
+    let first = |frame: usize, bottom: bool| 2 * frame + usize::from(bottom);
+    let turned = |frame: usize, bottom: bool| 2 * frame + usize::from(!bottom);
+    let once = |frame: usize, _: bool| 2 * frame;
+
+    for (name, input, order, shown, flag) in [
+        (
+            "1080i lower",
+            &interlaced,
+            FieldOrder::Lower,
+            &turned as &dyn Fn(usize, bool) -> usize,
+            Some((false, false)),
+        ),
+        (
+            "1080i upper",
+            &interlaced,
+            FieldOrder::Upper,
+            &first,
+            Some((true, false)),
+        ),
+        (
+            "1080i none",
+            &interlaced,
+            FieldOrder::Progressive,
+            &once,
+            None,
+        ),
+        (
+            "59.94p upper",
+            &fast,
+            FieldOrder::Upper,
+            &first,
+            Some((true, false)),
+        ),
+        ("59.94p none", &fast, FieldOrder::Progressive, &once, None),
+    ] {
+        let (video, flags) = make(name, input, order);
+        if let Some(flag) = flag {
+            assert!(
+                flags.iter().all(|found| *found == flag),
+                "{name}: {flags:?}"
+            );
+            let field = if flag.0 {
+                FieldType::UpperFirst
+            } else {
+                FieldType::LowerFirst
+            };
+            assert_eq!(field_type(&video), Some(field), "{name}");
+        } else {
+            assert!(
+                flags.iter().all(|(_, progressive)| *progressive),
+                "{name}: {flags:?}"
+            );
+        }
+        each_shows(name, &fields_of(&video, NTSC, &frames, true), shown);
+    }
+    // The 29.97p footage: whole frames, marked the bottom field first or the top one.
+    for (order, top_first) in [(FieldOrder::Lower, false), (FieldOrder::Upper, true)] {
+        let name = format!("29.97p {}", order.id());
+        let (video, flags) = make(&name, &whole, order);
+        assert!(
+            flags.iter().all(|found| *found == (top_first, true)),
+            "{name}: {flags:?}"
+        );
+        each_shows(
+            &name,
+            &fields_of(&video, NTSC, &frames, true),
+            |frame, _| frame,
+        );
+    }
+
+    // 1080i MPEG-2 on a Blu-ray, the preset's Lower.
+    let options = HdOptions {
+        preset: disccraft_transcode::hd::HdPreset {
+            field_top_first: Some(false),
+            ..Default::default()
+        },
+        ..hd(HdCodec::Mpeg2, (1920, 1080), NTSC, false)
+    };
+    let video = dir.path().join("1080i-lower.m2v");
+    let index = dir.path().join("1080i-lower.idx");
+    transcode_h264(&interlaced, &video, &index, &options, &mut |_| {}).unwrap();
+    let flags = picture_flags(&video);
+    assert!(
+        flags.len() >= 20 && flags.iter().all(|found| *found == (false, false)),
+        "{flags:?}"
+    );
+    assert_eq!(field_type(&video), Some(FieldType::LowerFirst));
+    each_shows(
+        "1080i Blu-ray lower",
+        &fields_of(&video, NTSC, &frames, false),
+        turned,
+    );
+
+    // The Project Preview: an interlaced source's own order (its fields keep their moments), the order chosen of the
+    // fields made, none where progressive.
+    let preview = |input: &Path, order| chosen_fields_top_first(input, NTSC, made, order);
+    assert_eq!(preview(&interlaced, Some(FieldOrder::Lower)), Some(true));
+    assert_eq!(preview(&interlaced, Some(FieldOrder::Progressive)), None);
+    assert_eq!(preview(&fast, None), Some(false));
+    assert_eq!(preview(&fast, Some(FieldOrder::Upper)), Some(true));
+    assert_eq!(preview(&fast, Some(FieldOrder::Progressive)), None);
+    assert_eq!(preview(&whole, Some(FieldOrder::Lower)), None);
 }
 
 #[test]

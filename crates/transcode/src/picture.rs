@@ -14,7 +14,7 @@ use crate::dvd_planes::Wanted;
 use crate::film_pictures::{FilmPictures, picture_at};
 use crate::resample::Shrink;
 use crate::source::Source;
-use crate::stream_fields::FieldsFrom;
+use crate::stream_fields::{FieldsFrom, top_and_bottom};
 use crate::{TICKS_PER_SECOND, TranscodeError, io_error};
 
 const OUTPUT_WIDTH: u32 = 720;
@@ -53,22 +53,14 @@ const SAME_FRAME_SHARE: u128 = 30;
 pub(crate) const SIXTEEN_NINE: Target = Target { num: 16, den: 9 };
 
 /// The shape of the whole frame of a DVD (or its menu) of `standard` that is 16:9 when `wide`, with the picture in the
-/// middle [`active_width`] pixels (M6.1279; PAL's own since M6.1282): what its pictures are fitted into.
+/// middle [`ACTIVE_WIDTH`] pixels (M6.1279; [`PAL_ACTIVE_WIDTH`] on PAL since M6.1282): what its pictures are fitted
+/// into.
 pub(crate) fn disc_target(standard: Standard, wide: bool) -> Target {
     match (standard, wide) {
         (Standard::Ntsc, false) => DISC_FOUR_THREE,
         (Standard::Ntsc, true) => DISC_SIXTEEN_NINE,
         (Standard::Pal, false) => PAL_FOUR_THREE,
         (Standard::Pal, true) => PAL_SIXTEEN_NINE,
-    }
-}
-
-/// How many of the 720 pixels of a DVD's frame of `standard` are its picture: [`ACTIVE_WIDTH`], or [`PAL_ACTIVE_WIDTH`]
-/// on PAL (M6.1282).
-pub(crate) fn active_width(standard: Standard) -> u32 {
-    match standard {
-        Standard::Ntsc => ACTIVE_WIDTH,
-        Standard::Pal => PAL_ACTIVE_WIDTH,
     }
 }
 
@@ -122,7 +114,7 @@ pub(crate) fn encode_video(
     let fields = interlaced_output(source, options);
     encode_pictures(
         &mut |wanted, take| each_picture((source, fields), (options, wanted), 0..frames, take),
-        fields.map(FieldsFrom::top_first),
+        fields.map(|from| options.stream_top_first(from)),
         output_path,
         options,
         max_bitrate,
@@ -147,7 +139,7 @@ pub(crate) fn encode_part(
             Ok(())
         },
         &mut |wanted, take| each_picture((source, fields), (options, wanted), range.clone(), take),
-        fields.map(FieldsFrom::top_first),
+        fields.map(|from| options.stream_top_first(from)),
         options,
         (options.max_bitrate, buffer),
         frames,
@@ -204,7 +196,7 @@ pub(crate) fn encode_pictures_to(
         let mut encoder =
             Encoder::new(config.clone()).map_err(|e| TranscodeError::Encode(e.to_string()))?;
         encoder.set_quality(options.quality);
-        encoder.set_b_frames(B_FRAMES);
+        encoder.set_b_frames(b_frames(options));
         // M6.952: as the second pass quantises its macroblocks.
         encoder.set_look_ahead(true);
         // M6.740: the first pass measures with Test Model 5's rate control, as before.
@@ -252,11 +244,13 @@ pub(crate) fn encode_pictures_to(
 
     let mut encoder = Encoder::new(config).map_err(|e| TranscodeError::Encode(e.to_string()))?;
     encoder.set_quality(options.quality);
-    encoder.set_b_frames(B_FRAMES);
+    encoder.set_b_frames(b_frames(options));
     // M6.952: what stays in the picture is quantised finer than what is soon gone.
     encoder.set_look_ahead(true);
     // M6.740: one-pass VBR pays back what it spent beyond the target by the title's last picture.
     encoder.set_frame_count(frames);
+    // M6.1328: the preset's least rate (before the second pass's plan, which keeps it too).
+    encoder.set_min_bitrate(options.min_bitrate);
     if let Some(scan) = scan {
         encoder.set_scan(scan);
     }
@@ -268,6 +262,9 @@ pub(crate) fn encode_pictures_to(
     // pictures where enough macroblocks take them.
     if let Some(top_first) = top_first {
         encoder.set_interlaced(top_first);
+    } else if let Some(top_first) = options.chosen_top_first() {
+        // M6.1332: frames of one moment each, marked in the order chosen (Encore's Upper or Lower of a progressive source).
+        encoder.set_frames_top_first(top_first);
     }
     if let Some(first) = &first {
         encoder.plan_second_pass(first);
@@ -304,8 +301,11 @@ pub(crate) fn encode_pictures_to(
 /// interlaced video (by its MPEG-2 or H.264 headers) at the disc's own frame rate (1080i 59.94 or 480i for NTSC,
 /// 1080i 50 or 576i for PAL; M12.26), or video of another rate (59.94p, 50p; M6.785; film; M6.955; interlaced;
 /// M6.956), not made as film. The pictures are then marked interlaced; anything else is scaled as whole frames.
+/// M6.1332: nor where the asset's own field order is progressive (Encore's "None (Progressive)").
 fn interlaced_output(source: &Source, options: &crate::TranscodeOptions) -> Option<FieldsFrom> {
-    if options.film && options.standard == Standard::Ntsc {
+    if (options.film && options.standard == Standard::Ntsc)
+        || options.field_order == Some(disccraft_project::FieldOrder::Progressive)
+    {
         return None;
     }
     FieldsFrom::of(source, disc_rate(options.standard))
@@ -322,6 +322,25 @@ pub(crate) fn disc_rate(standard: Standard) -> (u32, u32) {
 /// B pictures between the reference pictures of a DVD title's video (M12.33): Encore's GOPs of M = 3 (I B B P …),
 /// film under 3:2 pulldown too (M12.34).
 pub(crate) const B_FRAMES: u8 = 2;
+
+/// M6.1322: the B pictures between the reference pictures of a title's video: an asset's own GOP's M less one (M 2: one,
+/// 3: two; M6.1340: up to 8, seven), else [`B_FRAMES`].
+fn b_frames(options: &crate::TranscodeOptions) -> u8 {
+    options.gop.m.map_or(B_FRAMES, |m| {
+        m.saturating_sub(1)
+            .clamp(1, disccraft_mpeg2venc::encoder::MAX_B_FRAMES)
+    })
+}
+
+/// The longest GOP a DVD's video of `options` may have, in frames: film's 14 (NTSC), else the standard's (NTSC 18, PAL
+/// 15).
+fn most_gop_frames(options: &crate::TranscodeOptions) -> u64 {
+    if options.film && options.standard == Standard::Ntsc {
+        disccraft_mpeg2venc::encoder::MAX_FILM_GOP_FRAMES
+    } else {
+        disccraft_mpeg2venc::encoder::max_gop_frames(options.standard)
+    }
+}
 
 /// M6.741: the share of one-pass VBR's progress its scan ([`scan_pass`]) takes.
 pub(crate) const SCAN_SHARE: f32 = 0.2;
@@ -364,21 +383,21 @@ fn encode_pass(
 /// Where [`encode_pass`]'s GOPs start ([`GopPlanner`]): the video's end, after its `frames`, as a forced start (M6.889:
 /// the last GOP ends there as one before a chapter does).
 fn gop_planner(options: &crate::TranscodeOptions, frames: u64) -> GopPlanner {
-    let standard = options.standard;
-    let film = options.film && standard == Standard::Ntsc;
     let gop_size = u64::from(encoder_config(options, options.max_bitrate).gop_size);
-    let most = if film {
-        disccraft_mpeg2venc::encoder::MAX_FILM_GOP_FRAMES
-    } else {
-        disccraft_mpeg2venc::encoder::max_gop_frames(standard)
-    };
     // An open GOP takes up to B_FRAMES frames of the GOP before it as its leading B pictures (M6.658): a GOP that ends
     // at a forced start stays that much shorter, so that it is still at most `most` frames. (One that ends at a regular
-    // start may be `most`: the encoder leaves enough frames for the next one's leading B pictures, M6.889.)
-    let stretch = most.saturating_sub(u64::from(B_FRAMES));
+    // start may be `most`: the encoder leaves enough frames for the next one's leading B pictures, M6.889.) M6.1322: an
+    // asset's own GOP, with them, no longer than its N up to a forced start either.
+    let longest = match options.gop.n {
+        Some(_) => gop_size.min(most_gop_frames(options)),
+        None => most_gop_frames(options),
+    };
+    let b_frames = b_frames(options);
+    let stretch = longest.saturating_sub(u64::from(b_frames)).max(1);
     let mut forced = options.gop_starts.clone();
     forced.push(frames);
-    GopPlanner::new(gop_size, stretch, &forced)
+    // M6.1340: of M frames: a reference picture and its B pictures.
+    GopPlanner::new(gop_size, stretch, &forced).grouped(u64::from(b_frames) + 1)
 }
 
 /// M6.741: one-pass VBR's scan ([`disccraft_mpeg2venc::encoder::Scan`]): the frames [`encode_pass`] will code, made
@@ -392,6 +411,11 @@ fn scan_pass(
     let mut scan = disccraft_mpeg2venc::encoder::Scan::new();
     // M6.744: its GOPs as the encode's, so that it foretells which pictures the frames are coded as.
     scan.set_open_gops(true);
+    // M6.1340: an M of 4 to 8 by its B pictures (an M of 2 is foretold by the nominal GOP, as M6.1322 coded it).
+    let b_frames = b_frames(options);
+    if b_frames > disccraft_mpeg2venc::encoder::SCAN_B_FRAMES {
+        scan.set_b_frames(b_frames);
+    }
     let mut gops = gop_planner(options, frames);
     let mut cuts = disccraft_mpeg2venc::encoder::SceneCuts::new();
     // M6.922: on the small copies of their luma.
@@ -508,8 +532,15 @@ fn each_picture(
                         // M6.785: each field the picture of a progressive source of another rate shown at its time.
                         let rate = disc_rate(standard);
                         let times = crate::stream_fields::picture_times(source, time, rate);
-                        let mut pair =
-                            || frame_pair((source, own.as_mut()), times, (size, target), rendering);
+                        let pair_times = (times, options.stream_top_first(FieldsFrom::Frames));
+                        let mut pair = || {
+                            frame_pair(
+                                (source, own.as_mut()),
+                                pair_times,
+                                (size, target),
+                                rendering,
+                            )
+                        };
                         return match picture_pool() {
                             Some(pool) => pool.install(pair),
                             None => pair(),
@@ -521,8 +552,12 @@ fn each_picture(
                             disc_rate(standard),
                             source.info().duration,
                         );
-                        let mut pair =
-                            || moment_pair(source, (woven, times), (size, target), rendering);
+                        let made = (
+                            &mut *woven,
+                            times,
+                            options.stream_top_first(FieldsFrom::Moments),
+                        );
+                        let pair = || moment_pair(source, made, (size, target), rendering);
                         return match picture_pool() {
                             Some(pool) => pool.install(pair),
                             None => pair(),
@@ -677,14 +712,32 @@ fn each_picture(
         // Owned by this closure, so an early return (an encode or write error) drops it: a decoding thread blocked
         // on a full channel then sees it closed and stops, instead of `scope` waiting for it forever.
         let receiver = receiver;
+        // M6.1332: an interlaced source's fields in the other order than the one chosen, turned round.
+        let turns = options.turns_fields(fields);
         for index in 0..frames {
             let frame420 = receiver
                 .recv()
                 .map_err(|_| TranscodeError::Encode("the decoder stopped early".to_string()))??;
-            picture(index, &frame420)?;
+            if turns {
+                picture(index, &turned_frame(&frame420))?;
+            } else {
+                picture(index, &frame420)?;
+            }
         }
         Ok(())
     })
+}
+
+/// M6.1332: `frame` with its two fields in the other order ([`crate::turned_fields`]).
+fn turned_frame(frame: &disccraft_mpeg2venc::Frame420) -> disccraft_mpeg2venc::Frame420 {
+    let width = usize::from(frame.width);
+    disccraft_mpeg2venc::Frame420 {
+        width: frame.width,
+        height: frame.height,
+        y: crate::turned_fields(&frame.y, width),
+        cb: crate::turned_fields(&frame.cb, width / 2),
+        cr: crate::turned_fields(&frame.cr, width / 2),
+    }
 }
 
 /// A source's picture and what it was converted to.
@@ -708,39 +761,46 @@ enum Stage {
 }
 
 /// M6.785: the frames of a progressive `source` the two fields of a DVD's frame are taken from, the ones shown at
-/// `times`; the one picture made of them already where either is two frames mixed (Encore's frame blending).
+/// `times` (the first field's, then the second's: M6.1316, the bottom one's first unless `top_first`, an NTSC SD
+/// Blu-ray's); the one picture made of them already where either is two frames mixed (Encore's frame blending).
 fn frame_pair(
     (source, mut film): (&Source, Option<&mut FilmPictures>),
-    times: [Tick; 2],
+    (times, top_first): ([Tick; 2], bool),
     (size, target): ((u16, u16), Target),
     rendering: crate::Rendering,
 ) -> Result<Stage, TranscodeError> {
     if rendering.frame_blend && times.iter().any(|time| source.between(*time).is_some()) {
-        let [top, bottom] = times.map(|time| {
+        let [first, second] = times.map(|time| {
             let whole = (rendering.max_quality, false);
             mixed_picture(source, time, (size, target), whole)
         });
-        return Ok(Stage::Ready(weave_pictures(&top?, &bottom?)));
+        let [top, bottom] = top_and_bottom([first?, second?], top_first);
+        return Ok(Stage::Ready(weave_pictures(&top, &bottom)));
     }
-    let [top, bottom] = times.map(|time| picture_at(source, film.as_deref_mut(), time));
-    Ok(Stage::Pair(top?, bottom?))
+    let [first, second] = times.map(|time| picture_at(source, film.as_deref_mut(), time));
+    let [top, bottom] = top_and_bottom([first?, second?], top_first);
+    Ok(Stage::Pair(top, bottom))
 }
 
 /// M6.956: the moments of an interlaced source of another rate (`woven`) the two fields of a DVD's frame are taken from,
-/// the ones shown at `times`; the one picture made of them already under Encore's frame blending.
+/// the ones shown at `times` (the first field's, then the second's: M6.1316, the bottom one's first unless `top_first`);
+/// the one picture made of them already under Encore's frame blending.
 fn moment_pair(
     source: &Source,
-    (woven, times): (&mut crate::deinterlace::Woven, [Tick; 2]),
+    (woven, times, top_first): (&mut crate::deinterlace::Woven, [Tick; 2], bool),
     place: ((u16, u16), Target),
     rendering: crate::Rendering,
 ) -> Result<Stage, TranscodeError> {
     if rendering.frame_blend {
-        let [top, bottom] = times.map(|time| mixed_moment(source, (woven, time), place, rendering));
-        return Ok(Stage::Ready(weave_pictures(&top?, &bottom?)));
+        let [first, second] =
+            times.map(|time| mixed_moment(source, (woven, time), place, rendering));
+        let [top, bottom] = top_and_bottom([first?, second?], top_first);
+        return Ok(Stage::Ready(weave_pictures(&top, &bottom)));
     }
-    let [top, bottom] = times.map(|time| woven.moment(source, time));
-    let (top, bottom) = (top?, bottom?);
-    let (top, bottom) = rayon::join(|| top.frame(), || bottom.frame());
+    let [first, second] = times.map(|time| woven.moment(source, time));
+    let (first, second) = (first?, second?);
+    let (first, second) = rayon::join(|| first.frame(), || second.frame());
+    let [top, bottom] = top_and_bottom([first, second], top_first);
     Ok(Stage::Pair(top, bottom))
 }
 
@@ -908,6 +968,9 @@ fn gpu_frame420(
 pub(crate) struct GopPlanner {
     /// From a regular start to the next.
     gop: u64,
+    /// M6.1340: the frames of a reference picture and the B pictures before it ([`GopPlanner::grouped`]), at least
+    /// [`GROUP_FRAMES`].
+    group: u64,
     /// The most frames from a start to a forced one.
     max: u64,
     forced: Vec<u64>,
@@ -920,6 +983,10 @@ pub(crate) struct GopPlanner {
 /// The shortest GOP worth keeping before a forced start, in frames.
 const SHORT_GOP: u64 = 3;
 
+/// M6.1340: the frames of a group (I B B P) the first of two GOPs before a forced start holds a whole number of, unless
+/// an M of more frames groups them ([`GopPlanner::grouped`]).
+const GROUP_FRAMES: u64 = 3;
+
 impl GopPlanner {
     pub(crate) fn new(gop: u64, max: u64, forced: &[u64]) -> Self {
         let mut forced = forced.to_vec();
@@ -927,12 +994,20 @@ impl GopPlanner {
         forced.dedup();
         Self {
             gop: gop.max(1),
+            group: GROUP_FRAMES,
             max: max.max(1),
             forced,
             next_forced: 0,
             since_start: 0,
             regular: false,
         }
+    }
+
+    /// M6.1340: splits a stretch before a forced start in two at a whole number of groups of `frames` (a reference
+    /// picture and its B pictures: an M of 4 to 8); [`GROUP_FRAMES`] for fewer, as before.
+    pub(crate) fn grouped(mut self, frames: u64) -> Self {
+        self.group = frames.max(GROUP_FRAMES);
+        self
     }
 
     /// Whether frame `index` (asked for in order, from 0) starts a GOP, and how: the first frame and a forced start
@@ -951,10 +1026,10 @@ impl GopPlanner {
         let whole = next_forced.map(|frame| (frame - index).saturating_add(self.since_start));
         let regular = match whole {
             // M6.889: near a forced start, one GOP up to it when that is not too long, else two of about the same length
-            // (the first a whole number of I B B P groups), rather than a tiny one before it.
+            // (the first a whole number of I B B P groups; M6.1340: of its M frames), rather than a tiny one before it.
             Some(whole) if whole <= self.max => false,
             Some(whole) if whole <= self.gop.max(self.max).saturating_add(SHORT_GOP) => {
-                self.since_start >= whole.div_ceil(2).next_multiple_of(3).min(self.gop)
+                self.since_start >= whole.div_ceil(2).next_multiple_of(self.group).min(self.gop)
             }
             _ => self.since_start >= self.gop,
         };
@@ -994,6 +1069,42 @@ pub(crate) fn target_geometry(
     output_height: u32,
     target: Target,
 ) -> Option<Geometry> {
+    placed(
+        (source_width, source_height),
+        par,
+        output_height,
+        target,
+        true,
+    )
+}
+
+/// [`target_geometry`] with the width to the nearest four pixels and from an even pixel, as before M6.1307: an SD Blu-ray
+/// Disc's (M6.1316, [`crate::hd`]), whose encodes take the decoded planes and the graphics card's area from an even pixel
+/// only. A 4:3 picture on a PAL one stays 704 pixels wide from pixel 8 (Encore's SD Blu-ray on PAL is not measured).
+pub(crate) fn target_geometry_in_fours(
+    source_width: u32,
+    source_height: u32,
+    par: (u32, u32),
+    output_height: u32,
+    target: Target,
+) -> Option<Geometry> {
+    placed(
+        (source_width, source_height),
+        par,
+        output_height,
+        target,
+        false,
+    )
+}
+
+/// [`target_geometry`], its width to the nearest two pixels on a DVD (`dvd`, M6.1307) or to the nearest four as before.
+fn placed(
+    (source_width, source_height): (u32, u32),
+    par: (u32, u32),
+    output_height: u32,
+    target: Target,
+    dvd: bool,
+) -> Option<Geometry> {
     if source_width == 0 || source_height == 0 || output_height == 0 {
         return None;
     }
@@ -1025,6 +1136,7 @@ pub(crate) fn target_geometry(
         (source_width, source_height),
         (OUTPUT_WIDTH, output_height),
         (left, right),
+        dvd,
     )
 }
 
@@ -1048,14 +1160,19 @@ pub(crate) fn is_the_frames_own(
 /// narrow ([`was_drawn_narrow`]). M6.845: the width to the nearest four pixels, so that both its sides are between two
 /// samples of the colour and it is made from the decoded planes. M6.953: the height too, and on a Blu-ray both: 355
 /// lines from line 62 (a film of 2.4:1) went through RGB, and its colours came out a little coarser and to one side. A
-/// picture that is as many pixels already stays so (nothing is scaled that way), from an even one on.
+/// picture that is as many pixels already stays so (nothing is scaled that way), from an even one on. M6.1307: on a DVD
+/// (`dvd`) the width to the nearest two pixels, in the middle from an odd pixel too, as Encore puts a 4:3 video on a PAL
+/// disc 702 pixels wide from pixel 9 (it had been 704 from pixel 8): the frame's colour samples on its even pixels are
+/// made where they lie on the picture ([`crate::dvd_planes`]), and both its sides are between two of them.
 pub(crate) fn fitted(
     source: (u32, u32),
     output: (u32, u32),
     (left, right): (u128, u128),
+    dvd: bool,
 ) -> Option<Geometry> {
-    let size = |source: u32, output: u32, (share, whole): (u128, u128)| {
-        // `output * share / whole`, to the nearest pixel and the nearest four of them.
+    let across: u128 = if dvd { 2 } else { 4 };
+    let size = |source: u32, output: u32, (share, whole): (u128, u128), by: u128| {
+        // `output * share / whole`, to the nearest pixel and the nearest `by` of them.
         let nearest = |by: u128| {
             let exact = u128::from(output).checked_mul(share)?;
             let units = exact
@@ -1066,18 +1183,22 @@ pub(crate) fn fitted(
         };
         match nearest(1)? {
             kept if kept == source && kept.is_multiple_of(2) => Some(kept),
-            _ => nearest(4),
+            _ => nearest(by),
         }
     };
     let (width, height) = if left > right {
-        (output.0, size(source.1, output.1, (right, left))?)
+        (output.0, size(source.1, output.1, (right, left), 4)?)
     } else {
-        (size(source.0, output.0, (left, right))?, output.1)
+        (size(source.0, output.0, (left, right), across)?, output.1)
     };
-    let start = |size: u32, output: u32| (output.saturating_sub(size) / 2) & !1;
+    let middle = |size: u32, output: u32| output.saturating_sub(size) / 2;
     Some(Geometry {
-        x: start(width, output.0),
-        y: start(height, output.1),
+        x: if dvd {
+            middle(width, output.0)
+        } else {
+            middle(width, output.0) & !1
+        },
+        y: middle(height, output.1) & !1,
         width,
         height,
     })
@@ -1133,6 +1254,20 @@ pub(crate) fn moved_by_the_active_width(
         != target_geometry(width, height, par, lines, disc_target(standard, wide))
 }
 
+/// Whether a picture of `size` pixels of the shape `par` lies otherwise in the frame of a DVD of `standard`, on a title that
+/// is 16:9 when `wide`, since its width is to the nearest two pixels (M6.1307, [`fitted`]): a 4:3 one on a PAL disc was
+/// 704 pixels wide from pixel 8, 702 from pixel 9 now.
+pub(crate) fn placed_in_twos(
+    (width, height): (u32, u32),
+    par: (u32, u32),
+    (standard, wide): (Standard, bool),
+) -> bool {
+    let lines = output_height(standard);
+    let target = disc_target(standard, wide);
+    placed((width, height), par, lines, target, true)
+        != placed((width, height), par, lines, target, false)
+}
+
 /// Whether a picture of `size` pixels of the shape `par` is another size in the frame of a disc of `standard`, on a title
 /// that is 16:9 when `wide` (M6.951).
 pub(crate) fn is_resized(
@@ -1180,10 +1315,14 @@ fn encoder_config(options: &crate::TranscodeOptions, max_bitrate: u32) -> Encode
         // and 7 Mbit/s VMAF rose by 0.23 and 0.12 from 15 on a 29-second NTSC clip of six scenes, by 0.10 and 0.03 on
         // average over seven clips of five seconds; by 0.05 from PAL's 12. Film's longest, 14, is no whole number of groups
         // and measured no better than 12.
-        gop_size: match (options.standard, film) {
-            (Standard::Ntsc, true) => 12,
-            (Standard::Ntsc, false) => 18,
-            (Standard::Pal, _) => 15,
+        // M6.1322: an asset's own N, no longer than the DVD takes.
+        gop_size: match (options.gop.n, options.standard, film) {
+            (Some(n), ..) => {
+                u16::try_from(u64::from(n.max(1)).min(most_gop_frames(options))).unwrap_or(1)
+            }
+            (None, Standard::Ntsc, true) => 12,
+            (None, Standard::Ntsc, false) => 18,
+            (None, Standard::Pal, _) => 15,
         },
         bitrate: options.video_bitrate,
         max_bitrate,
@@ -1379,8 +1518,15 @@ pub(crate) fn rgb_picture(
     least: (u32, u32),
 ) -> Result<(u32, u32, Vec<u8>), TranscodeError> {
     let height = output_height(Standard::Ntsc);
-    let geometry = target_geometry(frame.width, frame.height, frame.par, height, FOUR_THREE)
-        .ok_or_else(|| TranscodeError::Unsupported("invalid frame geometry".to_string()))?;
+    // Its size as before M6.1307 (a width to the nearest four pixels): the picture is not placed in a disc's frame.
+    let geometry = placed(
+        (frame.width, frame.height),
+        frame.par,
+        height,
+        FOUR_THREE,
+        false,
+    )
+    .ok_or_else(|| TranscodeError::Unsupported("invalid frame geometry".to_string()))?;
     let side = |shown: u32, least: u32, stored: u32| shown.max(least.min(stored));
     let size = (
         side(geometry.width, least.0, frame.width),
@@ -1557,6 +1703,75 @@ mod tests {
         );
     }
 
+    /// M6.1322: an asset's own GOP: its N the GOP's length, no longer than the DVD takes (NTSC 18, film 14, PAL 15),
+    /// and with its leading B pictures up to a forced start too; its M less one the B pictures between reference
+    /// pictures (2 or 3; M6.1340: up to 8, as many as 7).
+    #[test]
+    fn an_assets_own_gop_is_planned() {
+        let options = |m, n, standard, film| crate::TranscodeOptions {
+            standard,
+            film,
+            gop_starts: vec![40],
+            gop: crate::GopShape { m, n },
+            min_bitrate: 0,
+            ..crate::TranscodeOptions::default()
+        };
+        let gop = |options: &crate::TranscodeOptions| {
+            super::encoder_config(options, options.max_bitrate).gop_size
+        };
+        for (n, standard, film, made) in [
+            (None, Standard::Ntsc, false, 18),
+            (None, Standard::Ntsc, true, 12),
+            (None, Standard::Pal, false, 15),
+            (Some(6), Standard::Ntsc, false, 6),
+            (Some(18), Standard::Ntsc, false, 18),
+            (Some(18), Standard::Ntsc, true, 14),
+            (Some(18), Standard::Pal, true, 15),
+            (Some(0), Standard::Pal, false, 1),
+        ] {
+            assert_eq!(gop(&options(None, n, standard, film)), made, "{n:?}");
+        }
+        for (m, made) in [
+            (None, 2),
+            (Some(2), 1),
+            (Some(3), 2),
+            (Some(1), 1),
+            (Some(4), 3),
+            (Some(8), 7),
+            (Some(9), 7),
+        ] {
+            let options = options(m, None, Standard::Ntsc, false);
+            assert_eq!(super::b_frames(&options), made, "{m:?}");
+        }
+        for (m, n) in [
+            (Some(2), 6),
+            (Some(3), 6),
+            (Some(3), 9),
+            (Some(3), 2),
+            (Some(2), 1),
+            (Some(4), 12),
+            (Some(5), 10),
+            (Some(6), 18),
+            (Some(7), 14),
+            (Some(8), 8),
+            (Some(8), 16),
+        ] {
+            let options = options(m, Some(n), Standard::Ntsc, false);
+            let mut planner = super::gop_planner(&options, 70);
+            let starts: Vec<u64> = (0..70)
+                .filter(|&index| planner.starts(index, false) != GopStart::Continue)
+                .chain([70])
+                .collect();
+            let n = u64::from(n);
+            assert!(starts.contains(&40), "{m:?} {n}: {starts:?}");
+            assert!(
+                starts.windows(2).all(|two| two[1] - two[0] <= n),
+                "{m:?} {n}: {starts:?}"
+            );
+            assert!(starts.windows(2).any(|two| two[1] - two[0] == n));
+        }
+    }
+
     #[test]
     fn geometry_16_9_ntsc() -> Result<(), String> {
         let geometry =
@@ -1690,16 +1905,17 @@ mod tests {
                 DISC_SIXTEEN_NINE,
                 (96, 0, 528, 480),
             ),
-            // M6.1282: PAL's 702 (Encore: from x 9), to the nearest four pixels for the decoded planes, and 443 lines
-            // to the nearest four.
-            ((768, 576), (1, 1), 576, PAL_FOUR_THREE, (8, 0, 704, 576)),
+            // M6.1282: PAL's 702, and 443 lines to the nearest four. M6.1307: from x 9 as Encore's (704 from 8 before,
+            // to the nearest four pixels), and a 4:3 one on a 16:9 title 526.5 to the nearest two.
+            ((768, 576), (1, 1), 576, PAL_FOUR_THREE, (9, 0, 702, 576)),
             (
                 (1920, 1080),
                 (1, 1),
                 576,
                 PAL_SIXTEEN_NINE,
-                (8, 0, 704, 576),
+                (9, 0, 702, 576),
             ),
+            ((768, 576), (1, 1), 576, PAL_SIXTEEN_NINE, (97, 0, 526, 576)),
             ((1920, 1080), (1, 1), 576, PAL_FOUR_THREE, (0, 66, 720, 444)),
             // The frame's own, its pixels counted either way.
             ((720, 480), (8, 9), 480, DISC_FOUR_THREE, (0, 0, 720, 480)),
@@ -1768,6 +1984,25 @@ mod tests {
             (64, 45),
             (Standard::Pal, true)
         ));
+        // M6.1307: what the width to the nearest two pixels moves, the conversions' caches make again.
+        for (size, standard, wide, moved) in [
+            ((768, 576), Standard::Pal, false, true),
+            ((1920, 1080), Standard::Pal, true, true),
+            ((768, 576), Standard::Pal, true, true),
+            ((640, 480), Standard::Ntsc, false, false),
+            ((640, 480), Standard::Ntsc, true, false),
+            ((1920, 1080), Standard::Pal, false, false),
+        ] {
+            assert_eq!(
+                super::placed_in_twos(size, (1, 1), (standard, wide)),
+                moved,
+                "{size:?} {standard:?} {wide}"
+            );
+        }
+        // On a Blu-ray, and for a button's picture, to the nearest four as before.
+        let before = super::placed((768, 576), (1, 1), 576, PAL_FOUR_THREE, false)
+            .map(|g| (g.x, g.y, g.width, g.height));
+        assert_eq!(before, Some((8, 0, 704, 576)));
         Ok(())
     }
 
@@ -1796,8 +2031,8 @@ mod tests {
                     let name = format!("{size:?} {par:?} on {standard:?}, wide {wide}: {g:?}");
                     assert_eq!((g.y, g.height), (0, height), "{name}");
                     assert!((shown - shape).abs() < 0.005, "{name}: {shown}");
-                    // M6.845: its sides are between two samples of the colour.
-                    assert_eq!((g.x % 2, g.x * 2 + g.width), (0, 720), "{name}");
+                    // M6.845: its sides are between two samples of the colour (M6.1307: from an odd pixel too).
+                    assert_eq!((g.width % 2, g.x * 2 + g.width), (0, 720), "{name}");
                     assert_eq!(
                         super::was_drawn_narrow(size, par, (standard, wide)),
                         shape < screen - 0.01,
@@ -2050,6 +2285,65 @@ mod plane_route_tests {
                 y >= 45.0 && u >= 40.0 && v >= 40.0,
                 "{size:?}: Y {y:.1} U {u:.1} V {v:.1} dB"
             );
+        }
+    }
+
+    /// M6.1307: a picture from an odd pixel of the frame (a 4:3 one on a PAL disc, 702 pixels from pixel 9 as Encore puts
+    /// it) is made from its planes, its colours where the frame's samples lie on it: as the RGB route makes it, which
+    /// takes each pixel's own colour. They had been 704 pixels from pixel 8 for the planes.
+    #[test]
+    fn a_picture_from_an_odd_pixel_is_made_from_its_planes() {
+        let smooth = |plane: usize, x: usize, y: usize| -> u8 {
+            let wave = |v: usize, period: f64| (v as f64 / period).sin() * 0.5 + 0.5;
+            match plane {
+                0 => (40.0 + 150.0 * wave(x + 2 * y, 37.0)) as u8,
+                1 => (110.0 + 30.0 * wave(x, 11.0)) as u8,
+                _ => (115.0 + 25.0 * wave(x + y, 7.0)) as u8,
+            }
+        };
+        for (size, matrix, target, x) in [
+            ((768, 576), Matrix::Bt601, super::PAL_FOUR_THREE, 9),
+            ((1920, 1080), Matrix::Bt709, super::PAL_SIXTEEN_NINE, 9),
+            ((768, 576), Matrix::Bt601, super::PAL_SIXTEEN_NINE, 97),
+        ] {
+            let frame = picture(size, Chroma::C420, matrix, smooth);
+            let g = super::target_geometry(size.0, size.1, (1, 1), 576, target).unwrap();
+            assert_eq!(g.x, x, "{size:?}");
+            for max_quality in [false, true] {
+                let planes = plane_frame420(&frame, (720, 576), target, max_quality, false)
+                    .expect("the planes take it");
+                let rgb = render_frame_with(&frame, 576, target, max_quality).unwrap();
+                let old = disccraft_mpeg2venc::rgb_to_frame420(720, 576, &rgb).unwrap();
+                // Inside the picture, without the column of colour samples at its edges that the RGB route mixes
+                // with the black beside it.
+                let inside = |plane: &[u8], width: usize, from: usize, to: usize| -> Vec<u8> {
+                    plane
+                        .chunks(width)
+                        .flat_map(|line| line[from..to].iter().copied())
+                        .collect()
+                };
+                let (cx, cw) = ((x as usize).div_ceil(2) + 1, g.width as usize / 2 - 2);
+                let (lx, lw) = (x as usize, g.width as usize);
+                let y = psnr(
+                    &inside(&planes.y, 720, lx, lx + lw),
+                    &inside(&old.y, 720, lx, lx + lw),
+                );
+                let u = psnr(
+                    &inside(&planes.cb, 360, cx, cx + cw),
+                    &inside(&old.cb, 360, cx, cx + cw),
+                );
+                let v = psnr(
+                    &inside(&planes.cr, 360, cx, cx + cw),
+                    &inside(&old.cr, 360, cx, cx + cw),
+                );
+                eprintln!(
+                    "{size:?} from {x}, max {max_quality}: Y {y:.1} U {u:.1} V {v:.1} dB from the RGB route"
+                );
+                assert!(
+                    y >= 45.0 && u >= 40.0 && v >= 40.0,
+                    "{size:?} from {x}, max {max_quality}: Y {y:.1} U {u:.1} V {v:.1} dB"
+                );
+            }
         }
     }
 

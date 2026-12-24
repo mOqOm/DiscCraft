@@ -5,7 +5,7 @@ use super::{BuildStop, StopItem};
 use crate::prepare::{self, TimelineRate};
 use crate::source;
 use disccraft_project::{ClipTrim, DiscKind, Project, Timeline, VideoStandard};
-use disccraft_psmux::mux::{CodedPicture, Sent, rate_of_packs};
+use disccraft_psmux::mux::{CodedPicture, Sent, Subpicture, rate_of_packs};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -51,30 +51,72 @@ fn timelines(project: &Project, sent: Sent) -> Vec<(&Timeline, TimelineRate)> {
         let timeline = project.timelines.values();
         let timeline = timeline
             .filter(|timeline| timeline.id.0 == rate.timeline)
-            .find(|timeline| may_be_late(&rate, timeline) || !timeline.more_video.is_empty());
-        if let Some(timeline) = timeline
-            && sent_of(project, timeline, rate.packed) == sent
-        {
-            found.push((timeline, rate));
+            .find(|timeline| {
+                may_be_late(project, &rate, timeline) || !timeline.more_video.is_empty()
+            });
+        let Some(timeline) = timeline else { continue };
+        let load = subpictures(project, timeline);
+        if sent_of(project, timeline, rate.packed, &load) == sent {
+            let subtitles = !load.subpictures.is_empty();
+            found.push((timeline, TimelineRate { subtitles, ..rate }));
         }
     }
     found
 }
 
 /// Whether the video of `timeline`, by its headers, may be more than the packs of its sound (M6.1037) and its subtitles
-/// leave it.
-fn may_be_late(rate: &TimelineRate, timeline: &Timeline) -> bool {
-    let subtitles = rate_of_packs(prepare::subtitle_packs(timeline));
-    let beside = rate.packed.saturating_add(subtitles);
+/// leave it (M6.1408: the most of theirs in a second).
+fn may_be_late(project: &Project, rate: &TimelineRate, timeline: &Timeline) -> bool {
+    let subpictures = crate::subtitle_load::dvd_load(project, timeline);
+    let packs = subpictures.map_or_else(
+        || prepare::subtitle_packs(timeline),
+        |load| most_in_a_second(&load.subpictures),
+    );
+    let beside = rate.packed.saturating_add(rate_of_packs(packs));
     rate.video.saturating_add(beside) > TimelineRate::LIMIT
 }
 
+/// The most packs of `subpictures` (when each is shown, 27 MHz, in that order) within a second.
+fn most_in_a_second(subpictures: &[(i64, u32)]) -> u32 {
+    let mut most = 0_u32;
+    let mut packs = 0_u32;
+    let mut first = 0;
+    for (at, (pts, count)) in subpictures.iter().enumerate() {
+        packs = packs.saturating_add(*count);
+        while let Some((earlier, gone)) = subpictures.get(first)
+            && first < at
+            && pts.saturating_sub(*earlier) >= 27_000_000
+        {
+            packs = packs.saturating_sub(*gone);
+            first += 1;
+        }
+        most = most.max(packs);
+    }
+    most
+}
+
+/// M6.1408: the subpictures of `timeline` (when each is shown, 27 MHz from its start, and its packs; none while they are
+/// worked out on a thread of their own for a thread that does not wait).
+fn subpictures(
+    project: &Project,
+    timeline: &Timeline,
+) -> std::sync::Arc<crate::subtitle_load::Load> {
+    crate::subtitle_load::dvd_load(project, timeline).unwrap_or_default()
+}
+
 /// How the clips of `timeline` that go on the disc as they are can be sent beside sound that takes `audio` bits a second
-/// in its packs. (A converted clip has a rate that leaves it room.)
-fn sent_of(project: &Project, timeline: &Timeline, audio: u32) -> Sent {
+/// in its packs and its subtitles' `load`. (A converted clip has a rate that leaves it room.)
+fn sent_of(
+    project: &Project,
+    timeline: &Timeline,
+    audio: u32,
+    load: &crate::subtitle_load::Load,
+) -> Sent {
     let mut worst = Sent::InTime;
-    let beside = (audio, prepare::subtitle_packs(timeline));
-    let mut add = |run: &[SizedPicture]| {
+    // (M6.1408: where each run of them starts in the title, for the subtitles then.)
+    let starts = prepare::clip_starts(project, timeline).unwrap_or_default();
+    let mut add = |run: &[SizedPicture], from: f64| {
+        let beside = (audio, &of_run(&load.subpictures, from)[..]);
         worst = match (worst, run_sent(run, beside, project.settings.standard)) {
             (Sent::Late, _) | (_, Sent::Late) => Sent::Late,
             (Sent::InTime, Sent::InTime) => Sent::InTime,
@@ -82,6 +124,7 @@ fn sent_of(project: &Project, timeline: &Timeline, audio: u32) -> Sent {
         };
     };
     let mut run = Vec::new();
+    let mut from = 0.0;
     for (index, video) in timeline.videos().into_iter().enumerate() {
         let kept = project.assets.get(&video).and_then(|asset| {
             let path = asset.media_file();
@@ -90,21 +133,39 @@ fn sent_of(project: &Project, timeline: &Timeline, audio: u32) -> Sent {
                 .flatten()
         });
         match kept {
-            Some(pictures) => run.extend(of_clip(&pictures, timeline.video_trim(index))),
+            Some(pictures) => {
+                if run.is_empty() {
+                    from = starts.get(index).copied().unwrap_or(0.0);
+                }
+                run.extend(of_clip(&pictures, timeline.video_trim(index)));
+            }
             None => {
-                add(&run);
+                add(&run, from);
                 run.clear();
             }
         }
     }
-    add(&run);
+    add(&run, from);
     worst
+}
+
+/// The `subpictures` of a title (27 MHz from its start) shown from `from` (seconds) on, on the clock of a run of pictures
+/// that starts there ([`run_sent`]).
+fn of_run(subpictures: &[(i64, u32)], from: f64) -> Vec<Subpicture> {
+    // `as` saturates.
+    let from = (from.max(0.0) * 27_000_000.0) as i64;
+    let after = subpictures.iter().filter(|(pts, _)| *pts >= from);
+    let shown = after.map(|(pts, packs)| Subpicture {
+        pts: pts.saturating_sub(from).saturating_add(source::START_DTS),
+        packs: *packs,
+    });
+    shown.collect()
 }
 
 /// How pictures one after another can be sent.
 fn run_sent(
     pictures: &[SizedPicture],
-    (audio, subtitles): (u32, u32),
+    (audio, subtitles): (u32, &[Subpicture]),
     standard: VideoStandard,
 ) -> Sent {
     // (27 MHz.)
@@ -317,6 +378,35 @@ mod tests {
             };
             assert_eq!(codes, expected, "{tracks}");
             assert_eq!(refusal(&project).is_some(), said);
+        }
+        Ok(())
+    }
+
+    /// M6.1408: video that goes on a DVD as it is beside its sound with little to spare is not sent in time beside subtitles
+    /// that come thick and fast (four tracks every half second, three packs each), which stops the build: it was said to be
+    /// in time (three packs of each track once a second were counted for them), and the multiplexer stopped at it.
+    /// Subtitles now and then leave it in time, as without them.
+    #[test]
+    fn subtitles_that_come_thick_and_fast_are_counted() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("stops-rate-subtitles")?;
+        let (project, _) = beside_pcm(dir.path(), &video(u8::MAX)?, 60, 1)?;
+        let timeline = *project.timelines.keys().next().ok_or("no timeline")?;
+        for (tracks, count, every, said) in [(0, 0, 1, false), (1, 1, 6, false), (4, 4, 1, true)] {
+            let mut project = project.clone();
+            crate::subtitle_load::give_subtitles(&mut project, timeline, tracks, (count, every))?;
+            let stops = build_stops(&project);
+            let codes: Vec<&str> = stops.iter().map(|stop| stop.code).collect();
+            let expected = if said {
+                &["timelineBitrateTooHigh"][..]
+            } else {
+                &[]
+            };
+            assert_eq!(codes, expected, "{tracks}");
+            assert_eq!(refusal(&project).is_some(), said);
+            let named = stops
+                .iter()
+                .all(|stop| stop.text.contains(", with the subtitles,"));
+            assert!(named, "{stops:?}");
         }
         Ok(())
     }

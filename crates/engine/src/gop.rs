@@ -44,9 +44,60 @@ pub(crate) fn chapter_frame(
     }
 }
 
+/// M6.1323: the frame a chapter goes to that a clip of MPEG-2 used as it is came under (one in an empty stretch, or past the
+/// end): the nearest GOP start, the earlier one when both are as near, as Encore CS6's build puts such a chapter (and writes
+/// it back into its project), or the other one beside it when that one is taken. Only one between `bounds` (the chapters
+/// before and after it, so that the chapters keep their order). `None` when neither is free.
+pub(crate) fn nearest_chapter_frame(
+    starts: &[i64],
+    frame: i64,
+    (after, before): (i64, i64),
+    taken: impl Fn(i64) -> bool,
+) -> Option<i64> {
+    let later = starts.partition_point(|start| *start <= frame);
+    let earlier = later.checked_sub(1).and_then(|index| starts.get(index));
+    [earlier, starts.get(later)]
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|start| *start > after && *start < before && !taken(*start))
+        .min_by_key(|start| (start.abs_diff(frame), *start))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::chapter_frame;
+    use super::{chapter_frame, nearest_chapter_frame};
+
+    /// M6.1323: as Encore CS6's build moved chapters left between two GOPs of a clip used as it is (GOPs every 13 frames):
+    /// frame 9 to 13, frame 54 to 52.
+    #[test]
+    fn a_chapter_a_clip_came_under_goes_to_the_nearest_gop() {
+        let starts: Vec<i64> = (0..10).map(|gop| gop * 13).collect();
+        let free = |_: i64| false;
+        let open = (i64::MIN, i64::MAX);
+        assert_eq!(nearest_chapter_frame(&starts, 9, open, free), Some(13));
+        assert_eq!(nearest_chapter_frame(&starts, 54, open, free), Some(52));
+        assert_eq!(nearest_chapter_frame(&starts, 26, open, free), Some(26));
+        // As near to both: the earlier one.
+        let even: Vec<i64> = vec![0, 12, 24];
+        assert_eq!(nearest_chapter_frame(&even, 6, open, free), Some(0));
+        // The nearest is taken, or past the next chapter: the other one.
+        assert_eq!(
+            nearest_chapter_frame(&starts, 9, open, |frame| frame == 13),
+            Some(0)
+        );
+        assert_eq!(
+            nearest_chapter_frame(&starts, 9, (i64::MIN, 11), free),
+            Some(0)
+        );
+        assert_eq!(
+            nearest_chapter_frame(&starts, 9, (0, i64::MAX), free),
+            Some(13)
+        );
+        // Neither: nowhere.
+        assert_eq!(nearest_chapter_frame(&starts, 9, (0, 12), free), None);
+        assert_eq!(nearest_chapter_frame(&[], 9, open, free), None);
+    }
 
     #[test]
     fn a_chapter_goes_to_the_gop_before_it_or_the_next_free_one() {

@@ -24,37 +24,9 @@ pub fn pes_payloads(data: &[u8], pid: u16) -> Result<Vec<Vec<u8>>, M2tsError> {
     let mut current: Option<Vec<u8>> = None;
     let (source_packets, _) = data.as_chunks::<SOURCE_PACKET_SIZE>();
     for source in source_packets {
-        let Some(ts) = source.get(EXTRA_HEADER..) else {
+        let Some((unit_start, payload)) = payload_of(source, pid)? else {
             continue;
         };
-        let &[sync, b1, b2, b3] = ts
-            .first_chunk::<4>()
-            .ok_or_else(|| err("short transport packet"))?;
-        if sync != SYNC {
-            return Err(err("transport packet without its sync byte"));
-        }
-        let packet_pid = (u16::from(b1 & 0x1F) << 8) | u16::from(b2);
-        if packet_pid != pid {
-            continue;
-        }
-        let unit_start = b1 & 0x40 != 0;
-        let control = (b3 >> 4) & 0b11;
-        let mut start = 4_usize;
-        if control & 0b10 != 0 {
-            let length = ts
-                .get(4)
-                .copied()
-                .ok_or_else(|| err("short adaptation field"))?;
-            start = start
-                .checked_add(1 + usize::from(length))
-                .ok_or_else(|| err("adaptation field overflow"))?;
-        }
-        if control & 0b01 == 0 {
-            continue;
-        }
-        let payload = ts
-            .get(start..)
-            .ok_or_else(|| err("adaptation field longer than its packet"))?;
         if unit_start {
             packets.extend(current.take());
             current = Some(payload.to_vec());
@@ -71,6 +43,89 @@ pub fn pes_payloads(data: &[u8], pid: u16) -> Result<Vec<Vec<u8>>, M2tsError> {
         }
     }
     Ok(out)
+}
+
+/// The payload of the source packet `source` when it is one of `pid` that has one, and whether a PES packet starts there.
+fn payload_of(source: &[u8], pid: u16) -> Result<Option<(bool, &[u8])>, M2tsError> {
+    let Some(ts) = source.get(EXTRA_HEADER..) else {
+        return Ok(None);
+    };
+    let &[sync, b1, b2, b3] = ts
+        .first_chunk::<4>()
+        .ok_or_else(|| err("short transport packet"))?;
+    if sync != SYNC {
+        return Err(err("transport packet without its sync byte"));
+    }
+    let packet_pid = (u16::from(b1 & 0x1F) << 8) | u16::from(b2);
+    let control = (b3 >> 4) & 0b11;
+    if packet_pid != pid || control & 0b01 == 0 {
+        return Ok(None);
+    }
+    let mut start = 4_usize;
+    if control & 0b10 != 0 {
+        let length = ts
+            .get(4)
+            .copied()
+            .ok_or_else(|| err("short adaptation field"))?;
+        start = start
+            .checked_add(1 + usize::from(length))
+            .ok_or_else(|| err("adaptation field overflow"))?;
+    }
+    let payload = ts
+        .get(start..)
+        .ok_or_else(|| err("adaptation field longer than its packet"))?;
+    Ok(Some((b1 & 0x40 != 0, payload)))
+}
+
+/// Where one PES packet is in a clip ([`pes_places`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PesPlace {
+    /// The byte its first source packet starts at.
+    pub start: u64,
+    /// The byte after its last one.
+    pub end: u64,
+}
+
+/// M6.1401: where each PES packet of `pid` is in the clip that `clip` gives from its start, which is read through a
+/// megabyte at a time: [`pes_payloads`] of the bytes from [`PesPlace::start`] to [`PesPlace::end`] is that packet's payload
+/// alone.
+///
+/// # Errors
+///
+/// When the clip cannot be read, and as [`pes_payloads`].
+pub fn pes_places(clip: &mut dyn std::io::Read, pid: u16) -> Result<Vec<PesPlace>, M2tsError> {
+    use std::io::Read as _;
+    const AT_ONCE: usize = 5461 * SOURCE_PACKET_SIZE;
+    let mut places: Vec<PesPlace> = Vec::new();
+    let mut at = 0_u64;
+    let mut piece = Vec::with_capacity(AT_ONCE);
+    loop {
+        piece.clear();
+        let read = (&mut *clip)
+            .take(AT_ONCE as u64)
+            .read_to_end(&mut piece)
+            .map_err(|error| err(&error.to_string()))?;
+        let (source_packets, _) = piece.as_chunks::<SOURCE_PACKET_SIZE>();
+        for source in source_packets {
+            let next = at.saturating_add(SOURCE_PACKET_SIZE as u64);
+            match payload_of(source, pid)? {
+                Some((true, _)) => places.push(PesPlace {
+                    start: at,
+                    end: next,
+                }),
+                Some((false, _)) => {
+                    if let Some(place) = places.last_mut() {
+                        place.end = next;
+                    }
+                }
+                None => {}
+            }
+            at = next;
+        }
+        if read < AT_ONCE {
+            return Ok(places);
+        }
+    }
 }
 
 /// The payload of one PES packet; `None` when the packet is cut off before its stated length.
@@ -115,7 +170,7 @@ fn err(message: &str) -> M2tsError {
 
 #[cfg(test)]
 mod tests {
-    use super::pes_payloads;
+    use super::{pes_payloads, pes_places};
     use crate::{EsInput, EsUnit, IG_PID, MuxConfig, StreamKind, VIDEO_PID, mux_m2ts};
 
     /// What the multiplexer wrote for the graphics stream comes back, one segment per PES packet, among the video.
@@ -152,6 +207,18 @@ mod tests {
         let mut clip = Vec::new();
         let _ = mux_m2ts(&[video, graphics], &MuxConfig::default(), &mut clip)?;
         assert_eq!(pes_payloads(&clip, IG_PID)?, segments);
+        // M6.1401: each where it is told to be.
+        let places = pes_places(&mut clip.as_slice(), IG_PID)?;
+        let one_by_one: Vec<Vec<u8>> = places
+            .iter()
+            .map(|place| {
+                let place = usize::try_from(place.start)?..usize::try_from(place.end)?;
+                let part = clip.get(place).ok_or("outside the clip")?;
+                Ok(pes_payloads(part, IG_PID)?.concat())
+            })
+            .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+        assert_eq!(one_by_one, segments);
+        assert!(pes_places(&mut &[0_u8; 192][..], IG_PID).is_err());
         assert!(pes_payloads(&clip, 0x1FFE)?.is_empty());
         // Broken input does not panic.
         assert!(pes_payloads(&[0_u8; 192], IG_PID).is_err());

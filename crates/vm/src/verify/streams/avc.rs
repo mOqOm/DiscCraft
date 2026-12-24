@@ -18,6 +18,20 @@ const SLOW_RATE: i64 = 15_000_000;
 pub(super) const MOST_BETWEEN: usize = 3;
 /// Two times (seconds) that are one: the 90 kHz of the PES packets is rounded.
 pub(super) const SAME: f64 = 3.0 / 90_000.0;
+/// The kinds of slice (P, B, I, SP and SI, a bit each by `slice_type % 5`) a picture may have for each `primary_pic_type` of
+/// its access unit delimiter (Table 7-5).
+const PRIMARY: [u8; 8] = [
+    0b00100, 0b00101, 0b00111, 0b10000, 0b11000, 0b10100, 0b11101, 0b11111,
+];
+
+/// The names of the kinds of slice in `kinds`.
+fn kinds(kinds: u8) -> String {
+    let names = ["P", "B", "I", "SP", "SI"].into_iter().enumerate();
+    let names = names
+        .filter(|(at, _)| kinds >> at & 1 == 1)
+        .map(|(_, name)| name);
+    names.collect::<Vec<_>>().join(", ")
+}
 
 /// A level's limits (Table A-1): macroblocks a second, of a frame and of the frames kept, the factors of the rate and the
 /// buffer, and the least compression.
@@ -168,6 +182,8 @@ impl Avc {
         self.check_groups(found);
         lines.push(self.check_kept(found));
         self.check_fields(found);
+        self.check_shown(found);
+        self.check_parts(found);
         lines
     }
 
@@ -190,6 +206,57 @@ impl Avc {
         };
         if !picture.delimiter {
             say(Error, "delimiter", "no access unit delimiter before it");
+        }
+        // M6.1396 (GitHub issue #73): what the delimiter says of the slices (7.4.2.4), the set the buffering period says
+        // (D.2.2), and a decoder that keeps no frame shows each when it is decoded (D.2.3).
+        if let Some(primary) = picture.primary {
+            let others = picture.kinds & !PRIMARY.get(primary as usize).copied().unwrap_or(0);
+            if others != 0 {
+                let allowed = kinds(PRIMARY.get(primary as usize).copied().unwrap_or(0));
+                say(
+                    Error,
+                    "primary_pic_type",
+                    &format!(
+                        "its access unit delimiter says primary_pic_type {primary} ({allowed}), but it has {} slices",
+                        kinds(others)
+                    ),
+                );
+            }
+        }
+        if let Some(set) = picture.period_set.filter(|set| *set != sps.id) {
+            say(
+                Error,
+                "period set",
+                &format!(
+                    "its buffering period says seq_parameter_set_id {set}, and its slices go by {}",
+                    sps.id
+                ),
+            );
+        }
+        if coded.starts() && picture.period.is_some() && picture.set_after_messages {
+            say(
+                Error,
+                "set order",
+                "a player can start at it, but a sequence parameter set comes after the SEI with its buffering period, which refers to it (7.4.1.2.1)",
+            );
+        }
+        let none_kept = sps.limits.is_some_and(|limits| limits.kept == 0);
+        if none_kept && picture.timing.is_some_and(|(_, shown, _)| shown != 0) {
+            say(
+                Error,
+                "kept none",
+                "max_dec_frame_buffering is 0, but its dpb_output_delay is not",
+            );
+        }
+        let before = at.checked_sub(1).and_then(|before| self.coded.get(before));
+        if !picture.idr
+            && before.is_some_and(|before| before.picture.header.sps != picture.header.sps)
+        {
+            say(
+                Error,
+                "set changed",
+                "its sequence parameter set is not the one of the picture before it, and it is not an IDR picture: a coded video sequence keeps its set (7.4.1.2.1)",
+            );
         }
         if coded.starts() && !picture.sets {
             say(

@@ -326,6 +326,8 @@ pub struct Encoder {
     /// Interlaced pictures (M6.371): the field that comes first, `true` for the top one; `None` codes frames
     /// as progressive.
     interlaced: Option<bool>,
+    /// M6.1332: the top_field_first of the progressive frames of an interlaced sequence ([`Encoder::set_frames_top_first`]).
+    frames_top_first: bool,
     /// With [`Encoder::interlaced`], whether macroblocks may also be coded as fields (dct_type); `false` keeps
     /// frame coding and only marks the pictures interlaced (M12.26).
     field_tools: bool,
@@ -389,6 +391,10 @@ pub struct Encoder {
     /// M6.1260: by display number, the frames that are coded as reference pictures where they can be
     /// ([`Encoder::set_references`]); empty: as the look-ahead finds cheapest.
     references: Vec<bool>,
+    /// M6.1328: the least bit rate (bit/s) VBR keeps to ([`Encoder::set_min_bitrate`]); 0: none.
+    min_bitrate: u32,
+    /// M6.1328: the bits the pictures so far took beyond the minimum's share, up to a second of it ([`Encoder::stuffing`]).
+    least_credit: f64,
 }
 
 /// M6.741: the most frames a [`Scan`] keeps (ten hours at 60 frames a second, 8 bytes a frame): a longer sequence is
@@ -413,6 +419,9 @@ pub struct Scan {
     waiting: Vec<Arc<lookahead::Small>>,
     /// M6.744: regular GOPs open, as the encoder's ([`Scan::set_open_gops`]).
     open_gops: bool,
+    /// M6.1340: the B pictures between reference pictures it foretells by ([`Scan::set_b_frames`]); `None`
+    /// [`SCAN_B_FRAMES`].
+    b_frames: Option<u8>,
 }
 
 impl Scan {
@@ -425,8 +434,8 @@ impl Scan {
     /// Measures the next frame, in display order: the frames the encoder is to be given, one by one, each with how it
     /// starts a GOP as the encoder is given it ([`Encoder::push`]; [`GopStart::Continue`] for
     /// [`Encoder::push_frame`]'s `false`, [`GopStart::Closed`] for its `true`). M6.744: the scan decides on each frame
-    /// as the encoder's look-ahead will ([`lookahead::plan`], with [`MAX_B_FRAMES`] B pictures), so that it foretells
-    /// which pictures the frames are coded as.
+    /// as the encoder's look-ahead will ([`lookahead::plan`], with its B pictures: [`Scan::set_b_frames`]), so that it
+    /// foretells which pictures the frames are coded as.
     pub fn push(&mut self, frame: &Frame420, start: GopStart) {
         let small = lookahead::Small::after(self.previous.as_deref(), frame);
         self.measure(&Arc::new(small), start);
@@ -462,9 +471,11 @@ impl Scan {
 
     /// M6.744: the pictures the frames up to `small`'s are coded as, as [`Encoder::push`] and its look-ahead decide
     /// them: a frame that starts a GOP an I picture, after the frames that wait (an open GOP's leading B pictures, or
-    /// the end of the GOP before: B pictures and a P picture); else, once more than [`MAX_B_FRAMES`] frames wait, a P
-    /// picture after as many B pictures as [`lookahead::plan`] finds cheapest.
+    /// the end of the GOP before: B pictures and a P picture); else, once more frames wait than its B pictures between
+    /// reference pictures ([`Scan::set_b_frames`]), a P picture after as many B pictures as [`lookahead::plan`] finds
+    /// cheapest.
     fn decide(&mut self, small: &Arc<lookahead::Small>, start: GopStart) {
+        let b_frames = self.b_frames();
         let [count_i, count_p, count_b] = &mut self.pictures;
         let start = match &self.reference {
             None => GopStart::Closed,
@@ -472,7 +483,7 @@ impl Scan {
         };
         if start == GopStart::Continue {
             self.waiting.push(Arc::clone(small));
-            if self.waiting.len() <= usize::from(MAX_B_FRAMES) {
+            if self.waiting.len() <= usize::from(b_frames) {
                 return;
             }
             let count = match &self.reference {
@@ -509,6 +520,19 @@ impl Scan {
         self.open_gops = open;
     }
 
+    /// M6.1340: foretells the pictures by `count` B pictures between reference pictures at most (0 to
+    /// [`MAX_B_FRAMES`]), as [`Encoder::set_b_frames`] has the encoder code them, instead of [`SCAN_B_FRAMES`]: one-pass
+    /// VBR foretells by the scan's pictures only when its encoder has as many ([`Encoder::set_scan`]). Before the first
+    /// frame.
+    pub fn set_b_frames(&mut self, count: u8) {
+        self.b_frames = Some(count.min(MAX_B_FRAMES));
+    }
+
+    /// M6.1340: the B pictures between reference pictures it foretells by.
+    fn b_frames(&self) -> u8 {
+        self.b_frames.unwrap_or(SCAN_B_FRAMES)
+    }
+
     /// How many frames were measured (none once there were too many).
     #[must_use]
     pub fn frames(&self) -> usize {
@@ -530,16 +554,25 @@ impl Scan {
     /// M6.756: the finished scan as bytes, to be kept (a transcode at another bit rate reads it back with
     /// [`Scan::from_bytes`] instead of measuring the frames again): [`SCAN_MAGIC`], the number of frames, the I, P and
     /// B pictures, then each frame's two costs, all little-endian. `None` for a scan [`Encoder::set_scan`] would not
-    /// use (no frames, or too many).
+    /// use (no frames, or too many). M6.1340: one of another number of B pictures than [`SCAN_B_FRAMES`] starts with
+    /// [`SCAN_MAGIC_B`] and that number instead (a scan of [`SCAN_B_FRAMES`] is kept as before).
     #[must_use]
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
         if self.too_long || self.costs.is_empty() {
             return None;
         }
         let mut bytes = Vec::with_capacity(
-            SCAN_HEADER.saturating_add(self.costs.len().saturating_mul(SCAN_FRAME_BYTES)),
+            SCAN_HEADER
+                .saturating_add(8)
+                .saturating_add(self.costs.len().saturating_mul(SCAN_FRAME_BYTES)),
         );
-        bytes.extend_from_slice(SCAN_MAGIC);
+        match self.b_frames() {
+            SCAN_B_FRAMES => bytes.extend_from_slice(SCAN_MAGIC),
+            count => {
+                bytes.extend_from_slice(SCAN_MAGIC_B);
+                bytes.extend_from_slice(&u64::from(count).to_le_bytes());
+            }
+        }
         bytes.extend_from_slice(&(self.costs.len() as u64).to_le_bytes());
         for count in self.picture_counts() {
             bytes.extend_from_slice(&count.to_le_bytes());
@@ -553,10 +586,21 @@ impl Scan {
 
     /// M6.756: a scan kept with [`Scan::to_bytes`], for [`Encoder::set_scan`] (it gives the encoder what the scan
     /// did; it is finished: frames pushed to it are not foretold as the encoder codes them). `None` unless the bytes
-    /// are such a scan: of one to [`MAX_SCAN_FRAMES`] frames, every cost a finite number not below zero.
+    /// are such a scan: of one to [`MAX_SCAN_FRAMES`] frames, every cost a finite number not below zero (M6.1340: and of
+    /// at most [`MAX_B_FRAMES`] B pictures between reference pictures).
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let rest = bytes.strip_prefix(SCAN_MAGIC.as_slice())?;
+        let (rest, b_frames) = match bytes.strip_prefix(SCAN_MAGIC.as_slice()) {
+            Some(rest) => (rest, None),
+            None => {
+                let rest = bytes.strip_prefix(SCAN_MAGIC_B.as_slice())?;
+                let count: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+                let count = u8::try_from(u64::from_le_bytes(count))
+                    .ok()
+                    .filter(|&count| count <= MAX_B_FRAMES)?;
+                (rest.get(8..)?, Some(count))
+            }
+        };
         let number = |at: usize| -> Option<u64> {
             let field: [u8; 8] = rest.get(at..at.checked_add(8)?)?.try_into().ok()?;
             Some(u64::from_le_bytes(field))
@@ -583,6 +627,7 @@ impl Scan {
         Some(Self {
             costs,
             pictures,
+            b_frames,
             ..Self::default()
         })
     }
@@ -591,6 +636,9 @@ impl Scan {
 /// M6.756: what a kept [`Scan`] starts with (its format's version in the last two bytes). M6.758: 02, the picture counts
 /// with the GOPs new scenes start ([`SceneCuts`]): a scan kept before is made again. M6.889: 03, with the longer GOPs.
 const SCAN_MAGIC: &[u8; 8] = b"DCSCAN03";
+/// M6.1340: what a kept [`Scan`] of another number of B pictures than [`SCAN_B_FRAMES`] starts with, before that number
+/// (8 bytes, little-endian) and the rest as after [`SCAN_MAGIC`].
+const SCAN_MAGIC_B: &[u8; 8] = b"DCSCANB3";
 /// M6.756: a kept [`Scan`]'s bytes before its frames: [`SCAN_MAGIC`], the number of frames and the three picture counts.
 const SCAN_HEADER: usize = 8 + 8 + 3 * 8;
 /// M6.756: a kept [`Scan`]'s bytes for one frame: its two costs.
@@ -653,8 +701,12 @@ struct Lookahead {
 /// The largest f_code: main profile's vertical vectors (13818-2 table 8-8).
 const MAX_F_CODE: u8 = 5;
 
-/// The most B pictures between two reference pictures.
-pub const MAX_B_FRAMES: u8 = 2;
+/// The most B pictures between two reference pictures. M6.1340: 7, for Encore's M Frames of up to 8 on a DVD (2 before).
+pub const MAX_B_FRAMES: u8 = 7;
+
+/// M6.1340: the B pictures between reference pictures a [`Scan`] foretells its pictures by, unless it is told another
+/// number ([`Scan::set_b_frames`]): the 2 of a DVD's M of 3, as every scan did before M Frames of 4 to 8.
+pub const SCAN_B_FRAMES: u8 = 2;
 
 /// One coded picture of [`Encoder::push_frame`], in decoding order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -827,6 +879,9 @@ struct TwoPassPlan {
     first: Vec<(u64, u8)>,
     /// M6.1260: the finest quantiser_scale_code each picture is coded at ([`TwoPassPlan::after`]); empty: any.
     floor: Vec<Option<u8>>,
+    /// M6.1328: the zero bytes' bits each picture is to be filled with to keep the minimum bit rate
+    /// ([`TwoPassPlan::keep_least`]), beyond its target; empty: none.
+    stuffed: Vec<f64>,
 }
 
 /// A picture's type as an index: 0 an I picture, 1 a P picture, 2 a B picture.
@@ -968,6 +1023,7 @@ impl TwoPassPlan {
                 None => Vec::new(),
             },
             floor: Vec::new(),
+            stuffed: Vec::new(),
         }
     }
 
@@ -1010,6 +1066,7 @@ impl TwoPassPlan {
                 .map(|picture| (picture.bits, picture.code))
                 .collect(),
             floor,
+            stuffed: Vec::new(),
         })
     }
 
@@ -1032,6 +1089,45 @@ impl TwoPassPlan {
         let aimed = self.aimed(index, budget, available)?;
         let code = code_of_scale(complexity * self.scale_of(index) / aimed);
         Some(self.floored(index, code))
+    }
+
+    /// M6.1328: keeps the minimum bit rate ([`Encoder::set_min_bitrate`]): the zero bytes the pictures are to be filled
+    /// with at their targets (`least` bits each, what those over it took beyond it making up for the ones after them, by
+    /// at most `second` bits, as [`Encoder::stuffing`] fills them) are kept from the sequence's bits, and the targets of
+    /// the pictures not filled up shared out of the rest (the filled ones keep theirs: fewer bits would be filled up
+    /// again). Planned as spent, the stuffing is not paid back by the pictures after it (a still's, which it would have
+    /// coded coarser for nothing).
+    fn keep_least(&mut self, least: f64, second: f64) {
+        if !(least > 0.0 && least.is_finite() && second.is_finite()) {
+            return;
+        }
+        let total: f64 = self.target.iter().sum();
+        for _ in 0..PLAN_LEAST_ROUNDS {
+            let (stuffed, filled) = planned_stuffing(&self.target, least, second);
+            self.stuffed = stuffed;
+            // A picture whose bits would be filled up again keeps its target; the others give.
+            let (mut kept, mut free) = (0.0, 0.0);
+            for ((target, stuffed), filled) in self.target.iter().zip(&self.stuffed).zip(&filled) {
+                if *filled {
+                    kept += target + stuffed;
+                } else {
+                    free += target;
+                }
+            }
+            if free <= 0.0 {
+                return;
+            }
+            let factor = ((total - kept) / free).clamp(0.0, 1.0);
+            if factor > 0.999 {
+                return;
+            }
+            for (target, filled) in self.target.iter_mut().zip(&filled) {
+                if !*filled {
+                    *target *= factor;
+                }
+            }
+        }
+        self.stuffed = planned_stuffing(&self.target, least, second).0;
     }
 
     /// The bits picture `index` is aimed at ([`TwoPassPlan::code`]).
@@ -1106,20 +1202,21 @@ impl TwoPassPlan {
         (better != code).then_some(better)
     }
 
-    /// Notes that picture `index` took `bits` at `code`.
-    fn spent(&mut self, index: usize, bits: u64, code: u8) {
+    /// Notes that picture `index` took `bits` at `code`, `coded` of them coded (M6.1328: the rest stuffing).
+    fn spent(&mut self, index: usize, (coded, bits): (u64, u64), code: u8) {
         if let Some(kind) = self.kinds.get(index).copied()
             && let Some(last) = self.last.get_mut(kind)
         {
             *last = Some(code);
         }
         if let Some(target) = self.target.get(index) {
-            self.debt += bits as f64 - target;
+            let stuffed = self.stuffed.get(index).copied().unwrap_or(0.0);
+            self.debt += bits as f64 - target - stuffed;
         }
         if let Some(complexity) = self.complexity.get(index).filter(|_| code > 1) {
             let foretold = complexity / f64::from(scale_of(code));
             if foretold > 0.0 {
-                let ratio = (bits as f64 / foretold).clamp(0.25, 4.0);
+                let ratio = (coded as f64 / foretold).clamp(0.25, 4.0);
                 let kind = self.kinds.get(index).copied().unwrap_or(0);
                 if let Some(scale) = self.scale.get_mut(kind) {
                     *scale = (*scale * (1.0 - SCALE_STEP) + ratio * SCALE_STEP).clamp(0.25, 4.0);
@@ -1127,6 +1224,39 @@ impl TwoPassPlan {
             }
         }
     }
+}
+
+/// M6.1328: how many times at most a plan's targets are shared again around the stuffing they leave
+/// ([`TwoPassPlan::keep_least`]); it settles in two or three.
+const PLAN_LEAST_ROUNDS: usize = 8;
+
+/// M6.1328: the stuffing's bits after each of pictures of `targets` bits (in coding order) that keeps them at `least` bits
+/// each, those over it making up for the ones after them by at most `second` bits ([`Encoder::stuffing`]); and whether
+/// each picture's bits would be filled up again if it took fewer: it is filled up itself, or what it takes beyond its
+/// share makes up for a picture filled up after it (before the credit reaches its most, where a change is lost).
+fn planned_stuffing(targets: &[f64], least: f64, second: f64) -> (Vec<f64>, Vec<bool>) {
+    let mut credit = 0.0_f64;
+    let mut stuffed = Vec::with_capacity(targets.len());
+    let mut topped = Vec::with_capacity(targets.len());
+    for target in targets {
+        let left = credit + target - least;
+        let filled = (-left).max(0.0);
+        topped.push(left + filled > second);
+        credit = (left + filled).clamp(-second, second);
+        stuffed.push(filled);
+    }
+    // Back from the end: whether the first of a later picture's filling and the credit's top is a filling.
+    let mut filled = vec![false; targets.len()];
+    let mut fills_later = false;
+    for ((filled, stuffed), topped) in filled.iter_mut().zip(&stuffed).zip(&topped).rev() {
+        *filled = *stuffed > 0.0 || (!*topped && fills_later);
+        if *stuffed > 0.0 {
+            fills_later = true;
+        } else if *topped {
+            fills_later = false;
+        }
+    }
+    (stuffed, filled)
 }
 
 /// M6.1250: `weights` of the pictures `first` with each type's in all as many times `sizes` (an I, a P and a B picture's
@@ -1224,6 +1354,8 @@ struct ScanTotals {
     /// M6.744: the first frames' costs from the frame before over their costs on their own
     /// ([`SCAN_START_FRAMES`]), when they cost anything.
     start: Option<f64>,
+    /// M6.1340: the B pictures between reference pictures the scan foretold `pictures` by ([`Scan::set_b_frames`]).
+    b_frames: u8,
 }
 
 impl ScanTotals {
@@ -1249,6 +1381,7 @@ impl ScanTotals {
             coded: [0.0; 3],
             pictures: None,
             start: (intra > 0.0).then(|| inter / intra),
+            b_frames: SCAN_B_FRAMES,
         }
     }
 
@@ -1557,11 +1690,13 @@ impl RateControl {
     fn mix(&self, budget: Budget) -> [f64; 3] {
         let (nominal_p, nominal_b) = budget.inter_counts();
         let nominal = [1.0, nominal_p, nominal_b];
-        // The scan foretells the pictures of MAX_B_FRAMES B pictures between reference pictures.
-        if budget.b_frames != MAX_B_FRAMES {
-            return nominal;
-        }
-        let Some(pictures) = self.scan.and_then(|scan| scan.pictures) else {
+        // The scan foretells the pictures of its B pictures between reference pictures (M6.1340: of
+        // [`SCAN_B_FRAMES`] unless it was told another number).
+        let Some(pictures) = self
+            .scan
+            .filter(|scan| scan.b_frames == budget.b_frames)
+            .and_then(|scan| scan.pictures)
+        else {
             return nominal;
         };
         let left: f64 = pictures.iter().sum();
@@ -1642,11 +1777,12 @@ impl RateControl {
     fn update(
         &mut self,
         picture_type: PictureType,
-        (bits, code): (u64, u8),
+        (coded, bits, code): (u64, u64, u8),
         (estimate, scanned): (Option<f64>, Option<(f32, f32)>),
         budget: Budget,
     ) {
-        let measured = bits as f64 * f64::from(scale_of(code));
+        // M6.1328: the complexity of what was coded, not of the stuffing after it (`bits` are both).
+        let measured = coded as f64 * f64::from(scale_of(code));
         let slot = match picture_type {
             PictureType::I => &mut self.complexity_i,
             PictureType::P => &mut self.complexity_p,
@@ -1695,6 +1831,8 @@ struct Budget {
     /// M6.740: the share of the pictures left (when the encoder knows how many) that are near enough to be like the
     /// scene now ([`SCENE_SECONDS`]): the rest are foretold like the pictures so far on average.
     near: f64,
+    /// M6.1328: the least bits a picture takes in VBR, with the stuffing after it ([`Encoder::set_min_bitrate`]); 0: none.
+    least_bits: f64,
 }
 
 impl Budget {
@@ -1752,6 +1890,7 @@ impl Encoder {
             last: None,
             quality: BEST_QUALITY,
             interlaced: None,
+            frames_top_first: true,
             field_tools: false,
             field_share: [None; 2],
             field_pictures: false,
@@ -1779,6 +1918,8 @@ impl Encoder {
             first_pass: false,
             scan: Vec::new(),
             references: Vec::new(),
+            min_bitrate: 0,
+            least_credit: 0.0,
         })
     }
 
@@ -1795,6 +1936,7 @@ impl Encoder {
             return;
         }
         let mut totals = ScanTotals::of(&scan.costs);
+        totals.b_frames = scan.b_frames();
         // M6.744: the frames that wait at the end, coded as [`Encoder::flush`] codes them: B pictures and a P picture.
         let [count_i, count_p, count_b] = scan.picture_counts();
         let counted = count_i.saturating_add(count_p).saturating_add(count_b);
@@ -1829,6 +1971,20 @@ impl Encoder {
     /// from six scenes.
     pub fn set_first_pass(&mut self) {
         self.first_pass = true;
+    }
+
+    /// M6.1328: the least bit rate (bit/s) a VBR sequence keeps to (Encore's Minimum Bitrate of a preset), at most its
+    /// average. A picture that leaves the pictures up to it under the minimum's share (those that took more than theirs
+    /// make up for the ones after them, by at most a second of the minimum) is filled up to it with zero bytes before the
+    /// next start code (ISO/IEC 13818-2 5.2.3 next_start_code()), as far as the VBV buffer holds them: a still's pictures,
+    /// with next to nothing to code. The zero bytes count as spent, so the sequence keeps its average: one pass's
+    /// pictures after them pay them back, and a second pass's plan ([`Encoder::plan_second_pass`], made after this) keeps
+    /// them from the sequence's bits before it shares the rest. The quantisers are chosen as without a minimum (pulled
+    /// finer to take the minimum's bits instead, a still's P pictures at the finest coded the small errors of their
+    /// reference again, and the sequence came out 12 to 32 % over its average). Nothing at a constant bit rate, nor in a
+    /// first pass.
+    pub fn set_min_bitrate(&mut self, bits_per_second: u32) {
+        self.min_bitrate = bits_per_second;
     }
 
     /// Makes the sequence progressive at `rate` (M12.35: a Blu-ray's 1080p, 1440 x 1080p and 720p): progressive_sequence
@@ -1905,6 +2061,14 @@ impl Encoder {
         self.field_pictures = false;
     }
 
+    /// M6.1332: the top_field_first of the frames coded as progressive frames in an interlaced sequence (13818-2 6.3.10:
+    /// which of a frame's fields a display shows first; both of one moment): `true` as before, `false` for a quality
+    /// preset's "Lower" of a progressive source, as Encore marks them. Nothing of interlaced pictures, pulldown and a
+    /// progressive sequence.
+    pub fn set_frames_top_first(&mut self, top_first: bool) {
+        self.frames_top_first = top_first;
+    }
+
     /// The f_code and search range (pixels, from `search` for one picture's distance) of a picture of
     /// `picture_type`: with B pictures a P picture is up to `b_frames + 1` pictures from its reference (M6.647: as
     /// many as its group's frames) and a B picture one fewer, so motion reaches that much further. The f_code is at most 5 (the vertical vectors of main
@@ -1937,8 +2101,10 @@ impl Encoder {
     /// gets its share of the sequence's bits by its complexity; pictures past the plan fall back to the one-pass
     /// rate control.
     pub fn plan_second_pass(&mut self, first: &[PictureStats]) {
-        let frame_bits = self.budget().frame_bits;
-        self.plan = Some(TwoPassPlan::new(first, frame_bits));
+        let budget = self.budget();
+        let mut plan = TwoPassPlan::new(first, budget.frame_bits);
+        plan.keep_least(budget.least_bits, self.least_second());
+        self.plan = Some(plan);
     }
 
     /// M6.1250: [`Encoder::plan_second_pass`] for pictures that are to look as they do in another encode of them (a chapter's
@@ -1948,13 +2114,15 @@ impl Encoder {
     /// measures far off in so few pictures: its B pictures came out 10 to 18 % smaller than in the clip's one-pass encode,
     /// one quantiser_scale_code coarser. The I picture is coded again when it misses its bits by far ([`LIKE_KEPT`]).
     pub fn plan_second_pass_like(&mut self, first: &[PictureStats], sizes: [u32; 3]) {
-        let frame_bits = self.budget().frame_bits;
+        let budget = self.budget();
         let sizes = sizes.map(|bytes| f64::from(bytes) * 8.0);
-        self.plan = Some(TwoPassPlan::like(first, frame_bits, Some(sizes)));
+        let mut plan = TwoPassPlan::like(first, budget.frame_bits, Some(sizes));
+        plan.keep_least(budget.least_bits, self.least_second());
+        self.plan = Some(plan);
     }
 
     /// M6.1260: codes the frames `references` says (by their display numbers, from the first one given) as reference
-    /// pictures (I or P), the others as B pictures between them, where the GOP and [`MAX_B_FRAMES`] allow; past them, as the
+    /// pictures (I or P), the others as B pictures between them, where the GOP and [`Encoder::set_b_frames`] allow; past them, as the
     /// look-ahead finds cheapest. For pictures that are to look as they do in another encode of them ([`Encoder::plan_second_pass_as`]),
     /// in both passes: a chapter's group of a Blu-ray Disc's video encoded again from the chapter on had its P pictures where
     /// the clip's encode had B pictures and the other way round, and a B picture in the place of a P picture showed 5 to 7
@@ -2038,7 +2206,9 @@ impl Encoder {
 
     /// Sets how many B pictures [`Encoder::push_frame`] puts between reference pictures (0 to [`MAX_B_FRAMES`]; 0,
     /// the default, codes I and P pictures only). With 3:2 pulldown each picture repeats a field by its place in
-    /// display order, and the VBV buffer fills while the picture coded before it is shown (M12.34).
+    /// display order, and the VBV buffer fills while the picture coded before it is shown (M12.34). M6.1340: up to 7
+    /// (Encore's M Frames of 8): a P picture's reference is then up to 8 frames before it, and the f_code grows with the
+    /// distance up to main profile's 5 ([`MAX_F_CODE`]); the pictures still wait one frame to be decoded.
     pub fn set_b_frames(&mut self, count: u8) {
         self.b_frames = count.min(MAX_B_FRAMES);
     }
@@ -2512,7 +2682,7 @@ impl Encoder {
         let mut attempts = 0u32;
         let mut bits;
 
-        let (data, recon, vectors, uses) = loop {
+        let (mut data, recon, vectors, uses) = loop {
             let encoded =
                 self.encode_picture(frame, picture_type, is_gop_start, temporal_reference, code)?;
 
@@ -2575,6 +2745,18 @@ impl Encoder {
             code = code.saturating_add(4).min(most);
         };
 
+        // M6.1328: a picture that leaves the pictures up to it under the minimum bit rate's share (a still's) is filled up
+        // to it with zero bytes, which may stand before any start code (13818-2 5.2.3 next_start_code()), as far as the
+        // buffer holds them. Its complexity is what it coded; the stuffing is spent as the rest.
+        let coded = bits;
+        let stuffed = self.stuffing(budget.least_bits, bits, fullness);
+        data.resize(
+            data.len()
+                .saturating_add(usize::try_from(stuffed).unwrap_or(0)),
+            0,
+        );
+        bits = bits.saturating_add(stuffed.saturating_mul(8));
+
         self.vbv_fullness = held.map(|held| held.saturating_sub(bits));
 
         // M6.741: the frame's costs in the scan. A picture past it ends the forecast by the scan (the frames left by it
@@ -2586,10 +2768,14 @@ impl Encoder {
         if scanned.is_none() {
             self.rate.scan = None;
         }
-        self.rate
-            .update(picture_type, (bits, code), (estimate, scanned), budget);
+        self.rate.update(
+            picture_type,
+            (coded, bits, code),
+            (estimate, scanned),
+            budget,
+        );
         if let Some(plan) = self.plan.as_mut() {
-            plan.spent(index, bits, code);
+            plan.spent(index, (coded, bits), code);
         }
         self.last = Some(PictureStats {
             bits,
@@ -2736,7 +2922,42 @@ impl Encoder {
                 let scene = (SCENE_SECONDS / self.frame_seconds()).max(1.0);
                 (scene * (1.0 - (-left / scene).exp()) / left.max(1.0)).clamp(0.0, 1.0)
             }),
+            least_bits: self.least_bits(),
         }
+    }
+
+    /// M6.1328: the zero bytes after a picture of `bits` that keep the pictures up to it at `least` bits each
+    /// ([`Encoder::set_min_bitrate`]): what the ones before took beyond theirs, up to a second of the minimum, makes up
+    /// for this one first; as many as the `fullness` of the VBV buffer leaves room for.
+    fn stuffing(&mut self, least: f64, bits: u64, fullness: u64) -> u64 {
+        if !least.is_finite() || least <= 0.0 {
+            self.least_credit = 0.0;
+            return 0;
+        }
+        let credit = self.least_credit + bits as f64 - least;
+        let bytes = if credit < 0.0 {
+            ((-credit / 8.0).ceil() as u64).min(fullness.saturating_sub(bits) / 8)
+        } else {
+            0
+        };
+        let second = self.least_second();
+        self.least_credit = (credit + bytes as f64 * 8.0).clamp(-second, second);
+        bytes
+    }
+
+    /// M6.1328: a second of the minimum bit rate, in bits: the most the pictures over their share make up for the ones
+    /// after them ([`Encoder::stuffing`]).
+    fn least_second(&self) -> f64 {
+        self.least_bits() / self.frame_seconds().max(f64::MIN_POSITIVE)
+    }
+
+    /// M6.1328: the least bits a picture of a VBR sequence takes: its share of the minimum bit rate (no more than the
+    /// average); none at a constant bit rate or in a first pass.
+    fn least_bits(&self) -> f64 {
+        if self.config.bitrate >= self.config.max_bitrate || self.first_pass {
+            return 0.0;
+        }
+        f64::from(self.min_bitrate.min(self.config.bitrate)) * self.frame_seconds()
     }
 
     /// The bits the VBV buffer gains in one picture period, filling at the maximum bitrate, by the two ways film's
@@ -2801,7 +3022,7 @@ impl Encoder {
             // In a progressive sequence, a frame shown once (13818-2 6.3.10).
             (false, false)
         } else {
-            (field.unwrap_or(true), false)
+            (field.unwrap_or(self.frames_top_first), false)
         };
         // M12.36: the field tools put frame_motion_type and dct_type on every coded macroblock of a P or B picture;
         // they are kept while enough of the macroblocks of the last picture of the type took them (each GOP measures
@@ -5916,6 +6137,7 @@ mod tests {
             held_to_rate,
             horizon: 750.0,
             near: 0.0,
+            least_bits: 0.0,
         };
         // The last I, P and B pictures' codes.
         let codes = (
@@ -5971,6 +6193,7 @@ mod tests {
             held_to_rate: false,
             horizon: 750.0,
             near: 0.0,
+            least_bits: 0.0,
         };
         (first, budget)
     }
@@ -5990,7 +6213,7 @@ mod tests {
         let mut codes = Vec::new();
         for (index, bits) in second.into_iter().enumerate() {
             let code = plan.code(index, budget, 9_000_000).unwrap();
-            plan.spent(index, bits, code);
+            plan.spent(index, (bits, bits), code);
             codes.push(code);
         }
         let last = plan.code(second.len(), budget, 9_000_000).unwrap();

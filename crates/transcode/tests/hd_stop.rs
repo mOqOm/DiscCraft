@@ -88,6 +88,7 @@ fn stopped(
             mode: RateMode::Vbr,
             interlaced: false,
             wide: false,
+            preset: Default::default(),
         };
         let (es, index) = (input.with_extension("es"), input.with_extension("idx"));
         // Stop once the first picture is encoded: the decoder is then ahead, its channel full.
@@ -101,7 +102,7 @@ fn stopped(
         });
         let _ = done.send(result);
     });
-    let result = finished.recv_timeout(Duration::from_secs(120));
+    let result = finished.recv_timeout(disccraft_test_support::LONGEST_WAIT);
     disccraft_transcode::clear_stop();
     result
 }

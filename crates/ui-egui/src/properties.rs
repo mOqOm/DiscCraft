@@ -7,8 +7,8 @@
 use crate::app::{DiscCraftApp, Selection};
 use crate::flowchart::{NodeId, Port};
 use crate::i18n::{tl, tlf};
-use crate::menu_editor::{link_label, link_targets};
-use crate::timeline_view::{chapter_label, frame_rate, set_selected_chapter, ticks_to_seconds};
+use crate::menu_editor::link_label;
+use crate::timeline_view::{chapter_label, set_selected_chapter, ticks_to_seconds};
 use crate::widgets::CraftMenuRows as _;
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
@@ -130,6 +130,24 @@ impl DiscCraftApp {
             self.with_combined(Some(combined), |app| app.combined_sheet(ui));
             return;
         }
+        // M6.1357: clips of a timeline chosen, one or several together: Encore's sheet of their kind for all of them (Video
+        // Clip, Still Clip, Audio Clip, Subtitle Clip), or its Mixed Selection for clips of different kinds
+        // ([`crate::clip_sheets`]). M6.1352 showed the timeline's sheet for video and audio clips.
+        if let Selection::Timeline(id) = self.selection
+            && self.focused_chapter(id).is_none()
+            && self.chosen_clips_sheet(ui, id)
+        {
+            return;
+        }
+        // M6.1358: chapter points chosen together, and no clip: Encore's Chapter sheet for all of them.
+        if let Selection::Timeline(id) = self.selection
+            && self.chosen_clips(id).is_empty()
+            && self.chosen_chapters(id).len() > 1
+        {
+            let chapters = self.chosen_chapters(id);
+            self.chapters_sheet(ui, id, &chapters);
+            return;
+        }
         match self.selection {
             // 何も選んでいなければディスクの設定。ディスクのパネルが別のグループで見えているときは、同じ欄を
             // 2 つ出さない（欄の id が重なる）。
@@ -140,7 +158,7 @@ impl DiscCraftApp {
             Selection::Asset(id) => self.asset_sheet(ui, id),
             Selection::Timeline(id) => match (self.focused_chapter(id), self.focused_cue(id)) {
                 (Some(index), _) => self.chapter_sheet(ui, id, index),
-                (None, Some((track, cue))) => self.cue_sheet(ui, id, track, cue),
+                (None, Some((track, cue))) => self.subtitle_clips_sheet(ui, id, &[(track, cue)]),
                 (None, None) => self.timeline_sheet(ui, id),
             },
             Selection::Menu(id) => match (self.selected_menu_text(id), self.focused_button(id)) {
@@ -216,7 +234,7 @@ impl DiscCraftApp {
         ui.divider();
 
         let first_play = self.session.project.settings.first_play.clone();
-        let targets = link_targets(&self.session.project, true);
+        let targets = self.kept_link_targets(true);
         if let Some(link) = self.link_row(
             ui,
             tl!("First Play:"),
@@ -253,9 +271,11 @@ impl DiscCraftApp {
 
         let title = self.session.project.settings.title_remote.clone();
         // M6.1265: as Encore's, a menu, a timeline from its start, a slideshow, a playlist, a chapter playlist or Stop.
-        let title_targets: Vec<(String, Link)> = link_targets(&self.session.project, false)
-            .into_iter()
+        let title_targets: Vec<(String, Link)> = self
+            .kept_link_targets(false)
+            .iter()
             .filter(|(_, link)| link.suits_title_button())
+            .cloned()
             .collect();
         if let Some(link) = self.link_row(
             ui,
@@ -265,6 +285,24 @@ impl DiscCraftApp {
             &title_targets,
         ) {
             self.set_title_remote(&link);
+        }
+        // M6.1310: Encore's Main Timeline (a DVD numbers its title 1): a timeline or a whole chapter playlist, the
+        // first timeline until another is set; it cannot be cleared.
+        let main = self.session.project.main_title();
+        let main_targets: Vec<(String, Link)> = self
+            .kept_link_targets(false)
+            .iter()
+            .filter(|(_, link)| link.suits_main_timeline())
+            .cloned()
+            .collect();
+        if let Some(link) = self.link_row(
+            ui,
+            tl!("Main Timeline:"),
+            Port::MainTimeline,
+            &main,
+            &main_targets,
+        ) {
+            let _ = self.run_link_command_pub("nav.setMainTimeline", serde_json::json!({}), &link);
         }
         ui.divider();
         self.disc_stream_rows(ui);
@@ -409,12 +447,15 @@ impl DiscCraftApp {
         }
 
         let aspects = [(false, "4:3"), (true, "16:9")];
+        // M6.1403: an HD Blu-ray's titles are 16:9 whatever the disc's aspect (it is an SD format's): it read 4:3, as
+        // a new Blu-ray has it.
+        let hd = crate::preview_playback::disc_hd(&settings).is_some();
         if let Some(wide) = radio_row(
             ui,
             tl!("Aspect ratio:"),
-            Some(settings.widescreen),
+            Some(settings.widescreen || hd),
             &aspects,
-            true,
+            !hd,
         ) {
             self.set_widescreen(wide);
         }
@@ -583,20 +624,49 @@ impl DiscCraftApp {
                 }
             });
             // Why it is converted rather than going on as it is (M6.376: what a tester asked), on the status's
-            // tooltip: Encore's sheet has no row for it (M6.384).
+            // tooltip: Encore's sheet has no row for it (M6.384). M6.1317: MPEG-2 with a GOP longer than a second; M6.1334:
+            // a buffer over its level's; M6.1361: H.264 that would not play right as it is. (M6.1367: what is worked out of
+            // the file on a thread of its own is not waited for: an MPEG-2 video's GOPs being read give no reason yet, and
+            // H.264 not known yet none either.)
             let reason = converted(bluray)
                 .then(|| {
                     let project = &self.session.project;
-                    disccraft_build::plays_other_kinds(project, &asset.media_file())
-                        .then_some(disccraft_build::BdMismatch::Changes)
-                        .or_else(|| self.bd_mismatch(id, &asset))
+                    if disccraft_build::reading_groups(&asset.media_file()) {
+                        return None;
+                    }
+                    if disccraft_build::plays_other_kinds(project, &asset.media_file()) {
+                        return Some(mismatch_text(disccraft_build::BdMismatch::Changes));
+                    }
+                    match disccraft_build::bd_misfit(project, id) {
+                        Some(disccraft_build::BdMisfit::LongGop(gop)) => {
+                            return Some(bd_long_gop_text(gop, &project.settings));
+                        }
+                        Some(disccraft_build::BdMisfit::Buffer(buffer)) => {
+                            return Some(bd_buffer_text(buffer));
+                        }
+                        // M6.1361.
+                        Some(disccraft_build::BdMisfit::Frames { kept, room }) => {
+                            return Some(tlf!(
+                                "A decoder keeps {kept} of its frames, more than the {room} the stream says or its level allows, as graphics cards' exports that refer to B pictures do",
+                                kept,
+                                room
+                            ));
+                        }
+                        Some(disccraft_build::BdMisfit::Times) => {
+                            return Some(
+                                tl!("Its pictures' messages say other times than they can be decoded at").to_owned(),
+                            );
+                        }
+                        None => {}
+                    }
+                    self.bd_mismatch(id, &asset).map(mismatch_text)
                 })
                 .flatten();
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("Blu-ray Transcode Status:"));
                 let status = ui.add(egui::Label::new(bluray_status).wrap());
                 if let Some(reason) = reason {
-                    let _ = status.tip(mismatch_text(reason));
+                    let _ = status.tip(reason);
                 }
             });
             if asset.transcode_audio != disccraft_project::TranscodeAudio::DolbyDigital {
@@ -726,7 +796,7 @@ impl DiscCraftApp {
         };
         self.description_row(ui, "timeline", id.0, &timeline.description);
         ui.divider();
-        let targets = link_targets(&self.session.project, false);
+        let targets = self.kept_link_targets(false);
         let port = Port::EndAction(NodeId::Timeline(id));
         if let Some(link) =
             self.link_row(ui, tl!("End Action:"), port, &timeline.end_action, &targets)
@@ -809,7 +879,7 @@ impl DiscCraftApp {
         }
         // 再生中にリモコンのメニューボタンを押したときの飛び先。未設定なら何も起きない（Blu-ray ではメニューだけ、
         // ポップアップメニューとして）。
-        let remote_targets = link_targets(&self.session.project, true);
+        let remote_targets = self.kept_link_targets(true);
         if let Some(link) = self.link_row(
             ui,
             tl!("Remote Menu:"),
@@ -873,12 +943,13 @@ impl DiscCraftApp {
         );
         ui.divider();
 
-        let video = self.asset_display_name(timeline.video);
-        // The whole timeline: its clips added up.
-        let seconds = Some(self.timeline_seconds(timeline.id)).filter(|seconds| *seconds > 0.0);
-        let source_fps = self.asset_probe(timeline.video).fps;
-        let standard = self.session.project.settings.standard;
-        let (width, height) = frame_size(standard);
+        let video = self.timeline_video_name(&timeline);
+        // The whole timeline: its clips added up. M6.1403: one with nothing on it lasts 00;00;00;00, as in Encore's Project
+        // panel (the row was left out, and its video was "Unknown").
+        let seconds = Some(self.timeline_seconds(timeline.id))
+            .filter(|seconds| *seconds > 0.0 || timeline.plays_nothing());
+        // (M6.1406: an HD title's own frames.)
+        let source_fps = self.timeline_row_fps(timeline.id);
 
         // Encore と同じく、エンコード後のサイズ（ディスクの使用量の見積もり。まだなければ --）。
         let size = self
@@ -890,20 +961,22 @@ impl DiscCraftApp {
                 |bytes| crate::build_panel::format_bytes(*bytes),
             );
         // Encore と同じく縦横比のラジオボタン。選ぶとこのタイムラインだけの設定になる。
+        // M6.1403: a title made in HD is 16:9, and its aspect cannot be chosen (it read the disc's 4:3).
         let wide_of = |app: &Self, other: u64| {
             let project = &app.session.project;
             project
                 .timeline(TimelineId(other))
-                .map(|found| found.wide(&project.settings))
+                .map(|found| shown_wide(project, found))
         };
-        let wide = timeline.wide(&self.session.project.settings);
+        let wide = shown_wide(&self.session.project, &timeline);
+        let hd = crate::preview_playback::title_hd(&self.session.project, &timeline).is_some();
         let shown = (!self.differs(wide_of)).then_some(wide);
         if let Some(choice) = radio_row(
             ui,
             tl!("Aspect ratio:"),
             shown,
             &[(false, "4:3"), (true, "16:9")],
-            true,
+            !hd,
         ) {
             let aspect = if choice { "16:9" } else { "4:3" };
             let _ = self.run_command(
@@ -917,23 +990,36 @@ impl DiscCraftApp {
             Some(bytes.map_or_else(|| "--".to_owned(), crate::build_panel::format_bytes))
         });
         let video = self.told(video, |app, other| {
-            let asset = app.session.project.timeline(TimelineId(other))?.video;
-            Some(app.asset_display_name(asset))
+            let found = app.session.project.timeline(TimelineId(other))?.clone();
+            Some(app.timeline_video_name(&found))
         });
         text_row(ui, tl!("Encoded Size:"), &size);
         text_row(ui, tl!("Video:"), &video);
         if let Some(seconds) = seconds {
             let mine = self.duration_text_at(seconds, source_fps);
             let shown = self.told(mine, |app, other| {
-                let asset = app.session.project.timeline(TimelineId(other))?.video;
                 let seconds = app.timeline_seconds(TimelineId(other));
-                let fps = app.asset_probe(asset).fps;
+                let fps = app.timeline_row_fps(TimelineId(other));
                 Some(app.duration_text_at(seconds, fps))
             });
             text_row(ui, tl!("Duration:"), &shown);
         }
-        text_row(ui, tl!("Frame rate:"), &frame_rate_text(standard));
-        text_row(ui, tl!("Dimensions:"), &format!("{width}x{height}"));
+        // M6.1387: the frame of its title on the disc, as the Project panel's summary says it (an HD Blu-ray's title
+        // 1920x1080 at its own rate); they gave the TV standard's SD frame, 720x480 29.97 fps on an HD Blu-ray too.
+        let frame = |app: &mut Self, other: u64| {
+            let (size, (num, den)) =
+                crate::project_panel::title_frame(&app.session.project, TimelineId(other));
+            Some((fps_text(f64::from(num) / f64::from(den.max(1))), size))
+        };
+        let rate = |app: &mut Self, other: u64| frame(app, other).map(|(rate, _)| rate);
+        let size = |app: &mut Self, other: u64| {
+            frame(app, other).map(|(_, (width, height))| format!("{width}x{height}"))
+        };
+        let (mine_rate, mine_size) = (rate(self, id.0), size(self, id.0));
+        let rate = self.told(mine_rate.unwrap_or_default(), rate);
+        let size = self.told(mine_size.unwrap_or_default(), size);
+        text_row(ui, tl!("Frame rate:"), &rate);
+        text_row(ui, tl!("Dimensions:"), &size);
         let count = |app: &mut Self, other: u64, of: fn(&disccraft_project::Timeline) -> usize| {
             app.session
                 .project
@@ -1043,10 +1129,12 @@ impl DiscCraftApp {
             return;
         };
         let name = chapter_label(&chapter.name, index);
-        let in_point = format_time(chapter.time, &self.session.project.settings);
+        // M6.1406: in its title's frames, as the commands count them (and take what is typed).
+        let project = &self.session.project;
+        let in_point = crate::title_formats::timeline_timecode(project, id, chapter.time);
         let poster = chapter
             .poster
-            .map(|poster| format_time(poster, &self.session.project.settings))
+            .map(|poster| crate::title_formats::timeline_timecode(project, id, poster))
             .unwrap_or_default();
 
         // 入力中でないときは、取り消しなどで変わった値に入力欄を合わせる。
@@ -1140,10 +1228,187 @@ impl DiscCraftApp {
                 let _ = self.run_command("timeline.setPosterFrame", params);
             }
         });
+        self.chapter_link_rows(ui, id, index, &chapter);
         // M13.18: another video for players below a parental level (a DVD parental block, M13.17; M6.548: a
         // Blu-ray's parental versions too).
         ui.divider();
         self.chapter_parental_rows(ui, id, index);
+    }
+
+    /// M6.1358: chapter points `chapters` of timeline `id` chosen together: Encore CS6's Chapter sheet for them
+    /// (docs/encore-behavior.md 9.97). The name they share, else `<< n Values >>` (a name typed there names them all); no
+    /// chapter number and no In; the poster frame they share, else dashes; the End Action and the Override they share,
+    /// else empty, and one chosen there is each one's (one step).
+    fn chapters_sheet(&mut self, ui: &mut Ui, id: TimelineId, chapters: &[usize]) {
+        sheet_title(ui, tl!("Chapter"));
+        let Some(timeline) = self.session.project.timeline(id) else {
+            return;
+        };
+        let found: Vec<(usize, disccraft_project::Chapter)> = chapters
+            .iter()
+            .filter_map(|index| {
+                timeline
+                    .chapters
+                    .get(*index)
+                    .map(|chapter| (*index, chapter.clone()))
+            })
+            .collect();
+        let count = found.len();
+        let names: Vec<String> = found
+            .iter()
+            .map(|(index, chapter)| chapter_label(&chapter.name, *index))
+            .collect();
+        let name = one_of(&names).unwrap_or_else(|| tlf!("<< {n} Values >>", n = count));
+        let key = format!(
+            "{}_{}",
+            id.0,
+            chapters
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("_")
+        );
+        let mut renamed = None;
+        ui.horizontal(|ui| {
+            prop_label(ui, tl!("Name:"));
+            renamed = committed_text(ui, &format!("chapters_name_{key}"), &name, false).1;
+        });
+        if let Some(typed) = renamed.filter(|typed| typed.trim() != name.trim()) {
+            for (index, _) in &found {
+                let _ = self.run_command(
+                    "timeline.renameChapter",
+                    json!({"timeline": id.0, "chapter": index, "name": typed}),
+                );
+            }
+        }
+        ui.divider();
+        text_row(ui, tl!("Chapter Number:"), "");
+        text_row(ui, tl!("In:"), "");
+        // (M6.1406: in its title's frames.)
+        let rate = crate::title_formats::timecode_rate_of(&self.session.project, id);
+        let posters: Vec<String> = found
+            .iter()
+            .map(|(_, chapter)| {
+                disccraft_project::format_time_at(chapter.poster.unwrap_or(chapter.time), rate)
+            })
+            .collect();
+        // (Encore: dashes in the timecode's shape.)
+        let differ = || {
+            disccraft_project::format_time_at(disccraft_project::Tick(0), rate)
+                .chars()
+                .map(|found| if found.is_ascii_digit() { '-' } else { found })
+                .collect::<String>()
+        };
+        text_row(
+            ui,
+            tl!("Poster Frame:"),
+            &one_of(&posters).unwrap_or_else(differ),
+        );
+        ui.divider();
+        let targets = self.kept_link_targets(false);
+        let Some((first, _)) = found.first() else {
+            return;
+        };
+        let ends: Vec<Link> = found
+            .iter()
+            .map(|(_, chapter)| chapter.end_action.clone())
+            .collect();
+        let end = one_of(&ends);
+        let port = Port::ChapterEndAction {
+            timeline: id,
+            chapter: *first,
+        };
+        if let Some(link) = self.link_row(
+            ui,
+            tl!("End Action:"),
+            port,
+            end.as_ref().unwrap_or(&Link::NotSet),
+            &targets,
+        ) {
+            for (index, _) in &found {
+                let base = json!({"timeline": id.0, "chapter": index});
+                let _ = self.run_link_command_pub("timeline.setChapterEndAction", base, &link);
+            }
+        }
+        let overrides: Vec<Link> = found
+            .iter()
+            .map(|(_, chapter)| chapter.override_link.clone().unwrap_or(Link::NotSet))
+            .collect();
+        let current = one_of(&overrides).unwrap_or(Link::NotSet);
+        let plays_title = found
+            .iter()
+            .all(|(_, chapter)| chapter.end_action.plays_title());
+        let override_targets: Vec<(String, Link)> = targets
+            .iter()
+            .filter(|(_, link)| *link != Link::LastMenu)
+            .cloned()
+            .collect();
+        let port = Port::ChapterOverride {
+            timeline: id,
+            chapter: *first,
+        };
+        let mut chosen = None;
+        let _ = ui
+            .add_enabled_ui(plays_title, |ui| {
+                chosen = self.link_row(ui, tl!("Override:"), port, &current, &override_targets);
+            })
+            .response
+            .disabled_tip(tl!(
+                "Set the end action to a timeline, slideshow or playlist first"
+            ));
+        if let Some(link) = chosen {
+            for (index, _) in &found {
+                let base = json!({"timeline": id.0, "chapter": index});
+                let _ = self.run_link_command_pub("timeline.setChapterOverride", base, &link);
+            }
+        }
+    }
+
+    /// M6.1310: the chapter's End Action (where to go once it has played; not set plays on) and Override (where to go
+    /// after the title the end action plays; grey unless it plays one), below its poster frame as in Encore.
+    fn chapter_link_rows(
+        &mut self,
+        ui: &mut Ui,
+        id: TimelineId,
+        index: usize,
+        chapter: &disccraft_project::Chapter,
+    ) {
+        // Below a line, as in Encore.
+        ui.divider();
+        let targets = self.kept_link_targets(false);
+        let base = json!({"timeline": id.0, "chapter": index});
+        let port = Port::ChapterEndAction {
+            timeline: id,
+            chapter: index,
+        };
+        if let Some(link) =
+            self.link_row(ui, tl!("End Action:"), port, &chapter.end_action, &targets)
+        {
+            let _ = self.run_link_command_pub("timeline.setChapterEndAction", base.clone(), &link);
+        }
+        let current = chapter.override_link.clone().unwrap_or(Link::NotSet);
+        let port = Port::ChapterOverride {
+            timeline: id,
+            chapter: index,
+        };
+        // Encore's chapter Override has no Return to Last Menu.
+        let override_targets: Vec<(String, Link)> = targets
+            .iter()
+            .filter(|(_, link)| *link != Link::LastMenu)
+            .cloned()
+            .collect();
+        let mut chosen = None;
+        let _ = ui
+            .add_enabled_ui(chapter.end_action.plays_title(), |ui| {
+                chosen = self.link_row(ui, tl!("Override:"), port, &current, &override_targets);
+            })
+            .response
+            .disabled_tip(tl!(
+                "Set the end action to a timeline, slideshow or playlist first"
+            ));
+        if let Some(link) = chosen {
+            let _ = self.run_link_command_pub("timeline.setChapterOverride", base, &link);
+        }
     }
 
     /// The chapter's parental alternative (M13.18): the video a player set below the level plays in the chapter's
@@ -1263,7 +1528,7 @@ impl DiscCraftApp {
         self.description_row(ui, "menu", id.0, &menu.description);
         ui.divider();
         // Encore の「基本」と同じく名前の次にエンドアクション。デュレーションは「モーション」の項目。
-        let targets = link_targets(&self.session.project, true);
+        let targets = self.kept_link_targets(true);
         let port = Port::EndAction(NodeId::Menu(id));
         // M6.528: a menu can resume the title it was called from (its override cannot, as in Encore).
         let resumable = with_resume(&targets);
@@ -1273,12 +1538,29 @@ impl DiscCraftApp {
             self.set_menu_end_action(id, &link);
         }
         // 上書き: エンドアクションの先のタイトルが終わったあとの行き先（Encore のメニューの「上書き」）。
-        let can_override = self.any_chosen(id.0, |app, other| {
+        // M6.1465 (docs/encore-behavior.md 9.116): as Encore's, only while the menu ends too (a duration, Still off; a
+        // motion menu's loops other than Infinite); a value set before stays shown, and is built as before.
+        let plays_title = |app: &Self, other: u64| {
             app.session
                 .project
                 .menu(MenuId(other))
                 .is_some_and(|found| found.end_action.plays_title())
+        };
+        let can_override = self.any_chosen(id.0, |app, other| {
+            plays_title(app, other)
+                && app
+                    .session
+                    .project
+                    .menu(MenuId(other))
+                    .is_some_and(|found| found.hold_seconds().is_some())
         });
+        let tip = if self.any_chosen(id.0, plays_title) {
+            tl!(
+                "Let the menu end first: turn Still off in Duration:, or set a Loop # other than Infinite"
+            )
+        } else {
+            tl!("Set the end action to a timeline, slideshow or playlist first")
+        };
         let current = menu.override_link.clone().unwrap_or(Link::NotSet);
         let mut chosen = None;
         let _ = ui
@@ -1292,9 +1574,7 @@ impl DiscCraftApp {
                 );
             })
             .response
-            .disabled_tip(tl!(
-                "Set the end action to a timeline, slideshow or playlist first"
-            ));
+            .disabled_tip(tip);
         if let Some(link) = chosen {
             let _ = self.run_link_command_pub(
                 "menu.setOverride",
@@ -1387,35 +1667,50 @@ impl DiscCraftApp {
         // DiscCraft ではどのページも同じものを持ち、ここには最初のページのものを出して、そこへ設定する。
         let root = self.session.project.menu_root(id);
         let first = self.session.project.menu(root).unwrap_or(&menu);
-        let (kind, auto_route) = (first.color_set_kind(), first.auto_route);
+        let (kind, auto_route) = (color_set_choice(first), first.auto_route);
         // M6.1270: menus chosen together that differ in these: an empty field and the mixed mark.
-        let kind_mixed =
-            self.differs(|app, other| menu_root_of(app, other).map(|found| found.color_set_kind()));
+        let kind_mixed = self.differs(|app, other| menu_root_of(app, other).map(color_set_choice));
         let route_mixed =
             self.differs(|app, other| menu_root_of(app, other).map(|found| found.auto_route));
-        // Encore の「カラーセット」: 自動（ハイライトの色から）/ メニューの既定（M6.1275: プロジェクトに 1 つのセット）。
-        // メニューだけのセット（名前付きのセットやファイルから。カラーセットのダイアログで選ぶ）は「カスタム」と出す。
+        // Encore の「カラーセット」: 自動（ハイライトの色から）/ メニューの既定（M6.1275: プロジェクトに 1 つのセット）/
+        // プロジェクトの名前の付いたセット（M6.1377: それを使うメニューが共有する。Encore と同じ）。メニューだけのセット
+        // （ファイルから読んだものや前の版で選んだ名前付きのセットの写し）は「カスタム」と出す。
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Color Set:"));
             let width = field_width(ui, 0.0);
+            let names: Vec<String> = self
+                .session
+                .project
+                .menu_color_sets
+                .keys()
+                .cloned()
+                .collect();
             let chosen = crate::select::Choice::new(tl!("Color Set:"), kind)
-                .option(MenuColorSetKind::Automatic, tl!("Automatic"))
-                .option(MenuColorSetKind::MenuDefault, tl!("Menu Default"))
+                .option((MenuColorSetKind::Automatic, None), tl!("Automatic"))
+                .option((MenuColorSetKind::MenuDefault, None), tl!("Menu Default"))
+                .options(
+                    names
+                        .into_iter()
+                        .map(|name| ((MenuColorSetKind::Named, Some(name.clone())), name)),
+                )
                 .unlisted(if kind_mixed { "" } else { tl!("Custom") })
                 .mixed(kind_mixed)
                 .width(width)
                 .show(ui)
                 .picked;
             // M6.1272, M6.1275: Menu Default is the project's one set: chosen for several menus together, they all
-            // take it (the shown one's colours start it when the project has none yet).
+            // take it (the shown one's colours start it when the project has none yet). M6.1377: a named set too.
             let params = match chosen {
-                Some(MenuColorSetKind::Automatic) => {
+                Some((MenuColorSetKind::Automatic, _)) => {
                     Some(serde_json::json!({ "menu": root.0, "colorSet": null }))
                 }
-                Some(MenuColorSetKind::MenuDefault) => {
+                Some((MenuColorSetKind::MenuDefault, _)) => {
                     Some(serde_json::json!({ "menu": root.0, "menuDefault": true }))
                 }
-                Some(MenuColorSetKind::Custom) | None => None,
+                Some((MenuColorSetKind::Named, Some(name))) => {
+                    Some(serde_json::json!({ "menu": root.0, "colorSetName": name }))
+                }
+                Some((MenuColorSetKind::Custom | MenuColorSetKind::Named, _)) | None => None,
             };
             if let Some(params) = params {
                 let _ = self.run_command("menu.replaceColorSet", params);
@@ -1815,10 +2110,12 @@ impl DiscCraftApp {
                 ui.horizontal(|ui| {
                     prop_label(ui, tl!("Background Frame:"));
                     let text = match menu.popup_background {
+                        // (M6.1406: in the timeline's title's frames, as `menu.setPopupBackground` takes it.)
                         Some(background) if !background_mixed && !mixed => {
-                            disccraft_project::format_time(
+                            crate::title_formats::timeline_timecode(
+                                &self.session.project,
+                                background.timeline,
                                 background.time,
-                                &self.session.project.settings,
                             )
                         }
                         _ => String::new(),
@@ -1908,8 +2205,14 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Duration:"));
             let shown = (!still_mixed).then_some(still);
+            // M6.1359 (docs/encore-behavior.md 9.96): Encore's Hold Forever of menus that differ shows the mixed mark, and
+            // a click holds them all (its other mixed checkboxes go off).
             if let Some(on) = ui
-                .add_enabled_ui(!animated, |ui| sheet_check(ui, shown, tl!("Still")).1)
+                .add_enabled_ui(!animated, |ui| {
+                    ui.check_mixed(shown, tl!("Still"))
+                        .1
+                        .map(|on| shown.is_none() || on)
+                })
                 .inner
             {
                 still = on;
@@ -1953,11 +2256,12 @@ impl DiscCraftApp {
         self.sync_menu_colors(menu);
         self.background_rows(ui, menu);
 
-        // カラーセット（Encore）: ハイライトグループ 1〜3 の選択時 / アクティベート時の色。グループ 1 の選択時が
-        // 従来のハイライトの色。
+        // カラーセット（Encore）: ハイライトグループ 1・2 の選択時 / アクティベート時の色（M6.1298: グループ 3 の
+        // ボタンのある前のメニューは 3 も）。グループ 1 の選択時が従来のハイライトの色。
         let set = menu.color_set_or_default();
+        let groups = usize::from(self.session.project.highlight_groups(menu.id));
         let mut change: Option<(u8, Option<[u8; 3]>, Option<[u8; 3]>)> = None;
-        for (index, group) in set.groups.iter().enumerate() {
+        for (index, group) in set.groups.iter().enumerate().take(groups) {
             let number = u8::try_from(index.saturating_add(1)).unwrap_or(1);
             ui.horizontal(|ui| {
                 prop_label(ui, &tlf!("Highlight {n}:", n = number));
@@ -2182,7 +2486,7 @@ impl DiscCraftApp {
         }
     }
 
-    /// モーションメニューのループの長さ（1〜30 秒）。ドラッグを離したときに 1 回だけ確定する。
+    /// モーションメニューのループの長さ（1 秒から 6 時間まで。M6.1401: 30 秒までだった）。ドラッグを離したときに 1 回だけ確定する。
     fn loop_row(&mut self, ui: &mut Ui, menu: MenuId, asset: AssetId, seconds: u32) {
         let key = egui::Id::unique("menu_loop_seconds").with(menu.0);
         let mut value = ui
@@ -2194,7 +2498,7 @@ impl DiscCraftApp {
             prop_label(ui, tl!("Loop:"));
             let response = ui.add(
                 crate::widgets::Number::new(&mut value)
-                    .range(1..=disccraft_project::MAX_LOOP_SECONDS)
+                    .range(1..=disccraft_project::MAX_MOVING_MENU_SECONDS)
                     .suffix(tl!(" s")),
             );
             if response.dragged() {
@@ -2375,12 +2679,14 @@ impl DiscCraftApp {
                 );
             }
         });
-        // ハイライト（Encore のボタンの「ハイライト」）: カラーセットのグループ 1〜3。
+        // ハイライト（Encore のボタンの「ハイライト」）: カラーセットのグループ 1・2（M6.1298: Encore と同じ。前に
+        // グループ 3 のボタンを作ったメニューは 3 も）。
+        let groups = self.session.project.highlight_groups(id);
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Highlight:"));
             let width = field_width(ui, 0.0);
             let chosen = crate::select::Choice::new(tl!("Highlight:"), button.highlight_group)
-                .options((1..=3_u8).map(|group| (group, tlf!("Group {n}", n = group))))
+                .options((1..=groups).map(|group| (group, tlf!("Group {n}", n = group))))
                 .unlisted(tlf!("Group {n}", n = button.highlight_group))
                 .width(width)
                 .show(ui)
@@ -2395,7 +2701,7 @@ impl DiscCraftApp {
         self.route_rows(ui, id, index);
         ui.divider();
 
-        let targets = link_targets(&self.session.project, true);
+        let targets = self.kept_link_targets(true);
         let port = Port::Button { menu: id, index };
         // M6.528: a button can resume the title its menu was called from (its override cannot, as in Encore).
         let resumable = with_resume(&targets);
@@ -2580,7 +2886,7 @@ impl DiscCraftApp {
             slideshow.subtitle_colors,
         );
         ui.divider();
-        let targets = link_targets(&self.session.project, false);
+        let targets = self.kept_link_targets(false);
         let port = Port::EndAction(NodeId::Slideshow(id));
         if let Some(link) = self.link_row(
             ui,
@@ -2732,7 +3038,7 @@ impl DiscCraftApp {
                 &link,
             );
         }
-        let remote_targets = link_targets(&self.session.project, true);
+        let remote_targets = self.kept_link_targets(true);
         if let Some(link) = self.link_row(
             ui,
             tl!("Remote Menu:"),
@@ -3308,7 +3614,7 @@ impl DiscCraftApp {
         self.playlist_items_rows(ui, id, &shown);
         ui.divider();
 
-        let targets = link_targets(&self.session.project, false);
+        let targets = self.kept_link_targets(false);
         let port = Port::EndAction(NodeId::Playlist(id));
         let mut chosen = None;
         let has_items = self.any_chosen(id, |app, other| {
@@ -3367,10 +3673,14 @@ impl DiscCraftApp {
                         }
                         for (index, item) in playlist.items.iter().enumerate() {
                             let name = playlist_item_label(&self.session.project, *item);
-                            // M6.1262: with the audio and subtitle the item selects ("; A2, S3").
-                            let streams = streams_suffix(playlist.item_streams_of(index));
-                            let text = format!("{} {name}{streams}", index.saturating_add(1));
-                            let response = ui.list_row(pick == Some(index), text);
+                            let text = format!("{} {name}", index.saturating_add(1));
+                            let mut response = ui.list_row(pick == Some(index), text);
+                            // M6.1304: as in Encore's list, no audio and subtitle numbers on the row ("a:Chapter 1",
+                            // docs/encore-behavior.md 9.46); the pointer over it names them ("A2, S3", M6.1262).
+                            let streams = streams_marks(playlist.item_streams_of(index));
+                            if !streams.is_empty() {
+                                response = response.tip(streams);
+                            }
                             if response.clicked() {
                                 picked = Some(index);
                             }
@@ -3490,7 +3800,7 @@ impl DiscCraftApp {
         };
         self.description_row(ui, "chapterPlaylist", id, &playlist.description);
         ui.divider();
-        let targets = link_targets(&self.session.project, false);
+        let targets = self.kept_link_targets(false);
         let port = Port::EndAction(NodeId::ChapterPlaylist(id));
         if let Some(link) =
             self.link_row(ui, tl!("End Action:"), port, &playlist.end_action, &targets)
@@ -3561,7 +3871,7 @@ impl DiscCraftApp {
                 app.session.project.chapter_playlist(other)?;
                 Some(
                     match master_of(app, other) {
-                        Some(timeline) if timeline.wide(&app.session.project.settings) => "16:9",
+                        Some(timeline) if shown_wide(&app.session.project, timeline) => "16:9",
                         Some(_) => "4:3",
                         None => "--",
                     }
@@ -3581,7 +3891,9 @@ impl DiscCraftApp {
             }),
             (tl!("Duration:"), |app, other| {
                 let seconds = app.chapter_playlist_seconds(other)?;
-                Some(app.duration_text(seconds))
+                // (M6.1406: in its master timeline's title's frames.)
+                let master = app.session.project.chapter_playlist(other)?.timeline;
+                Some(app.timeline_seconds_text(master, seconds))
             }),
             (tl!("Audio tracks:"), |app, other| {
                 Some(master_of(app, other)?.audio.len().max(1).to_string())
@@ -3669,6 +3981,8 @@ impl DiscCraftApp {
 
     /// カラーセットの欄（タイムラインとスライドショーで共通）: 3 つのグループの文字とストロークの色と不透明度。色を
     /// 選んでいる間は手元に持ち、選び終えたら 1 回のコマンド（`command` に `{owner: id, groups}`）にする。
+    /// M6.1320: Timeline Default を選んでいるときの色はプロジェクトの Timeline Default のもので、変えるとそれを使う
+    /// タイムラインとスライドショーのすべてが変わる（Encore と同じ。`"timelineDefault": true`）。
     fn color_set_rows(
         &mut self,
         ui: &mut Ui,
@@ -3678,7 +3992,7 @@ impl DiscCraftApp {
     ) {
         ui.divider();
         // カラーセット: 初期設定、プロジェクトの名前付きのセット（Encore のダイアログの一覧）、またはその場の色。
-        let current = own.unwrap_or_default();
+        let current = self.session.project.subtitle_colors_or_default(own);
         let named: Vec<(String, disccraft_project::SubtitleColorSet)> = self
             .session
             .project
@@ -3686,12 +4000,16 @@ impl DiscCraftApp {
             .iter()
             .map(|(name, set)| (name.clone(), *set))
             .collect();
-        let matching = own.and_then(|set| {
-            named
-                .iter()
-                .find(|(_, candidate)| *candidate == set)
-                .map(|(name, _)| name.clone())
-        });
+        // M6.1382: the named set it is on, which it shares (as in Encore); a copy of one's colours is Custom.
+        let holder = match owner {
+            "slideshow" => disccraft_project::SubtitleSetHolder::Slideshow(id),
+            _ => disccraft_project::SubtitleSetHolder::Timeline(TimelineId(id)),
+        };
+        let matching = self
+            .session
+            .project
+            .named_subtitle_set_of(holder)
+            .map(str::to_owned);
         let shown = match (&matching, own) {
             (Some(name), _) => name.clone(),
             (None, Some(_)) => tl!("Custom").to_owned(),
@@ -3701,10 +4019,18 @@ impl DiscCraftApp {
         let mixed = self.differs(|app, other| {
             let project = &app.session.project;
             match owner {
-                "slideshow" => project.slideshow(other).map(|found| found.subtitle_colors),
-                _ => project
-                    .timeline(TimelineId(other))
-                    .map(|found| found.subtitle_colors),
+                "slideshow" => project.slideshow(other).map(|found| {
+                    (
+                        found.named_subtitle_set().map(str::to_owned),
+                        found.subtitle_colors,
+                    )
+                }),
+                _ => project.timeline(TimelineId(other)).map(|found| {
+                    (
+                        found.named_subtitle_set().map(str::to_owned),
+                        found.subtitle_colors,
+                    )
+                }),
             }
         });
         let mut pick: Option<Option<String>> = None;
@@ -3746,7 +4072,8 @@ impl DiscCraftApp {
             return;
         }
         // 新規（今の色に名前を付けてプロジェクトに持つ）と 削除。
-        let name_id = egui::Id::unique(("color_set_name", command, id));
+        let name_id = egui::Id::unique(("color_set_name", owner, id));
+        let notice_id = egui::Id::unique(("color_set_notice", owner, id));
         let mut new_name = ui
             .data(|data| data.get_temp::<String>(name_id))
             .unwrap_or_default();
@@ -3774,9 +4101,14 @@ impl DiscCraftApp {
                 .is_some()
             {
                 new_name.clear();
+                ui.data_mut(|data| data.remove::<String>(notice_id));
             }
         } else if delete && let Some(name) = &matching {
-            let _ = self.run_command("colorset.delete", json!({ "name": name }));
+            // M6.1374: as in Encore, after its question (Yes / No).
+            self.pending_set_removal = Some(crate::confirm::PendingSetRemoval {
+                command: "colorset.delete",
+                name: name.clone(),
+            });
         }
         ui.data_mut(|data| data.insert_temp(name_id, new_name));
         let pending_id = egui::Id::unique(("subtitle_colors_edit", command, id));
@@ -3799,8 +4131,22 @@ impl DiscCraftApp {
                         );
                     }
                     // アンチエイリアスの色: 自分の色を持つときだけ変えられる（持たないときは塗りとストロークの中間）。
-                    let mut antialias = group.antialias_color();
+                    // その前に Encore の「塗りおよびストロークからアンチエイリアスカラーを作成」: M6.1329、Encore と同じく
+                    // グループごと（名前はヒントに。行を増やすと 3 つ目のグループがシートの外に出る）。外すと今の中間の色から
+                    // 変えられる。
                     room_for_color(ui);
+                    let mut derived = group.antialias.is_none();
+                    let made = tl!("Create anti-alias color from fill and stroke");
+                    let check = ui.check(&mut derived, "");
+                    let enabled = check.enabled();
+                    // Named for a screen reader as the text beside it would name it.
+                    check.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, derived, made)
+                    });
+                    if check.tip(made).changed() {
+                        group.antialias = (!derived).then(|| group.antialias_color());
+                    }
+                    let mut antialias = group.antialias_color();
                     ui.add_enabled_ui(group.antialias.is_some(), |ui| {
                         let _ = ui.color_well_u8(tl!("Color:"), &mut antialias.rgb);
                         let _ = ui.add(
@@ -3817,25 +4163,11 @@ impl DiscCraftApp {
             .response
             .tip(tl!("Fill, stroke and anti-alias colors with their opacity"));
         }
-        // Encore の「塗りおよびストロークからアンチエイリアスカラーを作成」。外すと今の中間の色から変えられる。
-        // M6.1004: from the edge of the sheet (under the fields the end of its text was cut).
-        ui.horizontal(|ui| {
-            let mut derived = edit.groups.iter().all(|group| group.antialias.is_none());
-            if ui
-                .check(
-                    &mut derived,
-                    tl!("Create anti-alias color from fill and stroke"),
-                )
-                .changed()
-            {
-                for group in &mut edit.groups {
-                    group.antialias = (!derived).then(|| group.antialias_color());
-                }
-            }
-        });
+        // M6.1453: while a field is typed in, not while anything has the keyboard: after a colour was picked, its
+        // colour well kept the keyboard, and the edit waited until a later gesture took it away (it was not saved).
         let busy = egui::Popup::is_any_open(ui.ctx())
             || ui.input(|input| input.pointer.any_down())
-            || ui.memory(|memory| memory.focused().is_some());
+            || crate::widgets::typing_in_a_field(ui.ctx());
         if edit == current {
             ui.data_mut(|data| data.remove::<disccraft_project::SubtitleColorSet>(pending_id));
         } else if busy {
@@ -3860,31 +4192,46 @@ impl DiscCraftApp {
                     entry
                 })
                 .collect();
-            let _ = self.run_command(command, json!({ owner: id, "groups": groups }));
+            // M6.1320: on the Timeline Default, the project's (every timeline and slideshow on it changes).
+            let _ = self.run_command(
+                command,
+                json!({ owner: id, "groups": groups, "timelineDefault": own.is_none() }),
+            );
         }
-        // 書き出し / 読み込み（Encore のカラーセットのダイアログのボタン）と、初期設定に戻す。
+        // 書き出し / 読み込み（Encore のカラーセットのダイアログのボタン）と、初期設定に戻す。M6.1329: ファイルは
+        // メニューと同じ Encore の .cs（読み込みは前の .dccolors も）。書き出しの名前は選んでいるセットの名前。
         ui.horizontal(|ui| {
             prop_label(ui, "");
             if ui.push_button(tl!("Export…")).clicked() {
+                let name = match (&matching, own) {
+                    (Some(name), _) => name.clone(),
+                    (None, None) => tl!("Timeline Default").to_owned(),
+                    (None, Some(_)) => String::new(),
+                };
+                let file = if name.trim().is_empty() {
+                    "colors.cs".to_owned()
+                } else {
+                    format!("{}.cs", crate::color_set_dialog::file_safe(&name))
+                };
                 crate::file_dialogs::ask(
                     craft_dialogs::FileDialog::save()
-                        .filter(tl!("Subtitle Color Set"), &["dccolors"])
-                        .file_name("colors.dccolors"),
+                        .filter(tl!("Color Set Files"), &["cs"])
+                        .file_name(file),
                     crate::file_dialogs::Then::SubtitleColors {
                         owner,
                         id,
-                        export: true,
+                        export: Some(name),
                     },
                 );
             }
             if ui.push_button(tl!("Import…")).clicked() {
                 crate::file_dialogs::ask(
                     craft_dialogs::FileDialog::open()
-                        .filter(tl!("Subtitle Color Set"), &["dccolors"]),
+                        .filter(tl!("Color Set Files"), &["cs", "dccolors"]),
                     crate::file_dialogs::Then::SubtitleColors {
                         owner,
                         id,
-                        export: false,
+                        export: None,
                     },
                 );
             }
@@ -3892,188 +4239,67 @@ impl DiscCraftApp {
                 let _ = self.run_command(command, json!({ owner: id, "groups": null }));
             }
         });
+        if let Some(notice) = ui.data(|data| data.get_temp::<String>(notice_id)) {
+            ui.label(notice);
+        }
     }
 
-    /// Exports (`export`) or imports the subtitle colour set of `owner` `id` to or from the file chosen.
+    /// Exports (`export`, with the name the file gives the set) or imports the subtitle colour set of `owner` `id` to
+    /// or from the file chosen. M6.1329: as in Encore (and its Menu Color Set dialog, M6.1318), an imported set joins
+    /// the project's named sets under the file's name; when a set has that name already, Encore's message says so and
+    /// "Copy of" the name waits in the Name field for New.
     pub(crate) fn subtitle_colors_file(
         &mut self,
-        owner: &'static str,
-        id: u64,
-        export: bool,
+        ctx: &egui::Context,
+        (owner, id): (&'static str, u64),
+        export: Option<String>,
         path: &std::path::Path,
     ) {
-        if export {
-            let _ = self.run_query(
-                "colorset.export",
-                json!({ owner: id, "path": path.to_string_lossy() }),
-            );
-        } else {
-            let _ = self.run_command(
-                "colorset.import",
-                json!({ owner: id, "path": path.to_string_lossy() }),
-            );
+        if let Some(name) = export {
+            if self
+                .run_query(
+                    "colorset.export",
+                    json!({ owner: id, "path": path.to_string_lossy(), "name": name }),
+                )
+                .is_some()
+            {
+                self.status = tlf!("Exported: {path}", path = path.display());
+            }
+            return;
         }
+        let Some(read) = self.run_command(
+            "colorset.import",
+            json!({ owner: id, "path": path.to_string_lossy() }),
+        ) else {
+            return;
+        };
+        let name_id = egui::Id::unique(("color_set_name", owner, id));
+        let notice_id = egui::Id::unique(("color_set_notice", owner, id));
+        let name = read
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let taken = read.get("taken").and_then(serde_json::Value::as_bool) == Some(true);
+        ctx.data_mut(|data| {
+            if taken {
+                data.insert_temp(name_id, tlf!("Copy of {name}", name = name));
+                data.insert_temp(
+                    notice_id,
+                    tlf!(
+                        "Color set name “{name}” is already used. Assign a new name for the imported color set.",
+                        name = name
+                    ),
+                );
+            } else {
+                data.remove::<String>(notice_id);
+            }
+        });
     }
 
     /// タイムラインビューアで選んだ字幕（`id` のタイムラインの、字幕トラックと字幕の番号）。
     fn focused_cue(&self, id: TimelineId) -> Option<(usize, usize)> {
         let (timeline, track, cue) = self.cue_focus?;
         (timeline == id).then_some((track, cue))
-    }
-
-    /// 字幕クリップのプロパティ（Encore: テキスト / デュレーション / インポイント / アウトポイント / ハイライト /
-    /// ストローク / 整列）。ハイライト・ストローク・整列は、その字幕だけの値か、トラックの値（初期設定）。
-    fn cue_sheet(&mut self, ui: &mut Ui, id: TimelineId, track: usize, index: usize) {
-        sheet_title(ui, tl!("Subtitle Clip"));
-        let Some(subtitle) = self
-            .session
-            .project
-            .timeline(id)
-            .and_then(|timeline| timeline.subtitles.get(track))
-            .cloned()
-        else {
-            self.cue_focus = None;
-            return;
-        };
-        let cues = self.track_cues(id, track);
-        let Some(cue) = cues.get(index).cloned() else {
-            self.cue_focus = None;
-            return;
-        };
-        let number = cue.number;
-        let set = |app: &mut Self, mut extra: serde_json::Value| {
-            if let Some(map) = extra.as_object_mut() {
-                let _ = map.insert("cue".to_owned(), json!(number));
-            }
-            let _ = app.run_track_command("subtitle.setCue", (id, track), &extra);
-        };
-
-        let mut changed_text = None;
-        if cue.image.is_some() {
-            // A picture subtitle (an image script's) is shown as it is drawn: its file instead of a text.
-            text_row(ui, tl!("Picture:"), &crate::subtitles::cue_label(&cue));
-        } else {
-            ui.horizontal_top(|ui| {
-                prop_label(ui, tl!("Text:"));
-                changed_text = committed_text(
-                    ui,
-                    &format!("cue_text_{}_{track}_{index}", id.0),
-                    &cue.text,
-                    true,
-                )
-                .1;
-            });
-        }
-        if let Some(text) = changed_text {
-            set(self, json!({ "text": text }));
-        }
-        ui.divider();
-        text_row(
-            ui,
-            tl!("Duration:"),
-            &self.duration_text((cue.end - cue.start).max(0.0)),
-        );
-        text_row(ui, tl!("In point:"), &self.duration_text(cue.start));
-        text_row(ui, tl!("Out point:"), &self.duration_text(cue.end));
-        ui.divider();
-
-        // ハイライト（カラーグループ）: トラックのグループか、この字幕だけのグループ。
-        let track_group = tlf!(
-            "Track Setting (Group {n})",
-            n = subtitle.group.saturating_add(1)
-        );
-        let mut group_choice: Option<Option<u8>> = None;
-        ui.horizontal(|ui| {
-            prop_label(ui, tl!("Highlight:"));
-            let group_name = |group: u8| tlf!("Group {n}", n = group.saturating_add(1));
-            let width = field_width(ui, 0.0);
-            group_choice = crate::select::Choice::new(tl!("Highlight:"), cue.look.group)
-                .option(None, track_group.clone())
-                .options(
-                    (0..disccraft_project::SubtitleColorSet::GROUPS)
-                        .map(|group| (Some(group), group_name(group))),
-                )
-                .unlisted(
-                    cue.look
-                        .group
-                        .map_or_else(|| track_group.clone(), group_name),
-                )
-                .width(width)
-                .show(ui)
-                .picked;
-        });
-        if let Some(choice) = group_choice.filter(|choice| *choice != cue.look.group) {
-            set(
-                self,
-                json!({ "group": choice.map(|group| u64::from(group) + 1) }),
-            );
-        }
-
-        // 画像の字幕は描いてあるとおりに出る（位置もスクリプトのとおり）: ストローク / 揃え / 整列はない。
-        if cue.image.is_some() {
-            return;
-        }
-
-        // ストローク。
-        let current_stroke = cue.look.stroke.unwrap_or_default();
-        let mut stroke_choice = None;
-        ui.horizontal(|ui| {
-            prop_label(ui, tl!("Stroke:"));
-            let width = field_width(ui, 0.0);
-            stroke_choice = crate::select::Choice::new(tl!("Stroke:"), current_stroke)
-                .options(
-                    disccraft_project::SlideStroke::ALL
-                        .map(|stroke| (stroke, slide_stroke_label(stroke))),
-                )
-                .width(width)
-                .show(ui)
-                .picked;
-        });
-        if let Some(stroke) = stroke_choice.filter(|stroke| *stroke != current_stroke) {
-            set(self, json!({ "stroke": stroke.as_str() }));
-        }
-
-        // 揃え（左 / 中央 / 右。Encore の文字パネルの段落の揃え）。
-        let current_justify = cue.look.justify.unwrap_or_default();
-        let mut justify_choice = None;
-        ui.horizontal(|ui| {
-            prop_label(ui, tl!("Justify:"));
-            let width = field_width(ui, 0.0);
-            justify_choice = crate::select::Choice::new(tl!("Justify:"), current_justify)
-                .options(
-                    disccraft_project::SubtitleJustify::ALL.map(|side| (side, justify_label(side))),
-                )
-                .width(width)
-                .show(ui)
-                .picked;
-        });
-        if let Some(side) = justify_choice.filter(|side| *side != current_justify) {
-            set(self, json!({ "justify": side.as_str() }));
-        }
-
-        // 整列（上からの位置。100 % が下）。
-        let current_align = cue.look.align.unwrap_or(100);
-        let mut align = current_align;
-        let mut align_done = false;
-        ui.horizontal(|ui| {
-            prop_label(ui, tl!("Vertical Alignment:"));
-            let response = ui.add(
-                crate::widgets::Number::new(&mut align)
-                    .range(0..=100)
-                    .suffix(" %"),
-            );
-            align_done = response.drag_stopped() || response.lost_focus();
-            let editing = egui::Id::unique(("cue_align_edit", id.0, track, index));
-            if response.dragged() || response.has_focus() {
-                ui.data_mut(|data| data.insert_temp(editing, align));
-            } else if let Some(pending) = ui.data_mut(|data| data.remove_temp::<u8>(editing)) {
-                align = pending;
-                align_done = true;
-            }
-        });
-        if align_done && align != current_align {
-            set(self, json!({ "align": align }));
-        }
     }
 
     /// 説明の行（Encore のプロパティの「説明」。フォーカスが外れたときに確定）。
@@ -4163,7 +4389,8 @@ impl DiscCraftApp {
         id: AssetId,
         asset: &disccraft_project::Asset,
     ) -> Option<disccraft_build::BdMismatch> {
-        let video = self.session.project.asset_bd_video(id);
+        // (M6.1321: or the HD format an SD Blu-ray keeps it in.)
+        let video = crate::title_formats::asset_bd_video(&self.session.project, id);
         let format = disccraft_build::BdVideoFormat::of_video(video)?;
         if let Some(known) = self.bd_mismatch_cache.get(&(id.0, video)) {
             return *known;
@@ -4182,7 +4409,11 @@ impl DiscCraftApp {
         targets: &[(String, Link)],
     ) -> Option<Link> {
         let mut selected = None;
-        let mut current_label = link_label(&self.session.project, current);
+        let mut current_label = if port == Port::MainTimeline {
+            main_timeline_label(&self.session.project, current)
+        } else {
+            link_label(&self.session.project, current)
+        };
         // Encore: a field whose link selects tracks also names them (「ntsc:チャプター 1; A2, S1」): the First Play's
         // (the disc's Set Audio / Set Subtitle), an end action's and an override's (M6.1256), the Title button's and a
         // Menu Remote's (M6.1262). A button's have their own rows below its link.
@@ -4198,6 +4429,15 @@ impl DiscCraftApp {
         if let Some(text) = &differing {
             current_label.clone_from(text);
         }
+        // M6.1411: the field has all the targets once it is used, until they change; else the one it shows (the Disc
+        // sheet's First Play has every chapter of the project).
+        let use_key = ui.scope_id().with(("link_row_use", format!("{port:?}")));
+        let targets_now = (
+            self.session.document(),
+            self.session.revision,
+            crate::i18n::current(),
+        );
+        let used = crate::select::in_use(ui, use_key, &targets_now);
         ui.horizontal(|ui| {
             prop_label(ui, label);
             self.pick_whip(ui, port);
@@ -4210,8 +4450,27 @@ impl DiscCraftApp {
             if targets.len() > LINK_FILTER_FROM {
                 choice = choice.searchable();
             }
+            if !used {
+                // (One of them when the link is none of them, so that the field is drawn as with all: it shows the
+                // link's own name then.)
+                let shown = targets
+                    .iter()
+                    .find(|(_, link)| link == current)
+                    .or_else(|| targets.first());
+                if let Some((name, link)) = shown {
+                    let mut entry = craft_ui::contract::Entry::new(link.clone(), name.clone());
+                    if link == current && differing.is_none() {
+                        entry = entry.closed_label(current_label.clone());
+                    }
+                    choice.add_entry(entry);
+                }
+                #[cfg(test)]
+                OFFERED.with(|offered| offered.set(offered.get() + u64::from(shown.is_some())));
+            }
             let mut group = None;
-            for (name, link) in targets {
+            for (name, link) in targets.iter().filter(|_| used) {
+                #[cfg(test)]
+                OFFERED.with(|offered| offered.set(offered.get() + 1));
                 let heading = link_group(link);
                 if let Some(text) = heading
                     && heading != group
@@ -4227,6 +4486,7 @@ impl DiscCraftApp {
                 choice.add_entry(entry);
             }
             let field = choice.show(ui);
+            crate::select::note_use(ui, use_key, &targets_now, used, &field.response);
             if field.picked.is_some() {
                 selected = field.picked;
             }
@@ -4234,7 +4494,14 @@ impl DiscCraftApp {
             // Encore のリンクの欄の ▶: コピー / 貼り付け / 削除、項目ごとのサブメニュー（メニューのボタン、
             // タイムラインのチャプター）、前のメニューに戻る / 停止。
             crate::widgets::symbol_menu(ui, "▶", tl!("Link"), |ui| {
-                if let Some(link) = self.link_menu(ui, current, targets, link_back_here(&port)) {
+                let pick = match port {
+                    Port::TitleButton => Pick::TitleButton,
+                    Port::MainTimeline => Pick::Whole,
+                    _ => Pick::Targets,
+                };
+                if let Some(link) =
+                    self.link_menu(ui, current, targets, link_back_here(&port), pick)
+                {
                     selected = Some(link);
                 }
                 ui.divider();
@@ -4247,14 +4514,15 @@ impl DiscCraftApp {
         selected
     }
 
-    /// The ▶ menu of a link field. `here` is where "Link Back to Here" goes ([`link_back_here`]). Returns the chosen
-    /// link.
+    /// The ▶ menu of a link field. `here` is where "Link Back to Here" goes ([`link_back_here`]). `pick`: what it takes
+    /// of a timeline's chapters and a chapter playlist's entries ([`Pick`]). Returns the chosen link.
     pub(crate) fn link_menu(
         &mut self,
         ui: &mut Ui,
         current: &Link,
         targets: &[(String, Link)],
         here: Option<Link>,
+        pick: Pick,
     ) -> Option<Link> {
         let mut chosen = None;
         let allowed = |link: &Link| targets.iter().any(|(_, target)| target == link);
@@ -4351,25 +4619,8 @@ impl DiscCraftApp {
             });
         }
         // タイムライン: チャプターごと（チャプターを選べない欄は 1 つ目だけ）。
-        for (id, timeline) in &project.timelines {
-            let chapters: Vec<(String, Link)> = targets
-                .iter()
-                .filter(
-                    |(_, link)| matches!(link, Link::Timeline { id: target, .. } if target == id),
-                )
-                .map(|(_, link)| (link_sub_label(&project, link), link.clone()))
-                .collect();
-            if chapters.is_empty() {
-                continue;
-            }
-            let here = matches!(current, Link::Timeline { id: target, .. } if target == id);
-            let _ = sub_menu(ui, timeline.name.as_str(), here, |ui| {
-                for (text, link) in &chapters {
-                    if ui.menu_check(current == link, text.as_str()).clicked() {
-                        chosen = Some(link.clone());
-                    }
-                }
-            });
+        if let Some(link) = timeline_items(ui, &project, (current, targets), pick) {
+            chosen = Some(link);
         }
         // スライドショーと再生リストはそのまま選ぶ。
         for (text, link) in targets {
@@ -4382,6 +4633,15 @@ impl DiscCraftApp {
         // チャプターの再生リスト（M6.1141 まで抜けていた）: M6.1266 から、Encore と同じく項目ごと（チャプターの名前）。
         // 先頭は全体。項目を選べない欄（タイトルボタン）と項目のないリストは、全体をそのまま選ぶ。
         for (id, list) in &project.chapter_playlists {
+            // M6.1310: the main timeline's lists its entries, each of which sets the whole list, as Encore's.
+            if pick == Pick::Whole {
+                if allowed(&Link::chapter_playlist(*id))
+                    && let Some(link) = whole_list_item(ui, &project, current, (*id, list))
+                {
+                    chosen = Some(link);
+                }
+                continue;
+            }
             let items: Vec<(String, Link)> = targets
                 .iter()
                 .filter(|(_, link)| {
@@ -4439,6 +4699,15 @@ impl DiscCraftApp {
         chosen
     }
 
+    /// M6.1403: the Video row of `timeline`'s sheet: its first clip's file, or None when it has no video (nothing on it, or
+    /// sound only), which read "Unknown".
+    fn timeline_video_name(&self, timeline: &disccraft_project::Timeline) -> String {
+        if timeline.is_empty() {
+            return tl!("None").to_owned();
+        }
+        self.asset_display_name(timeline.video)
+    }
+
     fn asset_display_name(&self, id: AssetId) -> String {
         self.session
             .project
@@ -4446,6 +4715,110 @@ impl DiscCraftApp {
             .get(&id)
             .map(|asset| asset.name.clone())
             .unwrap_or_else(|| tl!("Unknown").to_string())
+    }
+}
+
+/// The timelines of a link field's ▶ menu, each with its chapters as `pick` lists them ([`menu_chapters`]); the link
+/// chosen, if one is.
+fn timeline_items(
+    ui: &mut Ui,
+    project: &disccraft_project::Project,
+    (current, targets): (&Link, &[(String, Link)]),
+    pick: Pick,
+) -> Option<Link> {
+    let mut chosen = None;
+    for (id, timeline) in &project.timelines {
+        let chapters = menu_chapters(project, targets, *id, pick != Pick::Targets);
+        if chapters.is_empty() {
+            continue;
+        }
+        let here = matches!(current, Link::Timeline { id: target, .. } if target == id);
+        let _ = sub_menu(ui, timeline.name.as_str(), here, |ui| {
+            for (text, link) in &chapters {
+                if ui.menu_check(current == link, text.as_str()).clicked() {
+                    match pick {
+                        Pick::Targets => chosen = Some(link.clone()),
+                        Pick::TitleButton => {}
+                        // M6.1310: any chapter sets the whole timeline (Encore's Main Timeline names no chapter).
+                        Pick::Whole => {
+                            chosen = Some(Link::Timeline {
+                                id: *id,
+                                chapter: 0,
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    }
+    chosen
+}
+
+/// M6.1310: chapter playlist `list` in the main timeline's ▶ menu, as Encore's: its entries, each of which sets the
+/// whole list (a list without entries is an item of its own). Returns the whole list when one is chosen.
+fn whole_list_item(
+    ui: &mut Ui,
+    project: &disccraft_project::Project,
+    current: &Link,
+    (id, list): (u64, &disccraft_project::ChapterPlaylist),
+) -> Option<Link> {
+    let whole = Link::chapter_playlist(id);
+    let entries: Vec<String> = (0..list.chapters.len())
+        .filter_map(|entry| u32::try_from(entry).ok())
+        .map(|entry| {
+            link_sub_label(
+                project,
+                &Link::ChapterPlaylist {
+                    id,
+                    entry: Some(entry),
+                },
+            )
+        })
+        .collect();
+    if entries.is_empty() {
+        return ui
+            .menu_check(*current == whole, list.name.as_str())
+            .clicked()
+            .then_some(whole);
+    }
+    let mut chosen = None;
+    let _ = sub_menu(ui, list.name.as_str(), *current == whole, |ui| {
+        for (index, text) in entries.iter().enumerate() {
+            if ui
+                .menu_check(*current == whole && index == 0, text.as_str())
+                .clicked()
+            {
+                chosen = Some(whole.clone());
+            }
+        }
+    });
+    chosen
+}
+
+/// What a link field's ▶ menu takes of a timeline's chapters and a chapter playlist's entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pick {
+    /// The chapters and entries the field's targets have.
+    Targets,
+    /// The Title button's (M6.1304, as Encore's): its timelines list every chapter and take none of them (a timeline
+    /// is set from the field's list or the Specify Link dialog).
+    TitleButton,
+    /// The main timeline's (M6.1310, as Encore's): every chapter and entry listed, each setting the whole timeline or
+    /// chapter playlist.
+    Whole,
+}
+
+/// The main timeline's field (M6.1310): the timeline's or the chapter playlist's name alone, as Encore's.
+fn main_timeline_label(project: &disccraft_project::Project, link: &Link) -> String {
+    match link {
+        Link::Timeline { id, .. } => project.timeline(*id).map_or_else(
+            || link_label(project, link),
+            |timeline| timeline.name.clone(),
+        ),
+        Link::ChapterPlaylist { id, .. } => project
+            .chapter_playlist(*id)
+            .map_or_else(|| link_label(project, link), |list| list.name.clone()),
+        other => link_label(project, other),
     }
 }
 
@@ -4490,10 +4863,22 @@ pub(crate) fn link_back_here(port: &Port) -> Option<Link> {
         Port::MenuRemote(id) | Port::Override(id) | Port::ParentalAlternative(id) => {
             NodeId::Timeline(*id)
         }
+        // M6.1310: a chapter's fields come back to the chapter.
+        Port::ChapterEndAction { timeline, chapter }
+        | Port::ChapterOverride { timeline, chapter } => {
+            return Some(Link::Timeline {
+                id: *timeline,
+                chapter: u32::try_from(*chapter).ok()?,
+            });
+        }
         Port::MenuOverride(id) => NodeId::Menu(*id),
         Port::ChapterPlaylistOverride(id) => NodeId::ChapterPlaylist(*id),
         Port::SlideshowOverride(id) | Port::SlideshowMenuRemote(id) => NodeId::Slideshow(*id),
-        Port::FirstPlay | Port::TitleButton | Port::DiscOverride | Port::PlaylistItems(_) => {
+        Port::FirstPlay
+        | Port::TitleButton
+        | Port::DiscOverride
+        | Port::MainTimeline
+        | Port::PlaylistItems(_) => {
             return None;
         }
     };
@@ -4509,6 +4894,12 @@ pub(crate) fn link_back_here(port: &Port) -> Option<Link> {
 
 /// A link field's list has a filter box once it has more targets than this (M6.519).
 const LINK_FILTER_FROM: usize = 12;
+
+#[cfg(test)]
+thread_local! {
+    /// How many targets the link fields of this thread were given (M6.1411).
+    static OFFERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// The heading a link target is listed under in a link field's list (English, translated when drawn); the actions
 /// (Not set, Stop, Last menu, Resume) come first, under none.
@@ -4580,7 +4971,7 @@ fn link_sub_label(project: &disccraft_project::Project, link: &Link) -> String {
 }
 
 /// 字幕の揃えの名前。
-fn justify_label(side: disccraft_project::SubtitleJustify) -> &'static str {
+pub(crate) fn justify_label(side: disccraft_project::SubtitleJustify) -> &'static str {
     match side {
         disccraft_project::SubtitleJustify::Left => tl!("Left"),
         disccraft_project::SubtitleJustify::Center => tl!("Center"),
@@ -4589,7 +4980,7 @@ fn justify_label(side: disccraft_project::SubtitleJustify) -> &'static str {
 }
 
 /// スライドの字幕のストロークの名前。
-fn slide_stroke_label(stroke: disccraft_project::SlideStroke) -> &'static str {
+pub(crate) fn slide_stroke_label(stroke: disccraft_project::SlideStroke) -> &'static str {
     match stroke {
         disccraft_project::SlideStroke::None => tl!("None"),
         disccraft_project::SlideStroke::Thin => tl!("Thin"),
@@ -4600,7 +4991,7 @@ fn slide_stroke_label(stroke: disccraft_project::SlideStroke) -> &'static str {
 }
 
 /// スライドのスケールの名前（Encore の一覧の名前）。
-fn slide_scale_label(scale: disccraft_project::SlideScale) -> &'static str {
+pub(crate) fn slide_scale_label(scale: disccraft_project::SlideScale) -> &'static str {
     match scale {
         disccraft_project::SlideScale::ScaleAndMatte => tl!("Scale and Apply Matte"),
         disccraft_project::SlideScale::ScaleAndCrop => tl!("Scale and Crop"),
@@ -4677,6 +5068,15 @@ fn playlist_item_label(
         | PlaylistItem::Slideshow(_)
         | PlaylistItem::ChapterPlaylist(_) => item.name_in(project).unwrap_or_default(),
     }
+}
+
+/// M6.1358: the value every one of `values` has (`None`: they differ, or there is none).
+fn one_of<T: PartialEq + Clone>(values: &[T]) -> Option<T> {
+    let first = values.first()?;
+    values
+        .iter()
+        .all(|value| value == first)
+        .then(|| first.clone())
 }
 
 pub(crate) fn sheet_title(ui: &mut Ui, title: &str) {
@@ -4760,6 +5160,9 @@ pub(crate) fn prop_label(ui: &mut Ui, text: &str) {
 pub(crate) fn bd_video_name(video: disccraft_project::BdVideo) -> &'static str {
     match video {
         disccraft_project::BdVideo::Sd => tl!("SD (MPEG-2)"),
+        // (M6.1414: an SD title of an HD disc, never a choice.)
+        disccraft_project::BdVideo::Sd480i => "720x480 59.94i",
+        disccraft_project::BdVideo::Sd576i => "720x576 50i",
         // Each HD format is MPEG-2 or H.264 as the codec asks (M12.28, M10.39).
         disccraft_project::BdVideo::Hd1080p23 => "1920x1080 23.976p",
         disccraft_project::BdVideo::Hd1080p24 => "1920x1080 24p",
@@ -4807,6 +5210,44 @@ fn dvd_reason_text(reason: &serde_json::Value) -> Option<String> {
     })
 }
 
+/// M6.1317: the GOP longer than a second that has MPEG-2 converted for a Blu-ray, in words.
+fn bd_long_gop_text(
+    gop: disccraft_build::BdLongGop,
+    settings: &disccraft_project::DiscSettings,
+) -> String {
+    tlf!(
+        "A GOP of {n} frames at {time}: MPEG-2 on a Blu-ray takes up to {most}",
+        n = gop.frames,
+        time = format_time(gop.start, settings),
+        most = gop.most
+    )
+}
+
+/// M6.1334: why video whose headers ask for a buffer over its level's is converted for a Blu-ray, in words (Mbit, Mbit/s).
+/// M6.1343: or over a Blu-ray player's, with where such video comes from.
+fn bd_buffer_text(buffer: disccraft_build::BdBuffer) -> String {
+    let mega = |bits: u64| format!("{:.2}", bits as f64 / 1_000_000.0);
+    let (asked, rate) = (mega(buffer.asked.1), mega(buffer.asked.0));
+    let (most, top) = (mega(buffer.most.1), mega(buffer.most.0));
+    if buffer.disc {
+        tlf!(
+            "A buffer of {asked} Mbit at {rate} Mbit/s: more than a Blu-ray player has ({most} Mbit at {top} Mbit/s), as graphics cards' exports often ask",
+            asked,
+            rate,
+            most,
+            top
+        )
+    } else {
+        tlf!(
+            "A buffer of {asked} Mbit at {rate} Mbit/s: its level allows {most} Mbit at {top} Mbit/s",
+            asked,
+            rate,
+            most,
+            top
+        )
+    }
+}
+
 /// Why `mismatch` keeps a video from going on a Blu-ray as it is, in words (M6.376).
 fn mismatch_text(mismatch: disccraft_build::BdMismatch) -> String {
     use disccraft_build::BdMismatch;
@@ -4851,7 +5292,7 @@ fn mismatch_text(mismatch: disccraft_build::BdMismatch) -> String {
         }
         BdMismatch::Start => {
             tl!(
-                "The pictures start more than a second after the sound, or at a place a disc cannot start at"
+                "The pictures start more than a minute after the sound, or at a place a disc cannot start at"
             )
             .to_owned()
         }
@@ -4866,6 +5307,9 @@ fn mismatch_text(mismatch: disccraft_build::BdMismatch) -> String {
         }
         BdMismatch::Changes => {
             tl!("The pictures change their size, shape, frame rate or scanning on the way").to_owned()
+        }
+        BdMismatch::Sd => {
+            tl!("SD video: only an SD Blu-ray in MPEG-2 takes it as it is").to_owned()
         }
     }
 }
@@ -4922,6 +5366,14 @@ fn button_title(index: usize, label: &str) -> String {
     } else {
         format!("{number}: {label}")
     }
+}
+
+/// What a menu's **Color Set:** shows (M6.1377): its kind, with the name of the project's set it is on.
+fn color_set_choice(menu: &disccraft_project::Menu) -> (MenuColorSetKind, Option<String>) {
+    (
+        menu.color_set_kind(),
+        menu.named_color_set().map(str::to_owned),
+    )
 }
 
 /// 読み取り専用の行。
@@ -4990,6 +5442,15 @@ pub(crate) fn text_row(ui: &mut Ui, label: &str, value: &str) {
 /// 選択欄の行。選ばれた値を返す。
 /// A row of radio buttons (Encore's 4:3 / 16:9 and authoring mode). Returns the choice when it changes.
 /// `current` is `None` for items chosen together whose values differ (M6.1270: none is on).
+/// M6.1403: whether `timeline`'s title is shown 16:9: its aspect, or made in HD (always 16:9).
+fn shown_wide(
+    project: &disccraft_project::Project,
+    timeline: &disccraft_project::Timeline,
+) -> bool {
+    timeline.wide(&project.settings)
+        || crate::preview_playback::title_hd(project, timeline).is_some()
+}
+
 fn radio_row<T: Copy + PartialEq + Send + Sync + 'static>(
     ui: &mut Ui,
     label: &str,
@@ -5135,8 +5596,9 @@ pub(crate) fn frame_size(standard: VideoStandard) -> (u32, u32) {
 }
 
 /// フレームレートの表示（29.97 fps など）。
+#[cfg(test)]
 fn frame_rate_text(standard: VideoStandard) -> String {
-    let (num, den) = frame_rate(standard);
+    let (num, den) = crate::timeline_view::frame_rate(standard);
     fps_text(f64::from(num) / f64::from(den.max(1)))
 }
 
@@ -5147,6 +5609,35 @@ pub(crate) fn fps_text(fps: f64) -> String {
     } else {
         format!("{fps:.2} fps")
     }
+}
+
+/// The chapters of timeline `id` in a link field's ▶ menu: the ones `targets` has. `title_button`: every chapter
+/// of the timeline when the field takes the timeline at all, none of them to be chosen (M6.1304, as Encore's Title
+/// button; docs/encore-behavior.md 9.49).
+fn menu_chapters(
+    project: &disccraft_project::Project,
+    targets: &[(String, Link)],
+    id: TimelineId,
+    title_button: bool,
+) -> Vec<(String, Link)> {
+    let chapters: Vec<(String, Link)> = targets
+        .iter()
+        .filter(|(_, link)| matches!(link, Link::Timeline { id: target, .. } if *target == id))
+        .map(|(_, link)| (link_sub_label(project, link), link.clone()))
+        .collect();
+    let count = project
+        .timeline(id)
+        .map_or(0, |timeline| timeline.chapters.len());
+    if !title_button || chapters.is_empty() {
+        return chapters;
+    }
+    (0..count.max(1))
+        .filter_map(|index| u32::try_from(index).ok())
+        .map(|chapter| {
+            let link = Link::Timeline { id, chapter };
+            (link_sub_label(project, &link), link)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -5306,6 +5797,177 @@ mod tests {
         assert_eq!(frame_size(VideoStandard::Pal), (720, 576));
     }
 
+    /// M6.1387: a timeline's **Frame rate:** and **Dimensions:** in Properties are its title's on the disc, as the
+    /// Project panel's summary gives them (M6.1362): an HD Blu-ray's 1920x1080 at its own rate, a DVD's SD frame. They
+    /// gave the TV standard's SD frame for every timeline, 720x480 29.97 fps on an HD Blu-ray too.
+    #[test]
+    fn a_timelines_sheet_gives_its_titles_frame() {
+        use crate::app::Selection;
+        use crate::workspace::{DockLayout, Panel};
+        use craft_behavior::dock::Node;
+        use disccraft_project::TimelineId;
+        use serde_json::json;
+
+        let mut window = crate::ui_test::Window::new();
+        let _ = window.run("file.new", json!({ "kind": "bluRay" }));
+        let _ = window.run("disc.setBlurayVideo", json!({ "video": "1080p23.976" }));
+        let made = window.run("timeline.create", json!({}));
+        let id = made.get("timeline").and_then(serde_json::Value::as_u64);
+        window.app.dock.reset(&DockLayout::new(
+            Some(Node::tabs(vec![Panel::Properties], 0)),
+            Vec::new(),
+        ));
+        window
+            .app
+            .select(Selection::Timeline(TimelineId(id.unwrap())));
+        let _ = window.settle();
+        assert!(window.shows("1920x1080"), "{:?}", window.shown);
+        assert!(window.shows("23.98 fps"), "{:?}", window.shown);
+        assert!(!window.shows("720x480"));
+        let _ = window.run("disc.setKind", json!({ "kind": "dvd" }));
+        let _ = window.settle();
+        assert!(window.shows("720x480"), "{:?}", window.shown);
+        assert!(window.shows("29.97 fps"), "{:?}", window.shown);
+    }
+
+    /// M6.1403: the sheet of a timeline with nothing on it says it lasts 00;00;00;00, as Encore's Project panel does, and
+    /// that it has no video: the Duration row was left out and the video read "Unknown". So does the Project panel's
+    /// Timelines tab (it read --).
+    #[test]
+    fn an_empty_timelines_sheet_says_it_lasts_nothing() {
+        use crate::app::Selection;
+        use crate::i18n::tl;
+        use crate::workspace::{DockLayout, Panel};
+        use craft_behavior::dock::Node;
+        use disccraft_project::TimelineId;
+        use serde_json::json;
+
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("timeline.create", json!({}));
+        let id = made.get("timeline").and_then(serde_json::Value::as_u64);
+        window.app.dock.reset(&DockLayout::new(
+            Some(Node::tabs(vec![Panel::Properties], 0)),
+            Vec::new(),
+        ));
+        window
+            .app
+            .select(Selection::Timeline(TimelineId(id.unwrap_or_default())));
+        let _ = window.settle();
+        assert!(window.shows("00;00;00;00"), "{:?}", window.shown);
+        assert!(window.shows(tl!("None")), "{:?}", window.shown);
+        assert!(!window.shows(tl!("Unknown")), "{:?}", window.shown);
+        assert_eq!(
+            window
+                .app
+                .shown_timeline_seconds(TimelineId(id.unwrap_or_default())),
+            Some(0.0)
+        );
+    }
+
+    /// M6.1403: a Blu-ray made in HD reads 16:9 in the Disc and the timeline sheets, where its aspect cannot be chosen:
+    /// it read 4:3, the aspect a new Blu-ray has. Made SD, the disc's own choice is there again.
+    #[test]
+    fn an_hd_blu_ray_reads_sixteen_by_nine() {
+        use crate::app::Selection;
+        use crate::workspace::{DockLayout, Panel};
+        use craft_behavior::dock::Node;
+        use disccraft_project::TimelineId;
+        use egui::accesskit::{Role, Toggled};
+        use serde_json::json;
+
+        let mut window = crate::ui_test::Window::new();
+        window.ctx.enable_accesskit();
+        let _ = window.run("file.new", json!({ "kind": "bluRay" }));
+        let _ = window.run("disc.setBlurayVideo", json!({ "video": "1080p24" }));
+        assert!(crate::preview_playback::disc_hd(&window.app.session.project.settings).is_some());
+        let made = window.run("timeline.create", json!({}));
+        let id = TimelineId(
+            made.get("timeline")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default(),
+        );
+        window.app.dock.reset(&DockLayout::new(
+            Some(Node::tabs(vec![Panel::Properties], 0)),
+            Vec::new(),
+        ));
+        // The aspect's buttons: whether 16:9 is on, and whether they can be pressed.
+        let aspect = |window: &mut crate::ui_test::Window, chosen: Selection| {
+            window.app.select(chosen);
+            let _ = window.settle();
+            let buttons: Vec<_> = window
+                .told()
+                .iter()
+                .filter(|(_, node)| {
+                    node.role() == Role::RadioButton && matches!(node.label(), Some("4:3" | "16:9"))
+                })
+                .map(|(_, node)| {
+                    (
+                        node.label() == Some("16:9"),
+                        node.toggled(),
+                        node.is_disabled(),
+                    )
+                })
+                .collect();
+            assert_eq!(buttons.len(), 2, "{buttons:?}");
+            let wide = buttons
+                .iter()
+                .any(|(wide, on, _)| *wide && *on == Some(Toggled::True));
+            (wide, buttons.iter().all(|(_, _, disabled)| *disabled))
+        };
+        assert_eq!(
+            aspect(&mut window, Selection::None),
+            (true, true),
+            "the disc"
+        );
+        assert_eq!(
+            aspect(&mut window, Selection::Timeline(id)),
+            (true, true),
+            "the timeline"
+        );
+        let _ = window.run("disc.setBlurayVideo", json!({ "video": "sd" }));
+        assert_eq!(
+            aspect(&mut window, Selection::None),
+            (false, false),
+            "the disc in SD"
+        );
+        assert_eq!(
+            aspect(&mut window, Selection::Timeline(id)),
+            (false, false),
+            "the timeline in SD"
+        );
+    }
+
+    /// M6.1343: the reason a video is converted for a Blu-ray says, in words, when its buffer is more than a Blu-ray
+    /// player has, and where such video comes from; one over its level's is told as before (M6.1334).
+    #[test]
+    fn a_buffer_over_a_blu_ray_players_is_told_in_words() {
+        use crate::i18n::{Language, set_current};
+        use disccraft_build::BdBuffer;
+        set_current(Language::Ja);
+        let (asked, most) = ((20_000_000, 40_000_000), (40_000_000, 30_000_000));
+        let text = super::bd_buffer_text(BdBuffer {
+            asked,
+            most,
+            disc: true,
+        });
+        assert!(
+            text.contains("20.00 Mbit/s で 40.00 Mbit")
+                && text.contains("Blu-ray のプレーヤーの上限 40.00 Mbit/s で 30.00 Mbit")
+                && text.contains("グラフィックスカード"),
+            "{text}"
+        );
+        let (asked, most) = ((25_000_000, 9_011_200), (60_000_000, 7_340_032));
+        let text = super::bd_buffer_text(BdBuffer {
+            asked,
+            most,
+            disc: false,
+        });
+        assert!(
+            text.contains("レベルの上限は 60.00 Mbit/s で 7.34 Mbit") && !text.contains("Blu-ray"),
+            "{text}"
+        );
+    }
+
     /// M6.1278 (Encore: docs/encore-behavior.md 9.18): the Motion tab's None on a menu made from a PSD leaves black in
     /// the place of its bottom layer, its other layers over it, as Encore does (it went back to the whole PSD); Undo
     /// gives the video back.
@@ -5371,9 +6033,33 @@ mod tests {
 }
 
 /// What Encore CS6 appends to a link field for the tracks its link selects (the First Play's are the disc's Set Audio /
-/// Set Subtitle): 「; A2, S1」 for audio track 2 and subtitle track 1, 「SX」 for subtitles off (M6.1265, as Encore's
-/// fields show it), only the parts that are set (nothing when both are "no change").
+/// Set Subtitle), in the interface's language: 「; A2, S1」 for audio track 2 and subtitle track 1, 「SX」 for subtitles
+/// off (M6.1265, as Encore's fields show it), only the parts that are set (nothing when both are "no change").
 pub(crate) fn streams_suffix(streams: disccraft_project::LinkStreams) -> String {
+    streams_suffix_in(streams, crate::i18n::current())
+}
+
+/// [`streams_suffix`] as the interface in `language` shows it. M6.1304: Encore's English fields put ", " between the
+/// destination and the numbers too ("b:Chapter 1, A3, SX"), its Japanese ones "; " (「ntsc:チャプター 1; A2, S1」).
+pub(crate) fn streams_suffix_in(
+    streams: disccraft_project::LinkStreams,
+    language: crate::i18n::Language,
+) -> String {
+    let marks = streams_marks(streams);
+    let separator = match language {
+        crate::i18n::Language::En => ", ",
+        crate::i18n::Language::Ja => "; ",
+    };
+    if marks.is_empty() {
+        String::new()
+    } else {
+        format!("{separator}{marks}")
+    }
+}
+
+/// The tracks a link selects as Encore's fields name them ("A2, S1", "SX" for subtitles off), empty when it selects
+/// none.
+fn streams_marks(streams: disccraft_project::LinkStreams) -> String {
     use disccraft_project::SubtitleDefault;
     let mut parts = Vec::new();
     if let Some(track) = streams.audio {
@@ -5384,31 +6070,364 @@ pub(crate) fn streams_suffix(streams: disccraft_project::LinkStreams) -> String 
         SubtitleDefault::Off => parts.push("SX".to_owned()),
         SubtitleDefault::Stream(track) => parts.push(format!("S{track}")),
     }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("; {}", parts.join(", "))
+    parts.join(", ")
+}
+
+#[cfg(test)]
+mod long_list_tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+    use crate::app::Selection;
+    use crate::ui_test::Window;
+    use crate::workspace::Panel;
+    use disccraft_project::{Link, TimelineId};
+    use egui::accesskit::Role;
+    use serde_json::json;
+
+    /// Where the link field named `label` is.
+    fn field(window: &Window, label: &str) -> egui::Rect {
+        let (_, node) = window
+            .told()
+            .iter()
+            .find(|(_, node)| node.role() == Role::ComboBox && node.label() == Some(label))
+            .unwrap_or_else(|| panic!("no {label:?} field"));
+        let at = node.bounds().unwrap();
+        egui::Rect::from_min_max(
+            egui::pos2(at.x0 as f32, at.y0 as f32),
+            egui::pos2(at.x1 as f32, at.y1 as f32),
+        )
+    }
+
+    /// The link targets the link fields were given in a pass with `events`.
+    fn offered(window: &mut Window, events: Vec<egui::Event>) -> u64 {
+        super::OFFERED.with(|offered| offered.set(0));
+        let _ = window.pass(events);
+        super::OFFERED.with(std::cell::Cell::get)
+    }
+
+    /// The texts painted in `rect`.
+    fn texts_in(window: &Window, rect: egui::Rect) -> Vec<String> {
+        window
+            .shown
+            .iter()
+            .filter(|(_, at)| rect.contains(at.center()))
+            .map(|(text, _)| text.clone())
+            .collect()
+    }
+
+    fn first_play(window: &Window) -> Link {
+        window.app.session.project.settings.first_play.clone()
+    }
+
+    /// M6.1411: a link field is given all its targets once it is in use (the pointer over it, the keyboard on it, its
+    /// list open), and keeps them until the project changes; else only the one it shows, and it is drawn as with all.
+    /// The Disc sheet's First Play lists every chapter of the project, and craft-ui's `Select` measures every option it
+    /// is given, its list closed too, whenever they change: the first pass of the Disc panel and the first pass after a
+    /// rename (which changes the names) took 0.1 to 0.2 s in a project of 4,000 chapters. Its list still lists them
+    /// all, and picks.
+    #[test]
+    fn a_link_field_has_all_its_targets_only_while_in_use() {
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        // The keys pass the UI runtime first, as in the app.
+        window.runtime_keys = true;
+        let timeline = window.timeline_with_video();
+        for k in 1..30_i64 {
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({ "timeline": timeline, "time": k * 254_016_000_000_i64 }),
+            );
+        }
+        window.app.select(Selection::None);
+        window.app.show_panel(Panel::Disc);
+        let _ = window.pass(vec![egui::Event::PointerGone]);
+        let _ = window.settle();
+        let targets = window.app.kept_link_targets(true).len();
+        assert!(targets > 30, "{targets}");
+        let fields = window
+            .told()
+            .iter()
+            .filter(|(_, node)| {
+                node.role() == Role::ComboBox
+                    && matches!(
+                        node.label(),
+                        Some("First Play" | "Override" | "Title Button" | "Main Timeline")
+                    )
+            })
+            .count();
+        assert!(fields >= 4, "{fields}");
+        let fields = u64::try_from(fields).unwrap();
+        // Closed and not pointed at: the link each shows.
+        let quiet = offered(&mut window, Vec::new());
+        assert!(quiet <= fields, "{quiet} targets given to {fields} fields");
+        let rect = field(&window, "First Play");
+        let closed = texts_in(&window, rect);
+        assert!(!closed.is_empty());
+
+        // The pointer over it: all of them, and the field is as it was.
+        let all = u64::try_from(targets).unwrap();
+        let over = offered(&mut window, vec![egui::Event::PointerMoved(rect.center())]);
+        assert!(over >= all, "{over} of {targets}");
+        let _ = window.pass(Vec::new());
+        assert_eq!(field(&window, "First Play"), rect);
+        assert_eq!(texts_in(&window, rect), closed);
+        // Kept with the pointer elsewhere (not measured again), until they change: a rename.
+        let _ = window.pass(vec![egui::Event::PointerGone]);
+        let kept = offered(&mut window, Vec::new());
+        assert!(kept >= all, "{kept} of {targets} kept");
+        let _ = window.run(
+            "project.rename",
+            crate::gui_params::rename("timeline", timeline, "Renamed"),
+        );
+        let renamed = offered(&mut window, Vec::new());
+        assert!(renamed <= fields, "{renamed} after a rename");
+        let _ = window.settle();
+        assert_eq!(field(&window, "First Play"), rect);
+
+        // Its list lists them all while open, the pointer over the list, and picks the last chapter.
+        let _ = window.click_at(rect.center(), egui::PointerButton::Primary);
+        let below = rect.center() + egui::vec2(0.0, rect.height() * 3.0);
+        let open = offered(&mut window, vec![egui::Event::PointerMoved(below)]);
+        assert!(open >= all, "{open} of {targets} in the open list");
+        let _ = window.pass(vec![egui::Event::Text("Chapter 30".to_owned())]);
+        let _ = window.settle();
+        let (_, at) = window
+            .shown
+            .iter()
+            .find(|(text, _)| text.starts_with("Renamed: Chapter 30 ("))
+            .cloned()
+            .unwrap_or_else(|| panic!("no chapter 30 in the list: {:?}", window.shown));
+        let _ = window.click_at(at.center(), egui::PointerButton::Primary);
+        let _ = window.settle();
+        assert_eq!(
+            first_play(&window),
+            Link::Timeline {
+                id: TimelineId(timeline),
+                chapter: 29
+            }
+        );
+        // A change, the pointer elsewhere: one each again.
+        let _ = window.pass(vec![egui::Event::PointerGone]);
+        let _ = window.run(
+            "project.rename",
+            crate::gui_params::rename("timeline", timeline, "Again"),
+        );
+        let quiet = offered(&mut window, Vec::new());
+        assert!(quiet <= fields, "{quiet} after the pick and a rename");
+        // The keyboard on it (here an accessibility client puts it there): all of them while it has it.
+        let node = window
+            .told()
+            .iter()
+            .find(|(_, node)| node.role() == Role::ComboBox && node.label() == Some("First Play"))
+            .map(|(id, _)| *id)
+            .unwrap();
+        window.ask_of(node, egui::accesskit::Action::Focus);
+        let focused = offered(&mut window, Vec::new());
+        assert!(
+            focused >= all,
+            "{focused} of {targets} with the keyboard on it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod menu_override_tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+    use crate::app::Selection;
+    use crate::ui_test::Window;
+    use crate::workspace::Panel;
+    use disccraft_project::{Link, MenuId, TimelineId};
+    use egui::accesskit::Role;
+    use serde_json::json;
+
+    /// Whether the menu sheet's Override field is grey, and the tips told of the sheet's grey rows.
+    fn menu_override(window: &mut Window) -> (bool, String) {
+        let _ = window.settle();
+        let (_, node) = window
+            .told()
+            .iter()
+            .find(|(_, node)| node.role() == Role::ComboBox && node.label() == Some("Override"))
+            .unwrap_or_else(|| panic!("no Override field"));
+        let grey = node.is_disabled();
+        let tips: Vec<&str> = window
+            .told()
+            .iter()
+            .filter_map(|(_, node)| node.description())
+            .collect();
+        (grey, tips.join(" | "))
+    }
+
+    /// M6.1465 (docs/encore-behavior.md 9.116): as Encore's, a menu's Override is usable only while the menu ends: its
+    /// end action plays a title and the menu is not held (a still menu's Hold Forever, Still here). Encore greys it
+    /// with Hold Forever on even when the end action plays a timeline; DiscCraft let it be chosen. A value set before
+    /// stays shown, grey.
+    #[test]
+    fn a_menus_override_waits_for_the_menu_to_end() {
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        let timeline = window.timeline_with_video();
+        let made = window.run("menu.create", json!({ "name": "Main" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(Panel::Properties);
+
+        // No end action: grey, with the old tip.
+        let (grey, tip) = menu_override(&mut window);
+        assert!(grey);
+        assert!(tip.contains("Set the end action"), "{tip:?}");
+        assert!(!tip.contains("Let the menu end first"), "{tip:?}");
+
+        // A timeline at its end, the menu held (Still): grey still, and it says why.
+        let link = Link::Timeline {
+            id: TimelineId(timeline),
+            chapter: 0,
+        };
+        window.app.set_menu_end_action(menu, &link);
+        window.app.set_menu_duration(menu, None);
+        let held = window.app.session.project.menu(menu).unwrap();
+        assert!(held.end_action.plays_title() && held.hold_seconds().is_none());
+        let (grey, tip) = menu_override(&mut window);
+        assert!(grey, "a held menu's Override is grey");
+        assert!(tip.contains("Let the menu end first"), "{tip:?}");
+
+        // A duration: the menu ends, and the Override is usable.
+        window.app.set_menu_duration(menu, Some(10));
+        assert!(!menu_override(&mut window).0);
+        window
+            .app
+            .session
+            .project
+            .menu_mut(menu)
+            .unwrap()
+            .override_link = Some(Link::Stop);
+
+        // Held again: grey, the value kept and shown.
+        window.app.set_menu_duration(menu, None);
+        assert!(menu_override(&mut window).0);
+        assert_eq!(
+            window.app.session.project.menu(menu).unwrap().override_link,
+            Some(Link::Stop)
+        );
+        let (_, node) = window
+            .told()
+            .iter()
+            .find(|(_, node)| node.role() == Role::ComboBox && node.label() == Some("Override"))
+            .unwrap();
+        assert_eq!(node.value(), Some("Stop"));
     }
 }
 
 #[cfg(test)]
 mod first_play_tests {
-    use super::streams_suffix;
+    use super::streams_suffix_in;
+    use crate::i18n::Language;
     use disccraft_project::{LinkStreams, SubtitleDefault};
 
     #[test]
     fn the_first_play_field_names_the_set_streams() {
+        let suffix = |streams| streams_suffix_in(streams, Language::Ja);
         let mut streams = LinkStreams::default();
-        assert_eq!(streams_suffix(streams), "");
+        assert_eq!(suffix(streams), "");
         streams.audio = Some(2);
         streams.subtitle = SubtitleDefault::Stream(1);
         // As read in Encore CS6: 「ntsc:チャプター 1; A2, S1」.
-        assert_eq!(streams_suffix(streams), "; A2, S1");
+        assert_eq!(suffix(streams), "; A2, S1");
         streams.audio = None;
-        assert_eq!(streams_suffix(streams), "; S1");
+        assert_eq!(suffix(streams), "; S1");
         // M6.1265: subtitles off, as Encore's fields show it.
         streams.subtitle = SubtitleDefault::Off;
-        assert_eq!(streams_suffix(streams), "; SX");
+        assert_eq!(suffix(streams), "; SX");
+    }
+
+    /// M6.1304: Encore's English fields separate the numbers from the destination with ", " ("b:Chapter 1, A3, SX",
+    /// docs/encore-behavior.md 9.46 and 9.49), its Japanese ones with "; ".
+    #[test]
+    fn the_english_fields_separate_the_numbers_with_a_comma() {
+        let streams = LinkStreams {
+            audio: Some(3),
+            subtitle: SubtitleDefault::Off,
+        };
+        assert_eq!(streams_suffix_in(streams, Language::En), ", A3, SX");
+        assert_eq!(streams_suffix_in(streams, Language::Ja), "; A3, SX");
+        let subtitle = LinkStreams {
+            audio: None,
+            subtitle: SubtitleDefault::Stream(2),
+        };
+        assert_eq!(streams_suffix_in(subtitle, Language::En), ", S2");
+        assert_eq!(streams_suffix_in(LinkStreams::default(), Language::En), "");
+    }
+
+    /// M6.1304: as Encore's, a playlist's list of items shows no audio and subtitle numbers ("a:Chapter 1",
+    /// docs/encore-behavior.md 9.46); the row's tip names them.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_playlists_list_shows_no_numbers() {
+        use crate::app::Selection;
+        use crate::ui_test::Window;
+        use serde_json::json;
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let timeline = window.timeline_with_video();
+        let made = window.run("playlist.create", json!({ "name": "Tour" }));
+        let playlist = made
+            .get("playlist")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap();
+        let _ = window.run(
+            "playlist.addItem",
+            json!({ "playlist": playlist, "timeline": timeline, "audio": 2, "subtitle": 3 }),
+        );
+        let streams = window
+            .app
+            .session
+            .project
+            .playlists
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(super::streams_marks(streams.item_streams_of(0)), "A2, S3");
+        window.app.select(Selection::Playlist(playlist));
+        let _ = window.settle();
+        let shown: Vec<&str> = window.shown.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(shown.iter().any(|text| text.starts_with("1 ")), "{shown:?}");
+        assert!(!shown.iter().any(|text| text.contains("A2")), "{shown:?}");
+    }
+
+    /// M6.1304: as Encore's, the Title button's ▶ lists every chapter of a timeline (none of which it takes); a field
+    /// that takes chapters lists those it takes, and one that takes the timeline's start only, that one.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_title_buttons_menu_lists_every_chapter() {
+        use disccraft_project::{Link, Project, Tick};
+        let mut project = Project::default();
+        let video = project.add_asset(std::path::Path::new("main.m2v")).unwrap();
+        let timeline = project.add_timeline(video, None).unwrap();
+        let _ = project
+            .add_chapter(timeline, Tick(254_016_000_000), None)
+            .unwrap();
+        let chapter = |chapter| Link::Timeline {
+            id: timeline,
+            chapter,
+        };
+        let listed = |targets: &[(String, Link)], title_button| -> Vec<Link> {
+            super::menu_chapters(&project, targets, timeline, title_button)
+                .into_iter()
+                .map(|(_, link)| link)
+                .collect()
+        };
+        let starts: Vec<(String, Link)> = crate::menu_editor::link_targets(&project, false)
+            .into_iter()
+            .filter(|(_, link)| link.suits_title_button())
+            .collect();
+        assert_eq!(listed(&starts, false), [chapter(0)]);
+        assert_eq!(listed(&starts, true), [chapter(0), chapter(1)]);
+        let every = crate::menu_editor::link_targets(&project, true);
+        assert_eq!(listed(&every, false), [chapter(0), chapter(1)]);
+        // A timeline the field does not take at all is not listed.
+        assert!(listed(&[], true).is_empty());
     }
 }
 

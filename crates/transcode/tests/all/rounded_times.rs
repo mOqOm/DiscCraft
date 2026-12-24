@@ -364,6 +364,7 @@ fn film_steps(input: &Path, from: Tick) -> Vec<usize> {
         mode: RateMode::Vbr,
         interlaced: false,
         wide: false,
+        preset: Default::default(),
     };
     let range = (from, Some(Tick(from.0 + 2 * TICKS_PER_SECOND)));
     transcode_h264_range(input, (&video, &index), &options, range, None, &mut |_| {}).unwrap();

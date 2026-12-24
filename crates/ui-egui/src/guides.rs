@@ -1,21 +1,22 @@
 //! メニュービューアのガイド（Encore の 表示 ▸ ガイドを表示 / ガイドにスナップ / ガイドをロック / ガイドを消去 /
 //! 新規ガイド…）。ガイドはメニューに保存され（`Menu::guides`）、ボタンのドラッグがガイドに吸い付く。
-//! 選択ツールでガイドをつかんで動かせ、絵の外へ出すと消える。
+//! 選択ツールでガイドをつかんで動かせ（メニューの外のビューアの地でも）、ビューアの外へ出すと消える（M6.1469）。
 
 use crate::app::{DiscCraftApp, Selection};
 use crate::i18n::{tl, tlf};
-use crate::menu_editor::{canvas_scale, to_frame_point};
+use crate::menu_editor::canvas_scale;
 
 use craft_ui::sections::DialogRole;
-use disccraft_project::{Guide, GuideOrientation, Menu, MenuId, Rect};
+use disccraft_project::{Guide, GuideOrientation, MAX_GUIDE_PLACE, Menu, MenuId, Rect};
 use egui::Ui;
 use serde_json::json;
 
 /// The room inside the orientation's frame.
 const ORIENTATION_PADDING: egui::Margin = egui::Margin::symmetric(8, 4);
 
-/// ガイドをつかめる距離（キャンバス上のピクセル）。
-const GRAB_PX: f32 = 4.0;
+/// ガイドをつかめる距離（画面のピクセル）。M6.1469 (docs/encore-behavior.md 9.117): as in Encore, the line's pixel
+/// and one either side, on the menu and on the viewer's ground (it was 4).
+const GRAB_PX: f32 = 1.5;
 /// ボタンがガイドに吸い付く距離（キャンバス上のピクセル）。
 const SNAP_PX: f32 = 6.0;
 
@@ -37,8 +38,8 @@ pub(crate) struct GuideDrag {
     pub(crate) menu: MenuId,
     /// `Menu::guides` の添字。
     pub(crate) index: usize,
-    /// 今の位置（ディスク座標。離したときに確定する）。
-    pub(crate) position: u16,
+    /// 今の位置（ディスク座標。負はメニューの上か左。離したときに確定する）。
+    pub(crate) place: i32,
 }
 
 impl DiscCraftApp {
@@ -82,13 +83,16 @@ impl DiscCraftApp {
         let Some(mut state) = self.guide_dialog.clone() else {
             return;
         };
-        let frame = disccraft_project::frame_size(&self.session.project.settings);
-        let limit = if state.horizontal { frame.1 } else { frame.0 };
+        // M6.1469 (docs/encore-behavior.md 9.117): as Encore's, a position past the picture is taken, and one below 0
+        // is 0.
+        let limit = MAX_GUIDE_PLACE;
         let position = state
             .position
             .trim()
-            .parse::<u16>()
+            .parse::<i64>()
             .ok()
+            .map(|position| position.max(0))
+            .and_then(|position| i32::try_from(position).ok())
             .filter(|position| *position <= limit);
 
         let mut submitted = false;
@@ -154,42 +158,45 @@ impl DiscCraftApp {
         }
     }
 
-    /// ガイドの線をキャンバスいっぱいに描く（ドラッグ中のものは今の位置）。
+    /// ガイドの線を描く（ドラッグ中のものは今の位置）。M6.1305: Encore と同じく、ビューアの端まで、Encore と同じ色で
+    /// （ロックしても変わらない）。
     pub(crate) fn draw_guides(&self, ui: &Ui, menu: &Menu, frame: (u16, u16), canvas: egui::Rect) {
         if !self.show_guides {
             return;
         }
         let scale = canvas_scale(frame, canvas);
-        let alpha = if self.lock_guides { 140 } else { 220 };
-        let color = crate::theme::rgba_unmultiplied(80, 190, 255, alpha);
-        let stroke = egui::Stroke::new(crate::theme::HAIRLINE, color);
+        let stroke = egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::GUIDE_LINE);
+        // The viewer's part that shows (the menu's canvas scrolls inside it).
+        let viewer = ui.clip_rect();
         for (index, guide) in menu.guides.iter().enumerate() {
-            let position = match self.guide_drag {
-                Some(drag) if drag.menu == menu.id && drag.index == index => drag.position,
-                _ => guide.position,
+            let place = match self.guide_drag {
+                Some(drag) if drag.menu == menu.id && drag.index == index => drag.place,
+                _ => guide.place(),
             };
             match guide.orientation {
                 GuideOrientation::Horizontal => {
-                    let y = canvas.min.y + f32::from(position) * scale.y;
-                    ui.painter().hline(canvas.x_range(), y, stroke);
+                    let y = canvas.min.y + place as f32 * scale.y;
+                    ui.painter().hline(viewer.x_range(), y, stroke);
                 }
                 GuideOrientation::Vertical => {
-                    let x = canvas.min.x + f32::from(position) * scale.x;
-                    ui.painter().vline(x, canvas.y_range(), stroke);
+                    let x = canvas.min.x + place as f32 * scale.x;
+                    ui.painter().vline(x, viewer.y_range(), stroke);
                 }
             }
         }
     }
 
-    /// その位置でつかめるガイド（表示中でロックされていないとき）。
+    /// その位置でつかめるガイド（表示中でロックされていないとき）。M6.1469: as in Encore, anywhere in the viewer
+    /// (`viewer`, the part of it that shows), on the menu or on the ground around it.
     pub(crate) fn hit_guide(
         &self,
         menu: &Menu,
         frame: (u16, u16),
         canvas: egui::Rect,
+        viewer: egui::Rect,
         point: egui::Pos2,
     ) -> Option<(usize, Guide)> {
-        if !self.show_guides || self.lock_guides || !canvas.contains(point) {
+        if !self.show_guides || self.lock_guides || !viewer.contains(point) {
             return None;
         }
         let scale = canvas_scale(frame, canvas);
@@ -197,13 +204,12 @@ impl DiscCraftApp {
             .iter()
             .enumerate()
             .filter_map(|(index, guide)| {
+                let place = guide.place() as f32;
                 let distance = match guide.orientation {
                     GuideOrientation::Horizontal => {
-                        (canvas.min.y + f32::from(guide.position) * scale.y - point.y).abs()
+                        (canvas.min.y + place * scale.y - point.y).abs()
                     }
-                    GuideOrientation::Vertical => {
-                        (canvas.min.x + f32::from(guide.position) * scale.x - point.x).abs()
-                    }
+                    GuideOrientation::Vertical => (canvas.min.x + place * scale.x - point.x).abs(),
                 };
                 (distance <= GRAB_PX).then_some((index, *guide, distance))
             })
@@ -211,16 +217,20 @@ impl DiscCraftApp {
             .map(|(index, guide, _)| (index, guide))
     }
 
-    /// ガイドのドラッグ中: 位置を追いかけ、離したら確定する。絵の外で離すとそのガイドは消える。
+    /// ガイドのドラッグ中: 位置を追いかけ、離したら確定する。M6.1469 (docs/encore-behavior.md 9.117): as in Encore,
+    /// dropped inside the viewer (`viewer`, the part of it that shows) the guide stays there, off the menu too; dropped
+    /// outside it, the guide goes (it went once dropped off the menu).
     pub(crate) fn continue_guide_drag(
         &mut self,
+        ui: &Ui,
         menu: &Menu,
         drag: GuideDrag,
-        pointer: Option<egui::Pos2>,
-        released: bool,
         frame: (u16, u16),
         canvas: egui::Rect,
+        viewer: egui::Rect,
     ) {
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let released = ui.input(|i| i.pointer.any_released());
         if drag.menu != menu.id {
             self.guide_drag = None;
             return;
@@ -231,23 +241,18 @@ impl DiscCraftApp {
         };
         let mut drag = drag;
         if let Some(point) = pointer {
-            let (x, y) = to_frame_point(point, frame, canvas);
-            let position = match guide.orientation {
-                GuideOrientation::Horizontal => y,
-                GuideOrientation::Vertical => x,
-            };
-            drag.position = u16::try_from(position.max(0)).unwrap_or(u16::MAX);
+            drag.place = frame_place(point, guide.orientation, frame, canvas);
             if released {
                 self.guide_drag = None;
-                if !canvas.expand(GRAB_PX).contains(point) {
+                if !viewer.contains(point) {
                     let _ = self.run_command(
                         "menu.removeGuide",
                         json!({"menu": menu.id.0, "index": drag.index}),
                     );
-                } else if drag.position != guide.position {
+                } else if drag.place != guide.place() {
                     let _ = self.run_command(
                         "menu.moveGuide",
-                        json!({"menu": menu.id.0, "index": drag.index, "position": drag.position}),
+                        json!({"menu": menu.id.0, "index": drag.index, "position": drag.place}),
                     );
                 }
                 return;
@@ -333,6 +338,46 @@ impl DiscCraftApp {
     }
 }
 
+/// M6.1469 (docs/encore-behavior.md 9.117): the part of the Menu Viewer that shows, the ground around the menu (`canvas`)
+/// with it, less the strips its scroll bars take while they show (the menu is larger than the viewer that way). As in
+/// Encore, a guide is grabbed there and the Selection Tool's marquee starts there too, off the menu; a guide dropped
+/// outside it goes.
+pub(crate) fn viewer_ground(ui: &Ui, canvas: egui::Rect) -> egui::Rect {
+    let shown = ui.clip_rect();
+    let scroll = &ui.spacing().scroll;
+    let bar = scroll.bar_outer_margin + scroll.bar_width + scroll.bar_inner_margin;
+    let mut ground = shown;
+    if canvas.width() > shown.width() {
+        ground.max.y -= bar;
+    }
+    if canvas.height() > shown.height() {
+        ground.max.x -= bar;
+    }
+    ground.max = ground.max.max(ground.min);
+    ground
+}
+
+/// Where a guide of `orientation` lies with its line at `point`: frame pixels from the picture's top or left edge
+/// (negative above or left of it), the nearest, within [`MAX_GUIDE_PLACE`] either way.
+fn frame_place(
+    point: egui::Pos2,
+    orientation: GuideOrientation,
+    frame: (u16, u16),
+    canvas: egui::Rect,
+) -> i32 {
+    let scale = canvas_scale(frame, canvas);
+    let raw = match orientation {
+        GuideOrientation::Horizontal => (point.y - canvas.min.y) / scale.y,
+        GuideOrientation::Vertical => (point.x - canvas.min.x) / scale.x,
+    };
+    if raw.is_finite() {
+        // `as` saturates; the clamp keeps it within the guides' reach.
+        (raw.round() as i32).clamp(-MAX_GUIDE_PLACE, MAX_GUIDE_PLACE)
+    } else {
+        0
+    }
+}
+
 /// 吸い付く距離をディスク座標で（横、縦）。
 fn snap_threshold(frame: (u16, u16), canvas: egui::Rect) -> (i32, i32) {
     let scale = canvas_scale(frame, canvas);
@@ -352,7 +397,7 @@ fn guide_positions(menu: &Menu, orientation: GuideOrientation) -> Vec<i32> {
     menu.guides
         .iter()
         .filter(|guide| guide.orientation == orientation)
-        .map(|guide| i32::from(guide.position))
+        .map(Guide::place)
         .collect()
 }
 
@@ -420,6 +465,284 @@ mod tests {
         window.app.snap_to_guides = true;
         drag_by(&mut window, 97.0);
         assert_eq!(x(&window), 300, "on the guide");
+    }
+
+    /// M6.1305, as Encore draws them (docs/encore-behavior.md 9.73, measured in the VM): the guides are opaque
+    /// (51, 255, 255), locked or not, and run to the edges of the viewer, past the menu.
+    #[test]
+    fn the_guides_are_encores_cyan_to_the_viewers_edges() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use disccraft_project::MenuId;
+        use serde_json::json;
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("menu.create", json!({ "name": "Guided" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        for (orientation, position) in [("vertical", 300), ("horizontal", 100)] {
+            let _ = window.run(
+                "menu.addGuide",
+                json!({ "menu": menu.0, "orientation": orientation, "position": position }),
+            );
+        }
+        let menu = window.app.session.project.menu(menu).unwrap().clone();
+        window.app.show_guides = true;
+        let viewer = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let canvas = egui::Rect::from_min_size(egui::pos2(140.0, 110.0), egui::vec2(720.0, 480.0));
+        for locked in [false, true] {
+            window.app.lock_guides = locked;
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_clip_rect(viewer);
+                window.app.draw_guides(ui, &menu, (720, 480), canvas);
+            });
+            output.textures_delta.clear();
+            let lines: Vec<[egui::Pos2; 2]> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::LineSegment { points, stroke } => {
+                        assert_eq!(stroke.color.to_array(), [51, 255, 255, 255], "{locked}");
+                        Some(*points)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lines.len(), menu.guides.len(), "{locked}");
+            let across = |y: f32| {
+                lines.iter().any(|[a, b]| {
+                    a.y == y && b.y == y && a.x.min(b.x) <= 0.0 && a.x.max(b.x) >= 1000.0
+                })
+            };
+            let down = |x: f32| {
+                lines.iter().any(|[a, b]| {
+                    a.x == x && b.x == x && a.y.min(b.y) <= 0.0 && a.y.max(b.y) >= 700.0
+                })
+            };
+            assert!(across(210.0) && down(440.0), "{locked}: {lines:?}");
+        }
+    }
+
+    /// A menu with no guides but `guides` (orientation, position), chosen in the Menu Viewer at 25 % with the Selection
+    /// Tool and the guides shown, and where its whole picture is on the screen.
+    fn guided_menu(
+        window: &mut crate::ui_test::Window,
+        guides: &[(&str, i64)],
+    ) -> (disccraft_project::MenuId, egui::Rect) {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::app::Selection;
+        use disccraft_project::MenuId;
+        use serde_json::json;
+        let made = window.run("menu.create", json!({ "name": "Guided" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        let _ = window.run("menu.clearGuides", json!({ "menu": menu.0 }));
+        for (orientation, position) in guides {
+            let _ = window.run(
+                "menu.addGuide",
+                json!({ "menu": menu.0, "orientation": orientation, "position": position }),
+            );
+        }
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        window.app.tool = crate::menu_text::Tool::Selection;
+        window.app.show_guides = true;
+        window.app.lock_guides = false;
+        window.app.menu_zoom = crate::monitor::MonitorZoom::Percent(25);
+        let _ = window.settle();
+        let cached = window.app.menu_texture.as_ref().unwrap();
+        let whole = disccraft_project::Rect {
+            x: 0,
+            y: 0,
+            w: cached.width,
+            h: cached.height,
+        };
+        let canvas = window.on_menu_canvas(whole);
+        (menu, canvas)
+    }
+
+    /// M6.1469, as Encore does (docs/encore-behavior.md 9.117, measured in the VM): with the Selection Tool a guide is
+    /// grabbed on its line, its pixel and one either side and not further, on the viewer's ground beside the menu too.
+    /// Dropped on the ground below the menu it stays there, past the picture (it went before); dropped outside the
+    /// viewer it goes.
+    #[test]
+    fn a_guide_is_grabbed_and_dropped_on_the_viewers_ground() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        let mut window = crate::ui_test::Window::new();
+        let (menu, canvas) = guided_menu(&mut window, &[("horizontal", 240)]);
+        let guides = |window: &crate::ui_test::Window| {
+            let menu = window.app.session.project.menu(menu).unwrap();
+            menu.guides
+                .iter()
+                .map(|guide| guide.place())
+                .collect::<Vec<_>>()
+        };
+        let frame_height = f32::from(window.app.menu_texture.as_ref().unwrap().height);
+        let scale = canvas.height() / frame_height;
+        let line = canvas.min.y + 240.0 * scale;
+        let beside = canvas.max.x + 30.0;
+
+        // Too far from the line, on the menu (it took 4 px there) and on the ground: a marquee, and the guide stays.
+        let on_menu = canvas.center().x;
+        let _ = window.drag(
+            egui::pos2(on_menu, line + 2.5),
+            egui::pos2(on_menu, line + 40.0),
+        );
+        assert_eq!(
+            guides(&window),
+            vec![240],
+            "not grabbed 2.5 px off the line on the menu"
+        );
+        let _ = window.drag(
+            egui::pos2(beside, line + 2.5),
+            egui::pos2(beside, line + 40.0),
+        );
+        assert_eq!(
+            guides(&window),
+            vec![240],
+            "not grabbed 2.5 px off the line"
+        );
+
+        // A pixel off the line on the ground: grabbed, and dropped below the menu.
+        let below = canvas.max.y + 20.0;
+        let _ = window.drag(egui::pos2(beside, line + 1.0), egui::pos2(beside, below));
+        let dropped = guides(&window);
+        let expected = ((below - canvas.min.y) / scale).round() as i32;
+        assert_eq!(dropped.len(), 1, "it stays: {dropped:?}");
+        assert!(dropped[0] > 480, "below the picture: {dropped:?}");
+        assert!(
+            (dropped[0] - expected).abs() <= 1,
+            "{dropped:?} for {expected}"
+        );
+
+        // Grabbed there again (off the menu) and dropped outside the viewer, on the menu bar: it goes.
+        let line = canvas.min.y + dropped[0] as f32 * scale;
+        let _ = window.drag(egui::pos2(beside, line), egui::pos2(1.0, 1.0));
+        assert!(guides(&window).is_empty(), "{:?}", guides(&window));
+    }
+
+    /// M6.1469, as Encore does (docs/encore-behavior.md 9.117): with the Selection Tool a drag from the viewer's ground
+    /// beside the menu is a marquee that goes over a guide without moving it, and the buttons it touches are chosen
+    /// while it is dragged, before it is let go.
+    #[test]
+    fn a_marquee_starts_on_the_viewers_ground_and_chooses_as_it_goes() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use serde_json::json;
+        let mut window = crate::ui_test::Window::new();
+        let (menu, _) = guided_menu(&mut window, &[("horizontal", 100)]);
+        let _ = window.run(
+            "menu.addButton",
+            json!({ "menu": menu.0, "label": "Boxed", "rect": { "x": 560, "y": 200, "w": 100, "h": 40 } }),
+        );
+        let index = window.app.session.project.menu(menu).unwrap().buttons.len() - 1;
+        let _ = window.settle();
+        let whole = |window: &crate::ui_test::Window| {
+            let cached = window.app.menu_texture.as_ref().unwrap();
+            disccraft_project::Rect {
+                x: 0,
+                y: 0,
+                w: cached.width,
+                h: cached.height,
+            }
+        };
+        let canvas = window.on_menu_canvas(whole(&window));
+        let button = window.on_menu_canvas(disccraft_project::Rect {
+            x: 560,
+            y: 200,
+            w: 100,
+            h: 40,
+        });
+        let from = egui::pos2(canvas.max.x + 30.0, canvas.min.y + 2.0);
+        let press = |at, pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = window.pass(vec![egui::Event::PointerMoved(from), press(from, true)]);
+        // Over the guide's line, short of the button.
+        let short = egui::pos2(button.max.x + 10.0, button.min.y - 10.0);
+        let _ = window.pass(vec![egui::Event::PointerMoved(short)]);
+        let _ = window.pass(vec![]);
+        assert!(window.app.marquee.is_some(), "a marquee from the ground");
+        assert!(
+            window.app.selected_buttons.is_empty(),
+            "{:?}",
+            window.app.selected_buttons
+        );
+        // Into the button, still held.
+        let into = button.center();
+        let _ = window.pass(vec![egui::Event::PointerMoved(into)]);
+        let _ = window.pass(vec![]);
+        assert!(window.app.marquee.is_some());
+        assert_eq!(
+            window.app.selected_buttons,
+            vec![index],
+            "chosen while dragged"
+        );
+        let _ = window.pass(vec![press(into, false)]);
+        let _ = window.settle();
+        assert!(window.app.marquee.is_none());
+        assert_eq!(window.app.selected_buttons, vec![index]);
+        let guides = &window.app.session.project.menu(menu).unwrap().guides;
+        assert_eq!(
+            guides.iter().map(|guide| guide.place()).collect::<Vec<_>>(),
+            vec![100]
+        );
+    }
+
+    /// M6.1469, as Encore's (docs/encore-behavior.md 9.117, measured in the VM): the Menu Viewer's marquee is a grey of
+    /// 134 at half strength with a 2 px edge of a grey of 214 at half strength, its corners rounded by 4 px.
+    #[test]
+    fn the_marquee_is_encores() {
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 50.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::menu_editor::draw_marquee(ui.painter(), area);
+        });
+        output.textures_delta.clear();
+        let rects: Vec<&egui::epaint::RectShape> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 1, "{rects:?}");
+        let Some(rect) = rects.first() else {
+            return;
+        };
+        assert_eq!(rect.rect, area);
+        // Premultiplied: half of 134 and of 214.
+        assert_eq!(rect.fill.to_array(), [67, 67, 67, 128]);
+        assert_eq!(rect.stroke.color.to_array(), [107, 107, 107, 128]);
+        assert_eq!(rect.stroke.width, 2.0);
+        assert_eq!(rect.corner_radius, egui::CornerRadius::same(4));
+    }
+
+    /// M6.1469, as Encore's New Guide (docs/encore-behavior.md 9.117, measured in the VM): a position past the picture
+    /// is taken (600 and 5000 on a 720 x 480 menu), and one below 0 is 0 (it took 0 to the frame's side before).
+    #[test]
+    fn a_new_guide_may_lie_past_the_picture() {
+        #![allow(clippy::unwrap_used)]
+        use egui::{Key, Modifiers};
+        let mut window = crate::ui_test::Window::new();
+        let (menu, _) = guided_menu(&mut window, &[]);
+        for (typed, place) in [("600", 600), ("5000", 5000), ("-10", 0)] {
+            window.app.open_guide_dialog();
+            let _ = window.settle();
+            let _ = window.press(Key::A, Modifiers::COMMAND);
+            let _ = window.pass(vec![egui::Event::Text(typed.to_owned())]);
+            let _ = window.press(Key::Enter, Modifiers::NONE);
+            assert!(
+                crate::widgets::dialog_shown(&window.ctx, "guide_dialog").is_none(),
+                "{typed}"
+            );
+            let guides = &window.app.session.project.menu(menu).unwrap().guides;
+            assert_eq!(
+                guides.last().map(|guide| guide.place()),
+                Some(place),
+                "{typed}"
+            );
+        }
     }
 
     #[test]

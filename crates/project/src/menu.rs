@@ -6,24 +6,32 @@ use crate::link::{Link, LinkStreams};
 use crate::model::{DiscSettings, Project, VideoStandard};
 use serde::{Deserialize, Serialize};
 
-/// Maximum number of buttons on one menu.
+/// The buttons of a DVD's menu page. A menu of a project can have more ([`MOST_MENU_BUTTONS`], M6.1391), as Encore CS6's:
+/// a DVD has the first ones ([`Project::buttons_on_disc`]).
 pub const MAX_BUTTONS: usize = 36;
+/// The most buttons a menu takes, a number a Blu-ray's page can have (M6.1391: it was [`MAX_BUTTONS`]).
+pub const MOST_MENU_BUTTONS: usize = 254;
 /// The most buttons a 16:9 DVD menu has for a 4:3 television's letterboxed picture: its second button group shares
 /// the highlight's 36 entries with the first (Encore keeps 18 buttons of a 16:9 menu).
 pub const LETTERBOX_MOST_BUTTONS: usize = 18;
 
-/// Longest time a still menu can stay before its end action, in seconds (a DVD cell's still time).
-pub const MAX_MENU_SECONDS: u32 = 254;
-/// The longest loop of a background video, in seconds.
-pub const MAX_LOOP_SECONDS: u32 = 30;
+/// Longest time a still menu can stay before its end action, in seconds: 18 hours. (M6.1390: it was 254 seconds, a DVD cell's
+/// longest still time. A Blu-ray disc's still time is 65,535 seconds at most, and Encore CS6 does not build one with a
+/// longer menu; a DVD's menu of 255 cells, the most a PGC has, is a little longer than this.)
+pub const MAX_MENU_SECONDS: u32 = 18 * 3600;
+/// The longest loop of a background video in a project from before M6.1401, in seconds: longer ones were cut to it
+/// ([`Project::plays_whole_videos`]).
+pub const OLD_MAX_LOOP_SECONDS: u32 = 30;
 
 /// The length of a menu whose motion buttons play over a still background without audio, when it has no
 /// duration of its own (Encore sets デュレーション to 15 seconds when モーションボタン is ticked).
 pub const MOTION_BUTTONS_SECONDS: u32 = 15;
 
-/// Longest loop of a still menu with audio and no duration, in seconds (the audio is cut there). A motion menu loops its video's
-/// length (1 to 30 seconds) and the audio follows it.
-pub const MAX_MENU_AUDIO_SECONDS: u32 = 120;
+/// The longest play of a menu with a background video, audio or motion buttons, in seconds: six hours, about what a WAV file
+/// of a menu's sound holds. A menu plays as long as its video, its audio or its duration is, as in Encore CS6 (M6.1401: at
+/// most 30 seconds of a video, two minutes of audio without a duration and ten minutes with one were on the disc). A DVD has
+/// room for less: `disccraft_dvd::menus_cut`.
+pub const MAX_MOVING_MENU_SECONDS: u32 = 6 * 3600;
 
 /// The longest side a rectangle or a content box is read with from a file (over twice the largest frame's, 1920): a
 /// damaged project's 65,535 would ask the drawing for buffers of gigabytes (M6.995).
@@ -76,7 +84,9 @@ pub enum MenuBackground {
         /// M6.1293: a still picture in the place of the layered document's bottom layer (with `without_bottom_layer`),
         /// as Encore's Library ▸ Set Background replaces a PSD menu's background layer (docs/encore-behavior.md 9.62):
         /// at its own size and shape, one of its lines one of the document's, in the middle of the document and cut to
-        /// it, white where it does not reach; the document's other layers over it. `None`: black (M6.1278).
+        /// it, white where it does not reach; the document's other layers over it. `None`: black (M6.1278). M6.1324:
+        /// without `without_bottom_layer`, under all the document's layers, as Encore adds a Background layer under a
+        /// bottom layer that is none (one with a transparency channel, docs/encore-behavior.md 9.79).
         #[serde(
             rename = "bottomPicture",
             default,
@@ -88,7 +98,7 @@ pub enum MenuBackground {
     Video {
         /// Video asset id.
         asset: AssetId,
-        /// Loop length in seconds (1..=30).
+        /// Loop length in seconds (1 to [`MAX_MOVING_MENU_SECONDS`]).
         seconds: u32,
         /// The layered document (PSD) the menu was made from, drawn over the video (M6.402, as Encore draws a PSD
         /// menu given a video: the video takes the place of the PSD's bottom layer, its background, and the other
@@ -118,16 +128,36 @@ impl MenuBackground {
         }
     }
 
-    /// M6.1293: the still picture in the place of the layered document's bottom layer, if one is there.
+    /// M6.1324: the layered document `document` with the still picture `picture` under all its layers, as Encore's Set
+    /// Background adds it under a bottom layer that is no Background ([`MenuBackground::Image`]'s `bottom`).
+    pub fn document_under_picture(document: AssetId, picture: AssetId) -> MenuBackground {
+        MenuBackground::Image {
+            asset: document,
+            without_bottom_layer: false,
+            bottom: Some(picture),
+        }
+    }
+
+    /// M6.1293: the still picture under the layered document's layers, if one is there: in the place of its bottom
+    /// layer, or (M6.1324) under all of them.
     pub fn bottom_picture(&self) -> Option<AssetId> {
         match self {
-            MenuBackground::Image {
-                without_bottom_layer: true,
-                bottom,
-                ..
-            } => *bottom,
+            MenuBackground::Image { bottom, .. } => *bottom,
             _ => None,
         }
+    }
+
+    /// M6.1324: whether the still picture ([`MenuBackground::bottom_picture`]) is under all the document's layers, its
+    /// bottom layer kept (else in that layer's place).
+    pub fn picture_under_layers(&self) -> bool {
+        matches!(
+            self,
+            MenuBackground::Image {
+                without_bottom_layer: false,
+                bottom: Some(_),
+                ..
+            }
+        )
     }
 
     /// The layered document (PSD or PhotoCraft file) the menu is made from: its still background, or the layers over
@@ -212,7 +242,8 @@ pub struct Button {
     /// The audio and subtitle the override selects before it jumps (Encore's Specify Link, M6.1262).
     #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
     pub override_streams: LinkStreams,
-    /// Which highlight group of the menu's colour set draws this button (1 to 3; Encore's button "Highlight").
+    /// Which highlight group of the menu's colour set draws this button (Encore's button "Highlight"): 1 or 2, as in
+    /// Encore ([`HIGHLIGHT_GROUPS`]); 3 in a menu made before M6.1298 ([`Project::uses_third_highlight_group`]).
     #[serde(
         default = "default_highlight_group",
         skip_serializing_if = "is_default_highlight_group"
@@ -301,6 +332,15 @@ pub struct Button {
     /// outside and taken in again, the group with this id is this button, whatever its name now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psd_layer: Option<u32>,
+    /// How much wider than tall the button's text is drawn in frame pixels, as a text's [`MenuText::frame_scale`]
+    /// (M6.1345), read within [`MIN_FRAME_SCALE`]..=[`MAX_FRAME_SCALE`]. `None`: a button made before M6.1345, whose
+    /// text is drawn as DiscCraft drew it then.
+    #[serde(
+        default,
+        deserialize_with = "frame_scale_in_reason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub label_frame_scale: Option<u16>,
 }
 
 /// A button's content box relative to its rectangle's top-left corner (see [`Button::body`]).
@@ -371,7 +411,7 @@ pub struct Menu {
     #[serde(default)]
     pub duration_seconds: Option<u32>,
     /// Audio played with the menu (looped with it). A still menu with audio and no duration loops for the audio's
-    /// length, up to [`MAX_MENU_AUDIO_SECONDS`].
+    /// length (M6.1401: all of it, as in Encore).
     #[serde(default)]
     pub audio: Option<AssetId>,
     /// Text objects drawn into the menu picture (Encore's text tool), under the buttons.
@@ -406,6 +446,12 @@ pub struct Menu {
     /// keeps the same (`Project::follow_menu_default`), as a project file before M6.1275 had every menu's.
     #[serde(default, skip_serializing_if = "is_false")]
     pub own_color_set: bool,
+    /// The project's named colour set the menu is on (M6.1377, Encore's: a set made with New in the Menu Color Set
+    /// dialog, which every menu on it shares): with [`Menu::own_color_set`], `color_set` is a copy of
+    /// `Project::menu_color_sets[name]`, which every change of either keeps the same
+    /// (`Project::follow_named_color_sets`). `None`: a set of the menu's own (Custom), the Menu Default or automatic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_set_name: Option<String>,
     /// Encore's "Automatically Route Buttons": the remote's arrows follow the layout. Off, each button's own
     /// `routes` apply.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
@@ -445,6 +491,13 @@ pub struct Menu {
     /// highlight group 2 in them, and that button and those with the same colours are in group 2.
     #[serde(default, skip_serializing_if = "no_colors")]
     pub second_subpicture_colors: [Option<[u8; 3]>; 3],
+    /// The opacity (0 to 254) of the layer each of [`Menu::subpicture_colors`] was taken from, `None` for one of
+    /// 100 % (M6.1464): Encore's automatic colour set draws such a colour fainter ([`layer_contrast`]).
+    #[serde(default, skip_serializing_if = "no_opacities")]
+    pub subpicture_opacities: [Option<u8>; 3],
+    /// The same of [`Menu::second_subpicture_colors`].
+    #[serde(default, skip_serializing_if = "no_opacities")]
+    pub second_subpicture_opacities: [Option<u8>; 3],
     /// Encore's menu pages: the first page this menu is a later page of (`None` for a menu of its own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_of: Option<MenuId>,
@@ -472,6 +525,17 @@ pub struct Menu {
     /// its own eyes. Every page of a menu has the same, as they show one PSD.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub psd_layer_eyes: Vec<PsdLayerEye>,
+    /// The layers of its PSD moved or scaled with the Direct Selection tool (M6.1331): as Encore's Direct Selection
+    /// moves and scales one layer of a menu's PSD on that menu, where each now draws. The menu is drawn, built and
+    /// written into its PSD so, its buttons over their sets as they now are; a PSD edited outside and taken in again
+    /// brings its own places. Every page of a menu has the same, as they show one PSD. A place outside reason read from
+    /// a file is dropped.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "places_in_reason"
+    )]
+    pub psd_layer_places: Vec<PsdLayerPlace>,
     /// Where the canvas of its layered document (its PSD) lies in its frame (M6.1285, [`crate::fit_document`]):
     /// Encore keeps a PSD's pixel aspect ratio and fits it into a DVD menu's frame as it fits pictures (a 640 x 480
     /// PSD of square pixels 704 wide from x 8), its button sets, their highlights and video frames with it
@@ -491,6 +555,58 @@ pub struct PsdLayerEye {
     pub layer: u32,
     /// Whether the layer is hidden (else shown).
     pub hidden: bool,
+}
+
+/// The longest side of a layer's place ([`PsdLayerPlace`]): a PSD's largest canvas.
+pub const MAX_LAYER_PLACE_SIDE: u32 = 8192;
+
+/// The farthest a layer's place ([`PsdLayerPlace`]) lies off its canvas's top left corner.
+pub const MAX_LAYER_PLACE_OFF: i32 = 16384;
+
+/// Where a layer of a menu's PSD draws on the PSD's canvas once moved or scaled with the Direct Selection tool
+/// ([`Menu::psd_layer_places`], M6.1331): the layer by its PSD layer id, and the box its pixels now cover (its own box,
+/// where it draws in the PSD, moved and stretched to this), in the PSD's pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PsdLayerPlace {
+    /// The layer's PSD layer id.
+    pub layer: u32,
+    /// The left edge.
+    pub x: i32,
+    /// The top edge.
+    pub y: i32,
+    /// The width, 1 or more.
+    pub width: u32,
+    /// The height, 1 or more.
+    pub height: u32,
+}
+
+impl PsdLayerPlace {
+    /// Whether the place is one DiscCraft makes: 1 to [`MAX_LAYER_PLACE_SIDE`] wide and high, at most
+    /// [`MAX_LAYER_PLACE_OFF`] off the canvas's corner.
+    #[must_use]
+    pub fn in_reason(&self) -> bool {
+        let side = 1..=MAX_LAYER_PLACE_SIDE;
+        let off = -MAX_LAYER_PLACE_OFF..=MAX_LAYER_PLACE_OFF;
+        side.contains(&self.width)
+            && side.contains(&self.height)
+            && off.contains(&self.x)
+            && off.contains(&self.y)
+    }
+}
+
+/// The layer places read from a file ([`Menu::psd_layer_places`]), those outside reason ([`PsdLayerPlace::in_reason`])
+/// and all but the last of one layer's left out.
+fn places_in_reason<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<Vec<PsdLayerPlace>, D::Error> {
+    let mut places = Vec::<PsdLayerPlace>::deserialize(from)?;
+    // From the last, the first of each layer (M6.1363: each layer looked up once; a file may have any number).
+    let mut layers = std::collections::HashSet::new();
+    places.reverse();
+    places.retain(|place| place.in_reason() && layers.insert(place.layer));
+    places.reverse();
+    Ok(places)
 }
 
 /// A PSD button set whose button was deleted ([`Menu::deleted_psd_sets`]) or converted to an object
@@ -549,15 +665,92 @@ pub struct ConvertedPsdSet {
     /// How the button was mirrored and turned then: the set is drawn so over [`ConvertedPsdSet::rect`].
     #[serde(default, skip_serializing_if = "Orientation::is_identity")]
     pub orientation: Orientation,
+    /// M6.1324: the button's video frame then, which stays where the button had it with the picture it showed, as
+    /// Encore's object does (docs/encore-behavior.md 9.79). `None` for a button without one (and a set converted before
+    /// M6.1324, whose frame is where the PSD has it, among its layers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<ConvertedThumbnail>,
+}
+
+/// The video frame of a PSD button set converted to an object ([`ConvertedPsdSet::thumbnail`], M6.1324): as its button
+/// had it, of the box the set is drawn over ([`ConvertedPsdSet::rect`]), with the picture it showed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertedThumbnail {
+    /// Its area, as the button's [`Button::thumbnail`].
+    pub area: crate::thumbnail::ThumbnailArea,
+    /// How far it was moved on its own (Direct Selection), as the button's [`Button::thumbnail_offset`].
+    #[serde(default, skip_serializing_if = "is_zero_offset")]
+    pub offset: [i16; 2],
+    /// The picture the frame showed then (of what the button linked to), kept as it was: as in Encore, a poster frame
+    /// set afterwards, the timeline taken away and the menu's Animate Buttons do not change it (it does not move).
+    /// `None`: the frame's own pixels. M6.1330: as [`ConvertedThumbnail::pixels`] keeps it now; a frame of a project
+    /// saved by an M6.1324 build has this (its pixels are made from it when the project is opened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<crate::thumbnail::ThumbnailSource>,
+    /// M6.1330: the picture the frame showed then, as its pixels at the frame's size, as Encore's object keeps it: the
+    /// asset it was taken from can go, and the picture stays (docs/encore-behavior.md 9.79). Before
+    /// [`ConvertedThumbnail::picture`].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::kept_picture::or_none"
+    )]
+    pub pixels: Option<crate::KeptPicture>,
 }
 
 impl ConvertedPsdSet {
-    /// The set `button` draws, where it draws it ([`DeletedPsdSet::of`]).
+    /// The set `button` draws, where it draws it ([`DeletedPsdSet::of`]), and its video frame (its picture is the
+    /// project's to give: [`crate::Project::keep_converted_picture`]).
     pub fn of(button: &Button) -> Option<Self> {
         Some(Self {
             set: DeletedPsdSet::of(button)?,
             rect: Some(button.content_box()),
             orientation: button.orientation,
+            thumbnail: button.thumbnail.map(|area| ConvertedThumbnail {
+                area,
+                offset: button.thumbnail_offset,
+                picture: None,
+                pixels: None,
+            }),
+        })
+    }
+
+    /// M6.1324: its video frame as a button that has only it ([`Menu::converted_thumbnails`]): the converted button's
+    /// box, frame and orientation, without a link, hidden with the object (`hidden`). `None` without a frame or a box.
+    pub fn thumbnail_button(&self, hidden: bool) -> Option<Button> {
+        let thumbnail = self.thumbnail.as_ref()?;
+        Some(Button {
+            name: self.set.name.clone(),
+            label: String::new(),
+            rect: self.rect?,
+            link: Link::NotSet,
+            auto_activate: false,
+            override_link: None,
+            override_streams: LinkStreams::default(),
+            highlight_group: 0,
+            sync_name: false,
+            name_from_link: false,
+            routes: None,
+            audio: None,
+            subtitle: crate::model::SubtitleDefault::default(),
+            shadow: None,
+            effects: crate::effects::LayerEffects::default(),
+            kind: ButtonKind::default(),
+            text_subpicture: false,
+            transition: None,
+            label_format: TextFormat::default(),
+            label_font_style: None,
+            orientation: self.orientation,
+            thumbnail: Some(thumbnail.area),
+            subpicture: None,
+            label_offset: [0, 0],
+            thumbnail_offset: thumbnail.offset,
+            body: None,
+            hidden,
+            locked: true,
+            psd_layer: self.set.layer,
+            label_frame_scale: None,
         })
     }
 }
@@ -595,7 +788,7 @@ fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
 
-fn is_false(value: &bool) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
 
@@ -739,6 +932,50 @@ pub struct MenuText {
     /// fit a frame go on in the next. `None`: a text on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<TextThread>,
+    /// How much wider than tall its characters are drawn in frame pixels, in [`FRAME_SCALE_UNIT`]ths (M6.1345: Encore
+    /// draws a text made on a menu at 1 / the frame's pixel aspect ratio, so that it keeps its font's shape on the
+    /// screen, and leaves it so when the menu's aspect ratio changes; see [`new_frame_scale`]). Read within
+    /// [`MIN_FRAME_SCALE`]..=[`MAX_FRAME_SCALE`]. `None`: a text made before M6.1345, drawn as DiscCraft drew it then
+    /// (1 on a 4:3 menu, 3/4 on a 16:9 one).
+    #[serde(
+        default,
+        deserialize_with = "frame_scale_in_reason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub frame_scale: Option<u16>,
+}
+
+impl MenuText {
+    /// The text a button's label leaves on its menu when the button becomes an object (Encore's Convert to Object):
+    /// where the button is, as high as it is (within [`MIN_TEXT_SIZE`]..=[`MAX_TEXT_SIZE`]), with its layer effects
+    /// (M6.342). `None` for a button without a label.
+    pub fn of_button(button: &Button) -> Option<MenuText> {
+        if button.label.trim().is_empty() {
+            return None;
+        }
+        Some(MenuText {
+            effects: button.effects,
+            box_width: None,
+            box_height: None,
+            text: button.label.clone(),
+            x: button.rect.x,
+            y: button.rect.y,
+            size: button.rect.h.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE),
+            color: None,
+            font: None,
+            font_style: None,
+            format: TextFormat::default(),
+            shadow: None,
+            orientation: Orientation::default(),
+            hidden: false,
+            locked: false,
+            vertical: false,
+            spans: Vec::new(),
+            thread: None,
+            // It keeps the width its characters had on the button (M6.1345).
+            frame_scale: button.label_frame_scale,
+        })
+    }
 }
 
 /// Where a text frame is in a threaded text (M6.766): the frames that share an `id` show one text in the order of
@@ -1511,12 +1748,15 @@ impl NormalColor {
     }
 }
 
-/// Encore's colour set: three highlight groups (every button picks one, `Button::highlight_group`) and the
-/// normal colour.
+/// Encore's colour set: highlight groups 1 and 2 (every button picks one, `Button::highlight_group`) and the normal
+/// colours. M6.1298: DiscCraft had a third group before; it stays in every set (and is saved as before) for the menus
+/// whose buttons are in it ([`Project::uses_third_highlight_group`]), and is not offered otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColorSet {
-    /// Groups 1 to 3.
+    /// Groups 1 to 3 (the third for menus from before M6.1298). Read from 2 (Encore's) or 3: of 2, the third is a copy
+    /// of the first, as no button uses it.
+    #[serde(deserialize_with = "two_or_three_groups")]
     pub groups: [HighlightGroup; 3],
     /// The normal state (Encore's 標準グループ).
     #[serde(default, skip_serializing_if = "NormalColor::is_default")]
@@ -1526,14 +1766,50 @@ pub struct ColorSet {
     pub normal_more: Option<[NormalColor; 2]>,
 }
 
-/// Normal colours 2 and 3 of a set without its own: Encore's dark and mid grey, not seen (opacity 0).
+/// The highlight groups a button picks from, as Encore's colour sets have them (M6.1298). A menu made before with a
+/// button in a third group keeps it ([`Project::uses_third_highlight_group`]).
+pub const HIGHLIGHT_GROUPS: u8 = 2;
+
+/// [`ColorSet::groups`] from 2 groups (Encore's; the third a copy of the first) or 3 (as DiscCraft saved them before
+/// M6.1298), no more read.
+fn two_or_three_groups<'de, D>(deserializer: D) -> Result<[HighlightGroup; 3], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Groups;
+    impl<'de> serde::de::Visitor<'de> for Groups {
+        type Value = [HighlightGroup; 3];
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("2 or 3 highlight groups")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let length = |found| serde::de::Error::invalid_length(found, &self);
+            let first: HighlightGroup = seq.next_element()?.ok_or_else(|| length(0))?;
+            let second: HighlightGroup = seq.next_element()?.ok_or_else(|| length(1))?;
+            let third: Option<HighlightGroup> = seq.next_element()?;
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(length(4));
+            }
+            Ok([first, second, third.unwrap_or(first)])
+        }
+    }
+    deserializer.deserialize_seq(Groups)
+}
+
+/// Normal colours 2 and 3 of a set without its own: Encore's dark and mid grey, not seen (opacity 0). M6.1318: 63 and
+/// 127, as Encore's colour set file has them (64 and 128 before).
 pub const DEFAULT_NORMAL_MORE: [NormalColor; 2] = [
     NormalColor {
-        color: [64, 64, 64],
+        color: [63, 63, 63],
         opacity: 0,
     },
     NormalColor {
-        color: [128, 128, 128],
+        color: [127, 127, 127],
         opacity: 0,
     },
 ];
@@ -1599,6 +1875,31 @@ impl Menu {
         }
     }
 
+    /// Where the layer of its PSD with this layer id draws once moved or scaled ([`Menu::psd_layer_places`],
+    /// M6.1331), or `None` where the PSD has it.
+    pub fn psd_layer_place(&self, layer: u32) -> Option<PsdLayerPlace> {
+        self.psd_layer_places
+            .iter()
+            .find(|place| place.layer == layer)
+            .copied()
+    }
+
+    /// Puts the layer of its PSD that `place` names there (M6.1331); `own`: the box the layer covers in the PSD, when
+    /// known, where it is placed no longer.
+    pub fn set_psd_layer_place(&mut self, place: PsdLayerPlace, own: Option<[i64; 4]>) {
+        self.psd_layer_places
+            .retain(|kept| kept.layer != place.layer);
+        let at = [
+            i64::from(place.x),
+            i64::from(place.y),
+            i64::from(place.width),
+            i64::from(place.height),
+        ];
+        if own != Some(at) {
+            self.psd_layer_places.push(place);
+        }
+    }
+
     /// Whether the PSD button set with this layer id and name was deleted with its button ([`Menu::deleted_psd_sets`]),
     /// and not converted to an object (M6.1259: a copy of its button was, and that object stays).
     pub fn psd_set_deleted(&self, layer: Option<u32>, name: &str) -> bool {
@@ -1618,6 +1919,44 @@ impl Menu {
         self.converted_psd_sets
             .iter()
             .find(|converted| converted.set.is(layer, name))
+    }
+
+    /// M6.1324: the video frames of the PSD button sets converted to objects, each as a button that has only it
+    /// ([`ConvertedPsdSet::thumbnail_button`]) and with what it keeps (its picture), in the order of
+    /// [`Menu::converted_psd_sets`]: the video thumbnails after the buttons' ([`Menu::thumbnail_holder`]). Of a menu made
+    /// from a layered document only.
+    pub fn converted_thumbnails(&self) -> impl Iterator<Item = (Button, &ConvertedThumbnail)> + '_ {
+        let document = self.background.document().is_some();
+        self.converted_psd_sets
+            .iter()
+            .filter(move |_| document)
+            .filter_map(|converted| {
+                let kept = converted.thumbnail.as_ref()?;
+                Some((self.converted_thumbnail(converted)?, kept))
+            })
+    }
+
+    /// M6.1324: the video frame of `converted` (one of this menu's) as a button that has only it
+    /// ([`ConvertedPsdSet::thumbnail_button`]), hidden when the menu hides the object's group.
+    pub fn converted_thumbnail(&self, converted: &ConvertedPsdSet) -> Option<Button> {
+        let hidden = converted
+            .set
+            .layer
+            .is_some_and(|layer| self.psd_layer_hidden(layer) == Some(true));
+        converted.thumbnail_button(hidden)
+    }
+
+    /// M6.1324: what holds video thumbnail `index` of the menu: button `index`, or past the buttons, a converted button's
+    /// video frame ([`Menu::converted_thumbnails`], numbered on from the buttons as
+    /// [`crate::Project::menu_thumbnails`] numbers them).
+    pub fn thumbnail_holder(&self, index: usize) -> Option<std::borrow::Cow<'_, Button>> {
+        match index.checked_sub(self.buttons.len()) {
+            None => self.buttons.get(index).map(std::borrow::Cow::Borrowed),
+            Some(converted) => self
+                .converted_thumbnails()
+                .nth(converted)
+                .map(|(frame, _)| std::borrow::Cow::Owned(frame)),
+        }
     }
 
     /// Notes that `button`'s PSD button set goes with it (M6.1254, Delete): for a menu made from a layered
@@ -1759,27 +2098,44 @@ impl Menu {
         }
     }
 
-    /// Which colour set the menu uses (Encore's Color Set: Automatic, Menu Default, or a set of its own).
+    /// Which colour set the menu uses (Encore's Color Set: Automatic, Menu Default, a named set of the project, or a
+    /// set of its own).
     pub fn color_set_kind(&self) -> MenuColorSetKind {
-        match (self.color_set, self.own_color_set) {
-            (None, _) => MenuColorSetKind::Automatic,
-            (Some(_), false) => MenuColorSetKind::MenuDefault,
-            (Some(_), true) => MenuColorSetKind::Custom,
+        match (self.color_set, self.own_color_set, &self.color_set_name) {
+            (None, _, _) => MenuColorSetKind::Automatic,
+            (Some(_), false, _) => MenuColorSetKind::MenuDefault,
+            (Some(_), true, Some(_)) => MenuColorSetKind::Named,
+            (Some(_), true, None) => MenuColorSetKind::Custom,
         }
+    }
+
+    /// The named colour set of the project the menu is on ([`MenuColorSetKind::Named`]), if any.
+    pub fn named_color_set(&self) -> Option<&str> {
+        (self.color_set_kind() == MenuColorSetKind::Named)
+            .then_some(self.color_set_name.as_deref())
+            .flatten()
     }
 
     /// The menu's colour set: its own, or the automatic one: the highlight colour (selected) and white (activated)
     /// for all three groups, except that a PSD menu's groups 1 and 2 are in the colours of its buttons' subpicture
-    /// layers, selected and activated, fully opaque (Encore's 自動). A colour without a layer is Encore's: a tint of
-    /// the group's own colours (group 1 yellow when selected and red when activated, group 2 magenta and blue) at
-    /// 47 % (M6.336).
+    /// layers, selected and activated, at the opacity their layers give ([`layer_contrast`], M6.1464; fully opaque
+    /// for layers of 100 %, Encore's 自動). A colour without a layer is Encore's: a tint of the group's own colours
+    /// (group 1 yellow when selected and red when activated, group 2 magenta and blue) at 47 % (M6.336).
     pub fn color_set_or_default(&self) -> ColorSet {
         self.color_set.unwrap_or_else(|| {
             let mut groups =
                 [HighlightGroup::new(self.highlight_color, DEFAULT_ACTIVATED_COLOR); 3];
-            for (index, (colors, (selected_base, activated_base))) in [
-                (self.subpicture_colors, ([255, 255, 0], [255, 0, 0])),
-                (self.second_subpicture_colors, ([255, 0, 255], [0, 0, 255])),
+            for (index, (colors, opacities, (selected_base, activated_base))) in [
+                (
+                    self.subpicture_colors,
+                    self.subpicture_opacities,
+                    ([255, 255, 0], [255, 0, 0]),
+                ),
+                (
+                    self.second_subpicture_colors,
+                    self.second_subpicture_opacities,
+                    ([255, 0, 255], [0, 0, 255]),
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -1788,25 +2144,34 @@ impl Menu {
                     continue;
                 };
                 let [first, second, third] = colors;
+                let [first_opacity, second_opacity, third_opacity] = opacities.map(layer_percent);
                 let base = *slot;
                 let mut group = HighlightGroup::new(
                     first.unwrap_or(base.selected),
                     first.unwrap_or(base.activated),
                 );
-                group.more = Some([(2, second), (3, third)].map(|(n, own)| match own {
-                    Some(own) => GroupColor {
-                        selected: own,
-                        selected_opacity: 100,
-                        activated: own,
-                        activated_opacity: 100,
-                    },
-                    None => GroupColor {
-                        selected: automatic_tint(selected_base, n),
-                        selected_opacity: AUTOMATIC_TINT_OPACITY,
-                        activated: automatic_tint(activated_base, n),
-                        activated_opacity: AUTOMATIC_TINT_OPACITY,
-                    },
-                }));
+                if first.is_some() {
+                    group.selected_opacity = first_opacity;
+                    group.activated_opacity = first_opacity;
+                }
+                group.more = Some(
+                    [(2, second, second_opacity), (3, third, third_opacity)].map(
+                        |(n, own, opacity)| match own {
+                            Some(own) => GroupColor {
+                                selected: own,
+                                selected_opacity: opacity,
+                                activated: own,
+                                activated_opacity: opacity,
+                            },
+                            None => GroupColor {
+                                selected: automatic_tint(selected_base, n),
+                                selected_opacity: AUTOMATIC_TINT_OPACITY,
+                                activated: automatic_tint(activated_base, n),
+                                activated_opacity: AUTOMATIC_TINT_OPACITY,
+                            },
+                        },
+                    ),
+                );
                 *slot = group;
             }
             ColorSet {
@@ -1864,9 +2229,12 @@ pub enum MenuColorSetKind {
     Automatic,
     /// The project's one Menu Default set, which every menu on it shares (M6.1275, as Encore's).
     MenuDefault,
-    /// A set of the menu's own ([`Menu::own_color_set`]): one taken from the project's named sets or a file, colours
-    /// given to an automatic menu one at a time, or the Menu Default a menu of a project from before M6.1275 kept for
-    /// itself when it differs from most menus'.
+    /// One of the project's named sets ([`Menu::color_set_name`]), which every menu on it shares (M6.1377, as
+    /// Encore's).
+    Named,
+    /// A set of the menu's own ([`Menu::own_color_set`]): one read from a file, colours given to an automatic menu one
+    /// at a time, a named set taken before M6.1377 (a copy), or the Menu Default a menu of a project from before
+    /// M6.1275 kept for itself when it differs from most menus'.
     Custom,
 }
 
@@ -2020,6 +2388,9 @@ impl ButtonDefaults {
 /// The most guides on one menu.
 pub const MAX_MENU_GUIDES: usize = 64;
 
+/// The farthest a guide lies from the picture's top or left edge, either way, in frame pixels ([`Guide::place`]).
+pub const MAX_GUIDE_PLACE: i32 = 65_535;
+
 /// The guides Encore CS6's blank menu starts with: the action-safe lines (5% in from each edge) and the title-safe
 /// lines (10% in), four each way (1920x1080: x 96 / 192 / 1728 / 1824, y 54 / 108 / 972 / 1026).
 pub fn safe_area_guides(frame: (u16, u16)) -> Vec<Guide> {
@@ -2032,14 +2403,12 @@ pub fn safe_area_guides(frame: (u16, u16)) -> Vec<Guide> {
             length.saturating_sub(action),
         ]
     };
-    let across = lines(frame.1).into_iter().map(|position| Guide {
-        orientation: GuideOrientation::Horizontal,
-        position,
-    });
-    let down = lines(frame.0).into_iter().map(|position| Guide {
-        orientation: GuideOrientation::Vertical,
-        position,
-    });
+    let across = lines(frame.1)
+        .into_iter()
+        .map(|position| Guide::at(GuideOrientation::Horizontal, i32::from(position)));
+    let down = lines(frame.0)
+        .into_iter()
+        .map(|position| Guide::at(GuideOrientation::Vertical, i32::from(position)));
     down.chain(across).collect()
 }
 
@@ -2050,8 +2419,51 @@ pub fn safe_area_guides(frame: (u16, u16)) -> Vec<Guide> {
 pub struct Guide {
     /// Which way the line runs.
     pub orientation: GuideOrientation,
-    /// Its position in frame pixels: the y of a horizontal guide, the x of a vertical one.
+    /// Its position in frame pixels: the y of a horizontal guide, the x of a vertical one. Past the frame's height or
+    /// width for a guide below or right of the picture; 0 for one above or left of it ([`Guide::before`]).
     pub position: u16,
+    /// How far above (a horizontal guide) or left of (a vertical one) the picture the guide lies, in frame pixels; 0
+    /// for one on the picture or past it. M6.1469 (docs/encore-behavior.md 9.117): Encore keeps a guide dropped on the
+    /// viewer's ground around the menu where it was dropped, above and left of the menu too.
+    #[serde(default, skip_serializing_if = "is_zero_before")]
+    pub before: u16,
+}
+
+fn is_zero_before(before: &u16) -> bool {
+    *before == 0
+}
+
+impl Guide {
+    /// A guide running `orientation` at `place` frame pixels from the picture's top or left edge (negative: above or
+    /// left of it), within [`MAX_GUIDE_PLACE`] either way.
+    #[must_use]
+    pub fn at(orientation: GuideOrientation, place: i32) -> Self {
+        let place = place.clamp(-MAX_GUIDE_PLACE, MAX_GUIDE_PLACE);
+        let distance = u16::try_from(place.unsigned_abs()).unwrap_or(u16::MAX);
+        if place < 0 {
+            Self {
+                orientation,
+                position: 0,
+                before: distance,
+            }
+        } else {
+            Self {
+                orientation,
+                position: distance,
+                before: 0,
+            }
+        }
+    }
+
+    /// Where the guide lies: frame pixels from the picture's top or left edge, negative above or left of it.
+    #[must_use]
+    pub fn place(&self) -> i32 {
+        if self.before > 0 {
+            -i32::from(self.before)
+        } else {
+            i32::from(self.position)
+        }
+    }
 }
 
 /// Which way a [`Guide`] runs.
@@ -2093,6 +2505,7 @@ impl Default for Menu {
             graphics: Vec::new(),
             color_set: None,
             own_color_set: false,
+            color_set_name: None,
             auto_route: true,
             button_offset: 0,
             popup: false,
@@ -2103,11 +2516,14 @@ impl Default for Menu {
             rich_highlights: false,
             subpicture_colors: [None; 3],
             second_subpicture_colors: [None; 3],
+            subpicture_opacities: [None; 3],
+            second_subpicture_opacities: [None; 3],
             page_of: None,
             psd_page: None,
             deleted_psd_sets: Vec::new(),
             converted_psd_sets: Vec::new(),
             psd_layer_eyes: Vec::new(),
+            psd_layer_places: Vec::new(),
             psd_fit: None,
         }
     }
@@ -2119,6 +2535,27 @@ fn default_text_color() -> [u8; 3] {
 
 fn no_colors(colors: &[Option<[u8; 3]>; 3]) -> bool {
     colors.iter().all(Option::is_none)
+}
+
+fn no_opacities(opacities: &[Option<u8>; 3]) -> bool {
+    opacities.iter().all(Option::is_none)
+}
+
+/// The contrast (0 to 15) at which Encore's automatic colour set draws the colour of a `(=n)` layer of `opacity` (0 to
+/// 255): 16 times the square of the opacity's share, to the nearest, at most 15 (M6.1464, docs/encore-behavior.md
+/// 9.115: 20 % gives 1, 40 % 3, 50 % 4, 60 % 6, 80 % 10, 90 % 13, 95 % 14 and 99 % 15).
+pub fn layer_contrast(opacity: u8) -> u8 {
+    let square = u32::from(opacity) * u32::from(opacity);
+    let whole = 255 * 255;
+    u8::try_from(((32 * square + whole) / (2 * whole)).min(15)).unwrap_or(15)
+}
+
+/// The opacity in per cent of a colour set's colour that the automatic set takes from a `(=n)` layer of `opacity`
+/// (`None` for 100 %): one that is [`layer_contrast`] on a DVD.
+fn layer_percent(opacity: Option<u8>) -> u8 {
+    opacity.map_or(100, |opacity| {
+        crate::color_set_file::contrast_to_opacity(layer_contrast(opacity))
+    })
 }
 
 fn default_highlight_color() -> [u8; 3] {
@@ -2142,6 +2579,58 @@ pub fn active_width((width, height): (u16, u16)) -> u16 {
         (720, 576) => PAL_ACTIVE_WIDTH,
         (720, _) => ACTIVE_WIDTH,
         _ => width,
+    }
+}
+
+/// M6.1345: [`MenuText::frame_scale`] and [`Button::label_frame_scale`] count in these parts of one.
+pub const FRAME_SCALE_UNIT: u16 = 10_000;
+/// The narrowest [`MenuText::frame_scale`] drawn: a project's smaller ones are drawn as this.
+pub const MIN_FRAME_SCALE: u16 = 2_500;
+/// The widest [`MenuText::frame_scale`] drawn: a project's larger ones are drawn as this.
+pub const MAX_FRAME_SCALE: u16 = 40_000;
+
+/// A [`MenuText::frame_scale`] or [`Button::label_frame_scale`] read from a file, within
+/// [`MIN_FRAME_SCALE`]..=[`MAX_FRAME_SCALE`] (M6.1345).
+fn frame_scale_in_reason<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<Option<u16>, D::Error> {
+    Ok(
+        Option::<u16>::deserialize(from)?
+            .map(|scale| scale.clamp(MIN_FRAME_SCALE, MAX_FRAME_SCALE)),
+    )
+}
+
+/// M6.1345: the [`MenuText::frame_scale`] of a text (or a button's text) made now on a menu of `settings`, a 16:9 one
+/// when `widescreen`: as Encore CS6 draws a new text (docs/encore-behavior.md 9.87), 1 / the frame's pixel aspect
+/// ratio, the picture's [`active_width`] over the width of its 4:3 or 16:9 shape at the frame's height (NTSC: 11/10
+/// on 4:3, 33/40 on 16:9; PAL: 702/768 and 702/1024), and 1 on an HD frame of square pixels.
+#[must_use]
+pub fn new_frame_scale(settings: &DiscSettings, widescreen: bool) -> u16 {
+    let frame = frame_size(settings);
+    let shape = if widescreen { 16.0 / 9.0 } else { 4.0 / 3.0 };
+    let shown = f64::from(frame.1.max(1)) * shape;
+    let scale = if frame.0 > 720 {
+        1.0
+    } else {
+        f64::from(active_width(frame)) / shown
+    };
+    // Within the u16 range after the clamp, so the cast is exact.
+    (scale * f64::from(FRAME_SCALE_UNIT))
+        .round()
+        .clamp(f64::from(MIN_FRAME_SCALE), f64::from(MAX_FRAME_SCALE)) as u16
+}
+
+/// M6.1345: how much wider than tall a text of `frame_scale` ([`MenuText::frame_scale`]) is drawn on a menu, 16:9
+/// when `widescreen`: its own scale within [`MIN_FRAME_SCALE`]..=[`MAX_FRAME_SCALE`], or for a text made before
+/// M6.1345 (`None`) 1 on a 4:3 menu and 3/4 on a 16:9 one (16:9 pixels are 4/3 as wide as 4:3 ones).
+#[must_use]
+pub fn drawn_frame_scale(frame_scale: Option<u16>, widescreen: bool) -> f32 {
+    match frame_scale {
+        Some(scale) => {
+            f32::from(scale.clamp(MIN_FRAME_SCALE, MAX_FRAME_SCALE)) / f32::from(FRAME_SCALE_UNIT)
+        }
+        None if widescreen => 0.75,
+        None => 1.0,
     }
 }
 
@@ -2196,7 +2685,8 @@ impl Project {
     /// Adds a menu.
     pub fn add_menu(&mut self, name: Option<String>) -> Result<MenuId, ProjectError> {
         let id = MenuId(self.alloc_id()?);
-        let name = name.unwrap_or_else(|| self.words.menu(id.0));
+        // M6.1444: "Menu", numbered as Encore numbers a menu's name (it was "Menu <item number>").
+        let name = name.unwrap_or_else(|| self.menu_name(self.words.menu_name()));
         self.menus.insert(
             id,
             Menu {
@@ -2210,12 +2700,39 @@ impl Project {
         Ok(id)
     }
 
-    /// Whether the disc's menus are 16:9: the first menu's choice (a DVD's menus share one aspect ratio).
+    /// Whether the disc's menus are 16:9: the first menu's choice. A Blu-ray's menus share it; on a DVD it is the
+    /// VMGM's, and the menus of the other aspect ratio are in a title set's menus (M6.1301, [`Self::menu_wide_on_disc`]).
     pub fn menus_wide(&self) -> bool {
         self.menus
             .values()
             .next()
             .is_some_and(|menu| menu.widescreen)
+    }
+
+    /// M6.1301: whether `menu` is 16:9 on the disc: its own aspect ratio on a DVD (as Encore, which puts each aspect
+    /// ratio's menus into a domain of their own), the first menu's on a Blu-ray (an SD Blu-ray's menus share one;
+    /// an HD one's frame is 16:9).
+    pub fn menu_wide_on_disc(&self, menu: &Menu) -> bool {
+        match self.settings.kind {
+            crate::model::DiscKind::Dvd => menu.widescreen,
+            crate::model::DiscKind::BluRay => self.menus_wide(),
+        }
+    }
+
+    /// M6.1375: the buttons of `menu` that can be pressed on the disc: a DVD's menu page holds [`MAX_BUTTONS`], and the
+    /// others are in its picture only (Encore CS6: "The extra buttons will not be usable in built DVD"). A Blu-ray has all.
+    pub fn buttons_on_disc<'a>(&self, menu: &'a Menu) -> &'a [Button] {
+        let most = match self.settings.kind {
+            crate::model::DiscKind::Dvd => MAX_BUTTONS,
+            crate::model::DiscKind::BluRay => menu.buttons.len(),
+        };
+        menu.buttons.get(..most).unwrap_or(&menu.buttons)
+    }
+
+    /// M6.1391: whether `menu` has more buttons than the disc's page can have (Encore CS6 says so when a menu is imported,
+    /// for a DVD).
+    pub fn has_buttons_past_the_disc(&self, menu: &Menu) -> bool {
+        self.buttons_on_disc(menu).len() < menu.buttons.len()
     }
 
     /// Borrows a menu.
@@ -2236,13 +2753,14 @@ impl Project {
         rect: Option<Rect>,
         link: Link,
     ) -> Result<usize, ProjectError> {
-        let index = self
+        let (index, widescreen) = self
             .menu(menu)
-            .ok_or_else(|| ProjectError::Invalid("menu does not exist".to_string()))?
-            .buttons
-            .len();
+            .map(|found| (found.buttons.len(), found.widescreen))
+            .ok_or_else(|| ProjectError::Invalid("menu does not exist".to_string()))?;
+        // M6.1345: its text is drawn as Encore draws a text made now on this menu.
+        let label_frame_scale = Some(new_frame_scale(&self.settings, widescreen));
 
-        if index >= MAX_BUTTONS {
+        if index >= MOST_MENU_BUTTONS {
             return Err(ProjectError::Invalid(
                 "menu has too many buttons".to_string(),
             ));
@@ -2296,6 +2814,7 @@ impl Project {
             psd_layer: None,
             hidden: false,
             locked: false,
+            label_frame_scale,
         });
 
         Ok(index)
@@ -2311,8 +2830,8 @@ impl Project {
 #[cfg(test)]
 mod color_set_tests {
     use super::{
-        ColorSet, DEFAULT_NORMAL_MORE, GroupColor, HighlightGroup, NormalColor, opacity_to_alpha,
-        opacity_to_contrast, tint,
+        ColorSet, DEFAULT_NORMAL_MORE, GroupColor, HighlightGroup, NormalColor, layer_contrast,
+        opacity_to_alpha, opacity_to_contrast, tint,
     };
 
     #[test]
@@ -2387,6 +2906,56 @@ mod color_set_tests {
         assert_eq!(menu.color_set_or_default(), plain);
     }
 
+    /// M6.1464: the automatic set draws the colour of a `(=n)` layer below 100 % at the contrast Encore gives it
+    /// (docs/encore-behavior.md 9.115: each opacity measured there, as a layer's byte), selected and activated.
+    #[test]
+    fn a_faint_layers_colour_is_drawn_at_encores_contrast() {
+        for (opacity, contrast) in [
+            (13, 0),
+            (26, 0),
+            (38, 0),
+            (51, 1),
+            (64, 1),
+            (77, 1),
+            (89, 2),
+            (102, 3),
+            (115, 3),
+            (128, 4),
+            (153, 6),
+            (179, 8),
+            (204, 10),
+            (230, 13),
+            (242, 14),
+            (252, 15),
+            (255, 15),
+        ] {
+            assert_eq!(layer_contrast(opacity), contrast, "{opacity}");
+        }
+        let mut menu = crate::Menu {
+            subpicture_colors: [Some([255, 255, 255]), Some([255, 0, 0]), None],
+            subpicture_opacities: [Some(51), Some(102), None],
+            second_subpicture_colors: [Some([255, 255, 255]), None, None],
+            second_subpicture_opacities: [Some(204), None, None],
+            ..crate::Menu::default()
+        };
+        let set = menu.color_set_or_default();
+        let contrast = |(_, opacity): ([u8; 3], u8)| opacity_to_contrast(opacity);
+        assert_eq!(contrast(set.groups[0].selected_color(1)), 1);
+        assert_eq!(contrast(set.groups[0].activated_color(1)), 1);
+        assert_eq!(contrast(set.groups[0].selected_color(2)), 3);
+        assert_eq!(contrast(set.groups[0].activated_color(2)), 3);
+        assert_eq!(set.groups[0].selected_color(2).0, [255, 0, 0]);
+        // Colour 3 has no layer: the tint at 47 % as before.
+        assert_eq!(set.groups[0].selected_color(3).1, 47);
+        assert_eq!(contrast(set.groups[1].selected_color(1)), 10);
+        // A layer of 100 % stays fully opaque.
+        menu.second_subpicture_opacities = [None; 3];
+        assert_eq!(
+            menu.color_set_or_default().groups[1].selected_color(1).1,
+            100
+        );
+    }
+
     #[test]
     fn colours_two_and_three_are_tints_until_set() -> Result<(), serde_json::Error> {
         assert_eq!(tint([255, 0, 100], 1), [255, 0, 100]);
@@ -2431,6 +3000,69 @@ mod color_set_tests {
         assert_eq!(set.normal_color(2).opacity, 30);
         assert!(!set.is_valid());
         Ok(())
+    }
+
+    /// M6.1298: a colour set is read from Encore's two highlight groups (the third, which no button of a new menu
+    /// uses, a copy of the first) or from the three DiscCraft saved before, kept as they were and written back the
+    /// same; fewer than two or more than three are not a colour set.
+    #[test]
+    fn a_colour_set_reads_two_or_three_highlight_groups() -> Result<(), serde_json::Error> {
+        let group = |n: u8| format!(r#"{{"selected": [{n}, 0, 0], "activated": [0, {n}, 0]}}"#);
+        let set = |groups: &[u8]| {
+            let groups: Vec<String> = groups.iter().map(|n| group(*n)).collect();
+            serde_json::from_str::<ColorSet>(&format!(r#"{{"groups": [{}]}}"#, groups.join(", ")))
+        };
+        let two = set(&[1, 2])?;
+        assert_eq!(two.groups.map(|group| group.selected[0]), [1, 2, 1]);
+        let three = set(&[1, 2, 3])?;
+        assert_eq!(three.groups.map(|group| group.selected[0]), [1, 2, 3]);
+        let written = serde_json::to_value(three)?;
+        assert_eq!(written["groups"].as_array().map(Vec::len), Some(3));
+        assert_eq!(serde_json::from_value::<ColorSet>(written)?, three);
+        assert!(set(&[1]).is_err());
+        assert!(set(&[]).is_err());
+        assert!(set(&[1, 2, 3, 4]).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::{Guide, GuideOrientation, MAX_GUIDE_PLACE};
+
+    /// M6.1469 (docs/encore-behavior.md 9.117): as in Encore, a guide lies where it is dropped on the viewer's ground,
+    /// above or left of the picture too, and past it; on the picture and past it as before (only `position`), and
+    /// within the most either way.
+    #[test]
+    fn a_guide_lies_off_the_picture_either_way() {
+        for place in [0, 1, 240, 480, 600, 5000, -1, -37, -600] {
+            let guide = Guide::at(GuideOrientation::Horizontal, place);
+            assert_eq!(guide.place(), place);
+            assert!(guide.position == 0 || guide.before == 0, "{place}");
+        }
+        let above = Guide::at(GuideOrientation::Vertical, -37);
+        assert_eq!((above.position, above.before), (0, 37));
+        let past = Guide::at(GuideOrientation::Vertical, 600);
+        assert_eq!((past.position, past.before), (600, 0));
+        assert_eq!(
+            Guide::at(GuideOrientation::Vertical, i32::MAX).place(),
+            MAX_GUIDE_PLACE
+        );
+        assert_eq!(
+            Guide::at(GuideOrientation::Vertical, i32::MIN).place(),
+            -MAX_GUIDE_PLACE
+        );
+        // A guide on the picture is written as before; one above it with how far.
+        let on = serde_json::to_value(Guide::at(GuideOrientation::Horizontal, 24)).ok();
+        assert_eq!(
+            on,
+            Some(serde_json::json!({"orientation": "horizontal", "position": 24}))
+        );
+        let off = serde_json::to_value(above).ok();
+        assert_eq!(
+            off,
+            Some(serde_json::json!({"orientation": "vertical", "position": 0, "before": 37}))
+        );
     }
 }
 
@@ -2536,12 +3168,39 @@ mod orientation_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        Button, ContentBox, MAX_BUTTONS, MAX_RECT_SIDE, Rect, auto_button_rect, frame_size,
+        Button, ContentBox, MAX_RECT_SIDE, MOST_MENU_BUTTONS, Rect, auto_button_rect, frame_size,
     };
     use crate::ids::MenuId;
     use crate::link::Link;
     use crate::model::{DiscSettings, Project, VideoStandard};
     use std::error::Error;
+
+    /// M6.1363: the layer places of a file are read in reason, the last of each layer's, and a file with any number of them
+    /// in a moment (each was looked for among all before it: a hundred thousand took seconds in a release build).
+    #[test]
+    fn the_last_place_of_each_layer_is_read() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let menu = project.add_menu(None)?;
+        let mut value = serde_json::to_value(project.menu(menu).ok_or("menu")?)?;
+        let place = |layer: u32, x: i32| serde_json::json!({"layer": layer, "x": x, "y": 0, "width": 8, "height": 9});
+        let mut places: Vec<serde_json::Value> = (0..100_000).map(|n| place(n, 1)).collect();
+        places.extend([place(5, 2), place(6, 1_000_000), place(3, 3), place(5, 4)]);
+        value["psdLayerPlaces"] = places.into();
+        let text = value.to_string();
+        let mut read = None;
+        disccraft_test_support::hostile::timed("places", text.as_bytes(), &mut |_, bytes| {
+            read = serde_json::from_slice::<super::Menu>(bytes).ok();
+        });
+        let read = read.ok_or("not read")?.psd_layer_places;
+        assert_eq!(read.len(), 100_000);
+        let found: Vec<(u32, i32)> = [0, 3, 4, 99_997, 99_998, 99_999]
+            .iter()
+            .filter_map(|at| read.get(*at).map(|place| (place.layer, place.x)))
+            .collect();
+        // (3 and 5 where their last ones are; the one of 6 far off the canvas is left out.)
+        assert_eq!(found, [(0, 1), (4, 1), (6, 1), (99_999, 1), (3, 3), (5, 4)]);
+        Ok(())
+    }
 
     /// M6.995: the sides a damaged project gives a button are read in reason, and what it says is kept otherwise.
     #[test]
@@ -2580,7 +3239,8 @@ mod tests {
         let mut project = Project::default();
         let menu = project.add_menu(None)?;
         assert_eq!(menu, MenuId(1));
-        assert_eq!(project.menu(menu).ok_or("missing menu")?.name, "Menu 1");
+        // M6.1444: the first menu's name has no number, as in Encore (it was the item number, "Menu 1").
+        assert_eq!(project.menu(menu).ok_or("missing menu")?.name, "Menu");
 
         let first = project.add_button(menu, "Play".to_string(), None, Link::Stop)?;
         let second = project.add_button(menu, "Quit".to_string(), None, Link::NotSet)?;
@@ -2635,7 +3295,7 @@ mod tests {
         let mut project = Project::default();
         let menu = project.add_menu(None)?;
 
-        for index in 0..MAX_BUTTONS {
+        for index in 0..MOST_MENU_BUTTONS {
             project.add_button(menu, format!("Button {index}"), None, Link::Stop)?;
         }
 

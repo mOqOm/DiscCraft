@@ -64,6 +64,8 @@ hevc = ["craft-video/hevc-encode", "craft-video/hevc-decode"]
 disccraft-test-support.workspace = true
 # An ICC profile for a picture of the tests (M6.1284).
 craft-cms.workspace = true
+# M6.1457: a small video for the test of a cache that several programs keep.
+disccraft-mpeg2venc.workspace = true
 
 [lints]
 workspace = true

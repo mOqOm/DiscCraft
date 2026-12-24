@@ -590,6 +590,12 @@ struct Router<'a> {
     row_of: Vec<Option<usize>>,
     /// The rows, each left to right.
     rows: Vec<Vec<usize>>,
+    /// M6.1359: looking round ([`Self::around`]), a button level with the one it looks from (centres within
+    /// [`LINE_TOLERANCE`] along the direction) counts only when numbered before it: so with two buttons beside Encore's
+    /// next / previous buttons routed apart (Encore CS6, 2026-12-23, docs/encore-behavior.md 9.96: of two buttons in a
+    /// column or a row beside a next or previous button, the second went to the first across, the first stayed; with
+    /// more buttons, as in the reporter's chapter page, both ways).
+    level_before_only: bool,
 }
 
 impl<'a> Router<'a> {
@@ -655,6 +661,7 @@ impl<'a> Router<'a> {
             columns,
             row_of,
             rows,
+            level_before_only: !others.is_empty() && rects.len() == 2,
         }
     }
 
@@ -1011,6 +1018,9 @@ impl<'a> Router<'a> {
                 continue;
             };
             let (step, squared) = direction.step(from, centre);
+            if self.level_before_only && step.abs() <= i128::from(LINE_TOLERANCE) && other > index {
+                continue;
+            }
             // `as` is exact enough for pixel distances.
             let distance = (squared as f64).sqrt();
             if distance <= 0.0 {
@@ -2051,6 +2061,89 @@ mod tests {
             super::button_routes(&menu, &plain),
             auto_route_with(&rects, &plain)
         );
+        Ok(())
+    }
+
+    /// M6.1359, Encore CS6 (2026-12-23, docs/encore-behavior.md 9.96, a DVD build of six pages from PSDs): a column of
+    /// three, and columns and a row beside a next or previous button, every route. Of two buttons level with each
+    /// other across the direction, the second goes to the first, the first stays (it went to the second before).
+    #[test]
+    fn columns_and_rows_beside_a_page_button_route_as_in_encore()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_project::{ButtonKind, Link, Project};
+        type Page<'a> = (
+            &'a [(u16, u16, u16, u16)],
+            Option<(usize, ButtonKind)>,
+            &'a [(u8, u8, u8, u8)],
+        );
+        let pages: [Page; 6] = [
+            (
+                &[
+                    (100, 100, 200, 40),
+                    (100, 200, 200, 40),
+                    (100, 300, 200, 40),
+                ],
+                None,
+                &[(3, 2, 1, 1), (1, 3, 2, 2), (2, 1, 3, 3)],
+            ),
+            (
+                &[
+                    (140, 100, 200, 40),
+                    (140, 200, 200, 40),
+                    (140, 300, 200, 40),
+                ],
+                Some((2, ButtonKind::Next)),
+                &[(1, 2, 1, 1), (1, 3, 1, 3), (2, 3, 2, 3)],
+            ),
+            (
+                &[
+                    (180, 100, 200, 40),
+                    (180, 200, 200, 40),
+                    (180, 300, 200, 40),
+                ],
+                Some((0, ButtonKind::Previous)),
+                &[(1, 2, 1, 2), (1, 3, 1, 2), (2, 3, 2, 2)],
+            ),
+            (
+                &[
+                    (220, 80, 200, 40),
+                    (220, 160, 200, 40),
+                    (220, 240, 200, 40),
+                    (220, 320, 200, 40),
+                ],
+                Some((3, ButtonKind::Next)),
+                &[(3, 2, 1, 1), (1, 3, 2, 2), (2, 4, 3, 4), (3, 4, 3, 4)],
+            ),
+            (
+                &[
+                    (260, 100, 300, 40),
+                    (260, 200, 200, 40),
+                    (260, 300, 100, 40),
+                ],
+                Some((2, ButtonKind::Next)),
+                &[(1, 3, 2, 3), (1, 2, 1, 1), (1, 3, 1, 3)],
+            ),
+            (
+                &[(60, 220, 160, 40), (260, 220, 160, 40), (460, 220, 160, 40)],
+                Some((2, ButtonKind::Next)),
+                &[(1, 1, 1, 2), (1, 3, 1, 3), (2, 3, 2, 3)],
+            ),
+        ];
+        for (number, (list, page, expected)) in pages.into_iter().enumerate() {
+            let mut project = Project::default();
+            let id = project.add_menu(None)?;
+            for rect in rects(list) {
+                project.add_button(id, "B".to_string(), Some(rect), Link::Stop)?;
+            }
+            let mut menu = project.menu(id).ok_or("menu")?.clone();
+            if let Some((index, kind)) = page
+                && let Some(button) = menu.buttons.get_mut(index)
+            {
+                button.kind = kind;
+            }
+            let routes = super::button_routes(&menu, &RouteOptions::default());
+            assert_eq!(routes, expected, "page {}", number + 1);
+        }
         Ok(())
     }
 

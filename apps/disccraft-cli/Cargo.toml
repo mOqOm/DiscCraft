@@ -26,6 +26,10 @@ clap.workspace = true
 [dev-dependencies]
 # M6.710: the check-disc test's temporary folder.
 disccraft-test-support.workspace = true
+# M6.1457: the media cache's test: a small video, and the application's settings that choose its folder.
+disccraft-mpeg2venc.workspace = true
+craft-settings.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

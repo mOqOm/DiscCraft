@@ -26,6 +26,46 @@ pub use disccraft_project::{Problem, Severity, has_errors};
 use disccraft_dvd::StopItem;
 use disccraft_project::{DiscKind, Project};
 
+/// M6.1326: a Blu-ray asset's own GOP told against the format its titles are made in, which may be its file's (an SD
+/// or an HD Blu-ray keeps video of an HD format in it, [`disccraft_dvd::asset_bd_video`]), where the project's own check
+/// (which knows only the asset's own format and the disc's) told it against another. M6.1359: a DVD asset's against
+/// film where the DVD makes it film ([`disccraft_dvd::asset_dvd_film`]: a film video with another preset too).
+fn gops_in_the_made_format(project: &Project, problems: &mut Vec<Problem>) {
+    for asset in project.assets.values() {
+        let own = match project.settings.kind {
+            DiscKind::BluRay => asset.bluray_gop_n.is_some(),
+            DiscKind::Dvd => asset.transcode_gop_n.is_some() && asset.transcode_kbps.is_some(),
+        };
+        if !own {
+            continue;
+        }
+        let told = project.shortened_gop(
+            asset,
+            (
+                project.asset_bd_video(asset.id),
+                project.asset_bd_mpeg2(asset.id),
+                asset.transcode_film,
+            ),
+        );
+        let made = project.shortened_gop(
+            asset,
+            (
+                disccraft_dvd::asset_bd_video(project, asset.id),
+                disccraft_dvd::asset_bd_mpeg2(project, asset.id),
+                project.settings.kind == DiscKind::Dvd
+                    && disccraft_dvd::asset_dvd_film(project, asset.id),
+            ),
+        );
+        if told == made {
+            continue;
+        }
+        if let Some(told) = told {
+            problems.retain(|problem| *problem != told);
+        }
+        problems.extend(made);
+    }
+}
+
 /// Checks the whole project before building.
 pub fn check_project(project: &Project) -> Vec<Problem> {
     // Its questions are all of the files as they are now.
@@ -44,6 +84,7 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
     // (M6.1243: and what each file's clips make of it is found once, not for each clip.)
     let _same = disccraft_dvd::ProjectLook::new(project);
     let mut problems = project.check();
+    gops_in_the_made_format(project, &mut problems);
     // M6.1143: what nothing leads to and would stop the build is left off the disc; what is wrong with it is told all the
     // same, but stops nothing.
     let left = disccraft_dvd::left_off(project);
@@ -58,12 +99,14 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
             }
         }
     }
-    let base_errors = has_errors(&problems);
+    let errors = problems.iter();
+    let errors = errors.filter(|problem| problem.severity == Severity::Error);
+    let errors: Vec<String> = errors.map(|problem| problem.code.clone()).collect();
 
     reach::check(project, &mut problems);
     say_left_off(&left, &mut problems);
     // What would stop the build at its files, clips and chapters (M6.867): an error, also where the project's own check
-    // only warns of it (a menu without buttons, a slideshow without slides, a file that is offline).
+    // only warns of it (a file that is offline).
     let stops = disccraft_dvd::build_stops(project);
     let of_the_disc = trimmed.as_ref().map(disccraft_dvd::build_stops);
     let undecodable = trimmed.as_ref().map(disccraft_dvd::undecodable_videos);
@@ -85,14 +128,19 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
             }),
     );
 
-    if !base_errors {
+    // (M6.1375: an error that the disc is made with all the same leaves the rest to be looked at.)
+    let on_the_disc = of_the_disc.as_ref().unwrap_or(&stops);
+    let stops_there =
+        |code: &String| code == "missingAsset" || on_the_disc.iter().any(|stop| stop.code == code);
+    if !errors.iter().any(stops_there) {
+        let built = disc.with_faults_as_built();
         // (A DVD's commands; a Blu-ray has no limit on its titles.)
         if project.settings.kind == DiscKind::Dvd {
-            check_navigation(disc, &mut problems);
+            check_navigation(&built, &mut problems);
         }
         // M6.698: buttons the arrow keys never reach.
         routing::check(disc, &mut problems);
-        capacity::check(disc, &mut problems);
+        capacity::check(&built, &mut problems);
         streams::check(disc, &mut problems);
         // The estimate failed at what is said above.
         let of_the_same = |code: &str| {
@@ -100,11 +148,11 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
                 "assetOffline",
                 "unreadableFile",
                 "undecodedSound",
-                "emptySlideshow",
+                "emptyClip",
+                "titleTooLong",
             ]
             .contains(&code)
         };
-        let on_the_disc = of_the_disc.as_ref().unwrap_or(&stops);
         if on_the_disc.iter().any(|stop| of_the_same(stop.code)) {
             problems.retain(|problem| problem.code != "unsupportedMedia");
         }
@@ -117,6 +165,16 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
                 "timeline {} plays without the {} sound of its video, which DiscCraft cannot decode",
                 timeline.0,
                 kinds.join(" / ")
+            ),
+        ));
+    }
+    // M6.1401: a moving menu that the disc has no room for all of.
+    for (menu, there, whole) in disccraft_dvd::menus_cut(disc) {
+        problems.push(warning(
+            "menuDurationCut",
+            format!(
+                "menu {} plays {there} of its {whole} seconds: the disc has no room for more of its menus",
+                menu.0
             ),
         ));
     }
@@ -207,7 +265,9 @@ pub(crate) fn warning(code: &str, message: String) -> Problem {
 #[cfg(test)]
 mod tests {
     use super::{check_project, usage};
-    use disccraft_project::{DiscKind, Link, Problem, Project, Severity, Tick, VideoStandard};
+    use disccraft_project::{
+        DiscKind, Link, MenuBackground, Problem, Project, Severity, Tick, VideoStandard,
+    };
     use std::error::Error;
     use std::path::Path;
 
@@ -235,8 +295,37 @@ mod tests {
         Ok(())
     }
 
-    /// M6.579: an empty timeline (no video yet) adds nothing to the estimate instead of failing it; the check reports
-    /// it.
+    /// M6.1401: a moving menu that a DVD has no room for all of is told, with how much of it there is; one that fits at a
+    /// lower rate is not, nor is any on a Blu-ray.
+    #[test]
+    fn a_menu_too_long_for_the_disc_is_told() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(Path::new("loop.mp4"))?;
+        let menu = project.add_menu(None)?;
+        let mut cut = |kind: DiscKind, length: u32| -> Result<Vec<String>, Box<dyn Error>> {
+            project.settings.kind = kind;
+            project.menu_mut(menu).ok_or("menu")?.background = MenuBackground::Video {
+                asset,
+                seconds: length,
+                layers: None,
+            };
+            let problems = check_project(&project).into_iter();
+            Ok(problems
+                .filter(|problem| problem.code == "menuDurationCut")
+                .map(|problem| problem.message)
+                .collect())
+        };
+        assert!(cut(DiscKind::Dvd, 3_600)?.is_empty());
+        assert_eq!(
+            cut(DiscKind::Dvd, 7_200)?,
+            ["menu 2 plays 4060 of its 7200 seconds: the disc has no room for more of its menus"]
+        );
+        assert!(cut(DiscKind::BluRay, 7_200)?.is_empty());
+        Ok(())
+    }
+
+    /// M6.579: an empty timeline (no video yet) adds nothing to the estimate instead of failing it (Encore CS6 counts
+    /// 2 KB of it). M6.1358: the check says nothing of it, as Encore's, and the build makes it.
     #[test]
     fn an_empty_timeline_is_left_out_of_the_estimate() -> Result<(), Box<dyn Error>> {
         let mut project = Project::default();
@@ -246,21 +335,27 @@ mod tests {
         assert!(
             check_project(&project)
                 .iter()
-                .any(|problem| problem.code == "emptyTimeline"
-                    && problem.severity == Severity::Error)
+                .all(|problem| problem.severity != Severity::Error),
+            "{:?}",
+            check_project(&project)
         );
         Ok(())
     }
 
     /// M6.867: what the model only warns about, as a project on its way has it, is an error here when the build stops at
-    /// it; and what stops a DVD alone is not said of a Blu-ray (its hundredth title).
+    /// it; and what stops a DVD alone is not said of a Blu-ray (its hundredth title). M6.1375: a slideshow without slides
+    /// and a menu without buttons stop none.
     #[test]
     fn what_stops_the_build_is_an_error() -> Result<(), Box<dyn Error>> {
         let mut project = Project::default();
         let _ = project.add_slideshow(None)?;
         let _ = project.add_menu(None)?;
         let gone = project.add_asset(Path::new("not-there.m2v"))?;
-        let _ = project.add_timeline(gone, None)?;
+        let film = project.add_timeline(gone, None)?;
+        project.settings.first_play = Link::Timeline {
+            id: film,
+            chapter: 0,
+        };
         let errors = |project: &Project| -> Vec<String> {
             check_project(project)
                 .into_iter()
@@ -271,10 +366,10 @@ mod tests {
         for kind in [DiscKind::Dvd, DiscKind::BluRay] {
             project.settings.kind = kind;
             let errors = errors(&project);
-            for code in ["emptySlideshow", "menuWithoutButtons", "assetOffline"] {
-                assert_eq!(
-                    errors.iter().filter(|at| *at == code).count(),
-                    1,
+            assert_eq!(errors, ["assetOffline"], "{kind:?}");
+            for code in ["emptySlideshow", "menuWithoutButtons"] {
+                assert!(
+                    has_warning_code(&check_project(&project), code),
                     "{kind:?} {code}"
                 );
             }
@@ -315,8 +410,12 @@ mod tests {
             let main = project.add_menu(None)?;
             let play = project.settings.first_play.clone();
             let _ = project.add_button(main, "Play".to_owned(), None, play)?;
+            let gone = project.add_asset(&dir.join("gone.png"))?;
             let show = project.add_slideshow(None)?;
+            project.add_slide(show, gone, Tick(254_016_000_000))?;
             let bare = project.add_menu(None)?;
+            let background = MenuBackground::image(gone);
+            project.menu_mut(bare).ok_or("menu")?.background = background;
             let of = |project: &Project, severity: Severity| -> Vec<Problem> {
                 let all = check_project(project).into_iter();
                 all.filter(|problem| problem.severity == severity).collect()
@@ -345,9 +444,7 @@ mod tests {
             project.timeline_mut(film).ok_or("film")?.end_action = end;
             let errors = of(&project, Severity::Error);
             assert!(
-                errors
-                    .iter()
-                    .any(|problem| problem.code == "menuWithoutButtons"),
+                errors.iter().any(|problem| problem.code == "assetOffline"),
                 "{kind:?} {errors:?}"
             );
         }
@@ -399,6 +496,81 @@ mod tests {
     /// of the timeline, with each track's rate and the limit, where it said only that the disc's size could not be
     /// estimated ("too many audio tracks for the DVD mux rate"); and the build refuses it at its start in the same words.
     /// With one of the tracks, nothing is said of the sound.
+    /// M6.1359 (docs/encore-behavior.md 9.96): an NTSC DVD makes a film video film with a preset of 29.97 frames too
+    /// (Encore's NTSC DV High quality 7Mb VBR 2 Pass, N Frames 15), its GOPs at most 14 pictures (36 fields): the whole
+    /// check tells its GOP is made shorter, as with a film preset; the project alone knows only the preset.
+    #[test]
+    fn a_film_video_s_own_gop_is_told_against_film_with_any_preset() -> Result<(), Box<dyn Error>> {
+        use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
+        let dir = disccraft_test_support::TempDir::new("check-film-gop")?;
+        let made = |name: &str, pulldown: bool| -> Result<std::path::PathBuf, Box<dyn Error>> {
+            let path = dir.join(name);
+            let mut encoder = Encoder::new(EncoderConfig {
+                standard: disccraft_mpeg2venc::Standard::Ntsc,
+                gop_size: 12,
+                bitrate: 2_000_000,
+                max_bitrate: 8_000_000,
+                wide: false,
+                format: Format::Sd,
+                pulldown,
+            })?;
+            let grey = disccraft_mpeg2venc::Frame420 {
+                width: 720,
+                height: 480,
+                y: vec![120; 720 * 480],
+                cb: vec![128; 360 * 240],
+                cr: vec![128; 360 * 240],
+            };
+            let mut stream = Vec::new();
+            for _ in 0..48 {
+                stream.extend(encoder.encode_frame(&grey)?);
+            }
+            stream.extend(encoder.finish());
+            std::fs::write(&path, stream)?;
+            Ok(path)
+        };
+        let told = |path: &Path| -> Result<(Vec<String>, Vec<String>), Box<dyn Error>> {
+            let mut project = Project::default();
+            project.settings.kind = DiscKind::Dvd;
+            project.settings.standard = VideoStandard::Ntsc;
+            let movie = project.add_asset(path)?;
+            let asset = project.assets.get_mut(&movie).ok_or("movie")?;
+            asset.transcode_kbps = Some(7_000);
+            asset.transcode_film = false;
+            asset.transcode_gop_n = Some(15);
+            let title = project.add_timeline(movie, None)?;
+            project.settings.first_play = Link::Timeline {
+                id: title,
+                chapter: 0,
+            };
+            let shortened = |problems: Vec<Problem>| -> Vec<String> {
+                problems
+                    .into_iter()
+                    .filter(|problem| problem.code == "gopShortened")
+                    .map(|problem| problem.message)
+                    .collect()
+            };
+            Ok((
+                shortened(project.check()),
+                shortened(check_project(&project)),
+            ))
+        };
+        let film = made("film.m2v", true)?;
+        let (alone, whole) = told(&film)?;
+        assert!(alone.is_empty(), "{alone:?}");
+        assert_eq!(
+            whole,
+            vec![
+                "asset 1 has its own GOP of 15 frames, more than the 14 a DVD allows, and is made 14 frames long"
+                    .to_owned()
+            ]
+        );
+        // Video of 29.97 frames takes 15.
+        let video = made("video.m2v", false)?;
+        assert_eq!(told(&video)?, (Vec::new(), Vec::new()));
+        Ok(())
+    }
+
     #[test]
     fn sound_that_leaves_converted_video_too_little_is_told() -> Result<(), Box<dyn Error>> {
         use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};

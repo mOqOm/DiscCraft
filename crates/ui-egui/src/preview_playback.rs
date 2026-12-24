@@ -64,6 +64,14 @@ pub(crate) struct PreviewPlayback {
     pub(crate) fields: Option<bool>,
 }
 
+#[cfg(test)]
+impl PreviewPlayback {
+    /// Where on the timeline the clip that plays ends, and the time of the picture shown.
+    pub(crate) fn end_and_place(&self) -> (Option<f64>, Option<f64>) {
+        (self.clip.1, self.frame.as_ref().map(|frame| frame.1))
+    }
+}
+
 /// What a timeline title's picture in the Project Preview is (M6.572).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DiscPicture {
@@ -75,6 +83,10 @@ pub(crate) enum DiscPicture {
     Disc,
     /// The footage the build will encode, not encoded yet: the disc's picture will be the encode of it.
     Source,
+    /// M6.1367: the footage of the clip of asset `.1` of timeline `.0`, of which it is not known yet whether it goes on the
+    /// disc as it is (H.264 whose pictures are all read for that on a thread of their own, seconds after it is imported):
+    /// [`Self::Disc`] or [`Self::Source`] once it is.
+    Checking(TimelineId, AssetId),
 }
 
 impl DiscPicture {
@@ -84,6 +96,7 @@ impl DiscPicture {
             DiscPicture::Unknown => None,
             DiscPicture::Disc => Some(tl!("The disc's picture")),
             DiscPicture::Source => Some(tl!("Source footage (the build transcodes it)")),
+            DiscPicture::Checking(..) => Some(tl!("Finding out whether the build transcodes it…")),
         }
     }
 }
@@ -93,6 +106,10 @@ struct SlidePlay {
     /// Each slide: its asset, when it starts and ends (seconds of the show), and whether it stays up until the
     /// viewer moves on (manual advance).
     slides: Vec<(AssetId, f64, f64, bool)>,
+    /// M6.1430: how long the show goes on in black after the last slide, to the end of its sound (seconds), and whether it is
+    /// there.
+    black: f64,
+    in_black: bool,
     /// Each slide's pan and zoom (its own, or a random one the show asks for) and whether it fills the frame.
     looks: Vec<(Option<disccraft_build::SlideMotion>, bool, Option<f32>)>,
     /// The transition at the cut before each slide (its own, or the show's) and its length, seconds.
@@ -522,8 +539,8 @@ fn draw_transition(
         options: disccraft_build::slide_transition_options(&blend.options),
         // The frame's pixels as wide as the screen shows them (Iris Round's circle is round there).
         pixel: screen.scale.x / screen.scale.y,
-        // M6.1292: a border's band in Encore's pixels for the frame (a PAL DVD's larger); the preview shows whole frames.
-        raster: parts::raster(height, false),
+        // M6.1292: a border's band in Encore's pixels for the frame; the preview shows whole frames.
+        raster: parts::raster(false),
     };
     let slide = |side: Side| match side {
         Side::From => from,
@@ -969,26 +986,90 @@ pub(crate) fn disc_hd(settings: &disccraft_project::DiscSettings) -> Option<(u32
         .flatten()
 }
 
+/// The HD frame of `timeline`'s title on a Blu-ray: its format's (`disccraft_build::title_bd_video`: M6.1321, also an HD one
+/// on an SD Blu-ray). M6.1414: `None` for an SD title of an HD one, and that of a format of its own there, not the disc's.
+pub(crate) fn title_hd(project: &Project, timeline: &Timeline) -> Option<(u32, u32, u32, u32)> {
+    (project.settings.kind == disccraft_project::DiscKind::BluRay)
+        .then(|| crate::title_formats::title_bd_video(project, timeline).hd())
+        .flatten()
+}
+
+/// M6.1414: the TV standard of `timeline`'s SD title: the disc's, or on a Blu-ray its own video's.
+pub(crate) fn title_standard(
+    project: &Project,
+    timeline: &Timeline,
+) -> disccraft_project::VideoStandard {
+    let disc = project.settings.standard;
+    if project.settings.kind != disccraft_project::DiscKind::BluRay {
+        return disc;
+    }
+    crate::title_formats::title_bd_video(project, timeline)
+        .sd_standard(disc)
+        .unwrap_or(disc)
+}
+
 /// M6.574: whether the fields of the disc's frames are two moments of `asset`'s video, and which comes first (`true`
 /// the top one): a disc whose titles are interlaced (a DVD, an SD Blu-ray, a 1080i / 1440i one) made from interlaced
 /// video at its own frame rate, or (M6.785) from progressive video of about twice as many frames. The Project Preview
 /// then shows the fields one after the other.
-fn disc_fields(project: &Project, asset: disccraft_project::AssetId) -> Option<bool> {
+/// M6.1321: in `timeline`'s title's format, which an SD Blu-ray may keep HD.
+fn disc_fields(
+    project: &Project,
+    timeline: &Timeline,
+    asset: disccraft_project::AssetId,
+) -> Option<bool> {
     let settings = &project.settings;
     let interlaced = match settings.kind {
         disccraft_project::DiscKind::Dvd => true,
         disccraft_project::DiscKind::BluRay => {
-            settings.bd_video.is_sd() || settings.bd_video.interlaced()
+            let video = crate::title_formats::title_bd_video(project, timeline);
+            video.is_sd() || video.interlaced()
         }
     };
     if !interlaced {
         return None;
     }
-    let rate = disc_hd(settings).map_or_else(
-        || crate::timeline_view::frame_rate(settings.standard),
+    let rate = title_hd(project, timeline).map_or_else(
+        || crate::timeline_view::frame_rate(title_standard(project, timeline)),
         |(_, _, num, den)| (num, den),
     );
-    disccraft_engine::kept_fields(project, asset, rate)
+    disccraft_engine::kept_fields(project, timeline, asset, rate)
+}
+
+/// The Preview's player of the clip at `picture_from` seconds of `video` (M6.1393: out of
+/// [`DiscCraftApp::start_preview_title`]): a still clip's picture, or a gap's black, up to `clip_end`; a movie whose last
+/// picture is held after its pictures up to its clip's end, as on the disc; otherwise the file's frames (or fields).
+fn preview_player(
+    (project, clip_asset): (&Project, AssetId),
+    (video, player_audio): (PathBuf, Option<PlayerAudio>),
+    (clip_end, still, gap): (Option<f64>, Option<(u32, u32, Vec<u8>)>, bool),
+    (picture_from, picture_offset): (f64, f64),
+    (fps, fields, size): (f64, Option<bool>, (u32, u32)),
+) -> Player {
+    match (clip_end, still) {
+        (Some(end), Some(still)) => {
+            Player::start_still((still, player_audio), (picture_from, end), fps, 1.0)
+        }
+        (Some(end), None) if gap => {
+            Player::start_black(player_audio, (picture_from, end), fps, Some(size), 1.0)
+        }
+        (Some(end), None) if disccraft_engine::held_seconds(project, clip_asset).is_some() => {
+            Player::start_held(
+                (video, player_audio),
+                (picture_from, end - picture_offset),
+                (fps, fields),
+                (Some(size), 1.0),
+            )
+        }
+        // M6.1466: up to the clip's out point.
+        _ => Player::start_fields(
+            (video, player_audio),
+            (picture_from, clip_end.map(|end| end - picture_offset)),
+            fps,
+            Some(size),
+            fields,
+        ),
+    }
 }
 
 /// Where the player starts in the file it plays, and what to add to a time in that file to get the timeline's: from
@@ -1003,7 +1084,8 @@ fn picture_times(file_from: f64, offset: f64, in_point: Option<f64>) -> (f64, f6
 
 pub(crate) fn title_timeline(project: &Project, title: u8) -> Option<TimelineId> {
     let index = usize::from(title).checked_sub(1)?;
-    project.timelines.keys().nth(index).copied()
+    // M6.1310: the main timeline's title is 1.
+    project.dvd_timeline_order().get(index).copied()
 }
 
 /// M13.19: the parental alternative that plays in place of chapter `chapter` (from 1) of `timeline` in its version
@@ -1112,6 +1194,53 @@ impl DiscCraftApp {
         self.preview_playback.as_ref()?.timeline
     }
 
+    /// M6.1367: whether the video of `asset`, a clip of timeline `id`, goes on the disc as it is, when that is known now: `None`
+    /// while what is worked out of its file on a thread of its own is not (the window does not wait for it: an MPEG-2 video's
+    /// GOPs, whether H.264 goes on a Blu-ray as it is).
+    fn goes_as_is_now(&self, id: TimelineId, asset: AssetId) -> Option<bool> {
+        let project = match self.session.previewed() {
+            Some(disc) if self.session.project.timeline(id).is_none() => disc,
+            _ => &self.session.project,
+        };
+        let path = project.assets.get(&asset).map(|found| found.media_file());
+        if path.is_some_and(|path| disccraft_build::reading_groups(&path)) {
+            return None;
+        }
+        let before = disccraft_build::not_waited();
+        let as_is = disccraft_build::asset_goes_as_is(project, asset);
+        (disccraft_build::not_waited() == before).then_some(as_is)
+    }
+
+    /// M6.1367: what a title's picture is, said once it is known ([`DiscPicture::Checking`]).
+    fn follow_disc_picture(&mut self) {
+        let Some(checking) = self
+            .preview_playback
+            .as_ref()
+            .map(|playback| playback.disc_picture)
+        else {
+            return;
+        };
+        let DiscPicture::Checking(id, asset) = checking else {
+            return;
+        };
+        let Some(as_is) = self.goes_as_is_now(id, asset) else {
+            return;
+        };
+        let known = if as_is {
+            DiscPicture::Disc
+        } else {
+            DiscPicture::Source
+        };
+        if let Some(playback) = self.preview_playback.as_mut() {
+            playback.disc_picture = known;
+        }
+        if checking.note().is_some_and(|note| self.status == note)
+            && let Some(note) = known.note()
+        {
+            self.status = note.to_owned();
+        }
+    }
+
     /// 描くたびに呼ぶ: VM の場所に合わせてタイトルの再生を始め / 止め、新しいフレームを取り、終わったらタイトルを
     /// 終える。
     pub(crate) fn poll_preview_playback(&mut self, ctx: &egui::Context) {
@@ -1143,6 +1272,7 @@ impl DiscCraftApp {
             let resume = self.preview_resume.take();
             self.preview_playback = Some(self.start_preview_title(at, resume));
         }
+        self.follow_disc_picture();
 
         if self
             .preview_playback
@@ -1186,7 +1316,23 @@ impl DiscCraftApp {
         if let Some((title, chapter)) = passed
             && !paused
         {
-            self.preview_chapter(chapter);
+            // M6.1310: played into it: the chapters left behind have ended, and their end actions run.
+            if let Some(state) = self.run_query(
+                "preview.chapter",
+                serde_json::json!({ "chapter": chapter, "played": true }),
+            ) {
+                self.preview = crate::monitor::parse_preview_state(&state);
+                // M6.1363: a chapter whose end action plays it again starts again (the picture went on past its end).
+                if self
+                    .preview_playback
+                    .as_ref()
+                    .is_some_and(|playback| self.preview.title == Some(playback.at))
+                {
+                    self.preview_playback = None;
+                    ctx.request_repaint();
+                    return;
+                }
+            }
             if self.preview.title == Some((title, chapter))
                 && !into_alternative
                 && let Some(playback) = self.preview_playback.as_mut()
@@ -1207,7 +1353,8 @@ impl DiscCraftApp {
         let Some(player) = playback.player.as_ref() else {
             return;
         };
-        if let Some(frame) = player.take_frame()
+        let (frame, status) = player.poll();
+        if let Some(frame) = frame
             && let (Ok(width), Ok(height)) =
                 (usize::try_from(frame.width), usize::try_from(frame.height))
             && width.checked_mul(height).and_then(|n| n.checked_mul(3)) == Some(frame.rgb.len())
@@ -1221,7 +1368,7 @@ impl DiscCraftApp {
         // A parental alternative that has played to its end (M13.19): the title goes on at the next chapter (the
         // VM is told, and the playback starts there), or after the last chapter ends.
         if let Some((chapter, id)) = playback.alternative
-            && matches!(player.status(), PlayerStatus::Ended)
+            && status == PlayerStatus::Ended
         {
             let chapters = self.session.project.timeline(id).map_or(0, |timeline| {
                 u16::try_from(timeline.chapters.len()).unwrap_or(u16::MAX)
@@ -1238,10 +1385,12 @@ impl DiscCraftApp {
         // A chapter playlist: the entry that was playing has reached its end — its next chapter, or for the
         // last chapter (when more entries follow, as in a Random or Shuffle playlist) the timeline's end.
         let more = playback.segments.len() > 1;
-        let file_ended = matches!(player.status(), PlayerStatus::Ended);
+        let file_ended = status == PlayerStatus::Ended;
         let entry_ended = match (playback.segments.first(), &playback.frame) {
             (Some((_, end)), Some((_, seconds))) => {
                 *seconds + half_frame >= *end
+                    // (M6.1466: with the clip whose out point it ends at.)
+                    || (file_ended && playback.clip.1.is_some_and(|clip| clip + half_frame >= *end))
                     || (more
                         && end.is_infinite()
                         && (file_ended
@@ -1293,10 +1442,9 @@ impl DiscCraftApp {
             (Some(end), Some(position)) => position + half_frame >= end,
             _ => false,
         };
-        let status = player.status();
         if clip_ended || matches!(status, PlayerStatus::Ended) {
-            // Another clip follows on the timeline: the playback goes on from there (a gap is skipped, as
-            // in the Monitor).
+            // Another clip follows on the timeline: the playback goes on from there (M6.1323: a gap plays black up
+            // to the clip after it, as in the Monitor).
             let id = playback.timeline;
             let next = clip_end.or(position);
             let total = id.map_or(0.0, |id| self.timeline_seconds(id));
@@ -1319,7 +1467,10 @@ impl DiscCraftApp {
             PlayerStatus::Playing => ctx.request_repaint(),
             PlayerStatus::Ended => {}
             PlayerStatus::Failed(message) => {
-                self.status = tlf!("Cannot play: {message}", message = message);
+                self.status = tlf!(
+                    "Cannot play: {message}",
+                    message = crate::undecoded::error_words(&message)
+                );
                 playback.player = None;
             }
         }
@@ -1456,13 +1607,45 @@ impl DiscCraftApp {
                 .first()
                 .map_or_else(|| chapter_start(timeline, chapter), |(start, _)| *start)
         });
+        // M6.1335: a sound-only timeline plays black, with its sound, to its end (as a gap before a clip there); M6.1344: so
+        // does the black after the video, when the sound goes on past it.
+        // M6.1358: one with nothing on it is the disc's moment of black (`disccraft_dvd::with_silent_tracks`).
+        let silence = disccraft_build::SILENCE_SECONDS;
+        let nothing = timeline.plays_nothing();
+        let sound_only = timeline.is_sound_only() || nothing;
+        let black_until = if nothing {
+            (from < silence).then_some(silence)
+        } else {
+            self.black_until(id, &clips, from)
+        };
         // The clip that plays at that time, and the position in its file (in a gap: the clip after it).
-        let clip = crate::playback::clip_at(&clips, from);
-        let Some(video) = project
+        let clip = if sound_only || black_until.is_some() {
+            let end = black_until.unwrap_or(0.0);
+            Some((
+                crate::playback::ClipSpan {
+                    asset: disccraft_project::NO_VIDEO,
+                    start: end,
+                    duration: 0.0,
+                    source: 0.0,
+                },
+                0.0,
+            ))
+        } else {
+            crate::playback::clip_at(&clips, from)
+        };
+        let project = match self.session.previewed() {
+            Some(disc) if self.session.project.timeline(id).is_none() => disc,
+            _ => &self.session.project,
+        };
+        let Some(timeline) = project.timeline(id) else {
+            return playback;
+        };
+        let video = project
             .assets
             .get(&clip.map_or(timeline.video, |(clip, _)| clip.asset))
-            .map(|asset| asset.media_file().into_owned())
-        else {
+            .map(|asset| asset.media_file().into_owned());
+        let black = sound_only || black_until.is_some();
+        let Some(video) = video.or_else(|| black.then(PathBuf::new)) else {
             return playback;
         };
         // M6.572: the clip as the disc will carry it, when a build has made it (in the Build panel's transcode
@@ -1495,17 +1678,31 @@ impl DiscCraftApp {
                 playback.disc_picture = DiscPicture::Disc;
                 (path, Some(clip.map_or(0.0, |(span, _)| span.source)))
             }
+            // (M6.1367: not waited for when it is not known yet.)
             None => {
-                playback.disc_picture = if disccraft_build::asset_goes_as_is(project, clip_asset) {
-                    DiscPicture::Disc
-                } else {
-                    DiscPicture::Source
+                playback.disc_picture = match self.goes_as_is_now(id, clip_asset) {
+                    Some(true) => DiscPicture::Disc,
+                    Some(false) => DiscPicture::Source,
+                    None => DiscPicture::Checking(id, clip_asset),
                 };
                 (video, None)
             }
         };
+        // M6.1323: a gap plays black up to the clip after it, as on the disc (and in the Monitor); it was skipped.
+        let in_gap = black || crate::playback::in_gap(&clips, from);
+        // M6.1336: a still clip shows its picture up to its end, timed as a gap is, with no sound of its own.
+        let still = clip
+            .filter(|_| !in_gap)
+            .and_then(|(span, _)| self.still_clip_at(id, &clips, &span))
+            .and_then(|(index, _)| disccraft_engine::still_clip_frame(project, id, index));
+        let still_end = clip
+            .filter(|_| still.is_some())
+            .map(|(span, _)| span.start + span.duration);
+        let gap = in_gap || still.is_some();
         // Where the player starts in the file, and how a time in the file becomes a time on the timeline.
         let (file_from, offset, clip_end) = match clip {
+            Some(_) if still_end.is_some() => (from, 0.0, still_end),
+            Some((clip, _)) if gap => (from, 0.0, Some(clip.start)),
             Some((clip, local)) => (
                 local,
                 clip.start - clip.source,
@@ -1513,13 +1710,19 @@ impl DiscCraftApp {
             ),
             None => (from, 0.0, None),
         };
-        let (picture_from, picture_offset) = picture_times(file_from, offset, in_point);
+        let (picture_from, picture_offset) = if gap {
+            (from, 0.0)
+        } else {
+            picture_times(file_from, offset, in_point)
+        };
         playback.clip = (picture_offset, clip_end);
         // Past the clip's start when the time asked for was in a gap in front of it.
         let from = file_from + offset;
         let has_track = !timeline.audio.is_empty();
         playback.segments = segments;
-        let audio_path = audio_source(project, timeline, self.preview.audio);
+        // (A gap is silent but for an audio track.)
+        let audio_path =
+            audio_source(project, timeline, self.preview.audio).filter(|_| has_track || !gap);
         // An audio clip moved along its track starts later: the sound is that far behind the picture.
         let (rate_num, rate_den) = crate::timeline_view::frame_rate(project.settings.standard);
         let frame_seconds = f64::from(rate_den) / f64::from(rate_num.max(1));
@@ -1530,15 +1733,17 @@ impl DiscCraftApp {
         let trim_end = trim_end.map(|end| f64::from(end) * frame_seconds);
         playback.timeline = Some(id);
         playback.wide = timeline.wide(&project.settings);
-        // A Blu-ray HD title shows at the disc's HD size and rate (always 16:9), not as the 720 x 480 SD frame.
-        let hd = disc_hd(&project.settings);
+        // A Blu-ray HD title shows at the disc's HD size and rate (always 16:9), not as the 720 x 480 SD frame (M6.1321:
+        // also one an SD Blu-ray keeps HD).
+        let hd = title_hd(project, timeline);
         if hd.is_some() {
             playback.wide = true;
         }
-        let fps = hd.map_or_else(
-            || self.preview_fps(),
-            |(_, _, num, den)| f64::from(num) / f64::from(den.max(1)),
+        let (num, den) = hd.map_or_else(
+            || crate::timeline_view::frame_rate(title_standard(project, timeline)),
+            |(_, _, num, den)| (num, den),
         );
+        let fps = f64::from(num) / f64::from(den.max(1));
         playback.subtitle = subtitle_track(timeline, self.preview.subtitle);
 
         let device = match crate::audio_out::AudioDevice::open_default() {
@@ -1565,6 +1770,8 @@ impl DiscCraftApp {
         if is_dts {
             self.status = crate::undecoded::not_heard_words();
         }
+        let held = disccraft_engine::held_seconds(project, clip_asset).is_some();
+        let own_end = clip_end.map(|end| end - offset).filter(|_| !held);
         let player_audio = match (&device, audio_path.filter(|_| !is_dts)) {
             (Some(device), Some(path)) => Some(PlayerAudio {
                 stream,
@@ -1578,24 +1785,34 @@ impl DiscCraftApp {
                 } else {
                     in_point.map(|_| file_from)
                 },
-                until: trim_end,
+                // (M6.1380: up to the end of a video's sound that goes on after its pictures.)
+                // (M6.1466: the video file's own sound up to the clip's out point.)
+                until: chosen.filter(|_| has_track).map_or_else(
+                    || own_end.or(trim_end),
+                    |track| disccraft_engine::audio_track_until(project, track, frame_seconds),
+                ),
             }),
             _ => None,
         };
         // The picture as the disc shows it, in square pixels: the HD frame, or the SD frame at its display aspect
         // (16:9 or 4:3), so the screen does not stretch it.
         let size = hd.map_or_else(
-            || sd_size(playback.wide, project.settings.standard),
+            || sd_size(playback.wide, title_standard(project, timeline)),
             |(width, height, _, _)| (width, height),
         );
         // Preferences ▸ Preview ▸ Preview playback quality (M6.341).
         let size = self.preview_prefs.quality().size(size);
         // M6.574: an interlaced disc's fields one after the other, as a TV shows them, when the build keeps the
         // clip's fields apart (its footage is interlaced at the disc's rate); otherwise its frames.
-        let fields = disc_fields(project, clip_asset);
+        let fields = disc_fields(project, timeline, clip_asset).filter(|_| !gap);
         playback.fields = fields;
-        let player =
-            Player::start_fields((video, player_audio), picture_from, fps, Some(size), fields);
+        let player = preview_player(
+            (project, clip_asset),
+            (video, player_audio),
+            (clip_end, still, gap),
+            (picture_from, picture_offset),
+            (fps, fields, size),
+        );
         // (What is left off the disc stays on the status bar; the note is on the item box too.)
         if let Some(note) = playback.disc_picture.note() {
             self.status = left_off.unwrap_or_else(|| note.to_owned());
@@ -1636,16 +1853,17 @@ impl DiscCraftApp {
             return playback;
         };
         playback.wide = timeline.wide(&project.settings);
-        let hd = disc_hd(&project.settings);
+        let hd = title_hd(project, timeline);
         if hd.is_some() {
             playback.wide = true;
         }
-        let fps = hd.map_or_else(
-            || self.preview_fps(),
-            |(_, _, num, den)| f64::from(num) / f64::from(den.max(1)),
+        let (num, den) = hd.map_or_else(
+            || crate::timeline_view::frame_rate(title_standard(project, timeline)),
+            |(_, _, num, den)| (num, den),
         );
+        let fps = f64::from(num) / f64::from(den.max(1));
         let size = hd.map_or_else(
-            || sd_size(playback.wide, project.settings.standard),
+            || sd_size(playback.wide, title_standard(project, timeline)),
             |(width, height, _, _)| (width, height),
         );
         let size = self.preview_prefs.quality().size(size);
@@ -1729,9 +1947,22 @@ impl DiscCraftApp {
     fn slide_subtitle(&self) -> Option<crate::subtitles::ShownSubtitle> {
         self.preview.subtitle?;
         let play = self.preview_playback.as_ref()?.slides.as_ref()?;
+        if play.in_black {
+            return None;
+        }
+        self.slide_subtitle_of(play.show, play.index)
+    }
+
+    /// The subtitle that slide `index` of slideshow `show` makes, if it does ([`Self::slide_subtitle`]; M6.1424: the
+    /// Monitor's too).
+    pub(crate) fn slide_subtitle_of(
+        &self,
+        show: u64,
+        index: usize,
+    ) -> Option<crate::subtitles::ShownSubtitle> {
         let project = &self.session.project;
-        let show = project.slideshow(play.show)?;
-        let slide = show.slides.get(play.index)?;
+        let show = project.slideshow(show)?;
+        let slide = show.slides.get(index)?;
         let text = project.slide_subtitle_text(slide);
         if text.is_empty() {
             return None;
@@ -1746,14 +1977,17 @@ impl DiscCraftApp {
                     stroke: Some(slide.subtitle_stroke),
                     align: Some(slide.subtitle_align),
                     justify: None,
+                    frame: None,
                 },
                 image: None,
             }],
             at: Tick(0),
-            colors: show.subtitle_colors.unwrap_or_default(),
+            colors: project.subtitle_colors_or_default(show.subtitle_colors),
             group: slide.subtitle_group,
             editable: false,
             picture: None,
+            // A slideshow is made in the disc's format.
+            frame: None,
         })
     }
 
@@ -1871,6 +2105,8 @@ impl DiscCraftApp {
         let (width, height) = disccraft_project::frame_size(&self.session.project.settings);
         playback.slides = Some(SlidePlay {
             slides,
+            black: crate::timeline_view::ticks_to_seconds(self.show_black_ticks(show)),
+            in_black: false,
             looks,
             cuts,
             cut_options,
@@ -2011,18 +2247,34 @@ impl DiscCraftApp {
             play.sound = None;
         }
         let last = play.slides.len().saturating_sub(1);
-        let finished = index >= last
-            && play
-                .slides
-                .get(last)
-                .is_some_and(|(_, _, end, held)| !held && position >= *end);
+        let past = play
+            .slides
+            .get(last)
+            .filter(|(.., held)| index >= last && !held)
+            .map(|(_, _, end, _)| position - end)
+            .filter(|past| *past >= 0.0);
+        let finished = past.is_some_and(|past| past >= play.black);
         play.index = index;
         let show = Cuts {
             times: &times,
             cuts: &play.cuts,
             held: &held,
         };
-        if let Some((asset, ..)) = play.slides.get(index).copied() {
+        play.in_black = past.is_some() && !finished;
+        if play.in_black {
+            // M6.1430: black after the last slide while its sound goes on.
+            let black = ctx.load_texture(
+                "preview_show_black",
+                egui::ColorImage::filled([16, 9], crate::theme::PICTURE_BLACK),
+                egui::TextureOptions::NEAREST,
+            );
+            playback.frame = Some((black, position));
+            playback.view = SlideView {
+                crop: true,
+                ..SlideView::default()
+            };
+            playback.blend = None;
+        } else if let Some((asset, ..)) = play.slides.get(index).copied() {
             let texture = self
                 .slide_picture(ctx, asset)
                 .or_else(|| playback.frame.as_ref().map(|(texture, _)| texture.clone()));
@@ -2153,7 +2405,9 @@ mod tests {
             video: AssetId(video),
             more_video: Vec::new(),
             video_gaps: Vec::new(),
+            still_scales: Vec::new(),
             subtitle_colors: None,
+            subtitle_color_set_name: None,
             video_trims: Vec::new(),
             audio: Vec::new(),
             subtitles: Vec::new(),
@@ -2226,9 +2480,23 @@ mod tests {
             bluray_video: None,
             bluray_codec: None,
             transcode_quality: disccraft_project::BEST_QUALITY,
+            transcode_gop_m: None,
+            transcode_gop_n: None,
+            transcode_audio_kbps: None,
+            transcode_min_kbps: None,
+            transcode_field_order: None,
+            bluray_min_kbps: None,
+            bluray_gop_m: None,
+            bluray_gop_n: None,
+            bluray_audio_kbps: None,
+            bluray_field_order: None,
             max_render_quality: false,
             frame_blend: false,
             menu_file: false,
+            sound_past_pictures: false,
+            sound_unknown: false,
+            joins_moved_sound: false,
+            moved_unknown: false,
         }
     }
 
@@ -2237,6 +2505,7 @@ mod tests {
             time: Tick(ticks),
             name: String::new(),
             poster: None,
+            ..Default::default()
         }
     }
 
@@ -2814,6 +3083,11 @@ fn a_titles_popup_is_ready_before_it_is_opened() {
         "timeline.setPopupMenu",
         json!({ "timeline": timeline, "menu": menu }),
     );
+    // (The title plays again and again: on a busy machine it can end before its pop-up is made.)
+    let _ = window.run(
+        "timeline.setEndAction",
+        json!({ "timeline": timeline, "target": { "timeline": timeline, "chapter": 0 } }),
+    );
     window
         .app
         .preview_from(crate::app::Selection::Timeline(TimelineId(timeline)));
@@ -2825,10 +3099,17 @@ fn a_titles_popup_is_ready_before_it_is_opened() {
         .cloned()
         .unwrap();
     let hash = window.app.picture_hash(&page);
-    // The title plays; its pop-up is made meanwhile, without being asked for.
+    // The title plays; its pop-up is made meanwhile, without being asked for. M6.1369: and until the title's picture is
+    // shown, which the pop-up is drawn over: on a busy machine the pop-up was ready before the title's first picture.
+    let shows_title = |window: &crate::ui_test::Window| {
+        (window.app.preview_playback.as_ref()).is_some_and(|playback| playback.frame.is_some())
+    };
     let started = std::time::Instant::now();
-    while !window.app.popup_pages.is_ready(&window.ctx, hash) {
-        assert!(started.elapsed().as_secs() < 180, "the pop-up was not made");
+    while !window.app.popup_pages.is_ready(&window.ctx, hash) || !shows_title(&window) {
+        assert!(
+            started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+            "the pop-up was not made, or the title not shown"
+        );
         let _ = window.pass(Vec::new());
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
@@ -2841,6 +3122,70 @@ fn a_titles_popup_is_ready_before_it_is_opened() {
         Some(!hash),
         "the pass that opened the pop-up drew it"
     );
+}
+
+/// M6.1363: a chapter whose end action plays it again plays again and again in the preview, as on the disc, until the remote
+/// goes elsewhere; the picture had gone on into the next chapter.
+#[cfg(test)]
+#[test]
+fn a_chapter_that_plays_itself_again_does_in_the_preview() {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use serde_json::json;
+    for kind in ["dvd", "bluRay"] {
+        let dir = disccraft_test_support::TempDir::new("preview-chapter-again").unwrap();
+        let video = dir.join("film.m2v");
+        crate::evening_tests::video(&video, 2);
+        let mut window = crate::ui_test::Window::new();
+        let _ = window.run("disc.setKind", json!({ "kind": kind }));
+        let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let film = window.run("timeline.create", json!({ "asset": asset }))["timeline"].clone();
+        let _ = window.run(
+            "nav.setFirstPlay",
+            json!({ "target": { "timeline": film, "chapter": 0 } }),
+        );
+        let rate = window.app.session.project.settings.frame_rate();
+        for frames in [12, 24] {
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({ "timeline": film, "time": rate.tick_of(frames).0 }),
+            );
+        }
+        let _ = window.run(
+            "timeline.setChapterEndAction",
+            json!({ "timeline": film, "chapter": 1, "target": { "timeline": film, "chapter": 1 } }),
+        );
+        window.app.open_project_preview(json!({}));
+        let started = std::time::Instant::now();
+        let (mut last, mut again) = (0.0, 0);
+        while again < 2 {
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{kind}: {again} times"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let _ = window.pass(Vec::new());
+            let Some(playback) = window.app.preview_playback.as_ref() else {
+                continue;
+            };
+            assert!(playback.at.1 < 3, "{kind}: it went on after {again} times");
+            if let Some((_, seconds)) = playback.frame.as_ref() {
+                // (Chapter 2 starts at 0.4 seconds; a busy machine shows a later picture first.)
+                if *seconds < last {
+                    assert!(*seconds > 0.3, "{kind}: from {seconds}");
+                    again += 1;
+                }
+                last = *seconds;
+            }
+        }
+        window.app.preview_chapter(3);
+        let _ = window.pass(Vec::new());
+        let at = window
+            .app
+            .preview_playback
+            .as_ref()
+            .map(|playback| playback.at.1);
+        assert_eq!(at, Some(3), "{kind}");
+    }
 }
 
 /// M6.821: the preview shows a slide's subtitle (Create Subtitle) in the picture that the disc has.
@@ -2888,10 +3233,64 @@ fn a_slides_subtitle_is_the_discs_picture() {
             .pixels(),
         vertical: 0,
         horizontal: disccraft_project::SubtitleJustify::Center,
+        frame: None,
     };
     assert_eq!(
         picture,
         disccraft_menu::subtitle::render_cue_styled(name, 720, 480, disc).unwrap()
     );
     assert_eq!(shown.group, 1);
+}
+
+/// M6.1430: a slideshow whose sound is longer than its slides goes on in black, without the last slide's subtitle, to the end
+/// of the sound, and only then does the preview go on to its end action.
+#[cfg(test)]
+#[test]
+fn a_slideshow_goes_on_in_black_to_the_end_of_its_sound() {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use serde_json::json;
+    let dir = disccraft_test_support::TempDir::new("preview-show-black").unwrap();
+    let photo = dir.join("one.png");
+    let file = std::fs::File::create(&photo).unwrap();
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+    encoder.set_color(png::ColorType::Rgb);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[90; 12]).unwrap();
+    writer.finish().unwrap();
+    let mut window = crate::ui_test::Window::new();
+    window.keep_pictures();
+    let show = window.run("slideshow.import", json!({ "paths": [photo] }))["slideshow"]
+        .as_u64()
+        .unwrap();
+    let _ = window.run(
+        "slideshow.setSlideSubtitle",
+        json!({ "slideshow": show, "slide": 0, "on": true }),
+    );
+    let mut playback = window.app.start_preview_title((1, 1), None);
+    let play = playback.slides.as_mut().unwrap();
+    assert_eq!(play.black, 0.0);
+    let end = play.slides[0].2;
+    // (The sound's own length is worked out in `disccraft_dvd::show_black`.)
+    play.black = 1000.0;
+    let at = |play: &mut SlidePlay, seconds: f64| {
+        play.offset = seconds;
+        play.began = Some(Instant::now());
+    };
+    at(play, 0.0);
+    window.app.preview_playback = Some(playback);
+    window.app.preview.subtitle = Some(1);
+    let ctx = window.ctx.clone();
+    window.app.poll_preview_slides(&ctx);
+    assert!(window.app.slide_subtitle().is_some());
+    let play = window.app.preview_playback.as_mut().unwrap();
+    at(play.slides.as_mut().unwrap(), end + 1.0);
+    window.app.poll_preview_slides(&ctx);
+    let shown = window.app.preview_picture().unwrap();
+    assert!(shown.subtitle.is_none() && shown.blend.is_none());
+    let play = window.app.preview_playback.as_mut().unwrap();
+    at(play.slides.as_mut().unwrap(), end + 1001.0);
+    window.app.poll_preview_slides(&ctx);
+    assert!(window.app.preview_playback.is_none());
+    let _ = window.pass(Vec::new());
+    assert_eq!(window.middle_of(&shown.texture), [0, 0, 0]);
 }

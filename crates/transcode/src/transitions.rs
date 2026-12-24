@@ -9,12 +9,14 @@
 //! ([`crate::slideshow::Transition`]). Sizes and points are in pixels of the frame, from its top left corner.
 //!
 //! Sources: the looks are Encore's as its DVDs show them (a black box: the lines of a test grid and the colours of
-//! coloured slides measured frame by frame). The map from a square to four corners and back is the projective mapping
-//! of P. Heckbert, "Fundamentals of Texture Mapping and Image Warping" (master's thesis, UC Berkeley, 1989, 2.2);
+//! coloured slides measured frame by frame). The maps from a square to four corners and back are the projective and
+//! bilinear mappings of P. Heckbert, "Fundamentals of Texture Mapping and Image Warping" (master's thesis, UC Berkeley,
+//! 1989, 2.2);
 //! shapes are cut to the frame as in I. Sutherland and G. Hodgman, "Reentrant Polygon Clipping" (CACM 17(1), 1974).
 //! No other implementation's source was read.
 
 use crate::slideshow::SlideTransition;
+use rayon::prelude::*;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2, TAU};
 
 /// Which slide a part of a transition shows.
@@ -37,7 +39,7 @@ impl Side {
     }
 }
 
-/// A slide's whole frame placed in a transition: its corners go to `corners`, the frame between them in perspective.
+/// A slide's whole frame placed in a transition: its corners go to `corners`, the frame between them as `lay` says.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placed {
     /// Which slide.
@@ -46,13 +48,28 @@ pub struct Placed {
     pub corners: [[f32; 2]; 4],
     /// How much of what is under it it covers, 0 to 1.
     pub opacity: f32,
+    /// M6.1338: how the frame lies between its corners.
+    pub lay: Lay,
+}
+
+/// How a placed frame ([`Placed`]) lies between its corners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lay {
+    /// In perspective.
+    Perspective,
+    /// M6.1338: evenly (its lines across and down each cut in equal parts), as Encore's Tumble Away lays its slide.
+    Even,
+    /// M6.1347: as Encore's Cube Spin lays its sides: evenly across from its left side to its right one, each line down
+    /// as high as one over a depth that goes evenly across too (from one side's height to the other's), so that its
+    /// lines across bend.
+    Deep,
 }
 
 impl Placed {
     /// Where the frame's point `(u, v)` (0 to 1 across and down) goes; `None` when the frame is seen edge on.
     #[must_use]
     pub fn at(&self, (u, v): (f32, f32)) -> Option<[f32; 2]> {
-        let [x, y] = Homography::of(self.corners)?.apply(f64::from(u), f64::from(v))?;
+        let [x, y] = Map::of(self)?.apply(f64::from(u), f64::from(v))?;
         // `as` is exact enough for a point on the screen.
         Some([x as f32, y as f32])
     }
@@ -416,31 +433,21 @@ pub struct Look {
     pub pixel: f32,
     /// M6.1292: how wide and how high on the screen the pixels are that Encore measures the band of a border
     /// ([`Options::border_width`]) and its soft edges in, in the frame's lines (a line's height on the screen): `[1, 1]`
-    /// on an NTSC DVD and an HD frame, about 1.17 on a PAL DVD, `[1, 2]` on a field of an HD frame drawn field by
-    /// field ([`raster`]).
+    /// on a frame drawn whole, `[1, 2]` on a field of a frame drawn field by field ([`raster`]). M6.1329: soft edges
+    /// without a border count the frame's pixels across ([`Look::soft_pixels`]).
     pub raster: [f32; 2],
 }
 
-/// M6.1292: how many of a PAL DVD's 576 lines Encore's pixels for a border's band are high: its bands and their soft
-/// edges are 1.17 times as high and as wide on the screen as an NTSC DVD's, as if drawn in a picture of 492 lines (12
-/// is 14.05 lines down across a level edge and 12.85 pixels across an upright one on Encore's PAL DVD, with Wipe's
-/// edges in four directions, a slanting one 24 wide, Zoom's frame, Clock Wipe's hands and Iris Round's circle; why 492
-/// is not known; docs/encore-behavior.md 9.65).
-const PAL_RASTER_LINES: f32 = 492.0;
-
-/// M6.1292: [`Look::raster`] on a frame `height` lines high, for a field (every other line) when `field`: a PAL DVD's
-/// (576 lines) about 1.17 lines square ([`PAL_RASTER_LINES`]), others a line square; a field's twice as high, as
-/// Encore draws an HD Blu-ray's transitions field by field (a border 12 wide is 24 lines high across a level or
-/// slanting edge on its 1080i frames, 12 field lines, and 12 pixels across an upright one).
+/// M6.1292: [`Look::raster`] on a frame drawn whole, or on a field (every other line) when `field`: a line square, a
+/// field's twice as high, as Encore draws an interlaced Blu-ray's transitions field by field (a border 12 wide is 24
+/// lines high across a level or slanting edge on its 1080i frames, 12 field lines, and 12 pixels across an upright
+/// one). M6.1329: a PAL frame's too. M6.1292 had them 576 / 492 lines square there, fitted to a border 12 wide on
+/// Encore's PAL DVD; M6.1302 gave the bands their own width ([`band_lines`]), and Encore's PAL SD Blu-ray blends soft
+/// edges with the same values as its 1080i one, in the frame's pixels across and the field's lines down
+/// (docs/encore-behavior.md 9.83).
 #[must_use]
-pub fn raster(height: f32, field: bool) -> [f32; 2] {
-    // Exact for whole lines.
-    let side = if (height - 576.0).abs() < 0.5 {
-        576.0 / PAL_RASTER_LINES
-    } else {
-        1.0
-    };
-    [side, if field { side * 2.0 } else { side }]
+pub fn raster(field: bool) -> [f32; 2] {
+    [1.0, if field { 2.0 } else { 1.0 }]
 }
 
 impl Look {
@@ -469,8 +476,11 @@ impl Look {
     /// M6.1292: how far `value` lines on the screen across an edge whose way across is `[across, down]` on the screen
     /// (any length) is in [`Look::raster`]'s pixels: counted down where the edge is nearer level, across where it is
     /// nearer upright (Encore's band is as high along an edge at 45 degrees as along a level one).
+    ///
+    /// M6.1359: a narrow band ([`Look::band_pixel`]) counts the frame's pixels across (`value` is on the screen).
     fn in_raster(&self, value: f32, [across, down]: [f32; 2]) -> f32 {
         let [wide, high] = self.raster_lines();
+        let wide = wide * self.pixel() / self.band_pixel();
         value / (across.abs() * wide).max(down.abs() * high).max(1e-6)
     }
 
@@ -483,16 +493,47 @@ impl Look {
 
     /// M6.1294: how many of [`Look::raster`]'s pixels one pixel of the frame square to an edge without a border is, the
     /// edge's way across being `[nx, ny]` in the frame's pixels (a unit vector): measured square to the edge (a field's
-    /// line counts as two of the frame's; on square pixels, as without a raster).
+    /// line counts as two of the frame's). M6.1329: in [`Look::soft_pixels`].
     fn raster_square(&self, [nx, ny]: [f32; 2]) -> f32 {
-        let [wide, high] = self.raster_pixels();
+        let [wide, high] = self.soft_pixels();
         1.0 / (nx * wide).hypot(ny * high).max(1e-6)
     }
 
-    /// M6.1292: how wide and how high [`Look::raster`]'s pixels are in the frame's pixels.
+    /// M6.1329: how wide and how high, in the frame's pixels, the pixels are that soft edges without a border are
+    /// measured in: [`Look::raster`]'s, a pixel of the frame across (not a line's width on the screen). Encore's PAL
+    /// SD Blu-ray, whose pixels are 1.09 lines wide, blends a Wipe's soft edges with the same values in its pixels
+    /// across as in its field's lines down, and as its 1080i one does (docs/encore-behavior.md 9.83).
+    fn soft_pixels(&self) -> [f32; 2] {
+        self.raster_lines()
+    }
+
+    /// M6.1329: the pixels a placed slide's soft edges are measured in, in the frame's pixels: with a border,
+    /// [`Look::raster`]'s on the screen (as its band); without one, [`Look::soft_pixels`].
+    fn edge_pixels(&self) -> [f32; 2] {
+        if border_width(self).is_some() {
+            self.raster_pixels()
+        } else {
+            self.soft_pixels()
+        }
+    }
+
+    /// M6.1292: how wide and how high [`Look::raster`]'s pixels are in the frame's pixels. M6.1359: a narrow band's
+    /// are the frame's pixels across ([`Look::band_pixel`]).
     fn raster_pixels(&self) -> [f32; 2] {
         let [wide, high] = self.raster_lines();
-        [wide / self.pixel(), high]
+        [wide / self.band_pixel(), high]
+    }
+
+    /// M6.1359: the shape of the pixels a border's band is counted in across: the frame's ([`Look::pixel`]), or square
+    /// for a narrow band ([`narrow`]), whole pixels of the frame across an upright edge as well (Encore's NTSC DVD
+    /// drew a border 3 wide 4 pixels across a West to East Wipe's edge on every frame, and 4 lines down a North to
+    /// South one; docs/encore-behavior.md 9.96).
+    fn band_pixel(&self) -> f32 {
+        if border_width(self).is_some() && narrow(self.options.border_width, self.pixel()) {
+            1.0
+        } else {
+            self.pixel()
+        }
     }
 
     /// Whether it plays in reverse.
@@ -548,36 +589,103 @@ impl Look {
     }
 }
 
-/// The width of the band drawn along a transition's edges and its colour, when it has one ([`Options::border_width`]).
+/// The width of the band drawn along a transition's edges, in [`Look::raster`]'s pixels ([`band_lines`]), and its colour,
+/// when it has one ([`Options::border_width`]).
 #[must_use]
 pub fn border_width(look: &Look) -> Option<(f32, [u8; 3])> {
     let width = look.options.border_width;
-    (takes(look.kind).border && width.is_finite() && width > 0.0)
-        .then_some((width, look.options.border_color))
+    (takes(look.kind).border && width.is_finite() && width > 0.0).then(|| {
+        let [wide, _] = look.raster_lines();
+        (
+            band_lines(width, look.pixel()) / wide,
+            look.options.border_color,
+        )
+    })
 }
 
-/// How far Encore's camera is from a Cube Spin's shared edge, in widths of a side (M6.1283: its sides' outer edges grow
-/// as they come nearer, about so; docs/encore-behavior.md 9.65).
-const CUBE_DISTANCE: f32 = 1.5;
+/// M6.1302: up to how many pixels wide a border's band is whole pixels of the frame ([`narrow`]).
+const NARROW_BAND: f32 = 5.0;
 
-/// How far Encore's camera is from the frame in a Tumble Away, in widths of the frame (its slide's nearer edge is about
-/// twice as tall as its farther one when turned by 65 degrees).
-const TUMBLE_DISTANCE: f32 = 1.2;
+/// M6.1372: the frame's pixels up to which a narrow border's band is whole pixels of the frame ([`narrow`]): a 4:3
+/// frame's (NTSC's 10 / 11, PAL's 1.094), not a 16:9 one's (NTSC's 40 / 33, PAL's 1.459).
+const NARROW_PIXEL: f32 = 1.15;
 
-/// How much wider than the frame Stretch In's slide starts (it narrows to the frame's width as `80^(1 - t)`).
-const STRETCH_IN_START: f32 = 80.0;
+/// M6.1302, M6.1372: whether a border `width` pixels wide is a narrow band, whole pixels of a frame whose pixels are
+/// `pixel` as wide as high ([`band_lines`]): up to [`NARROW_BAND`] on a 4:3 frame ([`NARROW_PIXEL`]). Encore's 16:9
+/// DVDs, NTSC's and PAL's, drew narrow borders as wide ones, that many pixels on the screen: 3 and 5 as 4 and 8 lines
+/// of the 873 across NTSC's frame and 6 and 8 of PAL's 1050, 4 and 8 lines down on NTSC and 6 and 8 on PAL
+/// (docs/encore-behavior.md 9.101); on square pixels both are the same.
+fn narrow(width: f32, pixel: f32) -> bool {
+    width <= NARROW_BAND && pixel < NARROW_PIXEL
+}
+
+/// M6.1302: how many lines on the screen (a field's lines on a frame drawn field by field) Encore's band of a border
+/// `width` pixels wide is, on a frame whose pixels are `pixel` as wide as high: the width of `width` of the frame's
+/// pixels on the screen (`width × pixel` lines), rounded up to an even number of lines, half on each side of the edge,
+/// as high across a level edge as wide across an upright one. Its PAL SD Blu-ray (4:3, pixel 1.094) drew borders 8,
+/// 12, 16, 24, 32, 48, 64 and 96 as bands of 10, 14, 18, 28, 36, 54, 72 and 106 lines (9.12 to 96.85 pixels across an
+/// upright edge, 28 and 54 field lines down for 24 and 48); its NTSC one (pixel 10 / 11) 6, 7, 12, 13, 24, 48 and 96
+/// as 6, 8, 12, 12, 22, 44 and 88 lines (6.65 to 96.79 pixels across, 22 and 44 field lines down for 24 and 48):
+/// neither 576 / 492 lines a pixel (M6.1292, 112 lines for 96 on PAL) nor `width` lines. A narrow border
+/// ([`narrow`]) is whole pixels of the frame, rounded up to an even number: 1 to 5 were 2, 2, 4, 4 and 6 pixels
+/// across on NTSC (1, 2 and 4 the same on PAL; M6.1372: 2 to 5 on its PAL DVD 2, 4, 4 and 6), 2 field lines down for
+/// 2 on NTSC and 4 for 4 on PAL (here as that many lines both ways).
+fn band_lines(width: f32, pixel: f32) -> f32 {
+    // Off the next even line by less than a thousandth: a square pixel's shape in f32.
+    let even = |lines: f32| 2.0 * (lines / 2.0 - 1e-3).ceil().max(1.0);
+    if narrow(width, pixel) {
+        even(width)
+    } else {
+        even(width * pixel)
+    }
+}
+
+/// M6.1347: how high a Cube Spin's side coming in is at the edge the two sides share (over the frame's height), `t` of
+/// the way through for `t` = 0, 0.05, ... 1 (Encore's 1080i Blu-ray: highest a sixth of the way, falling to the frame's
+/// height at the end; the side going out is as high there as the one coming in `1 - t` of the way through).
+const CUBE_NEAR: [f32; 21] = [
+    1.620, 1.625, 1.635, 1.644, 1.634, 1.621, 1.600, 1.579, 1.555, 1.526, 1.494, 1.461, 1.423,
+    1.380, 1.335, 1.288, 1.236, 1.181, 1.123, 1.062, 1.0,
+];
+
+/// [`CUBE_NEAR`] `t` of the way through, between its steps evenly.
+fn cube_near(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 1.0;
+    }
+    let at = t.clamp(0.0, 1.0) * 20.0;
+    // `as` truncates: the step before, 0 to 20.
+    let step = at.floor() as usize;
+    let along = at - at.floor();
+    let value = |index: usize| CUBE_NEAR.get(index).copied().unwrap_or(1.0);
+    value(step) + (value(step + 1) - value(step)) * along
+}
+
+/// M6.1338: how much taller than its middle a Tumble Away's nearer edge is (and its farther one shorter), in each quarter
+/// of the transition, for a slide seen edge on (Encore's 1080i Blu-ray: about a half in the first quarter, then less as
+/// it shrinks; `1 - c` of it for a slide `c` of its width wide).
+const TUMBLE_LEAN: [f32; 4] = [0.52, 0.28, 0.13, 0.145];
+
+/// M6.1338: how many frame widths from the frame's left Stretch In's slide (and Stretch Out's) has its right edge at the
+/// start: it comes in to the frame's right edge as `7 - 6t` widths, its point `1 - t` of the way across at the frame's
+/// left edge (Encore's 1080i Blu-ray, to the pixel; its DVD's stretch, 4.9 at `t` = 0.65, is the same).
+const STRETCH_START: f32 = 7.0;
 
 /// How much wider than the frame Stretch Over's slide starts (it narrows to the frame's width as `5 - 4t`).
 const STRETCH_OVER_START: f32 = 5.0;
 
-/// How much the blotches of a Gradient Wipe spread its edge, in shares of its way from the top left to the bottom right.
-const GRADIENT_SPREAD: f32 = 0.35;
+/// M6.1338: how a Gradient Wipe's way from the top left corner to the bottom right one (0 to 1) becomes how far it has
+/// to have come: the way to this power (Encore's 1080p Blu-ray's band reaches the middle of the frame 0.62 of the way
+/// through, as far a quarter of the way along as 0.38; docs/encore-behavior.md 9.89).
+const GRADIENT_CURVE: f32 = 0.7;
 
-/// How much a Gradient Wipe's noise is spread out to make its blotches.
-const GRADIENT_CONTRAST: f32 = 2.5;
+/// M6.1338: how much a Gradient Wipe's grain spreads its edge, its smooth noise from -0.5 to 0.5 times this (Encore's
+/// spread is 0.043 either side at one point of its way, at most about 0.14).
+const GRADIENT_SPREAD: f32 = 0.2;
 
-/// The blotches of a Gradient Wipe: two sizes, in shares of the frame's height.
-const GRADIENT_BLOTCHES: [f32; 2] = [1.0 / 12.0, 1.0 / 30.0];
+/// M6.1338: the size of a Gradient Wipe's grain, a share of the frame's width across and of its height down (Encore's
+/// grain is as long across a 16:9 frame as down it in those shares, half alike 0.011 of them apart, unlike 0.025).
+const GRADIENT_GRAIN: f32 = 0.02;
 
 /// The cells down the frame the preview draws a Gradient Wipe in.
 const GRADIENT_CELLS: f32 = 48.0;
@@ -621,6 +729,7 @@ fn forward_placed(look: &Look, t: f32, (w, h): (f32, f32)) -> Option<Vec<Placed>
         side,
         corners,
         opacity,
+        lay: Lay::Perspective,
     };
     let from = layer(Side::From, whole, 1.0);
     Some(match look.kind {
@@ -660,17 +769,9 @@ fn forward_placed(look: &Look, t: f32, (w, h): (f32, f32)) -> Option<Vec<Placed>
                 .map(|layer| turn.place(layer, (w, h)))
                 .collect()
         }
-        // Encore's Cube Spin turns only across (its North to South and slanting directions turned as West to East).
-        SlideTransition::CubeSpin => {
-            let turn = match look.direction().turn() {
-                Turn::Left => Turn::Left,
-                _ => Turn::Right,
-            };
-            cube_spin(t, (w, h))
-                .into_iter()
-                .map(|layer| turn.place(layer, (w, h)))
-                .collect()
-        }
+        // M6.1351: Encore's Cube Spin turns from West to East whatever its Direction (its East to West draws the very
+        // same frames: docs/encore-behavior.md 9.93; it had turned the other way).
+        SlideTransition::CubeSpin => cube_spin(t, (w, h)),
         SlideTransition::Wipe
         | SlideTransition::GradientWipe
         | SlideTransition::ClockWipe
@@ -687,6 +788,7 @@ fn one_way(kind: SlideTransition, t: f32, (w, h): (f32, f32)) -> Vec<Placed> {
         side,
         corners,
         opacity,
+        lay: Lay::Perspective,
     };
     let from = layer(Side::From, whole, 1.0);
     // Where the slide coming in has got to from the left (Encore moves it a whole number of pixels).
@@ -702,16 +804,18 @@ fn one_way(kind: SlideTransition, t: f32, (w, h): (f32, f32)) -> Vec<Placed> {
             layer(Side::From, rect(edge, 0.0, w, h), 1.0),
         ],
         SlideTransition::Stretch => vec![from, layer(Side::To, rect(0.0, 0.0, edge, h), 1.0)],
-        // Encore's Stretch In and Stretch Out look the same: stretched about the middle, fading in over the first half.
+        // Encore's Stretch In and Stretch Out look the same: stretched across, fading in over the first half. M6.1338: its
+        // right edge comes in from `STRETCH_START` widths to the frame's right edge, its point `1 - t` of the way across
+        // at the frame's left edge (it had been stretched about the middle, `80^(1 - t)` wide).
         SlideTransition::StretchIn | SlideTransition::StretchOut => {
-            let wide = STRETCH_IN_START.powf(1.0 - t);
+            if t.is_nan() || t <= 0.0 {
+                return vec![from];
+            }
+            let right = w * (STRETCH_START - (STRETCH_START - 1.0) * t);
+            let left = -right * (1.0 - t) / t;
             vec![
                 from,
-                layer(
-                    Side::To,
-                    rect(cx - wide * cx, 0.0, cx + wide * cx, h),
-                    (t * 2.0).min(1.0),
-                ),
+                layer(Side::To, rect(left, 0.0, right, h), (t * 2.0).min(1.0)),
             ]
         }
         // A band across the middle `t` of the frame high, narrowing to the frame's width.
@@ -732,68 +836,98 @@ fn one_way(kind: SlideTransition, t: f32, (w, h): (f32, f32)) -> Vec<Placed> {
     }
 }
 
-/// Cube Spin: the two slides as the two sides of a cube seen from inside it, the slide coming in on the left, the
-/// edge they share at `t` of the frame from its left (the farthest from the camera, as high as the frame), their outer
-/// edges taller as they come nearer.
+/// Cube Spin: the two slides as two sides of a cube, the slide coming in on the left, the edge they share at `t` of the
+/// frame from its left. M6.1347: as Encore's 1080i Blu-ray draws it: the edge they share is the nearest
+/// ([`CUBE_NEAR`]), each side is as high as the frame at the frame's edge and laid as [`Lay::Deep`], and each shows
+/// only a part of its slide, evenly across: the one coming in from `(1 - t) / 2` of its width to its right side, the
+/// one going out from its left side to `1 - t / 2` (the rest past the frame's edge). It had been seen from inside the
+/// cube in perspective, the shared edge the farthest.
 fn cube_spin(t: f32, (w, h): (f32, f32)) -> Vec<Placed> {
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let edge = w * t;
     let cy = h / 2.0;
-    let turned = t * FRAC_PI_2;
-    // How much taller an outer edge is than the shared one when its side is turned by `sin` towards the camera.
-    let taller = |sin: f32| CUBE_DISTANCE / (CUBE_DISTANCE - sin);
-    let (old, new) = (taller(turned.sin()), taller(turned.cos()));
+    let (coming, going) = (cube_near(t), cube_near(1.0 - t));
+    // Each side's depth goes evenly across from 1 at the frame's edge to `1 / near` at the shared edge: at its far
+    // side (past the frame's edge) it is deeper by as much again for the part of it there.
+    let far_in = 1.0 + (1.0 - 1.0 / coming) * (1.0 - t) / (1.0 + t);
+    let far_out = 1.0 + (1.0 - 1.0 / going) * t / (2.0 - t);
+    let left = -w * t * (1.0 - t) / (1.0 + t);
+    let right = edge + 2.0 * w * (1.0 - t) / (2.0 - t);
+    let side = |side, [x0, x1]: [f32; 2], [high0, high1]: [f32; 2]| Placed {
+        side,
+        corners: [
+            [x0, cy - cy * high0],
+            [x1, cy - cy * high1],
+            [x1, cy + cy * high1],
+            [x0, cy + cy * high0],
+        ],
+        opacity: 1.0,
+        lay: Lay::Deep,
+    };
     vec![
-        Placed {
-            side: Side::To,
-            corners: [
-                [0.0, cy - new * cy],
-                [edge, 0.0],
-                [edge, h],
-                [0.0, cy + new * cy],
-            ],
-            opacity: 1.0,
-        },
-        Placed {
-            side: Side::From,
-            corners: [
-                [edge, 0.0],
-                [w, cy - old * cy],
-                [w, cy + old * cy],
-                [edge, h],
-            ],
-            opacity: 1.0,
-        },
+        side(Side::To, [left, edge], [1.0 / far_in, coming]),
+        side(Side::From, [edge, right], [going, 1.0 / far_out]),
     ]
 }
 
-/// Tumble Away: the slide going out turns once about its upright middle line, in perspective (its back mirrored), as it
-/// shrinks into the frame's middle; the slide coming in is behind it.
+/// Tumble Away: the slide going out turns once about its upright middle line (its back, mirrored, in the second and
+/// third quarters) as it shrinks into the frame's middle (`1 - t` of its size); the slide coming in is behind it.
+/// M6.1338: as Encore's 1080i Blu-ray draws it: in each quarter its width goes evenly between the whole and none
+/// (`|1 - 4t|` and so on, not as a turn's cosine), it stays in the frame's middle, and its edges' heights lean evenly
+/// from its middle's, the nearer one ([`TUMBLE_LEAN`] of a quarter) taller by as much as the farther one is shorter:
+/// the right one in the first and third quarters, the left one in the others; the slide is laid evenly across it (its
+/// middle in the face's middle), not in perspective. It had turned evenly, in perspective.
 fn tumble_away(t: f32, (w, h): (f32, f32)) -> Vec<Placed> {
     let mut layers = vec![Placed {
         side: Side::To,
         corners: rect(0.0, 0.0, w, h),
         opacity: 1.0,
+        lay: Lay::Perspective,
     }];
     let scale = 1.0 - t;
-    if scale > 0.0 {
-        let (sin, cos) = (t * TAU).sin_cos();
-        let eye = TUMBLE_DISTANCE * w;
-        let (cx, cy) = (w / 2.0, h / 2.0);
-        let corner = |x: f32, y: f32| {
-            let (x, y) = (x * scale, y * scale);
-            // Its right half comes nearer first.
-            let near = eye / (eye - x * sin);
-            [cx + x * cos * near, cy + y * near]
+    if scale > 0.0 && t >= 0.0 {
+        let turned = (t * 4.0).min(3.999_999);
+        // `as` truncates: the quarter, 0 to 3.
+        let quarter = turned.floor() as usize;
+        let along = turned - turned.floor();
+        // How wide it is, of its whole width: none edge on, all of it facing.
+        let wide = if quarter.is_multiple_of(2) {
+            1.0 - along
+        } else {
+            along
         };
+        let lean = TUMBLE_LEAN.get(quarter).copied().unwrap_or(0.0) * (1.0 - wide);
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        let (left, right) = (cx - cx * scale * wide, cx + cx * scale * wide);
+        // The heights of its left and right edges on the frame.
+        let (near, far) = (cy * scale * (1.0 + lean), cy * scale * (1.0 - lean));
+        let (high_left, high_right) = if quarter.is_multiple_of(2) {
+            (far, near)
+        } else {
+            (near, far)
+        };
+        let (top_left, top_right, bottom_right, bottom_left) = (
+            [left, cy - high_left],
+            [right, cy - high_right],
+            [right, cy + high_right],
+            [left, cy + high_left],
+        );
+        // Its back (the second and third quarters): its own left edge on the frame's right.
+        let corners = if quarter == 1 || quarter == 2 {
+            [top_right, top_left, bottom_left, bottom_right]
+        } else {
+            [top_left, top_right, bottom_right, bottom_left]
+        };
+        // Encore lays the slide evenly across its face (its middle in the face's middle), not in perspective.
         layers.push(Placed {
             side: Side::From,
-            corners: [
-                corner(-cx, -cy),
-                corner(cx, -cy),
-                corner(cx, cy),
-                corner(-cx, cy),
-            ],
+            corners,
             opacity: 1.0,
+            lay: Lay::Even,
         });
     }
     layers
@@ -865,8 +999,9 @@ fn drawn_pixel(look: &Look) -> f32 {
 /// frame's lines (a pixel `p` of a line across). So the border's band is as many lines high as it is wide across a
 /// level or slanting edge, and as wide on the screen across an upright one (1.1 times as many pixels on a 4:3 NTSC
 /// DVD), as Encore's: 12 lines down and 13.2 pixels across for 12, at 45 degrees too (not 12 square to the slant).
-/// M6.1292: in [`Look::raster`]'s pixels (a PAL DVD's and an HD field's are larger). M6.1294: without a border too,
-/// square to the edge ([`Look::raster_square`]), as Encore's soft edges are as wide across a field's lines.
+/// M6.1292: in [`Look::raster`]'s pixels (an HD field's are larger). M6.1294: without a border too, square to the edge
+/// ([`Look::raster_square`]), as Encore's soft edges are as wide across a field's lines (M6.1329: in the frame's pixels
+/// across).
 fn wipe_distance(look: &Look, t: f32, (w, h): (f32, f32), [x, y]: [f32; 2]) -> f32 {
     let (across, down) = look.direction().steps();
     let along = |step: f32, value: f32, whole: f32| {
@@ -979,9 +1114,11 @@ fn iris_distance(look: &Look, t: f32, size: (f32, f32), here: [f32; 2]) -> f32 {
     let [px, py] = look.position();
     let (across, down) = ((here[0] - px) * look.pixel(), here[1] - py);
     if border_width(look).is_none() {
-        // M6.1294: in [`Look::raster`]'s pixels square to the circle.
-        let [wide, high] = look.raster_lines();
-        return (radius - distance) * distance / (across * wide).hypot(down * high).max(1e-6);
+        // M6.1294: in [`Look::raster`]'s pixels square to the circle; M6.1329, the frame's pixels across
+        // ([`Look::soft_pixels`]).
+        let [wide, high] = look.soft_pixels();
+        return (radius - distance) * distance
+            / (across * look.pixel() * wide).hypot(down * high).max(1e-6);
     }
     // M6.1292: in [`Look::raster`]'s pixels.
     look.in_raster((radius - distance) * distance, [across, down])
@@ -1002,19 +1139,18 @@ fn edge_distance(look: &Look, t: f32, size: (f32, f32), here: [f32; 2]) -> Optio
 }
 
 /// How far a Gradient Wipe has to have come for the point `(x, y)` to show the slide coming in (0 to 1): its way from
-/// the top left corner to the bottom right one, spread by blotches.
+/// the top left corner to the bottom right one, spread by grain. M6.1338: as Encore's, the way's level lines straight
+/// from corner to corner of the frame's shares (`x / w + y / h`), the way bent ([`GRADIENT_CURVE`]) and the grain of
+/// its own noise, fine and even, in the frame's shares ([`GRADIENT_GRAIN`]); the points that it puts past either end
+/// turn at the first or the last frame (M6.1283 had blotches as big as a twelfth of the frame, wide apart).
 fn gradient_level((w, h): (f32, f32), (x, y): (f32, f32)) -> f32 {
     if w <= 0.0 || h <= 0.0 {
         return 0.0;
     }
-    let way = ((x / w + y / h) / 2.0).clamp(0.0, 1.0);
-    let [large, small] = GRADIENT_BLOTCHES;
-    let noise = (2.0 * value_noise(x / h / large, y / h / large)
-        + value_noise(x / h / small + 17.0, y / h / small + 5.0))
-        / 3.0;
-    // Smooth noise keeps near the middle; spread out, the blotches are as sharp as Encore's.
-    let blotches = (0.5 + GRADIENT_CONTRAST * (noise - 0.5)).clamp(0.0, 1.0);
-    (way + GRADIENT_SPREAD * blotches) / (1.0 + GRADIENT_SPREAD)
+    let (across, down) = (x / w, y / h);
+    let way = ((across + down) / 2.0).clamp(0.0, 1.0);
+    let grain = value_noise(across / GRADIENT_GRAIN, down / GRADIENT_GRAIN) - 0.5;
+    (way.powf(GRADIENT_CURVE) + GRADIENT_SPREAD * grain).clamp(0.0, 1.0)
 }
 
 /// Smooth noise (0 to 1) of the point `(x, y)`, one random level at each whole point and smooth between them.
@@ -1162,8 +1298,9 @@ fn iris_outline(look: &Look, t: f32, size: (f32, f32), grow: f32) -> Vec<[f32; 2
             let slant = if bordered {
                 1.0 / look.in_raster(1.0, [cos, sin])
             } else {
-                let [wide, high] = look.raster_lines();
-                (cos * wide).hypot(sin * high)
+                // M6.1329: the frame's pixels across ([`Look::soft_pixels`]).
+                let [wide, high] = look.soft_pixels();
+                (cos * pixel * wide).hypot(sin * high)
             };
             let radius = (radius + grow * slant).max(0.0);
             [px + radius / pixel * cos, py + radius * sin]
@@ -1665,6 +1802,117 @@ fn keep_side<const N: usize>(points: &[[f32; N]], side: impl Fn([f32; N]) -> f32
     kept
 }
 
+/// M6.1366: how much of the pixel whose top left corner is `corner` a bordered Wipe's band `band` wide covers `t` of the
+/// way through, as Encore draws a band across a level or upright edge on a DVD (docs/encore-behavior.md 9.99): in a
+/// raster along the way the Wipe goes, the frame's lines down (480 on NTSC), and across the frame's width on the screen
+/// in lines (655 for NTSC's 720 pixels of 10/11, 873 at 16:9; a narrow band [`narrow`] the frame's pixels), its
+/// edge steps to the raster's whole lines (the last one `t` of the way across or less) and the band covers as many of
+/// them as it is wide, half on each side.
+///
+/// M6.1372 (9.101): a pixel of the frame takes the raster at its middle, between the middles of the two lines there in
+/// a straight line (Encore's NTSC DVD and SD Blu-ray within 0.01 of that, 0.03 of each pixel's share of the lines,
+/// which M6.1366 drew). With Anti-Aliasing each line of the raster is as much in the band as Encore's table for the
+/// level says at its distance from the band's two ends ([`band_line`]): a level edge's lines are exactly the table's,
+/// an upright one's are taken between them as above. Encore's SD Blu-ray, drawn field by field ([`raster`]), steps its
+/// bands so too, a field at a time, the lines down being the field's (240 on NTSC: a border 7 wide 8 field lines).
+/// Before the Wipe starts (`t` 0) there is no band. Its PAL DVD too (788 lines across a 4:3 frame, 1050 at 16:9, 576
+/// down), and its 720p59.94 Blu-ray on its square pixels (1280 across, 720 down). The last whole line is Encore's floor
+/// of the place in double precision, `t` a fraction of whole frames: 35 frames of 50 into a PAL Wipe its edge was on
+/// the 720 pixels' line 503, not 504 (0.7 a hair less in double), 45 frames in on line 648. `bright` is whether the
+/// band is brighter than what it covers (the table's long tail is on the bright side). `None` for another transition
+/// or a slanting edge (not measured: those keep [`band_share`]).
+fn stepped_band(
+    look: &Look,
+    t: f32,
+    (w, h): (f32, f32),
+    [x, y]: [f32; 2],
+    (band, bright): (f32, bool),
+) -> Option<f32> {
+    let [wide, high] = look.raster_lines();
+    if look.kind != SlideTransition::Wipe || wide != 1.0 || (high != 1.0 && high != 2.0) {
+        return None;
+    }
+    let (across, down) = look.direction().steps();
+    // The pixel's place along the way the Wipe goes and the raster's lines there: down, a field's line is two of the
+    // frame's (each of them the whole line).
+    let (step, at, length, lines) = match (across != 0.0, down != 0.0) {
+        (true, false) => {
+            let lines = if look.band_pixel() == 1.0 {
+                w
+            } else {
+                (w * look.pixel()).round()
+            };
+            (across, x, w, lines)
+        }
+        (false, true) => {
+            let field_lines = (h / high).floor();
+            (down, (y / high).floor(), field_lines, field_lines)
+        }
+        _ => return None,
+    };
+    if length < 1.0 || lines < 1.0 {
+        return None;
+    }
+    // Encore's first moment of a Wipe is the slide going out as it is.
+    if t.is_nan() || t <= 0.0 {
+        return Some(0.0);
+    }
+    let (t, _) = look.forward(t);
+    // `t` back to the fraction of frames it was in double precision (to a millionth, far finer than a frame), as
+    // Encore floors it; `as` is exact for a line of the frame.
+    let t = (f64::from(t) * 1e6).round() / 1e6;
+    let edge = (f64::from(lines) * t).floor() as f32;
+    let scale = lines / length;
+    // The pixel's middle along the way the Wipe goes, in the raster's lines from where it starts.
+    let from = if step > 0.0 { at } else { length - at - 1.0 };
+    let middle = (from + 0.5) * scale - 0.5;
+    let first = middle.floor();
+    let part = middle - first;
+    let half = (band / 2.0).round();
+    let ends = (edge - half, edge + half);
+    let level = look.options.anti_aliasing;
+    let share = |line: f32| band_line(level, line, ends, bright);
+    Some((share(first) * (1.0 - part) + share(first + 1.0) * part).clamp(0.0, 1.0))
+}
+
+/// M6.1372: how much of the raster's line `line` (from 0) a stepped band from line `start` to before `end` covers with
+/// Encore's Anti-Aliasing `level` ([`edge_table`]): the least of its two ends' shares, each from the line's distance
+/// past that end, the bright side being outside the band or (`bright`) in it.
+fn band_line(level: AntiAliasing, line: f32, (start, end): (f32, f32), bright: bool) -> f32 {
+    // Lines outside the band past each end: 1 for the first line out, 0 for the last line in.
+    let past = |out: f32| {
+        // `as` saturates; whole lines.
+        let out = out.clamp(-64.0, 64.0) as i32;
+        if bright {
+            edge_table(level, 1 - out)
+        } else {
+            1.0 - edge_table(level, out)
+        }
+    };
+    past(start - line).min(past(line - end + 1.0))
+}
+
+/// M6.1372: Encore's Anti-Aliasing across an edge at a line's border (docs/encore-behavior.md 9.65, measured on its
+/// 1080i Blu-ray, the same on its DVD's bands, 9.101): how far from the dark side to the bright one (0 to 1, the luma's
+/// 0 to 219 steps) the line `k` lines onto the bright side is (1 the first line there, 0 the last line on the dark
+/// side, less further on it). Off is a hard edge.
+fn edge_table(level: AntiAliasing, k: i32) -> f32 {
+    let (dark, steps): (i32, &[u8]) = match level {
+        AntiAliasing::Off => (0, &[0, 219]),
+        AntiAliasing::Low => (-1, &[3, 44, 174, 215]),
+        AntiAliasing::Medium => (-2, &[0, 10, 55, 162, 206, 217, 218]),
+        AntiAliasing::High => (-3, &[0, 3, 17, 63, 153, 197, 212, 216, 217, 218, 218]),
+    };
+    let index = k.saturating_sub(dark);
+    if index < 0 {
+        return 0.0;
+    }
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| steps.get(index))
+        .map_or(1.0, |step| f32::from(*step) / 219.0)
+}
+
 /// How much of a pixel `reach` pixels outside a band `half` wide on each side is in it: all of it or none, or with
 /// `soft` edges (M6.1286, Anti-Aliasing) a share across a blend that wide.
 fn band_share(reach: f32, half: f32, soft: f32) -> f32 {
@@ -1678,18 +1926,35 @@ fn band_share(reach: f32, half: f32, soft: f32) -> f32 {
     }
 }
 
+/// M6.1430: the fewest rows of a frame one thread draws at a time.
+const ROWS: usize = 8;
+
 /// `pixel` (3 bytes) mixed `share` of the way to `colour`, rounded to bytes.
 fn mix_into(pixel: &mut [u8], colour: [f64; 3], share: f64) {
     for (old, new) in pixel.iter_mut().zip(colour) {
         let mixed = f64::from(*old) * (1.0 - share) + new * share;
-        // `as` saturates; rounded to a byte.
-        *old = (mixed + 0.5).floor().clamp(0.0, 255.0) as u8;
+        // `as` cuts off what is after the point and saturates: rounded to a byte. (M6.1430: `floor` was a call for each.)
+        *old = (mixed + 0.5) as u8;
+    }
+}
+
+/// M6.1372: the luma of an RGB colour (BT.601's weights; only to tell which of two colours is brighter).
+fn luma([r, g, b]: [f64; 3]) -> f64 {
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+/// M6.1372: [`luma`] of the RGB pixel at the start of `pixel` (0 for one that is not there).
+fn luma_of(pixel: &[u8]) -> f64 {
+    match pixel {
+        [r, g, b, ..] => luma([f64::from(*r), f64::from(*g), f64::from(*b)]),
+        _ => 0.0,
     }
 }
 
 /// One frame of `look` from the frame `from` to the frame `to` (RGB, `size` pixels), `t` of the way through, for the
 /// transitions besides a cut, Cross Dissolve, Dip to Black and a Wipe at Encore's first settings (the renderer's
-/// own). M6.1286: with the options' soft edges and border.
+/// own). M6.1286: with the options' soft edges and border. M6.1430: its rows on the threads of the caller's pool: on one
+/// thread a 1080 frame took up to a quarter of a second, and the Monitor showed four pictures a second.
 pub(crate) fn frame(
     look: Look,
     from: &[u8],
@@ -1714,7 +1979,7 @@ pub(crate) fn frame(
                 picture(layer.side),
                 (width, height),
                 layer,
-                (soft, look.raster_pixels()),
+                (soft, look.edge_pixels()),
             );
         }
         if let (Some(border), Some(top)) = (border, layers.last()) {
@@ -1744,22 +2009,20 @@ pub(crate) fn frame(
             .unwrap_or(&[0, 0, 0])
     };
     let edged = soft > 0.0 || border.is_some();
-    let mut out = Vec::with_capacity(length);
-    for y in 0..height {
-        for x in 0..width {
+    let mut out = vec![0_u8; length];
+    let draw = |(y, row): (usize, &mut [u8])| {
+        for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             // The middle of the pixel.
             let centre = [x as f32 + 0.5, y as f32 + 0.5];
             let (side, at) =
                 point(look, t, size, (centre[0], centre[1])).unwrap_or((Side::To, centre));
-            let start = out.len();
-            out.extend_from_slice(sample(side, at));
+            for (new, shown) in pixel.iter_mut().zip(sample(side, at)) {
+                *new = *shown;
+            }
             if !edged {
                 continue;
             }
             let Some(distance) = edge_distance(&look, t, size, centre) else {
-                continue;
-            };
-            let Some(pixel) = out.get_mut(start..) else {
                 continue;
             };
             // M6.1286: across a soft edge the two slides blend (Wipe, Clock Wipe and Iris Round show both where they are).
@@ -1776,13 +2039,21 @@ pub(crate) fn frame(
                 mix_into(pixel, colour, share);
             }
             if let Some((band, colour)) = border {
-                let share = band_share(distance.abs(), band / 2.0, soft);
+                // `as` is exact for a frame's size.
+                // M6.1372: whether the band is brighter than the slide it covers here.
+                let bright = luma(colour.map(f64::from)) > luma_of(pixel);
+                let share = stepped_band(&look, t, size, [x as f32, y as f32], (band, bright))
+                    .unwrap_or_else(|| band_share(distance.abs(), band / 2.0, soft));
                 if share > 0.0 {
                     mix_into(pixel, colour.map(f64::from), f64::from(share));
                 }
             }
         }
-    }
+    };
+    out.par_chunks_mut(width.saturating_mul(3).max(1))
+        .with_min_len(ROWS)
+        .enumerate()
+        .for_each(draw);
     out
 }
 
@@ -1811,8 +2082,9 @@ fn draw_border(
         low..high
     };
     let colour = colour.map(f64::from);
-    for y in span(low[1], high[1], height) {
-        for x in span(low[0], high[0], width) {
+    let (columns, rows) = (span(low[0], high[0], width), span(low[1], high[1], height));
+    let draw = |(y, row): (usize, &mut [u8])| {
+        for x in columns.clone() {
             let centre = [x as f32 + 0.5, y as f32 + 0.5];
             let nearest = edges
                 .iter()
@@ -1822,12 +2094,18 @@ fn draw_border(
             if share <= 0.0 {
                 continue;
             }
-            let at = y.saturating_mul(width).saturating_add(x).saturating_mul(3);
-            if let Some(pixel) = out.get_mut(at..at.saturating_add(3)) {
+            let at = x.saturating_mul(3);
+            if let Some(pixel) = row.get_mut(at..at.saturating_add(3)) {
                 mix_into(pixel, colour, f64::from(share));
             }
         }
-    }
+    };
+    out.par_chunks_mut(width.saturating_mul(3).max(1))
+        .enumerate()
+        .skip(rows.start)
+        .take(rows.len())
+        .with_min_len(ROWS)
+        .for_each(draw);
 }
 
 /// Draws the frame `picture` (RGB, `size` pixels) into `out` where `layer` places it; M6.1286: with `soft` edges where
@@ -1843,11 +2121,19 @@ fn draw_placed(
     if opacity <= 0.0 {
         return;
     }
-    let Some(inverse) = Homography::of(layer.corners).and_then(Homography::inverse) else {
-        return;
-    };
     // `as` is exact for a frame's size.
     let size = (width as f32, height as f32);
+    // M6.1430: a whole picture where it is (the slide under the moving one) is that picture, pixel for pixel.
+    if opacity >= 1.0
+        && layer.corners == rect(0.0, 0.0, size.0, size.1)
+        && picture.len() == out.len()
+    {
+        out.copy_from_slice(picture);
+        return;
+    }
+    let Some(inverse) = Map::of(layer).and_then(Map::inverse) else {
+        return;
+    };
     let cover = (soft > 0.0)
         .then(|| Cover::of(layer.corners, size, (soft, raster)))
         .flatten();
@@ -1870,7 +2156,7 @@ fn draw_placed(
         span(layer.corners.map(|[_, y]| y), height),
     );
     let (w, h) = (width as f64, height as f64);
-    for y in rows {
+    let draw = |(y, row): (usize, &mut [u8])| {
         for x in columns.clone() {
             let Some([u, v]) = inverse.apply(x as f64 + 0.5, y as f64 + 0.5) else {
                 continue;
@@ -1885,12 +2171,18 @@ fn draw_placed(
             }
             let (u, v) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
             let sample = bilinear(picture, (width, height), (u * w - 0.5, v * h - 0.5));
-            let at = y.saturating_mul(width).saturating_add(x).saturating_mul(3);
-            if let Some(pixel) = out.get_mut(at..at.saturating_add(3)) {
+            let at = x.saturating_mul(3);
+            if let Some(pixel) = row.get_mut(at..at.saturating_add(3)) {
                 mix_into(pixel, sample, opacity * share);
             }
         }
-    }
+    };
+    out.par_chunks_mut(width.saturating_mul(3).max(1))
+        .enumerate()
+        .skip(rows.start)
+        .take(rows.len())
+        .with_min_len(ROWS)
+        .for_each(draw);
 }
 
 /// M6.1286: how much of each pixel a placed frame covers with soft edges: a blend `soft` wide across each of its edges
@@ -1915,7 +2207,7 @@ pub struct Cover {
 pub fn cover(look: &Look, layer: &Placed, size: (f32, f32)) -> Option<Cover> {
     let soft = look.softness();
     if soft > 0.0 && soft.is_finite() {
-        Cover::of(layer.corners, size, (soft, look.raster_pixels()))
+        Cover::of(layer.corners, size, (soft, look.edge_pixels()))
     } else {
         None
     }
@@ -2034,8 +2326,8 @@ impl Cover {
 fn bilinear(picture: &[u8], (width, height): (usize, usize), (x, y): (f64, f64)) -> [f64; 3] {
     let last = |count: usize| count.saturating_sub(1) as f64;
     let (x, y) = (x.clamp(0.0, last(width)), y.clamp(0.0, last(height)));
-    // `as` saturates; inside the frame.
-    let (left, top) = (x.floor() as usize, y.floor() as usize);
+    // `as` saturates and cuts off what is after the point; inside the frame.
+    let (left, top) = (x as usize, y as usize);
     let (right, bottom) = (
         (left + 1).min(width.saturating_sub(1)),
         (top + 1).min(height.saturating_sub(1)),
@@ -2068,6 +2360,168 @@ fn bilinear(picture: &[u8], (width, height): (usize, usize), (x, y): (f64, f64))
         *out = upper + (lower - upper) * fy;
     }
     rgb
+}
+
+/// How a placed frame ([`Placed`]) lies between its corners: the map from the unit square (0 to 1 across and down) to
+/// them, or back.
+#[derive(Debug, Clone, Copy)]
+enum Map {
+    /// In perspective.
+    Perspective(Homography),
+    /// M6.1338: evenly (bilinearly) to the four corners (top left, top right, bottom right, bottom left).
+    Even([[f64; 2]; 4]),
+    /// [`Map::Even`] back: from a point between the corners to where it is on the unit square.
+    EvenBack([[f64; 2]; 4]),
+    /// M6.1347: as [`Lay::Deep`] to the four corners.
+    Deep([[f64; 2]; 4]),
+    /// [`Map::Deep`] back.
+    DeepBack([[f64; 2]; 4]),
+}
+
+impl Map {
+    /// The map that takes the unit square's corners to `layer`'s; `None` when they do not make a quadrilateral.
+    fn of(layer: &Placed) -> Option<Self> {
+        let corners = layer.corners.map(|corner| corner.map(f64::from));
+        let finite = corners.iter().flatten().all(|value| value.is_finite());
+        match layer.lay {
+            Lay::Perspective => Homography::of(layer.corners).map(Map::Perspective),
+            Lay::Even => finite.then_some(Map::Even(corners)),
+            Lay::Deep => finite.then_some(Map::Deep(corners)),
+        }
+    }
+
+    /// The map back; `None` when it squashes the square flat.
+    fn inverse(self) -> Option<Self> {
+        match self {
+            Map::Perspective(homography) => homography.inverse().map(Map::Perspective),
+            Map::Even(corners) => Some(Map::EvenBack(corners)),
+            Map::EvenBack(corners) => Some(Map::Even(corners)),
+            Map::Deep(corners) => Some(Map::DeepBack(corners)),
+            Map::DeepBack(corners) => Some(Map::Deep(corners)),
+        }
+    }
+
+    /// Where it takes the point `(u, v)`; `None` at infinity (or, back, for a point it does not reach).
+    fn apply(self, u: f64, v: f64) -> Option<[f64; 2]> {
+        match self {
+            Map::Perspective(homography) => homography.apply(u, v),
+            Map::Even([top_left, top_right, bottom_right, bottom_left]) => {
+                let between = |a: [f64; 2], b: [f64; 2], at: f64| {
+                    [a[0] + (b[0] - a[0]) * at, a[1] + (b[1] - a[1]) * at]
+                };
+                let (top, bottom) = (
+                    between(top_left, top_right, u),
+                    between(bottom_left, bottom_right, u),
+                );
+                Some(between(top, bottom, v))
+            }
+            Map::EvenBack(corners) => even_back(corners, [u, v]),
+            Map::Deep(corners) => {
+                let deep = Deep::of(corners)?;
+                let (middle, high) = deep.down(u)?;
+                Some([deep.across(u), middle + (v - 0.5) * high])
+            }
+            Map::DeepBack(corners) => {
+                let deep = Deep::of(corners)?;
+                // The point is `(u, v)` on the frame: `u` evenly across, then `v` down its line.
+                let across = deep.right - deep.left;
+                if across.abs() < 1e-9 {
+                    return None;
+                }
+                let at = (u - deep.left) / across;
+                let (middle, high) = deep.down(at)?;
+                (high.abs() > 1e-12).then(|| [at, 0.5 + (v - middle) / high])
+            }
+        }
+    }
+}
+
+/// M6.1347: a frame laid as [`Lay::Deep`] between four corners (top left, top right, bottom right, bottom left): where
+/// its left and right sides are across (each the middle of its two corners), their middles and heights.
+struct Deep {
+    left: f64,
+    right: f64,
+    middles: [f64; 2],
+    heights: [f64; 2],
+}
+
+impl Deep {
+    fn of([top_left, top_right, bottom_right, bottom_left]: [[f64; 2]; 4]) -> Option<Self> {
+        let heights = [bottom_left[1] - top_left[1], bottom_right[1] - top_right[1]];
+        (heights.iter().all(|high| high.is_finite() && *high > 0.0)).then(|| Deep {
+            left: (top_left[0] + bottom_left[0]) / 2.0,
+            right: (top_right[0] + bottom_right[0]) / 2.0,
+            middles: [
+                (top_left[1] + bottom_left[1]) / 2.0,
+                (top_right[1] + bottom_right[1]) / 2.0,
+            ],
+            heights,
+        })
+    }
+
+    /// Where the frame's line down `u` of the way across is.
+    fn across(&self, u: f64) -> f64 {
+        self.left + (self.right - self.left) * u
+    }
+
+    /// The middle and the height of the frame's line down `u` of the way across: its depth (one over its height) even
+    /// across.
+    fn down(&self, u: f64) -> Option<(f64, f64)> {
+        let [left_high, right_high] = self.heights;
+        let depth = (1.0 - u) / left_high + u / right_high;
+        let high = 1.0 / depth;
+        let [first, last] = self.middles;
+        (depth > 0.0 && high.is_finite()).then_some((first + (last - first) * u, high))
+    }
+}
+
+/// M6.1338: where the point `point` is on the unit square that [`Map::Even`] takes to `corners`: of the two answers
+/// (a quadratic's), the one nearer the square; `None` when there is none.
+fn even_back(corners: [[f64; 2]; 4], point: [f64; 2]) -> Option<[f64; 2]> {
+    let [a, b, c, d] = corners;
+    let cross = |p: [f64; 2], q: [f64; 2]| p[0] * q[1] - p[1] * q[0];
+    let less = |p: [f64; 2], q: [f64; 2]| [p[0] - q[0], p[1] - q[1]];
+    // The point is `a + u e + v f + u v g`.
+    let (e, f) = (less(b, a), less(d, a));
+    let g = [a[0] - b[0] + c[0] - d[0], a[1] - b[1] + c[1] - d[1]];
+    let q = less(point, a);
+    // `q - u e` lies along `f + u g`: a quadratic in `u`.
+    let (k2, k1, k0) = (cross(g, e), cross(q, g) - cross(e, f), cross(q, f));
+    let scale = k1.abs().max(k2.abs()).max(k0.abs());
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    // (Without a list: this is for every pixel.)
+    let answers = if k2.abs() <= scale * 1e-9 {
+        [(k1.abs() > scale * 1e-12).then(|| -k0 / k1), None]
+    } else {
+        let discriminant = k1 * k1 - 4.0 * k2 * k0;
+        if discriminant < 0.0 {
+            return None;
+        }
+        let root = discriminant.sqrt();
+        // Without cancelling: the product of the two answers is `k0 / k2`.
+        let half = -0.5 * (k1 + k1.signum() * root);
+        [
+            Some(half / k2),
+            (half.abs() > scale * 1e-12).then(|| k0 / half),
+        ]
+    };
+    let outside = |at: f64| (-at).max(at - 1.0).max(0.0);
+    answers
+        .into_iter()
+        .flatten()
+        .filter_map(|u| {
+            let along = [f[0] + g[0] * u, f[1] + g[1] * u];
+            let length = along[0] * along[0] + along[1] * along[1];
+            if !u.is_finite() || length <= 1e-18 {
+                return None;
+            }
+            let rest = [q[0] - e[0] * u, q[1] - e[1] * u];
+            let v = (rest[0] * along[0] + rest[1] * along[1]) / length;
+            v.is_finite().then_some([u, v])
+        })
+        .min_by(|p, q| (outside(p[0]) + outside(p[1])).total_cmp(&(outside(q[0]) + outside(q[1]))))
 }
 
 /// The perspective map from the unit square (0 to 1 across and down) to four corners, as a 3 by 3 matrix by rows.
@@ -2139,9 +2593,9 @@ impl Homography {
 #[cfg(test)]
 mod tests {
     use super::{
-        AntiAliasing, Direction, Look, Options, Placed, Side, base, border_bands, clip_to, cover,
-        edge_distance, feathers, fold_point, frame, placed, point, rect, shapes, soft_knots,
-        soft_share, takes,
+        AntiAliasing, Direction, Lay, Look, Map, Options, Placed, Side, base, border_bands,
+        clip_to, cover, edge_distance, feathers, fold_point, frame, placed, point, rect, shapes,
+        soft_knots, soft_share, takes,
     };
     use crate::slideshow::SlideTransition;
 
@@ -2324,8 +2778,8 @@ mod tests {
     }
 
     /// M6.1286: Encore's directions. A Wipe and a Slide go every way (slanting ones at 45 degrees in the frame's pixels);
-    /// Push and the stretches go across or down (a slanting one across); Cube Spin only across; Clock Wipe's hand starts
-    /// from the side it comes from; Page Turn turns from a corner.
+    /// Push and the stretches go across or down (a slanting one across); Cube Spin from west to east whatever it is
+    /// (M6.1351); Clock Wipe's hand starts from the side it comes from; Page Turn turns from a corner.
     #[test]
     fn the_directions_go_the_way_encore_s_do() {
         let wipe = |direction| drawn(going(SlideTransition::Wipe, direction), 0.25);
@@ -2368,10 +2822,23 @@ mod tests {
                 "{kind:?}"
             );
         }
+        // M6.1351: Cube Spin turns from West to East whatever its Direction, as Encore's.
         let cube = |direction| drawn(going(SlideTransition::CubeSpin, direction), 0.3);
-        assert!(cube(Direction::NorthToSouth) == cube(Direction::WestToEast));
-        assert!(cube(Direction::NorthwestToSoutheast) == cube(Direction::WestToEast));
-        assert!(cube(Direction::EastToWest) != cube(Direction::WestToEast));
+        for direction in [
+            Direction::NorthToSouth,
+            Direction::NorthwestToSoutheast,
+            Direction::EastToWest,
+            Direction::NortheastToSouthwest,
+            Direction::SoutheastToNorthwest,
+            Direction::SouthToNorth,
+            Direction::SouthwestToNortheast,
+        ] {
+            assert!(
+                cube(direction) == cube(Direction::WestToEast),
+                "{direction:?}"
+            );
+        }
+        assert_eq!(at(&cube(Direction::EastToWest), 2, 23), Some(BLUE));
         // Clock Wipe from North to South starts at twelve o'clock: a little after it, just right of the top.
         let clock = |direction| drawn(going(SlideTransition::ClockWipe, direction), 0.1);
         assert_eq!(at(&clock(Direction::NorthToSouth), 40, 2), Some(BLUE));
@@ -2577,20 +3044,475 @@ mod tests {
         }
     }
 
+    /// M6.1302: a border's band is as many lines as Encore's SD Blu-ray drew: the width of that many of the frame's
+    /// pixels on the screen, rounded up to an even number of lines; a narrow one whole pixels.
+    #[test]
+    fn bands_are_as_wide_as_encore_s() {
+        let pal = 160.0 / 117.0 * 576.0 / 720.0;
+        for (width, lines, across) in [
+            (8.0, 10.0, 9.12),
+            (12.0, 14.0, 12.85),
+            (16.0, 18.0, 16.43),
+            (24.0, 28.0, 25.57),
+            (32.0, 36.0, 32.89),
+            (48.0, 54.0, 49.32),
+            (64.0, 72.0, 65.79),
+            (96.0, 106.0, 96.85),
+        ] {
+            let band = super::band_lines(width, pal);
+            assert_eq!(band, lines, "{width}");
+            // Across an upright edge, in the frame's pixels, as Encore's measured (12 on its DVD) to 0.1.
+            assert!((band / pal - across).abs() < 0.1, "{width}: {}", band / pal);
+        }
+        let ntsc = 10.0 / 11.0;
+        for (width, lines, across) in [
+            (6.0, 6.0, 6.65),
+            (7.0, 8.0, 8.83),
+            (12.0, 12.0, 13.2),
+            (13.0, 12.0, 13.15),
+            (24.0, 22.0, 24.18),
+            (48.0, 44.0, 48.37),
+            (96.0, 88.0, 96.79),
+        ] {
+            let band = super::band_lines(width, ntsc);
+            assert_eq!(band, lines, "{width}");
+            assert!(
+                (band / ntsc - across).abs() < 0.1,
+                "{width}: {}",
+                band / ntsc
+            );
+        }
+        // Narrow ones whole pixels, on either.
+        for (width, lines) in [(1.0, 2.0), (2.0, 2.0), (3.0, 4.0), (4.0, 4.0), (5.0, 6.0)] {
+            assert_eq!(super::band_lines(width, pal), lines, "{width}");
+            assert_eq!(super::band_lines(width, ntsc), lines, "{width}");
+        }
+        // M6.1372: not on a 16:9 frame, NTSC's or PAL's: as many lines on the screen (Encore's 16:9 DVDs).
+        for (width, ntsc_lines, pal_lines) in [(3.0, 4.0, 6.0), (5.0, 8.0, 8.0)] {
+            assert_eq!(super::band_lines(width, 40.0 / 33.0), ntsc_lines, "{width}");
+            assert_eq!(
+                super::band_lines(width, pal * 4.0 / 3.0),
+                pal_lines,
+                "{width}"
+            );
+        }
+        // Square pixels (an HD frame's, a hair off 1 in f32): the width.
+        let square = 16.0 / 9.0 * 1080.0 / 1920.0;
+        assert_eq!(super::band_lines(12.0, square), 12.0);
+        assert_eq!(super::band_lines(12.0, 1.000_000_1), 12.0);
+        // In the raster's pixels: a PAL frame's are a line square (M6.1329).
+        let look = Look {
+            kind: SlideTransition::Wipe,
+            options: Options {
+                border_width: 24.0,
+                border_color: MAGENTA,
+                ..Options::FIRST
+            },
+            pixel: pal,
+            raster: super::raster(false),
+        };
+        let (band, _) = super::border_width(&look).unwrap_or_default();
+        assert!((band - 28.0).abs() < 1e-3, "{band}");
+    }
+
+    /// M6.1359 (docs/encore-behavior.md 9.96): on an NTSC DVD Encore drew a border 3 wide 4 pixels across a West to
+    /// East Wipe's edge on every frame and 4 lines down a North to South one (whole pixels of the frame), and one 7 wide
+    /// 8.8 pixels across (8 lines on the screen): a narrow band is not as many lines on the screen (4.4 pixels, 4 or 5).
+    #[test]
+    fn a_narrow_band_is_whole_pixels_across_an_upright_edge() {
+        let look = |direction, border_width| Look {
+            kind: SlideTransition::Wipe,
+            options: Options {
+                direction,
+                border_width,
+                border_color: MAGENTA,
+                ..Options::FIRST
+            },
+            pixel: 10.0 / 11.0,
+            raster: super::raster(false),
+        };
+        let count = |look: Look, t: f32, upright: bool| {
+            let out = frame(look, &filled(RED), &filled(BLUE), t, SIZE);
+            (0..if upright { SIZE.0 } else { SIZE.1 })
+                .filter(|index| {
+                    let (x, y) = if upright { (*index, 24) } else { (36, *index) };
+                    at(&out, x, y) == Some(MAGENTA)
+                })
+                .count()
+        };
+        for step in 1..19u8 {
+            let t = f32::from(step) / 20.0 + 0.013;
+            assert_eq!(count(look(Direction::WestToEast, 3.0), t, true), 4, "{t}");
+            assert_eq!(
+                count(look(Direction::NorthToSouth, 3.0), t, false),
+                4,
+                "{t}"
+            );
+            // M6.1366: 8 lines on the screen, 8.86 pixels across on this frame: its ends cover pixels in part.
+            let wide = count(look(Direction::WestToEast, 7.0), t, true);
+            assert!((7..=8).contains(&wide), "{t}: {wide}");
+        }
+    }
+
+    /// M6.1366 (docs/encore-behavior.md 9.99): on its NTSC DVD (frames drawn whole, no Anti-Aliasing) Encore steps a
+    /// Wipe's band across a level or upright edge: `j` frames into a 60-frame Wipe the edge is the last whole line of
+    /// the 480 lines down (a narrow band's of the 720 pixels across; a wide band's of the 655 lines the frame's width is
+    /// on the screen, 873 at 16:9) `j / 59` of the way, the band as many of them as it is wide, half on each side, and
+    /// the pixels at its ends as much in it as their span is. Measured: a border 7 wide 2 frames in covered x 19 by
+    /// 0.24, x 20 to 27 and x 28 by 0.58; 10 frames in x 117 by 0.39, 118 to 125, 126 by 0.42; a border 3 wide x 46 to
+    /// 49 four frames in (x 47 to 50 before), rows 30 to 33 down (31 to 34 before), and a border 7 wide rows 12 to 19 two
+    /// frames in.
+    #[test]
+    fn a_band_steps_as_encores_on_a_dvd() {
+        let ntsc = (720.0, 480.0);
+        let look = |direction, border_width, pixel| Look {
+            kind: SlideTransition::Wipe,
+            options: Options {
+                direction,
+                border_width,
+                border_color: MAGENTA,
+                ..Options::FIRST
+            },
+            pixel,
+            raster: super::raster(false),
+        };
+        let band = |look: &Look| super::border_width(look).map_or(0.0, |(band, _)| band);
+        let share = |look: &Look, j: u8, [x, y]: [f32; 2]| {
+            super::stepped_band(look, f32::from(j) / 59.0, ntsc, [x, y], (band(look), false))
+                .unwrap_or(f32::NAN)
+        };
+        let across = |look: &Look, j: u8| -> Vec<(u16, f32)> {
+            (0..720_u16)
+                .map(|x| (x, share(look, j, [f32::from(x), 240.0])))
+                .filter(|(_, share)| *share > 0.0)
+                .collect()
+        };
+        let wide = look(Direction::WestToEast, 7.0, 10.0 / 11.0);
+        for (j, first, (left, right)) in [(2, 19, (0.24, 0.58)), (10, 117, (0.39, 0.42))] {
+            let covered = across(&wide, j);
+            assert_eq!(covered.len(), 10, "{j}: {covered:?}");
+            assert_eq!(covered.first().map(|(x, _)| *x), Some(first), "{j}");
+            for (index, (x, share)) in covered.iter().enumerate() {
+                let expected = match index {
+                    0 => left,
+                    9 => right,
+                    _ => 1.0,
+                };
+                assert!((share - expected).abs() < 0.04, "{j} {x}: {share}");
+            }
+        }
+        let narrow = look(Direction::WestToEast, 3.0, 10.0 / 11.0);
+        let covered: Vec<u16> = across(&narrow, 4).iter().map(|(x, _)| *x).collect();
+        assert_eq!(covered, [46, 47, 48, 49]);
+        assert!(across(&narrow, 4).iter().all(|(_, share)| *share == 1.0));
+        let down = |look: &Look, j: u8| -> Vec<u16> {
+            (0..480_u16)
+                .filter(|y| share(look, j, [360.0, f32::from(*y)]) > 0.0)
+                .collect()
+        };
+        assert_eq!(
+            down(&look(Direction::NorthToSouth, 3.0, 10.0 / 11.0), 4),
+            [30, 31, 32, 33]
+        );
+        assert_eq!(
+            down(&look(Direction::NorthToSouth, 7.0, 10.0 / 11.0), 2),
+            (12..20).collect::<Vec<u16>>()
+        );
+        // 16:9: 873 lines across; a border 7 is 10 of them (8.25 pixels), two frames in from line 24.
+        let wide = look(Direction::WestToEast, 7.0, 40.0 / 33.0);
+        let covered = across(&wide, 2);
+        let total: f32 = covered.iter().map(|(_, share)| share).sum();
+        assert!((total - 10.0 * 720.0 / 873.0).abs() < 0.15, "{covered:?}");
+        assert_eq!(covered.first().map(|(x, _)| *x), Some(19));
+        // Coming in from the east: the same steps from the other side.
+        let back = look(Direction::EastToWest, 3.0, 10.0 / 11.0);
+        let covered: Vec<u16> = across(&back, 4).iter().map(|(x, _)| *x).collect();
+        assert_eq!(covered, [670, 671, 672, 673]);
+        // Drawn into the frame: the band's ends are the slides mixed with its colour.
+        let out = frame(
+            wide_look(),
+            &vec![255; 720 * 480 * 3],
+            &vec![0; 720 * 480 * 3],
+            2.0 / 59.0,
+            (720, 480),
+        );
+        assert_eq!(at_wide(&out, 20), Some(MAGENTA));
+        assert_ne!(at_wide(&out, 19), Some(MAGENTA));
+        assert_ne!(at_wide(&out, 19), Some([0, 0, 0]));
+        assert_ne!(at_wide(&out, 19), Some([255, 255, 255]));
+        // Not stepped: a slanting edge (M6.1372: square pixels are, 9.101).
+        let slanting = look(Direction::NorthwestToSoutheast, 7.0, 10.0 / 11.0);
+        let share = super::stepped_band(&slanting, 0.5, ntsc, [360.0, 240.0], (8.0, false));
+        assert!(share.is_none());
+    }
+
+    /// M6.1372 (docs/encore-behavior.md 9.101): Encore's PAL DVD and its 720p59.94 Blu-ray step their bands so too. PAL
+    /// (frame `k` of a 50-frame Wipe `k / 50` of the way): a border 2 wide whole pixels x 13 and 14 one frame in, 502 and
+    /// 503 at 35 (Encore's floor of 503.99... in double precision, 0.7 a hair less) and 647 and 648 at 45; a border 7
+    /// wide on the 788 lines across, x 96 by 0.11, 97 to 103 and 104 by 0.13 seven frames in; a border 5 wide rows 8 to
+    /// 13 one frame in. 16:9 PAL, no narrow band: a border 3 wide 6 of its 1050 lines, x 12 by 0.72, 13 to 15 and 16 by
+    /// 0.44 one frame in; down, rows 8 to 13. 720p59.94 (frame `j` of 121 `(j - 1) / 119`): a border 5 wide x 7 to 12
+    /// two frames in (8 to 13 rounded before), a border 7 wide rows 2 to 9; no band at frames 0 and 1.
+    #[test]
+    fn a_band_steps_on_pal_and_hd_frames() {
+        let look = |direction, border_width, pixel| Look {
+            kind: SlideTransition::Wipe,
+            options: Options {
+                direction,
+                border_width,
+                border_color: MAGENTA,
+                ..Options::FIRST
+            },
+            pixel,
+            raster: super::raster(false),
+        };
+        let share = |look: &Look, t: f32, size: (f32, f32), [x, y]: [f32; 2]| {
+            let band = super::border_width(look).map_or(0.0, |(band, _)| band);
+            super::stepped_band(look, t, size, [x, y], (band, false)).unwrap_or(f32::NAN)
+        };
+        let across = |look: &Look, t: f32, size: (f32, f32)| -> Vec<(u16, f32)> {
+            (0..1280_u16)
+                .filter(|x| f32::from(*x) < size.0)
+                .map(|x| (x, share(look, t, size, [f32::from(x), size.1 / 2.0])))
+                .filter(|(_, share)| *share > 0.005)
+                .collect()
+        };
+        let down = |look: &Look, t: f32, size: (f32, f32)| -> Vec<u16> {
+            (0..720_u16)
+                .filter(|y| f32::from(*y) < size.1)
+                .filter(|y| share(look, t, size, [size.0 / 2.0, f32::from(*y)]) > 0.005)
+                .collect()
+        };
+        let whole = |covered: &[(u16, f32)]| -> Vec<u16> {
+            assert!(
+                covered.iter().all(|(_, share)| *share == 1.0),
+                "{covered:?}"
+            );
+            covered.iter().map(|(x, _)| *x).collect()
+        };
+        let ends = |covered: &[(u16, f32)], first: u16, (left, right): (f32, f32), count: usize| {
+            assert_eq!(covered.len(), count, "{covered:?}");
+            assert_eq!(covered.first().map(|(x, _)| *x), Some(first), "{covered:?}");
+            let shares: Vec<f32> = covered.iter().map(|(_, share)| *share).collect();
+            assert!(
+                (shares.first().copied().unwrap_or(0.0) - left).abs() < 0.03,
+                "{shares:?}"
+            );
+            assert!(
+                (shares.last().copied().unwrap_or(0.0) - right).abs() < 0.03,
+                "{shares:?}"
+            );
+        };
+        let pal = (720.0, 576.0);
+        let four_three = 160.0 / 117.0 * 576.0 / 720.0;
+        let two = look(Direction::WestToEast, 2.0, four_three);
+        for (k, first) in [(1_u8, 13_u16), (35, 502), (45, 647)] {
+            let t = f32::from(k) / 50.0;
+            assert_eq!(whole(&across(&two, t, pal)), [first, first + 1], "{k}");
+        }
+        let seven = look(Direction::WestToEast, 7.0, four_three);
+        ends(&across(&seven, 7.0 / 50.0, pal), 96, (0.11, 0.13), 9);
+        let five_down = look(Direction::NorthToSouth, 5.0, four_three);
+        assert_eq!(
+            down(&five_down, 1.0 / 50.0, pal),
+            (8..14).collect::<Vec<u16>>()
+        );
+        let sixteen_nine = four_three * 4.0 / 3.0;
+        let three = look(Direction::WestToEast, 3.0, sixteen_nine);
+        ends(&across(&three, 1.0 / 50.0, pal), 12, (0.72, 0.44), 5);
+        let three_down = look(Direction::NorthToSouth, 3.0, sixteen_nine);
+        assert_eq!(
+            down(&three_down, 1.0 / 50.0, pal),
+            (8..14).collect::<Vec<u16>>()
+        );
+        let hd = (1280.0, 720.0);
+        let five = look(Direction::WestToEast, 5.0, 1.0);
+        assert_eq!(
+            whole(&across(&five, 1.0 / 119.0, hd)),
+            (7..13).collect::<Vec<u16>>()
+        );
+        let seven_down = look(Direction::NorthToSouth, 7.0, 1.0);
+        assert_eq!(
+            down(&seven_down, 1.0 / 119.0, hd),
+            (2..10).collect::<Vec<u16>>()
+        );
+        assert!(across(&five, 0.0, hd).is_empty());
+    }
+
+    /// M6.1372 (docs/encore-behavior.md 9.101): Encore's NTSC SD Blu-ray steps a Wipe's band as its DVD does, a field at
+    /// a time (field `f` of the 61-frame Wipe `(f - 2) / 118` of the way), down in the field's 240 lines. Measured: a
+    /// border 7 wide 4 fields in covered x 7 by 0.33, x 8 to 15 and x 16 by 0.49 (8 fields in: x 31 by 0.16 to x 40 by
+    /// 0.66; a hard band of 9 pixels before); a border 3 wide x 28 to 31 seven fields in and x 333 to 336 at 57 (x 29 to
+    /// 32 and 334 to 337 before); a border 7 wide down field lines 14 to 21 at 11 and 103 to 110 at 55 (15 to 22 and 104
+    /// to 111 before); no band in the first three fields (half a band at the edge before).
+    #[test]
+    fn a_band_steps_on_an_sd_blu_ray_s_fields() {
+        let ntsc = (720.0, 480.0);
+        let look = |direction, border_width| Look {
+            kind: SlideTransition::Wipe,
+            options: Options {
+                direction,
+                border_width,
+                border_color: MAGENTA,
+                ..Options::FIRST
+            },
+            pixel: 10.0 / 11.0,
+            raster: super::raster(true),
+        };
+        let band = |look: &Look| super::border_width(look).map_or(0.0, |(band, _)| band);
+        let share = |look: &Look, field: u8, [x, y]: [f32; 2]| {
+            let t = (f32::from(field) - 2.0) / 118.0;
+            super::stepped_band(look, t, ntsc, [x, y], (band(look), false)).unwrap_or(f32::NAN)
+        };
+        let across = |look: &Look, field: u8| -> Vec<(u16, f32)> {
+            (0..720_u16)
+                .map(|x| (x, share(look, field, [f32::from(x), 240.0])))
+                .filter(|(_, share)| *share > 0.0)
+                .collect()
+        };
+        let wide = look(Direction::WestToEast, 7.0);
+        for (field, first, (left, right)) in [(4, 7, (0.33, 0.49)), (8, 31, (0.16, 0.66))] {
+            let covered = across(&wide, field);
+            assert_eq!(covered.len(), 10, "{field}: {covered:?}");
+            assert_eq!(covered.first().map(|(x, _)| *x), Some(first), "{field}");
+            for (index, (x, share)) in covered.iter().enumerate() {
+                let expected = match index {
+                    0 => left,
+                    9 => right,
+                    _ => 1.0,
+                };
+                assert!((share - expected).abs() < 0.04, "{field} {x}: {share}");
+            }
+        }
+        let narrow = look(Direction::WestToEast, 3.0);
+        for (field, first) in [(7, 28), (57, 333)] {
+            let covered: Vec<u16> = across(&narrow, field).iter().map(|(x, _)| *x).collect();
+            assert_eq!(covered, (first..first + 4).collect::<Vec<u16>>(), "{field}");
+        }
+        // Down in the field's lines: field line r is the frame's lines 2r and 2r + 1.
+        let down = look(Direction::NorthToSouth, 7.0);
+        for (field, first) in [(11_u8, 28_u16), (55, 206)] {
+            let rows: Vec<u16> = (0..480_u16)
+                .filter(|y| share(&down, field, [360.0, f32::from(*y)]) > 0.0)
+                .collect();
+            assert_eq!(rows, (first..first + 16).collect::<Vec<u16>>(), "{field}");
+        }
+        for field in 0..3 {
+            assert!(across(&wide, field).is_empty(), "{field}");
+        }
+    }
+
+    /// M6.1372 (docs/encore-behavior.md 9.101): with Anti-Aliasing, Encore's DVD gives each line of a stepped band its
+    /// table's share at its distance from the band's ends (9.65), the bright side's long tail outside a dark band, and
+    /// takes an upright edge's pixels between the lines' middles. Measured (NTSC, a border 7 wide): Low down, two frames
+    /// in, rows 2 to 13 at 0.012, 0.200, 0.800, 0.988, 1, 1, 1, 1, 0.988, 0.800, 0.200, 0.012; Low across, three frames
+    /// in, x 18 to 30 at 0.083, 0.349, 0.827, 0.988, 1, 1, 1, 0.998, 0.992, 0.894, 0.553, 0.143, 0.012; High across,
+    /// three frames in, x 15 to 32 at 0.012, 0.027, 0.060, 0.170, 0.409, 0.780, 0.961, 1, 1, 1, 1, 0.969, 0.851,
+    /// 0.557, 0.231, 0.082, 0.027, 0.012 (the band's inner lines a little darker than the table's dark side, 55 and 11
+    /// steps where it has 63 and 17). No band before the Wipe starts.
+    #[test]
+    fn an_anti_aliased_band_takes_encore_s_table() {
+        let ntsc = (720.0, 480.0);
+        let look = |direction, anti_aliasing| Look {
+            kind: SlideTransition::Wipe,
+            options: Options {
+                direction,
+                border_width: 7.0,
+                border_color: MAGENTA,
+                anti_aliasing,
+                ..Options::FIRST
+            },
+            pixel: 10.0 / 11.0,
+            raster: super::raster(false),
+        };
+        let share = |look: &Look, j: u8, [x, y]: [f32; 2], bright: bool| {
+            let t = (f32::from(j) - 1.0) / 59.0;
+            super::stepped_band(look, t, ntsc, [x, y], (8.0, bright)).unwrap_or(f32::NAN)
+        };
+        let low_down = look(Direction::NorthToSouth, AntiAliasing::Low);
+        let rows: Vec<f32> = (2..14_u16)
+            .map(|y| share(&low_down, 2, [360.0, f32::from(y)], false))
+            .collect();
+        let measured = [
+            0.012, 0.2, 0.8, 0.988, 1.0, 1.0, 1.0, 1.0, 0.988, 0.8, 0.2, 0.012,
+        ];
+        for (row, (ours, theirs)) in rows.iter().zip(measured).enumerate() {
+            assert!(
+                (ours - theirs).abs() < 0.01,
+                "row {}: {ours} {theirs}",
+                row + 2
+            );
+        }
+        assert_eq!(share(&low_down, 2, [360.0, 1.0], false), 0.0);
+        assert_eq!(share(&low_down, 2, [360.0, 14.0], false), 0.0);
+        let check = |look: &Look, first: u16, measured: &[f32], within: f32| {
+            for (x, theirs) in (first..).zip(measured) {
+                let ours = share(look, 3, [f32::from(x), 240.0], false);
+                assert!((ours - theirs).abs() < within, "x {x}: {ours} {theirs}");
+            }
+            assert!(share(look, 3, [f32::from(first) - 1.0, 240.0], false) < 0.01);
+        };
+        check(
+            &look(Direction::WestToEast, AntiAliasing::Low),
+            18,
+            &[
+                0.083, 0.349, 0.827, 0.988, 1.0, 1.0, 1.0, 0.998, 0.992, 0.894, 0.553, 0.143, 0.012,
+            ],
+            0.03,
+        );
+        check(
+            &look(Direction::WestToEast, AntiAliasing::High),
+            15,
+            &[
+                0.012, 0.027, 0.060, 0.170, 0.409, 0.780, 0.961, 1.0, 1.0, 1.0, 1.0, 0.969, 0.851,
+                0.557, 0.231, 0.082, 0.027, 0.012,
+            ],
+            // High's dark side in the band is a little darker on the DVD than the table (0.04 at most).
+            0.04,
+        );
+        // A band brighter than the slides has the long tail inside it: High's first line out is 63 of 219 steps in it,
+        // a dark band's 66 (219 - 153).
+        let high_down = look(Direction::NorthToSouth, AntiAliasing::High);
+        let out = |bright| share(&high_down, 2, [360.0, 3.0], bright);
+        assert!((out(true) - 63.0 / 219.0).abs() < 1e-4, "{}", out(true));
+        assert!((out(false) - 66.0 / 219.0).abs() < 1e-4, "{}", out(false));
+        // Before the Wipe starts, none.
+        for j in 0..2 {
+            assert_eq!(share(&low_down, j, [360.0, 0.0], false), 0.0);
+            assert_eq!(share(&low_down, j, [360.0, 479.0], false), 0.0);
+        }
+    }
+
+    /// A Wipe from the west with a border 7 wide on an NTSC DVD's 4:3 frame.
+    fn wide_look() -> Look {
+        Look {
+            kind: SlideTransition::Wipe,
+            options: Options {
+                direction: Direction::WestToEast,
+                border_width: 7.0,
+                border_color: MAGENTA,
+                ..Options::FIRST
+            },
+            pixel: 10.0 / 11.0,
+            raster: super::raster(false),
+        }
+    }
+
+    /// The pixel at `x` on line 240 of a 720 x 480 frame.
+    fn at_wide(rgb: &[u8], x: usize) -> Option<[u8; 3]> {
+        let i = (240 * 720 + x) * 3;
+        rgb.get(i..i + 3).and_then(|p| <[u8; 3]>::try_from(p).ok())
+    }
+
     /// M6.1292: a border's band is counted in Encore's pixels for the frame ([`super::raster`]): on a field of an HD
     /// frame 12 is 24 lines high across a level or slanting edge (12 of the field's lines) and 12 pixels across an
-    /// upright one; on a PAL DVD 14.05 lines down and 12.85 pixels across; Zoom's frame on an NTSC DVD has it 13.2
-    /// pixels across its upright edge and 12 lines down its level one, as Encore's.
+    /// upright one; Zoom's frame on an NTSC DVD has it 13.2 pixels across its upright edge and 12 lines down its level
+    /// one, as Encore's. M6.1329: a PAL frame's pixels are a line square too, on the screen.
     #[test]
     fn bands_are_in_encore_s_pixels() {
-        assert_eq!(super::raster(480.0, false), [1.0, 1.0]);
-        assert_eq!(super::raster(1080.0, false), [1.0, 1.0]);
-        assert_eq!(super::raster(1080.0, true), [1.0, 2.0]);
-        let pal = super::raster(576.0, false);
-        assert!(
-            (pal[0] - 1.1707).abs() < 1e-3 && pal[1] == pal[0],
-            "{pal:?}"
-        );
+        assert_eq!(super::raster(false), [1.0, 1.0]);
+        assert_eq!(super::raster(true), [1.0, 2.0]);
+        let pal = super::raster(false);
         let look = |direction, pixel, raster| Look {
             kind: SlideTransition::Wipe,
             options: Options {
@@ -2637,7 +3559,6 @@ mod tests {
         let pixel = 160.0 / 117.0 * 576.0 / 720.0;
         let down = 6.0 * pal[1];
         let across = 6.0 * pal[0] / pixel;
-        assert!((across * 2.0 - 12.84).abs() < 0.05, "{across}");
         half(
             &look(Direction::NorthToSouth, pixel, pal),
             sd,
@@ -3091,6 +4012,14 @@ mod tests {
         for (kind, options) in looks {
             for level in [AntiAliasing::Low, AntiAliasing::High] {
                 for border in [0.0, 6.0] {
+                    // M6.1372: the band of an upright Wipe's edge steps on the frames as Encore's
+                    // (`stepped_band`), which the preview does not draw.
+                    if kind == SlideTransition::Wipe
+                        && border > 0.0
+                        && options.direction == Direction::WestToEast
+                    {
+                        continue;
+                    }
                     let look = Look {
                         kind,
                         options: Options {
@@ -3232,6 +4161,329 @@ mod tests {
         );
     }
 
+    /// M6.1338: Stretch In and Stretch Out as Encore's 1080i Blu-ray draws them: the slide's right edge comes in from 7
+    /// widths to the frame's right edge (`7 - 6t`), its point `1 - t` of the way across at the frame's left edge, fading
+    /// in over the first half (measured: at 0.7 from -2302.5 to 5377.5, at 0.9 from -340.9 to 3072.4).
+    #[test]
+    fn a_stretching_slide_comes_in_as_encores() {
+        let hd = (1920.0, 1080.0);
+        for kind in [SlideTransition::StretchIn, SlideTransition::StretchOut] {
+            let coming = |t: f32| {
+                placed(Look::plain(kind), t, hd)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|layer| layer.side == Side::To)
+            };
+            for (t, left, right) in [
+                (0.5, -7680.0, 7680.0),
+                (0.7, -2302.5, 5377.5),
+                (0.9, -340.9, 3072.4),
+            ] {
+                let layer = coming(t);
+                let [[x0, y0], [x1, _], [_, y2], _] =
+                    layer.map(|layer| layer.corners).unwrap_or_default();
+                assert!(
+                    (x0 - left).abs() < 4.0 && (x1 - right).abs() < 4.0,
+                    "{kind:?} {t}: {x0} {x1}"
+                );
+                assert!(y0 == 0.0 && y2 == 1080.0, "{kind:?} {t}");
+                assert_eq!(layer.map(|layer| layer.opacity), Some(1.0), "{kind:?} {t}");
+            }
+            assert_eq!(
+                coming(0.25).map(|layer| layer.opacity),
+                Some(0.5),
+                "{kind:?}"
+            );
+            assert!(coming(0.0).is_none(), "{kind:?}");
+            let end = coming(1.0).map(|layer| layer.corners);
+            assert_eq!(
+                end,
+                Some([[0.0, 0.0], [1920.0, 0.0], [1920.0, 1080.0], [0.0, 1080.0]])
+            );
+        }
+    }
+
+    /// M6.1338: a tumbling slide as Encore's 1080i Blu-ray draws it (measured from its outline): in the middle, as wide
+    /// as a quarter's even step, its nearer edge taller and its farther one shorter by as much, mirrored in the second
+    /// and third quarters.
+    #[test]
+    fn a_tumbling_slide_leans_as_encores() {
+        let hd = (1920.0, 1080.0);
+        let tumbling = |t: f32| {
+            placed(Look::plain(SlideTransition::TumbleAway), t, hd)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|layer| layer.side == Side::From)
+        };
+        // (t, the frame's left and right, the left and right edges' heights, mirrored), Encore's.
+        for (t, left, right, high_left, high_right, mirrored) in [
+            (0.08, 358.0, 1560.0, 828.3, 1153.5, false),
+            (0.36, 668.0, 1250.0, 786.8, 585.8, true),
+            (0.6, 730.0, 1190.0, 405.7, 448.9, true),
+            (0.84, 902.0, 1018.0, 183.5, 154.2, false),
+        ] {
+            let layer = tumbling(t);
+            let corners = layer.map(|layer| layer.corners).unwrap_or_default();
+            let xs = corners.map(|[x, _]| x);
+            let (x0, x1) = (
+                xs.iter().copied().fold(f32::INFINITY, f32::min),
+                xs.iter().copied().fold(0.0, f32::max),
+            );
+            assert!(
+                (x0 - left).abs() < 25.0 && (x1 - right).abs() < 25.0,
+                "{t}: {x0} {x1}"
+            );
+            assert!(((x0 + x1) / 2.0 - 960.0).abs() < 0.01, "{t}");
+            let height = |x: f32| {
+                let ys: Vec<f32> = corners
+                    .iter()
+                    .filter(|[cx, _]| *cx == x)
+                    .map(|[_, y]| *y)
+                    .collect();
+                ys.iter().copied().fold(0.0, f32::max)
+                    - ys.iter().copied().fold(f32::INFINITY, f32::min)
+            };
+            assert!(
+                (height(x0) - high_left).abs() < high_left * 0.03,
+                "{t}: {}",
+                height(x0)
+            );
+            assert!(
+                (height(x1) - high_right).abs() < high_right * 0.03,
+                "{t}: {}",
+                height(x1)
+            );
+            // The slide's own top left corner: on the frame's right when its back is seen.
+            assert_eq!(corners[0][0] > 960.0, mirrored, "{t}");
+            // Laid evenly across: its middle in the face's middle, its quarters a quarter of the face apart.
+            let across = |u: f32| layer.and_then(|layer| layer.at((u, 0.5))).map(|[x, _]| x);
+            assert!(across(0.5).is_some_and(|x| (x - 960.0).abs() < 0.01), "{t}");
+            let quarter = (x1 - x0) / 4.0;
+            let from = if mirrored { x1 } else { x0 };
+            let step = if mirrored { -quarter } else { quarter };
+            assert!(
+                across(0.25).is_some_and(|x| (x - (from + step)).abs() < 0.01),
+                "{t}: {:?}",
+                across(0.25)
+            );
+        }
+    }
+
+    /// M6.1338: a tumbling slide is drawn laid evenly across its face as Encore's: its left and right halves meet in
+    /// the frame's middle, though its right edge is the nearer (in perspective they would meet 100 pixels to the
+    /// left).
+    #[test]
+    fn a_tumbling_slide_is_drawn_evenly() {
+        let (w, h) = (1920_usize, 1080_usize);
+        let halves: Vec<u8> = (0..w * h)
+            .flat_map(|at| {
+                if at % w < w / 2 {
+                    [0, 0, 0]
+                } else {
+                    [255, 255, 255]
+                }
+            })
+            .collect();
+        let under = vec![128; w * h * 3];
+        let rgb = frame(
+            Look::plain(SlideTransition::TumbleAway),
+            &halves,
+            &under,
+            0.08,
+            (w, h),
+        );
+        let row = h / 2;
+        let light = |x: usize| rgb.get((row * w + x) * 3).copied().unwrap_or_default();
+        let meet = (400..1500).find(|x| light(*x) > 128).unwrap_or_default();
+        assert!((958..=962).contains(&meet), "{meet}");
+    }
+
+    /// M6.1347: Cube Spin's two sides as Encore's 1080i Blu-ray draws them (measured on its fields): the shared edge
+    /// `t` of the way across, each side as high as the frame at the frame's edge and as high as Encore's at the shared
+    /// edge, its slide's lines down where Encore's are, and between the edges a line across bent as Encore's.
+    #[test]
+    fn a_cube_spins_as_encores() {
+        let hd = (1920.0, 1080.0);
+        let sides = |t: f32| {
+            let layers = placed(Look::plain(SlideTransition::CubeSpin), t, hd).unwrap_or_default();
+            let side = |side| layers.iter().find(|layer| layer.side == side).copied();
+            (side(Side::To), side(Side::From))
+        };
+        // How high the side is (over the frame) `u` of the way across its slide, from its line 67.5 rows below the
+        // middle, and where that line down is.
+        let high = |layer: Option<Placed>, u: f32| {
+            let middle = layer.and_then(|layer| layer.at((u, 0.5)));
+            let below = layer.and_then(|layer| layer.at((u, 0.5 + 67.5 / 1080.0)));
+            middle
+                .zip(below)
+                .map(|([x, y0], [_, y1])| (x, (y1 - y0) / 67.5))
+        };
+        // (t, the shared edge's height on the side coming in and on the one going out), Encore's.
+        for (t, coming, going) in [(0.3, 1.593, 1.338), (0.5, 1.492, 1.498), (0.7, 1.335, 1.61)] {
+            let (to, from) = sides(t);
+            let edge = 1920.0 * t;
+            // The side coming in: its slide from `(1 - t) / 2` at the frame's left edge, as high as the frame there.
+            let start = (1.0 - t) / 2.0;
+            assert!(
+                high(to, start).is_some_and(|(x, h)| x.abs() < 0.5 && (h - 1.0).abs() < 0.005),
+                "{t}: {:?}",
+                high(to, start)
+            );
+            assert!(
+                high(to, 1.0).is_some_and(
+                    |(x, h)| (x - edge).abs() < 0.5 && (h - coming).abs() < coming * 0.01
+                ),
+                "{t}: {:?}",
+                high(to, 1.0)
+            );
+            // The side going out: its slide to `1 - t / 2` at the frame's right edge.
+            let end = 1.0 - t / 2.0;
+            assert!(
+                high(from, end)
+                    .is_some_and(|(x, h)| (x - 1920.0).abs() < 0.5 && (h - 1.0).abs() < 0.005),
+                "{t}: {:?}",
+                high(from, end)
+            );
+            assert!(
+                high(from, 0.0).is_some_and(
+                    |(x, h)| (x - edge).abs() < 0.5 && (h - going).abs() < going * 0.01
+                ),
+                "{t}: {:?}",
+                high(from, 0.0)
+            );
+            // Half way across the side coming in on the frame, its depth (one over its height) half way between the
+            // two ends'.
+            let middle = (start + 1.0) / 2.0;
+            let near = high(to, 1.0).map_or(1.0, |(_, h)| h);
+            let bent = 1.0 / (1.0 - (1.0 - 1.0 / near) / 2.0);
+            assert!(
+                high(to, middle)
+                    .is_some_and(|(x, h)| (x - edge / 2.0).abs() < 0.5 && (h - bent).abs() < 0.002),
+                "{t}: {:?}",
+                high(to, middle)
+            );
+        }
+        // The slide's lines down 1/16 of its width apart, where Encore's 0.3 of the way through are (row 500).
+        let (to, from) = sides(0.3);
+        for (k, x) in [(6, 22.0), (8, 133.0), (12, 355.0), (15, 521.0)] {
+            let at = to.and_then(|layer| layer.at((k as f32 / 16.0, 0.5)));
+            assert!(
+                at.is_some_and(|[ax, _]| (ax - x).abs() < 2.0),
+                "{k}: {at:?}"
+            );
+        }
+        for (k, x) in [(1, 674.0), (3, 872.0), (5, 1070.0), (10, 1564.0)] {
+            let at = from.and_then(|layer| layer.at((k as f32 / 16.0, 0.5)));
+            assert!(
+                at.is_some_and(|[ax, _]| (ax - x).abs() < 2.0),
+                "{k}: {at:?}"
+            );
+        }
+        // At the ends, a whole slide.
+        assert!(sides(0.0).1.is_some_and(
+            |layer| layer.is_flat() && layer.corners == super::rect(0.0, 0.0, 1920.0, 1080.0)
+        ));
+        assert!(sides(1.0).0.is_some_and(
+            |layer| layer.is_flat() && layer.corners == super::rect(0.0, 0.0, 1920.0, 1080.0)
+        ));
+    }
+
+    /// M6.1347: Cube Spin's sides are drawn bent as Encore's: a slide's line across, 135 rows below the middle, drawn
+    /// half way through lower the nearer it is to the shared edge, as high as the frame at the frame's edges.
+    #[test]
+    fn a_cube_spins_sides_are_drawn_bent() {
+        let (w, h) = (1920_usize, 1080_usize);
+        let lower: Vec<u8> = (0..w * h)
+            .flat_map(|at| {
+                if at / w >= 675 {
+                    [255, 255, 255]
+                } else {
+                    [0, 0, 0]
+                }
+            })
+            .collect();
+        let rgb = frame(
+            Look::plain(SlideTransition::CubeSpin),
+            &lower,
+            &lower,
+            0.5,
+            (w, h),
+        );
+        let light = |x: usize, y: usize| rgb.get((y * w + x) * 3).copied().unwrap_or_default();
+        let first = |x: usize| (540..h).find(|y| light(x, *y) > 128).unwrap_or_default();
+        // 1 / height evenly across each side, from 1 at the frame's edge to 1 / 1.494 at the shared edge.
+        let row = |x: f32| {
+            let across = (x - 960.0).abs() / 960.0;
+            540.0 + 135.0 / (1.0 - (1.0 - 1.0 / 1.494) * (1.0 - across))
+        };
+        for x in [4_usize, 480, 900, 1020, 1440, 1915] {
+            // `as` is exact for a column.
+            let want = row(x as f32 + 0.5);
+            assert!(
+                (first(x) as f32 - want).abs() <= 1.5,
+                "{x}: {} {want}",
+                first(x)
+            );
+        }
+    }
+
+    /// M6.1338: a frame laid evenly between its corners is found again where it was put, on a slanting and on a
+    /// mirrored one, also just outside it (as the soft edges look there); M6.1347: one laid deep too.
+    #[test]
+    fn an_even_frame_is_mapped_back() {
+        for (corners, lay) in [
+            (
+                [[100.0, 40.0], [300.0, 10.0], [300.0, 250.0], [100.0, 200.0]],
+                Lay::Even,
+            ),
+            (
+                [[300.0, 10.0], [100.0, 40.0], [100.0, 200.0], [300.0, 250.0]],
+                Lay::Even,
+            ),
+            (
+                [[10.0, 20.0], [90.0, 30.0], [70.0, 80.0], [20.0, 60.0]],
+                Lay::Even,
+            ),
+            // M6.1347: and a frame laid deep (Cube Spin's sides), its sides' middles apart.
+            (
+                [[100.0, 40.0], [300.0, 10.0], [300.0, 250.0], [100.0, 200.0]],
+                Lay::Deep,
+            ),
+            (
+                [
+                    [-200.0, 300.0],
+                    [500.0, 0.0],
+                    [500.0, 1080.0],
+                    [-200.0, 780.0],
+                ],
+                Lay::Deep,
+            ),
+        ] {
+            let layer = Placed {
+                side: Side::From,
+                corners,
+                opacity: 1.0,
+                lay,
+            };
+            let map = Map::of(&layer);
+            let back = map.and_then(Map::inverse);
+            for (u, v) in [
+                (0.0, 0.0),
+                (0.5, 0.5),
+                (0.25, 0.8),
+                (1.0, 0.3),
+                (-0.02, 1.01),
+            ] {
+                let point = map.and_then(|map| map.apply(u, v));
+                let found = point.and_then(|[x, y]| back.and_then(|back| back.apply(x, y)));
+                assert!(
+                    found.is_some_and(|[fu, fv]| (fu - u).abs() < 1e-6 && (fv - v).abs() < 1e-6),
+                    "{corners:?} {u} {v}: {found:?}"
+                );
+            }
+        }
+    }
+
     /// M6.1283: a tumbling slide turns its back (mirrored) half way and shrinks into the middle; a placed frame maps
     /// its corners where they go.
     #[test]
@@ -3257,6 +4509,7 @@ mod tests {
             side: Side::To,
             corners: [[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]],
             opacity: 1.0,
+            lay: Lay::Perspective,
         };
         assert!(flat.is_flat());
         assert_eq!(flat.at((1.0, 1.0)), Some([10.0, 5.0]));
@@ -3275,6 +4528,76 @@ mod tests {
             coming.map(|layer| layer.corners),
             Some([[0.0, -36.0], [72.0, -36.0], [72.0, 12.0], [0.0, 12.0]])
         );
+    }
+
+    /// M6.1338: a Gradient Wipe's band is as Encore's 1080p Blu-ray's: level across the frame's shares from corner to
+    /// corner, the middle of the frame turning 0.62 of the way through, spread by a fine grain (0.043 either side, half
+    /// alike 0.011 of the frame apart, unlike 0.025), alike across and down in the frame's shares.
+    #[test]
+    fn a_gradient_wipes_band_is_encores() {
+        use super::gradient_level;
+        let size = (1920.0, 1080.0);
+        let level = |across: f32, down: f32| gradient_level(size, (across * 1920.0, down * 1080.0));
+        // Points on the way's middle line (across + down = 1), 1 / 400 of the frame apart.
+        let middle: Vec<f32> = (40..360)
+            .map(|step| {
+                let across = step as f32 / 400.0;
+                level(across, 1.0 - across)
+            })
+            .collect();
+        let mean = middle.iter().sum::<f32>() / middle.len() as f32;
+        let spread = (middle
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f32>()
+            / middle.len() as f32)
+            .sqrt();
+        assert!((0.6..0.64).contains(&mean), "{mean}");
+        assert!((0.03..0.055).contains(&spread), "{spread}");
+        // Near points alike, far ones not, across as down: the grain, the level less the way's own.
+        let grain =
+            |across: f32, down: f32| level(across, down) - ((across + down) / 2.0).powf(0.7);
+        let alike = |apart: (f32, f32)| {
+            let pairs: Vec<(f32, f32)> = (0..2_000)
+                .map(|step| {
+                    let (across, down) = (
+                        0.2 + (step % 50) as f32 * 0.01,
+                        0.2 + (step / 50) as f32 * 0.0125,
+                    );
+                    (grain(across, down), grain(across + apart.0, down + apart.1))
+                })
+                .collect();
+            let n = pairs.len() as f32;
+            let (ma, mb) = pairs
+                .iter()
+                .fold((0.0, 0.0), |(a, b), (x, y)| (a + x / n, b + y / n));
+            let (cov, va, vb) = pairs.iter().fold((0.0, 0.0, 0.0), |(c, a, b), (x, y)| {
+                (
+                    c + (x - ma) * (y - mb),
+                    a + (x - ma).powi(2),
+                    b + (y - mb).powi(2),
+                )
+            });
+            cov / (va * vb).sqrt()
+        };
+        for apart in [(0.004, 0.0), (0.0, 0.004)] {
+            assert!(alike(apart) > 0.8, "{apart:?}: {}", alike(apart));
+        }
+        for apart in [(0.011, 0.0), (0.0, 0.011)] {
+            assert!(
+                (0.3..0.75).contains(&alike(apart)),
+                "{apart:?}: {}",
+                alike(apart)
+            );
+        }
+        for apart in [(0.03, 0.0), (0.0, 0.03)] {
+            assert!(alike(apart).abs() < 0.25, "{apart:?}: {}", alike(apart));
+        }
+        // Points it puts past the ends turn at the first or the last frame.
+        assert!((0..=100).all(|step| {
+            let at = step as f32 / 100.0;
+            (0.0..=1.0).contains(&level(at, at)) && (0.0..=1.0).contains(&level(at, 1.0 - at))
+        }));
     }
 
     /// Numbers that are not numbers draw the start, never a panic.

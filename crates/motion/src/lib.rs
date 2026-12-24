@@ -202,7 +202,6 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     /// M6.999: a project whose composition's length is damaged (a million times the second it had) is refused at once,
     /// with the composition's name; the project as it was is rendered. Before, the render ran for 6 hours and wrote
@@ -233,7 +232,7 @@ mod tests {
             let _ = std::thread::spawn(move || {
                 let _ = done.send(render(&project, &movie, None, &mut |_| {}));
             });
-            answer.recv_timeout(Duration::from_secs(60))
+            answer.recv_timeout(disccraft_test_support::LONGEST_WAIT)
         };
         assert_eq!(rendered("whole.ecproj", &text)??.composition, "Intro");
         let refused = rendered("damaged.ecproj", &damaged)?

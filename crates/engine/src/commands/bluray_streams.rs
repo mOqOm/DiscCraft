@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use disccraft_project::{Menu, MenuId, SubtitleDefault, TimelineId};
+use disccraft_project::{MenuId, SubtitleDefault, TimelineId};
 
 use crate::Session;
 
@@ -38,10 +38,20 @@ pub(crate) struct Streams {
     chosen: Vec<Chosen>,
 }
 
-/// A button's choice: its menu and its place there, and the stream's number (from 1).
+/// What chooses a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chooser {
+    /// A button: its menu and its place there.
+    Button(MenuId, usize),
+    /// M6.1447: the disc when it starts (the project's Set Audio and Set Subtitle), as a Blu-ray chooses before its
+    /// menu.
+    Disc,
+}
+
+/// A choice: what chooses, and the stream's number (from 1).
 #[derive(Debug, Clone, Copy)]
 struct Chosen {
-    button: (MenuId, usize),
+    by: Chooser,
     kind: Kind,
     stream: u16,
 }
@@ -160,11 +170,11 @@ fn by_language(streams: &[String], come: &[bool], tracks: &[String]) -> Vec<Came
         .collect()
 }
 
-/// The button `button` (its menu, its place there) chooses the stream `stream` (a player's, from 1) of the first of
-/// `titles` that has it: it gets its track's number, now or when the track is there.
+/// `by` (a button, or the disc) chooses the stream `stream` (a player's, from 1) of the first of `titles` that has it:
+/// it gets its track's number, now or when the track is there.
 pub(crate) fn choose(
     session: &mut Session,
-    button: (MenuId, usize),
+    by: Chooser,
     titles: &[TimelineId],
     (kind, stream): (Kind, u16),
 ) {
@@ -177,30 +187,31 @@ pub(crate) fn choose(
         return;
     };
     if let Some(streams) = session.bluray_streams.get_mut(&title) {
-        streams.chosen.push(Chosen {
-            button,
-            kind,
-            stream,
-        });
+        streams.chosen.push(Chosen { by, kind, stream });
     }
-    set(session.project.menu_mut(button.0), button.1, kind, track);
+    set(session, by, kind, track);
 }
 
-/// The button `button` turns the subtitles off, when one of `titles` has some.
-pub(crate) fn hide_subtitles(
-    session: &mut Session,
-    button: (MenuId, usize),
-    titles: &[TimelineId],
-) {
+/// `by` (a button, or the disc) turns the subtitles off, when one of `titles` has some.
+pub(crate) fn hide_subtitles(session: &mut Session, by: Chooser, titles: &[TimelineId]) {
     let has_some = |title| {
         let streams = session.bluray_streams.get(title);
         streams.is_some_and(|streams| streams.subtitles.iter().any(|came| *came != Came::Left))
     };
-    if titles.iter().any(has_some)
-        && let Some(menu) = session.project.menu_mut(button.0)
-        && let Some(button) = menu.buttons.get_mut(button.1)
-    {
-        button.subtitle = SubtitleDefault::Off;
+    if !titles.iter().any(has_some) {
+        return;
+    }
+    match by {
+        Chooser::Button(menu, button) => {
+            if let Some(button) = session
+                .project
+                .menu_mut(menu)
+                .and_then(|menu| menu.buttons.get_mut(button))
+            {
+                button.subtitle = SubtitleDefault::Off;
+            }
+        }
+        Chooser::Disc => session.project.settings.subtitle_default = SubtitleDefault::Off,
     }
 }
 
@@ -227,41 +238,66 @@ pub(crate) fn laid(
             _ => {}
         }
     }
-    for chosen in before.chosen.iter().filter(|chosen| chosen.kind == kind) {
-        let menu = session.project.menu_mut(chosen.button.0);
-        let was = before.track(kind, chosen.stream);
-        if menu
-            .as_deref()
-            .and_then(|menu| choice(menu, chosen.button.1, kind))
-            == Some(was)
-        {
-            let now = streams.track(kind, chosen.stream);
-            set(menu, chosen.button.1, kind, now);
+    let changed: Vec<(Chooser, Option<u8>, Option<u8>)> = before
+        .chosen
+        .iter()
+        .filter(|chosen| chosen.kind == kind)
+        .map(|chosen| {
+            let was = before.track(kind, chosen.stream);
+            (chosen.by, was, streams.track(kind, chosen.stream))
+        })
+        .collect();
+    for (by, was, now) in changed {
+        if choice(session, by, kind) == Some(was) {
+            set(session, by, kind, now);
         }
     }
 }
 
-/// The track of a kind that a button chooses (`Some(None)`: none); `None` when there is no such button, or it turns the
+/// The track of a kind that `by` chooses (`Some(None)`: none); `None` when there is no such button, or it turns the
 /// subtitles off.
-fn choice(menu: &Menu, button: usize, kind: Kind) -> Option<Option<u8>> {
-    let button = menu.buttons.get(button)?;
-    match (kind, button.subtitle) {
-        (Kind::Sound, _) => Some(button.audio),
+fn choice(session: &Session, by: Chooser, kind: Kind) -> Option<Option<u8>> {
+    let (audio, subtitle) = match by {
+        Chooser::Button(menu, button) => {
+            let button = session.project.menu(menu)?.buttons.get(button)?;
+            (button.audio, button.subtitle)
+        }
+        Chooser::Disc => {
+            let settings = &session.project.settings;
+            (settings.audio_default, settings.subtitle_default)
+        }
+    };
+    match (kind, subtitle) {
+        (Kind::Sound, _) => Some(audio),
         (_, SubtitleDefault::Stream(number)) => Some(Some(number)),
         (_, SubtitleDefault::NoChange) => Some(None),
         (_, SubtitleDefault::Off) => None,
     }
 }
 
-/// Makes a button choose the track `track` of a kind, or none.
-fn set(menu: Option<&mut Menu>, button: usize, kind: Kind, track: Option<u8>) {
-    let Some(button) = menu.and_then(|menu| menu.buttons.get_mut(button)) else {
-        return;
-    };
-    match kind {
-        Kind::Sound => button.audio = track,
-        Kind::Subtitles => {
-            button.subtitle = track.map_or(SubtitleDefault::NoChange, SubtitleDefault::Stream);
+/// Makes `by` choose the track `track` of a kind, or none.
+fn set(session: &mut Session, by: Chooser, kind: Kind, track: Option<u8>) {
+    let subtitle = track.map_or(SubtitleDefault::NoChange, SubtitleDefault::Stream);
+    match by {
+        Chooser::Button(menu, button) => {
+            let Some(button) = session
+                .project
+                .menu_mut(menu)
+                .and_then(|menu| menu.buttons.get_mut(button))
+            else {
+                return;
+            };
+            match kind {
+                Kind::Sound => button.audio = track,
+                Kind::Subtitles => button.subtitle = subtitle,
+            }
+        }
+        Chooser::Disc => {
+            let settings = &mut session.project.settings;
+            match kind {
+                Kind::Sound => settings.audio_default = track,
+                Kind::Subtitles => settings.subtitle_default = subtitle,
+            }
         }
     }
 }

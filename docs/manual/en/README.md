@@ -13,7 +13,7 @@ Names of commands and panels are the ones the English interface shows (**Edit â–
 | [1. About DiscCraft](01-about.md#1-about-disccraft) | What DiscCraft does, how to read this manual, finding a task |
 | [2. Getting Started](02-getting-started.md#2-getting-started) | Welcome screen, new project, saving, where the settings are kept |
 | [3. Making Your First DVD](03-tutorial.md#3-making-your-first-dvd) | Tutorial: from your media to a DVD with menus |
-| [4. The Screen](04-screen.md#4-the-screen) | Menu bar, toolbar, panels, workspaces |
+| [4. The Screen](04-screen.md#4-the-screen) | Menu bar, Tools panel, panels, workspaces |
 | [5. Importing Assets](05-assets.md#5-importing-assets) | How to import, the files DiscCraft reads, asset settings |
 | [6. Making Timelines](06-timelines.md#6-making-timelines) | Clips, chapters, tracks, end actions |
 | [7. Making Slideshows](07-slideshows.md#7-making-slideshows) | Slides, transitions, audio |

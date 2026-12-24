@@ -7,8 +7,16 @@
 //! - the trims work only while the playhead is inside a subtitle, and leave it at least 13 frames long; the out
 //!   point is the current frame (the subtitle ends before it);
 //! - a subtitle is added only where the default two seconds fit before the next subtitle;
+//! - previous / next also choose the subtitle clip they go to (M6.1303), as a click on it in the timeline does;
 //! - while typing, Enter starts a new line; Esc or a click elsewhere ends typing and keeps the text; a
-//!   double-clicked subtitle starts with all its text selected.
+//!   double-clicked subtitle starts with all its text selected;
+//! - while typing, the five buttons are greyed out, and the clip in the timeline shows the text as it is typed, its
+//!   lines one after another (M6.1303; they could be pressed, which ended typing, and the clip changed when typing
+//!   ended, to its first line);
+//! - a subtitle is typed in its text frame, shown with its eight handles, and an added one is left aligned at the
+//!   bottom of the title-safe area (M6.1306: it was typed in a box at the bottom middle and centred); the frame of the
+//!   subtitle clip chosen in the timeline shows on the monitor while it is shown there, stays chosen when typing
+//!   ends, and is moved by dragging it or resized by its handles, for that subtitle only.
 //!
 //! The buttons act on the subtitle track shown in the monitor (the first track when none was picked) and are greyed
 //! out when there is no subtitle track or nothing for them to do. Edits go through the engine's `subtitle.addCue` /
@@ -20,12 +28,111 @@ use crate::i18n::tl;
 use crate::timeline_view::{seconds_to_ticks, set_playhead_seconds, ticks_to_seconds};
 use crate::tool_icons::Glyph;
 use crate::widgets::CraftTips as _;
-use disccraft_project::TimelineId;
-use egui::{Rect, Ui, pos2};
+use disccraft_project::{CueLook, TimelineId};
+use egui::{Rect, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
 /// Ticks per second (`filmcraft-time`).
 const TICKS_PER_SECOND: i128 = 254_016_000_000;
+
+/// The eight handles of a subtitle's text frame on the Monitor, as Encore's box has them: where each stands on the frame
+/// (0 its left or top, 1 its right or bottom) and which of its edges it drags (left, top, right, bottom).
+const FRAME_HANDLES: [((f32, f32), [bool; 4]); 8] = [
+    ((0.0, 0.0), [true, true, false, false]),
+    ((0.5, 0.0), [false, true, false, false]),
+    ((1.0, 0.0), [false, true, true, false]),
+    ((1.0, 0.5), [false, false, true, false]),
+    ((1.0, 1.0), [false, false, true, true]),
+    ((0.5, 1.0), [false, false, false, true]),
+    ((0.0, 1.0), [true, false, false, true]),
+    ((0.0, 0.5), [true, false, false, false]),
+];
+
+/// The side of a text frame's handle.
+const FRAME_HANDLE: egui::Vec2 = vec2(7.0, 7.0);
+
+/// A subtitle's text frame ([`CueLook::frame`]'s units) where it lies on `screen`, the picture on the Monitor.
+pub(crate) fn frame_rect(frame: [u16; 4], screen: Rect) -> Rect {
+    let units = f32::from(CueLook::FRAME_UNITS);
+    let [left, top, right, bottom] = frame.map(f32::from);
+    let at = |x: f32, y: f32| {
+        pos2(
+            screen.min.x + screen.width() * x / units,
+            screen.min.y + screen.height() * y / units,
+        )
+    };
+    Rect::from_min_max(at(left, top), at(right, bottom))
+}
+
+/// `start` (a valid frame) moved by `(dx, dy)` in [`CueLook::frame`]'s units, or with `handle` (of [`FRAME_HANDLES`])
+/// the edges that handle drags, kept inside the picture and at least [`CueLook::SMALLEST_FRAME`] wide and high.
+pub(crate) fn dragged_frame(
+    start: [u16; 4],
+    handle: Option<usize>,
+    (dx, dy): (i32, i32),
+) -> [u16; 4] {
+    let units = i32::from(CueLook::FRAME_UNITS);
+    let least = i32::from(CueLook::SMALLEST_FRAME);
+    let [left, top, right, bottom] = start.map(i32::from);
+    let edges = match handle.and_then(|handle| FRAME_HANDLES.get(handle)) {
+        // The whole frame, as far as the picture's edges.
+        None => {
+            let dx = dx.max(-left).min(units - right);
+            let dy = dy.max(-top).min(units - bottom);
+            [left + dx, top + dy, right + dx, bottom + dy]
+        }
+        Some((_, [drags_left, drags_top, drags_right, drags_bottom])) => {
+            let moved = |edge: i32, by: i32, drags: bool, (low, high): (i32, i32)| {
+                if drags {
+                    edge.saturating_add(by).max(low).min(high)
+                } else {
+                    edge
+                }
+            };
+            [
+                moved(left, dx, *drags_left, (0, right - least)),
+                moved(top, dy, *drags_top, (0, bottom - least)),
+                moved(right, dx, *drags_right, (left + least, units)),
+                moved(bottom, dy, *drags_bottom, (top + least, units)),
+            ]
+        }
+    };
+    edges.map(|edge| u16::try_from(edge.max(0).min(units)).unwrap_or(0))
+}
+
+/// A text frame being dragged on the Monitor: the subtitle's (its number among the file's), where it was, the handle
+/// (`None`: the whole frame) and where it is now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FrameDrag {
+    cue: usize,
+    start: [u16; 4],
+    handle: Option<usize>,
+    now: [u16; 4],
+}
+
+/// Draws a subtitle's text frame `rect` with its eight handles, as Encore shows a subtitle's box, cut to `clip`.
+fn paint_frame(painter: &egui::Painter, rect: Rect) {
+    let line = egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::GUIDE_ACCENT.get());
+    painter.rect_stroke(rect, 0.0, line, egui::StrokeKind::Middle);
+    for (at, _) in FRAME_HANDLES {
+        let handle = Rect::from_center_size(
+            rect.min + vec2(rect.width() * at.0, rect.height() * at.1),
+            FRAME_HANDLE,
+        );
+        painter.rect_filled(handle, 0.0, crate::theme::ON_CONTENT);
+        painter.rect_stroke(handle, 0.0, line, egui::StrokeKind::Inside);
+    }
+}
+
+/// The pointer's cursor over a handle (of [`FRAME_HANDLES`]) of a text frame.
+fn handle_cursor(handle: usize) -> egui::CursorIcon {
+    match handle {
+        0 | 4 => egui::CursorIcon::ResizeNwSe,
+        2 | 6 => egui::CursorIcon::ResizeNeSw,
+        1 | 5 => egui::CursorIcon::ResizeVertical,
+        _ => egui::CursorIcon::ResizeHorizontal,
+    }
+}
 
 /// One of the Monitor's subtitle buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,8 +178,9 @@ impl SubtitleButton {
 /// What a button does now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubtitleStep {
-    /// Move the playhead to this time (ticks).
-    Seek(i64),
+    /// Move the playhead to this time (ticks) and choose this subtitle (its place among the track's), the one starting
+    /// there.
+    Go(i64, usize),
     /// Move this subtitle's in point to the current time.
     TrimIn(usize),
     /// Move this subtitle's out point to the current time.
@@ -94,7 +202,8 @@ pub(crate) fn min_subtitle_frames(num: u32, den: u32) -> i64 {
 /// when it has nothing to do, as Encore CS6 decides it (`frame` is one frame, `added` the length of an added
 /// subtitle and `shortest` the shortest subtitle a trim leaves, in ticks):
 ///
-/// - previous / next: the start of the last subtitle starting before now / the first starting after. A subtitle file's
+/// - previous / next: the start of the last subtitle starting before now / the first starting after, and that subtitle.
+///   A subtitle file's
 ///   times are not on frames: the start is the first frame that shows the subtitle (M6.1000: the time itself is between
 ///   two frames, and from there the nearest frame can be the one before it, so that Next went to the same subtitle
 ///   again and again);
@@ -122,16 +231,18 @@ pub(crate) fn subtitle_step(
     match button {
         SubtitleButton::Previous => cues
             .iter()
-            .map(|&(start, _)| first_frame(start))
-            .filter(|&start| start < now)
+            .enumerate()
+            .map(|(index, &(start, _))| (first_frame(start), index))
+            .filter(|&(start, _)| start < now)
             .max()
-            .map(SubtitleStep::Seek),
+            .map(|(start, index)| SubtitleStep::Go(start, index)),
         SubtitleButton::Next => cues
             .iter()
-            .map(|&(start, _)| first_frame(start))
-            .filter(|&start| start > now)
+            .enumerate()
+            .map(|(index, &(start, _))| (first_frame(start), index))
+            .filter(|&(start, _)| start > now)
             .min()
-            .map(SubtitleStep::Seek),
+            .map(|(start, index)| SubtitleStep::Go(start, index)),
         SubtitleButton::TrimIn => under
             // Less than a frame after its start (a subtitle file's times are not on frames) is its start.
             .filter(|&(_, start, end)| {
@@ -221,6 +332,12 @@ impl DiscCraftApp {
         .round() as i64;
         let added = frame.saturating_mul(added_frames);
         let shortest = frame.saturating_mul(min_subtitle_frames(num, den));
+        // M6.1303: Encore greys the five out while a subtitle is typed (docs/encore-subtitles.md 2.); a click on one
+        // ends typing, as a click anywhere else does.
+        let typing = self
+            .subtitle_edit
+            .as_ref()
+            .is_some_and(|edit| edit.timeline == id);
         let mut pressed = None;
         for (index, button) in SubtitleButton::ALL.into_iter().enumerate() {
             // `as` is exact for five buttons.
@@ -229,6 +346,7 @@ impl DiscCraftApp {
                 crate::theme::BAR_SQUARE,
             );
             let step = target
+                .filter(|_| !typing)
                 .and_then(|_| subtitle_step(button, &cues, now_ticks, (frame, added, shortest)));
             if subtitle_button(ui, rect, button, step.is_some())
                 && let (Some(track), Some(step)) = (target, step)
@@ -252,9 +370,11 @@ impl DiscCraftApp {
         let cues = self.track_cues(id, track);
         let number = |cue: usize| cues.get(cue).map(|cue| cue.number);
         match step {
-            SubtitleStep::Seek(time) => {
-                self.playback = None;
+            SubtitleStep::Go(time, cue) => {
                 set_playhead_seconds(ctx, id, ticks_to_seconds(time));
+                // M6.1303: and the subtitle clip there is chosen, as in Encore (docs/encore-subtitles.md 1.): the
+                // Properties panel shows it, and Edit ▸ Clear takes it off.
+                self.choose_subtitle_clip(ctx, (id, track, cue));
             }
             SubtitleStep::TrimIn(cue) => {
                 let _ = self.run_track_command(
@@ -271,7 +391,7 @@ impl DiscCraftApp {
                 );
             }
             SubtitleStep::Add(end) => {
-                self.playback = None;
+                self.stop_playback();
                 let added = self.run_track_command(
                     "subtitle.addCue",
                     (id, track),
@@ -283,8 +403,10 @@ impl DiscCraftApp {
                     .and_then(Value::as_u64)
                     .and_then(|cue| usize::try_from(cue).ok());
                 if let Some(cue) = cue {
-                    // Show the new subtitle while it is typed.
+                    // Show the new subtitle while it is typed, and choose it: its frame stays chosen when typing
+                    // ends, as in Encore (M6.1306).
                     set_playhead_seconds(ctx, id, ticks_to_seconds(now));
+                    self.choose_typed_clip(ctx, (id, track), cue);
                     self.subtitle_edit = Some(SubtitleEdit {
                         timeline: id,
                         track,
@@ -299,8 +421,30 @@ impl DiscCraftApp {
         }
     }
 
+    /// Chooses subtitle clip `cue` (its number among the file's) of `track`, the one being typed (M6.1306: its frame
+    /// stays chosen when typing ends, as in Encore).
+    fn choose_typed_clip(
+        &mut self,
+        ctx: &egui::Context,
+        (id, track): (TimelineId, usize),
+        cue: usize,
+    ) {
+        let place = self
+            .track_cues(id, track)
+            .iter()
+            .position(|shown| shown.number == cue);
+        if let Some(place) = place {
+            self.choose_subtitle_clip(ctx, (id, track, place));
+        }
+    }
+
     /// Starts typing the subtitle shown at `seconds` on timeline `id` (a double-click on it in the monitor).
-    pub(crate) fn edit_shown_subtitle(&mut self, id: TimelineId, seconds: f64) {
+    pub(crate) fn edit_shown_subtitle(
+        &mut self,
+        ctx: &egui::Context,
+        id: TimelineId,
+        seconds: f64,
+    ) {
         let Some(track) = self.subtitle_target(id) else {
             return;
         };
@@ -310,7 +454,8 @@ impl DiscCraftApp {
         else {
             return;
         };
-        self.playback = None;
+        self.choose_typed_clip(ctx, (id, track), cue);
+        self.stop_playback();
         self.subtitle_edit = Some(SubtitleEdit {
             timeline: id,
             track,
@@ -322,35 +467,69 @@ impl DiscCraftApp {
         });
     }
 
-    /// The text box for the subtitle being typed, where the subtitle shows on `picture`. As in Encore, Enter starts
-    /// a new line, and Esc or a click elsewhere ends typing and keeps the text.
-    // egui's text field over the picture, at the subtitle's own size and centred as the subtitle shows.
+    /// The look of the subtitle being typed: its own, else that of an added one.
+    fn typed_look(&mut self) -> CueLook {
+        let Some((timeline, track, cue)) = self
+            .subtitle_edit
+            .as_ref()
+            .map(|edit| (edit.timeline, edit.track, edit.cue))
+        else {
+            return CueLook::added();
+        };
+        self.track_cues(timeline, track)
+            .iter()
+            .find(|shown| shown.number == cue)
+            .map_or_else(CueLook::added, |shown| shown.look)
+    }
+
+    /// The text box for the subtitle being typed, in its text frame on `screen` (the picture; drawing is cut to
+    /// `clip`). As in Encore, Enter starts a new line, and Esc or a click elsewhere ends typing and keeps the text.
+    /// M6.1306: the frame shows with its handles, as Encore's box, and the lines are set to the subtitle's side and
+    /// stand on the frame's bottom (an added subtitle: left aligned in the title-safe area); it was a box at the bottom
+    /// middle, centred.
+    // egui's text field over the picture, at the subtitle's own size and set as the subtitle shows.
     #[allow(clippy::disallowed_types)]
-    pub(crate) fn subtitle_edit_box(&mut self, ui: &mut Ui, picture: Rect) {
+    pub(crate) fn subtitle_edit_box(&mut self, ui: &mut Ui, (screen, clip): (Rect, Rect)) {
+        let look = self.typed_look();
         let Some(edit) = self.subtitle_edit.as_mut() else {
             return;
         };
-        let size = (picture.height() / 18.0).clamp(10.0, 40.0);
+        let frame = frame_rect(look.area(), screen);
+        let size = (screen.height() / 18.0).clamp(10.0, 40.0);
         // `as` is exact for the few lines a subtitle holds.
         let lines = edit.text.split('\n').count().clamp(1, 4) as f32;
         let height = size * 1.35 * lines + 10.0;
-        let width = (picture.width() * 0.8).max(120.0);
-        let bottom = picture.max.y - picture.height() * 0.06;
-        let rect = Rect::from_min_max(
-            pos2(picture.center().x - width / 2.0, bottom - height),
-            pos2(picture.center().x + width / 2.0, bottom),
-        );
+        let width = frame.width().max(120.0);
+        let side = look.justify.unwrap_or_default();
+        let left = match side {
+            disccraft_project::SubtitleJustify::Left => frame.min.x,
+            disccraft_project::SubtitleJustify::Center => frame.center().x - width / 2.0,
+            disccraft_project::SubtitleJustify::Right => frame.max.x - width,
+        };
+        // Between the frame's top and its bottom as the subtitle's alignment puts it (at the bottom unless it has its own).
+        let top = frame.min.y + (frame.height() - height) * f32::from(look.vertical()) / 100.0;
+        let rect = Rect::from_min_size(pos2(left, top), vec2(width, height));
+        paint_frame(&ui.painter().with_clip_rect(clip), frame);
+        let align = match side {
+            disccraft_project::SubtitleJustify::Left => egui::Align2::LEFT_TOP,
+            disccraft_project::SubtitleJustify::Center => egui::Align2::CENTER_TOP,
+            disccraft_project::SubtitleJustify::Right => egui::Align2::RIGHT_TOP,
+        };
         let id = ui.scope_id().with("monitor_subtitle_edit");
         let response = ui.put(
             rect,
             egui::TextEdit::multiline(&mut edit.text)
                 .id(id)
                 .font(egui::FontId::proportional(size))
-                .align(egui::Align2::CENTER_TOP)
+                .align(align)
                 .desired_rows(1)
                 .hint_text(tl!("Type the subtitle")),
         );
         crate::accessible::name_field(&response, tl!("Subtitle"));
+        // M6.1303: the timeline's clip shows the text as it is typed (drawn before this box in a frame).
+        if response.changed() {
+            ui.ctx().request_repaint();
+        }
         if edit.focus {
             response.request_focus();
             edit.focus = false;
@@ -371,6 +550,107 @@ impl DiscCraftApp {
         if response.lost_focus() {
             self.finish_subtitle_edit();
         }
+    }
+
+    /// The text frame of the subtitle clip chosen in the Timeline Viewer while timeline `id` shows it at `seconds` on the
+    /// Monitor (M6.1306, as Encore shows a chosen subtitle's box with its eight handles), on `screen` (the picture;
+    /// drawing is cut to `clip`): dragged, the frame moves, and a handle drags its edges; the subtitle is set in its new
+    /// frame, its own, when the button is let go (one Ctrl+Z). A double-click inside types its text. False when no
+    /// text subtitle shown there is chosen.
+    pub(crate) fn subtitle_frame_box(
+        &mut self,
+        ui: &mut Ui,
+        (screen, clip): (Rect, Rect),
+        id: TimelineId,
+        seconds: f64,
+    ) -> bool {
+        let shown = self.shown_subtitle(id);
+        let Some((track, place)) = self
+            .cue_focus
+            .filter(|(timeline, track, _)| *timeline == id && Some(*track) == shown)
+            .map(|(_, track, place)| (track, place))
+        else {
+            return false;
+        };
+        let cues = self.track_cues(id, track);
+        let Some((cue, area)) = cues
+            .get(place)
+            .filter(|cue| cue.image.is_none() && cue.start <= seconds && seconds < cue.end)
+            .map(|cue| (cue.number, cue.look.area()))
+        else {
+            return false;
+        };
+        let key = ui.scope_id().with("monitor_subtitle_frame");
+        let dragging = ui
+            .data(|data| data.get_temp::<FrameDrag>(key))
+            .filter(|drag| drag.cue == cue);
+        let rect = frame_rect(dragging.map_or(area, |drag| drag.now), screen);
+        let body = ui
+            .interact(rect, key.with("body"), egui::Sense::click_and_drag())
+            .named(tl!("Subtitle"), (true, false))
+            .tip(tl!(
+                "Drag to move the subtitle's frame. Double-click to change its text"
+            ));
+        if body.hovered() || body.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+        }
+        let mut drags = vec![(None, body.clone())];
+        for (handle, (at, _)) in FRAME_HANDLES.iter().enumerate() {
+            let around = Rect::from_center_size(
+                rect.min + vec2(rect.width() * at.0, rect.height() * at.1),
+                FRAME_HANDLE * 2.0,
+            );
+            let response = ui
+                .interact(around, key.with(("handle", handle)), egui::Sense::drag())
+                .named(tl!("Resize the subtitle's frame"), (true, false));
+            if response.hovered() || response.dragged() {
+                ui.ctx().set_cursor_icon(handle_cursor(handle));
+            }
+            drags.push((Some(handle), response));
+        }
+        paint_frame(&ui.painter().with_clip_rect(clip), rect);
+        let origin = ui.input(|input| input.pointer.press_origin());
+        let units = f32::from(CueLook::FRAME_UNITS);
+        for (handle, response) in drags {
+            if response.drag_started() {
+                let drag = FrameDrag {
+                    cue,
+                    start: area,
+                    handle,
+                    now: area,
+                };
+                ui.data_mut(|data| data.insert_temp(key, drag));
+            }
+            if let (true, Some(mut drag), Some(origin), Some(now)) = (
+                response.dragged(),
+                ui.data(|data| data.get_temp::<FrameDrag>(key)),
+                origin,
+                response.interact_pointer_pos(),
+            ) {
+                let moved = now - origin;
+                // `as` saturates; a drag is far inside the range.
+                let by = (
+                    (moved.x / screen.width().max(1.0) * units).round() as i32,
+                    (moved.y / screen.height().max(1.0) * units).round() as i32,
+                );
+                drag.now = dragged_frame(drag.start, drag.handle, by);
+                ui.data_mut(|data| data.insert_temp(key, drag));
+            }
+            if response.drag_stopped() {
+                let drag = ui.data_mut(|data| data.remove_temp::<FrameDrag>(key));
+                if let Some(drag) = drag.filter(|drag| drag.cue == cue && drag.now != drag.start) {
+                    let _ = self.run_track_command(
+                        "subtitle.setCue",
+                        (id, track),
+                        &json!({ "cue": cue, "frame": drag.now }),
+                    );
+                }
+            }
+        }
+        if body.double_clicked() {
+            self.edit_shown_subtitle(ui.ctx(), id, seconds);
+        }
+        true
     }
 
     /// Keeps the typed text (when it changed) and stops typing.
@@ -451,11 +731,13 @@ mod tests {
         let cues = [(0, 60 * f), (150 * f, 210 * f)];
         let at = |button, frame: i64| subtitle_step(button, &cues, frame * f, (f, 60 * f, 13 * f));
 
-        assert_eq!(at(Previous, 105), Some(SubtitleStep::Seek(0)));
-        assert_eq!(at(Previous, 150), Some(SubtitleStep::Seek(0)));
+        // M6.1303: with the subtitle they go to.
+        assert_eq!(at(Previous, 105), Some(SubtitleStep::Go(0, 0)));
+        assert_eq!(at(Previous, 150), Some(SubtitleStep::Go(0, 0)));
+        assert_eq!(at(Previous, 151), Some(SubtitleStep::Go(150 * f, 1)));
         assert_eq!(at(Previous, 0), None);
-        assert_eq!(at(Next, 0), Some(SubtitleStep::Seek(150 * f)));
-        assert_eq!(at(Next, 30), Some(SubtitleStep::Seek(150 * f)));
+        assert_eq!(at(Next, 0), Some(SubtitleStep::Go(150 * f, 1)));
+        assert_eq!(at(Next, 30), Some(SubtitleStep::Go(150 * f, 1)));
         assert_eq!(at(Next, 150), None);
 
         // Inside the first subtitle: the in point up to frame 47 (13 frames stay), the out point from frame 13.
@@ -489,7 +771,7 @@ mod tests {
         ];
         let walk = |button, from: i64| {
             let (mut now, mut seen) = (from * f, Vec::new());
-            while let Some(SubtitleStep::Seek(to)) =
+            while let Some(SubtitleStep::Go(to, _)) =
                 subtitle_step(button, &cues, now, (f, 60 * f, 13 * f))
             {
                 // Where the playhead is set, as seconds, and back on the frame grid.
@@ -551,6 +833,316 @@ mod tests {
         assert_eq!(at(TrimOut, 61), Some(SubtitleStep::TrimOut(0)));
         assert_eq!(at(TrimIn, 89), Some(SubtitleStep::TrimIn(0)));
         assert_eq!(at(TrimIn, 90), None);
+    }
+
+    /// M6.1303, as in Encore (docs/encore-subtitles.md 1. and 2.): Next Subtitle and Previous Subtitle choose the
+    /// subtitle clip they go to (the Properties panel shows it); while a subtitle is typed the five buttons are greyed
+    /// out, and its clip in the timeline shows the text typed so far, its lines one after another; when typing ends the
+    /// text is kept and the buttons are back. (They chose nothing, could be pressed while typing, and the clip changed
+    /// when typing ended, to its first line.)
+    #[test]
+    fn the_buttons_choose_the_clip_and_wait_while_typing() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::i18n::tl;
+        use serde_json::{Value, json};
+        let dir = disccraft_test_support::TempDir::new("subtitle-buttons")?;
+        let srt = dir.path().join("words.srt");
+        std::fs::write(
+            &srt,
+            "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:09,000\nAgain\n",
+        )?;
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        let made = window.run("timeline.create", json!({ "name": "Main" }));
+        let timeline = made
+            .get("timeline")
+            .and_then(Value::as_u64)
+            .ok_or("timeline")?;
+        let imported = window.run("asset.import", json!({ "path": srt }));
+        let asset = imported
+            .get("asset")
+            .and_then(Value::as_u64)
+            .ok_or("asset")?;
+        let _ = window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": timeline, "asset": asset }),
+        );
+        let id = disccraft_project::TimelineId(timeline);
+        window.app.select(crate::app::Selection::Timeline(id));
+        for panel in [
+            crate::workspace::Panel::TimelineViewer,
+            crate::workspace::Panel::Monitor,
+        ] {
+            window.app.show_panel(panel);
+        }
+        let _ = window.settle();
+        let names = [
+            tl!("Previous Subtitle"),
+            tl!("Next Subtitle"),
+            tl!("Trim Subtitle In Point to Here"),
+            tl!("Trim Subtitle Out Point to Here"),
+            tl!("Add Subtitle"),
+        ];
+        let pressable = |window: &crate::ui_test::Window| -> Vec<bool> {
+            let buttons = window.buttons();
+            names
+                .iter()
+                .map(|name| buttons.iter().any(|(told, on)| told == name && *on))
+                .collect()
+        };
+        let press = |window: &mut crate::ui_test::Window, name: &str| {
+            window.ask(name, egui::accesskit::Action::Click);
+        };
+        let playhead = |window: &crate::ui_test::Window| {
+            crate::timeline_view::playhead_seconds(&window.ctx, id)
+        };
+
+        // Next: the first subtitle's first frame (1.001 s in NTSC), and it is chosen; again: the second; Previous:
+        // back to the first. (At 0 s only Next: two seconds do not fit before the first subtitle.)
+        assert_eq!(pressable(&window), [false, true, false, false, false]);
+        press(&mut window, tl!("Next Subtitle"));
+        assert_eq!(window.app.cue_focus, Some((id, 0, 0)));
+        assert!(
+            (playhead(&window) - 1.001).abs() < 1e-3,
+            "{}",
+            playhead(&window)
+        );
+        press(&mut window, tl!("Next Subtitle"));
+        assert_eq!(window.app.cue_focus, Some((id, 0, 1)));
+        assert!(
+            (playhead(&window) - 3.003).abs() < 1e-3,
+            "{}",
+            playhead(&window)
+        );
+        assert!(
+            window.shows(tl!("Subtitle Clip")),
+            "the Properties panel shows it"
+        );
+        press(&mut window, tl!("Previous Subtitle"));
+        assert_eq!(window.app.cue_focus, Some((id, 0, 0)));
+
+        // Typing the first: the buttons are greyed out, and its clip shows the lines typed so far.
+        let number = window.app.track_cues(id, 0).first().map(|cue| cue.number);
+        window.app.subtitle_edit = Some(super::SubtitleEdit {
+            timeline: id,
+            track: 0,
+            cue: number.ok_or("no subtitle")?,
+            text: "Hi\nthere".to_owned(),
+            original: "Hello".to_owned(),
+            focus: false,
+            select_all: false,
+        });
+        let _ = window.settle();
+        assert_eq!(pressable(&window), [false; 5]);
+        // (The Properties panel shows the saved text until typing ends.)
+        assert!(window.shows("Hi there"));
+        assert_eq!(
+            window
+                .app
+                .track_cues(id, 0)
+                .first()
+                .map(|cue| cue.text.clone()),
+            Some("Hello".to_owned()),
+            "not saved yet"
+        );
+        // Typing ends: the text is kept, the clip shows it, and the buttons are back.
+        window.app.finish_subtitle_edit();
+        let _ = window.settle();
+        assert_eq!(
+            window
+                .app
+                .track_cues(id, 0)
+                .first()
+                .map(|cue| cue.text.clone()),
+            Some("Hi\nthere".to_owned())
+        );
+        assert!(window.shows("Hi there"));
+        // (At the subtitle's first frame: Next only.)
+        assert_eq!(pressable(&window), [false, true, false, false, false]);
+        Ok(())
+    }
+
+    /// M6.1306: a text frame moves as a whole as far as the picture's edges, and a handle drags its own edges, no closer
+    /// than the smallest frame to the other side.
+    #[test]
+    fn a_frame_is_moved_and_resized_inside_the_picture() {
+        use super::dragged_frame;
+        use disccraft_project::CueLook;
+        let safe = CueLook::TITLE_SAFE;
+        assert_eq!(
+            dragged_frame(safe, None, (500, -300)),
+            [1_500, 700, 9_500, 8_700]
+        );
+        // Not past the picture's edges, and the same size.
+        assert_eq!(
+            dragged_frame(safe, None, (-5_000, 5_000)),
+            [0, 2_000, 8_000, 10_000]
+        );
+        // The right-bottom corner, the top and the left.
+        assert_eq!(
+            dragged_frame(safe, Some(4), (-1_000, 200)),
+            [1_000, 1_000, 8_000, 9_200]
+        );
+        assert_eq!(
+            dragged_frame(safe, Some(1), (300, 700)),
+            [1_000, 1_700, 9_000, 9_000]
+        );
+        assert_eq!(
+            dragged_frame(safe, Some(7), (-2_000, 900)),
+            [0, 1_000, 9_000, 9_000]
+        );
+        // At least the smallest frame, whichever way it is dragged.
+        let least = CueLook::SMALLEST_FRAME;
+        assert_eq!(
+            dragged_frame(safe, Some(0), (20_000, 20_000)),
+            [9_000 - least, 9_000 - least, 9_000, 9_000]
+        );
+        assert_eq!(
+            dragged_frame(safe, Some(4), (-20_000, -20_000)),
+            [1_000, 1_000, 1_000 + least, 1_000 + least]
+        );
+        // No handle there: the frame as it was moved; a frame past the picture comes back inside it.
+        assert_eq!(
+            dragged_frame(safe, Some(8), (100, 100)),
+            [1_100, 1_100, 9_100, 9_100]
+        );
+        assert!(CueLook::frame_is_valid(dragged_frame(
+            [0, 0, 60_000, 200],
+            None,
+            (i32::MAX, i32::MIN)
+        )));
+    }
+
+    /// M6.1306: as in Encore, a subtitle added in the Monitor is typed in its text frame, the title-safe area, shown
+    /// with its handles, its lines from the frame's left and on its bottom; when typing ends the frame stays chosen,
+    /// and dragging it moves it, or a handle resizes it, for that subtitle only (one Ctrl+Z each). A subtitle of the
+    /// file is in the old subtitle area, a little taller. (It was typed in a box at the bottom middle, centred, and had
+    /// no frame.)
+    #[test]
+    fn a_subtitle_is_typed_and_moved_in_its_frame() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::i18n::tl;
+        use disccraft_project::CueLook;
+        use egui::accesskit::Role;
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("subtitle-frame")?;
+        let film = dir.path().join("film.m2v");
+        crate::evening_tests::video(&film, 10);
+        let srt = dir.path().join("words.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nOld\n")?;
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        let (_, id) = crate::evening_tests::film(&mut window, &film, 0);
+        let imported = window.run("asset.import", json!({ "path": srt }));
+        let asset = imported
+            .get("asset")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("asset")?;
+        let _ = window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": id.0, "asset": asset }),
+        );
+        window.app.show_panel(crate::workspace::Panel::Monitor);
+        crate::timeline_view::set_playhead_seconds(&window.ctx, id, 4.0);
+        let _ = window.settle_media();
+
+        // Add Subtitle: typed in its frame; "Hi" typed, Esc ends typing and keeps it, and the clip stays chosen.
+        window.ask(tl!("Add Subtitle"), egui::accesskit::Action::Click);
+        let _ = window.settle();
+        assert!(window.app.subtitle_edit.is_some());
+        assert_eq!(window.app.cue_focus, Some((id, 0, 1)));
+        let field = |window: &crate::ui_test::Window| {
+            window
+                .told()
+                .iter()
+                .find(|(_, node)| {
+                    matches!(node.role(), Role::TextInput | Role::MultilineTextInput)
+                        && node.label() == Some("Subtitle")
+                })
+                .and_then(|(_, node)| node.bounds())
+        };
+        let typed = field(&window).ok_or("the field")?;
+        let _ = window.pass(vec![egui::Event::Text("Hi".to_owned())]);
+        let _ = window.press(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(window.app.subtitle_edit.is_none());
+        let added = window
+            .app
+            .track_cues(id, 0)
+            .get(1)
+            .cloned()
+            .ok_or("added")?;
+        assert_eq!(added.text, "Hi");
+        assert_eq!(added.look, CueLook::added());
+        assert_eq!(window.app.cue_focus, Some((id, 0, 1)));
+
+        // The chosen subtitle's frame, from its eight handles.
+        let frame = |window: &crate::ui_test::Window| -> Option<egui::Rect> {
+            let handles: Vec<egui::Pos2> = window
+                .told()
+                .iter()
+                .filter(|(_, node)| node.label() == Some(tl!("Resize the subtitle's frame")))
+                .filter_map(|(_, node)| node.bounds())
+                .map(|bounds| {
+                    egui::pos2(
+                        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                    )
+                })
+                .collect();
+            (handles.len() == 8).then(|| egui::Rect::from_points(&handles))
+        };
+        let safe = frame(&window).ok_or("the frame")?;
+        // The field stood on the frame's bottom, from its left, as wide.
+        let near = |a: f64, b: f32| (a - f64::from(b)).abs() < 2.0;
+        assert!(
+            near(typed.x0, safe.left()) && near(typed.y1, safe.bottom()),
+            "{typed:?} {safe:?}"
+        );
+        assert!(
+            near(typed.x1 - typed.x0, safe.width()),
+            "{typed:?} {safe:?}"
+        );
+        // The file's subtitle: the old area, as wide, 84 % of the picture high to the frame's 80 %.
+        crate::timeline_view::set_playhead_seconds(&window.ctx, id, 1.5);
+        window.app.cue_focus = Some((id, 0, 0));
+        let _ = window.settle();
+        let old = frame(&window).ok_or("the old frame")?;
+        assert!((old.left() - safe.left()).abs() < 1.0 && (old.width() - safe.width()).abs() < 1.0);
+        let ratio = safe.height() / old.height();
+        assert!((ratio - 0.8 / 0.84).abs() < 0.01, "{ratio}");
+
+        // Dragged: the frame moves, the same size, and only this subtitle's.
+        crate::timeline_view::set_playhead_seconds(&window.ctx, id, 4.5);
+        window.app.cue_focus = Some((id, 0, 1));
+        let _ = window.settle();
+        let _ = window.drag(safe.center(), safe.center() - egui::vec2(30.0, 40.0));
+        let look = |window: &mut crate::ui_test::Window, cue: usize| {
+            window.app.track_cues(id, 0).get(cue).map(|cue| cue.look)
+        };
+        let moved = look(&mut window, 1)
+            .and_then(|look| look.frame)
+            .ok_or("a frame")?;
+        let [left, top, right, bottom] = moved;
+        assert!(left < 1_000 && top < 1_000, "{moved:?}");
+        assert_eq!((right - left, bottom - top), (8_000, 8_000));
+        assert_eq!(look(&mut window, 0).map(|look| look.frame), Some(None));
+        window.run("edit.undo", json!({}));
+        assert_eq!(
+            look(&mut window, 1).map(|look| look.frame),
+            Some(Some(CueLook::TITLE_SAFE))
+        );
+        // A handle: the right-bottom corner pulled in.
+        let _ = window.settle();
+        let corner = frame(&window).ok_or("the frame again")?.right_bottom();
+        let _ = window.drag(corner, corner - egui::vec2(50.0, 50.0));
+        let resized = look(&mut window, 1)
+            .and_then(|look| look.frame)
+            .ok_or("a frame")?;
+        let [left, top, right, bottom] = resized;
+        assert_eq!((left, top), (1_000, 1_000));
+        assert!(right < 9_000 && bottom < 9_000, "{resized:?}");
+        Ok(())
     }
 
     /// The current time goes to the frame grid exactly (NTSC and PAL).

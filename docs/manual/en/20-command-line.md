@@ -41,7 +41,9 @@ disccraft-cli --version
   audio tracks without a language tag. When a drive it writes to has less room than the disc and the conversions take, a
   warning on the standard error says so before the build starts (`warning: the build needs about 23000 MiB, …`). The need
   is an estimate, so the build goes on. A video with more pictures a second than its Blu-ray format shows is named in the
-  same way, with the format that fits ([12. Checking the Project](12-check.md#12-checking-the-project)).
+  same way, with the format that fits ([12. Checking the Project](12-check.md#12-checking-the-project)). So are the errors
+  a disc can be made with, such as a link to an item that no longer exists: the build goes on, as with **Ignore and
+  Continue** in the window.
 - `build-from` makes a disc from a disc made before, without a project (as the Build panel's **Source**: [14.6](14-build.md#146-about-output)): from a disc folder (a folder holding `VIDEO_TS` or `BDMV`, that folder, or a drive) an image with `--iso` or a DVD's DDP image with `--ddp`; from an image (`.iso`) a disc folder with `--out` or a DVD's DDP image with `--ddp`. A DVD or a Blu-ray, as the source is. `--name` gives the volume name of an image made from a folder (else it is made from the image's file name)
 - `bd-chapters` lists Blu-ray playlists (length, number of chapters, clips) and the chapters of the longest main
   playlist (start times and lengths).
@@ -74,11 +76,14 @@ disccraft-cli --version
   >   IN and OUT inside the clip, each chapter mark inside its play item, each stream file as long as its clip says,
   >   and the menus' buttons (default buttons, neighbors, pictures and commands).
   > - `--streams` also reads the video of every stream file of a Blu-ray to its end (it takes about as long as copying
-  >   the disc) and checks H.264 and MPEG-2 against what a player's decoder needs: the parameter sets, messages and
-  >   slices of each picture and where a player can start, the profile and the level's limits, the pictures a decoder
-  >   keeps, the buffer the stream says it needs, the times, and the buffers the packets go through as they arrive. For
-  >   each stream file it prints what the video is, how fast it comes and how full the buffers get. (In a DVD it checks
-  >   nothing more.)
+  >   the disc) and checks H.264 and MPEG-2 against what a player's decoder needs: the parameter sets, messages,
+  >   access unit delimiter and slices of each picture and where a player can start (a parameter set changes only
+  >   where an IDR picture starts anew), the profile and the level's limits, the pictures a decoder keeps (and that
+  >   their number and the size of a frame stay the same where a part of a title starts while pictures wait to be
+  >   shown), the buffer the stream says it needs (said all through the stream, or nowhere), the times (every picture
+  >   up to an IDR picture is shown before those from it on, and pictures are as far apart as a fixed frame rate
+  >   says), and the buffers the packets go through as they arrive. For each stream file it prints what the video is, how fast it
+  >   comes and how full the buffers get. (In a DVD it checks nothing more.)
   > - Each problem is an error or a warning, with a kind (`missing-file`, `truncated`, `parse`, `backup`,
   >   `reference`, `range`, `size`, `layout`; with `--streams` also `headers`, `level`, `buffer`, `timing`,
   >   `transport`) and the numbers that failed, for example
@@ -90,7 +95,8 @@ disccraft-cli --version
   >   same as its image (`verify`, in [14. Building](14-build.md#14-building)).
   > - A DVD made by another tool is read within the format's range too (its tables in another order, title set menus
   >   with their `VTS_xx_0.VOB`, other values in the cell and subpicture stream fields, other audio and video
-  >   attributes, a VMGM of commands only without `VIDEO_TS.VOB`, cell commands, which DiscCraft does not write).
+  >   attributes, a VMGM of commands only without `VIDEO_TS.VOB`, cell commands, a menu highlight's button groups in
+  >   any arrangement, which DiscCraft does not write).
   >   Structures DiscCraft does not handle (cells of several angles, for example) are reported as `parse` errors.
   >   Jumps into a title set (to its menus and titles) and to the VMGM's title menu are checked for a target too, and
   >   so is the cell command a cell names. Such a disc also plays from its title set's menus in the preview (`path` of
@@ -101,6 +107,14 @@ disccraft-cli --version
   previous interrupted write might exist on a blank DVD+R DL), and for rewritable discs, the sizes that the drive can
   format them to. Nothing is written. Use this to check what remains on a
   disc that failed to write (Windows. `recorders` and `burn` are described in [Building](14-build.md#14-building)).
+- `exec`, `run`, `build`, `disc-label` and `mcp` (without `--bridge`) keep what they learn of media files (their
+  lengths, their indexes, the sound taken out of them) in the window's media cache, so that neither the next run nor the
+  window reads them again: the folder chosen in Preferences ▸ Media ([18.5](18-preferences.md#185-media)), else the one
+  beside the settings, with the same limits on its size and the same **Clean**. The settings are read and never written.
+  The window and the command line may use the cache at the same time. `--no-media-cache` (or `DISCCRAFT_NO_MEDIA_CACHE=1`
+  in the environment) keeps nothing and reads each file again; the disc is the same, byte for byte, either way. When the
+  folder cannot be made or written to, the command goes on without it, as before. `inspect`, `check-disc`, `disc-info`
+  and the other commands do not use it, and the `--cache` of `build` is another folder (its conversions).
 - `--version` says which DiscCraft this is, as **Help ▸ About DiscCraft** does in the window: the release
   (`disccraft-cli 0.1.0-alpha.29`, for example), or `0.1.0 (development build)` for one built from the source. Put it in
   a report of a problem ([23.4](23-troubleshooting.md#234-reporting-and-new-versions)).

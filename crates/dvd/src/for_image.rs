@@ -16,6 +16,8 @@ pub struct VobsForImage {
     vts: u8,
     files: Vec<(String, u64)>,
     layout: VobsLayout,
+    /// The cells a player may leave it from (M6.1379), as it was planned with.
+    left_cells: Vec<usize>,
     /// What it is multiplexed from: its sound let go of until it is (M6.1051 for a Blu-ray's).
     loaded: LoadedTitle,
 }
@@ -32,6 +34,7 @@ impl VobsForImage {
             vts,
             files,
             layout: planned.layout,
+            left_cells: planned.left_cells,
             loaded,
         }
     }
@@ -72,7 +75,8 @@ impl VobsForImage {
         self.loaded.wake()?;
         let input = mux_input(&self.loaded);
         let mut sink = SeekSink::new(out);
-        let layout = muxed(mux_vobs_with(&input, &mux_extra(), &mut sink))?;
+        let extra = mux_extra(&self.left_cells);
+        let layout = muxed(mux_vobs_with(&input, &extra, &mut sink))?;
         sink.finish()
             .map_err(|error| DvdError::Mux(error.to_string()))?;
         if layout == self.layout {

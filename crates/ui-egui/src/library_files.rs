@@ -4,6 +4,7 @@
 //! such files (a folder of menus the user has: DiscCraft ships no files of its own here).
 
 use crate::i18n::{tl, tlf};
+use crate::menu_commands::MenuImport;
 use crate::user_library::{FileItem, FileKind};
 use disccraft_project::{AssetId, AssetKind, MenuId};
 use serde_json::{Value, json};
@@ -326,6 +327,7 @@ impl crate::DiscCraftApp {
                     kind: taken.kind,
                 }),
                 set: set.clone(),
+                default_for: Vec::new(),
             };
             if self.user_library.add(item).is_ok() {
                 added += 1;
@@ -338,6 +340,9 @@ impl crate::DiscCraftApp {
                 }
                 skipped += 1;
             }
+        }
+        if let Some(set) = &shown {
+            self.user_library.shown_set = Some(set.clone());
         }
         if let Err(error) = self.user_library.save() {
             self.status = tlf!("Could not save the library: {error}", error = error);
@@ -400,36 +405,39 @@ impl crate::DiscCraftApp {
         }
     }
 
-    /// New Menu (`replace`: `None`) or Replace (the open menu) with a menu file of the library: as File ▸ Import ▸
-    /// Menu… and Menu ▸ Replace Menu… do with the PSD.
-    pub(crate) fn library_file_menu(&mut self, file: &FileItem, replace: Option<MenuId>) {
+    /// New Menu with a menu file of the library, as File ▸ Import ▸ Menu… does with the PSD; a pop-up menu, or a page of a
+    /// menu, as `how` says (M6.1467). The new menu is handed to `made`.
+    pub(crate) fn library_file_menu_then(
+        &mut self,
+        file: &FileItem,
+        how: MenuImport,
+        made: impl FnOnce(&mut Self, Option<u64>) + 'static,
+    ) {
         let Some(path) = self.library_file_for_project(file) else {
             return;
         };
         // M6.694: the project's copy is a file of its own: read first, on a thread of its own.
         self.after_reading(vec![path.clone()], move |app| {
-            app.library_file_menu_read(&path, replace);
+            let path = path.to_string_lossy().into_owned();
+            let params = match how {
+                MenuImport::Menu => json!({ "path": path }),
+                MenuImport::Popup => json!({ "path": path, "popup": true }),
+                MenuImport::Page(menu) => json!({ "path": path, "pageOf": menu.0 }),
+            };
+            let Some(menu) = app.run_command("menu.import", params) else {
+                return;
+            };
+            made(app, crate::app::menu_of(Some(&menu)));
+            app.tell_of_buttons_past_the_disc(&menu);
         });
     }
 
-    /// [`Self::library_file_menu`] once the project's copy `path` is read.
-    fn library_file_menu_read(&mut self, path: &Path, replace: Option<MenuId>) {
-        let path = path.to_string_lossy().into_owned();
-        match replace {
-            Some(menu) => {
-                if self
-                    .run_command("menu.replace", json!({ "menu": menu.0, "path": path }))
-                    .is_some()
-                {
-                    self.status = tl!("Replaced the menu").to_owned();
-                }
-            }
-            None => {
-                let made = self.run_command("menu.import", json!({ "path": path }));
-                if let Some(id) = made.and_then(|value| value.get("menu").and_then(Value::as_u64)) {
-                    self.select(crate::app::Selection::Menu(MenuId(id)));
-                }
-            }
+    /// Replace: the open menu `menu` with a menu file of the library, as Menu ▸ Replace Menu… does with the PSD.
+    pub(crate) fn library_file_replaces(&mut self, file: &FileItem, menu: MenuId) {
+        if let Some(path) = self.library_file_for_project(file) {
+            self.after_reading(vec![path.clone()], move |app| {
+                app.replace_menu_with(menu, &path);
+            });
         }
     }
 
@@ -451,6 +459,27 @@ impl crate::DiscCraftApp {
         let kind = file.kind;
         self.after_reading(vec![path.clone()], move |app| {
             app.place_library_file_read(menu, kind, path, at);
+        });
+    }
+
+    /// M6.1467: places the library's button `file` centred at `at`, and hands what `menu.placePsdButton` answers to `then`.
+    pub(crate) fn place_library_button_then(
+        &mut self,
+        menu: MenuId,
+        file: &FileItem,
+        at: (u16, u16),
+        then: impl FnOnce(&mut Self, Option<Value>) + 'static,
+    ) {
+        let Some(path) = self.library_file_for_project(file) else {
+            return;
+        };
+        self.after_reading(vec![path.clone()], move |app| {
+            let path = path.to_string_lossy().into_owned();
+            let placed = app.run_command(
+                "menu.placePsdButton",
+                json!({ "menu": menu.0, "path": path, "x": at.0, "y": at.1 }),
+            );
+            then(app, placed);
         });
     }
 
@@ -483,7 +512,7 @@ impl crate::DiscCraftApp {
                 self.place_library_layers(menu, &path, kind == FileKind::Replacement, at);
                 return;
             }
-            FileKind::Menu | FileKind::Image => {}
+            FileKind::Menu | FileKind::Image | FileKind::Background => {}
         }
         let known = self
             .session
@@ -502,6 +531,14 @@ impl crate::DiscCraftApp {
                 }
             }
         };
+        // M6.1324: a background (a flat PSD) set as the menu's, as Encore's Set Background puts it (also dropped there).
+        if kind == FileKind::Background {
+            let _ = self.run_command(
+                "menu.setBackground",
+                json!({ "menu": menu.0, "asset": asset.0 }),
+            );
+            return;
+        }
         if let Some(index) = self.place_document(menu, asset, at) {
             self.select_menu_graphic(menu, index);
         }
@@ -522,7 +559,7 @@ impl crate::DiscCraftApp {
         let ((canvas_w, canvas_h), pieces) = match disccraft_photo::psd_pieces(path) {
             Ok(found) => found,
             Err(error) => {
-                self.status = error.to_string();
+                self.status = tlf!("The file cannot be read: {message}", message = error);
                 return;
             }
         };
@@ -977,10 +1014,14 @@ mod tests {
         let started = std::time::Instant::now();
         // M6.692: until the import has run, not a fixed 100 ms: the folder's answer reaches the import on a later pass,
         // and on a loaded machine (the quality gate) the import had not started by then and the test read the empty
-        // folder's message. Up to 2 minutes: in the gate the two documents took over 30 s to read before M9.164
-        // (photocraft#19880).
+        // folder's message. Up to `LONGEST_WAIT` (two minutes until M6.1369): in the gate the two documents took over
+        // 30 s to read before M9.164 (photocraft#19880).
         while window.app.library_import.is_some() || window.app.user_library.sets.is_empty() {
-            assert!(started.elapsed().as_secs() < 120, "{}", window.app.status);
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{}",
+                window.app.status
+            );
             let _ = window.pass(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1065,7 +1106,11 @@ mod tests {
         assert_eq!(count(&window), before + 3, "placed before it was written");
         let started = std::time::Instant::now();
         while count(&window) < before + 5 {
-            assert!(started.elapsed().as_secs() < 120, "{}", window.app.status);
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{}",
+                window.app.status
+            );
             let _ = window.pass(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

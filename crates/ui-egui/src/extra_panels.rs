@@ -168,12 +168,110 @@ impl DiscCraftApp {
             None => self.next_text_rows(ui),
         }
     }
+
+    /// Whether the Character panel shows Tsume, Mojikumi and Kinsoku (M6.1318: Encore's Show Asian Text Options, on
+    /// in the Japanese interface until chosen).
+    pub(crate) fn asian_text_shown(&self) -> bool {
+        self.asian_text_options
+            .unwrap_or(self.language == crate::i18n::Language::Ja)
+    }
+
+    /// M6.1318: the Character panel's own items of its panel menu, as Encore's: Show Asian Text Options (a check), the
+    /// kinsoku methods (the one in use checked) and Burasagari (a check), each group after a separator. A method or
+    /// Burasagari goes to what the panel shows (the text, its selected characters, the button, or the next text).
+    /// Encore's Rotate Character, Tate-Chuu-Yoko and the leading kinds are not in DiscCraft.
+    pub(crate) fn character_panel_menu(&mut self, ui: &mut Ui) {
+        use crate::widgets::CraftMenuRows as _;
+        let shown = self.asian_text_shown();
+        if ui
+            .menu_check(shown, tl!("Show Asian Text Options"))
+            .clicked()
+        {
+            self.asian_text_options = Some(!shown);
+        }
+        ui.divider();
+        let format = self.character_format.unwrap_or_default();
+        use disccraft_project::TextKinsokuMethod;
+        for (method, label) in [
+            (TextKinsokuMethod::PushInFirst, tl!("Push In First")),
+            (TextKinsokuMethod::PushOutFirst, tl!("Push Out First")),
+            (TextKinsokuMethod::PushOutOnly, tl!("Push Out Only")),
+        ] {
+            if ui
+                .menu_check(format.kinsoku_method == method, label)
+                .tip(tl!(
+                    "How a character that may not start a line is kept off it: taken into the line above, or the character before it taken down"
+                ))
+                .clicked()
+            {
+                self.character_change = Some(serde_json::json!({ "kinsokuMethod": method.as_str() }));
+            }
+        }
+        ui.divider();
+        if ui
+            .menu_check(format.hanging_punctuation, tl!("Burasagari"))
+            .tip(tl!(
+                "A full-width comma or full stop that does not fit hangs past the end of the line"
+            ))
+            .clicked()
+        {
+            self.character_change =
+                Some(serde_json::json!({ "hangingPunctuation": !format.hanging_punctuation }));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use crate::app::DiscCraftApp;
     use crate::project_panel::TranscodeState;
+
+    /// M6.1318: the Character panel's menu, as Encore's: Show Asian Text Options shows Tsume, Mojikumi and Kinsoku (on
+    /// at first in Japanese, off in English), a kinsoku method and Burasagari chosen there go to the text the panel
+    /// shows, and the panel no longer has their rows.
+    #[test]
+    fn the_character_menu_has_the_asian_options() {
+        use crate::i18n::Language;
+        use disccraft_project::{MenuId, TextKinsokuMethod};
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("menu.create", serde_json::json!({ "name": "Words" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        let _ = window.run(
+            "menu.addText",
+            serde_json::json!({ "menu": menu.0, "text": "テキスト", "x": 100, "y": 100 }),
+        );
+        window.app.select_menu_text(menu, 0);
+        window.app.show_panel(crate::workspace::Panel::Character);
+        let _ = window.settle();
+        window.app.language = Language::Ja;
+        let _ = window.settle();
+        assert!(window.app.asian_text_shown(), "on in Japanese");
+        assert!(
+            window.shows(Language::Ja.tr("Tsume:")),
+            "{:?}",
+            window.shown
+        );
+        window.app.language = Language::En;
+        let _ = window.settle();
+        assert!(!window.app.asian_text_shown(), "off in English");
+        assert!(!window.shows("Tsume:"));
+        window.app.asian_text_options = Some(true);
+        let _ = window.settle();
+        assert!(window.shows("Tsume:"));
+        assert!(!window.shows("Kinsoku method:") && !window.shows("Hanging punctuation"));
+        // A method and Burasagari from the menu go to the text.
+        window.app.character_change =
+            Some(serde_json::json!({ "kinsokuMethod": TextKinsokuMethod::PushOutOnly.as_str() }));
+        let _ = window.settle();
+        window.app.character_change = Some(serde_json::json!({ "hangingPunctuation": true }));
+        let _ = window.settle();
+        let format = window.app.session.project.menu(menu).unwrap().texts[0].format;
+        assert_eq!(format.kinsoku_method, TextKinsokuMethod::PushOutOnly);
+        assert!(format.hanging_punctuation);
+        assert_eq!(window.app.character_format, Some(format));
+        assert!(window.app.character_change.is_none());
+    }
 
     /// M6.340: the Progress panel lists what the running job still has to transcode, asks for the status again now
     /// and then, and forgets the list when nothing runs.

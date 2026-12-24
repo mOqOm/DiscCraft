@@ -5,11 +5,13 @@
 //!
 //! M6.859: in a project from before AVI files ended with their picture and not with their sound, what is behind a clip of
 //! such a file moves up to the picture's end.
+//!
+//! M6.1401: and a menu's background video that was cut at 30 seconds, the most then, plays all of it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use disccraft_engine::Session;
-use disccraft_project::{ClipTrim, TimelineId};
+use disccraft_project::{ClipTrim, MenuBackground, TimelineId};
 use disccraft_test_support::{TempDir, ffmpeg};
 use serde_json::{Value, json};
 use std::process::Command;
@@ -118,6 +120,101 @@ fn what_is_behind_a_clip_stays_where_it_was() {
     // The last clip has its last pictures.
     let last = clips(&mut old)[2]["duration"].as_i64().unwrap();
     assert_eq!(last / frame, 44);
+}
+
+/// M6.1401: a menu's loop of 30 seconds in a project from before, when that was the most, is all of a longer video now. One
+/// that is shorter, or is of a video of 30 seconds, stays as it is, and so does one that is told to be 30 seconds since.
+#[test]
+fn a_loop_that_was_cut_at_30_seconds_is_all_of_the_video() {
+    let dir = TempDir::new("old-lengths-loops").unwrap();
+    // I pictures of nothing at 29.97 a second.
+    let video = |pictures: u32| {
+        let path = dir.path().join(format!("{pictures}.m2v"));
+        let mut stream = Vec::new();
+        for picture in 0..pictures {
+            if picture % 15 == 0 {
+                stream.extend([
+                    0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24, 0x4E, 0x20, 0x23, 0x80,
+                ]);
+                stream.extend([0, 0, 1, 0xB5, 0x14, 0x82, 0x00, 0x01, 0x00, 0x00]);
+                stream.extend([0, 0, 1, 0xB8, 0x00, 0x08, 0x00, 0x40]);
+            }
+            let order = u8::try_from(picture % 15).unwrap();
+            stream.extend([0, 0, 1, 0x00, order >> 2, (order << 6) | 0x0F, 0xFF, 0xF8]);
+            stream.extend([0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF3, 0x41, 0x80]);
+            stream.extend([0, 0, 1, 0x01, 0x22, 0x80, 0x80]);
+        }
+        std::fs::write(&path, stream).unwrap();
+        path
+    };
+    let files = [video(2_400), video(900), video(2_401)];
+    let mut session = Session::new();
+    let mut add = |file: usize, seconds: Option<u32>| {
+        let path = json!({"path": files[file].to_string_lossy()});
+        let asset = run(&mut session, "asset.import", &path)["asset"].clone();
+        let menu = run(&mut session, "menu.create", &json!({}))["menu"].clone();
+        let mut background = json!({"menu": menu, "video": asset});
+        if let Some(seconds) = seconds {
+            background["seconds"] = json!(seconds);
+        }
+        let _ = run(&mut session, "menu.setBackground", &background);
+    };
+    add(0, Some(30));
+    add(0, Some(12));
+    add(1, None);
+    add(2, Some(30));
+    let loops = |project: &disccraft_project::Project| -> Vec<u32> {
+        project
+            .menus
+            .values()
+            .filter_map(disccraft_project::Menu::motion_seconds)
+            .collect()
+    };
+    assert_eq!(loops(&session.project), [30, 12, 30, 30]);
+    let saved = |project: &disccraft_project::Project, name: &str| {
+        let path = dir.path().join(name);
+        disccraft_project::save(project, &path).unwrap();
+        path
+    };
+    // They are meant.
+    let file = saved(&session.project, "new.dcproj");
+    assert_eq!(
+        loops(&Session::open(&file).unwrap().project),
+        [30, 12, 30, 30]
+    );
+
+    let mut before = session.project.clone();
+    before.plays_whole_videos = false;
+    let file = saved(&before, "old.dcproj");
+    assert!(
+        !std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("playsWholeVideos")
+    );
+    // One of the videos is not there: the others are settled, and it is once it is back.
+    let away = dir.path().join("away.m2v");
+    std::fs::rename(&files[2], &away).unwrap();
+    let partly = Session::open(&file).unwrap();
+    assert_eq!(loops(&partly.project), [80, 12, 30, 30]);
+    let file = saved(&partly.project, "partly.dcproj");
+    std::fs::rename(&away, &files[2]).unwrap();
+    let mut whole = Session::open(&file).unwrap();
+    assert!(!whole.dirty);
+    assert_eq!(loops(&whole.project), [80, 12, 30, 81]);
+    assert!(whole.project.plays_whole_videos);
+
+    // Set to 30 seconds since, it stays so.
+    let menu = *whole.project.menus.keys().next().unwrap();
+    let MenuBackground::Video { asset, .. } = whole.project.menu(menu).unwrap().background else {
+        panic!("no video");
+    };
+    let told = json!({"menu": menu.0, "video": asset.0, "seconds": 30});
+    let _ = run(&mut whole, "menu.setBackground", &told);
+    let file = saved(&whole.project, "told.dcproj");
+    assert_eq!(
+        loops(&Session::open(&file).unwrap().project),
+        [30, 12, 30, 81]
+    );
 }
 
 /// An AVI whose sound runs on for two seconds after its 120 pictures, three times on a timeline.

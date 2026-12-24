@@ -14,6 +14,8 @@ pub(crate) enum Action {
     NewProject,
     /// Create a new menu.
     NewMenu,
+    /// File ▸ New ▸ Pop-up Menu (M6.1467).
+    NewPopupMenu,
     /// Create a new timeline.
     NewTimeline,
     /// Create a new slideshow.
@@ -196,9 +198,9 @@ pub(crate) enum Action {
     AddAudioTrack,
     /// Add a subtitle track to the selected timeline.
     AddSubtitleTrack,
-    /// Delete the bottom audio track of the selected timeline.
+    /// Delete the chosen audio track of the selected timeline (M6.1323; before, the bottom one).
     RemoveAudioTrack,
-    /// Delete the bottom subtitle track of the selected timeline.
+    /// Delete the chosen subtitle track of the selected timeline (M6.1323; before, the bottom one).
     RemoveSubtitleTrack,
     /// Read a subtitle file (SRT, WebVTT, text script) and add it as a subtitle track.
     ImportSubtitles,
@@ -301,8 +303,9 @@ pub(crate) enum Action {
     RippleDelete,
     /// Timeline ▸ Set Poster Frame (Encore: Shift+*; the current chapter's poster frame at the playhead).
     SetPosterFrame,
-    /// Timeline ▸ Move Track to View (Encore: Alt+Ctrl+T; the timeline scrolls to the track that is heard).
-    MoveTrackToView,
+    /// Timeline ▸ Bring Tracks Into View (Encore: Alt+Ctrl+T; the timeline scrolls to the chosen audio and subtitle
+    /// tracks, M6.1323).
+    BringTracksIntoView,
     /// Timeline ▸ Set Timeline User Operations… (Encore: the same).
     SetTimelineUserOps,
     /// Timeline ▸ Save Frame as File… (Encore: Shift+Ctrl+F; the frame at the playhead as a picture file).
@@ -353,9 +356,10 @@ pub(crate) enum Trigger {
 
 impl Action {
     /// Every action, in menu order.
-    pub(crate) const ALL: [Action; 161] = [
+    pub(crate) const ALL: [Action; 162] = [
         Action::NewProject,
         Action::NewMenu,
+        Action::NewPopupMenu,
         Action::NewTimeline,
         Action::NewSlideshow,
         Action::NewPlaylist,
@@ -498,7 +502,7 @@ impl Action {
         Action::EditTimelineColorSet,
         Action::RippleDelete,
         Action::SetPosterFrame,
-        Action::MoveTrackToView,
+        Action::BringTracksIntoView,
         Action::SetTimelineUserOps,
         Action::SaveFrameAsFile,
         Action::WindowProgress,
@@ -522,11 +526,13 @@ impl Action {
         match self {
             Self::NewProject | Self::WindowProject => tl!("Project"),
             Self::NewMenu => tl!("Menu"),
+            Self::NewPopupMenu => tl!("Pop-up Menu"),
             Self::NewTimeline => tl!("Timeline"),
             Self::NewSlideshow => tl!("Slideshow"),
             Self::NewPlaylist => tl!("Playlist"),
             Self::NewChapterPlaylist => tl!("Chapter Playlist"),
-            Self::NewFolder => tl!("Folder"),
+            // M6.1304: it asks for the name first, as Encore's "Folder...".
+            Self::NewFolder => tl!("Folder…"),
             Self::ConvertToButton => tl!("Convert to Button"),
             Self::ConvertToObject => tl!("Convert to Object"),
             Self::ConvertToReplacementLayer => tl!("Convert to Replacement Layer"),
@@ -672,7 +678,7 @@ impl Action {
             Self::EditTimelineColorSet => tl!("Edit Timeline Color Set…"),
             Self::RippleDelete => tl!("Ripple Delete"),
             Self::SetPosterFrame => tl!("Set Poster Frame"),
-            Self::MoveTrackToView => tl!("Move Track to View"),
+            Self::BringTracksIntoView => tl!("Bring Tracks Into View"),
             Self::SetTimelineUserOps => tl!("Set Timeline User Operations…"),
             Self::SaveFrameAsFile => tl!("Save Frame as File…"),
             Self::WindowProgress => tl!("Progress"),
@@ -720,6 +726,7 @@ impl Action {
             | Self::CreateMultiPageChapterIndex
             | Self::ReplaceMenu
             | Self::AddMenuPage
+            | Self::NewPopupMenu
             | Self::AddChapterPointsAtInterval
             | Self::AddAudioTrack
             | Self::AddSubtitleTrack
@@ -826,7 +833,9 @@ impl Action {
             Self::CloseViewer => key_shortcut(Modifiers::COMMAND, Key::W),
             Self::EditTimelineColorSet | Self::EditQualityPresets => None,
             Self::RippleDelete => key_shortcut(Modifiers::SHIFT, Key::Delete),
-            Self::MoveTrackToView => key_shortcut(Modifiers::COMMAND.plus(Modifiers::ALT), Key::T),
+            Self::BringTracksIntoView => {
+                key_shortcut(Modifiers::COMMAND.plus(Modifiers::ALT), Key::T)
+            }
             Self::SaveFrameAsFile => {
                 key_shortcut(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F)
             }
@@ -1214,9 +1223,21 @@ pub(crate) fn menu_item(ui: &mut Ui, action: Action, enabled: bool) -> bool {
 /// A checkable menu row (panel visibility, overlays): a check mark while `checked`, as Encore's (craft-ui's
 /// `MenuItem`); returns whether it ran.
 pub(crate) fn menu_check(ui: &mut Ui, action: Action, checked: bool) -> bool {
-    use craft_ui::contract::Show as _;
+    menu_check_enabled(ui, action, checked, true)
+}
+
+/// [`menu_check`], grey unless `enabled` (M6.1305).
+pub(crate) fn menu_check_enabled(
+    ui: &mut Ui,
+    action: Action,
+    checked: bool,
+    enabled: bool,
+) -> bool {
+    use craft_ui::contract::{Props as _, Show as _};
     let shortcut = action.shortcut_text(ui.ctx());
-    let mut row = craft_ui::menu::MenuItem::new(action.label().to_owned()).check(checked);
+    let mut row = craft_ui::menu::MenuItem::new(action.label().to_owned())
+        .check(checked)
+        .enabled(enabled && ui.is_enabled());
     if !shortcut.is_empty() {
         row = row.shortcut(shortcut);
     }

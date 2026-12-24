@@ -318,6 +318,7 @@
 	Aspect ratio	縦横比
 	First Play:	ファーストプレイ:
 	Title Button:	タイトルボタン:
+	Main Timeline:	メインのタイムライン:
 	Asset	アセット
 	Duration:	長さ:
 	End Action:	終了時の動作:
@@ -408,8 +409,17 @@
 	Set Background	背景を設定
 	Use the selected background in the open menu	選択した背景を開いているメニューで使用します
 	Create New Menu	新規メニューを作成
+	Create New Pop-up Menu	新規ポップアップメニューを作成
+	Create New Menu Page	新規メニューページを作成
+	Set as Default Menu	既定のメニューにする
+	New Menu makes this one while this set is shown, in projects of this television standard	このセットを表示しているあいだ、このテレビ方式のプロジェクトの「新規メニュー」がこれを作ります
+	Menu (default)	メニュー（既定）
+	Set as Default Button	既定のボタンにする
+	What is dragged onto a menu from the Project panel makes this one while this set is shown	このセットを表示しているあいだ、プロジェクトパネルからメニューへドラッグしたものがこのボタンになります
+	Button (default)	ボタン（既定）
 	Created menu {name}	メニュー {name} を作成しました
 	Open a menu first	先にメニューを開いてください
+	Blank Menu	何もないメニュー
 	Plain Dark	プレーン ダーク
 	Plain Light	プレーン ライト
 	Bottom Bar	下部のバー
@@ -501,6 +511,13 @@
 	Asks GitHub for a newer release each time DiscCraft starts. Off: DiscCraft asks only when you choose Help ▸ Check for Updates….	DiscCraft を起動するたびに、GitHub に新しいリリースがないかを問い合わせます。切っているときは、ヘルプ ▸ 更新を確認… を選んだときだけ問い合わせます。
 	Add Audio Track	オーディオトラックを追加
 	Add Subtitle Track	字幕トラックを追加
+	Import Subtitles into Track	字幕をトラックに読み込み
+	Track:	トラック:
+	Text Frame:	文字の枠:
+	{n} subtitles of this track will be replaced	このトラックの字幕 {n} 個が置き換わります
+	Added {n} subtitles to the track	トラックに字幕を {n} 個入れました
+	Added {n} subtitles to the track and took off the {removed} they overlapped	トラックに字幕を {n} 個入れ、重なっていた {removed} 個を外しました
+	The text frame must be at least 2 % of the picture wide and high.	文字の枠の幅と高さは、画面の 2 % 以上にしてください。
 	Asset:	アセット:
 	Import a subtitle file (.srt) first.	先に字幕ファイル (.srt) を読み込んでください。
 	DVD and Blu-ray authoring.	DVD と Blu-ray のオーサリング。
@@ -539,6 +556,9 @@
 	Import Subtitles…	字幕を読み込み…
 	Export Subtitles	字幕を書き出し
 	Exported: {path}	書き出しました: {path}
+	Color Set Files	カラーセットのファイル
+	Copy of {name}	{name} のコピー
+	Color set name “{name}” is already used. Assign a new name for the imported color set.	カラーセットの名前「{name}」はもう使われています。読み込んだカラーセットに新しい名前を付けてください。
 	Read {n} subtitles	字幕を {n} 件読み込みました
 	Audio:	オーディオ:
 	Image:	イメージ:
@@ -588,6 +608,7 @@
 	Encoded Size:	エンコード後のサイズ:
 	Override:	上書き:
 	Set the end action to a timeline, slideshow or playlist first	先に終了時の動作をタイムライン、スライドショー、プレイリストのどれかに設定してください
+	Let the menu end first: turn Still off in Duration:, or set a Loop # other than Infinite	先にメニューが終わるようにしてください: 長さ: の静止画をオフに、またはループ回数を無限以外に
 	Show in Explorer	エクスプローラーで表示
 	Clear First Play	ファーストプレイをクリア
 	Asset…	アセット…
@@ -751,10 +772,12 @@
 	Order:	順序:
 	Image: {name}	画像: {name}
 	Shape: {name}	シェイプ: {name}
-	Drop an image, a timeline, a slideshow or a playlist on the menu	画像、タイムライン、スライドショー、プレイリストのどれかをメニューにドロップしてください
+	Drop an image, a video, a timeline, a menu, a slideshow or a playlist on the menu	画像、映像、タイムライン、メニュー、スライドショー、プレイリストのどれかをメニューにドロップしてください
 	Playlist Name	プレイリスト名
 	Enter a name for the playlist:	プレイリストの名前を入力してください:
 	Untitled Playlist	名称未設定のプレイリスト
+	New Folder Name	新しいフォルダーの名前
+	Untitled Folder	名称未設定のフォルダー
 	Convert to Button	ボタンに変換
 	Convert to Object	オブジェクトに変換
 	Specify Link…	リンクを指定…
@@ -846,6 +869,8 @@
 	Import as Menu Page	メニューページとして読み込み
 	Imported the menu	メニューを読み込みました
 	Reading {name}…	{name} を読み込み中…
+	Reading {name}… The project is saved once it is read.	{name} を読み込み中… 読み終わったら保存します。
+	The edits made while it is read are made first, then DiscCraft goes on.	読み込むあいだにした編集を先に行ってから、続けます。
 	Thumbnail Grid	サムネイルグリッド
 	Video Thumbnail	ビデオのサムネイル
 	Motion Buttons	モーションボタン
@@ -875,7 +900,7 @@
 	Transcode All	すべてトランスコード
 	Transcode	トランスコード
 	Revert to Original	オリジナルに戻す
-	Locate Transcoded File	トランスコードしたファイルの場所を表示
+	Locate Transcoded File	トランスコードしたファイルを指定
 	DVD…	DVD…
 	Blu-ray…	Blu-ray…
 	Interpret Footage…	素材を解釈…
@@ -917,7 +942,7 @@
 	Subtitle language:	字幕の言語:
 	Still duration:	静止画の長さ:
 	Subtitle duration:	字幕の長さ:
-	The slide duration of new slideshows.	新規スライドショーのスライドの長さです。
+	The slide duration of new slideshows, and the length of a picture put on a timeline.	新規スライドショーのスライドの長さと、タイムラインに置く静止画の長さです。
 	The length of a subtitle added in the Monitor.	モニターで追加される字幕の長さです。
 	The language of new tracks (a code such as ja or en). Empty uses the disc's audio language.	新しいトラックの言語です (ja や en などのコード)。空欄のときはディスクのオーディオの言語を使います。
 	Not found	見つかりません
@@ -936,9 +961,9 @@
 	Stopped. Press Play to start again.	停止しました。再生を押すともう一度再生します。
 	Subtitle Track	字幕トラック
 	Title {n}	タイトル {n}
-	Play / Stop (Space)	再生 / 停止 (Space)
-	Previous Frame (Left Arrow)	前のフレーム (左矢印)
-	Next Frame (Right Arrow)	次のフレーム (右矢印)
+	Step Backward - Hold Alt for previous GOP	巻き戻し
+	Step Forward - Hold Alt for next GOP	早送り
+	Step to GOP	GOP へ移動
 	Auto Layout All	すべて自動レイアウト
 	Auto Layout	自動レイアウト
 	{name} (sound)	{name} (音声)
@@ -973,7 +998,7 @@
 	Direct Select Tool	直接選択ツール
 	Rotate Tool	回転ツール
 	Vertical Text Tool	縦書きテキストツール
-	Buttons overlap: fix them before building a DVD (Check Project)	ボタンが重なっています。DVD をビルドする前に直してください (プロジェクトをチェック)
+	Buttons overlap: some DVD players may not select them well (Check Project)	ボタンが重なっています。DVD のプレーヤーによっては、うまく選べないことがあります (プロジェクトをチェック)
 	No files DiscCraft can import were dropped	DiscCraft で読み込めるファイルはドロップされませんでした
 	{name}: DiscCraft cannot decode {kind} sound	{name}: {kind} の音は、DiscCraft ではデコードできません
 	{name}: DTS sound goes on the disc as it is, so it cannot be on one track with other sound	{name}: DTS の音はそのままディスクに入るので、ほかの音と同じトラックには置けません
@@ -1002,6 +1027,8 @@
 	Add Subtitle	字幕を追加
 	Type the subtitle	字幕を入力してください
 	Double-click to change the subtitle's text	ダブルクリックで字幕のテキストを変更します
+	Drag to move the subtitle's frame. Double-click to change its text	ドラッグで字幕の枠を移動します。ダブルクリックでテキストを変更します
+	Resize the subtitle's frame	字幕の枠の大きさを変更
 	Text Script	テキストスクリプト
 	Ignore and Continue	無視して続行
 	The project has problems, so the disc may not play correctly. Do you want to look at them?	プロジェクトに問題があり、ディスクが正しく再生されないことがあります。問題を確認しますか？
@@ -1053,14 +1080,31 @@
 	The 16:9 menu has more than 18 buttons, so on a 4:3 television the highlights are not on the buttons.	16:9 のメニューに 18 を超えるボタンがあるため、4:3 のテレビではハイライトがボタンに表示されません。
 	A layer lies outside the frame.	レイヤーがフレームの外にあります。
 	There is no timeline or slideshow to put on the disc.	ディスクに入れるタイムラインもスライドショーもありません。
-	Chapter {n} is past the end of the video.	チャプター {n} がビデオの終わりより後にあります。
-	Audio track {n} goes on past the end of the video, and Reject audio truncation is on.	オーディオトラック {n} がビデオの終わりより後まで続いていますが、「音声を途中で切らない」がオンになっています。
+	Audio track {n} goes on past the end of the title, and Reject audio truncation is on.	オーディオトラック {n} がタイトルの終わりより後まで続いていますが、「音声を途中で切らない」がオンになっています。
 	Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is.	チャプター {a} と {b} が、そのままディスクに入るビデオの同じ GOP に入っています。
 	Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is: one starts at the GOP beside it.	チャプター {a} と {b} が、そのままディスクに入るビデオの同じ GOP に入っています。片方は隣の GOP から始まります。
 	Chapters {a} and {b} are less than half a second apart.	チャプター {a} と {b} の間が 0.5 秒もありません。
 	Clip {n} is trimmed inside a GOP of its video, which goes on the disc as it is.	クリップ {n} が、そのままディスクに入るビデオの GOP の途中でトリムされています。
+	A gap before a video clip would last {n} hours: a title has 10 at the most.	ビデオクリップの前の空きが {n} 時間になります。タイトルは 10 時間までです。
+	A picture on the video track would last {n} hours: a title has 10 at the most.	ビデオトラックの画像が {n} 時間になります。タイトルは 10 時間までです。
+	The title would last {n} hours, up to the end of its last audio clip, subtitle or chapter: it has 10 at the most.	最後のオーディオクリップ、字幕、チャプターまで、タイトルが {n} 時間になります。タイトルは 10 時間までです。
+	The chapter playlist “{name}” would last {n} hours: a DVD title has 13 at the most.	チャプタープレイリスト「{name}」が {n} 時間になります。DVD のタイトルは 13 時間までです。
+	The timeline's audio clips have nothing left to play: each is trimmed to nothing.	タイムラインのオーディオクリップに、再生するものが残っていません。どれもトリムで長さがなくなっています。
+	Clip {n} has nothing left to play: it is trimmed to nothing.	クリップ {n} に、再生するものが残っていません。トリムで長さがなくなっています。
+	“{option}” is on, and only an HD Blu-ray has it: turn it off, or choose an HD video format.	「{option}」がオンになっていますが、HD の Blu-ray だけのオプションです。オフにするか、HD のビデオフォーマットを選んでください。
+	Clip {n} plays at {own} frames a second and its title at {title}: it cannot be copied, and Keep source video is on.	クリップ {n} は 1 秒 {own} フレームで、タイトルは {title} フレームです。そのままコピーできませんが、「元の映像を維持」がオンになっています。
+	The frames of clip {n} are of uneven lengths: it cannot be copied, and Keep source video is on.	クリップ {n} はフレームの長さがそろっていません。そのままコピーできませんが、「元の映像を維持」がオンになっています。
+	Clip {n} is H.264 in an MPEG-2 title, or MPEG-2 in an H.264 one: it cannot be copied, and Keep source video is on.	クリップ {n} は、MPEG-2 のタイトルの中の H.264 か、H.264 のタイトルの中の MPEG-2 です。そのままコピーできませんが、「元の映像を維持」がオンになっています。
+	Clip {n} starts on a frame that needs those before it: it cannot be copied from there, and Keep source video is on.	クリップ {n} は、前のフレームがないとデコードできないフレームから始まります。そこからはコピーできませんが、「元の映像を維持」がオンになっています。
+	Clip {n} shows its first picture {seconds} seconds after its sound: the frames before it are converted, and Keep source video is on.	クリップ {n} は、最初の絵を音声の {seconds} 秒あとに映します。その前のフレームは変換しますが、「元の映像を維持」がオンになっています。
+	Clip {n} holds its last picture {seconds} seconds after it, to the end of its sound: those pictures are converted, and Keep source video is on.	クリップ {n} は、最後の絵を音の終わりまで {seconds} 秒止めて続けます。その絵は変換しますが、「元の映像を維持」がオンになっています。
+	A Blu-ray does not take the video of clip {n} as it is: it cannot be copied, and Keep source video is on.	クリップ {n} のビデオは、そのままでは Blu-ray に入りません。コピーできませんが、「元の映像を維持」がオンになっています。
 	The video is converted for the DVD: it has a GOP of {n} frames, and a DVD takes {most} at the most.	ビデオを DVD のために変換します。{n} フレームの GOP があり、DVD の GOP は {most} フレームまでです。
 	The video goes on the disc as it is, with a GOP of {n} frames at {time}: a Blu-ray's has {most} at the most. A quality preset converts it.	ビデオはそのままディスクに入り、{time} に {n} フレームの GOP があります。Blu-ray の GOP は {most} フレームまでです。品質プリセットを選ぶと変換します。
+	The video goes on the disc as it is, asking for a buffer of {asked} Mbit at {rate} Mbit/s: its level allows {most} Mbit at {top} Mbit/s. A quality preset converts it.	ビデオはそのままディスクに入り、{rate} Mbit/s で {asked} Mbit のバッファーを使います。レベルの上限は {top} Mbit/s で {most} Mbit です。品質プリセットを選ぶと変換します。
+	The video goes on the disc as it is, asking for a buffer of {asked} Mbit at {rate} Mbit/s: more than a Blu-ray player has ({most} Mbit at {top} Mbit/s), as graphics cards' exports often ask. Some players may not play it right. A quality preset converts it.	ビデオはそのままディスクに入り、{rate} Mbit/s で {asked} Mbit のバッファーを使います。Blu-ray のプレーヤーの上限 ({top} Mbit/s で {most} Mbit) より大きく、グラフィックスカードの書き出しによくあります。プレーヤーによっては正しく再生できないことがあります。品質プリセットを選ぶと変換します。
+	The video goes on the disc as it is, though a decoder keeps {kept} of its frames, more than the {room} the stream says or its level allows. Some players may not play it right. A quality preset converts it.	ビデオはそのままディスクに入りますが、デコーダーがフレームを {kept} 枚持ちます (ストリームの言う数かレベルの上限の {room} 枚より多い)。プレーヤーによっては正しく再生できないことがあります。品質プリセットを選ぶと変換します。
+	The video goes on the disc as it is, though its pictures' messages say other times than they are decoded at. Some players may not play it right. A quality preset converts it.	ビデオはそのままディスクに入りますが、絵のメッセージ (SEI) の言う時刻が、デコードされる時刻と違います。プレーヤーによっては正しく再生できないことがあります。品質プリセットを選ぶと変換します。
 	“{file}” has {n} pictures a second, and {format} shows {shown}: some are left out, and movement is not smooth. All of them are shown by {fits}.	「{file}」は 1 秒 {n} コマで、{format} が映すのは {shown} コマです。コマが抜けて、動きがなめらかになりません。{fits} なら全部のコマを映します。
 	“{file}” has {n} pictures a second, and {format} shows {shown}: some are left out, and movement is not smooth.	「{file}」は 1 秒 {n} コマで、{format} が映すのは {shown} コマです。コマが抜けて、動きがなめらかになりません。
 	The layer break is past the end of the video.	レイヤーブレークがビデオの終わりより後にあります。
@@ -1088,12 +1132,16 @@
 	“{clip}” goes on the disc as it is and cannot be sent in time at {time} beside the timeline's sound, so the build stops: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. Convert the clip or lower its bit rate, use Dolby Digital in place of LPCM, or use fewer audio tracks.	そのままディスクに入る「{clip}」は、{time} でタイムラインの音声と一緒には送りきれず、ビルドが止まります: 要るのは {needed} Mbps、Blu-ray に入るのは {rate} Mbps までです。クリップを変換するかビットレートを下げるか、LPCM の代わりにドルビーデジタルを使うか、オーディオトラックを減らしてください。
 	“{clip}” goes on the disc as it is and takes about as much as a Blu-ray has room for beside the timeline's sound ({rate} Mbps) at {time}: the build stops there if it cannot be sent in time.	そのままディスクに入る「{clip}」は、{time} で、Blu-ray にタイムラインの音声と一緒に入る上限（{rate} Mbps）のあたりです。送りきれなければ、ビルドはそこで止まります。
 	The bit rate chosen for “{clip}” is more than a Blu-ray has room for beside the timeline's sound ({rate} Mbps at most): the build stops if the video takes it.	「{clip}」に選んだビットレートは、Blu-ray にタイムラインの音声と一緒に入る上限（{rate} Mbps）を超えています。ビデオが実際にそれだけ使うと、ビルドは止まります。
+	“{clip}”, converted at a bit rate DiscCraft worked out for it, cannot be sent in time at {time} beside the timeline's sound: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. The disc was made all the same, and a player may stop there. Choose a lower bit rate for the clip, use Dolby Digital in place of LPCM, or use fewer audio tracks.	DiscCraft が決めたビットレートで変換した「{clip}」は、{time} でタイムラインの音声と一緒には送りきれません: 要るのは {needed} Mbps、Blu-ray に入るのは {rate} Mbps までです。ディスクはそのまま作りましたが、プレーヤーはそこで止まることがあります。クリップのビットレートを低く選ぶか、LPCM の代わりにドルビーデジタルを使うか、オーディオトラックを減らしてください。
+	“{clip}”, converted at the bit rate chosen for it, cannot be sent in time at {time} beside the timeline's sound, so the build stops: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. Choose a lower bit rate for the clip in Transcode Settings, use Dolby Digital in place of LPCM, or use fewer audio tracks.	選んだビットレートで変換した「{clip}」は、{time} でタイムラインの音声と一緒には送りきれず、ビルドが止まります: 要るのは {needed} Mbps、Blu-ray に入るのは {rate} Mbps までです。トランスコード設定でクリップのビットレートを低く選ぶか、LPCM の代わりにドルビーデジタルを使うか、オーディオトラックを減らしてください。
+	The timeline's subtitles take part of the stream too: fewer subtitle tracks leave the video more.	タイムラインの字幕もストリームの一部を使います。字幕のトラックを減らすと、ビデオに残る分が増えます。
+	The disc was made, but a player may not play it right here:	ディスクはできましたが、次のところはプレーヤーが正しく再生できないことがあります:
 	The timeline's sound takes {rate} (audio tracks {tracks}), and a DVD has room for less than {most} of sound beside video that is converted, so the build stops. Use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels.	タイムラインの音声は {rate}（オーディオトラック {tracks}）ですが、DVD で変換するビデオと一緒に入れられる音声は {most} 未満なので、ビルドが止まります。PCM の代わりに Dolby Digital を使うか、オーディオトラックを減らすか、PCM のチャンネルを減らしてください。
 	The timeline's sound leaves too little room for the video that is converted beside it on a DVD, so the build stops. Use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels.	タイムラインの音声が多すぎて、DVD で変換するビデオと一緒には入らないので、ビルドが止まります。PCM の代わりに Dolby Digital を使うか、オーディオトラックを減らすか、PCM のチャンネルを減らしてください。
 	Subtitle text does not fit.	字幕テキストが収まりません。
 	Subtitle overflow: subtitle track {n}, {a} to {b}	字幕のオーバーフロー: 字幕トラック {n}、{a}〜{b}
 	Subtitle overflow: slide {n}	字幕のオーバーフロー: スライド {n}
-	Subtitle Spacing	字幕の間隔
+	Subtitle Gaps	字幕のギャップ
 	Playback Type	再生の種類
 	Open in Menu Viewer	メニュービューアーで開く
 	Open Link	リンクを開く
@@ -1110,8 +1158,10 @@
 	The menus mix 4:3 and 16:9: the disc shows every menu as {aspect}.	4:3 と 16:9 のメニューが混ざっています。ディスクではすべてのメニューが {aspect} で表示されます。
 	The menus mix 4:3 and 16:9.	4:3 と 16:9 のメニューが混ざっています。
 	The menu's duration must be from 1 to {most} seconds.	メニューの長さは 1〜{most} 秒にしてください。
+	One play of the menu is {there} on the disc, not {whole}: the disc has no room for more of its menus.	メニューの 1 回分は {whole} ですが、ディスクに入るのは {there} です。メニューの場所がこれ以上ありません。
 	A file it uses is missing, or is not of the kind it needs.	使っているファイルがないか、必要な種類のファイルではありません。
 	A link goes to an item that no longer exists.	リンク先の項目がもうありません。
+	An entry's chapter no longer exists: the disc is made without the entry.	エントリーのチャプターがもうありません。ディスクは、そのエントリーなしで作ります。
 	The layer break's timeline no longer exists.	レイヤーブレークのタイムラインがもうありません。
 	The layer break is before the timeline's start.	レイヤーブレークがタイムラインの先頭より前にあります。
 	The manual layer break is used only on a dual-layer DVD (DVD9).	手動のレイヤーブレークは 2 層の DVD (DVD9) でだけ使います。
@@ -1123,8 +1173,8 @@
 	The DVD region is not one of 1 to 8.	DVD のリージョンが 1〜8 のどれでもありません。
 	The subtitles cannot be used: each must start before it ends and after the one before, and a picture subtitle needs its file and a place in the frame.	字幕を使えません。それぞれが終わる前に、前の字幕より後に始まる必要があり、画像の字幕にはファイルと画面の中の位置が要ります。
 	The project file does not hold together: it was changed outside DiscCraft.	プロジェクトファイルの中身が食い違っています。DiscCraft の外で変更されています。
-	Subtitles are less than 5 frames apart: subtitle track {n}, {a} to {b}	字幕の間隔が 5 フレーム未満です: 字幕トラック {n}、{a}〜{b}
-	Subtitles are less than 5 frames apart.	字幕の間隔が 5 フレーム未満です。
+	Subtitles too close for Blu-ray output: subtitle track {n} (the first at {a})	Blu-ray に出すには字幕が近すぎます: 字幕トラック {n} (最初は {a})
+	Subtitles too close for Blu-ray output.	Blu-ray に出すには字幕が近すぎます。
 	No font was found on this computer for some characters of subtitle track {n} (the first at {a}): {text}	字幕トラック {n} に、使えるフォントがこのパソコンに見つからない文字があります (最初は {a}): {text}
 	No font was found on this computer for some characters of the subtitle of slide {n}: {text}	スライド {n} の字幕に、使えるフォントがこのパソコンに見つからない文字があります: {text}
 	No font was found on this computer for some characters of the subtitles.	字幕に、使えるフォントがこのパソコンに見つからない文字があります。
@@ -1132,7 +1182,6 @@
 	Subtitle Clip	字幕クリップ
 	Track Setting (Group {n})	トラック設定 (グループ {n})
 	Extra Thick	極太
-	Subtitle Color Set	字幕のカラーセット
 	Justify:	行揃え:
 	Parental level:	ペアレンタルレベル:
 	A player set to a lower level asks for its password before the disc plays	低いレベルに設定したプレーヤーは、ディスクの再生前にパスワードを求めます
@@ -1166,7 +1215,16 @@
 	The disc's parental level ({disc}) is above the player's ({player}): it does not play	ディスクのペアレンタルレベル ({disc}) がプレーヤー ({player}) より高いため、再生されません
 	Audio/Video Output	オーディオ/ビデオ出力
 	Memory	メモリー
-	Audio output device:	オーディオ出力デバイス:
+	Audio Device:	オーディオデバイス:
+	Audio Out	オーディオ出力
+	Audio Output Device…	オーディオ出力デバイス…
+	Video Out	ビデオ出力
+	Audio Hardware Settings	オーディオハードウェアの設定
+	Enable Devices	使うデバイス
+	Buffer Size	バッファーの大きさ
+	Samples:	サンプル数:
+	The device's own	デバイスの既定
+	Where playback in the Monitor and the previews sounds, from the next time it starts. A larger buffer plays more smoothly on a busy computer and starts the sound later.	モニターとプレビューの音を出すところです。次に再生を始めたときから使います。バッファーを大きくすると、忙しいコンピューターでも音が途切れにくくなり、音の出始めは遅くなります。
 	System default	システムの既定
 	Where playback in the Monitor and the previews sounds, from the next time it starts. A device that is no longer there gives way to the system's default.	モニターとプレビューの音を出すところです。次に再生を始めたときから使います。なくなったデバイスはシステムの既定に替わります。
 	Library Content	ライブラリの内容
@@ -1223,8 +1281,8 @@
 	A window of its own	専用のウィンドウ
 	Display {n}: {w} x {h}	ディスプレイ {n}: {w} x {h}
 	Display {n} (not connected)	ディスプレイ {n} (未接続)
-	Video output:	ビデオ出力:
-	Disable video output when in the background	バックグラウンド時はビデオ出力を無効にする
+	Video Device:	ビデオデバイス:
+	Disable video output when in the background.	バックグラウンド時はビデオ出力を無効にする。
 	The picture of the title the Monitor or a preview plays, shown full screen on another display or in a window of its own. Esc in that window turns it off.	モニターやプレビューで再生しているタイトルの映像を、別のディスプレイの全画面か専用のウィンドウに表示します。そのウィンドウで Esc を押すとオフになります。
 	Wrap:	折り返し:
 	At a width	幅を指定
@@ -1238,10 +1296,10 @@
 	Add Audio Clip Here	ここにオーディオクリップを追加
 	(no audio assets)	(オーディオアセットなし)
 	Clear Audio Clip	オーディオクリップをクリア
-	Cut Subtitle Clip	字幕クリップを切り取り
-	Copy Subtitle Clip	字幕クリップをコピー
-	Clear Subtitle Clip	字幕クリップをクリア
-	Ripple Delete Subtitle Clip	字幕クリップをリップル削除
+	Fix Gaps	ギャップを修正
+	Clips don't have safe gaps for BD export.	クリップの間が、BD に書き出すには狭すぎます。
+	Subtitle gaps were successfully fixed.	字幕のギャップを修正しました。
+	Some gaps could not be fixed automatically. Those clips are of the minimum allowed duration. Fix them manually.	自動では修正できなかったギャップがあります。そのクリップは、すでに許される最短の長さです。手で修正してください。
 	The copied subtitle clip does not fit at the playhead	コピーした字幕クリップは再生ヘッドの位置に入りません
 	Sound Stream	音声ストリーム
 	Stream {n}	ストリーム {n}
@@ -1249,7 +1307,6 @@
 	Set Timeline User Operations…	タイムラインのユーザー操作を設定…
 	Save Frame as File…	フレームをファイルとして保存…
 	Render	レンダリング
-	A timeline's only clip cannot be removed	タイムラインに 1 つしかないクリップは削除できません
 	Saved the frame: {path}	フレームを保存しました: {path}
 	Update Markers from Source (Replace All Markers)	ソースからマーカーを更新 (すべてのマーカーを置換)
 	Edit Timeline Color Set…	タイムラインのカラーセットを編集…
@@ -1261,7 +1318,7 @@
 	New Preset	新規プリセット
 	Preset {n}	プリセット {n}
 	Added page {n}. The pages are listed under the menu in the Menus panel; the arrows under the viewer go from page to page.	ページ {n} を追加しました。ページはメニューパネルのメニューの下に並び、ビューアーの下の矢印でページを移れます。
-	Move Track to View	トラックを見える位置に移動
+	Bring Tracks Into View	トラックを見える位置に移動
 	Timeline Color Set	タイムラインのカラーセット
 	Motion Menu	モーションメニュー
 	Import Subtitles	字幕を読み込み
@@ -1294,7 +1351,6 @@
 	Any other color in the pictures takes the nearest of the three.	画像のほかの色は、3 つのうちいちばん近い色になります。
 	Timecode:	タイムコード:
 	The offset is not a timecode.	オフセットがタイムコードではありません。
-	Picture:	画像:
 	Locate Transcoded File for DVD…	DVD 用のトランスコードしたファイルを指定…
 	Locate Transcoded File for Blu-ray…	Blu-ray 用のトランスコードしたファイルを指定…
 	Transcoded Video for DVD	DVD 用のトランスコードしたビデオ
@@ -1312,18 +1368,20 @@
 	4:3 Pan & Scan	4:3 パン&スキャン
 	The disc's size, in gibibytes (1 GiB = 1,073,741,824 bytes)	ディスクの大きさ (GiB。1 GiB = 1,073,741,824 バイト)
 	Custom size:	カスタムサイズ:
-	Kinsoku method:	禁則処理方法:
+	Show Asian Text Options	日本語の文字組みの項目を表示
 	Push In First	追い込み優先
 	Push Out First	追い出し優先
 	Push Out Only	追い出しのみ
 	How a character that may not start a line is kept off it: taken into the line above, or the character before it taken down	行頭に置けない文字を行頭から外す方法: 前の行に入れるか、その前の文字を次の行に送るか
-	Hanging punctuation	ぶら下がり句読点
+	Burasagari	句読点のぶら下げ
 	A full-width comma or full stop that does not fit hangs past the end of the line	入りきらない全角の読点や句点は、行末の外にぶら下げます
 	Justify last left	最終行左揃えの両端揃え
 	Box height	ボックスの高さ
 	The lines past this height are not drawn (a vertical text: the columns past this width)	この高さを超える行は描きません (縦書きのテキストでは、この幅を超える列)
 	Some of the text does not fit in the box	テキストの一部がボックスに収まりません
-	Snap subtitle clips	字幕クリップをスナップ
+	Snap subtitle clips:	字幕クリップをスナップ:
+	Disabled	無効
+	Enabled	有効
 	A subtitle clip moved in a timeline snaps to the clips before and after it on its track: its start to the end of the one before, its end to the start of the one after.	タイムラインで動かした字幕クリップは、同じトラックの前後のクリップにスナップします。始まりは前のクリップの終わりに、終わりは後ろのクリップの始まりに付きます。
 	VBR, 2 Pass	VBR、2 パス
 	CBR, 1 Pass	CBR、1 パス
@@ -1353,7 +1411,7 @@
 	Codec:	コーデック:
 	Frame Rate:	フレームレート:
 	Field:	フィールド:
-	Odd Field First	奇数フィールド優先
+	Upper Field First	奇数フィールド優先
 	No Fields (Progressive Scan)	フィールドなし (プログレッシブスキャン)
 	Automatic: {format}	自動: {format}
 	The project's Blu-ray format, the same for every asset (Transcode Defaults…)	プロジェクトの Blu-ray の形式で、どのアセットでも同じです (トランスコードの既定値…)
@@ -1371,21 +1429,44 @@
 	How far apart the baselines of the lines are; Automatic: 120 % of the size	行のベースラインの間隔です。自動: サイズの 120 %
 	Extra leading from an older project: choosing a leading takes it away	以前のプロジェクトから引き継いだ追加の行送りです。行送りを選ぶとなくなります
 	Field type:	フィールドの種類:
-	Even Field First	偶数フィールド優先
+	Lower Field First	偶数フィールド優先
 	SD NTSC (0.9091)	SD NTSC (0.9091)
 	SD PAL (1.0940)	SD PAL (1.0940)
+	SD NTSC Widescreen (1.2121)	SD NTSC ワイドスクリーン (1.2121)
+	SD PAL Widescreen (1.4587)	SD PAL ワイドスクリーン (1.4587)
 	Use Project Settings	プロジェクト設定を使用
 	The project's Blu-ray video is SD: an asset's own format is chosen on an HD Blu-ray (Transcode Defaults…)	プロジェクトの Blu-ray のビデオは SD です。アセットごとの形式は HD の Blu-ray で選びます (トランスコードの既定値…)
 	Quality 	画質 
 	How hard the encoder looks for movement, 1 to 5: lower is faster, and the picture is a little worse at the same bit rate	エンコーダーが動きを探す細かさ (1〜5)。低いほど速く、同じビットレートでは画質が少し下がります
 	Peak 	ピーク 
 	The highest rate a moment of the video may take	ビデオがある瞬間に取れる最高のレート
+	Bitrate:	ビットレート:
+	Audio Bitrate:	オーディオのビットレート:
+	Automatic: by the channels, 192 kbit/s for stereo and 448 kbit/s for 5.1	自動: チャンネル数で決まります (ステレオは 192 kbit/s、5.1 は 448 kbit/s)
+	M Frames:	M フレーム:
+	N Frames:	N フレーム:
+	The distance between consecutive I frames, a multiple of M field. A DVD takes 18 at most (15 for PAL, 14 for film): a longer one is made that long. Automatic: the longest, 12 for film	続く I フレームどうしの間隔で、M の倍数です。DVD に入るのは最大 18 (PAL は 15、フィルムは 14) で、それより長い値はその長さにします。自動: 入る最大の長さ (フィルムは 12)
+	Its quality preset's GOP of {n} frames is longer than a DVD takes: it is made {most} frames long.	画質プリセットの GOP の {n} フレームは DVD には長すぎるため、{most} フレームにします。
+	Its quality preset's GOP of {n} frames is longer than a Blu-ray takes: it is made {most} frames long.	画質プリセットの GOP の {n} フレームは Blu-ray には長すぎるため、{most} フレームにします。
+	Minimum Bitrate:	最小ビットレート:
+	The least rate the video keeps to: where it would take less (a still picture), it is filled up to it with zero bytes, which the rest of the video gives up. Auto: none	ビデオが下回らないレートです。それより少なくなる所 (静止した絵) はゼロのバイトで埋めてこのレートにし、その分はビデオのほかの所が減らします。自動: なし
+	The least rate the video keeps to: where it would take less (a still picture), it is filled up to it with zero bytes, which the rest of the video gives up. MPEG-2 only: the H.264 encoder keeps a target and a peak. Auto: none	ビデオが下回らないレートです。それより少なくなる所 (静止した絵) はゼロのバイトで埋めてこのレートにし、その分はビデオのほかの所が減らします。MPEG-2 のみ (H.264 のエンコーダーは平均と最大のレートで決めます)。自動: なし
+	The distance between consecutive I frames, a multiple of M field. A Blu-ray takes a second of them at most (two of H.264 whose peak is 15 Mbps or less): a longer one is made that long. Automatic: a second (MPEG-2 a little less)	続く I フレームどうしの間隔で、M の倍数です。Blu-ray に入るのは最大 1 秒分 (最大のレートが 15 Mbps 以下の H.264 は 2 秒分) で、それより長い値はその長さにします。自動: 1 秒分 (MPEG-2 は少し短く)
+	The distance between consecutive I and P frames.	続く I フレームと P フレームの間隔です。
+	Field Order:	フィールドの順序:
+	Automatic (based on source)	自動 (素材に合わせる)
+	None (Progressive)	なし (プログレッシブ)
+	Upper	上 (奇数フィールド優先)
+	Lower	下 (偶数フィールド優先)
+	The order of the two fields of each frame. Automatic: an interlaced video's own, else DiscCraft's. Upper or Lower: a video whose fields come the other way round has them swapped, each line made of the two of the other field around it (a little softer). None: each frame one moment, an interlaced video's made whole	各フレームの 2 つのフィールドの順です。自動: インターレースのビデオはそのビデオの順、ほかは DiscCraft の順。上 / 下: 逆の順のフィールドのビデオは 2 つを入れ替え、各ラインをもう一方のフィールドの上下の 2 ラインから作ります (少し柔らかくなります)。なし: 各フレームを 1 つの瞬間にし、インターレースのビデオは 1 枚の絵にします
+	MPEG-2 or H.264	MPEG-2 または H.264
+	The formats the preset is offered for. MPEG-2 or H.264: every format, the GOP and least rate MPEG-2's only	このプリセットを選べる形式です。MPEG-2 または H.264: すべての形式 (GOP と最小のレートは MPEG-2 だけに効きます)
 	Toggle layer set display	レイヤーセットの表示を切り替え
 	Toggle replacement layer display	置換レイヤーの表示を切り替え
 	Layer Set	レイヤーセット
 	Replacement Layer	置換レイヤー
 	Delete Item	項目を削除
-	Click: this kind only (again: every kind). Ctrl+click: add or remove it.	クリック: この種類だけ (もう一度: すべての種類)。Ctrl+クリック: 加えるか外す。
+	Click: this kind only. Ctrl+click: add or remove it.	クリック: この種類だけ。Ctrl+クリック: 加えるか外す。
 	Title Band	タイトルの帯
 	Bottom Band	下の帯
 	Thin Frame	細い枠
@@ -1437,14 +1518,20 @@
 	{rate} fps: not the Blu-ray video's frame rate	{rate} fps: Blu-ray のビデオのフレームレートではありません
 	{rate} Mbps on average: a Blu-ray takes up to 40	平均 {rate} Mbps: Blu-ray は 40 まで
 	Pictures are missing in the middle (lost packets or a pause)	途中のビデオが抜けています (パケットの欠けか中断)
-	The pictures start more than a second after the sound, or at a place a disc cannot start at	ビデオがオーディオより 1 秒を超えて遅れて始まるか、ディスクの先頭にできない所から始まります
+	The pictures start more than a minute after the sound, or at a place a disc cannot start at	ビデオがオーディオより 1 分を超えて遅れて始まるか、ディスクの先頭にできない所から始まります
 	Shown turned (a phone held upright): turned as it is transcoded	回して表示するビデオ (縦に持って撮ったスマートフォンなど): トランスコードで回します
 	Other colors than a Blu-ray video's (HDR, BT.2020, full range and so on): converted as it is transcoded	Blu-ray のビデオと違う色です (HDR、BT.2020、フルレンジなど): トランスコードで変換します
 	Shown mirrored (a phone's front camera): mirrored as it is transcoded	左右を反転して表示するビデオ (スマートフォンの前面カメラなど): トランスコードで反転します
 	A GOP of {n} frames at {time}: a DVD takes up to {most}	{time} に {n} フレームの GOP があります (DVD は {most} フレームまで)
+	A GOP of {n} frames at {time}: MPEG-2 on a Blu-ray takes up to {most}	{time} に {n} フレームの GOP があります (Blu-ray の MPEG-2 は {most} フレームまで)
+	A buffer of {asked} Mbit at {rate} Mbit/s: its level allows {most} Mbit at {top} Mbit/s	{rate} Mbit/s で {asked} Mbit のバッファーを使います (レベルの上限は {top} Mbit/s で {most} Mbit)
+	A buffer of {asked} Mbit at {rate} Mbit/s: more than a Blu-ray player has ({most} Mbit at {top} Mbit/s), as graphics cards' exports often ask	{rate} Mbit/s で {asked} Mbit のバッファーを使います (Blu-ray のプレーヤーの上限 {top} Mbit/s で {most} Mbit より大きい。グラフィックスカードの書き出しによくあります)
+	A decoder keeps {kept} of its frames, more than the {room} the stream says or its level allows, as graphics cards' exports that refer to B pictures do	デコーダーがフレームを {kept} 枚持ちます (ストリームの言う数かレベルの上限の {room} 枚より多い。B ピクチャーを参照するグラフィックスカードの書き出しによくあります)
+	Its pictures' messages say other times than they can be decoded at	絵のメッセージ (SEI) の言う時刻にデコードできません
 	Another shape (4:3 or 16:9) than its timeline's: black bars keep it	タイムラインと縦横比 (4:3 か 16:9) が違います: 黒い帯を付けて形を保ちます
 	Trimmed inside a GOP: with its clips cut at GOPs, it would go on the DVD as it is	GOP の途中でトリムされています: クリップを GOP の境目で切れば、そのまま DVD に入ります
 	The pictures change their size, shape, frame rate or scanning on the way	途中でビデオの大きさ、縦横比、フレームレート、走査のどれかが変わります
+	SD video: only an SD Blu-ray in MPEG-2 takes it as it is	SD のビデオ: そのまま入るのは MPEG-2 の SD の Blu-ray だけです
 	Changed in Transcode Settings…	変更する場所: トランスコード設定…
 	Characters:	文字:
 	{start} to {end} (selected in the text)	{start}〜{end} (テキストで選択中)
@@ -1461,7 +1548,7 @@
 	Automatic (MPEG-2 for SD and 1080i)	自動 (SD と 1080i は MPEG-2)
 	H.264 (every format)	H.264 (すべての形式)
 	MPEG-2 (every format)	MPEG-2 (すべての形式)
-	SD titles are made on an SD Blu-ray (the project's Blu-ray video, Transcode Defaults…)	SD のタイトルは SD の Blu-ray で作ります (プロジェクトの Blu-ray のビデオ、トランスコードの既定値…)
+	On an HD Blu-ray only SD video is made in SD (720x480 or 720x576)	HD の Blu-ray で SD にするのは、SD のビデオ (720x480 と 720x576) だけです
 	HD titles are made on an HD Blu-ray (the project's Blu-ray video, Transcode Defaults…)	HD のタイトルは HD の Blu-ray で作ります (プロジェクトの Blu-ray のビデオ、トランスコードの既定値…)
 	An SD Blu-ray's titles all take the project's codec (Transcode Defaults…)	SD の Blu-ray のタイトルは、すべてプロジェクトのコーデックになります (トランスコードの既定値…)
 	A DVD preset is an SD Blu-ray's in MPEG-2 (Transcode Defaults…)	DVD のプリセットは MPEG-2 の SD の Blu-ray のものです (トランスコードの既定値…)
@@ -1696,7 +1783,7 @@ xmp:tiff	Software	ソフトウェア
 xmp:tiff	Artist	アーティスト
 xmp:tiff	Copyright	著作権
 	Add Items from Files…	ファイルから項目を追加…
-	Copy files into the set shown: each is a menu, a button, a picture, a layer set or a replacement layer by its contents	表示しているセットにファイルをコピーします。それぞれの中身に応じて、メニュー、ボタン、画像、レイヤーセット、置換レイヤーのどれかになります
+	Copy files into the set shown: each is a menu, a button, a picture, a background, a layer set or a replacement layer by its contents	表示しているセットにファイルをコピーします。それぞれの中身に応じて、メニュー、ボタン、画像、背景、レイヤーセット、置換レイヤーのどれかになります
 	Import Folder…	フォルダーを読み込み…
 	Make a set of the folder chosen and of each folder under it that has PSDs or pictures	選んだフォルダーと、その下で PSD か画像のある各フォルダーからセットを作ります
 	Library Files	ライブラリファイル
@@ -1790,6 +1877,7 @@ xmp:tiff	Copyright	著作権
 	Picture	画像
 	Guides (hidden, not printed)	ガイド (非表示、印刷しません)
 	Disc Label	ディスクのレーベル
+	Making the disc label {path}…	ディスクのレーベルを作成しています: {path}…
 	Cannot make the disc label: {message}	ディスクのレーベルを作成できません: {message}
 	Disc label made: {path}. In {app}, print it at 100 % (not scaled to fit) on the printer's CD/DVD paper.	ディスクのレーベルを作成しました: {path}。{app} で、プリンターの CD/DVD の用紙に 100 % (合わせて縮小しない) で印刷してください。
 	{note} Some chapters did not fit even at the smallest size: shorten them there.	{note} いちばん小さいサイズでも入らないチャプターがあります。そこで短くしてください。
@@ -1844,8 +1932,11 @@ xmp:tiff	Copyright	著作権
 	The written disc's first layer ends after {written} sectors, not at the image's layer break ({wanted}).	書き込んだディスクの 1 層目は {written} セクターで終わっていて、イメージのレイヤーブレーク ({wanted}) ではありません。
 	Make the disc's menu a menu too	ディスクのメニューからもメニューを作る
 	The first menu the disc shows becomes a menu with a button for each of its buttons that plays something, at the same place, linked to the timelines of what it plays. A draft to arrange further.	ディスクが最初に出すメニューから、メニューを作ります。何かを再生するボタンごとに同じ位置にボタンを置き、それが再生するもののタイムラインにリンクします。さらに整えるための下書きです。
+	Also what it plays before the menu (warnings, logos)	メニューの前に再生するもの（警告、ロゴ）も取り込む
+	What the disc plays before its menu comes in too, as timelines that it plays first, one after another, and then the menu. What the disc prohibits while they play (skipping a warning) is prohibited on them too: Timeline ▸ Set Timeline User Operations… changes that.	ディスクがメニューの前に再生するものも、最初に続けて再生するタイムラインとして取り込み、そのあとにメニューを出します。再生中にディスクが禁じている操作（警告を飛ばすことなど）は、そのタイムラインでも禁じます。変えるときは タイムライン ▸ タイムラインのユーザー操作を設定… を使います。
 	The disc's menu was not made: {reason}	ディスクのメニューを作成できませんでした: {reason}
 	Its menu: {buttons} buttons.	そのメニュー: ボタン {buttons} 個。
+	Its menu: {buttons} buttons, without its sound ({streams}): a menu's sound is LPCM or Dolby Digital.	そのメニュー: ボタン {buttons} 個。音 ({streams}) は入れていません: メニューの音は LPCM か Dolby Digital です。
 	Cancelling…	キャンセル中…
 	Stops the build; what is already transcoded is kept for the next build	ビルドを止めます。トランスコードが済んだ分は次のビルドのために残ります
 	More comes before the layer break than layer 0 holds.	レイヤーブレークまでの分がレイヤー 0 に入りきりません。
@@ -2005,6 +2096,8 @@ xmp:tiff	Copyright	著作権
 	Set Button Video Thumbnail Area	ボタンのビデオサムネイルの範囲を設定
 	Set Button Video Thumbnail Position	ボタンのビデオサムネイルの位置を設定
 	Set Capacity	容量を設定
+	Set Chapter End Action	チャプターの終了時の動作を設定
+	Set Chapter Override	チャプターの上書きを設定
 	Set Chapter Parental Alternative	チャプターのペアレンタルの代替を設定
 	Set Colors	色を設定
 	Set Create Text Subpicture	テキストサブピクチャの作成を設定
@@ -2031,6 +2124,7 @@ xmp:tiff	Copyright	著作権
 	Set Link	リンクを設定
 	Set Loop Count	ループ回数を設定
 	Set Loop Point	ループポイントを設定
+	Set Main Timeline	メインのタイムラインを設定
 	Set Menu Aspect Ratio	メニューの縦横比を設定
 	Set Menu Audio	メニューのオーディオを設定
 	Set Menu Color Set	メニューのカラーセットを設定
@@ -2050,6 +2144,7 @@ xmp:tiff	Copyright	著作権
 	Set Slide Name and Description	スライドの名前と説明を設定
 	Set Slide Pan and Zoom	スライドのパンとズームを設定
 	Set Slide Scale	スライドの拡大・縮小を設定
+	Set Still Clip Scale	静止画のクリップの拡大・縮小を設定
 	Set Slide Transition	スライドのトランジションを設定
 	Set Slideshow Manual Advance	スライドショーの手動で進めるを設定
 	Set Slideshow Random Pan and Zoom	スライドショーのランダムなパンとズームを設定
@@ -2114,6 +2209,7 @@ xmp:tiff	Copyright	著作権
 	Pictures that cannot be passed on as they are (RGB sources, stills, a DVD's pictures) are scaled and converted on the graphics card, filtered much as Use Maximum Render Quality does. Faster mainly when small pictures are enlarged for a Blu-ray. Without a graphics card the processor does it.	そのままでは渡せない絵（RGB の素材、静止画、DVD の絵）を、グラフィックスカードで拡大縮小して色を変換します。かけ方は「最高レンダリング画質を使用する」に近くなります。速くなるのは主に、Blu-ray のために小さな絵を拡大するときです。グラフィックスカードがなければプロセッサーで行います。
 	The disc's picture	ディスクの画質
 	Source footage (the build transcodes it)	変換前の素材（ビルドで変換されます）
+	Finding out whether the build transcodes it…	ビルドで変換するかを調べています…
 	Hardware encoding:	ハードウェアでの符号化:
 	Best Quality	画質を優先
 	Balanced	バランス
@@ -2126,7 +2222,6 @@ xmp:tiff	Copyright	著作権
 	The interface's theme changed (it could not be saved: {error})	画面のテーマを変更しました（保存できませんでした: {error}）
 	DiscCraft (Encore)	DiscCraft (Encore)
 	No timeline opens this pop-up menu: choose it as the Pop-up Menu in a timeline's properties.	このポップアップメニューを開くタイムラインがありません。タイムラインのプロパティの「ポップアップメニュー」で選んでください。
-	The timeline has no video: drag a video from the Project panel onto it.	タイムラインにビデオがありません。プロジェクトパネルからビデオをドラッグしてください。
 	Drag a video from the Project panel onto the timeline	プロジェクトパネルからビデオをタイムラインにドラッグしてください
 	Drop the chapter marker on a button to link it	チャプターマーカーはボタンの上にドロップするとリンクできます
 	Missing file	ファイルがない
@@ -2161,6 +2256,14 @@ xmp:tiff	Copyright	著作権
 	“{name}” cannot be opened: {reason}	「{name}」を開けません: {reason}
 	Not Enough Free Space	空き容量が足りません
 	The build needs about {needed}, and there is {free} free where it writes ({folder}). It would stop when the drive is full.	ビルドには約 {needed} 必要ですが、書き込み先（{folder}）の空きは {free} です。ドライブがいっぱいになると、途中で止まります。
+	Features Not Supported on DVD	DVD にない機能
+	Some features of this project are not supported on DVD, so the DVD is built without them: a menu set as a Blu-ray pop-up menu becomes an ordinary menu, and no title opens it over itself.	このプロジェクトには DVD にない機能があるため、DVD はその機能なしで作られます: Blu-ray ポップアップメニューとして設定したメニューは普通のメニューになり、タイトルの上に開くことはありません。
+	Too Many Buttons	ボタンが多すぎます
+	“{name}” has {count} buttons.	「{name}」には {count} 個のボタンがあります。
+	A menu on a DVD has at most {most}. The others stay in its picture, but cannot be chosen on the disc.	DVD のメニューのボタンは {most} 個までです。残りのボタンはメニューの絵には出ますが、ディスクでは選べません。
+	Don't show again	今後は表示しない
+	Reset Warning Dialogs	非表示にした警告を戻す
+	Shows again the warnings turned off with Don't show again.	「今後は表示しない」にした警告を、また表示します。
 	The disc cannot be built until this is put right:	次の問題を直すまで、ディスクをビルドできません:
 	Left off the disc, as nothing leads there and it would stop the build: {names}	どこからも行けず、ビルドが止まる原因になるため、ディスクに入れないもの: {names}
 	{names} and {n} more	{names} ほか {n} 件
@@ -2195,3 +2298,51 @@ xmp:tiff	Copyright	著作権
 	<< {n} Values >>	<< {n} 個の値 >>
 	<< {n} Assets >>	<< {n} 個のアセット >>
 	<< Multiple Values >>	<< 異なる値 >>
+	Delete the timeline “{name}” from the project? The chapter playlists made from it are deleted too.	タイムライン「{name}」をプロジェクトから削除しますか？このタイムラインから作ったチャプタープレイリストも削除されます。
+	Delete the selected timelines from the project? The chapter playlists made from them are deleted too.	選んだタイムラインをプロジェクトから削除しますか？これらのタイムラインから作ったチャプタープレイリストも削除されます。
+	Delete Color Set	カラーセットを削除
+	Delete the color set “{name}”?	カラーセット「{name}」を削除しますか？
+	Edit Still Duration	静止画の長さを編集
+	Select All in Track	トラックのクリップをすべて選択
+	Clear Timeline Objects	タイムラインのオブジェクトをクリア
+	Move Clips	クリップを移動
+	Trim Clips	クリップをトリム
+	The graphics card started again, and DiscCraft made its window anew. Your work goes on.	グラフィックスカードが再起動したので、DiscCraft のウィンドウを作り直しました。作業はそのまま続きます。
+	The graphics card stopped working. DiscCraft draws its window without it until it is started again; your work goes on.	グラフィックスカードが使えなくなりました。DiscCraft を次に起動するまで、使わずにウィンドウを描きます。作業はそのまま続きます。
+	DiscCraft cannot draw its window any more: the graphics card, or its driver, does not answer.	グラフィックスカードかそのドライバーが応答しないため、DiscCraft のウィンドウを描けなくなりました。
+	Your unsaved work is kept. DiscCraft offers it the next time it starts.	保存していない作業のコピーを残しました。次に DiscCraft を起動すると、復元するかを確認します。
+	Everything is saved.	保存していない作業はありません。
+	Your unsaved work could not be kept: {error}	保存していない作業のコピーを残せませんでした: {error}
+	What DiscCraft is making goes on to its end, and DiscCraft closes after it.	実行中の処理は最後まで続け、終わってから DiscCraft を閉じます。
+	Retry makes the window again. Cancel closes DiscCraft.	［再試行］でウィンドウを作り直します。［キャンセル］で DiscCraft を閉じます。
+	Retry	再試行
+	Video Clip	ビデオクリップ
+	Audio Clip	オーディオクリップ
+	Still Clip	静止画クリップ
+	Source In:	素材のイン点:
+	Original:	元のサイズ:
+	Encoded:	エンコード後のサイズ:
+# Errors said in the window's language (M6.1439): files not opened in other apps, FilmCraft and EffectCraft, typed times,
+# Undo and Redo with nothing to do, the settings, the library and the sound device
+	There is no file to open	開くファイルがありません
+	{path} is not a file, so it is not opened	{path} はファイルではないので、開きません
+	{path} is a program or a script, so DiscCraft does not open it	{path} はプログラムかスクリプトなので、DiscCraft は開きません
+	{path} is of a kind DiscCraft does not open in other apps (it opens pictures, video, sound, subtitles and disc labels): open it yourself if you know what it is	{path} は、DiscCraft がほかのアプリで開かない種類のファイルです（開くのは画像、ビデオ、音声、字幕、ディスクラベル）。何のファイルか分かっているときは、自分で開いてください
+	{path} was not found	{path} が見つかりません
+	The system did not let {path} be opened	システムが {path} を開かせませんでした
+	No app is set to open {path}	{path} を開くアプリが決まっていません
+	FilmCraft could not be started: {error}	FilmCraft を起動できませんでした: {error}
+	FilmCraft could not export the sequence.	FilmCraft がシーケンスを書き出せませんでした。
+	FilmCraft could not export the sequence: {message}	FilmCraft がシーケンスを書き出せませんでした: {message}
+	EffectCraft could not make the menu's project.	EffectCraft がメニューのプロジェクトを作れませんでした。
+	EffectCraft could not make the menu's project: {message}	EffectCraft がメニューのプロジェクトを作れませんでした: {message}
+	“{text}” is not a time: type the hours, minutes, seconds and frames (00:00:04:14), or their digits alone (414)	「{text}」は時間ではありません。時、分、秒、フレームを入力するか（00:00:04:14）、その数字だけを入力してください（414）
+	Nothing to undo	取り消す操作がありません
+	Nothing to redo	やり直す操作がありません
+	The settings could not be saved: {error}	設定を保存できませんでした: {error}
+	Could not save the styles: {error}	スタイルを保存できませんでした: {error}
+	The library holds at most {n} items	ライブラリに入る項目は {n} 個までです
+	The library holds at most {n} sets	ライブラリに入るセットは {n} 個までです
+	the system has no folder for settings	システムに設定のフォルダーがありません
+	the system has no sound output device	システムに音声の出力デバイスがありません
+	the sound output device takes samples of a kind DiscCraft does not make ({format})	音声の出力デバイスが、DiscCraft の作らない種類のサンプルを使います ({format})

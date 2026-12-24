@@ -252,7 +252,7 @@ fn menus(project: &Project, wrong: &mut Wrong) {
     let frame = disccraft_project::frame_size(&project.settings);
     for (id, menu) in &project.menus {
         let count = menu.buttons.len();
-        wrong.unless(count <= disccraft_project::MAX_BUTTONS, || {
+        wrong.unless(count <= disccraft_project::MOST_MENU_BUTTONS, || {
             format!("menu {id} has {count} buttons")
         });
         wrong.unless((menu.default_button as usize) < count.max(1), || {
@@ -321,9 +321,30 @@ fn menus(project: &Project, wrong: &mut Wrong) {
                 format!("menu {id} is shown over a timeline that is gone")
             });
         }
+        // M6.1345: a frame scale of a text or a button's text is one that is drawn as it is.
+        let drawn = |scale: Option<u16>| {
+            scale.is_none_or(|scale| {
+                (disccraft_project::MIN_FRAME_SCALE..=disccraft_project::MAX_FRAME_SCALE)
+                    .contains(&scale)
+            })
+        };
         for (index, text) in menu.texts.iter().enumerate() {
             wrong.unless(text.x < frame.0 && text.y < frame.1, || {
                 format!("menu {id}'s text {index} is out of the frame")
+            });
+            wrong.unless(drawn(text.frame_scale), || {
+                format!(
+                    "menu {id}'s text {index} has the frame scale {:?}",
+                    text.frame_scale
+                )
+            });
+        }
+        for (index, button) in menu.buttons.iter().enumerate() {
+            wrong.unless(drawn(button.label_frame_scale), || {
+                format!(
+                    "menu {id}'s button {index} has the frame scale {:?}",
+                    button.label_frame_scale
+                )
             });
         }
         // The frames of a threaded text: each part once, from 0 on, in one text.
@@ -366,15 +387,27 @@ fn timeline(project: &Project, id: TimelineId, length: Tick, wrong: &mut Wrong) 
         });
     }
     for video in timeline.videos() {
-        wrong.unless(is(project, video, &[AssetKind::Video]), || {
-            format!("timeline {id} plays a video that is gone")
-        });
+        // (M6.1336: or a picture, as a still clip.)
+        wrong.unless(
+            is(project, video, &[AssetKind::Video, AssetKind::Image]),
+            || format!("timeline {id} plays a video that is gone"),
+        );
     }
     let clips = timeline.videos().len();
     wrong.unless(
-        timeline.video_trims.len() <= clips && timeline.video_gaps.len() <= clips,
-        || format!("timeline {id} has trims or gaps of clips it does not have"),
+        timeline.video_trims.len() <= clips
+            && timeline.video_gaps.len() <= clips
+            && timeline.still_scales.len() <= clips,
+        || format!("timeline {id} has trims, gaps or scales of clips it does not have"),
     );
+    // M6.1336: a still clip is as long as it is trimmed to: it always has an end.
+    for (clip, video) in timeline.videos().into_iter().enumerate() {
+        if is(project, video, &[AssetKind::Image]) {
+            wrong.unless(timeline.video_trim(clip).end.is_some(), || {
+                format!("timeline {id}'s still clip {clip} has no end")
+            });
+        }
+    }
     for trim in &timeline.video_trims {
         wrong.unless(trim.end.is_none_or(|end| end > trim.start), || {
             format!("timeline {id} has a clip of no length")

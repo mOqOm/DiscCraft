@@ -101,7 +101,8 @@ impl CheckCategory {
             Self::Chapters => tl!("Chapters and Trims"),
             Self::TimelineBitrate => tl!("Timeline Bitrate Too High"),
             Self::SubtitleOverflow => tl!("Subtitle Text Overflow"),
-            Self::SubtitleSpacing => tl!("Subtitle Spacing"),
+            // M6.1354: Encore's name of the item.
+            Self::SubtitleSpacing => tl!("Subtitle Gaps"),
             Self::PlaybackType => tl!("Playback Type"),
             Self::StreamLimits => tl!("Track and title limits"),
             Self::Media => tl!("Media files"),
@@ -126,20 +127,20 @@ impl CheckCategory {
             | "tooManyEntries" => Self::Playlists,
             "menuRemoteNotMenu" | "popupUnused" => Self::RemoteMenus,
             "buttonsOverlap" | "tooManyButtons" => Self::OverlappingButtons,
-            "menuWithoutButtons" | "menuDuration" | "menuAspectMix" | "wideMenuButtons" => {
-                Self::MenuSize
-            }
-            "chapterOrder" | "firstChapter" | "tooManyChapters" | "emptyTimeline"
-            | "chapterPastEnd" | "chaptersShareGop" | "chapterMoved" | "chaptersClose"
-            | "trimNotAtGop" | "soundPastEnd" => Self::Chapters,
+            "menuWithoutButtons" | "menuDuration" | "menuDurationCut" | "menuAspectMix"
+            | "wideMenuButtons" => Self::MenuSize,
+            "chapterOrder" | "firstChapter" | "tooManyChapters" | "chaptersShareGop"
+            | "chapterMoved" | "chaptersClose" | "trimNotAtGop" | "soundPastEnd"
+            | "titleTooLong" | "playlistTooLong" | "emptyClip" => Self::Chapters,
             "timelineBitrateTooHigh" | "tooMuchSound" => Self::TimelineBitrate,
             "subtitleTextOverflow" | "subtitleCharacters" => Self::SubtitleOverflow,
             "subtitleSpacing" => Self::SubtitleSpacing,
-            "sourceTooLarge" => Self::Media,
+            "sourceTooLarge" | "sourceNotCopied" | "optionNeedsHd" => Self::Media,
             "playbackType" => Self::PlaybackType,
             "assetOffline" | "missingAsset" | "unsupportedMedia" | "undecodableVideo"
             | "unreadableFile" | "undecodedSound" | "partOfDts" | "soundLeftOut" | "romContent"
-            | "flacLpcm" | "longGop" | "bdLongGop" | "picturesLeftOut" => Self::Media,
+            | "flacLpcm" | "longGop" | "bdLongGop" | "bdBigBuffer" | "bdKeptFrames"
+            | "bdOwnTimes" | "picturesLeftOut" | "gopShortened" => Self::Media,
             "tooManyAudio" | "tooManySubtitles" | "tooManyTitles" | "noTitles" => {
                 Self::StreamLimits
             }
@@ -247,8 +248,12 @@ impl DiscCraftApp {
 
     /// Draw the category checkboxes in a three-column grid.
     fn draw_category_grid(ui: &mut egui::Ui, enabled: &mut [bool; 19]) {
+        // M6.1403: a group's gap between the columns. With the items' gap, a long name in Japanese (タイムラインの
+        // ビットレートが高すぎます) ran almost into the box of the next column.
+        let rows = ui.spacing().item_spacing.y;
         let _ = egui::Grid::new("check_categories")
             .num_columns(3)
+            .spacing(egui::vec2(crate::theme::GROUP_GAP, rows))
             .show(ui, |ui| {
                 for (index, (category, enabled)) in CheckCategory::ALL
                     .into_iter()
@@ -271,7 +276,7 @@ impl DiscCraftApp {
                 .add_sized([88.0, 28.0], crate::theme::default_button(tl!("Start")))
                 .clicked()
             {
-                self.check_project();
+                self.check_project(ui.ctx());
             }
         });
     }
@@ -454,10 +459,6 @@ fn problem_text(problem: &ProblemView) -> String {
             "No timeline opens this pop-up menu: choose it as the Pop-up Menu in a timeline's properties."
         )
         .to_owned(),
-        // M6.579: a timeline made empty (New Timeline with no video) that has no video yet.
-        "emptyTimeline" => {
-            tl!("The timeline has no video: drag a video from the Project panel onto it.").to_owned()
-        }
         "unreachableTimeline" => tl!("Orphaned timeline").to_owned(),
         "unreachableMenu" => tl!("Orphaned menu").to_owned(),
         // M6.1143.
@@ -467,13 +468,9 @@ fn problem_text(problem: &ProblemView) -> String {
         .to_owned(),
         // M6.867: what stopped the build without a word here.
         "noTitles" => tl!("There is no timeline or slideshow to put on the disc.").to_owned(),
-        "chapterPastEnd" => tlf!(
-            "Chapter {n} is past the end of the video.",
-            n = number_after(&problem.message, "chapter ")
-        ),
         // M6.1161: with Reject audio truncation.
         "soundPastEnd" => tlf!(
-            "Audio track {n} goes on past the end of the video, and Reject audio truncation is on.",
+            "Audio track {n} goes on past the end of the title, and Reject audio truncation is on.",
             n = number_after(&problem.message, "audio track ")
         ),
         "chaptersShareGop" => tlf!(
@@ -496,6 +493,57 @@ fn problem_text(problem: &ProblemView) -> String {
             "Clip {n} is trimmed inside a GOP of its video, which goes on the disc as it is.",
             n = number_after(&problem.message, "clip ")
         ),
+        // M6.1368: what stopped the build with nothing said here.
+        "titleTooLong" => {
+            let hours = number_after(&problem.message, " would last ");
+            if problem.message.contains(" has a gap ") {
+                tlf!(
+                    "A gap before a video clip would last {n} hours: a title has 10 at the most.",
+                    n = hours
+                )
+            } else if problem.message.contains(" has a picture ") {
+                tlf!(
+                    "A picture on the video track would last {n} hours: a title has 10 at the most.",
+                    n = hours
+                )
+            } else {
+                tlf!(
+                    "The title would last {n} hours, up to the end of its last audio clip, subtitle or chapter: it has 10 at the most.",
+                    n = hours
+                )
+            }
+        }
+        "playlistTooLong" => {
+            // (From the end: the playlist's name is in front, and may say anything.)
+            let (name, rest) = problem
+                .message
+                .rsplit_once("\" would last ")
+                .unwrap_or_default();
+            tlf!(
+                "The chapter playlist “{name}” would last {n} hours: a DVD title has 13 at the most.",
+                name = name.split_once('"').map_or("", |(_, name)| name),
+                n = number_after(rest, "")
+            )
+        }
+        "emptyClip" if problem.message.contains(" has only sound ") => {
+            tl!("The timeline's audio clips have nothing left to play: each is trimmed to nothing.").to_owned()
+        }
+        "emptyClip" => tlf!(
+            "Clip {n} has nothing left to play: it is trimmed to nothing.",
+            n = number_after(&problem.message, "clip ")
+        ),
+        "sourceNotCopied" => uncopied_text(&problem.message),
+        "optionNeedsHd" => {
+            let option = if problem.message.starts_with("Keep Source") {
+                tl!("Keep source video")
+            } else {
+                tl!("Reject audio truncation")
+            };
+            tlf!(
+                "“{option}” is on, and only an HD Blu-ray has it: turn it off, or choose an HD video format.",
+                option = option
+            )
+        }
         // M6.1033.
         "longGop" => tlf!(
             "The video is converted for the DVD: it has a GOP of {n} frames, and a DVD takes {most} at the most.",
@@ -513,6 +561,53 @@ fn problem_text(problem: &ProblemView) -> String {
                 most = number_after(&problem.message, "more than the ")
             )
         }
+        // M6.1334. M6.1343: or more than a Blu-ray player has, in words for one who keeps such video as it is.
+        "bdBigBuffer" => {
+            let mega = |bits: u64| format!("{:.2}", bits as f64 / 1_000_000.0);
+            let level = problem.message.split_once("more than the ");
+            let level = level.map_or("", |(_, rest)| rest);
+            let asked = mega(number_after(&problem.message, " buffer of "));
+            let rate = mega(number_after(&problem.message, " bits at "));
+            let (most, top) = (
+                mega(number_after(level, "")),
+                mega(number_after(level, " bits at ")),
+            );
+            if level.contains(" of a Blu-ray player") {
+                tlf!(
+                    "The video goes on the disc as it is, asking for a buffer of {asked} Mbit at {rate} Mbit/s: more than a Blu-ray player has ({most} Mbit at {top} Mbit/s), as graphics cards' exports often ask. Some players may not play it right. A quality preset converts it.",
+                    asked,
+                    rate,
+                    most,
+                    top
+                )
+            } else {
+                tlf!(
+                    "The video goes on the disc as it is, asking for a buffer of {asked} Mbit at {rate} Mbit/s: its level allows {most} Mbit at {top} Mbit/s. A quality preset converts it.",
+                    asked,
+                    rate,
+                    most,
+                    top
+                )
+            }
+        }
+        // M6.1361: H.264 kept as it is with the source's video though a player may not play it right.
+        "bdKeptFrames" => tlf!(
+            "The video goes on the disc as it is, though a decoder keeps {kept} of its frames, more than the {room} the stream says or its level allows. Some players may not play it right. A quality preset converts it.",
+            kept = number_after(&problem.message, " keep "),
+            room = number_after(&problem.message, "more than the ")
+        ),
+        "bdOwnTimes" => tl!("The video goes on the disc as it is, though its pictures' messages say other times than they are decoded at. Some players may not play it right. A quality preset converts it.").to_owned(),
+        // M6.1322: an asset's own GOP (its quality preset's N Frames). M6.1328: on a Blu-ray too.
+        "gopShortened" if problem.message.contains("a Blu-ray allows") => tlf!(
+            "Its quality preset's GOP of {n} frames is longer than a Blu-ray takes: it is made {most} frames long.",
+            n = number_after(&problem.message, " GOP of "),
+            most = number_after(&problem.message, "more than the ")
+        ),
+        "gopShortened" => tlf!(
+            "Its quality preset's GOP of {n} frames is longer than a DVD takes: it is made {most} frames long.",
+            n = number_after(&problem.message, " GOP of "),
+            most = number_after(&problem.message, "more than the ")
+        ),
         // M6.1149.
         "picturesLeftOut" => pace_text(&problem.message),
         "layerBreakPastEnd" => tl!("The layer break is past the end of the video.").to_owned(),
@@ -653,7 +748,28 @@ fn problem_text(problem: &ProblemView) -> String {
             "The menu's duration must be from 1 to {most} seconds.",
             most = disccraft_project::MAX_MENU_SECONDS
         ),
+        // M6.1401 (M6.1390).
+        "menuDurationCut" => {
+            // (Of the menu, there, whole.)
+            let numbers = numbers(&problem.message);
+            let time = |at: usize| {
+                let seconds = numbers.get(at).copied().unwrap_or(0);
+                crate::build_panel::elapsed_text(seconds)
+            };
+            tlf!(
+                "One play of the menu is {there} on the disc, not {whole}: the disc has no room for more of its menus.",
+                there = time(1),
+                whole = time(2)
+            )
+        }
         "missingAsset" => tl!("A file it uses is missing, or is not of the kind it needs.").to_owned(),
+        // M6.1392: an entry of a chapter playlist, which is no link.
+        "missingTarget"
+            if problem.message.starts_with("chapter playlist ")
+                && problem.message.contains(" targets missing chapter ") =>
+        {
+            tl!("An entry's chapter no longer exists: the disc is made without the entry.").to_owned()
+        }
         "missingTarget" => tl!("A link goes to an item that no longer exists.").to_owned(),
         // M6.892: every link but a button's own; First Play's and the Title Button's are in no item's row.
         "missingButton" => {
@@ -704,6 +820,60 @@ fn number_after(message: &str, words: &str) -> u64 {
         .unwrap_or_default()
 }
 
+/// A clip that Keep source video cannot copy to its title (M6.1368, `sourceNotCopied`).
+fn uncopied_text(message: &str) -> String {
+    let n = number_after(message, "clip ");
+    let rates = message
+        .split_once(" plays at ")
+        .and_then(|(_, rest)| rest.split_once(" frames a second, not at its title's "));
+    if let Some((own, title)) = rates {
+        let title = title.split(',').next().unwrap_or_default();
+        return tlf!(
+            "Clip {n} plays at {own} frames a second and its title at {title}: it cannot be copied, and Keep source video is on.",
+            n = n,
+            own = own,
+            title = title
+        );
+    }
+    if message.contains(" uneven lengths") {
+        tlf!(
+            "The frames of clip {n} are of uneven lengths: it cannot be copied, and Keep source video is on.",
+            n = n
+        )
+    } else if message.contains(" another coding ") {
+        tlf!(
+            "Clip {n} is H.264 in an MPEG-2 title, or MPEG-2 in an H.264 one: it cannot be copied, and Keep source video is on.",
+            n = n
+        )
+    } else if let Some((_, rest)) = message.split_once(" shows its first picture ") {
+        // M6.1381.
+        let seconds = rest.split_once(' ').map_or("", |(seconds, _)| seconds);
+        tlf!(
+            "Clip {n} shows its first picture {seconds} seconds after its sound: the frames before it are converted, and Keep source video is on.",
+            n = n,
+            seconds = seconds
+        )
+    } else if let Some((_, rest)) = message.split_once(" holds its last picture ") {
+        // M6.1393.
+        let seconds = rest.split_once(' ').map_or("", |(seconds, _)| seconds);
+        tlf!(
+            "Clip {n} holds its last picture {seconds} seconds after it, to the end of its sound: those pictures are converted, and Keep source video is on.",
+            n = n,
+            seconds = seconds
+        )
+    } else if message.contains(" starts on a frame ") {
+        tlf!(
+            "Clip {n} starts on a frame that needs those before it: it cannot be copied from there, and Keep source video is on.",
+            n = n
+        )
+    } else {
+        tlf!(
+            "A Blu-ray does not take the video of clip {n} as it is: it cannot be copied, and Keep source video is on.",
+            n = n
+        )
+    }
+}
+
 /// A video with pictures that its Blu-ray format does not show (`disccraft_dvd::PaceMisfit`).
 fn pace_text(message: &str) -> String {
     // (From the end: the video's name is in front, and may say anything.)
@@ -745,12 +915,33 @@ fn words_between<'a>(message: &'a str, before: &str, after: &str) -> &'a str {
 }
 
 /// A clip of a Blu-ray whose video is more than the title's sound leaves it (`disccraft_dvd::ClipOverRoom`): one that stops
-/// the build, or one that may (M6.1031); or a DVD's streams over what its drive reads.
+/// the build, or one that may (M6.1031); or a DVD's streams over what its drive reads. M6.1408: with what is said of the
+/// title's subtitles where they are counted with it.
 fn bitrate_text(message: &str) -> String {
+    let text = over_text(message);
+    if message.contains(", with the subtitles,") {
+        let subtitles = tl!(
+            "The timeline's subtitles take part of the stream too: fewer subtitle tracks leave the video more."
+        );
+        return format!("{text} {subtitles}");
+    }
+    text
+}
+
+/// What [`disccraft_dvd::ClipOverRoom`] says the room is beside (from the end of its words).
+const ROOM_BESIDE: &str = " kbit/s of sound a Blu-ray's stream has room for ";
+
+/// M6.1439: a build's error `message` that is a Blu-ray clip not sent in time (`disccraft_dvd::ClipOverRoom`, as the build
+/// found it once the clip was made, or at its start), in the window's words; `None` for any other error.
+pub(crate) fn over_room_words(message: &str) -> Option<String> {
+    (message.contains("send \"") && message.contains(ROOM_BESIDE)).then(|| bitrate_text(message))
+}
+
+/// [`bitrate_text`] but for the subtitles.
+fn over_text(message: &str) -> String {
     let over = || {
         // (From the end: the clip's name is in front, and may say anything.)
-        let (clip, room) =
-            message.rsplit_once(" kbit/s of sound a Blu-ray's stream has room for ")?;
+        let (clip, room) = message.rsplit_once(ROOM_BESIDE)?;
         let rate = number_after(room, "");
         // (Cut to a tenth, not rounded: a rate there is room for. What a clip takes is no less than is said.)
         let tenths = |tenths: u64| format!("{}.{}", tenths / 10, tenths % 10);
@@ -772,6 +963,26 @@ fn bitrate_text(message: &str) -> String {
                 clip = clip,
                 rate = rate,
                 time = time
+            ));
+        }
+        // (M6.1398: what the build found of video DiscCraft converted at a bit rate it worked out itself.)
+        if message.contains("; the disc was made all the same, and a player may stop there") {
+            return Some(tlf!(
+                "“{clip}”, converted at a bit rate DiscCraft worked out for it, cannot be sent in time at {time} beside the timeline's sound: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. The disc was made all the same, and a player may stop there. Choose a lower bit rate for the clip, use Dolby Digital in place of LPCM, or use fewer audio tracks.",
+                clip = clip,
+                time = time,
+                needed = tenths(number_after(taken, "it takes ").div_ceil(100)),
+                rate = rate
+            ));
+        }
+        // (M6.1439: what the build found of video converted at the bit rate chosen for it, once it was made.)
+        if taken.starts_with("converted at the bit rate chosen for it") {
+            return Some(tlf!(
+                "“{clip}”, converted at the bit rate chosen for it, cannot be sent in time at {time} beside the timeline's sound, so the build stops: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. Choose a lower bit rate for the clip in Transcode Settings, use Dolby Digital in place of LPCM, or use fewer audio tracks.",
+                clip = clip,
+                time = time,
+                needed = tenths(number_after(taken, "it takes ").div_ceil(100)),
+                rate = rate
             ));
         }
         Some(tlf!(
@@ -895,21 +1106,22 @@ fn characters_text(message: &str) -> String {
     })
 }
 
-/// The wording of two subtitles that are too close on a Blu-ray disc: the track and where the gap is.
+/// The wording of a subtitle track whose subtitles are too close on a Blu-ray disc (M6.1354: one row a track, as Encore
+/// CS6's): the track and where the first gap is.
 fn spacing_text(message: &str) -> String {
     message
         .split_once(": subtitle track ")
         .and_then(|(_, place)| {
-            let (track, span) = place.split_once(", ")?;
-            let (start, end) = span.split_once(" to ")?;
+            let (track, rest) = place.split_once(", ")?;
+            let (_, first) = rest.split_once(" the first ")?;
+            let (start, _) = first.split_once(" to ")?;
             Some(tlf!(
-                "Subtitles are less than 5 frames apart: subtitle track {n}, {a} to {b}",
+                "Subtitles too close for Blu-ray output: subtitle track {n} (the first at {a})",
                 n = track,
-                a = start,
-                b = end
+                a = start
             ))
         })
-        .unwrap_or_else(|| tl!("Subtitles are less than 5 frames apart.").to_owned())
+        .unwrap_or_else(|| tl!("Subtitles too close for Blu-ray output.").to_owned())
 }
 
 /// The results by item, in the order the items first appear.
@@ -935,6 +1147,52 @@ pub(crate) fn check_rows(
 }
 
 /// Tests for the check window.
+#[cfg(test)]
+mod spacing_tests {
+    use crate::i18n::{Language, set_current, tl};
+
+    /// M6.1403: in Japanese, a group's gap parts the categories' columns, and Start is beside the last column. A long
+    /// name ran almost into the box of the next column.
+    #[test]
+    fn the_categories_columns_are_apart() {
+        set_current(Language::Ja);
+        let mut window = crate::ui_test::Window::new();
+        window.app.check_window.open = true;
+        let shown = window.settle().to_vec();
+        let style = window.ctx.global_style();
+        let (icon, spacing) = (style.spacing.icon_width, style.spacing.icon_spacing);
+        let at = |text: &str| {
+            shown
+                .iter()
+                .find(|(shown, _)| shown == text)
+                .map(|(_, rect)| *rect)
+        };
+        let row = [
+            tl!("Timeline Bitrate Too High"),
+            tl!("Subtitle Text Overflow"),
+            tl!("Subtitle Gaps"),
+        ];
+        let rects: Vec<_> = row.iter().filter_map(|text| at(text)).collect();
+        assert_eq!(rects.len(), 3, "{row:?} in {shown:?}");
+        for (left, right) in rects.iter().zip(rects.iter().skip(1)) {
+            let gap = right.left() - (icon + spacing) - left.right();
+            eprintln!("gap {gap}");
+            assert!(
+                gap >= crate::theme::GROUP_GAP - 1.0,
+                "{gap} between {left:?} and {right:?}"
+            );
+        }
+        let start = at(tl!("Start"));
+        let last = rects.last().map(|rect| rect.right());
+        assert!(
+            start
+                .zip(last)
+                .is_some_and(|(start, last)| start.left() > last),
+            "Start {start:?} after {last:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CheckCategory, CheckWindow, overflow_text, severity_label, visible_problems};
@@ -996,12 +1254,43 @@ mod tests {
             assert_eq!(has("00;00;07;00"), [true, true, false], "{texts:?}");
             assert!(texts[0] != texts[1] && texts[1] != texts[2]);
         }
+        // M6.1439: video converted at the bit rate chosen for it that the build found not in time once it was made has
+        // words of its own (it had those of video that goes on the disc as it is).
+        let made = super::bitrate_text(&format!(
+            "invalid project: \"Movie\" cannot send \"movie\" in time at 00;00;07;00: converted at the bit rate chosen for \
+             it, it takes 34210 kbit/s, and {room} 31626 kbit/s; choose a lower bit rate, use Dolby Digital in place of \
+             LPCM, or fewer sounds"
+        ));
+        assert!(
+            made.contains("movie")
+                && made.contains("00;00;07;00")
+                && made.contains("34.3 Mbps")
+                && made.contains("31.6 Mbps"),
+            "{made}"
+        );
+        assert_ne!(made, stops("movie", 31_626));
         let dvd = super::bitrate_text(
             "timeline 7 bit rate 10536000 exceeds 9800000 bits per second (video 9000000, audio 1536000)",
         );
         assert!(!dvd.is_empty() && !dvd.contains("Mbps"), "{dvd}");
         // Sound that leaves the video nothing: there is no rate to name.
         assert_eq!(stops("movie", 0), dvd);
+        // M6.1408: what it takes with the timeline's subtitles.
+        let with = super::bitrate_text(&format!(
+            "timeline 3 cannot send \"movie\" in time at 00;00;07;00: as it is, with the subtitles, it takes 34210 kbit/s, \
+             and {room} 31626 kbit/s; convert the clip, give it a lower bit rate, use Dolby Digital in place of LPCM, fewer \
+             sounds or fewer subtitle tracks"
+        ));
+        let subtitles = crate::i18n::tl!(
+            "The timeline's subtitles take part of the stream too: fewer subtitle tracks leave the video more."
+        );
+        assert_eq!(with, format!("{} {subtitles}", stops("movie", 31_626)));
+        // (A DVD's too.)
+        let dvd_with = super::bitrate_text(
+            "timeline 7 has peaks of its bit rate that, with the subtitles, leave the sound no room (video 9200000, audio \
+             448000, 448000 with its packs)",
+        );
+        assert_eq!(dvd_with, format!("{dvd} {subtitles}"));
     }
 
     /// Every problem the engine reports shows in the window's words, not its English message (M15.30); the
@@ -1020,6 +1309,10 @@ mod tests {
                 "menu 1 button 0 targets missing timeline 4",
             ),
             (
+                "missingTarget",
+                "chapter playlist 5 entry 1 targets missing chapter 7 of timeline 2",
+            ),
+            (
                 "missingButton",
                 "First Play chooses button 4 of menu 1, which has 3: the menu opens on its default button",
             ),
@@ -1027,7 +1320,14 @@ mod tests {
                 "missingAsset",
                 "timeline 2 references missing video asset 7",
             ),
-            ("menuDuration", "menu 3 must stay between 1 and 254 seconds"),
+            (
+                "menuDuration",
+                "menu 3 must stay between 1 and 64800 seconds",
+            ),
+            (
+                "menuDurationCut",
+                "menu 3 plays 4200 of its 7384 seconds: the disc has no room for more of its menus",
+            ),
             (
                 "menuAspectMix",
                 "menus mix 4:3 and 16:9; the disc shows every menu as 16:9",
@@ -1080,12 +1380,8 @@ mod tests {
                 "the project has no timeline or slideshow to put on a disc",
             ),
             (
-                "chapterPastEnd",
-                "timeline 2 chapter 3 (00;00;05;00) is past the end of the video (00;00;04;00)",
-            ),
-            (
                 "soundPastEnd",
-                "timeline 2 audio track 1 goes on past the end of the video (00;00;04;00), and Reject Blu-ray Audio Truncation is on: trim its end or turn the option off",
+                "timeline 2 audio track 1 goes on past the end of the title (00;00;04;00), and Reject Blu-ray Audio Truncation is on: trim its end or turn the option off",
             ),
             (
                 "chaptersShareGop",
@@ -1104,12 +1400,92 @@ mod tests {
                 "timeline 2 clip 1 is trimmed to a frame that starts no GOP of its video, which goes on the disc as it is",
             ),
             (
+                "titleTooLong",
+                "timeline 2 has a gap before a video clip that would last 12 hours (a title has 10 at most)",
+            ),
+            (
+                "titleTooLong",
+                "timeline 2 has a picture on its video track that would last 12 hours (a title has 10 at most)",
+            ),
+            (
+                "titleTooLong",
+                "timeline 2 with its sound, subtitles and chapters would last 12 hours (a title has 10 at most)",
+            ),
+            (
+                "playlistTooLong",
+                "timeline 2 chapter playlist \"The \"best\" of it\" would last 16 hours (a title of a DVD has 13 at most)",
+            ),
+            (
+                "emptyClip",
+                "timeline 2 has only sound with nothing left to play: its start is at its end or after it",
+            ),
+            (
+                "emptyClip",
+                "timeline 2 clip 1 has nothing left to play: its end is at its start or before it",
+            ),
+            (
+                "sourceNotCopied",
+                "timeline 2 clip 1 plays at 25.000 frames a second, not at its title's 23.976, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+            ),
+            (
+                "sourceNotCopied",
+                "timeline 2 clip 1 cannot go on the disc as it is, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+            ),
+            (
+                "sourceNotCopied",
+                "timeline 2 clip 1 is of another coding than its title, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+            ),
+            (
+                "sourceNotCopied",
+                "timeline 2 clip 1 starts on a frame that cannot be decoded without those before it, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+            ),
+            (
+                "sourceNotCopied",
+                "timeline 2 clip 1 has frames of uneven lengths, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+            ),
+            (
+                "sourceNotCopied",
+                "timeline 2 clip 1 shows its first picture 2.5 seconds after its sound, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+            ),
+            (
+                "sourceNotCopied",
+                "timeline 2 clip 1 holds its last picture 14.0 seconds after it, to the end of its sound, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+            ),
+            (
+                "optionNeedsHd",
+                "Reject Blu-ray Audio Truncation is on, which only an HD Blu-ray has: turn it off, or choose an HD video format",
+            ),
+            (
                 "longGop",
                 "asset 3 has a GOP of 25 frames at frame 120, more than the 18 a DVD allows, and is converted for it",
             ),
             (
+                "gopShortened",
+                "asset 3 has its own GOP of 18 frames, more than the 15 a DVD allows, and is made 15 frames long",
+            ),
+            (
+                "gopShortened",
+                "asset 3 has its own GOP of 30 frames, more than the 24 a Blu-ray allows, and is made 24 frames long",
+            ),
+            (
                 "bdLongGop",
                 "asset 3 has a GOP of 250 frames at 00;00;10;10 of the file, more than the 24 of a Blu-ray, and goes on the disc as it is",
+            ),
+            (
+                "bdBigBuffer",
+                "asset 3 asks for a buffer of 9011200 bits at 25000000 bit/s, more than the 7340032 bits at 60000000 bit/s of its level, and goes on the disc as it is",
+            ),
+            (
+                "bdBigBuffer",
+                "asset 3 asks for a buffer of 40000000 bits at 20000000 bit/s, more than the 30000000 bits at 40000000 bit/s of a Blu-ray player, and goes on the disc as it is",
+            ),
+            (
+                "bdKeptFrames",
+                "asset 3 has a decoder keep 5 frames, more than the 4 it says or its level allows, and goes on the disc as it is",
+            ),
+            (
+                "bdOwnTimes",
+                "asset 3 has pictures whose messages say other times than they are decoded at, and goes on the disc as it is",
             ),
             (
                 "picturesLeftOut",
@@ -1198,14 +1574,44 @@ mod tests {
                 ["4", "5"],
             ),
             (
-                "chapterPastEnd",
-                "timeline 7 chapter 12 (00;00;05;00) is past the end of the video (00;00;04;00)",
-                ["12", ""],
+                "soundPastEnd",
+                "timeline 7 audio track 2 goes on past the end of the title (00;00;04;00), and Reject Blu-ray Audio Truncation is on: trim its end or turn the option off",
+                ["2", ""],
             ),
             (
-                "soundPastEnd",
-                "timeline 7 audio track 2 goes on past the end of the video (00;00;04;00), and Reject Blu-ray Audio Truncation is on: trim its end or turn the option off",
-                ["2", ""],
+                "titleTooLong",
+                "timeline 7 with its sound, subtitles and chapters would last 12 hours (a title has 10 at most)",
+                ["12", "10"],
+            ),
+            (
+                "playlistTooLong",
+                "timeline 7 chapter playlist \"The \"best\" of it\" would last 16 hours (a title of a DVD has 13 at most)",
+                ["「The \"best\" of it」", "16 "],
+            ),
+            (
+                "emptyClip",
+                "timeline 7 clip 3 has nothing left to play: its end is at its start or before it",
+                ["3", ""],
+            ),
+            (
+                "sourceNotCopied",
+                "timeline 7 clip 3 plays at 25.000 frames a second, not at its title's 50.000, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+                ["25.000", " 50.000 "],
+            ),
+            (
+                "sourceNotCopied",
+                "timeline 7 clip 3 shows its first picture 2.5 seconds after its sound, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+                ["3", "2.5 "],
+            ),
+            (
+                "sourceNotCopied",
+                "timeline 7 clip 3 holds its last picture 14.0 seconds after it, to the end of its sound, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+                ["3", "14.0 "],
+            ),
+            (
+                "optionNeedsHd",
+                "Keep Source Video is on, which only an HD Blu-ray has: turn it off, or choose an HD video format",
+                ["元の映像を維持", "HD"],
             ),
             (
                 "longGop",
@@ -1213,9 +1619,34 @@ mod tests {
                 ["25", "18"],
             ),
             (
+                "gopShortened",
+                "asset 7 has its own GOP of 18 frames, more than the 15 a DVD allows, and is made 15 frames long",
+                ["18", "15"],
+            ),
+            (
                 "bdLongGop",
                 "asset 7 has a GOP of 250 frames at 00;00;10;10 of the file, more than the 24 of a Blu-ray, and goes on the disc as it is",
                 ["00;00;10;10 に 250 ", "24"],
+            ),
+            (
+                "bdBigBuffer",
+                "asset 7 asks for a buffer of 2293760 bits at 8000000 bit/s, more than the 1835008 bits at 15000000 bit/s of its level, and goes on the disc as it is",
+                ["2.29", "1.84"],
+            ),
+            // M6.1343: more than a Blu-ray player has, said as that.
+            (
+                "bdBigBuffer",
+                "asset 7 asks for a buffer of 40000000 bits at 20000000 bit/s, more than the 30000000 bits at 40000000 bit/s of a Blu-ray player, and goes on the disc as it is",
+                [
+                    "20.00 Mbit/s で 40.00 Mbit",
+                    "Blu-ray のプレーヤーの上限 (40.00 Mbit/s で 30.00 Mbit)",
+                ],
+            ),
+            // M6.1361: the frames a decoder keeps, and the most it may.
+            (
+                "bdKeptFrames",
+                "asset 7 has a decoder keep 5 frames, more than the 4 it says or its level allows, and goes on the disc as it is",
+                ["5 ", "4 "],
             ),
         ] {
             let text = super::problem_text(&view(code, message));

@@ -347,6 +347,22 @@ pub(crate) enum Port {
     SlideshowMenuRemote(u64),
     /// A playlist's item list: a drop appends the title (timeline, slideshow or chapter playlist).
     PlaylistItems(u64),
+    /// A chapter's end action (M6.1310, Encore's chapter End Action): where to go once the chapter has played.
+    ChapterEndAction {
+        /// The chapter's timeline.
+        timeline: TimelineId,
+        /// The chapter's index in it.
+        chapter: usize,
+    },
+    /// A chapter's override (M6.1310): where to go after the title its end action plays.
+    ChapterOverride {
+        /// The chapter's timeline.
+        timeline: TimelineId,
+        /// The chapter's index in it.
+        chapter: usize,
+    },
+    /// The disc's main timeline (M6.1310, Encore's Main Timeline): a timeline or a chapter playlist.
+    MainTimeline,
 }
 
 /// Whether a link from `port` may point at `node`. Every node but the disc's own, and a playlist's item list only a
@@ -357,12 +373,15 @@ pub(crate) fn port_accepts(port: &Port, node: NodeId) -> bool {
             node,
             NodeId::Timeline(_) | NodeId::Slideshow(_) | NodeId::ChapterPlaylist(_)
         ),
+        Port::MainTimeline => matches!(node, NodeId::Timeline(_) | NodeId::ChapterPlaylist(_)),
         Port::FirstPlay
         | Port::TitleButton
         | Port::Button { .. }
         | Port::EndAction(_)
         | Port::MenuRemote(_)
         | Port::Override(_)
+        | Port::ChapterEndAction { .. }
+        | Port::ChapterOverride { .. }
         | Port::ParentalAlternative(_)
         | Port::MenuOverride(_)
         | Port::DiscOverride
@@ -806,8 +825,19 @@ pub(crate) fn port_streams(project: &Project, port: &Port) -> Option<LinkStreams
             .map(|button| button.override_streams),
         // An item list's link adds an item, which starts with none (each item's own are the playlist's).
         Port::PlaylistItems(id) => project.playlists.get(id).map(|_| LinkStreams::default()),
-        // Not in Encore: a title's If Not Allowed (DiscCraft's own, M6.363).
-        Port::ParentalAlternative(_) => None,
+        // Not in Encore: a title's If Not Allowed (DiscCraft's own, M6.363). The main timeline selects no tracks.
+        Port::ParentalAlternative(_) | Port::MainTimeline => None,
+        // M6.1310: a chapter's end action and override.
+        Port::ChapterEndAction { timeline, chapter } => project
+            .timelines
+            .get(timeline)
+            .and_then(|found| found.chapters.get(*chapter))
+            .map(|found| found.end_action_streams),
+        Port::ChapterOverride { timeline, chapter } => project
+            .timelines
+            .get(timeline)
+            .and_then(|found| found.chapters.get(*chapter))
+            .map(|found| found.override_streams),
     }
 }
 
@@ -1555,8 +1585,9 @@ fn source_link<'a>(project: &'a Project, port: &Port) -> Option<&'a Link> {
             .slideshows
             .get(id)
             .map(|slideshow| &slideshow.menu_remote),
-        // An item list holds many links; it is never drawn as a single edge.
-        Port::PlaylistItems(_) => None,
+        // An item list holds many links; it is never drawn as a single edge. The main timeline is not a link the
+        // disc follows.
+        Port::PlaylistItems(_) | Port::MainTimeline => None,
         Port::ButtonOverride { menu, index } => project
             .menus
             .get(menu)?
@@ -1589,6 +1620,19 @@ fn source_link<'a>(project: &'a Project, port: &Port) -> Option<&'a Link> {
             NodeId::Menu(id) => project.menus.get(id).map(|menu| &menu.end_action),
             NodeId::FirstPlay => None,
         },
+        // M6.1310: a chapter's end action and override.
+        Port::ChapterEndAction { timeline, chapter } => project
+            .timelines
+            .get(timeline)?
+            .chapters
+            .get(*chapter)
+            .map(|found| &found.end_action),
+        Port::ChapterOverride { timeline, chapter } => project
+            .timelines
+            .get(timeline)?
+            .chapters
+            .get(*chapter)
+            .and_then(|found| found.override_link.as_ref()),
     }
 }
 
@@ -2794,7 +2838,7 @@ fn hover_text(nodes: &[Node], edges: &[Edge], id: NodeId) -> Option<String> {
 
 /// The node (or row) a drop would link: its edge turns gold (Encore: 2 pixels of (199, 138, 17) in place of the
 /// node's own).
-fn draw_drop_target(painter: &Painter, rect: Rect) {
+pub(crate) fn draw_drop_target(painter: &Painter, rect: Rect) {
     painter.rect_stroke(
         rect,
         CornerRadius::same(CARD_RADIUS),
@@ -2808,6 +2852,7 @@ pub(crate) fn command_for_port(port: &Port) -> Option<(&'static str, Map<String,
     match port {
         Port::FirstPlay => Some(("nav.setFirstPlay", Map::new())),
         Port::TitleButton => Some(("nav.setTitleRemote", Map::new())),
+        Port::MainTimeline => Some(("nav.setMainTimeline", Map::new())),
         Port::Button { menu, index } => {
             let button = u64::try_from(*index).ok()?;
             let mut map = Map::new();
@@ -2863,6 +2908,19 @@ pub(crate) fn command_for_port(port: &Port) -> Option<(&'static str, Map<String,
             let _ = map.insert("menu".to_owned(), Value::from(menu.0));
             let _ = map.insert("button".to_owned(), Value::from(button));
             Some(("button.setOverride", map))
+        }
+        Port::ChapterEndAction { timeline, chapter }
+        | Port::ChapterOverride { timeline, chapter } => {
+            let chapter = u64::try_from(*chapter).ok()?;
+            let mut map = Map::new();
+            let _ = map.insert("timeline".to_owned(), Value::from(timeline.0));
+            let _ = map.insert("chapter".to_owned(), Value::from(chapter));
+            let id = if matches!(port, Port::ChapterEndAction { .. }) {
+                "timeline.setChapterEndAction"
+            } else {
+                "timeline.setChapterOverride"
+            };
+            Some((id, map))
         }
     }
 }
@@ -2931,6 +2989,8 @@ impl DiscCraftApp {
     /// handle clicks and dragging.
     pub(crate) fn flowchart_view(&mut self, ui: &mut Ui) {
         // Encore's flowchart starts under its tab, without a line of help over it (M6.452).
+        self.take_flow_picture(ui.ctx());
+        self.flow_seen.clear();
         let mut chart = self.flow_chart();
         chart.thumbs = self.node_thumbnails(ui.ctx(), &chart.tray_nodes);
         let m = Metrics::at(MAX_ZOOM);
@@ -3039,6 +3099,11 @@ impl DiscCraftApp {
             .id_salt("flowchart_tray")
             .auto_shrink([false, true])
             .show(ui, |ui| self.flowchart_tray(ui, &chart, &tray));
+        // M6.1397: the boxes in sight have their pictures made in the next pass, once they are known.
+        if self.flow_seen != self.flow_in_sight {
+            std::mem::swap(&mut self.flow_seen, &mut self.flow_in_sight);
+            ui.ctx().request_repaint();
+        }
     }
 
     /// The zoom controls at the left of the row under the flowchart (Encore): the small mark zooms out and the large
@@ -3229,10 +3294,19 @@ impl DiscCraftApp {
         let moving = node_drag_state(ui);
         follow_pointer(ui, &mut placement, moving, origin);
         let (centers, grips) = port_centers(nodes, edges, &placement, m);
+        // M6.1397: the boxes in sight (and their repeats), whose pictures are made.
+        let sight = ui.clip_rect();
+        let shown = placement.rects.iter().map(|(id, rect)| (*id, *rect));
+        let repeated = placement.repeats.iter().map(|(_, id, rect)| (*id, *rect));
+        for (id, rect) in shown.chain(repeated) {
+            if rect.intersects(sight) {
+                let _ = self.flow_seen.insert(id);
+            }
+        }
 
         painter.rect_filled(response.rect, CornerRadius::ZERO, GROUND.get());
         let thumbs = &chart.thumbs;
-        let frames = self.flow_chapter_frames(ui.ctx(), edges, &placement);
+        let frames = self.flow_chapter_frames(ui.ctx(), edges, (&placement, sight));
         let (selected, lit) = self.flow_selection();
         // A repeat of the selected item that was clicked: it glows blue, and no link is blue (a repeat shows none of
         // its links), as in Encore.
@@ -3308,8 +3382,8 @@ impl DiscCraftApp {
         finish_node_drag(self, ui, &response, &placement, (origin, m.zoom));
         clear_stale_node_drag(ui);
 
-        // A link dragged from a port draws the pick whip's line to the pointer (M6.525; Encore draws none here, only
-        // turning gold the node a drop would link, which it still does).
+        // A link dragged from a port draws the pick whip's line to the pointer (M6.525; M6.1311: Encore draws its XOR
+        // line here too, and turns gold the node a drop would link).
         if let Some(state) = drag
             && let Some(point) = pointer
             && let Some(from) = center_of(&centers, state.port)
@@ -3499,6 +3573,9 @@ impl DiscCraftApp {
                 let size = vec2(m.node_width, card_height(node, m));
                 let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
                 rects.push((*id, rect));
+                if rect.intersects(ui.clip_rect()) {
+                    let _ = self.flow_seen.insert(*id);
+                }
                 if selected == Some(*id) {
                     draw_glow(ui.painter(), rect, GLOW.get(), m);
                 }
@@ -3518,7 +3595,7 @@ impl DiscCraftApp {
                     self.line_up_drop(&payload, &port, None);
                     self.apply_link(command, base, &link);
                 }
-                let _ = self.pick_whip_target(ui, &response, *id);
+                let _ = self.pick_whip_target(ui, &response, *id, crate::pickwhip::Look::Box);
                 if response.drag_started()
                     && let Some(at) = ui.input(|input| input.pointer.press_origin())
                 {
@@ -3564,12 +3641,14 @@ impl DiscCraftApp {
     }
 
     /// The frames the links' chapters start at (Encore: a node reached by a link to a chapter shows that chapter),
-    /// by link. One frame not made yet is made a frame, so a flowchart of many chapters shows at once and fills in.
+    /// by link. One frame not made yet is made at a time, so a flowchart of many chapters shows at once and fills in;
+    /// M6.1397: on a thread of its own ([`Self::chapter_frame_value`]), and only for a link whose box is in `sight`
+    /// (another's once it is scrolled to).
     fn flow_chapter_frames(
         &mut self,
         ctx: &egui::Context,
         edges: &[Edge],
-        placement: &Placement,
+        (placement, sight): (&Placement, Rect),
     ) -> BTreeMap<usize, TextureHandle> {
         let mut frames = BTreeMap::new();
         if !self.flow_thumbnails {
@@ -3583,9 +3662,9 @@ impl DiscCraftApp {
             let Some((timeline, chapter)) = edge.chapter else {
                 continue;
             };
-            if placement.target_of(index, edge).is_none() {
+            let Some(target) = placement.target_of(index, edge) else {
                 continue;
-            }
+            };
             let Some((time, poster)) = self.chapter_start(timeline, chapter) else {
                 continue;
             };
@@ -3594,16 +3673,16 @@ impl DiscCraftApp {
                 .or_insert_with(|| self.clips_key(timeline));
             let key = (timeline.0, chapter, time.0, layout);
             let _ = used.insert(key);
-            let texture = match self.flow_frames.get(&key) {
+            // (A box's own picture of the same chapter is the same picture.)
+            let own = self.flow_node_frames.get(&key).filter(|own| own.is_some());
+            let texture = match self.flow_frames.get(&key).or(own) {
                 Some(known) => known.clone(),
-                None if !made => {
+                None if !made && target.intersects(sight) => {
                     made = true;
                     self.chapter_frame(ctx, timeline, (time, poster), key)
                 }
-                None => {
-                    ctx.request_repaint();
-                    None
-                }
+                // (Asked for once the picture being made is: its thread has the window drawn again.)
+                None => None,
             };
             if let Some(texture) = texture {
                 let _ = frames.insert(index, texture);
@@ -3654,7 +3733,7 @@ impl DiscCraftApp {
     }
 
     /// The frame of `timeline` at `time` (with `poster`, at a file's start, the poster Encore gives a new timeline),
-    /// small, kept under `key` (not kept while its file is still opening).
+    /// small, kept under `key` (not kept while its file is still opening, or while it is being made).
     fn chapter_frame(
         &mut self,
         ctx: &egui::Context,
@@ -3662,45 +3741,99 @@ impl DiscCraftApp {
         (time, poster): (Tick, bool),
         key: (u64, u32, i64, u64),
     ) -> Option<TextureHandle> {
-        let made = self.chapter_frame_value(ctx, timeline, (time, poster), key)?;
+        let made = self.chapter_frame_value(ctx, timeline, (time, poster), (key, false))?;
         let _ = self.flow_frames.insert(key, made.clone());
         made
     }
 
-    /// The chapter picture [`Self::chapter_frame`] makes: `None` while the file is still opening (asked again
-    /// later), `Some(None)` when there is no picture there.
+    /// The chapter picture [`Self::chapter_frame`] makes (`node`: a box's own, [`Self::node_chapter_picture`]):
+    /// `None` while it is not there yet, `Some(None)` when there is no picture there. M6.1397: the picture is read and
+    /// decoded on a thread of its own, one at a time, and kept when it comes ([`Self::take_flow_picture`]): the window's
+    /// thread made each, 22 to 27 ms a pass of the window while a large project's Flowchart filled in. While its file
+    /// is still opening, it is asked again once it is open. The headless test window, which waits for reads
+    /// ([`DiscCraftApp::wait_reads`]), makes it at once.
     fn chapter_frame_value(
         &mut self,
         ctx: &egui::Context,
         timeline: TimelineId,
         (time, poster): (Tick, bool),
-        key: (u64, u32, i64, u64),
+        (key, node): ((u64, u32, i64, u64), bool),
     ) -> Option<Option<TextureHandle>> {
+        if self.flow_making.is_some() {
+            return None;
+        }
         let spans = self.timeline_clips(timeline);
         let Some((clip, seconds)) = crate::playback::clip_at(&spans, time.seconds()) else {
             return Some(None);
         };
-        // Not waited for: asked again once the file is open.
-        let value = self.run_query_quiet(
-            "asset.frame",
-            serde_json::json!({
-                "asset": clip.asset.0,
-                "seconds": seconds.max(0.0),
-                "poster": poster,
-                "bars": false,
-                "wait": false,
-            }),
-        );
-        if crate::project_panel::is_pending(value.as_ref()) {
-            self.media_pending = true;
-            return None;
-        }
         let name = format!("flow_frame_{}_{}_{}", key.0, key.1, key.2);
-        Some(
-            value
-                .as_ref()
-                .and_then(|value| small_texture(ctx, &name, value)),
-        )
+        // Not waited for: asked again once the file is open.
+        let asked = self.session.frame_asked(&serde_json::json!({
+            "asset": clip.asset.0,
+            "seconds": seconds.max(0.0),
+            "poster": poster,
+            "bars": false,
+            "wait": false,
+        }));
+        let making = match asked {
+            Ok(disccraft_engine::FrameAsked::ToMake(making)) => making,
+            Ok(disccraft_engine::FrameAsked::Answered(disccraft_engine::FrameAnswer::Pending)) => {
+                self.media_pending = true;
+                return None;
+            }
+            Ok(disccraft_engine::FrameAsked::Answered(disccraft_engine::FrameAnswer::Picture(
+                picture,
+            ))) => return Some(small_picture(&picture).map(|small| small.texture(ctx, &name))),
+            Err(_) => return Some(None),
+        };
+        let make = move || match making.make() {
+            Ok(disccraft_engine::FrameAnswer::Picture(picture)) => small_picture(&picture),
+            _ => None,
+        };
+        if self.wait_reads {
+            return Some(make().map(|small| small.texture(ctx, &name)));
+        }
+        let (send, coming) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        let started = std::thread::Builder::new()
+            .name("flowchart-pictures".to_owned())
+            .spawn(move || {
+                let _ = send.send(make());
+                wake.request_repaint();
+            });
+        match started {
+            Ok(_) => {
+                self.flow_making = Some(FlowMaking {
+                    key,
+                    node,
+                    name,
+                    coming,
+                });
+                None
+            }
+            Err(_) => Some(None),
+        }
+    }
+
+    /// M6.1397: keeps the chapter picture made on a thread of its own ([`Self::chapter_frame_value`]) once it has come.
+    fn take_flow_picture(&mut self, ctx: &egui::Context) {
+        let Some(making) = self.flow_making.take() else {
+            return;
+        };
+        let made = match making.coming.try_recv() {
+            Ok(picture) => picture.map(|small| small.texture(ctx, &making.name)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.flow_making = Some(making);
+                return;
+            }
+        };
+        let kept = if making.node {
+            &mut self.flow_node_frames
+        } else {
+            &mut self.flow_frames
+        };
+        let _ = kept.insert(making.key, made);
     }
 
     /// Thumbnails of the nodes' media: an asset's (kept per asset by `asset_thumbnail`), a menu's picture (kept per
@@ -3715,11 +3848,18 @@ impl DiscCraftApp {
         let mut drawn = false;
         let mut asked = false;
         let mut used = BTreeSet::new();
-        for media in nodes.iter().filter_map(|node| node.media) {
+        for (id, media) in nodes.iter().filter_map(|node| Some((node.id, node.media?))) {
             let texture = match media {
                 Media::Asset(asset) => self.asset_thumbnail(ctx, asset),
                 Media::Chapter(timeline, chapter) => {
-                    self.node_chapter_picture(ctx, (timeline, chapter), &mut asked, &mut used)
+                    // M6.1397: a box out of sight has its picture made once it is in sight.
+                    let mut out_of_sight = !self.flow_in_sight.contains(&id);
+                    let asked = if out_of_sight {
+                        &mut out_of_sight
+                    } else {
+                        &mut asked
+                    };
+                    self.node_chapter_picture(ctx, (timeline, chapter), asked, &mut used)
                 }
                 Media::Menu(menu) => match self.kept_menu_thumbnail(menu) {
                     Some(kept) => kept,
@@ -3742,7 +3882,8 @@ impl DiscCraftApp {
     }
 
     /// The picture of a node that stands for a timeline's chapter (its poster frame), kept like a link's chapter
-    /// picture; one not made yet is made a frame (`asked`), and `used` gathers the ones shown.
+    /// picture; one not made yet is made unless one is (`asked`: one at a time, M6.1397: on a thread of its own), and
+    /// `used` gathers the ones shown.
     fn node_chapter_picture(
         &mut self,
         ctx: &egui::Context,
@@ -3760,11 +3901,11 @@ impl DiscCraftApp {
             return known.clone();
         }
         if *asked {
-            ctx.request_repaint();
+            // (Asked for once the picture being made is: its thread has the window drawn again.)
             return None;
         }
         *asked = true;
-        match self.chapter_frame_value(ctx, timeline, (time, poster), key) {
+        match self.chapter_frame_value(ctx, timeline, (time, poster), (key, true)) {
             Some(texture) => {
                 let _ = self.flow_node_frames.insert(key, texture.clone());
                 texture
@@ -3832,28 +3973,49 @@ fn shown_size((width, height): (usize, usize), edge: usize) -> (usize, usize) {
     }
 }
 
-/// `{"width", "height", "rgb"}` (an `asset.frame` without bars) as a texture in its shape (see [`shown_size`]), at
-/// most [`FRAME_EDGE`] wide or high.
-fn small_texture(ctx: &egui::Context, name: &str, value: &Value) -> Option<TextureHandle> {
-    let width = usize::try_from(value.get("width")?.as_u64()?).ok()?;
-    let height = usize::try_from(value.get("height")?.as_u64()?).ok()?;
-    let rgb: Vec<u8> = value
-        .get("rgb")?
-        .as_array()?
-        .iter()
-        .map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
-        .collect::<Option<Vec<u8>>>()?;
+/// M6.1397: a chapter picture of the Flowchart being made on a thread of its own ([`DiscCraftApp::chapter_frame_value`]).
+pub(crate) struct FlowMaking {
+    /// What it is kept under (timeline, chapter, time, clips).
+    key: (u64, u32, i64, u64),
+    /// A box's own picture (else a link's).
+    node: bool,
+    /// Its texture's name.
+    name: String,
+    /// The picture, as it comes (`None`: none there).
+    coming: std::sync::mpsc::Receiver<Option<SmallPicture>>,
+}
+
+/// A picture of `asset.frame` made small ([`small_picture`]), RGB.
+pub(crate) struct SmallPicture {
+    size: [usize; 2],
+    rgb: Vec<u8>,
+}
+
+impl SmallPicture {
+    /// As a texture named `name`.
+    fn texture(&self, ctx: &egui::Context, name: &str) -> TextureHandle {
+        let image = egui::ColorImage::from_rgb(self.size, &self.rgb);
+        ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+    }
+}
+
+/// A picture of `asset.frame` without bars in its shape (see [`shown_size`]), at most [`FRAME_EDGE`] wide or high.
+fn small_picture(picture: &disccraft_engine::FramePicture) -> Option<SmallPicture> {
+    let width = usize::try_from(picture.width).ok()?;
+    let height = usize::try_from(picture.height).ok()?;
     let (to_width, to_height) = shown_size((width, height), FRAME_EDGE);
     let small = if (to_width, to_height) == (width, height) {
-        rgb
+        picture.rgb.clone()
     } else {
-        crate::project_panel::shrink_rgb(&rgb, (width, height), (to_width, to_height))?
+        crate::project_panel::shrink_rgb(&picture.rgb, (width, height), (to_width, to_height))?
     };
     if small.len() != to_width.checked_mul(to_height)?.checked_mul(3)? {
         return None;
     }
-    let image = egui::ColorImage::from_rgb([to_width, to_height], &small);
-    Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
+    Some(SmallPicture {
+        size: [to_width, to_height],
+        rgb: small,
+    })
 }
 
 #[cfg(test)]
@@ -5034,5 +5196,140 @@ mod tests {
         );
         assert_eq!(video_picture_rect(picture, vec2(0.0, 108.0), &m), None);
         assert_eq!(video_picture_rect(picture, vec2(f32::NAN, 108.0), &m), None);
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    //! M6.1376: the window has the pictures of `asset.frame` as bytes.
+
+    use crate::ui_test::Window;
+    use crate::workspace::Panel;
+    use serde_json::json;
+
+    /// M6.1376: the Flowchart's pictures of chapters are had as bytes, not as a list of numbers in JSON (a million for
+    /// a picture of 720 x 480, made, copied and read back: two fifths of the window's work while the Flowchart of a
+    /// large project filled them in, a pass of about 55 ms).
+    #[test]
+    fn the_flowcharts_pictures_are_not_had_through_json() {
+        let dir = disccraft_test_support::TempDir::new("flow-pictures").unwrap();
+        let picture = dir.join("photo.png");
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 64, 48);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let pixels = vec![200_u8; 64 * 48 * 3];
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+        std::fs::write(&picture, bytes).unwrap();
+        let mut window = Window::new();
+        let _ = window.run(
+            "timeline.import",
+            json!({"paths": [picture.to_string_lossy()], "stillSeconds": 3}),
+        );
+        window.app.show_panel(Panel::Flowchart);
+        let before = disccraft_engine::frames_in_json();
+        let _ = window.settle_media();
+        // (M6.1397: made for the link to it from First Play or for the box, whichever is asked first.)
+        let app = &window.app;
+        let pictures = app
+            .flow_node_frames
+            .values()
+            .chain(app.flow_frames.values());
+        assert_eq!(
+            pictures.flatten().count(),
+            1,
+            "the timeline's box has its picture"
+        );
+        assert_eq!(
+            disccraft_engine::frames_in_json() - before,
+            0,
+            "pictures had through JSON"
+        );
+    }
+
+    /// Writes `count` pictures of 64 x 48 into `dir` and makes a timeline of each, as Import ▸ Timeline… does.
+    fn still_timelines(window: &mut Window, dir: &std::path::Path, count: usize) {
+        let mut paths = Vec::new();
+        for number in 0..count {
+            let path = dir.join(format!("photo{number}.png"));
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 64, 48);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let shade = u8::try_from(number % 200).unwrap();
+            let pixels = vec![shade; 64 * 48 * 3];
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let _ = window.run(
+            "timeline.import",
+            json!({"paths": paths, "stillSeconds": 3}),
+        );
+    }
+
+    /// The chapter pictures the Flowchart has made (for its boxes and its links).
+    fn pictures_made(window: &Window) -> usize {
+        let app = &window.app;
+        let made = app
+            .flow_node_frames
+            .values()
+            .chain(app.flow_frames.values());
+        made.flatten().count()
+    }
+
+    /// M6.1397: the Flowchart's chapter pictures are made on a thread of its own: the window's thread reads and decodes
+    /// none of them (it made each, 22 to 27 ms a pass of the window while a large project's Flowchart filled in), and
+    /// they come in all the same.
+    #[test]
+    fn the_flowcharts_pictures_are_made_off_the_windows_thread() {
+        let dir = disccraft_test_support::TempDir::new("flow-pictures-thread").unwrap();
+        let mut window = Window::new();
+        window.app.wait_reads = false;
+        still_timelines(&mut window, &dir, 3);
+        window.app.show_panel(Panel::Flowchart);
+        let before = disccraft_engine::frames_made_here();
+        let started = std::time::Instant::now();
+        while pictures_made(&window) < 3 && started.elapsed() < disccraft_test_support::LONGEST_WAIT
+        {
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(pictures_made(&window), 3, "the boxes have their pictures");
+        assert_eq!(
+            disccraft_engine::frames_made_here() - before,
+            0,
+            "pictures made on the window's thread"
+        );
+    }
+
+    /// M6.1397: only the boxes in sight have their chapter pictures made; another's is made once it comes into sight
+    /// (the Flowchart made every box's, one a pass, those out of sight too: a large project's for minutes).
+    #[test]
+    fn only_the_boxes_in_sight_have_their_pictures_made() {
+        let dir = disccraft_test_support::TempDir::new("flow-pictures-sight").unwrap();
+        let mut window = Window::new();
+        let count = 40;
+        still_timelines(&mut window, &dir, count);
+        window.app.show_panel(Panel::Flowchart);
+        for _ in 0..2 * count {
+            let _ = window.pass(Vec::new());
+        }
+        let in_sight = pictures_made(&window);
+        assert!((1..count).contains(&in_sight), "{in_sight} of {count}");
+        assert!(window.app.flow_in_sight.len() <= in_sight + 1, "{in_sight}");
+        window.resize(egui::vec2(16_000.0, 1000.0));
+        for _ in 0..2 * count {
+            let _ = window.pass(Vec::new());
+        }
+        assert_eq!(pictures_made(&window), count, "once in sight");
     }
 }

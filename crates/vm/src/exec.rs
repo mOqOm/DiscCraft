@@ -113,6 +113,9 @@ enum Phase {
     Pre,
     /// M6.718: the cell command at this index of the PGC's [`crate::CellCommand`]s, which runs as its cell ends.
     Cell(usize),
+    /// M6.1310: the same, run as its chapter ends while the title goes on ([`Vm::end_chapter`]): a command that does
+    /// not jump leaves the title playing at the next chapter.
+    ChapterCell(usize),
     Post,
 }
 
@@ -341,6 +344,35 @@ impl<'a> Vm<'a> {
         Ok(&self.location)
     }
 
+    /// M6.1310: the chapter playing has played to its end and the picture goes on into the next: the commands of its
+    /// cells run, as a player runs them (a chapter's end action), and unless one jumps the title plays on at the next
+    /// chapter. The last chapter's end is the title's ([`Self::finish_title`]).
+    pub fn end_chapter(&mut self) -> Result<&Location, VmError> {
+        let Location::Title { title, chapter } = self.location else {
+            return Err(invalid("not in a title"));
+        };
+        let model = self.title_model(title)?;
+        if chapter >= model.chapters {
+            return self.finish_title();
+        }
+        let Some(index) = model
+            .cell_commands
+            .iter()
+            .position(|cell| cell.chapter == chapter)
+        else {
+            return self.jump_chapter(chapter.saturating_add(1));
+        };
+        self.steps = 0;
+        self.highlight = None;
+        self.context = Context::Title {
+            title,
+            phase: Phase::ChapterCell(index),
+        };
+        self.ip = 0;
+        self.run()?;
+        Ok(&self.location)
+    }
+
     /// The player's next-chapter key: the chapter after this one, or — on the last chapter — the end of the title
     /// (its end action runs), as in Encore CS6's preview.
     pub fn next_chapter(&mut self) -> Result<&Location, VmError> {
@@ -446,8 +478,9 @@ impl<'a> Vm<'a> {
         let Some((menu, button)) = MenuRef::shown(self.location) else {
             return Err(invalid("not in a menu"));
         };
-        // A menu that prohibits selecting buttons ignores the arrows and Enter.
-        if self.menu_model(menu)?.prohibited_ops & UOP_BUTTON_SELECT != 0 {
+        // A menu that prohibits selecting buttons ignores the arrows and Enter, and so does one without buttons (M6.1375).
+        let model = self.menu_model(menu)?;
+        if model.prohibited_ops & UOP_BUTTON_SELECT != 0 || model.buttons.is_empty() {
             return Ok(&self.location);
         }
 
@@ -674,7 +707,9 @@ impl<'a> Vm<'a> {
                 let menu = self.menu_model(menu)?;
                 Ok(match phase {
                     Phase::Pre => &menu.pre,
-                    Phase::Cell(index) => cell_command(&menu.cell_commands, index)?,
+                    Phase::Cell(index) | Phase::ChapterCell(index) => {
+                        cell_command(&menu.cell_commands, index)?
+                    }
                     Phase::Post => &menu.post,
                 })
             }
@@ -682,7 +717,9 @@ impl<'a> Vm<'a> {
                 let title = self.title_model(title)?;
                 Ok(match phase {
                     Phase::Pre => &title.pre,
-                    Phase::Cell(index) => cell_command(&title.cell_commands, index)?,
+                    Phase::Cell(index) | Phase::ChapterCell(index) => {
+                        cell_command(&title.cell_commands, index)?
+                    }
                     Phase::Post => &title.post,
                 })
             }
@@ -714,7 +751,7 @@ impl<'a> Vm<'a> {
             // commands are empty stays on screen, as when it runs out without cell commands.
             Context::Menu {
                 menu,
-                phase: Phase::Cell(index),
+                phase: Phase::Cell(index) | Phase::ChapterCell(index),
             } => {
                 let model = self.menu_model(menu)?;
                 let next = index.saturating_add(1);
@@ -728,6 +765,37 @@ impl<'a> Vm<'a> {
                 self.context = Context::Menu { menu, phase };
                 self.ip = 0;
                 Ok(FallOff::Continue)
+            }
+            // M6.1310: a chapter's cell commands that did not jump: the next cell of the chapter's, else the title plays
+            // on at the next chapter.
+            Context::Title {
+                title,
+                phase: Phase::ChapterCell(index),
+            } => {
+                let model = self.title_model(title)?;
+                let chapter = model
+                    .cell_commands
+                    .get(index)
+                    .map(|cell| cell.chapter)
+                    .ok_or_else(|| invalid("cell command out of range"))?;
+                let next = index.saturating_add(1);
+                if model
+                    .cell_commands
+                    .get(next)
+                    .is_some_and(|cell| cell.chapter == chapter)
+                {
+                    self.context = Context::Title {
+                        title,
+                        phase: Phase::ChapterCell(next),
+                    };
+                    self.ip = 0;
+                    return Ok(FallOff::Continue);
+                }
+                self.location = Location::Title {
+                    title,
+                    chapter: chapter.saturating_add(1).min(model.chapters),
+                };
+                Ok(FallOff::Stop)
             }
             Context::Title {
                 title,
@@ -791,8 +859,12 @@ impl<'a> Vm<'a> {
     }
 
     /// The button a menu shows selected: the one the commands highlighted (SPRM8, which a link keeps from the PGC
-    /// before when it names one of this menu's buttons), else the menu's forced-select button, else the first.
+    /// before when it names one of this menu's buttons), else the menu's forced-select button, else the first. None (0) on a
+    /// menu without buttons.
     fn selected_button(&self, menu: &MenuPgcModel) -> u8 {
+        if menu.buttons.is_empty() {
+            return 0;
+        }
         if let Some(button) = self
             .highlight
             .filter(|button| *button != 0 && usize::from(*button) <= menu.buttons.len())
@@ -934,7 +1006,7 @@ impl<'a> Vm<'a> {
         match self.context {
             Context::Title {
                 title,
-                phase: Phase::Pre | Phase::Cell(_),
+                phase: Phase::Pre | Phase::Cell(_) | Phase::ChapterCell(_),
             } => Ok(title),
             _ => Err(invalid("LinkPGN outside title pre or cell commands")),
         }

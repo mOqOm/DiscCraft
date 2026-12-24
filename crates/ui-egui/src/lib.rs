@@ -26,6 +26,7 @@ mod build_view;
 mod button_edit;
 mod chapter_playlist_view;
 mod check_window;
+mod clip_sheets;
 mod clip_thumbs;
 mod color_set_dialog;
 mod combined;
@@ -33,6 +34,7 @@ mod confirm;
 mod context_menus;
 mod control;
 mod craft_timeline;
+mod crash_log;
 mod disc_check;
 mod disc_label;
 mod disc_writer;
@@ -49,6 +51,7 @@ mod filmcraft;
 mod flowchart;
 mod fonts;
 pub mod framework;
+pub mod graphics;
 mod gui_params;
 mod guides;
 mod help;
@@ -68,6 +71,7 @@ mod library_icons;
 mod library_panel;
 mod link_dialog;
 mod list_keys;
+mod many_buttons;
 mod menu_commands;
 mod menu_editor;
 mod menu_graphic;
@@ -78,6 +82,7 @@ mod menubar;
 mod metadata_panel;
 mod monitor;
 mod monitor_controls;
+mod monitor_show;
 mod new_project;
 mod orient;
 mod panel_keys;
@@ -92,6 +97,8 @@ mod preview_playback;
 mod project_panel;
 mod project_preview;
 mod properties;
+mod psd_layer_tool;
+mod put_off;
 mod recovery;
 mod refresh;
 mod render_lines;
@@ -105,13 +112,16 @@ mod shadow_dialog;
 mod slideshow_view;
 #[cfg(test)]
 mod small_window_tests;
+mod still_duration;
 mod styles_panel;
 mod subtitle_clips;
 mod subtitle_edit;
 mod subtitles;
 mod theme;
 mod theme_choice;
+mod timeline_picks;
 mod timeline_view;
+mod title_formats;
 mod tool_icons;
 mod track_dialog;
 mod transcode_settings;
@@ -126,14 +136,17 @@ mod waveforms;
 mod welcome;
 mod widgets;
 mod workspace;
+mod xor_line;
 
 pub use app::DiscCraftApp;
 pub use control::{Control, TOKEN_VAR as CONTROL_TOKEN_VAR};
+pub use crash_log::{install_crash_log, log_the_end};
 pub use fonts::install_fonts;
-pub use help::{enable_media_cache, install_crash_log};
+pub use help::enable_media_cache;
 pub use reset_question::ResetQuestion;
 pub use theme::apply_theme;
 pub use updates::UPDATE_APP;
+pub use xor_line::XorLines;
 
 #[cfg(test)]
 mod big_project_tests;
@@ -141,6 +154,10 @@ mod big_project_tests;
 mod disc_writer_tests;
 #[cfg(test)]
 mod evening_tests;
+#[cfg(test)]
+mod keyboard_walk_tests;
+#[cfg(test)]
+mod settle_tests;
 #[cfg(test)]
 mod sweep_tests;
 #[cfg(test)]
@@ -258,6 +275,7 @@ mod tests {
             seconds: 4.0,
             layer_break: None,
             left_off: Vec::new(),
+            warnings: Vec::new(),
         };
 
         let mut job = BuildJob::default();

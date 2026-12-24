@@ -12,6 +12,8 @@ const S: u32 = 45_000;
 
 fn cli(args: &[&str]) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_disccraft-cli"))
+        // M6.1457: never the user's media cache (the tests of it give the program a settings folder of their own).
+        .env("DISCCRAFT_NO_MEDIA_CACHE", "1")
         .args(args)
         .output()
         .unwrap();

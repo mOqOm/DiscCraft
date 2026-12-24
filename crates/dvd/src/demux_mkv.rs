@@ -14,7 +14,7 @@ use crate::demux::{BdVideoFormat, sps_fits};
 use crate::h264_cut::{A_MOMENT, Encoded, Part, TICKS_PER_SECOND};
 use crate::prepare::{audio_cache_key, part_tag};
 use disccraft_project::Tick;
-use disccraft_transcode::{h264_sps, h264_start};
+use disccraft_transcode::{h264_kept, h264_sps, h264_start};
 
 /// The most parameter-set bytes taken from a track's configuration record.
 const MAX_PARAMETER_SETS: usize = 64 * 1024;
@@ -22,7 +22,7 @@ const MAX_PARAMETER_SETS: usize = 64 * 1024;
 const MAX_PICTURES: usize = 60 * 60 * 24 * 60;
 
 /// M6.788: how many seconds of a file whose edit hides the start of a group of pictures may be encoded, up to the first
-/// group of which nothing is hidden.
+/// group of which nothing is hidden. M6.1381: and of one whose pictures start after its sound, up to its first picture.
 const MOST_ENCODED: u32 = 60;
 /// How many groups are tried as that one.
 const GROUPS_TRIED: usize = 4;
@@ -386,13 +386,22 @@ impl Late {
 /// M6.779: how many frames of `format` after the file's start the first picture of the MP4, QuickTime or Matroska file
 /// `path` is shown; 0 within a frame or 45 ms of it (the sound is not noticed to be early up to there, Rec. ITU-R
 /// BT.1359-1), less when the file starts in the middle of its pictures (M6.788: the edit of an MP4 or QuickTime file cut
-/// out of a longer one). `None` when it cannot go on a disc as it is: the file starts so long before its pictures that the
-/// first one cannot be held up to there (M6.781).
+/// out of a longer one). Up to a second, its first picture is held until it is shown (M6.781); M6.1381: later than that,
+/// the frames before it are encoded ([`is_held_late`]). `None` when it cannot go on a disc as it is: the file starts more
+/// than [`MOST_ENCODED`] seconds before its pictures.
 pub(crate) fn frames_late(path: &Path, format: BdVideoFormat) -> Option<Late> {
     let seconds = disccraft_transcode::first_picture_seconds(path).unwrap_or(0.0);
     let late = Late::of(seconds, format.rate);
-    let longest = i64::from(crate::h264_open::longest_hold(format.rate));
-    (late.frames <= longest && (late.frames >= 0 || crate::demux_mp4::is_mp4(path))).then_some(late)
+    let most = i64::from(MOST_ENCODED).saturating_mul(i64::from(format.rate.0))
+        / i64::from(format.rate.1.max(1));
+    (late.frames <= most && (late.frames >= 0 || crate::demux_mp4::is_mp4(path))).then_some(late)
+}
+
+/// M6.1381: whether a file whose first picture is shown `late` after its start on a title of `rate` has that picture
+/// held up to there ([`crate::h264_open`]: a group of pictures lasts no more than a second); else what is before it is
+/// encoded, as what an edit hides is ([`H264Samples::opened_at_a_group`]).
+pub(crate) fn is_held_late(late: Late, rate: (u32, u32)) -> bool {
+    (0..=i64::from(crate::h264_open::longest_hold(rate))).contains(&late.frames)
 }
 
 /// Half a frame of `rate` in ticks, less a moment ([`A_MOMENT`]).
@@ -474,12 +483,25 @@ impl Pictures for Fit {
 /// [`crate::demux_h264_for_bd`] of a Matroska file.
 pub(crate) fn demux_h264(
     path: &Path,
-    cache_dir: &Path,
+    cache_dir: Option<&Path>,
     format: BdVideoFormat,
+    keys: crate::demux::Keys,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Option<H264Samples>, DvdError> {
     let mut open = || fit(path, format).map(|fit| Box::new(fit) as Box<dyn Pictures>);
-    demux_pictures(path, cache_dir, format, &mut open, progress)
+    demux_pictures(path, cache_dir, (format, keys), &mut open, progress)
+}
+
+/// M6.1361: the first picture of the Matroska or MP4 file `path`, whose H.264 a title of `format` takes as it is, as an
+/// Annex B access unit with the track's parameter sets.
+pub(crate) fn first_unit(path: &Path, format: BdVideoFormat) -> Option<Vec<u8>> {
+    let mut source: Box<dyn Pictures> = if is_matroska(path) {
+        Box::new(fit(path, format)?)
+    } else {
+        crate::demux_mp4::pictures(path, format)?
+    };
+    let picture = source.next().ok()??;
+    annex_b(&picture.data, source.config(), true)
 }
 
 /// One coded picture (a frame, both fields of one, or one field) as a container holds it: length-prefixed NAL units.
@@ -524,6 +546,13 @@ pub struct H264Samples {
     /// time in the file at which the middle of a title's first frame is.
     encoded: u32,
     middle: Tick,
+    /// M6.1349: the sequence parameter set (a NAL unit) whose HRD parameters and messages DiscCraft writes in place of the
+    /// file's own, which ask for more of a buffer than a Blu-ray player has ([`crate::hrd_rewritten`]); `None`: they go on
+    /// the disc as they are.
+    told: Option<std::sync::Arc<[u8]>>,
+    /// M6.1367: what a decoder's buffer takes of each unit, read on the way when the file was read to tell how it plays
+    /// ([`crate::demux::Keys::Unmarked`]): it is not read a second time to count the frames a decoder keeps.
+    taken: Option<std::sync::Arc<[Option<h264_kept::Taken>]>>,
 }
 
 /// Where a picture is in its file: the offset and length of its sample, and of the next one when each holds one of its
@@ -564,6 +593,24 @@ impl H264Samples {
     #[must_use]
     pub fn units(&self) -> &[AccessUnit] {
         &self.units
+    }
+
+    /// M6.1349: the sequence parameter set whose HRD parameters and messages DiscCraft writes in place of the file's own
+    /// (`disccraft_transcode::h264_hrd::Hrd::told`); `None`: they go on the disc as they are.
+    #[must_use]
+    pub fn told(&self) -> Option<&[u8]> {
+        self.told.as_deref()
+    }
+
+    /// The same pictures with [`Self::told`] `told`.
+    pub(crate) fn with_told(self, told: Option<std::sync::Arc<[u8]>>) -> Self {
+        Self { told, ..self }
+    }
+
+    /// M6.1367: what a decoder's buffer takes of each of [`Self::units`], when it was read on the way
+    /// ([`h264_kept::Kept::take`]; `None` for a unit it could not tell).
+    pub(crate) fn taken(&self) -> Option<&[Option<h264_kept::Taken>]> {
+        self.taken.as_deref()
     }
 
     /// M6.788: the pictures the file shows before the first of [`Self::units`], which are encoded; `None` without any.
@@ -613,6 +660,8 @@ impl H264Samples {
             shift,
             encoded: 0,
             middle: self.middle,
+            told: self.told.clone(),
+            taken: None,
         }
     }
 
@@ -777,6 +826,8 @@ impl H264Samples {
             shift,
             encoded: u32::from_le_bytes(*encoded),
             middle: Tick(i64::from_le_bytes(*middle)),
+            told: None,
+            taken: None,
         })
     }
 
@@ -825,7 +876,9 @@ impl H264Samples {
     /// M6.788: the pictures of a file that starts in the middle of a group of pictures (those shown before 0 are hidden),
     /// as a title of `rate` carries them: its own from the first group on of which nothing is hidden, which starts as a
     /// trimmed clip does ([`Part::open`]); those before it are encoded, as the others they refer to have no place to be
-    /// shown. `None` when there is no such group near the start.
+    /// shown. M6.1381: so are the frames before the first picture of a file whose pictures start more than a second after
+    /// its sound (none of its own is hidden: they all go on as they are). `None` when there is no such group near the
+    /// start.
     fn opened_at_a_group(&self, rate: (u32, u32), progress: &mut dyn FnMut(f32)) -> Option<Self> {
         let file = std::cell::RefCell::new(fs::File::open(&self.path).ok()?);
         let read = |unit: usize| self.read(&mut *file.try_borrow_mut().ok()?, unit).ok();
@@ -867,24 +920,32 @@ impl H264Samples {
 /// Reads through the pictures of `path`, opened by `open` (`None` when a Blu-ray title of `format` cannot carry
 /// them), and keeps where each is and the access unit it becomes in `cache_dir`. `None` when the file does not
 /// fit; that the pictures themselves did not is remembered in the cache, so the file is not read through again.
+/// M6.1349: without `cache_dir`, nothing is kept (what is asked before a build). M6.1361: the open GOPs are marked as
+/// `keys` says ([`crate::demux::Keys`]).
 pub(crate) fn demux_pictures(
     path: &Path,
-    cache_dir: &Path,
-    format: BdVideoFormat,
+    cache_dir: Option<&Path>,
+    (format, keys): (BdVideoFormat, crate::demux::Keys),
     open: &mut dyn FnMut() -> Option<Box<dyn Pictures>>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Option<H264Samples>, DvdError> {
-    fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-    let key = format!("{}-{}", audio_cache_key(path)?, format.key());
-    let index_path = crate::cache::file(cache_dir, &format!("{key}.passthrough.src"));
-    // What a file that was read and found unfit leaves, so it is not read through again ("4": M6.788 takes more).
-    let refused = crate::cache::file(cache_dir, &format!("{key}.passthrough.no4"));
-    if let Some(known) = H264Samples::load(&index_path, path) {
-        return Ok(Some(known));
-    }
-    if refused.is_file() {
-        return Ok(None);
-    }
+    let kept = match cache_dir {
+        Some(cache_dir) => {
+            fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
+            let key = format!("{}-{}", audio_cache_key(path)?, format.key());
+            let index_path = crate::cache::file(cache_dir, &format!("{key}.passthrough.src"));
+            // What a file that was read and found unfit leaves, so it is not read through again ("4": M6.788 takes more).
+            let refused = crate::cache::file(cache_dir, &format!("{key}.passthrough.no4"));
+            if let Some(known) = H264Samples::load(&index_path, path) {
+                return Ok(Some(known));
+            }
+            if refused.is_file() {
+                return Ok(None);
+            }
+            Some((cache_dir, key, index_path, refused))
+        }
+        None => None,
+    };
     let Some(mut source) = open() else {
         return Ok(None);
     };
@@ -899,6 +960,13 @@ pub(crate) fn demux_pictures(
         let mut before: Option<h264_sps::PictureCoding> = None;
         let mut reported = 0u64;
         let total = source.bytes().max(1);
+        // M6.1367: what a decoder's buffer takes of each picture, read on the way where the file is read to tell how it plays.
+        let mut taking = (keys == crate::demux::Keys::Unmarked && kept.is_none()).then(|| {
+            (
+                None::<h264_kept::Kept>,
+                Vec::<Option<h264_kept::Taken>>::new(),
+            )
+        });
         while let Some(picture) = source.next().map_err(unsupported)? {
             let keyframe = picture.keyframe && is_key(&picture.data, source.config());
             let Some(bytes) = annex_b(&picture.data, source.config(), keyframe) else {
@@ -919,6 +987,15 @@ pub(crate) fn demux_pictures(
                 place.second = (picture.offset, len);
                 let second = u32::try_from(bytes.len()).map_err(too_large)?;
                 *unit_len = unit_len.saturating_add(second);
+                if let Some((Some(buffer), taken)) = &mut taking
+                    && let Some(last) = taken.last_mut()
+                {
+                    let field = buffer.take(&bytes);
+                    *last = last
+                        .take()
+                        .zip(field)
+                        .and_then(|(first, field)| h264_kept::Kept::joined(first, &field));
+                }
                 continue;
             }
             let unit_len = u32::try_from(bytes.len()).map_err(too_large)?;
@@ -931,6 +1008,12 @@ pub(crate) fn demux_pictures(
                 counted: false,
             };
             pictures.push((place, unit_len, picture.time_ns, keyframe));
+            if let Some((buffer, taken)) = &mut taking {
+                if taken.is_empty() {
+                    *buffer = h264_kept::Kept::of_first(&bytes);
+                }
+                taken.push(buffer.as_mut().and_then(|buffer| buffer.take(&bytes)));
+            }
             if picture.offset.abs_diff(reported) >= 64 << 20 {
                 reported = picture.offset;
                 progress((picture.offset as f64 / total as f64).min(1.0) as f32);
@@ -982,21 +1065,40 @@ pub(crate) fn demux_pictures(
             shift: None,
             encoded: 0,
             middle: Tick(late.beside.saturating_add(half_a_frame(format.rate))),
+            told: None,
+            taken: None,
         };
-        let opened = if late.frames < 0 {
-            samples.opened_at_a_group(format.rate, progress)
-        } else {
+        let opened = if is_held_late(late, format.rate) {
             samples.opened(format, progress)
+        } else {
+            samples.opened_at_a_group(format.rate, progress)
         };
         let Some(mut samples) = opened else {
             return Ok(None);
         };
-        samples.mark_open_gops(progress);
+        if keys == crate::demux::Keys::Marked || cache_dir.is_some() {
+            samples.mark_open_gops(progress);
+        }
+        // (Only of the file's own pictures, one for one: a start made anew is read as it is.)
+        if let Some((Some(_), taken)) = taking
+            && samples.made.is_empty()
+            && samples.shift.is_none()
+            && samples.encoded == 0
+            && taken.len() == samples.units.len()
+        {
+            samples.taken = Some(std::sync::Arc::from(taken));
+        }
         Ok(Some(samples))
     };
     let Some(samples) = scan()? else {
-        fs::write(&refused, b"no").map_err(|err| crate::io_error(&refused, err))?;
+        if let Some((_, _, _, refused)) = &kept {
+            fs::write(refused, b"no").map_err(|err| crate::io_error(refused, err))?;
+        }
         return Ok(None);
+    };
+    let Some((cache_dir, key, index_path, _)) = kept else {
+        progress(1.0);
+        return Ok(Some(samples));
     };
     let part = crate::cache::file(cache_dir, &format!("{key}.{}.src.part", part_tag()));
     if let Err(err) = samples.store(&part) {
@@ -1267,13 +1369,25 @@ mod tests {
             opens += 1;
             Some(Box::new(Two(test_config(), pictures())) as Box<dyn Pictures>)
         };
-        let made = demux_pictures(&video, &cache, format, &mut open, &mut |_| ())
-            .unwrap()
-            .unwrap();
+        let made = demux_pictures(
+            &video,
+            Some(cache.as_path()),
+            (format, crate::demux::Keys::Marked),
+            &mut open,
+            &mut |_| (),
+        )
+        .unwrap()
+        .unwrap();
         // Asked again, the index is read: the file is not gone through a second time.
-        let again = demux_pictures(&video, &cache, format, &mut open, &mut |_| ())
-            .unwrap()
-            .unwrap();
+        let again = demux_pictures(
+            &video,
+            Some(cache.as_path()),
+            (format, crate::demux::Keys::Marked),
+            &mut open,
+            &mut |_| (),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(opens, 1);
         assert_eq!(made, again);
         assert_eq!(made.units().len(), 2);

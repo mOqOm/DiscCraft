@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use disccraft_transcode::slideshow::{ShowPictures, ViewedShow};
 use disccraft_transcode::{AudioReader, FRAME_SNAP_SECONDS, FrameReader, front};
 
 use crate::time_stretch::TimeStretch;
@@ -81,23 +82,40 @@ pub struct PlayerAudioPart {
 /// M6.574: whether the fields of a disc's frames, interlaced at `rate` (numerator, denominator) frames a second, are two
 /// moments of the video of asset `asset`, and which comes first (`true` the top one): interlaced at that rate, or (M6.785)
 /// progressive of another rate (M6.955: film is shown for three fields and two in turn). Made film for an NTSC DVD, other
-/// video's frames are shown.
+/// video's frames are shown. The fields made of pictures of their own times come in the order the encode makes them
+/// (the bottom one first on a DVD, M6.1319, and an NTSC SD Blu-ray, M6.1316; they had been shown the top one first);
+/// M6.1321: in a clip of timeline `timeline`, in its title's format ([`disccraft_dvd::title_made_fields`]: an SD
+/// Blu-ray's title kept HD the top one first). Film under 3:2 pulldown the top one first, as before. M6.1332: an asset's
+/// own field order ([`disccraft_dvd::chosen_field_order`]): none where it is progressive, else that order of the fields
+/// its title's format makes.
 #[must_use]
 pub fn kept_fields(
     project: &disccraft_project::Project,
-    asset: disccraft_project::AssetId,
+    timeline: &disccraft_project::Timeline,
+    id: disccraft_project::AssetId,
     rate: (u32, u32),
 ) -> Option<bool> {
-    let asset = project.assets.get(&asset)?;
+    let asset = project.assets.get(&id)?;
     let file = asset.media_file();
-    let film = asset.transcode_film
-        && asset.transcode_kbps.is_some()
+    // M6.1359: film with any preset, as the DVD makes it (`disccraft_dvd`'s `film_of`).
+    let film = asset.transcode_kbps.is_some()
         && project.settings.kind == disccraft_project::DiscKind::Dvd
-        && project.settings.standard == disccraft_project::VideoStandard::Ntsc;
-    if film && !disccraft_transcode::is_film(&file) {
-        return None;
+        && project.settings.standard == disccraft_project::VideoStandard::Ntsc
+        && (asset.transcode_film || (!asset.frame_blend && disccraft_transcode::is_film(&file)));
+    if film {
+        return if disccraft_transcode::is_film(&file) {
+            disccraft_transcode::kept_fields(&file, rate)
+        } else {
+            None
+        };
     }
-    disccraft_transcode::kept_fields(&file, rate)
+    // M6.1332: in the asset's own field order of the fields its title's format makes, none where it is progressive.
+    disccraft_transcode::chosen_fields_top_first(
+        &file,
+        rate,
+        disccraft_dvd::title_made_fields(project, timeline),
+        disccraft_dvd::chosen_field_order(project, asset),
+    )
 }
 
 /// How many sound streams the file of asset `asset` has (M6.418): what an audio track of it can play.
@@ -109,6 +127,70 @@ pub fn audio_stream_count(
     project.assets.get(&asset).map_or(0, |asset| {
         disccraft_transcode::audio_stream_count(&asset.media_file())
     })
+}
+
+/// M6.1336: the frame still clip `clip` of `timeline` shows (width, height, RGB), as a DVD's frame of the project shows it:
+/// its picture placed as its Scale says. `None` when the clip is not a still clip or its picture cannot be read.
+/// M6.1353: as the Monitor shows a video's frames, at the shape of the timeline's title: the part of the frame the disc's
+/// pictures fill, 640 x 480 or 853 x 480 on NTSC (768 x 576 or 1024 x 576 on PAL), placed as the build places it; a title a
+/// Blu-ray makes in HD at its HD size, the picture on the HD frame as there (it was the DVD's frame of 720 pixels, shown
+/// 3:2, and on an HD title placed as on a DVD).
+#[must_use]
+pub fn still_clip_frame(
+    project: &disccraft_project::Project,
+    timeline: disccraft_project::TimelineId,
+    clip: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let found = project.timeline(timeline)?;
+    let asset = project.assets.get(found.videos().get(clip)?)?;
+    if asset.kind != disccraft_project::AssetKind::Image {
+        return None;
+    }
+    // (M6.1414: a Blu-ray title may be in the other TV standard's SD.)
+    let shown = disccraft_dvd::title_bd_video(project, found)
+        .sd_standard(project.settings.standard)
+        .unwrap_or(project.settings.standard);
+    let standard = match shown {
+        disccraft_project::VideoStandard::Ntsc => disccraft_transcode::Standard::Ntsc,
+        disccraft_project::VideoStandard::Pal => disccraft_transcode::Standard::Pal,
+    };
+    let fit = match found.still_scale(clip) {
+        disccraft_project::SlideScale::ScaleAndMatte => {
+            disccraft_transcode::slideshow::SlideFit::ScaleAndMatte
+        }
+        disccraft_project::SlideScale::ScaleAndCrop => {
+            disccraft_transcode::slideshow::SlideFit::ScaleAndCrop
+        }
+        disccraft_project::SlideScale::NoScale => disccraft_transcode::slideshow::SlideFit::NoScale,
+    };
+    let wide = found.wide(&project.settings);
+    // (A Blu-ray title made in HD has its still made at its HD size, as `disccraft_bd`'s still format makes it.)
+    let hd = disccraft_dvd::encodes_title(project, found)
+        .then(|| disccraft_dvd::title_bd_video(project, found).hd())
+        .flatten()
+        .map(|(width, height, _, _)| (width, height));
+    let size = hd.unwrap_or_else(|| {
+        let height = match shown {
+            disccraft_project::VideoStandard::Ntsc => 480,
+            disccraft_project::VideoStandard::Pal => 576,
+        };
+        (
+            if wide {
+                height * 16 / 9
+            } else {
+                height * 4 / 3
+            },
+            height,
+        )
+    });
+    let rgb = disccraft_transcode::slideshow::still_frame_shown(
+        &asset.media_file(),
+        (standard, wide, hd),
+        (fit, asset.ignore_alpha),
+        size,
+    )
+    .ok()?;
+    Some((size.0, size.1, rgb))
 }
 
 /// The sound of an audio track of several clips from `from` seconds of the timeline on, as the parts a player
@@ -139,8 +221,14 @@ pub fn audio_track_parts(
         let start = f64::from(clip.start) * frame_seconds;
         let trim = f64::from(clip.trim_start) * frame_seconds;
         let until = clip.trim_end.map(|end| f64::from(end) * frame_seconds);
-        // Where the clip ends on the timeline: its out point, or its file's end.
-        let file_end = until.or_else(|| disccraft_transcode::probe_audio_seconds(&path).ok());
+        // Where the clip ends on the timeline: its out point, or its file's end when that comes first (M6.1368: what
+        // follows an out point past the file's end came early).
+        // (M6.1380: a video's sound to its end when it goes on after its pictures.)
+        let file = disccraft_dvd::clip_sound_seconds(project, clip.asset);
+        let file_end = match (until, file) {
+            (Some(until), Some(file)) => Some(until.min(file)),
+            (until, file) => until.or(file),
+        };
         let end = file_end.map(|end| start + (end - trim).max(0.0));
         if end.is_some_and(|end| end <= cursor) {
             continue;
@@ -174,6 +262,22 @@ pub fn audio_track_parts(
         }
     }
     parts
+}
+
+/// M6.1380: where the sound of the one-clip audio track `track` ends in its file (seconds; frames of `frame_seconds`): its out
+/// point, and the end of the sound of a video that goes on after its pictures ([`disccraft_dvd::sound_past_pictures`]), which
+/// the player reads on to; `None`: the file's end.
+#[must_use]
+pub fn audio_track_until(
+    project: &disccraft_project::Project,
+    track: &disccraft_project::AudioTrack,
+    frame_seconds: f64,
+) -> Option<f64> {
+    let out = track.trim_end.map(|end| f64::from(end) * frame_seconds);
+    match disccraft_dvd::sound_past_pictures(project, track.asset) {
+        Some(sound) => Some(out.map_or(sound, |out| out.min(sound))),
+        None => out,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -340,7 +444,8 @@ impl FrameSource {
         if disccraft_transcode::media_open(path) {
             return true;
         }
-        disccraft_transcode::warm(path);
+        // (M6.1419: kept open while other files are opened, as one of the last few.)
+        disccraft_transcode::warm_to_show(path);
         false
     }
 
@@ -518,12 +623,21 @@ fn picture_from_blob(blob: &[u8], seconds: f64, size: (u32, u32)) -> Option<Play
     })
 }
 
+/// What a [`FrameLoader`]'s frame is of.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrameOf {
+    /// A video file.
+    File(PathBuf),
+    /// M6.1424: a slideshow, drawn as its build draws it.
+    Show(Arc<ViewedShow>),
+}
+
 /// One still frame asked of a [`FrameLoader`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameRequest {
-    /// The video file.
-    pub path: PathBuf,
-    /// The frame's time in the file, seconds.
+    /// The video file, or a slideshow.
+    pub of: FrameOf,
+    /// The frame's time in the file or the show, seconds.
     pub seconds: f64,
     /// The size it is wanted at (width, height).
     pub size: (u32, u32),
@@ -541,6 +655,8 @@ struct LoaderState {
     result: Option<(FrameRequest, Result<PlayerFrame, String>)>,
     /// A frame is being decoded.
     working: bool,
+    /// M6.1443: the frame being decoded is not wanted any more ([`FrameLoader::forget`]).
+    forgotten: bool,
     /// The loader was dropped.
     closed: bool,
 }
@@ -606,6 +722,15 @@ impl FrameLoader {
         self.state.0.lock().ok()?.result.take()
     }
 
+    /// M6.1443: gives up what was asked for: the frame waiting, the one being decoded and the one not taken yet.
+    pub fn forget(&self) {
+        if let Ok(mut state) = self.state.0.lock() {
+            state.request = None;
+            state.result = None;
+            state.forgotten = state.working;
+        }
+    }
+
     /// Whether a frame is waiting or being decoded.
     #[must_use]
     pub fn busy(&self) -> bool {
@@ -629,6 +754,7 @@ impl Drop for FrameLoader {
 /// The loader's thread: decode the newest request, keeping the file open for the next.
 fn load_frames(shared: &(Mutex<LoaderState>, std::sync::Condvar)) {
     let mut source: Option<(FrameSource, f64)> = None;
+    let mut slides: Option<ShowPictures> = None;
     loop {
         let request = {
             let Ok(mut state) = shared.0.lock() else {
@@ -640,6 +766,7 @@ fn load_frames(shared: &(Mutex<LoaderState>, std::sync::Condvar)) {
                 }
                 if let Some(request) = state.request.take() {
                     state.working = true;
+                    state.forgotten = false;
                     break request;
                 }
                 state = match shared.1.wait(state) {
@@ -649,12 +776,33 @@ fn load_frames(shared: &(Mutex<LoaderState>, std::sync::Condvar)) {
             }
         };
         let decoded = catch_unwind(AssertUnwindSafe(|| {
+            let path = match &request.of {
+                FrameOf::File(path) => path,
+                FrameOf::Show(show) => {
+                    source = None;
+                    let mut open = slides
+                        .take()
+                        .filter(|open| Arc::ptr_eq(open.show(), show))
+                        .unwrap_or_else(|| ShowPictures::new(Arc::clone(show)));
+                    let number = show_frame_number(request.seconds, show.fps());
+                    let made = front::in_front(|| open.frame(number, request.size));
+                    slides = Some(open);
+                    let (rgb, _) = made.map_err(|error| error.to_string())?;
+                    return Ok(PlayerFrame {
+                        seconds: request.seconds,
+                        width: request.size.0,
+                        height: request.size.1,
+                        rgb,
+                    });
+                }
+            };
+            slides = None;
             if source
                 .as_ref()
-                .is_none_or(|(open, fps)| open.path() != request.path || *fps != request.fps)
+                .is_none_or(|(open, fps)| open.path() != path.as_path() || *fps != request.fps)
             {
                 source = None;
-                let open = FrameSource::open(&request.path)?.at_disc_fps(request.fps);
+                let open = FrameSource::open(path)?.at_disc_fps(request.fps);
                 source = Some((open, request.fps));
             }
             match &source {
@@ -667,7 +815,9 @@ fn load_frames(shared: &(Mutex<LoaderState>, std::sync::Condvar)) {
             return;
         };
         state.working = false;
-        state.result = Some((request, decoded));
+        if !std::mem::take(&mut state.forgotten) {
+            state.result = Some((request, decoded));
+        }
     }
 }
 
@@ -680,6 +830,20 @@ pub enum PlayerStatus {
     Ended,
     /// The video could not be decoded (or the worker failed).
     Failed(String),
+}
+
+/// What a player's worker shows: the pictures of a file, or black up to a time in seconds (M6.1323).
+#[derive(Debug)]
+enum Picture {
+    /// A file, to its end, or (M6.1466) up to a time of it before that.
+    File(PathBuf, Option<f64>),
+    /// M6.1393: a file whose last picture is held after its pictures, up to a time of the file.
+    Held(PathBuf, f64),
+    Black(f64),
+    /// M6.1336: a still clip's frame (width, height, RGB) up to a time.
+    Still((u32, u32, Vec<u8>), f64),
+    /// M6.1424: a slideshow, to its end.
+    Show(Arc<ViewedShow>),
 }
 
 #[derive(Debug)]
@@ -725,39 +889,131 @@ impl Player {
         fps: f64,
         size: Option<(u32, u32)>,
     ) -> Self {
-        Self::start_at_speed(path, audio, from_seconds, fps, size, 1.0)
+        Self::start_at_speed((path, audio), (from_seconds, None), fps, size, 1.0)
     }
 
     /// [`Player::start_sized`] at `speed` times real time (M6.427; 0.5 half speed, 2 twice as fast, within
     /// 0.25 to 16). The sound keeps its pitch, and is not played above [`MAX_HEARD_SPEED`].
+    ///
+    /// M6.1466: up to `until` seconds of the file when that is before its end (a clip whose out point is trimmed): the last
+    /// picture shown is the one before it, the file's own sound (an audio without a place of its own, [`PlayerAudio::from`])
+    /// ends there, and then the playback has [`PlayerStatus::Ended`].
     pub fn start_at_speed(
-        path: PathBuf,
-        audio: Option<PlayerAudio>,
-        from_seconds: f64,
+        (path, audio): (PathBuf, Option<PlayerAudio>),
+        (from_seconds, until): (f64, Option<f64>),
         fps: f64,
         size: Option<(u32, u32)>,
         speed: f64,
     ) -> Self {
-        Self::start_with((path, audio), from_seconds, (fps, None), size, speed)
+        Self::start_with(
+            (Picture::File(path, until), audio),
+            from_seconds,
+            (fps, None),
+            size,
+            speed,
+        )
+    }
+
+    /// M6.1323: plays black from `from_seconds` up to `until` seconds (a gap between a timeline's clips, which the disc
+    /// plays black, as Encore's Monitor plays it through), with the sound of `audio`, at `speed` as
+    /// [`Player::start_at_speed`]: a black frame of the shape of `size` tells the time of each frame, and then the
+    /// playback has [`PlayerStatus::Ended`].
+    pub fn start_black(
+        audio: Option<PlayerAudio>,
+        (from_seconds, until): (f64, f64),
+        fps: f64,
+        size: Option<(u32, u32)>,
+        speed: f64,
+    ) -> Self {
+        Self::start_with(
+            (Picture::Black(until), audio),
+            from_seconds,
+            (fps, None),
+            size,
+            speed,
+        )
+    }
+
+    /// M6.1336: shows the frame `still` (width, height and RGB: a still clip's picture as the disc shows it) from
+    /// `from_seconds` up to `until` seconds, as [`Player::start_black`] shows black.
+    pub fn start_still(
+        (still, audio): ((u32, u32, Vec<u8>), Option<PlayerAudio>),
+        (from_seconds, until): (f64, f64),
+        fps: f64,
+        speed: f64,
+    ) -> Self {
+        Self::start_with(
+            (Picture::Still(still, until), audio),
+            from_seconds,
+            (fps, None),
+            None,
+            speed,
+        )
+    }
+
+    /// M6.1424: plays slideshow `show` from `from_seconds` to its end at `size`, with the sound of `audio`, at `speed` as
+    /// [`Player::start_at_speed`]: each frame drawn as the show's build draws it. Frames that take longer to draw than they
+    /// last are left out; the sound goes on. A slide that cannot be read is black ([`Player::no_picture`] says why).
+    pub fn start_show(
+        show: Arc<ViewedShow>,
+        audio: Option<PlayerAudio>,
+        from_seconds: f64,
+        size: (u32, u32),
+        speed: f64,
+    ) -> Self {
+        let fps = show.fps();
+        Self::start_with(
+            (Picture::Show(show), audio),
+            from_seconds,
+            (fps, None),
+            Some(size),
+            speed,
+        )
+    }
+
+    /// M6.1393: [`Player::start_fields`] of a video whose last picture is held after its pictures up to `until` seconds of
+    /// its file (a QuickTime movie whose sound plays on after them, as Encore CS6 holds it: [`crate::held_seconds`]), at
+    /// `speed` as [`Player::start_at_speed`]: the picture stays on to there, with the sound, and then the playback has
+    /// [`PlayerStatus::Ended`]. (M6.1466: also there when that is before its last picture, its clip trimmed.)
+    pub fn start_held(
+        (path, audio): (PathBuf, Option<PlayerAudio>),
+        (from_seconds, until): (f64, f64),
+        (fps, top_first): (f64, Option<bool>),
+        (size, speed): (Option<(u32, u32)>, f64),
+    ) -> Self {
+        Self::start_with(
+            (Picture::Held(path, until), audio),
+            from_seconds,
+            (fps, top_first),
+            size,
+            speed,
+        )
     }
 
     /// [`Player::start_sized`] of a video that is interlaced on the disc, its fields shown one after the other (M6.574:
     /// twice `fps` pictures a second, each field a whole picture, as a TV shows an interlaced disc): `top_first` when the
-    /// top field of each frame comes first ([`kept_fields`]). Without a `size`, frames are shown.
+    /// top field of each frame comes first ([`kept_fields`]). Without a `size`, frames are shown. Up to `until` as
+    /// [`Player::start_at_speed`].
     pub fn start_fields(
         (path, audio): (PathBuf, Option<PlayerAudio>),
-        from_seconds: f64,
+        (from_seconds, until): (f64, Option<f64>),
         fps: f64,
         size: Option<(u32, u32)>,
         top_first: Option<bool>,
     ) -> Self {
-        Self::start_with((path, audio), from_seconds, (fps, top_first), size, 1.0)
+        Self::start_with(
+            (Picture::File(path, until), audio),
+            from_seconds,
+            (fps, top_first),
+            size,
+            1.0,
+        )
     }
 
     /// Starts the worker and the sound: frames at `fps` a second, or their fields (`fields`: the top one first or
     /// not).
     fn start_with(
-        (path, audio): (PathBuf, Option<PlayerAudio>),
+        (picture, audio): (Picture, Option<PlayerAudio>),
         from_seconds: f64,
         (fps, fields): (f64, Option<bool>),
         size: Option<(u32, u32)>,
@@ -787,19 +1043,53 @@ impl Player {
         };
         // With sound to play, a picture that cannot be decoded does not stop the playback.
         let sound = audio.is_some();
+        // M6.1466: where the picture ends in its file, and its own sound with it.
+        let own_end = match &picture {
+            Picture::File(_, until) => *until,
+            Picture::Held(_, until) => Some(*until),
+            Picture::Black(_) | Picture::Still(..) | Picture::Show(_) => None,
+        };
 
         let worker = thread::Builder::new()
             .name("disccraft-player".to_string())
             .spawn(move || {
                 front::raise();
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    play(
-                        &path,
-                        (from, (fps, fields), size, sound, speed),
+                let result = catch_unwind(AssertUnwindSafe(|| match &picture {
+                    Picture::File(path, until) => play(
+                        path,
+                        ((from, End::At(*until)), (fps, fields), size, sound, speed),
                         &worker_shared,
                         &worker_stop,
                         &worker_clock,
-                    )
+                    ),
+                    Picture::Held(path, until) => play(
+                        path,
+                        ((from, End::Held(*until)), (fps, fields), size, sound, speed),
+                        &worker_shared,
+                        &worker_stop,
+                        &worker_clock,
+                    ),
+                    Picture::Black(until) => Ok(play_black(
+                        (from, *until),
+                        (fps, size, speed),
+                        &worker_shared,
+                        &worker_stop,
+                        &worker_clock,
+                    )),
+                    Picture::Show(show) => Ok(play_show(
+                        show,
+                        from,
+                        (size, speed),
+                        &worker_shared,
+                        (&worker_stop, &worker_clock),
+                    )),
+                    Picture::Still(still, until) => Ok(play_held(
+                        (from, *until),
+                        (fps, speed),
+                        still,
+                        &worker_shared,
+                        (&worker_stop, &worker_clock),
+                    )),
                 }));
                 let status = match result {
                     Ok(Ok(status)) => status,
@@ -819,8 +1109,14 @@ impl Player {
         let audio = audio
             .filter(|audio| AUDIO_RATES.contains(&audio.rate) && speed <= MAX_HEARD_SPEED)
             .map(|audio| {
-                let audio_from = audio.from.filter(|at| at.is_finite()).unwrap_or(from);
-                start_audio(audio, audio_from, (clock, speed), &stop)
+                let place = audio.from.filter(|at| at.is_finite());
+                let own_end = own_end.filter(|_| place.is_none());
+                start_audio(
+                    audio,
+                    (place.unwrap_or(from), own_end),
+                    (clock, speed),
+                    &stop,
+                )
             });
 
         Self {
@@ -857,6 +1153,19 @@ impl Player {
         self.shared.lock().map_or_else(
             |_| PlayerStatus::Failed("the player state is unavailable".to_string()),
             |shared| shared.status.clone(),
+        )
+    }
+
+    /// The newest frame since the last look, if any, and where playback is, both of one moment: with
+    /// [`PlayerStatus::Ended`] comes the last frame, when it was not taken before (M6.1460: asked for one after the other,
+    /// the frames handed in between the two were lost with the player).
+    pub fn poll(&self) -> (Option<PlayerFrame>, PlayerStatus) {
+        self.shared.lock().map_or_else(
+            |_| {
+                let message = "the player state is unavailable".to_string();
+                (None, PlayerStatus::Failed(message))
+            },
+            |mut shared| (shared.frame.take(), shared.status.clone()),
         )
     }
 
@@ -907,7 +1216,7 @@ fn set_status(shared: &Mutex<Shared>, status: PlayerStatus) {
 /// Starts the audio worker: it decodes `audio` from `from` seconds into the feed's queue, ahead of the clock.
 fn start_audio(
     audio: PlayerAudio,
-    from: f64,
+    from: (f64, Option<f64>),
     (clock, speed): (Arc<OnceLock<Instant>>, f64),
     stop: &Arc<AtomicBool>,
 ) -> (AudioFeed, Option<JoinHandle<()>>) {
@@ -953,7 +1262,7 @@ fn start_audio(
 /// The audio worker: keep [`AUDIO_AHEAD`] seconds decoded past what was taken, until the end or a stop.
 fn decode_audio(
     audio: &PlayerAudio,
-    from: f64,
+    (from, own_end): (f64, Option<f64>),
     shared: &AudioShared,
     stop: &AtomicBool,
 ) -> Result<(), String> {
@@ -974,7 +1283,7 @@ fn decode_audio(
     // At a speed other than 1, the sound goes into the queue already played at that speed (M6.427).
     let mut stretch = TimeStretch::new(shared.speed, audio.rate);
     for part in parts {
-        if !decode_audio_part(part, audio.rate, shared, stop, &mut stretch)? {
+        if !decode_audio_part((part, own_end), audio.rate, shared, stop, &mut stretch)? {
             return Ok(());
         }
     }
@@ -987,9 +1296,10 @@ fn decode_audio(
 }
 
 /// Decodes one part into the queue (through `stretch` when the speed is not 1); `false` when the playback was
-/// stopped (no further part is wanted).
+/// stopped (no further part is wanted). M6.1466: up to `own_end` seconds of its file when that comes first (the own sound of
+/// a clip whose out point is trimmed).
 fn decode_audio_part(
-    part: &PlayerAudioPart,
+    (part, own_end): (&PlayerAudioPart, Option<f64>),
     output_rate: u32,
     shared: &AudioShared,
     stop: &AtomicBool,
@@ -1017,10 +1327,17 @@ fn decode_audio_part(
     let ahead = (AUDIO_AHEAD * rate) as usize;
     let chunk = ((AUDIO_CHUNK * rate) as usize).max(1);
     // The frame the sound ends in front of, when the clip's out point is trimmed.
-    let end = part
-        .until
+    let end = [part.until, own_end]
+        .into_iter()
+        .flatten()
         .filter(|until| until.is_finite())
-        .map(|until| (until.max(0.0) * rate) as u64);
+        .map(|until| (until.max(0.0) * rate) as u64)
+        .min();
+    // M6.1380: the sound of a video that goes on after its last picture is read on to there (the reader ends the file there).
+    let past = part
+        .until
+        .is_some_and(|until| until > reader.duration_seconds())
+        && disccraft_transcode::sound_past_pictures(&part.path).is_some();
     while !stop.load(Ordering::Relaxed) {
         let queued = {
             let mut queue = shared.queue.lock().map_err(|error| error.to_string())?;
@@ -1056,9 +1373,11 @@ fn decode_audio_part(
             Some(end) => chunk.min(usize::try_from(end - position).unwrap_or(chunk)),
             None => chunk,
         };
-        let samples = reader
-            .read_stereo(position, chunk, output_rate)
-            .map_err(|error| error.to_string())?;
+        let samples = match past {
+            true => reader.read_stereo_on(position, chunk, output_rate),
+            false => reader.read_stereo(position, chunk, output_rate),
+        };
+        let samples = samples.map_err(|error| error.to_string())?;
         let samples = match end {
             // M6.851: sound that ends before its out point is silent up to it: what follows is counted from there.
             Some(_) if samples.len() < 2 => vec![0.0; chunk.saturating_mul(2)],
@@ -1089,7 +1408,7 @@ fn black_size(size: Option<(u32, u32)>) -> (u32, u32) {
 /// runs to the end of the file, and a black frame tells the time of each frame.
 fn play_sound_only(
     path: &std::path::Path,
-    (from, fps, size, speed): (f64, f64, Option<(u32, u32)>, f64),
+    ((from, until), fps, size, speed): ((f64, End), f64, Option<(u32, u32)>, f64),
     message: &str,
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
@@ -1100,23 +1419,65 @@ fn play_sound_only(
         .map(|probe| probe.seconds)
         .or_else(|_| disccraft_transcode::probe_audio_seconds(path))
         .map_err(|_| message.to_string())?;
-    if !end.is_finite() || from >= end {
-        return Ok(PlayerStatus::Ended);
-    }
-    let (width, height) = black_size(size);
-    let black = || vec![0u8; width as usize * height as usize * 3];
+    let end = until.of_file(end);
     if let Ok(mut shared) = shared.lock() {
         shared.no_picture = Some(message.to_string());
     }
+    Ok(play_black(
+        (from, end),
+        (fps, size, speed),
+        shared,
+        stop,
+        clock,
+    ))
+}
+
+/// The worker of black from `from` up to `end` seconds ([`Player::start_black`], and a video whose picture cannot be
+/// decoded): the clock runs to `end`, and a black frame of the shape of `size` tells the time of each frame.
+fn play_black(
+    (from, end): (f64, f64),
+    (fps, size, speed): (f64, Option<(u32, u32)>, f64),
+    shared: &Mutex<Shared>,
+    stop: &AtomicBool,
+    clock: &OnceLock<Instant>,
+) -> PlayerStatus {
+    let (width, height) = black_size(size);
+    let black = (
+        width,
+        height,
+        vec![0u8; width as usize * height as usize * 3],
+    );
+    play_held((from, end), (fps, speed), &black, shared, (stop, clock))
+}
+
+/// The worker of [`Player::start_black`] and [`Player::start_still`]: the frame `(width, height, rgb)` for each frame's
+/// time from `from` up to `end`.
+fn play_held(
+    (from, end): (f64, f64),
+    (fps, speed): (f64, f64),
+    (width, height, rgb): &(u32, u32, Vec<u8>),
+    shared: &Mutex<Shared>,
+    (stop, clock): (&AtomicBool, &OnceLock<Instant>),
+) -> PlayerStatus {
+    if !end.is_finite() || from >= end {
+        return PlayerStatus::Ended;
+    }
+    let (width, height) = (*width, *height);
     let started = *clock.get_or_init(Instant::now);
     let mut shown: Option<i64> = None;
+    // `as` saturates; the index only orders the frames.
+    let last = last_frame_number(end, fps) as i64;
     while !stop.load(Ordering::Relaxed) {
         let now = from + started.elapsed().as_secs_f64() * speed;
-        if now >= end {
-            return Ok(PlayerStatus::Ended);
+        let over = now >= end;
+        if over && shown >= Some(last) {
+            return PlayerStatus::Ended;
         }
-        // `as` saturates; the index only orders the frames.
-        let index = frame_number(now, fps) as i64;
+        let index = if over {
+            last
+        } else {
+            frame_number(now, fps) as i64
+        };
         if shown == Some(index) {
             let next = (index.saturating_add(1)) as f64 / fps;
             thread::sleep(Duration::from_secs_f64(
@@ -1129,12 +1490,139 @@ fn play_sound_only(
                 seconds: index as f64 / fps,
                 width,
                 height,
-                rgb: black(),
+                rgb: rgb.clone(),
             });
         }
         shown = Some(index);
     }
-    Ok(PlayerStatus::Playing)
+    PlayerStatus::Playing
+}
+
+/// The frame of a slideshow of `fps` frames a second that shows at `seconds`.
+fn show_frame_number(seconds: f64, fps: f64) -> u64 {
+    // `as` saturates: 0 for a time before the start or none.
+    frame_number(seconds, fps) as u64
+}
+
+/// The worker of [`Player::start_show`]: the frame for the clock, until the show's end or a stop. The clock starts with the
+/// first frame.
+fn play_show(
+    show: &Arc<ViewedShow>,
+    from: f64,
+    (size, speed): (Option<(u32, u32)>, f64),
+    shared: &Mutex<Shared>,
+    (stop, clock): (&AtomicBool, &OnceLock<Instant>),
+) -> PlayerStatus {
+    let (fps, end) = (show.fps(), show.seconds());
+    if from >= end {
+        return PlayerStatus::Ended;
+    }
+    let size = size.unwrap_or((720, 480));
+    // `as` saturates.
+    let last = last_frame_number(end, fps) as u64;
+    let mut pictures = ShowPictures::new(Arc::clone(show));
+    let mut shown: Option<u64> = None;
+    // A still slide's picture, drawn once for all its frames.
+    let mut held: Option<(usize, Vec<u8>)> = None;
+    while !stop.load(Ordering::Relaxed) {
+        // (Before the first frame there is no clock yet.)
+        let now = clock
+            .get()
+            .map_or(from, |began| from + began.elapsed().as_secs_f64() * speed);
+        let over = now >= end;
+        let number = if over {
+            last
+        } else {
+            show_frame_number(now, fps)
+        };
+        if over && shown >= Some(last) {
+            return PlayerStatus::Ended;
+        }
+        if shown == Some(number) {
+            let next = number.saturating_add(1) as f64 / fps;
+            thread::sleep(Duration::from_secs_f64(
+                ((next - now) / speed).clamp(0.0, MAX_SLEEP.as_secs_f64()),
+            ));
+            continue;
+        }
+        let kept = held
+            .take()
+            .filter(|(slide, _)| show.shows_still(number) == Some(*slide));
+        let (picture, no_picture) = match kept {
+            Some((slide, rgb)) => {
+                held = Some((slide, rgb.clone()));
+                ((size.0, size.1, rgb), None)
+            }
+            None => match front::in_front(|| pictures.frame(number, size)) {
+                Ok((rgb, still)) => {
+                    held = still.map(|slide| (slide, rgb.clone()));
+                    ((size.0, size.1, rgb), None)
+                }
+                Err(error) => {
+                    let (width, height) = black_size(Some(size));
+                    let black = vec![0_u8; width as usize * height as usize * 3];
+                    ((width, height, black), Some(error.to_string()))
+                }
+            },
+        };
+        let _ = clock.get_or_init(Instant::now);
+        if let Ok(mut shared) = shared.lock() {
+            let (width, height, rgb) = picture;
+            shared.frame = Some(PlayerFrame {
+                seconds: number as f64 / fps,
+                width,
+                height,
+                rgb,
+            });
+            shared.no_picture = no_picture;
+        }
+        shown = Some(number);
+        pictures.open_ahead(number);
+    }
+    PlayerStatus::Playing
+}
+
+/// M6.1424: the sound of a slideshow from `from` seconds up to its end at `end`, as the parts a player plays one after the
+/// other: its `clips` (a file and its length, where that is known) in turn, over again with `looped`, as the build puts them
+/// under the slides. Empty when there is no more sound from there.
+#[must_use]
+pub fn show_sound_parts(
+    clips: &[(PathBuf, Option<f64>)],
+    looped: bool,
+    from: f64,
+    end: f64,
+) -> Vec<PlayerAudioPart> {
+    /// The most parts: a clip of no length to speak of would be put there for ever.
+    const MOST: usize = 10_000;
+    let mut parts = Vec::new();
+    let mut at = 0.0_f64;
+    let mut index = 0_usize;
+    for _ in 0..MOST {
+        if at >= end {
+            break;
+        }
+        let Some((path, length)) = clips.get(index) else {
+            break;
+        };
+        let length = length.filter(|length| length.is_finite() && *length > 0.0);
+        let ends = length.map(|length| at + length);
+        if ends.is_none_or(|ends| ends > from) {
+            parts.push(PlayerAudioPart {
+                path: path.clone(),
+                silence: 0.0,
+                from: (from - at).max(0.0),
+                until: length.map(|length| length.min(end - at)),
+                stream: 0,
+            });
+        }
+        // What follows a clip of unknown length is heard after it, but cannot be started from.
+        at = ends.unwrap_or(at.max(from));
+        index = index.saturating_add(1);
+        if looped && length.is_some() && index >= clips.len() {
+            index = 0;
+        }
+    }
+    parts
 }
 
 /// The number of the frame showing at `seconds` (a float, to order the frames), taken as the picture is: a hair
@@ -1144,11 +1632,40 @@ fn frame_number(seconds: f64, fps: f64) -> f64 {
     ((seconds + FRAME_SNAP_SECONDS) * fps).floor()
 }
 
-/// The worker: decode the frame for the clock until the end or a stop. The clock starts with the first frame.
+/// The last frame that shows before `end` seconds (as [`frame_number`]).
+///
+/// M6.1460: a worker that was held up (a computer busy with other work, a last slide slow to draw) until the clock was past
+/// the end hands this one in before it ends. It ended at once, and the playhead stayed where the picture had stopped, up to
+/// seconds before the end.
+fn last_frame_number(end: f64, fps: f64) -> f64 {
+    frame_number(end - 2.0 * FRAME_SNAP_SECONDS, fps)
+}
+
+/// Where a file's playback ends.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// M6.1466: at this time of the file when that is before its end (its clip's out point trimmed), else at its end.
+    At(Option<f64>),
+    /// M6.1393: at this time, its last picture held when that is after the file's end.
+    Held(f64),
+}
+
+impl End {
+    /// The end, in seconds, of a file that is `file` seconds long.
+    fn of_file(self, file: f64) -> f64 {
+        match self {
+            Self::At(Some(until)) if until.is_finite() => until.min(file),
+            Self::Held(until) if until.is_finite() => until,
+            Self::At(_) | Self::Held(_) => file,
+        }
+    }
+}
+
+/// The worker: decode the frame for the clock until the end (`until`) or a stop. The clock starts with the first frame.
 fn play(
     path: &std::path::Path,
-    (from, (fps, fields), size, sound, speed): (
-        f64,
+    ((from, until), (fps, fields), size, sound, speed): (
+        (f64, End),
         (f64, Option<bool>),
         Option<(u32, u32)>,
         bool,
@@ -1166,7 +1683,7 @@ fn play(
         Err(error) if sound => {
             return play_sound_only(
                 path,
-                (from, fps, size, speed),
+                ((from, until), fps, size, speed),
                 &error.to_string(),
                 shared,
                 stop,
@@ -1185,7 +1702,11 @@ fn play(
         })
         .map_err(|error| error.to_string())
     };
-    let end = reader.duration_seconds();
+    // (A picture asked for after the file's end is its last one.)
+    let pictures_end = reader.duration_seconds();
+    let end = until.of_file(pictures_end);
+    // The last picture, once it is decoded after the file's end (M6.1393: not decoded again for each frame it is held).
+    let mut kept: Option<(u32, u32, Vec<u8>)> = None;
     if from >= end {
         return Ok(PlayerStatus::Ended);
     }
@@ -1197,7 +1718,7 @@ fn play(
         Err(message) if sound => {
             return play_sound_only(
                 path,
-                (from, fps, size, speed),
+                ((from, until), fps, size, speed),
                 &message,
                 shared,
                 stop,
@@ -1218,15 +1739,22 @@ fn play(
         });
         shown = Some(first);
     }
+    // `as` saturates.
+    let last = last_frame_number(end, rate) as i64;
 
     while !stop.load(Ordering::Relaxed) {
         // At a speed, the picture's time runs that many times as fast as the clock (M6.427).
         let now = from + started.elapsed().as_secs_f64() * speed;
-        if now >= end {
+        let over = now >= end;
+        if over && shown >= Some(last) {
             return Ok(PlayerStatus::Ended);
         }
         // `as` saturates; the index only orders the frames.
-        let index = frame_number(now, rate) as i64;
+        let index = if over {
+            last
+        } else {
+            frame_number(now, rate) as i64
+        };
         if shown == Some(index) {
             let next = (index.saturating_add(1)) as f64 / rate;
             let wait =
@@ -1235,7 +1763,19 @@ fn play(
             continue;
         }
         let seconds = index as f64 / rate;
-        let (width, height, rgb) = picture_at(index)?;
+        let past = seconds >= pictures_end;
+        let (width, height, rgb) = match kept.as_ref().filter(|_| past) {
+            Some(picture) => picture.clone(),
+            None => match picture_at(index) {
+                Ok(picture) => picture,
+                // (It is over: the picture before stays.)
+                Err(_) if over => return Ok(PlayerStatus::Ended),
+                Err(message) => return Err(message),
+            },
+        };
+        if past && kept.is_none() {
+            kept = Some((width, height, rgb.clone()));
+        }
         if let Ok(mut shared) = shared.lock() {
             shared.frame = Some(PlayerFrame {
                 seconds,
@@ -1256,18 +1796,31 @@ mod tests {
         frame_number, picture_blob, picture_from_blob, timeline_picture_kind,
     };
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    /// The name of a file the player's worker takes [`SLOW_OPEN`] to open (a long file, or one a camera wrote without
-    /// an index, read through first).
+    /// The name of a file the player's worker is slow to open (a long file, or one a camera wrote without an index, read
+    /// through first): until [`LET_OPEN`].
     const SLOW_FILE: &str = "slow-to-open.mpg";
-    const SLOW_OPEN: Duration = Duration::from_secs(4);
+    /// Whether a worker is opening [`SLOW_FILE`].
+    static OPENING: AtomicBool = AtomicBool::new(false);
+    /// Whether the opening of [`SLOW_FILE`] may end.
+    static LET_OPEN: AtomicBool = AtomicBool::new(false);
 
-    /// Holds the worker as a long file's opening does (tests only; other files open as they are).
+    /// Holds the worker as a long file's opening does, until the test lets it go (tests only; other files open as they
+    /// are). M6.1369: it was 4 s, and a drop that took longer than that on a busy machine would have been taken for one
+    /// that waited for the opening.
     pub(super) fn slow_open(path: &std::path::Path) {
         if path.file_name().is_some_and(|name| name == SLOW_FILE) {
-            std::thread::sleep(SLOW_OPEN);
+            OPENING.store(true, Ordering::SeqCst);
+            let began = Instant::now();
+            while !LET_OPEN.load(Ordering::SeqCst)
+                && began.elapsed() < disccraft_test_support::LONGEST_WAIT
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            OPENING.store(false, Ordering::SeqCst);
         }
     }
 
@@ -1278,14 +1831,179 @@ mod tests {
         let dir = disccraft_test_support::TempDir::new("player-slow-open").unwrap();
         let path = dir.path().join(SLOW_FILE);
         std::fs::write(&path, b"not a video").unwrap();
-        let started = Instant::now();
         let player = Player::start_sized(path, None, 0.0, 30.0, Some((64, 48)));
-        std::thread::sleep(Duration::from_millis(50));
+        let worker = Arc::downgrade(&player.stop);
+        let started = Instant::now();
+        while !OPENING.load(Ordering::SeqCst) {
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "the opening did not start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(player);
-        let took = started.elapsed();
-        assert!(took < SLOW_OPEN, "the drop took {took:?}");
+        // Back while the worker is still opening the file: the drop did not wait for the opening.
+        assert!(
+            OPENING.load(Ordering::SeqCst),
+            "the drop waited for the opening"
+        );
+        LET_OPEN.store(true, Ordering::SeqCst);
         // The worker ends by itself (here: its file is not a video) before the folder goes.
-        std::thread::sleep(SLOW_OPEN);
+        let let_go = Instant::now();
+        while worker.strong_count() > 0 {
+            assert!(
+                let_go.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "the worker did not end"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// M6.1460: a playback whose worker was held up past the end (a busy computer, a slide slow to draw) hands its last frame
+    /// in before it ends. It ended with the frame from before the hold, so the Monitor's playhead stayed there, and Play
+    /// went on from there instead of from the start.
+    #[test]
+    fn a_worker_held_up_past_the_end_still_shows_the_last_frame() {
+        let dir = disccraft_test_support::TempDir::new("player-held-up").unwrap();
+        let shared = || {
+            Mutex::new(super::Shared {
+                frame: None,
+                no_picture: None,
+                status: PlayerStatus::Playing,
+            })
+        };
+        // The clock began ten seconds ago.
+        let clock = std::sync::OnceLock::new();
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(10));
+        clock.set(long_ago.unwrap()).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let last = |shared: &Mutex<super::Shared>| {
+            let mut shared = shared.lock().unwrap();
+            shared.frame.take().map(|frame| frame.seconds)
+        };
+        let near = |seen: Option<f64>, wanted: f64| {
+            assert!(
+                seen.is_some_and(|seen| (seen - wanted).abs() < 1e-6),
+                "{seen:?}, not {wanted}"
+            );
+        };
+
+        // Black and a still clip.
+        let held = shared();
+        let size = Some((64, 48));
+        let ended = super::play_black((1.0, 3.0), (25.0, size, 1.0), &held, &stop, &clock);
+        assert_eq!(ended, PlayerStatus::Ended);
+        near(last(&held), 2.96);
+
+        // A slideshow.
+        let mut project = disccraft_project::Project::default();
+        let show = project.add_slideshow(None).unwrap();
+        let path = dir.path().join("grey.png");
+        let mut encoder = png::Encoder::new(std::fs::File::create(&path).unwrap(), 16, 12);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[200; 16 * 12 * 3]).unwrap();
+        drop(writer);
+        let asset = project.add_asset(&path).unwrap();
+        let length = disccraft_project::Tick(4 * 254_016_000_000);
+        let _ = project.add_slide(show, asset, length).unwrap();
+        let viewed = crate::viewed_slideshow(
+            &project,
+            project.slideshow(show).unwrap(),
+            (vec![length], disccraft_project::Tick::ZERO),
+        )
+        .unwrap();
+        let (end, frame) = (viewed.seconds(), 1.0 / viewed.fps());
+        let shown = shared();
+        let ended = super::play_show(&Arc::new(viewed), 0.0, (size, 1.0), &shown, (&stop, &clock));
+        assert_eq!(ended, PlayerStatus::Ended);
+        near(last(&shown), end - frame);
+
+        // A video.
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; the video is skipped");
+            return;
+        };
+        let video = dir.path().join("two seconds.mkv");
+        let made = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "color=gray:size=64x48:rate=25", "-frames:v", "50"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .status();
+        assert!(made.is_ok_and(|status| status.success()));
+        let played = shared();
+        let how = ((0.0, super::End::At(None)), (25.0, None), size, false, 1.0);
+        let ended = super::play(&video, how, &played, &stop, &clock).unwrap();
+        assert_eq!(ended, PlayerStatus::Ended);
+        near(last(&played), 1.96);
+    }
+
+    /// M6.1460: the end comes with the frame handed in before it: asked for one after the other, a frame and an end between
+    /// the two questions were an end without its last frame.
+    #[test]
+    fn the_end_is_told_with_the_last_frame() {
+        let player = Player::start_black(None, (0.0, 0.2), 25.0, Some((64, 48)), 1.0);
+        // The window is busy until the playback is over.
+        let started = Instant::now();
+        while player.status() == PlayerStatus::Playing {
+            assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (frame, status) = player.poll();
+        assert_eq!(status, PlayerStatus::Ended);
+        assert!(frame.is_some_and(|frame| (frame.seconds - 0.16).abs() < 1e-6));
+        assert!(player.poll().0.is_none());
+    }
+
+    /// M6.1323: a gap between a timeline's clips plays black for as long as it is, then ends: black frames of the
+    /// shape asked for tell the times from its start, and it says no picture is missing.
+    #[test]
+    fn a_gap_plays_black_up_to_its_end() {
+        // A busy computer can hold this thread up past the first frame, and the newest is taken: then it plays again, up
+        // to 50 times, until the first frame taken is the gap's first (M6.1472, as M6.1461).
+        for plays in 1.. {
+            let started = Instant::now();
+            let player = Player::start_black(None, (2.0, 2.4), 30.0, Some((640, 480)), 1.0);
+            let mut times = Vec::new();
+            while player.status() == PlayerStatus::Playing
+                && started.elapsed() < disccraft_test_support::LONGEST_WAIT
+            {
+                if let Some(frame) = player.take_frame() {
+                    assert_eq!((frame.width, frame.height), (64, 48));
+                    assert!(frame.rgb.iter().all(|byte| *byte == 0));
+                    times.push(frame.seconds);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(player.status(), PlayerStatus::Ended);
+            assert!(player.no_picture().is_none());
+            let took = started.elapsed();
+            assert!(
+                took >= Duration::from_millis(350),
+                "it ended after {took:?}"
+            );
+            assert!(
+                times.iter().all(|time| (2.0..2.4).contains(time)),
+                "{times:?}"
+            );
+            if times
+                .first()
+                .is_some_and(|first| (first - 2.0).abs() < 0.05)
+            {
+                break;
+            }
+            assert!(plays < 50, "{times:?}");
+        }
+        // Nothing to play: it has ended at once.
+        let none = Player::start_black(None, (3.0, 3.0), 30.0, None, 1.0);
+        let waited = Instant::now();
+        while none.status() == PlayerStatus::Playing
+            && waited.elapsed() < disccraft_test_support::LONGEST_WAIT
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(none.status(), PlayerStatus::Ended);
     }
 
     /// The Timeline viewer's pictures kept on disk (M6.486): named with letters and digits only (what the cache
@@ -1384,7 +2102,7 @@ mod tests {
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let worker = {
                 let (shared, stop) = (Arc::clone(&shared), Arc::clone(&stop));
-                std::thread::spawn(move || super::decode_audio(&audio, 0.0, &shared, &stop))
+                std::thread::spawn(move || super::decode_audio(&audio, (0.0, None), &shared, &stop))
             };
             // The queue is emptied as it is filled, up to more than there is.
             let mut heard: Vec<f32> = Vec::new();
@@ -1470,7 +2188,10 @@ mod tests {
         let wait = |what: &str, done: &dyn Fn() -> bool| {
             let start = Instant::now();
             while !done() {
-                assert!(start.elapsed() < Duration::from_secs(120), "{what}");
+                assert!(
+                    start.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "{what}"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
@@ -1487,30 +2208,49 @@ mod tests {
             from: None,
             until: None,
         };
-        let player = Player::start_sized(video, Some(audio), 0.5, 30.0, Some((640, 480)));
-        let frame = std::cell::RefCell::new(None);
-        wait("no frame", &|| {
-            *frame.borrow_mut() = player.take_frame();
-            frame.borrow().is_some() || player.status() != PlayerStatus::Playing
-        });
-        let frame = frame.into_inner().expect("a frame");
-        assert_eq!((frame.width, frame.height), (64, 48));
-        assert!(frame.seconds >= 0.5 && frame.rgb.iter().all(|byte| *byte == 0));
-        assert!(player.no_picture().is_some());
-        assert_eq!(player.status(), PlayerStatus::Playing);
-        // The sound comes: the fixture's tone.
-        let feed = player.audio().expect("a feed");
-        let heard = std::cell::Cell::new(false);
-        wait("no sound", &|| {
-            let mut out = vec![0.0_f32; 960];
-            feed.fill(&mut out, 2);
-            heard.set(out.iter().any(|sample| sample.abs() > 0.01));
-            heard.get() || feed.error().is_some()
-        });
-        assert!(heard.get(), "{:?}", feed.error());
-        // It ends at the end of the file (2 seconds).
-        wait("never ended", &|| player.status() != PlayerStatus::Playing);
-        assert_eq!(player.status(), PlayerStatus::Ended);
+        // A busy computer can hold this thread up until the video has played (a second and a half; its late sound is
+        // skipped to the clock, so none is left to hear): then it plays again, up to 50 times (M6.1472, as M6.1461).
+        for plays in 1.. {
+            let player = Player::start_sized(
+                video.clone(),
+                Some(audio.clone()),
+                0.5,
+                30.0,
+                Some((640, 480)),
+            );
+            let frame = std::cell::RefCell::new(None);
+            wait("no frame", &|| {
+                *frame.borrow_mut() = player.take_frame();
+                frame.borrow().is_some() || player.status() != PlayerStatus::Playing
+            });
+            let frame = frame.into_inner().expect("a frame");
+            assert_eq!((frame.width, frame.height), (64, 48));
+            assert!(frame.seconds >= 0.5 && frame.rgb.iter().all(|byte| *byte == 0));
+            assert!(player.no_picture().is_some());
+            // The sound comes: the fixture's tone.
+            let feed = player.audio().expect("a feed");
+            let heard = std::cell::Cell::new(false);
+            wait("no sound", &|| {
+                let mut out = vec![0.0_f32; 960];
+                feed.fill(&mut out, 2);
+                heard.set(out.iter().any(|sample| sample.abs() > 0.01));
+                heard.get() || feed.error().is_some() || player.status() != PlayerStatus::Playing
+            });
+            assert_eq!(feed.error(), None);
+            match player.status() {
+                PlayerStatus::Playing => assert!(heard.get()),
+                PlayerStatus::Ended if !heard.get() => {
+                    assert!(plays < 50, "held up past the end each time");
+                    continue;
+                }
+                PlayerStatus::Ended => {}
+                PlayerStatus::Failed(message) => panic!("{message}"),
+            }
+            // It ends at the end of the file (2 seconds).
+            wait("never ended", &|| player.status() != PlayerStatus::Playing);
+            assert_eq!(player.status(), PlayerStatus::Ended);
+            break;
+        }
     }
 
     /// M12.25: interlaced H.264 (a camcorder's 1080i, made by x264 as MBAFF) plays its picture: craft-video decodes
@@ -1534,7 +2274,10 @@ mod tests {
                 "{:?}",
                 player.status()
             );
-            assert!(start.elapsed() < Duration::from_secs(120), "no frame");
+            assert!(
+                start.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "no frame"
+            );
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!((frame.width, frame.height), (480, 270));
@@ -1556,7 +2299,7 @@ mod tests {
         let loader = FrameLoader::new();
         assert!(!loader.busy() && loader.take().is_none());
         let request = |path: &PathBuf, frame: i64| FrameRequest {
-            path: path.clone(),
+            of: super::FrameOf::File(path.clone()),
             seconds: frame as f64 / 30.0,
             size: (640, 480),
             fps: 30.0,
@@ -1569,7 +2312,10 @@ mod tests {
         let mut answered = Vec::new();
         let start = Instant::now();
         while loader.busy() || answered.last().is_none_or(|(key, _)| *key != (7, 4)) {
-            assert!(start.elapsed() < Duration::from_secs(60), "{answered:?}");
+            assert!(
+                start.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{answered:?}"
+            );
             if let Some((asked, frame)) = loader.take() {
                 let frame = frame.expect("a frame");
                 assert_eq!((frame.width, frame.height), (640, 480));
@@ -1583,7 +2329,7 @@ mod tests {
         loader.request(request(&PathBuf::from("no such file.mp4"), 0));
         let start = Instant::now();
         let failed = loop {
-            assert!(start.elapsed() < Duration::from_secs(60));
+            assert!(start.elapsed() < disccraft_test_support::LONGEST_WAIT);
             if let Some((_, result)) = loader.take() {
                 break result;
             }
@@ -1593,7 +2339,7 @@ mod tests {
         loader.request(request(&video, 1));
         let start = Instant::now();
         while loader.take().is_none_or(|(_, frame)| frame.is_err()) {
-            assert!(start.elapsed() < Duration::from_secs(60));
+            assert!(start.elapsed() < disccraft_test_support::LONGEST_WAIT);
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1629,12 +2375,23 @@ mod tests {
         assert!((700..800).contains(&skip), "{skip}");
         assert_eq!(queued, 0);
         assert_eq!(out, vec![0.0; 4]);
-        // A little late (under the limit) is played, not skipped.
-        let feed = queued_feed(1000, Duration::from_millis(20), 300);
-        let mut out = vec![0.0_f32; 2];
-        feed.fill(&mut out, 2);
-        assert_eq!(out, vec![0.5, -0.5]);
-        assert_eq!(taken(&feed), (1, 0, 299));
+        // A little late (under the limit) is played, not skipped. A busy computer can hold this thread up past the limit
+        // before it fills: then it is tried again, up to 50 times (M6.1472).
+        for tried in 1.. {
+            let feed = queued_feed(1000, Duration::from_millis(20), 300);
+            let mut out = vec![0.0_f32; 2];
+            feed.fill(&mut out, 2);
+            let held_up =
+                feed.shared.clock.get().is_none_or(|began| {
+                    began.elapsed() >= Duration::from_secs_f64(super::AUDIO_LATE)
+                });
+            if !held_up {
+                assert_eq!(out, vec![0.5, -0.5]);
+                assert_eq!(taken(&feed), (1, 0, 299));
+                break;
+            }
+            assert!(tried < 50, "held up past the limit each time");
+        }
     }
 
     /// A WAV of `seconds` of one steady value (16-bit mono, 48 kHz).
@@ -1705,7 +2462,7 @@ mod tests {
         };
         decode_audio(
             &audio,
-            0.0,
+            (0.0, None),
             &shared,
             &std::sync::atomic::AtomicBool::new(false),
         )
@@ -1777,6 +2534,22 @@ mod tests {
         assert_eq!(parts(0.4), [(true, 0.1, 0.1, Some(0.5))]);
         assert_eq!(parts(0.7), [(true, 0.0, 0.3, Some(0.5))]);
         assert_eq!(parts(5.0), []);
+        // M6.1368: an out point past the end of the first file (0.5 s) is its end, and what follows keeps its place.
+        let long = AudioTrack {
+            trim_end: Some(20),
+            more: vec![AudioClip {
+                asset: second,
+                start: 25,
+                trim_start: 0,
+                trim_end: None,
+            }],
+            ..AudioTrack::of(first)
+        };
+        let ends: Vec<(f64, Option<f64>)> = audio_track_parts(&project, &long, 0.1, 0.0)
+            .into_iter()
+            .map(|part| (part.silence, part.until))
+            .collect();
+        assert_eq!(ends, [(0.0, Some(0.5)), (2.0, Some(0.5))]);
         // A track of one clip has no parts: it plays as it always did.
         assert!(audio_track_parts(&project, &AudioTrack::of(first), 0.1, 0.0).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1809,7 +2582,7 @@ mod tests {
             };
             decode_audio(
                 &audio,
-                0.0,
+                (0.0, None),
                 &shared,
                 &std::sync::atomic::AtomicBool::new(false),
             )
@@ -1887,7 +2660,7 @@ mod tests {
         };
         assert_eq!(feed.rate(), 44_100);
         // Take the sound as an output would, 10 ms at a time, until some of it is not silent.
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
         let mut heard = false;
         let mut out = vec![0.0_f32; 441 * 2];
         while !heard && Instant::now() < deadline {
@@ -1928,7 +2701,7 @@ mod tests {
         let Some(feed) = player.audio() else {
             panic!("no feed");
         };
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
         while feed.error().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1959,7 +2732,7 @@ mod tests {
     #[test]
     fn a_missing_file_fails_without_panicking() {
         let mut player = Player::start(PathBuf::from("no-such-video.m2v"), 0.0, 29.97);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
         while player.status() == PlayerStatus::Playing && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1981,7 +2754,7 @@ mod tests {
             return;
         }
         let mut player = Player::start(fixture, 1.0, 29.97);
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
         let mut frame = None;
         while frame.is_none() && Instant::now() < deadline {
             frame = player.take_frame();

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use disccraft_engine::{CommandSpec, Session, commands};
-use disccraft_project::{Button, ButtonKind, Link, Project};
+use disccraft_project::{AssetId, AssetKind, Button, ButtonKind, Link, Project};
 use disccraft_test_support::TempDir;
 use serde_json::{Value, json};
 
@@ -199,7 +199,12 @@ impl Editing<'_> {
         // What removes or replaces whole items comes less often, so that the project grows.
         if matches!(
             spec.id,
-            "project.remove" | "menu.replace" | "menu.removeButtons" | "timeline.removeVideo"
+            "project.remove"
+                | "menu.replace"
+                | "menu.removeButtons"
+                | "timeline.removeVideo"
+                | "timeline.clearClips"
+                | "timeline.rippleDeleteClips"
         ) && self.dice.below(3) > 0
         {
             return Ok(());
@@ -521,6 +526,45 @@ fn own_parameters(id: &str, project: &Project, home: &Path) -> Option<Value> {
         "menu.setLabelFont" => {
             json!({ "menu": project.menus.keys().next()?.0, "font": "Another Font" })
         }
+        // M6.1331: a layer of a button set of a PSD menu's document, moved (or stretched) from its own box; the dice seldom
+        // pick a menu made from a PSD for these.
+        "menu.movePsdLayers" | "menu.scalePsdLayers" => {
+            let (menu, layer) = project.menus.values().find_map(|menu| {
+                let asset = project.assets.get(&menu.background.document()?)?;
+                let boxes =
+                    disccraft_photo::psd_layer_boxes(Path::new(&asset.path), &[], &[]).ok()?;
+                let layer = boxes.into_iter().find(|found| found.set.is_some())?;
+                Some((menu.id.0, layer))
+            })?;
+            let [x, y, w, h] = layer.own;
+            let (w, h) = if id == "menu.scalePsdLayers" {
+                (w * 3 / 2, h * 2)
+            } else {
+                (w, h)
+            };
+            json!({ "menu": menu, "layers": [{ "layer": layer.id, "x": x + 12, "y": y + 8, "width": w, "height": h }] })
+        }
+        // A still clip ([`prepare`] puts one on its timeline): the random timelines seldom have one (M6.1336).
+        "timeline.setStillScale" => {
+            let still = |asset: &AssetId| {
+                project
+                    .assets
+                    .get(asset)
+                    .is_some_and(|found| found.kind == AssetKind::Image)
+            };
+            let (timeline, clip) = project.timelines.values().find_map(|timeline| {
+                let clip = timeline.videos().iter().position(still)?;
+                Some((timeline.id.0, clip))
+            })?;
+            json!({ "timeline": timeline, "clip": clip, "scale": "scaleAndCrop" })
+        }
+        // A subtitle track with two subtitles too close for an HD Blu-ray ([`prepare`] makes one; M6.1354).
+        "subtitle.fixGaps" => {
+            let gap = disccraft_dvd::streams::close_subtitles(project)
+                .into_iter()
+                .next()?;
+            json!({ "timeline": gap.timeline, "track": gap.track.checked_sub(1)? })
+        }
         // A menu with a chapter button linked to a timeline and one not yet linked ([`prepare`] makes one); the random
         // menus seldom have them, and which one the dice pick moves with every command added (M6.1268).
         "menu.fillChapterIndex" | "menu.fillChapterIndexPages" => {
@@ -594,9 +638,17 @@ fn undone_and_redone(
 
 /// Makes what the random parameters seldom come upon: an HD disc, a paragraph that goes on in another frame and one that
 /// could, a motion menu with a chapter button and two shapes, its node of the flowchart moved, a playlist of two items,
-/// and a saved set of colors for subtitles and for menus.
+/// a saved set of colors for subtitles and for menus, a still clip, two subtitles too close for the HD disc and a sound
+/// track.
 fn prepare(editing: &mut Editing) {
     let find = |id: &str| commands().iter().find(|spec| spec.id == id).unwrap();
+    let picture = editing
+        .session
+        .project
+        .assets
+        .iter()
+        .find(|(_, asset)| asset.kind == AssetKind::Image)
+        .map(|(id, _)| id.0);
     let mut run = |id: &str, params: Value| {
         let done = editing.run(find(id), &params).unwrap();
         done.unwrap_or_else(|| panic!("{id} {params}: {:?}", editing.log.last()))
@@ -630,6 +682,13 @@ fn prepare(editing: &mut Editing) {
                 "menu.setBackground",
                 json!({ "menu": menu, "video": 1, "seconds": 4 }),
             );
+            // A still clip after the video (M6.1336), whose Scale `timeline.setStillScale` changes.
+            if let Some(picture) = picture {
+                let _ = run(
+                    "timeline.appendVideo",
+                    json!({ "timeline": timeline, "asset": picture, "stillSeconds": 2 }),
+                );
+            }
             for button in 0..2 {
                 let rect = json!({ "x": 100, "y": 200 + 80 * button, "w": 200, "h": 40 });
                 let _ = run(
@@ -676,6 +735,52 @@ fn prepare(editing: &mut Editing) {
             );
         }
     }
+    // M6.1354: a subtitle track on the last timeline whose second subtitle follows the first by two frames of the HD
+    // disc's 23.976, which `subtitle.fixGaps` widens.
+    let timeline = *editing.session.project.timelines.keys().last().unwrap();
+    let words = editing
+        .session
+        .project
+        .assets
+        .values()
+        .find(|asset| asset.kind == AssetKind::Subtitle)
+        .map(|asset| asset.id.0)
+        .unwrap();
+    let params = json!({ "timeline": timeline.0, "asset": words });
+    let added = editing
+        .run(find("timeline.addSubtitleTrack"), &params)
+        .unwrap()
+        .unwrap();
+    let track = usize::try_from(added["track"].as_u64().unwrap()).unwrap();
+    let asset = editing
+        .session
+        .project
+        .timeline(timeline)
+        .unwrap()
+        .subtitles[track]
+        .asset;
+    // 1.2 s, where the first ends, and two frames.
+    let start = 1_200 * 254_016_000 + 2 * 10_594_584_000_i64;
+    let params = json!({ "asset": asset.0, "cue": 1, "start": start, "timeline": timeline.0, "track": track });
+    let _ = editing
+        .run(find("subtitle.setCue"), &params)
+        .unwrap()
+        .unwrap();
+    // M6.1475: a sound track on the last timeline, for the commands that edit one: the random steps seldom add one, and
+    // whether they do moves with every command added.
+    let sound = editing
+        .session
+        .project
+        .assets
+        .values()
+        .find(|asset| asset.kind == AssetKind::Audio)
+        .map(|asset| asset.id.0)
+        .unwrap();
+    let params = json!({ "timeline": timeline.0, "asset": sound });
+    let _ = editing
+        .run(find("timeline.addAudioTrack"), &params)
+        .unwrap()
+        .unwrap();
     let spec = find("menucolorset.save");
     let files = editing.files;
     let params = parameters(spec, &mut editing.session, files, &mut editing.dice).unwrap();

@@ -364,6 +364,7 @@ mod tests {
         use super::EffectsTarget;
         let mut menu = disccraft_project::Menu::default();
         menu.texts.push(disccraft_project::MenuText {
+            frame_scale: None,
             effects: LayerEffects::default(),
             box_width: None,
             box_height: None,

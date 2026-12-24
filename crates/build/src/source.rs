@@ -334,6 +334,7 @@ fn report(output: &Path, total_bytes: u64, layer_break: Option<LayerBreak>) -> B
         seconds: 0.0,
         layer_break,
         left_off: Vec::new(),
+        warnings: Vec::new(),
     }
 }
 

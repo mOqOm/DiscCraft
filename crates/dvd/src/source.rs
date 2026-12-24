@@ -334,11 +334,11 @@ pub(crate) fn load_title(
         .map(|picture| picture.pts)
         .max()
         .map(|last| last.saturating_add(frame_time_27m(1, standard)));
-    let subtitles = load_subtitles(
+    // (M6.1421: as Project Check drew them, where it did.)
+    let subtitles = crate::subtitle_load::dvd_subtitles(
         project,
         timeline,
-        first_pts,
-        end.unwrap_or(i64::MAX),
+        (first_pts, end.unwrap_or(i64::MAX)),
         standard,
     )?;
 
@@ -437,10 +437,61 @@ pub(crate) fn load_title_without_video(
 }
 
 /// A title's subtitle streams (its subpicture units), their languages and the palette they draw with.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TitleSubtitles {
     pub(crate) streams: Vec<Vec<SubpictureUnit>>,
     pub(crate) languages: Vec<Option<[u8; 2]>>,
     pub(crate) palette: [u32; 16],
+    /// M6.1421: the latest end of the drawn subtitles that show (from the timeline's start), before they are cut at the
+    /// end of the video.
+    pub(crate) latest: Tick,
+}
+
+impl TitleSubtitles {
+    /// M6.1421: these subtitles, loaded from the timeline's start to no end (`load_subtitles` with 0 and `i64::MAX`), as
+    /// `load_subtitles` loads them from `first_pts` to `end`: the same units later by `first_pts`, without those from `end`
+    /// on. `None` where that may not be so: where a drawn subtitle would be cut at the end, or a time would overflow.
+    pub(crate) fn from(&self, first_pts: i64, end: i64) -> Option<Self> {
+        if self.latest > drawn_length(first_pts, end) {
+            return None;
+        }
+        let mut streams = Vec::with_capacity(self.streams.len());
+        for units in &self.streams {
+            let mut moved = Vec::with_capacity(units.len());
+            for unit in units {
+                let pts = unit.pts.checked_add(first_pts)?;
+                if pts < end {
+                    moved.push(SubpictureUnit {
+                        pts,
+                        data: unit.data.clone(),
+                    });
+                }
+            }
+            streams.push(moved);
+        }
+        Some(Self {
+            streams,
+            languages: self.languages.clone(),
+            palette: self.palette,
+            latest: self.latest,
+        })
+    }
+
+    /// What they hold, bytes.
+    pub(crate) fn bytes(&self) -> usize {
+        let units = self.streams.iter().flatten();
+        units.fold(0, |bytes, unit| {
+            bytes
+                .saturating_add(unit.data.len())
+                .saturating_add(std::mem::size_of::<SubpictureUnit>())
+        })
+    }
+}
+
+/// How long a title's drawn subtitles may be (from the timeline's start) when its video starts at `first_pts` and ends at
+/// `end` (27 MHz): one that goes on longer is cut there.
+fn drawn_length(first_pts: i64, end: i64) -> Tick {
+    Tick(end.saturating_sub(first_pts).saturating_mul(9408))
 }
 
 /// The kind of a subtitle file, by its extension.
@@ -467,17 +518,25 @@ pub(crate) fn subtitle_file(path: &Path) -> SubtitleFile {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// M6.1421: how many times this thread has loaded a title's subtitles ([`load_subtitles`]).
+    pub(crate) static SUBTITLE_LOADS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Load every subtitle track of the timeline as DVD subpicture units: text drawn (white text, black outline), a
 /// VobSub's units as they are with their colours moved into the title's palette. What lies past `end` (27 MHz, the
 /// end of the video) is left off: a unit there would be multiplexed behind the last picture, and a player would hold
 /// that picture until the unit's time has come.
-fn load_subtitles(
+pub(crate) fn load_subtitles(
     project: &Project,
     timeline: &Timeline,
     first_pts: i64,
     end: i64,
     standard: VideoStandard,
 ) -> Result<TitleSubtitles, DvdError> {
+    #[cfg(test)]
+    SUBTITLE_LOADS.set(SUBTITLE_LOADS.get().saturating_add(1));
     if timeline.subtitles.len() > 32 {
         return Err(DvdError::Invalid(
             "a DVD title holds at most 32 subtitle tracks".to_string(),
@@ -522,32 +581,44 @@ fn load_subtitles(
             }
         }
     }
-    let colors = timeline.subtitle_colors.unwrap_or_default();
+    let colors = project.subtitle_colors_or_default(timeline.subtitle_colors);
     // Drawn text takes the colour set's entries (0 to 9); a VobSub's colours follow them.
     let mut palette = crate::vobsub::PaletteBuilder::new(subtitle_palette(&colors), groups);
     let mut streams = Vec::new();
     let mut languages = Vec::new();
+    let mut latest = Tick(0);
     for ((track, path), text) in timeline.subtitles.iter().zip(paths).zip(&mut texts) {
         let (mut units, file_language) = match subtitle_file(path) {
+            // M6.1421: a Blu-ray's SD title draws its subtitles as presentation graphics (`streams::subtitle_tracks`), and
+            // they were drawn here as well and left.
+            SubtitleFile::Text if project.settings.kind == DiscKind::BluRay => (Vec::new(), None),
             SubtitleFile::Text => {
                 let cues = std::mem::take(text).into_iter().map(|(_, cue)| cue);
                 let mut drawn = Vec::new();
                 // A subtitle added in the Monitor and not typed yet has nothing to show; a picture subtitle (an
                 // image script's) is its picture.
-                let length = Tick(end.saturating_sub(first_pts).saturating_mul(9408));
+                let length = drawn_length(first_pts, end);
+                let mut shown = Vec::new();
                 for mut cue in cues.filter(cue_shows) {
+                    latest = latest.max(cue.end);
                     cue.end = cue.end.min(length);
-                    if cue.start >= cue.end {
-                        continue;
+                    if cue.start < cue.end {
+                        shown.push(cue);
                     }
-                    // The subtitle's own group, stroke and place where it has them, else the track's.
-                    let style = CueStyle {
-                        outline: cue.look.outline(),
-                        vertical: cue.look.vertical(),
-                        horizontal: cue.look.justify.unwrap_or_default(),
-                    };
+                }
+                // (M6.1408: drawn on several threads.)
+                let pictures = crate::parallel::each(&shown, |cue| {
+                    // The subtitle's own group, stroke and place where it has them, else the track's (M6.1306:
+                    // and its own text frame).
+                    let style = CueStyle::of(&cue.look);
                     let look = spu_look(&colors, cue.look.group.unwrap_or(track.group));
-                    drawn.push(draw_cue(&cue, height, style, look)?);
+                    draw_cue(cue, height, style, look)
+                });
+                for picture in pictures {
+                    // M6.1303: a picture subtitle all of its background colour shows nothing.
+                    if let Some(picture) = picture? {
+                        drawn.push(picture);
+                    }
                 }
                 // M6.805: a subpicture takes the place of the one before it, so subtitles that are on the screen at
                 // the same time go in one.
@@ -597,6 +668,7 @@ fn load_subtitles(
         streams,
         languages,
         palette: palette.palette(),
+        latest,
     })
 }
 
@@ -653,40 +725,47 @@ pub(crate) fn slide_cue_style(slide: &disccraft_project::Slide) -> CueStyle {
         outline: slide.subtitle_stroke.pixels(),
         vertical: slide.subtitle_align,
         horizontal: disccraft_project::SubtitleJustify::Center,
+        frame: None,
     }
 }
 
-/// One cue as a DVD subpicture unit, drawn in `style` with the colour numbers and contrasts of its group.
+/// One cue as a DVD subpicture unit, drawn in `style` with the colour numbers and contrasts of its group (`None` when
+/// it draws nothing).
 pub(crate) fn subtitle_unit_styled(
     cue: &Cue,
     first_pts: i64,
     height: u16,
     style: CueStyle,
     look: SpuLook,
-) -> Result<SubpictureUnit, DvdError> {
-    subpicture_unit(draw_cue(cue, height, style, look)?, first_pts, height)
+) -> Result<Option<SubpictureUnit>, DvdError> {
+    draw_cue(cue, height, style, look)?
+        .map(|drawn| subpicture_unit(drawn, first_pts, height))
+        .transpose()
 }
 
 /// The colour numbers and the contrasts of a subpicture's four pixel values.
 type SpuLook = ([u8; 4], [u8; 4]);
 
-/// One cue drawn in `style` for the DVD's frame.
+/// One cue drawn in `style` for the DVD's frame (`None` for a picture subtitle with nothing to draw).
 fn draw_cue(
     cue: &Cue,
     height: u16,
     style: CueStyle,
     look: SpuLook,
-) -> Result<Drawn<SpuLook>, DvdError> {
-    let bitmap = render_any_cue(cue, 720, height, style)
-        .map_err(|e| DvdError::Invalid(format!("subtitle: {e}")))?;
-    Ok(Drawn {
+) -> Result<Option<Drawn<SpuLook>>, DvdError> {
+    let Some(bitmap) = render_any_cue(cue, 720, height, style)
+        .map_err(|e| DvdError::Invalid(format!("subtitle: {e}")))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Drawn {
         start: cue.start,
         end: cue.end,
         bitmap,
         fixed: cue.image.is_some(),
         look,
         runs_on: false,
-    })
+    }))
 }
 
 /// One picture of a subtitle track as a DVD subpicture unit.
@@ -1489,7 +1568,8 @@ mod subtitle_tests {
     }
 
     /// A picture subtitle (an image script's) goes on the disc at its place in the frame, stretched to fill its
-    /// area as Encore does (M6.1268), its fill colour in the fill.
+    /// area as Encore does (M6.1268), its fill colour in the fill. M6.1303: one whose every colour is nearest its
+    /// background shows nothing, on a DVD and on a Blu-ray (Encore imports it and says nothing; it stopped the build).
     #[test]
     fn a_picture_subtitle_is_built_at_its_place() -> Result<(), Box<dyn std::error::Error>> {
         let temp = disccraft_test_support::TempDir::new("dvd-picture-subtitle")?;
@@ -1518,22 +1598,49 @@ mod subtitle_tests {
         let video = project.add_asset(Path::new("movie.mp4"))?;
         let subs = project.add_asset(&dir.join("script.txt"))?;
         let timeline = project.add_timeline(video, None)?;
-        project.assets.get_mut(&subs).ok_or("asset")?.cues = Some(vec![SubtitleCue {
-            start: Tick(254_016_000_000),
-            end: Tick(2 * 254_016_000_000),
+        let image = disccraft_project::CueImage {
+            path: picture.to_string_lossy().into_owned(),
+            // Twice its size.
+            area: [100, 400, 160, 420],
+            colors: disccraft_project::ImageCueColors {
+                background: [0, 0, 255],
+                fill: [255, 255, 255],
+                outline: [0, 0, 0],
+            },
+        };
+        // The same picture mapped so that its blue and its white are both nearest the background (the blue mapped:
+        // M6.1359, else it would take Encore's fourth colour).
+        let blank = disccraft_project::CueImage {
+            colors: disccraft_project::ImageCueColors {
+                background: [0, 0, 255],
+                fill: [0, 0, 0],
+                outline: [0, 0, 0],
+            },
+            ..image.clone()
+        };
+        let second = 254_016_000_000;
+        let cue = |start: i64, image: &disccraft_project::CueImage| SubtitleCue {
+            start: Tick(start * second),
+            end: Tick((start + 1) * second),
             text: String::new(),
             look: disccraft_project::CueLook::default(),
-            image: Some(disccraft_project::CueImage {
-                path: picture.to_string_lossy().into_owned(),
-                // Twice its size.
-                area: [100, 400, 160, 420],
-                colors: disccraft_project::ImageCueColors {
-                    background: [0, 0, 255],
-                    fill: [255, 255, 255],
-                    outline: [0, 0, 0],
-                },
-            }),
-        }]);
+            image: Some(image.clone()),
+        };
+        let blank_cue = cue(3, &blank);
+        let drawn_cue = disccraft_menu::subtitle::Cue {
+            start: blank_cue.start,
+            end: blank_cue.end,
+            text: String::new(),
+            look: blank_cue.look,
+            image: blank_cue.image.clone(),
+        };
+        let shown = crate::cue_shown::draw(
+            &drawn_cue,
+            (&disccraft_project::SubtitleColorSet::default(), 0),
+            (1920, 1080),
+        )?;
+        assert!(shown.is_none(), "nothing drawn for a Blu-ray");
+        project.assets.get_mut(&subs).ok_or("asset")?.cues = Some(vec![cue(1, &image), blank_cue]);
         let timeline = project.timeline_mut(timeline).ok_or("timeline")?;
         timeline.subtitles.push(SubtitleTrack {
             stream: 0,
@@ -1544,11 +1651,9 @@ mod subtitle_tests {
         });
         let timeline = timeline.clone();
         let loaded = load_subtitles(&project, &timeline, 0, i64::MAX, VideoStandard::Ntsc)?;
-        let unit = loaded
-            .streams
-            .first()
-            .and_then(|units| units.first())
-            .ok_or("no subpicture")?;
+        let units = loaded.streams.first().ok_or("no stream")?;
+        assert_eq!(units.len(), 1, "the blank picture has no subpicture");
+        let unit = units.first().ok_or("no subpicture")?;
         let decoded = disccraft_spu::decode_spu(&unit.data)?;
         assert_eq!((decoded.params.x, decoded.params.y), (110, 404));
         assert_eq!((decoded.bitmap.width, decoded.bitmap.height), (40, 12));

@@ -34,17 +34,46 @@ fn place(project: &Project, nav: &disccraft_nav::CompiledNav, location: Location
                 .or(list.map(|found| PlaylistItem::ChapterPlaylist(found.chapter_playlist)));
             At::Title(item.expect("a title"), chapter)
         }
-        Location::VtsMenu { .. } => panic!("a title set's menu"),
+        // M6.1301: the menus of the other aspect ratio than the first menu's, from VTSM PGC 2 on (1 is the root menu).
+        Location::VtsMenu { pgcn, button, .. } => {
+            let first = project.menus_wide();
+            let index = usize::from(pgcn) - 2;
+            let aside = project
+                .menus
+                .iter()
+                .filter(|(_, menu)| menu.widescreen != first)
+                .nth(index);
+            At::Menu(*aside.expect("a menu of the other aspect ratio").0, button)
+        }
     }
 }
 
-/// Plays the project of `seed` with a random remote; what went wrong, if anything.
-fn play(dir: &Path, seed: u64) -> Result<(), String> {
+/// The project of `seed`, and the dice that go on to play it; `shaped`: its menus 4:3 or 16:9 at random (M6.1301).
+fn project_of(dir: &Path, seed: u64, shaped: bool) -> (Project, Dice) {
     let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let files = (dir.join("clip.m2v"), dir.join("slide.png"));
     let step = Tick(254_016_000_000 * 10);
-    let project = random_project(DiscKind::Dvd, (&files.0, &files.1), step, &mut dice);
-    let model = disccraft_dvd::preview_model(&project).map_err(|error| format!("{error}"))?;
+    let mut project = random_project(DiscKind::Dvd, (&files.0, &files.1), step, &mut dice);
+    if shaped {
+        let mut shapes = Dice(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+        for menu in project.menus.values_mut() {
+            menu.widescreen = shapes.one_in(2);
+        }
+    }
+    (project, dice)
+}
+
+/// Plays the project of `seed` with a random remote; what went wrong, if anything. M6.1301: `on_disc`, with menus of
+/// both aspect ratios at random, played as the DVD build writes it (those of the other aspect ratio than the first
+/// menu's in a title set's menus).
+fn play(dir: &Path, seed: u64, on_disc: bool) -> Result<(), String> {
+    let (project, mut dice) = project_of(dir, seed, on_disc);
+    let model = if on_disc {
+        disccraft_dvd::disc_model(&project)
+    } else {
+        disccraft_dvd::preview_model(&project)
+    };
+    let model = model.map_err(|error| format!("{error}"))?;
     let nav = disccraft_nav::compile(&project).map_err(|error| format!("{error}"))?;
     let mut viewer = Viewer::start(&project);
     let mut keys = vec!["start".to_string()];
@@ -54,6 +83,10 @@ fn play(dir: &Path, seed: u64) -> Result<(), String> {
         Err(error) => return Err(format!("start: {error}")),
     };
     for _ in 0..40 {
+        // M6.1301: the hop into a title set's menus leaves GPRM11 as it was.
+        if vm.gprm(11) != Some(0) {
+            return Err(format!("{}: GPRM11 is {:?}", keys.join(", "), vm.gprm(11)));
+        }
         let at = place(&project, &nav, *vm.location());
         if at != viewer.at {
             return Err(format!(
@@ -77,7 +110,9 @@ fn play(dir: &Path, seed: u64) -> Result<(), String> {
                     let done = vm.press(key).map(|location| {
                         // Where the arrows lead is the routes', not tried here.
                         let button = match location {
-                            Location::Menu { button, .. } => *button,
+                            Location::Menu { button, .. } | Location::VtsMenu { button, .. } => {
+                                *button
+                            }
                             _ => 0,
                         };
                         if let At::Menu(_, selected) = &mut viewer.at {
@@ -88,9 +123,14 @@ fn play(dir: &Path, seed: u64) -> Result<(), String> {
                 }
                 _ => ("Enter", vm.press(Key::Enter).map(|_| viewer.enter())),
             },
-            At::Title(..) => match dice.below(6) {
+            At::Title(..) => match dice.below(7) {
                 0 => ("Title", vm.title_key().map(|_| viewer.title_key())),
                 1 | 2 => ("Menu", vm.menu_key().map(|_| viewer.menu_key())),
+                // M6.1310: a timeline's chapter ends (its end action, Encore's chapter End Action).
+                3 if matches!(at, At::Title(PlaylistItem::Timeline(_), _)) => (
+                    "chapter ends",
+                    vm.end_chapter().map(|_| viewer.chapter_ends()),
+                ),
                 _ => ("ends", vm.finish_title().map(|_| viewer.title_ends())),
             },
         };
@@ -114,8 +154,53 @@ fn random_projects_play_as_their_properties_say() {
         .and_then(|text| text.parse().ok())
         .unwrap_or(400);
     let failed: Vec<(u64, String)> = (1..=count)
-        .filter_map(|seed| play(dir.path(), seed).err().map(|error| (seed, error)))
+        .filter_map(|seed| {
+            play(dir.path(), seed, false)
+                .err()
+                .map(|error| (seed, error))
+        })
         .collect();
+    for (seed, error) in failed.iter().take(6) {
+        eprintln!("seed {seed}: {error}");
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {count} projects play otherwise",
+        failed.len()
+    );
+}
+
+/// M6.1301: with menus of both aspect ratios, the disc the DVD build writes (those of the other aspect ratio than the
+/// first menu's in a title set's menus, reached through the VMGM and GPRM11) plays as the project's properties say: the
+/// first play, buttons, end actions, overrides, the Title and Menu keys, the last menu and resuming.
+#[test]
+fn random_projects_with_menus_of_both_aspect_ratios_play_on_the_disc_as_their_properties_say() {
+    let dir = TempDir::new("random-navigation-shapes").unwrap();
+    std::fs::write(dir.path().join("clip.m2v"), b"not read").unwrap();
+    std::fs::write(dir.path().join("slide.png"), b"not read").unwrap();
+    let count = std::env::var("DISCCRAFT_NAV_SEEDS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(400);
+    let failed: Vec<(u64, String)> = (1..=count)
+        .filter_map(|seed| {
+            play(dir.path(), seed, true)
+                .err()
+                .map(|error| (seed, error))
+        })
+        .collect();
+    // Most of the projects have menus in a title set's menus.
+    let mixed = (1..=count)
+        .filter(|seed| {
+            let (project, _) = project_of(dir.path(), *seed, true);
+            disccraft_dvd::disc_model(&project)
+                .is_ok_and(|model| model.title_sets.iter().any(|set| set.menus.len() > 1))
+        })
+        .count();
+    assert!(
+        u64::try_from(mixed).unwrap() * 4 > count,
+        "{mixed} of {count}"
+    );
     for (seed, error) in failed.iter().take(6) {
         eprintln!("seed {seed}: {error}");
     }

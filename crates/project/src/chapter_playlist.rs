@@ -129,7 +129,9 @@ impl Project {
             .timelines
             .get(&timeline)
             .ok_or_else(|| ProjectError::Invalid("timeline does not exist".to_string()))?;
-        let name = name.unwrap_or_else(|| self.words.chapter_playlist(&master.name));
+        // M6.1444: numbered as Encore numbers it ("Main Chapter Playlist 2").
+        let base = self.words.chapter_playlist(&master.name);
+        let name = name.unwrap_or_else(|| self.timeline_name(&base));
         let id = self.alloc_id()?;
         self.chapter_playlists.insert(
             id,

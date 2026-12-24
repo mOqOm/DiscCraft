@@ -5,7 +5,8 @@
 //!
 //! A DVD quality preset is Encore's name for a rate and a way of keeping it ("NTSC DV High quality 7Mb VBR 2 Pass":
 //! 7 Mbit/s, two passes, Dolby Digital): Encore's built-in ones (an NTSC project's 23.976 ones first: film,
-//! progressive pictures shown by 3:2 pulldown), then the user's own (Edit Quality Presets…), then Automatic.
+//! progressive pictures shown by 3:2 pulldown), then Automatic; the user's own (Edit Quality Presets…) come first,
+//! apart from Encore's (M6.1320, as Encore lists them).
 //! A Blu-ray's are High Quality / Long Form / Maximum Quality of the asset's Blu-ray format: its codec, dimensions
 //! and frame rate, its own on an HD Blu-ray (M6.325; the codec since M10.39, every format in both), else the
 //! project's (Transcode Defaults…).
@@ -13,8 +14,9 @@
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 use disccraft_project::{
-    Asset, AssetId, AssetKind, BEST_QUALITY, BdCodec, BdVideo, BlurayTranscode, MAX_TRANSCODE_KBPS,
-    MIN_QUALITY, MIN_TRANSCODE_KBPS, TranscodeAudio, TranscodeMode, VideoStandard,
+    Asset, AssetId, AssetKind, BEST_QUALITY, BdCodec, BdVideo, BlurayTranscode, FieldOrder,
+    MAX_TRANSCODE_KBPS, MIN_QUALITY, MIN_TRANSCODE_KBPS, TranscodeAudio, TranscodeMode,
+    VideoStandard,
 };
 use serde_json::json;
 
@@ -33,6 +35,14 @@ pub(crate) struct DvdPreset {
     /// How hard the encoder searches for motion (Encore's quality: its "High quality" presets' 5, "Low quality"
     /// ones' 2).
     pub(crate) quality: u8,
+    /// A user's preset's own GOP (M6.1322: M Frames, N Frames) and Dolby Digital rate (kbit/s); `None`: DiscCraft's own.
+    pub(crate) gop_m: Option<u8>,
+    pub(crate) gop_n: Option<u8>,
+    pub(crate) audio_kbps: Option<u32>,
+    /// A user's preset's least rate (kbit/s, M6.1328: Encore's Minimum Bitrate); `None`: none.
+    pub(crate) min_kbps: Option<u32>,
+    /// A user's preset's field order (M6.1332: Encore's Field Order); `None`: Automatic (based on source).
+    pub(crate) field_order: Option<FieldOrder>,
 }
 
 /// A Blu-ray quality preset: its name, target and peak rates (kbit/s), quality (Encore's: an MPEG-2 Long Form
@@ -44,6 +54,60 @@ pub(crate) struct BlurayPreset {
     pub(crate) max_kbps: u32,
     pub(crate) quality: u8,
     pub(crate) mode: TranscodeMode,
+    /// A user's preset's own GOP, Dolby Digital rate and least rate (M6.1328); Encore's have none.
+    pub(crate) own: BlurayOwn,
+}
+
+/// M6.1328: what a Blu-ray preset of the user's sets of an asset besides its rates (Encore's GOP Settings, Audio ▸ Bitrate
+/// and Minimum Bitrate; M6.1332, Field Order): the asset's `bluray_gop_m`, `bluray_gop_n`, `bluray_audio_kbps`,
+/// `bluray_min_kbps` and `bluray_field_order`. `None`: DiscCraft's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct BlurayOwn {
+    pub(crate) gop_m: Option<u8>,
+    pub(crate) gop_n: Option<u8>,
+    pub(crate) audio_kbps: Option<u32>,
+    pub(crate) min_kbps: Option<u32>,
+    pub(crate) field_order: Option<FieldOrder>,
+}
+
+impl BlurayOwn {
+    /// An asset's own ones.
+    fn of(asset: &Asset) -> Self {
+        Self {
+            gop_m: asset.bluray_gop_m,
+            gop_n: asset.bluray_gop_n,
+            audio_kbps: asset.bluray_audio_kbps,
+            min_kbps: asset.bluray_min_kbps,
+            field_order: asset.bluray_field_order,
+        }
+    }
+
+    /// A user's preset's.
+    fn of_preset(preset: &crate::workspace::QualityPreset) -> Self {
+        Self {
+            gop_m: preset.gop_m,
+            gop_n: preset.gop_n,
+            audio_kbps: preset.audio_kbps,
+            min_kbps: preset.min_kbps,
+            field_order: preset.field_order,
+        }
+    }
+
+    /// `params` of `asset.setBlurayTranscode` with these.
+    fn into_params(self, mut params: serde_json::Value) -> serde_json::Value {
+        if let Some(object) = params.as_object_mut() {
+            object.insert("gopM".to_owned(), json!(self.gop_m));
+            object.insert("gopN".to_owned(), json!(self.gop_n));
+            object.insert("audioKbps".to_owned(), json!(self.audio_kbps));
+            object.insert("minKbps".to_owned(), json!(self.min_kbps));
+            // (A Blu-ray's interlaced formats have no progressive order.)
+            let order = self
+                .field_order
+                .filter(|order| *order != FieldOrder::Progressive);
+            object.insert("fieldOrder".to_owned(), json!(order.map(FieldOrder::id)));
+        }
+        params
+    }
 }
 
 /// The quality of Encore's "Low quality" DVD presets (its "High quality" ones' is [`BEST_QUALITY`]).
@@ -157,17 +221,31 @@ pub(crate) fn dvd_presets(
             } else {
                 BEST_QUALITY
             },
+            gop_m: None,
+            gop_n: None,
+            audio_kbps: None,
+            min_kbps: None,
+            field_order: None,
         })
         .chain(
             user.iter()
-                .filter(|preset| preset.bluray_max_kbps.is_none())
+                // M6.1315: a film one (23.976) is an NTSC project's only, as Encore's own.
+                .filter(|preset| {
+                    preset.bluray_max_kbps.is_none()
+                        && (!preset.film || standard == VideoStandard::Ntsc)
+                })
                 .map(|preset| DvdPreset {
                     name: preset.name.clone(),
                     kbps: preset.kbps,
                     mode: preset.mode,
                     audio: preset.audio,
-                    film: false,
+                    film: preset.film,
                     quality: preset.quality,
+                    gop_m: preset.gop_m,
+                    gop_n: preset.gop_n,
+                    audio_kbps: preset.audio_kbps,
+                    min_kbps: preset.min_kbps,
+                    field_order: preset.field_order,
                 }),
         )
         .collect()
@@ -179,7 +257,7 @@ pub(crate) struct BlurayFormat {
     pub(crate) codec: &'static str,
     pub(crate) dimensions: String,
     pub(crate) rate: &'static str,
-    /// Interlaced (its field is "Odd Field First"), else progressive.
+    /// Interlaced (its field is "Upper Field First"), else progressive.
     pub(crate) interlaced: bool,
     /// The start of its presets' names ("1920x1080i 29.97"; a standard-definition one's "NTSC SD").
     stem: String,
@@ -190,21 +268,13 @@ pub(crate) struct BlurayFormat {
 /// A Blu-ray format coded as MPEG-2 (`mpeg2`) or H.264, as Encore's Transcode Settings show it.
 pub(crate) fn bluray_format(video: BdVideo, mpeg2: bool, standard: VideoStandard) -> BlurayFormat {
     let codec = if mpeg2 { "MPEG-2" } else { "H.264" };
+    // (M6.1414: an SD title of an HD disc is of its video's TV standard.)
+    let standard = video.sd_standard(standard).unwrap_or(standard);
     let (width, height, rate, interlaced) = match video {
-        BdVideo::Sd => (
-            720,
-            if standard == VideoStandard::Ntsc {
-                480
-            } else {
-                576
-            },
-            if standard == VideoStandard::Ntsc {
-                "29.97"
-            } else {
-                "25"
-            },
-            true,
-        ),
+        BdVideo::Sd | BdVideo::Sd480i | BdVideo::Sd576i if standard == VideoStandard::Ntsc => {
+            (720, 480, "29.97", true)
+        }
+        BdVideo::Sd | BdVideo::Sd480i | BdVideo::Sd576i => (720, 576, "25", true),
         BdVideo::Hd1080p23 => (1920, 1080, "23.976", false),
         BdVideo::Hd1080p24 => (1920, 1080, "24", false),
         BdVideo::Hd1080i59 => (1920, 1080, "29.97", true),
@@ -231,7 +301,7 @@ pub(crate) fn bluray_format(video: BdVideo, mpeg2: bool, standard: VideoStandard
         format!("{width}x{height}")
     };
     let (stem, automatic) = match video {
-        BdVideo::Sd => (format!("{tv} SD"), format!("SD {codec}")),
+        _ if video.is_sd() => (format!("{tv} SD"), format!("SD {codec}")),
         _ if interlaced => (
             format!("{size}i {rate}"),
             format!("{width}x{height}i {codec}"),
@@ -251,27 +321,31 @@ pub(crate) fn bluray_format(video: BdVideo, mpeg2: bool, standard: VideoStandard
     }
 }
 
-/// The HD format an asset `shown` (as the dialog has it) is made in on a Blu-ray with `settings`: its own on an HD
-/// Blu-ray (M6.325), else the project's.
-fn shown_bd_video(settings: &disccraft_project::DiscSettings, shown: &Asset) -> BdVideo {
+/// The format an asset `shown` (as the dialog has it) is made in on `project`'s Blu-ray: its own on an HD Blu-ray
+/// (M6.325), else (M6.1326) the one its file is of or (M6.1414) comes nearest to, as the build makes it
+/// ([`disccraft_build::source_bd_video`]: SD for SD video), else the project's.
+fn shown_bd_video(project: &disccraft_project::Project, shown: &Asset) -> BdVideo {
+    let settings = &project.settings;
     if settings.bd_video.hd().is_none() {
         return settings.bd_video;
     }
     shown
         .bluray_video
         .filter(|video| video.hd().is_some())
+        .or_else(|| disccraft_build::source_bd_video(project, shown.id))
         .unwrap_or(settings.bd_video)
 }
 
-/// Whether an asset `shown` is coded as MPEG-2 on a Blu-ray with `settings` (else H.264): its own codec on an HD
-/// Blu-ray (M10.39), else the project's, for its format ([`shown_bd_video`]).
-fn shown_bd_mpeg2(settings: &disccraft_project::DiscSettings, shown: &Asset) -> bool {
+/// Whether an asset `shown` is coded as MPEG-2 on `project`'s Blu-ray (else H.264): its own codec on an HD Blu-ray
+/// (M10.39), else the project's, for its format ([`shown_bd_video`]).
+fn shown_bd_mpeg2(project: &disccraft_project::Project, shown: &Asset) -> bool {
+    let settings = &project.settings;
     let codec = if settings.bd_video.hd().is_none() {
         settings.bd_codec
     } else {
         shown.bluray_codec.unwrap_or(settings.bd_codec)
     };
-    codec.mpeg2(shown_bd_video(settings, shown))
+    codec.mpeg2(shown_bd_video(project, shown))
 }
 
 /// Every HD format in both codecs, as Transcode Settings name them: the codecs in Encore's order (MPEG-2, H.264),
@@ -340,19 +414,28 @@ fn hd_video_of(wanted: &[String; 3], standard: VideoStandard) -> Option<(BdVideo
 }
 
 /// The Blu-ray quality presets offered for a format: Encore's ([`bluray_presets`]), then the user's own Blu-ray
-/// presets (M6.328, for any format).
+/// presets (M6.328, for any format; M6.1332: of its codec, or either).
 pub(crate) fn bluray_presets_with(
     format: &BlurayFormat,
     user: &[crate::workspace::QualityPreset],
 ) -> Vec<BlurayPreset> {
     let mut presets = bluray_presets(format);
     presets.extend(user.iter().filter_map(|preset| {
+        let codec = match preset.codec {
+            BdCodec::Auto => true,
+            BdCodec::Mpeg2 => format.codec == "MPEG-2",
+            BdCodec::H264 => format.codec == "H.264",
+        };
+        if !codec {
+            return None;
+        }
         Some(BlurayPreset {
             name: preset.name.clone(),
             kbps: preset.kbps,
             max_kbps: preset.bluray_max_kbps?,
             quality: preset.quality,
             mode: preset.mode,
+            own: BlurayOwn::of_preset(preset),
         })
     }));
     presets
@@ -396,6 +479,7 @@ pub(crate) fn bluray_presets(format: &BlurayFormat) -> Vec<BlurayPreset> {
             max_kbps: 30_000,
             quality: BEST_QUALITY,
             mode: TranscodeMode::Vbr,
+            own: BlurayOwn::default(),
         },
         BlurayPreset {
             name: named("Long Form"),
@@ -403,6 +487,7 @@ pub(crate) fn bluray_presets(format: &BlurayFormat) -> Vec<BlurayPreset> {
             max_kbps: 11_000,
             quality: long_quality,
             mode: TranscodeMode::Vbr,
+            own: BlurayOwn::default(),
         },
         BlurayPreset {
             name: named("Maximum Quality"),
@@ -410,6 +495,7 @@ pub(crate) fn bluray_presets(format: &BlurayFormat) -> Vec<BlurayPreset> {
             max_kbps: most,
             quality: BEST_QUALITY,
             mode: TranscodeMode::Vbr,
+            own: BlurayOwn::default(),
         },
     ]
 }
@@ -453,12 +539,14 @@ pub(crate) enum ListPick {
     Automatic { video: BdVideo, mpeg2: bool },
 }
 
-/// One entry of the whole Blu-ray list: its name, what it picks, and why it cannot be picked for this project.
+/// One entry of the whole Blu-ray list: its name, what it picks, why it cannot be picked for this project, and whether
+/// it is one of the user's own presets.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ListEntry {
     pub(crate) name: String,
     pub(crate) pick: ListPick,
     pub(crate) unavailable: Option<&'static str>,
+    pub(crate) own: bool,
 }
 
 /// Whether a format's frame rate is one of the TV standard's list: Encore's NTSC project lists 23.976, 24, 29.97 and
@@ -473,12 +561,13 @@ fn rate_of_standard(video: BdVideo, standard: VideoStandard) -> bool {
 }
 
 /// Encore's whole Blu-ray list of an asset (its Properties: M10.42, as the user's screenshots of 2026-11-21 show it):
-/// first every preset by name (each format of the TV standard in both codecs, the DVD presets, the user's Blu-ray
-/// presets for the asset's format `shown`), then Automatic in each format and codec (SD, the interlaced formats from
-/// the widest, then the progressive ones by rate and from the widest; MPEG-2 before H.264). The ones the project
+/// first the user's Blu-ray presets for the asset's format `shown` by name (M6.1320: Encore lists them first, apart),
+/// then every other preset by name (each format of the TV standard in both codecs, the DVD presets), then Automatic in
+/// each format and codec (SD, the interlaced formats from the widest, then the progressive ones by rate and from the
+/// widest; MPEG-2 before H.264). The ones the project
 /// cannot make are given with the reason: an HD format on an SD Blu-ray or SD on an HD one (the disc's video is the
 /// project's), SD in the other codec than the disc's, a DVD preset but on an SD Blu-ray in MPEG-2, and film (3:2
-/// pulldown is a DVD's).
+/// pulldown is a DVD's). M6.1414: an SD video's titles are SD on an HD Blu-ray too, so the SD ones are its to pick there.
 pub(crate) fn bluray_list(
     settings: &disccraft_project::DiscSettings,
     shown: (BdVideo, bool),
@@ -489,8 +578,9 @@ pub(crate) fn bluray_list(
     let sd_mpeg2 = settings.bd_codec.mpeg2(BdVideo::Sd);
     let why = |video: BdVideo, mpeg2: bool| -> Option<&'static str> {
         match (hd_disc, video.is_sd()) {
+            (true, true) if video == shown.0 => None,
             (true, true) => Some(tl!(
-                "SD titles are made on an SD Blu-ray (the project's Blu-ray video, Transcode Defaults…)"
+                "On an HD Blu-ray only SD video is made in SD (720x480 or 720x576)"
             )),
             (false, false) => Some(tl!(
                 "HD titles are made on an HD Blu-ray (the project's Blu-ray video, Transcode Defaults…)"
@@ -501,13 +591,21 @@ pub(crate) fn bluray_list(
             _ => None,
         }
     };
+    // (SD is the video's own on an HD disc whose titles of it are SD.)
+    let offered = move |video: BdVideo| {
+        if video.is_sd() && shown.0.is_sd() {
+            shown.0
+        } else {
+            video
+        }
+    };
     let formats: Vec<(BdVideo, bool)> = [true, false]
         .into_iter()
         .flat_map(|mpeg2| {
             BdVideo::ALL
                 .into_iter()
                 .filter(move |video| rate_of_standard(*video, standard))
-                .map(move |video| (video, mpeg2))
+                .map(move |video| (offered(video), mpeg2))
         })
         .collect();
     let mut presets: Vec<ListEntry> = formats
@@ -523,6 +621,7 @@ pub(crate) fn bluray_list(
                         preset,
                     },
                     unavailable: why(video, mpeg2),
+                    own: false,
                 })
         })
         .collect();
@@ -540,6 +639,7 @@ pub(crate) fn bluray_list(
             name: preset.name.clone(),
             pick: ListPick::Dvd(preset),
             unavailable,
+            own: false,
         });
     }
     let (video, mpeg2) = shown;
@@ -553,14 +653,16 @@ pub(crate) fn bluray_list(
                 preset,
             },
             unavailable: why(video, mpeg2),
+            own: true,
         });
     }
-    presets.sort_by(|a, b| a.name.cmp(&b.name));
+    presets.sort_by(|a, b| b.own.cmp(&a.own).then_with(|| a.name.cmp(&b.name)));
 
     // Automatic: SD, then interlaced from the widest, then progressive by rate and from the widest.
     let mut kinds: Vec<BdVideo> = BdVideo::ALL
         .into_iter()
         .filter(|video| rate_of_standard(*video, standard))
+        .map(offered)
         .collect();
     kinds.sort_by_key(|video| {
         let (_, _, num, den) = video.hd().unwrap_or((0, 0, 0, 1));
@@ -583,6 +685,7 @@ pub(crate) fn bluray_list(
             ),
             pick: ListPick::Automatic { video, mpeg2 },
             unavailable: why(video, mpeg2),
+            own: false,
         })
         .collect();
     (presets, automatic)
@@ -592,10 +695,11 @@ pub(crate) fn bluray_list(
 const COMBO_WIDTH: f32 = 260.0;
 
 /// A quality preset combo (Encore's): the presets, a separator, Automatic, `extra` (a Blu-ray's "Use Project
-/// Settings") and "Don't Transcode" for a video that `fits` the disc as it is. When a preset can make such a video transcoded all the same (`forceable`: a DVD's),
-/// "Don't Transcode" is its setting until a preset is picked, and picking it again takes the preset away; otherwise
-/// it is ticked and the rest greyed. What was picked, if anything ("Don't Transcode" as [`Picked::Automatic`]: no
-/// setting of its own).
+/// Settings") and "Don't Transcode" for a video that `fits` the disc as it is. The last `own` presets are the user's:
+/// they come first, with a separator after them (M6.1320, as Encore lists them). When a preset can make such a video
+/// transcoded all the same (`forceable`: a DVD's), "Don't Transcode" is its setting until a preset is picked, and
+/// picking it again takes the preset away; otherwise it is ticked and the rest greyed. What was picked, if anything
+/// ("Don't Transcode" as [`Picked::Automatic`]: no setting of its own).
 pub(crate) fn preset_combo<P: Clone>(
     ui: &mut egui::Ui,
     id_source: &str,
@@ -603,7 +707,7 @@ pub(crate) fn preset_combo<P: Clone>(
     presets: &[(String, P)],
     (fits, forceable): (bool, bool),
     extra: Option<&str>,
-    (width, mixed): (f32, bool),
+    (width, mixed, own): (f32, bool, usize),
 ) -> Option<Picked<P>> {
     /// A row of the list.
     #[derive(Clone, Copy, PartialEq)]
@@ -633,8 +737,16 @@ pub(crate) fn preset_combo<P: Clone>(
         .mixed(mixed)
         .width(width)
         .list_width(300.0);
-    for (index, (name, _)) in presets.iter().enumerate() {
-        choice.add_enabled(Some(Row::Preset(index)), name.clone(), !locked);
+    // M6.1320: the user's own first, apart from Encore's.
+    let first_own = presets.len().saturating_sub(own);
+    let order = (first_own..presets.len()).chain(0..first_own);
+    for (shown, index) in order.enumerate() {
+        if shown > 0 && shown == presets.len().saturating_sub(first_own) {
+            choice.add_separator();
+        }
+        if let Some((name, _)) = presets.get(index) {
+            choice.add_enabled(Some(Row::Preset(index)), name.clone(), !locked);
+        }
     }
     choice.add_separator();
     choice.add_enabled(Some(Row::Automatic), automatic, !locked);
@@ -754,6 +866,8 @@ pub(crate) struct TranscodeDraft {
     dvd: DvdDraft,
     /// The Blu-ray setting (`None`: automatic).
     bluray: Option<BlurayTranscode>,
+    /// The Blu-ray setting's own GOP, Dolby Digital rate and least rate (M6.1328; with [`TranscodeDraft::bluray`] only).
+    bluray_own: BlurayOwn,
     /// The asset's own HD format for a Blu-ray (`None`: the project's).
     bluray_video: Option<BdVideo>,
     /// The asset's own codec for a Blu-ray (`None`: the project's).
@@ -775,14 +889,26 @@ impl TranscodeDraft {
         shown.transcode_preset = dvd.preset;
         shown.transcode_film = dvd.film;
         shown.transcode_quality = dvd.quality;
+        shown.transcode_gop_m = dvd.gop_m;
+        shown.transcode_gop_n = dvd.gop_n;
+        shown.transcode_audio_kbps = dvd.audio_kbps;
+        shown.transcode_min_kbps = dvd.min_kbps;
+        shown.transcode_field_order = dvd.field_order;
         shown.bluray_transcode.clone_from(&self.bluray);
+        let own = self.bluray_own;
+        shown.bluray_gop_m = own.gop_m;
+        shown.bluray_gop_n = own.gop_n;
+        shown.bluray_audio_kbps = own.audio_kbps;
+        shown.bluray_min_kbps = own.min_kbps;
+        shown.bluray_field_order = own.field_order;
         shown.bluray_video = self.bluray_video;
         shown.bluray_codec = self.bluray_codec;
         shown
     }
 }
 
-/// The dialog's DVD setting: rate (`None`: automatic), way of keeping it, sound, preset name, film and quality.
+/// The dialog's DVD setting: rate (`None`: automatic), way of keeping it, sound, preset name, film, quality, and its
+/// own GOP and Dolby Digital rate (M6.1322), least rate (M6.1328) and field order (M6.1332).
 #[derive(Clone, Debug, PartialEq)]
 struct DvdDraft {
     kbps: Option<u32>,
@@ -791,6 +917,11 @@ struct DvdDraft {
     preset: Option<String>,
     film: bool,
     quality: u8,
+    gop_m: Option<u8>,
+    gop_n: Option<u8>,
+    audio_kbps: Option<u32>,
+    min_kbps: Option<u32>,
+    field_order: Option<FieldOrder>,
 }
 
 impl DvdDraft {
@@ -803,6 +934,11 @@ impl DvdDraft {
             preset: None,
             film: false,
             quality: BEST_QUALITY,
+            gop_m: None,
+            gop_n: None,
+            audio_kbps: None,
+            min_kbps: None,
+            field_order: None,
         }
     }
 
@@ -815,6 +951,11 @@ impl DvdDraft {
             preset: Some(preset.name),
             film: preset.film,
             quality: preset.quality,
+            gop_m: preset.gop_m,
+            gop_n: preset.gop_n,
+            audio_kbps: preset.audio_kbps,
+            min_kbps: preset.min_kbps,
+            field_order: preset.field_order,
         }
     }
 }
@@ -843,8 +984,14 @@ impl DiscCraftApp {
                 preset: found.transcode_preset.clone(),
                 film: found.transcode_film,
                 quality: found.transcode_quality,
+                gop_m: found.transcode_gop_m,
+                gop_n: found.transcode_gop_n,
+                audio_kbps: found.transcode_audio_kbps,
+                min_kbps: found.transcode_min_kbps,
+                field_order: found.transcode_field_order,
             },
             bluray: found.bluray_transcode.clone(),
+            bluray_own: BlurayOwn::of(found),
             bluray_video: found.bluray_video,
             bluray_codec: found.bluray_codec,
             fits_as: None,
@@ -853,7 +1000,9 @@ impl DiscCraftApp {
     }
 
     /// Whether `asset`'s video goes on a Blu-ray title in `video`, a format chosen in the dialog, as it is: asked
-    /// of the engine once per format (`known`: the last answer).
+    /// of the engine once per format (`known`: the last answer). M6.1367: what is worked out of its file on a thread of its
+    /// own is not waited for (whether H.264 goes on a title of the format as it is: all of its pictures read): until it is
+    /// known the answer is as its headers say (the last answer while its GOPs are read), and it is asked again.
     fn fits_bluray_as(
         &mut self,
         asset: AssetId,
@@ -865,6 +1014,11 @@ impl DiscCraftApp {
         {
             return fits;
         }
+        let file = self.session.project.assets.get(&asset);
+        if file.is_some_and(|file| disccraft_build::reading_groups(&file.media_file())) {
+            return known.is_some_and(|(_, fits)| fits);
+        }
+        let before = disccraft_build::not_waited();
         let fits = self
             .run_query(
                 "asset.fitsBluray",
@@ -872,7 +1026,9 @@ impl DiscCraftApp {
             )
             .and_then(|answer| answer.get("fits").and_then(serde_json::Value::as_bool))
             .unwrap_or(false);
-        *known = Some((video, fits));
+        if disccraft_build::not_waited() == before {
+            *known = Some((video, fits));
+        }
         fits
     }
 
@@ -899,13 +1055,14 @@ impl DiscCraftApp {
         shown: &Asset,
         (passes, width, mixed): (bool, f32, bool),
     ) -> Option<Picked<DvdPreset>> {
-        let presets: Vec<(String, DvdPreset)> = dvd_presets(
-            self.session.project.settings.standard,
-            &self.quality_presets,
-        )
-        .into_iter()
-        .map(|preset| (preset.name.clone(), preset))
-        .collect();
+        let standard = self.session.project.settings.standard;
+        let presets: Vec<(String, DvdPreset)> = dvd_presets(standard, &self.quality_presets)
+            .into_iter()
+            .map(|preset| (preset.name.clone(), preset))
+            .collect();
+        let own = presets
+            .len()
+            .saturating_sub(dvd_presets(standard, &[]).len());
         preset_combo(
             ui,
             id_source,
@@ -913,7 +1070,7 @@ impl DiscCraftApp {
             &presets,
             (passes, true),
             None,
-            (width, mixed),
+            (width, mixed, own),
         )
     }
 
@@ -928,8 +1085,8 @@ impl DiscCraftApp {
         let settings = &self.session.project.settings;
         // The presets of the asset's own format (M6.325) and codec (M10.39), else the project's.
         let format = bluray_format(
-            shown_bd_video(settings, shown),
-            shown_bd_mpeg2(settings, shown),
+            shown_bd_video(&self.session.project, shown),
+            shown_bd_mpeg2(&self.session.project, shown),
             settings.standard,
         );
         let presets: Vec<(String, BlurayPreset)> =
@@ -938,6 +1095,7 @@ impl DiscCraftApp {
                 .map(|preset| (preset.name.clone(), preset))
                 .collect();
         let automatic = tlf!("Automatic: {format}", format = format.automatic);
+        let own = presets.len().saturating_sub(bluray_presets(&format).len());
         preset_combo(
             ui,
             id_source,
@@ -945,7 +1103,7 @@ impl DiscCraftApp {
             &presets,
             (passes, true),
             Some(tl!("Use Project Settings")),
-            (COMBO_WIDTH, false),
+            (COMBO_WIDTH, false, own),
         )
     }
 
@@ -960,8 +1118,8 @@ impl DiscCraftApp {
         (passes, mixed): (bool, bool),
     ) -> Option<ListChoice> {
         let settings = &self.session.project.settings;
-        let video = shown_bd_video(settings, shown);
-        let mpeg2 = shown_bd_mpeg2(settings, shown);
+        let video = shown_bd_video(&self.session.project, shown);
+        let mpeg2 = shown_bd_mpeg2(&self.session.project, shown);
         let (presets, automatic) = bluray_list(settings, (video, mpeg2), &self.quality_presets);
         let format = bluray_format(video, mpeg2, settings.standard);
         // What is ticked: its preset, else its own format's Automatic, else Automatic.
@@ -1008,6 +1166,11 @@ impl DiscCraftApp {
             .width(crate::properties::field_width(ui, 0.0))
             .list_width(340.0);
         for (index, entry) in rows.iter().enumerate() {
+            // M6.1320: the user's own presets apart from the rest, as Encore lists them.
+            let after_own = index.checked_sub(1).and_then(|before| rows.get(before));
+            if !entry.own && after_own.is_some_and(|before| before.own) {
+                choice.add_separator();
+            }
             let mut row =
                 craft_ui::contract::Entry::new(Some(Row::Entry(index)), entry.name.clone())
                     .enabled(entry.unavailable.is_none());
@@ -1041,16 +1204,15 @@ impl DiscCraftApp {
     }
 
     /// Sets an asset's Blu-ray setting from the whole list (one undo step): a preset or an Automatic of an HD
-    /// format sets the asset's own format and codec with it; SD's are the project's.
+    /// format sets the asset's own format and codec with it; SD's are the project's (M6.1414: on an HD Blu-ray its video's
+    /// own, with the codec of the entry).
     pub(crate) fn apply_bluray_list(&mut self, asset: AssetId, choice: ListChoice) {
         let own = |video: BdVideo, mpeg2: bool| {
-            if video.is_sd() {
-                (serde_json::Value::Null, serde_json::Value::Null)
-            } else {
-                (
-                    json!(video.id()),
-                    json!(if mpeg2 { BdCodec::Mpeg2 } else { BdCodec::H264 }.id()),
-                )
+            let codec = json!(if mpeg2 { BdCodec::Mpeg2 } else { BdCodec::H264 }.id());
+            match video {
+                BdVideo::Sd => (serde_json::Value::Null, serde_json::Value::Null),
+                BdVideo::Sd480i | BdVideo::Sd576i => (serde_json::Value::Null, codec),
+                _ => (json!(video.id()), codec),
             }
         };
         let params = match choice {
@@ -1060,7 +1222,7 @@ impl DiscCraftApp {
                 preset,
             }) => {
                 let (video, codec) = own(video, mpeg2);
-                json!({
+                preset.own.into_params(json!({
                     "asset": asset.0,
                     "kbps": preset.kbps,
                     "maxKbps": preset.max_kbps,
@@ -1069,10 +1231,18 @@ impl DiscCraftApp {
                     "mode": preset.mode.as_str(),
                     "video": video,
                     "codec": codec,
-                })
+                }))
             }
-            // A DVD preset's peak: its rate when constant, else Encore's 9 Mbit/s.
-            ListChoice::Pick(ListPick::Dvd(preset)) => json!({
+            // A DVD preset's peak: its rate when constant, else Encore's 9 Mbit/s; M6.1328: its own GOP, Dolby Digital rate
+            // and least rate as an SD Blu-ray's (M6.1332: and its field order, but progressive).
+            ListChoice::Pick(ListPick::Dvd(preset)) => BlurayOwn {
+                gop_m: preset.gop_m,
+                gop_n: preset.gop_n,
+                audio_kbps: preset.audio_kbps,
+                min_kbps: preset.min_kbps,
+                field_order: preset.field_order,
+            }
+            .into_params(json!({
                 "asset": asset.0,
                 "kbps": preset.kbps,
                 "maxKbps": if preset.mode == TranscodeMode::Cbr { preset.kbps } else { preset.kbps.max(9_000) },
@@ -1080,7 +1250,7 @@ impl DiscCraftApp {
                 "quality": preset.quality,
                 "mode": preset.mode.as_str(),
                 "video": null,
-            }),
+            })),
             ListChoice::Pick(ListPick::Automatic { video, mpeg2 }) => {
                 let (video, codec) = own(video, mpeg2);
                 json!({ "asset": asset.0, "kbps": null, "video": video, "codec": codec })
@@ -1103,6 +1273,11 @@ impl DiscCraftApp {
                 "preset": preset.name,
                 "film": preset.film,
                 "quality": preset.quality,
+                "gopM": preset.gop_m,
+                "gopN": preset.gop_n,
+                "audioKbps": preset.audio_kbps,
+                "minKbps": preset.min_kbps,
+                "fieldOrder": preset.field_order.map(FieldOrder::id),
             }),
             Picked::Automatic | Picked::ProjectSettings => json!({
                 "asset": asset.0,
@@ -1127,12 +1302,12 @@ impl DiscCraftApp {
         };
         let (dvd_passes, mut bluray_passes) = self.passes_through_kinds(draft.asset);
         let settings = self.session.project.settings.clone();
-        // The asset's own HD format on an HD Blu-ray (M6.325), else the project's.
+        // The asset's own HD format on an HD Blu-ray (M6.325), else its file's (M6.1326), else the project's.
         let project_hd = settings.bd_video.hd().is_some();
-        let video = shown_bd_video(&settings, &draft.as_asset(&asset));
-        let mpeg2 = shown_bd_mpeg2(&settings, &draft.as_asset(&asset));
+        let video = shown_bd_video(&self.session.project, &draft.as_asset(&asset));
+        let mpeg2 = shown_bd_mpeg2(&self.session.project, &draft.as_asset(&asset));
         // Another format chosen here: "Don't Transcode" only if the video goes on its titles as it is.
-        if video != shown_bd_video(&settings, &asset) {
+        if video != shown_bd_video(&self.session.project, &asset) {
             bluray_passes = self.fits_bluray_as(draft.asset, video, &mut draft.fits_as);
         }
         let format = bluray_format(video, mpeg2, settings.standard);
@@ -1188,10 +1363,19 @@ impl DiscCraftApp {
                                 let fixed = tl!(
                                     "The project's Blu-ray video is SD: an asset's own format is chosen on an HD Blu-ray (Transcode Defaults…)"
                                 );
-                                let field = if format.interlaced {
-                                    tl!("Odd Field First")
-                                } else {
+                                // M6.1332: an interlaced format's in its preset's order (M6.1414: NTSC SD's the bottom
+                                // field first).
+                                let order = draft.bluray_own.field_order;
+                                let lower = match order.filter(|_| draft.bluray.is_some()) {
+                                    Some(order) => order == FieldOrder::Lower,
+                                    None => video == BdVideo::Sd480i,
+                                };
+                                let field = if !format.interlaced {
                                     tl!("No Fields (Progressive Scan)")
+                                } else if lower {
+                                    tl!("Lower Field First")
+                                } else {
+                                    tl!("Upper Field First")
                                 };
                                 let standard = settings.standard;
                                 let mut chosen: Option<(BdVideo, bool)> = None;
@@ -1237,7 +1421,12 @@ impl DiscCraftApp {
                                                     if let Some(slot) = wanted.get_mut(part) {
                                                         *slot = option;
                                                     }
-                                                    chosen = hd_video_of(&wanted, standard);
+                                                    // (M6.1414: SD in the other codec stays SD.)
+                                                    chosen = if part == 0 && video.is_sd() {
+                                                        Some((video, wanted[0] == "MPEG-2"))
+                                                    } else {
+                                                        hd_video_of(&wanted, standard)
+                                                    };
                                                 }
                                             })
                                             .response
@@ -1245,7 +1434,7 @@ impl DiscCraftApp {
                                             ui.end_row();
                                         }
                                         ui.label(tl!("Field:"));
-                                        // The field order follows the format: shown, not chosen.
+                                        // The field order follows the format and the preset: shown, not chosen.
                                         let _ = crate::select::Choice::new(tl!("Field:"), field)
                                             .option(field, field)
                                             .enabled(false)
@@ -1259,14 +1448,18 @@ impl DiscCraftApp {
                                             &shown,
                                             bluray_passes,
                                         ) {
+                                            draft.bluray_own = BlurayOwn::default();
                                             draft.bluray = match picked {
-                                                Picked::Preset(preset) => Some(BlurayTranscode {
-                                                    kbps: preset.kbps,
-                                                    max_kbps: preset.max_kbps,
-                                                    preset: preset.name,
-                                                    quality: preset.quality,
-                                                    mode: preset.mode,
-                                                }),
+                                                Picked::Preset(preset) => {
+                                                    draft.bluray_own = preset.own;
+                                                    Some(BlurayTranscode {
+                                                        kbps: preset.kbps,
+                                                        max_kbps: preset.max_kbps,
+                                                        preset: preset.name,
+                                                        quality: preset.quality,
+                                                        mode: preset.mode,
+                                                    })
+                                                }
                                                 Picked::Automatic => None,
                                                 Picked::ProjectSettings => {
                                                     draft.bluray_video = None;
@@ -1281,10 +1474,11 @@ impl DiscCraftApp {
                                 if let Some((next, next_mpeg2)) =
                                     chosen.filter(|next| *next != (video, mpeg2))
                                 {
-                                    draft.bluray_video = Some(next);
+                                    draft.bluray_video = Some(next).filter(|next| !next.is_sd());
                                     draft.bluray_codec =
                                         Some(if next_mpeg2 { BdCodec::Mpeg2 } else { BdCodec::H264 });
                                     draft.bluray = None;
+                                    draft.bluray_own = BlurayOwn::default();
                                 }
                             },
                         );
@@ -1321,12 +1515,17 @@ impl DiscCraftApp {
                         "preset": dvd.preset,
                         "film": dvd.film,
                         "quality": dvd.quality,
+                        "gopM": dvd.gop_m,
+                        "gopN": dvd.gop_n,
+                        "audioKbps": dvd.audio_kbps,
+                        "minKbps": dvd.min_kbps,
+                        "fieldOrder": dvd.field_order.map(FieldOrder::id),
                     }),
                 );
                 let video = draft.bluray_video.map(BdVideo::id);
                 let codec = draft.bluray_codec.map(BdCodec::id);
                 let bluray = match draft.bluray {
-                    Some(setting) => json!({
+                    Some(setting) => draft.bluray_own.into_params(json!({
                         "asset": draft.asset.0,
                         "kbps": setting.kbps,
                         "maxKbps": setting.max_kbps,
@@ -1335,7 +1534,7 @@ impl DiscCraftApp {
                         "mode": setting.mode.as_str(),
                         "video": video,
                         "codec": codec,
-                    }),
+                    })),
                     None => json!({
                         "asset": draft.asset.0,
                         "kbps": null,
@@ -1375,22 +1574,72 @@ pub(crate) struct PresetRow {
     quality: u8,
     bluray: bool,
     max_mbps: f32,
+    /// A DVD preset's frame rate is 23.976 (M6.1315).
+    film: bool,
+    /// A DVD preset's own GOP (M6.1322): M 2 (M6.1340: or 4 to 8; M 3, DiscCraft's own, is `None`) and N.
+    gop_m: Option<u8>,
+    gop_n: Option<u8>,
+    /// A DVD preset's Dolby Digital rate (kbit/s, M6.1322). M6.1328: and the GOP and rate of a Blu-ray one.
+    audio_kbps: Option<u32>,
+    /// The least rate in Mbit/s (M6.1328: Encore's Minimum Bitrate); 0: none.
+    min_mbps: f32,
+    /// M6.1332: the field order (Encore's Field Order); `None`: Automatic (based on source).
+    field_order: Option<FieldOrder>,
+    /// M6.1332: a Blu-ray preset's codec, whose formats it is offered for (Encore's Blu-ray presets are of one); automatic:
+    /// either (the presets of the versions before).
+    codec: BdCodec,
 }
 
 impl PresetRow {
     fn of(preset: &crate::workspace::QualityPreset) -> Self {
+        let bluray = preset.bluray_max_kbps.is_some();
+        let gop_m = preset.gop_m.filter(|m| *m != 3);
+        // M6.1340: an M without Automatic N Frames with one of its own list.
+        let gop_n = match gop_m {
+            Some(m) if !automatic_n(m) => n_frames_after(m, preset.gop_n, n_frames_most(bluray)),
+            _ => preset.gop_n,
+        };
         Self {
             name: preset.name.clone(),
             mbps: preset.kbps as f32 / 1000.0,
             mode: preset.mode,
             audio: preset.audio,
             quality: preset.quality,
-            bluray: preset.bluray_max_kbps.is_some(),
+            bluray,
             max_mbps: preset.bluray_max_kbps.unwrap_or(30_000) as f32 / 1000.0,
+            film: preset.film,
+            gop_m,
+            gop_n,
+            audio_kbps: preset.audio_kbps,
+            min_mbps: preset.min_kbps.unwrap_or(0) as f32 / 1000.0,
+            field_order: preset.field_order,
+            codec: preset.codec,
+        }
+    }
+
+    /// A new preset (New Preset): named by its place, 6 Mbit/s one-pass VBR, Dolby Digital, the best quality.
+    fn new(place: usize) -> Self {
+        Self {
+            name: tlf!("Preset {n}", n = place),
+            mbps: 6.0,
+            mode: TranscodeMode::Vbr,
+            audio: TranscodeAudio::DolbyDigital,
+            quality: BEST_QUALITY,
+            bluray: false,
+            max_mbps: 30.0,
+            film: false,
+            gop_m: None,
+            gop_n: None,
+            audio_kbps: None,
+            min_mbps: 0.0,
+            field_order: None,
+            codec: BdCodec::Auto,
         }
     }
 
     fn preset(self) -> crate::workspace::QualityPreset {
+        let dvd = !self.bluray;
+        let most = n_frames_most(self.bluray);
         crate::workspace::QualityPreset {
             name: self.name,
             kbps: kbps_of(self.mbps),
@@ -1398,86 +1647,447 @@ impl PresetRow {
             audio: self.audio,
             quality: self.quality,
             bluray_max_kbps: self.bluray.then(|| kbps_of(self.max_mbps)),
+            film: self.film && dvd,
+            gop_m: self.gop_m,
+            gop_n: self.gop_n.map(|n| n.min(most)),
+            // A PCM preset's sound has no rate to choose (a Blu-ray preset's is Dolby Digital; a DVD's rate is kept to
+            // what a DVD takes as the presets are kept).
+            audio_kbps: self
+                .audio_kbps
+                .filter(|_| self.bluray || self.audio == TranscodeAudio::DolbyDigital),
+            // M6.1328: none at a constant rate (the target is the rate), no more than the target.
+            min_kbps: (self.min_mbps > 0.0 && self.mode != TranscodeMode::Cbr)
+                .then(|| kbps_of(self.min_mbps).min(kbps_of(self.mbps))),
+            field_order: self.field_order,
+            codec: if self.bluray {
+                self.codec
+            } else {
+                BdCodec::Auto
+            },
         }
+    }
+
+    /// M6.1332: whether the preset is a Blu-ray one of H.264, which has no GOP and no least rate to set (Encore's).
+    fn h264(&self) -> bool {
+        self.bluray && self.codec == BdCodec::H264
     }
 }
 
-/// One preset's row of Edit Quality Presets (`index` keeps its widgets apart): whether Delete was clicked.
-fn preset_row(ui: &mut egui::Ui, index: usize, row: &mut PresetRow) -> bool {
-    let _ = ui.add(
-        crate::widgets::Text::singleline(&mut row.name)
-            .desired_width(200.0)
-            .char_limit(60),
-    );
-    let rates = MIN_TRANSCODE_KBPS as f32 / 1000.0..=MAX_TRANSCODE_KBPS as f32 / 1000.0;
-    let _ = ui.add(
-        crate::widgets::Number::new(&mut row.mbps)
-            .range(rates.clone())
-            .speed(0.1)
-            .fixed_decimals(1)
-            .suffix(" Mbps"),
-    );
-    // Encore's export formats: MPEG2-DVD, or a Blu-ray one (M6.328: for any Blu-ray format, with a peak rate).
-    if let Some(bluray) = crate::select::Choice::new(tl!("Disc:"), row.bluray)
-        .id_source(("quality_preset_disc", index))
-        .option(false, "DVD")
-        .option(true, "Blu-ray")
-        .show(ui)
-        .picked
-    {
-        row.bluray = bluray;
+/// M6.1332: the N Frames a preset offers with M Frames `m`, as Encore's: the multiples of M from 8 up to `most` (a DVD's
+/// 18, a Blu-ray's 60, made no longer than the disc takes).
+fn n_frames_of(m: u8, most: u8) -> Vec<u8> {
+    (8..=most).filter(|n| n % m.max(1) == 0).collect()
+}
+
+/// M6.1322: the most N Frames a DVD preset (18) or a Blu-ray one (60) lists.
+fn n_frames_most(bluray: bool) -> u8 {
+    if bluray {
+        disccraft_project::MAX_BD_GOP_N_FRAMES
+    } else {
+        disccraft_project::MAX_GOP_N_FRAMES
     }
+}
+
+/// M6.1340: whether N Frames offers DiscCraft's Automatic with M Frames `m`: with DiscCraft's own M of 3 and M6.1322's
+/// 2; with an M of 4 to 8, Encore's N Frames only.
+fn automatic_n(m: u8) -> bool {
+    m <= 3
+}
+
+/// M6.1332: N Frames as Encore's dialog sets it when M Frames becomes `m`: kept where the new list has it, else 15, else
+/// 12, else the nearest to 15 of the list. Automatic stays (M6.1340: where the M offers it, [`automatic_n`]).
+fn n_frames_after(m: u8, n: Option<u8>, most: u8) -> Option<u8> {
+    let listed = n_frames_of(m, most);
+    match n {
+        Some(n) if listed.contains(&n) => return Some(n),
+        None if automatic_n(m) => return None,
+        _ => {}
+    }
+    [15, 12]
+        .into_iter()
+        .find(|n| listed.contains(n))
+        .or_else(|| listed.iter().copied().min_by_key(|n| n.abs_diff(15)))
+}
+
+/// M6.1332: the name of a field order in the preset's list (Encore's).
+fn field_order_name(order: Option<FieldOrder>) -> &'static str {
+    match order {
+        None => tl!("Automatic (based on source)"),
+        Some(FieldOrder::Progressive) => tl!("None (Progressive)"),
+        Some(FieldOrder::Upper) => tl!("Upper"),
+        Some(FieldOrder::Lower) => tl!("Lower"),
+    }
+}
+
+/// M6.1332: the field orders a preset offers, as Encore's: a DVD one's at 29.97 / 25 all of them, at 23.976 (film) none
+/// or Automatic, a Blu-ray one's Upper, Lower or Automatic (its progressive formats have no fields either way).
+fn field_orders(row: &PresetRow) -> Vec<Option<FieldOrder>> {
     if row.bluray {
-        ui.label(tl!("Peak "));
-        let _ = ui
-            .add(
-                crate::widgets::Number::new(&mut row.max_mbps)
-                    .range(rates)
+        vec![Some(FieldOrder::Upper), Some(FieldOrder::Lower), None]
+    } else if row.film {
+        vec![Some(FieldOrder::Progressive), None]
+    } else {
+        vec![
+            Some(FieldOrder::Progressive),
+            Some(FieldOrder::Upper),
+            Some(FieldOrder::Lower),
+            None,
+        ]
+    }
+}
+
+/// The Edit Quality Presets dialog's copy of the presets while it is open, and the one shown (M6.1322: as Encore's
+/// export settings, one preset at a time, picked in the Preset list beside its new and delete buttons).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(crate) struct PresetsDraft {
+    pub(crate) rows: Vec<PresetRow>,
+    /// The shown preset's place in `rows`.
+    pub(crate) chosen: usize,
+}
+
+/// The Preset row of Edit Quality Presets: the list of the presets by name, then New Preset and Delete as icons (as
+/// Encore's export settings have its preset's icons beside its list: the Craft apps' own drawings, rule 2). M6.1322:
+/// each preset had been a row of its own, wider than the dialog, so that its Delete button was squeezed to "...".
+fn preset_picker(ui: &mut egui::Ui, draft: &mut PresetsDraft) {
+    let room = draft.rows.len() < crate::workspace::MAX_QUALITY_PRESETS;
+    ui.horizontal(|ui| {
+        ui.label(tl!("Preset:"));
+        if draft.rows.is_empty() {
+            ui.label(egui::RichText::new(tl!("No presets yet")).weak());
+        } else {
+            let names: Vec<(usize, String)> = draft
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(place, row)| (place, row.name.clone()))
+                .collect();
+            if let Some(chosen) = crate::select::Choice::new(tl!("Preset:"), draft.chosen)
+                .id_source("quality_preset_pick")
+                .options(names)
+                .width(COMBO_WIDTH)
+                .show(ui)
+                .picked
+            {
+                draft.chosen = chosen;
+            }
+        }
+        let added = ui
+            .add_enabled_ui(room, |ui| {
+                crate::icons::icon_button(ui, crate::icons::Icon::NewItem, tl!("New Preset"), false)
+            })
+            .inner
+            .clicked();
+        if added {
+            draft
+                .rows
+                .push(PresetRow::new(draft.rows.len().saturating_add(1)));
+            draft.chosen = draft.rows.len().saturating_sub(1);
+        }
+        let deleted = ui
+            .add_enabled_ui(!draft.rows.is_empty(), |ui| {
+                crate::icons::icon_button(ui, crate::icons::Icon::Trash, tl!("Delete"), false)
+            })
+            .inner
+            .clicked();
+        if deleted && draft.chosen < draft.rows.len() {
+            let _ = draft.rows.remove(draft.chosen);
+            draft.chosen = draft.chosen.min(draft.rows.len().saturating_sub(1));
+        }
+    });
+}
+
+/// The fields of the shown preset of Edit Quality Presets, as Encore's export settings have them: its video (the disc,
+/// a DVD one's frame rate, the encoding, rates, quality and M6.1322 its GOP) and its sound (a DVD one's: Dolby Digital
+/// or PCM and the Dolby Digital rate).
+fn preset_fields(ui: &mut egui::Ui, row: &mut PresetRow) {
+    let rates = MIN_TRANSCODE_KBPS as f32 / 1000.0..=MAX_TRANSCODE_KBPS as f32 / 1000.0;
+    let label = |ui: &mut egui::Ui, text: &str| {
+        ui.label(text);
+    };
+    egui::Grid::new("quality_preset_fields")
+        .num_columns(2)
+        .spacing([crate::theme::GAP, crate::theme::GAP])
+        .show(ui, |ui| {
+            label(ui, tl!("Name:"));
+            let _ = ui.add(
+                crate::widgets::Text::singleline(&mut row.name)
+                    .desired_width(COMBO_WIDTH)
+                    .char_limit(60),
+            );
+            ui.end_row();
+            // Encore's export formats: MPEG2-DVD, or a Blu-ray one (M6.328: for any Blu-ray format, with a peak rate).
+            label(ui, tl!("Disc:"));
+            if let Some(bluray) = crate::select::Choice::new(tl!("Disc:"), row.bluray)
+                .id_source("quality_preset_disc")
+                .option(false, "DVD")
+                .option(true, "Blu-ray")
+                .show(ui)
+                .picked
+            {
+                row.bluray = bluray;
+            }
+            ui.end_row();
+            // M6.1332: a Blu-ray preset's codec, as Encore's export formats have one (H.264 has no GOP and no least rate
+            // to set); either: the presets of the versions before, offered for every format.
+            if row.bluray {
+                label(ui, tl!("Codec:"));
+                if let Some(codec) = crate::select::Choice::new(tl!("Codec:"), row.codec)
+                    .id_source("quality_preset_codec")
+                    .fit()
+                    .option(BdCodec::Mpeg2, "MPEG-2")
+                    .option(BdCodec::H264, "H.264")
+                    .option(BdCodec::Auto, tl!("MPEG-2 or H.264"))
+                    .tooltip(tl!(
+                        "The formats the preset is offered for. MPEG-2 or H.264: every format, the GOP and least rate MPEG-2's only"
+                    ))
+                    .show(ui)
+                    .picked
+                {
+                    row.codec = codec;
+                }
+                ui.end_row();
+            }
+            // M6.1315: a DVD preset's frame rate, as Encore's MPEG2-DVD presets have it: 23.976 is film (progressive
+            // pictures shown by 3:2 pulldown, an NTSC project's), else the TV standard's own. A Blu-ray preset's follows
+            // the format.
+            if !row.bluray {
+                label(ui, tl!("Frame Rate:"));
+                if let Some(film) = crate::select::Choice::new(tl!("Frame Rate:"), row.film)
+                    .id_source("quality_preset_rate")
+                    .fit()
+                    .option(false, "29.97 / 25")
+                    .option(true, "23.976")
+                    .show(ui)
+                    .picked
+                {
+                    row.film = film;
+                }
+                ui.end_row();
+            }
+            // M6.1332: Encore's Field Order, of the orders the preset's disc and frame rate offer.
+            let orders = field_orders(row);
+            if !orders.contains(&row.field_order) {
+                row.field_order = None;
+            }
+            label(ui, tl!("Field Order:"));
+            if let Some(order) = crate::select::Choice::new(tl!("Field Order:"), row.field_order)
+                .id_source("quality_preset_field_order")
+                .fit()
+                .options(orders.into_iter().map(|order| (order, field_order_name(order))))
+                .tooltip(tl!(
+                    "The order of the two fields of each frame. Automatic: an interlaced video's own, else DiscCraft's. Upper or Lower: a video whose fields come the other way round has them swapped, each line made of the two of the other field around it (a little softer). None: each frame one moment, an interlaced video's made whole"
+                ))
+                .show(ui)
+                .picked
+            {
+                row.field_order = order;
+            }
+            ui.end_row();
+            label(ui, tl!("Encoding:"));
+            encoding_combo(ui, "quality_preset_mode", &mut row.mode);
+            ui.end_row();
+            // M6.1328: Encore's Minimum Bitrate (VBR's: a constant rate is its target). M6.1332: none for H.264, as Encore's.
+            if !row.h264() {
+            label(ui, tl!("Minimum Bitrate:"));
+            ui.add_enabled_ui(row.mode != TranscodeMode::Cbr, |ui| {
+                let _ = ui
+                    .add(
+                        crate::widgets::Number::new(&mut row.min_mbps)
+                            .range(0.0..=row.mbps.max(0.0))
+                            .zero_is_auto()
+                            .speed(0.1)
+                            .fixed_decimals(1)
+                            .label(tl!("Minimum Bitrate:"))
+                            .suffix(" Mbps"),
+                    )
+                    .tip(if row.bluray && row.codec == BdCodec::Auto {
+                        tl!(
+                            "The least rate the video keeps to: where it would take less (a still picture), it is filled up to it with zero bytes, which the rest of the video gives up. MPEG-2 only: the H.264 encoder keeps a target and a peak. Auto: none"
+                        )
+                    } else {
+                        tl!(
+                            "The least rate the video keeps to: where it would take less (a still picture), it is filled up to it with zero bytes, which the rest of the video gives up. Auto: none"
+                        )
+                    });
+            });
+            ui.end_row();
+            }
+            label(ui, tl!("Bitrate:"));
+            let _ = ui.add(
+                crate::widgets::Number::new(&mut row.mbps)
+                    .range(rates.clone())
                     .speed(0.1)
                     .fixed_decimals(1)
-                    .label(tl!("Peak "))
+                    .label(tl!("Bitrate:"))
                     .suffix(" Mbps"),
+            );
+            ui.end_row();
+            if row.bluray {
+                label(ui, tl!("Peak "));
+                let _ = ui
+                    .add(
+                        crate::widgets::Number::new(&mut row.max_mbps)
+                            .range(rates)
+                            .speed(0.1)
+                            .fixed_decimals(1)
+                            .label(tl!("Peak "))
+                            .suffix(" Mbps"),
+                    )
+                    .tip(tl!("The highest rate a moment of the video may take"));
+                ui.end_row();
+            }
+            // Encore's quality slider: how hard the encoder searches for motion.
+            label(ui, tl!("Quality "));
+            let _ = ui
+                .add(
+                    crate::widgets::Number::new(&mut row.quality)
+                        .range(MIN_QUALITY..=BEST_QUALITY)
+                        .label(tl!("Quality ")),
+                )
+                .tip(tl!(
+                    "How hard the encoder looks for movement, 1 to 5: lower is faster, and the picture is a little worse at the same bit rate"
+                ));
+            ui.end_row();
+            if !row.h264() {
+                gop_fields(ui, row);
+            }
+            // A Blu-ray's sound is Dolby Digital (M6.1328: at the preset's rate, up to 640 kbit/s).
+            if !row.bluray {
+                label(ui, tl!("Audio:"));
+                audio_combo(ui, "quality_preset_audio", &mut row.audio);
+                ui.end_row();
+            }
+            label(ui, tl!("Audio Bitrate:"));
+            ui.add_enabled_ui(
+                row.bluray || row.audio == TranscodeAudio::DolbyDigital,
+                |ui| {
+                    let listed: &[u32] = if row.bluray {
+                        &disccraft_project::BD_AC3_KBPS
+                    } else {
+                        &disccraft_project::DVD_AC3_KBPS
+                    };
+                    let rates = listed
+                        .iter()
+                        .map(|kbps| (Some(*kbps), format!("{kbps} kbps")));
+                    if let Some(kbps) = crate::select::Choice::new(tl!("Audio Bitrate:"), row.audio_kbps)
+                        .id_source("quality_preset_audio_rate")
+                        .option(None, tl!("Automatic"))
+                        .options(rates)
+                        .tooltip(tl!("Automatic: by the channels, 192 kbit/s for stereo and 448 kbit/s for 5.1"))
+                        .show(ui)
+                        .picked
+                    {
+                        row.audio_kbps = kbps;
+                    }
+                },
+            );
+            ui.end_row();
+        });
+}
+
+/// A DVD preset's GOP fields (M6.1322, Encore's GOP Settings): M Frames, the distance between reference pictures (2 or
+/// 3, DiscCraft's own), and N Frames, the frames of a GOP (Automatic: the longest the DVD takes). M6.1328: a Blu-ray
+/// preset's too (made no longer than the Blu-ray takes). M6.1332: as Encore's: a DVD one's M Frames a list, a Blu-ray
+/// one's two buttons; N Frames the multiples of M from 8 ([`n_frames_of`]), set again when M changes
+/// ([`n_frames_after`]); Encore's tips. M6.1340: a DVD one's M of 2 to 8 ([`disccraft_project::GOP_M_FRAMES`]), and N
+/// Frames in Encore's form by how many it lists: three or more a list, two buttons, one its number.
+fn gop_fields(ui: &mut egui::Ui, row: &mut PresetRow) {
+    let most = n_frames_most(row.bluray);
+    ui.label(tl!("M Frames:"));
+    let m = row.gop_m.unwrap_or(3);
+    let m_tip = tl!("The distance between consecutive I and P frames.");
+    let picked = if row.bluray {
+        crate::widgets::radio_group(ui, tl!("M Frames:"), m, |ui| {
+            ui.horizontal(|ui| {
+                let _ = crate::widgets::radio(ui, 2_u8, "2").tip(m_tip);
+                let _ = crate::widgets::radio(ui, 3_u8, "3").tip(m_tip);
+            });
+        })
+    } else {
+        crate::select::Choice::new(tl!("M Frames:"), m)
+            .id_source("quality_preset_gop_m")
+            .fit()
+            .options(
+                disccraft_project::GOP_M_FRAMES
+                    .iter()
+                    .map(|m| (*m, m.to_string())),
             )
-            .tip(tl!("The highest rate a moment of the video may take"));
+            .tooltip(m_tip)
+            .show(ui)
+            .picked
+    };
+    if let Some(picked) = picked {
+        row.gop_m = (picked != 3).then_some(picked);
+        row.gop_n = n_frames_after(picked, row.gop_n, most);
     }
-    encoding_combo(ui, ("quality_preset_mode", index), &mut row.mode);
-    // A Blu-ray's sound is Dolby Digital.
-    ui.add_enabled_ui(!row.bluray, |ui| {
-        audio_combo(ui, ("quality_preset_audio", index), &mut row.audio);
-    });
-    // Encore's quality slider: how hard the encoder searches for motion.
-    ui.label(tl!("Quality "));
-    let _ = ui
-        .add(
-            crate::widgets::Number::new(&mut row.quality)
-                .range(MIN_QUALITY..=BEST_QUALITY)
-                .label(tl!("Quality ")),
+    ui.end_row();
+    ui.label(tl!("N Frames:"));
+    let m = row.gop_m.unwrap_or(3);
+    let listed = n_frames_of(m, most);
+    let tip = if row.bluray {
+        tl!(
+            "The distance between consecutive I frames, a multiple of M field. A Blu-ray takes a second of them at most (two of H.264 whose peak is 15 Mbps or less): a longer one is made that long. Automatic: a second (MPEG-2 a little less)"
         )
-        .tip(tl!(
-            "How hard the encoder looks for movement, 1 to 5: lower is faster, and the picture is a little worse at the same bit rate"
-        ));
-    ui.add(crate::theme::dialog_button(tl!("Delete")).small())
-        .clicked()
+    } else {
+        tl!(
+            "The distance between consecutive I frames, a multiple of M field. A DVD takes 18 at most (15 for PAL, 14 for film): a longer one is made that long. Automatic: the longest, 12 for film"
+        )
+    };
+    let shown = row
+        .gop_n
+        .map_or_else(|| tl!("Automatic").to_owned(), |n| n.to_string());
+    let picked = match listed.as_slice() {
+        // M6.1340: Encore's forms of an M without Automatic: one N Frames its number, two of them two buttons.
+        [only] if !automatic_n(m) => {
+            let _ = ui.label(only.to_string()).tip(tip);
+            (row.gop_n != Some(*only)).then_some(Some(*only))
+        }
+        [_, _] if !automatic_n(m) => {
+            crate::widgets::radio_group(ui, tl!("N Frames:"), row.gop_n, |ui| {
+                ui.horizontal(|ui| {
+                    for n in &listed {
+                        let _ = crate::widgets::radio(ui, Some(*n), n.to_string()).tip(tip);
+                    }
+                });
+            })
+        }
+        _ => {
+            let automatic = automatic_n(m).then_some((None, tl!("Automatic").to_owned()));
+            crate::select::Choice::new(tl!("N Frames:"), row.gop_n)
+                .id_source("quality_preset_gop_n")
+                .options(automatic)
+                .options(listed.iter().map(|n| (Some(*n), n.to_string())))
+                .unlisted(shown)
+                .tooltip(tip)
+                .show(ui)
+                .picked
+        }
+    };
+    if let Some(n) = picked {
+        row.gop_n = n;
+    }
+    ui.end_row();
 }
 
 impl DiscCraftApp {
-    /// File ▸ Transcode ▸ Edit Quality Presets…: opens the dialog on a copy of the presets.
+    /// File ▸ Transcode ▸ Edit Quality Presets…: opens the dialog on a copy of the presets, the first shown.
     pub(crate) fn open_quality_presets(&mut self) {
-        self.quality_presets_dialog =
-            Some(self.quality_presets.iter().map(PresetRow::of).collect());
+        self.quality_presets_dialog = Some(PresetsDraft {
+            rows: self.quality_presets.iter().map(PresetRow::of).collect(),
+            chosen: 0,
+        });
     }
 
     /// Draws the Edit Quality Presets dialog while it is open (Encore: Edit Quality Presets…, where named
-    /// transcode settings are kept; here a preset is a name, a video bit rate and how the rate is kept).
+    /// transcode settings are kept): the Preset list with its new and delete buttons, and the shown preset's fields.
     pub(crate) fn quality_presets_window(&mut self, ui: &mut egui::Ui) {
-        let Some(mut presets) = self.quality_presets_dialog.clone() else {
+        let Some(mut draft) = self.quality_presets_dialog.clone() else {
             return;
         };
         let answer = crate::widgets::dialog("quality_presets_dialog", tl!("Edit Quality Presets"))
             .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
             .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
             .show(ui, |ui| {
-                ui.set_width(680.0);
                 ui.label(
                     egui::RichText::new(tl!(
                         "Named video bit rates and encodings, offered in Transcode Settings. They are kept with DiscCraft's settings, for every project."
@@ -1486,43 +2096,17 @@ impl DiscCraftApp {
                     .small(),
                 );
                 ui.add_space(crate::theme::GAP);
-                let mut removed = None;
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    for (index, row) in presets.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            if preset_row(ui, index, row) {
-                                removed = Some(index);
-                            }
-                        });
-                    }
-                });
-                if let Some(index) = removed.filter(|index| *index < presets.len()) {
-                    let _ = presets.remove(index);
-                }
-                if presets.is_empty() {
-                    ui.label(egui::RichText::new(tl!("No presets yet")).weak());
-                }
-                let room = presets.len() < crate::workspace::MAX_QUALITY_PRESETS;
-                if ui
-                    .add_enabled(room, crate::theme::dialog_button(tl!("New Preset")))
-                    .clicked()
-                {
-                    presets.push(PresetRow {
-                        name: tlf!("Preset {n}", n = presets.len().saturating_add(1)),
-                        mbps: 6.0,
-                        mode: TranscodeMode::Vbr,
-                        audio: TranscodeAudio::DolbyDigital,
-                        quality: BEST_QUALITY,
-                        bluray: false,
-                        max_mbps: 30.0,
-                    });
+                preset_picker(ui, &mut draft);
+                if let Some(row) = draft.rows.get_mut(draft.chosen) {
+                    ui.add_space(crate::theme::GAP);
+                    preset_fields(ui, row);
                 }
             });
         match answer.accepted() {
             Some(true) => {
                 self.quality_presets_dialog = None;
                 let kept = crate::workspace::sane_quality_presets(
-                    presets.into_iter().map(PresetRow::preset).collect(),
+                    draft.rows.into_iter().map(PresetRow::preset).collect(),
                 );
                 match crate::workspace::save_quality_presets(&kept) {
                     Ok(()) => self.quality_presets = kept,
@@ -1530,7 +2114,7 @@ impl DiscCraftApp {
                 }
             }
             Some(false) => self.quality_presets_dialog = None,
-            None => self.quality_presets_dialog = Some(presets),
+            None => self.quality_presets_dialog = Some(draft),
         }
     }
 }
@@ -1612,6 +2196,30 @@ mod tests {
             |found| found.rate.to_owned(),
         );
         assert_eq!(rates, ["23.976", "24", "25", "29.97"]);
+    }
+
+    /// M6.1315: a DVD preset of the user's at 23.976 is film, offered to an NTSC project only, as Encore's own.
+    #[test]
+    fn a_film_preset_of_the_users_is_an_ntsc_projects() {
+        use crate::workspace::QualityPreset;
+        use disccraft_project::{TranscodeAudio, TranscodeMode, VideoStandard};
+        let film = vec![QualityPreset {
+            film: true,
+            ..QualityPreset::dvd(
+                "Movie",
+                5_000,
+                TranscodeMode::Vbr2Pass,
+                TranscodeAudio::DolbyDigital,
+                5,
+            )
+        }];
+        let ntsc = dvd_presets(VideoStandard::Ntsc, &film);
+        assert_eq!(
+            ntsc.last()
+                .map(|preset| (preset.name.as_str(), preset.film)),
+            Some(("Movie", true))
+        );
+        assert_eq!(dvd_presets(VideoStandard::Pal, &film).len(), 5);
     }
 
     /// M6.307: Encore's quality presets: a DVD's (the 23.976 film ones first since M6.314, an NTSC project's only;
@@ -1843,6 +2451,289 @@ mod tests {
                 "NTSC SD MPEG-2 Maximum Quality",
             ]
         );
+    }
+
+    /// M6.1320: the user's own presets come first in the whole Blu-ray list, by name and apart from Encore's, as Encore
+    /// lists them (at the top of an asset's list and of Edit Quality Presets, measured in Encore CS6).
+    #[test]
+    fn the_users_presets_come_first() {
+        use super::bluray_list;
+        use crate::workspace::QualityPreset;
+        use disccraft_project::{BdVideo, DiscKind, DiscSettings, TranscodeAudio, TranscodeMode};
+        let hd = DiscSettings {
+            kind: DiscKind::BluRay,
+            bd_video: BdVideo::Hd1080p23,
+            ..DiscSettings::default()
+        };
+        let mine = |name: &str| QualityPreset {
+            bluray_max_kbps: Some(30_000),
+            ..QualityPreset::dvd(
+                name,
+                20_000,
+                TranscodeMode::Vbr2Pass,
+                TranscodeAudio::DolbyDigital,
+                5,
+            )
+        };
+        let user = [mine("Zed"), mine("1500 mine")];
+        let (presets, _) = bluray_list(&hd, (BdVideo::Hd1080p23, false), &user);
+        let first: Vec<(&str, bool)> = presets
+            .iter()
+            .take(3)
+            .map(|entry| (entry.name.as_str(), entry.own))
+            .collect();
+        assert_eq!(
+            first,
+            [
+                ("1500 mine", true),
+                ("Zed", true),
+                ("1280x720p 23.976 High Quality H.264", false)
+            ]
+        );
+        assert_eq!(presets.iter().filter(|entry| entry.own).count(), 2);
+    }
+
+    /// M6.1332: N Frames as Encore lists them (the multiples of M from 8, a DVD's up to 18) and sets them when M changes
+    /// (kept if listed, else 15, else 12, else the nearest to 15); the field orders a preset offers; a Blu-ray preset of a
+    /// codec offered for that codec's formats only, one for either codec (the presets before) for all.
+    #[test]
+    fn a_presets_gop_field_order_and_codec_are_encores() {
+        use super::{PresetRow, field_orders, n_frames_after, n_frames_of};
+        use crate::workspace::QualityPreset;
+        use disccraft_project::{
+            BdCodec, BdVideo, FieldOrder, TranscodeAudio, TranscodeMode, VideoStandard,
+        };
+        assert_eq!(n_frames_of(2, 18), [8, 10, 12, 14, 16, 18]);
+        assert_eq!(n_frames_of(3, 18), [9, 12, 15, 18]);
+        // Encore's lists of M 4 to 8 (NTSC; M6.1340).
+        assert_eq!(n_frames_of(4, 18), [8, 12, 16]);
+        assert_eq!(n_frames_of(7, 18), [14]);
+        assert_eq!(n_frames_of(3, 15), [9, 12, 15]);
+        assert_eq!(n_frames_of(3, 60).last(), Some(&60));
+        assert_eq!(n_frames_of(2, 60).len(), 27);
+        // Encore's N after another M: 2→12, 3→15, 4→12, 5→15, 6→12, 7→14, 8→16 where the N before is not listed.
+        let after: Vec<Option<u8>> = (2..=8).map(|m| n_frames_after(m, Some(9), 18)).collect();
+        assert_eq!(
+            after,
+            [
+                Some(12),
+                Some(9),
+                Some(12),
+                Some(15),
+                Some(12),
+                Some(14),
+                Some(16)
+            ]
+        );
+        assert_eq!(n_frames_after(3, Some(13), 18), Some(15));
+        assert_eq!(n_frames_after(2, Some(18), 18), Some(18));
+        assert_eq!(n_frames_after(2, None, 18), None);
+
+        let preset = QualityPreset::dvd(
+            "Own",
+            6_000,
+            TranscodeMode::Vbr,
+            TranscodeAudio::DolbyDigital,
+            5,
+        );
+        let row = |preset: &QualityPreset| PresetRow::of(preset);
+        assert_eq!(
+            field_orders(&row(&preset)),
+            [
+                Some(FieldOrder::Progressive),
+                Some(FieldOrder::Upper),
+                Some(FieldOrder::Lower),
+                None
+            ]
+        );
+        let film = QualityPreset {
+            film: true,
+            ..preset.clone()
+        };
+        assert_eq!(
+            field_orders(&row(&film)),
+            [Some(FieldOrder::Progressive), None]
+        );
+        let bluray = |codec| QualityPreset {
+            name: format!("{codec:?}"),
+            bluray_max_kbps: Some(30_000),
+            codec,
+            ..preset.clone()
+        };
+        assert_eq!(
+            field_orders(&row(&bluray(BdCodec::H264))),
+            [Some(FieldOrder::Upper), Some(FieldOrder::Lower), None]
+        );
+        assert!(row(&bluray(BdCodec::H264)).h264() && !row(&bluray(BdCodec::Auto)).h264());
+
+        let user = [
+            bluray(BdCodec::Mpeg2),
+            bluray(BdCodec::H264),
+            bluray(BdCodec::Auto),
+        ];
+        let own = |mpeg2: bool| {
+            let format = super::bluray_format(BdVideo::Hd1080i59, mpeg2, VideoStandard::Ntsc);
+            super::bluray_presets_with(&format, &user)
+                .into_iter()
+                .skip(3)
+                .map(|preset| preset.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(own(true), ["Mpeg2", "Auto"]);
+        assert_eq!(own(false), ["H264", "Auto"]);
+        // A preset's field order goes to the asset (a Blu-ray's has no progressive one).
+        let picked = super::BlurayOwn {
+            field_order: Some(FieldOrder::Progressive),
+            ..super::BlurayOwn::default()
+        };
+        let params = picked.into_params(serde_json::json!({}));
+        assert_eq!(params.get("fieldOrder"), Some(&serde_json::Value::Null));
+        let picked = super::BlurayOwn {
+            field_order: Some(FieldOrder::Lower),
+            ..super::BlurayOwn::default()
+        };
+        let params = picked.into_params(serde_json::json!({}));
+        assert_eq!(params.get("fieldOrder"), Some(&serde_json::json!("lower")));
+    }
+
+    /// M6.1340: Encore's N Frames of an M of 4 to 8 (NTSC: M 5 10 and 15, M 6 12 and 18, M 8 8 and 16), without
+    /// DiscCraft's Automatic, which M 2 and 3 keep: choosing such an M makes Automatic Encore's N for it, and a preset
+    /// shown with an M of 4 to 8 has one of its N Frames.
+    #[test]
+    fn an_m_of_4_to_8_takes_encores_n_frames() {
+        use super::{PresetRow, automatic_n, n_frames_after, n_frames_of};
+        use crate::workspace::QualityPreset;
+        use disccraft_project::{TranscodeAudio, TranscodeMode};
+        assert_eq!(n_frames_of(5, 18), [10, 15]);
+        assert_eq!(n_frames_of(6, 18), [12, 18]);
+        assert_eq!(n_frames_of(8, 18), [8, 16]);
+        assert_eq!(n_frames_of(8, 15), [8]);
+        assert!(automatic_n(2) && automatic_n(3) && !automatic_n(4));
+        let after: Vec<Option<u8>> = (2..=8).map(|m| n_frames_after(m, None, 18)).collect();
+        assert_eq!(
+            after,
+            [None, None, Some(12), Some(15), Some(12), Some(14), Some(16)]
+        );
+        let row = |m, n| {
+            PresetRow::of(&QualityPreset {
+                gop_m: m,
+                gop_n: n,
+                ..QualityPreset::dvd(
+                    "Own",
+                    6_000,
+                    TranscodeMode::Vbr,
+                    TranscodeAudio::DolbyDigital,
+                    5,
+                )
+            })
+        };
+        let own = |row: PresetRow| (row.gop_m, row.gop_n);
+        assert_eq!(own(row(Some(3), Some(12))), (None, Some(12)));
+        assert_eq!(own(row(Some(2), None)), (Some(2), None));
+        assert_eq!(own(row(Some(8), None)), (Some(8), Some(16)));
+        assert_eq!(own(row(Some(5), Some(12))), (Some(5), Some(15)));
+        assert_eq!(own(row(Some(4), Some(8))), (Some(4), Some(8)));
+        let preset = row(Some(6), Some(18)).preset();
+        assert_eq!((preset.gop_m, preset.gop_n), (Some(6), Some(18)));
+    }
+
+    /// M6.1340: a DVD preset's N Frames in Encore's form by how many it lists with the M: M 4's three a list without
+    /// Automatic, M 5's two buttons (a click sets it), M 7's one its number; M 3's a list with DiscCraft's Automatic.
+    #[test]
+    fn a_presets_n_frames_take_encores_form() {
+        use super::{PresetRow, gop_fields};
+        use crate::i18n::tl;
+        use crate::workspace::QualityPreset;
+        use disccraft_project::{TranscodeAudio, TranscodeMode};
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let time = std::cell::Cell::new(0.0);
+        let frame = |row: &mut PresetRow, events: Vec<egui::Event>| {
+            time.set(time.get() + 0.1);
+            let input = egui::RawInput {
+                events,
+                time: Some(time.get()),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = egui::Grid::new("gop").show(ui, |ui| gop_fields(ui, row));
+            });
+            output.textures_delta.clear();
+            let mut painted = Vec::new();
+            output
+                .shapes
+                .iter()
+                .for_each(|clipped| texts(&clipped.shape, &mut painted));
+            painted
+        };
+        let row = |m: u8, n: Option<u8>| {
+            PresetRow::of(&QualityPreset {
+                gop_m: Some(m),
+                gop_n: n,
+                ..QualityPreset::dvd(
+                    "Own",
+                    6_000,
+                    TranscodeMode::Vbr,
+                    TranscodeAudio::DolbyDigital,
+                    5,
+                )
+            })
+        };
+        let shown = |painted: &[(String, egui::Rect)]| -> Vec<String> {
+            painted
+                .iter()
+                .map(|(text, _)| text.clone())
+                .filter(|text| text.chars().all(|c| c.is_ascii_digit()) || text == tl!("Automatic"))
+                .collect()
+        };
+        // M 7: its one N Frames, as a number.
+        let mut seven = row(7, None);
+        let _ = frame(&mut seven, Vec::new());
+        let painted = frame(&mut seven, Vec::new());
+        assert_eq!(shown(&painted), ["7", "14"], "{painted:?}");
+        assert_eq!(seven.gop_n, Some(14));
+        // M 5: two buttons; a click on 10 sets it.
+        let mut five = row(5, Some(15));
+        let _ = frame(&mut five, Vec::new());
+        let painted = frame(&mut five, Vec::new());
+        assert_eq!(shown(&painted), ["5", "10", "15"], "{painted:?}");
+        let at = painted
+            .iter()
+            .find(|(text, _)| text == "10")
+            .map(|(_, rect)| rect.center());
+        assert!(at.is_some(), "{painted:?}");
+        let at = at.unwrap_or_default();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut five, vec![egui::Event::PointerMoved(at)]);
+        let _ = frame(&mut five, vec![press(true)]);
+        let _ = frame(&mut five, vec![press(false)]);
+        assert_eq!(five.gop_n, Some(10));
+        // M 4: a list of its three, which shows the one chosen; M 3: a list with Automatic.
+        let mut four = row(4, None);
+        let painted = frame(&mut four, Vec::new());
+        assert_eq!(shown(&painted), ["4", "12"], "{painted:?}");
+        let mut three = row(3, None);
+        let painted = frame(&mut three, Vec::new());
+        assert_eq!(shown(&painted), ["3", tl!("Automatic")], "{painted:?}");
     }
 
     /// M10.42: Encore's whole Blu-ray list (the user's screenshots of an NTSC project, 2026-11-21): 69 presets by

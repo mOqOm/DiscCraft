@@ -135,6 +135,7 @@ fn film_made_film_again_has_each_picture_once() {
         mode: RateMode::Vbr,
         interlaced: false,
         wide: false,
+        preset: Default::default(),
     };
     let frames = transcode_h264(&path, &hd, &index, &options, &mut |_| {}).unwrap();
     assert_eq!(frames, 24);

@@ -758,6 +758,7 @@ mod tests {
             mode,
             interlaced: false,
             wide: true,
+            preset: Default::default(),
         }
     }
 

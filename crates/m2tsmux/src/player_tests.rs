@@ -1,8 +1,9 @@
 //! What a hardware player's decoder needs of a clip, read from its bytes (M6.916 and on).
 
 use crate::{
-    AUDIO_PID, Buffer, EsInput, EsUnit, IG_PID, M2tsError, MuxConfig, PCR_PID, Picture, Room,
-    SOURCE_PACKET_SIZE, Sound, StreamKind, UnitData, VIDEO_PID, mux_m2ts, mux_m2ts_with, plan_m2ts,
+    AUDIO_PID, Buffer, EsInput, EsUnit, Graphic, IG_PID, M2tsError, MuxConfig, PCR_PID, PG_PID,
+    Picture, Room, SOURCE_PACKET_SIZE, Sound, StreamKind, UnitData, VIDEO_PID, mux_m2ts,
+    mux_m2ts_with, plan_m2ts,
 };
 
 /// The 27 MHz ticks of a millisecond.
@@ -518,6 +519,89 @@ fn video_has_the_part_of_a_sound_that_is_over() -> Result<(), M2tsError> {
         assert_eq!(room.late(coded, Buffer::H264, 0).next().is_none(), fits);
         let (most, _) = held(&mux(&streams)?, VIDEO_PID, &units);
         assert_eq!(most < 3_790_000, fits, "{seconds} s: {most}");
+    }
+    Ok(())
+}
+
+/// M6.1408: subtitles beside video near what the sound leaves it are counted: what [`Room::with_graphics`] says is late,
+/// the multiplexer sends late, and what it says is in time is (the video beside the sound alone is). Video at the peak
+/// that [`Room::graphics_margin`] leaves is in time beside them, and subtitles now and then leave it what M6.1402 does.
+#[test]
+fn what_graphics_take_is_counted() -> Result<(), M2tsError> {
+    // Twenty seconds of 31 Mbit/s beside room for 31.6.
+    let units = pictures(500, |_| 155_000);
+    let coded: Vec<Picture> = units
+        .iter()
+        .map(|unit| Picture {
+            decoded: unit.dts,
+            bytes: unit.data.len() as u64,
+        })
+        .collect();
+    let sound = large_sound(20);
+    let sounds = Sound::of_units(
+        sound.kind,
+        sound.units.iter().map(|unit| (unit.dts, unit.data.len())),
+    );
+    let room = Room::beside(sounds.as_slice(), &MuxConfig::default());
+    // Display sets of `bytes`, `tracks` at a time, every `every` 90 kHz ticks from the first picture on.
+    let graphics = |every: u64, tracks: u16, bytes: usize| {
+        let times = (54_000_000..54_000_000 + 20 * 90_000).step_by(every as usize);
+        (0..tracks)
+            .map(|track| EsInput {
+                pid: PG_PID + track,
+                kind: StreamKind::Pgs,
+                units: times
+                    .clone()
+                    .map(|dts| unit(dts, dts, bytes, false))
+                    .collect(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let graphic = |streams: &[EsInput]| -> Vec<Graphic> {
+        let units = streams.iter().flat_map(|stream| &stream.units);
+        units
+            .map(|unit| Graphic {
+                decoded: unit.dts,
+                bytes: unit.data.len(),
+            })
+            .collect()
+    };
+    // None; one every three seconds; four tracks every half second (2.7 Mbit/s).
+    for (every, tracks, late) in [(90_000, 0, false), (270_000, 1, false), (45_000, 4, true)] {
+        let pg = graphics(every, tracks, 42_000);
+        let with = room.clone().with_graphics(&graphic(&pg));
+        let said = with.late(coded.iter().copied(), Buffer::H264, 0).next();
+        assert_eq!(said.is_some(), late, "{every} {tracks}");
+        let mut streams = vec![video(units.clone()), large_sound(20)];
+        streams.extend(pg);
+        let layout = mux_m2ts(&streams, &MuxConfig::default(), &mut Vec::new())?;
+        assert_eq!(layout.late_packets > 0, late, "{every} {tracks}");
+        // What video at the peak beside them takes.
+        let least = room.kbps(0) / 100;
+        let margin = with.graphics_margin(Buffer::H264, least);
+        if late {
+            assert!(margin > 2_000, "{margin}");
+        } else {
+            assert_eq!(margin, least);
+        }
+        let peak = u64::from(room.kbps(0) - margin);
+        let fitting = pictures(500, |_| (peak * 1000 / 8 / 25) as usize);
+        let fitted: Vec<Picture> = fitting
+            .iter()
+            .map(|unit| Picture {
+                decoded: unit.dts,
+                bytes: unit.data.len() as u64,
+            })
+            .collect();
+        assert!(
+            with.late(fitted.iter().copied(), Buffer::H264, 0)
+                .next()
+                .is_none()
+        );
+        let mut streams = vec![video(fitting), large_sound(20)];
+        streams.extend(graphics(every, tracks, 42_000));
+        let layout = mux_m2ts(&streams, &MuxConfig::default(), &mut Vec::new())?;
+        assert_eq!(layout.late_packets, 0, "{every} {tracks}");
     }
     Ok(())
 }

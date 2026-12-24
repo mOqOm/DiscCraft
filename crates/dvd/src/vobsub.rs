@@ -188,24 +188,112 @@ fn from_the_start(mut units: Vec<(i64, Vec<u8>)>) -> Vec<(i64, Vec<u8>)> {
 }
 
 /// The unit without its first `ms` milliseconds; `None` when nothing is left (or it does not say when it ends).
+/// M6.1446: what it shows one after another goes on from there ([`retimed`]).
 fn without_the_first(spu: &[u8], ms: i64) -> Option<Vec<u8>> {
-    let mut spu = disccraft_spu::decode_spu(spu).ok()?;
-    // A stop time counts 1024 / 90000 seconds.
-    let left = i64::from(spu.params.stop_delay?).saturating_sub(ms.saturating_mul(90) / 1024);
-    spu.params.stop_delay = Some(u16::try_from(left).ok().filter(|left| *left > 0)?);
-    spu.encode().ok()
+    retimed(spu, ms, |decoded| {
+        // A stop time counts 1024 / 90000 seconds.
+        let left =
+            i64::from(decoded.params.stop_delay?).saturating_sub(ms.saturating_mul(90) / 1024);
+        u16::try_from(left).ok().filter(|left| *left > 0)
+    })
 }
 
-/// The unit shown for `ms` milliseconds (a stop time reaches 12 minutes); `None` when it does not decode.
-fn shown_for(spu: &[u8], ms: i64) -> Option<Vec<u8>> {
+/// The unit shown for `ms` milliseconds (a stop time reaches 12 minutes) from `skip` milliseconds into it on (M6.1446:
+/// a cut that takes its head); `None` when it does not decode.
+fn shown_for(spu: &[u8], skip: i64, ms: i64) -> Option<Vec<u8>> {
+    retimed(spu, skip, |_| {
+        let steps = ms.saturating_mul(90) / 1024;
+        Some(u16::try_from(steps.max(1)).unwrap_or(u16::MAX))
+    })
+}
+
+/// M6.1446: the unit `spu` with the stop time `stop` gives it, shown from `skip` milliseconds into it on: what it shows
+/// one after another (it fades in and out, or its words light up in turn) at their times from there ([`looks_from`]).
+/// Those were lost before: the unit showed what it shows the longest all the time. One that stays as it is is written
+/// as before, byte for byte; one whose looks cannot be written so is that too. `None` when it does not decode, or
+/// `stop` gives no stop time.
+fn retimed(
+    spu: &[u8],
+    skip: i64,
+    stop: impl FnOnce(&disccraft_spu::DecodedSpu) -> Option<u16>,
+) -> Option<Vec<u8>> {
+    let looks = disccraft_spu::decode_looks(spu).unwrap_or_default();
     let mut spu = disccraft_spu::decode_spu(spu).ok()?;
-    let steps = ms.saturating_mul(90) / 1024;
-    spu.params.stop_delay = Some(u16::try_from(steps.max(1)).unwrap_or(u16::MAX));
-    spu.encode().ok()
+    let stop = stop(&spu)?;
+    spu.params.stop_delay = Some(stop);
+    spu.encode_looks(&looks_from(&looks, skip, stop))
+        .or_else(|_| spu.encode())
+        .ok()
+}
+
+/// M6.1446: the `looks` of a unit ([`disccraft_spu::decode_looks`]) when its first `skip` milliseconds are not shown
+/// and it stops at `stop` (steps of 1024 / 90000 seconds): each at its time less `skip`, to the nearest step. The one
+/// that is up where it starts is there from its start on, those at the stop time or after are left out, and one that
+/// comes at the same step as the one before (or shows the same) takes its place.
+fn looks_from(looks: &[disccraft_spu::Look], skip: i64, stop: u16) -> Vec<disccraft_spu::Look> {
+    let skip = skip.max(0).saturating_mul(90);
+    let mut kept: Vec<disccraft_spu::Look> = Vec::with_capacity(looks.len());
+    for (number, look) in looks.iter().enumerate() {
+        let at = match number {
+            0 => 0,
+            _ => i64::from(look.delay)
+                .saturating_mul(1024)
+                .saturating_sub(skip)
+                .saturating_add(512)
+                .div_euclid(1024)
+                .max(0),
+        };
+        let Some(at) = u16::try_from(at).ok().filter(|at| *at < stop) else {
+            break;
+        };
+        let look = disccraft_spu::Look {
+            delay: at,
+            ..look.clone()
+        };
+        match kept.last_mut() {
+            Some(last) if last.delay >= at => {
+                *last = disccraft_spu::Look {
+                    delay: last.delay,
+                    ..look
+                };
+            }
+            _ => kept.push(look),
+        }
+    }
+    kept.dedup_by(|later, earlier| {
+        (later.colors, later.alpha) == (earlier.colors, earlier.alpha)
+            && later.changes == earlier.changes
+    });
+    kept
+}
+
+/// M6.1354: when each of `units` (milliseconds, as [`VobSub::units`] has them) shows, in milliseconds: from its time to its
+/// stop time, or to the next one's time when that comes sooner or it has none (as [`on_timeline`] and a DVD show it). The
+/// last one, when it has no stop time, has no end of its own (a DVD shows it to the end of the title) and is left out.
+pub(crate) fn unit_times(units: &[(i64, Vec<u8>)]) -> Vec<(i64, i64)> {
+    let starts: Vec<i64> = units.iter().map(|(ms, _)| *ms).collect();
+    units
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (ms, spu))| {
+            let next = starts.get(at.saturating_add(1)).copied();
+            let stop = disccraft_spu::decode_spu(spu)
+                .ok()
+                .and_then(|spu| spu.params.stop_delay)
+                .map(|delay| ms.saturating_add(i64::from(delay) * 1024 / 90));
+            let end = match (stop, next) {
+                (Some(stop), Some(next)) => stop.min(next),
+                (Some(end), None) | (None, Some(end)) => end,
+                (None, None) => return None,
+            };
+            (end > *ms).then_some((*ms, end))
+        })
+        .collect()
 }
 
 /// M6.820: the units at their times on the timeline of `track`: moved with its clips, those in a part that was cut out
-/// gone, one of which a part is left shown for that long. A unit that is whole stays byte for byte.
+/// gone, one of which a part is left shown for that long (M6.1446: what it shows one after another from where that part
+/// starts, [`shown_for`]). A unit that is whole stays byte for byte.
 fn on_timeline(vobsub: &mut VobSub, track: &disccraft_project::SubtitleTrack) {
     if track.spans.is_empty() {
         return;
@@ -232,11 +320,15 @@ fn on_timeline(vobsub: &mut VobSub, track: &disccraft_project::SubtitleTrack) {
         else {
             continue;
         };
+        // M6.1446: how much of it a cut took at its head, where what it shows one after another goes on from.
+        let skip = track
+            .in_file(from, to)
+            .map_or(0, |(start, _)| nearest(start).saturating_sub(ms).max(0));
         let (from, to) = (nearest(from), nearest(to));
         let whole = to - from >= end - ms && stop.is_some();
         let spu = match whole {
             true => spu,
-            false => shown_for(&spu, to - from).unwrap_or(spu),
+            false => shown_for(&spu, skip, to - from).unwrap_or(spu),
         };
         vobsub.units.push((from, spu));
     }
@@ -256,13 +348,19 @@ fn frame_of(size: Option<(u16, u16)>, decoded: &[&disccraft_spu::DecodedSpu]) ->
 }
 
 /// M6.809: the units of a VobSub for a DVD whose frame is `frame`: as they are when the file is for that frame, else
-/// (a PAL disc's on an NTSC one, where they lay below the picture, or the other way around) drawn anew at its size.
-/// A unit that does not decode stays as it is.
+/// (a PAL disc's on an NTSC one, where they lay below the picture, or the other way around) drawn anew at its size
+/// (M6.1446: with what each shows one after another at its times). A unit that does not decode stays as it is.
 pub(crate) fn units_for_dvd(vobsub: &mut VobSub, frame: (u16, u16)) {
     let decoded: Vec<Option<disccraft_spu::DecodedSpu>> = vobsub
         .units
         .iter()
         .map(|(_, spu)| disccraft_spu::decode_spu(spu).ok())
+        .collect();
+    // M6.1446: and what each shows one after another, each look's changed lines scaled as the picture.
+    let looks: Vec<Vec<disccraft_spu::Look>> = vobsub
+        .units
+        .iter()
+        .map(|(_, spu)| disccraft_spu::decode_looks(spu).unwrap_or_default())
         .collect();
     let source = frame_of(vobsub.size, &decoded.iter().flatten().collect::<Vec<_>>());
     // Without its size, a file with nothing below line 480 may be for either.
@@ -277,7 +375,7 @@ pub(crate) fn units_for_dvd(vobsub: &mut VobSub, frame: (u16, u16)) {
         f64::from(frame.0) / f64::from(source.0),
         f64::from(frame.1) / f64::from(source.1),
     );
-    for ((_, unit), spu) in vobsub.units.iter_mut().zip(decoded) {
+    for (((_, unit), spu), looks) in vobsub.units.iter_mut().zip(decoded).zip(looks) {
         let scaled = spu.and_then(|spu| {
             let picture = scaled_picture(&spu, &spu.bitmap.pixels, scale, frame)?;
             let moved = picture.y;
@@ -299,13 +397,24 @@ pub(crate) fn units_for_dvd(vobsub: &mut VobSub, frame: (u16, u16)) {
                 ..spu.params
             };
             crate::fit_subpicture(&mut bitmap, params.y, frame.1);
-            let changes = scaled_changes(&spu.changes, scale, moved.saturating_sub(params.y));
+            let up = moved.saturating_sub(params.y);
+            let changes = scaled_changes(&spu.changes, scale, up);
+            let looks: Vec<disccraft_spu::Look> = looks
+                .into_iter()
+                .map(|look| disccraft_spu::Look {
+                    changes: scaled_changes(&look.changes, scale, up),
+                    ..look
+                })
+                .collect();
             let scaled = disccraft_spu::DecodedSpu {
                 bitmap,
                 params,
                 changes,
             };
-            scaled.encode().ok()
+            scaled
+                .encode_looks(&looks)
+                .or_else(|_| scaled.encode())
+                .ok()
         });
         if let Some(scaled) = scaled {
             *unit = scaled;
@@ -1128,6 +1237,236 @@ mod tests {
         assert_eq!(placed(Some(ntsc), &high, pal), (vec![(480, 36)], false));
     }
 
+    /// M6.1446: a unit of 40 x 10 at (100, 400) on NTSC (or `y` and 36 lines), that fades in over 10 and 20 steps of
+    /// 1024 / 90000 seconds, is in full from 20, has its middle lines in another colour from 40, fades out from 70 and
+    /// stops at 90.
+    fn fading(y: u16, lines: u16) -> (disccraft_spu::DecodedSpu, Vec<disccraft_spu::Look>) {
+        let spu = disccraft_spu::DecodedSpu {
+            bitmap: disccraft_spu::Bitmap {
+                width: 40,
+                height: lines,
+                pixels: vec![1; 40 * usize::from(lines)],
+            },
+            params: disccraft_spu::SpuParams {
+                x: 100,
+                y,
+                colors: [0, 1, 2, 3],
+                alpha: [0, 15, 15, 15],
+                forced: false,
+                stop_delay: Some(90),
+            },
+            changes: Vec::new(),
+        };
+        let look = |delay, contrast, changes| disccraft_spu::Look {
+            delay,
+            colors: [0, 1, 2, 3],
+            alpha: [0, contrast, 15, 15],
+            changes,
+        };
+        let middle = vec![disccraft_spu::LineChange {
+            first: y + 4,
+            last: y + 5,
+            columns: vec![disccraft_spu::ColumnChange {
+                column: 110,
+                colors: [0, 4, 2, 3],
+                alpha: [0, 15, 15, 15],
+            }],
+        }];
+        let looks = vec![
+            look(0, 0, Vec::new()),
+            look(10, 5, Vec::new()),
+            look(20, 15, Vec::new()),
+            look(40, 15, middle.clone()),
+            look(70, 5, middle),
+        ];
+        (spu, looks)
+    }
+
+    /// The times, contrasts of value 1 and changed lines of what `unit` shows one after another, and its stop time.
+    fn looks_of(unit: &[u8]) -> (Vec<(u16, u8, bool)>, Option<u16>) {
+        let looks = disccraft_spu::decode_looks(unit).unwrap();
+        let stop = disccraft_spu::decode_spu(unit).unwrap().params.stop_delay;
+        let looks = looks
+            .iter()
+            .map(|look| (look.delay, look.alpha[1], !look.changes.is_empty()))
+            .collect();
+        (looks, stop)
+    }
+
+    /// The unit `unit` as one VobSub at `ms` through [`super::on_timeline`] of `track`.
+    fn on_timeline_of(
+        unit: &[u8],
+        ms: i64,
+        track: &disccraft_project::SubtitleTrack,
+    ) -> Vec<(i64, Vec<u8>)> {
+        let mut vobsub = VobSub {
+            palette: [[0; 3]; 16],
+            language: None,
+            units: vec![(ms, unit.to_vec())],
+            size: None,
+        };
+        super::on_timeline(&mut vobsub, track);
+        vobsub.units
+    }
+
+    /// Milliseconds as ticks.
+    fn ms(count: i64) -> disccraft_project::Tick {
+        disccraft_project::Tick(count * 254_016_000)
+    }
+
+    /// M6.1446: a unit that fades in, changes colour in some lines and fades out keeps that where a cut takes its end:
+    /// what comes before the cut at its times, nothing after. It showed what it shows the longest all the time before
+    /// (the picture in full from its first moment on, and no colour change).
+    #[test]
+    fn a_fading_unit_cut_short_keeps_its_steps_up_to_the_cut() {
+        let (spu, looks) = fading(400, 10);
+        let unit = spu.encode_looks(&looks).unwrap();
+        let mut track = whole_file();
+        // The file up to 1.5 s: of the unit at 1 s, 500 ms are left (43 steps).
+        track.spans = vec![disccraft_project::SubtitleSpan {
+            start: ms(0),
+            end: Some(ms(1500)),
+            offset: ms(0),
+        }];
+        let cut = on_timeline_of(&unit, 1000, &track);
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0].0, 1000);
+        assert_eq!(
+            looks_of(&cut[0].1),
+            (
+                vec![
+                    (0, 0, false),
+                    (10, 5, false),
+                    (20, 15, false),
+                    (40, 15, true)
+                ],
+                Some(43)
+            )
+        );
+        // Up to 1.3 s: 26 steps, the colour change is not reached.
+        track.spans[0].end = Some(ms(1300));
+        let cut = on_timeline_of(&unit, 1000, &track);
+        assert_eq!(
+            looks_of(&cut[0].1),
+            (
+                vec![(0, 0, false), (10, 5, false), (20, 15, false)],
+                Some(26)
+            )
+        );
+        // A cut between two steps: the first one is all that is left.
+        track.spans[0].end = Some(ms(1100));
+        let cut = on_timeline_of(&unit, 1000, &track);
+        assert_eq!(looks_of(&cut[0].1), (vec![(0, 0, false)], Some(8)));
+    }
+
+    /// M6.1446: where a cut takes the head of a unit that fades, it shows what is up there from its start on (here in
+    /// the middle of the fade in), and what comes after at its times less the part cut off, to the nearest step; the
+    /// stop time as before. The same for a unit that starts before the video (a delay in the file), and on a Blu-ray.
+    #[test]
+    fn a_fading_unit_whose_head_is_cut_goes_on_from_the_cut() {
+        let (spu, looks) = fading(400, 10);
+        let unit = spu.encode_looks(&looks).unwrap();
+        let mut track = whole_file();
+        // The first 1.15 s of the timeline trimmed off: 150 ms of the unit at 1 s (13.2 steps) are gone. 20 steps are
+        // 227.6 ms in, 77.6 ms after the cut: 6.8 steps.
+        track.spans = vec![disccraft_project::SubtitleSpan {
+            start: ms(1150),
+            end: None,
+            offset: ms(-1150),
+        }];
+        let cut = on_timeline_of(&unit, 1000, &track);
+        assert_eq!(cut[0].0, 0);
+        let expected = vec![(0, 5, false), (7, 15, false), (27, 15, true), (57, 5, true)];
+        // 874 ms are left: 76 steps.
+        assert_eq!(looks_of(&cut[0].1), (expected.clone(), Some(76)));
+        let started = from_the_start(vec![(-150, unit.clone()), (4000, unit.clone())]);
+        assert_eq!(started[0].0, 0);
+        // 13 whole steps off the stop time, as before.
+        assert_eq!(looks_of(&started[0].1), (expected, Some(77)));
+        assert_eq!(started[1], (4000, unit.clone()));
+        // On a Blu-ray as well: one picture, its first palette and three more.
+        let vobsub = VobSub {
+            size: Some((720, 480)),
+            palette: [[255; 3]; 16],
+            language: None,
+            units: cut.clone(),
+        };
+        let path = std::path::Path::new("movie.idx");
+        let segments = super::pgs_of(&vobsub, path, (1920, 1080)).unwrap();
+        let palettes: Vec<bool> = compositions(&segments)
+            .iter()
+            .map(|shown| shown.1)
+            .collect();
+        assert_eq!(palettes, [false, true, true, true, false]);
+        // A cut right after a step: that step from the start.
+        track.spans[0].start = ms(1000 + 228);
+        track.spans[0].offset = ms(-1000 - 228);
+        let cut = on_timeline_of(&unit, 1000, &track);
+        assert_eq!(looks_of(&cut[0].1).0[..2], [(0, 15, false), (20, 15, true)]);
+    }
+
+    /// M6.1446: a PAL unit that fades and changes colour in some lines, on an NTSC DVD: drawn anew at its size with
+    /// every step at its time, the changed lines where the scaled picture has them. It had one look before.
+    #[test]
+    fn a_fading_unit_of_the_other_standard_keeps_its_steps() {
+        let (spu, looks) = fading(504, 36);
+        let unit = spu.encode_looks(&looks).unwrap();
+        let mut vobsub = VobSub {
+            palette: [[0; 3]; 16],
+            language: None,
+            units: vec![(0, unit)],
+            size: Some((720, 576)),
+        };
+        units_for_dvd(&mut vobsub, (720, 480));
+        let scaled = disccraft_spu::decode_spu(&vobsub.units[0].1).unwrap();
+        assert_eq!((scaled.params.y, scaled.bitmap.height), (420, 30));
+        let read = disccraft_spu::decode_looks(&vobsub.units[0].1).unwrap();
+        let times: Vec<(u16, u8)> = read
+            .iter()
+            .map(|look| (look.delay, look.alpha[1]))
+            .collect();
+        assert_eq!(times, [(0, 0), (10, 5), (20, 15), (40, 15), (70, 5)]);
+        let scale = (1.0, 480.0 / 576.0);
+        assert_eq!(
+            read[3].changes,
+            super::scaled_changes(&looks[3].changes, scale, 0)
+        );
+        assert_eq!(
+            (read[3].changes[0].first, read[3].changes[0].last),
+            (423, 424)
+        );
+        assert!(read[2].changes.is_empty());
+    }
+
+    /// M6.1446: units that show one look are written as before, byte for byte, where a cut takes their head or their
+    /// end and where they start before the video.
+    #[test]
+    fn units_that_stay_as_they_are_are_cut_as_before() {
+        // 88 steps are 1.001 seconds.
+        let unit = drawn(400, 30, 88);
+        let before = |stop: u16| {
+            let mut spu = disccraft_spu::decode_spu(&unit).unwrap();
+            spu.params.stop_delay = Some(stop);
+            spu.encode().unwrap()
+        };
+        let mut track = whole_file();
+        track.spans = vec![disccraft_project::SubtitleSpan {
+            start: ms(1150),
+            end: Some(ms(1700)),
+            offset: ms(-1150),
+        }];
+        // 550 ms are left: 48 steps.
+        assert_eq!(on_timeline_of(&unit, 1000, &track), [(0, before(48))]);
+        assert_eq!(
+            from_the_start(vec![(-150, unit.clone())]),
+            [(0, before(75))]
+        );
+        // One whose colours are set again to the same (by its tool): one look too.
+        let again = with_sequences(&unit, &[(30, &[4, 0xFF, 0xF0])]);
+        assert_eq!(disccraft_spu::decode_looks(&again).unwrap().len(), 1);
+        assert_eq!(on_timeline_of(&again, 1000, &track), [(0, before(48))]);
+    }
+
     /// M6.809: lines out of order and times before the start (a delay in the file) stopped a DVD build.
     #[test]
     fn units_are_put_in_order_from_the_start() {
@@ -1893,6 +2232,9 @@ id: en, index: 0
         let (text, sub) = files("0", 3, 64);
         let convert = |text: &str, sub: &[u8]| {
             if let Ok(vobsub) = super::parse_vobsub(text, sub, (path, 0)) {
+                // M6.1363: where its pictures end, which a title goes on to.
+                let times = super::unit_times(&vobsub.units);
+                assert!(times.iter().all(|(from, to)| 0 <= *from && from < to));
                 let _ = super::pgs_of(&vobsub, path, (1920, 1080));
             }
         };

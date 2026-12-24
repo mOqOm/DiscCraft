@@ -3,13 +3,13 @@ use crate::commands::find_command;
 use crate::{CommandResult, CommandSpec};
 use disccraft_project::{Project, ProjectError, Severity, has_errors, load, save as project_save};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Project check errors an edit may bring in, as Encore lets them be made in its editors: overlapping buttons (a
-/// button moved, grown or turned onto another). The project check reports them and a DVD build refuses them.
-/// M6.579: an empty timeline too (Encore's New Timeline with nothing selected), until a video is put on it.
-const EDITS_MAY_MAKE: &[&str] = &["buttonsOverlap", "emptyTimeline"];
+/// button moved, grown or turned onto another), and more buttons on a menu than a DVD has (M6.1391: a PSD with them, one
+/// added or pasted). The project check reports them. (M6.579 – M6.1357: an empty timeline too, which M6.1358 builds.)
+const EDITS_MAY_MAKE: &[&str] = &["buttonsOverlap", "tooManyButtons"];
 
 /// Maximum number of undo snapshots retained.
 pub const UNDO_LIMIT: usize = 100;
@@ -53,6 +53,17 @@ pub struct Session {
         BTreeMap<disccraft_project::TimelineId, crate::commands::BlurayStreams>,
     /// An undo group open ([`Session::begin_undo_group`], M6.697): what changes while it is open is one step.
     group: Option<UndoGroup>,
+    /// M6.1356: where the builds of the project not saved yet kept their transcodes (beside the output), which its
+    /// first `file.save` / `file.saveAs` takes along into the project's own cache, as the window's first save does.
+    pub(crate) unsaved_cache: Option<PathBuf>,
+    /// M6.1450: the names of the project's menus when it was opened, and those given to new menus since
+    /// ([`Session::new_menu_name`]). Not part of the document, and not undone: Encore names a new menu after the copy
+    /// of the library's PSD it makes for it, and the copy of a menu deleted or undone stays the project's until it is
+    /// opened again (encore-behavior.md 9.113).
+    menu_names: BTreeSet<String>,
+    /// M6.1456: tells the media reader which files' sound that moved is heard as one: those the project says so of
+    /// ([`Project::joined_sound_paths`], kept so by [`Session::sync_compositions`]).
+    joined: disccraft_transcode::JoinedSounds,
 }
 
 /// An open undo group: how deep it is nested, and whether a change in it has made its step yet.
@@ -124,6 +135,8 @@ impl Session {
     /// A session of `project`, read from a project file (that at `path`, or a copy of it).
     pub fn of(mut project: Project, path: Option<PathBuf>) -> Self {
         crate::old_lengths::keep(&mut project);
+        // M6.1330: the pictures kept in converted buttons' frames as their pixels.
+        crate::kept_pictures::make_pixels(&mut project);
         let mut session = Self {
             project,
             path,
@@ -142,9 +155,29 @@ impl Session {
             words: disccraft_project::Words::default(),
             bluray_streams: BTreeMap::new(),
             group: None,
+            unsaved_cache: None,
+            menu_names: BTreeSet::new(),
+            joined: disccraft_transcode::JoinedSounds::new(),
         };
+        session.sync_compositions();
+        session.menu_names = menu_names_of(&session.project);
         crate::old_lengths::end_with_pictures(&mut session);
+        crate::old_lengths::play_whole_videos(&mut session);
         session
+    }
+
+    /// The name a new menu called `base` gets (M6.1450, Encore's: encore-behavior.md 9.113): `base`, or `base 2`, …
+    /// when a menu the project had when it was opened, or one made since, had that name. A menu deleted, or one whose
+    /// making was undone, keeps its name taken until the project is opened again; a menu given another name does not
+    /// free its first one, nor take the new one (Encore gives two menus the same name then).
+    #[must_use]
+    pub fn new_menu_name(&self, base: &str) -> String {
+        disccraft_project::free_name(base, self.menu_names.iter().map(String::as_str))
+    }
+
+    /// Takes `name` for a new menu ([`Session::new_menu_name`]).
+    pub(crate) fn note_menu_name(&mut self, name: &str) {
+        let _ = self.menu_names.insert(name.to_owned());
     }
 
     /// Makes up the project's words (default names, a menu's PSD layers) in `words`: the display language.
@@ -176,6 +209,11 @@ impl Session {
         let target = target.to_path_buf();
         // M6.886: what was made for the project before it had a file (in the temporary folder) is kept beside it now.
         let brought = self.own_files.bring(&self.project, &target);
+        // M6.1394: the marks of videos whose sound is still being read are not saved: their reads are waited for.
+        {
+            let _wait = disccraft_transcode::NoWait::begin(false);
+            let _ = crate::commands::settle_sound_marks(&mut self.project);
+        }
         let states = self.undo.iter_mut().chain(&mut self.redo);
         for project in states.chain(std::iter::once(&mut self.project)) {
             crate::own_files::point(project, &brought);
@@ -183,7 +221,15 @@ impl Session {
         project_save(&self.project, &target).map_err(|error| error.to_string())?;
         self.path = Some(target.clone());
         self.dirty = false;
+        // (Saved, its builds keep their transcodes beside the project file: M6.633.)
+        self.unsaved_cache = None;
         Ok(target)
+    }
+
+    /// M6.1356: where the builds (and Transcode Now) of the project not saved yet kept their transcodes, beside their
+    /// output; `None` once it is saved, and when they kept them in a cache named for builds to share.
+    pub fn unsaved_cache(&self) -> Option<&Path> {
+        self.unsaved_cache.as_deref()
     }
 
     /// The file to take in when the one at `path` was saved in another app: the project's own, when the app still has
@@ -238,13 +284,21 @@ impl Session {
         self.own_files.adopt(&self.project);
     }
 
+    /// M6.1427: closes the media files kept open for the project that `next`, the project taking its place, does not use
+    /// (File ▸ New, another project opened). They stayed open until DiscCraft quit: on Windows the folder they were in could
+    /// not be moved or renamed, nor their drive ejected.
+    pub fn close_media_for(&self, next: &Project) {
+        close_dropped_media(&self.project, next);
+    }
+
     /// The temporary files made for the project go: DiscCraft quits, or another project takes its place.
     pub fn release_files(&mut self) {
         self.own_files = crate::own_files::OwnFiles::default();
     }
 
     /// Tells the media reader which composition each EffectCraft project asset shows, so that every use of the
-    /// asset (length, pictures, the build) renders the chosen one.
+    /// asset (length, pictures, the build) renders the chosen one. (And the pixel aspect ratios and, M6.1456, the sound
+    /// that moved and is heard as one, that the project chose for its files.)
     pub(crate) fn sync_compositions(&self) {
         let chosen = self
             .project
@@ -258,6 +312,8 @@ impl Session {
         disccraft_transcode::set_compositions(chosen);
         // And which files' pixels are as wide as the project says (Interpret Footage).
         disccraft_transcode::set_pixel_aspects(self.project.pixel_aspects());
+        // M6.1456: and which files' sound that moved is heard as one.
+        self.joined.set(self.project.joined_sound_paths());
     }
 
     /// Executes a command by id.
@@ -271,6 +327,12 @@ impl Session {
     /// [`Session::execute`] of the command `spec`.
     fn execute_spec(&mut self, spec: &CommandSpec, params: &Value) -> CommandResult {
         self.sync_compositions();
+        // M6.1394: a video whose sound was being read when it was imported gets its mark once it is read, before the
+        // command (and its undo step) sees the project. (M6.1456: and the media reader hears its sound so.)
+        if crate::commands::settle_sound_marks(&mut self.project) {
+            self.changed();
+            self.sync_compositions();
+        }
         self.project.words = self.words;
 
         if let Err(reason) = (spec.enabled)(self) {
@@ -280,11 +342,18 @@ impl Session {
         let empty = Value::Object(Map::new());
         let params = if params.is_null() { &empty } else { params };
 
+        // M6.1399: whether the command asks for GOPs still being read (an edit put off for them: `disccraft_transcode::PutOff`).
+        let asked = disccraft_transcode::asked_unread();
         if spec.journal {
             let snapshot = self.project.clone();
             let result = self.run_guarded(spec, params);
 
             match result {
+                // (Also one that failed: it may have failed for what it was not told.)
+                _ if disccraft_transcode::asked_unread() != asked => {
+                    self.project = snapshot;
+                    Err(crate::STILL_READING.to_owned())
+                }
                 Ok(value) => {
                     // M6.766: threaded texts flow through their frames again after every change.
                     for menu in self.project.menus.values_mut() {
@@ -298,10 +367,42 @@ impl Session {
                     // M6.1275: and the menus on Menu Default share one set, as in Encore: what changes it for one
                     // changes it for all of them.
                     self.project.follow_menu_default(&snapshot);
+                    // M6.1377: and the menus on a named set share it too.
+                    self.project.follow_named_color_sets(&snapshot);
+                    // M6.1382: and the timelines and slideshows on a named subtitle set.
+                    self.project.follow_named_subtitle_sets(&snapshot);
+                    // M6.1344: a timeline that was as long as its sound past its video ends where it does now: the
+                    // layer break the edit of its clips left past that goes. (M6.1348: the chapters stay, as in Encore
+                    // CS6: the title goes on to them.)
+                    let same_clips =
+                        |a: &disccraft_project::Timeline, b: &disccraft_project::Timeline| {
+                            a.videos() == b.videos()
+                                && a.video_trims == b.video_trims
+                                && a.video_gaps == b.video_gaps
+                                && a.audio == b.audio
+                        };
+                    let longer: Vec<disccraft_project::TimelineId> = snapshot
+                        .timelines
+                        .iter()
+                        .filter(|(id, old)| {
+                            let new = self.project.timelines.get(id);
+                            new.is_some_and(|new| !same_clips(new, old))
+                                && disccraft_dvd::black_after_video(&snapshot, old).is_some()
+                        })
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in longer {
+                        crate::commands::drop_past_the_end(self, id);
+                    }
                     // Reject only errors this command introduced, so a project loaded with
                     // existing errors can still be edited (and repaired). Errors Encore lets an
                     // edit make (overlapping buttons) are left to the project check and the build.
                     let before = snapshot.check();
+                    // (M6.1399: and what it changed after it, from what was not known yet.)
+                    if disccraft_transcode::asked_unread() != asked {
+                        self.project = snapshot;
+                        return Err(crate::STILL_READING.to_owned());
+                    }
                     let new_errors: Vec<_> = self
                         .project
                         .check()
@@ -325,6 +426,8 @@ impl Session {
                         ));
                     }
 
+                    // M6.1427: the files of assets deleted or given another file are closed.
+                    close_dropped_media(&snapshot, &self.project);
                     // M6.697: in an undo group, the group's first change makes its step; the later ones go into it.
                     let in_step = self.group.is_some_and(|group| group.stepped);
                     if self.project != snapshot && in_step {
@@ -362,7 +465,12 @@ impl Session {
                 }
             }
         } else {
-            self.run_guarded(spec, params)
+            let result = self.run_guarded(spec, params);
+            if disccraft_transcode::asked_unread() == asked {
+                result
+            } else {
+                Err(crate::STILL_READING.to_owned())
+            }
         }
     }
 
@@ -370,17 +478,29 @@ impl Session {
     /// error. Commands run in the window's own thread, so DiscCraft ended there, with the project as it was last saved.
     fn run_guarded(&mut self, spec: &CommandSpec, params: &Value) -> CommandResult {
         let run = std::panic::AssertUnwindSafe(|| (spec.run)(self, params));
-        std::panic::catch_unwind(run).unwrap_or_else(|fault| {
-            let what = fault
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| fault.downcast_ref::<&str>().copied())
-                .unwrap_or("no message");
-            Err(format!(
-                "{}: stopped by an internal error, the project is as it was before ({what})",
-                spec.id
-            ))
-        })
+        std::panic::catch_unwind(run).unwrap_or_else(|fault| Err(fault_words(spec.id, &*fault)))
+    }
+
+    /// `asset.frame` for the window, without JSON (M6.1376): the picture's pixels as bytes, not as a list of a million
+    /// numbers made, copied and read back, which was two fifths of the window's work while the Flowchart filled in its
+    /// chapters' pictures. Run as [`Session::execute`] runs a command that is no edit: a fault in it is its error.
+    pub fn asset_frame(&mut self, params: &Value) -> Result<crate::FrameAnswer, String> {
+        self.sync_compositions();
+        self.project.words = self.words;
+        let run = std::panic::AssertUnwindSafe(|| crate::commands::frame_answer(self, params));
+        std::panic::catch_unwind(run)
+            .unwrap_or_else(|fault| Err(fault_words("asset.frame", &*fault)))
+    }
+
+    /// M6.1397: [`Session::asset_frame`] without making the picture: what of the project it is made with, to make on a
+    /// thread of its own ([`crate::FrameMaking::make`]), so that reading and decoding its file does not hold the window
+    /// (the Flowchart's chapter pictures), or the answer at once (the file still opening).
+    pub fn frame_asked(&mut self, params: &Value) -> Result<crate::FrameAsked, String> {
+        self.sync_compositions();
+        self.project.words = self.words;
+        let run = std::panic::AssertUnwindSafe(|| crate::commands::frame_asked(self, params));
+        std::panic::catch_unwind(run)
+            .unwrap_or_else(|fault| Err(fault_words("asset.frame", &*fault)))
     }
 
     /// Opens an undo group (M6.697): the commands run until [`Session::end_undo_group`] that change the project make
@@ -498,6 +618,7 @@ impl Session {
         if let Some(detail) = self.undo_details.pop() {
             self.redo_details.push(detail);
         }
+        close_dropped_media(&self.project, &previous);
         self.project = previous;
         self.project.words = self.words;
         self.changed();
@@ -518,6 +639,7 @@ impl Session {
         if let Some(detail) = self.redo_details.pop() {
             self.undo_details.push(detail);
         }
+        close_dropped_media(&self.project, &next);
         self.project = next;
         self.project.words = self.words;
         self.changed();
@@ -545,6 +667,8 @@ impl Session {
 
     /// Replaces the project and clears undo/redo history.
     pub(crate) fn reset(&mut self, project: Project) {
+        self.close_media_for(&project);
+        self.menu_names = menu_names_of(&project);
         self.project = project;
         self.project.words = self.words;
         self.undo.clear();
@@ -556,7 +680,61 @@ impl Session {
         self.end_group_step();
         self.document = next_document();
         self.release_files();
+        self.unsaved_cache = None;
     }
+}
+
+/// The names of `project`'s menus (M6.1450: what a new menu's name counts when the project is opened).
+fn menu_names_of(project: &Project) -> BTreeSet<String> {
+    project
+        .menus
+        .values()
+        .map(|menu| menu.name.clone())
+        .collect()
+}
+
+/// M6.1427: closes the media files kept open for assets of `before` that `after` does not use any more (an asset deleted, its
+/// file replaced, the project closed): they stayed open until DiscCraft quit, so on Windows the folder they were in could not
+/// be moved or renamed, nor their drive ejected. Asked for again (an undo), a file is opened again.
+fn close_dropped_media(before: &Project, after: &Project) {
+    for file in dropped_media(before, after) {
+        disccraft_transcode::close_media(&file);
+    }
+}
+
+/// The media files of the assets of `before` that `after` does not use any more ([`close_dropped_media`]).
+fn dropped_media(before: &Project, after: &Project) -> std::collections::BTreeSet<PathBuf> {
+    // (The file read for an asset is its own, or one made of it: `Asset::media_file`.)
+    let same = |old: &disccraft_project::Asset, new: &disccraft_project::Asset| {
+        old.path == new.path && old.media_file() == new.media_file()
+    };
+    let gone: Vec<&disccraft_project::Asset> = before
+        .assets
+        .iter()
+        .filter(|(id, old)| after.assets.get(id).is_none_or(|new| !same(old, new)))
+        .map(|(_, old)| old)
+        .collect();
+    if gone.is_empty() {
+        return std::collections::BTreeSet::new();
+    }
+    let files = |asset: &disccraft_project::Asset| {
+        [PathBuf::from(&asset.path), asset.media_file().into_owned()]
+    };
+    let used: std::collections::BTreeSet<PathBuf> = after.assets.values().flat_map(files).collect();
+    gone.into_iter()
+        .flat_map(files)
+        .filter(|file| !used.contains(file))
+        .collect()
+}
+
+/// The error of command `id` that stopped by `fault` (a panic's payload).
+fn fault_words(id: &str, fault: &(dyn std::any::Any + Send)) -> String {
+    let what = fault
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| fault.downcast_ref::<&str>().copied())
+        .unwrap_or("no message");
+    format!("{id}: stopped by an internal error, the project is as it was before ({what})")
 }
 
 /// A new document number (see [`Session::document`]); never 0, which a default session holds.
@@ -571,6 +749,73 @@ mod tests {
     use disccraft_project::{FrameRate, Link};
     use serde_json::{Map, Value};
 
+    /// M6.1427: closing the project (File ▸ New, or another project opened) closes the media files it kept open that the
+    /// next one does not use, and so does deleting an asset or giving it another file (and the undo or redo that takes
+    /// one away). They stayed open until DiscCraft quit: on Windows the folder they were in could not be moved or renamed,
+    /// nor their drive ejected.
+    #[test]
+    fn the_media_files_of_a_closed_project_are_closed() -> Result<(), Box<dyn std::error::Error>> {
+        use std::path::Path;
+        let dir = disccraft_test_support::TempDir::new("session-closed-media")?;
+        let (used, kept) = (dir.join("used.png"), dir.join("kept.png"));
+        let picture = disccraft_test_support::pictures::stored_png(64, 48, [9, 99, 199]);
+        let opened = |path: &Path| {
+            let began = std::time::Instant::now();
+            while !disccraft_transcode::media_open(path)
+                && began.elapsed() < disccraft_test_support::LONGEST_WAIT
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            disccraft_transcode::media_open(path)
+        };
+        let mut session = Session::new();
+        for path in [&used, &kept] {
+            std::fs::write(path, &picture)?;
+            let _ = session.execute("asset.import", &serde_json::json!({ "path": path }))?;
+            disccraft_transcode::warm(path);
+            assert!(opened(path), "{}", path.display());
+        }
+        // Another project, which uses one of them. (Whether the one it uses stays open is asked of the list, not of the
+        // files kept open: other tests running alongside can push it out of them.)
+        let mut other = disccraft_project::Project::default();
+        let _ = other.add_asset(&kept)?;
+        assert_eq!(
+            super::dropped_media(&session.project, &other),
+            std::collections::BTreeSet::from([used.clone()])
+        );
+        session.reset(other);
+        assert!(!disccraft_transcode::media_open(&used));
+        let _ = session.execute("file.new", &serde_json::json!({ "discardChanges": true }))?;
+        assert!(!disccraft_transcode::media_open(&kept));
+
+        // An asset deleted, and its deletion undone and done again; an asset given another file.
+        let asset = |answer: serde_json::Value| answer["asset"].as_u64().unwrap_or_default();
+        let one = asset(session.execute("asset.import", &serde_json::json!({ "path": &used }))?);
+        let two = asset(session.execute("asset.import", &serde_json::json!({ "path": &kept }))?);
+        for path in [&used, &kept] {
+            disccraft_transcode::warm(path);
+            assert!(opened(path), "{}", path.display());
+        }
+        let _ = session.execute(
+            "project.remove",
+            &serde_json::json!({ "kind": "asset", "id": one }),
+        )?;
+        assert!(!disccraft_transcode::media_open(&used));
+        session.undo()?;
+        disccraft_transcode::warm(&used);
+        assert!(opened(&used));
+        session.redo()?;
+        assert!(!disccraft_transcode::media_open(&used));
+        let other = dir.join("other.png");
+        std::fs::write(&other, &picture)?;
+        let _ = session.execute(
+            "asset.setPath",
+            &serde_json::json!({ "asset": two, "path": &other, "others": false }),
+        )?;
+        assert!(!disccraft_transcode::media_open(&kept));
+        Ok(())
+    }
+
     /// M6.1212: a project of a newer schema is refused with the version that saved it, when the file says so.
     #[test]
     fn a_newer_project_names_the_disccraft_that_saved_it() -> Result<(), Box<dyn std::error::Error>>
@@ -578,23 +823,23 @@ mod tests {
         let dir = disccraft_test_support::TempDir::new("session-newer")?;
         let path = dir.join("Newer.dcproj");
         let mut file =
-            serde_json::json!({ "format": "disccraft-project", "version": 3, "project": {} });
+            serde_json::json!({ "format": "disccraft-project", "version": 4, "project": {} });
         std::fs::write(&path, file.to_string())?;
         let error = Session::open(&path).err().unwrap_or_default();
         assert_eq!(
             error,
             format!(
-                "{}: saved by a newer version of DiscCraft (unsupported project schema version: 3)",
+                "{}: saved by a newer version of DiscCraft (unsupported project schema version: 4)",
                 path.display()
             )
         );
-        file["savedBy"] = Value::from("0.1.0-alpha.31");
+        file["savedBy"] = Value::from("0.1.0-alpha.32");
         std::fs::write(&path, file.to_string())?;
         let error = Session::open(&path).err().unwrap_or_default();
         assert_eq!(
             error,
             format!(
-                "{}: saved by DiscCraft 0.1.0-alpha.31, newer than this DiscCraft {} (unsupported project schema version: 3)",
+                "{}: saved by DiscCraft 0.1.0-alpha.32, newer than this DiscCraft {} (unsupported project schema version: 4)",
                 path.display(),
                 disccraft_project::version::text()
             )
@@ -782,7 +1027,8 @@ mod tests {
             "timeline.addChapter",
             &obj(&[
                 ("timeline", Value::from(2_u64)),
-                ("timecode", Value::String("00:10:00;00".to_string())),
+                // (M6.1415: drop-frame with `;` only, as Encore reads it; a `:` in it counts every frame number.)
+                ("timecode", Value::String("00;10;00;00".to_string())),
                 ("name", Value::String("第2章".to_string())),
             ]),
         )?;
@@ -1017,6 +1263,78 @@ mod tests {
         let result = session.execute("project.check", &Value::Null)?;
         // (There is nothing to put on a disc.)
         assert_eq!(result.get("errors").and_then(Value::as_u64), Some(1));
+        Ok(())
+    }
+
+    /// M6.1450, Encore CS6 (encore-behavior.md 9.113): a new menu's number is not given again while the project is
+    /// open, after the menu is deleted or its making undone; a menu given another name keeps its first one taken and
+    /// does not take the new one; once the project is opened again, the names of the menus it has are what count.
+    #[test]
+    fn a_menus_number_is_not_given_again_until_the_project_is_opened_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_project::MenuId;
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("session-menu-numbers")?;
+        let mut session = Session::new();
+        let create = |session: &mut Session, params: Value| -> Result<u64, String> {
+            let made = session.execute("menu.create", &params)?;
+            made.get("menu")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "no menu".to_owned())
+        };
+        let name = |session: &Session, id: u64| {
+            session
+                .project
+                .menu(MenuId(id))
+                .map(|menu| menu.name.clone())
+                .unwrap_or_default()
+        };
+        let first = create(&mut session, json!({}))?;
+        assert_eq!(name(&session, first), "Menu");
+        session.undo()?;
+        let second = create(&mut session, json!({}))?;
+        assert_eq!(name(&session, second), "Menu 2");
+        let _ = session.execute("project.remove", &json!({"kind": "menu", "id": second}))?;
+        assert!(session.project.menus.is_empty());
+        let third = create(&mut session, json!({}))?;
+        assert_eq!(name(&session, third), "Menu 3");
+        let rename = json!({"kind": "menu", "id": third, "name": "Menu 4"});
+        let _ = session.execute("project.rename", &rename)?;
+        let fourth = create(&mut session, json!({}))?;
+        assert_eq!(name(&session, fourth), "Menu 4");
+        // A name typed for a menu is its own, and takes no number.
+        let typed = create(&mut session, json!({"name": "Menu 5"}))?;
+        let fifth = create(&mut session, json!({}))?;
+        assert_eq!(
+            (name(&session, typed), name(&session, fifth)),
+            ("Menu 5".to_owned(), "Menu 5".to_owned())
+        );
+        // A menu of the library is numbered the same way, by the name of its item.
+        let library = |session: &mut Session| -> Result<String, String> {
+            let params = json!({"preset": "menu.plain-dark", "base": "Classic"});
+            let made = session.execute("library.newMenu", &params)?;
+            let id = made.get("menu").and_then(Value::as_u64).unwrap_or_default();
+            Ok(name(session, id))
+        };
+        assert_eq!(library(&mut session)?, "Classic");
+        session.undo()?;
+        assert_eq!(library(&mut session)?, "Classic 2");
+
+        // Opened again, the names of the menus there count, not those deleted or undone before. (Encore goes by the
+        // copy of the PSD each menu was made of, which a menu given another name keeps: there "Menu 3" stays taken.)
+        let saved = dir.join("menus.dcproj");
+        let _ = session.save(Some(&saved))?;
+        let mut opened = Session::open(&saved)?;
+        let names = (0..4)
+            .map(|_| create(&mut opened, json!({})).map(|id| name(&opened, id)))
+            .collect::<Result<Vec<String>, String>>()?;
+        assert_eq!(names, ["Menu", "Menu 2", "Menu 3", "Menu 6"]);
+        let _ = session.execute("file.open", &json!({"path": saved}))?;
+        let made = create(&mut session, json!({}))?;
+        assert_eq!(name(&session, made), "Menu");
+        let _ = session.execute("file.new", &json!({}))?;
+        let made = create(&mut session, json!({}))?;
+        assert_eq!(name(&session, made), "Menu");
         Ok(())
     }
 }

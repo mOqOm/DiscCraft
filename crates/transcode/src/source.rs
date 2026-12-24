@@ -10,6 +10,7 @@ use filmcraft_time::{FrameRate, Tick};
 
 use crate::file_start::CutStart;
 use crate::frame_grid::Shown;
+use crate::moved_sound::Moved;
 use crate::pulldown::{self, Timeline};
 use crate::same_times::SameTimes;
 use crate::{TICKS_PER_SECOND, TranscodeError, io_error};
@@ -39,6 +40,8 @@ pub(crate) struct Source {
     /// M6.1123: the brightest light of a film that has more than most, and its pictures as they are coded
     /// ([`crate::bright_film`]).
     bright: Option<(f32, Arc<dyn MediaSource>)>,
+    /// M6.1449: its sound that moved to another PID on the way, and how it is heard ([`crate::moved_sound`]).
+    moved: Arc<Moved>,
 }
 
 /// How an MPEG source's video is really timed where FilmCraft times it otherwise.
@@ -82,6 +85,89 @@ pub(crate) fn nearness(rate: FrameRate, time: Tick) -> Option<(Tick, u32)> {
     (BLEND_EDGE..=256 - BLEND_EDGE)
         .contains(&weight)
         .then_some((after, weight))
+}
+
+/// M6.1431: how many times a media file was opened ([`Source::open_file`]), for tests in a process of their own and
+/// measures.
+static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of media files opened so far in this process (each opening reads the file's head and its index).
+#[must_use]
+pub fn files_opened() -> u64 {
+    OPENED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    /// M6.1431: the source this thread holds while it asks what its file is ([`Held`]).
+    static HELD: std::cell::RefCell<Option<(crate::media_cache::FileKey, Source)>> =
+        const { std::cell::RefCell::new(None) };
+    /// M6.1441: whether the next source this thread opens is held ([`Held::first`]).
+    static HOLDS_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many media files this thread has opened ([`Source::open_file`]).
+    pub(crate) static OPENED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// M6.1431: while it lives, what this thread asks of the file of a source it opened is asked of that source, also when
+/// the file has been let go of the few kept open meanwhile. A file opened ahead (`crate::media_cache::warm`) was then
+/// opened again to be asked its length, and again for its sound: two or three times a file, of a project of more files
+/// than stay open.
+pub(crate) struct Held {
+    /// Whether it began holding (one inside another does not).
+    began: bool,
+    /// Whether it holds the first source opened after it ([`Held::first`]).
+    first: bool,
+}
+
+impl Held {
+    /// Holds `source`; `None` when its file cannot be read now.
+    pub(crate) fn new(source: Source) -> Option<Self> {
+        let key = crate::media_cache::FileKey::of(&source.path)?;
+        let began = HELD.with_borrow_mut(|held| {
+            let began = held.is_none();
+            if began {
+                *held = Some((key, source));
+            }
+            began
+        });
+        Some(Self {
+            began,
+            first: false,
+        })
+    }
+
+    /// M6.1441: holds, as [`Held::new`], the first source this thread opens from now on (none is opened for it). A file
+    /// asked whether it is film was opened twice, its source let go between (of 1,000 files just imported, by the others
+    /// opened meanwhile).
+    pub(crate) fn first() -> Self {
+        let began = HELD.with_borrow(Option::is_none) && !HOLDS_FIRST.get();
+        if began {
+            HOLDS_FIRST.set(true);
+        }
+        Self { began, first: true }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.began {
+            HELD.set(None);
+            if self.first {
+                HOLDS_FIRST.set(false);
+            }
+        }
+    }
+}
+
+/// M6.1441: holds `source` (of `key`) when this thread is to hold the first it opens ([`Held::first`]).
+fn hold_if_first(key: &crate::media_cache::FileKey, source: &Source) {
+    if HOLDS_FIRST.get() && HELD.with_borrow(Option::is_none) {
+        HOLDS_FIRST.set(false);
+        HELD.set(Some((key.clone(), source.clone())));
+    }
 }
 
 impl Source {
@@ -164,6 +250,7 @@ impl Source {
                     with_the_sound: None,
                     same_times: None,
                     bright: None,
+                    moved: Arc::default(),
                 }),
                 None => Err(error),
             },
@@ -180,6 +267,24 @@ impl Source {
             cut: None,
             ..self
         }
+    }
+
+    /// M6.1393: this source shown up to `end` when that is after its pictures end, its last picture held there
+    /// ([`crate::TranscodeOptions::held_to`]). One timed otherwise than the media reader times it (MPEG video) is as it is:
+    /// only a QuickTime movie is held.
+    pub(crate) fn held_to(mut self, end: Tick) -> Self {
+        let pictures = self.media.info().duration;
+        if self.timing.is_some() || self.bright.is_some() || end <= pictures {
+            return self;
+        }
+        let mut info = self.media.info().clone();
+        info.duration = end;
+        self.media = Arc::new(HeldTo {
+            media: self.media,
+            info,
+            last: Tick(pictures.0.saturating_sub(1).max(0)),
+        });
+        self
     }
 
     /// The file it was opened from.
@@ -250,9 +355,17 @@ impl Source {
             .map_or(0, |stream| usize::try_from(stream.channels).unwrap_or(0))
     }
 
-    /// The speakers its channels are for (M6.850).
+    /// The speakers its channels are for (M6.850; M6.1449: of sound that moved, those it is heard from as one).
     pub(crate) fn speakers(&self) -> crate::speakers::Speakers {
+        if let Some(speakers) = self.moved.speakers(self.stream) {
+            return speakers.clone();
+        }
         crate::speakers::of(&self.path, self.stream, self.audio_channels())
+    }
+
+    /// M6.1449: its sound that moved to another PID on the way ([`crate::moved_sound`]).
+    pub(crate) fn moved(&self) -> &Moved {
+        &self.moved
     }
 
     /// This source reading sound stream `stream` (0: the first) instead; a file with fewer streams plays its first
@@ -407,8 +520,17 @@ impl Source {
     }
 
     /// The pixel aspect ratio of the video's picture `frame`, whatever the project chose: its own, else the file's.
+    /// M6.1385: the file's only for a picture of the size the file says (its first ones'): in a recording that changes
+    /// its pictures on the way (M6.994), an HD part after an SD one says square pixels of its own, and was drawn with the
+    /// SD part's, a fifteenth (4:3) or 64/45 (16:9) too wide.
     fn own_aspect(&self, frame: &VideoFrame) -> (u32, u32) {
-        let file = self.media.info().video.as_ref().map(|video| video.par);
+        let file = self
+            .media
+            .info()
+            .video
+            .as_ref()
+            .filter(|video| (video.width, video.height) == (frame.width, frame.height))
+            .map(|video| video.par);
         file.filter(|file| is_square(frame.par) && !is_square(*file))
             .unwrap_or(frame.par)
     }
@@ -578,22 +700,37 @@ impl Source {
                 path.display()
             )));
         }
-        let slot = crate::media_cache::slot(&key);
-        // Held while the file is opened: a second caller waits for this one's source.
-        let mut held = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(source) = held.as_ref() {
-            return Ok(source.clone());
+        let held = HELD.with_borrow(|held| {
+            let (of, source) = held.as_ref()?;
+            (*of == key).then(|| source.clone())
+        });
+        if let Some(source) = held {
+            return Ok(source);
         }
-        let source = Self::open_file(path)?;
-        *held = Some(source.clone());
+        let slot = crate::media_cache::slot(&key);
+        let source = {
+            // Held while the file is opened: a second caller waits for this one's source.
+            let mut held = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(source) = held.as_ref() {
+                source.clone()
+            } else {
+                let source = Self::open_file(path)?;
+                *held = Some(source.clone());
+                source
+            }
+        };
+        hold_if_first(&key, &source);
         Ok(source)
     }
 
     /// M6.999: a damaged file that a reader panics on (an AIFF file of 0 samples a second, in the media reader's own
     /// reader) is one that cannot be read, told with its name like the others.
     fn open_file(path: &Path) -> Result<Self, TranscodeError> {
+        let _ = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        OPENED_HERE.set(OPENED_HERE.get().saturating_add(1));
         std::panic::catch_unwind(|| {
             let mut source = Self::open_as_read(path)?;
             source.media = crate::mirrored::as_shown(path, to_the_last_picture(path, source.media));
@@ -649,6 +786,7 @@ impl Source {
         // MPEG program, transport and video elementary streams: opened as FilmCraft's reader opener does, keeping
         // the source's own type for its timestamps. DV (a raw DV file, or an AVI of DV) is decoded here (M6.410).
         let mut with_the_sound = None;
+        let mut moved = Moved::default();
         let (media, timing): (Arc<dyn MediaSource>, _) = if let Some(dv) =
             crate::dv_source::open(name, path, &reader, &head)?
         {
@@ -679,7 +817,9 @@ impl Source {
             (picture, None)
         } else if filmcraft_codecs::mpeg::sniff(&head) && !disccraft_photo::is_flat_picture(path) {
             // (M6.1284: a picture by its header is not one, though the test can take it for a transport stream.)
-            opened_mpeg(name, path, reader)?
+            let (media, timing, sound) = opened_mpeg(name, path, reader)?;
+            moved = sound;
+            (media, timing)
         } else {
             let reader_openers = reader_openers();
             let extra = openers();
@@ -737,6 +877,7 @@ impl Source {
             with_the_sound,
             same_times: None,
             bright: None,
+            moved: Arc::new(moved),
         };
         validate_duration(source.info().duration)?;
         let bytes = std::fs::metadata(path).map_or(0, |file| file.len());
@@ -788,24 +929,25 @@ fn as_a_picture(
         .filter(is_a_still)
 }
 
-/// An MPEG program, transport or elementary stream: what it is read as, and how its video is really timed.
+/// An MPEG program, transport or elementary stream: what it is read as, how its video is really timed, and (M6.1449) its
+/// sound that moved to another PID on the way.
 fn opened_mpeg(
     name: &str,
     path: &Path,
     reader: SharedReader,
-) -> Result<(Arc<dyn MediaSource>, Option<Timing>), TranscodeError> {
+) -> Result<(Arc<dyn MediaSource>, Option<Timing>, Moved), TranscodeError> {
     let mpeg = match MpegSource::open_reader(name, reader) {
         Ok(mpeg) => Arc::new(mpeg),
         Err(error) => {
             // M6.1115: sound alone, all of it DTS.
             if let Some(sound) = crate::listed::alone(name, path) {
-                return Ok((sound, None));
+                return Ok((sound, None, Moved::default()));
             }
             // M6.774: H.264 without an IDR picture (a recording cut out of a broadcast), read from its I pictures.
             let ((media, presented), file) = crate::open_gops::open(name, path)
                 .ok_or_else(|| TranscodeError::Decode(error.to_string()))?;
             let timing = container_timing(media.info(), &file, &presented, true);
-            return Ok((media, timing));
+            return Ok((media, timing, Moved::default()));
         }
     };
     let media: Arc<dyn MediaSource> = mpeg.clone();
@@ -814,11 +956,11 @@ fn opened_mpeg(
         && media.info().duration <= Tick(0)
         && let Some(sound) = crate::listed::alone(name, path)
     {
-        return Ok((sound, None));
+        return Ok((sound, None, Moved::default()));
     }
     let Some(file) = mpeg.file() else {
         let timing = es_timing(&*media, path);
-        return Ok((media, timing));
+        return Ok((media, timing, Moved::default()));
     };
     // M6.776: a transport stream of recordings joined end to end, whose clock is set anew in the middle, is read with
     // one that runs on (M6.783: and a program stream whose sound can be taken out of it).
@@ -828,14 +970,14 @@ fn opened_mpeg(
         && let Some(((media, presented), file)) = crate::open_gops::open(name, path)
     {
         let timing = container_timing(media.info(), &file, &presented, true);
-        return Ok((media, timing));
+        return Ok((media, timing, Moved::default()));
     }
     // M6.783: H.264 and HEVC cut in the middle of a picture end with the last whole one.
     if crate::cut_ends::is_cut_for_readers(path, file)
         && let Some(((media, presented), file)) = crate::open_gops::open(name, path)
     {
         let timing = container_timing(media.info(), &file, &presented, true);
-        return Ok((media, timing));
+        return Ok((media, timing, Moved::default()));
     }
     let presented = mpeg.video_pts();
     // M6.774: H.264 with IDR pictures far apart is read from the I pictures between them (M6.1239: and H.264 whose
@@ -849,10 +991,16 @@ fn opened_mpeg(
     let first = presented.first().copied().flatten();
     let sounds = crate::ts_audio::misplayed(&media, path, file, first);
     let media = crate::placed_sound::steadied(media, sounds);
+    // M6.1449: sound that moved to another PID on the way, heard as one where the project says so.
+    let chains = crate::ts_audio::listed(file, &media)
+        .map(|listed| crate::moved_sound::chains(path, file, &listed))
+        .unwrap_or_default();
+    let origin = first.or_else(|| crate::leading::video_start_90k(file));
+    let (media, moved) = crate::moved_sound::joined(path, media, chains, origin.unwrap_or(0));
     let timing = container_timing(media.info(), file, &presented, is_placed);
     // M6.1199: MPEG-2 as long as its pictures are shown.
     let timing = timing.map(|timing| by_its_fields(timing, file, path));
-    Ok((media, timing))
+    Ok((media, timing, moved))
 }
 
 /// `frames` sample frames at `sample_rate` from `start` on, of sound that starts `by` later than `start` counts from
@@ -1057,6 +1205,61 @@ fn dv_pixel_aspect(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSou
 struct PictureLength {
     media: Arc<dyn MediaSource>,
     info: MediaInfo,
+}
+
+/// M6.1393: `media` shown for longer than its pictures ([`Source::held_to`]): a picture asked for after them is the last one.
+struct HeldTo {
+    media: Arc<dyn MediaSource>,
+    info: MediaInfo,
+    /// A time inside the last picture.
+    last: Tick,
+}
+
+impl HeldTo {
+    /// `req` for a picture at its time, or at the last one's when it is after them.
+    fn within(&self, mut req: FrameRequest) -> FrameRequest {
+        req.time = req.time.min(self.last);
+        req
+    }
+}
+
+impl MediaSource for HeldTo {
+    fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    fn video_frame(
+        &self,
+        req: FrameRequest,
+    ) -> Result<Arc<VideoFrame>, filmcraft_media::MediaError> {
+        self.media.video_frame(self.within(req))
+    }
+
+    fn video_frame_unturned(
+        &self,
+        req: FrameRequest,
+    ) -> Result<(Arc<VideoFrame>, u8), filmcraft_media::MediaError> {
+        self.media.video_frame_unturned(self.within(req))
+    }
+
+    fn audio(
+        &self,
+        start: i64,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Result<AudioBuffer, filmcraft_media::MediaError> {
+        self.media.audio(start, frames, sample_rate)
+    }
+
+    fn audio_stream(
+        &self,
+        stream: usize,
+        start: i64,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Result<AudioBuffer, filmcraft_media::MediaError> {
+        self.media.audio_stream(stream, start, frames, sample_rate)
+    }
 }
 
 impl MediaSource for PictureLength {

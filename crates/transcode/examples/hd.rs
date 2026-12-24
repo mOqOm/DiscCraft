@@ -41,6 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         mode: disccraft_transcode::RateMode::Vbr,
         interlaced: false,
         wide: false,
+        preset: Default::default(),
     };
     let started = std::time::Instant::now();
     let scan = std::env::var_os("DISCCRAFT_SCAN_FILE").map(std::path::PathBuf::from);

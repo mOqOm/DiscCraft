@@ -42,9 +42,12 @@ craft-color-ui = { workspace = true, features = ["ui"] }
 craft-mcp-server.workspace = true
 # M9.65: checking for, downloading and installing a newer release.
 craft-update.workspace = true
-# M9.71: autosave and recovering unsaved work; M9.73: the log file and the crash log.
-craft-platform.workspace = true
+# M9.71: autosave and recovering unsaved work; M9.73: the log file and the crash log; M6.1360: which system and processor
+# the log is of.
+craft-platform = { workspace = true, features = ["diagnostics"] }
 log.workspace = true
+# M6.1355: waits for the device tried out before a new window is made.
+pollster.workspace = true
 sys-locale.workspace = true
 cpal.workspace = true
 chrono.workspace = true
@@ -62,6 +65,9 @@ craft-fonts-build = { workspace = true, features = ["subset"] }
 
 [dev-dependencies]
 disccraft-test-support.workspace = true
+# M6.1412: how often a pass asks the system about the media files, and the files' MPEG-2 video.
+disccraft-transcode.workspace = true
+disccraft-mpeg2venc.workspace = true
 
 [lints]
 workspace = true

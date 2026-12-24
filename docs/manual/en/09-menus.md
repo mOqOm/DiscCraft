@@ -12,15 +12,36 @@
 
 | Method | Result |
 |---|---|
-| **File ▸ New ▸ Menu** (Ctrl+M) | An empty menu with guides included |
+| **File ▸ New ▸ Menu** (Ctrl+M) | The default menu of the set the **Library** shows (**Plain Dark** to begin with; **Blank Menu** for an empty one with guides) |
 | **File ▸ Import ▸ Menu…** (Shift+Ctrl+I) | Turns a PSD / `.pcraft` file into a menu. Groups starting with `(+)` become buttons |
+| **File ▸ New ▸ Pop-up Menu** | The same menu as a Blu-ray pop-up menu ([16.1](16-bluray.md#161-pop-up-menus)) |
 | A preset in the **Library** for **New Menu** | Creates from a DiscCraft-specific template |
+| Right-clicking a menu in the **Library** | **Create New Menu**, **Create New Pop-up Menu**, or **Create New Menu Page**: a new page of the open menu with that menu's buttons over the open menu's background |
 | **Menu ▸ Add New Page** | The next page of the open menu (same background and settings; see "Menu Pages" below) |
 
-The first menu you create automatically becomes the **Title Button**. The **First Play** is the first timeline you create;
+The first menu you create, other than a pop-up menu, automatically becomes the **Title Button**. The **First Play** is the first timeline you create;
 set it to the menu if the disc should open there ([10.1](10-navigation.md#101-first-play-and-title-button)).
 
 ![Menu window](../images/en/menus/window-menu.png)
+
+> **Details**: the menu that **New Menu** makes
+>
+> - As in Encore, it is the default menu of the set shown in the **Library**, whichever item is selected there. To choose
+>   it, right-click a menu in the Library and choose **Set as Default Menu**. A star on the item's icon marks it.
+> - Each set has its own default menu, one for NTSC projects and one for PAL projects. DVD and Blu-ray projects share it.
+> - In the **General** set it is **Plain Dark** until you choose another. In a set of your own it is the set's first menu
+>   until you choose one. When the set has no menu, **New Menu** makes an empty menu.
+> - To get an empty menu every time, as earlier versions made it, make **Blank Menu** the default.
+> - DiscCraft's own menus and the ones you save are made in the project's size and shape. (Encore's are files of a fixed
+>   size, so there the menu may be SD in an HD project.)
+> - A background of the Library can be the default too: it makes a menu with no buttons.
+> - Each set also has a default button, the same one for NTSC and PAL: what is dragged from the Project panel onto a menu
+>   makes that button, linked to it ([17.7](17-advanced.md#177-five-ways-to-link-buttons)). Right-click a button in the Library and
+>   choose **Set as Default Button**. In the **General** set it is **Wide Button** until you choose another.
+> - **New Set…** starts with a copy of the default menu and the default button of the set shown. A menu or button you chose
+>   as a default cannot be deleted until you choose another, also when it is the default of the other television standard
+>   only.
+> - When the file of a default menu is gone, the status bar says so and no menu is made; such an item can be deleted.
 
 The layer names in PSD or PhotoCraft files exported by DiscCraft (Background, Highlight, Video Thumbnail, Text, Page),
 and the names DiscCraft assigns within the project (buttons added without text, unnamed chapters, Previous / Next for
@@ -34,8 +55,13 @@ PSD layer name conventions: Groups starting with `(+)` are buttons (including `(
 >
 > - `(%)` is a Video Thumbnail button, `(^)` is Auto Activate
 > - When the Color Set is **Automatic**, colors are taken from layers: The color of the first button layer (the last
->   opaque pixel of each layer) becomes Highlight Group 1; the next button with a different color becomes Group 2;
->   buttons with the same color join that group; others use Group 1. A PSD with pages (`(#)` groups) has one Color Set
+>   opaque pixel of each layer) becomes Highlight Group 1; the next button whose colors do not go with it becomes
+>   Group 2; buttons whose colors go with a group join it (the first one they go with); others use Group 1. Colors go
+>   together when each layer both buttons have is of the same color and as strong (a button without a `(=2)` layer goes
+>   with one with it, and the group takes the colors it has none of yet from that button). The color of a layer below
+>   100 % opacity is drawn fainter, as in Encore (the DVD contrast is 16 times the square of the opacity: 20 % gives 1,
+>   40 % 3, 50 % 4, 80 % 10, at most 15). Colors of another strength do not go together (40 % and 100 % are in other
+>   groups; 5 % and 10 % both give 0 and are alike). A PSD with pages (`(#)` groups) has one Color Set
 >   for the whole menu: its buttons are counted page by page, the first page first, so Group 2 can be a later page's
 >   color (as in Encore). A PSD imported as a page of a menu goes on from that menu's colors
 > - Colors without layers are 47% of a light color
@@ -52,7 +78,11 @@ PSD layer name conventions: Groups starting with `(+)` are buttons (including `(
 >   is 436 lines high). A 720×480 one of D1/DV NTSC (0.9091) pixels (720×576 of 1.0940 on PAL) fills the frame; the
 >   PSDs DiscCraft writes for a menu state the frame's pixels so (and PhotoCraft keeps them), and a menu whose PSD
 >   filled the frame in an earlier version keeps it there. Its buttons,
->   highlights and video thumbnails lie over the PSD's picture. On an HD Blu-ray menu, too, the PSD is fitted into the
+>   highlights and video thumbnails lie over the PSD's picture. Each edge of a button lies at the frame's pixel nearest
+>   its place in the PSD, as in Encore; on a 16:9 menu, a PSD a little narrower than 16:9 (854×480 and the like) places
+>   its buttons across by its width before rounding, as Encore places its highlights (the picture is rounded to whole
+>   pixels, so a highlight may lie up to a pixel from the button in the picture). The buttons of a PSD imported before
+>   this version keep their places. On an HD Blu-ray menu, too, the PSD is fitted into the
 >   1920×1080 frame at its own shape (a 4:3 PSD 1440×1080 from x 240, as in Encore). A menu made from a PSD before this
 >   version keeps its PSD stretched over the frame (also when it is taken in again with **Edit Menu in PhotoCraft**;
 >   import it again or replace it with **Menu ▸ Replace Menu…** to fit it)
@@ -88,6 +118,10 @@ their original colors (gradients and blurred edges intact) in Blu-ray.
 
 > **Details**
 >
+> - `(=1)` to `(=3)` layers make highlights of their pixels whose alpha is 64 or more (about a quarter), as in Encore,
+>   whatever the layer's opacity (a layer at 20 % is a highlight wholly; how strong its color is drawn goes as the
+>   **Automatic** Color Set above says). **Export Highlights in Rich Color** shows them
+>   at their opacity
 > - Buttons with only `(=1)` layers show that layer when Selected and Activated
 > - Buttons with `(=2)` or `(=3)` layers show `(=1)` for Normal, `(=2)` for Selected, and `(=3)` for Activated (showing
 >   nothing if that layer is missing)
@@ -120,7 +154,7 @@ the arrows below the viewer.
 >   outside and taken in again (**Edit Menu in PhotoCraft**) brings its own eyes. The eye of a `(=1)`–`(=3)` layer in a
 >   button set (its highlight) does not change, as in Encore
 > - In the Links list, select a page via Menu Name ▸ **Page n**
-> - The **Color Set** (**Automatic**, **Menu Default** or **Custom**, with its colors from **Menu ▸ Edit Menu Color Set…** and the
+> - The **Color Set** (**Automatic**, **Menu Default**, a named set or **Custom**, with its colors from **Menu ▸ Edit Menu Color Set…** and the
 >   highlight colors of the menu sheet) and **Automatically Route Buttons** belong to the whole menu, as in Encore: set
 >   on any page, they go to every page, and Properties shows the same on each page. A project saved by an earlier
 >   version whose pages differ in them opens with the first page's Color Set on every page, and with **Automatically
@@ -153,22 +187,41 @@ the arrows below the viewer.
 - **Link**: right-click a button and choose where it goes from **Link**, at the top of the menu (timelines and their
   chapters, slideshows, playlists, other menus and their buttons); it sets all the selected buttons. **Specify Link…**
   below it opens the dialog. Other ways: [17.7](17-advanced.md#177-five-ways-to-link-buttons)
-- Maximum 36 buttons per menu. Set the **Default button** (the button highlighted when the menu opens, where the arrow keys start) via
+- A menu takes up to 254 buttons. A DVD has the first 36 of them: the others stay in the menu's picture, but cannot be chosen
+  on the disc. When a PSD with more is imported into a DVD project (or takes the place of a menu), **Too Many Buttons** says
+  so, as in Encore, and the project check does until there are 36 or fewer. A Blu-ray Disc has them all
+- Set the **Default button** (the button highlighted when the menu opens, where the arrow keys start) via
   Properties or right-click
 - For 16:9 DVD menus, if there are 18 or fewer buttons, highlights for 4:3 TVs viewing the menu in letterbox are
   included. With more than 18, highlights move on 16:9 TVs but do not align with buttons on 4:3 TVs, and the project
   check warns (Encore converts buttons exceeding 18 to objects)
-- Buttons can overlap during editing, but **highlights must not overlap when building the disc** (overlaps show red
-  frames, and the project check reports "Buttons overlap.")
+- Buttons can overlap during editing, but overlapping ones show red frames, and the project check reports "Buttons
+  overlap." The disc can be built with them, as in Encore, though some DVD players may not select them well
+- A menu without buttons goes on the disc too, as in Encore. There is nothing to press on it: after its duration it goes on
+  to its end action, and a menu that is held stays until the viewer presses the remote's Title button or Stop
 - Use **Object ▸ Convert to Object** to revert a button to text. On a menu made from a PSD, the button's set (its text
   and pictures) stays on the menu as a picture. As in Encore, the set becomes a plain group without its `(+)` (so in the
   Layers panel too), and its `(=1)`–`(=3)` layers (the highlight) are shown as part of the picture. A button you moved,
   resized, flipped or rotated keeps that place, size and orientation as an object, on the menu, on the disc and in the
-  PSD written out. The menu written out as a PSD keeps it a group, so taking the PSD in again does not make it a
-  button. **Undo** makes it a button again
+  PSD written out. Its video frame stays where the button had it, also where you moved it inside the button with the
+  **Direct Select Tool**, and keeps the picture it showed when you converted it, as in Encore: a poster frame set later,
+  **Motion Buttons** and deleting the timeline or the asset it was taken from do not change it (the project keeps the
+  picture itself, at the frame's size). The menu written out as a PSD keeps it a group, with the picture in its video
+  frame's layer, so taking the PSD in again does not make it a button. **Undo** makes it a button again
 - On a menu made from a PSD, deleting a button with **Clear** (Delete) takes its set off the menu and the Layers panel
   too, and the menu written out as a PSD leaves the set out (as in Encore). **Undo** brings it back. To split a menu with many buttons in
   two, duplicate the menu and delete the buttons each copy does not need
+- On a menu made from a PSD, the **Direct Select Tool** (A) picks the PSD's layers one at a time, as in Encore: click a
+  layer to choose it (the topmost one shown under the pointer; DiscCraft's own text, images and buttons come first), and
+  its row in the Layers panel and the button whose set holds it are chosen with it. Shift-click adds a layer or takes it
+  away; in the Layers panel, clicking the row of a layer that is no group chooses it, a hidden highlight (`(=1)`) too.
+  Each chosen layer shows a blue line with eight white handles and its center. Drag to move the chosen layers (a press
+  on a layer not chosen yet chooses it and moves it at once), drag a handle to resize them: a corner keeps the opposite
+  corner, a side changes one side, Shift on a corner keeps the shape and Alt resizes about the center. The arrow keys
+  move them one pixel of the PSD (Shift: ten). A button follows its set: it covers the set's layers as they are now, a
+  resized video frame (`(%)`) stretches the video, and a moved or resized highlight changes the button's highlight.
+  The menu, the disc and the menu written out as a PSD show the layers where you put them; the PSD file you imported
+  is not changed. **Undo** puts them back (the steps are named **Move** and **Scale**)
 - Use **Object ▸ Convert to Replacement Layer** (Ctrl+J) to turn selected images or shapes into replacement layers
   (marked with **(!)** in the Layers panel). Dragging a still image from the Project panel onto it replaces the layer
   content (centered and sized to fit while maintaining shape; layer opacity, shadow, and rotation remain unchanged).
@@ -183,6 +236,8 @@ the arrows below the viewer.
   > - **Vertical scale** / **Horizontal scale** stretch the letters' height and width (100 % is the font as it is)
   > - **Kerning** is either **Metrics** (font pairs) or a value from the list (−100 to 200) or entered manually (−1000
   >   to 1000, in 1/1000 em), adjusting spacing between all characters accordingly
+  > - **Tsume**, **Mojikumi** and **Kinsoku** show in the panel while **Show Asian Text Options** in the Character
+  >   panel's menu (≡) is on, as in Encore (on at first in Japanese, off in English)
   > - **Tsume** (0–100%) reduces space around Japanese characters by that percentage of the font's glyph-specific
   >   spacing (measured from outlines): Between kana and kanji, it affects the space after the previous character and
   >   before the next; for full-width punctuation, it affects the open side
@@ -190,16 +245,17 @@ the arrows below the viewer.
   >   punctuation** (all), **Half-width punctuation at line ends** (only at line ends), or two full-width spaces (as per
   >   font)
   > - Vertical tightening relies on standard Japanese font spacing (about 10% of full-width)
-  > - **Kinsoku Shori** (Line Breaking Rules) determines where paragraph text lines cannot break: **None**, **Strong
+  > - **Kinsoku** (line breaking rules) determines where paragraph text lines cannot break: **None**, **Strong
   >   kinsoku** (do not start lines with closing brackets, punctuation, small kana, or long vowels; do not end lines
   >   with opening brackets), **Weak kinsoku** (small kana and long vowels may appear at line starts)
-  > - **Kinsoku Method** determines how characters that cannot start a line are handled: **Push In First** (default; if
+  > - The Kinsoku method, chosen in the Character panel's menu (≡) as in Encore, determines how characters that cannot
+  >   start a line are handled: **Push In First** (default; if
   >   full-width punctuation fits within half its space, it stays on the previous line; periods/commas/closing brackets
   >   may slightly protrude from line end; if not, move one preceding character to the next line), **Push Out First**
   >   (move one preceding character to the next line; only push in if no break point exists), **Push Out Only** (always
   >   move one preceding character to the next line)
-  > - Turning on **Hanging punctuation** allows full-width periods/commas (、。，．) that do not fit to hang outside the
-  >   line end
+  > - Turning on **Burasagari** (hanging punctuation) in the same menu allows full-width periods/commas (、。，．) that do
+  >   not fit to hang outside the line end
   > - DiscCraft does not compress lines to make space, and hanging punctuation is counted in the alignment width
 - **Paragraph Text**: Dragging with the Text Tool (Vertical Text Tool) instead of clicking creates text with a box width
   equal to the drag distance (height for vertical), wrapping lines within it.
@@ -207,7 +263,7 @@ the arrows below the viewer.
   > **Details**
   >
   > - The same can be done via Properties **Wrap: At a width**, where you also set the width
-  > - Lines break between spaces and Japanese characters according to Kinsoku Shori settings
+  > - Lines break between spaces and Japanese characters according to the **Kinsoku** setting
   > - Manual line breaks are preserved
   > - The box is drawn at the fixed width regardless of content; alignment applies within it
   > - Dragging the white handle on the right edge (bottom for vertical) of a selected text box changes its width
@@ -263,17 +319,25 @@ the arrows below the viewer.
   > - Buttons with neither remain unchanged
   > - Opening the menu in PhotoCraft (**Edit Menu in PhotoCraft**) includes the subpicture as a hidden `(=1)` layer in
   >   the button's Layer Set in the PSD
-- **Edit ▸ Paste as Subpicture** (Shift+Ctrl+V) works for any button. Select an image or shape layer, **Copy** (or
-  **Cut**), select one button, and paste.
+- **Edit ▸ Paste as Subpicture** (Shift+Ctrl+V) works for any button. Select an image or shape layer and **Copy** it
+  (or **Cut** it), or choose a layer of the menu's PSD with the **Direct Select Tool** and **Copy** it, as in Encore.
+  Then select one button and paste.
 
   > **Details**
   >
   > - The layer's shape becomes the button's subpicture color 1 (shown as **(=1) Subpicture** in the Layers panel; added
   >   to any existing ones)
   > - The button highlights with that shape instead of text or frames
-  > - Layer color and opacity are ignored; only the shape is used
-  > - Layers extending beyond the button expand the button to include them (text and Video Thumbnail remain in place;
-  >   parts outside the screen are unused)
+  > - Layer color and opacity are ignored; only the shape is used. Where an image is transparent, the pixels at least a
+  >   quarter opaque (64 of 255 or more) make the shape, as in Encore
+  > - A layer of a PSD is taken as the menu draws it, including where it was moved or resized with the **Direct Select
+  >   Tool**. A hidden layer works too. A PSD layer can go on a button of another menu
+  > - The button reaches as far as the layer's pixels that are not fully transparent, as in Encore. A transparent
+  >   border around an image does not widen it
+  > - The shape goes in the middle of the button, wherever the layer lies, as in Encore (a layer away from the button
+  >   works too)
+  > - A shape larger than the button expands the button to include it (text and Video Thumbnail remain in place;
+  >   parts past the edge of the screen are cut off and unused, as in Encore; the shape is not moved into the screen)
   > - Highlights and remote navigation work on the expanded button
   > - Rotated buttons expand similarly while remaining rotated
   > - Removing the subpicture returns the button to a size fitting its content
@@ -312,19 +376,24 @@ movement, wrap-around, exclusion of "Next"/"Previous" buttons) and name synchron
 - **Formatting Some Characters**: Selecting characters in the **Text** field of Properties makes that row and the
   character row in the Character panel (F3) show and set values only for the selected characters (size, color, font, font
   style, bold, italic, underline, strikethrough, uppercase, tracking, baseline). Same as selecting text with the Text
-  Tool in Encore and changing it in the Character panel. The **Text** row shows the selected characters; deselecting via
+  Tool in Encore and changing it in the Character panel. The **Characters** row shows the selected characters; deselecting via
   **Whole text** applies settings to all characters. Paragraph settings like alignment and leading always apply to the
   whole text. Larger characters increase line height; paragraph text wraps at the set character width (columns by
   character length for vertical). Typed characters inherit the previous character's formatting
 - **Characters the Font Lacks** (Japanese in Arial, for example, or Korean or pictographs in a Japanese font) are drawn
   in a font of this computer that has them, in the editor and on the disc; also in button labels. Only characters that
   none of its usual fonts has become boxes, and the Project Check names them ([12](12-check.md#12-checking-the-project))
+- **Text Width**: New text and button text are drawn as wide as Encore draws them, so that they keep the font's shape on
+  a TV: fitted to the menu's pixel shape (11/10 across on an NTSC 4:3 menu, 33/40 on 16:9, 702/768 on a PAL 4:3 menu,
+  702/1024 on 16:9, 1 on an HD Blu-ray). Changing the menu's aspect ratio later leaves the text's width as it is (text
+  written on 4:3 looks wider on a TV once the menu is 16:9). Text made in 0.1.0-alpha.30 and earlier keeps its old width
+  (1 on 4:3, 3/4 on 16:9)
 - Place **Images** and **Shapes** (Rectangle / Rounded Rectangle / Ellipse) from the **Library** using **Place**. You
   can also drag from the Library to the Menu Viewer: Buttons center on the drop position; images and shapes place their
   corner at the drop position (nudged inward if off-screen); backgrounds become the menu background. Manage stacking
   order and visibility/locks in the **Layers** panel (background cannot be moved)
 - **Text Items**: Select text in the Menu Viewer and click **Add Item** in the Library to save characters, appearance,
-  and box into the **User** set (name is the first line). Listed under **Text Items** view. Use **Place** to duplicate
+  and box into the **User** set (name is the first line). Listed under the **Text** view. Use **Place** to duplicate
   at original position; dragging to Menu Viewer places top-left at drop point
 - **Layer Sets** and **Replacement Layers** (Encore library types with toggleable views): Layer Sets group multiple
   image/shape layers for placement (DiscCraft-specific **Title Band**, **Bottom Band**, **Thin Frame**, **Side Panel**);
@@ -348,8 +417,10 @@ movement, wrap-around, exclusion of "Next"/"Previous" buttons) and name synchron
   > **Details**
   >
   > - Type determined by file content: PSD with button sets (`(+)`) and other layers is a Menu; PSD with one button set
-  >   is a Button; PSD with one group is a Layer Set; PSD with one `(!)` layer is a Replacement Layer; other PSDs and
-  >   images are Images (size/name irrelevant)
+  >   is a Button; PSD with one group is a Layer Set; PSD with one `(!)` layer is a Replacement Layer; a flat PSD (its
+  >   one layer its Background, without a transparency channel, as Photoshop keeps a flat picture) is a Background, as in
+  >   Encore: **Set Background** (or a double-click or a drop on the menu) puts it in the open menu; other PSDs (one layer
+  >   with a transparency channel too, however opaque) and images are Images (size/name irrelevant)
   > - Menus work like **File ▸ Import ▸ Menu…** for **New Menu** and **Replace** (`(#)` pages preserved); images placed
   >   as image layers
   > - Buttons overlay the button's position on the PSD image, with `(=1)`–`(=3)` layers becoming highlights
@@ -364,7 +435,11 @@ movement, wrap-around, exclusion of "Next"/"Previous" buttons) and name synchron
   (180°, 90° (Clockwise), 90° (Counterclockwise)). Use Rotate Tool (R) for free angles. The **Drop Shadow** dialog has
   **Shadow color**, **Opacity**, **Angle**, **Distance**, **Size** and **Spread** (how hard the shadow's edge is)
 - **Guides**: Enter position with **View ▸ New Guide…** (Shift+Alt+Ctrl+:), manage with **Show Guides** (Ctrl+:), **Snap
-  to Guides** (Shift+Ctrl+:), **Lock Guides** (Alt+Ctrl+:), **Clear Guides**
+  to Guides** (Shift+Ctrl+:), **Lock Guides** (Alt+Ctrl+:), **Clear Guides**. Guides are thin cyan lines, as in Encore,
+  running past the menu to the edges of the viewer (the same color when locked). With the **Selection Tool** (V), drag a
+  guide by its line (or a pixel either side), on the menu or on the viewer's empty area around it. Dropped inside the
+  viewer it stays there, off the menu too; dropped outside the viewer it is deleted. Elsewhere on that area, a drag
+  selects the buttons it reaches, as from an empty place of the menu. **New Guide…** takes a position past the menu too
 
 ## 9.4 Colors and Highlights
 
@@ -372,18 +447,29 @@ Set Normal / Selected / Activated colors (highlight frames, text, subpictures) v
 
 > **Details**
 >
-> - Use **Highlight Groups** to light multiple buttons together
+> - Use **Highlight Groups** to light multiple buttons together. There are two groups, 1 and 2, as in Encore. On a menu
+>   made with an earlier version that has a button in Group 3, and only there, the dialog, the highlight rows of
+>   Properties and a button's **Highlight:** list show Group 3 too (the menu looks and builds as before)
 > - **Menu Default** is one set for the whole project: changed in one menu, it changes in every menu set to it
-> - Enter a **Name** and click **New** to save the set to the project; selectable from the dialog's **Color Set** list in
->   any menu, which then keeps a copy of its own (**Custom**: changing the named set later leaves the menu as it is)
-> - **Delete** removes selected set (imported menu colors remain)
-> - **Export…** saves set to file (`.dcmenucolors`); **Import…** loads sets from file into dialog (for other
->   menus/projects)
+> - Enter a **Name** and click **New** to save the set to the project, and it is chosen; any menu can choose it from
+>   the dialog's **Color Set** list or the **Color Set:** list of its Properties. As in Encore, the menus that choose it
+>   share it: its colors changed in one menu (**OK** in the dialog, or the highlight colors of the menu sheet) change in
+>   every menu set to it (one step of Undo)
+> - **Delete** removes selected set. As in Encore, it asks first (**Delete Color Set**: **Delete the color set
+>   “‹name›”?**): **Yes** deletes the set, and the menus set to it go to **Menu Default**, which the dialog then shows;
+>   **No** keeps it. A menu that chose a named set in an earlier version keeps a copy of its own (**Custom**)
+> - **Export…** writes the set to an Encore color set file (**Color Set Files**, `.cs`), with the name of the set
+>   chosen, which Encore reads too; **Import…** reads one (or DiscCraft's own `.dcmenucolors` from earlier versions) and,
+>   as in Encore, adds it to the project's sets under the file's name and chooses it. When a set has that name already,
+>   the dialog says **Color set name “‹name›” is already used. Assign a new name for the imported color set.** and the
+>   set is shown with **Copy of ‹name›** in **Name**: click **New** to keep it. Opacities go to the file in Encore's 16
+>   steps, so a set read back has the nearest of them
 > - Compare on canvas via **View ▸ Show Normal Subpicture / Show Selected Subpicture / Show Activated Subpicture**
->   (Ctrl+3 / Ctrl+4 / Ctrl+5); **View ▸ Show Menu Image** (Ctrl+2) shows the menu without them again
+>   (Ctrl+3 / Ctrl+4 / Ctrl+5); **View ▸ Show Menu Image** (Ctrl+2) shows the menu without them again. These four
+>   work only while you work in the Menu Viewer, after clicking its canvas (in another panel they are grey, as in Encore)
 > - A DVD menu has 16 colors for all its highlights. Each color that shows somewhere counts (a group no button uses, a
 >   color no highlight contains, or an opacity of 0% does not). Only when there are more do the most similar ones share
->   one
+>   one. With two groups there are at most 15 colors with the three normal ones, so they always fit
 > - Per-button group selection and transparent highlights are covered in
 >   [Setting Highlight Colors Per Button](17-advanced.md#175-setting-highlight-colors-per-button)
 
@@ -391,18 +477,21 @@ Set Normal / Selected / Activated colors (highlight frames, text, subpictures) v
 
 Set in the menu sheet of Properties (**Basic / Motion / Pop-up**).
 
-- Background is color / image / video asset (not timeline). On a menu that is no PSD's, an image of another shape than the screen is stretched to fill it, so crop a photo to 16:9 or 4:3 first (a PSD keeps its shape and is fitted into the frame, as in an imported menu). On a menu made from a PSD, an image that is no PSD takes the place of the PSD's bottom layer, as Encore's **Set Background** does: at its own size and shape in the middle of the PSD (one of its lines one of the PSD's), cut to the PSD and white where it does not reach, with the PSD's other layers and buttons over it; a motion menu loses its video so. The **Image:** field then shows that image, and **Undo** brings the PSD's own bottom layer back. Video makes it a Motion Menu. The Motion tab's Video and Audio can also be filled by dragging the circle on the left of the field (the pick whip) onto an asset in the Project panel (an asset of the right kind is marked gold; over anything else the line turns red). A button's transition Asset and the Basic tab's Background (a picture or a video) work the same way
+- Background is color / image / video asset (not timeline). On a menu that is no PSD's, an image of another shape than the screen is stretched to fill it, so crop a photo to 16:9 or 4:3 first (a PSD keeps its shape and is fitted into the frame, as in an imported menu). On a menu made from a PSD, an image that is no PSD (or a flat PSD, its one layer its Background) takes the place of the PSD's bottom layer, as Encore's **Set Background** does: at its own size and shape in the middle of the PSD (one of its lines one of the PSD's), cut to the PSD and white where it does not reach, with the PSD's other layers and buttons over it; a motion menu loses its video so. When the PSD's bottom layer is no Background (it has a transparency channel, as a layer that is not Photoshop's Background has), the image goes under all the PSD's layers instead, the bottom layer kept over it, and the Layers panel shows it as a locked **Background** layer under them, as Encore adds one. The **Image:** field then shows that image, and **Undo** brings the PSD's own bottom layer back. Video makes it a Motion Menu. The Motion tab's Video and Audio can also be filled by dragging the circle on the left of the field (the pick whip) onto an asset in the Project panel (an asset of the right kind is marked; over anything else the pointer shows a no-entry sign). A button's transition Asset and the Basic tab's Background (a picture or a video) work the same way
 - Adding video to PSD-created menus replaces the bottom PSD layer (background); other layers (buttons, text,
   decorations) remain on top. Setting Video to **None** in the Motion tab leaves black in the bottom layer's place, as
   in Encore, with the other layers over it (a video added again takes that place again). A menu set back to **None**
-  in an earlier version keeps its PSD background. Editing in PhotoCraft or exporting uses PSD as-is; reloading keeps
-  video
+  in an earlier version keeps its PSD background. As in Encore, the Layers panel names that bottom layer
+  **Background** and shows it locked (a bottom layer the PSD already names Background is locked without a video too;
+  the name and lock are only how the panel shows it, the PSD stays as it is). Editing in PhotoCraft or exporting uses
+  PSD as-is; reloading keeps video
 - On a menu with pages, the background, audio, duration, loops, loop point, motion buttons, aspect ratio, rich color
   highlights and user operations set on one page also go to the pages that had the same setting as that page (in Encore
   all pages are one menu). **End Action** and **Override** are set for each page. The **Color Set** and **Automatically
   Route Buttons** always go to every page ([Menu Pages](#menu-pages))
-- **Loop** (how many seconds of the video the menu uses, 1 to 30; at first as long as the video), **Loop #** (how many times it plays), **Loop Point**,
-  and for a menu without a video the **Duration** (up to 254 seconds)
+- **Loop** (how many seconds of the video the menu uses, up to 6 hours; at first as long as the video), **Loop #** (how many times it plays), **Loop Point**,
+  and for a menu without a video the **Duration** (up to 18 hours, 64,800 seconds; 6 hours with a sound or motion buttons).
+  A DVD may not hold all of a long menu ([17.6](17-advanced.md#176-adding-sound-and-motion-to-motion-menus))
 - **End Action** (destination on timeout; also via Menu ▸ Set End Action…, or the right-click menu outside the menu's
   buttons) and **Override**. Both can switch the audio and subtitle as they jump, chosen in **Specify Link…**
   ([6.5](06-timelines.md#65-end-action-override-remote-menu))
@@ -416,13 +505,16 @@ the menu background (Motion Menu). Full details on loops, audio, and hidden laye
 ## 9.6 Rebuilding in PSD
 
 - **Edit ▸ Edit Menu in PhotoCraft** (Shift+Ctrl+M): Converts menu to layered PSD and opens in PhotoCraft (or default
-  app if absent). For PSD-created menus with no text, shape or button text added and no button moved, opens the
-  original PSD directly.
+  app if absent). For PSD-created menus with no text, shape or button text added and no button moved, opens a copy of
+  that PSD. As in Encore, what opens is `<name>_temp.psd`; the menu's PSD (your own imported PSD too) is not written to.
 
   > **Details**
   >
   > - Auto-reloads on save
   > - PSD stored in `<project>.menus/`
+  > - As in Encore, each save taken in keeps the version before as `<name>_temp.psd#<n>B.psd` and the saved one as
+  >   `<name>_temp.psd#<n>A.psd` (n = 1, 2…). The menu then uses `#<n>A`, which stays as it is when the next edit
+  >   writes `_temp.psd` again. **Edit ▸ Undo** takes a reload back in one step
   > - On update, `(+)` groups are found by button name (renamed groups via Photoshop's retained Layer ID; for PSDs
   >   without IDs, overlapping groups; duplicated groups become new buttons); buttons reordered by PSD stacking
   > - Found buttons retain links and settings (including Default button and its links); new groups add buttons; missing

@@ -1,4 +1,4 @@
-use disccraft_project::{DiscSettings, Link, LinkStreams, SubtitleDefault, Tick, parse_time};
+use disccraft_project::{DiscSettings, Link, LinkStreams, SubtitleDefault, Tick};
 use serde_json::Value;
 
 /// Returns a required unsigned integer parameter.
@@ -115,13 +115,21 @@ pub(crate) fn opt_value<'a>(params: &'a Value, name: &str) -> Option<&'a Value> 
 
 /// Parses either a timecode or raw tick time parameter.
 pub(crate) fn time_param(params: &Value, settings: &DiscSettings) -> Result<Tick, String> {
+    time_param_at(params, settings.frame_rate())
+}
+
+/// M6.1403: [`time_param`] with a timecode counting the frames of `rate` (a timeline's own).
+pub(crate) fn time_param_at(
+    params: &Value,
+    rate: disccraft_project::FrameRate,
+) -> Result<Tick, String> {
     if let Some(value) = params.get("timecode")
         && !value.is_null()
     {
         let text = value
             .as_str()
             .ok_or_else(|| "parameter \"timecode\" must be a string".to_string())?;
-        return parse_time(text, settings)
+        return disccraft_project::parse_time_at(text, rate)
             .map_err(|error| format!("parameter \"timecode\" is invalid: {error}"));
     }
 

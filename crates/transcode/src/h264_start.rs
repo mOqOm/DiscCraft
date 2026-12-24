@@ -512,6 +512,18 @@ pub fn numbered(unit: &[u8], id: u16) -> Option<Vec<u8>> {
     Some(coded.with(&changed))
 }
 
+/// M6.1383: the number (`idr_pic_id`) of the IDR picture `unit` (Annex B). `None` when it is none, or cannot be read whole
+/// (a unit without its parameter sets cannot).
+#[must_use]
+pub fn idr_number(unit: &[u8]) -> Option<u32> {
+    let mut sets = Sets::new(unit)?;
+    let coded = Coded::parse(unit, &mut sets, false)?;
+    if !coded.is_idr() {
+        return None;
+    }
+    coded.header(0).map(|header| header.idr_id)
+}
+
 /// The units after the I picture `first` that are shown before it, of a stream whose units are shown at `shown`.
 pub(crate) fn leading(first: usize, shown: &[i64]) -> Vec<usize> {
     let own = shown.get(first);
@@ -1304,6 +1316,7 @@ pub(crate) mod tests {
                 let changed = super::numbered(unit, 0x8000);
                 let Some(changed) = changed else {
                     assert!(!super::is_idr(unit), "{coding:?}");
+                    assert_eq!(super::idr_number(unit), None, "{coding:?}");
                     continue;
                 };
                 found += 1;
@@ -1313,6 +1326,9 @@ pub(crate) mod tests {
                     coded.header(0).unwrap().idr_id
                 };
                 assert_eq!(number(&changed), 0x8000, "{coding:?}");
+                // M6.1383: as it is read.
+                assert_eq!(super::idr_number(&changed), Some(0x8000), "{coding:?}");
+                assert_eq!(super::idr_number(unit), Some(number(unit)), "{coding:?}");
                 let own = u16::try_from(number(unit)).unwrap();
                 assert_eq!(
                     super::numbered(&changed, own).as_ref(),
@@ -1324,6 +1340,8 @@ pub(crate) mod tests {
         }
         assert_eq!(super::numbered(&[0, 0, 1, 0x65, 0x88], 1), None);
         assert_eq!(super::numbered(&[], 1), None);
+        assert_eq!(super::idr_number(&[0, 0, 1, 0x65, 0x88]), None);
+        assert_eq!(super::idr_number(&[]), None);
     }
 
     #[test]

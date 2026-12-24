@@ -24,8 +24,10 @@ pub use coded_words::is_coded_wave;
 mod cut_ends;
 mod field_type;
 mod flv;
+mod flv_codings;
 mod flv_mp4;
 mod gpu_yuv;
+mod kinds_seen;
 mod leading;
 mod listed;
 mod long_groups;
@@ -33,7 +35,9 @@ pub use long_groups::{LongGroups, long_groups};
 pub use machine::{memory_for_conversions, set_memory, threads};
 mod lost_pictures;
 pub use cut_ends::ends_in_a_picture;
-pub use field_type::{FieldType, field_type, fields_were_misread, fields_were_swapped};
+pub use field_type::{
+    FieldType, field_type, field_type_ready, fields_were_misread, fields_were_swapped,
+};
 pub use gpu_yuv::{GpuConverter, set_gpu_converter};
 pub use leading::{starts_with_unshown_pictures, units_start_90k, video_start_90k};
 pub use lost_pictures::{has_lost_pictures, is_joined_apart, was_counted_over_joints};
@@ -76,7 +80,7 @@ pub use file_chapters::file_chapters;
 pub use film_pictures::{
     film_in_more_pictures, film_is_told_late, has_film_in_more_pictures, stored_pictures,
 };
-pub use film_source::is_film;
+pub use film_source::{is_film, known_film};
 pub use frame_grid::{
     film_is_pulled_down, film_says_times_too_soon, mp4_film_is_in_fields, times_are_rounded,
 };
@@ -104,11 +108,14 @@ pub use embedded_subtitles::{
 pub mod h264_hrd;
 pub mod h264_in_point;
 pub mod h264_joins;
+pub mod h264_kept;
 mod h264_refs;
 mod h264_slice;
 pub mod h264_sps;
 pub mod h264_start;
 pub mod hd;
+mod late_sound;
+pub use late_sound::starts_after_the_pictures;
 mod machine;
 mod media_cache;
 mod menu_video;
@@ -116,10 +123,23 @@ pub use menu_video::{MenuRoom, MenuVideo, MenuVideoFrame};
 mod mirrored;
 mod mono_tracks;
 pub use mono_tracks::{has_mono_groups, has_named_mono_groups, is_heard_with_another};
+mod moved_sound;
+pub use moved_sound::{
+    JoinedSounds, has_moved_sound, is_heard_in_another, joined_streams, moved_sound_now,
+    moved_streams,
+};
 mod mkv_probe;
 mod mov_channels;
 mod mpeg2_groups;
-pub use mpeg2_groups::{Gops, Groups, groups, read_groups_ahead};
+pub use mpeg2_groups::{
+    Gops, Groups, groups, read_groups_ahead, reading_any_groups, reading_groups,
+    slow_group_reads_for_tests,
+};
+mod no_wait;
+pub use no_wait::{
+    NoWait, PutOff, asked_unread, not_waited, note_not_waited, note_unread, puts_off, unread,
+    waits_for_answers,
+};
 mod moving_slide;
 mod near_units;
 pub use near_units::{NearUnits, read_unit};
@@ -131,8 +151,9 @@ mod pack_ends;
 mod parted_aac;
 pub mod temp_cache;
 pub use media_cache::{
-    OneLook, cached_blob, clear_probe_cache, enable_probe_cache, media_open, open_again,
-    probe_cache_dir, probe_ready, store_blob, warm, warming,
+    CarriedLook, NoCacheWrites, OneLook, cached_blob, clear_probe_cache, close_media,
+    enable_probe_cache, file_stats, media_open, open_again, probe_cache_dir, probe_ready,
+    slow_opens_for_tests, store_blob, warm, warm_to_show, warming,
 };
 mod picture;
 mod picture_end;
@@ -143,7 +164,7 @@ mod pixel_aspect;
 mod placed_sound;
 mod plane_colour;
 mod programmes;
-pub use programmes::{Programmes, programmes, was_another_programme};
+pub use programmes::{Programmes, head_reads, programmes, was_another_programme};
 mod ps_streams;
 mod pulldown;
 mod rate;
@@ -158,8 +179,9 @@ mod session;
 mod shown_order;
 pub use picture::{ACTIVE_WIDTH, PAL_ACTIVE_WIDTH, place_on_a_dvd};
 pub use pixel_aspect::{
-    chosen_pixel_aspect, is_resized, moved_by_the_active_width, picture_size, pixel_aspect,
-    set_pixel_aspects, still_own_aspect, still_pixel_aspect, was_drawn_narrow,
+    NamedPixels, chosen_pixel_aspect, drew_others_with_its_pixels, is_resized,
+    moved_by_the_active_width, moved_on_an_sd_blu_ray, named_pixels, picture_size, pixel_aspect,
+    placed_in_twos, set_pixel_aspects, still_own_aspect, still_pixel_aspect, was_drawn_narrow,
 };
 pub use session::{document_metadata, document_of, set_compositions};
 mod flac_pcm;
@@ -170,13 +192,19 @@ pub mod transitions;
 pub use sound_alone::holds_sound_alone;
 mod sound_codes;
 mod sound_containers;
+mod sound_end;
+pub use sound_end::{
+    PAST_PICTURES, held_seconds, look_at_sound_end, looking_at_sound_end, looking_at_sound_ends,
+    sound_end_known, sound_past_pictures,
+};
 mod sound_file;
 mod speakers;
 pub use flac_pcm::{BluRayFlac, is_flac};
 pub use speakers::channels_were_misplaced;
 mod source;
 pub use source::{
-    is_counted_by_its_fields, seconds_with_the_sound_after, seconds_without_the_last_pictures,
+    files_opened, is_counted_by_its_fields, seconds_with_the_sound_after,
+    seconds_without_the_last_pictures,
 };
 mod steady;
 mod still;
@@ -330,6 +358,130 @@ pub struct TranscodeOptions {
     /// rates: a scan kept there of as many frames is read instead of decoding the source once more to measure them, and
     /// a scan made is written there. `None`: the frames are measured every time.
     pub scan_file: Option<std::path::PathBuf>,
+    /// M6.1316: which of the fields made of pictures of their own times ([`makes_its_fields`]) come first: woven and
+    /// marked the bottom one first, the earlier picture is in the bottom field. Interlaced video at the disc's rate keeps
+    /// its own order whatever it says.
+    pub made_fields: MadeFields,
+    /// M6.1322: the asset's own GOP (Encore's GOP Settings of a preset). Not set: as DiscCraft chooses.
+    pub gop: GopShape,
+    /// M6.1328: the least bit rate (bit/s) VBR keeps to (Encore's Minimum Bitrate of a preset;
+    /// [`disccraft_mpeg2venc::Encoder::set_min_bitrate`]): no more than the target. 0: none.
+    pub min_bitrate: u32,
+    /// M6.1332: the asset's own field order (Encore's preset's "Field Order"); `None`: "Automatic (based on source)", as
+    /// DiscCraft makes them ([`TranscodeOptions::made_fields`]; an interlaced source of the disc's rate in its own order).
+    /// Upper or Lower: the fields come in that order; those of an interlaced source of the disc's rate in the other
+    /// order are turned round as Encore's, each line of a field made of the two lines of the other field around it
+    /// ([`turned_fields`]), and the frames of a progressive source of the disc's rate are only marked so. Progressive
+    /// (Encore's "None (Progressive)", a DVD's): each frame one moment, an interlaced source's that of its field at the
+    /// frame's time (made whole by [`crate::deinterlace`]), a faster source's picture at the frame's time. Nothing of film
+    /// (made progressive either way).
+    pub field_order: Option<disccraft_project::FieldOrder>,
+    /// M6.1393: the time (ticks) the video is shown up to when that is after its pictures end: its last picture held there
+    /// (a QuickTime movie whose sound plays on after its pictures, which Encore's clip of it holds: [`held_seconds`]).
+    /// `None`: as long as its pictures, as before.
+    pub held_to: Option<i64>,
+}
+
+impl TranscodeOptions {
+    /// M6.1332: the order of the fields the asset's own field order chooses ([`TranscodeOptions::field_order`]): the top
+    /// one first or not; `None` where it chooses none (Automatic, Progressive).
+    pub(crate) fn chosen_top_first(&self) -> Option<bool> {
+        self.field_order
+            .and_then(disccraft_project::FieldOrder::top_first)
+    }
+
+    /// Whether the top field comes first in a stream whose fields come from the source as `from` says: the order chosen
+    /// ([`TranscodeOptions::field_order`]), else as DiscCraft makes them ([`TranscodeOptions::made_fields`]).
+    pub(crate) fn stream_top_first(&self, from: stream_fields::FieldsFrom) -> bool {
+        self.chosen_top_first()
+            .unwrap_or_else(|| self.made_fields.top_first(from))
+    }
+
+    /// M6.1332: whether the fields of an interlaced source of the disc's rate (`from`) are turned round
+    /// ([`turned_fields`]): another order is chosen than their own.
+    pub(crate) fn turns_fields(&self, from: Option<stream_fields::FieldsFrom>) -> bool {
+        match from {
+            Some(stream_fields::FieldsFrom::Fields(own)) => self
+                .chosen_top_first()
+                .is_some_and(|top_first| top_first != own),
+            _ => false,
+        }
+    }
+}
+
+/// M6.1332: the frame of `y`, `cb` and `cr` (rows of `width` and `width / 2` samples, two fields woven) with its fields in
+/// the other order, as Encore turns them (docs/encore-behavior.md 9.74): the field that came first goes to the other
+/// lines, each made the mean of the two lines of that field around it, and so does the other; the last line of the
+/// bottom field and the first of the top one take the one line next to them. Each plane's own field lines (4:2:0 of
+/// fields: a chroma row of one field too). A plane of another size is left as it is.
+#[must_use]
+pub(crate) fn turned_fields(plane: &[u8], width: usize) -> Vec<u8> {
+    let rows = plane.len().checked_div(width).unwrap_or(0);
+    if rows < 2 || rows.saturating_mul(width) != plane.len() {
+        return plane.to_vec();
+    }
+    let line = |row: usize| plane.get(row * width..(row + 1) * width).unwrap_or(&[]);
+    let mut turned = Vec::with_capacity(plane.len());
+    for row in 0..rows {
+        // A top line (even) of the bottom field's two lines around it, a bottom one (odd) of the top field's.
+        let (above, below) = match (
+            row.checked_sub(1),
+            Some(row + 1).filter(|next| *next < rows),
+        ) {
+            (Some(above), Some(below)) => (above, below),
+            (Some(next), None) | (None, Some(next)) => (next, next),
+            (None, None) => (row, row),
+        };
+        let (above, below) = (line(above), line(below));
+        turned.extend(
+            above
+                .iter()
+                .zip(below)
+                .map(|(a, b)| (u16::from(*a) + u16::from(*b)).div_ceil(2) as u8),
+        );
+    }
+    turned
+}
+
+/// M6.1316: which of a frame's two fields comes first where a transcode makes them of pictures of their own times
+/// ([`makes_its_fields`]): progressive video of another rate, the moments of interlaced video of another rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MadeFields {
+    /// The top one, of both kinds: an HD or PAL Blu-ray's, and a DVD's before M6.1319.
+    #[default]
+    TopFirst,
+    /// M6.1319: the bottom one where they are a progressive source's pictures, the top one where they are an interlaced
+    /// one's moments: a DVD's, NTSC and PAL, as Encore makes them (docs/encore-behavior.md 9.65: 59.94p, 50p and 25p
+    /// bottom first, 25i on NTSC top first).
+    PicturesBottomFirst,
+    /// The bottom one, of both kinds: an NTSC SD Blu-ray's, as Encore makes them (its presets' "Lower Field First").
+    BottomFirst,
+}
+
+impl MadeFields {
+    /// Whether the top field comes first in a stream whose fields come from the source as `from` says: an interlaced
+    /// source's at the stream's rate in its own order.
+    pub(crate) fn top_first(self, from: stream_fields::FieldsFrom) -> bool {
+        let made_top_first = match (self, from) {
+            (Self::TopFirst, _)
+            | (Self::PicturesBottomFirst, stream_fields::FieldsFrom::Moments) => true,
+            (Self::PicturesBottomFirst | Self::BottomFirst, _) => false,
+        };
+        from.top_first_made(made_top_first)
+    }
+}
+
+/// M6.1322: an asset's own GOP for a DVD (Encore's preset's "M Frames" and "N Frames"): `m`, the distance from one
+/// reference picture to the next (2: one B picture between them, 3: two), and `n`, the frames from one GOP's start to
+/// the next. `None`: DiscCraft's own (M 3, N the longest the DVD takes: 18 for NTSC, 12 for film, 15 for PAL). A GOP
+/// longer than the DVD takes is made as long as it may be (NTSC 18, film 14, PAL 15); a new scene and a chapter still
+/// start one sooner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct GopShape {
+    /// The distance between reference pictures: 2 or 3 (others are taken as the nearest of them).
+    pub m: Option<u8>,
+    /// The frames of a GOP: 1 (every picture an I picture) up to the DVD's longest.
+    pub n: Option<u8>,
 }
 
 /// How a transcode makes its pictures: Encore's Transcode Settings checkboxes "Use Maximum Render Quality" and
@@ -375,6 +527,11 @@ impl Default for TranscodeOptions {
             quality: BEST_QUALITY,
             rendering: Rendering::default(),
             scan_file: None,
+            made_fields: MadeFields::TopFirst,
+            gop: GopShape::default(),
+            min_bitrate: 0,
+            field_order: None,
+            held_to: None,
         }
     }
 }
@@ -505,6 +662,11 @@ fn title_source(
     } else {
         picture::disc_rate(options.standard)
     };
+    // (M6.1393: held after its pictures to the time asked.)
+    let source = match options.held_to {
+        Some(end) => source.held_to(filmcraft_time::Tick(end)),
+        None => source,
+    };
     let source = source.on_a_disc_of(rate).with_same_times();
     let duration = source.info().duration;
     let frames = picture::frame_count(duration, options.standard, film).ok_or_else(|| {
@@ -559,16 +721,30 @@ pub fn transcode_audio_stream(
 /// bit-rate budget does not open the file again.
 #[must_use]
 pub fn converted_channels(input: &Path, stream: usize) -> u16 {
+    // M6.1376: kept while the file stays as it is. The project check and the estimate ask it of each sound clip, and
+    // each time opened the file three or four times: the check of a project of 2,000 clips held the window 3.8 seconds.
+    static KNOWN: Answers<usize, u16> = Answers::new();
+    KNOWN
+        .of(input, stream, || channels_now(input, stream))
+        .unwrap_or(2)
+}
+
+/// [`converted_channels`] from the file (or what the probe cache remembers of it); `None` when it cannot be read.
+fn channels_now(input: &Path, stream: usize) -> Option<u16> {
     // M6.853: of Dolby Digital in a file of its own, and of some streams, two channels were remembered whatever they are.
     let is_stream = raw_ac3::is_raw_ac3(input)
         || ts_probe::looks_like_ts(input)
         || ts_probe::looks_like_ps(input);
     let kind = match is_stream {
+        // (M6.1449: sound that moved, heard as one, has those of the one with the most.)
+        true if moved_sound::is_joined_file(&std::path::absolute(input).unwrap_or_default()) => {
+            format!("own channels{stream} joined")
+        }
         true => format!("own channels{stream}"),
         false => {
             // (M6.1075: one was remembered of the first of several mono tracks that are one sound.)
             if let Some(group) = mono_tracks::heard_as(input, stream) {
-                return audio::wav_channels(group.speakers().len(), Fold::FiveOne);
+                return Some(audio::wav_channels(group.speakers().len(), Fold::FiveOne));
             }
             format!("channels{stream}")
         }
@@ -576,19 +752,22 @@ pub fn converted_channels(input: &Path, stream: usize) -> u16 {
     let channels = match media_cache::fact(&kind, input).and_then(|text| text.parse().ok()) {
         Some(channels) => channels,
         None => {
+            // M6.1431: a video without sound is told 2, as one that cannot be read, and that is kept: it was opened again
+            // for each question (the estimate, the check and the transcode status of 200 such videos, 1,600 times).
             let Ok(source) = source::Source::open_audio_or_extracted(input) else {
-                return 2;
+                let mute = crate::probe_video(input).is_ok_and(|probe| !probe.has_audio);
+                return mute.then_some(2);
             };
             let source = source.with_stream(stream);
             if !source.has_audio() {
-                return 2;
+                return Some(2);
             }
             let channels = source.audio_channels();
             media_cache::remember(&kind, input, &channels.to_string());
             channels
         }
     };
-    audio::wav_channels(channels, Fold::FiveOne)
+    Some(audio::wav_channels(channels, Fold::FiveOne))
 }
 
 pub(crate) fn io_error(path: &Path, error: std::io::Error) -> TranscodeError {
@@ -601,7 +780,7 @@ pub(crate) fn io_error(path: &Path, error: std::io::Error) -> TranscodeError {
 /// Duration of a media file in seconds (opens it with the same FilmCraft openers as [`transcode`]).
 pub fn probe_seconds(input: &Path) -> Result<f64, TranscodeError> {
     // Remembered from an earlier look at the file, when the application keeps a probe cache.
-    if let Some(video) = remembered_video(input) {
+    if let Some(video) = remembered_facts(input, false) {
         return Ok(video.seconds);
     }
     probe_video(input).map(|probe| probe.seconds)
@@ -609,6 +788,13 @@ pub fn probe_seconds(input: &Path) -> Result<f64, TranscodeError> {
 
 /// The facts of a video file remembered in the probe cache (`media_cache`), if any.
 fn remembered_video(input: &Path) -> Option<VideoProbe> {
+    remembered_facts(input, true)
+}
+
+/// [`remembered_video`]; without `sound`, `has_audio` is what was remembered, without asking again whether the sound
+/// can be had (M6.1370: that read the head of the file each time, and the estimate of a project of 2,000 clips asks the
+/// length of their files 10,000 times).
+fn remembered_facts(input: &Path, sound: bool) -> Option<VideoProbe> {
     let text = media_cache::fact("video", input).or_else(|| told("video", input))?;
     let mut parts = text.split(',');
     let probe = VideoProbe {
@@ -619,8 +805,16 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
         wide: parts.next()? == "1",
         // (M6.1040: the DTS of a transport stream, which was not listed before, is sound too. M6.1072: and the Dolby
         // Digital beside its Dolby TrueHD. M6.1152: sound that does not decode is none.)
-        has_audio: (parts.next()? == "1" || !undecoded::listed_sound(input).is_empty())
-            && !undecoded::is_known_mute(input),
+        has_audio: {
+            let had = parts.next()? == "1";
+            match sound {
+                true => {
+                    (had || !undecoded::listed_sound(input).is_empty())
+                        && !undecoded::is_known_mute(input)
+                }
+                false => had,
+            }
+        },
     };
     // What was remembered before the length of a Matroska file became its picture's is measured again, and before a
     // transport stream of H.264 coded as fields was counted in frames (M6.772), or the frames of an MPEG-2 stream of
@@ -858,7 +1052,7 @@ const MAX_TOLD: usize = 1_000;
 
 /// The key of fact `kind` of a file as it is now for [`TOLD`].
 fn told_key(kind: &str, input: &Path) -> Option<String> {
-    let metadata = std::fs::metadata(input).ok()?;
+    let metadata = media_cache::stat(input)?;
     let modified = metadata
         .modified()
         .ok()
@@ -870,6 +1064,12 @@ fn told_key(kind: &str, input: &Path) -> Option<String> {
         path.display(),
         metadata.len()
     ))
+}
+
+/// M6.1431: whether fact `kind` of `input` (as the file is now) was told in this run ([`tell_video`],
+/// [`tell_audio_seconds`]), not found from the file.
+pub(crate) fn is_told(kind: &str, input: &Path) -> bool {
+    told(kind, input).is_some()
 }
 
 /// What was told of fact `kind` of `input` in this run, as the file is now.
@@ -1087,6 +1287,31 @@ impl AudioReader {
             return Ok(Vec::new());
         }
         let buffer = self.source.audio_to_the_end(start, frames, rate)?;
+        let mix = self
+            .mix
+            .get_or_init(|| speakers::Mix::into(2, &self.source.speakers()));
+        Ok(mix.interleaved(&buffer, buffer.frames().min(frames)))
+    }
+
+    /// [`Self::read_stereo`] after the file's end too (M6.1380: the sound of a video that goes on after its last picture,
+    /// which the reader takes for the file's end, [`sound_past_pictures`]): `frames` frames, silent where there is no sound.
+    ///
+    /// # Errors
+    ///
+    /// When the audio cannot be decoded.
+    pub fn read_stereo_on(
+        &self,
+        start: u64,
+        frames: usize,
+        rate: u32,
+    ) -> Result<Vec<f32>, TranscodeError> {
+        let start = i64::try_from(start)
+            .map_err(|_| TranscodeError::Unsupported("audio position too large".to_string()))?;
+        let frames = frames.min(Self::MAX_READ_FRAMES);
+        if frames == 0 || rate == 0 {
+            return Ok(Vec::new());
+        }
+        let buffer = self.source.audio(start, frames, rate)?;
         let mix = self
             .mix
             .get_or_init(|| speakers::Mix::into(2, &self.source.speakers()));
@@ -1515,6 +1740,38 @@ pub fn kept_fields(input: &Path, rate: (u32, u32)) -> Option<bool> {
     fields_from(input, rate).map(|(from, _)| from.top_first())
 }
 
+/// [`kept_fields`] as a transcode that makes fields as `made` says codes them: the fields made of pictures of their own
+/// times (a source of another rate) the bottom one first on a DVD (M6.1319) and an NTSC SD Blu-ray (M6.1316), as the
+/// Project Preview must show them (it had shown them the top one first).
+#[must_use]
+pub fn made_fields_top_first(input: &Path, rate: (u32, u32), made: MadeFields) -> Option<bool> {
+    fields_from(input, rate).map(|(from, _)| made.top_first(from))
+}
+
+/// M6.1332: [`made_fields_top_first`] of a transcode whose asset chooses its own field order (`chosen`,
+/// [`TranscodeOptions::field_order`]): none where it is progressive (each frame one moment), the order chosen of the fields
+/// made of pictures of their own times. An interlaced source's of the disc's rate keep their own: turned round to the
+/// other order, its fields are still the same moments one after the other.
+#[must_use]
+pub fn chosen_fields_top_first(
+    input: &Path,
+    rate: (u32, u32),
+    made: MadeFields,
+    chosen: Option<disccraft_project::FieldOrder>,
+) -> Option<bool> {
+    if chosen == Some(disccraft_project::FieldOrder::Progressive) {
+        return None;
+    }
+    let chosen = chosen.and_then(disccraft_project::FieldOrder::top_first);
+    fields_from(input, rate).map(|(from, _)| match (from, chosen) {
+        (
+            stream_fields::FieldsFrom::Frames | stream_fields::FieldsFrom::Moments,
+            Some(top_first),
+        ) => top_first,
+        _ => made.top_first(from),
+    })
+}
+
 /// Where the fields of a disc interlaced at `rate` come from in the video at `input`, and the video's frames a second and
 /// the disc's; `None`: each of the disc's frames is one of the video's.
 fn fields_from(input: &Path, rate: (u32, u32)) -> Option<(stream_fields::FieldsFrom, (f64, f64))> {
@@ -1533,6 +1790,35 @@ fn fields_from(input: &Path, rate: (u32, u32)) -> Option<(stream_fields::FieldsF
 pub fn is_paced_by_fields(input: &Path, rate: (u32, u32)) -> bool {
     fields_from(input, rate).is_some_and(|(from, (fps, disc))| {
         from == stream_fields::FieldsFrom::Frames && !stream_fields::is_twice_as_fast(fps, disc)
+    })
+}
+
+/// M6.1316: whether the fields of a disc's frames, interlaced at `rate` (numerator, denominator) frames a second, are made
+/// of pictures of the video at `input` of their own times: progressive video of another rate ([`is_paced_by_fields`],
+/// [`has_a_frame_a_field`]) or interlaced video of another rate, made the moments of its fields
+/// ([`has_moments_of_another_rate`]); not those of interlaced video at the disc's rate, which keep their order. An NTSC
+/// SD Blu-ray makes them the bottom field first ([`MadeFields::BottomFirst`]; the top one first before): the encodes'
+/// caches make those again.
+#[must_use]
+pub fn makes_its_fields(input: &Path, rate: (u32, u32)) -> bool {
+    fields_from(input, rate).is_some_and(|(from, _)| {
+        matches!(
+            from,
+            stream_fields::FieldsFrom::Frames | stream_fields::FieldsFrom::Moments
+        )
+    })
+}
+
+/// M6.1319: whether a transcode that makes fields as `made` says makes those of the video at `input`, on a disc interlaced
+/// at `rate` (numerator, denominator) frames a second, the bottom one first ([`makes_its_fields`]): the encodes' caches
+/// make those again (they were the top one first).
+#[must_use]
+pub fn makes_its_fields_bottom_first(input: &Path, rate: (u32, u32), made: MadeFields) -> bool {
+    fields_from(input, rate).is_some_and(|(from, _)| {
+        matches!(
+            from,
+            stream_fields::FieldsFrom::Frames | stream_fields::FieldsFrom::Moments
+        ) && !made.top_first(from)
     })
 }
 
@@ -1597,11 +1883,24 @@ pub fn is_interlaced_with_full_chroma(input: &Path) -> bool {
 
 /// How many sound streams the file at `input` has (M6.418): an MKV's languages, a camcorder's two stereo pairs, …;
 /// 0 when it cannot be read as media (a raw AC-3 or DTS file, which has one, reads as 0 here too).
+///
+/// M6.1477: remembered while the file stays as it is, the same whether or not its sound that moved is heard as one
+/// ([`JoinedSounds`]): an import asks for it on the window's thread, which read each such recording through to open it again.
 #[must_use]
 pub fn audio_stream_count(input: &Path) -> usize {
-    source::Source::open(input)
-        .or_else(|_| source::Source::open_audio_or_extracted(input))
-        .map_or(0, |source| source.audio_streams())
+    static KNOWN: Answers<(), usize> = Answers::new();
+    let count = || {
+        source::Source::open(input)
+            .or_else(|_| source::Source::open_audio_or_extracted(input))
+            .ok()
+            .map(|source| source.audio_streams())
+    };
+    // (What a Craft document sounds like may change with another file's.)
+    let file = match session::is_document(input) {
+        true => None,
+        false => media_cache::FileKey::of(input).map(media_cache::FileKey::apart),
+    };
+    KNOWN.of_file(file, (), count).unwrap_or(0)
 }
 
 /// Duration of an audio-only media file in seconds. A raw AC-3 elementary stream (which the openers do not
@@ -1693,24 +1992,69 @@ pub fn encode_frames(
     options: &TranscodeOptions,
 ) -> Result<Vec<u8>, TranscodeError> {
     let mut data = Vec::new();
-    picture::encode_pictures_to(
+    encode_frames_to(
         &mut |piece| {
             data.extend_from_slice(piece);
             Ok(())
         },
+        frames,
+        pictures,
+        top_first,
+        options,
+    )?;
+    Ok(data)
+}
+
+/// M6.1401: [`encode_frames`], the stream given to `write` a picture at a time: a long menu's is not in memory whole.
+///
+/// # Errors
+///
+/// As [`encode_frames`], and when `write` fails.
+pub fn encode_frames_to(
+    write: &mut dyn FnMut(&[u8]) -> Result<(), TranscodeError>,
+    frames: u64,
+    pictures: &mut dyn FnMut(&mut TakePicture<'_>) -> Result<(), TranscodeError>,
+    top_first: Option<bool>,
+    options: &TranscodeOptions,
+) -> Result<(), TranscodeError> {
+    picture::encode_pictures_to(
+        write,
         &mut |_, take| pictures(take),
         top_first,
         options,
         (options.max_bitrate.max(options.video_bitrate), None),
         frames,
         &mut |_| (),
-    )?;
-    Ok(data)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{TICKS_PER_SECOND, is_bright, is_poster_lit, is_wide, picture_tick};
+
+    /// M6.1332: a frame's fields turned round as Encore's: each line of the other field's two around it averaged (rounded
+    /// up), the first line of the top field and the last of the bottom one the one next to them; a plane of another
+    /// size as it was.
+    #[test]
+    fn turned_fields_are_the_other_fields_lines_averaged() {
+        // Six lines of two samples: the top field's lines 10, 30, 50, the bottom field's 20, 40, 61.
+        let plane = [10, 10, 20, 20, 30, 30, 40, 40, 50, 50, 61, 61];
+        let turned = super::turned_fields(&plane, 2);
+        let lines: Vec<u8> = turned.iter().step_by(2).copied().collect();
+        assert_eq!(lines, [20, 20, 30, 40, 51, 50]);
+        assert!(turned.chunks(2).all(|line| line.first() == line.last()));
+        // Twice turned: the same fields again, each moved back (softer).
+        let back: Vec<u8> = super::turned_fields(&turned, 2)
+            .iter()
+            .step_by(2)
+            .copied()
+            .collect();
+        assert_eq!(back, [20, 25, 30, 41, 45, 51]);
+        // A plane that is not whole lines, or one line, stays as it was.
+        assert_eq!(super::turned_fields(&plane[..11], 2), plane[..11]);
+        assert_eq!(super::turned_fields(&plane[..2], 2), plane[..2]);
+        assert_eq!(super::turned_fields(&plane, 0), plane);
+    }
 
     #[test]
     fn a_frame_start_in_seconds_shows_that_frame() {

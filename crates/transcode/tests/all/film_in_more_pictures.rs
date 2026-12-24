@@ -36,6 +36,7 @@ fn hd(fps: (u32, u32)) -> HdOptions {
         mode: RateMode::Vbr,
         interlaced: false,
         wide: false,
+        preset: Default::default(),
     }
 }
 
@@ -173,6 +174,11 @@ fn dvd(input: &Path, standard: Standard) -> PathBuf {
         quality: 3,
         rendering: Rendering::default(),
         scan_file: None,
+        made_fields: disccraft_transcode::MadeFields::TopFirst,
+        gop: Default::default(),
+        min_bitrate: 0,
+        field_order: None,
+        held_to: None,
     };
     let sound = input.with_extension("wav");
     transcode(input, &video, &sound, &options, &mut |_| {}).unwrap();

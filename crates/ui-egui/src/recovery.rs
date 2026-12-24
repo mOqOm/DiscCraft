@@ -217,6 +217,24 @@ impl DiscCraftApp {
             .map_err(|error| error.to_string())
     }
 
+    /// M6.1355: writes the copy of the unsaved work now, without waiting for the autosave (which may be off): the window may be
+    /// lost. Gives whether there was any to write.
+    pub(crate) fn keep_a_copy(&mut self) -> Result<bool, String> {
+        if !self.session.dirty {
+            return Ok(false);
+        }
+        let document = self.session.document();
+        self.write_recovery_copy(document)?;
+        let _ = self.recovery.copies.insert(document);
+        Ok(true)
+    }
+
+    /// How many copies this window has written that are still there.
+    #[cfg(test)]
+    pub(crate) fn recovery_copies(&self) -> usize {
+        self.recovery.copies.len()
+    }
+
     /// The answer about the first waiting copy (`None`: the dialog was closed, so the copies stay for the next start).
     fn recovery_answered(&mut self, choice: Option<(RecoveryAnswer, bool)>) {
         let Some((answer, apply_to_all)) = choice else {
@@ -265,6 +283,7 @@ impl DiscCraftApp {
                 session.changed();
                 // M6.968: what was made for it in the temporary folder is this window's now.
                 session.adopt_files();
+                self.session.close_media_for(&session.project);
                 self.session = session;
                 let document = self.session.document();
                 // Taken as this project's, so neither the change of project nor its first autosave loses the copy.

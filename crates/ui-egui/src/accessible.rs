@@ -319,12 +319,24 @@ fn note_focus(response: &egui::Response, what: &Item) {
     if !response.has_focus() {
         return;
     }
-    let ctx = &response.ctx;
     let hand = match what.role {
         Role::TreeItem | Role::ListItem => Hand::Row,
         Role::Group => Hand::Canvas,
         _ => Hand::Other,
     };
+    note_focus_of(response, hand);
+}
+
+/// M6.1445: a button drawn by hand (`CraftTips::named`: a picture's button, a group's triangle) with the keyboard is
+/// outlined as a row is ([`mark_focus`]). It showed nothing: Tab came to it unseen.
+pub(crate) fn note_button_focus(response: &egui::Response) {
+    if response.has_focus() {
+        note_focus_of(response, Hand::Other);
+    }
+}
+
+fn note_focus_of(response: &egui::Response, hand: Hand) {
+    let ctx = &response.ctx;
     let found = Focused {
         id: response.id,
         hand,
@@ -350,7 +362,7 @@ pub(crate) fn hand_drawn(ctx: &egui::Context, id: egui::Id) -> Option<Hand> {
 /// technology, shows the mark; a press of a mouse button hides it (as Windows hides the marks of the keyboard after a
 /// click). Read from what the window got this pass, before anything took a key.
 fn keyboard_used(ctx: &egui::Context) -> bool {
-    let key = egui::Id::unique("disccraft keyboard used").with(ctx.viewport_id());
+    let key = keyboard_used_key(ctx.viewport_id());
     let (pressed, keyed) = ctx.input(|input| {
         let keyed = input.raw.events.iter().any(|event| {
             matches!(
@@ -364,6 +376,131 @@ fn keyboard_used(ctx: &egui::Context) -> bool {
     let used = if pressed { false } else { keyed || used };
     ctx.data_mut(|data| data.insert_temp(key, used));
     used
+}
+
+/// M6.1445: what had the keyboard at the start of this pass and of the one before, in the window.
+#[derive(Clone, Copy, Debug, Default)]
+struct FocusStarts {
+    pass: u64,
+    now: Option<egui::Id>,
+    before: Option<egui::Id>,
+}
+
+fn focus_starts_key(window: egui::ViewportId) -> egui::Id {
+    egui::Id::unique("disccraft focus at the start of a pass").with(window)
+}
+
+/// What has the keyboard: the Craft control (a part of a group or a list of the UI runtime has it while egui's focus is
+/// on the group), else egui's widget.
+fn keyboard_target(ctx: &egui::Context) -> Option<egui::Id> {
+    craft_ui::runtime::focus::focused_rec(ctx)
+        .map(|rec| rec.stop.id)
+        .or_else(|| ctx.memory(|memory| memory.focused()))
+}
+
+/// M6.1445: first in a window's pass, notes what has the keyboard ([`revealing`]).
+pub(crate) fn note_focus_start(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    let now = keyboard_target(ctx);
+    let key = focus_starts_key(ctx.viewport_id());
+    ctx.data_mut(|data| {
+        let starts = data.get_temp_mut_or_default::<FocusStarts>(key);
+        if starts.pass != pass {
+            *starts = FocusStarts {
+                pass,
+                now,
+                before: starts.now,
+            };
+        }
+    });
+}
+
+/// M6.1445: shows `body`, the contents of a scrolled area (a panel's), and scrolls the control the keyboard moved to
+/// since the last pass into sight when it is in them and out of sight, as Windows and the Craft apps' scrolled views
+/// do: Tab went to the fields of Properties below its bottom edge, unseen. Only after a key, not a click.
+///
+/// M6.1454: a Craft control (a combo box, a check box, a button, a colour well) has no egui widget of its own (it is a
+/// member of the window's arena, whose widget holds egui's focus), and craft-ui scrolls only its own scrolled bodies
+/// to it: an egui scroll area is none of them. In the pass the keyboard arrives, `body` is shown as a region craft-ui
+/// records (`inspect::record`), and the control's box is read from the record. `key` names the region.
+pub(crate) fn revealing(ui: &mut egui::Ui, key: egui::Id, body: impl FnOnce(&mut egui::Ui)) {
+    if !keyboard_arrived(ui.ctx()) {
+        body(ui);
+        return;
+    }
+    let (_, recorded) = craft_ui::runtime::inspect::record(ui, key, body);
+    let ctx = ui.ctx();
+    let content = ui.min_rect();
+    let stop = craft_ui::runtime::focus::focused_rec(ctx).map(|rec| rec.stop);
+    // The Craft control's box where the region recorded it: its part's, else its own.
+    let recorded_box = stop.as_ref().zip(recorded).and_then(|(stop, recorded)| {
+        let at = |part| {
+            recorded
+                .elements
+                .iter()
+                .position(|element| element.id == stop.id && element.part == part)
+        };
+        let index = at(stop.part).or_else(|| at(None))?;
+        recorded.rect_in(ctx, index, ui.layer_id())
+    });
+    // Else the control's widget, or the widget that holds egui's focus for it (a field of DiscCraft's own).
+    let candidates = [
+        stop.as_ref().map(|stop| stop.id),
+        stop.as_ref().map(|stop| stop.root),
+        ctx.memory(|memory| memory.focused()),
+    ];
+    let widget = || {
+        candidates
+            .into_iter()
+            .flatten()
+            .filter_map(|id| ctx.read_response(id))
+            .find(|response| {
+                response.layer_id == ui.layer_id() && content.contains_rect(response.rect)
+            })
+            .map(|response| response.rect)
+    };
+    let shown = recorded_box
+        .filter(|rect| rect.is_positive() && content.contains_rect(*rect))
+        .or_else(widget);
+    if let Some(rect) = shown
+        && !ui.clip_rect().contains_rect(rect)
+    {
+        ui.scroll_to_rect(rect, None);
+    }
+}
+
+/// Whether the keyboard moved to another control since the last pass in the window, by a key ([`revealing`]).
+fn keyboard_arrived(ctx: &egui::Context) -> bool {
+    let window = ctx.viewport_id();
+    let Some(starts) = ctx.data(|data| data.get_temp::<FocusStarts>(focus_starts_key(window)))
+    else {
+        return false;
+    };
+    let arrived = starts.pass == ctx.cumulative_pass_nr()
+        && starts.now.is_some()
+        && starts.now != starts.before;
+    arrived
+        && ctx
+            .data(|data| data.get_temp::<bool>(keyboard_used_key(window)))
+            .unwrap_or(false)
+}
+
+/// Where [`keyboard_used`] keeps whether the keyboard was used last in the window `window`.
+fn keyboard_used_key(window: egui::ViewportId) -> egui::Id {
+    egui::Id::unique("disccraft keyboard used").with(window)
+}
+
+/// M6.1445: a key pressed in the window's input of this frame, read before the UI runtime takes its keys (Tab, the
+/// arrows among a dialog's buttons): the keyboard was used last, and the mark shows on the row it moved to. A Tab into
+/// a list of a dialog left the row with the keyboard unmarked, as the runtime took that Tab out of egui's input.
+pub(crate) fn note_keys(input: &egui::RawInput, ctx: &egui::Context) {
+    let keyed = input
+        .events
+        .iter()
+        .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
+    if keyed {
+        ctx.data_mut(|data| data.insert_temp(keyboard_used_key(input.viewport_id), true));
+    }
 }
 
 /// Last in a window's pass: the mark of the keyboard (Craft's focus line, as round the panel being worked in) round the
@@ -612,6 +749,47 @@ mod tests {
         assert_eq!(chosen.label, "Chapters");
     }
 
+    /// M6.1374: a flowchart box's right-click Specify Link… opens the Specify Link dialog, as in Encore (encore-behavior.md
+    /// 9.25): the disc's for the first play, a menu's and a timeline's for its end action, each from the link it has. (It
+    /// was a submenu of the targets.)
+    #[test]
+    fn a_boxs_specify_link_opens_the_dialog() {
+        use crate::flowchart::{NodeId as Box, Port};
+        use crate::link_dialog::LinkTarget;
+        let dir = disccraft_test_support::TempDir::new("box-link").unwrap();
+        let mut window = window(&dir);
+        window.app.show_panel(Panel::Flowchart);
+        window.app.flow_zoom = 0.5;
+        let _ = window.settle();
+        for name in ["sweep, Disc", "Main Menu, Menu", "Main, Timeline"] {
+            let told = on_canvas(&window, "Flowchart");
+            let found = told.into_iter().find(|(_, told, _)| told == name);
+            let (node, ..) = found.unwrap_or_else(|| panic!("no box {name:?}"));
+            let _ = window.click_at(inside(&window, node), egui::PointerButton::Secondary);
+            let _ = window.click("Specify Link…");
+            let project = &window.app.session.project;
+            // (The disc's box leaves the selection as it was: the disc is "nothing chosen".)
+            let disc = name.ends_with(", Disc");
+            let (port, current) = match window.app.selection {
+                _ if disc => (Port::FirstPlay, project.settings.first_play.clone()),
+                Selection::Menu(id) => (
+                    Port::EndAction(Box::Menu(id)),
+                    project.menu(id).unwrap().end_action.clone(),
+                ),
+                Selection::Timeline(id) => (
+                    Port::EndAction(Box::Timeline(id)),
+                    project.timeline(id).unwrap().end_action.clone(),
+                ),
+                other => panic!("{name}: {other:?}"),
+            };
+            let dialog = window.app.link_dialog.take();
+            let dialog = dialog.unwrap_or_else(|| panic!("{name}: no dialog"));
+            assert_eq!(dialog.target, LinkTarget::Port(port), "{name}");
+            assert_eq!(dialog.chosen, current, "{name}");
+            let _ = window.settle();
+        }
+    }
+
     /// M6.1181: what is on the menu in the viewer is under the menu; a press selects it, not one that is locked, and one
     /// that is hidden is not there.
     #[test]
@@ -742,12 +920,13 @@ mod tests {
         let _ = window.press(Key::F10, Modifiers::NONE);
         assert!(window.app.panel_front(Panel::Progress));
 
-        // The flowchart's: the chosen box's.
+        // The flowchart's: the chosen box's (M6.1305: Encore's items, no Rename).
         window.app.show_panel(Panel::Flowchart);
         let _ = window.settle();
         window.ask_of(canvas(&window, "Flowchart"), Action::Focus);
         let _ = window.press(Key::Menu, Modifiers::NONE);
-        assert!(shows(&window, "Auto Layout") && shows(&window, "Rename"));
+        assert!(shows(&window, "Auto Layout") && shows(&window, "Preview from Here"));
+        assert!(!shows(&window, "Rename"));
         let _ = window.press(Key::Escape, Modifiers::NONE);
         // The timeline's: at the playhead. (The flowchart has a box of that name, and the Project panel a row.)
         window.ask_of(row(&window, "Main, Timeline"), Action::Click);
@@ -1243,8 +1422,8 @@ mod tests {
     /// M6.1221: a subtitle clip clicked in the Timeline Viewer is chosen, and Delete (Edit ▸ Clear) takes it off its
     /// track, as Encore's Clear does with a chosen subtitle clip; Ctrl+Z brings it back, and the track stays when its
     /// last clip goes. On a track whose head the video's trim cut off, the clip that goes is the one clicked (by its
-    /// number among the file's subtitles, not among those the track shows); the right-click's Clear Subtitle Clip takes
-    /// the one under the pointer. (Only a whole subtitle track could be deleted.)
+    /// number among the file's subtitles, not among those the track shows); the right-click's Clear takes the one under
+    /// the pointer. (Only a whole subtitle track could be deleted.)
     #[test]
     fn delete_clears_the_chosen_subtitle_clip() {
         let dir = disccraft_test_support::TempDir::new("subtitle-clear").unwrap();
@@ -1322,10 +1501,11 @@ mod tests {
         assert_eq!(texts(&mut window), ["Hello", "Again"]);
         undo(&mut window);
         assert_eq!(texts(&mut window), ["Hello", "Again", "Third"]);
-        // The right-click's Clear Subtitle Clip: the clip under the pointer, chosen or not.
+        // The right-click's Clear (M6.1303: Encore's name; it was Clear Subtitle Clip): the clip under the pointer,
+        // chosen or not.
         let (at, _) = clip(&window, "Again");
         let _ = window.click_at(at, egui::PointerButton::Secondary);
-        let _ = window.click("Clear Subtitle Clip");
+        let _ = window.click("Clear");
         assert_eq!(texts(&mut window), ["Hello", "Third"]);
     }
 
@@ -1334,8 +1514,8 @@ mod tests {
     /// puts none where it would start inside a clip or run into the next; Duplicate (M6.1268, Encore's Duplicate
     /// Track) copies the subtitle track the Monitor shows after the last one, whichever clip is chosen, and shows the
     /// copy; Ripple Delete moves the clips after it up by its length, also on a track whose video's head was trimmed
-    /// off; each is one Ctrl+Z. The right-click has Cut, Copy and Ripple Delete of the clip under the pointer. (They
-    /// did nothing to a subtitle clip.)
+    /// off; each is one Ctrl+Z. The right-click has Cut, Copy and Ripple Delete of the clip under the pointer (their
+    /// names are Encore's since M6.1303). (They did nothing to a subtitle clip.)
     #[test]
     fn subtitle_clips_are_cut_copied_pasted_and_ripple_deleted() {
         let dir = disccraft_test_support::TempDir::new("subtitle-clips").unwrap();
@@ -1496,17 +1676,263 @@ mod tests {
             let _ = window.click_at(inside(window, node), egui::PointerButton::Secondary);
             let _ = window.click(item);
         };
-        under(&mut window, "Third", "Copy Subtitle Clip");
+        under(&mut window, "Third", "Copy");
         let copied = window
             .app
             .cue_clipboard
             .as_ref()
             .map(|clip| clip.text.clone());
         assert_eq!(copied.as_deref(), Some("Third"));
-        under(&mut window, "Again", "Ripple Delete Subtitle Clip");
+        under(&mut window, "Again", "Ripple Delete");
         assert_eq!(shown(&mut window), [("Third".to_owned(), 2000, 4000)]);
-        under(&mut window, "Third", "Cut Subtitle Clip");
+        under(&mut window, "Third", "Cut");
         assert!(shown(&mut window).is_empty());
+    }
+
+    /// M6.1303: a subtitle clip's right-click is Encore's menu of a subtitle clip: its items in Encore's order and none
+    /// of the timeline's, Update Markers from Source and (on a DVD) Fix Gaps greyed out; Paste puts the copy on the
+    /// clicked clip's track at the playhead. (It had Cut / Copy / Clear / Ripple Delete Subtitle Clip above the
+    /// timeline's items.)
+    #[test]
+    fn a_subtitle_clips_right_click_is_encores() {
+        let dir = disccraft_test_support::TempDir::new("subtitle-clip-menu").unwrap();
+        let srt = dir.join("words.srt");
+        let words = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nAgain\n\n\
+                     3\n00:00:06,000 --> 00:00:08,000\nThird\n";
+        std::fs::write(&srt, words).unwrap();
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        window.runtime_keys = true;
+        let made = window.run("timeline.create", json!({ "name": "Main" }));
+        let timeline = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+        let asset = window.run("asset.import", json!({ "path": srt }))["asset"]
+            .as_u64()
+            .unwrap();
+        let track = json!({ "timeline": timeline.0, "asset": asset });
+        let _ = window.run("timeline.addSubtitleTrack", track);
+        window.app.select(Selection::Timeline(timeline));
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        let shown = |window: &mut Window| -> Vec<(String, i64, i64)> {
+            let cues = window.app.track_cues(timeline, 0);
+            let ms = |seconds: f64| (seconds * 1000.0).round() as i64;
+            let shown = cues
+                .iter()
+                .map(|cue| (cue.text.clone(), ms(cue.start), ms(cue.end)));
+            shown.collect()
+        };
+        let open = |window: &mut Window, text: &str| -> Vec<(String, egui::Rect)> {
+            let name = format!("{text}, Subtitle 1");
+            let told = on_canvas(window, "Main, Timeline");
+            let found = told.into_iter().find(|(_, told, _)| *told == name);
+            let (node, _, _) = found.unwrap_or_else(|| panic!("no clip {name:?}"));
+            let at = inside(window, node);
+            window.click_at(at, egui::PointerButton::Secondary).to_vec()
+        };
+        let painted = open(&mut window, "Third");
+        let items = [
+            "Cut",
+            "Copy",
+            "Paste",
+            "Clear",
+            "Ripple Delete",
+            "Update Markers from Source (Replace All Markers)",
+            "Add Subtitle Track…",
+            "Delete Subtitle Track",
+            "Import Subtitles",
+            "Export Subtitles",
+            "Fix Gaps",
+        ];
+        let tops: Vec<f32> = items
+            .iter()
+            .map(|item| {
+                let found = painted.iter().rev().find(|(text, _)| text == item);
+                found.map_or_else(|| panic!("no {item:?} in the menu"), |(_, rect)| rect.top())
+            })
+            .collect();
+        assert!(tops.windows(2).all(|two| two[0] < two[1]), "{tops:?}");
+        for gone in [
+            "Add Chapter Point Here",
+            "Set Poster Frame",
+            "Preview from Here",
+        ] {
+            assert!(!painted.iter().any(|(text, _)| text == gone), "{gone}");
+        }
+        for greyed in [
+            "Update Markers from Source (Replace All Markers)",
+            "Fix Gaps",
+        ] {
+            let node = window.told_as(greyed);
+            assert!(node.is_some_and(|node| node.is_disabled()), "{greyed}");
+        }
+        let _ = window.press(Key::Escape, Modifiers::NONE);
+
+        // Copy "Third", then Paste from "Again"'s menu with the playhead at 12 s: a copy on that frame (12.012 s).
+        let _ = open(&mut window, "Third");
+        let _ = window.click("Copy");
+        crate::timeline_view::set_playhead_seconds(&window.ctx, timeline, 12.0);
+        let _ = window.settle();
+        let _ = open(&mut window, "Again");
+        let _ = window.click("Paste");
+        assert_eq!(
+            shown(&mut window),
+            [
+                ("Hello".to_owned(), 1000, 2500),
+                ("Again".to_owned(), 3000, 5000),
+                ("Third".to_owned(), 6000, 8000),
+                ("Third".to_owned(), 12012, 14012),
+            ]
+        );
+    }
+
+    /// M6.1354: on an HD Blu-ray title, the subtitle track's header warns of the gaps under five frames and the clips'
+    /// edges are marked; Fix Gaps in a subtitle clip's right-click widens every gap of the track on both sides (one undo
+    /// step, "Undo Fix Gaps") and says that one could not be fixed (its clip is too short); a right-click where the
+    /// track has no clip has Encore's menu of the track with it, and so has that of one of several clips chosen. On a
+    /// DVD it is grey and nothing warns.
+    #[test]
+    fn fix_gaps_widens_the_gaps_of_an_hd_blu_ray_title() {
+        let dir = disccraft_test_support::TempDir::new("subtitle-fix-gaps").unwrap();
+        let srt = dir.join("words.srt");
+        let words = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:02,542 --> 00:00:05,000\nAgain\n\n\
+                     3\n00:00:05,000 --> 00:00:08,000\nThird\n\n4\n00:00:10,000 --> 00:00:12,000\nLast\n\n\
+                     5\n00:00:12,100 --> 00:00:12,300\nTiny\n";
+        std::fs::write(&srt, words).unwrap();
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        window.runtime_keys = true;
+        let made = window.run("timeline.create", json!({ "name": "Main" }));
+        let timeline = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+        let asset = window.run("asset.import", json!({ "path": srt }))["asset"]
+            .as_u64()
+            .unwrap();
+        let track = json!({ "timeline": timeline.0, "asset": asset });
+        let _ = window.run("timeline.addSubtitleTrack", track);
+        window.app.select(Selection::Timeline(timeline));
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        let clip = |window: &Window, text: &str| -> egui::Rect {
+            let name = format!("{text}, Subtitle 1");
+            let told = on_canvas(window, "Main, Timeline");
+            let found = told.into_iter().find(|(_, told, _)| *told == name);
+            let (node, _, _) = found.unwrap_or_else(|| panic!("no clip {name:?}"));
+            let mut told = window.told().iter();
+            let (_, node) = told.find(|(id, _)| *id == node).unwrap();
+            let bounds = node.bounds().unwrap();
+            egui::Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            )
+        };
+        let open = |window: &mut Window, text: &str| {
+            let at = clip(window, text).min + egui::vec2(8.0, 8.0);
+            let _ = window.click_at(at, egui::PointerButton::Secondary);
+        };
+        let gaps = |window: &Window| -> Vec<u32> {
+            let found = disccraft_build::close_subtitles(&window.app.session.project);
+            found.iter().map(|gap| gap.frames).collect()
+        };
+        let warned = "Clips don't have safe gaps for BD export.";
+        // A DVD's title needs no gaps.
+        open(&mut window, "Hello");
+        let node = window.told_as("Fix Gaps");
+        assert!(node.is_some_and(|node| node.is_disabled()));
+        let _ = window.press(Key::Escape, Modifiers::NONE);
+        assert!(window.told_as(warned).is_none());
+        let settings = &mut window.app.session.project.settings;
+        settings.kind = disccraft_project::DiscKind::BluRay;
+        settings.bd_video = disccraft_project::BdVideo::Hd1080p23;
+        let _ = window.settle();
+        assert_eq!(gaps(&window), [1, 0, 2]);
+        assert!(window.told_as(warned).is_some());
+        // Every gap of the track, from the menu of a clip beside none of them: four frames lacking take two from each
+        // side, five two and three; "Tiny" (five frames) stays, and its gap stays less.
+        let before = window.app.track_cues(timeline, 0);
+        open(&mut window, "Hello");
+        let _ = window.click("Fix Gaps");
+        assert_eq!(gaps(&window), [3]);
+        assert_eq!(window.app.session.undo_label(), Some("Fix Gaps"));
+        let frame = 1001.0 / 24000.0;
+        let after = window.app.track_cues(timeline, 0);
+        let moved: Vec<(f64, f64)> = before
+            .iter()
+            .zip(after.iter())
+            .map(|(was, now)| (now.start - was.start, now.end - was.end))
+            .map(|(start, end)| ((start / frame).round(), (end / frame).round()))
+            .collect();
+        assert_eq!(
+            moved,
+            [
+                (0.0, -2.0),
+                (2.0, -2.0),
+                (3.0, 0.0),
+                (0.0, -1.0),
+                (0.0, 0.0)
+            ]
+        );
+        let _ = window.settle();
+        assert!(window.shows(
+            "Some gaps could not be fixed automatically. Those clips are of the minimum allowed duration. Fix them \
+             manually."
+        ));
+        let _ = window.click("OK");
+        assert!(window.app.gaps_told.is_none());
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(gaps(&window), [1, 0, 2]);
+        // Where the track has no clip: Encore's menu of the track.
+        let (third, last) = (clip(&window, "Third"), clip(&window, "Last"));
+        let empty = egui::pos2((third.max.x + last.min.x) / 2.0, last.center().y);
+        let _ = window.click_at(empty, egui::PointerButton::Secondary);
+        for item in [
+            "Paste",
+            "Add Subtitle Track…",
+            "Delete Subtitle Track",
+            "Import Subtitles",
+            "Export Subtitles",
+        ] {
+            assert!(window.told_as(item).is_some(), "{item}");
+        }
+        let _ = window.click("Fix Gaps");
+        assert_eq!(gaps(&window), [3]);
+        let _ = window.click("OK");
+        // Several clips chosen: the menu of one of them has the track's items too, and Fix Gaps fixes the whole
+        // track whichever are chosen, as Encore's.
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(gaps(&window), [1, 0, 2]);
+        let _ = window.click_at(
+            clip(&window, "Hello").center(),
+            egui::PointerButton::Primary,
+        );
+        let _ = window.click_with_keys(clip(&window, "Last").center(), Modifiers::SHIFT);
+        assert_eq!(window.app.chosen_clips(timeline).len(), 2);
+        open(&mut window, "Last");
+        assert_eq!(window.app.chosen_clips(timeline).len(), 2);
+        let _ = window.click("Fix Gaps");
+        assert_eq!(gaps(&window), [3]);
+        let _ = window.click("OK");
+        // The header's has it too, with the gap left; it is grey once no gap is less.
+        let _ = window.right_click("Subtitle 1:");
+        let node = window.told_as("Fix Gaps");
+        assert!(node.is_some_and(|node| !node.is_disabled()));
+        let _ = window.press(Key::Escape, Modifiers::NONE);
+        let _ = window.press(Key::Escape, Modifiers::NONE);
+        let own = window
+            .app
+            .session
+            .project
+            .timeline(timeline)
+            .unwrap()
+            .subtitles[0]
+            .asset;
+        let _ = window.run("subtitle.removeCue", json!({ "asset": own.0, "cue": 4 }));
+        let _ = window.settle();
+        assert!(gaps(&window).is_empty());
+        assert!(window.told_as(warned).is_none());
+        open(&mut window, "Hello");
+        let node = window.told_as("Fix Gaps");
+        assert!(node.is_some_and(|node| node.is_disabled()));
     }
 
     /// M6.1242: Encore's subtitle tracks are each their own. A duplicated timeline's track shows the same subtitle file,
@@ -1532,6 +1958,7 @@ mod tests {
             .unwrap();
         let track = json!({ "timeline": main.0, "asset": asset });
         let _ = window.run("timeline.addSubtitleTrack", track);
+        // M6.1444: the copy is "Main copy", as Encore names a duplicate (it was "Main 2").
         let copied = window.run(
             "project.duplicate",
             json!({ "kind": "timeline", "id": main.0 }),
@@ -1598,9 +2025,9 @@ mod tests {
         let _ = window.press(Key::Delete, Modifiers::NONE);
         assert_eq!(shown(&mut window, main), [("Third".to_owned(), 6000, 8000)]);
         assert_eq!((asset_of(&window, main), assets(&window)), (copy, 2));
-        // Now Main 2's file is its own: an edit there makes no copy, and Main keeps what it has.
+        // Now Main copy's file is its own: an edit there makes no copy, and Main keeps what it has.
         open(&mut window, twin);
-        choose(&mut window, "Main 2, Timeline", "Third");
+        choose(&mut window, "Main copy, Timeline", "Third");
         let _ = window.press(Key::Delete, Modifiers::NONE);
         assert_eq!(shown(&mut window, twin)[..], three()[..2]);
         assert_eq!((asset_of(&window, twin), assets(&window)), (asset, 2));
@@ -1611,8 +2038,8 @@ mod tests {
         assert_eq!(shown(&mut window, main), three());
         assert_eq!((asset_of(&window, main), assets(&window)), (asset, 1));
 
-        // Ripple Delete (Shift+Backspace) of "Again" on Main 2: "Third" moves up there only.
-        choose(&mut window, "Main 2, Timeline", "Again");
+        // Ripple Delete (Shift+Backspace) of "Again" on Main copy: "Third" moves up there only.
+        choose(&mut window, "Main copy, Timeline", "Again");
         let _ = window.press(Key::Backspace, Modifiers::SHIFT);
         let rippled = [
             ("Hello".to_owned(), 1000, 2500),
@@ -1623,8 +2050,8 @@ mod tests {
         undo(&mut window);
         assert_eq!(assets(&window), 1);
 
-        // Copy "Again" and Paste it at 9 s on Main 2.
-        choose(&mut window, "Main 2, Timeline", "Again");
+        // Copy "Again" and Paste it at 9 s on Main copy.
+        choose(&mut window, "Main copy, Timeline", "Again");
         let _ = window.pass(vec![egui::Event::Copy]);
         crate::timeline_view::set_playhead_seconds(&window.ctx, twin, 9.0);
         let _ = window.settle();
@@ -1867,10 +2294,20 @@ mod tests {
         assert_eq!(state(&window), (Some(false), Some(false)), "the triangle");
         assert_eq!(window.app.selection, Selection::Timeline(main));
 
-        // The list's keys: Home goes to the folder, the first row; with the keyboard on the row Space chooses it and
-        // Enter opens it.
+        // The list's keys: Home goes to the first row, the playlist "All" (M6.1304: as Encore's, the folder is sorted
+        // by its name among the items, not first); with the keyboard on the folder's row Space chooses it and Enter
+        // opens it.
+        let all = window.app.session.project.playlists.values();
+        let all = all
+            .filter(|list| list.name == "All")
+            .map(|list| list.id)
+            .next();
         let _ = window.press(Key::Home, Modifiers::NONE);
-        assert_eq!(window.app.selection, Selection::Folder(folder), "Home");
+        assert_eq!(
+            Some(window.app.selection),
+            all.map(Selection::Playlist),
+            "Home"
+        );
         window.app.select(Selection::Timeline(main));
         let _ = window.settle();
         window.ask_of(row_named(&window, "Extras, Folder").unwrap(), Action::Focus);
@@ -1920,9 +2357,11 @@ mod tests {
         let _ = window.press(Key::Escape, Modifiers::NONE);
         assert!(window.app.renaming_folder.is_none());
 
-        // Delete in the Project panel: with the timeline in it.
+        // Delete in the Project panel: with the timeline in it (M6.1307: once asked about it, as Encore asks).
         window.app.active_panel = Some(Panel::Project);
         let _ = window.press(Key::Delete, Modifiers::NONE);
+        assert!(window.app.pending_removal.is_some(), "asked first");
+        let _ = window.click(tl!("Yes"));
         let project = &window.app.session.project;
         assert!(project.folders.is_empty(), "the folder went");
         assert!(project.timeline(main).is_none(), "with what was in it");
@@ -1965,7 +2404,9 @@ mod tests {
             window.app.active_panel = Some(Panel::Project);
             let before: Vec<u64> = window.app.session.project.folders.keys().copied().collect();
             let _ = window.press(Key::N, Modifiers::COMMAND.plus(Modifiers::SHIFT));
-            let _ = window.press(Key::Escape, Modifiers::NONE);
+            // M6.1304: named in the New Folder Name dialog first, as in Encore.
+            let _ = window.settle();
+            let _ = window.click("OK");
             let folders = &window.app.session.project.folders;
             let made = folders.values().find(|item| !before.contains(&item.id));
             made.expect("a new folder").parent
@@ -2310,10 +2751,182 @@ mod tests {
         })
     }
 
+    /// M6.1377, as in Encore (docs/encore-behavior.md 9.58): a set made with New in one menu's Menu Color Set dialog is
+    /// in the Color Set list of another menu's Properties; the menus on it share it (changed in one's dialog, it
+    /// changes in the other's), and deleting it puts them both on Menu Default, which the dialog then shows.
+    #[test]
+    fn a_named_color_set_is_shared_by_its_menus() {
+        use disccraft_project::{MenuColorSetKind, MenuId};
+        let dir = disccraft_test_support::TempDir::new("named-color-set").unwrap();
+        let mut window = window(&dir);
+        let [a, b] = ["Shared A", "Shared B"].map(|name| {
+            let made = window.run("menu.create", json!({ "name": name }));
+            MenuId(made["menu"].as_u64().unwrap())
+        });
+        let menu =
+            |window: &Window, id: MenuId| window.app.session.project.menu(id).unwrap().clone();
+        let opacity = |window: &Window, id: MenuId| {
+            menu(window, id)
+                .color_set
+                .map(|set| set.groups[0].selected_opacity)
+        };
+        // A's dialog: New "Warm", then 80 % and OK.
+        window.app.select(Selection::Menu(a));
+        window.app.open_color_set_dialog();
+        let _ = window.settle();
+        window.app.color_set_dialog.as_mut().unwrap().new_name = "Warm".to_owned();
+        let _ = window.settle();
+        let _ = window.click(tl!("New"));
+        window.app.color_set_dialog.as_mut().unwrap().draft.groups[0].selected_opacity = 80;
+        let _ = window.click(tl!("OK"));
+        assert!(window.app.color_set_dialog.is_none());
+        assert_eq!(menu(&window, a).named_color_set(), Some("Warm"));
+        assert_eq!(opacity(&window, a), Some(80));
+        // B's Properties: Warm in its Color Set list.
+        window.app.select(Selection::Menu(b));
+        let _ = window.settle();
+        let (sets, _) = drop_down(&window, "Color Set");
+        window.ask_of(sets, Action::Click);
+        let _ = window.click("Warm");
+        assert_eq!(menu(&window, b).named_color_set(), Some("Warm"));
+        assert_eq!(opacity(&window, b), Some(80));
+        let (_, field) = drop_down(&window, "Color Set");
+        assert_eq!(field.value(), Some("Warm"));
+        // B's dialog: 60 % and OK changes A's too.
+        window.app.open_color_set_dialog();
+        let _ = window.settle();
+        window.app.color_set_dialog.as_mut().unwrap().draft.groups[0].selected_opacity = 60;
+        let _ = window.click(tl!("OK"));
+        assert_eq!(opacity(&window, a), Some(60));
+        assert_eq!(opacity(&window, b), Some(60));
+        // A's dialog: Delete, Yes. Both menus go to Menu Default, and the dialog shows it.
+        window.app.select(Selection::Menu(a));
+        window.app.open_color_set_dialog();
+        let _ = window.settle();
+        let _ = window.click(tl!("Delete"));
+        let _ = window.click(tl!("Yes"));
+        let state = window.app.color_set_dialog.as_ref().unwrap();
+        assert_eq!(
+            (state.kind, state.named.clone()),
+            (MenuColorSetKind::MenuDefault, None)
+        );
+        assert!(
+            !window
+                .app
+                .session
+                .project
+                .menu_color_sets
+                .contains_key("Warm")
+        );
+        for id in [a, b] {
+            assert_eq!(
+                menu(&window, id).color_set_kind(),
+                MenuColorSetKind::MenuDefault,
+                "{id:?}"
+            );
+        }
+    }
+
+    /// M6.1382, as in Encore (docs/encore-behavior.md 9.80, 9.102): a timeline's named subtitle colour set is in the
+    /// Color Set list of another timeline's and a slideshow's Properties; those on it share it (colours given to one
+    /// change for all of them), and deleting it puts them on the Timeline Default, which their Color Set then shows.
+    #[test]
+    fn a_named_subtitle_set_is_shared_by_its_timelines_and_slideshows() {
+        use disccraft_project::{SubtitleSetHolder, TimelineId};
+        let dir = disccraft_test_support::TempDir::new("named-subtitle-set").unwrap();
+        let mut window = window(&dir);
+        let [a, b] = ["Shared A", "Shared B"].map(|name| {
+            let made = window.run("timeline.create", json!({ "name": name }));
+            made["timeline"].as_u64().unwrap()
+        });
+        let made = window.run("slideshow.create", json!({ "name": "Shared Show" }));
+        let show = made["slideshow"].as_u64().unwrap();
+        let group = |fill: [u8; 3]| json!({ "fill": fill, "stroke": [0, 0, 0] });
+        let groups = |fill: [u8; 3]| json!([group(fill), group([0, 200, 250]), group([9, 9, 9])]);
+        let _ = window.run(
+            "timeline.setSubtitleColors",
+            json!({ "timeline": a, "groups": groups([250, 200, 0]) }),
+        );
+        let _ = window.run("colorset.save", json!({ "timeline": a, "name": "TS1" }));
+        let fills =
+            |window: &Window| {
+                let project = &window.app.session.project;
+                let shown = |set: disccraft_project::SubtitleColorSet| set.groups[0].fill.rgb;
+                [
+                    shown(project.timeline_subtitle_colors(TimelineId(a))),
+                    shown(project.timeline_subtitle_colors(TimelineId(b))),
+                    shown(project.subtitle_colors_or_default(
+                        project.slideshow(show).unwrap().subtitle_colors,
+                    )),
+                ]
+            };
+        let holders = [
+            SubtitleSetHolder::Timeline(TimelineId(a)),
+            SubtitleSetHolder::Timeline(TimelineId(b)),
+            SubtitleSetHolder::Slideshow(show),
+        ];
+        let on = |window: &Window| {
+            holders.map(|holder| {
+                let project = &window.app.session.project;
+                project.named_subtitle_set_of(holder).map(str::to_owned)
+            })
+        };
+        // B's and the slideshow's Properties: TS1 in their Color Set lists.
+        for selection in [
+            Selection::Timeline(TimelineId(b)),
+            Selection::Slideshow(show),
+        ] {
+            window.app.select(selection);
+            let _ = window.settle();
+            let (sets, _) = drop_down(&window, "Color Set");
+            window.ask_of(sets, Action::Click);
+            let _ = window.click("TS1");
+            let (_, field) = drop_down(&window, "Color Set");
+            assert_eq!(field.value(), Some("TS1"), "{selection:?}");
+        }
+        let ts1 = Some("TS1".to_owned());
+        assert_eq!(on(&window), [ts1.clone(), ts1.clone(), ts1]);
+        assert_eq!(fills(&window), [[250, 200, 0]; 3]);
+        // Colours given to the slideshow are the set's: both timelines change.
+        let _ = window.run(
+            "slideshow.setSubtitleColors",
+            json!({ "slideshow": show, "groups": groups([1, 2, 3]) }),
+        );
+        assert_eq!(fills(&window), [[1, 2, 3]; 3]);
+        // A's Properties: Delete, Yes. All of them go to the Timeline Default, which their Color Set shows.
+        window.app.select(Selection::Timeline(TimelineId(a)));
+        let _ = window.settle();
+        let delete = in_properties(&window, Role::Button)
+            .into_iter()
+            .find(|(_, node)| node.label() == Some(tl!("Delete")))
+            .map(|(id, _)| id)
+            .unwrap();
+        window.ask_of(delete, Action::Click);
+        let _ = window.click(tl!("Yes"));
+        assert_eq!(on(&window), [None, None, None]);
+        let default = window.app.session.project.timeline_default_colors();
+        assert_eq!(fills(&window), [default.groups[0].fill.rgb; 3]);
+        for selection in [
+            Selection::Timeline(TimelineId(a)),
+            Selection::Timeline(TimelineId(b)),
+            Selection::Slideshow(show),
+        ] {
+            window.app.select(selection);
+            let _ = window.settle();
+            let (_, field) = drop_down(&window, "Color Set");
+            assert_eq!(
+                field.value(),
+                Some(tl!("Timeline Default")),
+                "{selection:?}"
+            );
+        }
+    }
+
     /// M6.1272, as in Encore: menus chosen together that differ show it on every tab of their sheet, not the values
     /// of the one clicked last. A description reads << Multiple Values >>, an offset a grey << 2 Values >>; on Motion
     /// and Pop-up the drop-downs are empty and the check boxes show the mixed mark, and a click on one turns it off
-    /// for both in one step. An end action set in the sheet goes to both, and one Undo takes it back from both.
+    /// for both in one step (M6.1359: but Still, Encore's Hold Forever, on). An end action set in the sheet goes to
+    /// both, and one Undo takes it back from both.
     #[test]
     fn a_combined_menu_sheet_shows_where_its_menus_differ() {
         let dir = disccraft_test_support::TempDir::new("one-sheet-menus").unwrap();
@@ -2330,6 +2943,7 @@ mod tests {
         let _ = window.run("menu.setAnimateButtons", json!({ "menu": one, "on": true }));
         let _ = window.run("menu.setLoops", json!({ "menu": one, "loops": 3 }));
         let _ = window.run("menu.setPopup", json!({ "menu": one, "on": true }));
+        let _ = window.run("menu.setDuration", json!({ "menu": two, "seconds": 9 }));
         click_named_row(&mut window, "Picked A", "Menu", Modifiers::NONE);
         click_named_row(&mut window, "Picked B", "Menu", Modifiers::COMMAND);
         window.app.show_panel(Panel::Properties);
@@ -2408,6 +3022,16 @@ mod tests {
         );
         let (_, video) = drop_down(&window, "Video");
         assert_eq!(video.value(), Some(tl!("None")), "the same video: none");
+        // Still, held and not: the mixed mark; a click holds both (Encore's Hold Forever, docs/encore-behavior.md 9.96),
+        // in one step.
+        let still = tl!("Still");
+        assert_eq!(check_box(&window, still).1, Some(Toggled::Mixed));
+        let steps = window.app.session.undo_depth();
+        window.ask_of(check_box(&window, still).0, Action::Click);
+        assert_eq!(menu(&window, one).duration_seconds, None);
+        assert_eq!(menu(&window, two).duration_seconds, None);
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        assert_eq!(check_box(&window, still).1, Some(Toggled::True));
 
         // Pop-up: the mixed mark; a click turns it off for both, in one step.
         window.ask(tl!("Pop-up"), Action::Click);
@@ -2660,6 +3284,62 @@ mod tests {
         );
     }
 
+    /// M6.1354: Edit ▸ Edit Original (Ctrl+E) opens the picture of a still clip chosen in the Timeline Viewer, as in
+    /// Encore CS6 (docs/encore-behavior.md 9.86); a clip of video has none to open there.
+    #[test]
+    fn edit_original_takes_a_chosen_still_clip() {
+        let dir = disccraft_test_support::TempDir::new("still-edit-original").unwrap();
+        let mut window = window(&dir);
+        let edit_original = |window: &Window| {
+            let mut rows = EditRows::default();
+            window.app.edit_menu(&mut rows);
+            let action = crate::actions::Action::EditOriginal;
+            rows.0.contains(&(action, true))
+        };
+        let video_clip = |window: &Window, canvas: &str| {
+            let names = names(window, canvas);
+            let found = names.iter().find(|name| name.ends_with(", Video"));
+            found.unwrap_or_else(|| panic!("{names:?}")).clone()
+        };
+        window.ask_of(row(&window, "Main, Timeline"), Action::Click);
+        let _ = window.settle_media();
+        let clip = video_clip(&window, "Main, Timeline");
+        choose(&mut window, "Main, Timeline", &clip);
+        assert!(window.app.clip_selection.is_some());
+        assert_eq!(window.app.edit_original_target(), None);
+        assert!(!edit_original(&window));
+
+        let picture = dir.join("photo.png");
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 64, 48);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let pixels = vec![200_u8; 64 * 48 * 3];
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+        std::fs::write(&picture, bytes).unwrap();
+        let made = window.run(
+            "timeline.import",
+            json!({"paths": [picture.to_string_lossy()], "stillSeconds": 3}),
+        );
+        let asset = disccraft_project::AssetId(made["assets"][0].as_u64().unwrap());
+        let _ = window.settle();
+        window.ask_of(row(&window, "photo, Timeline"), Action::Click);
+        let _ = window.settle_media();
+        // Chosen in the Timelines panel, the timeline is what is chosen: no clip yet.
+        assert_eq!(window.app.edit_original_target(), None);
+        let clip = video_clip(&window, "photo, Timeline");
+        choose(&mut window, "photo, Timeline", &clip);
+        assert_eq!(window.app.edit_original_target(), Some(asset));
+        assert!(edit_original(&window));
+        // With the Project panel the one in use, its row is what Edit acts on.
+        window.app.active_panel = Some(Panel::Project);
+        assert_eq!(window.app.edit_original_target(), None);
+    }
+
     /// The Edit menu's rows of actions, and whether each can be chosen.
     #[derive(Default)]
     struct EditRows(Vec<(crate::actions::Action, bool)>);
@@ -2672,6 +3352,7 @@ mod tests {
             self.0.push((action, enabled));
         }
         fn check(&mut self, _: crate::actions::Action, _: bool) {}
+        fn check_if(&mut self, _: crate::actions::Action, _: bool, _: bool) {}
         fn command(
             &mut self,
             _: String,
@@ -2789,6 +3470,10 @@ mod tests {
         assert_eq!(window.app.session.project.folders.len(), folders);
         window.app.active_panel = Some(Panel::Project);
         let _ = window.press(Key::N, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+        // (M6.1304: its name asked for first, as Encore's.)
+        assert!(window.app.folder_name_dialog.is_some());
+        let _ = window.settle();
+        let _ = window.click("OK");
         assert_eq!(window.app.session.project.folders.len(), folders + 1);
     }
 
@@ -3005,7 +3690,9 @@ mod tests {
         window.app.durations.insert(video.0, probe);
         window.ask_of(row(&window, "Main, Timeline"), Action::Click);
         window.app.show_panel(Panel::TimelineViewer);
-        let _ = window.settle();
+        // M6.1325: the wheel turns once the viewer knows the timeline's length: a zoom made before is fitted away
+        // (on a busy machine the first of the Alt+wheel turns below came before it, and they zoomed 4 times, not 8).
+        assert!(window.settle_timeline(main.0), "the timeline's length");
         let node = canvas(&window, "Main, Timeline");
         let top = |window: &Window| {
             let mut told = window.told().iter();
@@ -3043,7 +3730,11 @@ mod tests {
             );
         }
         let (scroll, pps) = view(&window);
-        assert!(pps > fitted * 4.0, "Alt+wheel zooms: {fitted} -> {pps}");
+        // (Three lines a turn zoom 2 times, the most a turn does.)
+        assert!(
+            (pps / fitted - 8.0).abs() < 1e-9,
+            "Alt+wheel zooms 2 times a turn: {fitted} -> {pps}"
+        );
         assert_eq!(top(&window), tracks, "Alt+wheel");
         held(&mut window, none);
         let moved = |window: &Window, from: f64| (view(window).0 - from) * pps;
@@ -3290,5 +3981,503 @@ mod tests {
             Some("zh"),
             "Down Arrow and Enter in the open list"
         );
+    }
+
+    /// M6.1352, as in Encore CS6 (docs/encore-behavior.md 9.94): Shift+click adds a clip of the Timeline Viewer to those
+    /// chosen and takes it away again, across tracks; a click on an empty place of the tracks lets go of them (the
+    /// playhead stays); a box dragged from there chooses the clips it touches, and with Shift adds them; a drag of one of
+    /// them moves them all, a drag of an edge of one trims that edge of each; Delete, Shift+Delete and the right-click's
+    /// Clear take them all away; Select All in Track and Ctrl+A choose a track's and all the clips, Ctrl+Shift+A none.
+    /// Each edit is one Ctrl+Z, named as Encore names it.
+    #[test]
+    fn several_clips_are_chosen_and_edited_together() {
+        let (_dir, mut window, made) = several_clips();
+        several_clips_are_chosen(&mut window, made);
+        several_clips_move_and_trim(&mut window, made);
+        several_clips_are_cleared(&mut window, made);
+        several_clips_are_chosen_by_track(&mut window);
+        several_clips_are_ripple_deleted(&mut window, made);
+    }
+
+    /// M6.1357, as in Encore CS6 (docs/encore-behavior.md 9.94): the clips chosen have their sheet in the
+    /// Properties panel, one clip or several of a kind (a row they share shows its value, the names `<< n Values >>`),
+    /// and Edit ▸ Select All and Shift+click on a flag choose chapter points with them, which Delete takes away too (the
+    /// first left), in one step.
+    #[test]
+    fn chosen_clips_have_their_sheet_and_chapters_are_chosen_with_them() {
+        let (_dir, mut window, made) = several_clips();
+        chosen_clips_have_their_sheet(&mut window);
+        chapters_are_chosen_with_the_clips(&mut window, made);
+        chapters_alone_have_their_sheet_and_move_together(&mut window, made);
+    }
+
+    /// Where the `nth` clip named `name` is (0 the first).
+    fn nth_clip_rect(window: &Window, name: &str, nth: usize) -> egui::Rect {
+        clips_told(window)
+            .into_iter()
+            .filter(|(told, _, _)| told == name)
+            .nth(nth)
+            .map(|(_, rect, _)| rect)
+            .unwrap_or_else(|| panic!("no {name:?} {nth}"))
+    }
+
+    /// The Properties panel's texts after a pass, the Timeline Viewer in front again after.
+    fn properties_show(window: &mut Window, texts: &[&str]) {
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        for text in texts {
+            assert!(window.shows(text), "Properties shows {text:?}");
+        }
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+    }
+
+    /// One audio clip, two audio clips of one file, two subtitle clips: each has its kind's sheet.
+    fn chosen_clips_have_their_sheet(window: &mut Window) {
+        click_clip(window, FIRST_SOUND, Modifiers::NONE);
+        properties_show(window, &[tl!("Audio Clip"), "sound.wav", tl!("Source In:")]);
+        let second = nth_clip_rect(window, FIRST_SOUND, 1).center();
+        let _ = window.click_with_keys(second, Modifiers::SHIFT);
+        assert_eq!(clips_chosen(window).len(), 2);
+        // The same file and length: its name and length are shared.
+        properties_show(window, &[tl!("Audio Clip"), "sound.wav", "00;00;01;00"]);
+        click_clip(window, HELLO, Modifiers::NONE);
+        properties_show(window, &[tl!("Subtitle Clip"), "Hello"]);
+        click_clip(window, AGAIN, Modifiers::SHIFT);
+        properties_show(window, &[tl!("Subtitle Clip"), "<< 2 Values >>"]);
+    }
+
+    /// The chapter points of the timeline told of under the canvas: their names and whether each is chosen.
+    fn chapters_told(window: &Window) -> Vec<(String, bool)> {
+        on_canvas(window, "Main, Timeline")
+            .into_iter()
+            .filter(|(_, name, _)| name.starts_with("Chapter "))
+            .map(|(_, name, chosen)| (name, chosen))
+            .collect()
+    }
+
+    /// Ctrl+A chooses the chapter points too (Mixed Selection with the clips); Delete takes them away but the first, with
+    /// the clips, in one step; Shift+click on a flag adds one, and takes it away again.
+    fn chapters_are_chosen_with_the_clips(window: &mut Window, made: SeveralClips) {
+        let second = 254_016_000_000_i64;
+        for at in [4, 7] {
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({ "timeline": made.timeline.0, "time": at * second }),
+            );
+        }
+        let _ = window.settle();
+        let chapters = |window: &Window| {
+            let found = window.app.session.project.timeline(made.timeline).unwrap();
+            found.chapters.len()
+        };
+        assert_eq!(chapters(window), 3);
+        click_clip(window, HELLO, Modifiers::NONE);
+        let _ = window.press(Key::A, Modifiers::COMMAND);
+        assert_eq!(clips_chosen(window).len(), 5);
+        let told = chapters_told(window);
+        assert!(told.iter().all(|(_, chosen)| *chosen), "{told:?}");
+        properties_show(window, &[tl!("Mixed Selection")]);
+        let _ = window.press(Key::Delete, Modifiers::NONE);
+        assert_eq!(
+            window.app.session.undo_label(),
+            Some("Clear Timeline Objects")
+        );
+        assert_eq!(clips_left(window, made), (Vec::new(), 0));
+        assert_eq!(chapters(window), 1);
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(chapters(window), 3);
+        assert_eq!(clips_left(window, made).1, 2);
+        // Shift+click on the second chapter point's flag adds it to Hello.
+        click_clip(window, HELLO, Modifiers::NONE);
+        let flag = |window: &Window| {
+            let told = window.told();
+            let canvas = on_canvas(window, "Main, Timeline");
+            let (node, ..) = canvas
+                .iter()
+                .find(|(_, name, _)| name == "Chapter 2")
+                .unwrap();
+            let (_, found) = told.iter().find(|(id, _)| id == node).unwrap();
+            let b = found.bounds().unwrap();
+            egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        };
+        let at = flag(window);
+        let _ = window.click_with_keys(at, Modifiers::SHIFT);
+        assert_eq!(clips_chosen(window), [HELLO]);
+        assert_eq!(
+            chapters_told(window),
+            [
+                ("Chapter 1".to_owned(), false),
+                ("Chapter 2".to_owned(), true),
+                ("Chapter 3".to_owned(), false)
+            ]
+        );
+        properties_show(window, &[tl!("Mixed Selection")]);
+        let at = flag(window);
+        let _ = window.click_with_keys(at, Modifiers::SHIFT);
+        assert!(chapters_told(window).iter().all(|(_, chosen)| !chosen));
+        assert_eq!(clips_chosen(window), [HELLO]);
+    }
+
+    /// Where the flag of the chapter point told of as `name` is.
+    fn flag_of(window: &Window, name: &str) -> egui::Pos2 {
+        let told = window.told();
+        let canvas = on_canvas(window, "Main, Timeline");
+        let (node, ..) = canvas
+            .iter()
+            .find(|(_, found, _)| found == name)
+            .unwrap_or_else(|| panic!("no {name:?}"));
+        let (_, found) = told.iter().find(|(id, _)| id == node).unwrap();
+        let b = found.bounds().unwrap();
+        egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+    }
+
+    /// M6.1358, as in Encore CS6 (docs/encore-behavior.md 9.97): two chapter points chosen alone (a click on a flag, and
+    /// Shift+click on another) have the Chapter sheet, the names they do not share `<< 2 Values >>`; a drag of one's flag
+    /// moves both as far, and a name typed in the sheet names both, each in one step.
+    fn chapters_alone_have_their_sheet_and_move_together(window: &mut Window, made: SeveralClips) {
+        let chapters = |window: &Window| -> Vec<(String, i64)> {
+            let found = window.app.session.project.timeline(made.timeline).unwrap();
+            let chapters = found.chapters.iter();
+            chapters
+                .map(|chapter| (chapter.name.clone(), chapter.time.0))
+                .collect()
+        };
+        let at = flag_of(window, "Chapter 2");
+        let _ = window.click_with_keys(at, Modifiers::NONE);
+        let at = flag_of(window, "Chapter 3");
+        let _ = window.click_with_keys(at, Modifiers::SHIFT);
+        assert!(clips_chosen(window).is_empty());
+        let chosen: Vec<bool> = chapters_told(window).iter().map(|(_, on)| *on).collect();
+        assert_eq!(chosen, [false, true, true]);
+        properties_show(
+            window,
+            &[tl!("Chapter"), "<< 2 Values >>", tl!("End Action:")],
+        );
+        // The drag of one flag moves both by a second (30 frames: the timeline has no video to snap them to).
+        let before = chapters(window);
+        let (_, pps) = crate::timeline_view::view_scroll(&window.ctx, made.timeline).unwrap();
+        let from = flag_of(window, "Chapter 2");
+        let _ = window.drag(from, from + egui::vec2(pps as f32, 0.0));
+        assert_eq!(window.app.session.undo_label(), Some("Move Clips"));
+        let after = chapters(window);
+        assert_eq!(after[0], before[0]);
+        let moved = after[1].1 - before[1].1;
+        assert!(moved > 0, "{before:?} {after:?}");
+        assert_eq!(after[2].1 - before[2].1, moved);
+        let chosen: Vec<bool> = chapters_told(window).iter().map(|(_, on)| *on).collect();
+        assert_eq!(chosen, [false, true, true], "they stay chosen");
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(chapters(window), before);
+        // A name typed in the sheet names both.
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        let _ = window.type_into("<< 2 Values >>", "Same");
+        let names: Vec<String> = chapters(window).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names[1..], ["Same", "Same"]);
+        assert_ne!(names[0], "Same");
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(chapters(window), before);
+    }
+
+    /// The names of the clips of [`several_clips`].
+    const HELLO: &str = "Hello, Subtitle 1";
+    const AGAIN: &str = "Again, Subtitle 1";
+    const THIRD: &str = "Third, Subtitle 1";
+    const FIRST_SOUND: &str = "sound.wav, Audio 1";
+
+    /// The timeline and the subtitles of [`several_clips`].
+    #[derive(Clone, Copy)]
+    struct SeveralClips {
+        timeline: disccraft_project::TimelineId,
+        words: disccraft_project::AssetId,
+    }
+
+    /// A window showing the timeline "Main" in the Timeline Viewer: subtitles Hello (1 to 2.5 s), Again (3 to 5 s) and
+    /// Third (6 to 8 s), and a second of sound at 0 and at 10 s.
+    fn several_clips() -> (disccraft_test_support::TempDir, Window, SeveralClips) {
+        let dir = disccraft_test_support::TempDir::new("several-clips").unwrap();
+        let srt = dir.join("words.srt");
+        let words = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nAgain\n\n\
+                     3\n00:00:06,000 --> 00:00:08,000\nThird\n";
+        std::fs::write(&srt, words).unwrap();
+        // A second of quiet 48 kHz mono sound.
+        let samples = 48_000_u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        for field in [16_u32, 0x0001_0001, 48_000, 96_000, 0x0010_0002] {
+            wav.extend_from_slice(&field.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples * 2).to_le_bytes());
+        wav.resize(wav.len() + (samples * 2) as usize, 0);
+        let sound = dir.join("sound.wav");
+        std::fs::write(&sound, wav).unwrap();
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        window.runtime_keys = true;
+        let made = window.run("timeline.create", json!({ "name": "Main" }));
+        let timeline = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+        let words = window.run("asset.import", json!({ "path": srt }))["asset"]
+            .as_u64()
+            .unwrap();
+        let sound = window.run("asset.import", json!({ "path": sound }))["asset"]
+            .as_u64()
+            .unwrap();
+        let _ = window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": timeline.0, "asset": words }),
+        );
+        let _ = window.run(
+            "timeline.addAudioTrack",
+            json!({ "timeline": timeline.0, "asset": sound }),
+        );
+        let ten = 10 * 254_016_000_000_i64;
+        let _ = window.run(
+            "timeline.addAudioClip",
+            json!({ "timeline": timeline.0, "track": 0, "asset": sound, "time": ten }),
+        );
+        window.app.select(Selection::Timeline(timeline));
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        let made = SeveralClips {
+            timeline,
+            words: disccraft_project::AssetId(words),
+        };
+        (dir, window, made)
+    }
+
+    /// Each clip of [`several_clips`] told of under the canvas: its name, where it is and whether it is chosen.
+    fn clips_told(window: &Window) -> Vec<(String, egui::Rect, bool)> {
+        let told = window.told();
+        let bounds = |node: NodeId| {
+            let (_, found) = told.iter().find(|(id, _)| *id == node).unwrap();
+            let b = found.bounds().unwrap();
+            egui::Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            )
+        };
+        on_canvas(window, "Main, Timeline")
+            .into_iter()
+            .filter(|(_, name, _)| name.ends_with(", Subtitle 1") || name.ends_with(", Audio 1"))
+            .map(|(node, name, chosen)| (name, bounds(node), chosen))
+            .collect()
+    }
+
+    /// Where the first clip named `name` is.
+    fn clip_rect(window: &Window, name: &str) -> egui::Rect {
+        clips_told(window)
+            .into_iter()
+            .find(|(told, _, _)| told == name)
+            .map(|(_, rect, _)| rect)
+            .unwrap_or_else(|| panic!("no {name:?}"))
+    }
+
+    /// The names of the clips chosen.
+    fn clips_chosen(window: &Window) -> Vec<String> {
+        clips_told(window)
+            .into_iter()
+            .filter(|(_, _, chosen)| *chosen)
+            .map(|(name, _, _)| name)
+            .collect()
+    }
+
+    /// Clicks the first clip named `name`, with `modifiers` held.
+    fn click_clip(window: &mut Window, name: &str, modifiers: Modifiers) {
+        let at = clip_rect(window, name).center();
+        let _ = window.click_with_keys(at, modifiers);
+    }
+
+    /// The texts of the subtitles of [`several_clips`] and where they start and end.
+    fn cues_now(window: &mut Window, made: SeveralClips) -> Vec<(String, f64, f64)> {
+        let cues = window.app.subtitle_cues(made.words);
+        cues.iter()
+            .map(|cue| (cue.text.clone(), cue.start, cue.end))
+            .collect()
+    }
+
+    /// Whether `one` and `other` seconds are the same time.
+    fn same_time(one: f64, other: f64) -> bool {
+        (one - other).abs() < 1e-6
+    }
+
+    /// Shift+click adds and takes away, across tracks; a click keeps them, one on an empty place lets go; a box chooses.
+    fn several_clips_are_chosen(window: &mut Window, made: SeveralClips) {
+        let shift = Modifiers::SHIFT;
+        click_clip(window, HELLO, Modifiers::NONE);
+        click_clip(window, THIRD, shift);
+        assert_eq!(clips_chosen(window), [HELLO, THIRD]);
+        click_clip(window, FIRST_SOUND, shift);
+        assert_eq!(clips_chosen(window).len(), 3);
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        assert!(window.shows("Mixed Selection"), "clips of two kinds");
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        click_clip(window, THIRD, shift);
+        assert_eq!(clips_chosen(window), [FIRST_SOUND, HELLO]);
+        // A plain click on one of them keeps them; one on an empty place of the tracks lets go of them, and the
+        // playhead stays.
+        click_clip(window, HELLO, Modifiers::NONE);
+        assert_eq!(clips_chosen(window).len(), 2);
+        let playhead = crate::timeline_view::playhead_seconds(&window.ctx, made.timeline);
+        let (h, a) = (clip_rect(window, HELLO), clip_rect(window, AGAIN));
+        let gap = egui::pos2((h.max.x + a.min.x) / 2.0, h.center().y);
+        let _ = window.click_at(gap, egui::PointerButton::Primary);
+        assert!(clips_chosen(window).is_empty());
+        let after = crate::timeline_view::playhead_seconds(&window.ctx, made.timeline);
+        assert!(same_time(after, playhead), "{playhead} -> {after}");
+        // A box from there over the first sound and Hello chooses them; with Shift, another over Again adds it.
+        let sound_row = clip_rect(window, FIRST_SOUND).center().y;
+        let _ = window.drag(gap, egui::pos2(h.min.x - 2.0, sound_row));
+        assert_eq!(clips_chosen(window), [FIRST_SOUND, HELLO]);
+        let _ = window.drag_with_keys(gap, a.center(), shift);
+        assert_eq!(clips_chosen(window), [FIRST_SOUND, HELLO, AGAIN]);
+    }
+
+    /// A drag of one of the three chosen moves them all by as much; a drag of an edge trims that edge of each.
+    fn several_clips_move_and_trim(window: &mut Window, made: SeveralClips) {
+        let sound_start = |window: &Window| {
+            let found = window.app.session.project.timeline(made.timeline).unwrap();
+            found.audio[0].start
+        };
+        let before = cues_now(window, made);
+        let (_, pps) = crate::timeline_view::view_scroll(&window.ctx, made.timeline).unwrap();
+        let from = clip_rect(window, HELLO).center();
+        let _ = window.drag(from, from + egui::vec2((0.5 * pps) as f32, 0.0));
+        assert_eq!(window.app.session.undo_label(), Some("Move Clips"));
+        // Half a second is 15 frames.
+        assert_eq!(sound_start(window), 15);
+        let half = 15.0 * 1001.0 / 30_000.0;
+        let starts: Vec<f64> = cues_now(window, made).iter().map(|cue| cue.1).collect();
+        let expected = [1.0 + half, 3.0 + half, 6.0];
+        assert!(
+            starts
+                .iter()
+                .zip(expected)
+                .all(|(one, other)| same_time(*one, other)),
+            "{starts:?}"
+        );
+        assert_eq!(clips_chosen(window).len(), 3, "they stay chosen");
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(cues_now(window, made), before);
+        assert_eq!(sound_start(window), 0);
+        // A drag of Again's out edge trims each one's out edge as far.
+        let a = clip_rect(window, AGAIN);
+        let edge = egui::pos2(a.max.x - 1.0, a.center().y);
+        let _ = window.drag(edge, edge - egui::vec2((0.5 * pps) as f32, 0.0));
+        assert_eq!(window.app.session.undo_label(), Some("Trim Clips"));
+        let ends: Vec<f64> = cues_now(window, made).iter().map(|cue| cue.2).collect();
+        let expected = [2.5 - half, 5.0 - half, 8.0];
+        assert!(
+            ends.iter()
+                .zip(expected)
+                .all(|(one, other)| same_time(*one, other)),
+            "{ends:?}"
+        );
+        let trimmed = window
+            .app
+            .session
+            .project
+            .timeline(made.timeline)
+            .unwrap()
+            .audio[0]
+            .trim_end;
+        assert!(matches!(trimmed, Some(14..=15)), "{trimmed:?}");
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(cues_now(window, made), before);
+    }
+
+    /// The texts of the subtitles and the number of sound clips of [`several_clips`].
+    fn clips_left(window: &mut Window, made: SeveralClips) -> (Vec<String>, usize) {
+        let texts = cues_now(window, made)
+            .into_iter()
+            .map(|cue| cue.0)
+            .collect();
+        let found = window.app.session.project.timeline(made.timeline).unwrap();
+        (texts, found.audio[0].clips().len())
+    }
+
+    /// Delete takes the three chosen away as one step, and Cut and the right-click's Clear on one of several chosen too.
+    fn several_clips_are_cleared(window: &mut Window, made: SeveralClips) {
+        let _ = window.press(Key::Delete, Modifiers::NONE);
+        assert_eq!(
+            window.app.session.undo_label(),
+            Some("Clear Timeline Objects")
+        );
+        assert_eq!(clips_left(window, made), (vec!["Third".to_owned()], 1));
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        let all = ["Hello", "Again", "Third"].map(str::to_owned).to_vec();
+        assert_eq!(clips_left(window, made), (all.clone(), 2));
+        // Cut takes them as Clear does; not subtitle clips alone (Encore greys it out then).
+        click_clip(window, FIRST_SOUND, Modifiers::NONE);
+        click_clip(window, HELLO, Modifiers::SHIFT);
+        // Ctrl+X, as the platform sends it.
+        let _ = window.pass(vec![egui::Event::Cut]);
+        let _ = window.settle();
+        assert_eq!(
+            window.app.session.undo_label(),
+            Some("Clear Timeline Objects")
+        );
+        let rest = ["Again", "Third"].map(str::to_owned).to_vec();
+        assert_eq!(clips_left(window, made), (rest, 1));
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(clips_left(window, made), (all.clone(), 2));
+        click_clip(window, HELLO, Modifiers::NONE);
+        click_clip(window, AGAIN, Modifiers::SHIFT);
+        // Ctrl+X, as the platform sends it.
+        let _ = window.pass(vec![egui::Event::Cut]);
+        let _ = window.settle();
+        assert_eq!(
+            clips_left(window, made),
+            (all.clone(), 2),
+            "subtitle clips alone"
+        );
+        // The right-click on one of several chosen: Encore's menu of a clip, for all of them.
+        let at = clip_rect(window, AGAIN).center();
+        let _ = window.click_at(at, egui::PointerButton::Secondary);
+        assert!(window.shows(tl!("Ripple Delete")));
+        let _ = window.click(tl!("Clear"));
+        assert_eq!(clips_left(window, made), (vec!["Third".to_owned()], 2));
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(clips_left(window, made), (all, 2));
+    }
+
+    /// Select All in Track of the subtitle track's header chooses its clips; Ctrl+A every clip; Ctrl+Shift+A none.
+    fn several_clips_are_chosen_by_track(window: &mut Window) {
+        use crate::i18n::tlf;
+        let _ = window.right_click(&tlf!("Subtitle {n}:", n = 1));
+        let _ = window.click(tl!("Select All in Track"));
+        assert_eq!(clips_chosen(window), [HELLO, AGAIN, THIRD]);
+        click_clip(window, HELLO, Modifiers::NONE);
+        let _ = window.press(Key::A, Modifiers::COMMAND);
+        assert_eq!(clips_chosen(window).len(), 5);
+        let _ = window.press(Key::A, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+        assert!(clips_chosen(window).is_empty());
+    }
+
+    /// Shift+Delete (Ripple Delete): the first sound and Hello go; the sound after it on its track moves up by a
+    /// second, the subtitles after Hello by its length.
+    fn several_clips_are_ripple_deleted(window: &mut Window, made: SeveralClips) {
+        click_clip(window, FIRST_SOUND, Modifiers::NONE);
+        click_clip(window, HELLO, Modifiers::SHIFT);
+        let _ = window.press(Key::Backspace, Modifiers::SHIFT);
+        assert_eq!(window.app.session.undo_label(), Some("Ripple Delete"));
+        let cues = cues_now(window, made);
+        let texts: Vec<&str> = cues.iter().map(|cue| cue.0.as_str()).collect();
+        assert_eq!(texts, ["Again", "Third"]);
+        assert!(same_time(cues[0].1, 1.5), "{cues:?}");
+        let found = window.app.session.project.timeline(made.timeline).unwrap();
+        assert_eq!(found.audio[0].clips().len(), 1);
+        assert!(found.audio[0].start < 300, "{}", found.audio[0].start);
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        let all = ["Hello", "Again", "Third"].map(str::to_owned).to_vec();
+        assert_eq!(clips_left(window, made), (all, 2));
     }
 }

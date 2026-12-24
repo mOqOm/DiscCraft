@@ -11,6 +11,6 @@ pub(super) fn check(project: &Project, stops: &mut Vec<BuildStop>) {
     stops.extend(over.map(|clip| BuildStop {
         code: "timelineBitrateTooHigh",
         item: StopItem::Timeline(clip.timeline),
-        text: clip.problem(&project.settings),
+        text: clip.problem(project),
     }));
 }

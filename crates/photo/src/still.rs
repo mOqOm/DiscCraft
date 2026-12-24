@@ -1335,7 +1335,14 @@ mod tests {
                     assert!(Turn::to_read(&dir.path().join("small.bmp")).is_none());
                     let now = reading.fetch_add(1, Ordering::SeqCst) + 1;
                     let _ = most.fetch_max(now, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    // Read until as many are read at once as may be (M6.1369: it read for 30 ms, which on a busy
+                    // machine can end before the next one begins).
+                    let started = std::time::Instant::now();
+                    while most.load(Ordering::SeqCst) < MOST_TURNS
+                        && started.elapsed() < disccraft_test_support::LONGEST_WAIT
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     let _ = reading.fetch_sub(1, Ordering::SeqCst);
                 });
             }

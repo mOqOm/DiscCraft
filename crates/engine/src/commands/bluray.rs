@@ -625,7 +625,7 @@ pub(crate) fn existing_timeline(session: &Session, layout: &Layout) -> Option<Ti
 }
 
 /// How an import names a stream (`jpn AC-3`).
-fn stream_name(stream: &OutlineStream) -> String {
+pub(crate) fn stream_name(stream: &OutlineStream) -> String {
     format!("{} {}", stream.language_code(), audio_format(stream.coding))
 }
 

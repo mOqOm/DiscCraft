@@ -1,7 +1,7 @@
 //! Files of sound alone in a container made for video (M6.1044): what video sites give for "sound only" (`.webm`, `.mp4`),
-//! voice recorders and telephones (`.3gp`, `.mov`), screen recorders with the picture left out (`.mkv`), and radio
-//! recorded by a television set (`.ts`). Neither their names nor their first bytes say that they have no picture: their
-//! lists of tracks do.
+//! voice recorders and telephones (`.3gp`, `.mov`), screen recorders with the picture left out (`.mkv`), radio recorded
+//! by a television set (`.ts`), and (M6.1397) by a DVD recorder or a capture card (`.mpg`). Neither their names nor their
+//! first bytes say that they have no picture: their lists of tracks do (a program stream's first packets).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use craft_media::matroska::{Demuxer, OpenOptions, TrackKind};
 use filmcraft_media::reader::{FileReader, SharedReader};
 
 /// Whether the file at `path` is in a container made for video (Matroska, WebM, MP4, QuickTime, 3GP, AVI, FLV, an
-/// MPEG transport stream) and has sound and no video: no disc title can be made of it, and its sound is as good as any sound
+/// MPEG transport stream, M6.1397 an MPEG program stream) and has sound and no video: no disc title can be made of it, and its sound is as good as any sound
 /// file's. `false` for every other file (a sound file's own formats too), and for one that cannot be read. Only its
 /// headers are read. (A cover picture is not a video: these containers hold it beside their tracks.)
 #[must_use]
@@ -34,6 +34,8 @@ pub fn holds_sound_alone(path: &Path) -> bool {
         avi(path)
     } else if head.starts_with(crate::flv::SIGNATURE) {
         crate::flv::has(path).map(|(sound, video)| Tracks { sound, video })
+    } else if crate::ps_streams::is_program_stream(&head) {
+        program_stream(path)
     } else {
         transport(path)
     };
@@ -59,6 +61,56 @@ impl Tracks {
         }
         tracks
     }
+}
+
+/// What of a program stream is read first for whether it has video: enough for the first packets of each of its streams
+/// (a video's come in its first pack or two); with no video there, as much as of a transport stream.
+const PS_FIRST: u64 = 64 * 1024;
+
+/// M6.1397: what the program stream at `path` has, from its first packets ([`ps_tracks`]): of its first 64 KiB, and when
+/// no video is there, of its first 4 MiB. (One of sound alone was taken as a video, and with no picture to read, the check
+/// said that it could not be read.)
+fn program_stream(path: &Path) -> Option<Tracks> {
+    let read = |length: u64| {
+        let file = std::fs::File::open(path).ok()?;
+        let mut head = Vec::new();
+        let _ =
+            std::io::Read::read_to_end(&mut std::io::Read::take(file, length), &mut head).ok()?;
+        Some(head)
+    };
+    let first = read(PS_FIRST)?;
+    let tracks = ps_tracks(&first);
+    if tracks.video || u64::try_from(first.len()).unwrap_or(u64::MAX) < PS_FIRST {
+        return Some(tracks);
+    }
+    Some(ps_tracks(&read(crate::ts_streams::HEAD_BYTES)?))
+}
+
+/// M6.1397: what the packets of a program stream's first bytes `head` are of (ISO/IEC 13818-1 2.5.3, ISO/IEC 11172-1
+/// 2.4.3): stream ids 0xE0 to 0xEF video, 0xC0 to 0xDF MPEG sound, and in private stream 1 (a DVD's) the sub-streams 0x80
+/// to 0x8F (Dolby Digital, DTS) and 0xA0 to 0xAF (LPCM) sound, its subpictures (0x20 to 0x3F) neither. A system header
+/// that counts video streams (its `video_bound`, 2.5.3.6) says that there is video, whether or not its packets are there.
+fn ps_tracks(head: &[u8]) -> Tracks {
+    let mut tracks = Tracks {
+        sound: false,
+        video: false,
+    };
+    for (id, packet) in crate::ps_streams::packets(head) {
+        match id {
+            // (After its start code and length: the rate bound, the audio bound, then the video bound's 5 bits.)
+            0xBB => tracks.video |= packet.get(10).is_some_and(|bound| bound & 0x1F != 0),
+            0xC0..=0xDF => tracks.sound = true,
+            0xE0..=0xEF => tracks.video = true,
+            crate::ps_streams::PRIVATE => {
+                let sub_stream =
+                    crate::ts_streams::pes_payload(packet).and_then(|payload| payload.first());
+                tracks.sound |=
+                    sub_stream.is_some_and(|number| matches!(number, 0x80..=0x8F | 0xA0..=0xAF));
+            }
+            _ => {}
+        }
+    }
+    tracks
 }
 
 fn transport(path: &Path) -> Option<Tracks> {
@@ -203,6 +255,63 @@ mod tests {
         }
     }
 
+    /// M6.1397: a program stream's first packets tell what it has: MPEG sound, and a DVD's Dolby Digital and LPCM in private
+    /// stream 1, are sound, its subpictures nothing, and a system header that counts a video says that there is one before
+    /// its packets come. A file of them is sound alone when it has sound and no video there, also when its video starts
+    /// after the first 64 KiB.
+    #[test]
+    fn a_program_streams_first_packets_tell_what_it_has() {
+        // An MPEG-2 pack header (no stuffing), and a PES packet with no header fields.
+        let pack: &[u8] = &[0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0x01, 0x89, 0xC3, 0xF8];
+        let system = |videos: u8| vec![0, 0, 1, 0xBB, 0, 6, 0x80, 0, 1, 0x04, 0xE0 | videos, 0x7F];
+        let pes = |id: u8, payload: &[u8]| {
+            let mut packet = vec![0, 0, 1, id];
+            let length = u16::try_from(3 + payload.len()).unwrap();
+            packet.extend(length.to_be_bytes());
+            packet.extend([0x81, 0, 0]);
+            packet.extend(payload);
+            packet
+        };
+        let stream = |parts: &[Vec<u8>]| {
+            let mut bytes = Vec::new();
+            for part in parts {
+                bytes.extend(pack);
+                bytes.extend(part);
+            }
+            bytes
+        };
+        let has = |bytes: &[u8]| {
+            let tracks = ps_tracks(bytes);
+            (tracks.sound, tracks.video)
+        };
+        let mpeg_sound = pes(0xC0, &[0xFF, 0xFD, 0x84, 0]);
+        let dolby = pes(crate::ps_streams::PRIVATE, &[0x80, 1, 0, 1, 0x0B, 0x77]);
+        let lpcm = pes(crate::ps_streams::PRIVATE, &[0xA0, 1, 0, 4, 0, 0, 0]);
+        let subpicture = pes(crate::ps_streams::PRIVATE, &[0x20, 0, 0]);
+        let video = pes(0xE0, &[0, 0, 1, 0xB3]);
+        assert_eq!(has(&stream(&[system(0), mpeg_sound])), (true, false));
+        assert_eq!(has(&stream(std::slice::from_ref(&dolby))), (true, false));
+        assert_eq!(has(&stream(&[lpcm])), (true, false));
+        assert_eq!(has(&stream(&[subpicture])), (false, false));
+        assert_eq!(has(&stream(&[dolby.clone(), video.clone()])), (true, true));
+        assert_eq!(has(&stream(&[system(1), dolby])), (true, true));
+        // As files: sound alone, a video whose packets come late, and one whose system header counts it.
+        let dir = disccraft_test_support::TempDir::new("sound-alone-ps").unwrap();
+        let file = |name: &str, bytes: Vec<u8>| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let sound: Vec<Vec<u8>> = std::iter::repeat_n(pes(0xC0, &[0x55; 2000]), 40).collect();
+        assert!(holds_sound_alone(&file("sound.mpg", stream(&sound))));
+        let mut late = sound.clone();
+        late.push(video);
+        assert!(!holds_sound_alone(&file("late.mpg", stream(&late))));
+        let mut counted = vec![system(1)];
+        counted.extend(sound);
+        assert!(!holds_sound_alone(&file("counted.mpg", stream(&counted))));
+    }
+
     /// M6.1044: a file of sound alone is told from a video in each container that holds either.
     #[test]
     fn sound_alone_is_told_from_a_video() {
@@ -270,6 +379,15 @@ mod tests {
         let command = command.args(["-strict", "-2"]).arg(&true_hd);
         assert!(command.status().unwrap().success());
         assert_eq!(crate::undecoded_alone(&true_hd), Some("Dolby TrueHD"));
+        // M6.1397: an MPEG-1 program stream's MPEG sound, a DVD's Dolby Digital (private stream 1), and their sound read.
+        for (container, codec) in [("mpg", "mp2"), ("vob", "ac3")] {
+            let sound = made(&format!("sound.{container}"), codec, None);
+            assert!(holds_sound_alone(&sound), "sound.{container}");
+            let seconds = crate::probe_audio_seconds(&sound).unwrap();
+            assert!((0.95..1.1).contains(&seconds), "{container}: {seconds}");
+            let video = made(&format!("video.{container}"), codec, Some("mpeg2video"));
+            assert!(!holds_sound_alone(&video), "video.{container}");
+        }
         for (name, codec) in [("sound.wav", "pcm_s16le"), ("sound.mp2", "mp2")] {
             assert!(!holds_sound_alone(&made(name, codec, None)), "{name}");
         }

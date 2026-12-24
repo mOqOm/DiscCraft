@@ -86,6 +86,16 @@ impl Link {
         )
     }
 
+    /// Whether the disc's Main Timeline names it as it is (M6.1310): a timeline from its start or a whole chapter
+    /// playlist ([`crate::Project::set_main_timeline`] takes the others' timeline or list).
+    #[must_use]
+    pub fn suits_main_timeline(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeline { chapter: 0, .. } | Self::ChapterPlaylist { entry: None, .. }
+        )
+    }
+
     /// A link to chapter playlist `id` as a whole (M6.1266).
     #[must_use]
     pub fn chapter_playlist(id: u64) -> Self {

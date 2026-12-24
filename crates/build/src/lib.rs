@@ -23,21 +23,39 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
+/// M6.1447: the user operations a Blu-ray's UO mask table prohibits (a playlist imported before a menu).
+pub use disccraft_bd::prohibited_by;
 use disccraft_bd::{BdBuildReport, build_bdmv_for_image, build_bdmv_with};
 /// A Blu-ray menu's pages built as one interactive composition (M10.26), for the preview.
 /// A pop-up menu's pages built as one composition over the title (GitHub issue #13), for the preview.
 pub use disccraft_bd::{PAGE_PICTURE_BUTTON, menu_page_groups, popup_page_groups};
+/// M6.1348: the frames of black a chapter past the end of the rest of a title gets (the timeline shows them too).
+pub use disccraft_dvd::CHAPTER_TAIL_FRAMES;
+/// M6.1300: what of a slideshow is rendered ([`rendered_slideshows`]).
+pub use disccraft_dvd::RenderedShow;
 pub use disccraft_dvd::TranscodeStatus;
+/// M6.1415: whether a file is film, if that is known without reading it (for `asset_timecode_rate_by`).
+pub use disccraft_dvd::known_film;
+/// How long one play of a moving menu is on the disc (the preview plays its sound that long).
+pub use disccraft_dvd::menu_play_seconds;
 /// Whether the titles play pictures of a video that are of another kind than its first ones (why it is transcoded).
 pub use disccraft_dvd::plays_other_kinds;
+/// M6.1354: whether a timeline's subtitles need five frames between them (Fix Gaps), the frames they are counted in, and
+/// the gaps that are less.
+pub use disccraft_dvd::streams::{
+    MIN_SUBTITLE_GAP_FRAMES, close_subtitles, subtitle_gap_frames, subtitle_gap_rate,
+};
 /// Whether a video asset would fit a Blu-ray title in a format as it is (for a format being chosen).
 pub use disccraft_dvd::video_fits_bluray_as;
 /// Whether a video asset would fit a disc of a kind as it is (for the column of the other kind of disc).
 pub use disccraft_dvd::video_fits_disc;
 /// The usual target and peak bitrate (kbit/s) of HD video, MPEG-2 or H.264 (the New Project dialog says them).
-pub use disccraft_dvd::{BdMismatch, BdVideoFormat, bd_mismatch, hd_default_kbps};
+pub use disccraft_dvd::{
+    BdBuffer, BdLongGop, BdMisfit, BdMismatch, BdVideoFormat, bd_misfit, bd_mismatch,
+    hd_default_kbps,
+};
 /// What a drawn subtitle track shows at one moment, as the disc draws it (the Monitor and the preview show that).
-pub use disccraft_dvd::{CueColors, cues_drawn_at, subtitle_picture};
+pub use disccraft_dvd::{CueColors, SILENCE_SECONDS, cues_drawn_at, subtitle_picture};
 use disccraft_dvd::{
     DvdBuildReport, DvdError, VobsForImage, build_video_ts_for_image, build_video_ts_with,
 };
@@ -45,34 +63,65 @@ use disccraft_dvd::{
 pub use disccraft_dvd::{DvdMisfit, dvd_mismatch};
 /// An item a build leaves off the disc, and what stops one for certain.
 pub use disccraft_dvd::{Fault, LeftOff, StopItem, certain_stops, left_off};
+/// M6.1367: what a thread is told while it does not wait for what is worked out of media files on threads of their own (the
+/// window's), and whether an MPEG-2 video's GOPs are being read. M6.1399: an edit put off while they are, and those it found
+/// unread.
+pub use disccraft_dvd::{
+    NoWait, PutOff, not_waited, reading_groups, slow_group_reads_for_tests, unread,
+    waits_for_answers,
+};
 /// What a track of a disc's own subtitle pictures (`.sup`, VobSub) shows, as the disc shows it.
-pub use disccraft_dvd::{PictureTrack, SubtitlePicture, is_picture_track};
+pub use disccraft_dvd::{PictureTrack, SubtitlePicture, is_picture_track, picture_subtitles_end};
 /// A slide's pan and zoom as the build moves its picture (the preview shows it the same way).
 pub use disccraft_dvd::{SlideMotion, slide_motion};
+/// M6.1367: what the window does not wait for: what is worked out of a project's videos on threads of their own (whether
+/// H.264 goes on a Blu-ray as it is, an MPEG-2 video's GOPs), the window's [`NoWait`], and whether it was told without them.
+pub use disccraft_dvd::{any_still_looked_at, file_still_looked_at, still_looked_at};
+/// M6.1321: the Blu-ray format each title is made in (an SD Blu-ray keeps video of an HD format HD; M6.1326: an HD one
+/// too, [`source_bd_video`]), and whether the Blu-ray build encodes it.
+pub use disccraft_dvd::{
+    asset_bd_video, encodes_asset, encodes_title, hd_on_sd, source_bd_video, title_bd_video,
+};
 /// Whether a video asset fits the project's disc as it is (a quality preset of its own transcodes it all the same), and
 /// whether it goes on it as it is.
 pub use disccraft_dvd::{asset_goes_as_is, video_fits_as_is};
+/// M6.1406: the frame rate a timeline's timecodes count, in the window as in the commands (M6.1415: its first video clip's,
+/// as Encore has it; the window's of what it keeps of the files, `asset_timecode_rate_by`).
+pub use disccraft_dvd::{
+    asset_timecode_rate, asset_timecode_rate_by, timecode_rate_of, timecode_rate_without_video,
+    timeline_timecode, timeline_timecode_rate, timeline_timecode_rate_by,
+};
+#[doc(hidden)]
+pub use disccraft_dvd::{
+    forget_h264_looks_for_tests, h264_looks_for_tests, slow_h264_looks_for_tests,
+};
+/// M6.1412: an asset's titles' Blu-ray format from what the window keeps of the files, which it does not read (M6.1414: and
+/// of the titles' clips).
+pub use disccraft_dvd::{format_of_its_own, known_file_format, titles_clips_behind};
+/// M6.1416: whether a media file is open (its length known), opening it on a thread of its own, and whether it is still
+/// being opened so: the window makes a timeline of it once it is.
+pub use disccraft_dvd::{probe_ready, warm, warming};
 /// M6.1283: the parts of a slideshow's transitions as the build draws them (the preview draws them the same way).
 pub use disccraft_dvd::{slide_transition, slide_transition_options, slide_transitions};
 
 /// The transcode status of every asset in `project` (`disccraft_dvd::transcode_status`). On an HD Blu-ray, a
 /// video whose H.264 for the project's format is in `cache_dir` is [`TranscodeStatus::Transcoded`] (the DVD
-/// status knows the MPEG-2 of an SD disc only).
+/// status knows the MPEG-2 of an SD disc only), and so (M6.1321) is one an SD Blu-ray keeps HD, in its HD format.
 #[must_use]
 pub fn transcode_status(
     project: &Project,
     cache_dir: Option<&Path>,
 ) -> std::collections::BTreeMap<disccraft_project::AssetId, TranscodeStatus> {
-    disccraft_dvd::sync_media_choices(project);
+    let _joined = disccraft_dvd::sync_media_choices(project);
     let mut all = disccraft_dvd::transcode_status(project, cache_dir);
-    // HD, or SD H.264 (M10.41): the Blu-ray build's own encodes.
-    let hd = project.settings.bd_encodes_titles();
-    if let (true, Some(cache)) = (hd, cache_dir) {
+    // HD, or SD H.264 (M10.41), or (M6.1321) video an SD disc keeps HD: the Blu-ray build's own encodes.
+    if let Some(cache) = cache_dir {
         for (asset, status) in &mut all {
             let video = project
                 .assets
                 .get(asset)
-                .is_some_and(|asset| asset.kind == disccraft_project::AssetKind::Video);
+                .is_some_and(|asset| asset.kind == disccraft_project::AssetKind::Video)
+                && disccraft_dvd::encodes_asset(project, *asset);
             if video && *status == TranscodeStatus::Untranscoded {
                 if disccraft_bd::hd_transcoded(project, cache, *asset) {
                     *status = TranscodeStatus::Transcoded;
@@ -123,10 +172,9 @@ pub fn disc_video(
     {
         return Some((PathBuf::from(&located.video), DiscVideoStart::File));
     }
-    disccraft_dvd::sync_media_choices(project);
-    if project.settings.kind == disccraft_project::DiscKind::BluRay
-        && project.settings.bd_encodes_titles()
-    {
+    let _joined = disccraft_dvd::sync_media_choices(project);
+    // (M6.1321: and an HD title of an SD Blu-ray.)
+    if disccraft_dvd::encodes_title(project, project.timeline(timeline)?) {
         return disccraft_bd::hd_clip_video(project, cache_dir, timeline, clip)
             .map(|es| (es, DiscVideoStart::InPoint));
     }
@@ -146,8 +194,8 @@ fn for_build(project: &Project) -> Result<(Project, Vec<LeftOff>), String> {
 }
 
 /// The project for a job on one item of it: as the build sees it, so that the build takes what the job makes; the whole of
-/// it when the item is `left_off` the disc, which the user asks for all the same (a menu whose buttons overlap, rendered
-/// for the preview).
+/// it when the item is `left_off` the disc, which the user asks for all the same (a menu that nothing leads to with a
+/// button's picture gone, rendered for the preview).
 fn for_job(
     project: &Project,
     left_off: impl FnOnce(&Project, &[LeftOff]) -> bool,
@@ -157,6 +205,7 @@ fn for_job(
         return Ok(disc);
     }
     project
+        .with_faults_as_built()
         .with_transitions_expanded()
         .and_then(|expanded| expanded.with_located_transcodes())
         .map(|located| disccraft_dvd::with_clip_sounds(&located))
@@ -182,7 +231,7 @@ fn plays(project: &Project, asset: disccraft_project::AssetId) -> bool {
             || timeline.audio.iter().any(|track| track.asset == asset)
     })
 }
-use disccraft_project::{BD_ROOT_NAMES, DiscKind, Project};
+use disccraft_project::{BD_ROOT_NAMES, DiscKind, Problem, Project, Severity};
 
 mod bd_folder;
 mod layer;
@@ -247,6 +296,11 @@ pub struct BuildReport {
     pub layer_break: Option<LayerBreak>,
     /// M6.1143: the items left off the disc, as nothing leads to them and they would have stopped the build.
     pub left_off: Vec<LeftOff>,
+    /// M6.1398: what the build found when it made the titles' video that a player may not play right, the disc made all the
+    /// same, as the project's check says such a thing (a warning `timelineBitrateTooHigh`, `timeline N …`): a clip that
+    /// DiscCraft converted at a bit rate it worked out itself and that is not in time beside its title's sound
+    /// (`disccraft_dvd::OverRoom::Own`).
+    pub warnings: Vec<Problem>,
 }
 
 /// Asks the transcodes of the running build or Transcode Now to stop (Encore's Progress panel ▸ Stop). The job
@@ -633,12 +687,15 @@ pub fn transcode_now(
 ) -> Result<(), String> {
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
-    disccraft_dvd::sync_media_choices(project);
+    let _joined = disccraft_dvd::sync_media_choices(project);
     let expanded = for_job(project, |disc, _| {
         only.is_some_and(|asset| !plays(disc, asset))
     })?;
     let cache = ready_cache(options);
     let _in_use = CacheInUse::new(&cache);
+    // (M6.1357: as the build makes them.)
+    let expanded =
+        disccraft_dvd::with_silent_tracks(&expanded, &cache).map_err(|error| error.to_string())?;
     match expanded.settings.kind {
         DiscKind::Dvd => disccraft_dvd::transcode_now(&expanded, &cache, only, progress)
             .map_err(|error| error.to_string()),
@@ -676,26 +733,26 @@ pub fn rendered_motion_menu(
 }
 
 /// M6.1290: whether each slideshow of `project` is rendered into the cache a build with `options` uses, for the project as
-/// it is now (File ▸ Render ▸ Slideshow, or a build that made it): what Encore's red or green line over a slide's tile
-/// says. The files are looked for by the keys the build looks them up by, in the project as [`render`] makes it: a show
-/// the build leaves off the disc as File ▸ Render ▸ Slideshow makes it alone. None is when there is no cache yet or the
-/// project cannot be built as it is. Working the keys out reads every slide's file and probes the project's media for the
-/// rates: ask it off the window's thread.
+/// it is now (File ▸ Render ▸ Slideshow, or a build that made it); M6.1300: and each slide's tile, what Encore's red or
+/// green line over it says (the markers of the pieces it stands for). The files are looked for by the keys the build
+/// looks them up by, in the project as [`render`] makes it: a show the build leaves off the disc as File ▸ Render ▸
+/// Slideshow makes it alone. None is when there is no cache yet or the project cannot be built as it is. Working the
+/// keys out reads every slide's file and probes the project's media for the rates: ask it off the window's thread.
 #[must_use]
 pub fn rendered_slideshows(
     project: &Project,
     options: &BuildOptions,
-) -> std::collections::BTreeMap<u64, bool> {
-    let mut found: std::collections::BTreeMap<u64, bool> = project
+) -> std::collections::BTreeMap<u64, RenderedShow> {
+    let mut found: std::collections::BTreeMap<u64, RenderedShow> = project
         .slideshows
-        .keys()
-        .map(|show| (*show, false))
+        .iter()
+        .map(|(id, show)| (*id, RenderedShow::not(show)))
         .collect();
     let cache = cache_dir(options);
     if !cache.is_dir() {
         return found;
     }
-    disccraft_dvd::sync_media_choices(project);
+    let _joined = disccraft_dvd::sync_media_choices(project);
     let Ok((disc, left)) = for_build(project) else {
         return found;
     };
@@ -712,9 +769,11 @@ pub fn rendered_slideshows(
     if !alone.is_empty()
         && let Ok(whole) = for_job(project, |_, _| true)
     {
-        let whole = rendered(&whole);
+        let mut whole = rendered(&whole);
         for show in alone {
-            found.insert(show, whole.get(&show).copied().unwrap_or(false));
+            if let Some(rendered) = whole.remove(&show) {
+                found.insert(show, rendered);
+            }
         }
     }
     found
@@ -737,7 +796,7 @@ pub fn render(
     }
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
-    disccraft_dvd::sync_media_choices(project);
+    let _joined = disccraft_dvd::sync_media_choices(project);
     let expanded = for_job(project, |_, left| match what {
         Render::Project => false,
         Render::MotionMenus(only) => only.is_some_and(|menu| menu_left_off(left, menu)),
@@ -798,7 +857,7 @@ pub fn build_with_progress(
     let started = Instant::now();
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
-    disccraft_dvd::sync_media_choices(project);
+    let _joined = disccraft_dvd::sync_media_choices(project);
     let (mut expanded, left_off) = for_build(project)?;
     if expanded.settings.audio_language.is_none() {
         expanded
@@ -806,10 +865,12 @@ pub fn build_with_progress(
             .audio_language
             .clone_from(&options.audio_language);
     }
-    let project = &expanded;
-
     let cache = ready_cache(options);
     let _in_use = CacheInUse::new(&cache);
+    // M6.1357: an audio track left empty plays a moment of silence.
+    let expanded =
+        disccraft_dvd::with_silent_tracks(&expanded, &cache).map_err(|error| error.to_string())?;
+    let project = expanded.as_ref();
     // M6.630: the build's own cache (not one named for builds to share) keeps only what this build uses.
     let tracking = options
         .cache
@@ -1077,7 +1138,7 @@ fn build_bd_folder(
     match catch_unwind(AssertUnwindSafe(|| {
         build_bdmv_with(project, path, cache, &mut *progress)
     })) {
-        Ok(Ok(report)) => Ok(report_from_bd(report, started)),
+        Ok(Ok(report)) => Ok(report_from_bd(project, report, started)),
         Ok(Err(err)) => Err(err.to_string()),
         Err(_) => Err("internal error during build".to_string()),
     }
@@ -1104,7 +1165,7 @@ fn build_bd_iso(
     .and_then(|built| built.map_err(|error| error.to_string()))
     // M6.1102: what there is of the disc folder is no use to anyone (the transcode cache stays).
     .inspect_err(|_| remove_disc_folder(&folder, &BD_ROOT_NAMES))?;
-    let mut report = report_from_bd(report, started);
+    let mut report = report_from_bd(project, report, started);
     progress(STEP_IMAGE, 0.0);
     stop_before_step().inspect_err(|_| remove_disc_folder(&folder, &BD_ROOT_NAMES))?;
     let mut files = Vec::new();
@@ -1243,7 +1304,7 @@ fn volume_label(stem: &str) -> String {
         .collect()
 }
 
-fn report_from_bd(report: BdBuildReport, started: Instant) -> BuildReport {
+fn report_from_bd(project: &Project, report: BdBuildReport, started: Instant) -> BuildReport {
     // Report the disc root (the folder that holds BDMV): players open that folder, not BDMV itself.
     let output = report
         .bdmv
@@ -1257,6 +1318,13 @@ fn report_from_bd(report: BdBuildReport, started: Instant) -> BuildReport {
         seconds: started.elapsed().as_secs_f64(),
         layer_break: None,
         left_off: Vec::new(),
+        warnings: (report.late.iter())
+            .map(|late| Problem {
+                severity: Severity::Warning,
+                code: "timelineBitrateTooHigh".to_owned(),
+                message: format!("timeline {} {}", late.timeline.0, late.problem(project)),
+            })
+            .collect(),
     }
 }
 
@@ -1594,6 +1662,7 @@ fn report_from_dvd(report: &DvdBuildReport, started: Instant) -> BuildReport {
         seconds: started.elapsed().as_secs_f64(),
         layer_break: None,
         left_off: Vec::new(),
+        warnings: Vec::new(),
     }
 }
 
@@ -2072,17 +2141,15 @@ mod tests {
     fn blu_ray_project_without_titles_fails() -> Result<(), Box<dyn Error>> {
         let mut project = Project::default();
         project.settings.kind = DiscKind::BluRay;
-        let dir = std::env::temp_dir().join("disccraft-build-bd-empty");
+        let dir = disccraft_test_support::TempDir::new("build-bd-empty")?;
         let options = BuildOptions {
             output: OutputKind::Folder,
-            path: dir.clone(),
+            path: dir.join("disc"),
             cache: None,
             audio_language: None,
             project_cache: None,
         };
-        let result = build(&project, &options);
-        let _ = std::fs::remove_dir_all(&dir);
-        match result {
+        match build(&project, &options) {
             Ok(_) => Err("expected an empty Blu-ray project to fail".into()),
             Err(_) => Ok(()),
         }

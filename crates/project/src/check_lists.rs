@@ -510,6 +510,7 @@ mod tests {
                 loop_audio: false,
                 fit_to_audio: false,
                 subtitle_colors: None,
+                subtitle_color_set_name: None,
             },
         );
 
@@ -548,6 +549,7 @@ mod tests {
                 loop_audio: false,
                 fit_to_audio: false,
                 subtitle_colors: None,
+                subtitle_color_set_name: None,
             },
         );
 

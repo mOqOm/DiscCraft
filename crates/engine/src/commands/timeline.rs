@@ -1,10 +1,9 @@
-use crate::params::{
-    opt_str, opt_u64, req_link, req_str, req_u64, req_usize, time_param, with_streams,
-};
+use crate::params::{opt_str, opt_u64, req_link, req_str, req_u64, req_usize, with_streams};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{
-    AssetId, AssetKind, AudioTrack, ClipTrim, Link, LinkStreams, MAX_AUDIO_TRACKS, SubtitleColor,
-    SubtitleColorSet, SubtitleGroup, SubtitleTrack, Tick, TimelineId, VideoStandard, format_time,
+    AssetId, AssetKind, AudioTrack, ClipTrim, FrameRate, Link, LinkStreams, MAX_AUDIO_TRACKS,
+    SubtitleColor, SubtitleColorSet, SubtitleGroup, SubtitleSetHolder, SubtitleTrack, Tick,
+    TimelineId, VideoStandard,
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -18,7 +17,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Import as Timeline",
         menu: &["File", "Import"],
         shortcut: None,
-        params: r#"{"paths": [string]} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "programs"? (as asset.import gives)}"#,
+        params: r#"{"paths": [string] (videos, or sounds: a sound's timeline has no video and the sound on audio track 1, and plays black, or pictures: a picture's timeline has one still clip), "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "programs"? (as asset.import gives)}"#,
         enabled: always_enabled,
         run: run_import,
         journal: true,
@@ -28,7 +27,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Create Timeline",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset"?: id (left out: an empty timeline), "name"?: string} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}"#,
+        params: r#"{"asset"?: id (left out: an empty timeline; a sound: no video and the sound on audio track 1, which plays black; a picture: one still clip), "name"?: string, "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}"#,
         enabled: always_enabled,
         run: run_create,
         journal: true,
@@ -48,7 +47,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Add Video Clip",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id, "asset": id} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}"#,
+        params: r#"{"timeline": id, "asset": id (a video, or a picture: a still clip), "stillSeconds"?: number (a still clip's length, 6 when left out)} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}"#,
         enabled: always_enabled,
         run: run_append_video,
         journal: true,
@@ -88,9 +87,19 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "List Video Clips",
         menu: &[],
         shortcut: None,
-        params: r#"{"timeline": id}"#,
+        params: r#"{"timeline": id} → {"clips": [{"asset", "start", "duration", "sourceStart", "still"?: true (a still clip: a picture), "scale"?: "scaleAndMatte" | "scaleAndCrop" | "noScale"}], "duration" (the timeline's: its clips, or to the end of its sound when that goes on past them, which plays over black)}"#,
         enabled: always_enabled,
         run: run_clips,
+        journal: false,
+    },
+    CommandSpec {
+        id: "timeline.stepGop",
+        label: "Step to GOP",
+        menu: &[],
+        shortcut: None,
+        params: r#"{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "forward"?: bool (false: the previous GOP)} → {"time": ticks or null (the clip there is converted for the disc, or it is the empty stretch in front of a clip: the monitor steps one frame)}"#,
+        enabled: always_enabled,
+        run: run_step_gop,
         journal: false,
     },
     CommandSpec {
@@ -131,6 +140,26 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         params: r#"{"timeline": id, "chapter": index, "time"?: ticks | null, "timecode"?: string}"#,
         enabled: always_enabled,
         run: run_set_poster_frame,
+        journal: true,
+    },
+    CommandSpec {
+        id: "timeline.setChapterEndAction",
+        label: "Set Chapter End Action",
+        menu: &["Timeline"],
+        shortcut: None,
+        params: r#"{"timeline": id, "chapter": index, "target": Link, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
+        enabled: always_enabled,
+        run: run_set_chapter_end_action,
+        journal: true,
+    },
+    CommandSpec {
+        id: "timeline.setChapterOverride",
+        label: "Set Chapter Override",
+        menu: &["Timeline"],
+        shortcut: None,
+        params: r#"{"timeline": id, "chapter": index, "target": Link | null, "audio"?: 1..8 | null, "subtitle"?: 1..32 | "off" | null}"#,
+        enabled: always_enabled,
+        run: run_set_chapter_override,
         journal: true,
     },
     CommandSpec {
@@ -218,7 +247,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Add Subtitle Track",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track)} → {"track", "tracks"}"#,
+        params: r#"{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track), "justify"?: "left" | "center" | "right", "frame"?: [left, top, right, bottom] (0 to 10000), "align"?: 0-100 (from the top) | null (the bottom) (the side, the text frame and the place of the file's text subtitles that have no place of their own, kept in the project as the track's own; the import dialog gives Encore's, left, [1000, 1000, 9000, 9000] and the bottom)} → {"track", "tracks"}"#,
         enabled: always_enabled,
         run: run_add_subtitle_track,
         journal: true,
@@ -278,7 +307,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Save Subtitle Color Set As",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"name": string, "timeline"?: id, "slideshow"?: id}"#,
+        params: r#"{"name": string, "timeline"?: id, "slideshow"?: id} (the colours kept as a named set of the project, which the timeline or slideshow goes on)"#,
         enabled: always_enabled,
         run: run_save_color_set,
         journal: true,
@@ -288,7 +317,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Apply Subtitle Color Set",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"name": string, "timeline"?: id, "slideshow"?: id}"#,
+        params: r#"{"name": string, "timeline"?: id, "slideshow"?: id} (the timeline or slideshow goes on the project's named set, which every timeline and slideshow on it shares)"#,
         enabled: always_enabled,
         run: run_apply_color_set,
         journal: true,
@@ -298,7 +327,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Delete Subtitle Color Set",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"name": string}"#,
+        params: r#"{"name": string} (the timelines and slideshows on it go to the Timeline Default)"#,
         enabled: always_enabled,
         run: run_delete_color_set,
         journal: true,
@@ -308,7 +337,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Export Subtitle Color Set",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline"?: id, "slideshow"?: id, "path": string}"#,
+        params: r#"{"timeline"?: id, "slideshow"?: id, "path": string, "name"?: string (the set's name in an Encore file)} (an Encore colour set file, .cs; DiscCraft's own when the path ends in .dccolors)"#,
         enabled: always_enabled,
         run: run_export_color_set,
         journal: false,
@@ -318,7 +347,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Import Subtitle Color Set",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline"?: id, "slideshow"?: id, "path": string}"#,
+        params: r#"{"timeline"?: id, "slideshow"?: id, "path": string} (an Encore colour set file, .cs, or DiscCraft's own, .dccolors; the set is kept under the file's name without its extension when that is free, and the timeline or slideshow goes on it; else it takes the colours as its own) -> {"name": that name, "saved": bool, "taken": bool (a set has that name already)}"#,
         enabled: always_enabled,
         run: run_import_color_set,
         journal: true,
@@ -328,7 +357,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Timeline Color Set",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id, "groups": [{"fill": [r, g, b], "fillOpacity"?: 0-100, "stroke": [r, g, b], "strokeOpacity"?: 0-100, "antialias"?: [r, g, b], "antialiasOpacity"?: 0-100} x 3] | null}"#,
+        params: r#"{"timeline": id, "groups": [{"fill": [r, g, b], "fillOpacity"?: 0-100, "stroke": [r, g, b], "strokeOpacity"?: 0-100, "antialias"?: [r, g, b], "antialiasOpacity"?: 0-100} x 3] | null (the project's Timeline Default), "timelineDefault"?: bool (the groups become the project's Timeline Default, which every timeline and slideshow without a set of its own shows, and this one goes on it)}"#,
         enabled: always_enabled,
         run: run_set_subtitle_colors,
         journal: true,
@@ -453,6 +482,16 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         run: run_remove_audio_track,
         journal: true,
     },
+    CommandSpec {
+        id: "timeline.setStillScale",
+        label: "Set Still Clip Scale",
+        menu: &[],
+        shortcut: None,
+        params: r#"{"timeline": id, "clip": index (a still clip), "scale": "scaleAndMatte" | "scaleAndCrop" | "noScale"}"#,
+        enabled: always_enabled,
+        run: run_set_still_scale,
+        journal: true,
+    },
 ];
 
 /// Encore's 読み込み ▸ タイムライン…: each video file becomes an asset and a timeline of its own, named after the
@@ -468,15 +507,26 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
             return Err(format!("timeline.import: file does not exist: {path}"));
         }
         let asset = super::asset::add_file(session, file)?;
-        let kind = session.project.assets.get(&asset).map(|asset| asset.kind);
-        if kind != Some(disccraft_project::AssetKind::Video) {
-            return Err(format!("timeline.import: not a video file: {path}"));
-        }
-        let timeline = session
-            .project
-            .add_timeline(asset, None)
-            .map_err(|error| error.to_string())?;
-        take_source_streams(session, timeline, &mut tracks);
+        let found = session.project.assets.get(&asset);
+        let kind = found.map(|asset| asset.kind);
+        let timeline = match kind {
+            Some(disccraft_project::AssetKind::Video) => {
+                let timeline = session
+                    .project
+                    .add_timeline(asset, None)
+                    .map_err(|error| error.to_string())?;
+                take_source_streams(session, timeline, &mut tracks);
+                timeline
+            }
+            Some(disccraft_project::AssetKind::Audio | disccraft_project::AssetKind::Image) => {
+                sound_or_picture_timeline(session, asset, None, params)?
+            }
+            _ => {
+                return Err(format!(
+                    "timeline.import: not a video, sound or picture file: {path}"
+                ));
+            }
+        };
         // As in Encore, the first timeline becomes the disc's first play.
         session.project.adopt_first_play(timeline);
         assets.push(Value::from(asset.0));
@@ -556,6 +606,10 @@ impl SourceTracks {
             .filter(|stream| *stream < streams)
             // (M6.1075: the mono tracks that are one sound are all heard with the first of them.)
             .filter(|stream| !disccraft_transcode::is_heard_with_another(path, *stream))
+            // (M6.1433: nor is a recording's sound that comes in after its pictures, where its programme moved its streams.)
+            .filter(|stream| !disccraft_transcode::starts_after_the_pictures(path, *stream))
+            // (M6.1456: nor the sound that moved to another PID on the way, which is heard on the track of the one before.)
+            .filter(|stream| !disccraft_transcode::is_heard_in_another(path, *stream))
             .collect()
     }
 }
@@ -599,6 +653,17 @@ fn run_create(session: &mut Session, params: &Value) -> CommandResult {
         return Ok(object(&[("timeline", Value::from(id.0))]));
     }
     let asset = AssetId(req_u64(params, "asset")?);
+    // M6.1387: a sound or a picture makes the timeline Import ▸ Timeline… makes of its file (the sound was taken for the
+    // timeline's video, which could not be read, and the picture made a still clip of ten hours).
+    let kind = session.project.assets.get(&asset).map(|found| found.kind);
+    if matches!(
+        kind,
+        Some(disccraft_project::AssetKind::Audio | disccraft_project::AssetKind::Image)
+    ) {
+        let id = sound_or_picture_timeline(session, asset, name, params)?;
+        session.project.adopt_first_play(id);
+        return Ok(object(&[("timeline", Value::from(id.0))]));
+    }
     let id = session
         .project
         .add_timeline(asset, name)
@@ -612,6 +677,46 @@ fn run_create(session: &mut Session, params: &Value) -> CommandResult {
     session.project.adopt_first_play(id);
 
     Ok(tracks.answer(&[("timeline", Value::from(id.0))]))
+}
+
+/// The timeline of a sound or a picture `asset`, named `name` or the asset's name (`timeline.import` of its file, and
+/// `timeline.create` of it). M6.1335: as in Encore, a sound makes a timeline with no video and the sound on its first
+/// audio track (in the disc's language), which plays black. M6.1336: a picture makes one with one still clip of the
+/// Still Duration (`stillSeconds` of `params`, six seconds unless asked).
+fn sound_or_picture_timeline(
+    session: &mut Session,
+    asset: AssetId,
+    name: Option<String>,
+    params: &Value,
+) -> Result<TimelineId, String> {
+    let found = session.project.assets.get(&asset);
+    let picture = found.is_some_and(|found| found.kind == disccraft_project::AssetKind::Image);
+    // M6.1444: the asset's name, numbered as Encore numbers it (encore-behavior.md 7: "a9 2" for a second one).
+    let name = name.or_else(|| found.map(|found| session.project.timeline_name(&found.name)));
+    let frames = if picture {
+        Some(still_frames_param(&session.project, params)?)
+    } else {
+        None
+    };
+    let timeline = session
+        .project
+        .add_empty_timeline(name)
+        .map_err(|error| error.to_string())?;
+    match frames {
+        Some(frames) => {
+            session
+                .project
+                .append_still_clip(timeline, asset, Tick::ZERO, frames)
+                .map_err(|error| error.to_string())?;
+            take_first_chapter_poster(session, timeline);
+        }
+        None => {
+            if let Some(found) = session.project.timeline_mut(timeline) {
+                found.audio.push(AudioTrack::of(asset));
+            }
+        }
+    }
+    Ok(timeline)
 }
 
 /// A new timeline's first chapter gets the poster frame Encore gives it: where a video that starts black first shows
@@ -660,10 +765,19 @@ fn take_source_streams(session: &mut Session, timeline: TimelineId, tracks: &mut
         .timelines
         .get(&timeline)
         .map(|timeline| timeline.video);
-    let video_path = video
+    let video_asset = video
         .and_then(|video| session.project.assets.get(&video))
-        .filter(|asset| asset.kind == AssetKind::Video)
-        .map(|asset| asset.media_file().into_owned());
+        .filter(|asset| asset.kind == AssetKind::Video);
+    let video_path = video_asset.map(|asset| asset.media_file().into_owned());
+    // (M6.1456: one whose sound may have moved to another PID on the way is not made into tracks until that is known: the
+    // window's edit is made again then.)
+    if let Some(path) = video_path.as_deref()
+        && video_asset.is_some_and(|asset| asset.moved_unknown)
+        && disccraft_transcode::puts_off()
+    {
+        disccraft_transcode::note_unread(path);
+        return;
+    }
     let probe = video_path
         .as_deref()
         .and_then(|path| disccraft_transcode::probe_video(path).ok());
@@ -713,8 +827,7 @@ fn take_source_streams(session: &mut Session, timeline: TimelineId, tracks: &mut
     }
 }
 
-/// The most subtitle tracks a timeline has (a DVD's subpicture streams; a Blu-ray takes as many PGS streams).
-pub(crate) const MAX_SUBTITLE_TRACKS: usize = 32;
+pub(crate) use disccraft_project::MAX_SUBTITLE_TRACKS;
 
 /// M6.422: the subtitle tracks inside the video file `path` (an MKV's, M6.542: an MP4 / MOV's text tracks), each
 /// taken out as a subtitle file (`.srt`, `.sup` — M6.541: a DVD draws PGS in its four colours — or, M6.542, a
@@ -738,7 +851,8 @@ fn add_embedded_subtitles(
             MAX_SUBTITLE_TRACKS.saturating_sub(timeline.subtitles.len())
         });
     // M6.546: a Blu-ray takes VobSub too (each subpicture made PGS).
-    let embedded = disccraft_transcode::embedded_subtitles(path);
+    // M6.1374: a Blu-ray's clip's in the languages of the disc's clip information.
+    let embedded = super::source_subtitles::embedded_subtitles(path);
     let english = |code: &str| disccraft_bdmv::iso639_1(code) == Some("en");
     let all_english = embedded
         .iter()
@@ -799,9 +913,9 @@ pub(crate) fn stream_languages(path: &std::path::Path) -> Vec<Option<String>> {
 
 fn run_add_chapter(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
-    let time = time_param(params, &session.project.settings)?;
+    let time = timeline_time(session, params, timeline)?;
     let time = time_on_timeline(session, timeline, time)?;
-    let time = gop_chapter_time(session, timeline, time, None)?;
+    let time = gop_chapter_time(session, timeline, time, None, GopPick::AtOrBefore)?;
     let name = opt_str(params, "name")?;
 
     let index = session
@@ -810,7 +924,7 @@ fn run_add_chapter(session: &mut Session, params: &Value) -> CommandResult {
         .map_err(|error| error.to_string())?;
 
     let chapter = u64::try_from(index).map_err(|_| "chapter index is too large".to_string())?;
-    let timecode = format_time(time, &session.project.settings);
+    let timecode = timecode_of(&session.project, timeline, time);
 
     let mut result = object(&[
         ("chapter", Value::from(chapter)),
@@ -828,10 +942,10 @@ fn add_plays_from(session: &mut Session, timeline: TimelineId, time: Tick, resul
     let Some((from, early)) = plays_from(session, timeline, time) else {
         return;
     };
-    let timecode = format_time(from, &session.project.settings);
+    let timecode = timecode_of(&session.project, timeline, from);
     if let Some(result) = result.as_object_mut() {
         let _ = result.insert("timecode".to_owned(), {
-            Value::String(format_time(time, &session.project.settings))
+            Value::String(timecode_of(&session.project, timeline, time))
         });
         let _ = result.insert("playsFrom".to_owned(), Value::String(timecode));
         let _ = result.insert("framesEarly".to_owned(), Value::from(early));
@@ -848,12 +962,14 @@ fn plays_from(session: &mut Session, timeline: TimelineId, time: Tick) -> Option
     let project = &session.project;
     let found = project.assets.get(&asset)?;
     let path = found.media_file().into_owned();
-    if disccraft_dvd::BdVideoFormat::of(project).is_none()
+    // (M6.1321: and video an SD Blu-ray keeps HD.)
+    if !disccraft_dvd::encodes_asset(project, asset)
         || !disccraft_dvd::asset_goes_as_is(project, asset)
     {
         return None;
     }
-    let cuts = disccraft_dvd::bd_cut_points(project, &path, &cut_index_dir()).ok()??;
+    let cuts =
+        disccraft_dvd::bd_cut_points(project, &path, &disccraft_dvd::cut_index_dir()).ok()??;
     let rate = project.settings.frame_rate();
     let into = rate.frame_at(time).checked_sub(rate.frame_at(start))?;
     // (The clip itself starts on a picture of its own.)
@@ -863,6 +979,33 @@ fn plays_from(session: &mut Session, timeline: TimelineId, time: Tick) -> Option
     let early = frame.checked_sub(from).filter(|early| *early > 0)?;
     let at = rate.frame_at(time).checked_sub(early)?;
     Some((rate.tick_of(at), early))
+}
+
+/// M6.1403: the frame rate the timecodes of timeline `id` count, as Encore's timeline shows them: M6.1415, the rate its
+/// first video clip is converted to (23.976 for film on an NTSC DVD; a Blu-ray's HD title in its own format: 23.976
+/// non-drop for 1080p23.976), else the disc's. Its positions stay on the standard's frames; only the words of a time are
+/// its rate's (they said 29.97 drop-frame on every timeline).
+pub(crate) fn timecode_rate(project: &disccraft_project::Project, id: TimelineId) -> FrameRate {
+    // (M6.1406: the window counts the same, `disccraft_dvd::timeline_timecode_rate`.)
+    disccraft_build::timecode_rate_of(project, id)
+}
+
+/// M6.1403: `t` on timeline `id` as a timecode of its own rate ([`timecode_rate`]).
+pub(crate) fn timecode_of(project: &disccraft_project::Project, id: TimelineId, t: Tick) -> String {
+    disccraft_project::format_time_at(t, timecode_rate(project, id))
+}
+
+/// M6.1403: the `"timecode"` (at timeline `id`'s own rate, [`timecode_rate`]) or `"time"` of `params`. M6.1422: an edit the
+/// window puts off (`disccraft_transcode::PutOff`) while whether the timeline's first clip is film is still being found goes
+/// no further: it is put off at once (the engine takes it back as [`crate::STILL_READING`]), rather than made at a rate not
+/// known yet and thrown away.
+fn timeline_time(session: &Session, params: &Value, id: TimelineId) -> Result<Tick, String> {
+    let asked = disccraft_transcode::asked_unread();
+    let rate = timecode_rate(&session.project, id);
+    if disccraft_transcode::asked_unread() != asked {
+        return Err(crate::STILL_READING.to_owned());
+    }
+    crate::params::time_param_at(params, rate)
 }
 
 /// `time` on the frame nearest it, inside `timeline` (M6.862): its very end is its last frame, where a marker dragged all
@@ -877,27 +1020,87 @@ pub(super) fn time_on_timeline(
     }
     let rate = session.project.settings.frame_rate();
     let frame = rate.frame_at(rate.snap_nearest(time));
-    let Some((_, start, length)) = clip_spans(session, timeline)
+    let video = clip_spans(session, timeline)
         .ok()
         .and_then(|spans| spans.last().copied())
-    else {
+        .map(|(_, start, length)| Tick(start.0.saturating_add(length.0)));
+    // M6.1335: a sound-only timeline is as long as its sound; M6.1344: so is one whose sound goes on past its video;
+    // M6.1348: or its subtitles. (Not after a chapter left past them: nothing is put there, as in Encore CS6.)
+    let sound = content_length(&session.project, timeline);
+    let last = match (video, sound) {
+        (Some(video), Some(sound)) => Some(video.max(sound)),
+        (video, sound) => video.or(sound),
+    };
+    let Some(last) = last else {
         return Ok(rate.tick_of(frame));
     };
-    let end = rate.frame_at(Tick(start.0.saturating_add(length.0)));
+    let end = rate.frame_at(last);
     if frame > end {
-        let settings = &session.project.settings;
+        let project = &session.project;
         return Err(format!(
             "{} is past the end of the timeline ({})",
-            format_time(time, settings),
-            format_time(rate.tick_of(end), settings)
+            timecode_of(project, timeline, time),
+            timecode_of(project, timeline, rate.tick_of(end))
         ));
     }
     Ok(rate.tick_of(frame.min(end.saturating_sub(1))))
 }
 
+/// M6.1335: how long `timeline` plays its sound: every frame of its longest audio track
+/// ([`disccraft_dvd::sound_end_frame`]). A sound-only timeline plays black that long; M6.1344: one whose sound goes on
+/// past its video plays black after it up to there, as in Encore CS6; M6.1348: and its subtitles, as long as they go on
+/// ([`disccraft_dvd::content_end_frame`]). `None` without sound or subtitles, or when the length of none can be read.
+pub(crate) fn content_length(
+    project: &disccraft_project::Project,
+    timeline: TimelineId,
+) -> Option<Tick> {
+    let found = project.timeline(timeline)?;
+    let frames = disccraft_dvd::content_end_frame(project, found)?;
+    Some(project.settings.frame_rate().tick_of(i64::from(frames)))
+}
+
+/// M6.1348: how long `timeline`, whose video ends at `video`, plays on the disc: past its video to the end of its sound and
+/// its subtitles, and to 12 frames after a chapter an edit left past those ([`disccraft_dvd::title_end_frame`]: Encore CS6
+/// keeps such a chapter and makes the title go on in black to it).
+pub(crate) fn title_length(
+    project: &disccraft_project::Project,
+    timeline: TimelineId,
+    video: Tick,
+) -> Tick {
+    let rate = project.settings.frame_rate();
+    let frames = u32::try_from(rate.frame_at(rate.snap_nearest(video)).max(0)).unwrap_or(u32::MAX);
+    project.timeline(timeline).map_or(video, |found| {
+        let end = disccraft_dvd::title_end_frame(project, found, frames);
+        Tick(video.0.max(rate.tick_of(i64::from(end)).0))
+    })
+}
+
+/// M6.1344: after an edit of `timeline`, which was as long as its sound past its video: the layer break that the edit left
+/// past its end goes, as one on the end of a clip trimmed off does. (M6.1348: the chapters left there stay, as in Encore
+/// CS6, and the title goes on to them: [`title_length`].) Nothing goes while the length of a clip cannot be read.
+pub(crate) fn drop_past_the_end(session: &mut Session, timeline: TimelineId) {
+    let Ok(spans) = clip_spans(session, timeline) else {
+        return;
+    };
+    let video = spans.last().map_or(Tick::ZERO, |(_, start, length)| {
+        Tick(start.0.saturating_add(length.0))
+    });
+    let end = title_length(&session.project, timeline, video);
+    let rate = session.project.settings.frame_rate();
+    let frames = rate.frame_at(rate.snap_nearest(end)).max(1);
+    let past = |time: Tick| rate.frame_at(rate.snap_nearest(time)) >= frames;
+    let settings = &mut session.project.settings;
+    if settings
+        .layer_break
+        .is_some_and(|point| point.timeline == timeline && past(point.time))
+    {
+        settings.layer_break = None;
+    }
+}
+
 /// Where each video clip of `timeline` plays: its asset, start and length. An MPEG-2 elementary stream is as long
 /// as its pictures are shown; other files as long as they say.
-fn clip_spans(
+pub(super) fn clip_spans(
     session: &mut Session,
     timeline: TimelineId,
 ) -> Result<Vec<(AssetId, Tick, Tick)>, String> {
@@ -944,7 +1147,8 @@ fn clip_spans(
 }
 
 /// Encore: a video dropped on the video track is butted on to the end of the clips, wherever it is dropped, and a
-/// chapter appears at the join.
+/// chapter appears at the join. M6.1380: after the sound of the last clip when that goes on after its pictures, leaving a
+/// gap ([`own_sound_end`]).
 fn run_append_video(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let asset = AssetId(req_u64(params, "asset")?);
@@ -953,13 +1157,39 @@ fn run_append_video(session: &mut Session, params: &Value) -> CommandResult {
         .timeline(timeline)
         .is_some_and(disccraft_project::Timeline::is_empty);
     let spans = clip_spans(session, timeline)?;
-    let join = spans.last().map_or(Tick::ZERO, |(_, start, length)| {
+    let end = spans.last().map_or(Tick::ZERO, |(_, start, length)| {
         Tick(start.0.saturating_add(length.0))
     });
+    let join = own_sound_end(session, timeline)?.map_or(end, |sound| sound.max(end));
+    let rate = session.project.settings.frame_rate();
+    let gap = u32::try_from(rate.frame_at(join) - rate.frame_at(end)).unwrap_or(0);
+    // M6.1336: a picture goes on as a still clip of the Still Duration, with nothing of its own to hear.
+    if disccraft_dvd::is_still(&session.project, asset) {
+        let frames = still_frames_param(&session.project, params)?;
+        let chapter = session
+            .project
+            .append_still_clip(timeline, asset, join, frames)
+            .map_err(|error| error.to_string())?;
+        leave_gap(session, timeline, spans.len(), gap);
+        if was_empty {
+            take_first_chapter_poster(session, timeline);
+        }
+        return Ok(object(&[
+            ("clip", Value::from(spans.len())),
+            ("chapter", Value::from(chapter)),
+            ("audioTrack", Value::Null),
+            ("time", Value::from(join.0)),
+            (
+                "timecode",
+                Value::String(timecode_of(&session.project, timeline, join)),
+            ),
+        ]));
+    }
     let chapter = session
         .project
         .append_timeline_video(timeline, asset, join)
         .map_err(|error| error.to_string())?;
+    leave_gap(session, timeline, spans.len(), gap);
     // M6.579: the first video on an empty timeline makes it what a timeline made from that video is (its sound
     // streams as tracks, its aspect, its first chapter's poster, the chapters the file carries).
     let mut tracks = SourceTracks::default();
@@ -991,9 +1221,50 @@ fn run_append_video(session: &mut Session, params: &Value) -> CommandResult {
         ("time", Value::from(join.0)),
         (
             "timecode",
-            Value::String(format_time(join, &session.project.settings)),
+            Value::String(timecode_of(&session.project, timeline, join)),
         ),
     ]))
+}
+
+/// M6.1380: where the sound of the last video clip of `timeline` ends when it goes on after the clip's pictures
+/// ([`disccraft_dvd::sound_past_pictures`]): the end of the audio clips linked to it ([`is_linked`]). Encore puts a video
+/// dropped after such a clip (a program stream's, a QuickTime movie's) after its sound, leaving a gap that plays black
+/// (docs/encore-behavior.md 9.103). `None` for other clips.
+fn own_sound_end(session: &mut Session, timeline: TimelineId) -> Result<Option<Tick>, String> {
+    let places = clip_places(session, timeline)?;
+    let Some(last) = places.last() else {
+        return Ok(None);
+    };
+    if disccraft_dvd::sound_past_pictures(&session.project, last.asset).is_none() {
+        return Ok(None);
+    }
+    let Some(found) = session.project.timeline(timeline) else {
+        return Ok(None);
+    };
+    let ends = found.audio.iter().flat_map(AudioTrack::clips);
+    let ends = ends.filter(|(_, clip)| is_linked(last, clip));
+    let end = ends
+        .filter_map(|(_, clip)| audio_clip_span(session, &clip).1)
+        .max();
+    let rate = session.project.settings.frame_rate();
+    Ok(end.map(|frames| rate.tick_of(frames)))
+}
+
+/// Leaves `frames` of empty track in front of video clip `clip` of `timeline` (M6.1380: one put after the sound of the clip
+/// before).
+fn leave_gap(session: &mut Session, timeline: TimelineId, clip: usize, frames: u32) {
+    let Some(found) = session.project.timeline_mut(timeline) else {
+        return;
+    };
+    if frames == 0 || clip == 0 {
+        return;
+    }
+    if found.video_gaps.len() <= clip {
+        found.video_gaps.resize(clip.saturating_add(1), 0);
+    }
+    if let Some(gap) = found.video_gaps.get_mut(clip) {
+        *gap = frames;
+    }
 }
 
 /// Where the sound of a clip went ([`place_own_sound`]).
@@ -1040,12 +1311,23 @@ fn place_own_sound(
     let Some(found) = session.project.timeline(timeline) else {
         return Ok(OwnSound::default());
     };
+    // (M6.1433: a recording's sound that comes in after its pictures has no track on a timeline made of it: not counted.
+    // M6.1456: nor the sound that moved to another PID on the way, heard on the track of the one before.)
+    let late = |asset: AssetId, stream: usize| {
+        let file = session.project.assets.get(&asset);
+        file.is_some_and(|file| {
+            let path = file.media_file();
+            disccraft_transcode::starts_after_the_pictures(&path, stream)
+                || disccraft_transcode::is_heard_in_another(&path, stream)
+        })
+    };
     let streams = |asset: AssetId| {
         let file = session.project.assets.get(&asset);
         let count = file.map_or(0, |file| {
             disccraft_transcode::audio_stream_count(&file.media_file())
         });
-        u32::try_from(count).unwrap_or(0)
+        let heard = (0..count).rev().find(|stream| !late(asset, *stream));
+        u32::try_from(heard.map_or(0, |last| last + 1)).unwrap_or(0)
     };
     let languages = session.project.assets.get(&asset);
     let languages = languages.map_or_else(Vec::new, |file| stream_languages(&file.media_file()));
@@ -1141,7 +1423,8 @@ fn place_own_sound(
                 ..AudioTrack::of(asset)
             }),
         };
-        if let Some(track) = start.filter(|_| has_sound(session, asset, stream)) {
+        let heard = has_sound(session, asset, stream) && !late(asset, stream as usize);
+        if let Some(track) = start.filter(|_| heard) {
             let language = language(stream);
             joined.push((None, AudioTrack { language, ..track }));
         }
@@ -1235,7 +1518,7 @@ pub(crate) fn clip_places(
 
 /// Whether an audio clip is linked to the video clip at `place` (M6.379): of the same file, from the same frame of the
 /// timeline, with as much of the file's head left out.
-fn is_linked(place: &ClipPlace, clip: &disccraft_project::AudioClip) -> bool {
+pub(super) fn is_linked(place: &ClipPlace, clip: &disccraft_project::AudioClip) -> bool {
     place.asset == clip.asset
         && place.start == i64::from(clip.start)
         && place.trim_start == clip.trim_start
@@ -1311,13 +1594,17 @@ fn follow_video_edit(
             continue;
         }
         clips.sort_by_key(|(clip, _)| clip.start);
-        part_sounds(session, index, &mut clips)?;
-        if let Some(((first, _), rest)) = clips.split_first() {
-            let mut track = track.clone();
-            track.more = rest.iter().map(|(clip, _)| *clip).collect();
-            let _ = track.set_clip(0, *first);
-            tracks.push(track);
+        part_sounds(session, timeline, index, &mut clips)?;
+        let mut track = track.clone();
+        match clips.split_first() {
+            Some(((first, _), rest)) => {
+                track.more = rest.iter().map(|(clip, _)| *clip).collect();
+                let _ = track.set_clip(0, *first);
+            }
+            // M6.1357: a track whose every clip went stays, empty, as in Encore CS6 (it went too).
+            None => track.clear(),
         }
+        tracks.push(track);
     }
     if let Some(found) = session.project.timeline_mut(timeline) {
         found.audio = tracks;
@@ -1326,9 +1613,11 @@ fn follow_video_edit(
 }
 
 /// M6.1217: after a video clip is appended, removed, moved or trimmed, a chapter that is now in a clip whose MPEG-2 goes on
-/// the disc as it is (one set in an empty stretch or past the end, which a clip came under) goes to a GOP of it, as one
-/// added there does ([`gop_chapter_time`]): the disc can start it at a GOP only, and the build took the nearest one, up to
-/// two frames before where the timeline showed it. One that has nowhere to go (both GOPs beside it taken) stays, and the
+/// the disc as it is (one set in an empty stretch or past the end, which a clip came under) goes to a GOP of it
+/// ([`gop_chapter_time`]): the disc can start it at a GOP only, and the build took the nearest one, up to two frames before
+/// where the timeline showed it. M6.1323: to the nearest GOP ([`GopPick::Nearest`]), where Encore CS6's build puts it (it
+/// leaves the chapter where it was until a build, which moves it there and writes that into the project); it went to the GOP
+/// at or before it, as one added there does. One that has nowhere to go (both GOPs beside it taken) stays, and the
 /// build starts it at the GOP after it and says so (M6.1117). Chapters elsewhere stay where they are, and so do those of a
 /// project from an earlier version that is opened ([`close_up`] keeps them where the monitor showed them).
 fn chapters_to_gops(session: &mut Session, timeline: TimelineId) -> Result<(), String> {
@@ -1372,7 +1661,8 @@ fn chapters_to_gops(session: &mut Session, timeline: TimelineId) -> Result<(), S
         else {
             continue;
         };
-        let Ok(to) = gop_chapter_time(session, timeline, time, Some(index)) else {
+        let Ok(to) = gop_chapter_time(session, timeline, time, Some(index), GopPick::Nearest)
+        else {
             continue;
         };
         if to != time && to > Tick::ZERO {
@@ -1390,6 +1680,7 @@ fn chapters_to_gops(session: &mut Session, timeline: TimelineId) -> Result<(), S
 /// two would be gone, or the later one sits inside the earlier, the edit is refused, as a clip added there is.
 fn part_sounds(
     session: &Session,
+    timeline: TimelineId,
     index: usize,
     clips: &mut [(disccraft_project::AudioClip, bool)],
 ) -> Result<(), String> {
@@ -1414,7 +1705,7 @@ fn part_sounds(
             return Err(format!(
                 "the sound of a clip would lie over another clip of audio track {} at {}; move or remove that one first",
                 index.saturating_add(1),
-                format_time(time, &session.project.settings)
+                timecode_of(&session.project, timeline, time)
             ));
         }
         if let Some((slot, _)) = clips.get_mut(at - 1) {
@@ -1519,7 +1810,7 @@ pub(crate) fn close_up(
 }
 
 /// Takes a clip after the first off the timeline; its chapters go with it and the rest moves up.
-fn run_remove_video(session: &mut Session, params: &Value) -> CommandResult {
+pub(super) fn run_remove_video(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let clip = req_usize(params, "clip")?;
     let before = clip_places(session, timeline)?;
@@ -1580,11 +1871,11 @@ fn run_remove_video(session: &mut Session, params: &Value) -> CommandResult {
 /// move with it, and so does its linked sound, which stops at its neighbours on its track (M6.861).
 ///
 /// Encore removes a clip that another is dropped on; here the move stops at the neighbour instead.
-fn run_move_video(session: &mut Session, params: &Value) -> CommandResult {
+pub(super) fn run_move_video(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let clip = req_usize(params, "clip")?;
     let before = clip_places(session, timeline)?;
-    let time = time_param(params, &session.project.settings)?;
+    let time = timeline_time(session, params, timeline)?;
     let spans = clip_spans(session, timeline)?;
     let (_, start, length) = spans
         .get(clip)
@@ -1628,25 +1919,27 @@ fn run_move_video(session: &mut Session, params: &Value) -> CommandResult {
         ("start", Value::from(at.0)),
         (
             "timecode",
-            Value::String(format_time(at, &session.project.settings)),
+            Value::String(timecode_of(&session.project, timeline, at)),
         ),
         ("gap", Value::from(gap)),
     ]))
 }
 
 /// Trims a video clip's in or out point to the time given on the timeline, as Encore CS6 does: the point goes to
-/// the nearest GOP start of the clip's file (the out point also to its end), and at least one GOP stays. The clips
-/// stay butted: what follows the trimmed part moves up, the chapters in it go, and the chapter at the clip's head
-/// stays. Video that is used as it is is cut where it can be: an MPEG-2 elementary stream at its GOPs, and
+/// the nearest GOP start of the clip's file (the out point also to its end), and at least one GOP stays. M6.1307: as in
+/// Encore, nothing else moves: the frames an edge takes off leave the track empty there (in front of the clip, or in
+/// front of the clip after it), the chapters on them go and the chapter on the clip's head goes to its new head; an edge
+/// taken back takes that empty track again and stops at the clip beside it (or the timeline's start). Only the end of
+/// the last clip, which nothing follows, makes the timeline shorter or longer. (Before, what followed moved up or made
+/// room.) Video that is used as it is is cut where it can be: an MPEG-2 elementary stream at its GOPs, and
 /// (M10.21, M6.782) H.264 that goes on an HD Blu-ray as it is at the pictures that open its GOPs, and (M6.990) both where
 /// the clip beside it is cut, when that plays the same file. Other video of an HD Blu-ray is encoded clip by clip, so it is
 /// trimmed to the frame asked for, and so is video transcoded for a DVD (or an SD Blu-ray, M6.409): its transcode starts a
 /// GOP on the trim's frames. (M6.1033: MPEG-2 transcoded for a GOP longer than a DVD allows is cut at its GOPs when the trim
 /// leaves that GOP out, so that the file goes on the disc as it is.)
 ///
-/// Encore leaves a gap where a clip's head was and, on a head trim, also shortens the clip's end; neither is
-/// copied (a gap cannot be built, and the end did not ask to move).
-fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
+/// Encore also shortens the clip's end on a head trim; that is not copied (the end did not ask to move).
+pub(super) fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let clip = req_usize(params, "clip")?;
     let before = clip_places(session, timeline)?;
@@ -1659,7 +1952,7 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
             ));
         }
     };
-    let time = time_param(params, &session.project.settings)?;
+    let time = timeline_time(session, params, timeline)?;
     let spans = clip_spans(session, timeline)?;
     let (asset, start, length) = spans
         .get(clip)
@@ -1686,22 +1979,38 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     // Video transcoded for a DVD (or an SD Blu-ray) is cut on any frame too (M6.409): the build starts a GOP there.
     // M6.1033: what is left of the clip decides it, which may leave out the part it is transcoded for (a GOP longer than a
     // DVD allows), or take it in.
-    let planned = project_trimmed_to(
-        &session.project,
-        ((timeline, clip), (start, length)),
-        (asked, out_edge),
-        &path,
-    );
-    let transcoded = transcoded_for_sd(&planned, asset);
-    let gops = gops_of(&mut session.gops, &planned, asset, &path);
+    // M6.1336: a still clip is cut on any frame, and its end drawn out as far as wanted (Encore), up to STILL_LONGEST.
+    let still = disccraft_dvd::is_still(&session.project, asset);
+    let planned = if still {
+        session.project.clone()
+    } else {
+        project_trimmed_to(
+            &session.project,
+            ((timeline, clip), (start, length)),
+            (asked, out_edge),
+            &path,
+        )
+    };
+    let transcoded = !still && transcoded_for_sd(&planned, asset);
+    let gops = if still {
+        None
+    } else {
+        gops_of(&mut session.gops, &planned, asset, &path)
+    };
     // On an HD Blu-ray, MPEG-2 that goes on it as it is starts on the I picture of a GOP, not on the pictures an open one
     // shows before it (M6.789).
     let own = match &gops {
-        Some(_) => disccraft_dvd::bd_cut_points(&session.project, &path, &cut_index_dir())
-            .map_err(|error| error.to_string())?,
+        Some(_) => {
+            disccraft_dvd::bd_cut_points(&session.project, &path, &disccraft_dvd::cut_index_dir())
+                .map_err(|error| error.to_string())?
+        }
         None => None,
     };
     let (starts, pictures, as_it_is) = match gops {
+        None if still => {
+            any_frame = true;
+            (Vec::new(), STILL_LONGEST, None)
+        }
         Some(gops) if own.is_some() => (Vec::new(), gops.frames, own),
         Some(gops) => (gops.starts.clone(), gops.frames, None),
         None if transcoded => {
@@ -1710,18 +2019,25 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
             (Vec::new(), frames, None)
         }
         None => {
-            if disccraft_dvd::BdVideoFormat::of(&session.project).is_none() {
+            if !disccraft_dvd::encodes_asset(&session.project, asset) {
                 return Err(format!(
                     "{}: the video's GOPs cannot be read, so it cannot be trimmed",
                     path.display()
                 ));
             }
-            let cut = disccraft_dvd::bd_cut_points(&session.project, &path, &cut_index_dir())
-                .map_err(|error| error.to_string())?;
+            let cut = disccraft_dvd::bd_cut_points(
+                &session.project,
+                &path,
+                &disccraft_dvd::cut_index_dir(),
+            )
+            .map_err(|error| error.to_string())?;
             let probe =
                 disccraft_transcode::probe_video(&path).map_err(|error| error.to_string())?;
+            // (M6.1393: a movie whose last picture is held, as long as it is shown.)
+            let seconds =
+                disccraft_dvd::held_seconds(&session.project, asset).unwrap_or(probe.seconds);
             // `as` saturates; a clip's length is far inside the range.
-            let pictures = (probe.seconds * rate.as_f64()).round() as i64;
+            let pictures = (seconds * rate.as_f64()).round() as i64;
             // Video that is encoded for the disc is cut on any frame.
             any_frame = cut.is_none();
             (Vec::new(), pictures, cut)
@@ -1735,6 +2051,19 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     let old_end = old
         .end
         .map_or(gops.pictures, |end| i64::from(end).min(gops.pictures));
+    // M6.1307: how far each edge can be taken back: over the empty track beside it (the end of the last clip as far
+    // as the file goes).
+    let (before_room, after_room) = session
+        .project
+        .timeline(timeline)
+        .map(|found| {
+            let last = clip >= found.more_video.len();
+            let after = (!last).then(|| i64::from(found.video_gap(clip.saturating_add(1))));
+            (i64::from(found.video_gap(clip)), after)
+        })
+        .unwrap_or((0, None));
+    let earliest = old_start.saturating_sub(before_room);
+    let latest = after_room.map_or(i64::MAX, |room| old_end.saturating_add(room));
     // GOP starts, and for the out point the end of the file too.
     let mut points = gops.starts.clone();
     if out_edge {
@@ -1743,9 +2072,12 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     if any_frame {
         // The frame asked for, with at least one frame left of the clip.
         points = vec![if out_edge {
-            asked.max(old_start.saturating_add(1)).min(gops.pictures)
+            asked
+                .max(old_start.saturating_add(1))
+                .min(gops.pictures)
+                .min(latest)
         } else {
-            asked.min(old_end.saturating_sub(1)).max(0)
+            asked.min(old_end.saturating_sub(1)).max(0).max(earliest)
         }];
     }
     // Where the clip next to the edge is cut, when it plays the same file and there is no gap between the two (M6.990).
@@ -1774,18 +2106,19 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
             .min_by_key(|point| (point.saturating_sub(asked).abs(), *point))
     };
     let (new_start, new_end) = if out_edge {
-        let end = nearest(&|point| point > old_start)
+        let end = nearest(&|point| point > old_start && point <= latest)
             .ok_or_else(|| "the clip has no GOP to keep".to_string())?;
         (old_start, end)
     } else {
-        let start = nearest(&|point| point < old_end)
+        let start = nearest(&|point| point < old_end && point >= earliest)
             .ok_or_else(|| "the clip has no GOP to keep".to_string())?;
         (start, old_end)
     };
     let narrow = |frame: i64| u32::try_from(frame).map_err(|_| "the clip is too long".to_string());
     let trim = ClipTrim {
         start: narrow(new_start)?,
-        end: (new_end < gops.pictures)
+        // (A still clip keeps its end: it has no file's end to run to.)
+        end: (still || new_end < gops.pictures)
             .then(|| narrow(new_end))
             .transpose()?,
     };
@@ -1807,8 +2140,11 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
 }
 
 /// Trims clip `clip` of `timeline`, which is at `place` on it (its start and its length), with its out point moved to a frame
-/// of its file or, without one, its in point. What leaves the timeline goes with the chapters in it, and what comes back makes
-/// room.
+/// of its file or, without one, its in point. M6.1307: as in Encore, the other clips stay where they are: the frames an
+/// edge takes off become empty track in front of the clip or of the one after it, with the chapters on them gone (the
+/// chapter on the clip's head goes to its new head), and an edge taken back takes that empty track (as far as there is).
+/// M6.1348: the end of the last clip too: what is after it (in the black to the end of the sound, the subtitles or a
+/// chapter past them) stays where it is, as in Encore CS6 (docs/encore-behavior.md 9.92). It moved with the end before.
 fn set_trim(
     project: &mut disccraft_project::Project,
     (timeline, clip): (TimelineId, usize),
@@ -1817,40 +2153,62 @@ fn set_trim(
 ) -> Result<(), String> {
     let (start, length) = place;
     let rate = project.settings.frame_rate();
-    let old = project
-        .timeline(timeline)
-        .map(|found| found.video_trim(clip));
-    let old_start = i64::from(old.unwrap_or_default().start);
-    // What leaves the timeline (a trim that lengthens the clip leaves nothing; the chapters after it move back
-    // by that much instead).
-    let end_tick = Tick(start.0.saturating_add(length.0));
-    let cut = if let Some(new_end) = out {
-        let kept = rate.tick_of(new_end.saturating_sub(old_start)).0;
-        let new_end_tick = Tick(start.0.saturating_add(kept));
-        (
-            new_end_tick,
-            Tick(end_tick.0.saturating_sub(new_end_tick.0)),
-            false,
-        )
-    } else {
-        (
-            start,
-            rate.tick_of(i64::from(trim.start).saturating_sub(old_start)),
-            true,
-        )
+    let Some(found) = project.timeline(timeline) else {
+        return Err(format!("timeline {} does not exist", timeline.0));
     };
-    if cut.1.0 < 0 {
-        // The clip grows (a trim taken back): what follows makes room.
-        let by = Tick(cut.1.0.saturating_neg());
-        let from = if out.is_some() { end_tick } else { start };
-        project
-            .grow_timeline_video(timeline, clip, (from, by), out.is_none())
-            .map_err(|error| error.to_string())?;
+    let old = found.video_trim(clip);
+    let last = clip >= found.more_video.len();
+    let (gap, next_gap) = (
+        i64::from(found.video_gap(clip)),
+        i64::from(found.video_gap(clip.saturating_add(1))),
+    );
+    let old_start = i64::from(old.start);
+    let end_tick = Tick(start.0.saturating_add(length.0));
+    let frames = |frames: i64| u32::try_from(frames.max(0)).unwrap_or(u32::MAX);
+    match out {
+        Some(new_end) if !last => {
+            // The clip's end: what it takes off is empty track in front of the next clip, what it gives back comes off
+            // that.
+            let old_end = old_start.saturating_add(rate.frame_at(length));
+            let by = old_end.saturating_sub(new_end);
+            let kept = rate.tick_of(new_end.saturating_sub(old_start));
+            let new_end_tick = Tick(start.0.saturating_add(kept.0));
+            project
+                .trim_timeline_video_in_place(
+                    timeline,
+                    (clip, trim),
+                    (None, Some(frames(next_gap.saturating_add(by)))),
+                    ((end_tick, new_end_tick), false),
+                )
+                .map_err(|error| error.to_string())
+        }
+        Some(new_end) => {
+            // The last clip's end: the chapters on what it takes off go, and nothing else moves.
+            let kept = rate.tick_of(new_end.saturating_sub(old_start));
+            let new_end_tick = Tick(start.0.saturating_add(kept.0));
+            project
+                .trim_timeline_video_in_place(
+                    timeline,
+                    (clip, trim),
+                    (None, None),
+                    ((end_tick, new_end_tick), false),
+                )
+                .map_err(|error| error.to_string())
+        }
+        None => {
+            // The clip's head: the picture stays where it is, the empty track in front of it longer or shorter.
+            let by = i64::from(trim.start).saturating_sub(old_start);
+            let new_head = Tick(start.0.saturating_add(rate.tick_of(by).0));
+            project
+                .trim_timeline_video_in_place(
+                    timeline,
+                    (clip, trim),
+                    (Some(frames(gap.saturating_add(by))), None),
+                    ((start, new_head), true),
+                )
+                .map_err(|error| error.to_string())
+        }
     }
-    let cut = (cut.1.0 > 0).then_some(((cut.0, cut.1), cut.2));
-    project
-        .trim_timeline_video(timeline, clip, trim, cut)
-        .map_err(|error| error.to_string())
 }
 
 /// `project` with one edge of a clip of a timeline (its out point when the second of `edge` is set) at a frame of its file at
@@ -1881,7 +2239,11 @@ fn project_trimmed_to(
         let _ = set_trim(&mut planned, (timeline, clip), place, (trim, out));
         planned
     };
-    if disccraft_dvd::BdVideoFormat::of(project).is_some() {
+    // (M6.1321: and video an SD Blu-ray keeps HD.)
+    let asset = project
+        .timeline(timeline)
+        .and_then(|found| found.videos().get(clip).copied());
+    if asset.is_some_and(|asset| disccraft_dvd::encodes_asset(project, asset)) {
         return project.clone();
     }
     let cuts = disccraft_dvd::long_gop_cuts(project, path);
@@ -1906,9 +2268,10 @@ fn project_trimmed_to(
 }
 
 /// Whether the video of `asset` is transcoded for the project's disc, a DVD or an SD Blu-ray (its MPEG-2 is made by
-/// the build, so it is cut on any frame, and the GOPs of the file say nothing of it).
+/// the build, so it is cut on any frame, and the GOPs of the file say nothing of it; M6.1321: not video an SD Blu-ray
+/// keeps HD, which is an HD disc's).
 fn transcoded_for_sd(project: &disccraft_project::Project, asset: AssetId) -> bool {
-    disccraft_dvd::BdVideoFormat::of(project).is_none()
+    !disccraft_dvd::encodes_asset(project, asset)
         && !disccraft_dvd::asset_goes_as_is(project, asset)
 }
 
@@ -1923,14 +2286,17 @@ fn gops_of(
     asset: AssetId,
     path: &std::path::Path,
 ) -> Option<std::sync::Arc<crate::gop::Gops>> {
-    let hd = disccraft_dvd::BdVideoFormat::of(project).is_some();
+    // (M6.1321: and video an SD Blu-ray keeps HD.)
+    let hd = disccraft_dvd::encodes_asset(project, asset);
     let frame = match project.settings.standard {
         VideoStandard::Ntsc => 900_900,
         VideoStandard::Pal => 1_080_000,
     };
     // (Asked first: it is known for the file, and most files have none.)
+    let asked = disccraft_transcode::asked_unread();
     let gops = cache.starts(path);
-    if gops.is_none() && hd {
+    // M6.1399: nor anything else of a file whose GOPs are still being read, for an edit that is put off (it is taken back).
+    if gops.is_none() && (hd || disccraft_transcode::asked_unread() != asked) {
         return None;
     }
     if !disccraft_dvd::asset_goes_as_is(project, asset) {
@@ -1984,28 +2350,54 @@ fn frames_of(
     asset: AssetId,
     path: &std::path::Path,
 ) -> Result<i64, String> {
+    // M6.1336: a still clip's picture has no length of its own: its clip is as long as it is trimmed to.
+    if disccraft_dvd::is_still(project, asset) {
+        return Ok(STILL_LONGEST);
+    }
+    // M6.1393: a QuickTime movie whose sound plays on after its pictures is as long as its sound, its last picture held, as
+    // Encore CS6's clip of it is (docs/encore-behavior.md 9.103).
+    if let Some(seconds) = disccraft_dvd::held_seconds(project, asset) {
+        // `as` saturates; a clip's length is far inside the range.
+        return Ok((seconds * project.settings.frame_rate().as_f64()).round() as i64);
+    }
     if let Some(gops) = gops_of(cache, project, asset, path) {
         return Ok(gops.frames);
     }
     converted_frames(project, path)
 }
 
-/// How many frames the video at `path` plays when it is converted for the disc: its length at the disc's rate.
+/// M6.1336: the most frames a still clip can be trimmed to (Encore's still clip has no length of its own): ten hours at
+/// 30 frames a second.
+const STILL_LONGEST: i64 = 1_080_000;
+
+/// The Still Duration a still clip is put on with when none is given, in seconds (Encore's Edit Still Duration).
+const STILL_SECONDS: f64 = 6.0;
+
+/// M6.1336: the frames of the still clip `params` ask for: `"stillSeconds"` (Encore's Still Duration, six seconds when it
+/// is not given) at the disc's rate, at least one.
+fn still_frames_param(project: &disccraft_project::Project, params: &Value) -> Result<u32, String> {
+    let seconds = match params.get("stillSeconds") {
+        None | Some(Value::Null) => STILL_SECONDS,
+        Some(value) => value
+            .as_f64()
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0 && *seconds <= 36_000.0)
+            .ok_or("\"stillSeconds\" must be a number of seconds above 0, up to 36000")?,
+    };
+    let frames = (seconds * project.settings.frame_rate().as_f64()).round();
+    // (In range: at most ten hours of frames.)
+    Ok((frames as u32).max(1))
+}
+
+/// How many frames the video at `path` plays when it is converted for the disc: its length at the disc's rate. (M6.1370:
+/// only its length is asked: the whole probe asked again whether its sound can be had, from the head of the file, for
+/// each clip of each timeline listed in the window, on every pass.)
 fn converted_frames(
     project: &disccraft_project::Project,
     path: &std::path::Path,
 ) -> Result<i64, String> {
-    let probe = disccraft_transcode::probe_video(path).map_err(|error| error.to_string())?;
+    let seconds = disccraft_transcode::probe_seconds(path).map_err(|error| error.to_string())?;
     // `as` saturates; a clip's length is far inside the range.
-    Ok((probe.seconds * project.settings.frame_rate().as_f64()).round() as i64)
-}
-
-/// Where the small indexes of files asked for their cut points are kept (a build keeps its own in its cache); what
-/// has not been changed for a month goes (M6.630).
-fn cut_index_dir() -> std::path::PathBuf {
-    let dir = disccraft_project::temporary_folder().join("disccraft-cut-index");
-    disccraft_transcode::temp_cache::tidy(&dir);
-    dir
+    Ok((seconds * project.settings.frame_rate().as_f64()).round() as i64)
 }
 
 /// The clips of the video track, in order: `{"clips": [{"asset", "start", "duration", "sourceStart"}],
@@ -2013,9 +2405,12 @@ fn cut_index_dir() -> std::path::PathBuf {
 fn run_clips(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let spans = clip_spans(session, timeline)?;
-    let total = spans
+    // (M6.1335 / M6.1344: to the end of its sound, when that is later; M6.1348: or of its subtitles, or 12 frames after a
+    // chapter left past them, as the disc's title.)
+    let video = spans
         .last()
         .map_or(0, |(_, start, length)| start.0.saturating_add(length.0));
+    let total = title_length(&session.project, timeline, Tick(video)).0;
     let rate = session.project.settings.frame_rate();
     let found = session.project.timeline(timeline);
     let clips: Vec<Value> = spans
@@ -2026,12 +2421,21 @@ fn run_clips(session: &mut Session, params: &Value) -> CommandResult {
             let source = found
                 .map(|found| rate.tick_of(i64::from(found.video_trim(clip).start)).0)
                 .unwrap_or(0);
-            object(&[
+            let mut fields = vec![
                 ("asset", Value::from(asset.0)),
                 ("start", Value::from(start.0)),
                 ("duration", Value::from(length.0)),
                 ("sourceStart", Value::from(source)),
-            ])
+            ];
+            // M6.1336: a still clip, and how it fills the frame.
+            if disccraft_dvd::is_still(&session.project, *asset) {
+                let scale = found
+                    .map(|found| found.still_scale(clip))
+                    .unwrap_or_default();
+                fields.push(("still", Value::Bool(true)));
+                fields.push(("scale", Value::from(scale.as_str())));
+            }
+            object(&fields)
         })
         .collect();
     Ok(object(&[
@@ -2052,6 +2456,7 @@ fn gop_chapter_time(
     timeline: TimelineId,
     time: Tick,
     moving: Option<usize>,
+    pick: GopPick,
 ) -> Result<Tick, String> {
     let Some(found) = session.project.timeline(timeline).cloned() else {
         return Ok(time);
@@ -2111,6 +2516,11 @@ fn gop_chapter_time(
         }
         offset = next;
     }
+    // M6.1335: a timeline with no video (a sound-only one, whose black is made with a GOP at each chapter) takes a chapter
+    // on any frame; M6.1344: so does the black after the video, up to the end of the sound.
+    if starts.is_empty() || frame >= offset {
+        return Ok(rate.tick_of(frame));
+    }
     let taken = |frame: i64| {
         let at = rate.tick_of(frame);
         found
@@ -2119,9 +2529,32 @@ fn gop_chapter_time(
             .enumerate()
             .any(|(index, chapter)| Some(index) != moving && chapter.time == at)
     };
-    crate::gop::chapter_frame(&starts, frame, taken)
-        .map(|frame| rate.tick_of(frame))
+    let to = match pick {
+        GopPick::AtOrBefore => crate::gop::chapter_frame(&starts, frame, taken),
+        GopPick::Nearest => {
+            // Between the chapters beside it: they keep their order.
+            let beside = |index: Option<usize>| {
+                index
+                    .and_then(|index| found.chapters.get(index))
+                    .map(|chapter| rate.frame_at(chapter.time))
+            };
+            let after = beside(moving.and_then(|index| index.checked_sub(1)));
+            let before = beside(moving.and_then(|index| index.checked_add(1)));
+            let bounds = (after.unwrap_or(i64::MIN), before.unwrap_or(i64::MAX));
+            crate::gop::nearest_chapter_frame(&starts, frame, bounds, taken)
+        }
+    };
+    to.map(|frame| rate.tick_of(frame))
         .ok_or_else(|| "there is already a chapter at this GOP".to_string())
+}
+
+/// Which GOP [`gop_chapter_time`] takes for a chapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GopPick {
+    /// The one at or before it, or the next when that one is taken: a chapter added or moved there (Encore CS6's).
+    AtOrBefore,
+    /// M6.1323: the nearest one: a chapter a clip came under, as Encore CS6's build moves it.
+    Nearest,
 }
 
 /// M6.992: where the GOPs of the video of `asset` at `path` start, when that is HD MPEG-2 of a transport stream that goes on
@@ -2137,8 +2570,108 @@ fn hd_mpeg2_groups(
     {
         return None;
     }
-    let cuts = disccraft_dvd::bd_cut_points(project, path, &cut_index_dir());
+    let cuts = disccraft_dvd::bd_cut_points(project, path, &disccraft_dvd::cut_index_dir());
     cuts.ok()?.map(|cuts| cuts.groups())
+}
+
+/// M6.1308: where the monitor's Step Backward and Step Forward go with Alt held, as Encore CS6's do ("Hold Alt for
+/// previous GOP" / "next GOP").
+fn run_step_gop(session: &mut Session, params: &Value) -> CommandResult {
+    let timeline = TimelineId(req_u64(params, "timeline")?);
+    let time = timeline_time(session, params, timeline)?;
+    if time < Tick::ZERO {
+        return Err("a time on the timeline must not be negative".to_string());
+    }
+    let forward = match params.get("forward") {
+        None | Some(Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "parameter \"forward\" must be true or false".to_string())?,
+    };
+    let to = gop_step(session, timeline, time, forward)?;
+    Ok(object(&[(
+        "time",
+        to.map_or(Value::Null, |tick| Value::from(tick.0)),
+    )]))
+}
+
+/// From the frame at `time`, the first frame of the next GOP (`forward`) or of the GOP before it, in a clip whose MPEG-2
+/// goes on the disc as it is: its GOPs inside the clip's trim, where the clip starts and where it ends (each starts a GOP
+/// on the disc). `None` where the frame stepped over is in a clip that is converted for the disc (its GOPs are the
+/// build's), or of H.264 or another video that is not MPEG-2, in the empty stretch in front of a clip, or past the end.
+fn gop_step(
+    session: &mut Session,
+    timeline: TimelineId,
+    time: Tick,
+    forward: bool,
+) -> Result<Option<Tick>, String> {
+    let found = session
+        .project
+        .timeline(timeline)
+        .cloned()
+        .ok_or_else(|| format!("timeline {} does not exist", timeline.0))?;
+    let rate = session.project.settings.frame_rate();
+    let frame = rate.frame_at(rate.snap_nearest(time));
+    // The frame stepped over: the one at the playhead going forward, the one before it going back.
+    let over = if forward {
+        frame
+    } else {
+        frame.saturating_sub(1)
+    };
+    if over < 0 {
+        return Ok(Some(Tick::ZERO));
+    }
+    let mut offset = 0_i64;
+    for (clip, video) in found.videos().into_iter().enumerate() {
+        let empty = offset;
+        offset = offset.saturating_add(i64::from(found.video_gap(clip)));
+        if (empty..offset).contains(&over) {
+            return Ok(None);
+        }
+        let Some(path) = session
+            .project
+            .assets
+            .get(&video)
+            .map(|asset| asset.media_file().into_owned())
+        else {
+            return Ok(None);
+        };
+        let gops = gops_of(&mut session.gops, &session.project, video, &path);
+        let frames = match &gops {
+            Some(gops) => gops.frames,
+            None => match file_frames(session, video, &path) {
+                Ok(frames) => frames,
+                Err(_) => return Ok(None),
+            },
+        };
+        let trim = found.video_trim(clip);
+        let first = i64::from(trim.start);
+        let end = trim.end.map_or(frames, |end| i64::from(end).min(frames));
+        let next = offset.saturating_add(end.saturating_sub(first).max(0));
+        if !(offset..next).contains(&over) {
+            offset = next;
+            continue;
+        }
+        let starts = match gops {
+            Some(gops) => gops.starts.clone(),
+            None => match hd_mpeg2_groups(&session.project, video, &path) {
+                Some(groups) => groups,
+                None => return Ok(None),
+            },
+        };
+        let points = starts
+            .into_iter()
+            .filter(|start| *start > first && *start < end)
+            .map(|start| start.saturating_sub(first).saturating_add(offset))
+            .chain([offset, next]);
+        let to = if forward {
+            points.filter(|point| *point > frame).min()
+        } else {
+            points.filter(|point| *point < frame).max()
+        };
+        return Ok(to.map(|frame| rate.tick_of(frame)));
+    }
+    Ok(None)
 }
 
 fn run_remove_chapter(session: &mut Session, params: &Value) -> CommandResult {
@@ -2153,12 +2686,12 @@ fn run_remove_chapter(session: &mut Session, params: &Value) -> CommandResult {
     Ok(empty_object())
 }
 
-fn run_move_chapter(session: &mut Session, params: &Value) -> CommandResult {
+pub(super) fn run_move_chapter(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let chapter = req_usize(params, "chapter")?;
-    let time = time_param(params, &session.project.settings)?;
+    let time = timeline_time(session, params, timeline)?;
     let time = time_on_timeline(session, timeline, time)?;
-    let time = gop_chapter_time(session, timeline, time, Some(chapter))?;
+    let time = gop_chapter_time(session, timeline, time, Some(chapter), GopPick::AtOrBefore)?;
 
     let index = session
         .project
@@ -2193,7 +2726,7 @@ fn run_set_poster_frame(session: &mut Session, params: &Value) -> CommandResult 
         .iter()
         .any(|name| params.get(*name).is_some_and(|value| !value.is_null()));
     let poster = if given {
-        let time = time_param(params, &session.project.settings)?;
+        let time = timeline_time(session, params, timeline)?;
         Some(time_on_timeline(session, timeline, time)?)
     } else {
         None
@@ -2219,6 +2752,58 @@ fn run_set_end_action(session: &mut Session, params: &Value) -> CommandResult {
     let streams = with_streams(timeline.end_action_streams, params)?;
     timeline.end_action = target;
     timeline.end_action_streams = streams;
+    Ok(empty_object())
+}
+
+/// The chapter `chapter` (index) of `timeline`, to change.
+fn chapter_mut(
+    session: &mut Session,
+    timeline: TimelineId,
+    chapter: usize,
+) -> Result<&mut disccraft_project::Chapter, String> {
+    session
+        .project
+        .timeline_mut(timeline)
+        .ok_or_else(|| format!("timeline {} does not exist", timeline.0))?
+        .chapters
+        .get_mut(chapter)
+        .ok_or_else(|| format!("chapter {chapter} does not exist"))
+}
+
+/// M6.1310: where to go once a chapter has played (Encore's chapter End Action; not set plays on).
+fn run_set_chapter_end_action(session: &mut Session, params: &Value) -> CommandResult {
+    let timeline = TimelineId(req_u64(params, "timeline")?);
+    let index = req_usize(params, "chapter")?;
+    let target = req_link(params, "target")?;
+    if !matches!(target, Link::NotSet) && !session.project.link_resolves(&target) {
+        return Err("the end action's target does not exist".to_string());
+    }
+    let chapter = chapter_mut(session, timeline, index)?;
+    let streams = with_streams(chapter.end_action_streams, params)?;
+    chapter.end_action = target;
+    chapter.end_action_streams = streams;
+    Ok(empty_object())
+}
+
+/// M6.1310: where to go when the title a chapter's end action plays has finished (Encore's chapter Override).
+fn run_set_chapter_override(session: &mut Session, params: &Value) -> CommandResult {
+    let timeline = TimelineId(req_u64(params, "timeline")?);
+    let index = req_usize(params, "chapter")?;
+    let target = match params.get("target") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(req_link(params, "target")?).filter(|link| !matches!(link, Link::NotSet)),
+    };
+    if let Some(link) = &target
+        && !session.project.link_resolves(link)
+    {
+        return Err("the override target does not exist".to_string());
+    }
+    let chapter = chapter_mut(session, timeline, index)?;
+    chapter.override_streams = match target {
+        Some(_) => with_streams(chapter.override_streams, params)?,
+        None => LinkStreams::default(),
+    };
+    chapter.override_link = target;
     Ok(empty_object())
 }
 
@@ -2378,7 +2963,6 @@ fn run_set_popup_menu(session: &mut Session, params: &Value) -> CommandResult {
 }
 
 fn run_list(session: &mut Session, _params: &Value) -> CommandResult {
-    let settings = &session.project.settings;
     let mut timelines = Vec::new();
 
     for timeline in session.project.timelines.values() {
@@ -2389,7 +2973,7 @@ fn run_list(session: &mut Session, _params: &Value) -> CommandResult {
             chapter_map.insert("time".to_string(), Value::from(chapter.time.0));
             chapter_map.insert(
                 "timecode".to_string(),
-                Value::String(format_time(chapter.time, settings)),
+                Value::String(timecode_of(&session.project, timeline.id, chapter.time)),
             );
             chapter_map.insert("name".to_string(), Value::String(chapter.name.clone()));
             chapters.push(Value::Object(chapter_map));
@@ -2436,13 +3020,27 @@ const COLOR_SET_FORMAT: &str = "disccraft.subtitleColorSet";
 /// The largest colour set file read.
 const MAX_COLOR_SET_BYTES: u64 = 64 * 1024;
 
+/// The timeline or slideshow the parameters name (`"timeline"` or `"slideshow"`).
+fn owner_of(params: &Value) -> Result<SubtitleSetHolder, String> {
+    if let Some(id) = params.get("timeline").and_then(Value::as_u64) {
+        return Ok(SubtitleSetHolder::Timeline(TimelineId(id)));
+    }
+    req_u64(params, "slideshow")
+        .map(SubtitleSetHolder::Slideshow)
+        .map_err(|_| "give \"timeline\" or \"slideshow\"".to_string())
+}
+
 /// The colour set of the timeline or slideshow the parameters name (`"timeline"` or `"slideshow"`).
 fn owner_colors(session: &Session, params: &Value) -> Result<SubtitleColorSet, String> {
     if let Some(id) = params.get("timeline").and_then(Value::as_u64) {
         return session
             .project
             .timeline(TimelineId(id))
-            .map(|timeline| timeline.subtitle_colors.unwrap_or_default())
+            .map(|timeline| {
+                session
+                    .project
+                    .subtitle_colors_or_default(timeline.subtitle_colors)
+            })
             .ok_or_else(|| format!("timeline {id} does not exist"));
     }
     let id = req_u64(params, "slideshow")
@@ -2450,15 +3048,35 @@ fn owner_colors(session: &Session, params: &Value) -> Result<SubtitleColorSet, S
     session
         .project
         .slideshow(id)
-        .map(|slideshow| slideshow.subtitle_colors.unwrap_or_default())
+        .map(|slideshow| {
+            session
+                .project
+                .subtitle_colors_or_default(slideshow.subtitle_colors)
+        })
         .ok_or_else(|| format!("slideshow {id} does not exist"))
 }
 
+/// Whether `path` names DiscCraft's own colour set file (`.dccolors`, M6.226) rather than Encore's.
+fn is_own_color_set_file(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("dccolors"))
+}
+
 /// Writes a timeline's or a slideshow's subtitle colour set to a file (Encore: the export button of the Timeline
-/// Color Set dialog), to be read into another timeline, slideshow or project.
+/// Color Set dialog), to be read into another timeline, slideshow or project. M6.1329: Encore's colour set file
+/// (`.cs`, the Menu Color Set dialog's of M6.1318, with `"name"` as the name in it); DiscCraft's own JSON file (M6.226)
+/// when the path ends in `.dccolors`.
 fn run_export_color_set(session: &mut Session, params: &Value) -> CommandResult {
     let path = req_str(params, "path")?;
     let set = owner_colors(session, params)?;
+    if !is_own_color_set_file(&path) {
+        let name = crate::params::opt_str(params, "name")?.unwrap_or_default();
+        let text = disccraft_project::encore_subtitle_color_set_file(&set, &name);
+        std::fs::write(&path, text).map_err(|error| format!("{path}: {error}"))?;
+        return Ok(object(&[("path", Value::String(path))]));
+    }
     let groups: Vec<Value> = set
         .groups
         .iter()
@@ -2487,7 +3105,11 @@ fn run_export_color_set(session: &mut Session, params: &Value) -> CommandResult 
 }
 
 /// Reads a colour set file into a timeline or a slideshow (Encore: the import button of the Timeline Color Set
-/// dialog).
+/// dialog). M6.1329: Encore's colour set file (`.cs`) or DiscCraft's own from before (`.dccolors`), told apart by what
+/// the file holds. As in Encore (and its Menu Color Set dialog, M6.1318), the set also joins the project's named sets
+/// under the file's name (not the name in the file), and the timeline or slideshow goes on it (M6.1382: it is shared,
+/// as in Encore); when a set has that name already, the timeline or slideshow takes the colours as its own and the
+/// answer says so (`"taken"`), for the set to be kept under another name.
 fn run_import_color_set(session: &mut Session, params: &Value) -> CommandResult {
     let path = req_str(params, "path")?;
     let size = std::fs::metadata(&path)
@@ -2497,26 +3119,47 @@ fn run_import_color_set(session: &mut Session, params: &Value) -> CommandResult 
         return Err(format!("{path}: not a colour set file (too large)"));
     }
     let text = std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?;
-    let file: Value =
-        serde_json::from_str(&text).map_err(|_| format!("{path}: not a colour set file"))?;
-    if file.get("format").and_then(Value::as_str) != Some(COLOR_SET_FORMAT) {
-        return Err(format!("{path}: not a colour set file"));
-    }
-    let colors = color_set_param(&file)?.ok_or_else(|| format!("{path}: no colour groups"))?;
-    if let Some(id) = params.get("timeline").and_then(Value::as_u64) {
+    let colors = if disccraft_project::is_xml_color_set(&text) {
+        disccraft_project::read_encore_subtitle_color_set(&text)
+            .map_err(|error| format!("{path}: {error}"))?
+    } else {
+        let file: Value =
+            serde_json::from_str(&text).map_err(|_| format!("{path}: not a colour set file"))?;
+        if file.get("format").and_then(Value::as_str) != Some(COLOR_SET_FORMAT) {
+            return Err(format!("{path}: not a colour set file"));
+        }
+        color_set_param(&file)?.ok_or_else(|| format!("{path}: no colour groups"))?
+    };
+    let holder = owner_of(params)?;
+    // There, before a set is kept for it.
+    let _ = owner_colors(session, params)?;
+    let name = std::path::Path::new(&path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().trim().to_owned())
+        .unwrap_or_default();
+    let taken = session.project.subtitle_color_sets.contains_key(&name);
+    // A name too long, or a project with as many sets as it keeps: the colours only.
+    let saved = !name.is_empty()
+        && !taken
+        && session
+            .project
+            .save_subtitle_color_set(&name, colors)
+            .is_ok();
+    if saved {
         session
             .project
-            .set_timeline_subtitle_colors(TimelineId(id), Some(colors))
+            .use_named_subtitle_set(holder, &name, None)
             .map_err(|error| error.to_string())?;
     } else {
-        let id = req_u64(params, "slideshow")
-            .map_err(|_| "give \"timeline\" or \"slideshow\"".to_string())?;
-        session
-            .project
-            .set_slideshow_subtitle_colors(id, Some(colors))
-            .map_err(|error| error.to_string())?;
+        // Its own colours: not the set's it was on.
+        session.project.leave_named_subtitle_set(holder);
+        set_owner_colors(session, params, Some(colors))?;
     }
-    Ok(empty_object())
+    Ok(object(&[
+        ("name", Value::String(name)),
+        ("saved", Value::Bool(saved)),
+        ("taken", Value::Bool(taken)),
+    ]))
 }
 
 /// Gives the timeline or slideshow the parameters name a colour set.
@@ -2540,31 +3183,36 @@ fn set_owner_colors(
 }
 
 /// Keeps a timeline's or a slideshow's colours in the project under a name (Encore: New in the Timeline Color
-/// Set dialog).
+/// Set dialog), and puts it on that set (M6.1382: as Encore's New, which chooses the new set).
 fn run_save_color_set(session: &mut Session, params: &Value) -> CommandResult {
     let name = req_str(params, "name")?;
     let set = owner_colors(session, params)?;
+    let holder = owner_of(params)?;
     session
         .project
         .save_subtitle_color_set(&name, set)
         .map_err(|error| error.to_string())?;
+    session
+        .project
+        .use_named_subtitle_set(holder, &name, None)
+        .map_err(|error| error.to_string())?;
     Ok(empty_object())
 }
 
-/// Gives a timeline or a slideshow the colours of a named set of the project.
+/// Puts a timeline or a slideshow on a named set of the project (M6.1382: shared, as in Encore: changing its colours
+/// for one changes them for every timeline and slideshow on it). It took a copy of the set's colours.
 fn run_apply_color_set(session: &mut Session, params: &Value) -> CommandResult {
     let name = req_str(params, "name")?;
-    let set = session
+    let holder = owner_of(params)?;
+    session
         .project
-        .subtitle_color_sets
-        .get(name.trim())
-        .copied()
-        .ok_or_else(|| format!("there is no colour set \"{name}\""))?;
-    set_owner_colors(session, params, Some(set))?;
+        .use_named_subtitle_set(holder, &name, None)
+        .map_err(|error| error.to_string())?;
     Ok(empty_object())
 }
 
-/// Takes a named colour set out of the project (Encore: Delete in the Timeline Color Set dialog).
+/// Takes a named colour set out of the project (Encore: Delete in the Timeline Color Set dialog). M6.1382: the
+/// timelines and slideshows on it go to the Timeline Default, as in Encore.
 fn run_delete_color_set(session: &mut Session, params: &Value) -> CommandResult {
     let name = req_str(params, "name")?;
     session
@@ -2601,11 +3249,35 @@ pub(crate) fn color_set_param(params: &Value) -> Result<Option<SubtitleColorSet>
     Ok(colors)
 }
 
+/// M6.1320: with `"timelineDefault": true`, `colors` (when given) become the project's Timeline Default, which every
+/// timeline and slideshow without a set of its own shows, and the owner goes on it (`None`: no set of its own), as
+/// Encore's Timeline Default changes for all when it is changed with it chosen. Otherwise `colors` are the owner's own.
+pub(crate) fn own_or_shared_colors(
+    session: &mut Session,
+    params: &Value,
+    colors: Option<SubtitleColorSet>,
+) -> Result<Option<SubtitleColorSet>, String> {
+    if !crate::params::opt_bool(params, "timelineDefault")?.unwrap_or(false) {
+        return Ok(colors);
+    }
+    if colors.is_some() {
+        session
+            .project
+            .set_timeline_default_colors(colors)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(None)
+}
+
 /// The timeline colour set (Encore's Edit Timeline Color Set): three groups of a fill and a stroke; `null` goes
-/// back to the default set.
+/// back to the project's Timeline Default, which `"timelineDefault": true` changes (M6.1320).
 fn run_set_subtitle_colors(session: &mut Session, params: &Value) -> CommandResult {
     let id = TimelineId(req_u64(params, "timeline")?);
     let colors = color_set_param(params)?;
+    if session.project.timeline(id).is_none() {
+        return Err(format!("timeline {} does not exist", id.0));
+    }
+    let colors = own_or_shared_colors(session, params, colors)?;
     session
         .project
         .set_timeline_subtitle_colors(id, colors)
@@ -2715,7 +3387,7 @@ fn source_chapters(session: &mut Session, timeline: TimelineId) -> Result<(u64, 
                 skipped = skipped.saturating_add(1);
                 continue;
             }
-            let time = gop_chapter_time(session, timeline, at, None)?;
+            let time = gop_chapter_time(session, timeline, at, None, GopPick::AtOrBefore)?;
             match session.project.add_chapter(timeline, time, name) {
                 Ok(_) => added = added.saturating_add(1),
                 Err(_) => skipped = skipped.saturating_add(1),
@@ -2821,7 +3493,7 @@ fn run_import_filmcraft_markers(session: &mut Session, params: &Value) -> Comman
             skipped = skipped.saturating_add(1);
             continue;
         }
-        let time = gop_chapter_time(session, timeline, marker.time, None)?;
+        let time = gop_chapter_time(session, timeline, marker.time, None, GopPick::AtOrBefore)?;
         let name = (!marker.name.is_empty()).then(|| marker.name.clone());
         match session.project.add_chapter(timeline, time, name) {
             Ok(_) => added = added.saturating_add(1),
@@ -2840,6 +3512,8 @@ fn run_add_subtitle_track(session: &mut Session, params: &Value) -> CommandResul
     let asset = AssetId(req_u64(params, "asset")?);
     let language = opt_str(params, "language")?.unwrap_or_default();
     let stream = opt_u64(params, "stream")?;
+    // M6.1333: the import dialog's side and text frame; M6.1475: and its place from the top.
+    let look = super::subtitle::import_look(params)?;
     let streams = match session.project.assets.get(&asset) {
         Some(a) if a.kind == AssetKind::Subtitle => {
             subtitle_streams(std::path::Path::new(&a.path), stream, &language)?
@@ -2872,10 +3546,67 @@ fn run_add_subtitle_track(session: &mut Session, params: &Value) -> CommandResul
         });
     timeline.subtitles.extend(tracks);
     let added = timeline.subtitles.len().saturating_sub(first);
+    let timeline = timeline.id;
+    if added == 1 && (look.0.is_some() || look.1.is_some() || look.2.is_some()) {
+        place_imported_subtitles(session, (timeline, first), look)?;
+    }
     Ok(object(&[
         ("track", Value::from(first)),
         ("tracks", Value::from(added)),
     ]))
+}
+
+/// M6.1333: gives the text subtitles that subtitle track `track` of `timeline` reads from its file, those without a place
+/// of their own (an SRT's `{\an}`, an ASS style's), the side, the text frame and (M6.1475) the place from the top `look`
+/// gives (each given or not), as Encore's import dialog places what it imports (at first left aligned in a frame a tenth
+/// of the picture in from each edge, at the bottom). The subtitles are kept in the project then (Encore copies what it imports into its project): on the asset
+/// when no other track shows it, else on a copy of it for this track
+/// ([`disccraft_project::Project::own_subtitle_asset`]), so that the subtitles the project already has stay as they are.
+/// Subtitles the project keeps already (edited ones, picture scripts), a file that cannot be read, and one whose
+/// subtitles all have a place of their own or are pictures, are left as they are.
+fn place_imported_subtitles(
+    session: &mut Session,
+    (timeline, track): (TimelineId, usize),
+    look: super::subtitle::ImportLook,
+) -> Result<(), String> {
+    let Some(shown) = session
+        .project
+        .timeline(timeline)
+        .and_then(|found| found.subtitles.get(track))
+        .map(|found| found.asset)
+    else {
+        return Ok(());
+    };
+    let Some(asset) = session
+        .project
+        .assets
+        .get(&shown)
+        .filter(|asset| asset.cues.is_none())
+    else {
+        return Ok(());
+    };
+    let Ok(mut cues) = super::subtitle::file_cues(asset, &session.project.settings) else {
+        return Ok(());
+    };
+    if !super::subtitle::place_unplaced(&mut cues, look) {
+        return Ok(());
+    }
+    let shows = session
+        .project
+        .timelines
+        .values()
+        .flat_map(|found| &found.subtitles)
+        .filter(|other| other.asset == shown)
+        .count();
+    if shows > 1 {
+        let _ = session
+            .project
+            .own_subtitle_asset((timeline, track), cues)
+            .map_err(|error| error.to_string())?;
+    } else if let Some(asset) = session.project.assets.get_mut(&shown) {
+        asset.cues = Some(cues);
+    }
+    Ok(())
 }
 
 /// M6.834: the subtitle streams of the file `path` that a new track is made for, each with its language: the one
@@ -3075,26 +3806,28 @@ fn audio_file_frames(session: &Session, asset: AssetId) -> Option<i64> {
     audio_file_length(session, asset).map(|frames| (frames.round() as i64).max(1))
 }
 
-/// [`audio_file_frames`], with the part of a frame at its end.
+/// [`audio_file_frames`], with the part of a frame at its end. M6.1380: a video's sound to its own end when it goes on after
+/// its pictures ([`disccraft_dvd::sound_past_pictures`]).
 fn audio_file_length(session: &Session, asset: AssetId) -> Option<f64> {
     let rate = session.project.settings.frame_rate();
-    session
-        .project
-        .assets
-        .get(&asset)
-        .and_then(|asset| disccraft_transcode::probe_audio_seconds(&asset.media_file()).ok())
+    disccraft_dvd::clip_sound_seconds(&session.project, asset)
         .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
         .map(|seconds| seconds * rate.as_f64())
 }
 
 /// Where a clip sounds on the timeline, frames: its start and its end (`None`: its file's length is not known,
-/// so it is taken to go on to the end of the timeline).
-fn audio_clip_span(session: &Session, clip: &disccraft_project::AudioClip) -> (i64, Option<i64>) {
+/// so it is taken to go on to the end of the timeline). M6.1368: an out point past the end of its file is its end, as the
+/// screen draws it.
+pub(super) fn audio_clip_span(
+    session: &Session,
+    clip: &disccraft_project::AudioClip,
+) -> (i64, Option<i64>) {
     let start = i64::from(clip.start);
-    let file_end = clip
-        .trim_end
-        .map(i64::from)
-        .or_else(|| audio_file_frames(session, clip.asset));
+    let file = audio_file_frames(session, clip.asset);
+    let file_end = match (clip.trim_end.map(i64::from), file) {
+        (Some(end), Some(file)) => Some(end.min(file)),
+        (end, file) => end.or(file),
+    };
     let length = file_end.map(|end| end.saturating_sub(i64::from(clip.trim_start)).max(1));
     (start, length.map(|length| start.saturating_add(length)))
 }
@@ -3176,7 +3909,7 @@ fn run_add_audio_clip(session: &mut Session, params: &Value) -> CommandResult {
         .map(|(_, clip)| audio_clip_span(session, clip))
         .collect();
     let asked = if params.get("time").is_some() || params.get("timecode").is_some() {
-        let time = time_param(params, &session.project.settings)?;
+        let time = timeline_time(session, params, timeline)?;
         Some(rate.frame_at(rate.snap_nearest(Tick(time.0.max(0)))))
     } else {
         None
@@ -3232,16 +3965,17 @@ fn run_add_audio_clip(session: &mut Session, params: &Value) -> CommandResult {
     else {
         return Err(format!("audio track {track} does not exist"));
     };
-    slot.more.push(clip);
+    // (M6.1357: on an empty track, its first clip.)
+    let number = slot.add_clip(clip);
     Ok(object(&[
-        ("clip", Value::from(slot.more.len())),
+        ("clip", Value::from(number)),
         ("start", Value::from(clip.start)),
     ]))
 }
 
-/// Takes a clip off an audio track (Encore: Clear on an audio clip). The track's only clip stays: the track
-/// itself is removed with `timeline.removeAudioTrack`.
-fn run_remove_audio_clip(session: &mut Session, params: &Value) -> CommandResult {
+/// Takes a clip off an audio track (Encore: Clear on an audio clip). M6.1357: the track's only clip goes too, and the
+/// track stays, empty, as in Encore CS6 (`timeline.removeAudioTrack` removes the track).
+pub(super) fn run_remove_audio_clip(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let track = req_usize(params, "track")?;
     let clip = req_usize(params, "clip")?;
@@ -3257,20 +3991,18 @@ fn run_remove_audio_clip(session: &mut Session, params: &Value) -> CommandResult
     if slot.clip(clip).is_none() {
         return Err(format!("audio clip {clip} does not exist"));
     }
-    if !slot.remove_clip(clip) {
-        return Err("an audio track's only clip cannot be removed; remove the track".to_string());
-    }
+    let _ = slot.remove_clip(clip);
     Ok(empty_object())
 }
 
 /// Moves an audio clip along its track (Encore: dragging an audio clip): its sound starts at the frame nearest
 /// the time given, and the track is silent before it. On a track of several clips the clip stays between its
 /// neighbours: it stops where the one before it ends and where the one after it starts.
-fn run_move_audio(session: &mut Session, params: &Value) -> CommandResult {
+pub(super) fn run_move_audio(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let track = req_usize(params, "track")?;
     let number = clip_param(params)?;
-    let time = time_param(params, &session.project.settings)?;
+    let time = timeline_time(session, params, timeline)?;
     let rate = session.project.settings.frame_rate();
     let frame = rate.frame_at(rate.snap_nearest(Tick(time.0.max(0))));
     let found = session
@@ -3310,7 +4042,7 @@ fn run_move_audio(session: &mut Session, params: &Value) -> CommandResult {
         ("start", Value::from(at.0)),
         (
             "timecode",
-            Value::String(format_time(at, &session.project.settings)),
+            Value::String(timecode_of(&session.project, timeline, at)),
         ),
         ("frame", Value::from(start)),
     ]))
@@ -3320,7 +4052,7 @@ fn run_move_audio(session: &mut Session, params: &Value) -> CommandResult {
 /// its place: trimming the in point moves the clip's start along with it. At least one frame stays; an out point
 /// at or past the file's end plays to the end. On a track of several clips an edge does not pass the clip next
 /// to it. `{"start", "trimStart", "trimEnd"}` in frames (`trimEnd` null: to the end of the file).
-fn run_trim_audio(session: &mut Session, params: &Value) -> CommandResult {
+pub(super) fn run_trim_audio(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let track = req_usize(params, "track")?;
     let number = clip_param(params)?;
@@ -3333,7 +4065,7 @@ fn run_trim_audio(session: &mut Session, params: &Value) -> CommandResult {
             ));
         }
     };
-    let time = time_param(params, &session.project.settings)?;
+    let time = timeline_time(session, params, timeline)?;
     let rate = session.project.settings.frame_rate();
     let asked = rate.frame_at(rate.snap_nearest(time));
     let found = session
@@ -3493,7 +4225,7 @@ fn run_set_track_language(session: &mut Session, params: &Value) -> CommandResul
     Ok(empty_object())
 }
 
-fn run_remove_audio_track(session: &mut Session, params: &Value) -> CommandResult {
+pub(super) fn run_remove_audio_track(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let track = req_usize(params, "track")?;
 
@@ -3509,8 +4241,44 @@ fn run_remove_audio_track(session: &mut Session, params: &Value) -> CommandResul
     Ok(empty_object())
 }
 
+/// M6.1336: how a still clip fills the frame (Encore's Scale of a still clip in its Properties).
+fn run_set_still_scale(session: &mut Session, params: &Value) -> CommandResult {
+    let timeline = TimelineId(req_u64(params, "timeline")?);
+    let clip = req_usize(params, "clip")?;
+    let scale = params
+        .get("scale")
+        .and_then(Value::as_str)
+        .and_then(disccraft_project::SlideScale::parse)
+        .ok_or("\"scale\" must be scaleAndMatte, scaleAndCrop or noScale")?;
+    let project = &mut session.project;
+    let Some(found) = project.timeline(timeline) else {
+        return Err(format!("timeline {} does not exist", timeline.0));
+    };
+    let Some(video) = found.videos().get(clip).copied() else {
+        return Err(format!("video clip index {clip} is out of range"));
+    };
+    if !disccraft_dvd::is_still(project, video) {
+        return Err(format!("video clip {clip} is not a still clip"));
+    }
+    let Some(found) = project.timeline_mut(timeline) else {
+        return Err(format!("timeline {} does not exist", timeline.0));
+    };
+    if found.still_scales.len() <= clip {
+        found
+            .still_scales
+            .resize(clip.saturating_add(1), Default::default());
+    }
+    if let Some(slot) = found.still_scales.get_mut(clip) {
+        *slot = scale;
+    }
+    while found.still_scales.last() == Some(&Default::default()) {
+        let _ = found.still_scales.pop();
+    }
+    Ok(empty_object())
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::Session;
     use serde_json::{Map, Value};
     use std::error::Error;
@@ -3520,8 +4288,8 @@ mod tests {
     /// M13.17: a chapter gets a parental alternative (a video, for players below a level from 2 to 8), another one
     /// replaces it, `level` null takes it away; a sound, a chapter that does not exist and a level out of range are
     /// refused.
-    /// M6.579: Encore's New Timeline with nothing selected makes an empty timeline, which the check reports until
-    /// a video is put on it; the first video dropped becomes its first clip, at its first chapter.
+    /// M6.579: Encore's New Timeline with nothing selected makes an empty timeline (M6.1358: of which the check says
+    /// nothing, as Encore CS6's); the first video dropped becomes its first clip, at its first chapter.
     #[test]
     fn an_empty_timeline_takes_its_first_video() -> Result<(), Box<dyn Error>> {
         let mut session = Session::new();
@@ -3535,15 +4303,16 @@ mod tests {
         let timeline = session.project.timeline(id).ok_or("timeline")?;
         assert!(timeline.is_empty());
         assert!(timeline.videos().is_empty());
-        assert_eq!(timeline.name, "Timeline 1");
+        // M6.1444: Encore's name (it was "Timeline 1").
+        assert_eq!(timeline.name, "Untitled Timeline");
         let check = |session: &Session| {
             session
                 .project
                 .check()
                 .iter()
-                .any(|problem| problem.code == "emptyTimeline")
+                .any(|problem| problem.severity == disccraft_project::Severity::Error)
         };
-        assert!(check(&session));
+        assert!(!check(&session));
 
         let asset = session.project.add_asset(Path::new("no-such-movie.m2v"))?;
         session.execute(
@@ -3627,7 +4396,7 @@ mod tests {
 
     /// An MPEG-2 stream that goes on an NTSC DVD as it is (720 x 480, 4:3, 29.97, 8 Mbit/s): ten closed GOPs of an I
     /// and twelve P pictures, 130 frames (the pictures' headers and the start of a slice only).
-    fn ten_gops() -> Vec<u8> {
+    pub(in crate::commands) fn ten_gops() -> Vec<u8> {
         let mut bytes = vec![
             0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24, 0x13, 0x88, 0x23, 0x80, 0, 0, 1, 0xB5, 0x14,
             0x8A, 0, 1, 0, 0,
@@ -3644,6 +4413,34 @@ mod tests {
             }
         }
         bytes
+    }
+
+    /// M6.1357: a timeline's only clip goes too, as in Encore CS6, and leaves the video track empty; its chapters go
+    /// with it, the first one stays. Undone, it is back with them.
+    fn the_only_clip_goes(
+        session: &mut Session,
+        timeline: disccraft_project::TimelineId,
+    ) -> Result<(), Box<dyn Error>> {
+        session.execute(
+            "timeline.removeVideo",
+            &serde_json::json!({ "timeline": timeline.0, "clip": 0 }),
+        )?;
+        let found = session.project.timeline(timeline).ok_or("timeline")?;
+        assert!(found.is_empty() && found.videos().is_empty());
+        assert_eq!(found.chapters.len(), 1);
+        // Nothing is left to remove.
+        assert!(
+            session
+                .execute(
+                    "timeline.removeVideo",
+                    &serde_json::json!({ "timeline": timeline.0, "clip": 0, "ripple": false }),
+                )
+                .is_err()
+        );
+        session.undo()?;
+        let found = session.project.timeline(timeline).ok_or("timeline")?;
+        assert_eq!((found.videos().len(), found.chapters.len()), (1, 4));
+        Ok(())
     }
 
     /// As in Encore CS6, a chapter on an MPEG-2 elementary stream goes to the start of the GOP before it, or to
@@ -3732,15 +4529,7 @@ mod tests {
         let found = session.project.timeline(timeline).ok_or("timeline")?;
         assert!(found.more_video.is_empty());
         assert_eq!(found.chapters.len(), 4);
-        // A timeline's only clip stays.
-        assert!(
-            session
-                .execute(
-                    "timeline.removeVideo",
-                    &serde_json::json!({ "timeline": timeline.0, "clip": 0 }),
-                )
-                .is_err()
-        );
+        the_only_clip_goes(&mut session, timeline)?;
         // One step back: the clip and its chapters return.
         session.undo()?;
         // With two clips the first can go too: the second takes its place, and its chapters move to the start.
@@ -3799,7 +4588,9 @@ mod tests {
     }
 
     /// Trimming a clip, as measured in Encore CS6 on a GOP-13 clip: the out point goes to the nearest GOP start,
-    /// the in point too; the clips stay butted and the chapters follow.
+    /// the in point too. M6.1307: as in Encore, the other clip stays where it is: what an edge takes off is empty track,
+    /// the chapter on a clip's head goes to its new head, and an edge taken back stops at the clip beside it. (Before, the
+    /// clips stayed butted and the chapters moved up with them.)
     #[test]
     fn clips_are_trimmed_to_gop_starts() -> Result<(), Box<dyn Error>> {
         let dir =
@@ -3837,32 +4628,61 @@ mod tests {
             )
         };
         assert_eq!(frames(&session), vec![0, 130]);
+        let gaps = |session: &Session| {
+            session
+                .project
+                .timeline(timeline)
+                .map(|found| found.video_gaps.clone())
+                .unwrap_or_default()
+        };
+        let duration = |session: &mut Session| -> Result<Option<i64>, Box<dyn Error>> {
+            let clips = session.execute(
+                "timeline.clips",
+                &serde_json::json!({ "timeline": timeline.0 }),
+            )?;
+            Ok(clips.get("duration").and_then(Value::as_i64))
+        };
 
-        // The first clip's out point at frame 95: the nearest GOP start is 91. The join and its chapter move up.
+        // The first clip's out point at frame 95: the nearest GOP start is 91. The second clip and its chapter stay, 39
+        // frames of empty track in front of it.
         let trimmed = trim(&mut session, 0, "out", 95)?;
         assert_eq!(trimmed.get("end").and_then(Value::as_u64), Some(91));
-        assert_eq!(frames(&session), vec![0, 91]);
-        // The second clip's in point 30 frames in (timeline frame 121): the nearest GOP start is 26. The chapter at
-        // the clip's head stays where it is.
-        let trimmed = trim(&mut session, 1, "in", 121)?;
+        assert_eq!(frames(&session), vec![0, 130]);
+        assert_eq!(gaps(&session), vec![0, 39]);
+        // The second clip's in point 30 frames in (timeline frame 160): the nearest GOP start is 26. Its picture stays
+        // where it is, the empty track in front of it 26 frames longer, and the chapter on its head goes to the new head.
+        let trimmed = trim(&mut session, 1, "in", 160)?;
         assert_eq!(trimmed.get("start").and_then(Value::as_u64), Some(26));
-        assert_eq!(frames(&session), vec![0, 91]);
-        let clips = session.execute(
-            "timeline.clips",
-            &serde_json::json!({ "timeline": timeline.0 }),
-        )?;
-        assert_eq!(
-            clips.get("duration").and_then(Value::as_i64),
-            Some(rate_tick(91 + 104))
-        );
+        assert_eq!(frames(&session), vec![0, 156]);
+        assert_eq!(gaps(&session), vec![0, 65]);
+        assert_eq!(duration(&mut session)?, Some(rate_tick(260)));
         // At least one GOP stays: an out point dragged to the clip's head stops one GOP in.
         let trimmed = trim(&mut session, 0, "out", 0)?;
         assert_eq!(trimmed.get("end").and_then(Value::as_u64), Some(13));
-        assert_eq!(frames(&session), vec![0, 13]);
-        // Taking the trim back lengthens the clip and what follows makes room.
+        assert_eq!(gaps(&session), vec![0, 143]);
+        // Taking the trim back lengthens the clip over the empty track, to the end of its file here.
         let trimmed = trim(&mut session, 0, "out", 500)?;
         assert_eq!(trimmed.get("end"), Some(&Value::Null));
+        assert_eq!(gaps(&session), vec![0, 26]);
+        // The second clip moved up to 13 frames after the first: its head taken back to the first clip's end stops there,
+        // 13 frames back (the frame asked for is 9 of its file).
+        session.execute(
+            "timeline.moveVideo",
+            &serde_json::json!({ "timeline": timeline.0, "clip": 1, "time": rate_tick(143) }),
+        )?;
+        assert_eq!(gaps(&session), vec![0, 13]);
+        let trimmed = trim(&mut session, 1, "in", 100)?;
+        assert_eq!(trimmed.get("start").and_then(Value::as_u64), Some(13));
+        assert!(gaps(&session).iter().all(|gap| *gap == 0));
         assert_eq!(frames(&session), vec![0, 130]);
+        assert_eq!(duration(&mut session)?, Some(rate_tick(130 + 117)));
+        // The first clip's head: the picture stays, the timeline starts with 26 frames of empty track, and the first
+        // chapter stays at the start.
+        let trimmed = trim(&mut session, 0, "in", 30)?;
+        assert_eq!(trimmed.get("start").and_then(Value::as_u64), Some(26));
+        assert_eq!(gaps(&session), vec![26]);
+        assert_eq!(frames(&session), vec![0, 130]);
+        assert_eq!(duration(&mut session)?, Some(rate_tick(130 + 117)));
         assert!(trim(&mut session, 5, "out", 10).is_err());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -3896,17 +4716,22 @@ mod tests {
                 &serde_json::json!({ "timeline": timeline.0, "clip": 0, "edge": edge, "time": rate_tick(frame) }),
             )
         };
-        // A DVD project: the file is transcoded, and cut on the frame asked for (taken back for the next disc).
+        // A DVD project: the file is transcoded, and cut on the frame asked for (taken back for the next disc). M6.1307: the
+        // clip stays where it is, so a frame of the timeline is the same frame of the file.
         let trimmed = trim(&mut session, "in", 40)?;
         assert_eq!(trimmed.get("start").and_then(Value::as_u64), Some(40));
         let trimmed = trim(&mut session, "in", -40)?;
         assert_eq!(trimmed.get("start").and_then(Value::as_u64), Some(0));
-        // An HD Blu-ray of another format: the clip is encoded for it, and cut on the frame asked for.
+        // An HD Blu-ray of another format: the clip is encoded for it, and cut on the frame asked for. (M6.1326: the file's
+        // 1080i 29.97 is kept on a 720p disc, as Encore CS6 keeps it, so the disc's format is chosen as its own here.)
         session.project.settings.kind = disccraft_project::DiscKind::BluRay;
         session.project.settings.bd_video = disccraft_project::BdVideo::Hd720p59;
+        if let Some(found) = session.project.assets.get_mut(&asset) {
+            found.bluray_video = Some(disccraft_project::BdVideo::Hd720p59);
+        }
         let trimmed = trim(&mut session, "in", 40)?;
         assert_eq!(trimmed.get("start").and_then(Value::as_u64), Some(40));
-        let trimmed = trim(&mut session, "out", 5)?;
+        let trimmed = trim(&mut session, "out", 45)?;
         assert_eq!(trimmed.get("end").and_then(Value::as_u64), Some(45));
         let trimmed = trim(&mut session, "out", 500)?;
         assert_eq!(trimmed.get("end"), Some(&Value::Null));
@@ -3914,16 +4739,19 @@ mod tests {
         assert_eq!(trimmed.get("start").and_then(Value::as_u64), Some(0));
         session.project.settings.kind = disccraft_project::DiscKind::BluRay;
         session.project.settings.bd_video = disccraft_project::BdVideo::Hd1080i59;
+        if let Some(found) = session.project.assets.get_mut(&asset) {
+            found.bluray_video = None;
+        }
         // The in point asked for at frame 40 goes to the key picture on frame 30; the out point at frame 70
-        // to the one on frame 60 (counted in the file: the clip now starts 30 frames in).
+        // to the one on frame 60.
         let trimmed = trim(&mut session, "in", 40)?;
         assert_eq!(trimmed.get("start").and_then(Value::as_u64), Some(30));
         assert_eq!(trimmed.get("end"), Some(&Value::Null));
-        let trimmed = trim(&mut session, "out", 40)?;
+        let trimmed = trim(&mut session, "out", 70)?;
         assert_eq!(trimmed.get("start").and_then(Value::as_u64), Some(30));
         assert_eq!(trimmed.get("end").and_then(Value::as_u64), Some(60));
         // The out point taken back past the last key picture: the end of the file.
-        let trimmed = trim(&mut session, "out", 58)?;
+        let trimmed = trim(&mut session, "out", 88)?;
         assert_eq!(trimmed.get("end"), Some(&Value::Null));
         // The in point taken back to the head.
         let trimmed = trim(&mut session, "in", -30)?;
@@ -4033,6 +4861,15 @@ mod tests {
             &session.execute("asset.import", &obj(&[("path", string_value(&fixture))]))?,
             "asset",
         )?;
+        // (M6.1326: the file's 720p24 H.264 is kept as it is on a 1080p disc, as Encore CS6 keeps it, and cut at its key
+        // pictures; the disc's format chosen as its own encodes it.)
+        if let Some(found) = session
+            .project
+            .assets
+            .get_mut(&disccraft_project::AssetId(video))
+        {
+            found.bluray_video = Some(disccraft_project::BdVideo::Hd1080p23);
+        }
         let timeline = value_u64(
             &session.execute("timeline.create", &obj(&[("asset", Value::from(video))]))?,
             "timeline",
@@ -4059,7 +4896,8 @@ mod tests {
                 })
                 .unwrap_or_default()
         };
-        // The first clip's out point to frame 30: its sound ends there, the second's starts there.
+        // The first clip's out point to frame 30: its sound ends there. M6.1307: the second clip and its sound stay at
+        // frame 180 (before, they moved up to frame 30).
         session.execute(
             "timeline.trimVideo",
             &obj(&[
@@ -4071,21 +4909,21 @@ mod tests {
         )?;
         let laid = sound(&session);
         assert_eq!(laid.first(), Some(&(0, 0, Some(30))), "{laid:?}");
-        assert_eq!(laid.get(1).map(|clip| clip.0), Some(30), "{laid:?}");
-        // The second clip's in point to frame 10 of its file: its sound leaves out as much.
+        assert_eq!(laid.get(1).map(|clip| clip.0), Some(180), "{laid:?}");
+        // The second clip's in point to frame 10 of its file: its sound leaves out as much, and stays with the picture.
         session.execute(
             "timeline.trimVideo",
             &obj(&[
                 ("timeline", Value::from(timeline)),
                 ("clip", Value::from(1)),
                 ("edge", Value::from("in")),
-                ("time", Value::from(rate_tick(40))),
+                ("time", Value::from(rate_tick(190))),
             ]),
         )?;
         let laid = sound(&session);
         assert_eq!(
             laid.get(1).map(|clip| (clip.0, clip.1)),
-            Some((30, 10)),
+            Some((190, 10)),
             "{laid:?}"
         );
         // Moved 15 frames on, with a gap before it: its sound goes along.
@@ -4162,9 +5000,9 @@ mod tests {
     }
 
     /// M6.1217: chapters set in the empty stretch in front of an MPEG-2 clip used as it is stay where they are put; when
-    /// the clip is moved under them they go to its GOPs, as one added there does, and undo puts them back; so does one past
-    /// the end that an appended clip comes under. (They stayed between two GOPs, and the disc started one at the nearest
-    /// GOP, up to two frames before the marker.)
+    /// the clip is moved under them they go to its GOPs, and undo puts them back; so does one past the end that an appended
+    /// clip comes under. (They stayed between two GOPs, and the disc started one at the nearest GOP, up to two frames before
+    /// the marker.) M6.1323: to the nearest GOP, as Encore CS6's build puts them, without passing another chapter.
     #[test]
     fn chapters_a_clip_is_moved_under_go_to_its_gops() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("chapters-under-a-clip")?;
@@ -4202,11 +5040,12 @@ mod tests {
         assert_eq!(chapters(&session), [0, 20, 22]);
         session.undo()?;
         assert_eq!(chapters(&session), [0, 20, 25]);
-        // On frame 0: both are in its GOP on frame 13, and the second goes to the next one.
+        // On frame 0: the first is nearer the GOP on frame 26, but that is past the second, which goes there: it goes to
+        // the one on frame 13.
         move_to(&mut session, 0)?;
         assert_eq!(chapters(&session), [0, 13, 26]);
         // One past the end (as an older project may have it) is in the clip appended there, which has a chapter at its
-        // start (frame 130): it goes to that clip's GOP on frame 143.
+        // start (frame 130): on its frame 20, it goes to that clip's nearest GOP, on frame 156 (143 before M6.1323).
         session
             .project
             .add_chapter(timeline, rate.tick_of(150), None)?;
@@ -4214,7 +5053,7 @@ mod tests {
             "timeline.appendVideo",
             &serde_json::json!({"timeline": timeline.0, "asset": asset.0}),
         )?;
-        assert_eq!(chapters(&session), [0, 13, 26, 130, 143]);
+        assert_eq!(chapters(&session), [0, 13, 26, 130, 156]);
         Ok(())
     }
 
@@ -4376,12 +5215,48 @@ mod tests {
         )?;
         let laid = sound(&session);
         assert_eq!(laid, [(4, 0, Some(45)), (55, 0, Some(9)), (64, 0, None)]);
-        // Trimmed to 30 pictures, the second clip and its sound would come to 34, right over the sound at 55.
+        // Trimmed to 30 pictures, the first clip leaves the second and its sound where they are (M6.1307; before, they
+        // came to 34, over the sound at 55, and the edit was refused).
+        run(
+            &mut session,
+            "timeline.trimVideo",
+            json!({"clip": 0, "edge": "out", "time": rate_tick(34)}),
+        )?;
+        assert_eq!(
+            sound(&session),
+            [(4, 0, Some(30)), (55, 0, Some(9)), (64, 0, None)]
+        );
+        // Taken back to 59: its sound runs into the one at 55, and ends there.
+        run(
+            &mut session,
+            "timeline.trimVideo",
+            json!({"clip": 0, "edge": "out", "time": rate_tick(59)}),
+        )?;
+        assert_eq!(
+            sound(&session),
+            [(4, 0, Some(51)), (55, 0, Some(9)), (64, 0, None)]
+        );
+        // The second clip's head trimmed by 20 frames, and the sound at 55 moved to 70 in the room that leaves: the head
+        // taken back to 64 would put its sound over that one, and is refused.
+        run(
+            &mut session,
+            "timeline.trimVideo",
+            json!({"clip": 1, "edge": "in", "time": rate_tick(84)}),
+        )?;
+        run(
+            &mut session,
+            "timeline.moveAudio",
+            json!({"track": 0, "clip": 1, "time": rate_tick(70)}),
+        )?;
+        assert_eq!(
+            sound(&session),
+            [(4, 0, Some(51)), (70, 0, Some(9)), (84, 20, Some(60))]
+        );
         let before = session.project.clone();
         let refused = run(
             &mut session,
             "timeline.trimVideo",
-            json!({"clip": 0, "edge": "out", "time": rate_tick(34)}),
+            json!({"clip": 1, "edge": "in", "time": rate_tick(64)}),
         );
         let message = refused
             .err()
@@ -4392,15 +5267,15 @@ mod tests {
             "{message}"
         );
         assert_eq!(session.project, before);
-        // Taken back by 5: the second clip's sound starts at 59 and the one at 55 ends there.
+        // Taken back to 80 only: its sound starts where the one at 70 ends.
         run(
             &mut session,
             "timeline.trimVideo",
-            json!({"clip": 0, "edge": "out", "time": rate_tick(59)}),
+            json!({"clip": 1, "edge": "in", "time": rate_tick(80)}),
         )?;
         assert_eq!(
             sound(&session),
-            [(4, 0, Some(45)), (55, 0, Some(4)), (59, 0, Some(60))]
+            [(4, 0, Some(51)), (70, 0, Some(9)), (80, 16, Some(60))]
         );
         Ok(())
     }
@@ -4670,8 +5545,126 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1320: the Timeline Default is one colour set of the project, as Encore's: changed with it chosen, it changes
+    /// for every timeline and slideshow on it, not for one with a set of its own; such a set equal to it goes on it.
+    #[test]
+    fn the_timeline_default_is_shared() -> Result<(), Box<dyn Error>> {
+        let dir = temp_dir("timeline-default")?;
+        let mut session = Session::new();
+        let video = session.project.add_asset(&dir.join("no-such.m2v"))?;
+        let first = session.project.add_timeline(video, None)?;
+        let second = session.project.add_timeline(video, None)?;
+        let own = session.project.add_timeline(video, None)?;
+        let show = session.project.add_slideshow(None)?;
+        let groups = |fill: u8| {
+            serde_json::json!([
+                {"fill": [fill, 2, 3], "stroke": [4, 5, 6]},
+                {"fill": [7, 8, 9], "stroke": [0, 0, 0]},
+                {"fill": [10, 11, 12], "stroke": [13, 14, 15]},
+            ])
+        };
+        session.execute(
+            "timeline.setSubtitleColors",
+            &serde_json::json!({ "timeline": own.0, "groups": groups(9) }),
+        )?;
+        let own_set = session.project.timeline_subtitle_colors(own);
+        session.execute(
+            "timeline.setSubtitleColors",
+            &serde_json::json!({ "timeline": first.0, "groups": groups(1), "timelineDefault": true }),
+        )?;
+        let shared = session.project.timeline_default_colors();
+        assert_eq!(shared.groups.first().map(|g| g.fill.rgb), Some([1, 2, 3]));
+        assert_eq!(session.project.timeline_default_color_set, Some(shared));
+        for timeline in [first, second] {
+            assert_eq!(session.project.timeline_subtitle_colors(timeline), shared);
+            assert_eq!(
+                session
+                    .project
+                    .timeline(timeline)
+                    .and_then(|t| t.subtitle_colors),
+                None
+            );
+        }
+        let shown = session.project.slideshow(show).map(|found| {
+            session
+                .project
+                .subtitle_colors_or_default(found.subtitle_colors)
+        });
+        assert_eq!(shown, Some(shared));
+        assert_eq!(session.project.timeline_subtitle_colors(own), own_set);
+        // From the slideshow too; a slideshow given the Timeline Default's colours goes on it.
+        session.execute(
+            "slideshow.setSubtitleColors",
+            &serde_json::json!({ "slideshow": show, "groups": groups(2), "timelineDefault": true }),
+        )?;
+        let shared = session.project.timeline_default_colors();
+        assert_eq!(shared.groups.first().map(|g| g.fill.rgb), Some([2, 2, 3]));
+        assert_eq!(session.project.timeline_subtitle_colors(second), shared);
+        session.execute(
+            "slideshow.setSubtitleColors",
+            &serde_json::json!({ "slideshow": show, "groups": groups(2) }),
+        )?;
+        assert_eq!(
+            session
+                .project
+                .slideshow(show)
+                .and_then(|s| s.subtitle_colors),
+            None
+        );
+        // A named set saved from a timeline on it has its colours; Encore's Timeline Default cannot be deleted.
+        session.execute(
+            "colorset.save",
+            &serde_json::json!({ "name": "Kept", "timeline": second.0 }),
+        )?;
+        assert_eq!(
+            session.project.subtitle_color_sets.get("Kept"),
+            Some(&shared)
+        );
+        assert!(
+            session
+                .execute(
+                    "colorset.delete",
+                    &serde_json::json!({ "name": "Timeline Default" })
+                )
+                .is_err()
+        );
+        // Nothing changes for a timeline or a slideshow that is not there.
+        for (command, params) in [
+            (
+                "timeline.setSubtitleColors",
+                serde_json::json!({ "timeline": 999, "groups": groups(5), "timelineDefault": true }),
+            ),
+            (
+                "slideshow.setSubtitleColors",
+                serde_json::json!({ "slideshow": 999, "groups": groups(5), "timelineDefault": true }),
+            ),
+        ] {
+            assert!(session.execute(command, &params).is_err(), "{command}");
+        }
+        assert_eq!(session.project.timeline_default_colors(), shared);
+        // Back to DiscCraft's colours: the project file no longer has a Timeline Default.
+        let plain = disccraft_project::SubtitleColorSet::default();
+        let plain_groups: Vec<Value> = plain
+            .groups
+            .iter()
+            .map(|g| serde_json::json!({"fill": g.fill.rgb, "fillOpacity": g.fill.opacity, "stroke": g.stroke.rgb, "strokeOpacity": g.stroke.opacity}))
+            .collect();
+        session.execute(
+            "timeline.setSubtitleColors",
+            &serde_json::json!({ "timeline": first.0, "groups": plain_groups, "timelineDefault": true }),
+        )?;
+        assert_eq!(session.project.timeline_default_color_set, None);
+        // Undone, it is back.
+        session.undo()?;
+        assert_eq!(session.project.timeline_default_colors(), shared);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// A colour set goes to a file and into a slideshow (Encore: the export and import buttons of the colour set
-    /// dialog); what is not a colour set file is refused.
+    /// dialog); what is not a colour set file is refused. M6.1329: the file is Encore's (.cs) unless the path ends in
+    /// .dccolors, either is read by what it holds, and the set read joins the named sets under the file's name when that
+    /// is free.
     #[test]
     fn a_colour_set_is_exported_and_imported() -> Result<(), Box<dyn Error>> {
         let dir = temp_dir("colour-set")?;
@@ -4692,10 +5685,15 @@ mod tests {
             "colorset.export",
             &serde_json::json!({ "timeline": timeline.0, "path": file }),
         )?;
-        session.execute(
+        assert!(fs::read_to_string(&file)?.contains(super::COLOR_SET_FORMAT));
+        let read = session.execute(
             "colorset.import",
             &serde_json::json!({ "slideshow": show, "path": file }),
         )?;
+        assert_eq!(
+            read,
+            serde_json::json!({ "name": "set", "saved": true, "taken": false })
+        );
         let wanted = session
             .project
             .timeline(timeline)
@@ -4747,13 +5745,65 @@ mod tests {
                 .is_err()
         );
         session.execute("colorset.delete", &serde_json::json!({ "name": "Warm" }))?;
-        assert!(session.project.subtitle_color_sets.is_empty());
+        assert_eq!(
+            session
+                .project
+                .subtitle_color_sets
+                .keys()
+                .collect::<Vec<_>>(),
+            ["set"]
+        );
+        // M6.1382: on the Timeline Default, as in Encore (it kept a copy).
         assert_eq!(
             session
                 .project
                 .timeline(second)
                 .and_then(|found| found.subtitle_colors),
-            Some(wanted)
+            None
+        );
+        // So is the timeline it was saved from (on it since): its colours again, its own.
+        session
+            .project
+            .set_timeline_subtitle_colors(timeline, Some(wanted))?;
+        // Encore's file: the name given in it, colour 0 black; read back into a timeline under a name taken already,
+        // the colours only. The file's name, not the name in it, and a .dccolors file holding Encore's is read too.
+        let encore = dir.join("set.cs");
+        session.execute(
+            "colorset.export",
+            &serde_json::json!({ "timeline": timeline.0, "path": encore, "name": "Mine" }),
+        )?;
+        let text = fs::read_to_string(&encore)?;
+        assert!(
+            text.contains("<ustring>adobe_dvd_color_set</ustring>"),
+            "{text}"
+        );
+        assert!(text.contains("<string>Mine</string>"), "{text}");
+        let third = session.project.add_timeline(video, None)?;
+        let read = session.execute(
+            "colorset.import",
+            &serde_json::json!({ "timeline": third.0, "path": encore }),
+        )?;
+        assert_eq!(
+            read,
+            serde_json::json!({ "name": "set", "saved": false, "taken": true })
+        );
+        let imported = session
+            .project
+            .timeline(third)
+            .and_then(|found| found.subtitle_colors)
+            .ok_or("no colours")?;
+        // Opacities go through Encore's contrasts (40 % is 6 of 15, read back as 40 %).
+        assert_eq!(imported, wanted);
+        let renamed = dir.join("Mine.dccolors");
+        fs::copy(&encore, &renamed)?;
+        let read = session.execute(
+            "colorset.import",
+            &serde_json::json!({ "timeline": third.0, "path": renamed }),
+        )?;
+        assert_eq!(read["saved"], true);
+        assert_eq!(
+            session.project.subtitle_color_sets.get("Mine"),
+            Some(&wanted)
         );
         // Other files are refused.
         let other = dir.join("other.json");
@@ -4775,6 +5825,144 @@ mod tests {
                 )
                 .is_err()
         );
+        fs::write(
+            &other,
+            "<?xml version='1.0'?>\n<prop.map version='4'><prop.list></prop.list></prop.map>\n",
+        )?;
+        assert!(
+            session
+                .execute(
+                    "colorset.import",
+                    &serde_json::json!({ "timeline": timeline.0, "path": other })
+                )
+                .is_err()
+        );
+        assert!(!session.project.subtitle_color_sets.contains_key("other"));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// M6.1382: a named subtitle colour set is shared by the timelines and slideshows on it, as in Encore
+    /// (docs/encore-behavior.md 9.80, 9.102): two timelines and a slideshow put on "TS1", the colours changed for one of
+    /// them change for all of them (another set and the Timeline Default stay), as one step of undo; deleting the set
+    /// puts them on the Timeline Default. Before, each took a copy, which the set's changes did not reach.
+    #[test]
+    fn named_subtitle_sets_are_shared_by_their_timelines_and_slideshows()
+    -> Result<(), Box<dyn Error>> {
+        let dir = temp_dir("shared-subtitle-sets")?;
+        let mut session = Session::new();
+        let video = session.project.add_asset(&dir.join("no-such.m2v"))?;
+        let [first, second, plain] = [
+            session.project.add_timeline(video, None)?,
+            session.project.add_timeline(video, None)?,
+            session.project.add_timeline(video, None)?,
+        ];
+        let show = session.project.add_slideshow(None)?;
+        let groups = |fill: u8| {
+            serde_json::json!([
+                {"fill": [fill, 2, 3], "stroke": [4, 5, 6]},
+                {"fill": [7, 8, 9], "stroke": [0, 0, 0]},
+                {"fill": [10, 11, 12], "stroke": [13, 14, 15]},
+            ])
+        };
+        let colors = |session: &Session| -> Vec<Option<[u8; 3]>> {
+            let project = &session.project;
+            let show = project
+                .slideshow(show)
+                .map(|found| project.subtitle_colors_or_default(found.subtitle_colors));
+            [first, second, plain]
+                .iter()
+                .map(|id| Some(project.timeline_subtitle_colors(*id)))
+                .chain([show])
+                .map(|set| set.and_then(|set| set.groups.first().map(|group| group.fill.rgb)))
+                .collect()
+        };
+        session.execute(
+            "timeline.setSubtitleColors",
+            &serde_json::json!({ "timeline": first.0, "groups": groups(1) }),
+        )?;
+        session.execute(
+            "colorset.save",
+            &serde_json::json!({ "name": "TS1", "timeline": first.0 }),
+        )?;
+        for owner in [
+            serde_json::json!({ "timeline": second.0 }),
+            serde_json::json!({ "slideshow": show }),
+        ] {
+            let mut params = owner;
+            params["name"] = Value::from("TS1");
+            session.execute("colorset.apply", &params)?;
+        }
+        let default = session.project.timeline_default_colors();
+        let default_fill = default.groups.first().map(|group| group.fill.rgb);
+        assert_eq!(
+            colors(&session),
+            [
+                Some([1, 2, 3]),
+                Some([1, 2, 3]),
+                default_fill,
+                Some([1, 2, 3])
+            ]
+        );
+        // Changed in the second timeline: the set, the first timeline and the slideshow change with it.
+        session.execute(
+            "timeline.setSubtitleColors",
+            &serde_json::json!({ "timeline": second.0, "groups": groups(2) }),
+        )?;
+        assert_eq!(
+            colors(&session),
+            [
+                Some([2, 2, 3]),
+                Some([2, 2, 3]),
+                default_fill,
+                Some([2, 2, 3])
+            ]
+        );
+        assert_eq!(
+            session
+                .project
+                .subtitle_color_sets
+                .get("TS1")
+                .and_then(|set| set.groups.first().map(|group| group.fill.rgb)),
+            Some([2, 2, 3])
+        );
+        // And in the slideshow.
+        session.execute(
+            "slideshow.setSubtitleColors",
+            &serde_json::json!({ "slideshow": show, "groups": groups(3) }),
+        )?;
+        assert_eq!(
+            colors(&session),
+            [
+                Some([3, 2, 3]),
+                Some([3, 2, 3]),
+                default_fill,
+                Some([3, 2, 3])
+            ]
+        );
+        // One step of undo.
+        session.undo()?;
+        assert_eq!(
+            colors(&session),
+            [
+                Some([2, 2, 3]),
+                Some([2, 2, 3]),
+                default_fill,
+                Some([2, 2, 3])
+            ]
+        );
+        // Deleted: all of them on the Timeline Default.
+        session.execute("colorset.delete", &serde_json::json!({ "name": "TS1" }))?;
+        assert_eq!(colors(&session), [default_fill; 4]);
+        for id in [first, second] {
+            assert_eq!(
+                session
+                    .project
+                    .timeline(id)
+                    .and_then(|found| found.subtitle_colors),
+                None
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -4947,14 +6135,31 @@ mod tests {
         assert_eq!(session.undo_label(), Some("Import as Timeline"));
         session.undo()?;
         assert!(session.project.timelines.is_empty() && session.project.assets.is_empty());
-        // An image is not a timeline: nothing is imported.
+        // M6.1336: a picture makes a timeline of a still clip, as in Encore.
+        let imported = session.execute(
+            "timeline.import",
+            &obj(&[(
+                "paths",
+                Value::Array(vec![file("clip.mp4")?, file("still.png")?]),
+            )]),
+        )?;
+        assert_eq!(
+            imported
+                .get("timelines")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(2)
+        );
+        session.undo()?;
+        assert!(session.project.timelines.is_empty() && session.project.assets.is_empty());
+        // A subtitle file is not a timeline: nothing is imported.
         assert!(
             session
                 .execute(
                     "timeline.import",
                     &obj(&[(
                         "paths",
-                        Value::Array(vec![file("clip.mp4")?, file("still.png")?])
+                        Value::Array(vec![file("clip.mp4")?, file("words.srt")?])
                     )]),
                 )
                 .is_err()
@@ -5098,6 +6303,105 @@ mod tests {
         assert_eq!(current(&session), None);
         session.undo()?;
         assert!(current(&session).is_some());
+        Ok(())
+    }
+
+    /// M6.1310: a chapter's End Action and Override (Encore's chapter properties) are set, checked, cleared and undone.
+    #[test]
+    fn a_chapters_end_action_and_override_are_set_checked_and_undone() -> Result<(), Box<dyn Error>>
+    {
+        use disccraft_project::{Link, MenuId, TimelineId};
+        let dir = temp_dir("chapter_end")?;
+        let video = dir.join("movie.mp4");
+        fs::write(&video, b"fake")?;
+        let mut session = Session::new();
+        let video_id = value_u64(
+            &session.execute("asset.import", &obj(&[("path", string_value(&video))]))?,
+            "asset",
+        )?;
+        let create = |session: &mut Session| -> Result<u64, Box<dyn Error>> {
+            value_u64(
+                &session.execute("timeline.create", &obj(&[("asset", Value::from(video_id))]))?,
+                "timeline",
+            )
+        };
+        let first = create(&mut session)?;
+        let second = create(&mut session)?;
+        let menu = value_u64(&session.execute("menu.create", &obj(&[]))?, "menu")?;
+        let set = |target: Value| {
+            obj(&[
+                ("timeline", Value::from(first)),
+                ("chapter", Value::from(0)),
+                ("target", target),
+            ])
+        };
+        let chapter = |session: &Session| {
+            session
+                .project
+                .timeline(TimelineId(first))
+                .and_then(|timeline| timeline.chapters.first())
+                .map(|chapter| (chapter.end_action.clone(), chapter.override_link.clone()))
+        };
+        session.execute(
+            "timeline.setChapterEndAction",
+            &set(obj(&[("timeline", Value::from(second))])),
+        )?;
+        session.execute(
+            "timeline.setChapterOverride",
+            &set(obj(&[("menu", Value::from(menu))])),
+        )?;
+        assert_eq!(
+            chapter(&session),
+            Some((
+                Link::Timeline {
+                    id: TimelineId(second),
+                    chapter: 0
+                },
+                Some(Link::Menu {
+                    id: MenuId(menu),
+                    button: None
+                })
+            ))
+        );
+        // A target that does not exist, and a chapter the timeline does not have, are refused.
+        for (command, params) in [
+            (
+                "timeline.setChapterEndAction",
+                set(obj(&[("menu", Value::from(999))])),
+            ),
+            (
+                "timeline.setChapterOverride",
+                set(obj(&[("menu", Value::from(999))])),
+            ),
+            (
+                "timeline.setChapterEndAction",
+                obj(&[
+                    ("timeline", Value::from(first)),
+                    ("chapter", Value::from(5)),
+                    ("target", obj(&[("menu", Value::from(menu))])),
+                ]),
+            ),
+        ] {
+            assert!(session.execute(command, &params).is_err(), "{command}");
+        }
+        session.execute("timeline.setChapterOverride", &set(Value::Null))?;
+        session.execute("timeline.setChapterEndAction", &set(Value::from("notSet")))?;
+        assert_eq!(chapter(&session), Some((Link::NotSet, None)));
+        session.undo()?;
+        session.undo()?;
+        assert!(matches!(
+            chapter(&session),
+            Some((Link::Timeline { .. }, Some(_)))
+        ));
+        // Removing the timeline it goes to takes the end action with it, as any link.
+        session.execute(
+            "project.remove",
+            &obj(&[
+                ("kind", Value::from("timeline")),
+                ("id", Value::from(second)),
+            ]),
+        )?;
+        assert!(matches!(chapter(&session), Some((Link::NotSet, Some(_)))));
         Ok(())
     }
 
@@ -5701,13 +7005,27 @@ mod tests {
             serde_json::json!({"clip": 1, "edge": "in", "time": rate_tick(100)}),
         )?;
         assert_eq!(clips(&session), [(50, 0, Some(100)), (150, 0, None)]);
-        // The first clip goes: the second is the track's clip now, and stays as the only one.
+        // The first clip goes: the second is the track's clip now. M6.1357: the only one goes too, and the track
+        // stays, empty (Encore), until a clip is added to it again.
         run(
             &mut session,
             "timeline.removeAudioClip",
             serde_json::json!({"clip": 0}),
         )?;
         assert_eq!(clips(&session), [(150, 0, None)]);
+        run(
+            &mut session,
+            "timeline.removeAudioClip",
+            serde_json::json!({"clip": 0}),
+        )?;
+        assert!(clips(&session).is_empty());
+        let tracks = |session: &Session| {
+            session
+                .project
+                .timeline(disccraft_project::TimelineId(timeline_id))
+                .map(|timeline| timeline.audio.len())
+        };
+        assert_eq!(tracks(&session), Some(1));
         assert!(
             run(
                 &mut session,
@@ -5716,14 +7034,15 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            run(
-                &mut session,
-                "timeline.removeAudioClip",
-                serde_json::json!({"clip": 3})
-            )
-            .is_err()
+        let again = serde_json::json!({"asset": audio_id, "time": rate_tick(20)});
+        assert_eq!(
+            run(&mut session, "timeline.addAudioClip", again)?["clip"],
+            0
         );
+        assert_eq!(clips(&session), [(20, 0, None)]);
+        session.undo()?;
+        session.undo()?;
+        assert_eq!(clips(&session), [(150, 0, None)]);
         session.undo()?;
         assert_eq!(clips(&session), [(50, 0, Some(100)), (150, 0, None)]);
         // The file is in use by both clips: it cannot be removed while one is left.
@@ -5944,6 +7263,194 @@ mod tests {
 
         session.undo()?;
         assert_eq!(language(&session).as_deref(), Some("ja"));
+        Ok(())
+    }
+
+    /// M6.1403: a timecode of a timeline counts its title's frames, as Encore's timeline does: on a 1080p23.976 Blu-ray
+    /// 24 a second, non-drop, in what is given and in the replies (they said 29.97 drop-frame, `00;00;04;12` for the
+    /// 108th frame). A DVD's are the TV standard's.
+    #[test]
+    fn a_timelines_timecodes_count_its_titles_frames() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let mut session = Session::new();
+        session.execute("file.new", &json!({ "kind": "bluRay" }))?;
+        session.execute("disc.setBlurayVideo", &json!({ "video": "1080p23.976" }))?;
+        let made = session.execute("timeline.create", &json!({}))?;
+        let timeline = value_u64(&made, "timeline")?;
+        let added = session.execute(
+            "timeline.addChapter",
+            &json!({ "timeline": timeline, "timecode": "00:00:04:12" }),
+        )?;
+        let film = disccraft_project::FrameRate::FPS_23_976;
+        assert_eq!(added.get("timecode"), Some(&json!("00:00:04:12")));
+        assert_eq!(
+            added.get("time").and_then(Value::as_i64),
+            Some(film.tick_of(108).0)
+        );
+        let listed = session.execute("timeline.list", &json!({}))?;
+        assert!(listed.to_string().contains("00:00:04:12"), "{listed}");
+        let past = session.execute(
+            "timeline.moveChapter",
+            &json!({ "timeline": timeline, "chapter": 1, "timecode": "00:00:05:00" }),
+        );
+        assert!(past.is_ok(), "{past:?}");
+        session.execute("file.new", &json!({ "kind": "dvd" }))?;
+        let made = session.execute("timeline.create", &json!({}))?;
+        let added = session.execute(
+            "timeline.addChapter",
+            &json!({ "timeline": value_u64(&made, "timeline")?, "timecode": "00:00:04:12" }),
+        )?;
+        assert_eq!(added.get("timecode"), Some(&json!("00;00;04;12")));
+        Ok(())
+    }
+
+    /// M6.1415: a DVD timeline's timecodes count the rate its first video clip in time is converted to, as Encore's do
+    /// (docs/encore-behavior.md 9.108), and follow the clips and their settings at once: on NTSC 23.976 without dropping
+    /// frames when that clip is made film (Automatic of progressive 23.976 video unless its frames are blended, or a film
+    /// preset), else 29.97 drop-frame; a still in front and a timeline without video count the disc's 29.97; PAL 25.
+    /// (They counted the TV standard's on every DVD: `00;00;00;15` for each of them.)
+    #[test]
+    fn a_dvd_timelines_timecodes_count_its_first_video_clips_rate() -> Result<(), Box<dyn Error>> {
+        use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format, FrameRate as Rate};
+        use serde_json::json;
+        let dir = temp_dir("dvd-timecode-rate")?;
+        // 1.25 s of 720p video: film (23.976) and 59.94, as an MPEG-2 elementary stream.
+        let video = |rate: Rate, pictures: usize, name: &str| -> Result<PathBuf, Box<dyn Error>> {
+            let mut encoder = Encoder::new(EncoderConfig {
+                standard: disccraft_mpeg2venc::Standard::Ntsc,
+                gop_size: 12,
+                bitrate: 4_000_000,
+                max_bitrate: 8_000_000,
+                wide: true,
+                format: Format::Hd720,
+                pulldown: false,
+            })?;
+            encoder.set_progressive(rate)?;
+            let frame = disccraft_mpeg2venc::Frame420 {
+                width: 1280,
+                height: 720,
+                y: vec![90; 1280 * 720],
+                cb: vec![128; 640 * 360],
+                cr: vec![128; 640 * 360],
+            };
+            let mut bytes = Vec::new();
+            for _ in 0..pictures {
+                bytes.extend(encoder.encode_frame(&frame)?);
+            }
+            bytes.extend(encoder.finish());
+            let path = dir.join(name);
+            fs::write(&path, bytes)?;
+            Ok(path)
+        };
+        let film = video(Rate::Fps23_976, 30, "film.m2v")?;
+        let fast = video(Rate::Fps59_94, 75, "fast.m2v")?;
+        let png = dir.join("still.png");
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 80, 60);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()?
+            .write_image_data(&[90; 80 * 60 * 3])?;
+        fs::write(&png, bytes)?;
+
+        // The words of a chapter point added half a second in (15 frames of 29.97), which is taken away again.
+        let half = disccraft_project::FrameRate::FPS_29_97.tick_of(15).0;
+        let said = |session: &mut Session, timeline: u64| -> Result<String, Box<dyn Error>> {
+            let added = session.execute(
+                "timeline.addChapter",
+                &json!({ "timeline": timeline, "time": half }),
+            )?;
+            session.undo()?;
+            let timecode = added.get("timecode").and_then(Value::as_str);
+            Ok(timecode.ok_or("no timecode")?.to_owned())
+        };
+        let (drop, film_words) = ("00;00;00;15", "00:00:00:12");
+        let mut session = Session::new();
+        session.execute("file.new", &json!({ "kind": "dvd" }))?;
+        let import = |session: &mut Session, path: &Path| -> Result<u64, Box<dyn Error>> {
+            let imported = session.execute("asset.import", &json!({ "path": path }))?;
+            value_u64(&imported, "asset")
+        };
+        let (film, fast, still) = (
+            import(&mut session, &film)?,
+            import(&mut session, &fast)?,
+            import(&mut session, &png)?,
+        );
+        let timeline = value_u64(&session.execute("timeline.create", &json!({}))?, "timeline")?;
+        let append = |session: &mut Session, asset: u64| -> Result<(), Box<dyn Error>> {
+            session.execute(
+                "timeline.appendVideo",
+                &json!({ "timeline": timeline, "asset": asset, "stillSeconds": 1 }),
+            )?;
+            Ok(())
+        };
+        let remove = |session: &mut Session, clip: u64| -> Result<(), Box<dyn Error>> {
+            session.execute(
+                "timeline.removeVideo",
+                &json!({ "timeline": timeline, "clip": clip }),
+            )?;
+            Ok(())
+        };
+        let transcode = |session: &mut Session, asset: u64, preset: Value| {
+            let mut params = preset;
+            params["asset"] = json!(asset);
+            session.execute("asset.setTranscode", &params).map(|_| ())
+        };
+        // Nothing on it, then a still alone: the disc's.
+        assert_eq!(said(&mut session, timeline)?, drop);
+        append(&mut session, still)?;
+        assert_eq!(said(&mut session, timeline)?, drop);
+        // Film behind the still is its first video clip; 59.94 behind it does not change it.
+        append(&mut session, film)?;
+        assert_eq!(said(&mut session, timeline)?, film_words);
+        append(&mut session, fast)?;
+        assert_eq!(said(&mut session, timeline)?, film_words);
+        // And a time typed there is read in its frames.
+        let typed = session.execute(
+            "timeline.addChapter",
+            &json!({ "timeline": timeline, "timecode": film_words }),
+        )?;
+        assert_eq!(typed.get("time").and_then(Value::as_i64), Some(half));
+        session.undo()?;
+        // The film clip deleted: the 59.94 one is first.
+        remove(&mut session, 1)?;
+        assert_eq!(said(&mut session, timeline)?, drop);
+        // Its preset made film, then Automatic again.
+        transcode(&mut session, fast, json!({ "kbps": 7000, "film": true }))?;
+        assert_eq!(said(&mut session, timeline)?, film_words);
+        transcode(&mut session, fast, json!({ "kbps": null }))?;
+        assert_eq!(said(&mut session, timeline)?, drop);
+        // Film behind it, then the 59.94 clip deleted.
+        append(&mut session, film)?;
+        assert_eq!(said(&mut session, timeline)?, drop);
+        remove(&mut session, 1)?;
+        assert_eq!(said(&mut session, timeline)?, film_words);
+        // A 29.97 preset of the film, and Automatic with its frames blended.
+        transcode(&mut session, film, json!({ "kbps": 7000 }))?;
+        assert_eq!(said(&mut session, timeline)?, drop);
+        transcode(&mut session, film, json!({ "kbps": null }))?;
+        assert_eq!(said(&mut session, timeline)?, film_words);
+        session.execute(
+            "asset.setRendering",
+            &json!({ "asset": film, "frameBlend": true }),
+        )?;
+        assert_eq!(said(&mut session, timeline)?, drop);
+        // Undone, as it was.
+        session.undo()?;
+        assert_eq!(said(&mut session, timeline)?, film_words);
+
+        // PAL: 25 whatever the clip.
+        session.execute("file.new", &json!({ "kind": "dvd", "standard": "pal" }))?;
+        let film = import(&mut session, &dir.join("film.m2v"))?;
+        let made = session.execute("timeline.create", &json!({ "asset": film }))?;
+        let timeline = value_u64(&made, "timeline")?;
+        let pal = disccraft_project::FrameRate::new(25, 1);
+        let added = session.execute(
+            "timeline.addChapter",
+            &json!({ "timeline": timeline, "time": pal.tick_of(20).0 }),
+        )?;
+        assert_eq!(added.get("timecode"), Some(&json!("00:00:00:20")));
         Ok(())
     }
 
@@ -6206,7 +7713,8 @@ mod tests {
             ]
         );
         session.undo()?;
-        // The first clip ends at 30: the poster at 40 is gone, the others move up with their pictures.
+        // The first clip ends at 30: the poster at 40 is gone, the others stay with their pictures, which stay where they
+        // are (M6.1307; before, they moved up 30 frames).
         let _ = run(
             &mut session,
             "timeline.trimVideo",
@@ -6214,7 +7722,7 @@ mod tests {
         )?;
         assert_eq!(
             chapters(&session),
-            [(0, Some(40)), (20, Some(80)), (30, None), (89, Some(89))]
+            [(0, Some(70)), (20, Some(110)), (60, None), (119, Some(119))]
         );
         // The trim taken back: they are where they were (but for the one that went).
         let _ = run(
@@ -6248,6 +7756,10 @@ mod tests {
             &session.execute("asset.import", &obj(&[("path", string_value(&path))]))?,
             "asset",
         )?;
+        // (M6.1414: left to itself, SD video is made in SD on an HD disc too, at 29.97.)
+        for asset in session.project.assets.values_mut() {
+            asset.bluray_video = Some(disccraft_project::BdVideo::Hd1080p23);
+        }
         let made = session.execute("timeline.create", &obj(&[("asset", Value::from(video))]))?;
         let timeline = value_u64(&made, "timeline")?;
         let _ = session.execute(
@@ -6273,11 +7785,12 @@ mod tests {
             let rate = session.project.settings.frame_rate();
             Some((background.timeline.0, rate.frame_at(background.time)))
         };
-        // Past the end of the 120 frames, at the end, and in the second clip.
+        // Past the end of the 120 frames, at the end, and in the second clip. (M6.1403: the timecodes count the title's
+        // frames, 24 a second: 2:08 is frame 70 of the timeline's 29.97.)
         assert!(set(&mut session, timeline, "00:00:04:01").is_err());
         let _ = set(&mut session, timeline, "00:00:04:00")?;
         assert_eq!(shown(&session), Some((timeline, 119)));
-        let _ = set(&mut session, timeline, "00:00:02:10")?;
+        let _ = set(&mut session, timeline, "00:00:02:08")?;
         assert_eq!(shown(&session), Some((timeline, 70)));
         let edits = [
             (
@@ -6285,10 +7798,11 @@ mod tests {
                 json!({ "clip": 1, "time": rate_tick(70) }),
                 80,
             ),
+            // (M6.1307: the second clip stays where it is; before, it moved up to 50.)
             (
                 "timeline.trimVideo",
                 json!({ "clip": 0, "edge": "out", "time": rate_tick(30) }),
-                50,
+                80,
             ),
             ("timeline.removeVideo", json!({ "clip": 1 }), 0),
         ];
@@ -6302,7 +7816,7 @@ mod tests {
             "timeline.appendVideo",
             &json!({ "timeline": timeline, "asset": video }),
         )?;
-        for (at, kept) in [("00:00:01:18", 48), ("00:00:02:22", 0)] {
+        for (at, kept) in [("00:00:01:12", 45), ("00:00:02:22", 0)] {
             let _ = set(&mut session, timeline, at)?;
             let _ = set(&mut session, short, "")?;
             assert_eq!(shown(&session), Some((short, kept)));
@@ -6361,7 +7875,8 @@ mod tests {
         let _ = set(&mut session, rate_tick(70) + 9)?;
         assert_eq!(found(&session), Some(70));
         let edits = [
-            // The second clip 10 frames later; 20 frames of its head, then 5 more, gone; the first clip 30 long; gone.
+            // The second clip 10 frames later; the first clip 30 long (M6.1307: the second stays where it is; before, it
+            // moved up to 40); 15 frames of the second's head gone; the second gone.
             (
                 "timeline.moveVideo",
                 json!({ "clip": 1, "time": rate_tick(70) }),
@@ -6370,7 +7885,7 @@ mod tests {
             (
                 "timeline.trimVideo",
                 json!({ "clip": 0, "edge": "out", "time": rate_tick(30) }),
-                Some(40),
+                Some(70),
             ),
             (
                 "timeline.trimVideo",
@@ -6495,6 +8010,608 @@ mod tests {
         fs::remove_dir_all(dir)?;
         let message = result.err().ok_or("expected video asset rejection")?;
         assert!(message.contains("has no sound"), "{message}");
+        Ok(())
+    }
+
+    /// M6.1333: subtitles brought in through the Add Subtitle Track dialog come as Encore's import dialog first places
+    /// them, left aligned in the title-safe frame: the file's text subtitles without a place of their own (not the
+    /// one an SRT tag puts at the top) are kept so in the project, on a copy for the track when another track shows
+    /// the file (which keeps the file's), and one Undo takes it all back. Without `justify` and `frame` (the CLI's
+    /// default), and for subtitles the project keeps already, nothing changes; a wrong side is refused before
+    /// anything is added.
+    #[test]
+    fn imported_subtitles_take_the_import_dialogs_place() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{CueLook, SubtitleJustify, TimelineId};
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-import-place")?;
+        let srt = dir.join("en.srt");
+        fs::write(
+            &srt,
+            "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\n{\\an8}Two\n\n\
+             3\n00:00:05,000 --> 00:00:06,000\nThree\n",
+        )?;
+        let mut session = Session::new();
+        let imported = session.execute("asset.import", &json!({ "path": srt }))?;
+        let asset = disccraft_project::AssetId(
+            imported
+                .get("asset")
+                .and_then(Value::as_u64)
+                .ok_or("asset")?,
+        );
+        let first = session.project.add_empty_timeline(None)?;
+        let second = session.project.add_empty_timeline(None)?;
+        let dialog = |timeline: TimelineId| {
+            json!({
+                "timeline": timeline.0,
+                "asset": asset.0,
+                "justify": "left",
+                "frame": CueLook::TITLE_SAFE,
+            })
+        };
+        let shown = |session: &Session, timeline: TimelineId| {
+            session
+                .project
+                .timeline(timeline)
+                .and_then(|found| found.subtitles.last())
+                .map(|track| track.asset)
+        };
+        let top = CueLook {
+            align: Some(0),
+            ..CueLook::default()
+        };
+        let placed = |session: &Session, kept: disccraft_project::AssetId| {
+            session
+                .project
+                .assets
+                .get(&kept)
+                .and_then(|found| found.cues.as_ref())
+                .map(|cues| cues.iter().map(|cue| cue.look).collect::<Vec<_>>())
+        };
+        let encores = vec![CueLook::added(), top, CueLook::added()];
+
+        // The CLI's default: the file's subtitles, as they were.
+        session.execute(
+            "timeline.addSubtitleTrack",
+            &json!({ "timeline": first.0, "asset": asset.0 }),
+        )?;
+        assert_eq!(placed(&session, asset), None);
+
+        // Through the dialog onto a second timeline: a copy for its track, the first keeps the file's.
+        session.execute("timeline.addSubtitleTrack", &dialog(second))?;
+        let copy = shown(&session, second).ok_or("track")?;
+        assert_ne!(copy, asset);
+        assert_eq!(shown(&session, first), Some(asset));
+        assert_eq!(placed(&session, asset), None);
+        assert_eq!(placed(&session, copy), Some(encores.clone()));
+        assert_eq!(
+            CueLook::added().justify,
+            Some(SubtitleJustify::Left),
+            "Encore's import starts left aligned"
+        );
+        session.undo()?;
+        assert!(!session.project.assets.contains_key(&copy));
+        assert_eq!(shown(&session, second), None);
+
+        // Onto the only track that shows the file: on the asset itself.
+        session.execute(
+            "timeline.removeSubtitleTrack",
+            &json!({ "timeline": first.0, "track": 0 }),
+        )?;
+        session.execute("timeline.addSubtitleTrack", &dialog(second))?;
+        assert_eq!(shown(&session, second), Some(asset));
+        assert_eq!(session.project.assets.len(), 1);
+        assert_eq!(placed(&session, asset), Some(encores.clone()));
+
+        // Subtitles the project keeps already stay as they are.
+        session.execute(
+            "subtitle.setCue",
+            &json!({ "asset": asset.0, "cue": 0, "justify": "right" }),
+        )?;
+        session.execute("timeline.addSubtitleTrack", &dialog(first))?;
+        assert_eq!(shown(&session, first), Some(asset));
+        let kept = placed(&session, asset).ok_or("cues")?;
+        assert_eq!(
+            kept.first().and_then(|look| look.justify),
+            Some(SubtitleJustify::Right)
+        );
+
+        // A wrong side adds nothing.
+        let tracks = |session: &Session| {
+            session
+                .project
+                .timeline(first)
+                .map_or(0, |found| found.subtitles.len())
+        };
+        let before = tracks(&session);
+        let mut wrong = dialog(first);
+        wrong["justify"] = json!("middle");
+        assert!(
+            session
+                .execute("timeline.addSubtitleTrack", &wrong)
+                .is_err()
+        );
+        assert_eq!(tracks(&session), before);
+        Ok(())
+    }
+
+    /// M6.1353: the Monitor (and the Project Preview) show a still clip as they show a video, at its title's shape: on a 4:3
+    /// NTSC DVD the 640 x 480 of the part of the frame the disc's pictures fill, a 16:9 picture right across it between
+    /// black bars; on a 16:9 PAL DVD 1024 x 576; on an HD Blu-ray the HD frame its build fills. It was the DVD's frame of
+    /// 720 pixels (which the Monitor showed 3:2), black at its sides, and on an HD title placed as on a DVD.
+    #[test]
+    fn a_still_clip_is_shown_at_its_titles_shape() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-still-shown")?;
+        let png = dir.join("wide.png");
+        // 160 x 90: red on the left half, blue on the right.
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 160, 90);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let pixels: Vec<u8> = (0..160_u32 * 90)
+            .flat_map(|index| {
+                if index % 160 < 80 {
+                    [220, 30, 30]
+                } else {
+                    [30, 30, 220]
+                }
+            })
+            .collect();
+        encoder.write_header()?.write_image_data(&pixels)?;
+        fs::write(&png, bytes)?;
+        for (kind, standard, video, wide, expected) in [
+            ("dvd", "ntsc", None, false, (640, 480)),
+            ("dvd", "pal", None, true, (1024, 576)),
+            ("bluRay", "ntsc", Some("1080p23.976"), true, (1920, 1080)),
+        ] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({ "kind": kind, "standard": standard }))?;
+            if let Some(video) = video {
+                session.execute("disc.setBlurayVideo", &json!({ "video": video }))?;
+            }
+            let imported = session.execute(
+                "timeline.import",
+                &json!({ "paths": [png], "stillSeconds": 2 }),
+            )?;
+            let id =
+                disccraft_project::TimelineId(imported["timelines"][0].as_u64().ok_or("timeline")?);
+            session
+                .project
+                .timeline_mut(id)
+                .ok_or("timeline")?
+                .widescreen = Some(wide);
+            let (width, height, rgb) =
+                crate::still_clip_frame(&session.project, id, 0).ok_or("frame")?;
+            assert_eq!((width, height), expected, "{kind} {standard}");
+            let at = |x: u32, y: u32| {
+                let index = ((y * width + x) * 3) as usize;
+                [rgb[index], rgb[index + 1], rgb[index + 2]]
+            };
+            // Right across: red at its left edge, blue at its right.
+            let left = at(2, height / 2);
+            let right = at(width - 3, height / 2);
+            assert!(left[0] > 180 && left[2] < 80, "{kind} {standard}: {left:?}");
+            assert!(
+                right[2] > 180 && right[0] < 80,
+                "{kind} {standard}: {right:?}"
+            );
+            // Between black bars on the 4:3 title (its 4:3 is the picture's 16:9 three quarters as high); none on the others.
+            let top = at(width / 4, 4);
+            let barred = top.iter().all(|level| *level < 30);
+            assert_eq!(barred, !wide, "{kind} {standard}: {top:?}");
+        }
+        Ok(())
+    }
+
+    /// M6.1336: as Encore's Import ▸ Timeline… of a picture, a picture makes a timeline of its name with one still clip of
+    /// the Still Duration (six seconds unless asked), its chapter at zero; a picture dropped on a timeline goes on after the
+    /// clips as a still clip with a chapter at its head; a still clip's end can be trimmed past any length, its Scale set,
+    /// and the check and the build's stops find nothing wrong with it.
+    #[test]
+    fn a_picture_makes_a_timeline_of_a_still_clip() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-still-timeline")?;
+        let png = dir.join("photo.png");
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 80, 60);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()?
+            .write_image_data(&vec![128_u8; 80 * 60 * 3])?;
+        fs::write(&png, bytes)?;
+        let mut session = Session::new();
+        let imported = session.execute("timeline.import", &json!({ "paths": [png] }))?;
+        let id = imported["timelines"][0].as_u64().ok_or("timeline")?;
+        let timeline = session
+            .project
+            .timeline(disccraft_project::TimelineId(id))
+            .ok_or("timeline")?;
+        assert_eq!(timeline.name, "photo");
+        assert_eq!(timeline.chapters.len(), 1);
+        let rate = session.project.settings.frame_rate();
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(180).0));
+        assert_eq!(clips["clips"][0]["still"], json!(true));
+        assert_eq!(clips["clips"][0]["scale"], json!("scaleAndMatte"));
+        // Another picture dropped on it, for two seconds: after the clip, with a chapter at its head.
+        let asset = imported["assets"][0].as_u64().ok_or("asset")?;
+        let added = session.execute(
+            "timeline.appendVideo",
+            &json!({ "timeline": id, "asset": asset, "stillSeconds": 2 }),
+        )?;
+        assert_eq!(added["clip"], json!(1));
+        assert_eq!(added["time"].as_i64(), Some(rate.tick_of(180).0));
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(240).0));
+        let timeline = session
+            .project
+            .timeline(disccraft_project::TimelineId(id))
+            .ok_or("timeline")?;
+        assert_eq!(timeline.chapters.len(), 2);
+        // Its end drawn out to ten seconds, past anything a file of it would hold.
+        let trimmed = session.execute(
+            "timeline.trimVideo",
+            &json!({ "timeline": id, "clip": 1, "edge": "out", "time": rate.tick_of(480).0 }),
+        );
+        assert!(trimmed.is_ok(), "{trimmed:?}");
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(480).0));
+        let scaled = session.execute(
+            "timeline.setStillScale",
+            &json!({ "timeline": id, "clip": 1, "scale": "scaleAndCrop" }),
+        );
+        assert!(scaled.is_ok(), "{scaled:?}");
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["clips"][1]["scale"], json!("scaleAndCrop"));
+        assert!(
+            session
+                .execute(
+                    "timeline.setStillScale",
+                    &json!({ "timeline": id, "clip": 1, "scale": "stretch" }),
+                )
+                .is_err()
+        );
+        let errors: Vec<_> = session
+            .project
+            .check()
+            .into_iter()
+            .filter(|problem| problem.severity == disccraft_project::Severity::Error)
+            .collect();
+        assert_eq!(errors, []);
+        assert_eq!(disccraft_dvd::build_stops(&session.project), []);
+        // The picture's frame (thumbnails, the flowchart): the grey picture on the disc's 4:3 frame.
+        let frame = session.execute(
+            "asset.frame",
+            &json!({ "asset": asset, "seconds": 1.0, "bars": false }),
+        )?;
+        assert_eq!(
+            (frame["width"].as_u64(), frame["height"].as_u64()),
+            (Some(720), Some(480))
+        );
+        let rgb = frame["rgb"].as_array().ok_or("rgb")?;
+        let middle = (240 * 720 + 360) * 3;
+        assert!(
+            rgb[middle]
+                .as_u64()
+                .is_some_and(|level| (90..170).contains(&level)),
+            "{:?}",
+            rgb[middle]
+        );
+        Ok(())
+    }
+
+    /// M6.1344: a timeline whose sound goes on past its video is, as in Encore CS6, as long as the sound's whole frames:
+    /// its clips' duration, a chapter on any frame after the video (black there, made with a GOP at each), none past the
+    /// sound. M6.1348: the end of its last clip trimmed in place, and a chapter that an edit of the sound leaves past the
+    /// end kept, the timeline going on to 12 frames after it (docs/encore-behavior.md 9.92).
+    #[test]
+    fn a_timeline_is_as_long_as_its_sound() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-sound-past-video")?;
+        // One second of NTSC MPEG-2: the headers of 30 I pictures, a GOP of 15.
+        let mut stream = Vec::new();
+        for picture in 0..30_u8 {
+            if picture % 15 == 0 {
+                stream.extend([
+                    0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24, 0x4E, 0x20, 0x23, 0x80,
+                ]);
+                stream.extend([0, 0, 1, 0xB5, 0x14, 0x82, 0x00, 0x01, 0x00, 0x00]);
+                stream.extend([0, 0, 1, 0xB8, 0x00, 0x08, 0x00, 0x40]);
+            }
+            let order = picture % 15;
+            stream.extend([0, 0, 1, 0x00, order >> 2, (order << 6) | 0x0F, 0xFF, 0xF8]);
+            stream.extend([0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF3, 0x41, 0x80]);
+            stream.extend([0, 0, 1, 0x01, 0x22, 0x80, 0x80]);
+        }
+        let video = dir.join("film.m2v");
+        fs::write(&video, stream)?;
+        // Mono silence at 48 kHz.
+        let silence = |samples: u32| {
+            let mut bytes = b"RIFF".to_vec();
+            bytes.extend((36 + samples * 2).to_le_bytes());
+            bytes.extend(b"WAVEfmt ");
+            bytes.extend(16_u32.to_le_bytes());
+            bytes.extend([1, 0, 1, 0]);
+            bytes.extend(48_000_u32.to_le_bytes());
+            bytes.extend(96_000_u32.to_le_bytes());
+            bytes.extend([2, 0, 16, 0]);
+            bytes.extend(b"data");
+            bytes.extend((samples * 2).to_le_bytes());
+            bytes.resize(bytes.len() + (samples * 2) as usize, 0);
+            bytes
+        };
+        // Two seconds: 59.94 frames, so 59 whole ones.
+        let wav = dir.join("song.wav");
+        fs::write(&wav, silence(96_000))?;
+        let mut session = Session::new();
+        let film = session.execute("asset.import", &json!({ "path": video }))?["asset"].clone();
+        let made = session.execute("timeline.create", &json!({ "asset": film }))?;
+        let id = made["timeline"].as_u64().ok_or("timeline")?;
+        let rate = session.project.settings.frame_rate();
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(30).0));
+        let song = session.execute("asset.import", &json!({ "path": wav }))?["asset"].clone();
+        let _ = session.execute(
+            "timeline.addAudioTrack",
+            &json!({ "timeline": id, "asset": song }),
+        )?;
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(59).0));
+        assert_eq!(clips["clips"].as_array().map(Vec::len), Some(1));
+        // After the video, on its frame (the clip's GOPs are not there).
+        let added = session.execute(
+            "timeline.addChapter",
+            &json!({ "timeline": id, "time": rate.tick_of(47).0 }),
+        )?;
+        assert_eq!(added["time"].as_i64(), Some(rate.tick_of(47).0));
+        assert!(
+            session
+                .execute(
+                    "timeline.addChapter",
+                    &json!({ "timeline": id, "time": rate.tick_of(70).0 }),
+                )
+                .is_err(),
+            "past the sound"
+        );
+        // M6.1348: on the clip, on its GOP; the end of the clip trimmed to frame 10 takes it off, and nothing else moves (as
+        // in Encore CS6: the chapter in the black stays where it is, the title as long as the sound).
+        let _ = session.execute(
+            "timeline.addChapter",
+            &json!({ "timeline": id, "time": rate.tick_of(15).0 }),
+        )?;
+        let chapters = |session: &Session| -> Vec<i64> {
+            session
+                .project
+                .timeline(disccraft_project::TimelineId(id))
+                .map(|timeline| {
+                    timeline
+                        .chapters
+                        .iter()
+                        .map(|chapter| rate.frame_at(chapter.time))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(chapters(&session), [0, 15, 47]);
+        let _ = session.execute(
+            "timeline.trimVideo",
+            &json!({ "timeline": id, "clip": 0, "edge": "out", "time": rate.tick_of(10).0 }),
+        )?;
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(59).0));
+        assert_eq!(
+            clips["clips"][0]["duration"].as_i64(),
+            Some(rate.tick_of(10).0)
+        );
+        assert_eq!(chapters(&session), [0, 47]);
+        // Taken back to frame 30: the chapter in the black stays where it is.
+        let _ = session.execute(
+            "timeline.trimVideo",
+            &json!({ "timeline": id, "clip": 0, "edge": "out", "time": rate.tick_of(30).0 }),
+        )?;
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(
+            clips["clips"][0]["duration"].as_i64(),
+            Some(rate.tick_of(30).0)
+        );
+        assert_eq!(chapters(&session), [0, 47]);
+        // The sound trimmed to frame 40: the chapter it leaves past its end stays, as in Encore CS6, and the timeline goes
+        // on in black to 12 frames after it (the title's cell on Encore's DVD). None can be put past the sound.
+        let _ = session.execute(
+            "timeline.trimAudio",
+            &json!({ "timeline": id, "track": 0, "edge": "out", "time": rate.tick_of(40).0 }),
+        )?;
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(59).0));
+        assert_eq!(chapters(&session), [0, 47]);
+        assert!(
+            session
+                .execute(
+                    "timeline.addChapter",
+                    &json!({ "timeline": id, "time": rate.tick_of(44).0 }),
+                )
+                .is_err(),
+            "past the sound"
+        );
+        // M6.1348: the sound's file replaced by a shorter one (half a second), the same.
+        let short = dir.join("short.wav");
+        fs::write(&short, silence(24_000))?;
+        let _ = session.execute("asset.setPath", &json!({ "asset": song, "path": short }))?;
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(59).0));
+        assert_eq!(chapters(&session), [0, 47]);
+        // Without the sound, the same: the chapter stays (a menu's button to it still goes there).
+        let _ = session.execute(
+            "timeline.removeAudioTrack",
+            &json!({ "timeline": id, "track": 0 }),
+        )?;
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(59).0));
+        assert_eq!(chapters(&session), [0, 47]);
+        // The chapter removed, the timeline is as long as its video.
+        let _ = session.execute(
+            "timeline.removeChapter",
+            &json!({ "timeline": id, "chapter": 1 }),
+        )?;
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(30).0));
+        Ok(())
+    }
+
+    /// M6.1335: File ▸ Import ▸ Timeline… of a sound makes, as in Encore, a timeline of its name with no video and the
+    /// sound on audio track 1, which the check lets be built (it plays black): as long as the sound's whole frames, its
+    /// chapters on any frame of it and none past its end.
+    #[test]
+    fn a_sound_makes_a_timeline_of_its_own() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-sound-timeline")?;
+        let wav = dir.join("song.wav");
+        // 10.02 seconds of mono silence at 48 kHz: 300.3 frames of NTSC, so 300 whole ones (as Encore's DVD).
+        let samples: u32 = 480_960;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + samples * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend([1, 0, 1, 0]);
+        bytes.extend(48_000_u32.to_le_bytes());
+        bytes.extend(96_000_u32.to_le_bytes());
+        bytes.extend([2, 0, 16, 0]);
+        bytes.extend(b"data");
+        bytes.extend((samples * 2).to_le_bytes());
+        bytes.resize(bytes.len() + (samples * 2) as usize, 0);
+        fs::write(&wav, bytes)?;
+        let mut session = Session::new();
+        let imported = session.execute("timeline.import", &json!({ "paths": [wav] }))?;
+        let id =
+            disccraft_project::TimelineId(imported["timelines"][0].as_u64().ok_or("timeline")?);
+        let timeline = session.project.timeline(id).ok_or("timeline")?;
+        assert_eq!(timeline.name, "song");
+        assert!(timeline.is_sound_only());
+        assert_eq!(timeline.audio.len(), 1);
+        assert!(
+            session
+                .project
+                .check()
+                .iter()
+                .all(|problem| problem.code != "emptyTimeline")
+        );
+        let rate = session.project.settings.frame_rate();
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id.0 }))?;
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(300).0));
+        assert_eq!(clips["clips"].as_array().map(Vec::len), Some(0));
+        let added = session.execute(
+            "timeline.addChapter",
+            &json!({ "timeline": id.0, "time": rate.tick_of(97).0 }),
+        )?;
+        assert_eq!(
+            added["time"].as_i64(),
+            Some(rate.tick_of(97).0),
+            "on its frame"
+        );
+        assert!(
+            session
+                .execute(
+                    "timeline.addChapter",
+                    &json!({ "timeline": id.0, "time": rate.tick_of(320).0 }),
+                )
+                .is_err(),
+            "past the end"
+        );
+        // M6.1444: a second timeline of the sound takes the next number, as Encore's ("a9 2" in encore-behavior.md 7,
+        // 9.113); it took the same name.
+        let asset = imported["assets"][0].as_u64().ok_or("asset")?;
+        let again = session.execute("timeline.create", &json!({ "asset": asset }))?;
+        let again = disccraft_project::TimelineId(again["timeline"].as_u64().ok_or("timeline")?);
+        let name = session
+            .project
+            .timeline(again)
+            .map(|found| found.name.clone());
+        assert_eq!(name.as_deref(), Some("song 2"));
+        Ok(())
+    }
+
+    /// M6.1387: Timeline ▸ New Timeline with a sound or a picture chosen (`timeline.create` of that asset) makes the
+    /// timeline File ▸ Import ▸ Timeline… makes of its file: of a sound, a timeline of its name with no video and the
+    /// sound on audio track 1; of a picture, one still clip of the Still Duration (`stillSeconds`, six seconds unless
+    /// asked). The sound was taken for the timeline's video, which could not be read ("the file has no video"), and the
+    /// picture made a still clip of ten hours.
+    #[test]
+    fn a_timeline_created_of_a_sound_or_a_picture_is_as_one_imported() -> Result<(), Box<dyn Error>>
+    {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-create-sound-picture")?;
+        let wav = dir.join("song.wav");
+        // Two seconds of mono silence at 48 kHz.
+        let samples: u32 = 96_000;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + samples * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend([1, 0, 1, 0]);
+        bytes.extend(48_000_u32.to_le_bytes());
+        bytes.extend(96_000_u32.to_le_bytes());
+        bytes.extend([2, 0, 16, 0]);
+        bytes.extend(b"data");
+        bytes.extend((samples * 2).to_le_bytes());
+        bytes.resize(bytes.len() + (samples * 2) as usize, 0);
+        fs::write(&wav, bytes)?;
+        let png = dir.join("photo.png");
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 80, 60);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()?
+            .write_image_data(&vec![128_u8; 80 * 60 * 3])?;
+        fs::write(&png, bytes)?;
+        let mut session = Session::new();
+        let rate = session.project.settings.frame_rate();
+        let sound = session.execute("asset.import", &json!({ "path": wav }))?["asset"].clone();
+        let created = session.execute("timeline.create", &json!({ "asset": sound }))?;
+        let id = disccraft_project::TimelineId(created["timeline"].as_u64().ok_or("timeline")?);
+        let timeline = session.project.timeline(id).ok_or("timeline")?;
+        assert_eq!(timeline.name, "song");
+        assert!(timeline.is_sound_only());
+        assert_eq!(timeline.audio.len(), 1);
+        let problems = session.project.check();
+        assert!(
+            problems
+                .iter()
+                .all(|problem| problem.code != "unreadableFile"),
+            "{problems:?}"
+        );
+        let clips = session.execute("timeline.clips", &json!({ "timeline": id.0 }))?;
+        assert_eq!(clips["clips"].as_array().map(Vec::len), Some(0));
+        // (Its 59 whole frames of NTSC.)
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(59).0));
+
+        let picture = session.execute("asset.import", &json!({ "path": png }))?["asset"].clone();
+        // M6.1444: the second timeline of the picture takes the next number, as in Encore (it was "photo" again).
+        for (params, frames, name) in [
+            (json!({ "asset": picture }), 180, "photo"),
+            (
+                json!({ "asset": picture, "stillSeconds": 2 }),
+                60,
+                "photo 2",
+            ),
+        ] {
+            let created = session.execute("timeline.create", &params)?;
+            let id = created["timeline"].as_u64().ok_or("timeline")?;
+            let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
+            assert_eq!(
+                clips["duration"].as_i64(),
+                Some(rate.tick_of(frames).0),
+                "{params}"
+            );
+            assert_eq!(clips["clips"][0]["still"], json!(true));
+            let timeline = session
+                .project
+                .timeline(disccraft_project::TimelineId(id))
+                .ok_or("timeline")?;
+            assert_eq!(timeline.name, name);
+            assert_eq!(timeline.chapters.len(), 1);
+        }
         Ok(())
     }
 }

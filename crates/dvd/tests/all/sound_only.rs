@@ -1,0 +1,126 @@
+//! M6.1335: a timeline of sound only (Encore's timeline of a sound file) is a title that plays black for as long as its
+//! sound, with its chapters where they were put.
+
+use disccraft_project::{AudioTrack, Link, Project, VideoStandard};
+use disccraft_test_support::TempDir;
+use std::path::Path;
+
+/// `seconds` of stereo silence at 48 kHz.
+fn silent_wav(path: &Path, seconds: u32) {
+    let data = seconds * 192_000;
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + data).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16_u32.to_le_bytes());
+    out.extend([1, 0, 2, 0]);
+    out.extend(48_000_u32.to_le_bytes());
+    out.extend(192_000_u32.to_le_bytes());
+    out.extend([4, 0, 16, 0]);
+    out.extend(b"data");
+    out.extend(data.to_le_bytes());
+    out.resize(out.len() + data as usize, 0);
+    std::fs::write(path, out).unwrap();
+}
+
+/// A DVD of a sound-only timeline: its title is the sound over black, as long as the sound, a chapter on the frame it
+/// was put on; the project keeps no video on the timeline.
+#[test]
+fn a_sound_only_timeline_is_a_title_of_black() {
+    for standard in [VideoStandard::Ntsc, VideoStandard::Pal] {
+        let dir = TempDir::new("dvd-sound-only-title").unwrap();
+        let sound = dir.join("song.wav");
+        silent_wav(&sound, 3);
+        let mut project = Project::default();
+        project.settings.standard = standard;
+        let timeline = project.add_empty_timeline(Some("song".to_owned())).unwrap();
+        let sound = project.add_asset(&sound).unwrap();
+        project
+            .timeline_mut(timeline)
+            .unwrap()
+            .audio
+            .push(AudioTrack::of(sound));
+        let rate = project.settings.frame_rate();
+        let _ = project
+            .add_chapter(timeline, rate.tick_of(37), None)
+            .unwrap();
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        assert!(
+            project
+                .check()
+                .iter()
+                .all(|problem| problem.code != "emptyTimeline")
+        );
+        let out = dir.join("disc");
+        disccraft_dvd::build_video_ts_with(&project, &out, &dir.join("cache"), &mut |_, _| {})
+            .unwrap();
+        let disc = disccraft_vm::load_video_ts(&out.join("VIDEO_TS")).unwrap();
+        assert_eq!(disc.titles.len(), 1, "{standard:?}");
+        assert_eq!(disc.titles[0].chapters, 2, "{standard:?}");
+        let built = disccraft_dvd::with_black_for_sound(&project, &dir.join("cache")).unwrap();
+        let black = built.timeline(timeline).unwrap().video;
+        let stream = std::fs::read(&built.assets[&black].path).unwrap();
+        let pictures = stream
+            .windows(4)
+            .filter(|code| *code == [0, 0, 1, 0])
+            .count();
+        let frames = match standard {
+            VideoStandard::Ntsc => 89,
+            VideoStandard::Pal => 75,
+        };
+        assert_eq!(
+            pictures, frames,
+            "{standard:?}: the whole frames of three seconds"
+        );
+        assert!(project.timeline(timeline).unwrap().is_empty());
+    }
+}
+
+/// M6.1353: a sound-only timeline is counted in the estimate as the build makes it, its sound over black: on a DVD, on an
+/// SD Blu-ray and on an HD one, whose budget took it for a video of no length (the project check said "video duration must
+/// be positive", and the estimate left it out on every disc).
+#[test]
+fn a_sound_only_timeline_is_counted_in_the_estimate() {
+    use disccraft_project::{BdVideo, DiscKind};
+    let dir = TempDir::new("dvd-sound-only-estimate").unwrap();
+    let sound = dir.join("song.wav");
+    silent_wav(&sound, 10);
+    // 10 seconds of 48 kHz 16-bit stereo: 1,920,000 bytes of samples.
+    let samples = 1_920_000_u64;
+    for (kind, video) in [
+        (DiscKind::Dvd, BdVideo::Sd),
+        (DiscKind::BluRay, BdVideo::Sd),
+        (DiscKind::BluRay, BdVideo::Hd1080i59),
+    ] {
+        let mut project = Project::default();
+        project.settings.kind = kind;
+        project.settings.bd_video = video;
+        let timeline = project.add_empty_timeline(Some("song".to_owned())).unwrap();
+        let asset = project.add_asset(&sound).unwrap();
+        project
+            .timeline_mut(timeline)
+            .unwrap()
+            .audio
+            .push(AudioTrack::of(asset));
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let budget = disccraft_dvd::hd_budget(&project);
+        assert!(budget.is_ok(), "{kind:?} {video:?}: {budget:?}");
+        let estimate = disccraft_dvd::estimate(&project).unwrap();
+        let counted = estimate
+            .timelines
+            .iter()
+            .find(|(id, _)| *id == timeline)
+            .map(|(_, bytes)| *bytes);
+        let bytes = counted.unwrap_or(0);
+        assert!(
+            bytes >= samples && bytes < samples * 3 / 2,
+            "{kind:?} {video:?}: the title counted {counted:?} bytes"
+        );
+        assert!(estimate.estimated_bytes >= bytes, "{kind:?} {video:?}");
+    }
+}

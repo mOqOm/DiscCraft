@@ -50,6 +50,9 @@ pub(crate) struct ShownSubtitle {
     pub(crate) editable: bool,
     /// A picture of a disc's own (M6.830: a `.sup`'s or a VobSub's), shown instead of `cues`.
     pub(crate) picture: Option<crate::picture_subtitles::ShownPicture>,
+    /// M6.1397: the frame (width, height) its title's subtitles are drawn for on the disc
+    /// ([`DiscCraftApp::title_subtitle_frame`]); `None`: the disc's ([`DiscCraftApp::subtitle_frame`]).
+    pub(crate) frame: Option<(u16, u16)>,
 }
 
 impl ShownSubtitle {
@@ -62,6 +65,7 @@ impl ShownSubtitle {
             group: 0,
             editable: false,
             picture: Some(picture),
+            frame: None,
         }
     }
 
@@ -102,7 +106,23 @@ impl ShownSubtitle {
             group,
             editable,
             picture: None,
+            frame: None,
         })
+    }
+}
+
+/// The frame of `hd` (an HD format's width, height and rate), else the SD frame of `settings`' TV standard.
+fn frame_of(
+    hd: Option<(u32, u32, u32, u32)>,
+    standard: disccraft_project::VideoStandard,
+) -> (u16, u16) {
+    match hd {
+        Some((width, height, _, _)) => (
+            u16::try_from(width).unwrap_or(1920),
+            u16::try_from(height).unwrap_or(1080),
+        ),
+        None if standard == disccraft_project::VideoStandard::Pal => (720, 576),
+        None => (720, 480),
     }
 }
 
@@ -111,14 +131,15 @@ fn tick(seconds: f64) -> Tick {
     Tick(crate::timeline_view::seconds_to_ticks(seconds))
 }
 
-/// A subtitle clip's name on the timeline: its first line, or a picture subtitle's file name.
+/// A subtitle clip's name on the timeline: its text with its lines one after another (M6.1303: Encore shows a line
+/// break as a space; this was the first line only), or a picture subtitle's file name.
 pub(crate) fn cue_label(cue: &SubtitleCue) -> String {
     match &cue.image {
         Some(image) => Path::new(&image.path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        None => cue.text.lines().next().unwrap_or_default().to_owned(),
+        None => cue.text.lines().collect::<Vec<_>>().join(" "),
     }
 }
 
@@ -140,6 +161,10 @@ pub(crate) fn parse_look(cue: &Value) -> disccraft_project::CueLook {
             .get("justify")
             .and_then(Value::as_str)
             .and_then(disccraft_project::SubtitleJustify::parse),
+        // M6.1306: the subtitle's own text frame.
+        frame: cue
+            .get("frame")
+            .and_then(|frame| serde_json::from_value::<[u16; 4]>(frame.clone()).ok()),
     }
 }
 
@@ -280,6 +305,34 @@ impl DiscCraftApp {
             .map(Arc::clone)
     }
 
+    /// [`Self::cached_cues`] for the Timeline Viewer: the subtitle being typed on the Monitor has the text typed so far
+    /// (M6.1303: Encore's clip changes at each key; it is saved, one undo step, when typing ends).
+    pub(crate) fn cues_while_typing(
+        &self,
+        timeline: TimelineId,
+        track: usize,
+    ) -> Option<Arc<Vec<SubtitleCue>>> {
+        let cues = self.cached_cues(timeline, track)?;
+        let Some(edit) = self
+            .subtitle_edit
+            .as_ref()
+            .filter(|edit| edit.timeline == timeline && edit.track == track)
+        else {
+            return Some(cues);
+        };
+        let Some(place) = cues
+            .iter()
+            .position(|cue| cue.number == edit.cue && cue.text != edit.text)
+        else {
+            return Some(cues);
+        };
+        let mut typed = (*cues).clone();
+        if let Some(cue) = typed.get_mut(place) {
+            cue.text.clone_from(&edit.text);
+        }
+        Some(Arc::new(typed))
+    }
+
     /// モニターに重ねる字幕: タイムラインの、モニターに出す字幕トラックの `seconds` に出ているもの。
     pub(crate) fn monitor_subtitle(
         &mut self,
@@ -303,8 +356,15 @@ impl DiscCraftApp {
         }
         let found = self.session.project.timeline(timeline)?;
         let group = found.subtitles.get(track)?.group;
-        let colors = found.subtitle_colors.unwrap_or_default();
-        ShownSubtitle::at(&cues, seconds, (colors, group))
+        let colors = self
+            .session
+            .project
+            .subtitle_colors_or_default(found.subtitle_colors);
+        // (Its frame asked only when one is shown: the title's format may ask what its video file is.)
+        ShownSubtitle::at(&cues, seconds, (colors, group)).map(|shown| ShownSubtitle {
+            frame: Some(self.title_subtitle_frame(timeline)),
+            ..shown
+        })
     }
 
     /// Draws `shown` over `frame` (the whole picture; drawing is cut to `clip`) as the disc shows it (M6.821): the
@@ -316,7 +376,7 @@ impl DiscCraftApp {
         (frame, clip): (egui::Rect, egui::Rect),
         shown: &ShownSubtitle,
     ) -> egui::Rect {
-        let (width, height) = self.subtitle_frame();
+        let (width, height) = shown.frame.unwrap_or_else(|| self.subtitle_frame());
         let scale = egui::vec2(
             frame.width() / f32::from(width.max(1)),
             frame.height() / f32::from(height.max(1)),
@@ -344,14 +404,29 @@ impl DiscCraftApp {
     /// The frame a disc title's subtitles are drawn for: a Blu-ray's HD frame, else the SD frame.
     pub(crate) fn subtitle_frame(&self) -> (u16, u16) {
         let settings = &self.session.project.settings;
-        match crate::preview_playback::disc_hd(settings) {
-            Some((width, height, _, _)) => (
-                u16::try_from(width).unwrap_or(1920),
-                u16::try_from(height).unwrap_or(1080),
-            ),
-            None if settings.standard == disccraft_project::VideoStandard::Pal => (720, 576),
-            None => (720, 480),
-        }
+        frame_of(
+            crate::preview_playback::disc_hd(settings),
+            settings.standard,
+        )
+    }
+
+    /// M6.1397: the frame timeline `timeline`'s subtitles are drawn for on the disc, as the build draws them: the HD frame
+    /// of its title's format (`disccraft_build::title_bd_video`: also an HD title kept HD on an SD Blu-ray, M6.1321, and
+    /// one of a format of its own on an HD Blu-ray, a 720p title on a 1080 disc, M6.325 and M6.1326), else the SD frame
+    /// (M6.1414: of its own TV standard on an HD Blu-ray).
+    /// The Monitor and the Project Preview took the disc's frame, so such a title's subtitles were drawn larger or
+    /// smaller than on the disc.
+    pub(crate) fn title_subtitle_frame(&self, timeline: TimelineId) -> (u16, u16) {
+        let project = &self.session.project;
+        project.timeline(timeline).map_or_else(
+            || self.subtitle_frame(),
+            |found| {
+                frame_of(
+                    crate::preview_playback::title_hd(project, found),
+                    crate::preview_playback::title_standard(project, found),
+                )
+            },
+        )
     }
 
     /// The picture of `shown` on a disc whose frame is `size` pixels, as a texture with `shrink` of them to one each
@@ -432,7 +507,17 @@ impl DiscCraftApp {
     /// 字幕トラックの見出しの切り替え（Encore と同じ）: 押したトラックをモニターに出し、出ているトラックなら消す。
     pub(crate) fn toggle_shown_subtitle(&mut self, timeline: TimelineId, track: usize) {
         let shown = toggled(self.shown_subtitle(timeline), track);
-        let _ = self.shown_subtitles.insert(timeline, shown);
+        self.show_subtitle(timeline, shown);
+    }
+
+    /// Shows `track` of `timeline`'s subtitles in the monitor (`None`: none), for its tracks as they are now.
+    pub(crate) fn show_subtitle(&mut self, timeline: TimelineId, track: Option<usize>) {
+        let count = self
+            .session
+            .project
+            .timeline(timeline)
+            .map_or(0, |timeline| timeline.subtitles.len());
+        let _ = self.shown_subtitles.insert(timeline, (count, track));
     }
 
     /// タイムライン ▸ 字幕を読み込み…: ファイルを選んでアセットにし、字幕トラックの追加ダイアログを開く。
@@ -472,7 +557,7 @@ impl DiscCraftApp {
         // Japanese whatever they were).
         let language = language_from_name(path)
             .unwrap_or_else(|| self.default_track_language(TrackKind::Subtitle));
-        self.open_track_dialog_with(timeline, TrackKind::Subtitle, asset, language);
+        self.open_subtitle_import(timeline, asset, language);
         self.status = tlf!("Read {n} subtitles", n = count);
     }
 
@@ -511,9 +596,13 @@ impl DiscCraftApp {
     }
 }
 
-/// モニターに出すトラック: 選んだもの（`Some(None)` はなし）、選んでいなければ 1 本目。ないトラックは出さない。
-fn shown_track(choice: Option<Option<usize>>, count: usize) -> Option<usize> {
-    choice.unwrap_or(Some(0)).filter(|track| *track < count)
+/// モニターに出すトラック: 今のトラックの数で決めたもの（`None` はなし）。決めていないか、そのあとでトラックの数が
+/// 変わったら（足したとき）、Encore と同じくいちばん新しいトラック（M6.1335。それまでは 1 本目）。ないトラックは出さない。
+fn shown_track(choice: Option<(usize, Option<usize>)>, count: usize) -> Option<usize> {
+    match choice {
+        Some((tracks, shown)) if tracks == count => shown.filter(|track| *track < count),
+        _ => count.checked_sub(1),
+    }
 }
 
 /// 見出しを押したあとのトラック: 出ているトラックなら消し、ほかはそのトラックに替える。
@@ -527,13 +616,16 @@ mod tests {
 
     #[test]
     fn one_subtitle_track_or_none_is_shown() {
-        // Nothing chosen: the first track, when there is one.
-        assert_eq!(shown_track(None, 2), Some(0));
+        // Nothing chosen (tracks made since the project was opened): the newest track, when there is one.
+        assert_eq!(shown_track(None, 2), Some(1));
         assert_eq!(shown_track(None, 0), None);
-        // A chosen track, or none at all; a track that is gone shows nothing.
-        assert_eq!(shown_track(Some(Some(1)), 2), Some(1));
-        assert_eq!(shown_track(Some(None), 2), None);
-        assert_eq!(shown_track(Some(Some(2)), 2), None);
+        // A chosen track, or none at all (M6.1335: a project as it is opened, as in Encore).
+        assert_eq!(shown_track(Some((2, Some(1))), 2), Some(1));
+        assert_eq!(shown_track(Some((2, Some(0))), 2), Some(0));
+        assert_eq!(shown_track(Some((2, None)), 2), None);
+        // A track added since: it is the one shown (Encore: a new subtitle track takes the eye).
+        assert_eq!(shown_track(Some((2, None)), 3), Some(2));
+        assert_eq!(shown_track(Some((2, Some(0))), 3), Some(2));
         // Clicking another track moves the display there; clicking the shown one turns it off.
         assert_eq!(toggled(Some(1), 0), Some(0));
         assert_eq!(toggled(Some(0), 0), None);
@@ -732,13 +824,30 @@ mod window_tests {
                     0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0,
                 ])
                 .unwrap();
+            // M6.1359: one without pure blue, which takes the colour group's anti-alias colour unless it is mapped.
+            let file = std::fs::File::create(dir.join("two.png")).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 4, 2);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[
+                    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, //
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ])
+                .unwrap();
         }
         let fab = dir.join("fab.txt");
         std::fs::write(&fab, "one.png 00;00;01;00 00;00;02;00 0 400 8 404\r\n").unwrap();
         let mut window = Window::new();
+        // Mapped as the picture has them (M6.1299: left out, the colours are Encore's white, red and black).
         let imported = window.run(
             "subtitle.importImageScript",
-            json!({ "path": fab, "fab": true, "folder": dir.path() }),
+            json!({
+                "path": fab, "fab": true, "folder": dir.path(),
+                "background": "#0000ff", "fill": "#ffffff", "outline": "#000000",
+            }),
         );
         let asset = AssetId(imported["asset"].as_u64().unwrap());
         let cues = window.app.subtitle_cues(asset);
@@ -796,6 +905,22 @@ mod window_tests {
         );
         assert_eq!(window.app.drawn_subtitles.len(), 1);
 
+        // M6.1303: a picture whose every colour is nearest its background draws nothing, and nothing is wrong (Encore
+        // imports it and says nothing; it was an error).
+        let mut blank = shown.clone();
+        if let Some(image) = blank.cues[0].image.as_mut() {
+            image.path = dir.join("two.png").to_string_lossy().into_owned();
+            image.colors = disccraft_project::ImageCueColors {
+                background: [100, 100, 180],
+                fill: [255, 0, 0],
+                outline: [255, 0, 0],
+            };
+        }
+        window.app.status.clear();
+        let (nothing, _) = draw(&mut window, &blank);
+        assert_eq!(nothing, egui::Rect::NOTHING);
+        assert_eq!(window.app.status, "");
+
         // A picture that is gone: nothing drawn, and the reason in the status line.
         let mut missing = shown;
         missing.cues[0].image.as_mut().unwrap().path =
@@ -806,6 +931,72 @@ mod window_tests {
             window.app.status.contains("gone.png"),
             "{}",
             window.app.status
+        );
+    }
+
+    /// M6.1303: a picture subtitle's clip in the Properties panel is as Encore's: its file's name for a text, Stroke
+    /// "Unknown" and Vertical Alignment "None", both greyed out (there was a Picture: row, and no Stroke nor Vertical
+    /// Alignment).
+    #[test]
+    fn a_picture_subtitle_clip_has_encores_properties() {
+        let dir = disccraft_test_support::TempDir::new("image-subtitle-sheet").unwrap();
+        {
+            let file = std::fs::File::create(dir.join("one.png")).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0])
+                .unwrap();
+        }
+        let fab = dir.join("fab.txt");
+        std::fs::write(&fab, "one.png 00;00;01;00 00;00;02;00 0 400 8 404\r\n").unwrap();
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        let imported = window.run(
+            "subtitle.importImageScript",
+            json!({ "path": fab, "fab": true, "folder": dir.path() }),
+        );
+        let asset = imported["asset"].as_u64().unwrap();
+        let timeline = window.app.session.project.add_empty_timeline(None).unwrap();
+        window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": timeline.0, "asset": asset }),
+        );
+        window.app.select(crate::app::Selection::Timeline(timeline));
+        window.app.cue_focus = Some((timeline, 0, 0));
+        window.app.show_panel(crate::workspace::Panel::Properties);
+        let _ = window.settle();
+        assert!(window.shows("Subtitle Clip"));
+        for shown in [
+            "Text:",
+            "one.png",
+            "Highlight:",
+            "Stroke:",
+            "Unknown",
+            "Vertical Alignment:",
+        ] {
+            assert!(window.shows(shown), "{shown}");
+        }
+        for gone in ["Picture:", "Justify:"] {
+            assert!(!window.shows(gone), "{gone}");
+        }
+        let mut told = window.told().iter().map(|(_, node)| node);
+        assert!(
+            told.any(|node| node.label() == Some("Stroke") && node.is_disabled()),
+            "the Stroke list greyed out"
+        );
+        let mut told = window.told().iter().map(|(_, node)| node);
+        let alignment = told.find(|node| {
+            node.role() == egui::accesskit::Role::TextInput
+                && node.label() == Some("Vertical Alignment")
+        });
+        assert!(
+            alignment.is_some_and(|node| node.value() == Some("None") && node.is_disabled()),
+            "{alignment:?}"
         );
     }
 
@@ -842,7 +1033,8 @@ mod window_tests {
         assert_eq!((cues[0].number, cues[0].start, cues[0].end), (1, 3.0, 4.0));
         assert!(window.app.monitor_subtitle(timeline, 1.5).is_none());
         assert!(window.app.monitor_subtitle(timeline, 3.5).is_some());
-        window.app.edit_shown_subtitle(timeline, 3.5);
+        let ctx = window.ctx.clone();
+        window.app.edit_shown_subtitle(&ctx, timeline, 3.5);
         window.app.subtitle_edit.as_mut().unwrap().text = "Changed".to_owned();
         window.app.finish_subtitle_edit();
         assert_eq!(window.app.track_cues(timeline, 0)[0].text, "Changed");
@@ -916,6 +1108,131 @@ mod window_tests {
             (there.size() - one.size() / 3.0).length() < 2.0,
             "{there:?}"
         );
+    }
+
+    /// M6.1397: where subtitle track 0 of `timeline` is drawn at 2 seconds over a picture of `size` pixels, after
+    /// checking that it is drawn for a frame of that size and in the same place and size as the disc's subtitle picture
+    /// for that frame (`disccraft_build::subtitle_picture`, which the build draws the title's subtitles with).
+    fn drawn_as_on_the_disc(
+        window: &mut Window,
+        timeline: disccraft_project::TimelineId,
+        size: (u16, u16),
+    ) -> egui::Rect {
+        let shown = window
+            .app
+            .track_subtitle(timeline, 0, 2.0)
+            .expect("a subtitle");
+        assert_eq!(shown.frame, Some(size));
+        let frame = egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(f32::from(size.0), f32::from(size.1)),
+        );
+        let app = &mut window.app;
+        let mut at = egui::Rect::NOTHING;
+        let mut output = window.ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().clone();
+            at = app.draw_shown_subtitle(ui.ctx(), &painter, (frame, frame), &shown);
+        });
+        output.textures_delta.clear();
+        let colors = (&shown.colors, shown.group);
+        let (disc, _) = disccraft_build::subtitle_picture(&shown.cues, shown.at, colors, size)
+            .unwrap()
+            .expect("the disc's picture");
+        let on_disc = egui::Rect::from_min_size(
+            egui::pos2(f32::from(disc.x), f32::from(disc.y)),
+            egui::vec2(f32::from(disc.width), f32::from(disc.height)),
+        );
+        assert_eq!(at, on_disc, "drawn for {size:?}");
+        at
+    }
+
+    /// The subtitle file of one subtitle, from 1 to 3 seconds, in `dir`, imported into `window`.
+    fn one_subtitle(window: &mut Window, dir: &std::path::Path) -> AssetId {
+        let source = dir.join("words.srt");
+        std::fs::write(
+            &source,
+            "1\n00:00:01,000 --> 00:00:03,000\nAs large as on the disc\n",
+        )
+        .unwrap();
+        AssetId(
+            window.run("asset.import", json!({ "path": source }))["asset"]
+                .as_u64()
+                .unwrap(),
+        )
+    }
+
+    /// M6.1397: the Monitor (and the Project Preview) draw a title's text subtitles as the disc draws them, for the frame
+    /// of the title's own format: on a 1080 Blu-ray a 720p title's at 1280 x 720 (they were drawn for the disc's 1920 x
+    /// 1080 and made smaller: a pixel off the disc's, their outlines thinner), the other titles' at 1920 x 1080, and a
+    /// DVD's at its TV standard's SD frame.
+    #[test]
+    fn a_titles_subtitles_are_drawn_for_its_own_format() {
+        use disccraft_project::{BdVideo, DiscKind, VideoStandard};
+        let dir = disccraft_test_support::TempDir::new("title-frame-subtitles").unwrap();
+        let mut window = Window::new();
+        let words = one_subtitle(&mut window, &dir);
+        let project = &mut window.app.session.project;
+        project.settings.kind = DiscKind::BluRay;
+        project.settings.bd_video = BdVideo::Hd1080i59;
+        project.settings.standard = VideoStandard::Ntsc;
+        let mut titles = Vec::new();
+        for (name, own) in [("small.m2v", Some(BdVideo::Hd720p59)), ("large.m2v", None)] {
+            let video = project.add_asset(&dir.join(name)).unwrap();
+            project.assets.get_mut(&video).unwrap().bluray_video = own;
+            titles.push(project.add_timeline(video, None).unwrap());
+        }
+        for timeline in &titles {
+            window.run(
+                "timeline.addSubtitleTrack",
+                json!({ "timeline": timeline.0, "asset": words.0 }),
+            );
+        }
+        drawn_as_on_the_disc(&mut window, titles[0], (1280, 720));
+        drawn_as_on_the_disc(&mut window, titles[1], (1920, 1080));
+        window.app.session.project.settings.kind = DiscKind::Dvd;
+        drawn_as_on_the_disc(&mut window, titles[0], (720, 480));
+        window.app.session.project.settings.standard = VideoStandard::Pal;
+        drawn_as_on_the_disc(&mut window, titles[0], (720, 576));
+    }
+
+    /// M6.1397: on a Blu-ray whose titles are SD, the title of 720p video, which the disc keeps HD (M6.1321), has its
+    /// subtitles drawn for 1280 x 720 as on the disc (they were drawn for the SD frame, 720 x 480, and stretched over
+    /// its picture: the line nearly a fifth wider than on the disc).
+    #[test]
+    fn a_title_kept_hd_on_an_sd_blu_ray_has_hd_subtitles() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        use disccraft_project::{BdVideo, DiscKind, VideoStandard};
+        let dir = disccraft_test_support::TempDir::new("kept-hd-subtitles").unwrap();
+        let video = dir.join("clip.m2v");
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=size=1280x720:rate=60000/1001:duration=4"])
+            .args(["-c:v", "mpeg2video", "-g", "15", "-f", "mpeg2video"])
+            .arg(&video)
+            .status();
+        assert!(made.unwrap().success());
+        let mut window = Window::new();
+        let words = one_subtitle(&mut window, &dir);
+        let project = &mut window.app.session.project;
+        project.settings.kind = DiscKind::BluRay;
+        project.settings.bd_video = BdVideo::Sd;
+        project.settings.standard = VideoStandard::Ntsc;
+        let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let made = window.run("timeline.create", json!({ "asset": asset }));
+        let timeline = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+        window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": timeline.0, "asset": words.0 }),
+        );
+        let found = window.app.session.project.timeline(timeline).unwrap();
+        assert_eq!(
+            disccraft_build::title_bd_video(&window.app.session.project, found),
+            BdVideo::Hd720p59
+        );
+        drawn_as_on_the_disc(&mut window, timeline, (1280, 720));
     }
 
     /// M6.821: a subtitle in fewer dots keeps its strokes: each dot is the mean of the pixels it stands for.

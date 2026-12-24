@@ -124,6 +124,8 @@ mod tests {
     }
 
     /// The failure is told, and not that the others gave up for it; none is begun after it, and those that had begun end.
+    /// M6.1389: the third fails once all four have begun (it waits for that, not for 20 ms: on a busy PC the fourth had
+    /// not begun by then, and three were counted).
     #[test]
     fn the_others_give_up_after_a_failure() {
         let items: Vec<usize> = (0..50).collect();
@@ -135,11 +137,17 @@ mod tests {
             &|item, _| {
                 let _ = begun.fetch_add(1, Ordering::Relaxed);
                 if *item == 2 {
-                    std::thread::sleep(Duration::from_millis(20));
+                    let started = std::time::Instant::now();
+                    while begun.load(Ordering::Relaxed) < 4
+                        && started.elapsed() < disccraft_test_support::LONGEST_WAIT
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     return Err(invalid("the third one"));
                 }
                 // (As a long transcode, which looks for a stop once a picture.)
-                for _ in 0..2000 {
+                let started = std::time::Instant::now();
+                while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
                     if disccraft_transcode::stop_requested() {
                         let _ = gave_up.fetch_add(1, Ordering::Relaxed);
                         return Err(invalid("stopped"));

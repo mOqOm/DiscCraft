@@ -82,6 +82,7 @@ fn a_blu_ray_encode_keeps_its_rate_its_own_way() {
             mode,
             interlaced: false,
             wide: false,
+            preset: Default::default(),
         };
         let encode = |mode: RateMode, file: &str, progress: &mut dyn FnMut(f32)| {
             let es = dir.join(format!("{file}.es"));

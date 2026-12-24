@@ -7,7 +7,9 @@ use crate::ids::{MenuId, TimelineId};
 use crate::io::ProjectError;
 use crate::library::library_item;
 use crate::link::Link;
-use crate::menu::{Button, ButtonKind, MenuBackground, Rect, frame_size};
+use crate::menu::{
+    Button, ButtonKind, MAX_TEXT_SIZE, MIN_TEXT_SIZE, MenuBackground, MenuText, Rect, frame_size,
+};
 use crate::model::Project;
 
 /// Most chapter buttons on one page of a multi-page index.
@@ -248,10 +250,10 @@ impl Project {
     /// filled as [`Self::fill_chapter_index`] fills it, and copied for the chapters its buttons do not reach, as
     /// pages of the menu (M6.333: Encore makes them pages of the same menu, "ページ 1", "ページ 2", not menus of their
     /// own), each copy's chapter buttons going on where the page before stopped. A 次へ (Next) button links to the
-    /// page after and a 前へ (Previous) button to the page before. As in Encore, what a page has no use for is taken
-    /// off it: the chapter buttons past the last chapter, the Next button of the last page and the Previous button
-    /// of the first (Encore hides them and they stop being buttons; one of these that already links somewhere
-    /// outside the pages is kept). Returns the pages, the menu itself first.
+    /// page after and a 前へ (Previous) button to the page before. As in Encore, what a page has no use for stops being
+    /// a button and is hidden ([`Self::hide_unused_buttons`]; M6.1305: DiscCraft took them away): the chapter buttons
+    /// past the last chapter, the Next button of the last page and the Previous button of the first (one of these that
+    /// already links somewhere outside the pages is kept). Returns the pages, the menu itself first.
     ///
     /// M6.891: the pages an earlier fill made ([`Self::index_pages_after`]) are used again, so the index follows the
     /// chapters the timeline has now: the last one gets back the buttons it had lost when there is more to show, pages
@@ -416,11 +418,63 @@ impl Project {
                 }
             }
             if !unused.is_empty() {
-                self.remove_buttons(page, &unused)
+                self.hide_unused_buttons(page, &unused)
                     .map_err(|_| FillChapterIndexError::NoMenu)?;
             }
         }
         Ok(pages.into_iter().map(|(page, _)| page).collect())
+    }
+
+    /// M6.1305: what a page of a chapter index has no use for, as Encore leaves it (docs/encore-behavior.md 9.5b: "hidden,
+    /// no button mark"): each button of `indexes` of `page` stops being a button and is hidden. Its text stays where it
+    /// was as a hidden text, and its PSD button set (one known by its layer id) as a hidden plain group of the page, as
+    /// Object ▸ Convert to Object and the eye would leave them; its video thumbnail and subpicture go with the button.
+    /// Nothing of it is drawn, so the disc is as when DiscCraft took the buttons away.
+    fn hide_unused_buttons(&mut self, page: MenuId, indexes: &[usize]) -> Result<(), ProjectError> {
+        let buttons: Vec<Button> = self.menu(page).map_or_else(Vec::new, |menu| {
+            let button = |index: &usize| menu.buttons.get(*index).cloned();
+            indexes.iter().filter_map(button).collect()
+        });
+        self.remove_buttons(page, indexes)?;
+        let menu = self
+            .menu_mut(page)
+            .ok_or_else(|| invalid("menu does not exist"))?;
+        for button in &buttons {
+            if let Some(layer) = button.psd_layer
+                && menu.background.document().is_some()
+            {
+                menu.convert_psd_set(button);
+                menu.set_psd_layer_hidden(layer, true, None);
+            }
+            if let Some(mut text) = MenuText::of_button(button) {
+                text.hidden = true;
+                menu.texts.push(text);
+            }
+        }
+        Ok(())
+    }
+
+    /// M6.1305: takes off `page` what [`Self::hide_unused_buttons`] left of `button` when an earlier fill had no use for
+    /// it, now that it is a button there again: the hidden text where its text was, and its hidden PSD set.
+    fn take_back_hidden(&mut self, page: MenuId, button: &Button) {
+        let Some(menu) = self.menu_mut(page) else {
+            return;
+        };
+        let size = button.rect.h.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE);
+        let left = menu.texts.iter().position(|text| {
+            text.hidden && (text.x, text.y, text.size) == (button.rect.x, button.rect.y, size)
+        });
+        if let Some(index) = left {
+            let _ = menu.remove_text(index);
+        }
+        if let Some(layer) = button.psd_layer
+            && menu.psd_layer_hidden(layer) == Some(true)
+            && menu.psd_set_converted(Some(layer), "")
+        {
+            menu.converted_psd_sets
+                .retain(|converted| converted.set.layer != Some(layer));
+            menu.psd_layer_eyes.retain(|eye| eye.layer != layer);
+        }
     }
 
     /// The indexes of the buttons of `menu` that are of `kind`, in button order.
@@ -638,6 +692,7 @@ impl Project {
 
     /// Puts a copy of `button` at `at` in the button order of `page`. (A menu that is full stays as it is.)
     fn insert_index_button(&mut self, page: MenuId, at: usize, button: Button) {
+        self.take_back_hidden(page, &button);
         let name = button.name.clone();
         let Some(index) = self
             .paste_buttons(page, vec![button])
@@ -1174,6 +1229,84 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1305, as Encore leaves them (docs/encore-behavior.md 9.5b): what a page of the index has no use for stops
+    /// being a button and is hidden, its text left as a hidden text where it was (DiscCraft took them away). Filled
+    /// again for more chapters, a page whole again has its buttons back without what was left of them, and a page
+    /// filled again as it is gets nothing more.
+    #[test]
+    fn what_a_page_has_no_use_for_is_hidden_and_no_button() -> Result<(), Box<dyn Error>> {
+        use crate::menu::ButtonKind;
+        let (mut project, timeline) = project_with_chapters(5)?;
+        let menu = project.add_menu(Some("Scenes".to_owned()))?;
+        let first = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        for (kind, link) in [
+            (ButtonKind::Chapter, first),
+            (ButtonKind::Chapter, Link::NotSet),
+            (ButtonKind::Chapter, Link::NotSet),
+            (ButtonKind::Previous, Link::NotSet),
+            (ButtonKind::Next, Link::NotSet),
+        ] {
+            let index = project.add_button(menu, format!("{kind:?}"), None, link)?;
+            project.set_button_kind_quietly(menu, index, kind);
+        }
+        let places: Vec<(u16, u16)> = project
+            .menu(menu)
+            .ok_or("no menu")?
+            .buttons
+            .iter()
+            .map(|button| (button.rect.x, button.rect.y))
+            .collect();
+        let (third, previous, next) = (places[2], places[3], places[4]);
+        let fill = |project: &mut Project| {
+            let filled = project.fill_chapter_index_pages(menu);
+            filled.map_err(|error| format!("{error:?}"))
+        };
+        // Where the hidden texts of a page are, and that nothing else is hidden there.
+        let hidden = |project: &Project, page: MenuId| -> Vec<(u16, u16)> {
+            let texts = project.menu(page).map_or(&[][..], |menu| &menu.texts[..]);
+            assert!(texts.iter().all(|text| text.hidden), "{texts:?}");
+            texts.iter().map(|text| (text.x, text.y)).collect()
+        };
+        let pages = fill(&mut project)?;
+        assert_eq!(
+            pages
+                .iter()
+                .map(|page| page_shape(&project, &pages, *page))
+                .collect::<Vec<_>>(),
+            ["c0 c1 c2 n1", "c3 c4 p0"]
+        );
+        assert_eq!(hidden(&project, pages[0]), [previous]);
+        assert_eq!(hidden(&project, pages[1]), [third, next]);
+        let texts = &project.menu(pages[1]).ok_or("no page")?.texts;
+        assert_eq!(texts[1].text, "Next");
+
+        // Filled again as it is: the same.
+        assert_eq!(fill(&mut project)?, pages);
+        assert_eq!(hidden(&project, pages[0]), [previous]);
+        assert_eq!(hidden(&project, pages[1]), [third, next]);
+
+        // Three chapters more: the second page is whole again, the third has no use for its third chapter button and
+        // its Next.
+        for n in 5..8 {
+            let _ = project.add_chapter(timeline, Tick(n * 1000), None)?;
+        }
+        let more = fill(&mut project)?;
+        assert_eq!(more[..2], pages[..]);
+        assert_eq!(
+            more.iter()
+                .map(|page| page_shape(&project, &more, *page))
+                .collect::<Vec<_>>(),
+            ["c0 c1 c2 n1", "c3 c4 c5 p0 n2", "c6 c7 p1"]
+        );
+        assert_eq!(hidden(&project, more[0]), [previous]);
+        assert_eq!(hidden(&project, more[1]), Vec::<(u16, u16)>::new());
+        assert_eq!(hidden(&project, more[2]), [third, next]);
+        Ok(())
+    }
+
     /// M6.891: the same with the menus Create Multi-Page Chapter Index makes without a template, which are menus of
     /// their own; another timeline's index that the last page leads to stays as it is.
     #[test]
@@ -1525,7 +1658,8 @@ mod tests {
         assert!(
             project
                 .menu(menu)
-                .is_some_and(|found| found.name.starts_with("メニュー "))
+                // M6.1444: the first menu takes the name without a number, as in Encore (it was "メニュー <item number>").
+                .is_some_and(|found| found.name == "メニュー")
         );
         // M6.436: a folder's and a chapter playlist's default names too.
         let folder = project.add_folder(None, None)?;
@@ -1534,7 +1668,8 @@ mod tests {
                 .folders
                 .get(&folder)
                 .map(|found| found.name.as_str()),
-            Some("フォルダー 1")
+            // M6.1444: as Encore names a new folder (it was "フォルダー 1").
+            Some("名称未設定のフォルダー")
         );
         let list = project.add_chapter_playlist(timeline, None)?;
         assert!(

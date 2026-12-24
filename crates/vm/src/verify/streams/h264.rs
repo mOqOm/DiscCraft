@@ -487,16 +487,23 @@ pub(super) struct Picture {
     pub(super) slices: usize,
     /// Its slices are not all of one kind.
     pub(super) mixed: bool,
-    /// It starts with an access unit delimiter.
+    /// M6.1396: the kinds of its slices (a bit each, by `slice_type % 5`).
+    pub(super) kinds: u8,
+    /// It starts with an access unit delimiter; M6.1396: that delimiter's `primary_pic_type`.
     pub(super) delimiter: bool,
+    pub(super) primary: Option<u32>,
     /// It has both parameter sets.
     pub(super) sets: bool,
+    /// M6.1396: a sequence parameter set comes after an SEI NAL unit in it.
+    pub(super) set_after_messages: bool,
     /// An end of sequence is behind it.
     pub(super) ended: bool,
     /// The first buffer's two delays of the buffering period it starts (90 kHz), and whether that message is not the first
     /// one.
     pub(super) period: Option<(u32, u32)>,
     pub(super) late_period: bool,
+    /// M6.1396: the `seq_parameter_set_id` of that buffering period.
+    pub(super) period_set: Option<u32>,
     messages: usize,
     /// `cpb_removal_delay`, `dpb_output_delay` (clock ticks) and `pic_struct`.
     pub(super) timing: Option<(u32, u32, Option<u32>)>,
@@ -529,19 +536,26 @@ pub(super) fn pictures(unit: &[u8], sets: &mut Sets) -> Option<Vec<Picture>> {
 }
 
 fn picture(nals: &[Nal<'_>], sets: &mut Sets) -> Option<Picture> {
+    let first = nals.first()?;
+    let delimiter = first.kind() == 9;
     let mut picture = Picture {
-        delimiter: nals.first()?.kind() == 9,
+        delimiter,
+        primary: (first.payload(1).first())
+            .filter(|_| delimiter)
+            .map(|byte| u32::from(byte >> 5)),
         sets: [7, 8]
             .iter()
             .all(|kind| nals.iter().any(|nal| nal.kind() == *kind)),
         ..Picture::default()
     };
+    let mut messages = false;
     for nal in nals {
         let bits = i64::try_from(nal.bytes).ok()? * 8;
         picture.bits += bits;
         match nal.kind() {
             kind @ 1..=5 => {
                 let header = sets.header(nal)?;
+                picture.kinds |= 1 << header.kind;
                 if picture.slices == 0 {
                     picture.header = header;
                 } else {
@@ -552,7 +566,11 @@ fn picture(nals: &[Nal<'_>], sets: &mut Sets) -> Option<Picture> {
                 picture.reference |= nal.reference() != 0;
                 picture.slice_bits += i64::try_from(nal.data.len()).ok()? * 8;
             }
-            7 | 8 => sets.take(nal)?,
+            7 | 8 => {
+                picture.set_after_messages |= messages && nal.kind() == 7;
+                sets.take(nal)?;
+            }
+            6 => messages = true,
             10 => picture.ended = true,
             12 => picture.slice_bits += i64::try_from(nal.data.len()).ok()? * 8,
             _ => {}
@@ -588,7 +606,7 @@ impl Picture {
             let mut bits = Bits::new(message);
             match kind {
                 0 => {
-                    let _set = bits.ue()?;
+                    self.period_set = Some(bits.ue()?);
                     let hrd = sps.hrd()?;
                     self.period = Some((bits.read(hrd.initial)?, bits.read(hrd.initial)?));
                     self.late_period = self.messages > 0;

@@ -18,6 +18,8 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::container_fields;
 
@@ -111,6 +113,31 @@ pub fn field_type(path: &Path) -> Option<FieldType> {
     crate::media_cache::remember(SETTLED, path, if changed { "1" } else { "0" });
     settled
 }
+
+/// M6.1443: whether [`field_type`] of the video at `path` answers at once. When it does not, it is begun to be found on a
+/// thread of its own (`crate::warming` is true of the file meanwhile): for the window, which asks it of every video of the
+/// Project panel (up to 8 MB of each file are read and searched: 200 files dropped together held the window up for 1.6
+/// seconds). One whose reading fails is remembered as one whose headers do not say, so it is not looked at again and again.
+#[must_use]
+pub fn field_type_ready(path: &Path) -> bool {
+    if crate::media_cache::fact(FACT, path).is_some() {
+        return true;
+    }
+    let find = |path: &Path| {
+        let turn = NEXT_TURN.fetch_add(1, Ordering::Relaxed) % TURNS.len();
+        let _turn = TURNS
+            .get(turn)
+            .map(|turn| turn.lock().unwrap_or_else(PoisonError::into_inner));
+        if std::panic::catch_unwind(|| field_type(path)).is_err() {
+            crate::media_cache::remember(FACT, path, "none");
+        }
+    };
+    !crate::media_cache::find_fact(path, FACT, find)
+}
+
+/// How many files are read at a time by [`field_type_ready`] (each takes up to 8 MB), and whose turn is next.
+static TURNS: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+static NEXT_TURN: AtomicUsize = AtomicUsize::new(0);
 
 /// M6.799: whether the pictures of the video at `input` gave its fields the other order than the hint of its H.264
 /// stream does, which had been believed: each frame's two fields were converted, and shown, the wrong way round in

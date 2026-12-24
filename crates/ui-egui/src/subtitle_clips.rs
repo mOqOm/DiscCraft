@@ -42,10 +42,37 @@ pub(crate) struct CueClip {
     pub(crate) from: (TimelineId, usize),
 }
 
+/// The width of what Fix Gaps says (M6.1354).
+const GAPS_TOLD_WIDTH: f32 = 400.0;
+
 impl DiscCraftApp {
+    /// M6.1354: what Fix Gaps did, as Encore says it after the gaps of a track are fixed (an OK closes it).
+    pub(crate) fn show_gaps_told(&mut self, ui: &mut egui::Ui) {
+        let Some(all) = self.gaps_told else {
+            return;
+        };
+        let answer = crate::widgets::dialog("gaps_told", tl!("Fix Gaps"))
+            .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
+            .show(ui, |ui| {
+                ui.set_width(GAPS_TOLD_WIDTH);
+                if all {
+                    ui.label(tl!("Subtitle gaps were successfully fixed."));
+                } else {
+                    ui.label(tl!(
+                        "Some gaps could not be fixed automatically. Those clips are of the minimum allowed duration. Fix them manually."
+                    ));
+                }
+            })
+            .accepted();
+        if answer.is_some() {
+            self.gaps_told = None;
+        }
+    }
+
     /// The timeline whose subtitle clips the Edit menu acts on: the chosen one, when the Timeline Viewer is in front and
-    /// the Project, Menus or Timelines panel is not the one worked in (their item is then the one, as for Clear).
-    fn subtitle_edit_timeline(&self) -> Option<TimelineId> {
+    /// the Project, Menus or Timelines panel is not the one worked in (their item is then the one, as for Clear). M6.1354:
+    /// and its still clip, for Edit Original.
+    pub(crate) fn subtitle_edit_timeline(&self) -> Option<TimelineId> {
         let Selection::Timeline(id) = self.selection else {
             return None;
         };
@@ -131,9 +158,19 @@ impl DiscCraftApp {
 
     /// Edit ▸ Paste of the copied subtitle clip: a copy at the playhead's frame on [`Self::subtitle_paste_track`].
     pub(crate) fn paste_subtitle_clip(&mut self, ctx: &egui::Context) {
-        let (Some(clip), Some((id, track))) =
-            (self.cue_clipboard.clone(), self.subtitle_paste_track())
-        else {
+        if let Some(target) = self.subtitle_paste_track() {
+            self.paste_subtitle_clip_on(ctx, target);
+        }
+    }
+
+    /// A copy of the copied subtitle clip at the playhead's frame on subtitle track `track` of timeline `id` (Edit ▸
+    /// Paste, and a subtitle clip's right-click Paste on its own track).
+    pub(crate) fn paste_subtitle_clip_on(
+        &mut self,
+        ctx: &egui::Context,
+        (id, track): (TimelineId, usize),
+    ) {
+        let Some(clip) = self.cue_clipboard.clone() else {
             return;
         };
         let (num, den) = frame_rate(self.session.project.settings.standard);
@@ -170,7 +207,7 @@ impl DiscCraftApp {
             .and_then(Value::as_u64)
             .and_then(|copy| usize::try_from(copy).ok());
         if let Some(copy) = copy {
-            let _ = self.shown_subtitles.insert(id, Some(copy));
+            self.show_subtitle(id, Some(copy));
         }
     }
 
@@ -193,6 +230,21 @@ impl DiscCraftApp {
             (id, track),
             &json!({ "cue": number, "ripple": true }),
         );
+    }
+
+    /// Chooses subtitle clip `cue` of `track` (its place among the clips the track shows), as a click on it in the
+    /// Timeline Viewer does: the timeline is selected, its chosen chapter point and video or audio clip let go of, and
+    /// the Properties panel shows the subtitle clip (M6.1303: the Monitor's Previous Subtitle and Next Subtitle choose
+    /// the one they go to, as Encore's do).
+    pub(crate) fn choose_subtitle_clip(
+        &mut self,
+        ctx: &egui::Context,
+        (id, track, cue): (TimelineId, usize, usize),
+    ) {
+        self.select(Selection::Timeline(id));
+        crate::timeline_view::set_selected_chapter(ctx, id, None);
+        self.let_go_of_clips(id);
+        self.cue_focus = Some((id, track, cue));
     }
 
     /// Whether a clip `length` ticks long fits on `track` from `at`: it starts inside no clip and runs into none.
@@ -221,6 +273,8 @@ impl DiscCraftApp {
             "stroke": look.stroke.map(disccraft_project::SlideStroke::as_str),
             "align": look.align,
             "justify": look.justify.map(disccraft_project::SubtitleJustify::as_str),
+            // M6.1306: and its text frame (none for a subtitle of a file).
+            "frame": look.frame,
             "image": clip.image.as_ref().and_then(|image| serde_json::to_value(image).ok()),
         });
         let number = self

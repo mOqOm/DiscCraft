@@ -3,8 +3,12 @@
 //! does not fit is. (M6.946: it went on the disc as it was, with a warning, up to what the multiplexer puts in a VOBU; one
 //! of more than a second stopped the build.)
 //!
-//! M6.1034: and those longer than a Blu-ray's, of the videos that go on one as they are ([`bd_long_gops`]). What Encore does
-//! with those is not known, so they are told of and not converted.
+//! M6.1034: and those longer than a Blu-ray's, of the videos that go on one as they are ([`bd_long_gops`]): they are told of
+//! and not converted. M6.1317: but MPEG-2 with a GOP longer than a second is converted for a Blu-ray, at any bit rate, as
+//! Encore CS6 does it ([`bd_mpeg2_long_gop`]); it is told of only where the project keeps its source's video. (Encore converts
+//! H.264 that x264 made for a Blu-ray whatever its GOPs too, M6.1314; DiscCraft keeps that as it is, which loses nothing.)
+//! M6.1320: 1080i 25 MPEG-2 up to 30 frames, as Encore CS6 keeps it. (Encore converts 720p MPEG-2 whatever its GOPs;
+//! DiscCraft keeps that as it is too.)
 
 use super::{DvdMisfit, asset_goes_as_is, container_video, is_passthrough, played_parts};
 use crate::h264_cut::TICKS_PER_SECOND;
@@ -242,7 +246,8 @@ pub fn long_gop_cuts(project: &Project, path: &Path) -> Option<Vec<i64>> {
     Some(cuts)
 }
 
-/// M6.1034: a GOP longer than a Blu-ray's, of a video that goes on the disc as it is.
+/// M6.1034: a GOP longer than a Blu-ray's, of a video that goes on the disc as it is (M6.1317: or of MPEG-2 that is converted
+/// for it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BdLongGop {
     /// The frames it is shown for.
@@ -254,7 +259,8 @@ pub struct BdLongGop {
 }
 
 /// The videos that `project`'s titles have on a Blu-ray as they are, and that play a GOP longer than a Blu-ray's there (one
-/// second; two when the video is never faster than 15 Mbit/s: docs/formats/bdmv.md), each with its longest one.
+/// second; two of H.264 that is never faster than 15 Mbit/s: docs/formats/bdmv.md), each with its longest one. (M6.1317:
+/// MPEG-2 with such a GOP goes on as it is only where the project keeps its source's video.)
 #[must_use]
 pub fn bd_long_gops(project: &Project) -> Vec<(AssetId, BdLongGop)> {
     if project.settings.kind != DiscKind::BluRay {
@@ -269,24 +275,57 @@ pub fn bd_long_gops(project: &Project) -> Vec<(AssetId, BdLongGop)> {
         if parts.is_empty() || !asset_goes_as_is(project, asset.id) {
             return None;
         }
-        Some((asset.id, longest_on_bd(project, &path, &parts)?))
+        Some((asset.id, longest_on_bd(project, &path, Some(&parts))?))
     });
     long.collect()
 }
 
-/// The longest GOP over a Blu-ray's that `parts` play of the video at `path`.
-fn longest_on_bd(project: &Project, path: &Path, parts: &[ClipTrim]) -> Option<BdLongGop> {
-    /// The bit rate up to which a GOP may be shown for two seconds.
+/// M6.1317: the longest GOP longer than a second of the MPEG-2 video at `path`, which has it converted for a Blu-ray rather
+/// than going on as it is, as Encore CS6 does it: at any bit rate, it kept a 1920 x 1080 23.976 stream with GOPs of 24 frames
+/// as it was and converted one with 25 (docs/encore-behavior.md 9.4), and the public guides give MPEG-2 a second
+/// (docs/formats/bdmv.md). M6.1320: Encore kept 1080i 29.97 with 30 and 720 x 576 25 with 25 too, and converted 31 and 26;
+/// but 1080i 25 it kept up to 30 frames, and so does DiscCraft. All of the file counts, as when Encore imports it: trimming
+/// a clip does not change it. `None` when it has none, or where the project keeps its source's video (Keep Source Video): it
+/// goes on as it is then, and is told of ([`bd_long_gops`]). Whether the video is MPEG-2 is not looked at (but for 1080i
+/// 25's 30 frames).
+#[must_use]
+pub fn bd_mpeg2_long_gop(project: &Project, path: &Path) -> Option<BdLongGop> {
+    if project.settings.bd_source_video_only {
+        return None;
+    }
+    longest_on_bd(project, path, None)
+}
+
+/// The longest GOP over a Blu-ray's that `parts` play of the video at `path` (all of it: `None`).
+fn longest_on_bd(project: &Project, path: &Path, parts: Option<&[ClipTrim]>) -> Option<BdLongGop> {
+    /// The bit rate up to which a GOP of H.264 may be shown for two seconds.
     const SLOW: f64 = 15e6;
     let long = disccraft_transcode::long_groups(path);
+    if long.groups.is_empty() {
+        return None;
+    }
     let clock = project.settings.frame_rate();
-    let rate = match crate::BdVideoFormat::of_path(project, path) {
+    let format = crate::BdVideoFormat::of_path(project, path);
+    let rate = match format {
         Some(format) => f64::from(format.rate.0) / f64::from(format.rate.1.max(1)),
         None => clock.tick_of(1).seconds().recip(),
     };
-    let most = rate.round() as u32 * if long.rate <= SLOW { 2 } else { 1 };
+    // M6.1317: MPEG-2's is a second at any bit rate, as Encore CS6 has it.
+    let slow = long.rate <= SLOW && format.is_some_and(|format| crate::h264_fits_bd(path, format));
+    // M6.1320: but Encore CS6 keeps 1080i 25 MPEG-2 with GOPs of up to 30 frames as it is (SD at 25, 25).
+    let pal_hd_mpeg2 = format.is_some_and(|format| {
+        format.interlaced && format.rate == (25, 1) && crate::mpeg2_fits_bd(path, format)
+    });
+    let most = if pal_hd_mpeg2 {
+        30
+    } else {
+        rate.round() as u32 * if slow { 2 } else { 1 }
+    };
     let time = |frame: u32| clock.tick_of(i64::from(frame)).seconds();
     let is_played = |(start, length): &&(f64, f64)| {
+        let Some(parts) = parts else {
+            return true;
+        };
         // (A clip is cut at the GOPs, or nearly.)
         let middle = start + length / 2.0;
         parts
@@ -422,6 +461,7 @@ pub(super) mod tests {
             (Ntsc, 90, false, Some(90)),
             (Pal, 15, false, None),
             (Pal, 16, false, Some(16)),
+            (Pal, 25, false, Some(25)),
             (Pal, 26, false, Some(26)),
             // Film: 14 pictures are shown for 35 fields, 15 for 37 or 38, 24 for 60.
             (Ntsc, 14, true, None),
@@ -449,9 +489,12 @@ pub(super) mod tests {
             let _ = project.timelines.remove(&timeline);
             assert_eq!(asset_goes_as_is(&project, asset), told.is_none(), "{what}");
             assert_eq!(long_gops(&project), [], "{what}");
+            // (M6.1317: but not with a GOP longer than a second, as shown.)
             project.settings.kind = DiscKind::BluRay;
             project.settings.bd_video = disccraft_project::BdVideo::Sd;
-            assert!(asset_goes_as_is(&project, asset), "{what}");
+            let second = if standard == Ntsc { 30 } else { 25 };
+            let fits = told.is_none_or(|frames| frames <= second);
+            assert_eq!(asset_goes_as_is(&project, asset), fits, "{what}");
         }
         Ok(())
     }

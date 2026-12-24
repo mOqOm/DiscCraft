@@ -92,6 +92,15 @@ pub fn pixel_aspect(input: &Path) -> Result<(u32, u32), TranscodeError> {
     })
 }
 
+/// M6.1385: whether pictures of the video at `input` may have been drawn with pixels not their own: those of another
+/// size than its first ones (M6.994, an HD part of a recording after an SD one) were drawn with the pixels its file
+/// says, when not square. The conversions' caches make them again (also of those whose other pictures are of the same
+/// size, which did not change: they are made once more).
+#[must_use]
+pub fn drew_others_with_its_pixels(input: &Path) -> bool {
+    !crate::other_kinds(input).is_empty() && pixel_aspect(input).is_ok_and(|par| par.0 != par.1)
+}
+
 /// M6.836: whether the pictures of the video at `input` were drawn too narrow on a disc of `standard`, on a title that is
 /// 16:9 when `wide`: those that stand between black bars at their left and right there. The conversions' caches make them
 /// again. The file's own shape is remembered.
@@ -111,6 +120,24 @@ pub fn moved_by_the_active_width(input: &Path, standard: crate::Standard, wide: 
     })
 }
 
+/// M6.1316: whether the pictures of the video at `input` go elsewhere on an SD Blu-ray's H.264 of `standard`, on a title
+/// that is 16:9 when `wide`, now that a picture lies in the middle of the frame as on a DVD: they were fitted into all
+/// 720 pixels. The encodes' caches make them again.
+#[must_use]
+pub fn moved_on_an_sd_blu_ray(input: &Path, standard: crate::Standard, wide: bool) -> bool {
+    picture_shape(input)
+        .is_some_and(|(size, par)| crate::hd::sd_picture_moved(size, par, (standard, wide)))
+}
+
+/// M6.1307: whether the pictures of the video at `input` lie otherwise on a DVD of `standard`, on a title that is 16:9 when
+/// `wide`, now that their width is to the nearest two pixels (a 4:3 one on a PAL disc 702 wide from pixel 9, 704 from
+/// pixel 8 before). The conversions' caches make them again.
+#[must_use]
+pub fn placed_in_twos(input: &Path, standard: crate::Standard, wide: bool) -> bool {
+    picture_shape(input)
+        .is_some_and(|(size, par)| crate::picture::placed_in_twos(size, par, (standard, wide)))
+}
+
 /// M6.951: whether the pictures of the video at `input` are made another size for a disc of `standard`, on a title that is
 /// 16:9 when `wide`. Without "Use Maximum Render Quality" those came out a little dark: the conversions' caches make them
 /// again.
@@ -124,6 +151,92 @@ pub fn is_resized(input: &Path, standard: crate::Standard, wide: bool) -> bool {
 #[must_use]
 pub fn picture_size(input: &Path) -> Option<(u32, u32)> {
     picture_shape(input).map(|(size, _)| size)
+}
+
+/// M6.1297: the pixels Encore CS6's Interpret Footage names an asset's own ("Use the Asset's Pixel Aspect Ratio: …"),
+/// which is not always the shape the pictures are drawn at. It knows three: square pixels, those of standard definition
+/// at 4:3 and those of standard definition at 16:9, named for the project's standard (SD NTSC (0.9091), SD NTSC
+/// Widescreen (1.2121), or PAL's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedPixels {
+    /// Square Pixels (1.0).
+    Square,
+    /// SD NTSC (0.9091) or SD PAL (1.0940).
+    Standard,
+    /// SD NTSC Widescreen (1.2121) or SD PAL Widescreen (1.4587).
+    Wide,
+}
+
+/// M6.1297: what Encore CS6's Interpret Footage names the pixels of the asset at `input` (a still when `still`), as
+/// measured in the VM (docs/encore-behavior.md 9.62).
+///
+/// - A still by what its file states ([`disccraft_photo::stated_pixel_aspect`]: a PNG's `pHYs`, a Photoshop document's
+///   resource 1064; a JPEG's density is not taken), between bounds (open at both ends): above 0.89 and below 0.91 or
+///   above 1.05 and below 1.10 is standard definition, above 1.19 and below 1.22 or above 1.40 and below 1.46 is 16:9,
+///   anything else (nothing, 1:1, 4:3, 2:1) square. One of a DVD frame's size (704 or 720 by 480 or 576) named square is
+///   standard definition: a 720 x 480 PNG that says nothing is named SD NTSC (0.9091), though drawn of square pixels.
+/// - MPEG-1 and MPEG-2 video, square whatever it says.
+/// - Other video by the pixels its file states: square for 1:1, 4:3, 3:2 and 2:1 (HD's), else by the picture's shape
+///   over its whole width: below 1.58 standard definition, from 1.58 16:9 (640 x 480 at 13:11, 1.576, is standard
+///   definition; at 32:27, 1.580, 16:9; 1920 x 1080 at 10:11 is 16:9).
+///
+/// # Errors
+///
+/// When the file cannot be opened as a picture or video.
+pub fn named_pixels(input: &Path, still: bool) -> Result<NamedPixels, TranscodeError> {
+    let source = crate::source::Source::open(input)?;
+    let video = source
+        .info()
+        .video
+        .as_ref()
+        .ok_or_else(|| TranscodeError::Unsupported("no pictures".to_string()))?;
+    let size = (video.width, video.height);
+    Ok(if still {
+        named_still(size, disccraft_photo::stated_pixel_aspect(input))
+    } else {
+        let mpeg = video.codec.starts_with("MPEG-1") || video.codec.starts_with("MPEG-2");
+        named_video(size, video.par, mpeg)
+    })
+}
+
+/// [`named_pixels`] of a still of `size` whose file states `stated`.
+fn named_still((width, height): (u32, u32), stated: Option<(u32, u32)>) -> NamedPixels {
+    let named = stated.map_or(NamedPixels::Square, |(num, den)| {
+        let value = f64::from(num) / f64::from(den.max(1));
+        let within = |low: f64, high: f64| low < value && value < high;
+        if within(0.89, 0.91) || within(1.05, 1.10) {
+            NamedPixels::Standard
+        } else if within(1.19, 1.22) || within(1.40, 1.46) {
+            NamedPixels::Wide
+        } else {
+            NamedPixels::Square
+        }
+    });
+    let frame = matches!(width, 704 | 720) && matches!(height, 480 | 576);
+    if frame && named == NamedPixels::Square {
+        NamedPixels::Standard
+    } else {
+        named
+    }
+}
+
+/// [`named_pixels`] of video of `size` whose file states `par`, MPEG-1 or MPEG-2 video when `mpeg`.
+fn named_video((width, height): (u32, u32), (num, den): (u32, u32), mpeg: bool) -> NamedPixels {
+    let shape = (u64::from(num), u64::from(den));
+    let square = [(1, 1), (4, 3), (3, 2), (2, 1)]
+        .iter()
+        .any(|&(a, b)| shape.0 * b == shape.1 * a);
+    if mpeg || num == 0 || den == 0 || height == 0 || square {
+        return NamedPixels::Square;
+    }
+    // width · num / (height · den) ≥ 1.58, in whole numbers.
+    let wide =
+        u128::from(width) * u128::from(num) * 100 >= u128::from(height) * u128::from(den) * 158;
+    if wide {
+        NamedPixels::Wide
+    } else {
+        NamedPixels::Standard
+    }
 }
 
 /// The size of the pictures of the video at `input` and the shape of their pixels: the chosen one, else the file's own
@@ -150,8 +263,166 @@ fn picture_shape(input: &Path) -> Option<((u32, u32), (u32, u32))> {
 
 #[cfg(test)]
 mod tests {
-    use super::{chosen_pixel_aspect, set_pixel_aspects, still_own_aspect};
+    use super::{
+        NamedPixels, chosen_pixel_aspect, named_still, named_video, set_pixel_aspects,
+        still_own_aspect,
+    };
     use std::path::Path;
+
+    /// M6.1297: Encore CS6's Interpret Footage names stills' pixels by what the file states (PNG `pHYs`, PSD resource
+    /// 1064), between bounds open at both ends, and those of a DVD frame's size that it would name square as standard
+    /// definition's. All measured in the VM (NTSC DVD project; PNG, and PSD alike).
+    #[test]
+    fn a_stills_pixels_are_named_as_encore_names_them() {
+        use NamedPixels::{Square as Q, Standard as S, Wide as W};
+        let not_a_frame: [(Option<(u32, u32)>, NamedPixels); 51] = [
+            (None, Q),
+            (Some((1, 1)), Q),
+            (Some((10, 11)), S),
+            (Some((40, 33)), W),
+            (Some((128, 117)), S),
+            (Some((512, 351)), W),
+            (Some((4, 3)), Q),
+            (Some((2, 1)), Q),
+            (Some((1, 2)), Q),
+            (Some((3, 4)), Q),
+            (Some((8, 9)), Q),
+            (Some((9, 10)), S),
+            (Some((19, 20)), Q),
+            (Some((21, 20)), Q),
+            (Some((12, 11)), S),
+            (Some((59, 54)), S),
+            (Some((16, 15)), S),
+            (Some((11, 10)), Q),
+            (Some((32, 27)), Q),
+            (Some((6, 5)), W),
+            (Some((5, 4)), Q),
+            (Some((13, 10)), Q),
+            (Some((7, 5)), Q),
+            (Some((118, 81)), W),
+            (Some((3, 2)), Q),
+            (Some((64, 45)), W),
+            // The bounds, in ten-thousandths.
+            (Some((8899, 10000)), Q),
+            (Some((8900, 10000)), Q),
+            (Some((8920, 10000)), S),
+            (Some((9099, 10000)), S),
+            (Some((9100, 10000)), Q),
+            (Some((9135, 10000)), Q),
+            (Some((10500, 10000)), Q),
+            (Some((10599, 10000)), S),
+            (Some((10875, 10000)), S),
+            (Some((10999, 10000)), S),
+            (Some((11000, 10000)), Q),
+            (Some((11899, 10000)), Q),
+            (Some((11900, 10000)), Q),
+            (Some((11975, 10000)), W),
+            (Some((12160, 10000)), W),
+            (Some((12199, 10000)), W),
+            (Some((12200, 10000)), Q),
+            (Some((14000, 10000)), Q),
+            (Some((14099, 10000)), W),
+            (Some((14530, 10000)), W),
+            (Some((14599, 10000)), W),
+            (Some((14600, 10000)), Q),
+            (Some((14630, 10000)), Q),
+            (Some((12250, 10000)), Q),
+            (Some((10620, 10000)), S),
+        ];
+        for size in [
+            (640, 480),
+            (720, 486),
+            (768, 576),
+            (1440, 1080),
+            (1920, 1080),
+            (500, 300),
+        ] {
+            for (stated, named) in not_a_frame {
+                assert_eq!(named_still(size, stated), named, "{size:?} {stated:?}");
+            }
+        }
+        // A DVD frame's size: standard definition unless 16:9.
+        for size in [(720, 480), (720, 576), (704, 480), (704, 576)] {
+            for (stated, named) in not_a_frame {
+                let named = if named == W { W } else { S };
+                assert_eq!(named_still(size, stated), named, "{size:?} {stated:?}");
+            }
+        }
+    }
+
+    /// M6.1297: Encore CS6's Interpret Footage names video's pixels square for MPEG-2 (elementary and program streams,
+    /// whatever their aspect ratio) and for 1:1, 4:3, 3:2 and 2:1, else standard definition's below a picture of 1.58 and
+    /// 16:9's from it. Measured in the VM with H.264 (MP4), DV and uncompressed AVI and MPEG-2.
+    #[test]
+    fn a_videos_pixels_are_named_as_encore_names_them() {
+        use NamedPixels::{Square as Q, Standard as S, Wide as W};
+        let measured: [((u32, u32), (u32, u32), bool, NamedPixels); 52] = [
+            // MPEG-2: 4:3, 16:9 and square, NTSC, PAL and HD.
+            ((720, 480), (8, 9), true, Q),
+            ((720, 480), (32, 27), true, Q),
+            ((720, 480), (1, 1), true, Q),
+            ((720, 576), (16, 15), true, Q),
+            ((720, 576), (64, 45), true, Q),
+            ((1440, 1080), (4, 3), true, Q),
+            ((1920, 1080), (1, 1), true, Q),
+            // Uncompressed AVI, H.264.
+            ((640, 480), (1, 1), false, Q),
+            ((720, 480), (1, 1), false, Q),
+            ((1280, 720), (1, 1), false, Q),
+            ((720, 480), (10, 11), false, S),
+            ((720, 480), (8, 9), false, S),
+            ((720, 480), (40, 33), false, W),
+            ((720, 480), (32, 27), false, W),
+            ((720, 480), (12, 11), false, W),
+            ((720, 480), (59, 54), false, W),
+            ((720, 480), (16, 11), false, W),
+            ((720, 480), (4, 3), false, Q),
+            ((720, 480), (3, 2), false, Q),
+            ((720, 480), (21, 20), false, S),
+            ((720, 480), (61, 57), false, W),
+            ((720, 480), (18, 17), false, W),
+            ((720, 480), (19, 18), false, W),
+            ((720, 480), (37, 35), false, W),
+            ((720, 480), (53, 50), false, W),
+            ((720, 576), (16, 15), false, S),
+            ((720, 576), (12, 11), false, S),
+            ((720, 576), (59, 54), false, S),
+            ((720, 576), (64, 45), false, W),
+            ((1440, 1080), (4, 3), false, Q),
+            ((1280, 720), (40, 33), false, W),
+            ((1920, 1080), (10, 11), false, W),
+            ((640, 480), (10, 11), false, S),
+            ((640, 480), (12, 11), false, S),
+            ((640, 480), (19, 20), false, S),
+            ((640, 480), (21, 20), false, S),
+            ((640, 480), (87, 80), false, S),
+            ((640, 480), (9, 8), false, S),
+            ((640, 480), (93, 80), false, S),
+            ((640, 480), (7, 6), false, S),
+            ((640, 480), (13, 11), false, S),
+            ((640, 480), (32, 27), false, W),
+            ((640, 480), (63, 53), false, W),
+            ((640, 480), (6, 5), false, W),
+            ((640, 480), (97, 73), false, W),
+            ((640, 480), (76, 51), false, W),
+            ((640, 480), (77, 51), false, W),
+            ((640, 480), (11, 5), false, W),
+            ((640, 480), (4, 3), false, Q),
+            ((640, 480), (3, 2), false, Q),
+            ((640, 480), (2, 1), false, Q),
+            ((640, 480), (99, 50), false, W),
+        ];
+        for (size, par, mpeg, named) in measured {
+            assert_eq!(
+                named_video(size, par, mpeg),
+                named,
+                "{size:?} {par:?} {mpeg}"
+            );
+        }
+        // What no file has.
+        assert_eq!(named_video((720, 480), (0, 1), false), Q);
+        assert_eq!(named_video((720, 0), (10, 11), false), Q);
+    }
 
     /// M6.1282: a still whose file says nothing has square pixels, whatever its size (M6.320 gave one of a DVD frame's
     /// size SD pixels); what the reader read of it stays.

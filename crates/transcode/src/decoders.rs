@@ -75,7 +75,6 @@ mod tests {
     use filmcraft_frame::{PixelData, VideoFrame};
     use filmcraft_time::FrameRate;
     use std::sync::Arc;
-    use std::time::Duration;
 
     fn luma(picture: &VideoFrame) -> Arc<Vec<u8>> {
         match &picture.data {
@@ -139,7 +138,10 @@ mod tests {
             });
         }
         for _ in 0..3 {
-            assert_eq!(ends.recv_timeout(Duration::from_secs(60)), Ok(true));
+            assert_eq!(
+                ends.recv_timeout(disccraft_test_support::LONGEST_WAIT),
+                Ok(true)
+            );
         }
     }
 

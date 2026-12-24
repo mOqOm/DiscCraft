@@ -17,10 +17,16 @@ const SYNC: u8 = 0x47;
 /// Whether the file starts like a transport stream: sync bytes a packet apart, in packets of 188 bytes or of 192
 /// (a Blu-ray's, each with four bytes in front).
 pub(crate) fn looks_like_ts(path: &Path) -> bool {
+    // M6.1376: kept while the file stays as it is. The project check asks it of each sound clip's file, and opened each
+    // of 2,000 files several times.
+    static KNOWN: crate::Answers<(), bool> = crate::Answers::new();
+    KNOWN.of(path, (), || ts_head(path)).unwrap_or(false)
+}
+
+/// [`looks_like_ts`] from the file; `None` when it cannot be opened.
+fn ts_head(path: &Path) -> Option<bool> {
     let mut head = [0u8; 4 + 192 * 3];
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
+    let mut file = crate::programmes::open_head(path).ok()?;
     let mut filled = 0usize;
     while let Some(rest) = head.get_mut(filled..).filter(|rest| !rest.is_empty()) {
         match std::io::Read::read(&mut file, rest) {
@@ -32,15 +38,21 @@ pub(crate) fn looks_like_ts(path: &Path) -> bool {
         (0..3).all(|n| head.get(first + n * packet).copied() == Some(SYNC))
             && filled > first + 2 * packet
     };
-    synced(0, 188) || synced(4, 192)
+    Some(synced(0, 188) || synced(4, 192))
 }
 
-/// Whether the file starts like a program stream: with a pack header (ISO/IEC 13818-1 2.5.3.3).
+/// Whether the file starts like a program stream: with a pack header (ISO/IEC 13818-1 2.5.3.3). Kept as
+/// [`looks_like_ts`].
 pub(crate) fn looks_like_ps(path: &Path) -> bool {
-    let mut head = [0u8; 4];
-    std::fs::File::open(path)
-        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
-        .is_ok_and(|()| head == [0, 0, 1, 0xBA])
+    static KNOWN: crate::Answers<(), bool> = crate::Answers::new();
+    let look = || {
+        let mut file = crate::programmes::open_head(path).ok()?;
+        let mut head = [0u8; 4];
+        Some(
+            std::io::Read::read_exact(&mut file, &mut head).is_ok_and(|()| head == [0, 0, 1, 0xBA]),
+        )
+    };
+    KNOWN.of(path, (), look).unwrap_or(false)
 }
 
 /// The video of the transport stream `path` from its index and its sequence parameter set; `None` for another

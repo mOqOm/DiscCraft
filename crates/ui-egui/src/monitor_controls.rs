@@ -1,8 +1,8 @@
 //! モニターの下の操作部（2 段）。
 //!
 //! 1. Encore の操作バー（M6.476。Encore CS6 で並びと動きを確かめ、描き方は DiscCraft のもの）: 左に今の時刻（青、
-//!    等幅）と拡大率とセーフエリア、中ほどに 字幕の 5 つのボタン | 1 フレーム戻す・再生 / 停止・1 フレーム進める
-//!    | 前のチャプター・今のチャプターの番号・次のチャプター・チャプターを追加、右に再生の速さ（M6.427）と
+//!    等幅）と拡大率とセーフエリア、中ほどに 字幕の 5 つのボタン | 巻き戻し・再生 / 停止・早送り（M6.1308: Alt で
+//!    前 / 次の GOP）| 前のチャプター・今のチャプターの番号・次のチャプター・チャプターを追加、右に再生の速さ（M6.427）と
 //!    「ビルド結果を開く」とタイムラインの長さ。狭いときは速さ、ビルド結果を開く、字幕のボタンの順に隠す。
 //! 2. 小さなタイムライン（スクラブバー。FilmCraft（MIT OR Apache-2.0）の `panels/monitor.rs` の `mini_timeline`
 //!    の描き方を移したもの。M9.12）: 目盛り、チャプターポイントの旗、青い再生ヘッド。押す・ドラッグで動かす。
@@ -12,7 +12,8 @@ use crate::accessible::{Accessible as _, Item};
 use crate::craft_timeline::{self, style};
 use crate::i18n::{tl, tlf};
 use crate::icons::{self, Icon};
-use crate::timeline_view::{frame_rate, playhead_seconds, set_playhead_seconds, timecode};
+use crate::monitor_show::OnMonitor;
+use crate::timeline_view::{frame_rate, set_playhead_seconds, timecode};
 use crate::widgets::CraftTips as _;
 
 use disccraft_project::TimelineId;
@@ -51,7 +52,7 @@ const SEPARATOR: f32 = 10.0;
 const SEPARATOR_HEIGHT: f32 = 18.0;
 /// 字幕の 5 つのボタンの幅（`subtitle_buttons` が 26 おきに置く）。
 const SUBTITLES_WIDTH: f32 = 5.0 * 26.0;
-/// 1 フレーム戻す・再生・1 フレーム進める と、前のチャプター・番号・次のチャプター・チャプターを追加 の幅。
+/// 巻き戻し・再生・早送り と、前のチャプター・番号・次のチャプター・チャプターを追加 の幅。
 const MIDDLE_WIDTH: f32 = 3.0 * BAR_PITCH + SEPARATOR + 4.0 * BAR_PITCH;
 
 /// 操作バーのボタンの操作。
@@ -80,14 +81,15 @@ struct BarLayout {
 
 /// 操作バーの中ほどのボタンを Encore と同じくバーの中央 `center` に置き、`left`（セーフエリアの右）から `right`
 /// （タイムラインの長さの左）の間に入る DiscCraft の項目を決める。入らないときは速さ、ビルド結果を開く、字幕の
-/// ボタンの順に隠し、それでも入らなければ左に寄せる。
-fn bar_layout(left: f32, right: f32, center: f32) -> BarLayout {
+/// ボタンの順に隠し、それでも入らなければ左に寄せる。`titled` でないもの（スライドショー、M6.1424）に字幕のボタンはない。
+fn bar_layout((left, right): (f32, f32), center: f32, titled: bool) -> BarLayout {
     for (subtitles, speed, open) in [
         (true, true, true),
         (true, false, true),
         (true, false, false),
         (false, false, false),
     ] {
+        let subtitles = subtitles && titled;
         let middle = MIDDLE_WIDTH
             + if subtitles {
                 SUBTITLES_WIDTH + SEPARATOR
@@ -116,24 +118,25 @@ fn bar_layout(left: f32, right: f32, center: f32) -> BarLayout {
 
 impl DiscCraftApp {
     /// タイムラインを映しているモニターの操作部（2 段）。
-    pub(crate) fn timeline_controls(&mut self, ui: &mut Ui, id: TimelineId) {
-        let Some(timeline) = self.session.project.timeline(id).cloned() else {
-            return;
+    /// M6.1424: a slideshow's too, whose chapters are its slides; the subtitles' buttons and Add Chapter are a timeline's.
+    pub(crate) fn timeline_controls(&mut self, ui: &mut Ui, on: OnMonitor) {
+        let timeline = match on {
+            OnMonitor::Timeline(id) => Some(id),
+            OnMonitor::Show(_) => None,
         };
         let ctx = ui.ctx().clone();
+        // (The subtitles' buttons place them on the standard's frames, M6.1406: the time is shown, typed, dragged and
+        // stepped in its title's.)
         let (num, den) = frame_rate(self.session.project.settings.standard);
-        let fps = f64::from(num) / f64::from(den.max(1));
+        let (tc_num, tc_den) = self.monitor_rate(on);
+        let fps = f64::from(tc_num) / f64::from(tc_den.max(1));
         let step = 1.0 / fps.max(1.0);
-        let now = playhead_seconds(&ctx, id);
-        let end = Some(self.timeline_seconds(id))
+        let now = self.monitor_playhead(&ctx, on);
+        let end = Some(self.monitor_seconds(on))
             .filter(|seconds| *seconds > 0.0)
             .unwrap_or(now)
             .max(step);
-        let points: Vec<f64> = timeline
-            .chapters
-            .iter()
-            .map(|chapter| crate::timeline_view::ticks_to_seconds(chapter.time.0))
-            .collect();
+        let points = self.monitor_chapters(on);
         let chapter = crate::monitor::chapter_number(&points, now);
 
         let width = ui.available_width();
@@ -158,7 +161,7 @@ impl DiscCraftApp {
             crate::theme::BAR_SQUARE,
         );
         crate::monitor::safe_area_button(ui, safe, &mut self.show_monitor_safe_areas);
-        let now_text = timecode(now, num, den);
+        let now_text = timecode(now, tc_num, tc_den);
         let time_font = FontId::proportional(TIME_TEXT);
         // M9.77: measured with tabular figures, so the controls left of the time stay put while it runs.
         let time_width = crate::hot_text::tabular_width(&painter, &now_text, &time_font);
@@ -175,18 +178,23 @@ impl DiscCraftApp {
                 moved_to = Some(now + frames as f64 * step);
             }
             crate::hot_text::HotChange::Typed(text) => {
-                match disccraft_project::parse_time(&text, &self.session.project.settings) {
+                let rate = disccraft_project::FrameRate::new(i64::from(tc_num), i64::from(tc_den));
+                match disccraft_project::parse_time_at(&text, rate) {
                     Ok(time) => moved_to = Some(crate::timeline_view::ticks_to_seconds(time.0)),
-                    Err(error) => self.status = error.to_string(),
+                    Err(_) => self.status = crate::timeline_view::not_a_time(&text),
                 }
             }
             crate::hot_text::HotChange::None => {}
         }
 
-        // 中ほど: 字幕の 5 つのボタン | 1 フレーム戻す・再生・1 フレーム進める | 前のチャプター・番号・
+        // 中ほど: 字幕の 5 つのボタン | 巻き戻し・再生・早送り | 前のチャプター・番号・
         // 次のチャプター・チャプターを追加（Encore の並び）。
         let right = row1.max.x - time_width - 16.0;
-        let layout = bar_layout(safe.max.x + 10.0, right, row1.center().x);
+        let layout = bar_layout(
+            (safe.max.x + 10.0, right),
+            row1.center().x,
+            timeline.is_some(),
+        );
         let middle_y = row1.center().y;
         let lines = egui::Rangef::new(
             middle_y - SEPARATOR_HEIGHT / 2.0,
@@ -194,7 +202,7 @@ impl DiscCraftApp {
         );
         let slot = |x: f32| Rect::from_center_size(pos2(x + BAR_PITCH / 2.0, middle_y), BAR_BOX);
         let mut x = layout.start;
-        if layout.subtitles {
+        if let Some(id) = timeline.filter(|_| layout.subtitles) {
             self.subtitle_buttons(ui, pos2(x, safe.min.y), id, now, (num, den));
             x += SUBTITLES_WIDTH;
             crate::theme::bar_separator(&painter, x + SEPARATOR / 2.0 - 1.0, lines);
@@ -203,20 +211,21 @@ impl DiscCraftApp {
         let playing = self.is_playing();
         let mut pressed = None;
         for (icon, action, tip) in [
+            // M6.1308: Encore's tooltips (a click steps one frame; with Alt, to a GOP).
             (
                 Icon::StepBack,
                 Transport::StepBack,
-                tl!("Previous Frame (Left Arrow)"),
+                tl!("Step Backward - Hold Alt for previous GOP"),
             ),
             (
                 if playing { Icon::Pause } else { Icon::Play },
                 Transport::PlayStop,
-                tl!("Play / Stop (Space)"),
+                tl!("Play"),
             ),
             (
                 Icon::StepFwd,
                 Transport::StepForward,
-                tl!("Next Frame (Right Arrow)"),
+                tl!("Step Forward - Hold Alt for next GOP"),
             ),
         ] {
             if bar_button(ui, slot(x), icon, true, tip) {
@@ -249,7 +258,12 @@ impl DiscCraftApp {
             .tip(tlf!("Chapter {n}", n = number));
         x += BAR_PITCH;
         // Encore: 最後のチャプターでは灰色。
-        let next = crate::monitor::next_point(&points, now);
+        // M6.1424: after a slideshow's last slide, its first one (as in Encore).
+        let next = crate::monitor::next_point(&points, now).or_else(|| {
+            (timeline.is_none() && points.len() > 1)
+                .then(|| points.first().copied())
+                .flatten()
+        });
         if bar_button(
             ui,
             slot(x),
@@ -260,13 +274,15 @@ impl DiscCraftApp {
             pressed = Some(Transport::NextChapter);
         }
         x += BAR_PITCH;
-        // Encore: タイムラインの頭（チャプター 1 がある）では灰色。
+        // Encore: タイムラインの頭（チャプター 1 がある）では灰色。ツールチップは Encore の英語版と同じ「Add Chapter」（M6.1315）。
+        // M6.1348: ビデオ、音、字幕の終わりより後（残ったチャプターの黒）でも。
+        let fits = timeline.is_some_and(|id| self.chapter_fits(id, now));
         if bar_button(
             ui,
             slot(x),
             Icon::Marker,
-            now >= step / 2.0,
-            tl!("Add Chapter at Playhead"),
+            now >= step / 2.0 && fits,
+            tl!("Add Chapter"),
         ) {
             pressed = Some(Transport::AddChapter);
         }
@@ -327,39 +343,53 @@ impl DiscCraftApp {
             vec2(row1.width(), SCRUB),
         );
         if let Some(seconds) = scrub_bar(ui, bar, (now, end, fps), &now_text, &points) {
-            self.playback = None;
-            set_playhead_seconds(&ctx, id, seconds);
+            self.set_monitor_playhead(&ctx, on, seconds);
         }
 
+        // M6.1308: with Alt, as in Encore, to the previous or the next GOP of MPEG-2 that goes on the disc as it is.
+        let alt = ctx.input(|input| input.modifiers.alt);
         let target = match pressed {
-            Some(Transport::StepBack) => Some(step_frames(now, -1, fps, end)),
+            Some(Transport::StepBack) => Some(
+                timeline
+                    .filter(|_| alt)
+                    .and_then(|id| self.gop_step(&ctx, id, now, false))
+                    .unwrap_or_else(|| step_frames(now, -1, fps, end)),
+            ),
             Some(Transport::PlayStop) => {
                 self.toggle_playback(&ctx);
                 None
             }
-            Some(Transport::StepForward) => Some(step_frames(now, 1, fps, end)),
+            Some(Transport::StepForward) => Some(
+                timeline
+                    .filter(|_| alt)
+                    .and_then(|id| self.gop_step(&ctx, id, now, true))
+                    .unwrap_or_else(|| step_frames(now, 1, fps, end))
+                    .min(end),
+            ),
             Some(Transport::PreviousChapter) => {
                 Some(crate::monitor::prev_point(&points, now, step))
             }
             Some(Transport::NextChapter) => next,
             Some(Transport::AddChapter) => {
-                let _ = self.run_command(
-                    "timeline.addChapter",
-                    json!({ "timeline": id.0, "time": crate::timeline_view::seconds_to_ticks(now) }),
-                );
+                // M6.1348: none in the black after a chapter left past the end (Encore CS6 greys it there).
+                if let Some(id) = timeline.filter(|id| self.chapter_fits(*id, now)) {
+                    let _ = self.run_command(
+                        "timeline.addChapter",
+                        json!({ "timeline": id.0, "time": crate::timeline_view::seconds_to_ticks(now) }),
+                    );
+                }
                 None
             }
             None => None,
         };
         if let Some(seconds) = target.or(moved_to.map(|seconds| seconds.clamp(0.0, end))) {
-            // 動かしたら再生は止める。
-            self.playback = None;
-            set_playhead_seconds(&ctx, id, seconds);
+            // M6.1437: 再生中なら、そこから続く（Encore と同じ。`poll_playback`）。
+            self.set_monitor_playhead(&ctx, on, seconds);
         }
     }
 
     /// ← / → で、タイムラインビューアのタイムラインを 1 フレームずつ戻す / 進める（押し続けると続けて送る。
-    /// 再生中なら止める）。Home / End で頭と終わりへ（Encore と同じ。M6.476 でモニターの 先頭へ / 末尾へ の
+    /// 再生中なら、そこから再生が続く（M6.1437））。Home / End で頭と終わりへ（Encore と同じ。M6.476 でモニターの 先頭へ / 末尾へ の
     /// ボタンの代わりに）。Page Up / Page Down は前 / 次のチャプターポイントか編集点（クリップの境目と終わり）へ
     /// （M6.1002）。文字の入力中と、モニターでビルドしたディスクをプレビューしている間（矢印は
     /// リモコン）は何もしない。メニュービューアで選んだボタンを矢印で動かしたときは、そちらが先にキーを使う。
@@ -368,7 +398,7 @@ impl DiscCraftApp {
         if !self.keys_are_the_panels(ctx) || (self.project_preview.is_none() && self.preview.open) {
             return;
         }
-        let Some(id) = self.viewer_timeline() else {
+        let Some(on) = self.on_monitor() else {
             return;
         };
         // M6.1187: a row or a tile with the keyboard keeps the arrows, Home and End for its list.
@@ -397,49 +427,91 @@ impl DiscCraftApp {
         if frames == 0 && jump.is_none() {
             return;
         }
-        let Some(video) = self
-            .session
-            .project
-            .timeline(id)
-            .map(|timeline| timeline.video)
-        else {
-            return;
-        };
-        let (num, den) = frame_rate(self.session.project.settings.standard);
+        // (M6.1406: a frame of its title.)
+        let (num, den) = self.monitor_rate(on);
         let fps = f64::from(num) / f64::from(den.max(1));
-        let now = playhead_seconds(ctx, id);
-        let end = self.asset_seconds(video).unwrap_or(now);
+        let now = self.monitor_playhead(ctx, on);
+        let video = match on {
+            OnMonitor::Timeline(id) => self
+                .session
+                .project
+                .timeline(id)
+                .map(|timeline| timeline.video),
+            OnMonitor::Show(_) => None,
+        };
+        let end = match video {
+            Some(video) => self.asset_seconds(video).unwrap_or(now),
+            None => self.monitor_seconds(on),
+        };
         let to = match jump {
             Some(Jump::Start) => 0.0,
-            Some(Jump::End) => Some(self.timeline_seconds(id))
+            Some(Jump::End) => Some(self.monitor_seconds(on))
                 .filter(|seconds| *seconds > 0.0)
                 .unwrap_or(end),
             Some(Jump::Previous) => {
-                crate::monitor::prev_point(&self.edit_points(id), now, 1.0 / fps)
+                crate::monitor::prev_point(&self.edit_points(on), now, 1.0 / fps)
             }
             Some(Jump::Next) => {
-                crate::monitor::next_point(&self.edit_points(id), now).unwrap_or(now)
+                crate::monitor::next_point(&self.edit_points(on), now).unwrap_or(now)
             }
             None => step_frames(now, frames, fps, end),
         };
-        self.playback = None;
-        set_playhead_seconds(ctx, id, to);
+        self.set_monitor_playhead(ctx, on, to);
+    }
+
+    /// Where the previous (`forward` false) or the next GOP of the timeline `id` starts from `now` (seconds), as the
+    /// engine finds it; `None` where the clip there is converted for the disc (the monitor steps one frame). M6.1399: while
+    /// the GOPs are read (just after the file is imported) the playhead stays at `now` and goes to the GOP once they are
+    /// read ([`Self::put_off`]): the window waited for them.
+    pub(crate) fn gop_step(
+        &mut self,
+        ctx: &egui::Context,
+        id: TimelineId,
+        now: f64,
+        forward: bool,
+    ) -> Option<f64> {
+        let asked = json!({
+            "timeline": id.0,
+            "time": crate::timeline_view::seconds_to_ticks(now),
+            "forward": forward,
+        });
+        match self.step_gop(&asked) {
+            Ok(found) => gop_time(&found),
+            Err(error) if error == disccraft_engine::STILL_READING => {
+                let ctx = ctx.clone();
+                self.put_off(disccraft_build::unread(), move |app| {
+                    match app.step_gop(&asked) {
+                        Err(error) if error == disccraft_engine::STILL_READING => {
+                            Err(disccraft_build::unread())
+                        }
+                        answer => {
+                            if let Some(to) = answer.ok().as_ref().and_then(gop_time) {
+                                set_playhead_seconds(&ctx, id, to);
+                            }
+                            Ok(())
+                        }
+                    }
+                });
+                Some(now)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// `timeline.stepGop` with `asked`, put off by the window ([`Self::gop_step`]).
+    fn step_gop(&mut self, asked: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _put_off = disccraft_build::PutOff::begin(!self.wait_reads);
+        self.session.execute("timeline.stepGop", asked)
     }
 
     /// Where Page Up and Page Down stop: the chapter points, and where the video clips start and end.
-    fn edit_points(&mut self, id: disccraft_project::TimelineId) -> Vec<f64> {
-        let mut points: Vec<f64> = self
-            .session
-            .project
-            .timeline(id)
-            .map(|timeline| {
-                timeline
-                    .chapters
-                    .iter()
-                    .map(|chapter| crate::timeline_view::ticks_to_seconds(chapter.time.0))
-                    .collect()
-            })
-            .unwrap_or_default();
+    /// (M6.1424: a slideshow's slides and its end.)
+    fn edit_points(&mut self, on: OnMonitor) -> Vec<f64> {
+        let mut points = self.monitor_chapters(on);
+        let OnMonitor::Timeline(id) = on else {
+            points.push(self.monitor_seconds(on));
+            return points;
+        };
         for clip in self.timeline_clips(id) {
             points.extend([clip.start, clip.start + clip.duration]);
         }
@@ -454,6 +526,14 @@ enum Jump {
     End,
     Previous,
     Next,
+}
+
+/// The time (seconds) a `timeline.stepGop` answer goes to; `None` where the clip there is converted for the disc.
+fn gop_time(found: &serde_json::Value) -> Option<f64> {
+    found
+        .get("time")
+        .and_then(serde_json::Value::as_i64)
+        .map(crate::timeline_view::ticks_to_seconds)
 }
 
 /// `now` から `frames` フレーム（負なら戻る）動かした時刻。フレームの頭にそろえ、0 から `end` の間に収める。
@@ -631,7 +711,7 @@ mod tests {
         let full = SUBTITLES_WIDTH + SEPARATOR + MIDDLE_WIDTH;
         let extras = SPEED_WIDTH + OPEN_WIDTH + 2.0 * EXTRA_GAP;
         // Wide: everything, the middle in the bar's centre (Encore).
-        let wide = bar_layout(270.0, 1000.0, 540.0);
+        let wide = bar_layout((270.0, 1000.0), 540.0, true);
         assert_eq!(
             wide,
             BarLayout {
@@ -642,15 +722,15 @@ mod tests {
             }
         );
         // Room only just for all of it: pushed right up to the left end.
-        let tight = bar_layout(100.0, 100.0 + full + extras, 900.0);
+        let tight = bar_layout((100.0, 100.0 + full + extras), 900.0, true);
         assert!(tight.subtitles && tight.speed && tight.open);
         assert_eq!(tight.start, 100.0);
         // A little narrower: the speed menu goes first, then Open Build Output, then the subtitle buttons.
-        let no_speed = bar_layout(100.0, 100.0 + full + extras - 1.0, 400.0);
+        let no_speed = bar_layout((100.0, 100.0 + full + extras - 1.0), 400.0, true);
         assert!(no_speed.subtitles && !no_speed.speed && no_speed.open);
-        let no_open = bar_layout(100.0, 100.0 + full + OPEN_WIDTH, 400.0);
+        let no_open = bar_layout((100.0, 100.0 + full + OPEN_WIDTH), 400.0, true);
         assert!(no_open.subtitles && !no_open.speed && !no_open.open);
-        let bare = bar_layout(100.0, 100.0 + full - 1.0, 200.0);
+        let bare = bar_layout((100.0, 100.0 + full - 1.0), 200.0, true);
         assert_eq!(
             bare,
             BarLayout {
@@ -660,8 +740,12 @@ mod tests {
                 open: false,
             }
         );
+        // A slideshow has no subtitles' buttons, however wide the bar.
+        let show = bar_layout((270.0, 1000.0), 540.0, false);
+        assert!(!show.subtitles && show.speed && show.open);
+        assert_eq!(show.start, 540.0 - MIDDLE_WIDTH / 2.0);
         // No room at all: at the left, nothing extra.
-        let none = bar_layout(100.0, 120.0, 110.0);
+        let none = bar_layout((100.0, 120.0), 110.0, true);
         assert_eq!(none.start, 100.0);
         assert!(!none.subtitles && !none.speed && !none.open);
     }

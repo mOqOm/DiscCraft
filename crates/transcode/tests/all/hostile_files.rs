@@ -244,7 +244,13 @@ fn read_damaged(path: &Path, scratch: &Path, case: &[u8]) -> Result<(), (String,
             };
             Err((format!("panicked: {message}"), false))
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(("no answer in two minutes".to_owned(), true)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err((
+            format!(
+                "no answer in {} s",
+                disccraft_test_support::LONGEST_WAIT.as_secs()
+            ),
+            true,
+        )),
     }
 }
 

@@ -10,13 +10,17 @@
 
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
-use crate::photocraft::{CraftApp, find_app, full_path, open_with_default_app, unique_path};
+use crate::photocraft::{
+    CraftApp, find_app, full_path, open_with_default_app, unique_path_besides,
+};
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 use craft_ui::sections::DialogRole;
 use disccraft_menu::label::{DiscLabel, LabelNames, first_menu, named_chapters};
 use disccraft_project::{MenuBackground, MenuId};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The most entries of the project's folder looked at for a label made before labels were linked.
 const MAX_FOLDER_ENTRIES: usize = 10_000;
@@ -60,7 +64,7 @@ fn open_label_file(path: &Path) -> Result<&'static str, String> {
     };
     opened
         .map(|()| app.map_or_else(|| tl!("the default app"), CraftApp::name))
-        .map_err(|error| error.to_string())
+        .map_err(|error| crate::photocraft::not_opened_words(&error))
 }
 
 /// The newest label beside the project file `project` that File ▸ Create Disc Label… named for it
@@ -462,54 +466,18 @@ impl DiscCraftApp {
             Some(true) => {
                 self.disc_label = None;
                 self.create_disc_label(&dialog, chapters);
+                // Looked for soon ([`Self::poll_background`]), whatever the user does.
+                ui.ctx().request_repaint();
             }
             Some(false) => self.disc_label = None,
             None => self.disc_label = Some(dialog),
         }
     }
 
-    /// Writes the label of `dialog` beside the project and opens it in PhotoCraft.
+    /// Makes the label of `dialog` beside the project, then links it to the project and opens it in the app that edits
+    /// it. M6.1342: on a thread of its own, as DesignCraft's command line (or a PSD at 600 dpi: 2,835 pixels a side,
+    /// four layers of it) takes seconds, and the window did not answer until it was done.
     fn create_disc_label(&mut self, dialog: &DiscLabelDialog, chapters: Vec<String>) {
-        let picture = dialog
-            .background
-            .and_then(|id| self.session.project.menu(id).cloned())
-            .and_then(|menu| {
-                let frame = disccraft_project::frame_size(&self.session.project.settings);
-                let aspect = crate::menu_editor::menu_aspect(&menu, frame);
-                let video = match &menu.background {
-                    MenuBackground::Video { asset, .. } => {
-                        self.first_video_frame_pub(*asset, aspect > 1.5)
-                    }
-                    _ => None,
-                };
-                disccraft_menu::menu_background_rgb(
-                    &self.session.project,
-                    &menu,
-                    video
-                        .as_ref()
-                        .map(|(rgb, width, height)| (rgb.as_slice(), *width, *height)),
-                )
-                .ok()
-                .map(|(rgb, width, height)| (rgb, usize::from(width), usize::from(height), aspect))
-            });
-        let label = DiscLabel {
-            inner_mm: dialog.inner_mm,
-            outer_mm: dialog.outer_mm,
-            dpi: dialog.dpi,
-            title: dialog.title.clone(),
-            lines: if dialog.chapters {
-                chapters
-            } else {
-                Vec::new()
-            },
-            picture,
-            names: LabelNames {
-                face: tl!("Disc Face").to_owned(),
-                picture: tl!("Picture").to_owned(),
-                guides: tl!("Guides (hidden, not printed)").to_owned(),
-                lines: tl!("Chapters").to_owned(),
-            },
-        };
         let folder = match self
             .session
             .path
@@ -535,37 +503,87 @@ impl DiscCraftApp {
                 |stem| stem.to_string_lossy().into_owned(),
             );
         let base = crate::photocraft::file_name_for(&format!("{stem} {}", tl!("Disc Label")));
-        let mut overset = false;
-        let (path, app) = match &dialog.designcraft {
-            Some(cli) => {
-                let path = unique_path(&folder, &base, "designcraft");
-                match disccraft_menu::label::designcraft::make(&label, cli, &path) {
-                    Ok(made) => overset = made.chapters_overset,
-                    Err(error) => {
-                        self.status =
-                            tlf!("Cannot make the disc label: {message}", message = error);
-                        return;
-                    }
-                }
-                (path, CraftApp::Design)
-            }
-            None => {
-                let path = unique_path(&folder, &base, "psd");
-                if let Err(error) = disccraft_menu::label::export_disc_label_psd(&label, &path) {
-                    self.status = tlf!("Cannot make the disc label: {message}", message = error);
-                    return;
-                }
-                (path, CraftApp::Photo)
-            }
+        let (app, ext) = match &dialog.designcraft {
+            Some(_) => (CraftApp::Design, "designcraft"),
+            None => (CraftApp::Photo, "psd"),
         };
+        // (Nor the name of one still being made.)
+        let path = unique_path_besides(&folder, &base, ext, &self.files_being_written());
+        let menu = dialog
+            .background
+            .and_then(|id| self.session.project.menu(id).cloned());
+        let picture = menu.map(|menu| {
+            let frame = disccraft_project::frame_size(&self.session.project.settings);
+            let aspect = crate::menu_editor::menu_aspect(&menu, frame);
+            let video = match &menu.background {
+                MenuBackground::Video { asset, .. } => {
+                    self.first_video_frame_pub(*asset, aspect > 1.5)
+                }
+                _ => None,
+            };
+            (self.session.project.clone(), menu, video, aspect)
+        });
+        let mut label = DiscLabel {
+            inner_mm: dialog.inner_mm,
+            outer_mm: dialog.outer_mm,
+            dpi: dialog.dpi,
+            title: dialog.title.clone(),
+            lines: if dialog.chapters {
+                chapters
+            } else {
+                Vec::new()
+            },
+            picture: None,
+            names: LabelNames {
+                face: tl!("Disc Face").to_owned(),
+                picture: tl!("Picture").to_owned(),
+                guides: tl!("Guides (hidden, not printed)").to_owned(),
+                lines: tl!("Chapters").to_owned(),
+            },
+        };
+        let designcraft = dialog.designcraft.clone();
+        let overset = Arc::new(AtomicBool::new(false));
+        let left_out = Arc::clone(&overset);
+        let target = path.clone();
+        let language = self.language;
+        self.status = tlf!("Making the disc label {path}…", path = path.display());
+        self.on_a_thread(
+            vec![path.clone()],
+            move || {
+                // (The words are looked up per thread.)
+                crate::i18n::set_current(language);
+                label.picture = picture.and_then(|(project, menu, video, aspect)| {
+                    let video = video
+                        .as_ref()
+                        .map(|(rgb, width, height)| (rgb.as_slice(), *width, *height));
+                    disccraft_menu::menu_background_rgb(&project, &menu, video)
+                        .ok()
+                        .map(|(rgb, width, height)| {
+                            (rgb, usize::from(width), usize::from(height), aspect)
+                        })
+                });
+                match &designcraft {
+                    Some(cli) => disccraft_menu::label::designcraft::make(&label, cli, &target)
+                        .map(|made| left_out.store(made.chapters_overset, Ordering::Relaxed)),
+                    None => disccraft_menu::label::export_disc_label_psd(&label, &target),
+                }
+                .map_err(|error| tlf!("Cannot make the disc label: {message}", message = error))
+            },
+            move |window| window.disc_label_made(&path, app, overset.load(Ordering::Relaxed)),
+        );
+    }
+
+    /// The label at `path` is made: it is linked to the project and opened in `app` (`overset`: some chapters did not
+    /// fit even at the smallest size).
+    fn disc_label_made(&mut self, path: &Path, app: CraftApp, overset: bool) {
         // M6.509: linked to the project (kept when it is saved).
-        let linked = self.link_disc_label(&path);
+        let linked = self.link_disc_label(path);
         let opened = match find_app(app) {
             Some(exe) => std::process::Command::new(exe)
-                .arg(full_path(&path))
+                .arg(full_path(path))
                 .spawn()
                 .map(|_| ()),
-            None => open_with_default_app(&path),
+            None => open_with_default_app(path),
         };
         let note = match opened {
             Ok(()) => tlf!(
@@ -576,7 +594,7 @@ impl DiscCraftApp {
             Err(error) => tlf!(
                 "Disc label made: {path} (it could not be opened: {message})",
                 path = path.display(),
-                message = error
+                message = crate::photocraft::not_opened_words(&error)
             ),
         };
         let note = if linked {
@@ -633,6 +651,56 @@ mod tests {
         assert_eq!(label_app(Path::new("a.PSB")), Some(CraftApp::Photo));
         assert_eq!(label_app(Path::new("a.pdf")), None);
         assert_eq!(label_app(Path::new("label")), None);
+    }
+
+    /// M6.1342: Create makes the label on a thread of its own: the window goes on at once, and the label is linked (and
+    /// opened) once it is made. A second one made meanwhile has a name of its own.
+    #[test]
+    fn a_label_is_made_away_from_the_window() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("label-thread")?;
+        let mut window = crate::ui_test::Window::new();
+        window.app.session.save(Some(&dir.join("disc.dcproj")))?;
+        let name = crate::i18n::tl!("Disc Label");
+        let names = [format!("disc {name}.psd"), format!("disc {name} 2.psd")];
+        for name in &names {
+            window.app.open_disc_label();
+            let _ = window.settle();
+            let _ = window.click(crate::i18n::tl!("Create"));
+            assert!(window.app.disc_label.is_none(), "the dialog closed");
+            // Being made: the pass that Create was clicked in did not wait for it. (The one before may be done, and
+            // the status bar say so.)
+            assert!(!window.app.background.is_empty(), "{}", window.app.status);
+            let linked = window.app.session.project.settings.disc_label.as_deref();
+            assert!(
+                linked.is_none_or(|path| !path.ends_with(name.as_str())),
+                "{linked:?}"
+            );
+        }
+        let started = std::time::Instant::now();
+        while window.app.has_background_work() {
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{}",
+                window.app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = window.pass(Vec::new());
+        }
+        for name in &names {
+            assert!(disccraft_photo::psd_page_count(&dir.join(name)).is_ok());
+        }
+        let linked = window.app.session.project.settings.disc_label.as_deref();
+        assert!(
+            linked.is_some_and(|path| names.iter().any(|name| path.ends_with(name.as_str()))),
+            "{linked:?}"
+        );
+        // The sandbox kept it from opening in its default app: that is what the status says.
+        assert!(
+            window.app.status.contains("not opened in the UI sweep"),
+            "{}",
+            window.app.status
+        );
+        Ok(())
     }
 
     /// M6.509: a label made before labels were linked is found beside the project by the name Create Disc Label…

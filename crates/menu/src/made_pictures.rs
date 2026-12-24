@@ -52,6 +52,8 @@ pub(crate) enum Part {
     Frame(usize, usize),
     /// A button set of a page whose button was converted to an object, as Encore leaves it (M6.1259).
     Object(usize, usize),
+    /// Such a set without its video frame, which is drawn on its own (M6.1324).
+    ObjectWithoutFrame(usize, usize),
 }
 
 /// A picture's file as it was when it was made, what it is of it, and the size asked for.
@@ -181,7 +183,7 @@ pub(crate) mod tests {
         let draw = |project: &Project| {
             READ.set(0);
             let menu = project.menus.get(&id).unwrap();
-            let drawn = crate::render_menu_preview(project, menu).unwrap();
+            let drawn = crate::render_menu(project, menu).unwrap();
             (drawn.rgb, READ.get())
         };
         // (The layer in two sizes: on its side it is as large as upright.)

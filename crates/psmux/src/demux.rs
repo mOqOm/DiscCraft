@@ -52,61 +52,13 @@ pub fn is_program_stream(head: &[u8]) -> bool {
 /// When reading or writing fails, or the stream is too damaged to follow.
 pub fn demux(
     input: &mut dyn Read,
-    video: Option<&mut dyn Write>,
-    ac3: Option<&mut dyn Write>,
-    video_limit: Option<u64>,
-) -> io::Result<Demuxed> {
-    demux_with(input, video, ac3, None, video_limit)
-}
-
-/// Reads the program stream `input` and writes the payload of its first MPEG audio stream (stream ids 0xC0–0xDF:
-/// a VCD's MPEG-1 Layer II, M6.350) to `audio`; how many bytes.
-///
-/// # Errors
-///
-/// When reading or writing fails, or the stream is too damaged to follow.
-pub fn demux_mpeg_audio(input: &mut dyn Read, audio: &mut dyn Write) -> io::Result<u64> {
-    let mut written = 0_u64;
-    let mut counting = CountingWriter {
-        inner: audio,
-        written: &mut written,
-    };
-    demux_with(input, None, None, Some(&mut counting), None)?;
-    Ok(written)
-}
-
-/// A writer that counts what goes through it.
-struct CountingWriter<'a> {
-    inner: &'a mut dyn Write,
-    written: &'a mut u64,
-}
-
-impl Write for CountingWriter<'_> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let count = self.inner.write(data)?;
-        *self.written = self
-            .written
-            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-/// [`demux`], also writing the first MPEG audio stream to `mpeg_audio`.
-fn demux_with(
-    input: &mut dyn Read,
     mut video: Option<&mut dyn Write>,
     mut ac3: Option<&mut dyn Write>,
-    mut mpeg_audio: Option<&mut dyn Write>,
     video_limit: Option<u64>,
 ) -> io::Result<Demuxed> {
     let mut found = Demuxed::default();
     let mut video_id: Option<u8> = None;
     let mut ac3_id: Option<u8> = None;
-    let mut mpeg_audio_id: Option<u8> = None;
     let mut window = [0xFF_u8; 3];
     let mut skipped = 0_u64;
     let mut packet = Vec::new();
@@ -207,14 +159,7 @@ fn demux_with(
                         }
                     }
                     // MPEG audio.
-                    0xC0..=0xDF => {
-                        found.other_audio = true;
-                        if *mpeg_audio_id.get_or_insert(id) == id
-                            && let Some(out) = mpeg_audio.as_mut()
-                        {
-                            out.write_all(pes_payload(&packet))?;
-                        }
-                    }
+                    0xC0..=0xDF => found.other_audio = true,
                     _ => {}
                 }
             }
@@ -395,10 +340,6 @@ mod tests {
         let found = demux(&mut bytes.as_slice(), Some(&mut video), None, None)?;
         assert_eq!(video, [0, 0, 1, 0xB3, 0x16, 0, 7, 8, 9]);
         assert!(found.other_audio);
-        // Its MPEG audio, for the sound to be converted from.
-        let mut audio = Vec::new();
-        let written = super::demux_mpeg_audio(&mut bytes.as_slice(), &mut audio)?;
-        assert_eq!((written, audio), (2, vec![0xFF, 0xFD]));
         Ok(())
     }
 }

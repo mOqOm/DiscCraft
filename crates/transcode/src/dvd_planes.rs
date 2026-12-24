@@ -12,7 +12,8 @@
 //! 4:2:0 from two lines of the same field (13818-2 6.1.1.8: a 4:2:0 chroma line of an interlaced frame belongs to one
 //! field), the chroma is scaled a field at a time, and the colours are moved a field at a time.
 //!
-//! What the planes do not take is rendered through RGB as before: RGB pictures, odd sizes or places in the frame. A progressive picture in HDR or BT.2020 colours is made BT.601's first, by a table (M12.71,
+//! What the planes do not take is rendered through RGB as before: RGB pictures, odd sizes or places in the frame (but
+//! M6.1307: a picture may start on an odd pixel, as PAL's 702 does from pixel 9). A progressive picture in HDR or BT.2020 colours is made BT.601's first, by a table (M12.71,
 //! [`crate::colour_table::standard_picture`]).
 
 use std::borrow::Cow;
@@ -86,14 +87,14 @@ pub(crate) fn plane_frame420_as(
         usize::try_from(geometry.width).ok()?,
         usize::try_from(geometry.height).ok()?,
     );
-    // The chroma's lines are whole: two luma lines each, and with fields two of each field.
+    // The chroma's lines are whole: two luma lines each, and with fields two of each field. M6.1307: a picture may start on
+    // an odd pixel (PAL's 702 from pixel 9): its chroma is made where the frame's samples lie on it ([`chroma_place`]).
     let step = if fields { 4 } else { 2 };
     let fits = |value: usize, by: usize| value.is_multiple_of(by);
     if !(fits(picture.width, 2)
         && fits(picture.height, step)
         && fits(ow, 2)
         && fits(oh, step)
-        && fits(place.0, 2)
         && fits(place.2, 2)
         && fits(place.1, step)
         && fits(place.3, step)
@@ -220,7 +221,8 @@ fn scaled(
     if wanted == Wanted::Luma {
         return Some((out_y, out_u, out_v));
     }
-    let (x, y, w, h) = place;
+    let (_, y, w, h) = place;
+    let (x, chroma) = chroma_place(place.0);
     for (source, out) in [(&*picture.u, &mut out_u), (&*picture.v, &mut out_v)] {
         if fields && max_quality {
             // M6.651: an interlaced picture's chroma lines alternate between its fields as its luma lines do.
@@ -229,8 +231,8 @@ fn scaled(
                 (sw / 2, sh / 2),
                 out,
                 ow / 2,
-                (x / 2, y / 2, w / 2, h / 2),
-                Samples::Chroma,
+                (x, y / 2, w / 2, h / 2),
+                chroma,
             )?;
         } else if fields {
             // Each field's chroma lines on their own: a quarter of the luma's lines each.
@@ -245,8 +247,8 @@ fn scaled(
                     (sw / 2, sh / 4),
                     half,
                     ow / 2,
-                    (x / 2, y / 4, w / 2, h / 4),
-                    (Samples::Chroma, enlarge, Shrink::Whole),
+                    (x, y / 4, w / 2, h / 4),
+                    (chroma, enlarge, Shrink::Whole),
                 )?;
             }
             let [top, bottom] = &halves;
@@ -257,12 +259,24 @@ fn scaled(
                 (sw / 2, sh / 2),
                 out,
                 ow / 2,
-                (x / 2, y / 2, w / 2, h / 2),
-                (Samples::Chroma, enlarge, shrink),
+                (x, y / 2, w / 2, h / 2),
+                (chroma, enlarge, shrink),
             )?;
         }
     }
     Some((out_y, out_u, out_v))
+}
+
+/// M6.1307: the first of the frame's 4:2:0 chroma samples across a picture that starts at pixel `x` of the frame, and how
+/// they lie on it: on its even pixels from an even `x` ([`Samples::Chroma`]), on its odd ones from an odd `x` (the sample
+/// on pixel `x - 1` is outside it, black's; [`Samples::ChromaFromSecond`]). A picture of an even width has as many as half
+/// its pixels either way.
+fn chroma_place(x: usize) -> (usize, Samples) {
+    if x.is_multiple_of(2) {
+        (x / 2, Samples::Chroma)
+    } else {
+        (x / 2 + 1, Samples::ChromaFromSecond)
+    }
 }
 
 /// The luma's part of `picture`'s chroma for `map` ([`ColourMap::luma_part`]) scaled into `place` of an `ow` x `oh`

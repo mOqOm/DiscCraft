@@ -220,6 +220,7 @@ fn disc(
         mode: RateMode::Vbr,
         interlaced,
         wide: false,
+        preset: Default::default(),
     };
     transcode_h264(film, &es, &es.with_extension("idx"), &options, &mut |_| {}).unwrap();
     es

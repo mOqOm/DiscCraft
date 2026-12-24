@@ -1,9 +1,11 @@
 //! 画面のパネル（[docs/ui-parity.md](../../../docs/ui-parity.md) §2）。
 //!
-//! メニューバーの下にツールバー、いちばん下にステータスバーを置き、その間を craft-libs の craft-ui のドッキング
+//! いちばん下にステータスバーを置き、その上を craft-libs の craft-ui のドッキング
 //! （`DockArea`。FilmCraft などの Craft と同じもの）に任せる。craft-ui がタブグループ、タブの並べ替え・移動・分割・
 //! フローティング、閉じる操作を描いて受け持ち、DiscCraft は各パネルの中身とタブの名前、グループの頭のパネルの
 //! メニュー（≡）、ビューアのタブの切り替えのリストを描く。並びはワークスペース（[`crate::workspace`]）として保存する。
+//! M6.1308: ツール（ツールと プレビュー とワークスペースの選択）も Encore と同じくパネルで、はじめは上の端の帯
+//! （1 つだけで上か下の端にあるときは、タブの帯のないグループに DiscCraft が帯を描く。左端の点をつまんで動かす）。
 
 use crate::DiscCraftApp;
 use crate::app::Selection;
@@ -16,7 +18,11 @@ use crate::workspace::{Panel, WorkspaceId, WorkspacePreset, permissions};
 
 use craft_behavior::dock::{Action, Node, PanelState, Permissions, Target};
 use craft_ui::contract::{Bind, BodyCx};
-use craft_ui::docking::{DockConfig, DockEvent, DockPanels, PanelSpec, PanelSpecs, SourceKind};
+use craft_ui::contract::{Props as _, Show as _, SizeLimits};
+use craft_ui::docking::{
+    DockConfig, DockEvent, DockPanels, DragUnit, GroupAt, GroupGrip, PanelKey, PanelSpec,
+    PanelSpecs, SourceKind,
+};
 use craft_ui::patterns::dock::DockArea;
 use disccraft_project::{MenuId, TimelineId};
 use egui::{Sense, Ui};
@@ -73,6 +79,11 @@ const FLOAT_OFFSET: f32 = 24.0;
 
 /// The widest name a viewer's tab shows whole; a longer one is shortened in the middle.
 const TAB_NAME_WIDTH: f32 = 240.0;
+/// M6.1308: the room at the start of the Tools panel's strip (its group alone, with no tab) that drags it, with the grip.
+const TOOLS_GRIP_ROOM: f32 = 14.0;
+/// The least size of a panel's body, the suite's Compact set's floor (`size.pane.least`): the panels keep it as their own
+/// since M6.1308 lowered the floor to the Tools panel's strip ([`crate::workspace::TOOLS_HEIGHT`]).
+pub(crate) const PANE_LEAST: f32 = 40.0;
 
 /// ドッキングの領域が読む各パネルの名前（タブの文字）。ビューアは開いている項目の名前、前面のビューアで切り替えの
 /// リストを出すものは、その場所を後ろに空ける。中身が変わったときだけ書き換える（領域はその版で読み直す）。
@@ -82,6 +93,9 @@ pub(crate) struct DiscSpecs {
     labels: Vec<String>,
     /// `Panel::ALL` の順の、グループの前面に出ているか（Encore と同じく、× は前面のタブにだけ出す）。
     front: Vec<bool>,
+    /// M6.1308: the Tools panel is alone in a docked group above or below other panels, Encore's strip: a group with no
+    /// tab strip, which DiscCraft shows itself (`group_view`).
+    tools_strip: bool,
 }
 
 impl PanelSpecs<Panel> for DiscSpecs {
@@ -94,7 +108,18 @@ impl PanelSpecs<Panel> for DiscSpecs {
             .unwrap_or_else(|| panel.title().to_owned());
         // 中身は DiscCraft の egui のまま描く。浮かべた窓は、Encore と同じく OS の窓（メインの窓の外へ、ほかの
         // モニターへも出せる。M9.55）。
-        PanelSpec::new(label).host_body().allow_native(true)
+        let spec = PanelSpec::new(label).host_body().allow_native(true);
+        if *panel != Panel::Tools {
+            return spec.limits(SizeLimits::at_least(egui::vec2(PANE_LEAST, PANE_LEAST)));
+        }
+        // M6.1308: as in Encore, the Tools panel alone in its group shows no tab, and docked so it is a strip with a
+        // grip at its start.
+        let spec = spec.hide_lone_tab(true);
+        if self.tools_strip {
+            spec.canvas()
+        } else {
+            spec
+        }
     }
 
     /// どのパネルも動かし、浮かべられる。タブの × は前面のタブにだけ出す（後ろのタブは名前だけ。Encore と同じ）。
@@ -129,14 +154,6 @@ fn dock_config() -> DockConfig {
 impl DiscCraftApp {
     /// メニューバーの下のすべてを描く。
     pub(crate) fn draw_groups(&mut self, ui: &mut Ui) {
-        // Encore's Tools panel; Window ▸ Tools (Ctrl+F4) hides it.
-        if self.show_tools {
-            egui::Panel::top("toolbar")
-                .frame(bar_frame())
-                .show_separator_line(false)
-                .show(ui, |ui| self.toolbar(ui));
-        }
-
         egui::Panel::bottom("status_bar")
             .frame(bar_frame())
             .show_separator_line(false)
@@ -170,10 +187,15 @@ impl DiscCraftApp {
             .iter()
             .map(|panel| self.panel_front(*panel))
             .collect();
-        if self.dock_specs.labels != labels || self.dock_specs.front != front {
+        let tools_strip = self.tools_strip(Panel::Tools);
+        if self.dock_specs.labels != labels
+            || self.dock_specs.front != front
+            || self.dock_specs.tools_strip != tools_strip
+        {
             self.dock_specs.edit(|specs| {
                 specs.labels = labels;
                 specs.front = front;
+                specs.tools_strip = tools_strip;
             });
         }
         let specs = std::mem::take(&mut self.dock_specs);
@@ -260,6 +282,10 @@ impl DiscCraftApp {
             windows: Vec::new(),
         };
         for (panel, bar) in bars {
+            // M6.1308: the Tools panel's strip has none, as in Encore.
+            if bar_menus.app.tools_strip(panel) {
+                continue;
+            }
             bar_menus.bar_menu(ui, panel, bar);
         }
         bar_menus.tab_menu(ui);
@@ -295,6 +321,10 @@ impl DiscCraftApp {
         }
         if !actions.is_empty() {
             self.apply_dock(actions);
+        }
+        if let Some(id) = self.workspace_to.take() {
+            self.set_workspace(id);
+            ui.ctx().request_repaint();
         }
         self.save_dock_when_idle(ui.ctx());
     }
@@ -411,7 +441,12 @@ impl DiscCraftApp {
             return;
         };
         let ctx = ui.ctx();
-        if ctx.dragged_id().is_some() || self.floating(panel) || !self.panel_front(panel) {
+        // (Encore's Tools panel is never outlined.)
+        if ctx.dragged_id().is_some()
+            || self.floating(panel)
+            || !self.panel_front(panel)
+            || panel == Panel::Tools
+        {
             return;
         }
         let Some(body) = self
@@ -538,6 +573,11 @@ impl DiscCraftApp {
             self.apply_dock(vec![Action::activate(panel)]);
             return;
         }
+        // M6.1308: the Tools panel with no place of its own to go back to goes along the top, as at first.
+        if panel == Panel::Tools && self.dock.add_tools(false) {
+            self.dock_dirty = true;
+            return;
+        }
         let fallback = panel
             .neighbours()
             .iter()
@@ -588,30 +628,82 @@ impl DiscCraftApp {
         }
     }
 
-    /// ツールバー。左にツール（選択 / テキスト / ズーム）とプレビュー、右端にワークスペースの選択を置く
-    /// （Encore と同じ位置）。
-    fn toolbar(&mut self, ui: &mut Ui) {
+    /// Whether `panel`'s group is the Tools panel alone, docked above or below other panels (M6.1308): Encore's strip,
+    /// with no tab.
+    pub(crate) fn tools_strip(&self, panel: Panel) -> bool {
+        !self.floating(panel)
+            && group_of(self.dock.layout(), panel).0 == [Panel::Tools]
+            && crate::workspace::tools_in_row(self.dock.layout())
+    }
+
+    /// The Tools panel's strip in `rect` (its docked group alone, which has no tab strip): the grip at the start, which
+    /// drags it, then the tools (Selection, Text, Zoom), PhotoCraft and Preview, and at the end the choice of the
+    /// workspace, as in Encore.
+    fn tools_strip_view(&mut self, ui: &mut Ui, rect: egui::Rect) {
+        ui.painter().rect_filled(rect, 0.0, crate::theme::PANEL);
+        let grip = egui::Rect::from_min_size(rect.min, egui::vec2(TOOLS_GRIP_ROOM, rect.height()));
+        let _ = GroupGrip::new(DragUnit::Group(Panel::Tools), PanelKey::of(&Panel::Tools))
+            .label(tl!("Tools"))
+            .show_at(ui, grip);
+        for column in 0..2 {
+            for row in 0..4 {
+                let center = egui::pos2(
+                    grip.left() + 5.0 + column as f32 * 3.5,
+                    grip.center().y - 5.25 + row as f32 * 3.5,
+                );
+                ui.painter().circle_filled(center, 0.9, crate::theme::TEXT);
+            }
+        }
+        let room = egui::Rect::from_min_max(
+            egui::pos2(grip.right(), rect.top()),
+            egui::pos2(
+                rect.right() - f32::from(crate::theme::GROUP_MARGIN),
+                rect.bottom(),
+            ),
+        );
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(room)
+                .id_salt("tools_strip")
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        row.set_clip_rect(rect.intersect(ui.clip_rect()));
+        self.tool_buttons(&mut row);
+        self.workspace_choice(&mut row);
+    }
+
+    /// The Tools panel among other panels (M6.1308): the tools, then the choice of the workspace below them, as Encore
+    /// wraps them.
+    fn tools_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| self.tool_buttons(ui));
         ui.horizontal(|ui| {
-            self.tool_buttons(ui);
-            self.workspace_choice(ui);
+            ui.label(tl!("Workspace:"));
+            self.workspace_list(ui);
         });
     }
 
     fn workspace_choice(&mut self, ui: &mut Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let chosen = crate::select::Choice::new(tl!("Workspace:"), self.workspace.clone())
-                .options(self.workspace_ids().into_iter().map(|id| {
-                    let label = id.label();
-                    (id, label)
-                }))
-                .unlisted(self.workspace.label())
-                .show(ui)
-                .picked;
+            self.workspace_list(ui);
             ui.label(tl!("Workspace:"));
-            if let Some(id) = chosen {
-                self.set_workspace(id);
-            }
         });
+    }
+
+    /// The list of the workspaces: choosing one arranges the panels so.
+    fn workspace_list(&mut self, ui: &mut Ui) {
+        let chosen = crate::select::Choice::new(tl!("Workspace:"), self.workspace.clone())
+            .options(self.workspace_ids().into_iter().map(|id| {
+                let label = id.label();
+                (id, label)
+            }))
+            .unlisted(self.workspace.label())
+            .show(ui)
+            .picked;
+        if chosen.is_some() {
+            // Not now: other panels are drawn already where they were, and would be drawn a second time where the other
+            // workspace has them ([`Self::dock_area`]).
+            self.workspace_to = chosen;
+        }
     }
 
     /// 選べるワークスペース: 組み込みのもの、名前を付けて保存したもの（作った順）。
@@ -676,10 +768,10 @@ impl DiscCraftApp {
             // メニューのタブは上下に分かれ、それぞれがスクロールする。
             Panel::Menus => self.menus_tab(ui),
             Panel::Timelines => {
-                fill_scroll("timelines_tab").show(ui, |ui| self.timelines_tab(ui));
+                scrolled(ui, "timelines_tab", |ui| self.timelines_tab(ui));
             }
             Panel::Build => {
-                fill_scroll("build_tab").show(ui, |ui| self.build_tab(ui));
+                scrolled(ui, "build_tab", |ui| self.build_tab(ui));
             }
             Panel::Monitor => self.monitor_view(ui),
             Panel::MenuViewer => match self.viewer_menu() {
@@ -696,28 +788,34 @@ impl DiscCraftApp {
                 }
             },
             Panel::Properties => {
-                fill_scroll("properties_tab").show(ui, |ui| self.properties_tab(ui));
+                scrolled(ui, "properties_tab", |ui| self.properties_tab(ui));
             }
             Panel::Disc => {
-                fill_scroll("disc_tab").show(ui, |ui| self.disc_sheet(ui));
+                scrolled(ui, "disc_tab", |ui| self.disc_sheet(ui));
             }
             Panel::Library => {
-                fill_scroll("library_tab").show(ui, |ui| self.library_tab(ui));
+                scrolled(ui, "library_tab", |ui| self.library_tab(ui));
             }
             Panel::Layers => {
-                fill_scroll("layers_tab").show(ui, |ui| self.layers_tab(ui));
+                scrolled(ui, "layers_tab", |ui| self.layers_tab(ui));
             }
             Panel::Progress => {
-                fill_scroll("progress_tab").show(ui, |ui| self.progress_panel(ui));
+                scrolled(ui, "progress_tab", |ui| self.progress_panel(ui));
             }
             Panel::Character => {
-                fill_scroll("character_tab").show(ui, |ui| self.character_panel(ui));
+                scrolled(ui, "character_tab", |ui| self.character_panel(ui));
             }
             Panel::Metadata => {
-                fill_scroll("metadata_tab").show(ui, |ui| self.metadata_panel(ui));
+                scrolled(ui, "metadata_tab", |ui| self.metadata_panel(ui));
             }
             Panel::Styles => {
-                fill_scroll("styles_tab").show(ui, |ui| self.styles_panel(ui));
+                scrolled(ui, "styles_tab", |ui| self.styles_panel(ui));
+            }
+            // M6.1308: alone in a docked group, DiscCraft's own strip (`tools_strip_view`).
+            Panel::Tools => {
+                if !self.tools_strip(panel) {
+                    self.tools_panel(ui);
+                }
             }
             // タイムラインビューアは自分でスクロールする（下にズームのバー）。
             Panel::TimelineViewer => match self.viewer_timeline() {
@@ -728,7 +826,7 @@ impl DiscCraftApp {
             },
             Panel::SlideshowViewer => match self.viewer_slideshow() {
                 Some(id) => {
-                    fill_scroll("slideshow_tab").show(ui, |ui| self.slideshow_view(ui, id));
+                    scrolled(ui, "slideshow_tab", |ui| self.slideshow_view(ui, id));
                 }
                 None => {
                     ui.label(tl!("Choose a slideshow"));
@@ -789,17 +887,20 @@ impl DiscCraftApp {
             .filter(|id| self.session.project.menu(*id).is_some())
     }
 
-    /// File ▸ Close: closes the item the viewer of the selected kind of item shows, as its tab's ▼ 閉じる does
-    /// (M6.539), else the one the viewer last clicked shows. The item stays in the project; opening it again brings it
-    /// back.
+    /// File ▸ Close: closes the item the viewer in use shows, as its tab's ▼ 閉じる does (M6.539). The item stays in the
+    /// project; opening it again brings it back. M6.1307: as in Encore, only from the viewer in use (the last clicked);
+    /// with another panel in use (Project, Monitor, Properties, Build) or an empty viewer it is grey and does nothing.
+    /// (It was the viewer of the selected kind of item before.)
     pub(crate) fn close_viewer(&mut self) {
-        let panel = viewer_of(self.selection).or_else(|| {
-            self.active_panel
-                .filter(|panel| !self.viewer_items(*panel).is_empty())
-        });
-        if let Some(panel) = panel {
+        if let Some(panel) = self.viewer_to_close() {
             self.close_in_viewer(panel);
         }
+    }
+
+    /// M6.1307: the viewer File ▸ Close closes in: the one in use, when it shows an item.
+    pub(crate) fn viewer_to_close(&self) -> Option<Panel> {
+        self.active_panel
+            .filter(|panel| self.viewer_selection(*panel).is_some())
     }
 
     /// Note `selection` as opened in its viewer (M6.539): once, in the order opened.
@@ -869,6 +970,13 @@ impl DiscCraftApp {
 
     /// タイムラインビューアに出すタイムライン。
     pub(crate) fn viewer_timeline(&self) -> Option<TimelineId> {
+        // M6.1413: one Import ▸ Timeline… opened without choosing it.
+        if let Some(id) = self
+            .opened_unchosen
+            .filter(|id| self.session.project.timeline(*id).is_some())
+        {
+            return Some(id);
+        }
         if let Selection::Timeline(id) = self.selection {
             return Some(id);
         }
@@ -1003,8 +1111,8 @@ impl DiscContent<'_> {
             egui::Id::unique("panel_menu_button").with(active),
             Sense::click(),
         );
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Panel Menu")));
+        // M6.1445: named as a button drawn by hand is, so that it is outlined while it has the keyboard.
+        let response = crate::widgets::CraftTips::named(response, tl!("Panel Menu"), (true, false));
         if response.hovered() {
             ui.painter().rect_filled(
                 rect,
@@ -1031,7 +1139,8 @@ impl DiscContent<'_> {
     }
 
     /// Encore のパネルのメニュー（タブの帯の右端の ≡）: パネルのドッキングを解除 / フレームのドッキングを解除 /
-    /// パネルを閉じる / フレームを閉じる / フレームを最大化、そのあとにパネルごとの項目（フローチャート、ライブラリ）。
+    /// パネルを閉じる / フレームを閉じる / フレームを最大化、そのあとにパネルごとの項目（フローチャート、ライブラリ、
+    /// 文字）。
     /// フローティングの窓では、ドッキングを解除 と 最大化 は選べない。Encore と同じく、どの項目の名前もチェックの
     /// 印の列の後ろから始まる。
     fn panel_menu_items(
@@ -1096,10 +1205,10 @@ impl DiscContent<'_> {
     }
 }
 
-/// パネルのメニューにパネルごとの項目があるか（Encore では フローチャート と ライブラリ。文字 と メタデータ の
-/// 項目は DiscCraft にない機能なので出さない）。
+/// パネルのメニューにパネルごとの項目があるか（Encore では フローチャート、ライブラリ、文字（M6.1318）。
+/// メタデータ の項目は DiscCraft にない機能なので出さない）。
 fn has_panel_items(panel: Panel) -> bool {
-    matches!(panel, Panel::Flowchart | Panel::Library)
+    matches!(panel, Panel::Flowchart | Panel::Library | Panel::Character)
 }
 
 impl DiscCraftApp {
@@ -1108,6 +1217,7 @@ impl DiscCraftApp {
         match panel {
             Panel::Flowchart => self.flow_panel_menu(ui),
             Panel::Library => self.library_menu(ui),
+            Panel::Character => self.character_panel_menu(ui),
             _ => {}
         }
     }
@@ -1141,6 +1251,28 @@ impl DockPanels<Panel> for DiscContent<'_> {
         ui.allocate_rect(rect, Sense::hover());
         if self.app.floating(*panel) {
             self.app.floating_chrome(ui, *panel, rect);
+        }
+    }
+
+    /// M6.1308: the Tools panel's strip (its docked group alone) is DiscCraft's own: a grip, the tools and the choice of
+    /// the workspace, as tall as [`crate::workspace::TOOLS_HEIGHT`].
+    fn group_view(
+        &mut self,
+        panels: &[Panel],
+        _active: usize,
+        ui: &mut Ui,
+        at: GroupAt,
+        _cx: &mut BodyCx<'_>,
+    ) -> Option<f32> {
+        if panels != [Panel::Tools] || !self.app.tools_strip(Panel::Tools) {
+            return None;
+        }
+        match at {
+            GroupAt::Show(rect) => {
+                self.app.tools_strip_view(ui, rect);
+                Some(rect.height())
+            }
+            _ => Some(crate::workspace::TOOLS_HEIGHT),
         }
     }
 
@@ -1361,6 +1493,16 @@ fn fill_scroll(id: &str) -> egui::ScrollArea {
         .auto_shrink([false, false])
 }
 
+/// `body` in a [`fill_scroll`] area. M6.1445: what the keyboard moved to in it is scrolled into sight
+/// ([`crate::accessible::revealing`]): Tab went on to the fields of Properties below its bottom edge unseen, and
+/// (M6.1454) to its combo boxes, check boxes and buttons.
+fn scrolled(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui)) {
+    let key = egui::Id::unique("disccraft scrolled panel")
+        .with(id)
+        .with(ui.ctx().viewport_id());
+    let _ = fill_scroll(id).show(ui, |ui| crate::accessible::revealing(ui, key, body));
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DiscContent, FLOAT_OFFSET, Panel, focus_path};
@@ -1439,10 +1581,19 @@ mod tests {
         assert_eq!(names(&app), ["B"]);
         assert_eq!(app.viewer_menu(), Some(second));
         assert!(app.selection == Selection::None);
-        // File ▸ Close does the same for the selected menu's viewer.
+        // File ▸ Close does the same in the viewer in use (M6.1307: as in Encore, not with the Project panel in use).
         app.select(Selection::Menu(third));
+        app.active_panel = Some(Panel::Project);
+        assert_eq!(app.viewer_to_close(), None);
+        app.close_viewer();
+        assert_eq!(app.viewer_menu(), Some(third));
+        app.active_panel = Some(Panel::MenuViewer);
+        assert_eq!(app.viewer_to_close(), Some(Panel::MenuViewer));
         app.close_viewer();
         assert_eq!(app.viewer_menu(), Some(second));
+        // An empty viewer in use: grey.
+        app.active_panel = Some(Panel::TimelineViewer);
+        assert_eq!(app.viewer_to_close(), None);
         // すべて閉じる: nothing opened, the viewer is empty; the menus stay in the project.
         app.select(Selection::Menu(third));
         app.close_all_in_viewer(Panel::MenuViewer);
@@ -1579,6 +1730,38 @@ mod tests {
             !ctx.data(|data| data.get_temp::<bool>(id)).unwrap_or(false),
             "a drag opens nothing"
         );
+    }
+
+    /// M6.1342: another workspace chosen in the Tools panel's window, which arranges the panels anew in the middle of a
+    /// pass: a panel whose window was drawn before it and which is docked in the other workspace has its menu's button
+    /// once in that pass (egui's debug check stopped the program: "changed layer_id during the frame").
+    #[test]
+    fn a_workspace_chosen_in_a_window_draws_each_panel_menu_once() {
+        use crate::workspace::{WorkspaceId, WorkspacePreset};
+        let mut window = crate::ui_test::Window::new();
+        let at = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), egui::vec2(400.0, 300.0));
+        for panel in Panel::ALL {
+            window.app.workspace = WorkspaceId::default();
+            window.app.dock = WorkspacePreset::Standard.dock();
+            if panel == Panel::Tools {
+                continue;
+            }
+            for (floated, place) in [(panel, at(100.0, 300.0)), (Panel::Tools, at(700.0, 300.0))] {
+                window
+                    .app
+                    .apply_dock(vec![super::Action::float(floated, place)]);
+                let _ = window.settle();
+                assert!(window.app.floating(floated), "{}", window.app.status);
+            }
+            let _ = window.click(&WorkspacePreset::Standard.label());
+            let _ = window.click(&WorkspacePreset::Menu.label());
+            assert_eq!(
+                window.app.workspace,
+                WorkspaceId::Preset(WorkspacePreset::Menu),
+                "{panel:?}"
+            );
+            let _ = window.settle();
+        }
     }
 
     /// M9.58: a floating panel's front tab gets the grip a docked one has.

@@ -52,6 +52,17 @@ fn route_target(
         .map(|(index, _)| index)
 }
 
+/// M6.1305: lights the button at `rect` a route dragged over it would go to, as Encore CS6 does (measured on a screen
+/// recording of it, docs/encore-behavior.md 9.73): the whole of the button's rectangle, its cross too, half covered with a
+/// light grey (133), so that every colour goes halfway to it (black to 67, white to 194).
+fn light_target(painter: &egui::Painter, rect: egui::Rect) {
+    let _ = painter.rect_filled(rect, 0.0, TARGET_LIGHT);
+}
+
+/// The grey Encore lights a route's target with ([`light_target`]): 133 at half (M6.1311: also a button a pick whip
+/// links to, [`crate::pickwhip::mark_button`]).
+pub(crate) const TARGET_LIGHT: egui::Color32 = crate::theme::rgba_premultiplied(67, 67, 67, 128);
+
 /// The side of one cell of a route cross (screen points; the cross keeps its size when the viewer zooms).
 const CELL: f32 = 15.0;
 
@@ -158,8 +169,9 @@ impl DiscCraftApp {
         }
     }
 
-    /// Draws the route being dragged (when routes are set by hand), and marks the button it would go to (M6.538;
-    /// Encore lights that button while the route is over it).
+    /// Draws the route being dragged (when routes are set by hand), and lights the button it would go to as Encore does
+    /// while the route is over it (M6.538; M6.1305: Encore's look, [`light_target`], in place of the pick whip's gold
+    /// mark).
     pub(crate) fn draw_route_handles(
         &self,
         ui: &Ui,
@@ -178,7 +190,7 @@ impl DiscCraftApp {
             if let Some(target) =
                 route_target(menu, frame, canvas, &drag).and_then(|index| menu.buttons.get(index))
             {
-                crate::pickwhip::mark_target(painter, to_canvas(target.rect, frame, canvas));
+                light_target(painter, to_canvas(target.rect, frame, canvas));
             }
             let from = route_handle(to_canvas(button.rect, frame, canvas), drag.direction).center();
             painter.line_segment(
@@ -268,7 +280,7 @@ impl DiscCraftApp {
 mod drag_tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use super::route_handle;
+    use super::{light_target, route_handle};
     use crate::app::Selection;
     use disccraft_project::MenuId;
     use serde_json::json;
@@ -324,5 +336,41 @@ mod drag_tests {
         let nothing = window.on_menu_canvas(buttons[one].rect).center() + egui::vec2(0.0, 150.0);
         let _ = window.drag(from, nothing);
         assert_eq!(right(&window), Some(0));
+    }
+
+    /// M6.1305: the button a route is dragged over is lit as Encore CS6 lights it (its screen recording): its whole
+    /// rectangle half covered with grey 133, so black shows as about 67 and white as about 194 (Encore: a colour `c`
+    /// becomes 0.5 c + 66.5 in each channel). It had the pick whip's gold mark.
+    #[test]
+    fn a_routes_target_is_lit_as_encore_lights_it() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(40.0, 30.0), egui::vec2(120.0, 90.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            light_target(ui.painter(), rect);
+        });
+        output.textures_delta.clear();
+        let fills: Vec<egui::Color32> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) if shape.rect == rect => Some(shape.fill),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        let fill = fills[0];
+        // Over a channel `under`, premultiplied: the fill plus what it leaves of `under`.
+        let over = |under: u8| {
+            let left = f32::from(under) * (1.0 - f32::from(fill.a()) / 255.0);
+            (f32::from(fill.r()) + left).round()
+        };
+        for (under, encore) in [(0_u8, 66.5_f32), (130, 131.5), (255, 194.0)] {
+            assert!(
+                (over(under) - encore).abs() <= 1.5,
+                "{under}: {}",
+                over(under)
+            );
+        }
+        assert_eq!((fill.r(), fill.g()), (fill.g(), fill.b()), "grey");
     }
 }

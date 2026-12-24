@@ -71,12 +71,17 @@ fn rate_text(rate: f64) -> String {
 /// for each title or menu that plays each.
 #[must_use]
 pub fn pace_misfits(project: &Project) -> Vec<PaceMisfit> {
-    if project.settings.kind != DiscKind::BluRay || project.settings.bd_video.hd().is_none() {
+    if project.settings.kind != DiscKind::BluRay {
         return Vec::new();
     }
+    let hd = project.settings.bd_video.hd().is_some();
     let mut misfits = Vec::new();
     for timeline in project.timelines.values() {
-        let format = project.title_bd_video(timeline);
+        // (M6.1321: and an HD title of an SD Blu-ray.)
+        let format = crate::title_bd_video(project, timeline);
+        if format.hd().is_none() {
+            continue;
+        }
         let mut seen: Vec<AssetId> = Vec::new();
         for video in timeline.videos() {
             if seen.contains(&video) {
@@ -87,7 +92,7 @@ pub fn pace_misfits(project: &Project) -> Vec<PaceMisfit> {
             misfits.extend(misfit(project, video, format, place));
         }
     }
-    for menu in project.menus.values() {
+    for menu in project.menus.values().filter(|_| hd) {
         // (A menu is made in the disc's format.)
         let format = project.settings.bd_video;
         for video in menu_videos(project, menu) {
@@ -106,7 +111,7 @@ fn menu_videos(project: &Project, menu: &Menu) -> Vec<AssetId> {
     if menu.plays_buttons() {
         for thumbnail in project.menu_thumbnails(menu, &|video| video_frames(project, video)) {
             let source = thumbnail.source;
-            if !source.still && !videos.contains(&source.asset) {
+            if !source.still && !thumbnail.kept && !videos.contains(&source.asset) {
                 videos.push(source.asset);
             }
         }

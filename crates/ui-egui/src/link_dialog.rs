@@ -325,6 +325,11 @@ fn dialog_targets(
             .into_iter()
             .filter(|(_, link)| link.suits_title_button())
             .collect(),
+        // M6.1310: a timeline or a whole chapter playlist.
+        LinkTarget::Port(Port::MainTimeline) => targets
+            .into_iter()
+            .filter(|(_, link)| link.suits_main_timeline())
+            .collect(),
         _ => targets,
     }
 }

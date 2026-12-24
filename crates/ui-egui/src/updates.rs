@@ -199,6 +199,8 @@ mod tests {
             "disccraft-0.1.0-alpha.17-windows-x64-portable.zip",
             "disccraft-0.1.0-alpha.17-windows-x64.msi",
             "disccraft-cli-0.1.0-alpha.17-macos-universal.zip",
+            "disccraft-symbols-0.1.0-alpha.17-linux-x86_64.tar.xz",
+            "disccraft-symbols-0.1.0-alpha.17-macos-universal.tar.xz",
         ];
         let release = Release {
             assets: names

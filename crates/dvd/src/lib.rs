@@ -16,12 +16,14 @@ mod cue_layout;
 mod cue_shown;
 mod cut_length;
 pub use cue_shown::{CueColors, cues_drawn_at, subtitle_picture};
+mod aside_menus;
 mod menus;
 pub use menus::{
-    ClipPlays, HdMotionMenu, MotionMenu, clip_plays, encode_hd_motion_menu, encode_motion_menu,
+    ClipPlays, HdMotionMenu, MenuBytes, MenuSound, MotionMenu, clip_plays, encode_hd_motion_menu,
+    encode_motion_menu, hd_menu_options, menu_play_seconds, menus_cut,
 };
 mod thumbnails;
-pub use thumbnails::{ThumbnailFrame, still_thumbnails};
+pub use thumbnails::{ThumbnailFrame, source_picture, still_thumbnails};
 mod ac3_track;
 mod demux;
 mod demux_mkv;
@@ -33,7 +35,12 @@ mod for_image;
 pub use for_image::VobsForImage;
 mod h264_cut;
 mod h264_open;
+mod kept_hrd;
+pub use kept_hrd::{H264Misfit, h264_misfit, hrd_rewritten};
+#[doc(hidden)]
+pub use kept_hrd::{forget_h264_looks_for_tests, h264_looks_for_tests, slow_h264_looks_for_tests};
 mod join_pictures;
+pub mod sei_times;
 pub use join_pictures::{PicturePart, join_pictures};
 mod on_time;
 mod open_start;
@@ -41,7 +48,7 @@ mod output;
 mod parental;
 mod pgs_spu;
 mod picture_track;
-pub use picture_track::{PictureTrack, SubtitlePicture, is_picture_track};
+pub use picture_track::{PictureTrack, SubtitlePicture, is_picture_track, picture_subtitles_end};
 pub use vobsub::vobsub_streams;
 mod prepare;
 mod project_look;
@@ -52,50 +59,87 @@ mod vobsub;
 pub use cut_length::LONGEST_AGAIN;
 pub use demux::same_rate as same_bd_rate;
 pub use demux::{
-    BdMismatch, BdVideoFormat, Passthrough, TsUnits, bd_mismatch, demux_h264_for_bd,
-    demux_mpeg2_for_bd, demux_video_for_bd, h264_fits_bd, mpeg2_fits_bd, narrow_mpeg2_width,
-    video_fits_bd,
+    BdBuffer, BdMismatch, BdVideoFormat, Passthrough, TsUnits, bd_mismatch, buffer_over_level,
+    demux_h264_for_bd, demux_mpeg2_for_bd, demux_video_for_bd, h264_fits_bd, mpeg2_fits_bd,
+    narrow_h264_width, narrow_mpeg2_width, video_fits_bd,
 };
 pub use demux_mkv::H264Samples;
 pub use disccraft_transcode::OneLook;
-pub use h264_cut::{CutPoints, Encoded, TrimmedClip, TrimmedPassthrough, bd_cut_points};
+pub use h264_cut::{
+    CutPoints, Encoded, TrimmedClip, TrimmedPassthrough, bd_cut_points, cut_index_dir,
+};
 pub use h264_open::{fits_a_buffer, fits_the_buffer};
 pub use prepare::{
-    BdLongGop, ClipOverRoom, DvdMisfit, Estimate, HdBudget, LAYER0_MAX_SECTORS, LayerEstimate,
-    LongGop, OverRoom, PaceMisfit, PlayedIn, TimelineRate, TooMuchSound, TranscodeStatus,
-    asset_goes_as_is, bd_long_gops, clips_over_room, container_gop_starts, dvd_mismatch,
-    encode_hd_slideshow, estimate, frames_anew, hd_budget, hd_default_kbps, hd_menu_kbps,
-    hd_slideshow_rendered, is_put_on_time, is_too_much_sound, long_gop_cuts, long_gops, mux_bytes,
-    pace_misfits, plays_other_kinds, rooms_too_small, timeline_rates, title_room_kbps,
-    too_much_sound, transcode_status, transcoded_video, video_fits_as_is, video_fits_bluray_as,
-    video_fits_disc,
+    BdLongGop, BdMisfit, ClipOverRoom, DvdMisfit, Estimate, HdBudget, LAYER0_MAX_SECTORS,
+    LayerEstimate, LongGop, OverRoom, PaceMisfit, PlayedIn, TimelineRate, TooMuchSound,
+    TranscodeStatus, any_still_looked_at, asset_dvd_film, asset_goes_as_is, bd_big_buffer,
+    bd_big_buffer_in, bd_long_gops, bd_misfit, bd_mpeg2_long_gop, bd_player_misfit,
+    bd_player_misfit_in, bd_player_misfits, chosen_field_order, clips_over_room,
+    container_gop_starts, dvd_mismatch, encode_hd_slideshow, estimate, file_still_looked_at,
+    frames_anew, hd_budget, hd_default_kbps, hd_menu_kbps, hd_slideshow_rendered, is_put_on_time,
+    is_too_much_sound, long_gop_cuts, long_gops, made_fields, mux_bytes, pace_misfits,
+    plays_other_kinds, rooms_too_small, sound_only_frames, sound_only_seconds, still_looked_at,
+    timeline_rates, title_room_kbps, too_much_sound, transcode_status, transcoded_video,
+    video_fits_as_is, video_fits_bluray_as, video_fits_disc, with_black_for_sound,
 };
+pub use prepare::{
+    CHAPTER_TAIL_FRAMES, black_after_video, check_gap_length, check_title_length,
+    content_end_frame, sound_end_frame, title_end_frame, with_black_after_video,
+};
+pub use prepare::{ClipSizes, SILENCE_SECONDS, clip_sizes, with_silent_tracks};
+pub use prepare::{as_built, has_still_clips, is_still, still_frames, with_rendered_stills};
+pub use prepare::{clip_sound_seconds, held_seconds, sound_past_pictures};
 pub use sup::PgSegment;
 
-pub use preview::{preview_model, preview_project};
+pub use preview::{disc_model, preview_model, preview_project};
 mod source;
 mod stops;
+mod title_format;
 pub use stops::{
     BuildStop, Fault, LeftOff, StopItem, barely_sent, build_stops, certain_stops, chapters_moved,
     left_off, of_the_disc, refusal, sound_left_out, undecodable_message, without,
 };
+pub use title_format::{
+    asset_bd_codec, asset_bd_mpeg2, asset_bd_video, asset_timecode_rate, asset_timecode_rate_by,
+    encodes_any_title, encodes_asset, encodes_title, format_of_its_own, has_hd_on_sd, hd_on_sd,
+    known_file_format, known_film, source_bd_video, timecode_rate_of, timecode_rate_without_video,
+    timeline_timecode, timeline_timecode_rate, timeline_timecode_rate_by, title_bd_codec,
+    title_bd_video, title_made_fields, titles_clips_behind,
+};
 pub mod streams;
 pub use streams::{
     SubtitleCue, SubtitleTrack, TitleAudio, TitleSource, TitleStreams, load_timeline_for_hd,
-    load_title_streams, load_title_streams_for_hd, slide_subtitles_sized, subtitle_tracks_sized,
+    load_title_streams, load_title_streams_for_hd, pgs_subtitle, slide_subtitles_sized,
+    subtitle_tracks_sized,
 };
 mod parallel;
 pub use parallel::set_parallel_transcodes;
+mod subtitle_load;
+pub use subtitle_load::subtitle_graphics;
 
+/// M6.1367: a thread that does not wait for what is worked out of media files on threads of their own (the window's), and
+/// whether an MPEG-2 video's GOPs are being read. M6.1399: an edit put off while they are, and those it found unread.
+pub use disccraft_transcode::{
+    NoWait, PutOff, not_waited, reading_groups, slow_group_reads_for_tests, unread,
+    waits_for_answers,
+};
 /// Asks the running transcodes to stop, lets them run again, and what a stopped one says: see
 /// `disccraft_transcode::request_stop`.
 pub use disccraft_transcode::{STOPPED, clear_stop, request_stop, stop_requested};
+/// M6.1416: whether a media file is open (its length known), opening it on a thread of its own, and whether it is still
+/// being opened so.
+pub use disccraft_transcode::{probe_ready, warm, warming};
 
 /// Tells the media reader what `project` chose for its files' pictures (Interpret Footage: a pixel aspect ratio
 /// of the project's choosing), before the project is built, transcoded or asked for its transcode status. The
-/// engine does the same for a project that is open.
-pub fn sync_media_choices(project: &Project) {
+/// engine does the same for a project that is open. M6.1456: and which files' sound that moved to another PID on the way
+/// is heard as one ([`Project::joined_sound_paths`]), for as long as what it gives lives (the build holds it).
+#[must_use = "the sound that moved is heard as one only while this lives"]
+pub fn sync_media_choices(project: &Project) -> disccraft_transcode::JoinedSounds {
     disccraft_transcode::set_pixel_aspects(project.pixel_aspects());
+    let joined = disccraft_transcode::JoinedSounds::new();
+    joined.set(project.joined_sound_paths());
+    joined
 }
 
 /// UOP0, Time play / Time search: prohibited in the first play PGC and in menus (it means nothing there), as
@@ -107,7 +151,7 @@ mod vts;
 use std::path::{Path, PathBuf};
 
 use disccraft_ifo::{IfoError, Standard, TitleEntry, VmCommand, VmgMenus};
-use disccraft_nav::{ChapterPlaylistNav, Cmd, CompiledNav, NavError, TitleNav, compile};
+use disccraft_nav::{ChapterPlaylistNav, Cmd, CompiledNav, DiscMenus, NavError, TitleNav, compile};
 use disccraft_project::{
     DiscKind, Project, Slideshow, Tick, Timeline, TimelineId, VideoStandard, has_errors,
 };
@@ -313,8 +357,9 @@ pub fn transcode_now(
     only: Option<disccraft_project::AssetId>,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<(), DvdError> {
-    let budget = prepare::budget(project)?;
-    prepare::prepare_all_of(project, cache_dir, &budget, progress, true, only)
+    let sounded = prepare::as_built(project, cache_dir, &|_, _| None)?;
+    let budget = prepare::budget(&sounded)?;
+    prepare::prepare_all_of(&sounded, cache_dir, &budget, progress, true, only)
 }
 
 pub use disccraft_transcode::slideshow::Motion as SlideMotion;
@@ -329,6 +374,7 @@ pub use prepare::transition_kind as slide_transition;
 /// M6.1286: the renderer's options of a transition, which the preview draws with as the build does.
 pub use prepare::transition_options as slide_transition_options;
 pub use prepare::{revert_transcodes, undecodable_videos, with_clip_sounds};
+pub use prepare::{show_black, shown_black, viewed_slideshow};
 
 /// File ▸ Render ▸ Slideshow: transcodes the slideshows (`only`: one of them) into `cache_dir`, at the rate the
 /// whole project gives them, so a build with that cache takes them as they are. Returns how many.
@@ -355,18 +401,40 @@ pub fn render_slideshows(
 pub fn rendered_slideshows(
     project: &Project,
     cache_dir: &Path,
-) -> std::collections::BTreeMap<u64, bool> {
+) -> std::collections::BTreeMap<u64, RenderedShow> {
     let budget = prepare::budget(project).ok();
     project
         .slideshows
         .iter()
         .map(|(id, slideshow)| {
-            let rendered = budget.as_ref().is_some_and(|budget| {
-                prepare::slideshow_rendered(project, slideshow, cache_dir, budget)
-            });
+            let rendered = match &budget {
+                Some(budget) => prepare::slideshow_rendered(project, slideshow, cache_dir, budget),
+                None => RenderedShow::not(slideshow),
+            };
             (*id, rendered)
         })
         .collect()
+}
+
+/// M6.1300: what of a slideshow is rendered into a build's cache, for the project as it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RenderedShow {
+    /// The show's pictures and sound as a build takes them (File ▸ Render ▸ Slideshow, or a build that made them).
+    pub whole: bool,
+    /// Each slide's tile: whether the pieces it stands for are rendered (its pan and zoom, the transitions into and out of
+    /// it: Encore's line over the tile, docs/encore-behavior.md 9.10).
+    pub slides: Vec<bool>,
+}
+
+impl RenderedShow {
+    /// Nothing of `slideshow` rendered.
+    #[must_use]
+    pub fn not(slideshow: &disccraft_project::Slideshow) -> Self {
+        Self {
+            whole: false,
+            slides: vec![false; slideshow.slides.len()],
+        }
+    }
 }
 
 /// Whether `timeline` plays `asset` (a video clip or an audio track).
@@ -414,6 +482,9 @@ fn build(
     progress: &mut dyn FnMut(&str, f32),
     later: Option<&mut Vec<VobsForImage>>,
 ) -> Result<DvdBuildReport, DvdError> {
+    // M6.1335: a sound-only timeline plays over black; M6.1336: a still clip plays a video of its picture.
+    let sounded = prepare::as_built(project, cache_dir, &|_, _| None)?;
+    let project: &Project = &sounded;
     // (M6.1243: what each file's clips make of it is found once, not for each clip.)
     let _same = ProjectLook::new(project);
     // M6.867: what would stop it once its conversions have run.
@@ -426,17 +497,26 @@ fn build(
         budget: prepare::budget(project)?,
         progress,
         later,
+        title_set_menus: None,
     };
     // Transcode the titles in parallel first; the titles below then come from the cache.
     prepare::prepare_all(project, prep.cache_dir, &prep.budget, prep.progress)?;
     let nav = compile(project)?;
+    // M6.1301: the menus of the other aspect ratio than the first menu's go into a title set's menus.
+    let placed = aside_menus::disc_menus(project, &nav)?;
 
     let video_ts = output::prepare_video_ts(out_dir)?;
     let standard = ifo_standard(project.settings.standard);
 
-    let menus = build_menus_if_needed(project, &nav, &video_ts, standard, cache_dir)?;
-    let menu_bytes = menus.as_ref().map_or(0, |(_, bytes)| *bytes);
+    let menus = build_menus_if_needed(project, &placed, &video_ts, standard, cache_dir)?;
+    let mut menu_bytes = menus.as_ref().map_or(0, |(_, bytes)| *bytes);
     let menus = menus.map(|(menus, _)| menus);
+    if let Some(set) = &placed.title_set {
+        let (set_menus, bytes) =
+            menus::build_title_set_menus(project, set, &video_ts, standard, cache_dir)?;
+        menu_bytes = menu_bytes.saturating_add(bytes);
+        prep.title_set_menus = Some((set.vts, set_menus));
+    }
 
     let parental_blocks = parental::has_parental_blocks(project);
     let vmg_set_sectors =
@@ -485,21 +565,14 @@ pub(crate) fn validate_project(project: &Project) -> Result<(usize, usize), DvdE
     validate_contents(project)
 }
 
-/// [`validate_project`] without the disc kind: the project passes its check and has 1 to 99 titles.
+/// [`validate_project`] without the disc kind: the project's files are all in it, and it has 1 to 99 titles. (M6.1375:
+/// what else its check has against it stops the build only where a disc cannot hold it, [`refusal`]; Encore CS6's goes on
+/// too, after Ignore and Continue, and so does its Project Preview.) The errors are named by their messages.
 pub(crate) fn validate_contents(project: &Project) -> Result<(usize, usize), DvdError> {
-    validate_contents_allowing(project, |_| false)
-}
-
-/// [`validate_contents`], with the errors let through whose codes are `allowed` (the Project Preview tries a disc
-/// whose buttons overlap, as Encore's does; the build still refuses it). The errors are named by their messages.
-pub(crate) fn validate_contents_allowing(
-    project: &Project,
-    allowed: impl Fn(&str) -> bool,
-) -> Result<(usize, usize), DvdError> {
     let problems: Vec<_> = project
         .check()
         .into_iter()
-        .filter(|problem| !allowed(&problem.code))
+        .filter(|problem| problem.code == "missingAsset")
         .collect();
     if has_errors(&problems) {
         let errors: Vec<String> = problems
@@ -534,16 +607,16 @@ pub(crate) fn validate_contents_allowing(
 /// Build menu tables only when menus or hidden PGCs exist.
 fn build_menus_if_needed(
     project: &Project,
-    nav: &CompiledNav,
+    placed: &DiscMenus,
     video_ts: &Path,
     standard: Standard,
     cache_dir: &Path,
 ) -> Result<Option<(VmgMenus, u64)>, DvdError> {
-    if project.menus.is_empty() && nav.hidden.is_empty() && nav.menus.is_empty() {
+    if project.menus.is_empty() && placed.hidden.is_empty() && placed.vmgm.is_empty() {
         return Ok(None);
     }
 
-    let (menus, bytes) = menus::build_menus(project, nav, video_ts, standard, cache_dir)?;
+    let (menus, bytes) = menus::build_menus(project, placed, video_ts, standard, cache_dir)?;
     Ok(Some((menus, bytes)))
 }
 
@@ -554,6 +627,8 @@ struct PrepareCtx<'a> {
     progress: &'a mut dyn FnMut(&str, f32),
     /// M6.1214: where the titles' VOBs go when they are written into a disc image later, not into the folder now.
     later: Option<&'a mut Vec<VobsForImage>>,
+    /// M6.1301: the menus of a title set (its VTSN) that are more than its root menu, with their `VTS_xx_0.VOB`.
+    title_set_menus: Option<(u8, disccraft_ifo::VtsMenus)>,
 }
 
 impl PrepareCtx<'_> {
@@ -567,8 +642,19 @@ impl PrepareCtx<'_> {
         more: (&[&ChapterPlaylistNav], Option<&parental::ParentalPlan>),
     ) -> Result<vts::BuiltVts, DvdError> {
         let for_image = self.later.is_some();
-        let (built, planned) =
-            vts::build_title_set(&loaded, (video_ts, for_image), vts, standard, nav, more)?;
+        let menus = self
+            .title_set_menus
+            .as_ref()
+            .filter(|(set, _)| *set == vts)
+            .map(|(_, menus)| menus);
+        let (built, planned) = vts::build_title_set(
+            &loaded,
+            (video_ts, for_image),
+            vts,
+            standard,
+            (nav, menus),
+            more,
+        )?;
         if let (Some(later), Some(planned)) = (self.later.as_deref_mut(), planned) {
             later.push(VobsForImage::new(vts, planned, loaded));
         }
@@ -905,6 +991,7 @@ fn slideshow_title_nav(nav: &CompiledNav, slideshow: u64) -> Result<TitleNav, Dv
         post: entry.post.clone(),
         menu_remote: entry.menu_remote.clone(),
         prohibited_ops: entry.prohibited_ops,
+        chapter_ends: Vec::new(),
     })
 }
 
@@ -941,8 +1028,8 @@ pub(crate) fn load_slideshow_title(
     // Encore's "Create Subtitle": the name of each slide that asks for it, shown while the slide is up.
     let mut subpictures = Vec::new();
     let mut subtitle_languages = Vec::new();
-    // The show's own colour set, or the default one.
-    let slide_colors = slideshow.subtitle_colors.unwrap_or_default();
+    // The show's own colour set, or the project's Timeline Default (M6.1320).
+    let slide_colors = project.subtitle_colors_or_default(slideshow.subtitle_colors);
     if slideshow.slides.iter().any(|slide| slide.subtitle) {
         let height = if standard == VideoStandard::Ntsc {
             480
@@ -963,7 +1050,7 @@ pub(crate) fn load_slideshow_title(
                     look: disccraft_project::CueLook::default(),
                     image: None,
                 };
-                units.push(source::subtitle_unit_styled(
+                units.extend(source::subtitle_unit_styled(
                     &cue,
                     first_pts,
                     height,

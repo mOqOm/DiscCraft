@@ -97,6 +97,25 @@ impl DiscCraftApp {
         disccraft_build::is_picture_track(path).then(|| path.to_path_buf())
     }
 
+    /// M6.1354: where the last picture subtitle track `track` of `timeline` shows ends on the timeline, seconds, when the
+    /// track is a disc's own pictures ([`disccraft_build::picture_subtitles_end`]: the title goes on to it, as to the
+    /// end of a subtitle of text). `None` for a track of text, or one that shows no picture.
+    pub(crate) fn picture_subtitles_seconds(
+        &self,
+        timeline: TimelineId,
+        track: usize,
+    ) -> Option<f64> {
+        let path = self.picture_track_path(timeline, track)?;
+        let track = self
+            .session
+            .project
+            .timeline(timeline)?
+            .subtitles
+            .get(track)?;
+        disccraft_build::picture_subtitles_end(&path, track)
+            .map(|end| crate::timeline_view::ticks_to_seconds(end.0))
+    }
+
     /// Forgets what was read from `path` when the file has changed since.
     pub(crate) fn look_at_picture_file(&mut self, path: &Path) {
         let now = stamps(path);
@@ -116,7 +135,8 @@ impl DiscCraftApp {
         let project = &self.session.project;
         let kind = project.settings.kind;
         let track = project.timeline(timeline)?.subtitles.get(number)?.clone();
-        let frame = self.subtitle_frame();
+        // M6.1397: the frame of the title's own format, as the disc scales the pictures.
+        let frame = self.title_subtitle_frame(timeline);
         let is = |(_, wanted, _): &&(u64, Wanted, Option<Arc<PictureTrack>>)| {
             wanted.is(path, kind, frame, &track)
         };
@@ -132,11 +152,14 @@ impl DiscCraftApp {
         let (id, _, read) = self.picture_subtitles.read.iter().find(is)?;
         let read = read.as_ref()?;
         let at = disccraft_project::Tick(crate::timeline_view::seconds_to_ticks(seconds));
-        Some(ShownSubtitle::of_picture(ShownPicture {
-            number: read.shown_at(at)?,
-            track: Arc::clone(read),
-            id: *id,
-        }))
+        Some(ShownSubtitle {
+            frame: Some(frame),
+            ..ShownSubtitle::of_picture(ShownPicture {
+                number: read.shown_at(at)?,
+                track: Arc::clone(read),
+                id: *id,
+            })
+        })
     }
 
     /// Starts reading `wanted` on a thread of its own, unless one is being read. The headless test window, which waits
@@ -175,7 +198,7 @@ impl DiscCraftApp {
         let track = match found {
             Ok(track) => Some(Arc::new(track)),
             Err(error) => {
-                self.status = error;
+                self.status = crate::undecoded::error_words(&error);
                 None
             }
         };
@@ -333,6 +356,37 @@ mod tests {
         assert_eq!(window.app.status, "");
     }
 
+    /// M6.1354: a timeline goes on in black to the end of its subtitles that are a disc's own pictures, as the disc's
+    /// title does (as to the end of a subtitle of text, M6.1348): a second of video, a `.sup`'s picture from 3 s to 4 s.
+    #[test]
+    fn a_timeline_goes_on_to_the_end_of_its_pictures() {
+        let dir = disccraft_test_support::TempDir::new("timeline-sup-end").unwrap();
+        let video = dir.join("film.m2v");
+        crate::evening_tests::video(&video, 1);
+        let path = dir.join("late.sup");
+        std::fs::write(&path, sup(3)).unwrap();
+        let mut window = Window::new();
+        let film = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let made = window.run("timeline.create", json!({ "asset": film }));
+        let id = TimelineId(made["timeline"].as_u64().unwrap());
+        let fps = 30_000.0 / 1_001.0;
+        window.app.select(crate::app::Selection::Timeline(id));
+        let _ = window.settle_media();
+        let video = window.app.timeline_seconds(id);
+        assert!(video < 2.0, "{video}");
+        let asset = window.run("asset.import", json!({ "path": path }))["asset"].clone();
+        window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": id.0, "asset": asset }),
+        );
+        assert_eq!(window.app.picture_subtitles_seconds(id, 0), Some(4.0));
+        let seconds = window.app.timeline_seconds(id);
+        assert!((seconds - 120.0 / fps).abs() < 1e-9, "{seconds}");
+        let clips = window.app.timeline_clips(id);
+        assert_eq!(window.app.black_until(id, &clips, 3.5), Some(seconds));
+        assert!(window.app.chapter_fits(id, 3.5));
+    }
+
     /// The window goes on while the track is read on its thread.
     #[test]
     fn a_track_is_read_off_the_windows_thread() {
@@ -343,7 +397,8 @@ mod tests {
         window.app.wait_reads = false;
         assert!(window.app.monitor_subtitle(timeline, 1.5).is_none());
         let ctx = window.ctx.clone();
-        for _ in 0..1000 {
+        let started = std::time::Instant::now();
+        while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
             window.app.poll_picture_subtitles(&ctx);
             if window.app.monitor_subtitle(timeline, 1.5).is_some() {
                 assert_eq!(window.app.picture_subtitles.count, 1);

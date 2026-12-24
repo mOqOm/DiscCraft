@@ -29,10 +29,13 @@ use crate::stream_fields::FieldsFrom;
 use crate::{TICKS_PER_SECOND, TranscodeError, io_error};
 use std::borrow::Cow;
 
+mod black;
 mod player_buffer;
+pub(crate) mod sections;
 mod stretches;
 
 pub use crate::decoded_room::set_encodes_at_a_time;
+pub use black::encode_h264_black;
 
 /// HD encoding settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,11 +63,39 @@ pub struct HdOptions {
     /// twice, the first time to measure it) or CBR (the target is also the peak).
     pub mode: crate::RateMode,
     /// H.264 of an interlaced format (1080i, M12.28): the frames are coded as interlaced frames, the top field
-    /// first (craft-video's `EncoderConfig::interlaced`). MPEG-2 HD is always signalled interlaced.
+    /// first (craft-video's `EncoderConfig::interlaced`; M6.1313: an NTSC SD Blu-ray's the bottom one,
+    /// [`HdOptions::bottom_first`]). MPEG-2 HD is always signalled interlaced.
     pub interlaced: bool,
     /// A standard-definition frame (720 x 480 or 720 x 576: an SD Blu-ray's H.264, M10.41) shown 16:9, else 4:3: the
-    /// shape of its pixels ([`output_pixel_aspect`]). An HD frame's is fixed by its size.
+    /// shape of its pixels ([`output_pixel_aspect`], [`stream_sample_aspect`]). An HD frame's is fixed by its size.
     pub wide: bool,
+    /// M6.1328: an asset's own GOP and least rate (its Blu-ray quality preset's); the default is DiscCraft's.
+    pub preset: HdPreset,
+}
+
+/// M6.1328: what a Blu-ray quality preset of the user's sets of an HD encode besides its rates (Encore's GOP Settings and
+/// Minimum Bitrate). The default is DiscCraft's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct HdPreset {
+    /// M Frames (2 or 3: up to M − 1 B pictures between reference pictures; the CPU's H.264 and MPEG-2 only, the hardware
+    /// encoders and HEVC code none) and N Frames (the frames of a GOP, no longer than a Blu-ray takes: [`longest_gop`]).
+    pub gop: crate::GopShape,
+    /// The least bit rate (kbit/s) VBR keeps to, no more than the target: MPEG-2's only
+    /// ([`disccraft_mpeg2venc::Encoder::set_min_bitrate`]; the H.264 encoder's rate control has a target and a peak, no
+    /// floor). 0: none.
+    pub min_kbps: u32,
+    /// M6.1332: the order of an interlaced format's fields (Encore's Field Order "Upper" or "Lower" of a preset; the top
+    /// one first or not), also of those of an interlaced source of the stream's rate, turned round as Encore's
+    /// ([`crate::turned_fields`]); `None`: "Automatic (based on source)", as DiscCraft makes them
+    /// ([`HdOptions::bottom_first`], an interlaced source's own order).
+    pub field_top_first: Option<bool>,
+}
+
+impl HdPreset {
+    /// The B pictures between reference pictures: M − 1, else `own`.
+    fn b_frames(self, own: u8) -> u8 {
+        self.gop.m.map_or(own, |m| m.clamp(2, 3) - 1)
+    }
 }
 
 /// The video coding of an HD stream.
@@ -137,16 +168,35 @@ impl StreamColours {
 }
 
 impl HdOptions {
-    /// M6.1215: the colours of the stream: a standard-definition frame's (720 x 480 or 720 x 576, an SD Blu-ray's H.264)
+    /// M6.1215: the colours of the stream: a standard-definition frame's (720 x 480 or 720 x 576)
     /// BT.601's, as Encore's and Adobe's encoders make them and as players take a picture of that size to be when it does not
     /// say; any other's BT.709's (they had been for SD too).
     #[must_use]
     pub fn colours(&self) -> StreamColours {
-        match (self.codec, self.width, self.height) {
-            (HdCodec::H264, 720, 480) => StreamColours::NTSC,
-            (HdCodec::H264, 720, 576) => StreamColours::PAL,
+        match (self.width, self.height) {
+            (720, 480) => StreamColours::NTSC,
+            (720, 576) => StreamColours::PAL,
             _ => StreamColours::HD,
         }
+    }
+
+    /// M6.1313: whether the stream's frames are two fields with the bottom one first where the pictures give no order
+    /// of their own (pictures whose two fields are one moment, and a slideshow's, drawn field by field): an NTSC SD
+    /// Blu-ray's (720 x 480 interlaced), as Encore codes it (its presets for it say "Lower Field First"; a PAL one's
+    /// top field first). An interlaced source of the stream's rate keeps its own order ([`fields_from`]; Encore's makes
+    /// a top-first one's fields the other way round, each moved half a line of its field, docs/encore-behavior.md 9.65).
+    /// M6.1316: so do the fields made of the pictures of a faster source and the moments of one interlaced at another
+    /// rate ([`stream_top_first`]), as Encore's (they had been woven the top field first).
+    /// M6.1332: where a preset chooses no other order ([`HdPreset::field_top_first`]).
+    #[must_use]
+    pub fn bottom_first(&self) -> bool {
+        self.has_fields()
+            && self
+                .preset
+                .field_top_first
+                .map_or((self.width, self.height) == (720, 480), |top_first| {
+                    !top_first
+                })
     }
 }
 
@@ -260,6 +310,44 @@ pub fn set_hardware_encoder(factory: Option<HardwareFactory>) {
 
 fn hardware_encoder() -> Option<HardwareFactory> {
     HARDWARE.read().ok().and_then(|slot| *slot)
+}
+
+/// M6.1423: whether the HD H.264 that the transcodes make is the hardware encoder's ([`set_hardware_encoder`]), which goes
+/// further over its average than the CPU's: the disc's size estimate counts it so.
+#[must_use]
+pub fn encodes_on_hardware() -> bool {
+    hardware_encoder().is_some()
+}
+
+/// M6.1471: who made the hardware encoder that the processor's frames go to (the system's first, from
+/// [`set_hardware_encoder`]'s factory): a short H.264 asks NVIDIA's for more of its target ([`first_hardware_mean`]).
+/// An interlaced format's fields go to NVIDIA's own interface whoever made it ([`HardwareConfig::fields`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HardwareMaker {
+    /// NVIDIA's (Media Foundation's NVIDIA H.264 Encoder MFT).
+    Nvidia,
+    /// Another maker's, or one not known.
+    #[default]
+    Other,
+}
+
+static NVIDIA_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// M6.1471: says who made the hardware encoder of the processor's frames ([`HardwareMaker`]); another maker's until
+/// said.
+pub fn set_hardware_maker(maker: HardwareMaker) {
+    NVIDIA_FRAMES.store(
+        maker == HardwareMaker::Nvidia,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn hardware_maker() -> HardwareMaker {
+    if NVIDIA_FRAMES.load(std::sync::atomic::Ordering::Relaxed) {
+        HardwareMaker::Nvidia
+    } else {
+        HardwareMaker::Other
+    }
 }
 
 /// What a [`GpuVideo`] codes of the pictures that it decodes, which are numbered from 0 as they are shown: it says each of
@@ -564,27 +652,63 @@ fn gpu_transcoder() -> Option<GpuFactory> {
 /// quantiser a GOP from a first pass's sizes, it came out larger and worse than its own rate control (ADR 0002). So
 /// the two passes are its one pass twice: the second at the first's average `first_mean` times how far the first's
 /// size (`written`) came from the target (`target`, bytes), within a half and one and a half times, under nine
-/// tenths of the peak `max` (bit/s). There is a second pass when the first went more than 2 % over (the disc must
-/// hold it) or between 2 % and 30 % under (room for a better picture); further under, the video needs no more (an
-/// easy picture takes what it takes) and the first pass is kept.
+/// tenths of the peak `max` (bit/s). There is a second pass when the first went over (M6.1425: by more than a
+/// hundredth, [`over_pass_mean`]) or between 2 % and 30 % under (room for a better picture); further under, the
+/// video needs no more (an easy picture takes what it takes) and the first pass is kept. M6.1458: an average made
+/// lower is not held under nine tenths of the peak, only a raised one.
 fn second_pass_mean(first_mean: u32, max: u32, target: u64, written: u64) -> Option<u32> {
+    if let Some(lower) = over_pass_mean(first_mean, target, written) {
+        return Some(lower);
+    }
     if written == 0 || target == 0 {
         return None;
     }
     let ratio = target as f64 / written as f64;
-    let over = ratio < 1.0 / 1.02;
-    let room = ratio > 1.02 && ratio < 1.0 / 0.7;
-    if !over && !room {
+    if ratio <= 1.02 || ratio >= 1.0 / 0.7 {
         return None;
     }
-    let mean = f64::from(first_mean) * ratio.clamp(0.5, 1.5);
-    let ceiling = f64::from(max) * 0.9;
-    // `as` saturates; the value is within u32's range.
-    Some(mean.min(ceiling).max(1.0) as u32)
+    // M6.1458: an average nine tenths of the peak keeps under can be no higher than the first's (a target near its
+    // peak): the first pass is kept, not made again lower.
+    let raised = corrected_mean(first_mean, max, ratio);
+    (raised > first_mean).then_some(raised)
 }
 
-/// The hardware encoder's settings for `options`: the CPU's GOP, slices and pixel shape; 90 % of the target as the
-/// average (a hardware encoder overshot it by about a tenth on detailed pictures, M12.39).
+/// M6.1425: how far over its target a hardware encoder's H.264 is kept: further, it is encoded again lower
+/// ([`over_pass_mean`]). NVIDIA's one pass came out 2 % to 16 % over in 12 seconds (its first IDR picture 21 times an
+/// average picture, at a quantiser 11 under the pictures after it; after a cut to harder pictures up to 1.7 times the
+/// average for seconds), and a two-pass one within 2 % over was kept.
+const OVER_KEPT: f64 = 1.01;
+
+/// M6.1425: the share of the corrected average a pass made again for being over asks for: the encoder answers an
+/// average in steps (3 % to 4 % of its stream: 98 % of the average gave the same stream as all of it), so a pass at
+/// just the correction could come out the same.
+const OVER_AIM: f64 = 0.99;
+
+/// M6.1425: the average a hardware encoder's H.264 is encoded again at for coming out over its target, or none: when
+/// its `written` bytes are more than [`OVER_KEPT`] of the target's (`target`, bytes), its average `mean` times how far
+/// it came over, a hundredth less ([`OVER_AIM`]), at least half of it. M6.1458: not held under nine tenths of the
+/// peak, as a raised average is ([`corrected_mean`]): a target at its peak (a quality preset's, as Encore's Maximum
+/// Quality H.264 at 35 Mbit/s and a peak of 35, or an asset's rate without a peak of its own) was made again at nine
+/// tenths of the peak, and NVIDIA's streams 1.5 % to 4.7 % over came out 4 % to 18 % under.
+fn over_pass_mean(mean: u32, target: u64, written: u64) -> Option<u32> {
+    if written == 0 || target == 0 || written as f64 <= target as f64 * OVER_KEPT {
+        return None;
+    }
+    let ratio = target as f64 / written as f64 * OVER_AIM;
+    // `as` saturates; the value is within u32's range (no more than `mean`).
+    Some((f64::from(mean) * ratio.clamp(0.5, 1.0)).max(1.0) as u32)
+}
+
+/// `mean` (bit/s) times `ratio` within a half and one and a half times, under nine tenths of the peak `max`.
+fn corrected_mean(mean: u32, max: u32, ratio: f64) -> u32 {
+    let mean = f64::from(mean) * ratio.clamp(0.5, 1.5);
+    let ceiling = f64::from(max) * 0.9;
+    // `as` saturates; the value is within u32's range.
+    mean.min(ceiling).max(1.0) as u32
+}
+
+/// The hardware encoder's settings for `options`: the CPU's GOP, slices and pixel shape; the target as the average (a
+/// pass asks for its own: [`first_hardware_mean`], a later pass's correction, the graphics card's target).
 fn hardware_config(
     options: &HdOptions,
     codec: HardwareCodec,
@@ -598,7 +722,7 @@ fn hardware_config(
         height: options.height,
         fps_num: options.fps_num,
         fps_den: options.fps_den,
-        bitrate: if cbr { target } else { target / 10 * 9 },
+        bitrate: target,
         max_bitrate: if cbr {
             target
         } else {
@@ -610,16 +734,109 @@ fn hardware_config(
             HardwareCodec::H264 => 4,
             HardwareCodec::HevcMain10 => 1,
         },
-        sar: output_pixel_aspect(options.width, options.height, options.wide),
+        sar: stream_sample_aspect(options.width, options.height, options.wide),
         fields: hardware_fields(options, codec, kept),
         colours: options.colours(),
     }
 }
 
+/// M6.1429: from how long (seconds) an H.264 made of the processor's pictures on a hardware encoder asks for
+/// [`LONG_ASK_PERCENT`] of its target in its first pass, not nine tenths ([`first_hardware_mean`]). Measured on
+/// NVIDIA's (Media Foundation's encoder for frames, NVENC for fields; natural pictures that cut to harder ones, and
+/// noise): at nine tenths, 7 % to 12 % under the target from 36 seconds to 180; at 97 %, 4.5 % under to 0.1 % over,
+/// none made again; at 24 seconds, one in five came out 8 % over at 97 % (it ends in hard pictures after a cut), none
+/// at 90 %.
+const LONG_FROM: f64 = 36.0;
+
+/// M6.1429: the share of its target (percent) the first pass of a long H.264 ([`LONG_FROM`]) asks for. All of it came
+/// out up to 3.4 % over and was made again in seven of fourteen from 36 seconds to 180 (twice the time): the encoder's
+/// rate lags behind cuts to harder pictures, not only after its first IDR picture, and in 1080i and 720p stayed 2.2 %
+/// to 2.6 % over at 180 seconds. 98 % still came out over by more than a hundredth in two of eight.
+const LONG_ASK_PERCENT: u32 = 97;
+
+/// M6.1471: from how long (seconds) an H.264 on NVIDIA's encoder (of frames: [`HardwareMaker`]; an interlaced format's
+/// fields go to NVIDIA's own interface) asks for [`LONG_ASK_PERCENT`] of its target, not from [`LONG_FROM`]. Measured
+/// (1080p and 720p on Media Foundation's encoder, 1080i as fields; noise, grain, natural pictures that cut to harder
+/// ones; 8 to 35 Mbit/s): at nine tenths, from 5 seconds to 36, 13 % under the target to 0.7 % over, 4.3 % to 10 %
+/// under on average; at 97 %, 8.2 % under to 0.9 % over, 0.4 % to 1.9 % under on average (1080i of 24 seconds 4.6 %),
+/// with a third more passes (made again lower when it comes out over, [`over_pass_mean`]). Shorter, a pass a little
+/// lower can make the same stream (its first IDR picture is a large part of it): at 97 %, 3 seconds ended up to 1.8 %
+/// over in 1080p and 720p, and 2 seconds of 1080p at its peak 2.7 % and 6.2 %.
+const NVIDIA_FROM: f64 = 5.0;
+
+/// The average (bit/s) the first pass of `frames` of `options`'s video asks a hardware encoder for, of the processor's
+/// pictures ([`first_mean_on`] the maker of the one for frames, [`set_hardware_maker`]).
+fn first_hardware_mean(options: &HdOptions, codec: HardwareCodec, frames: u64) -> u32 {
+    first_mean_on(options, codec, frames, hardware_maker())
+}
+
+/// The average (bit/s) the first pass of `frames` of `options`'s video asks a hardware encoder of frames by `maker`
+/// for: the target at a constant rate; otherwise 90 % of it (a hardware encoder overshot it by about a tenth on
+/// detailed pictures, M12.39), and [`LONG_ASK_PERCENT`] of it for an H.264 [`LONG_FROM`] long or longer (M6.1429), or
+/// shorter on NVIDIA's encoder from [`NVIDIA_FROM`] (M6.1471, [`nvidia_short`]), which is made again lower when it
+/// comes out over (M6.1425, [`over_pass_mean`]). HEVC, made once, keeps 90 %. The graphics card's own path asks for the
+/// target ([`gpu_config`]).
+fn first_mean_on(
+    options: &HdOptions,
+    codec: HardwareCodec,
+    frames: u64,
+    maker: HardwareMaker,
+) -> u32 {
+    let target = options.target_kbps.saturating_mul(1000);
+    if options.mode == crate::RateMode::Cbr {
+        return target;
+    }
+    let long = seconds_of(options, frames) >= LONG_FROM;
+    if codec == HardwareCodec::H264 && (long || nvidia_short(options, codec, frames, maker)) {
+        target / 100 * LONG_ASK_PERCENT
+    } else {
+        target / 10 * 9
+    }
+}
+
+/// The seconds `frames` of `options`' video last (none without a frame rate).
+fn seconds_of(options: &HdOptions, frames: u64) -> f64 {
+    frames as f64 * f64::from(options.fps_den) / f64::from(options.fps_num.max(1))
+}
+
+/// M6.1471: whether `frames` of `options`' video is an H.264 at a variable rate from [`NVIDIA_FROM`] to [`LONG_FROM`]
+/// on NVIDIA's encoder (of frames by `maker`, or as fields, which go to NVIDIA's own interface). Its first pass asks
+/// for [`LONG_ASK_PERCENT`] of the target ([`first_mean_on`]), a target at its peak takes its peak down with the
+/// average asked ([`config_at_mean`]), and a pass made again for coming out over asks for no less than nine tenths of
+/// the target, what the first pass asked before ([`later_passes`]).
+fn nvidia_short(
+    options: &HdOptions,
+    codec: HardwareCodec,
+    frames: u64,
+    maker: HardwareMaker,
+) -> bool {
+    codec == HardwareCodec::H264
+        && options.mode != crate::RateMode::Cbr
+        && (maker == HardwareMaker::Nvidia || options.interlaced)
+        && (NVIDIA_FROM..LONG_FROM).contains(&seconds_of(options, frames))
+}
+
+/// M6.1471: `config` at the average `mean` (bit/s); with `lower_peak` ([`nvidia_short`]), a target at its peak asked
+/// for less takes its peak down with it, as the graphics card's does (M6.1458, [`gpu_config`]). Under its peak at a
+/// variable rate, NVIDIA's encoder of frames came out far under: Maximum Quality's 35 Mbit/s with its peak of 35, asked
+/// for 97 %, 18 % under in 5 seconds of strong noise, 12 % in 12 and 5.2 % in 24 (1080i 12 % in 5), and 12 Mbit/s with
+/// its peak of 12 stayed 2.6 % over in 5 seconds when made again twice; with the peak down, 2.0 % under to 0.2 % over,
+/// and 0.5 % over once made again. Other pictures at their peak came out 2.5 % under to 0.4 % over (with the peak kept,
+/// 7.4 % under to 0.9 % over), made again less often.
+fn config_at_mean(mut config: HardwareConfig, mean: u32, lower_peak: bool) -> HardwareConfig {
+    if lower_peak && !config.cbr && mean < config.bitrate && config.bitrate >= config.max_bitrate {
+        config.max_bitrate = mean;
+    }
+    config.bitrate = mean;
+    config
+}
+
 /// M12.51: an interlaced format's H.264 is coded as fields, the top one first unless the source keeps its bottom field
-/// first ([`fields_from`], as the CPU's encoder marks it).
+/// first ([`fields_from`], as the CPU's encoder marks it). M6.1313: where the source gives no order, an NTSC SD
+/// Blu-ray's the bottom one first ([`HdOptions::bottom_first`]).
 fn hardware_fields(options: &HdOptions, codec: HardwareCodec, kept: Option<bool>) -> Option<bool> {
-    (codec == HardwareCodec::H264 && options.interlaced).then_some(kept != Some(false))
+    (codec == HardwareCodec::H264 && options.interlaced)
+        .then_some(kept.unwrap_or(!options.bottom_first()))
 }
 
 /// A hardware encoder at work and where it is: one frame in 100 ns units, and the pictures given out so far; for
@@ -855,9 +1072,13 @@ pub fn mpeg2_gop(second: u32) -> u32 {
         .saturating_add(1)
 }
 
+/// The most that SD MPEG-2 takes, kilobits a second: a DVD's (M6.1414).
+const SD_MPEG2_MOST_KBPS: u32 = 9_800;
+
 /// The MPEG-2 encoder's settings for `options`, and the rate of a progressive sequence: 1920 x 1080, or (M6.393)
 /// HDV's 1440 x 1080, as 59.94i / 50i (29.97 or 25 frames a second) or (M10.39) progressive at 23.976 or 24, and
 /// 1280 x 720 progressive at 23.976, 24, 50 or 59.94.
+/// M6.1414: 720 x 480 as 59.94i and 720 x 576 as 50i too, an SD title of an HD disc.
 fn mpeg2_config(
     options: &HdOptions,
 ) -> Result<
@@ -870,7 +1091,8 @@ fn mpeg2_config(
     use disccraft_mpeg2venc::encoder::{Format, FrameRate};
     let unsupported = || {
         TranscodeError::Unsupported(
-            "MPEG-2 HD is 1080 lines as 59.94i, 50i, 23.976p or 24p, or 720 lines as 23.976p, 24p, 50p or 59.94p"
+            "MPEG-2 for a Blu-ray is 1080 lines as 59.94i, 50i, 23.976p or 24p, 720 lines as 23.976p, 24p, 50p or \
+             59.94p, 720 x 480 as 59.94i or 720 x 576 as 50i"
                 .to_string(),
         )
     };
@@ -885,6 +1107,8 @@ fn mpeg2_config(
             720,
             FrameRate::Fps23_976 | FrameRate::Fps24 | FrameRate::Fps50 | FrameRate::Fps59_94,
         ) => (Format::Hd720, Some(rate)),
+        // M6.1414: an SD title of an HD disc, as a DVD's.
+        (720, 480, FrameRate::Fps29_97) | (720, 576, FrameRate::Fps25) => (Format::Sd, None),
         _ => return Err(unsupported()),
     };
     let format = if options.width == 1440 {
@@ -902,18 +1126,30 @@ fn mpeg2_config(
         None if standard == disccraft_mpeg2venc::Standard::Ntsc => 30,
         None => 25,
     };
-    let gop_size = u16::try_from(mpeg2_gop(nominal)).unwrap_or(22);
+    // M6.1328: an asset's own N, no longer than a Blu-ray takes (a second).
+    let gop = match options.preset.gop.n {
+        Some(n) => u32::from(n.max(1)).min(bd_most_gop(options)),
+        None => mpeg2_gop(nominal),
+    };
+    let gop_size = u16::try_from(gop).unwrap_or(22);
+    // (An asset's own rate for an HD title may be more than an SD one takes.)
+    let most = |kbps: u32| match format {
+        Format::Sd => kbps.min(SD_MPEG2_MOST_KBPS),
+        _ => kbps,
+    };
+    let bitrate = most(options.target_kbps).saturating_mul(1000);
     let config = disccraft_mpeg2venc::encoder::EncoderConfig {
         standard,
         gop_size,
-        bitrate: options.target_kbps.saturating_mul(1000),
+        bitrate,
         // CBR: the target is also the peak.
         max_bitrate: if options.mode == crate::RateMode::Cbr {
-            options.target_kbps.saturating_mul(1000)
+            bitrate
         } else {
-            options.max_kbps.saturating_mul(1000)
+            most(options.max_kbps).saturating_mul(1000)
         },
-        wide: true,
+        // (HD is 16:9 whatever this says.)
+        wide: options.wide,
         format,
         pulldown: false,
     };
@@ -980,7 +1216,11 @@ impl HdEncoder {
     /// The registered hardware encoder for a video's H.264 (M12.40; M12.51 an interlaced format's as fields, `kept`
     /// saying which comes first) or HEVC (M12.44) in one pass; `None` when there is none, the stream is not one it
     /// makes, or it cannot start.
-    fn hardware(options: &HdOptions, pass: &HdPass, kept: Option<bool>) -> Option<Self> {
+    fn hardware(
+        options: &HdOptions,
+        (pass, frames): (&HdPass, u64),
+        kept: Option<bool>,
+    ) -> Option<Self> {
         let factory = hardware_encoder()?;
         let codec = match options.codec {
             HdCodec::H264 => HardwareCodec::H264,
@@ -991,30 +1231,40 @@ impl HdEncoder {
         if !matches!(pass, HdPass::Single) {
             return None;
         }
-        Self::hardware_at(options, codec, None, factory, kept)
+        let mean = first_hardware_mean(options, codec, frames);
+        let lower_peak = nvidia_short(options, codec, frames, hardware_maker());
+        Self::hardware_at(options, codec, (mean, lower_peak), factory, kept)
     }
 
     /// The hardware H.264 encoder at the average `mean` (bit/s) instead of [`hardware_config`]'s: the second of two
-    /// passes (M12.47, [`second_pass_mean`]).
-    fn hardware_at_mean(options: &HdOptions, mean: u32, kept: Option<bool>) -> Option<Self> {
+    /// passes (M12.47, [`second_pass_mean`]); with `lower_peak`, a target at its peak takes its peak down with it
+    /// (M6.1471, [`config_at_mean`]).
+    fn hardware_at_mean(
+        options: &HdOptions,
+        (mean, lower_peak): (u32, bool),
+        kept: Option<bool>,
+    ) -> Option<Self> {
         let factory = hardware_encoder()?;
         if options.codec != HdCodec::H264 {
             return None;
         }
-        Self::hardware_at(options, HardwareCodec::H264, Some(mean), factory, kept)
+        Self::hardware_at(
+            options,
+            HardwareCodec::H264,
+            (mean, lower_peak),
+            factory,
+            kept,
+        )
     }
 
     fn hardware_at(
         options: &HdOptions,
         codec: HardwareCodec,
-        mean: Option<u32>,
+        (mean, lower_peak): (u32, bool),
         factory: HardwareFactory,
         kept: Option<bool>,
     ) -> Option<Self> {
-        let mut config = hardware_config(options, codec, kept);
-        if let Some(mean) = mean {
-            config.bitrate = mean;
-        }
+        let config = config_at_mean(hardware_config(options, codec, kept), mean, lower_peak);
         let encoder = factory(&config).ok()?;
         let frame = i64::from(options.fps_den)
             .checked_mul(10_000_000)?
@@ -1057,11 +1307,17 @@ impl HdEncoder {
             HdCodec::Mpeg2 => {
                 let mut encoder = mpeg2_encoder(options)?;
                 encoder.set_quality(options.quality);
-                encoder.set_b_frames(crate::picture::B_FRAMES);
+                encoder.set_b_frames(options.preset.b_frames(crate::picture::B_FRAMES));
+                // M6.1328: the preset's least rate (before the second pass's plan, which keeps it too).
+                encoder.set_min_bitrate(options.preset.min_kbps.saturating_mul(1000));
                 // M6.952: what stays in the picture is quantised finer than what is soon gone.
                 encoder.set_look_ahead(true);
                 if let Some(top_first) = fields {
                     encoder.set_interlaced(top_first);
+                } else if options.has_fields() {
+                    // M6.1332: an interlaced format's frames of one moment each, marked in the preset's order, or (M6.1414)
+                    // in the format's.
+                    encoder.set_frames_top_first(!options.bottom_first());
                 }
                 if let Some(Like::Pictures(pictures)) = like {
                     encoder.set_references(
@@ -1735,7 +1991,7 @@ fn transcode_part(
     progress: &mut dyn FnMut(f32),
 ) -> Result<u64, TranscodeError> {
     let fields = fields_from(source, options);
-    let kept = fields.map(FieldsFrom::top_first);
+    let kept = stream_top_first(fields, options);
 
     // M12.40: the registered hardware encoder first, for the streams it makes (H.264 in one pass; HEVC, M12.44, is
     // always one); a failure (but a stop) encodes the video again on the CPU. M12.47: a two-pass H.264 on the
@@ -1745,11 +2001,24 @@ fn transcode_part(
         && options.mode == crate::RateMode::Vbr2Pass
         && options.codec == HdCodec::H264
         && frames > 1;
+    // M6.1425: and a one-pass VBR H.264 once more lower when it came out over its target (its first pass shown as nine
+    // tenths of the work, the rest when it is made again).
+    let again = hardware_two_pass
+        || (hardware
+            && options.mode == crate::RateMode::Vbr
+            && options.codec == HdCodec::H264
+            && frames > 1);
+    let first_span = if hardware_two_pass {
+        0.5
+    } else if again {
+        0.9
+    } else {
+        1.0
+    };
     // M12.55: on the graphics card first, for the sources it takes; one that it cannot make (but for a stop) goes on.
     // M12.60: an interlaced source whose fields stay apart too ([`gpu_pass`] takes it at its own height); M12.69: any
     // other interlaced source, made the moments of its fields.
     if hardware && (options.mode != crate::RateMode::Vbr2Pass || hardware_two_pass) {
-        let first_span = if hardware_two_pass { 0.5 } else { 1.0 };
         match gpu_pass(
             (source, range_start, frames),
             options,
@@ -1758,13 +2027,13 @@ fn transcode_part(
             &mut |fraction| progress(fraction * first_span),
         ) {
             Ok(Some(written)) => {
-                if hardware_two_pass {
-                    second_gpu_pass(
+                if again {
+                    later_gpu_passes(
                         (source, range_start, frames),
                         options,
-                        written,
+                        (written, hardware_two_pass),
                         (es_out, index_out),
-                        &mut |fraction| progress(0.5 + fraction * 0.5),
+                        &mut |fraction| progress(first_span + fraction * (1.0 - first_span)),
                     )?;
                 }
                 progress(1.0);
@@ -1779,9 +2048,8 @@ fn transcode_part(
         && (options.mode != crate::RateMode::Vbr2Pass
             || options.codec == HdCodec::Hevc
             || hardware_two_pass)
-        && let Some(mut encoder) = HdEncoder::hardware(options, &HdPass::Single, kept)
+        && let Some(mut encoder) = HdEncoder::hardware(options, (&HdPass::Single, frames), kept)
     {
-        let first_span = if hardware_two_pass { 0.5 } else { 1.0 };
         let made = hardware_pass(
             (source, range_start, frames),
             (options, fields),
@@ -1791,13 +2059,13 @@ fn transcode_part(
         );
         match made {
             Ok(written) => {
-                if hardware_two_pass {
-                    second_hardware_pass(
+                if again {
+                    later_hardware_passes(
                         (source, range_start, frames),
                         (options, fields),
-                        written,
+                        (written, hardware_two_pass),
                         (es_out, index_out),
-                        &mut |fraction| progress(0.5 + fraction * 0.5),
+                        &mut |fraction| progress(first_span + fraction * (1.0 - first_span)),
                     )?;
                 }
                 progress(1.0);
@@ -1939,28 +2207,43 @@ pub fn fits_the_buffer(units: &[AccessUnit], options: &HdOptions) -> bool {
 /// interlaced stream's frames are two pictures: the picture behind such a frame may only be half as large.
 #[must_use]
 pub fn file_fits_the_buffer(es: &Path, units: &[AccessUnit], options: &HdOptions) -> bool {
-    fits_the_buffer(units, options)
-        && (options.codec != HdCodec::H264
-            || player_buffer::fits(units, &firsts_in(es, units, options), buffer_of(options)))
+    let mut file = None;
+    units_fit_the_buffer(units, options, &mut |unit| unit_in(es, &mut file, unit))
 }
 
 /// M6.1159: [`file_fits_the_buffer`] of the stream `data`.
 #[must_use]
 pub fn data_fits_the_buffer(data: &[u8], units: &[AccessUnit], options: &HdOptions) -> bool {
+    units_fit_the_buffer(units, options, &mut |unit| {
+        player_buffer::bytes(data, unit).map(<[u8]>::to_vec)
+    })
+}
+
+/// M6.1401: [`file_fits_the_buffer`] of a stream whose access units `read` gives, of which it asks for few.
+#[must_use]
+pub fn units_fit_the_buffer(
+    units: &[AccessUnit],
+    options: &HdOptions,
+    read: &mut dyn FnMut(&AccessUnit) -> Option<Vec<u8>>,
+) -> bool {
+    let buffer = buffer_of(options);
     fits_the_buffer(units, options)
         && (options.codec != HdCodec::H264
-            || player_buffer::fits(units, &firsts_of(data, units, options), buffer_of(options)))
+            || player_buffer::fits(units, &buffer.firsts(units, read), buffer))
 }
 
 /// [`player_buffer::Buffer::firsts`] of the stream in the file `es`.
 fn firsts_in(es: &Path, units: &[AccessUnit], options: &HdOptions) -> Vec<u32> {
     let mut file = None;
-    buffer_of(options).firsts(units, &mut |unit| {
-        if file.is_none() {
-            file = fs::File::open(es).ok();
-        }
-        read_unit(file.as_mut()?, unit.offset, unit.len).ok()
-    })
+    buffer_of(options).firsts(units, &mut |unit| unit_in(es, &mut file, unit))
+}
+
+/// The bytes of `unit` in the file `es`, which `file` is once one was asked for.
+fn unit_in(es: &Path, file: &mut Option<File>, unit: &AccessUnit) -> Option<Vec<u8>> {
+    if file.is_none() {
+        *file = File::open(es).ok();
+    }
+    read_unit(file.as_mut()?, unit.offset, unit.len).ok()
 }
 
 /// [`player_buffer::Buffer::firsts`] of the stream `data`.
@@ -2022,10 +2305,17 @@ fn title_buffer(options: &HdOptions) -> Option<player_buffer::Buffer> {
 
 /// The most kilobits that come a second of video encoded with `options`.
 fn most_kbps(options: &HdOptions) -> u32 {
-    if options.mode == crate::RateMode::Cbr {
+    let most = if options.mode == crate::RateMode::Cbr {
         options.target_kbps
     } else {
         options.max_kbps.max(options.target_kbps)
+    };
+    if options.codec == HdCodec::Mpeg2
+        && matches!((options.width, options.height), (720, 480 | 576))
+    {
+        most.min(SD_MPEG2_MOST_KBPS)
+    } else {
+        most
     }
 }
 
@@ -2080,7 +2370,7 @@ fn keep_to_the_buffer(
     es: &Path,
     units: &mut Vec<AccessUnit>,
 ) -> Result<bool, TranscodeError> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::Read as _;
     if file_fits_the_buffer(es, units, options) || u64::try_from(units.len()) != Ok(frames) {
         return Ok(false);
     }
@@ -2090,7 +2380,7 @@ fn keep_to_the_buffer(
         .write(true)
         .open(es)
         .map_err(wrong)?;
-    let kept = fields.map(FieldsFrom::top_first);
+    let kept = stream_top_first(fields, options);
     let set = {
         let mut first = vec![0; units.first().map_or(0, |unit| unit.len as usize)];
         file.read_exact(&mut first).map_err(wrong)?;
@@ -2122,16 +2412,19 @@ fn keep_to_the_buffer(
             let units = packets.units;
             Ok(Some(player_buffer::Made::of(data, units)))
         },
-        &mut |place, data| {
-            let rest = place.end.saturating_sub(place.start);
-            let rest = rest.saturating_sub(u64::try_from(data.len()).unwrap_or(u64::MAX));
-            file.seek(SeekFrom::Start(place.start))
-                .and_then(|_| file.write_all(data))
-                .and_then(|()| std::io::copy(&mut std::io::repeat(0).take(rest), &mut file))
-                .map_err(wrong)?;
-            Ok(())
-        },
+        &mut |place, data| put_in(&mut file, place, data).map_err(wrong),
     )
+}
+
+/// Puts `data` in the `place` of old pictures in `file`, and zeros in what is left of it.
+fn put_in(file: &mut File, place: Range<u64>, data: &[u8]) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let rest = place.end.saturating_sub(place.start);
+    let rest = rest.saturating_sub(u64::try_from(data.len()).unwrap_or(u64::MAX));
+    let _ = file.seek(SeekFrom::Start(place.start))?;
+    file.write_all(data)?;
+    let _ = std::io::copy(&mut std::io::repeat(0).take(rest), file)?;
+    Ok(())
 }
 
 /// One pass of the hardware encoder `encoder` over the video into `es_out` and its index: the bytes of the stream.
@@ -2157,70 +2450,176 @@ fn hardware_pass(
     Ok(packets.units().iter().map(|unit| u64::from(unit.len)).sum())
 }
 
-/// M12.47: the second hardware pass of a two-pass H.264 ([`second_pass_mean`]), when the first's `written` bytes came
-/// out off the target: written beside the first and put in its place when it is done; a second pass that fails
-/// (but for a stop) leaves the first, a whole stream a little off its size.
-fn second_hardware_pass(
-    (source, range_start, frames): (&Source, Tick, u64),
-    (options, fields): (&HdOptions, Option<FieldsFrom>),
-    written: u64,
-    (es_out, index_out): (&Path, &Path),
-    progress: &mut dyn FnMut(f32),
-) -> Result<(), TranscodeError> {
-    let target =
+/// The bytes a stream of `frames` pictures takes at `options`' target.
+fn target_bytes(frames: u64, options: &HdOptions) -> u64 {
+    let bytes =
         u128::from(frames) * u128::from(options.target_kbps) * 1000 * u128::from(options.fps_den)
             / u128::from(options.fps_num.max(1))
             / 8;
-    let kept = fields.map(FieldsFrom::top_first);
-    let first = hardware_config(options, HardwareCodec::H264, kept);
-    let Some(mean) = second_pass_mean(
-        first.bitrate,
-        first.max_bitrate,
-        u64::try_from(target).unwrap_or(u64::MAX),
-        written,
-    ) else {
-        return Ok(());
-    };
-    let Some(mut encoder) = HdEncoder::hardware_at_mean(options, mean, kept) else {
-        return Ok(());
-    };
-    let with = |path: &Path, ending: &str| {
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// A pass of a hardware encoder at an average (bit/s) into a stream and its index, reporting its progress: the bytes
+/// written, `Ok(None)` when it cannot be made that way.
+type PassAt<'a> =
+    dyn FnMut(u32, (&Path, &Path), &mut dyn FnMut(f32)) -> Result<Option<u64>, TranscodeError> + 'a;
+
+/// M12.47 / M6.1425: `pass` once more at the average `mean`, written beside `es_out` and `index_out` and put in their
+/// place when `keep` takes its size: that size. A pass that fails (but for a stop) or is not kept leaves the stream as
+/// it was.
+fn pass_again(
+    pass: &mut PassAt<'_>,
+    (mean, keep): (u32, &dyn Fn(u64) -> bool),
+    (es_out, index_out): (&Path, &Path),
+    progress: &mut dyn FnMut(f32),
+) -> Result<Option<u64>, TranscodeError> {
+    let with = |path: &Path| {
         let mut name = path.as_os_str().to_owned();
-        name.push(ending);
+        name.push(".second");
         std::path::PathBuf::from(name)
     };
-    let (es_second, index_second) = (with(es_out, ".second"), with(index_out, ".second"));
-    if let Err(error) = hardware_pass(
-        (source, range_start, frames),
-        (options, fields),
-        &mut encoder,
-        (&es_second, &index_second),
-        progress,
-    ) {
-        let _ = fs::remove_file(&es_second);
-        let _ = fs::remove_file(&index_second);
-        return if crate::stop_requested() {
-            Err(error)
-        } else {
-            Ok(())
-        };
-    }
-    // The index first: if it cannot be put in place, the first pass is still whole; once it is, the stream must
+    let (es_again, index_again) = (with(es_out), with(index_out));
+    let forget = || {
+        let _ = fs::remove_file(&es_again);
+        let _ = fs::remove_file(&index_again);
+    };
+    let written = match pass(mean, (&es_again, &index_again), progress) {
+        Ok(Some(written)) if keep(written) => written,
+        Err(error) if crate::stop_requested() => {
+            forget();
+            return Err(error);
+        }
+        _ => {
+            forget();
+            return Ok(None);
+        }
+    };
+    // The index first: if it cannot be put in place, the stream before is still whole; once it is, the stream must
     // follow (an error otherwise, rather than an index of one pass beside the stream of the other).
-    if disccraft_project::finish_file(&index_second, index_out).is_err() {
-        let _ = fs::remove_file(&es_second);
-        let _ = fs::remove_file(&index_second);
-        return Ok(());
+    if disccraft_project::finish_file(&index_again, index_out).is_err() {
+        forget();
+        return Ok(None);
     }
-    disccraft_project::finish_file(&es_second, es_out).map_err(|error| io_error(es_out, error))
+    disccraft_project::finish_file(&es_again, es_out).map_err(|error| io_error(es_out, error))?;
+    Ok(Some(written))
+}
+
+/// M6.1425: how many times at most a hardware encoder's H.264 is encoded again for coming out over its target.
+const OVER_PASSES: usize = 2;
+
+/// M12.47 / M6.1425: the passes of a hardware encoder's H.264 after its first, which wrote `written` bytes at the
+/// average `mean` under the peak `max` (bit/s) for a target of `target` bytes: a two-pass's second (`two_pass`) when
+/// the first came out off the target ([`second_pass_mean`]; it takes the first's place); then, as long as the stream is
+/// over the target by more than a hundredth, once more lower ([`over_pass_mean`]; each kept when it is smaller). Up to
+/// [`OVER_PASSES`] passes for being over, a two-pass's second among them when it was one. The first of them reports its
+/// progress (`progress`), the others none. M6.1471: an average lower than `floor` (bit/s; 0 for none) is held at it the
+/// first time ([`held_at`]).
+fn later_passes(
+    pass: &mut PassAt<'_>,
+    (mean, max, two_pass, floor): (u32, u32, bool, u32),
+    (target, written): (u64, u64),
+    out: (&Path, &Path),
+    progress: &mut dyn FnMut(f32),
+) -> Result<(), TranscodeError> {
+    let (mut mean, mut written) = (mean, written);
+    let mut reported = false;
+    let mut over_passes = OVER_PASSES;
+    if two_pass && let Some(second) = second_pass_mean(mean, max, target, written) {
+        let second = held_at(second, mean, floor);
+        reported = true;
+        if over_pass_mean(mean, target, written).is_some() {
+            over_passes -= 1;
+        }
+        if let Some(made) = pass_again(pass, (second, &|_| true), out, progress)? {
+            (mean, written) = (second, made);
+        }
+    }
+    for _ in 0..over_passes {
+        let Some(lower) = over_pass_mean(mean, target, written) else {
+            break;
+        };
+        let lower = held_at(lower, mean, floor);
+        let smaller = |made: u64| made < written;
+        let made = if reported {
+            pass_again(pass, (lower, &smaller), out, &mut |_| {})?
+        } else {
+            reported = true;
+            pass_again(pass, (lower, &smaller), out, progress)?
+        };
+        let Some(made) = made else {
+            break;
+        };
+        (mean, written) = (lower, made);
+    }
+    Ok(())
+}
+
+/// M6.1471: `lower` (bit/s), a later pass's average under the last pass's `mean`, held at `floor` when it would go
+/// under it from over it: a short H.264 on NVIDIA's encoder ([`nvidia_short`]) made again lower is asked for no less
+/// than the nine tenths of its target that its first pass asked for before, which came out as a whole within a
+/// hundredth of the target where asking for 97 % came out 6 % to 7 % over (720p of 12 seconds, natural pictures):
+/// made again just under the nine tenths, it came out 1.3 % under (and a little coarser) where nine tenths had come
+/// out 0.7 % over.
+fn held_at(lower: u32, mean: u32, floor: u32) -> u32 {
+    if lower < floor && floor < mean {
+        floor
+    } else {
+        lower
+    }
+}
+
+/// M12.47: the hardware passes of an H.264 after the first, which wrote `written` bytes ([`later_passes`]): a
+/// two-pass's second (`two_pass`), and (M6.1425) a one-pass's too when it came out over its target.
+fn later_hardware_passes(
+    (source, range_start, frames): (&Source, Tick, u64),
+    (options, fields): (&HdOptions, Option<FieldsFrom>),
+    (written, two_pass): (u64, bool),
+    out: (&Path, &Path),
+    progress: &mut dyn FnMut(f32),
+) -> Result<(), TranscodeError> {
+    let kept = stream_top_first(fields, options);
+    let first = hardware_config(options, HardwareCodec::H264, kept);
+    let first_mean = first_hardware_mean(options, HardwareCodec::H264, frames);
+    // M6.1471: a short one on NVIDIA's encoder: its peak down with a target at it, and nine tenths at the least.
+    let short = nvidia_short(options, HardwareCodec::H264, frames, hardware_maker());
+    let floor = if short { first.bitrate / 10 * 9 } else { 0 };
+    let mut pass = |mean: u32, out: (&Path, &Path), progress: &mut dyn FnMut(f32)| {
+        let Some(mut encoder) = HdEncoder::hardware_at_mean(options, (mean, short), kept) else {
+            return Ok(None);
+        };
+        hardware_pass(
+            (source, range_start, frames),
+            (options, fields),
+            &mut encoder,
+            out,
+            progress,
+        )
+        .map(Some)
+    };
+    later_passes(
+        &mut pass,
+        (first_mean, first.max_bitrate, two_pass, floor),
+        (target_bytes(frames, options), written),
+        out,
+        progress,
+    )
 }
 
 /// The average bit rate of a pass on the graphics card: the target (NVIDIA's encoder keeps to it, M12.54), or the
 /// second pass's `mean`.
 fn gpu_config(options: &HdOptions, mean: Option<u32>, kept: Option<bool>) -> HardwareConfig {
     let mut config = hardware_config(options, HardwareCodec::H264, kept);
-    if options.mode != crate::RateMode::Cbr {
-        config.bitrate = mean.unwrap_or_else(|| options.target_kbps.saturating_mul(1000));
+    if options.mode != crate::RateMode::Cbr
+        && let Some(mean) = mean
+    {
+        // M6.1458: a target at its peak made again lower takes its peak down with it. NVIDIA's encoder codes an
+        // average at its peak a few hundredths over it (12 seconds of noise at 35 Mbit/s: +3.9 %, and at 33.35 with
+        // a peak of 33.35 +4.0 %), but one under its peak at a variable rate (33.35 or 34 with a peak of 35) 10 %
+        // under, so a correction of the average alone came out 14 % under the target.
+        if mean < config.bitrate && config.bitrate >= config.max_bitrate {
+            config.max_bitrate = mean;
+        }
+        config.bitrate = mean;
     }
     config
 }
@@ -2483,10 +2882,16 @@ fn gpu_pass(
     // at another height its fields are woven from their moments; one whose fields do not stay apart is made one moment
     // a picture, both as the processor's path does (M6.655, M6.662).
     let from = fields_from(source, options);
-    let kept = from.map(FieldsFrom::top_first);
+    let kept = stream_top_first(from, options);
     // M6.785: a progressive source, two of whose frames are woven into each coded; M6.956: or two moments of an
     // interlaced one of another rate.
     let pairs = matches!(from, Some(FieldsFrom::Frames | FieldsFrom::Moments));
+    // M6.1316: the card weaves those the top field first; an NTSC SD Blu-ray's, the bottom one first, are made on the
+    // processor.
+    // M6.1332: and so are an interlaced source's fields turned round.
+    if (pairs && kept == Some(false)) || turns_fields(from, options) {
+        return Ok(None);
+    }
     let area = gpu_area(geometry, options.width, options.height);
     let Some((fields, order)) = gpu_fields(
         (
@@ -2645,55 +3050,31 @@ fn gpu_pass(
     ))
 }
 
-/// M12.55: [`second_hardware_pass`] on the graphics card: once more at a corrected average when the first pass's
-/// `written` bytes came out off the target, put in its place when it is done.
-fn second_gpu_pass(
+/// M12.55: [`later_hardware_passes`] on the graphics card.
+fn later_gpu_passes(
     (source, range_start, frames): (&Source, Tick, u64),
     options: &HdOptions,
-    written: u64,
-    (es_out, index_out): (&Path, &Path),
+    (written, two_pass): (u64, bool),
+    out: (&Path, &Path),
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), TranscodeError> {
-    let target =
-        u128::from(frames) * u128::from(options.target_kbps) * 1000 * u128::from(options.fps_den)
-            / u128::from(options.fps_num.max(1))
-            / 8;
     let first = gpu_config(options, None, None);
-    let Some(mean) = second_pass_mean(
-        first.bitrate,
-        first.max_bitrate,
-        u64::try_from(target).unwrap_or(u64::MAX),
-        written,
-    ) else {
-        return Ok(());
+    let mut pass = |mean: u32, out: (&Path, &Path), progress: &mut dyn FnMut(f32)| {
+        gpu_pass(
+            (source, range_start, frames),
+            options,
+            Some(mean),
+            out,
+            progress,
+        )
     };
-    let with = |path: &Path, ending: &str| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(ending);
-        std::path::PathBuf::from(name)
-    };
-    let (es_second, index_second) = (with(es_out, ".second"), with(index_out, ".second"));
-    let made = gpu_pass(
-        (source, range_start, frames),
-        options,
-        Some(mean),
-        (&es_second, &index_second),
+    later_passes(
+        &mut pass,
+        (first.bitrate, first.max_bitrate, two_pass, 0),
+        (target_bytes(frames, options), written),
+        out,
         progress,
-    );
-    if !matches!(made, Ok(Some(_))) {
-        let _ = fs::remove_file(&es_second);
-        let _ = fs::remove_file(&index_second);
-        return match made {
-            Err(error) if crate::stop_requested() => Err(error),
-            _ => Ok(()),
-        };
-    }
-    if disccraft_project::finish_file(&index_second, index_out).is_err() {
-        let _ = fs::remove_file(&es_second);
-        let _ = fs::remove_file(&index_second);
-        return Ok(());
-    }
-    disccraft_project::finish_file(&es_second, es_out).map_err(|error| io_error(es_out, error))
+    )
 }
 
 /// M12.69: how an interlaced source's pictures go on the graphics card ([`gpu_pass`]), from whether its fields stay
@@ -2768,6 +3149,43 @@ pub(crate) fn fields_from(source: &Source, options: &HdOptions) -> Option<Fields
         .flatten()
 }
 
+/// Of a stream whose frames' fields are two moments (`fields`, [`fields_from`]), whether the top one comes first: an
+/// interlaced source's own order at the stream's rate; M6.1316: fields made of pictures of their own times (a source of
+/// another rate) the bottom one first on an NTSC SD Blu-ray ([`HdOptions::bottom_first`], as Encore makes them), else
+/// the top one.
+/// M6.1332: a preset's order, also of an interlaced source of the stream's rate ([`turns_fields`]).
+fn stream_top_first(fields: Option<FieldsFrom>, options: &HdOptions) -> Option<bool> {
+    fields.map(|from| {
+        options
+            .preset
+            .field_top_first
+            .unwrap_or_else(|| from.top_first_made(!options.bottom_first()))
+    })
+}
+
+/// M6.1332: whether the fields of an interlaced source of the stream's rate (`fields`) are turned round
+/// ([`crate::turned_fields`]): a preset chooses the other order.
+fn turns_fields(fields: Option<FieldsFrom>, options: &HdOptions) -> bool {
+    match fields {
+        Some(FieldsFrom::Fields(own)) => options
+            .preset
+            .field_top_first
+            .is_some_and(|top_first| top_first != own),
+        _ => false,
+    }
+}
+
+/// M6.1332: `planes` with their two fields in the other order ([`crate::turned_fields`]).
+fn turned_planes(planes: &YuvPlanes) -> YuvPlanes {
+    YuvPlanes {
+        y: crate::turned_fields(&planes.y, planes.y_stride),
+        u: crate::turned_fields(&planes.u, planes.uv_stride),
+        v: crate::turned_fields(&planes.v, planes.uv_stride),
+        y_stride: planes.y_stride,
+        uv_stride: planes.uv_stride,
+    }
+}
+
 /// One pass over `frames` pictures of `source` from `range_start`: each decoded, scaled and converted on a thread of
 /// its own, a few ahead of `encoder`, whose packets go to `packets` (the encoder flushed at the end). `fields`: where the
 /// two fields of a frame come from when they are two moments ([`fields_from`]).
@@ -2804,7 +3222,7 @@ fn scan_range(
 ) -> Result<HdScan, TranscodeError> {
     let _room = DecodedRoom::of(needs(source, options))?;
     let _photo = photo_of(source);
-    let mut scan = HdScan::new(options, fields.map(FieldsFrom::top_first))?;
+    let mut scan = HdScan::new(options, stream_top_first(fields, options))?;
     each_planes(
         (source, range_start, frames),
         (options, fields),
@@ -2855,6 +3273,8 @@ fn each_planes(
                 .map(|woven| woven.with_film(film.take()));
             let mut made = [None, None];
             let mut last: Option<(Arc<YuvPlanes>, Option<Arc<Vec<u8>>>)> = None;
+            // M6.1332: an interlaced source's fields in the other order than a preset's, turned round.
+            let turns = turns_fields(fields, options);
             for frame_index in 0..frames {
                 let planes = (|| {
                     // M6.1114: a photo is the same picture for all of its title (one of 48 megapixels was scaled again for
@@ -2882,6 +3302,11 @@ fn each_planes(
                         made_once(&mut made, picture, |frame| {
                             frame_planes(frame, options, place)
                         })?
+                    };
+                    let planes = if turns {
+                        Arc::new(turned_planes(&planes))
+                    } else {
+                        planes
                     };
                     let packed = match last.take() {
                         Some((before, packed)) if Arc::ptr_eq(&before, &planes) => packed,
@@ -2957,8 +3382,9 @@ fn is_mixed(source: &Source, time: Tick, options: &HdOptions) -> bool {
 
 /// M6.785: the interlaced stream's picture at `time` whose fields are those of a progressive `source` of another rate
 /// ([`FieldsFrom::Frames`]): each made the stream's planes as a progressive picture (two frames mixed under Encore's
-/// frame blending), the top field from the one shown at `time`, the bottom field from the one shown half a frame later.
-/// `made`: the last two, which the next fields show again (M6.955: film's pictures are in up to four).
+/// frame blending), the top field from the one shown at `time`, the bottom field from the one shown half a frame later
+/// (M6.1316: the other way round on an NTSC SD Blu-ray, [`stream_top_first`]). `made`: the last two, which the next
+/// fields show again (M6.955: film's pictures are in up to four).
 fn frame_pair_planes(
     (source, mut film): (&Source, Option<&mut FilmPictures>),
     time: Tick,
@@ -2977,10 +3403,14 @@ fn frame_pair_planes(
             whole_planes(frame, options, Shrink::Whole)
         })
     };
-    let (top, bottom) = (planes(times[0])?, planes(times[1])?);
-    if Arc::ptr_eq(&top, &bottom) {
-        return Ok(top);
+    let (first, second) = (planes(times[0])?, planes(times[1])?);
+    if Arc::ptr_eq(&first, &second) {
+        return Ok(first);
     }
+    let [top, bottom] = crate::stream_fields::top_and_bottom(
+        [first, second],
+        stream_top_first(Some(FieldsFrom::Frames), options).unwrap_or(true),
+    );
     woven_planes(&top, &bottom, options)
         .map(Arc::new)
         .ok_or_else(|| TranscodeError::Encode("two fields of different sizes".to_string()))
@@ -2988,7 +3418,8 @@ fn frame_pair_planes(
 
 /// M6.956: the interlaced stream's picture at `time` whose fields are the moments of an interlaced source of another
 /// rate (`woven`; [`FieldsFrom::Moments`]), each made the stream's planes as a progressive picture: the top field from
-/// the one shown at `time`, the bottom field from the one shown half a frame later.
+/// the one shown at `time`, the bottom field from the one shown half a frame later (M6.1316: the other way round on an
+/// NTSC SD Blu-ray, [`stream_top_first`]).
 fn moment_pair_planes(
     source: &Source,
     (woven, time): (&mut crate::deinterlace::Woven, Tick),
@@ -2996,7 +3427,7 @@ fn moment_pair_planes(
 ) -> Result<YuvPlanes, TranscodeError> {
     let rate = (options.fps_num, options.fps_den);
     let times = crate::stream_fields::moments(time, rate, source.info().duration);
-    let [top, bottom] = if options.rendering.frame_blend {
+    let [first, second] = if options.rendering.frame_blend {
         times.map(|time| mixed_moment_planes(source, (woven, time), options))
     } else {
         let [top, bottom] = times.map(|time| woven.moment(source, time));
@@ -3007,7 +3438,11 @@ fn moment_pair_planes(
         let (top, bottom) = rayon::join(|| planes(&top), || planes(&bottom));
         [top, bottom]
     };
-    woven_planes(&top?, &bottom?, options)
+    let [top, bottom] = crate::stream_fields::top_and_bottom(
+        [first?, second?],
+        stream_top_first(Some(FieldsFrom::Moments), options).unwrap_or(true),
+    );
+    woven_planes(&top, &bottom, options)
         .ok_or_else(|| TranscodeError::Encode("two fields of different sizes".to_string()))
 }
 
@@ -3146,52 +3581,6 @@ fn woven_planes(top: &YuvPlanes, bottom: &YuvPlanes, options: &HdOptions) -> Opt
     })
 }
 
-/// The most black pictures one stream holds (three hours at 60 frames a second).
-const MAX_BLACK_FRAMES: u64 = 60 * 60 * 60 * 3;
-
-/// `frames` black pictures of `options`' size and rate as an H.264 stream with its index, as [`transcode_h264`]
-/// writes them (what plays in a gap between video clips).
-///
-/// # Errors
-///
-/// When there are no or too many frames, or the stream cannot be encoded or written.
-pub fn encode_h264_black(
-    frames: u64,
-    es_out: &Path,
-    index_out: &Path,
-    options: &HdOptions,
-) -> Result<u64, TranscodeError> {
-    validate_options(options, false)?;
-    if frames == 0 || frames > MAX_BLACK_FRAMES {
-        return Err(TranscodeError::Unsupported(
-            "a gap must be between one frame and three hours".to_string(),
-        ));
-    }
-    let pixels = usize::try_from(options.width)
-        .ok()
-        .and_then(|width| width.checked_mul(usize::try_from(options.height).ok()?))
-        .and_then(|pixels| pixels.checked_mul(3))
-        .ok_or_else(|| TranscodeError::Unsupported("picture too large".to_string()))?;
-    let planes = rgb_to_yuv(&vec![0_u8; pixels], options)?;
-    let file = File::create(es_out).map_err(|error| io_error(es_out, error))?;
-    let mut writer = BufWriter::new(file);
-    let mut encoder = HdEncoder::new(options)?;
-    let mut packets = PacketWriter::new(&mut writer, es_out);
-    for frame_index in 0..frames {
-        encode_planes(
-            &mut encoder,
-            (&planes, None),
-            frame_index,
-            options,
-            &mut packets,
-        )?;
-    }
-    finish_encoder(&mut encoder, options, &mut packets)?;
-    packets.flush()?;
-    write_h264_index(index_out, packets.units())?;
-    Ok(frames)
-}
-
 /// One RGB24 picture of `options`' size as an H.264 stream of a single IDR picture (an HD menu's still), at a
 /// constant quantiser fine enough for text. With [`HdCodec::Mpeg2`], an MPEG-2 sequence of one I picture, ended by
 /// its sequence end code.
@@ -3266,7 +3655,12 @@ pub struct H264Frames {
     options: HdOptions,
     /// Of pictures whose two fields are two moments, whether the top one comes first.
     top_first: Option<bool>,
+    /// The stream, unless it goes into `file`.
     data: Vec<u8>,
+    /// M6.1401: the file the stream is written to ([`H264Frames::into_file`]).
+    file: Option<(BufWriter<File>, std::path::PathBuf)>,
+    /// How long it is.
+    written: u64,
     units: Vec<AccessUnit>,
     next: i64,
     /// The frame the encoder was started on.
@@ -3279,6 +3673,8 @@ pub struct H264Frames {
     last: Option<YuvPlanes>,
     /// M6.1029: the quantiser of a part that is encoded again ([`H264Frames::finish_in_time`]).
     quantiser: Option<u8>,
+    /// M6.1300: each access unit's presentation and decode time in frames from the stream's first.
+    times: Vec<(i64, i64)>,
 }
 
 /// The fewest frames between two starts of an encoder: two IDR pictures next to each other must tell themselves apart
@@ -3309,6 +3705,8 @@ impl H264Frames {
             top_first,
             options: options.clone(),
             data: Vec::new(),
+            file: None,
+            written: 0,
             units: Vec::new(),
             next: 0,
             first: 0,
@@ -3316,6 +3714,7 @@ impl H264Frames {
             starts: Vec::new(),
             last: None,
             quantiser: None,
+            times: Vec::new(),
         })
     }
 
@@ -3335,24 +3734,44 @@ impl H264Frames {
                 **gops = HdGops::starting(config.gop_size, starts);
             }
             _ => {
-                let mut starts: Vec<i64> = starts
-                    .iter()
-                    .filter_map(|start| i64::try_from(*start).ok())
-                    .collect();
-                starts.sort_unstable();
-                let mut before = 0_i64;
-                starts.retain(|start| {
-                    let kept = *start >= before.saturating_add(RESTART_FRAMES);
-                    if kept {
-                        before = *start;
-                    }
-                    kept
-                });
+                let starts = restart_frames(starts);
                 self.restarts = starts.iter().rev().copied().collect();
                 self.starts = starts;
             }
         }
         Ok(())
+    }
+
+    /// M6.1300: starts the stream on frame `first` of the show (the start of a section encoded alone, [`sections`]).
+    pub(crate) fn start_at(&mut self, first: u64) {
+        let first = i64::try_from(first).unwrap_or(i64::MAX);
+        (self.first, self.next) = (first, first);
+    }
+
+    /// M6.1300: [`H264Frames::finish`], the access units' times in frames from the stream's first ([`sections`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`H264Frames::finish`].
+    pub(crate) fn finish_section(mut self) -> Result<sections::Section, TranscodeError> {
+        for packet in &self.encoder.flush()? {
+            self.add(packet)?;
+        }
+        let units = self
+            .units
+            .iter()
+            .zip(&self.times)
+            .map(|(unit, (pts, dts))| sections::SectionUnit {
+                len: unit.len,
+                pts: pts.saturating_sub(self.first),
+                dts: dts.saturating_sub(self.first),
+                keyframe: unit.keyframe,
+            })
+            .collect();
+        Ok(sections::Section {
+            data: self.data,
+            units,
+        })
     }
 
     /// Ends the encoder's stream and starts another one on the next frame.
@@ -3434,68 +3853,176 @@ impl H264Frames {
     ) -> Result<(Vec<u8>, Vec<AccessUnit>), TranscodeError> {
         let (options, top_first, starts) =
             (self.options.clone(), self.top_first, self.starts.clone());
-        let (mut data, mut units) = self.finish()?;
-        if data_fits_the_buffer(&data, &units, &options) {
-            return Ok((data, units));
+        let (data, units) = self.finish()?;
+        in_time((data, units), (&options, top_first, &starts), again)
+    }
+
+    /// M6.1401: writes the stream to the file `es` as it is encoded, before the first picture: a long menu's is not in memory
+    /// whole. [`H264Frames::finish_in_file`] ends it.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be written.
+    pub fn into_file(self, es: &Path) -> Result<Self, TranscodeError> {
+        let file = File::create(es).map_err(|error| io_error(es, error))?;
+        Ok(Self {
+            file: Some((BufWriter::with_capacity(1 << 20, file), es.to_path_buf())),
+            ..self
+        })
+    }
+
+    /// M6.1401: [`H264Frames::finish_in_time`] of a stream that is written [into a file](H264Frames::into_file): its access
+    /// units. Behind those encoded again there may be some zeros that are in no unit.
+    ///
+    /// # Errors
+    ///
+    /// As [`H264Frames::finish_in_time`], and when the file cannot be written.
+    pub fn finish_in_file(
+        mut self,
+        again: &mut dyn FnMut(Range<u64>, &mut H264Frames) -> Result<(), TranscodeError>,
+    ) -> Result<Vec<AccessUnit>, TranscodeError> {
+        for packet in &self.encoder.flush()? {
+            self.add(packet)?;
         }
-        let firsts = firsts_of(&data, &units, &options);
+        let Some((mut writer, es)) = self.file.take() else {
+            return Err(TranscodeError::Encode("no file to end".to_string()));
+        };
+        writer.flush().map_err(|error| io_error(&es, error))?;
+        drop(writer);
+        let (options, mut units) = (&self.options, self.units);
+        if file_fits_the_buffer(&es, &units, options) {
+            return Ok(units);
+        }
+        let firsts = firsts_in(&es, &units, options);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(&es)
+            .map_err(|error| io_error(&es, error))?;
         let _ = player_buffer::keep(
             &mut units,
             firsts,
-            buffer_of(&options),
+            buffer_of(options),
             &mut |pictures, quantiser| {
-                let frame = |picture: usize| i64::try_from(picture).unwrap_or(i64::MAX);
-                let (first, end) = (frame(pictures.start), frame(pictures.end));
-                let mut part = Self::of_fields(&options, top_first)?;
-                part.encoder = HdEncoder::at_quantiser(&options, quantiser, top_first)?;
-                part.quantiser = Some(quantiser);
-                (part.first, part.next) = (first, first);
-                let inside = starts
-                    .iter()
-                    .filter(|start| **start > first && **start < end);
-                part.restarts = inside.rev().copied().collect();
-                again(first.unsigned_abs()..end.unsigned_abs(), &mut part)?;
-                let (data, units) = part.finish()?;
-                Ok(Some(player_buffer::Made::of(data, units)))
+                encoded_again(
+                    (pictures, quantiser),
+                    (options, self.top_first, &self.starts),
+                    again,
+                )
             },
-            &mut |place, made| {
-                let start = usize::try_from(place.start).ok();
-                let old = start
-                    .zip(usize::try_from(place.end).ok())
-                    .and_then(|(start, end)| data.get_mut(start..end))
-                    .ok_or_else(|| TranscodeError::Unsupported("stream too large".to_string()))?;
-                for (old, new) in old.iter_mut().zip(made) {
-                    *old = *new;
-                }
-                Ok(())
-            },
+            &mut |place, made| put_in(&mut file, place, made).map_err(|error| io_error(&es, error)),
         )?;
-        // The units one after another again, without what is left of the old ones behind the new.
-        let mut whole = Vec::with_capacity(data.len());
-        for unit in &mut units {
-            let start = usize::try_from(unit.offset).unwrap_or(usize::MAX);
-            let end = start.saturating_add(usize::try_from(unit.len).unwrap_or(usize::MAX));
-            unit.offset = u64::try_from(whole.len()).unwrap_or(u64::MAX);
-            whole.extend_from_slice(data.get(start..end).unwrap_or_default());
-        }
-        Ok((whole, units))
+        Ok(units)
     }
 
     fn add(&mut self, packet: &Coded) -> Result<(), TranscodeError> {
-        let offset = u64::try_from(self.data.len())
-            .map_err(|_| TranscodeError::Unsupported("stream too large".to_string()))?;
+        let offset = self.written;
         let len = u32::try_from(packet.data.len())
             .map_err(|_| TranscodeError::Unsupported("packet too large".to_string()))?;
-        self.data.extend_from_slice(&packet.data);
+        let (pts, dts) = (
+            packet.pts.saturating_add(self.first),
+            packet.dts.saturating_add(self.first),
+        );
+        match &mut self.file {
+            Some((writer, es)) => writer
+                .write_all(&packet.data)
+                .map_err(|error| io_error(es, error))?,
+            None => self.data.extend_from_slice(&packet.data),
+        }
+        self.written = self.written.saturating_add(u64::from(len));
         self.units.push(AccessUnit {
             offset,
             len,
-            pts: frame_time_to_90k(packet.pts.saturating_add(self.first), &self.options)?,
-            dts: frame_time_to_90k(packet.dts.saturating_add(self.first), &self.options)?,
+            pts: frame_time_to_90k(pts, &self.options)?,
+            dts: frame_time_to_90k(dts, &self.options)?,
             keyframe: packet.keyframe,
         });
+        self.times.push((pts, dts));
         Ok(())
     }
+}
+
+/// M6.1300: the frames an H.264 or HEVC stream's encoder is started again on (M6.875), of the frames `starts` (a show's
+/// slides): in order, none on the first frame and none fewer than [`RESTART_FRAMES`] after the one before.
+pub(crate) fn restart_frames(starts: &[u64]) -> Vec<i64> {
+    let mut starts: Vec<i64> = starts
+        .iter()
+        .filter_map(|start| i64::try_from(*start).ok())
+        .collect();
+    starts.sort_unstable();
+    let mut before = 0_i64;
+    starts.retain(|start| {
+        let kept = *start >= before.saturating_add(RESTART_FRAMES);
+        if kept {
+            before = *start;
+        }
+        kept
+    });
+    starts
+}
+
+/// M6.1029: the stream `data` of access units `units` with the pictures encoded again that a Blu-ray player's buffer does
+/// not hold at `options`' maximum bit rate ([`fits_the_buffer`]), from an encoder started again on the frames `starts` with
+/// `top_first`'s fields: `again` pushes those of a range of frames once more, into the encoder it is given. It may be
+/// asked several times. M6.1300: also of a show's sections encoded one by one ([`sections`]).
+pub(crate) fn in_time(
+    (mut data, mut units): (Vec<u8>, Vec<AccessUnit>),
+    (options, top_first, starts): (&HdOptions, Option<bool>, &[i64]),
+    again: &mut dyn FnMut(Range<u64>, &mut H264Frames) -> Result<(), TranscodeError>,
+) -> Result<(Vec<u8>, Vec<AccessUnit>), TranscodeError> {
+    if data_fits_the_buffer(&data, &units, options) {
+        return Ok((data, units));
+    }
+    let firsts = firsts_of(&data, &units, options);
+    let _ = player_buffer::keep(
+        &mut units,
+        firsts,
+        buffer_of(options),
+        &mut |pictures, quantiser| {
+            encoded_again((pictures, quantiser), (options, top_first, starts), again)
+        },
+        &mut |place, made| {
+            let start = usize::try_from(place.start).ok();
+            let old = start
+                .zip(usize::try_from(place.end).ok())
+                .and_then(|(start, end)| data.get_mut(start..end))
+                .ok_or_else(|| TranscodeError::Unsupported("stream too large".to_string()))?;
+            for (old, new) in old.iter_mut().zip(made) {
+                *old = *new;
+            }
+            Ok(())
+        },
+    )?;
+    // The units one after another again, without what is left of the old ones behind the new.
+    let mut whole = Vec::with_capacity(data.len());
+    for unit in &mut units {
+        let start = usize::try_from(unit.offset).unwrap_or(usize::MAX);
+        let end = start.saturating_add(usize::try_from(unit.len).unwrap_or(usize::MAX));
+        unit.offset = u64::try_from(whole.len()).unwrap_or(u64::MAX);
+        whole.extend_from_slice(data.get(start..end).unwrap_or_default());
+    }
+    Ok((whole, units))
+}
+
+/// The `pictures` of a stream encoded again at `quantiser`, from an encoder started again on the frames `starts` with
+/// `top_first`'s fields: `again` pushes them.
+fn encoded_again(
+    (pictures, quantiser): (Range<usize>, u8),
+    (options, top_first, starts): (&HdOptions, Option<bool>, &[i64]),
+    again: &mut dyn FnMut(Range<u64>, &mut H264Frames) -> Result<(), TranscodeError>,
+) -> Result<Option<player_buffer::Made>, TranscodeError> {
+    let frame = |picture: usize| i64::try_from(picture).unwrap_or(i64::MAX);
+    let (first, end) = (frame(pictures.start), frame(pictures.end));
+    let mut part = H264Frames::of_fields(options, top_first)?;
+    part.encoder = HdEncoder::at_quantiser(options, quantiser, top_first)?;
+    part.quantiser = Some(quantiser);
+    (part.first, part.next) = (first, first);
+    let inside = starts
+        .iter()
+        .filter(|start| **start > first && **start < end);
+    part.restarts = inside.rev().copied().collect();
+    again(first.unsigned_abs()..end.unsigned_abs(), &mut part)?;
+    let (data, units) = part.finish()?;
+    Ok(Some(player_buffer::Made::of(data, units)))
 }
 
 /// Quantiser of an HD still: low, as a menu has text and is looked at for long. M6.816: 14, at which a photograph's luma
@@ -3674,10 +4201,20 @@ fn frame_time_to_90k(frames: i64, options: &HdOptions) -> Result<i64, TranscodeE
 /// (`fields`, [`fields_from`]).
 fn h264_config(options: &HdOptions, fields: Option<bool>) -> EncoderConfig {
     let mut config = encoder_config(options);
-    if fields == Some(false) {
-        config.interlaced = Some(craft_video::h264::FieldOrder::BottomFirst);
+    // (M6.1313: the top one first is said too, the order of the others being the bottom one's on an NTSC SD Blu-ray.)
+    if let Some(top_first) = fields {
+        config.interlaced = Some(field_order(top_first));
     }
     config
+}
+
+/// The order of an interlaced H.264 stream's fields: the top one first or not.
+fn field_order(top_first: bool) -> craft_video::h264::FieldOrder {
+    if top_first {
+        craft_video::h264::FieldOrder::TopFirst
+    } else {
+        craft_video::h264::FieldOrder::BottomFirst
+    }
 }
 
 /// Build encoder configuration from HD options.
@@ -3702,16 +4239,19 @@ fn encoder_config(options: &HdOptions) -> EncoderConfig {
         }
     };
     config.keyint = keyint(options);
-    config.bframes = 2;
+    // M6.1328: an asset's own M.
+    config.bframes = options.preset.b_frames(2);
     config.slices = 4;
     config.aud = true;
     config.level = Some(41);
     config.format = PacketFormat::AnnexB;
     if options.interlaced {
-        config.interlaced = Some(craft_video::h264::FieldOrder::TopFirst);
+        // M6.1313: an NTSC SD Blu-ray's the bottom field first, as Encore's.
+        config.interlaced = Some(field_order(!options.bottom_first()));
     }
-    // 1440 x 1080 is shown 16:9: its pixels are 4:3 wide (M10.40; the VUI's sample aspect ratio).
-    let (wide, tall) = output_pixel_aspect(options.width, options.height, options.wide);
+    // 1440 x 1080 is shown 16:9: its pixels are 4:3 wide (M10.40; the VUI's sample aspect ratio). M6.1313: an SD
+    // frame's are the format's ([`stream_sample_aspect`]).
+    let (wide, tall) = stream_sample_aspect(options.width, options.height, options.wide);
     config.sar = (
         u16::try_from(wide).unwrap_or(1),
         u16::try_from(tall).unwrap_or(1),
@@ -3730,8 +4270,37 @@ fn encoder_config(options: &HdOptions) -> EncoderConfig {
     config
 }
 
-/// Compute one-second GOP length rounded to nearest frame.
+/// The frames from one key frame to the next: a second's, rounded to a frame ([`second_of`]); M6.1328: an asset's own N
+/// (but HEVC's), no longer than a Blu-ray takes ([`bd_most_gop`]).
 fn keyint(options: &HdOptions) -> u32 {
+    match options.preset.gop.n {
+        Some(n) if options.codec != HdCodec::Hevc => u32::from(n.max(1)).min(bd_most_gop(options)),
+        _ => second_of(options),
+    }
+}
+
+/// M6.1328: the longest GOP (frames) a Blu-ray takes of `options`' stream: a second of its frames, two of H.264 whose peak
+/// is 15 Mbit/s or less ([`disccraft_project::bd_gop_most`]).
+fn bd_most_gop(options: &HdOptions) -> u32 {
+    let slow = options.codec == HdCodec::H264 && options.max_kbps <= 15_000;
+    disccraft_project::bd_gop_most((options.fps_num, options.fps_den), slow)
+}
+
+/// M6.1328: the longest GOP (frames) of an encode of `options`: MPEG-2's (under a second, or an asset's own N) and H.264's
+/// and HEVC's key frame distance ([`keyint`]), for what encodes a part of it again ([`HdPart`]).
+#[must_use]
+pub fn longest_gop(options: &HdOptions) -> u32 {
+    match options.codec {
+        HdCodec::Mpeg2 => mpeg2_config(options).map_or_else(
+            |_| mpeg2_gop(second_of(options)),
+            |(config, _)| u32::from(config.gop_size),
+        ),
+        HdCodec::H264 | HdCodec::Hevc => keyint(options),
+    }
+}
+
+/// A second of `options`' frames, rounded to a frame.
+fn second_of(options: &HdOptions) -> u32 {
     let num = u128::from(options.fps_num);
     let den = u128::from(options.fps_den);
     let rounded = num
@@ -3799,6 +4368,7 @@ pub(crate) fn render_fit(
             mode: crate::RateMode::Vbr,
             interlaced: false,
             wide: false,
+            preset: Default::default(),
         },
     )
 }
@@ -4266,9 +4836,10 @@ pub(crate) fn render_rgb_fields_frame(
     .ok_or_else(|| TranscodeError::Unsupported("failed to render frame".to_string()))
 }
 
-/// The shape of an output frame's pixels: HDV's 1440 x 1080 is shown 16:9, its pixels 4:3 wide (M6.393); a
-/// standard-definition frame (M10.41) is shown 4:3 or, `wide`, 16:9 across its whole width, as a DVD's (8:9 and
-/// 32:27 for 720 x 480, 16:15 and 64:45 for 720 x 576); the other HD sizes have square pixels.
+/// The shape of an output frame's pixels: HDV's 1440 x 1080 is shown 16:9, its pixels 4:3 wide (M6.393); the other HD
+/// sizes have square pixels. A standard-definition frame (M10.41) had been shown 4:3 or, `wide`, 16:9 across its whole
+/// width (8:9 and 32:27 for 720 x 480, 16:15 and 64:45 for 720 x 576; [`sd_picture_moved`]): M6.1316, its picture is in
+/// the middle of it as a DVD's ([`target_geometry`]).
 fn output_pixel_aspect(width: u32, height: u32, wide: bool) -> (u32, u32) {
     match (width, height, wide) {
         (1440, 1080, _) => (4, 3),
@@ -4280,8 +4851,96 @@ fn output_pixel_aspect(width: u32, height: u32, wide: bool) -> (u32, u32) {
     }
 }
 
+/// M6.1313: the shape of an output frame's pixels as its H.264 says it (the VUI's sample aspect ratio): an SD Blu-ray's
+/// (M10.41) is one the format allows, ITU-R BT.601's, H.264's `aspect_ratio_idc` 3 and 5 for 720 x 480 (10:11 and
+/// 40:33, 4:3 and 16:9) and 2 and 4 for 720 x 576 (12:11 and 16:11), as Encore's SD Blu-ray says (M6.1316: its NTSC
+/// 4:3 H.264 says `aspect_ratio_idc` 3); it had said the DVD's frame's whole 720 ([`output_pixel_aspect`]: 8:9, 32:27,
+/// 16:15 and 64:45), which a Blu-ray's SD video may not (docs/formats/bdmv.md). M6.1316: the picture is in the middle
+/// 704 (702) pixels that these shapes make 4:3 or 16:9 ([`target_geometry`]). The others are [`output_pixel_aspect`]'s.
+fn stream_sample_aspect(width: u32, height: u32, wide: bool) -> (u32, u32) {
+    match (width, height, wide) {
+        (720, 480, false) => (10, 11),
+        (720, 480, true) => (40, 33),
+        (720, 576, false) => (12, 11),
+        (720, 576, true) => (16, 11),
+        _ => output_pixel_aspect(width, height, wide),
+    }
+}
+
 /// Compute letterbox/pillarbox geometry for an HD output frame (of pixels shaped as [`output_pixel_aspect`] says).
+/// M6.1316: an SD Blu-ray's frame (720 x 480 or 720 x 576, M10.41) as a DVD's: the picture in its middle 704 pixels
+/// (702 on PAL) at the title's 4:3 or 16:9, a picture the frame's own filling it as it is
+/// ([`crate::place_on_a_dvd`]), as Encore places a title's video there, H.264 and MPEG-2 (docs/encore-behavior.md 9.65:
+/// 640 x 480 in columns 8 to 712, a 720 x 480 4:3 one all 720). It had been fitted into all 720 ([`sd_picture_moved`]),
+/// 2 % wider than the 10:11 or 40:33 that the stream says since M6.1313; DiscCraft's MPEG-2 SD Blu-ray placed it so
+/// already (as a DVD's). M6.1307: its width stays to the nearest four pixels from an even pixel
+/// ([`crate::picture::target_geometry_in_fours`]), where a DVD's is to the nearest two (a 4:3 one on PAL 704 from pixel 8,
+/// a DVD's 702 from pixel 9): the planes ([`scaled_planes`]) and the graphics card's area ([`gpu_area`]) start on an even
+/// pixel.
 fn target_geometry(
+    source_width: u32,
+    source_height: u32,
+    par: (u32, u32),
+    output_width: u32,
+    (output_height, output_wide): (u32, bool),
+) -> Option<Geometry> {
+    if source_width == 0 || source_height == 0 || output_width == 0 || output_height == 0 {
+        return None;
+    }
+    if let Some(standard) = sd_standard(output_width, output_height) {
+        let placed = crate::picture::target_geometry_in_fours(
+            source_width,
+            source_height,
+            par,
+            output_height,
+            crate::picture::disc_target(standard, output_wide),
+        )?;
+        return Some(Geometry {
+            x: placed.x,
+            y: placed.y,
+            width: placed.width,
+            height: placed.height,
+        });
+    }
+    whole_frame_geometry(
+        source_width,
+        source_height,
+        par,
+        output_width,
+        (output_height, output_wide),
+    )
+}
+
+/// M6.1316: the TV standard of an SD Blu-ray's frame `width` x `height` (720 x 480 or 720 x 576, M10.41), `None` for an
+/// HD one.
+pub(crate) fn sd_standard(width: u32, height: u32) -> Option<crate::Standard> {
+    match (width, height) {
+        (720, 480) => Some(crate::Standard::Ntsc),
+        (720, 576) => Some(crate::Standard::Pal),
+        _ => None,
+    }
+}
+
+/// M6.1316: whether a picture of `size` pixels of the shape `par` lies elsewhere in the frame of an SD Blu-ray of
+/// `standard`, on a title that is 16:9 when `wide`, than before (fitted into all 720 pixels, [`whole_frame_geometry`]):
+/// what an encode of it made before is made again.
+pub(crate) fn sd_picture_moved(
+    (width, height): (u32, u32),
+    par: (u32, u32),
+    (standard, wide): (crate::Standard, bool),
+) -> bool {
+    let lines = if standard == crate::Standard::Ntsc {
+        480
+    } else {
+        576
+    };
+    whole_frame_geometry(width, height, par, 720, (lines, wide))
+        != target_geometry(width, height, par, 720, (lines, wide))
+}
+
+/// [`target_geometry`] in the whole frame, its pixels shaped as [`output_pixel_aspect`] says: an HD frame's, and an SD
+/// one's before M6.1316.
+fn whole_frame_geometry(
     source_width: u32,
     source_height: u32,
     par: (u32, u32),
@@ -4305,6 +4964,7 @@ fn target_geometry(
         (source_width, source_height),
         (output_width, output_height),
         (left, right),
+        false,
     )?;
     Some(Geometry {
         x: placed.x,
@@ -5251,7 +5911,12 @@ mod tests {
         second_pass_mean, target_geometry, write_h264_index,
     };
     use super::{BT601, BT709, GpuScale, gpu_fields, gpu_scale, half_frame};
+    use super::{HardwareCodec, HardwareMaker, LONG_FROM, NVIDIA_FROM, first_mean_on};
+    use super::{
+        TranscodeError, config_at_mean, held_at, later_passes, nvidia_short, over_pass_mean,
+    };
     use crate::plane_colour::plane_picture;
+    use std::path::Path;
 
     /// [`direct_planes`] of `frame`'s own planes (`None`: not taken, or not filling the stream's frame).
     fn direct(frame: &VideoFrame, options: &HdOptions) -> Option<YuvPlanes> {
@@ -5316,21 +5981,23 @@ mod tests {
             mode: crate::RateMode::Vbr,
             interlaced: false,
             wide: false,
+            preset: Default::default(),
         }
     }
 
     /// M12.47: the hardware's second pass corrects its average by how far the first pass's size came from the target,
-    /// only when it was over by more than 2 % or under by 2 % to 30 %, within half and one and a half times, under
-    /// nine tenths of the peak.
+    /// only when it was over (M6.1425: by more than 1 %, a hundredth further down) or under by 2 % to 30 %, within half
+    /// and one and a half times, under nine tenths of the peak.
     #[test]
     fn the_second_hardware_pass_corrects_the_average_by_the_first_size() {
         let (mean, max) = (13_500_000, 40_000_000);
-        // Within 2 %: the first pass is kept.
+        // Within 1 % over and 2 % under: the first pass is kept.
         assert_eq!(second_pass_mean(mean, max, 1000, 1000), None);
-        assert_eq!(second_pass_mean(mean, max, 1000, 1015), None);
+        assert_eq!(second_pass_mean(mean, max, 1000, 1010), None);
         assert_eq!(second_pass_mean(mean, max, 1000, 985), None);
-        // Over: less (10 % over -> 1000 / 1100 of the average).
-        assert_eq!(second_pass_mean(mean, max, 1000, 1100), Some(12_272_727));
+        // Over: less (10 % over -> 1000 / 1100 of the average, and a hundredth less; 1.5 % over too).
+        assert_eq!(second_pass_mean(mean, max, 1000, 1100), Some(12_149_999));
+        assert_eq!(second_pass_mean(mean, max, 1000, 1015), Some(13_167_487));
         // Under by 2 % to 30 %: more.
         assert_eq!(second_pass_mean(mean, max, 1000, 900), Some(15_000_000));
         // Further under: an easy video, kept.
@@ -5345,6 +6012,412 @@ mod tests {
         // Nothing written or no target: nothing to correct.
         assert_eq!(second_pass_mean(mean, max, 1000, 0), None);
         assert_eq!(second_pass_mean(mean, max, 0, 1000), None);
+        // M6.1425: a pass made again for being over goes only lower.
+        assert_eq!(over_pass_mean(mean, 1000, 1010), None);
+        assert_eq!(over_pass_mean(mean, 1000, 900), None);
+        assert_eq!(over_pass_mean(mean, 1000, 1100), Some(12_149_999));
+        assert_eq!(over_pass_mean(mean, 0, 1100), None);
+    }
+
+    /// M6.1458: a hardware stream over a target at its peak (Encore's Maximum Quality H.264: 35 Mbit/s at a peak of
+    /// 35; an asset's rate without a peak of its own) is made again at the corrected average, a hundredth less, not at
+    /// nine tenths of the peak, which only a raised average keeps under.
+    #[test]
+    fn a_target_at_its_peak_is_made_again_just_lower() {
+        let peak = 35_000_000;
+        // 3.9 % over: 1000 / 1039 of the average, a hundredth less (it was 31.5 Mbit/s).
+        assert_eq!(over_pass_mean(peak, 1000, 1039), Some(33_349_374));
+        assert_eq!(second_pass_mean(peak, peak, 1000, 1039), Some(33_349_374));
+        // 1.5 % over at 12 Mbit/s with a peak of 12 (it was 10.8).
+        assert_eq!(
+            second_pass_mean(12_000_000, 12_000_000, 1000, 1015),
+            Some(11_704_433)
+        );
+        // Raised: still under nine tenths of the peak, and never lower than the first (it went to 31.5 Mbit/s).
+        assert_eq!(
+            second_pass_mean(30_000_000, peak, 1000, 800),
+            Some(31_500_000)
+        );
+        assert_eq!(second_pass_mean(peak, peak, 1000, 900), None);
+        assert_eq!(second_pass_mean(31_500_000, peak, 1000, 900), None);
+    }
+
+    /// M6.1458: on the graphics card, a target at its peak made again lower takes its peak down with it (NVIDIA's
+    /// encoder codes an average under its peak as a variable rate, 10 % under on detailed pictures); one under its
+    /// peak, a raised one and the first pass keep the peak.
+    #[test]
+    fn a_target_at_its_peak_made_again_lower_lowers_its_peak_on_the_card() {
+        let at_peak = HdOptions {
+            target_kbps: 35_000,
+            max_kbps: 35_000,
+            ..options_of(1920, 1080)
+        };
+        let rates = |options: &HdOptions, mean: Option<u32>| {
+            let config = super::gpu_config(options, mean, None);
+            (config.bitrate, config.max_bitrate)
+        };
+        assert_eq!(rates(&at_peak, None), (35_000_000, 35_000_000));
+        assert_eq!(rates(&at_peak, Some(33_349_374)), (33_349_374, 33_349_374));
+        let under_peak = options_of(1920, 1080);
+        assert_eq!(
+            rates(&under_peak, Some(14_000_000)),
+            (14_000_000, 40_000_000)
+        );
+        assert_eq!(
+            rates(&under_peak, Some(16_000_000)),
+            (16_000_000, 40_000_000)
+        );
+        // A constant rate keeps the target.
+        let constant = HdOptions {
+            mode: crate::RateMode::Cbr,
+            ..at_peak.clone()
+        };
+        assert_eq!(rates(&constant, Some(33_349_374)), (35_000_000, 35_000_000));
+    }
+
+    /// The sizes a fake hardware encoder's passes come out at: a step of the average its stream answers to (NVIDIA's
+    /// answers in steps of 3 % to 4 %, M6.1425), as in `steps` (from an average, kbit/s, on; the highest first).
+    struct Steps {
+        steps: Vec<(u32, u64)>,
+        asked: Vec<u32>,
+    }
+
+    impl Steps {
+        fn pass(&mut self, mean: u32, (es, index): (&Path, &Path)) -> Option<u64> {
+            self.asked.push(mean);
+            let size = self
+                .steps
+                .iter()
+                .find(|(from, _)| mean >= from * 1000)
+                .map(|(_, size)| *size)?;
+            fs::write(es, size.to_le_bytes()).ok()?;
+            fs::write(index, mean.to_le_bytes()).ok()?;
+            Some(size)
+        }
+    }
+
+    /// M6.1425: a one-pass H.264 on the hardware that came out over its target by more than a hundredth is made again
+    /// at an average corrected for it and a hundredth less, each pass taking the stream's place only when it is smaller,
+    /// at most twice; one within a hundredth is kept. A two-pass one's second pass comes first and takes the first's
+    /// place (M12.47), then is made again when over.
+    #[test]
+    fn a_hardware_stream_over_its_target_is_made_again_lower() {
+        let dir = disccraft_test_support::TempDir::new("hd-over-passes").unwrap();
+        let (es, index) = (dir.join("out.h264"), dir.join("out.idx"));
+        let out = (es.as_path(), index.as_path());
+        let run = |steps: &[(u32, u64)], (mean, two_pass): (u32, bool), written: u64| {
+            fs::write(&es, written.to_le_bytes()).unwrap();
+            fs::write(&index, b"first").unwrap();
+            let mut fake = Steps {
+                steps: steps.to_vec(),
+                asked: Vec::new(),
+            };
+            let mut pass = |mean: u32, out: (&Path, &Path), _: &mut dyn FnMut(f32)| {
+                Ok::<_, TranscodeError>(fake.pass(mean, out))
+            };
+            later_passes(
+                &mut pass,
+                (mean, 24_000_000, two_pass, 0),
+                (1000, written),
+                out,
+                &mut |_| {},
+            )
+            .unwrap();
+            assert!(!dir.join("out.h264.second").exists() && !dir.join("out.idx.second").exists());
+            let kept = u64::from_le_bytes(fs::read(&es).unwrap().try_into().unwrap());
+            (kept, fake.asked)
+        };
+        // 16 % over: once more at 1000 / 1160 of 6 Mbit/s, a hundredth less, which comes out 1 % under.
+        let steps = [(5600, 1160), (4000, 990)];
+        assert_eq!(
+            run(&steps, (6_000_000, false), 1160),
+            (990, vec![5_120_689])
+        );
+        // 1.85 % over, a pass at just the correction would give the same stream (98 % of the average does): the
+        // hundredth less goes a step down.
+        let (kept, asked) = run(&[(5870, 1018), (0, 983)], (6_000_000, false), 1018);
+        assert_eq!((kept, asked.len()), (983, 1));
+        assert!(asked[0] < 5_870_000, "{asked:?}");
+        // Still over after one: once more, then no more.
+        let steps = [(5600, 1100), (5200, 1050), (4800, 1030), (0, 1020)];
+        assert_eq!(run(&steps, (6_000_000, false), 1100).0, 1030);
+        // A pass that comes out no smaller is not kept, and none follows it.
+        let (kept, asked) = run(&[(0, 1100)], (6_000_000, false), 1100);
+        assert_eq!((kept, asked.len()), (1100, 1));
+        // Within a hundredth, or under: kept, no pass.
+        assert_eq!(run(&[(0, 900)], (6_000_000, false), 1010), (1010, vec![]));
+        assert_eq!(run(&[(0, 900)], (6_000_000, false), 700), (700, vec![]));
+        // Two passes 10 % over: the second is one of the two passes for being over.
+        let steps = [(5600, 1100), (5200, 1050), (4800, 1030), (0, 1020)];
+        let (kept, asked) = run(&steps, (6_000_000, true), 1100);
+        assert_eq!((kept, asked.len()), (1030, 2));
+        // Two passes: 10 % under, a second at more takes the first's place, and comes out 5 % over: made again.
+        let steps = [(6400, 1050), (0, 995)];
+        let (kept, asked) = run(&steps, (6_000_000, true), 900);
+        assert_eq!(kept, 995);
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0] > 6_000_000 && asked[1] < asked[0], "{asked:?}");
+    }
+
+    /// M6.1471: a short H.264 on NVIDIA's encoder that asked for 97 % and came out more than 6.7 % over is made again
+    /// at the nine tenths its first pass asked for before, not under them, and lower only when that is over too; one
+    /// pass or two. Without a floor (the graphics card's, another maker's, a long one), as before.
+    #[test]
+    fn a_short_stream_made_again_is_asked_for_nine_tenths_at_the_least() {
+        let dir = disccraft_test_support::TempDir::new("hd-over-floor").unwrap();
+        let (es, index) = (dir.join("out.h264"), dir.join("out.idx"));
+        let out = (es.as_path(), index.as_path());
+        let run = |steps: &[(u32, u64)], (two_pass, floor): (bool, u32), written: u64| {
+            fs::write(&es, written.to_le_bytes()).unwrap();
+            fs::write(&index, b"first").unwrap();
+            let mut fake = Steps {
+                steps: steps.to_vec(),
+                asked: Vec::new(),
+            };
+            let mut pass = |mean: u32, out: (&Path, &Path), _: &mut dyn FnMut(f32)| {
+                Ok::<_, TranscodeError>(fake.pass(mean, out))
+            };
+            later_passes(
+                &mut pass,
+                (5_820_000, 24_000_000, two_pass, floor),
+                (1000, written),
+                out,
+                &mut |_| {},
+            )
+            .unwrap();
+            let kept = u64::from_le_bytes(fs::read(&es).unwrap().try_into().unwrap());
+            (kept, fake.asked)
+        };
+        // 6.9 % over at 97 % of 6 Mbit/s: the correction (a hundredth less) is under 5.4 Mbit/s, so 5.4, within.
+        let steps = [(5400, 1007), (0, 987)];
+        assert_eq!(
+            run(&steps, (false, 5_400_000), 1069),
+            (1007, vec![5_400_000])
+        );
+        let (kept, asked) = run(&steps, (false, 0), 1069);
+        assert_eq!((kept, asked.len()), (987, 1));
+        assert!(asked[0] < 5_400_000, "{asked:?}");
+        // Nine tenths still over: lower from there.
+        let steps = [(5400, 1030), (0, 999)];
+        let (kept, asked) = run(&steps, (false, 5_400_000), 1069);
+        assert_eq!(kept, 999);
+        assert_eq!(asked[0], 5_400_000);
+        assert!(asked[1] < 5_400_000, "{asked:?}");
+        // A two-pass's second, lower for coming out over, too.
+        let (kept, asked) = run(&[(5400, 1007), (0, 987)], (true, 5_400_000), 1069);
+        assert_eq!((kept, asked), (1007, vec![5_400_000]));
+        // Over by less: the correction is above the nine tenths, as without a floor.
+        let steps = [(5500, 1020), (0, 990)];
+        assert_eq!(
+            run(&steps, (false, 5_400_000), 1030),
+            run(&steps, (false, 0), 1030)
+        );
+        // The rule itself: held only from above the floor to under it.
+        assert_eq!(held_at(5_300_000, 5_820_000, 5_400_000), 5_400_000);
+        assert_eq!(held_at(5_500_000, 5_820_000, 5_400_000), 5_500_000);
+        assert_eq!(held_at(5_200_000, 5_400_000, 5_400_000), 5_200_000);
+        assert_eq!(held_at(5_200_000, 5_820_000, 0), 5_200_000);
+    }
+
+    /// M6.1471: a short H.264 on NVIDIA's encoder whose target is at its peak takes its peak down with the average
+    /// asked, as on the graphics card (M6.1458); not a target under its peak, a raised average or a constant rate, nor
+    /// without `lower_peak` (another maker's, a long one).
+    #[test]
+    fn a_short_target_at_its_peak_takes_its_peak_down_on_nvidias_encoder() {
+        let at_peak = HdOptions {
+            target_kbps: 35_000,
+            max_kbps: 35_000,
+            ..test_options(1920, 1080)
+        };
+        let config = |options: &HdOptions, mean: u32, lower_peak: bool| {
+            let config = config_at_mean(
+                super::hardware_config(options, HardwareCodec::H264, None),
+                mean,
+                lower_peak,
+            );
+            (config.bitrate, config.max_bitrate)
+        };
+        assert_eq!(config(&at_peak, 33_950_000, true), (33_950_000, 33_950_000));
+        assert_eq!(
+            config(&at_peak, 33_950_000, false),
+            (33_950_000, 35_000_000)
+        );
+        assert_eq!(config(&at_peak, 35_000_000, true), (35_000_000, 35_000_000));
+        let under_peak = HdOptions {
+            target_kbps: 15_000,
+            max_kbps: 40_000,
+            ..at_peak.clone()
+        };
+        assert_eq!(
+            config(&under_peak, 14_550_000, true),
+            (14_550_000, 40_000_000)
+        );
+        let constant = HdOptions {
+            mode: crate::RateMode::Cbr,
+            ..at_peak.clone()
+        };
+        assert_eq!(
+            config(&constant, 33_950_000, true),
+            (33_950_000, 35_000_000)
+        );
+    }
+
+    /// The average the first pass of `frames` of `options`' H.264 asks another maker's hardware encoder for.
+    fn first_on_other(options: &super::HdOptions, frames: u64) -> u32 {
+        first_mean_on(options, HardwareCodec::H264, frames, HardwareMaker::Other)
+    }
+
+    /// M6.1429: the first pass of the processor's pictures on a hardware encoder asks for 90 % of the target in a short
+    /// H.264 (M12.39), 97 % in one [`LONG_FROM`] long or longer (made again lower when it comes out over, M6.1425), in
+    /// one pass or two; HEVC, made once, 90 % at any length; a constant rate, the target. (M6.1471: on another maker's
+    /// encoder than NVIDIA's.)
+    #[test]
+    fn a_long_hardware_h264_asks_for_more_of_its_target() {
+        let options = super::HdOptions {
+            fps_num: 24_000,
+            fps_den: 1001,
+            target_kbps: 6000,
+            max_kbps: 24_000,
+            ..test_options(1920, 1080)
+        };
+        // The pictures of `seconds` at 23.976 frames a second, the last one starting before its end.
+        let frames = |seconds: f64| (seconds * 24_000.0 / 1001.0).ceil() as u64;
+        let long = frames(LONG_FROM);
+        let h264 = first_on_other;
+        assert_eq!(super::HardwareMaker::default(), HardwareMaker::Other);
+        for options in [
+            options.clone(),
+            super::HdOptions {
+                mode: crate::RateMode::Vbr2Pass,
+                ..options.clone()
+            },
+        ] {
+            assert_eq!(h264(&options, frames(12.0)), 5_400_000);
+            assert_eq!(h264(&options, long - 1), 5_400_000);
+            assert_eq!(h264(&options, long), 5_820_000);
+            assert_eq!(h264(&options, frames(180.0)), 5_820_000);
+        }
+        assert_eq!(
+            first_mean_on(
+                &options,
+                HardwareCodec::HevcMain10,
+                frames(180.0),
+                HardwareMaker::Other
+            ),
+            5_400_000
+        );
+        let cbr = super::HdOptions {
+            mode: crate::RateMode::Cbr,
+            ..options.clone()
+        };
+        assert_eq!(h264(&cbr, frames(12.0)), 6_000_000);
+        // Hostile numbers: no frame rate, no frames, every frame.
+        let no_rate = super::HdOptions {
+            fps_num: 0,
+            ..options.clone()
+        };
+        assert_eq!(h264(&no_rate, 0), 5_400_000);
+        assert_eq!(h264(&options, u64::MAX), 5_820_000);
+    }
+
+    /// M6.1471: on NVIDIA's encoder, an H.264 asks for 97 % of its target from [`NVIDIA_FROM`] (5 seconds), not from
+    /// [`LONG_FROM`], in one pass or two, and 90 % when shorter; an interlaced format's, whose fields go to NVIDIA's
+    /// own interface, whoever made the encoder of frames. HEVC keeps 90 %, a constant rate the target.
+    #[test]
+    fn a_hardware_h264_on_nvidias_encoder_asks_for_more_of_its_target_from_5_seconds() {
+        let options = super::HdOptions {
+            fps_num: 24_000,
+            fps_den: 1001,
+            target_kbps: 6000,
+            max_kbps: 24_000,
+            ..test_options(1920, 1080)
+        };
+        let frames = |seconds: f64| (seconds * 24_000.0 / 1001.0).ceil() as u64;
+        let from = frames(NVIDIA_FROM);
+        let on = |options: &super::HdOptions, codec, frames: u64| {
+            first_mean_on(options, codec, frames, HardwareMaker::Nvidia)
+        };
+        let h264 =
+            |options: &super::HdOptions, frames: u64| on(options, HardwareCodec::H264, frames);
+        for options in [
+            options.clone(),
+            super::HdOptions {
+                mode: crate::RateMode::Vbr2Pass,
+                ..options.clone()
+            },
+        ] {
+            assert_eq!(h264(&options, frames(2.0)), 5_400_000);
+            assert_eq!(h264(&options, from - 1), 5_400_000);
+            assert_eq!(h264(&options, from), 5_820_000);
+            assert_eq!(h264(&options, frames(12.0)), 5_820_000);
+            assert_eq!(h264(&options, frames(180.0)), 5_820_000);
+            // Another maker's: from 36 seconds, as before.
+            assert_eq!(first_on_other(&options, frames(12.0)), 5_400_000);
+        }
+        assert_eq!(
+            on(&options, HardwareCodec::HevcMain10, frames(12.0)),
+            5_400_000
+        );
+        let cbr = super::HdOptions {
+            mode: crate::RateMode::Cbr,
+            ..options.clone()
+        };
+        assert_eq!(h264(&cbr, frames(12.0)), 6_000_000);
+        // 1080i: frames, its fields counted in them; on NVIDIA's own interface either way.
+        let fields = super::HdOptions {
+            fps_num: 30_000,
+            interlaced: true,
+            ..options.clone()
+        };
+        let field_frames = |seconds: f64| (seconds * 30_000.0 / 1001.0).ceil() as u64;
+        for maker in [HardwareMaker::Nvidia, HardwareMaker::Other] {
+            let ask = |frames| first_mean_on(&fields, HardwareCodec::H264, frames, maker);
+            assert_eq!(ask(field_frames(NVIDIA_FROM) - 1), 5_400_000);
+            assert_eq!(ask(field_frames(NVIDIA_FROM)), 5_820_000);
+            assert_eq!(ask(field_frames(LONG_FROM)), 5_820_000);
+            let short = |frames| nvidia_short(&fields, HardwareCodec::H264, frames, maker);
+            assert!(short(field_frames(12.0)) && !short(field_frames(LONG_FROM)));
+        }
+        // Short on NVIDIA's encoder (its peak down at a target at it, nine tenths at the least made again lower): from
+        // 5 seconds to under 36, an H.264 at a variable rate.
+        let short = |options: &super::HdOptions, codec, frames, maker| {
+            nvidia_short(options, codec, frames, maker)
+        };
+        let nvidia = HardwareMaker::Nvidia;
+        assert!(short(&options, HardwareCodec::H264, from, nvidia));
+        assert!(short(
+            &options,
+            HardwareCodec::H264,
+            frames(LONG_FROM) - 1,
+            nvidia
+        ));
+        assert!(!short(&options, HardwareCodec::H264, from - 1, nvidia));
+        assert!(!short(
+            &options,
+            HardwareCodec::H264,
+            frames(LONG_FROM),
+            nvidia
+        ));
+        assert!(!short(
+            &options,
+            HardwareCodec::H264,
+            frames(12.0),
+            HardwareMaker::Other
+        ));
+        assert!(!short(
+            &options,
+            HardwareCodec::HevcMain10,
+            frames(12.0),
+            nvidia
+        ));
+        assert!(!short(&cbr, HardwareCodec::H264, frames(12.0), nvidia));
+        // Hostile numbers: no frame rate, no frames, every frame.
+        let no_rate = super::HdOptions {
+            fps_num: 0,
+            ..options.clone()
+        };
+        assert_eq!(h264(&no_rate, 0), 5_400_000);
+        assert_eq!(h264(&options, u64::MAX), 5_820_000);
     }
 
     /// M12.69: an interlaced source goes on the card as the processor's path makes it: fields that stay apart at their
@@ -5930,8 +7003,8 @@ mod tests {
     }
 
     /// M6.1215: an SD Blu-ray's H.264 (720 x 480, 720 x 576) is made in BT.601 and says so in its VUI (480 lines:
-    /// SMPTE 170M's primaries, transfer and matrix; 576 lines: BT.470 System B, G's primaries and matrix); HD, and
-    /// MPEG-2, stay BT.709. RGB colour bars come out with BT.601's values, rendered or from a BT.709 picture's planes;
+    /// SMPTE 170M's primaries, transfer and matrix; 576 lines: BT.470 System B, G's primaries and matrix), and
+    /// (M6.1414) MPEG-2 of that size; HD stays BT.709. RGB colour bars come out with BT.601's values, rendered or from a BT.709 picture's planes;
     /// a BT.601 picture of the stream's size goes through as it is, a BT.709 one is converted.
     #[test]
     fn an_sd_streams_colours_are_bt601() {
@@ -5954,7 +7027,7 @@ mod tests {
             codec: super::HdCodec::Mpeg2,
             ..ntsc.clone()
         };
-        assert_eq!(mpeg2.colours(), StreamColours::HD);
+        assert_eq!(mpeg2.colours(), StreamColours::NTSC);
 
         let (bt601, bt709) = ((0.299, 0.114), (0.2126, 0.0722));
         let hd = options_of(1920, 1080);
@@ -6205,6 +7278,7 @@ mod tests {
             mode: crate::RateMode::Vbr,
             interlaced: false,
             wide: false,
+            preset: Default::default(),
         }
     }
 
@@ -6484,6 +7558,7 @@ mod tests {
             mode: crate::RateMode::Vbr,
             interlaced: false,
             wide: false,
+            preset: Default::default(),
         };
         assert_eq!(frame_count(Tick(ticks), &options).unwrap(), 144);
     }
@@ -6548,6 +7623,7 @@ mod tests {
             mode: crate::RateMode::Vbr,
             interlaced: false,
             wide: false,
+            preset: Default::default(),
         }
     }
 
@@ -6660,6 +7736,139 @@ mod tests {
                 assert_eq!(pair[0].offset + u64::from(pair[0].len), pair[1].offset);
             }
             assert!(units.iter().all(|unit| unit.dts <= unit.pts));
+        }
+    }
+
+    /// M6.1313: an SD Blu-ray's H.264 says the format's pixel shapes (10:11 and 40:33 on NTSC, 12:11 and 16:11 on PAL;
+    /// they had been 8:9, 32:27, 16:15 and 64:45), by the numbers of table E-1 once its HRD is written (3, 5, 2 and 4,
+    /// where the encoder gives them as an Extended_SAR: the set says no Extended_SAR of a shape the table has), and an
+    /// NTSC one's pictures without an order of their own are coded bottom field first, a PAL one's top field first. An
+    /// HD stream's stay top field first, 1:1 (1440 x 1080's 4:3, said as 14).
+    #[test]
+    fn an_sd_blu_ray_s_h264_has_encores_pixels_and_fields() {
+        use craft_video::h264::FieldOrder;
+        for (size, wide, shape, number, order) in [
+            ((720, 480), false, (10, 11), 3, FieldOrder::BottomFirst),
+            ((720, 480), true, (40, 33), 5, FieldOrder::BottomFirst),
+            ((720, 576), false, (12, 11), 2, FieldOrder::TopFirst),
+            ((720, 576), true, (16, 11), 4, FieldOrder::TopFirst),
+            ((1920, 1080), false, (1, 1), 1, FieldOrder::TopFirst),
+            ((1440, 1080), true, (4, 3), 14, FieldOrder::TopFirst),
+        ] {
+            let options = HdOptions {
+                interlaced: true,
+                wide,
+                fps_num: if size.1 == 480 { 30_000 } else { 25 },
+                fps_den: if size.1 == 480 { 1001 } else { 1 },
+                ..test_options(size.0, size.1)
+            };
+            assert_eq!(
+                super::encoder_config(&options).interlaced,
+                Some(order),
+                "{size:?}"
+            );
+            // A source's own order is kept.
+            for top_first in [true, false] {
+                let config = super::h264_config(&options, Some(top_first));
+                assert_eq!(config.interlaced, Some(super::field_order(top_first)));
+            }
+            let mut frames = super::H264Frames::new(&options).unwrap();
+            let rgb = vec![90_u8; size.0 as usize * size.1 as usize * 3];
+            frames.push_rgb(&rgb).unwrap();
+            let (data, units) = frames.finish().unwrap();
+            let set = crate::h264_hrd::parameter_set(&data).unwrap();
+            let own = crate::h264_sps::parse(&set[1..]).unwrap();
+            assert_eq!(own.pixel_aspect, Some(shape), "{size:?} {wide}");
+            let given = crate::h264_sps::table_aspect(&set[1..]).map(|(_, number)| number);
+            assert!(given.is_none_or(|given| given == number), "{given:?}");
+            let hrd = crate::h264_hrd::Hrd::new(&set, &units).unwrap();
+            let first = &data[..units[0].len as usize];
+            let written = hrd.write(0, first).unwrap();
+            let made = crate::h264_hrd::parameter_set(&written).unwrap();
+            let sps = crate::h264_sps::parse(&made[1..]).unwrap();
+            assert_eq!(sps.pixel_aspect, Some(shape), "{size:?} {wide}");
+            assert_eq!(crate::h264_sps::table_aspect(&made[1..]), None);
+        }
+    }
+
+    /// M6.1316: an SD Blu-ray's picture lies in the frame as on a DVD, as Encore places a title's video there (H.264 and
+    /// MPEG-2): 640 x 480 in the middle 704 of the 720 pixels (it had filled all 720, 2 % wider than the 10:11 the
+    /// stream says), a 16:9 one on a 4:3 title 720 wide between bars of 56 lines (60 before), 4:3 on a 16:9 title 528
+    /// wide (540 before), and one the frame's own all of it (720 x 480 of 10:11 had been 468 lines between bars; of 8:9
+    /// as before). An HD frame's are as before.
+    #[test]
+    fn an_sd_blu_ray_s_picture_lies_as_on_a_dvd() {
+        use crate::Standard::{Ntsc, Pal};
+        for (source, par, (standard, wide), placed, moved) in [
+            ((640, 480), (1, 1), (Ntsc, false), (8, 0, 704, 480), true),
+            ((640, 480), (1, 1), (Pal, false), (8, 0, 704, 576), true),
+            ((1920, 1080), (1, 1), (Ntsc, false), (0, 56, 720, 368), true),
+            ((640, 480), (1, 1), (Ntsc, true), (96, 0, 528, 480), true),
+            ((1920, 1080), (1, 1), (Ntsc, true), (8, 0, 704, 480), true),
+            ((720, 480), (10, 11), (Ntsc, false), (0, 0, 720, 480), true),
+            ((720, 480), (8, 9), (Ntsc, false), (0, 0, 720, 480), false),
+            ((704, 480), (10, 11), (Ntsc, false), (8, 0, 704, 480), true),
+        ] {
+            let lines = if standard == Ntsc { 480 } else { 576 };
+            let g = target_geometry(source.0, source.1, par, 720, (lines, wide)).unwrap();
+            assert_eq!(
+                (g.x, g.y, g.width, g.height),
+                placed,
+                "{source:?} {par:?} {standard:?} {wide}"
+            );
+            // M6.1307: a DVD's is to the nearest two pixels, a 4:3 one on PAL 702 from pixel 9.
+            let dvd = if (source, standard, wide) == ((640, 480), Pal, false) {
+                (9, 0, 702, 576)
+            } else {
+                placed
+            };
+            assert_eq!(
+                crate::place_on_a_dvd(source, par, (standard, wide)),
+                Some(dvd)
+            );
+            assert_eq!(
+                super::sd_picture_moved(source, par, (standard, wide)),
+                moved,
+                "{source:?} {par:?} {standard:?} {wide}"
+            );
+        }
+        let g = target_geometry(640, 480, (1, 1), 1920, (1080, false)).unwrap();
+        assert_eq!((g.x, g.y, g.width, g.height), (240, 0, 1440, 1080));
+    }
+
+    /// M6.1316: of a stream whose fields are two moments, an NTSC SD Blu-ray's made of pictures of their own times (a
+    /// faster source's, the moments of one interlaced at another rate) are the bottom one first, as Encore's; an
+    /// interlaced source at the stream's rate keeps its own order, and the others (PAL, HD) are the top one first.
+    #[test]
+    fn an_ntsc_sd_blu_ray_makes_its_fields_the_bottom_one_first() {
+        use crate::stream_fields::FieldsFrom;
+        let ntsc = HdOptions {
+            interlaced: true,
+            fps_num: 30_000,
+            fps_den: 1001,
+            ..test_options(720, 480)
+        };
+        let pal = HdOptions {
+            interlaced: true,
+            fps_num: 25,
+            fps_den: 1,
+            ..test_options(720, 576)
+        };
+        let hd = HdOptions {
+            interlaced: true,
+            fps_num: 30_000,
+            fps_den: 1001,
+            ..test_options(1920, 1080)
+        };
+        for (options, made) in [(&ntsc, false), (&pal, true), (&hd, true)] {
+            for from in [FieldsFrom::Frames, FieldsFrom::Moments] {
+                assert_eq!(super::stream_top_first(Some(from), options), Some(made));
+            }
+            for own in [true, false] {
+                let kept = super::stream_top_first(Some(FieldsFrom::Fields(own)), options);
+                assert_eq!(kept, Some(own));
+            }
+            assert_eq!(super::stream_top_first(None, options), None);
         }
     }
 

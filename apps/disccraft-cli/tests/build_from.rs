@@ -9,6 +9,8 @@ use disccraft_test_support::TempDir;
 
 fn run(args: &[&Path]) -> Result<String, Box<dyn Error>> {
     let out = Command::new(env!("CARGO_BIN_EXE_disccraft-cli"))
+        // M6.1457: never the user's media cache (the tests of it give the program a settings folder of their own).
+        .env("DISCCRAFT_NO_MEDIA_CACHE", "1")
         .arg("build-from")
         .args(args)
         .output()?;

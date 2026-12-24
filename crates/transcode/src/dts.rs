@@ -140,29 +140,37 @@ pub(crate) enum Container {
 
 impl Container {
     pub(crate) fn of(path: &Path) -> Option<Self> {
+        // M6.1376: kept while the file stays as it is (the project check asked it of each sound clip's file, and read
+        // the head of 2,000 files each time).
+        static KNOWN: crate::Answers<(), Option<Container>> = crate::Answers::new();
+        KNOWN.of(path, (), || Self::of_head(path)).flatten()
+    }
+
+    /// [`Self::of`] from the file; `None` when it cannot be read.
+    fn of_head(path: &Path) -> Option<Option<Self>> {
         if crate::undecoded::is_dts_file(path) {
-            return Some(Self::Raw);
+            return Some(Some(Self::Raw));
         }
         let mut head = Vec::new();
-        let file = File::open(path).ok()?;
+        let file = crate::programmes::open_head(path).ok()?;
         let _ = file.take(4096).read_to_end(&mut head).ok()?;
         if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-            return Some(Self::Matroska);
+            return Some(Some(Self::Matroska));
         }
         if head.starts_with(&[0, 0, 1, 0xBA]) {
-            return Some(Self::Program);
+            return Some(Some(Self::Program));
         }
         if matches!(head.get(..4), Some(b"RIFF" | b"RF64" | b"BW64")) {
             let coded = crate::coded_words::in_wave(path)?;
-            return coded.is_dts().then_some(Self::Wave);
+            return Some(coded.is_dts().then_some(Self::Wave));
         }
         if matches!(
             head.get(4..8),
             Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
         ) {
-            return Some(Self::Mp4);
+            return Some(Some(Self::Mp4));
         }
-        crate::ts_streams::packet_layout(&head).map(|_| Self::Transport)
+        Some(crate::ts_streams::packet_layout(&head).map(|_| Self::Transport))
     }
 }
 

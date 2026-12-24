@@ -55,6 +55,8 @@ fn the_version_is_the_release() -> Result<(), Box<dyn Error>> {
 fn a_closed_output_is_not_a_crash() -> Result<(), Box<dyn Error>> {
     let closed = |args: &[&str]| -> Result<process::Output, Box<dyn Error>> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_disccraft-cli"))
+            // M6.1457: never the user's media cache (the tests of it give the program a settings folder of their own).
+            .env("DISCCRAFT_NO_MEDIA_CACHE", "1")
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -302,6 +304,8 @@ fn path_arg(path: &Path) -> String {
 
 fn run_cli(args: &[&str]) -> Result<RunResult, Box<dyn Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_disccraft-cli"))
+        // M6.1457: never the user's media cache (the tests of it give the program a settings folder of their own).
+        .env("DISCCRAFT_NO_MEDIA_CACHE", "1")
         .args(args)
         .output()?;
 
@@ -438,8 +442,8 @@ fn find_asset(value: &Value, id: u64) -> bool {
     false
 }
 
-/// M6.1143: a slideshow without slides that nothing leads to does not stop the build (it did): it is left off the disc, and
-/// a warning names it.
+/// M6.1143: a slideshow whose picture is gone and that nothing leads to does not stop the build (it did): it is left off the
+/// disc, and a warning names it. M6.1375: nor do buttons over each other, which a warning tells of too.
 #[test]
 fn what_is_left_off_the_disc_is_named_in_a_warning() -> Result<(), Box<dyn Error>> {
     let dir = disccraft_test_support::TempDir::new("cli-left-off")?;
@@ -447,24 +451,40 @@ fn what_is_left_off_the_disc_is_named_in_a_warning() -> Result<(), Box<dyn Error
     fs::write(&picture, small_bmp())?;
     for kind in ["dvd", "bluRay"] {
         let project = path_arg(&dir.join(format!("{kind}.dcproj")));
+        let gone = dir.join("gone.bmp");
+        fs::write(&gone, small_bmp())?;
+        let button = json!({
+            "menu": 5, "label": "Stop", "rect": { "x": 100, "y": 100, "w": 200, "h": 80 }
+        });
         let mut id = 0;
         for (command, params) in [
             ("file.new", json!({ "kind": kind, "standard": "ntsc" })),
             ("asset.import", json!({ "path": picture })),
             ("slideshow.create", json!({ "name": "Film" })),
             ("slideshow.addSlide", json!({ "slideshow": 2, "asset": 1 })),
+            ("asset.import", json!({ "path": gone })),
             ("slideshow.create", json!({ "name": "Blank" })),
+            ("slideshow.addSlide", json!({ "slideshow": 4, "asset": 3 })),
+            ("menu.create", json!({ "name": "Main" })),
+            ("menu.addButton", button.clone()),
+            ("menu.addButton", button),
             ("nav.setFirstPlay", json!({ "target": { "slideshow": 2 } })),
         ] {
             id += 1;
             let result = run_cli(&["exec", &project, command, &params.to_string()])?;
             assert_success(&result, &format!("{kind} {id} {command}"))?;
         }
+        fs::remove_file(&gone)?;
         let disc = dir.join(kind);
         let result = run_cli(&["build", &project, "--out", &path_arg(&disc)])?;
         assert_success(&result, kind)?;
         let warning = "warning: the slideshow \"Blank\" is left off the disc";
         assert_contains(&result.stderr, warning, kind)?;
+        // (An error of the check on a DVD, a warning on a Blu-ray.)
+        let overlap = result
+            .stderr
+            .contains("warning: menu 5 has overlapping buttons");
+        assert_eq!(overlap, kind == "dvd", "{kind}: {}", result.stderr);
         assert_contains(&result.stdout, "1 titles", kind)?;
         assert!(disc.is_dir());
     }

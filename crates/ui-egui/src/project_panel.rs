@@ -52,6 +52,63 @@ pub(crate) struct ProbeInfo {
     pub(crate) streams: Option<u32>,
     /// How the video's frames are scanned (Encore's フィールドタイプ), when its headers say.
     pub(crate) field: Option<FieldScan>,
+    /// M6.1380: how long a video's sound plays when it goes on after its pictures (seconds; the engine's `soundSeconds`).
+    pub(crate) sound: Option<f64>,
+    /// M6.1394: whether the asset was marked as one whose sound plays on then (its mark is set once its sound is read, after
+    /// it was imported: the asset is asked again then).
+    pub(crate) marked: bool,
+}
+
+impl ProbeInfo {
+    /// How long a clip of its sound plays at most (seconds): a video's sound to its own end when it goes on after its
+    /// pictures ([`ProbeInfo::sound`]), else the file's length.
+    pub(crate) fn sound_seconds(&self) -> Option<f64> {
+        self.sound.or(self.seconds)
+    }
+
+    /// The file's length as Encore's Project panel gives it (seconds): its longest stream's, the sound's when it goes on
+    /// after the pictures (M6.1380).
+    pub(crate) fn length(&self) -> Option<f64> {
+        match (self.seconds, self.sound) {
+            (Some(seconds), Some(sound)) => Some(seconds.max(sound)),
+            (seconds, sound) => seconds.or(sound),
+        }
+    }
+}
+
+/// The frame size and the frame rate (numerator, denominator) of timeline `id`'s title on the disc: a Blu-ray's HD
+/// title in its own format (M6.1414: an SD one's too), else the TV standard's SD frame. The Project panel's summary and the timeline's sheet in
+/// Properties say it (M6.1362, M6.1387).
+pub(crate) fn title_frame(
+    project: &disccraft_project::Project,
+    id: TimelineId,
+) -> ((u32, u32), (u32, u32)) {
+    let standard = project.settings.standard;
+    match project.timeline(id) {
+        Some(timeline) if project.settings.kind == DiscKind::BluRay => {
+            let video = crate::title_formats::title_bd_video(project, timeline);
+            match video.hd() {
+                Some((width, height, num, den)) => ((width, height), (num, den)),
+                None => video.coded(standard),
+            }
+        }
+        _ => (
+            crate::properties::frame_size(standard),
+            frame_rate(standard),
+        ),
+    }
+}
+
+/// What the summary above the Project panel says of a timeline: the frame and rate of its title on the disc. M6.1362: a
+/// Blu-ray's HD title in its own format (an HD disc's, or an SD disc's HD title, M6.1321 / M6.1326); it said the TV
+/// standard's SD frame for every timeline, 720x480 29.97 fps on an HD Blu-ray too.
+fn timeline_probe(project: &disccraft_project::Project, id: TimelineId) -> ProbeInfo {
+    let (dimensions, (num, den)) = title_frame(project, id);
+    ProbeInfo {
+        dimensions: Some(dimensions),
+        fps: Some(f64::from(num) / f64::from(den.max(1))),
+        ..ProbeInfo::default()
+    }
 }
 
 /// How a video's frames are scanned (`asset.probe`'s "fieldType"; Encore's フィールドタイプ).
@@ -75,12 +132,13 @@ impl FieldScan {
         }
     }
 
-    /// Encore's words for it.
+    /// Encore's words for it (M6.1314: those of its English version, as measured; they were "Odd Field First" and
+    /// "Even Field First").
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Progressive => tl!("No Fields (Progressive Scan)"),
-            Self::UpperFirst => tl!("Odd Field First"),
-            Self::LowerFirst => tl!("Even Field First"),
+            Self::UpperFirst => tl!("Upper Field First"),
+            Self::LowerFirst => tl!("Lower Field First"),
         }
     }
 }
@@ -337,7 +395,6 @@ impl ProjectFilter {
 struct TimelineRow {
     id: TimelineId,
     name: String,
-    video: AssetId,
     chapters: usize,
     end_action: String,
     override_link: String,
@@ -442,6 +499,15 @@ pub(crate) fn folder_path(project: &disccraft_project::Project, folder: u64) -> 
     parts.join(" / ")
 }
 
+/// M6.1376: whether the row of a table that starts where `ui` puts the next one is out of sight, a row's height and
+/// more past the part of the table shown.
+fn is_out_of_sight(ui: &Ui) -> bool {
+    let height = ui.spacing().interact_size.y;
+    let top = ui.cursor().top();
+    let sight = ui.clip_rect().expand(height * 2.0);
+    top > sight.bottom() || top + height < sight.top()
+}
+
 /// The thumbnail of the summary above the Project panel's table.
 const SUMMARY_THUMBNAIL: egui::Vec2 = egui::vec2(96.0, 54.0);
 
@@ -519,7 +585,7 @@ impl DiscCraftApp {
         crate::theme::sort_rows(&mut rows, sort, project_sort_key);
         let filter = self.project_filter;
         rows.retain(|row| filter.shows(row.selection));
-        self.folder_tree(rows)
+        self.folder_tree(rows, sort)
     }
 
     /// M6.1269: Edit ▸ Select All in the Project panel (Encore's "Select all", Ctrl+A, of the panel's keys): every row
@@ -560,7 +626,7 @@ impl DiscCraftApp {
     }
 
     fn project_summary_contents(&mut self, ui: &mut Ui) {
-        let texture = match self.selection {
+        let texture = match self.project_selection() {
             // メニューはメニューの絵を縮めて出す。
             Selection::Menu(id) => self.menu_thumbnail(ui.ctx(), id),
             _ => self
@@ -605,15 +671,7 @@ impl DiscCraftApp {
                 let probe = match row.selection {
                     Selection::Asset(id) => self.asset_probe(id),
                     // タイムラインはディスクに書く映像の寸法とフレームレート（素材のものではなく）。
-                    Selection::Timeline(_) => {
-                        let standard = self.session.project.settings.standard;
-                        let (num, den) = crate::timeline_view::frame_rate(standard);
-                        ProbeInfo {
-                            dimensions: Some(crate::properties::frame_size(standard)),
-                            fps: Some(f64::from(num) / f64::from(den.max(1))),
-                            ..ProbeInfo::default()
-                        }
-                    }
+                    Selection::Timeline(id) => timeline_probe(&self.session.project, id),
                     _ => ProbeInfo::default(),
                 };
                 let kind_line = match probe.dimensions {
@@ -644,9 +702,14 @@ impl DiscCraftApp {
         }
     }
 
-    /// 項目の行をフォルダーの木に並べ直す: 各階層でフォルダー（名前順）とその中身、そのあとに項目。畳んだフォルダーの
-    /// 中は出さない。
-    fn folder_tree(&self, items: Vec<ProjectRow>) -> Vec<ProjectRow> {
+    /// 項目の行をフォルダーの木に並べ直す: 各階層でフォルダーと項目を表の並べ替え `sort` で混ぜ、フォルダーの後に
+    /// その中身。畳んだフォルダーの中は出さない。M6.1304: Encore と同じく、フォルダーも名前の順でほかの項目に混ざる
+    /// （docs/encore-behavior.md 9.4。それまではフォルダーが先）。
+    fn folder_tree(
+        &self,
+        items: Vec<ProjectRow>,
+        sort: crate::theme::TableSort,
+    ) -> Vec<ProjectRow> {
         let project = &self.session.project;
         if project.folders.is_empty() {
             return items;
@@ -672,7 +735,7 @@ impl DiscCraftApp {
             list.sort();
         }
         let mut seen = std::collections::HashSet::new();
-        let mut out = self.folder_level(None, 0, &mut by_folder, &children, &mut seen);
+        let mut out = self.folder_level(None, 0, &mut by_folder, (&children, sort), &mut seen);
         // どのフォルダーにも出なかった項目（輪になったフォルダーの中など）は root に。
         for (_, mut rows) in by_folder.drain() {
             for row in &mut rows {
@@ -683,17 +746,22 @@ impl DiscCraftApp {
         out
     }
 
-    /// `parent` の階層: 子フォルダー（名前順。畳んでいなければその中身が続く）、そのあとに項目。
+    /// `parent` の階層: 子フォルダーと項目を表の並べ替えのとおりに混ぜ（M6.1304）、畳んでいないフォルダーには
+    /// その中身が続く。`tree` は各フォルダーの子フォルダー（名前順）と、表の並べ替え。
     fn folder_level(
         &self,
         parent: Option<u64>,
         depth: usize,
         by_folder: &mut std::collections::HashMap<Option<u64>, Vec<ProjectRow>>,
-        children: &std::collections::HashMap<Option<u64>, Vec<(String, u64)>>,
+        tree: (
+            &std::collections::HashMap<Option<u64>, Vec<(String, u64)>>,
+            crate::theme::TableSort,
+        ),
         seen: &mut std::collections::HashSet<u64>,
     ) -> Vec<ProjectRow> {
+        let (children, sort) = tree;
         let project = &self.session.project;
-        let mut out = Vec::new();
+        let mut level = Vec::new();
         if let Some(kids) = children.get(&parent) {
             for (_, id) in kids {
                 // 訪れたフォルダーを覚えて、壊れたファイルの輪でも止まる。
@@ -705,27 +773,40 @@ impl DiscCraftApp {
                     .get(id)
                     .map(|folder| folder.name.clone())
                     .unwrap_or_default();
-                out.push(folder_row_of(*id, name, depth));
-                if !self.collapsed_folders.contains(id) {
-                    let mut inner = self.folder_level(
-                        Some(*id),
-                        depth.saturating_add(1),
-                        by_folder,
-                        children,
-                        seen,
-                    );
-                    out.append(&mut inner);
-                } else {
-                    // 畳んだフォルダーの中身は出さない（root に落とさないよう取り除く）。
-                    self.drop_hidden(Some(*id), by_folder, children, seen);
-                }
+                level.push(folder_row_of(*id, name, depth));
             }
         }
         if let Some(mut rows) = by_folder.remove(&parent) {
             for row in &mut rows {
                 row.depth = depth;
             }
-            out.extend(rows);
+            level.extend(rows);
+        }
+        // (Stable: the items keep the order they were sorted in, the folders theirs, where the keys are the same.)
+        crate::theme::sort_rows(&mut level, sort, project_sort_key);
+        let mut out = Vec::new();
+        for row in level {
+            let folder = match row.selection {
+                Selection::Folder(id) => Some(id),
+                _ => None,
+            };
+            out.push(row);
+            let Some(id) = folder else {
+                continue;
+            };
+            if self.collapsed_folders.contains(&id) {
+                // 畳んだフォルダーの中身は出さない（root に落とさないよう取り除く）。
+                self.drop_hidden(Some(id), by_folder, children, seen);
+            } else {
+                let mut inner = self.folder_level(
+                    Some(id),
+                    depth.saturating_add(1),
+                    by_folder,
+                    (children, sort),
+                    seen,
+                );
+                out.append(&mut inner);
+            }
         }
         out
     }
@@ -801,6 +882,13 @@ impl DiscCraftApp {
                 ui.end_row();
 
                 for (index, row) in rows.iter().enumerate() {
+                    if stepped != Some(row.selection) && is_out_of_sight(ui) {
+                        let picked = chosen.contains(&row.selection);
+                        let response = self.row_in_place(ui, &widths, (row, picked), index);
+                        keys.row(ui, &response, picked);
+                        ui.end_row();
+                        continue;
+                    }
                     if let Some(folder) = row.folder {
                         let response = self.folder_row(
                             ui,
@@ -819,6 +907,8 @@ impl DiscCraftApp {
                         }
                         continue;
                     }
+                    // M6.1311: the place under the row's words for a pick whip's mark (Encore fills the row).
+                    let behind = ui.painter().add(egui::Shape::Noop);
                     // 行のどこを押しても選べる（名前の文字だけでなく、種類やデュレーションの列も）。
                     // Encore と同じく、名前の前に種類の小さな絵。フォルダーの中は字下げ。
                     let first =
@@ -871,10 +961,11 @@ impl DiscCraftApp {
                         self.object_menu_items(ui, row.selection)
                     });
                     if let Some(node) = row.node {
-                        let _ = self.pick_whip_target(ui, &response, node);
+                        let look = crate::pickwhip::Look::Row(behind);
+                        let _ = self.pick_whip_target(ui, &response, node, look);
                     }
                     if let Selection::Asset(asset) = row.selection {
-                        let _ = self.asset_whip_target(ui, &response, asset);
+                        let _ = self.asset_whip_target(ui, &response, asset, behind);
                     }
                     ui.end_row();
                 }
@@ -993,6 +1084,30 @@ impl DiscCraftApp {
     /// its triangle shows or hides what is in it ("Click the triangle to the left of the folder icon"), a double-click
     /// and Enter open or close it ("Open/close folders: Double-click"); it is renamed with Edit ▸ Rename or its Rename….
     /// (A click opened or closed it, and a double-click renamed it.)
+    /// M6.1376: a row of [`Self::project_table`] out of sight: only its place, the row the keys go to and what it is
+    /// to assistive technology, without its words, menus and drops (all of a project's rows were drawn on every pass:
+    /// 2,500 rows took half of each pass, 20 to 30 ms).
+    fn row_in_place(
+        &self,
+        ui: &mut Ui,
+        widths: &[Option<f32>],
+        (row, chosen): (&ProjectRow, bool),
+        index: usize,
+    ) -> egui::Response {
+        let height = ui.spacing().interact_size.y;
+        let width = widths.first().copied().flatten().unwrap_or(height);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let (id, open) = match row.folder {
+            Some(folder) => (
+                egui::Id::unique("project_folder_row").with(index),
+                Some(!self.collapsed_folders.contains(&folder)),
+            ),
+            None => (egui::Id::unique("project_row").with(index), None),
+        };
+        ui.interact(rect, id, egui::Sense::click_and_drag())
+            .item(|| Item::branch(&row.name, row.kind, chosen, (row.depth, open)))
+    }
+
     fn folder_row(
         &mut self,
         ui: &mut Ui,
@@ -1119,7 +1234,7 @@ impl DiscCraftApp {
         crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
             // ここで作った項目はこのフォルダーに入る。
             self.new_item_folder = Some(folder);
-            let timeline = match self.selection {
+            let timeline = match self.project_selection() {
                 Selection::Timeline(id) => Some(id),
                 _ => None,
             };
@@ -1370,7 +1485,7 @@ impl DiscCraftApp {
             if ui.push_button(tl!("Import…")).clicked() {
                 self.import_assets();
             }
-            let selection = self.selection;
+            let selection = self.project_selection();
             let delete = ui
                 .add_enabled(selection != Selection::None, crate::widgets::button(tl!("Delete")))
                 .tip(tl!(
@@ -1379,7 +1494,7 @@ impl DiscCraftApp {
             if delete.clicked() {
                 self.remove_chosen(selection);
             }
-            let asset = match self.selection {
+            let asset = match selection {
                 Selection::Asset(id) => Some(id),
                 _ => None,
             };
@@ -1531,7 +1646,7 @@ impl DiscCraftApp {
                 name,
                 kind: asset_kind_label(kind),
                 icon: RowIcon::of_asset(kind),
-                seconds: probe.seconds,
+                seconds: probe.length(),
                 fps: probe.fps,
                 transcode: self.transcode_columns(id),
                 transcode_asset: self.session.project.assets.get(&id).cloned(),
@@ -1572,9 +1687,9 @@ impl DiscCraftApp {
                 name,
                 kind: tl!("Timeline"),
                 icon: RowIcon::Timeline,
-                // The whole timeline: its clips added up.
-                seconds: Some(self.timeline_seconds(id)).filter(|seconds| *seconds > 0.0),
-                fps: self.asset_probe(video).fps,
+                // The whole timeline: its clips added up (M6.1403: 00;00;00;00 with nothing on it, as in Encore).
+                seconds: self.shown_timeline_seconds(id),
+                fps: self.timeline_row_fps(id),
                 transcode: self.transcode_columns(video),
                 transcode_asset: None,
                 dimensions: Some(frame),
@@ -1589,12 +1704,20 @@ impl DiscCraftApp {
         }
     }
 
-    /// 表の行としての選択: メニューの後のページを開いているときは、そのメニュー（最初のページ）の行。
-    fn listed_selection(&self) -> Selection {
-        match self.selection {
+    /// 表の行としての選択: メニューの後のページを開いているときは、そのメニュー（最初のページ）の行。M6.1413: 新規 ▸
+    /// タイムラインのあとは、その前に選んでいた行（[`DiscCraftApp::project_kept`]）。
+    pub(crate) fn listed_selection(&self) -> Selection {
+        match self.project_selection() {
             Selection::Menu(menu) => Selection::Menu(self.session.project.menu_root(menu)),
             other => other,
         }
+    }
+
+    /// M6.1413: the item the Project panel has chosen: after New ▸ Timeline of a chosen asset the one chosen before it
+    /// ([`DiscCraftApp::project_kept`], Encore's: the new timeline opens in the Timeline Viewer and Properties, and the
+    /// asset stays chosen in the panel), else the selection. The panel's Delete and New and its summary are of it.
+    pub(crate) fn project_selection(&self) -> Selection {
+        self.project_kept.unwrap_or(self.selection)
     }
 
     /// M6.1269: the rows chosen in the Project panel: those chosen together with Ctrl or Shift, else the chosen item's
@@ -1711,6 +1834,11 @@ impl DiscCraftApp {
         self.asset_probe(id).seconds
     }
 
+    /// How long a clip of the sound of asset `id` plays at most (seconds): [`ProbeInfo::sound_seconds`].
+    pub(crate) fn asset_sound_seconds(&mut self, id: AssetId) -> Option<f64> {
+        self.asset_probe(id).sound_seconds()
+    }
+
     /// The lengths of a slideshow's slides as the disc plays them: their own, or, with "Fit Slideshow to Audio
     /// Duration" and the sound's length known, equal ones that end with the sound.
     pub(crate) fn slide_ticks(&mut self, show: u64) -> Vec<i64> {
@@ -1730,16 +1858,33 @@ impl DiscCraftApp {
         lengths.iter().map(|length| length.0.max(0)).collect()
     }
 
-    /// The length of a slideshow as the disc plays it ([`Self::slide_ticks`]).
+    /// M6.1430: how long a slideshow goes on in black after its slides, to the end of its sound (0 while the sound's length
+    /// is not known), as the disc plays it.
+    pub(crate) fn show_black_ticks(&mut self, show: u64) -> i64 {
+        let clips = self
+            .session
+            .project
+            .slideshow(show)
+            .map(disccraft_project::Slideshow::audio_list)
+            .unwrap_or_default();
+        let sound: Option<f64> = clips.into_iter().map(|clip| self.asset_seconds(clip)).sum();
+        let project = &self.session.project;
+        project.slideshow(show).map_or(0, |found| {
+            // M6.1437: one without slides is its sound, over black, as in Encore.
+            disccraft_engine::shown_black(project, found, sound).0
+        })
+    }
+
+    /// The length of a slideshow as the disc plays it ([`Self::slide_ticks`], and [`Self::show_black_ticks`] after them).
     pub(crate) fn slideshow_ticks(&mut self, show: u64) -> i64 {
         self.slide_ticks(show)
             .into_iter()
-            .fold(0_i64, i64::saturating_add)
+            .fold(self.show_black_ticks(show), i64::saturating_add)
     }
 
     /// 概要のサムネールに使うアセット（映像か画像のアセット、またはタイムラインの本編）。
     fn summary_asset(&self) -> Option<AssetId> {
-        match self.selection {
+        match self.project_selection() {
             Selection::Asset(id) => self
                 .session
                 .project
@@ -1860,7 +2005,17 @@ impl DiscCraftApp {
 
     /// アセットの `asset.probe` の結果（長さ、寸法、フレームレート）。アセットごとに覚えておく。
     pub(crate) fn asset_probe(&mut self, id: AssetId) -> ProbeInfo {
-        if let Some(probe) = self.durations.get(&id.0) {
+        let marked = self
+            .session
+            .project
+            .assets
+            .get(&id)
+            .is_some_and(|asset| asset.sound_past_pictures);
+        if let Some(probe) = self
+            .durations
+            .get(&id.0)
+            .filter(|probe| probe.marked == marked)
+        {
             return *probe;
         }
         // M6.579: an empty timeline's video (no asset) has nothing to probe.
@@ -1912,10 +2067,16 @@ impl DiscCraftApp {
                     .get("fieldType")
                     .and_then(serde_json::Value::as_str)
                     .and_then(FieldScan::parse),
+                sound: value
+                    .get("soundSeconds")
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|seconds| seconds.is_finite() && *seconds > 0.0),
+                marked,
             },
             None => ProbeInfo {
                 size,
                 modified,
+                marked,
                 ..ProbeInfo::default()
             },
         };
@@ -1938,8 +2099,35 @@ impl DiscCraftApp {
         timecode(seconds, num, den)
     }
 
+    /// M6.1406: `seconds` on timeline `id` as a timecode of its title's frames, as the Timeline Viewer and the commands
+    /// count them (an HD Blu-ray title's own, else the TV standard's, as [`Self::duration_text`]).
+    pub(crate) fn timeline_seconds_text(&self, id: TimelineId, seconds: f64) -> String {
+        let (num, den) = crate::timeline_view::timecode_rate(&self.session.project, id);
+        timecode(seconds, num, den)
+    }
+
     /// デュレーションを素材のフレームレートのタイムコードで（Encore と同じく、24 fps の素材は "00:00:06:00"、
     /// 29.97 の素材はドロップフレームの "00;00;06;00"）。フレームレートが分からなければディスクのもの。
+    /// How long the Project panel says timeline `id` lasts: its clips added up, none when that is not known yet, and
+    /// M6.1403: 0 for one with nothing on it, which Encore's Project panel shows as 00;00;00;00 (it read --).
+    pub(crate) fn shown_timeline_seconds(&mut self, id: TimelineId) -> Option<f64> {
+        let empty = self
+            .session
+            .project
+            .timeline(id)
+            .is_some_and(disccraft_project::Timeline::plays_nothing);
+        Some(self.timeline_seconds(id)).filter(|seconds| *seconds > 0.0 || empty)
+    }
+
+    /// M6.1406: the frames a second the times of timeline `id` are written in on rows, as the Timeline Viewer and the
+    /// commands count them ([`crate::timeline_view::timecode_rate`]). M6.1415: on a DVD too, as Encore's Project panel and
+    /// Timelines panel have them (its video's own rate was taken: a 59.94 video's timeline read in 59.94 frames, and a
+    /// 25 one's on an NTSC DVD in 25).
+    pub(crate) fn timeline_row_fps(&self, id: TimelineId) -> Option<f64> {
+        let (num, den) = crate::timeline_view::timecode_rate(&self.session.project, id);
+        Some(f64::from(num) / f64::from(den.max(1)))
+    }
+
     pub(crate) fn duration_text_at(&self, seconds: f64, fps: Option<f64>) -> String {
         match fps.filter(|fps| fps.is_finite() && *fps > 0.0) {
             Some(fps) => {
@@ -2048,6 +2236,7 @@ impl DiscCraftApp {
 
                 for row in menus {
                     let id = &row.id;
+                    let behind = ui.painter().add(egui::Shape::Noop);
                     let first = columns.label(ui, 0, row.name.as_str());
                     let _ = columns.label(ui, 1, row.end_action.as_str());
                     let _ = columns.label(ui, 2, row.override_link.as_str());
@@ -2071,7 +2260,8 @@ impl DiscCraftApp {
                     crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
                         self.tab_item_menu(ui, Selection::Menu(*id))
                     });
-                    let _ = self.pick_whip_target(ui, &response, NodeId::Menu(*id));
+                    let look = crate::pickwhip::Look::Row(behind);
+                    let _ = self.pick_whip_target(ui, &response, NodeId::Menu(*id), look);
                     ui.end_row();
                 }
             });
@@ -2273,7 +2463,6 @@ impl DiscCraftApp {
                 TimelineRow {
                     id: *id,
                     name: timeline.name.clone(),
-                    video: timeline.video,
                     chapters: timeline.chapters.len(),
                     end_action: link_label(project, &timeline.end_action),
                     override_link: timeline.override_link.as_ref().map_or_else(
@@ -2288,7 +2477,7 @@ impl DiscCraftApp {
         let mut rows = rows;
         for row in &mut rows {
             // The whole timeline: its clips added up.
-            row.seconds = Some(self.timeline_seconds(row.id)).filter(|seconds| *seconds > 0.0);
+            row.seconds = self.shown_timeline_seconds(row.id);
         }
         let sort = self.table_sort("timelines_grid");
         let usage = self.usage.clone();
@@ -2372,12 +2561,13 @@ impl DiscCraftApp {
                 for row in rows {
                     timelines.push(row.id);
                     let selection = Selection::Timeline(row.id);
+                    let behind = ui.painter().add(egui::Shape::Noop);
                     let first = columns.label(ui, 0, row.name.as_str());
                     let _ = columns.label(ui, 1, row.end_action.as_str());
                     let _ = columns.label(ui, 2, row.override_link.as_str());
                     let duration = match row.seconds {
                         Some(seconds) => {
-                            let fps = self.asset_probe(row.video).fps;
+                            let fps = self.timeline_row_fps(row.id);
                             self.duration_text_at(seconds, fps)
                         }
                         None => NO_VALUE.to_owned(),
@@ -2411,7 +2601,8 @@ impl DiscCraftApp {
                     crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
                         self.tab_item_menu(ui, selection)
                     });
-                    let _ = self.pick_whip_target(ui, &response, NodeId::Timeline(row.id));
+                    let look = crate::pickwhip::Look::Row(behind);
+                    let _ = self.pick_whip_target(ui, &response, NodeId::Timeline(row.id), look);
                     ui.end_row();
                 }
             });
@@ -2436,7 +2627,7 @@ impl DiscCraftApp {
         let Some(timeline) = self.session.project.timeline(id).cloned() else {
             return;
         };
-        let fps = self.asset_probe(timeline.video).fps;
+        let fps = self.timeline_row_fps(id);
         // (index, name, in, poster), sorted by the header the user picked (number first, as in Encore).
         let mut rows: Vec<(usize, String, f64, f64)> = timeline
             .chapters
@@ -2572,6 +2763,24 @@ pub(crate) fn decode_rgb_texture(
     }
 
     let image = egui::ColorImage::from_rgb([width, height], &rgb);
+    Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
+}
+
+/// A picture of `asset.frame` (M6.1376: given as bytes, see [`crate::app::DiscCraftApp::asset_frame`]) as a texture.
+pub(crate) fn picture_texture(
+    ctx: &egui::Context,
+    name: &str,
+    picture: &disccraft_engine::FramePicture,
+) -> Option<egui::TextureHandle> {
+    let width = usize::try_from(picture.width).ok()?;
+    let height = usize::try_from(picture.height).ok()?;
+    if width == 0
+        || height == 0
+        || picture.rgb.len() != width.checked_mul(height)?.checked_mul(3)?
+    {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgb([width, height], &picture.rgb);
     Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
 }
 
@@ -2975,7 +3184,113 @@ fn entered(ui: &Ui, response: &egui::Response) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{menu_thumbnail_size, name_with_extension, shrink_rgb};
+    use super::{menu_thumbnail_size, name_with_extension, shrink_rgb, timeline_probe};
+
+    /// M6.1376: the Project panel draws the words of the rows in sight; the others keep their place, are told to
+    /// assistive technology, and come into sight as the table is scrolled, as tall as the rows drawn (all of a project's
+    /// rows were drawn on every pass: with 2,500 rows, half of each pass).
+    #[test]
+    fn only_the_rows_in_sight_are_drawn() {
+        use egui::accesskit::Role;
+        use egui::{MouseWheelSource, MouseWheelUnit};
+        let mut window = crate::ui_test::Window::new();
+        window.ctx.enable_accesskit();
+        for n in 0..300 {
+            let named = std::path::PathBuf::from(format!("clip {n:03}.m2v"));
+            assert!(window.app.session.project.add_asset(&named).is_ok());
+        }
+        window.app.session.changed();
+        let _ = window.settle();
+        // (A row is told by its name, the words in it by their text.)
+        let told = |window: &crate::ui_test::Window, words: bool| {
+            let clip = |text: Option<&str>| text.is_some_and(|text| text.starts_with("clip "));
+            let told = window.told().iter().map(|(_, node)| node);
+            told.filter(|node| match words {
+                true => node.role() == Role::Label && clip(node.value()),
+                false => node.role() == Role::TreeItem && clip(node.label()),
+            })
+            .count()
+        };
+        let shows = |window: &crate::ui_test::Window, clip: &str| {
+            (window.shown.iter())
+                .find_map(|(text, rect)| text.starts_with(clip).then_some(rect.center()))
+        };
+        let words = told(&window, true);
+        assert!(
+            (1..100).contains(&words),
+            "the words of {words} rows were drawn"
+        );
+        assert_eq!(told(&window, false), 300, "the rows told");
+        // The rows drawn are a row's height apart, at the top and after the wheel took the table to its end.
+        let pitch = |window: &crate::ui_test::Window| {
+            // (Of the rows shown whole: one cut by the edge of the table is drawn in part.)
+            let rows = (window.shown.iter()).filter(|(text, _)| text.starts_with("clip "));
+            let tall = rows
+                .clone()
+                .map(|(_, rect)| rect.height())
+                .fold(0.0, f32::max);
+            let whole = rows.filter(|(_, rect)| rect.height() > tall - 0.5);
+            let mut tops: Vec<f32> = whole.map(|(_, rect)| rect.top()).collect();
+            tops.sort_by(f32::total_cmp);
+            let steps: Vec<f32> = (tops.windows(2))
+                .map(|two| match two {
+                    [above, below] => below - above,
+                    _ => 0.0,
+                })
+                .collect();
+            (
+                steps.iter().copied().fold(f32::MAX, f32::min),
+                steps.iter().copied().fold(0.0, f32::max),
+            )
+        };
+        let (low, high) = pitch(&window);
+        assert!(high - low < 0.5, "rows {low} to {high} apart");
+        let at = shows(&window, "clip 000").unwrap_or_default();
+        let down = egui::Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -100_000.0),
+            phase: egui::TouchPhase::Move,
+            source: MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = window.pass(vec![egui::Event::PointerMoved(at), down]);
+        let _ = window.settle();
+        assert!(
+            shows(&window, "clip 299").is_some(),
+            "the last row came into sight"
+        );
+        assert!(
+            shows(&window, "clip 000").is_none(),
+            "the first row went out of sight"
+        );
+        assert_eq!(
+            pitch(&window),
+            (low, high),
+            "the rows at the end are as far apart"
+        );
+    }
+
+    /// M6.1362: a timeline's summary is of its title on the disc: a DVD's SD frame, and an HD Blu-ray's HD frame and
+    /// rate (it said 720x480 29.97 fps on an HD Blu-ray too).
+    #[test]
+    fn a_timeline_is_summed_up_by_its_title() -> Result<(), disccraft_project::ProjectError> {
+        use disccraft_project::{BdVideo, DiscKind, Project, VideoStandard};
+        let mut project = Project::default();
+        project.settings.standard = VideoStandard::Ntsc;
+        let id = project.add_empty_timeline(None)?;
+        let summed = |project: &Project| {
+            let probe = timeline_probe(project, id);
+            (probe.dimensions, probe.fps.map(|fps| (fps * 100.0).round()))
+        };
+        assert_eq!(summed(&project), (Some((720, 480)), Some(2997.0)));
+        project.settings.kind = DiscKind::BluRay;
+        project.settings.bd_video = BdVideo::Hd1080p23;
+        assert_eq!(summed(&project), (Some((1920, 1080)), Some(2398.0)));
+        project.settings.bd_video = BdVideo::Sd;
+        project.settings.standard = VideoStandard::Pal;
+        assert_eq!(summed(&project), (Some((720, 576)), Some(2500.0)));
+        Ok(())
+    }
 
     /// A menu's thumbnail is its picture made small at the shape it is shown at (M6.408): each new pixel the average
     /// of the ones it covers, a DVD menu's 720x480 stretched to 4:3.
@@ -3029,5 +3344,203 @@ mod tests {
         // No extension, no path.
         assert_eq!(name_with_extension("still", "C:/x/still"), "still");
         assert_eq!(name_with_extension("still", ""), "still");
+    }
+
+    /// M6.1304: as in Encore (docs/encore-behavior.md 9.4), a folder is listed among the other items as the table is
+    /// sorted, by name at first, and not before them; what is in it follows it. (The folders came first.)
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn folders_sort_among_the_items() {
+        use crate::app::DiscCraftApp;
+        use crate::theme::TableSort;
+        use serde_json::json;
+        let mut app = DiscCraftApp::new(&egui::Context::default());
+        for name in ["Alpha", "Delta", "Bravo"] {
+            let _ = app
+                .run_command("menu.create", json!({ "name": name }))
+                .unwrap();
+        }
+        let folder = app
+            .run_command("project.createFolder", json!({ "name": "Charlie" }))
+            .and_then(|made| made.get("folder").and_then(serde_json::Value::as_u64))
+            .unwrap();
+        let bravo = app
+            .session
+            .project
+            .menus
+            .values()
+            .find(|menu| menu.name == "Bravo");
+        let bravo = bravo.unwrap().id.0;
+        let _ = app
+            .run_command(
+                "project.moveToFolder",
+                json!({ "id": bravo, "folder": folder }),
+            )
+            .unwrap();
+        let listed = |app: &mut DiscCraftApp| -> Vec<(String, usize)> {
+            let rows = app.listed_rows().into_iter();
+            let ours = ["Alpha", "Bravo", "Charlie", "Delta"];
+            rows.filter(|row| ours.contains(&row.name.as_str()))
+                .map(|row| (row.name, row.depth))
+                .collect()
+        };
+        let rows = |names: [(&str, usize); 4]| -> Vec<(String, usize)> {
+            names
+                .iter()
+                .map(|(name, depth)| ((*name).to_owned(), *depth))
+                .collect()
+        };
+        assert_eq!(
+            listed(&mut app),
+            rows([("Alpha", 0), ("Charlie", 0), ("Bravo", 1), ("Delta", 0)])
+        );
+        // Sorted the other way, the folder still among them.
+        let down = TableSort {
+            column: 0,
+            ascending: false,
+        };
+        let _ = app.table_sorts.insert("project_grid", down);
+        assert_eq!(
+            listed(&mut app),
+            rows([("Delta", 0), ("Charlie", 0), ("Bravo", 1), ("Alpha", 0)])
+        );
+        // Closed, what is in it is not listed.
+        app.table_sorts.clear();
+        app.collapsed_folders.push(folder);
+        assert_eq!(
+            listed(&mut app)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            ["Alpha", "Charlie", "Delta"]
+        );
+    }
+
+    /// M6.1304: as Encore's New ▸ Folder…, a new folder's name is asked for first: the New Folder Name dialog starts
+    /// with Untitled Folder, chosen, so what is typed replaces it; Enter (or OK) makes the folder by that name, chosen,
+    /// and Cancel makes none.
+    #[test]
+    fn a_new_folders_name_is_asked_for_first() {
+        use crate::app::Selection;
+        use crate::i18n::Language;
+        use crate::ui_test::Window;
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        window.app.create_folder(None);
+        let _ = window.settle();
+        assert!(window.shows("New Folder Name"), "{:?}", window.shown);
+        assert!(window.app.session.project.folders.is_empty());
+        let _ = window.pass(vec![egui::Event::Text("Extras".to_owned())]);
+        let _ = window.press(egui::Key::Enter, egui::Modifiers::NONE);
+        let _ = window.settle();
+        assert!(window.app.folder_name_dialog.is_none());
+        let made: Vec<_> = window.app.session.project.folders.values().collect();
+        assert_eq!(made.len(), 1);
+        let extras = made.first().map(|folder| (folder.id, folder.name.clone()));
+        let (id, name) = extras.unwrap_or_default();
+        assert_eq!(name, "Extras");
+        assert_eq!(window.app.selection, Selection::Folder(id));
+
+        // Cancel makes none.
+        window.app.create_folder(Some(id));
+        let _ = window.settle();
+        let _ = window.click("Cancel");
+        let _ = window.settle();
+        assert!(window.app.folder_name_dialog.is_none());
+        assert_eq!(window.app.session.project.folders.len(), 1);
+        // OK with the name left as it is: Untitled Folder, inside the folder chosen.
+        window.app.create_folder(Some(id));
+        let _ = window.settle();
+        let _ = window.click("OK");
+        let _ = window.settle();
+        let inside: Vec<_> = window
+            .app
+            .session
+            .project
+            .folders
+            .values()
+            .filter(|folder| folder.parent == Some(id))
+            .map(|folder| folder.name.clone())
+            .collect();
+        assert_eq!(inside, ["Untitled Folder"]);
+    }
+
+    /// M6.1444: what File ▸ New makes is named as Encore names it (encore-behavior.md 9.113): menus by the Library's
+    /// default menu (M6.1452), "Plain Dark", "Plain Dark 2", slideshows "Untitled Slideshow", "Untitled Slideshow 2" (each was "Slideshows"), a timeline's
+    /// second chapter playlist "… Chapter Playlist 2", and the New Playlist Name and New Folder Name dialogs show the
+    /// next free name first ("Untitled Playlist 2", "Untitled Folder 2"; they were always "Untitled …").
+    #[test]
+    fn new_items_are_numbered_as_in_encore() {
+        use crate::i18n::Language;
+        use crate::ui_test::Window;
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let _ = window.settle();
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        window.app.create_menu();
+        window.app.create_menu();
+        let project = &window.app.session.project;
+        let menus = sorted(project.menus.values().map(|m| m.name.clone()).collect());
+        assert_eq!(menus, ["Plain Dark", "Plain Dark 2"]);
+        window.app.create_slideshow();
+        window.app.create_slideshow();
+        let project = &window.app.session.project;
+        let shows = sorted(
+            project
+                .slideshows
+                .values()
+                .map(|s| s.name.clone())
+                .collect(),
+        );
+        assert_eq!(shows, ["Untitled Slideshow", "Untitled Slideshow 2"]);
+        window.app.create_empty_timeline();
+        let timeline = window
+            .app
+            .session
+            .project
+            .timelines
+            .values()
+            .map(|found| found.id)
+            .next();
+        if let Some(timeline) = timeline {
+            window.app.create_chapter_playlist(timeline);
+            window.app.create_chapter_playlist(timeline);
+        }
+        let project = &window.app.session.project;
+        let lists = project.chapter_playlists.values();
+        let lists = sorted(lists.map(|list| list.name.clone()).collect());
+        assert_eq!(
+            lists,
+            [
+                "Untitled Timeline Chapter Playlist",
+                "Untitled Timeline Chapter Playlist 2"
+            ]
+        );
+
+        window.app.create_playlist();
+        let _ = window.settle();
+        assert_eq!(
+            window.app.playlist_name_dialog.as_deref(),
+            Some("Untitled Playlist")
+        );
+        let _ = window.click("OK");
+        let _ = window.settle();
+        window.app.create_playlist();
+        let _ = window.settle();
+        assert_eq!(
+            window.app.playlist_name_dialog.as_deref(),
+            Some("Untitled Playlist 2")
+        );
+        let _ = window.click("Cancel");
+        window.app.create_folder(None);
+        let _ = window.settle();
+        let _ = window.click("OK");
+        let _ = window.settle();
+        window.app.create_folder(None);
+        let shown = window.app.folder_name_dialog.clone();
+        assert_eq!(shown, Some(("Untitled Folder 2".to_owned(), None)));
     }
 }

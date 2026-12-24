@@ -178,6 +178,7 @@ fn convert(ffmpeg: &Path, source: &Path, dir: &Path) -> ([f64; 3], [f64; 3]) {
         mode: RateMode::Vbr,
         interlaced: false,
         wide: false,
+        preset: Default::default(),
     };
     transcode_h264(source, &es, &index, &options, &mut |_| {}).unwrap();
     (

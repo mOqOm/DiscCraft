@@ -33,6 +33,8 @@ pub(crate) struct Choice<T> {
     pick_only: bool,
     /// The field stands for several values that differ ([`Choice::mixed`]).
     mixed: bool,
+    /// The field is as wide as its widest option ([`Choice::fit`]).
+    fit: bool,
 }
 
 /// What a shown [`Choice`] gives back.
@@ -60,6 +62,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
             tooltip: None,
             pick_only: false,
             mixed: false,
+            fit: false,
         }
     }
 
@@ -160,6 +163,13 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
         self
     }
 
+    /// M6.1315: the field is as wide as its widest option, not a field's own width: a short value in a long row (a
+    /// quality preset's frame rate). In a dialog's row the width asked for with [`Choice::width`] gave way to it.
+    pub(crate) fn fit(mut self) -> Self {
+        self.fit = true;
+        self
+    }
+
     /// Shows the field.
     pub(crate) fn show(self, ui: &mut egui::Ui) -> Chosen<T> {
         if self.pick_only {
@@ -189,6 +199,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
             tooltip,
             pick_only,
             mixed,
+            fit,
         } = self;
         let entries: Vec<Entry<T>> = if pick_only {
             entries
@@ -212,6 +223,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
                 id_source,
                 enabled,
                 tooltip,
+                fit,
             }
             .show(ui);
             return Chosen {
@@ -230,9 +242,96 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
             id_source,
             enabled,
             tooltip,
+            fit,
         }
         .show(ui)
     }
+}
+
+/// M6.1411: what [`in_use`] keeps of a field with a long list from the pass before.
+#[derive(Clone)]
+struct Seen<V> {
+    /// The field's id (its response's).
+    field: egui::Id,
+    rect: egui::Rect,
+    /// The field may have opened its list: it was pointed at, pressed or had the keyboard, and a list or a menu has
+    /// been open since.
+    open: bool,
+    /// The options were all given to it in the pass before, as they were then.
+    all: Option<V>,
+}
+
+/// M6.1411: whether the field of a long list kept as `key` ([`note_use`]) is given all its options in this pass, whose
+/// options are as `options` tells (a project's revision, say). craft-ui's `Select` measures every option it is given,
+/// its list closed too: once, and again whenever they change (a rename changes the names of a link field's targets).
+/// A field nobody has used since its options changed needs only the option it shows; one in use needs them all: the
+/// pointer is over it (the wheel steps it, a press opens its list), it has the keyboard (the arrows, Home, End and
+/// type-ahead step it), an accessibility client asks something, or it was in use when a list or a menu opened that is
+/// still open. Once given them, it keeps them until they change (each change of the options it is given is measured
+/// again). A field not shown in the pass before has none of them.
+pub(crate) fn in_use<V: Clone + PartialEq + Send + Sync + 'static>(
+    ui: &egui::Ui,
+    key: egui::Id,
+    options: &V,
+) -> bool {
+    let Some(seen) = ui.data(|data| data.get_temp::<Seen<V>>(key)) else {
+        return false;
+    };
+    if seen.all.as_ref() == Some(options) {
+        return true;
+    }
+    let ctx = ui.ctx();
+    let near = ctx.read_response(seen.field).is_some_and(|response| {
+        response.contains_pointer()
+            || response.hovered()
+            || response.has_focus()
+            || response.is_pointer_button_down_on()
+    }) || ui.input(|input| {
+        input
+            .pointer
+            .hover_pos()
+            .is_some_and(|at| seen.rect.contains(at))
+    });
+    let asked = ui.input(|input| {
+        input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::AccessKitActionRequest(_)))
+    });
+    near || ctx.memory(|memory| memory.has_focus(seen.field)) || asked || listed(ctx, &seen)
+}
+
+/// Whether the field may have its list open ([`Seen::open`]).
+fn listed<V>(ctx: &egui::Context, seen: &Seen<V>) -> bool {
+    seen.open
+        && craft_ui::runtime::overlay::any_open(ctx, craft_ui::runtime::overlay::OpenFilter::Keys)
+}
+
+/// M6.1411: keeps the field of a long list shown in this pass as `key` (its `response`), given all its options as
+/// `options` tells when `all` ([`in_use`]).
+pub(crate) fn note_use<V: Clone + PartialEq + Send + Sync + 'static>(
+    ui: &egui::Ui,
+    key: egui::Id,
+    options: &V,
+    all: bool,
+    response: &egui::Response,
+) {
+    let ctx = ui.ctx();
+    let before = ui
+        .data(|data| data.get_temp::<Seen<V>>(key))
+        .is_some_and(|seen| listed(ctx, &seen));
+    let open = before
+        || response.contains_pointer()
+        || response.has_focus()
+        || response.clicked()
+        || response.is_pointer_button_down_on();
+    let seen = Seen {
+        field: response.id,
+        rect: response.rect,
+        open,
+        all: all.then(|| options.clone()),
+    };
+    ui.data_mut(|data| data.insert_temp(key, seen));
 }
 
 /// An option of a [`Choice`] as one of a mixed choice's ([`Choice::mixed`]).
@@ -283,6 +382,7 @@ struct Shown<'a, V> {
     id_source: Option<egui::IdSalt>,
     enabled: bool,
     tooltip: Option<String>,
+    fit: bool,
 }
 
 impl<V: Clone + PartialEq + Send + Sync + 'static> Shown<'_, V> {
@@ -298,6 +398,7 @@ impl<V: Clone + PartialEq + Send + Sync + 'static> Shown<'_, V> {
             id_source,
             enabled,
             tooltip,
+            fit,
         } = self;
         // A field in a disabled part of the window is disabled too, as egui's own are.
         let mut select = Select::new(label, Bind::given(current.clone()), entries)
@@ -329,6 +430,7 @@ impl<V: Clone + PartialEq + Send + Sync + 'static> Shown<'_, V> {
             width => width.map(|width| width.min(room)),
         };
         let output = match width {
+            _ if fit => select.sizing(Sizing::Content).show(ui),
             Some(width) => {
                 let size = egui::vec2(width, ui.spacing().interact_size.y);
                 let layout = egui::Layout::left_to_right(egui::Align::Center);

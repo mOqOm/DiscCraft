@@ -2,7 +2,8 @@
 //!
 //! - 編集 ▸ メニューを PhotoCraft で編集（Shift+Ctrl+M）: メニューをレイヤー付きの PSD（背景、テキスト、ボタン
 //!   ごとの `(+)` グループと `(=1)` ハイライト）に書き出して PhotoCraft で開き、保存されたら `menu.applyPsd` で
-//!   反映する。メニューの背景が既にその PSD なら、PSD をそのまま開く。
+//!   反映する。メニューの背景が既にその PSD なら、その写しを開く。M6.1305 から Encore と同じく、開くのは
+//!   `<名前>_temp.psd` で、反映のたびに前の版と保存した版を `<名前>_temp.psd#<n>B.psd` / `#<n>A.psd` に残す。
 //! - 編集 ▸ オリジナルを編集（Ctrl+E）: アセットを作ったアプリで開く（音声は SoundCraft、画像は PhotoCraft、
 //!   ビデオは FilmCraft か EffectCraft）。保存されたら読み直す。
 //! - メニュー ▸ EffectCraft コンポジションを作成…: メニューの PSD を EffectCraft のコンポジションにし、レンダー
@@ -233,6 +234,77 @@ fn edit_args(app: CraftApp, path: &Path) -> Vec<std::ffi::OsString> {
     args
 }
 
+/// M6.1305: what the name of the PSD a menu is edited in ends in, before its extension (Encore's `_temp.PSD`).
+const TEMP: &str = "_temp";
+
+/// The most versions of a menu's PSD that are looked through for the next number ([`next_kept`]).
+const MOST_KEPT: usize = 100_000;
+
+/// M6.1305: the name a menu's PSD named `name` is edited under ([`DiscCraftApp::edit_menu_in_photocraft`]): its own,
+/// without what an edit added (`Main_temp.psd#2A.psd` and `Main_temp.psd` are Main's).
+pub(crate) fn edit_base(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let pattern = format!("{TEMP}.");
+    let base = match lower.find(&pattern) {
+        Some(at) if lower.get(at..).is_some_and(|rest| rest.contains('#')) => name.get(..at),
+        _ => {
+            let stem = Path::new(name)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(name);
+            let cut = stem.len().saturating_sub(TEMP.len());
+            match stem.get(cut..) {
+                Some(end) if end.eq_ignore_ascii_case(TEMP) => stem.get(..cut),
+                _ => Some(stem),
+            }
+        }
+    };
+    match base.map(str::trim) {
+        Some(base) if !base.is_empty() => base.to_owned(),
+        _ => "menu".to_owned(),
+    }
+}
+
+/// M6.1305: a version kept of the menu edited in `temp`, as Encore names it: `<temp>#<number><side>.<ext>` beside it
+/// (`Main_temp.psd#1A.psd`: A as saved, B as before).
+pub(crate) fn kept_path(temp: &Path, number: u32, side: char) -> PathBuf {
+    let name = temp
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = temp
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("psd");
+    temp.with_file_name(format!("{name}#{number}{side}.{ext}"))
+}
+
+/// M6.1305: the number of the next edit of the menu edited in `temp`: one more than the highest kept as saved
+/// (`#<n>A`) beside it, from 1.
+pub(crate) fn next_kept(temp: &Path) -> u32 {
+    let name = temp
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let prefix = format!("{name}#");
+    let highest = temp
+        .parent()
+        .and_then(|folder| std::fs::read_dir(folder).ok())
+        .into_iter()
+        .flatten()
+        .take(MOST_KEPT)
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name().to_string_lossy().to_lowercase();
+            let rest = file.strip_prefix(&prefix)?;
+            let (number, _) = rest.split_once("a.")?;
+            number.parse::<u32>().ok()
+        })
+        .max()
+        .unwrap_or(0);
+    highest.saturating_add(1)
+}
+
 /// `<folder>/<base>.<ext>`, or `<base> 2.<ext>`, `<base> 3.<ext>`, … when that is taken.
 pub(crate) fn unique_path(folder: &Path, base: &str, ext: &str) -> PathBuf {
     unique_path_besides(folder, base, ext, &[])
@@ -262,15 +334,13 @@ impl PsdWrite {
 }
 
 impl DiscCraftApp {
-    /// 編集 ▸ メニューを PhotoCraft で編集.
+    /// 編集 ▸ メニューを PhotoCraft で編集. M6.1305, as Encore's Edit Menu in Photoshop (docs/encore-behavior.md 9.73):
+    /// what is opened is `<name>_temp.psd` in the project's folder for the other apps, never the PSD the menu follows
+    /// (a copy of it, when it shows the menu as it is; else the menu written anew).
     pub(crate) fn edit_menu_in_photocraft(&mut self, id: MenuId) {
         let Some(menu) = self.session.project.menu(id).cloned() else {
             return;
         };
-        if let Some(path) = self.menu_psd(&menu) {
-            self.open_menu_psd(id, path);
-            return;
-        }
         // Once: a second press while the PSD is written does not write another.
         if self
             .psd_writes
@@ -279,13 +349,106 @@ impl DiscCraftApp {
         {
             return;
         }
-        match self.craft_folder() {
-            Ok(folder) => {
-                let path = self.new_menu_psd_path(&folder, &menu.name);
-                self.start_menu_psd(&menu, path, PsdThen::Edit(id));
+        let folder = match self.craft_folder() {
+            Ok(folder) => folder,
+            Err(error) => {
+                self.status = error;
+                return;
             }
-            Err(error) => self.status = error,
+        };
+        if let Some(source) = self.menu_psd(&menu) {
+            let name = source
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let ext = source
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("psd")
+                .to_owned();
+            let temp = self.edit_temp_path(&folder, &edit_base(&name), &ext, id, Some(&source));
+            match std::fs::copy(&source, &temp) {
+                Ok(_) => {
+                    self.session.made_file(&temp);
+                    self.open_menu_psd(id, temp);
+                }
+                Err(error) => self.status = format!("{}: {error}", temp.display()),
+            }
+            return;
         }
+        let temp = self.edit_temp_path(&folder, &file_name_for(&menu.name), "psd", id, None);
+        self.start_menu_psd(&menu, temp, PsdThen::Edit(id));
+    }
+
+    /// M6.1305: where menu `id` is edited, `<base>_temp.<ext>` in `folder` (Encore's name), or `<base> 2_temp.<ext>`, …
+    /// while that one is another menu's (being written, or followed for saves) or the PSD it is copied from.
+    fn edit_temp_path(
+        &self,
+        folder: &Path,
+        base: &str,
+        ext: &str,
+        id: MenuId,
+        source: Option<&Path>,
+    ) -> PathBuf {
+        let writing = self.files_being_written();
+        let taken = |path: &Path| {
+            writing.contains(&path)
+                || source == Some(path)
+                || self
+                    .external_edits
+                    .iter()
+                    .any(|edit| edit.path == path && edit.target != EditTarget::Menu(id))
+        };
+        let mut path = folder.join(format!("{base}{TEMP}.{ext}"));
+        let mut number = 2_u32;
+        while taken(&path) && number < 1000 {
+            path = folder.join(format!("{base} {number}{TEMP}.{ext}"));
+            number = number.saturating_add(1);
+        }
+        path
+    }
+
+    /// M6.1305: keeps the menu as it is before it is edited in `temp`, as Encore keeps it once the edit is taken in:
+    /// `<temp>#<n>B.<ext>`, n the number of the edit ([`next_kept`]). Written as the PSD opens (PhotoCraft saves over
+    /// `temp`); an edit not saved leaves it to the next one.
+    fn keep_before(&self, temp: &Path) {
+        let before = kept_path(temp, next_kept(temp), 'B');
+        if std::fs::copy(temp, &before).is_ok() {
+            self.session.made_file(&before);
+        }
+    }
+
+    /// M6.1305: keeps the menu PSD saved in `temp` as Encore keeps it, `<temp>#<n>A.<ext>`, and the menu before it as
+    /// `#<n>B` when the PSD did not open from here this time (a second save): the PSD the menu follows. The PSD to
+    /// take in: the one kept, which no later edit writes over (`temp` itself when it cannot be kept).
+    fn keep_edited(&self, menu: MenuId, temp: &Path) -> PathBuf {
+        let number = next_kept(temp);
+        let before = kept_path(temp, number, 'B');
+        if !before.exists()
+            && let Some(followed) = self.followed_psd(menu)
+            && std::fs::copy(&followed, &before).is_ok()
+        {
+            self.session.made_file(&before);
+        }
+        let after = kept_path(temp, number, 'A');
+        match std::fs::copy(temp, &after) {
+            Ok(_) => {
+                self.session.made_file(&after);
+                after
+            }
+            Err(_) => temp.to_path_buf(),
+        }
+    }
+
+    /// The PSD menu `menu` (its first page's) follows, as a file there is.
+    fn followed_psd(&self, menu: MenuId) -> Option<PathBuf> {
+        let project = &self.session.project;
+        let asset = project
+            .menu(project.menu_root(menu))?
+            .background
+            .document()?;
+        let path = PathBuf::from(&project.assets.get(&asset)?.path);
+        path.is_file().then_some(path)
     }
 
     /// A new PSD's path in `folder` for a menu named `name`: no file there, nor one still being written (M6.752: two
@@ -325,25 +488,21 @@ impl DiscCraftApp {
         };
         match launched {
             Ok(message) => {
+                self.keep_before(&path);
                 self.watch(EditTarget::Menu(id), path);
                 self.status = message.to_owned();
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.status = not_opened_words(&error),
         }
     }
 
-    /// The PSD a menu already follows (its background, after an earlier edit), to open as it is: when it shows the
+    /// The PSD a menu already follows (its background, after an earlier edit), to open a copy of: when it shows the
     /// menu as it is ([`disccraft_menu::document_shows_menu`]: nothing added and no button moved since).
     fn menu_psd(&self, menu: &Menu) -> Option<PathBuf> {
-        let project = &self.session.project;
         // The PSD, also under a motion video (M6.402).
-        let asset = project
-            .menu(project.menu_root(menu.id))?
-            .background
-            .document()?;
-        let path = PathBuf::from(&project.assets.get(&asset)?.path);
-        let plain = disccraft_menu::document_shows_menu(project, menu);
-        (is_psd_path(&path) && plain && path.is_file()).then_some(path)
+        let path = self.followed_psd(menu.id)?;
+        let plain = disccraft_menu::document_shows_menu(&self.session.project, menu);
+        (is_psd_path(&path) && plain).then_some(path)
     }
 
     /// Watches `path` for saves (one watch per target).
@@ -427,7 +586,7 @@ impl DiscCraftApp {
         });
         for (then, path, outcome) in written {
             match (then, outcome) {
-                (_, Err(error)) => self.status = error,
+                (_, Err(error)) => self.status = crate::undecoded::error_words(&error),
                 (PsdThen::Edit(id), Ok(())) => self.open_menu_psd(id, path),
                 (PsdThen::Composition(id), Ok(())) => self.compose_in_effectcraft(id, &path),
                 (PsdThen::Saved, Ok(())) => {
@@ -443,7 +602,7 @@ impl DiscCraftApp {
     /// Waits for the menu PSDs being written and takes them in (tests).
     #[cfg(test)]
     pub(crate) fn finish_psd_writes(&mut self, ctx: &egui::Context) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = std::time::Instant::now() + disccraft_test_support::LONGEST_WAIT;
         while !self.psd_writes.is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
             self.poll_psd_writes(ctx);
@@ -486,6 +645,11 @@ impl DiscCraftApp {
         }
         for (target, path) in ready {
             let path = self.session.edited_outside(&path);
+            // M6.1305: a menu takes in the version kept of its PSD (Encore's `#<n>A`).
+            let path = match target {
+                EditTarget::Menu(menu) => self.keep_edited(menu, &path),
+                _ => path,
+            };
             // M6.694: the saved file is read first, on a thread of its own (the window goes on meanwhile).
             self.after_reading(vec![path.clone()], move |app| match target {
                 EditTarget::Menu(menu) => app.apply_menu_psd(menu, &path),
@@ -519,20 +683,25 @@ impl DiscCraftApp {
         if let Some(asset) = asset {
             let _ = self.thumbnails.remove(&asset.0);
             let _ = self.last_frames.remove(&asset.0);
+            self.still_thumbs.retain(|(of, _), _| *of != asset.0);
             self.first_frames.retain(|(of, _), _| *of != asset.0);
             self.timed_frames.retain(|(of, _, _), _| *of != asset.0);
             self.bd_mismatch_cache.retain(|(of, _), _| *of != asset.0);
             let _ = self.durations.remove(&asset.0);
+            crate::title_formats::forget(asset);
             self.timeline_lengths
                 .retain(|_, length| !length.measured(asset.0));
             let _ = self.metadata_cache.remove(&asset.0);
             let _ = self.preview_slides.remove(&asset.0);
+            // (Laid out anew, so that its pictures are opened again.)
+            self.kept_show = None;
             self.waveforms.forget(asset.0);
             self.clip_thumbs.forget(asset.0);
-            self.clip_cache = None;
+            self.clip_cache.clear();
             // Kept by the files' paths: one edited in its app has the path it had.
             self.flow_frames.clear();
             self.flow_node_frames.clear();
+            self.flow_making = None;
             if self
                 .monitor_frame
                 .as_ref()
@@ -541,6 +710,21 @@ impl DiscCraftApp {
                 self.monitor_frame = None;
             }
         }
+    }
+
+    /// The asset Edit ▸ Edit Original opens: the one chosen in the Project panel, or (M6.1354) the picture of the still
+    /// clip chosen in the Timeline Viewer (Encore CS6 has the item there too: docs/encore-behavior.md 9.86).
+    pub(crate) fn edit_original_target(&self) -> Option<AssetId> {
+        if let crate::app::Selection::Asset(asset) = self.selection {
+            return Some(asset);
+        }
+        let id = self.subtitle_edit_timeline()?;
+        let (timeline, crate::timeline_view::ClipPick::Video(clip)) = self.clip_selection? else {
+            return None;
+        };
+        let project = &self.session.project;
+        let asset = *project.timeline(id)?.videos().get(clip)?;
+        (timeline == id && project.assets.get(&asset)?.kind == AssetKind::Image).then_some(asset)
     }
 
     /// 編集 ▸ オリジナルを編集: opens an asset in the Craft app that edits it, and reads it again when it is saved.
@@ -580,7 +764,7 @@ impl DiscCraftApp {
                 self.watch(EditTarget::Asset(id), path);
                 self.status = message;
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.status = not_opened_words(&error),
         }
     }
 
@@ -727,10 +911,42 @@ fn build_effectcraft_project(
     if output.status.success() && project.is_file() {
         Ok(())
     } else {
-        Err(format!(
-            "EffectCraft: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+        // (M6.1439: in the window's language, EffectCraft's words inside; it said "EffectCraft: " and them alone.)
+        let message = String::from_utf8_lossy(&output.stderr);
+        let message = message.trim();
+        Err(if message.is_empty() {
+            tl!("EffectCraft could not make the menu's project.").to_owned()
+        } else {
+            tlf!(
+                "EffectCraft could not make the menu's project: {message}",
+                message = message
+            )
+        })
+    }
+}
+
+/// M6.1439: why a file was not opened in another app or shown in the file manager, in the window's language
+/// ([`disccraft_platform::NotOpened`]); the system's own words for the rest.
+pub(crate) fn not_opened_words(error: &std::io::Error) -> String {
+    use disccraft_platform::NotOpened;
+    let Some((path, why)) = disccraft_platform::not_opened(error) else {
+        return error.to_string();
+    };
+    let path = path.display();
+    match why {
+        NotOpened::NoFile => tl!("There is no file to open").to_owned(),
+        NotOpened::NotAFile => tlf!("{path} is not a file, so it is not opened", path = path),
+        NotOpened::Program => tlf!(
+            "{path} is a program or a script, so DiscCraft does not open it",
+            path = path
+        ),
+        NotOpened::OtherKind => tlf!(
+            "{path} is of a kind DiscCraft does not open in other apps (it opens pictures, video, sound, subtitles and disc labels): open it yourself if you know what it is",
+            path = path
+        ),
+        NotOpened::Missing => tlf!("{path} was not found", path = path),
+        NotOpened::Denied => tlf!("The system did not let {path} be opened", path = path),
+        NotOpened::NoApp => tlf!("No app is set to open {path}", path = path),
     }
 }
 
@@ -773,8 +989,9 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(written, ["Main.psd"]);
-        assert!(disccraft_photo::psd_page_count(&folder.join("Main.psd")).is_ok());
+        // M6.1305: Encore's name for the PSD a menu is edited in.
+        assert_eq!(written, ["Main_temp.psd"]);
+        assert!(disccraft_photo::psd_page_count(&folder.join("Main_temp.psd")).is_ok());
         // The sandbox kept the PSD from opening in its default app: that is what the status says.
         assert_eq!(window.app.status, "not opened in the UI sweep");
 
@@ -902,7 +1119,76 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         written.sort();
-        assert_eq!(written, ["Main 2.psd", "Main.psd"]);
+        // M6.1305: Encore's name for the PSD a menu is edited in.
+        assert_eq!(written, ["Main 2_temp.psd", "Main_temp.psd"]);
+    }
+
+    /// M6.1305, as Encore's Edit Menu in Photoshop (docs/encore-behavior.md 9.73): the menu is edited in
+    /// `<name>_temp.psd` in the project's folder for the other apps, a copy of the PSD it follows, which is never
+    /// written to; each save taken in keeps the menu as it was before (`#<n>B`) and as saved (`#<n>A`, which the menu
+    /// then follows), n from 1. A second save without opening it again keeps the one before from the menu's PSD.
+    #[test]
+    fn a_menu_is_edited_in_a_copy_and_its_versions_are_kept() {
+        use super::{edit_base, kept_path, next_kept};
+        assert_eq!(edit_base("Main.psd"), "Main");
+        assert_eq!(edit_base("Main_temp.psd"), "Main");
+        assert_eq!(edit_base("Main_temp.psd#12A.psd"), "Main");
+        assert_eq!(edit_base("Main 2_TEMP.PSD#1B.psd"), "Main 2");
+        assert_eq!(edit_base("Intro_temp_tune.psd"), "Intro_temp_tune");
+        assert_eq!(edit_base("メイン.pcraft"), "メイン");
+        assert_eq!(edit_base("_temp.psd"), "menu");
+
+        let dir = disccraft_test_support::TempDir::new("menu-psd-kept").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.app.session.path = Some(dir.join("Project.dcproj"));
+        let made = window.run("menu.create", serde_json::json!({ "name": "Main" }));
+        let menu = disccraft_project::MenuId(number(&made, "menu"));
+        // The user's own PSD of the menu, which the menu follows.
+        let own = dir.join("Own.psd");
+        let write = |window: &crate::ui_test::Window, path: &Path| {
+            let project = &window.app.session.project;
+            let menu = project.menus.values().next().unwrap();
+            disccraft_menu::export_menu_psd(project, menu, None, path).unwrap();
+        };
+        write(&window, &own);
+        window.app.apply_menu_psd(menu, &own);
+        let own_bytes = std::fs::read(&own).unwrap();
+        let folder = window.app.craft_folder().unwrap();
+
+        window.app.edit_menu_in_photocraft(menu);
+        window.app.finish_psd_writes(&window.ctx.clone());
+        let temp = folder.join("Own_temp.psd");
+        assert!(temp.is_file(), "{}", window.app.status);
+        assert_eq!(kept_path(&temp, 1, 'A'), folder.join("Own_temp.psd#1A.psd"));
+        assert_eq!(next_kept(&temp), 1);
+
+        // As the PSD opens, then as PhotoCraft saves it and it is taken in.
+        window.app.keep_before(&temp);
+        let before = std::fs::read(&temp).unwrap();
+        std::fs::write(&temp, b"saved once").unwrap();
+        let kept = window.app.keep_edited(menu, &temp);
+        assert_eq!(kept, folder.join("Own_temp.psd#1A.psd"));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"saved once");
+        assert_eq!(std::fs::read(kept_path(&temp, 1, 'B')).unwrap(), before);
+        assert_eq!(next_kept(&temp), 2);
+
+        // Saved again: the one before is the PSD the menu follows.
+        write(&window, &kept);
+        window.app.apply_menu_psd(menu, &kept);
+        assert_eq!(window.app.followed_psd(menu), Some(kept.clone()));
+        std::fs::write(&temp, b"saved twice").unwrap();
+        let again = window.app.keep_edited(menu, &temp);
+        assert_eq!(again, folder.join("Own_temp.psd#2A.psd"));
+        assert_eq!(
+            std::fs::read(kept_path(&temp, 2, 'B')).unwrap(),
+            std::fs::read(&kept).unwrap()
+        );
+
+        // The next edit opens a copy of what the menu follows, under the same name; the user's own PSD is as it was.
+        window.app.edit_menu_in_photocraft(menu);
+        window.app.finish_psd_writes(&window.ctx.clone());
+        assert_eq!(std::fs::read(&temp).unwrap(), std::fs::read(&kept).unwrap());
+        assert_eq!(std::fs::read(&own).unwrap(), own_bytes);
     }
 
     #[test]

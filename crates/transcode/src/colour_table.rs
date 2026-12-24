@@ -868,7 +868,7 @@ mod tests {
         // (Each of the wanted tables twice.)
         const PICTURES: usize = 24;
         // (A table took up to about 2 s with six runs of these tests at the same time, 0.1 s alone.)
-        const STALLED: std::time::Duration = std::time::Duration::from_secs(120);
+        const STALLED: std::time::Duration = disccraft_test_support::LONGEST_WAIT;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2);
         let pool = Arc::new(pool.build().unwrap());
         // (More than are kept.)

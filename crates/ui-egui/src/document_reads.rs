@@ -6,6 +6,10 @@
 //! ([`disccraft_photo::NoWait`]): what it draws from a document not read yet (a menu, its layers, a library preview) is
 //! drawn when the read is done, and a command that reads a file the user just chose waits for its read here
 //! ([`DiscCraftApp::after_reading`]) before it runs, once, as one step to undo.
+//!
+//! M6.1367: so does what the user asks to be checked now (Check Project, Refresh Usage, the check before a build)
+//! while what is worked out of the project's videos on threads of their own is not known yet: whether H.264 goes on a
+//! Blu-ray as it is, an MPEG-2 video's GOPs ([`DiscCraftApp::after_looking`]).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,7 +34,8 @@ pub(crate) struct AgainWhileReading(pub(crate) egui::Context);
 
 impl Drop for AgainWhileReading {
     fn drop(&mut self) {
-        if disccraft_photo::any_reading() {
+        // (M6.1367: and while what is worked out of a video is not known: what was drawn without it is drawn again.)
+        if disccraft_photo::any_reading() || disccraft_build::any_still_looked_at() {
             self.0.request_repaint_after(LOOK_AGAIN);
         }
     }
@@ -77,7 +82,37 @@ impl DiscCraftApp {
         });
     }
 
-    /// Runs what waited for its documents once they are read (or their reads ended without them).
+    /// M6.1367: runs `then` once what is worked out of `project`'s videos on threads of their own is known
+    /// ([`disccraft_build::still_looked_at`]: whether H.264 goes on a Blu-ray as it is, an MPEG-2 video's GOPs): at once when it
+    /// is (or the window waits: the headless test window), else when it is, while the window goes on ("Reading …" in the status
+    /// bar). What the user asks to be checked now waits so: the check, the estimate and the check before a build are the
+    /// project's as it plays then, not what the window takes them for until it is known.
+    pub(crate) fn after_looking(&mut self, then: impl FnOnce(&mut Self) + 'static) {
+        let paths = if self.wait_reads {
+            Vec::new()
+        } else {
+            disccraft_build::still_looked_at(&self.session.project)
+        };
+        if paths.is_empty() {
+            let _wait = disccraft_build::NoWait::begin(false);
+            then(self);
+            return;
+        }
+        if let Some(first) = paths.first() {
+            let name = first.file_name().map_or_else(
+                || first.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            self.status = tlf!("Reading {name}…", name = name);
+        }
+        self.pending_reads.push(PendingRead {
+            paths,
+            then: Box::new(then),
+        });
+    }
+
+    /// Runs what waited for its documents once they are read (or their reads ended without them). M6.1367: and for what is
+    /// worked out of its videos ([`Self::after_looking`]).
     pub(crate) fn poll_reads(&mut self) {
         if self.pending_reads.is_empty() {
             return;
@@ -86,13 +121,16 @@ impl DiscCraftApp {
         let (done, waiting): (Vec<PendingRead>, Vec<PendingRead>) =
             pending.into_iter().partition(|read| {
                 read.paths.iter().all(|path| {
-                    disccraft_photo::is_read(path) || !disccraft_photo::is_reading(path)
+                    (disccraft_photo::is_read(path) || !disccraft_photo::is_reading(path))
+                        && !disccraft_build::file_still_looked_at(path)
                 })
             });
         self.pending_reads = waiting;
         // M6.775: what runs now waits for a document that is not kept any more (more of them than are kept, or others
-        // read meanwhile): it runs once, and "still being read" would be its end.
+        // read meanwhile): it runs once, and "still being read" would be its end. (M6.1367: and for what is worked out of
+        // a video, which is known by now, or is of a file changed meanwhile.)
         let _wait = disccraft_photo::NoWait::begin(false);
+        let _wait_media = disccraft_build::NoWait::begin(false);
         for read in done {
             // M6.697: what waited for its documents is one Edit ▸ Undo, as it would have been at once.
             self.session.begin_undo_group();
@@ -166,7 +204,11 @@ mod tests {
         let started = Instant::now();
         let (mut passes, mut before_read) = (0, 0);
         while !done(window) {
-            assert!(started.elapsed().as_secs() < 180, "{}", window.app.status);
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{}",
+                window.app.status
+            );
             let _ = window.pass(Vec::new());
             passes += 1;
             if !disccraft_photo::is_read(path) {
@@ -214,11 +256,17 @@ mod tests {
                 break;
             }
             while paths.iter().any(|path| disccraft_photo::is_reading(path)) {
-                assert!(started.elapsed().as_secs() < 120, "never read");
+                assert!(
+                    started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "never read"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
             between();
-            assert!(started.elapsed().as_secs() < 120, "never drawn");
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "never drawn"
+            );
         }
         assert!(window.app.menu_texture.is_some());
     }
@@ -285,7 +333,11 @@ mod tests {
         });
         let started = Instant::now();
         while heard.borrow().is_none() {
-            assert!(started.elapsed().as_secs() < 120, "{}", window.app.status);
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{}",
+                window.app.status
+            );
             let _ = window.pass(Vec::new());
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -397,13 +449,20 @@ mod tests {
         disccraft_photo::slow_reads_for_tests("Edited menu.psd", Duration::ZERO);
         // M6.720: the other tests of this binary read big documents at the same time, and the cache of read
         // documents (512 MB; this one is some 180 MB) may let this one go between its read and the pass: the pass
-        // then starts its read again, as the window does, and draws the picture once that read is done.
+        // then starts its read again, as the window does, and draws the picture once that read is done. M6.1330: it
+        // may go before the test looks at it too, and the test then waited for a read nobody started again ("the read
+        // ends", under the load of every test at once). It waits for the read to end, not for the file to stay read,
+        // and here the file is let go each time once its first read ends, as the others' reads may.
         let started = Instant::now();
+        while disccraft_photo::is_reading(&path) {
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "the read ends"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        disccraft_photo::let_go_for_tests("Edited menu.psd");
         loop {
-            while !disccraft_photo::is_read(&path) {
-                assert!(started.elapsed().as_secs() < 180, "the read ends");
-                std::thread::sleep(Duration::from_millis(20));
-            }
             {
                 let _pass = disccraft_photo::NoWait::begin(true);
                 window.app.render_menu_texture(&ctx, &menu, hash);
@@ -411,11 +470,190 @@ mod tests {
             if !window.app.menu_texture_reading {
                 break;
             }
+            while disccraft_photo::is_reading(&path) {
+                assert!(
+                    started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "the read ends"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
             assert!(
-                started.elapsed().as_secs() < 180,
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
                 "drawn from the read file"
             );
         }
         assert!(!window.app.menu_texture_due(hash));
+    }
+
+    /// The window's passes until `done`, while what is worked out of the video at `path` on a thread of its own takes its
+    /// time: how many passes ran, and how many of them ended while it was not known yet (as [`passes_until`]). Once `enough`
+    /// of them have, the test lets it be worked out (it waits until then: as long as a long file on a busy machine takes).
+    fn passes_while_looked_into(
+        window: &mut crate::ui_test::Window,
+        path: &std::path::Path,
+        enough: usize,
+        done: impl Fn(&crate::ui_test::Window) -> bool,
+    ) -> (usize, usize) {
+        let started = Instant::now();
+        let (mut passes, mut before_known) = (0, 0);
+        while !done(window) {
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{}",
+                window.app.status
+            );
+            let _ = window.pass(Vec::new());
+            passes += 1;
+            if disccraft_build::file_still_looked_at(path) {
+                before_known += 1;
+                if before_known == enough {
+                    disccraft_build::slow_h264_looks_for_tests("Slow look", Duration::ZERO);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (passes, before_known)
+    }
+
+    /// M6.1367: H.264 imported for a Blu-ray, whose check of whether it goes on the disc as it is (all of its pictures may
+    /// be read for it) takes its time, as a long file's on a busy machine: no pass of the window waits for it, nor a chapter
+    /// added meanwhile. Check Project waits for it while the window goes on ("Reading …"), then checks; the Project Preview
+    /// plays its footage saying it is finding out whether the build transcodes it, then that it is the disc's picture.
+    /// (Before, the commands that asked waited until it was known: the window stood still.)
+    #[test]
+    fn the_window_goes_on_while_h264_is_looked_into() {
+        use crate::i18n::tl;
+        use crate::preview_playback::DiscPicture;
+        use serde_json::json;
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("h264-look").unwrap();
+        // 20 seconds of 1080p23.976 High profile H.264 in MP4 (it plays in the preview until it is known): a 1080p23.976
+        // title takes it as it is.
+        let video = dir.join("Slow look.mp4");
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=1920x1080:rate=24000/1001:duration=20")
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-profile:v",
+                "high",
+            ])
+            .args(["-level", "4.1", "-pix_fmt", "yuv420p", "-b:v", "2M"])
+            .args([
+                "-x264-params",
+                "bframes=2:keyint=24:vbv-maxrate=20000:vbv-bufsize=20000",
+            ])
+            .arg(&video)
+            .status();
+        if !made.is_ok_and(|status| status.success()) {
+            eprintln!("ffmpeg cannot make H.264 (no libx264?); skipping");
+            return;
+        }
+        let mut window = crate::ui_test::Window::new();
+        // The first passes of a window set it up (fonts, layout): not what is measured.
+        for _ in 0..3 {
+            let _ = window.pass(Vec::new());
+        }
+        window.app.wait_reads = false;
+        window.app.wait_refresh = false;
+        // (Until the test lets it be worked out; this long at the most, against a hang.)
+        const LOOK: Duration = disccraft_test_support::LONGEST_WAIT;
+        disccraft_build::slow_h264_looks_for_tests("Slow look", LOOK);
+
+        // Set up as from the window's menus, whose commands do not wait for it.
+        let asked = Instant::now();
+        let film = {
+            let _no_wait = disccraft_build::NoWait::begin(true);
+            let _ = window.run("disc.setKind", json!({ "kind": "bluRay" }));
+            window.app.session.project.settings.bd_video = disccraft_project::BdVideo::Hd1080p23;
+            let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+            let film = window.run("timeline.create", json!({ "asset": asset }))["timeline"].clone();
+            let _ = window.run(
+                "nav.setFirstPlay",
+                json!({ "target": { "timeline": film, "chapter": 0 } }),
+            );
+            let second = window.app.session.project.settings.frame_rate().tick_of(24);
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({ "timeline": film, "time": second.0 }),
+            );
+            disccraft_project::TimelineId(film.as_u64().unwrap())
+        };
+        let asking = asked.elapsed();
+        assert!(
+            disccraft_build::file_still_looked_at(&video),
+            "it is still being looked into"
+        );
+        assert!(asking < LOOK, "nothing waited for it: {asking:?}");
+        let chapters = window
+            .app
+            .session
+            .project
+            .timeline(film)
+            .map(|timeline| timeline.chapters.len());
+        assert_eq!(chapters, Some(2), "the chapter was added");
+        window.app.select(crate::app::Selection::Timeline(film));
+
+        // Check Project: once it is known, with the window going on meanwhile.
+        let ctx = window.ctx.clone();
+        window.app.check_project(&ctx);
+        assert!(
+            window.app.status.contains("Slow look.mp4"),
+            "{}",
+            window.app.status
+        );
+        let (passes, before_known) = passes_while_looked_into(&mut window, &video, 5, |window| {
+            window.app.pending_reads.is_empty()
+        });
+        assert!(
+            before_known >= 5,
+            "no pass waited for it: {before_known} of {passes} passes ended before it was known"
+        );
+        // (M6.1376: the check is then worked out off the window's thread, as after an edit.)
+        window.app.finish_refresh(true);
+        assert_eq!(window.app.status, tl!("Check updated"));
+
+        // The Project Preview, while it is not known again (as by a program started again without the media cache): it
+        // says it is finding out until it is known.
+        disccraft_build::slow_h264_looks_for_tests("Slow look", LOOK);
+        disccraft_build::forget_h264_looks_for_tests("Slow look");
+        {
+            let _no_wait = disccraft_build::NoWait::begin(true);
+            window.app.open_project_preview(json!({}));
+        }
+        let picture = |window: &crate::ui_test::Window| {
+            window
+                .app
+                .preview_playback
+                .as_ref()
+                .map(|playback| playback.disc_picture)
+        };
+        let checking = tl!("Finding out whether the build transcodes it…");
+        let (passes, before_known) = passes_while_looked_into(&mut window, &video, 5, |window| {
+            // (Its first passes start it.)
+            let started = window.app.preview_playback.is_some();
+            assert!(
+                !started
+                    || !disccraft_build::file_still_looked_at(&video)
+                    || matches!(picture(window), Some(DiscPicture::Checking(..)))
+                        && window.app.status == checking,
+                "{:?} {}",
+                picture(window),
+                window.app.status
+            );
+            matches!(picture(window), Some(DiscPicture::Disc))
+                && !disccraft_build::file_still_looked_at(&video)
+        });
+        assert!(
+            before_known >= 5,
+            "no pass waited for it: {before_known} of {passes} passes ended before it was known"
+        );
+        assert_eq!(window.app.status, tl!("The disc's picture"));
     }
 }

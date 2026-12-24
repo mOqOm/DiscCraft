@@ -104,6 +104,12 @@ pub(crate) fn run<T: Sync, R: Send>(
     results.into_iter().flatten().collect()
 }
 
+/// M6.1408: `work` on every item, on as many threads as [`run`] takes, the results in the items' order (subtitles, which are
+/// drawn one by one: 5,000 of them at 1080 took half a minute on one thread).
+pub(crate) fn each<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    run(items, &mut |_, _| {}, |item, _| work(item))
+}
+
 #[cfg(test)]
 mod tests {
     use super::run;

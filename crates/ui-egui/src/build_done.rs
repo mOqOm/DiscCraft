@@ -22,11 +22,21 @@ pub(crate) struct BuildDone {
     seconds: Option<u64>,
     /// The names of the items left off the disc (M6.1143).
     left_off: Vec<String>,
+    /// M6.1398: what the build found that a player may not play right, the disc made all the same, by item (a clip DiscCraft
+    /// converted at a bit rate of its own that a Blu-ray player may not have in time).
+    late: Vec<crate::check_window::CheckRow>,
 }
 
 impl BuildDone {
-    /// A disc folder, an image or a DDP image.
-    pub(crate) fn built(report: &BuildReport) -> Self {
+    /// A disc folder, an image or a DDP image, of `project`.
+    pub(crate) fn built(report: &BuildReport, project: &disccraft_project::Project) -> Self {
+        let found: Vec<crate::build_panel::ProblemView> = (report.warnings.iter())
+            .map(|problem| crate::build_panel::ProblemView {
+                severity: "warning".to_owned(),
+                code: problem.code.clone(),
+                message: problem.message.clone(),
+            })
+            .collect();
         Self {
             text: tl!("The build is done.").to_owned(),
             place: Some(report.output.clone()),
@@ -38,6 +48,7 @@ impl BuildDone {
                 .iter()
                 .map(|left| left.name.clone())
                 .collect(),
+            late: crate::check_window::check_rows(project, &found.iter().collect::<Vec<_>>()),
         }
     }
 
@@ -129,6 +140,11 @@ impl DiscCraftApp {
                         ),
                     );
                 }
+                if !done.late.is_empty() {
+                    ui.add_space(crate::theme::GAP);
+                    ui.label(tl!("The disc was made, but a player may not play it right here:"));
+                    crate::build_panel::warning_rows(ui, &done.late);
+                }
             });
         if open_folder && let Some(place) = &done.place {
             self.reveal_in_file_manager(place);
@@ -147,15 +163,15 @@ mod tests {
     use crate::i18n::Language;
     use crate::ui_test::Window;
     use disccraft_test_support::TempDir;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    /// Passes until no job runs (two minutes at most).
+    /// Passes until no job runs (at most [`disccraft_test_support::LONGEST_WAIT`], only against a hang).
     fn until_done(window: &mut Window) {
         let started = Instant::now();
         while window.app.job_running() {
             assert!(
-                started.elapsed() < Duration::from_secs(120),
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
                 "{}",
                 window.app.status
             );
@@ -234,5 +250,70 @@ mod tests {
             .finish(Err("the transcode was stopped".to_owned()));
         until_done(&mut window);
         assert_eq!(window.app.progress_watch.sounded, None);
+    }
+
+    /// M6.1398: what the build found that a player may not have in time (a clip DiscCraft converted at a bit rate of its own)
+    /// is named in the dialog with its title, in the window's words, under what says the disc was made.
+    #[test]
+    fn a_clip_a_player_may_not_have_in_time_is_named_at_the_end() {
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let _ = window.settle();
+        let project = &mut window.app.session.project;
+        let video = project.add_asset(Path::new("clip.mp4")).unwrap();
+        let timeline = project
+            .add_timeline(video, Some("Main".to_owned()))
+            .unwrap();
+        // (As `disccraft_dvd::ClipOverRoom` says it.)
+        let message = format!(
+            "timeline {} may not send \"clip\" in time at 00;00;07;00: converted at the bit rate DiscCraft worked out for \
+             it, it takes 34210 kbit/s, and beside 13824 kbit/s of sound a Blu-ray's stream has room for 31618 kbit/s; the \
+             disc was made all the same, and a player may stop there; choose a lower bit rate for the clip, use Dolby \
+             Digital in place of LPCM, or fewer sounds",
+            timeline.0
+        );
+        let report = disccraft_build::BuildReport {
+            output: PathBuf::from("disc"),
+            titles: 1,
+            chapters: 1,
+            total_bytes: 0,
+            seconds: 0.0,
+            layer_break: None,
+            left_off: Vec::new(),
+            warnings: vec![disccraft_project::Problem {
+                severity: disccraft_project::Severity::Warning,
+                code: "timelineBitrateTooHigh".to_owned(),
+                message,
+            }],
+        };
+        let done = super::BuildDone::built(&report, &window.app.session.project);
+        window.app.say_done(done);
+        for _ in 0..40 {
+            let _ = window.pass(Vec::new());
+        }
+        for text in [
+            "The build is done.",
+            "The disc was made, but a player may not play it right here:",
+            "Main: “clip”, converted at a bit rate DiscCraft worked out for it, cannot be sent in time at 00;00;07;00",
+            "it takes 34.3 Mbps, and a Blu-ray has room for 31.6 Mbps. The disc was made all the same",
+        ] {
+            assert!(
+                window.shown.iter().any(|(shown, _)| shown.contains(text)),
+                "{text}: {:?}",
+                window.shown
+            );
+        }
+        // (Nothing of it without it.)
+        let report = disccraft_build::BuildReport {
+            warnings: Vec::new(),
+            ..report
+        };
+        let done = super::BuildDone::built(&report, &window.app.session.project);
+        window.app.say_done(done);
+        for _ in 0..40 {
+            let _ = window.pass(Vec::new());
+        }
+        assert!(window.shows("The build is done."), "{:?}", window.shown);
+        assert!(!window.shows("The disc was made, but a player may not play it right here:"));
     }
 }

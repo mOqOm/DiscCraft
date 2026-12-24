@@ -273,3 +273,76 @@ fn the_last_picture_of_a_recording_is_shown_again_without_encoding_it() {
     }
     assert_eq!(problems, [""; 0]);
 }
+
+/// M6.1356: a recording in a transport stream whose packets have each picture decoded a picture sooner than its messages say
+/// (NVIDIA's encoder in a transport stream that ffmpeg wrote): decoded on the disc when its messages say, in the buffer that they
+/// say. Here x264's in a stream that ffmpeg copied, with the decoding times of its packets a picture sooner: the same disc as
+/// that of the stream as x264 had it, to the byte.
+#[test]
+fn a_recording_decoded_sooner_than_it_says_is_decoded_when_it_says() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("bd-streams-sooner").unwrap();
+    let made = dir.join("made.ts");
+    let made = Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=1280x720:rate=50,format=yuv420p")
+        .args(["-frames:v", "50", "-c:v", "libx264", "-threads", "1"])
+        .args(["-preset", "veryfast", "-level", "4.1", "-x264opts"])
+        .arg("bluray-compat=1:aud=1:slices=4:keyint=25:bframes=2:force-cfr=1:nal-hrd=vbr")
+        .args([
+            "-b:v", "8M", "-maxrate", "16M", "-bufsize", "8M", "-f", "mpegts",
+        ])
+        .arg(&made)
+        .status()
+        .is_ok_and(|status| status.success())
+        .then_some(made);
+    let Some(made) = made else {
+        eprintln!("ffmpeg cannot make H.264; skipping");
+        return;
+    };
+    // (A picture of 50 a second is 1800 of 90 kHz.)
+    let sooner = dir.join("sooner.ts");
+    let copied = Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&made)
+        .args([
+            "-c",
+            "copy",
+            "-bsf:v",
+            "setts=dts=DTS-1800:pts=PTS",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&sooner)
+        .status();
+    assert!(copied.is_ok_and(|status| status.success()));
+    let disc = |source: &Path, name: &str| {
+        let mut p = Project::default();
+        p.settings.kind = DiscKind::BluRay;
+        p.settings.bd_video = BdVideo::Hd720p50;
+        let asset = p.add_asset(source).unwrap();
+        let timeline = p.add_timeline(asset, None).unwrap();
+        p.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let out = dir.join(name);
+        let _ = build_bdmv(&p, &out).unwrap();
+        let report = verify_streams(&out);
+        let problems = report.problems.iter().map(|problem| {
+            let severity = problem.severity.name();
+            format!("{severity} {}: {}", problem.object, problem.message)
+        });
+        let errors = problems.filter(|line| line.starts_with("error"));
+        let stream = std::fs::read(out.join("BDMV/STREAM/00001.m2ts")).unwrap();
+        (errors.collect::<Vec<_>>(), stream)
+    };
+    let (errors, own) = disc(&made, "own");
+    assert_eq!(errors, [""; 0]);
+    let (errors, moved) = disc(&sooner, "sooner");
+    assert_eq!(errors, [""; 0]);
+    assert!(own == moved, "the stream files differ");
+}

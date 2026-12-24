@@ -171,6 +171,23 @@ fn map_table(head: &[u8]) -> Option<((usize, usize), Vec<u8>)> {
     Some((layout, pmt))
 }
 
+/// M6.1449: the packet layout of a file's head, the number of its first programme (of those whose table is in it, as
+/// [`map_table`] takes it) and the PID of that table, and the PIDs of the streams the table lists.
+pub(crate) fn first_map(head: &[u8]) -> Option<((usize, usize), (u16, u16), Vec<u16>)> {
+    let (layout, listed) = programme_table(head)?;
+    listed.into_iter().find_map(|(number, pid)| {
+        let streams = mapped(&map_on(head, layout, pid)?)?;
+        let pids = streams.into_iter().map(|(_, pid, _)| pid).collect();
+        Some((layout, (number, pid), pids))
+    })
+}
+
+/// M6.1449: whether the transport packet `packet` on `pid` starts a table section (2.4.3.2: its payload unit start indicator).
+pub(crate) fn starts_a_section(packet: &[u8], pid: u16) -> bool {
+    let &[sync, high, low, _] = packet.first_chunk::<4>().unwrap_or(&[0; 4]);
+    sync == SYNC && high & 0x40 != 0 && (u16::from(high & 0x1F) << 8 | u16::from(low)) == pid
+}
+
 /// The PID whose packets have the clock of a file's first programme (2.4.4.9), by the file's head (M6.1127).
 pub(crate) fn clock_pid(head: &[u8]) -> Option<u16> {
     let (_, pmt) = map_table(head)?;
@@ -210,7 +227,7 @@ pub(crate) fn all_programmes(head: &[u8]) -> Option<Vec<(u16, Vec<MappedStream>)
 }
 
 /// The streams that a programme map table lists.
-fn mapped(pmt: &[u8]) -> Option<Vec<MappedStream>> {
+pub(crate) fn mapped(pmt: &[u8]) -> Option<Vec<MappedStream>> {
     // After the fixed 12 bytes and the programme descriptors: stream type (1), PID (2), ES info length (2) and
     // its descriptors, up to the CRC.
     let info = usize::from(u16::from_be_bytes([*pmt.get(10)?, *pmt.get(11)?]) & 0x0FFF);
@@ -233,7 +250,7 @@ fn mapped(pmt: &[u8]) -> Option<Vec<MappedStream>> {
 
 /// The first whole table section carried on `pid`: from the packet that starts it (after its pointer field), as long
 /// as its section length says, across packets.
-fn section<'a>(packets: impl Iterator<Item = &'a [u8]>, pid: u16) -> Option<Vec<u8>> {
+pub(crate) fn section<'a>(packets: impl Iterator<Item = &'a [u8]>, pid: u16) -> Option<Vec<u8>> {
     let mut collected: Option<Vec<u8>> = None;
     for packet in packets {
         let (&[sync, b1, b2, b3], rest) = packet.split_first_chunk::<4>()?;

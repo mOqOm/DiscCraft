@@ -101,10 +101,10 @@ impl DiscCraftApp {
             MenuImport::Popup => serde_json::json!({ "path": path, "popup": true }),
             MenuImport::Page(menu) => serde_json::json!({ "path": path, "pageOf": menu.0 }),
         };
-        let Some(id) = self
-            .run_command("menu.import", params)
-            .and_then(|value| value.get("menu").and_then(serde_json::Value::as_u64))
-        else {
+        let Some(made) = self.run_command("menu.import", params) else {
+            return;
+        };
+        let Some(id) = made.get("menu").and_then(serde_json::Value::as_u64) else {
             return;
         };
         let link = disccraft_project::Link::Menu {
@@ -124,6 +124,7 @@ impl DiscCraftApp {
         }
         self.select(crate::app::Selection::Menu(MenuId(id)));
         self.status = tl!("Imported the menu").to_owned();
+        self.tell_of_buttons_past_the_disc(&made);
     }
 
     /// Menu ▸ Replace Menu… (Encore's メニューを置き換え…): a layered PSD becomes the open menu's design. The
@@ -146,8 +147,9 @@ impl DiscCraftApp {
             "menu.replace",
             serde_json::json!({ "menu": menu.0, "path": path.to_string_lossy() }),
         );
-        if replaced.is_some() {
+        if let Some(replaced) = replaced {
             self.status = tl!("Replaced the menu").to_owned();
+            self.tell_of_buttons_past_the_disc(&replaced);
         }
     }
 
@@ -181,6 +183,7 @@ impl DiscCraftApp {
             name: menu.name.clone(),
             kind: UserItemKind::Menu(spec),
             set: String::new(),
+            default_for: Vec::new(),
         });
     }
 }

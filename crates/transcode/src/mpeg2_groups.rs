@@ -146,7 +146,9 @@ fn next(path: &Path, stamp: Stamp) -> Option<Next> {
 
 /// The GOPs of the MPEG-2 video at `path` (an elementary stream, or the video of a program stream), or `None` when the file
 /// is neither, or cannot be read: known, waited for (when the file is being read ahead), or read here. A file is read once
-/// for every asker of the process, and again when it changes.
+/// for every asker of the process, and again when it changes. M6.1399: an edit that is put off while they are read
+/// ([`crate::PutOff`]) does not wait for them, nor read them here: they are read on a thread of their own, and it is told
+/// `None` with the file named ([`crate::unread`]).
 #[must_use]
 pub fn groups(path: &Path) -> Option<Arc<Groups>> {
     let stamp = stamp_of(path)?;
@@ -154,12 +156,24 @@ pub fn groups(path: &Path) -> Option<Arc<Groups>> {
     for _ in 0..2 {
         match next(path, stamp)? {
             Next::Answer(gops) => return gops,
+            // (One that is no MPEG-2 video by its first bytes has none: it is not put off for them.)
+            Next::Wait(_) if crate::puts_off() => {
+                if is_mpeg2(path) {
+                    crate::note_unread(path);
+                }
+                return None;
+            }
             Next::Wait(done) => {
                 let (finished, told) = &*done;
                 let mut finished = finished.lock().ok()?;
                 while !*finished {
                     finished = told.wait(finished).ok()?;
                 }
+            }
+            Next::Scan(done) if crate::puts_off() && is_mpeg2(path) => {
+                scan_ahead(path, stamp, &done);
+                crate::note_unread(path);
+                return None;
             }
             Next::Scan(done) => return scan_and_note(path, stamp, &done),
         }
@@ -177,11 +191,16 @@ pub fn read_groups_ahead(path: &Path) {
     let Some(Next::Scan(done)) = next(path, stamp) else {
         return;
     };
+    scan_ahead(path, stamp, &done);
+}
+
+/// Scans `path` as it is at `stamp` (marked as being scanned, told by `done`) on a thread of its own.
+fn scan_ahead(path: &Path, stamp: Stamp, done: &Arc<(Mutex<bool>, Condvar)>) {
     let owned = path.to_path_buf();
     let spawned = std::thread::Builder::new()
         .name("disccraft-gops".to_string())
         .spawn({
-            let done = Arc::clone(&done);
+            let done = Arc::clone(done);
             move || {
                 let _ = scan_and_note(&owned, stamp, &done);
             }
@@ -189,17 +208,66 @@ pub fn read_groups_ahead(path: &Path) {
     if spawned.is_err() {
         // Nothing scans it: the next ask does.
         forget(path);
-        finish(&done);
+        finish(done);
     }
+}
+
+/// M6.1367: whether the GOPs of `path` as it is now are being read on a thread of their own ([`read_groups_ahead`]): asking
+/// for them ([`groups`]) waits until they are. The window's pass does not ask then (a long MPEG-2 file is read for seconds
+/// after it is imported), and draws again when they are read.
+#[must_use]
+pub fn reading_groups(path: &Path) -> bool {
+    let Some(stamp) = stamp_of(path) else {
+        return false;
+    };
+    let Ok(files) = FILES.lock() else {
+        return false;
+    };
+    matches!(
+        files.as_ref().and_then(|files| files.get(path)),
+        Some(Entry::Scanning(known, _)) if *known == stamp
+    )
+}
+
+/// M6.1399: whether what a thread that puts its edit off ([`crate::PutOff`]) asks of `path`, read through the file, is put off
+/// too: its GOPs are being read ([`reading_groups`]), and that read reads it too (the file is named, [`crate::unread`]).
+pub(crate) fn put_off_for(path: &Path) -> bool {
+    let put_off = crate::puts_off() && reading_groups(path) && is_mpeg2(path);
+    if put_off {
+        crate::note_unread(path);
+    }
+    put_off
+}
+
+/// M6.1367: whether the GOPs of any file are being read ([`reading_groups`]).
+#[must_use]
+pub fn reading_any_groups() -> bool {
+    let Ok(files) = FILES.lock() else {
+        return false;
+    };
+    files.as_ref().is_some_and(|files| {
+        files
+            .values()
+            .any(|entry| matches!(entry, Entry::Scanning(..)))
+    })
 }
 
 /// Scans `path` (or takes what is remembered on disk), notes the result for `stamp`, and tells the waiters.
 fn scan_and_note(path: &Path, stamp: Stamp, done: &(Mutex<bool>, Condvar)) -> Option<Arc<Groups>> {
+    slower::read(path);
     // A panic must not leave the waiters waiting.
-    let gops = std::panic::catch_unwind(|| remembered_or_scanned(path))
-        .ok()
-        .flatten()
-        .map(Arc::new);
+    let gops = std::panic::catch_unwind(|| {
+        let gops = remembered_or_scanned(path);
+        // M6.1399: a program stream's pictures of another kind and its long GOPs are read through it again, not out of its
+        // GOPs: here too, so that an edit just after it is imported does not read it on the window's thread.
+        if gops.is_some() && !is_elementary(path) {
+            let _ = crate::picture_kinds::other_kinds(path);
+        }
+        gops
+    })
+    .ok()
+    .flatten()
+    .map(Arc::new);
     if let Ok(mut files) = FILES.lock() {
         let _ = files
             .get_or_insert_with(HashMap::new)
@@ -369,7 +437,23 @@ impl Scanner {
         if self.failed {
             return;
         }
-        for &byte in bytes {
+        let mut rest = bytes;
+        while let Some((&byte, after)) = rest.split_first() {
+            // M6.1448: the bytes between the start codes at once (fed one at a time, they were most of the time of a look at
+            // a long program stream).
+            let quiet = if self.changes.quiet() {
+                self.counter.quiet(rest)
+            } else {
+                0
+            };
+            if let Some((passed, left)) = rest.split_at_checked(quiet).filter(|_| quiet > 0) {
+                self.counter.pass(passed);
+                let passed = u64::try_from(passed.len()).unwrap_or(u64::MAX);
+                self.position = self.position.saturating_add(passed);
+                rest = left;
+                continue;
+            }
+            rest = after;
             let code = self.counter.feed(byte);
             self.changes.see(byte, code, &self.counter);
             self.position = self.position.saturating_add(1);
@@ -489,12 +573,63 @@ impl Kind {
     }
 }
 
+/// M6.1399: whether the file at `path` is a program stream or an MPEG-2 (or MPEG-1) video elementary stream, by its first
+/// bytes: one whose GOPs are read.
+fn is_mpeg2(path: &Path) -> bool {
+    File::open(path)
+        .ok()
+        .and_then(|mut file| Kind::of(&mut file))
+        .is_some()
+}
+
 /// Whether the file at `path` is an MPEG-2 (or MPEG-1) video elementary stream, by its first bytes.
 pub(crate) fn is_elementary(path: &Path) -> bool {
     File::open(path)
         .ok()
         .and_then(|mut file| Kind::of(&mut file))
         == Some(Kind::Elementary)
+}
+
+pub use slower::slow_group_reads_for_tests;
+
+/// M6.1399, for tests: a read of the GOPs that takes as long as a long file's on a busy machine.
+mod slower {
+    use std::path::Path;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    /// The marks of the files whose GOPs are read slower, and how much.
+    static SLOWER: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+    /// The delay a test asked for the file at `path` (its path has the mark in it).
+    fn delay(path: &Path) -> Option<Duration> {
+        let slower = SLOWER.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = path.to_string_lossy();
+        let found = slower.iter().find(|(mark, _)| path.contains(mark.as_str()));
+        found.map(|(_, delay)| *delay)
+    }
+
+    /// Before the GOPs of `path` are read: as much later as a test says (until the delay is over, or the test ends it).
+    pub(super) fn read(path: &Path) {
+        let started = Instant::now();
+        while let Some(left) = delay(path).map(|delay| delay.saturating_sub(started.elapsed())) {
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+    }
+
+    /// M6.1399, for tests: the GOPs of the files whose path has `mark` in it are read `delay` later (a long file on a busy
+    /// machine); a zero delay ends it, also for those being read.
+    #[doc(hidden)]
+    pub fn slow_group_reads_for_tests(mark: &str, delay: Duration) {
+        let mut slower = SLOWER.lock().unwrap_or_else(PoisonError::into_inner);
+        slower.retain(|(known, _)| known != mark);
+        if !delay.is_zero() {
+            slower.push((mark.to_owned(), delay));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -610,6 +745,83 @@ mod tests {
                 ..alone
             }
         );
+    }
+
+    /// M6.1448: the slices between the start codes, passed over at once, change nothing of what is found: the GOPs, the
+    /// frames of film, and the part of another kind (a second sequence header of another size), in whatever pieces the
+    /// bytes come; only where the group headers are moves by the slices' bytes.
+    #[test]
+    fn slices_change_nothing_of_the_groups() {
+        // 720 or 352 x 480 at 29.97 frames a second, as the tests of picture_kinds have them.
+        let header = |width: u8| [0, 0, 1, 0xB3, width, 0x01, 0xE0, 0x24, 10, 0, 0x20, 0];
+        let extension = [0, 0, 1, 0xB5, 0x14, 0x82, 0, 0, 0];
+        let build = |slice: &[u8]| {
+            let mut bytes = Vec::new();
+            for picture in 0..48 {
+                if picture % 12 == 0 {
+                    bytes.extend(header(if picture < 24 { 0x2D } else { 0x16 }));
+                    bytes.extend(extension);
+                    bytes.extend([0, 0, 1, 0xB8, 0, 8, 0, 0x40]);
+                }
+                let flags = [0x82, 0, 0x02, 0x80][picture % 4];
+                bytes.extend([0, 0, 1, 0, 0, 0x0F, 0xFF, 0xF8]);
+                bytes.extend([0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF3, flags, 0x80]);
+                bytes.extend(slice);
+            }
+            bytes
+        };
+        // A slice of bytes with many 00 and 01 in it, but no start code.
+        let mut slice = vec![0, 0, 1, 1];
+        for at in 0..5_000_u32 {
+            slice.extend(match at % 7 {
+                0 => [0, 1],
+                1 => [1, 0],
+                2 => [1, 1],
+                _ => at.to_le_bytes()[..2]
+                    .try_into()
+                    .unwrap_or([9, 9])
+                    .map(|byte| byte | 2),
+            });
+        }
+        slice.push(0xFF);
+        let bare = scan(build(&[]).as_slice()).unwrap();
+        let sliced = build(&slice);
+        let found = scan(sliced.as_slice()).unwrap();
+        assert!(
+            found.has_pulldown() && !found.others.is_empty(),
+            "{found:?}"
+        );
+        let told = |groups: &Groups| {
+            let Groups {
+                gops,
+                before,
+                pictures,
+                fields,
+                others,
+                ..
+            } = groups;
+            (
+                gops.clone(),
+                before.clone(),
+                *pictures,
+                *fields,
+                others.clone(),
+            )
+        };
+        assert_eq!(told(&found), told(&bare));
+        assert_eq!(found.offsets.len(), 4);
+        assert_ne!(found.offsets, bare.offsets);
+        for piece in [1, 2, 3, 7, 4096] {
+            let mut scanner = super::Scanner::new();
+            for chunk in sliced.chunks(piece) {
+                scanner.feed(chunk);
+            }
+            assert_eq!(
+                scanner.finish(false).as_ref(),
+                Some(&found),
+                "in pieces of {piece}"
+            );
+        }
     }
 
     /// M6.668: the bytes GOPs are remembered as on disk read back as they were; anything else is not taken.

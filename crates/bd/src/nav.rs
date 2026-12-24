@@ -47,6 +47,32 @@ pub(crate) struct TitleNav {
     /// `playlist` is then unused. Empty for a title that plays its own playlist. M6.1262: each with the commands that
     /// select its audio and subtitle before it plays (Encore's Specify Link of a playlist's item).
     pub(crate) items: Vec<(disccraft_project::PlaylistItem, Vec<NavCommand>)>,
+    /// M6.1310: a timeline whose chapters have end actions (Encore's chapter End Action, docs/encore-behavior.md 9.77)
+    /// plays in parts, each to the end of a chapter with one, and each part's end goes where that chapter's end action
+    /// does; the first part first. Empty for a title whose chapters have none: it plays `playlist`, then `end_action`.
+    /// `playlist` (the whole title) is then what a project playlist's item plays, without the chapters' end actions,
+    /// as a chapter playlist plays its entries. M6.1378: with parental versions, these are the top one's.
+    pub(crate) segments: Vec<Segment>,
+    /// M6.1378: the parts of each parental version below the top one (of `versions` from the second on), as `segments`
+    /// are the top one's: each version plays in parts too, and each part's end goes where its last chapter's end
+    /// action does. Empty when the title is not in parts.
+    pub(crate) version_segments: Vec<Vec<Segment>>,
+}
+
+/// M6.1310: a part of a timeline that ends at a chapter's end action ([`TitleNav::segments`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Segment {
+    /// The playlist of its chapters.
+    pub(crate) playlist: u32,
+    /// The title's chapter (its mark, from 0) it starts with: its playlist's mark 0.
+    pub(crate) first: u32,
+    /// Where it goes when it ends: its last chapter's end action, or the title's for the last part when its last
+    /// chapter has none.
+    pub(crate) end_action: Link,
+    /// The override that end action sets (see [`TitleNav::end_override`]).
+    pub(crate) end_override: Option<Link>,
+    /// The commands that select the audio and subtitle of the end action and of its override.
+    pub(crate) end_streams: EndStreams,
 }
 
 /// Navigation information for one generated menu.
@@ -473,24 +499,34 @@ impl<'a> NavBuilder<'a> {
 
     /// M6.548: what plays version `version` of title `title_index` (from `chapter`'s mark, or from its start), then
     /// its end action: below the version's age, the next version's movie object instead (the last version is for
-    /// all ages). A title without parental versions plays its own playlist.
+    /// all ages). A title without parental versions plays its own playlist. M6.1310: a title in parts plays the part
+    /// that has the chapter, then that part's end (M6.1378: the part of the version).
     fn version_commands(
         &mut self,
         title_index: usize,
         version: usize,
         chapter: Option<u32>,
     ) -> Result<Vec<NavCommand>, BdError> {
-        let (playlist, end_action, end_override, end_streams, versions) = {
+        let (playlist, end_action, end_override, end_streams, versions, segments) = {
             let title_nav = self
                 .titles
                 .get(title_index)
                 .ok_or_else(|| invalid("title does not exist"))?;
+            let segments = match version.checked_sub(1) {
+                None => title_nav.segments.clone(),
+                Some(below) => title_nav
+                    .version_segments
+                    .get(below)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
             (
                 title_nav.playlist,
                 title_nav.end_action.clone(),
                 title_nav.end_override.clone(),
                 title_nav.end_streams.clone(),
                 title_nav.versions.clone(),
+                segments,
             )
         };
         let mut commands = Vec::new();
@@ -508,6 +544,21 @@ impl<'a> NavBuilder<'a> {
             }
             None => playlist,
         };
+        // M6.1310: the part that has the chapter, from its mark, then its end (a pending override first, as Encore's).
+        let from = chapter.unwrap_or(0);
+        if let Some(segment) = segments.iter().rev().find(|segment| segment.first <= from) {
+            let mark = from.saturating_sub(segment.first);
+            commands.push(match chapter {
+                Some(_) => NavCommand::play_pl_mark(segment.playlist, mark),
+                None => NavCommand::play_pl(segment.playlist),
+            });
+            commands.extend(self.title_end_commands(
+                &segment.end_action,
+                segment.end_override.as_ref(),
+                &segment.end_streams,
+            )?);
+            return Ok(commands);
+        }
         commands.push(match chapter {
             Some(chapter) => NavCommand::play_pl_mark(playlist, chapter),
             None => NavCommand::play_pl(playlist),
@@ -727,9 +778,22 @@ fn collect_overrides(
     let mut overrides: Vec<(Link, Vec<NavCommand>)> = Vec::new();
     let all = first_override
         .into_iter()
-        .chain(titles.iter().filter_map(|title| {
-            let link = title.end_override.as_ref()?;
-            Some((link, title.end_streams.end_override.as_slice()))
+        .chain(titles.iter().flat_map(|title| {
+            let own = title
+                .end_override
+                .as_ref()
+                .map(|link| (link, title.end_streams.end_override.as_slice()));
+            // M6.1310: and its chapters' (the parts' ends; M6.1378: of every version).
+            own.into_iter().chain(
+                title
+                    .segments
+                    .iter()
+                    .chain(title.version_segments.iter().flatten())
+                    .filter_map(|segment| {
+                        let link = segment.end_override.as_ref()?;
+                        Some((link, segment.end_streams.end_override.as_slice()))
+                    }),
+            )
         }))
         .chain(menus.iter().flat_map(|menu| {
             menu.end_override
@@ -1371,8 +1435,8 @@ fn index_titles(count: usize) -> Result<Vec<IndexTitle>, BdError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BdError, EndStreams, MenuMotion, MenuNav, MenuPages, NavCommand, PAGE_GPR, TitleMap,
-        TitleNav, build_navigation, build_navigation_with_top, invalid, page_dispatcher,
+        BdError, EndStreams, MenuMotion, MenuNav, MenuPages, NavCommand, PAGE_GPR, Segment,
+        TitleMap, TitleNav, build_navigation, build_navigation_with_top, invalid, page_dispatcher,
     };
     use disccraft_project::{Link, MenuId, TimelineId};
     use std::collections::BTreeMap;
@@ -1394,6 +1458,8 @@ mod tests {
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
+                segments: Vec::new(),
+                version_segments: Vec::new(),
                 playlist: 1,
                 end_action: Link::Stop,
             },
@@ -1403,6 +1469,8 @@ mod tests {
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
+                segments: Vec::new(),
+                version_segments: Vec::new(),
                 playlist: 2,
                 end_action: Link::Stop,
             },
@@ -1448,6 +1516,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist,
             end_action: Link::Stop,
         };
@@ -1513,6 +1583,8 @@ mod tests {
             parental,
             versions,
             items,
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist,
             end_action: Link::Stop,
         };
@@ -1579,6 +1651,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 10,
             end_action: Link::Timeline {
                 id: TimelineId(1),
@@ -1625,6 +1699,8 @@ mod tests {
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
+                segments: Vec::new(),
+                version_segments: Vec::new(),
                 playlist: 1,
                 end_action: Link::Timeline {
                     id: TimelineId(2),
@@ -1637,6 +1713,8 @@ mod tests {
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
+                segments: Vec::new(),
+                version_segments: Vec::new(),
                 playlist: 2,
                 end_action: Link::Timeline {
                     id: TimelineId(1),
@@ -1659,6 +1737,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 1,
             end_action: Link::Stop,
         }];
@@ -1739,6 +1819,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 1,
             end_action: Link::Stop,
         }];
@@ -1818,6 +1900,8 @@ mod tests {
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
+                segments: Vec::new(),
+                version_segments: Vec::new(),
             },
             TitleNav {
                 playlist: 2,
@@ -1827,6 +1911,8 @@ mod tests {
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
+                segments: Vec::new(),
+                version_segments: Vec::new(),
             },
         ];
         let menus = vec![MenuNav {
@@ -1910,6 +1996,8 @@ mod tests {
                 parental: None,
                 versions: Vec::new(),
                 items: Vec::new(),
+                segments: Vec::new(),
+                version_segments: Vec::new(),
             };
         let titles = vec![
             title(
@@ -2004,6 +2092,96 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1310: a timeline whose chapters have end actions plays in parts (Encore's Blu-ray of docs/encore-behavior.md
+    /// 9.77): its title plays the first part, then a pending override, then the end action of the part's last chapter
+    /// (with its override); a chapter plays the part that has it from its mark there, and a chapter's end action back to
+    /// its own chapter plays that again.
+    #[test]
+    fn a_title_in_parts_runs_its_chapters_end_actions() -> Result<(), BdError> {
+        let mut map = TitleMap::default();
+        for (timeline, title) in [(5, 1), (6, 2)] {
+            let _ = map.timelines.insert(timeline, title);
+        }
+        let chapter = |id: u64, chapter: u32| Link::Timeline {
+            id: TimelineId(id),
+            chapter,
+        };
+        let parts = vec![
+            Segment {
+                playlist: 10,
+                first: 0,
+                end_action: chapter(6, 0),
+                end_override: Some(chapter(5, 2)),
+                end_streams: EndStreams::default(),
+            },
+            Segment {
+                playlist: 11,
+                first: 2,
+                end_action: chapter(5, 2),
+                end_override: None,
+                end_streams: EndStreams::default(),
+            },
+        ];
+        let title = |playlist, end_action, segments| TitleNav {
+            playlist,
+            end_action,
+            end_override: None,
+            end_streams: EndStreams::default(),
+            parental: None,
+            versions: Vec::new(),
+            items: Vec::new(),
+            segments,
+            version_segments: Vec::new(),
+        };
+        let titles = vec![
+            title(1, Link::Stop, parts),
+            title(2, chapter(5, 1), Vec::new()),
+        ];
+        let navigation = build_navigation(&Link::Stop, &titles, &[], &map)?;
+        let object = |number: usize| {
+            navigation
+                .objects
+                .get(number)
+                .map(|object| object.commands.clone())
+                .ok_or_else(|| invalid("missing object"))
+        };
+        let forget = [
+            NavCommand::if_eq(6, 0),
+            NavCommand::set_reg(3, 0),
+            NavCommand::set_reg(6, 0),
+        ];
+        // Objects: first play, top menu, titles a and b, then the override's (4), a's chapter 3 (5) and chapter 2 (6).
+        let mut a = forget.to_vec();
+        a.extend([
+            NavCommand::play_pl(10),
+            NavCommand::if_eq(3, 1),
+            NavCommand::jump_object(4),
+            NavCommand::set_reg(3, 1),
+            NavCommand::set_reg(6, 1),
+            NavCommand::jump_title(2),
+        ]);
+        assert_eq!(object(2)?, a);
+        assert_eq!(
+            object(4)?,
+            [NavCommand::set_reg(3, 0), NavCommand::jump_object(5)]
+        );
+        let mut third = forget.to_vec();
+        third.extend([
+            NavCommand::play_pl_mark(11, 0),
+            NavCommand::if_eq(3, 1),
+            NavCommand::jump_object(4),
+            NavCommand::jump_object(5),
+        ]);
+        assert_eq!(object(5)?, third);
+        // b ends at a's chapter 2: the first part from its mark 1.
+        assert_eq!(object(3)?.last(), Some(&NavCommand::jump_object(6)));
+        assert_eq!(
+            object(6)?.get(3..5),
+            Some(&[NavCommand::play_pl_mark(10, 1), NavCommand::if_eq(3, 1)][..])
+        );
+        Ok(())
+    }
+
     /// M6.1262: the other links that choose an audio track and a subtitle in Encore's Specify Link (docs/encore-behavior.md
     /// 9.46) do it with a SetStream as an end action's: the disc's override and a button's override in their override
     /// objects, the Title button before its menu (the Top Menu key), and a project playlist's items each before it
@@ -2040,6 +2218,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items,
+            segments: Vec::new(),
+            version_segments: Vec::new(),
         };
         let titles = vec![
             title(1, Vec::new()),
@@ -2152,6 +2332,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
         };
         let titles = vec![title(1), title(2), title(3)];
         let menus = vec![MenuNav {
@@ -2206,6 +2388,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 1,
             end_action: Link::Stop,
         }];
@@ -2262,6 +2446,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 1,
             end_action: Link::Stop,
         }];
@@ -2328,6 +2514,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 1,
             end_action: Link::Stop,
         }];
@@ -2371,6 +2559,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 1,
             end_action: Link::Stop,
         }];
@@ -2461,6 +2651,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 1,
             end_action: Link::Stop,
         }];
@@ -2534,6 +2726,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 1,
             end_action: Link::LastMenu,
         }];
@@ -2589,6 +2783,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 10,
             end_action: Link::Stop,
         }];
@@ -2657,6 +2853,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 10,
             end_action: Link::Stop,
         }];
@@ -2732,6 +2930,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
             playlist: 1,
             end_action: Link::Stop,
         }];
@@ -2787,6 +2987,8 @@ mod tests {
             parental: None,
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
         }];
         let page = |id: u64, page: u8, buttons: Vec<Link>, motion: Option<MenuMotion>| MenuNav {
             end_override: None,

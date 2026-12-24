@@ -87,9 +87,13 @@ fn run_paste(session: &mut Session, params: &Value) -> CommandResult {
     let Value::Array(items) = req_value(params, "buttons")? else {
         return Err("parameter \"buttons\" must be an array".to_string());
     };
+    // M6.1345: a plain button made here has the text of a button made now on this menu.
+    let fresh = session.project.menu(menu).map(|found| {
+        disccraft_project::new_frame_scale(&session.project.settings, found.widescreen)
+    });
     let buttons = items
         .iter()
-        .map(pasted_button)
+        .map(|item| pasted_button(item, fresh))
         .collect::<Result<Vec<Button>, String>>()?;
     let added = session
         .project
@@ -104,8 +108,8 @@ fn run_paste(session: &mut Session, params: &Value) -> CommandResult {
 
 /// One element of `menu.pasteButtons`: with `button` (M6.579), the whole button copied (its effects, text format,
 /// shadow, subpicture, video thumbnail, PSD button set…), placed at `rect`; without it, a plain button from `label`,
-/// `rect`, `target` and `autoActivate`.
-fn pasted_button(item: &Value) -> Result<Button, String> {
+/// `rect`, `target` and `autoActivate`, whose text is drawn at `label_frame_scale` (M6.1345).
+fn pasted_button(item: &Value, label_frame_scale: Option<u16>) -> Result<Button, String> {
     let rect = rect_of(req_value(item, "rect")?)?;
     if let Some(whole) = opt_value(item, "button") {
         let mut button = serde_json::from_value::<Button>(whole.clone())
@@ -124,6 +128,7 @@ fn pasted_button(item: &Value) -> Result<Button, String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     Ok(Button {
+        label_frame_scale,
         effects: Default::default(),
         name: String::new(),
         label,

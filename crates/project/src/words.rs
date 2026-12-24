@@ -1,5 +1,6 @@
 //! The language of the words DiscCraft makes up for a project and for the files it writes for it: the default
-//! names of buttons, chapters, menus, slideshows, playlists and shapes, a chapter index's Previous / Next, and the
+//! names of buttons, chapters, menus, timelines, slideshows, playlists, folders, copies and shapes (M6.1444: Encore's
+//! "Untitled …" and "… copy", numbered as `crate::names` numbers them), a chapter index's Previous / Next, and the
 //! layer names of a menu's PSD or PhotoCraft document (its background, highlights, video thumbnails, texts and
 //! pages). M6.433: they were partly English (the project's) and partly Japanese (the PSD's), so a menu or a
 //! PhotoCraft file mixed the two; now they all follow the display language, which the session sets.
@@ -57,19 +58,14 @@ impl Words {
         format!("{} {number}", self.pick("Button", "ボタン"))
     }
 
-    /// "Menu 3" / "メニュー 3".
-    pub fn menu(self, number: impl std::fmt::Display) -> String {
-        format!("{} {number}", self.pick("Menu", "メニュー"))
-    }
-
-    /// A menu named without a number: "Menu" / "メニュー".
+    /// A new menu's name: "Menu" / "メニュー" (M6.1444: numbered as Encore numbers a name that is taken, "Menu 2").
     pub fn menu_name(self) -> &'static str {
         self.pick("Menu", "メニュー")
     }
 
-    /// "Folder 3" / "フォルダー 3".
-    pub fn folder(self, number: impl std::fmt::Display) -> String {
-        format!("{} {number}", self.pick("Folder", "フォルダー"))
+    /// A new folder's name (Encore's New Folder Name dialog): "Untitled Folder" / "名称未設定のフォルダー".
+    pub fn untitled_folder(self) -> &'static str {
+        self.pick("Untitled Folder", "名称未設定のフォルダー")
     }
 
     /// A chapter playlist of the timeline `timeline`: "Main Chapter Playlist" / "Main チャプタープレイリスト".
@@ -80,19 +76,24 @@ impl Words {
         )
     }
 
-    /// "Timeline 3" / "タイムライン 3" (an empty timeline, M6.579).
-    pub fn timeline(self, number: impl std::fmt::Display) -> String {
-        format!("{} {number}", self.pick("Timeline", "タイムライン"))
+    /// A new empty timeline's name (M6.579; Encore's): "Untitled Timeline" / "名称未設定のタイムライン".
+    pub fn untitled_timeline(self) -> &'static str {
+        self.pick("Untitled Timeline", "名称未設定のタイムライン")
     }
 
-    /// "Slideshow 3" / "スライドショー 3".
-    pub fn slideshow(self, number: impl std::fmt::Display) -> String {
-        format!("{} {number}", self.pick("Slideshow", "スライドショー"))
+    /// A new slideshow's name (Encore's): "Untitled Slideshow" / "名称未設定のスライドショー".
+    pub fn untitled_slideshow(self) -> &'static str {
+        self.pick("Untitled Slideshow", "名称未設定のスライドショー")
     }
 
-    /// "Playlist 3" / "プレイリスト 3".
-    pub fn playlist(self, number: impl std::fmt::Display) -> String {
-        format!("{} {number}", self.pick("Playlist", "プレイリスト"))
+    /// A new playlist's name (Encore's New Playlist Name dialog): "Untitled Playlist" / "名称未設定のプレイリスト".
+    pub fn untitled_playlist(self) -> &'static str {
+        self.pick("Untitled Playlist", "名称未設定のプレイリスト")
+    }
+
+    /// The name of a copy of the item `name` (Encore's Duplicate): "Main copy" / "Main のコピー".
+    pub fn copy_of(self, name: &str) -> String {
+        format!("{name} {}", self.pick("copy", "のコピー"))
     }
 
     /// "Page 3" / "ページ 3" (a later page of a menu; Encore counts them from 0 for the first).
@@ -182,6 +183,14 @@ mod tests {
         assert_eq!((ja.previous(), ja.next()), ("前へ", "次へ"));
         assert_eq!((en.previous(), en.next()), ("Previous", "Next"));
         assert_eq!(ja.page(1), "ページ 1");
+        assert_eq!(
+            (ja.untitled_timeline(), en.untitled_timeline()),
+            ("名称未設定のタイムライン", "Untitled Timeline")
+        );
+        assert_eq!(
+            (ja.copy_of("本編"), en.copy_of("Main")),
+            ("本編 のコピー".to_owned(), "Main copy".to_owned())
+        );
         assert_eq!(default_chapter_number("Chapter 12"), Some("12"));
         assert_eq!(default_chapter_number("Chapter Twelve"), None);
         assert_eq!(default_chapter_number("Chapter "), None);

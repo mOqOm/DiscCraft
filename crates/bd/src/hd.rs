@@ -11,7 +11,7 @@ use disccraft_m2tsmux::StreamKind;
 use disccraft_project::Tick;
 use disccraft_project::{BdCodec, BdVideo};
 use disccraft_project::{Project, TimelineId};
-use disccraft_transcode::h264_hrd::{self, Hrd};
+use disccraft_transcode::h264_hrd::{self, Hrd, Made, Unfixed};
 use disccraft_transcode::h264_joins::{self, Joint};
 use disccraft_transcode::hd::{
     AccessUnit, HdCodec, HdOptions, HdPart, file_fits_the_buffer, keep_h264_to_the_buffer,
@@ -125,67 +125,113 @@ pub(crate) fn options(
         // H.264 of a 1080i format: coded as interlaced frames (M12.28).
         interlaced: codec == HdCodec::H264 && video.interlaced(),
         wide: false,
+        preset: Default::default(),
     })
 }
 
-/// The encoder's settings for an SD Blu-ray's H.264 (M10.41): 720 x 480 at 29.97 or 720 x 576 at 25 frames a second,
-/// coded as interlaced frames, shown 16:9 when `wide` (else 4:3), at a target and peak bitrate in kilobits per
-/// second; `None` unless the disc is SD in H.264.
+/// M6.1336: the format a still clip of `timeline` is made in when its title is made in HD: the title's, as MPEG-2 (which
+/// a disc of H.264 converts as it converts a video of MPEG-2). `None` for a title made as a DVD's, and for an HD format
+/// MPEG-2 does not have (its stills are made as a DVD's and converted).
+pub(crate) fn still_format(
+    project: &Project,
+    timeline: &disccraft_project::Timeline,
+) -> Option<HdOptions> {
+    if !disccraft_dvd::encodes_title(project, timeline) {
+        return None;
+    }
+    let format = disccraft_dvd::title_bd_video(project, timeline);
+    BdCodec::Mpeg2
+        .mpeg2(format)
+        .then(|| options(BdCodec::Mpeg2, format, (0, 0)))
+        .flatten()
+}
+
+/// The encoder's settings for an SD title coded as `choice` says: an SD Blu-ray's H.264 (M10.41), and (M6.1414) one in an
+/// SD format of its own `video` on another disc ([`BdVideo::Sd480i`]), in either codec. 720 x 480 at 29.97 or 720 x 576 at
+/// 25 frames a second, coded as interlaced frames, shown 16:9 when `wide` (else 4:3), at a target and peak bitrate in
+/// kilobits per second; `None` for HD, and for an SD disc's own MPEG-2 (a DVD's).
 pub(crate) fn sd_options(
     project: &Project,
+    (choice, video): (BdCodec, BdVideo),
     wide: bool,
     (target_kbps, max_kbps): (u32, u32),
 ) -> Option<HdOptions> {
-    if !project.settings.bd_sd_h264() {
+    if !video.is_sd() || (video == BdVideo::Sd && !project.settings.bd_sd_h264()) {
         return None;
     }
-    let (height, fps_num, fps_den) = match project.settings.standard {
-        disccraft_project::VideoStandard::Ntsc => (480, 30_000, 1001),
-        disccraft_project::VideoStandard::Pal => (576, 25, 1),
-    };
+    let ((width, height), (fps_num, fps_den)) = video.coded(project.settings.standard);
+    let codec = codec(choice, video);
     Some(HdOptions {
-        width: 720,
+        width,
         height,
         fps_num,
         fps_den,
         target_kbps,
         max_kbps,
-        codec: HdCodec::H264,
+        codec,
         quality: disccraft_transcode::BEST_QUALITY,
         rendering: disccraft_transcode::Rendering::default(),
         mode: disccraft_transcode::RateMode::Vbr,
-        interlaced: true,
+        interlaced: codec == HdCodec::H264,
         wide,
+        preset: Default::default(),
     })
 }
 
-/// What the cache's file names say of an SD Blu-ray's H.264 besides [`format_key`] (M10.41): its lines and whether
-/// it is shown 16:9, and (M6.1215) that its colours are BT.601's (one made in BT.709 before is made again).
+/// What the cache's file names say of an SD Blu-ray's H.264 besides [`format_key`] (M10.41): its lines and whether it
+/// is shown 16:9, and (M6.1215) that its colours are BT.601's (one made in BT.709 before is made again), and (M6.1313)
+/// that it says the format's pixel shapes, an NTSC one its bottom field first where the pictures have no order of their
+/// own (one made before is made again).
 pub(crate) fn sd_key(options: &HdOptions) -> String {
     let bt601 = options.colours() != disccraft_transcode::hd::StreamColours::HD;
     format!(
         "-{}{}{}",
         options.height,
         if options.wide { "w" } else { "" },
-        if bt601 { "-601" } else { "" }
+        if bt601 { "-601-sar" } else { "" }
     )
 }
 
-/// The cache's name for the coding of `timeline`'s title in format `format` and `codec`, as [`hd_title`] names it
-/// (an HDV title made narrower aside).
+/// The cache's name for the coding of `timeline`'s title in format `format` and `codec`, as [`hd_title`] names it (M6.1388:
+/// with the narrower width of a title made at HDV's, `narrow`: [`title_narrow`]).
 fn title_key(
+    project: &Project,
+    timeline: &disccraft_project::Timeline,
+    (format, codec): (BdVideo, HdCodec),
+    narrow: Option<u32>,
+) -> String {
+    let mut key = format_key(format, codec, narrow);
+    let choice = if codec == HdCodec::Mpeg2 {
+        BdCodec::Mpeg2
+    } else {
+        BdCodec::H264
+    };
+    if let Some(options) = sd_options(
+        project,
+        (choice, format),
+        timeline.wide(&project.settings),
+        (0, 0),
+    ) {
+        key.push_str(&sd_key(&options));
+    }
+    key
+}
+
+/// M6.1388: the narrower width `timeline`'s title in format `format` and `codec` is made at, as [`hd_title`] makes it
+/// (M6.393, M6.1388: HDV's 1440, when most of its clips that go on as they are are that wide). A title's status, the Project
+/// Preview's picture of a clip and Revert to Original look for its encodes there: they looked for them at the disc's width.
+fn title_narrow(
     project: &Project,
     timeline: &disccraft_project::Timeline,
     format: BdVideo,
     codec: HdCodec,
-) -> String {
-    let mut key = format_key(format, codec, None);
-    if format.is_sd()
-        && let Some(options) = sd_options(project, timeline.wide(&project.settings), (0, 0))
-    {
-        key.push_str(&sd_key(&options));
+) -> Option<u32> {
+    let video = disccraft_dvd::BdVideoFormat::of_video(format)?;
+    match codec {
+        HdCodec::Mpeg2 => disccraft_dvd::narrow_mpeg2_width(project, timeline, video),
+        HdCodec::H264 => disccraft_dvd::narrow_h264_width(project, timeline, video),
+        HdCodec::Hevc => None,
     }
-    key
 }
 
 /// Whether a title of the coding `format` ([`format_key`], [`sd_key`]) is coded at `size`: pictures of another are scaled.
@@ -205,7 +251,7 @@ fn is_coded_at(format: &str, (width, height): (u32, u32)) -> bool {
 fn title_rate(project: &Project, format: BdVideo) -> ((u32, u32), bool) {
     match format.hd().filter(|_| !format.is_sd()) {
         Some((_, _, num, den)) => ((num, den), format.interlaced()),
-        None => (standard_rate(project), format.is_sd()),
+        None => (format.coded(project.settings.standard).1, format.is_sd()),
     }
 }
 
@@ -225,11 +271,18 @@ pub(crate) struct HdReader {
     joints: Vec<(usize, Joint)>,
     /// M6.1159: the rate and the buffer the sequence headers of its MPEG-2 clips say ([`HdTitle::one_rate`]).
     rate: Option<one_rate::Said>,
+    /// M6.1402: the units of recordings whose parameter set says no fixed frame rate ([`HdTitle::unfixed`]).
+    unfixed: Vec<(std::ops::Range<usize>, Unfixed)>,
 }
 
 impl disccraft_m2tsmux::UnitData for HdReader {
     fn read(&self, unit: usize) -> std::io::Result<Vec<u8>> {
         let mut data = self.read_coded(unit)?;
+        if let Some(unfixed) = self.unfixed(unit)
+            && let Some(written) = unfixed.write(&data)
+        {
+            data = written;
+        }
         if let Some(rate) = self.rate {
             one_rate::say(&mut data, rate);
             one_rate::say_no_delay(&mut data);
@@ -247,6 +300,7 @@ impl disccraft_m2tsmux::UnitData for HdReader {
     fn len(&self, unit: usize) -> usize {
         let added = self.hrd.as_ref().map_or(0, |hrd| hrd.added(unit));
         let added = added + self.joint(unit).map_or(0, |_| h264_joins::MOST_ADDED);
+        let added = added + self.unfixed(unit).map_or(0, Unfixed::added);
         self.units
             .get(unit)
             .map_or(0, |(_, len)| (*len as usize).saturating_add(added))
@@ -259,7 +313,9 @@ impl disccraft_m2tsmux::UnitData for HdReader {
         let source = file.checked_sub(1).and_then(|file| self.files.get(file));
         match source {
             Some((_, _, HdSource::Encoded(_) | HdSource::File(_)))
-                if self.hrd.is_none() && self.joint(unit).is_none() =>
+                if self.hrd.is_none()
+                    && self.joint(unit).is_none()
+                    && self.unfixed(unit).is_none() =>
             {
                 Ok(len as usize)
             }
@@ -278,7 +334,14 @@ impl HdReader {
             hrd: None,
             joints: Vec::new(),
             rate: None,
+            unfixed: Vec::new(),
         }
+    }
+
+    /// M6.1402: what says no fixed frame rate in unit `unit`, if it is a recording's that does ([`HdTitle::unfixed`]).
+    fn unfixed(&self, unit: usize) -> Option<&Unfixed> {
+        let found = self.unfixed.iter().find(|(units, _)| units.contains(&unit));
+        found.map(|(_, unfixed)| unfixed)
     }
 
     fn joint(&self, unit: usize) -> Option<&Joint> {
@@ -351,6 +414,17 @@ impl HdSource {
             Self::Transport(ts) => ts.path(),
         }
     }
+
+    /// M6.1349: the sequence parameter set of H.264 that goes on the disc as it is, whose HRD parameters and messages ask for
+    /// more of a buffer than a player has, though it needs no more: DiscCraft's are written in their place
+    /// ([`disccraft_dvd::hrd_rewritten`]).
+    pub(crate) fn told(&self) -> Option<&[u8]> {
+        match self {
+            Self::Samples(samples) => samples.told(),
+            Self::Transport(ts) => ts.told(),
+            Self::Encoded(_) | Self::File(_) => None,
+        }
+    }
 }
 
 /// A title's HD video.
@@ -377,6 +451,9 @@ pub(crate) struct HdTitle {
     pub(crate) places: Option<Places>,
     /// When the first picture of each of its clips is shown (90 kHz from 0); none of a slideshow.
     pub(crate) clips: Vec<i64>,
+    /// M6.1396: which of `streams` have pictures decoded at other times than they had in their own clip, for the clip
+    /// behind them ([`join_hd_clips_moved`]); none where it is not known.
+    pub(crate) moved: Vec<bool>,
 }
 
 impl HdTitle {
@@ -387,8 +464,16 @@ impl HdTitle {
             let _ = std::fs::metadata(path).map_err(|error| io_error(path, error))?;
         }
         let mut reader = HdReader::of(self.streams.clone(), &self.units);
-        reader.hrd = self.hrd(&reader)?;
-        reader.joints = self.joints(&reader)?;
+        let (hrd, together) = match self.together(&reader)? {
+            Some(hrd) => (Some(hrd), true),
+            None => (self.hrd(&reader)?, false),
+        };
+        reader.unfixed = self.unfixed(&reader, hrd.as_ref())?;
+        reader.hrd = hrd;
+        // (M6.1384: one buffer goes on through the title; a recording's first picture says its times like the others.)
+        if !together {
+            reader.joints = self.joints(&reader)?;
+        }
         reader.rate = self.one_rate(&reader)?;
         Ok(reader)
     }
@@ -409,6 +494,40 @@ impl HdTitle {
         Ok(most.filter(|most| headers.iter().any(|own| own != most)))
     }
 
+    /// M6.1402: its recordings that go on the disc as they are, say no buffer (nor are given DiscCraft's: `hrd`, which does
+    /// not write into them) and say a fixed frame rate, with pictures missing here and there on the disc (M6.1398's
+    /// [`disccraft_dvd::sei_times::pictures_missing`]: an MP4 or Matroska file's within M6.1158's span): their parameter set
+    /// says no fixed rate ([`Unfixed`]), that one bit; not a bit of their pictures changes. (It said each picture is shown
+    /// a frame after the one before, E.2.1, and the disc's check found that not so where one is missing.) Each with the
+    /// title's access units it is.
+    fn unfixed(
+        &self,
+        reader: &HdReader,
+        hrd: Option<&Hrd>,
+    ) -> Result<Vec<(std::ops::Range<usize>, Unfixed)>, BdError> {
+        let mut found = Vec::new();
+        if self.codec != HdCodec::H264 {
+            return Ok(found);
+        }
+        let ends = self.streams.iter().skip(1).map(|(_, first, _)| *first);
+        let ends = ends.chain(std::iter::once(self.units.len()));
+        for ((_, first, source), end) in self.streams.iter().zip(ends) {
+            let recorded = !matches!(source, HdSource::Encoded(_)) && source.told().is_none();
+            if !recorded || hrd.is_some_and(|hrd| hrd.covers(*first)) {
+                continue;
+            }
+            let units = self.units.get(*first..end).unwrap_or_default();
+            let times: Vec<(i64, i64)> = units.iter().map(|unit| (unit.dts, unit.pts)).collect();
+            if !disccraft_dvd::sei_times::pictures_missing(&times, self.rate) {
+                continue;
+            }
+            let unit = reader.read_coded(*first);
+            let unit = unit.map_err(|error| io_error(source.path(), error))?;
+            found.extend(Unfixed::of(&unit).map(|unfixed| (*first..end, unfixed)));
+        }
+        Ok(found)
+    }
+
     /// M6.1158: what the first pictures of its recordings say of a player's buffer where they go on the disc as they are behind
     /// another one, when that is not what they say themselves.
     fn joints(&self, reader: &HdReader) -> Result<Vec<(usize, Joint)>, BdError> {
@@ -417,7 +536,10 @@ impl HdTitle {
             return Ok(found);
         }
         for [(_, before, own), (_, first, next)] in self.streams.array_windows() {
-            let encoded = |source: &HdSource| matches!(source, HdSource::Encoded(_));
+            // (M6.1349: nor where DiscCraft's HRD is written in place of a recording's own.)
+            let encoded = |source: &HdSource| {
+                matches!(source, HdSource::Encoded(_)) || source.told().is_some()
+            };
             let units = self.units.get(*before..*first).unwrap_or_default();
             let Some(period) = units.iter().rposition(|unit| unit.keyframe) else {
                 continue;
@@ -438,10 +560,124 @@ impl HdTitle {
         Ok(found)
     }
 
+    /// M6.1384: the one buffer of a title of H.264 that mixes recordings that go on the disc as they are and say their buffer
+    /// with parts that say DiscCraft's (its encodes: another clip, black, the pictures before a late first one, those between
+    /// recordings; or a recording with DiscCraft's HRD, M6.1349), when DiscCraft's HRD parameters and messages can be written
+    /// in the recordings' too ([`Hrd::together`]): the times and the buffer go on through the title, and every parameter set
+    /// says that a decoder keeps as many frames. Each recording's pictures are read for it once: each is written as its first
+    /// one is, and no longer than the multiplexer plans for (as M6.1349 reads a recording whose HRD it writes anew). Not a bit
+    /// of a picture changes. M6.1388: a title of recordings alone has it too where they do not say alike whether they say
+    /// a buffer, or how many frames a decoder keeps (where that changes at an IDR picture, a decoder that goes by H.264
+    /// Annex C drops the pictures it has not shown yet: C.4.4); and a recording at level 3.2 says 4.1 then, which takes
+    /// all it may be ([`Hrd::together`]). `None` otherwise, and in a title of one kind: [`HdTitle::hrd`] (as before: the
+    /// parts say their own buffer, or those DiscCraft made say none; recordings that say alike, M6.1158).
+    fn together(&self, reader: &HdReader) -> Result<Option<Hrd>, BdError> {
+        if self.codec != HdCodec::H264 {
+            return Ok(None);
+        }
+        let mut parts = Vec::with_capacity(self.streams.len());
+        let mut made = Vec::with_capacity(self.streams.len());
+        let mut says = false;
+        // M6.1388: what each recording says of its buffer (whether it says one) and of the frames a decoder keeps.
+        let mut recorded = Vec::with_capacity(self.streams.len());
+        // M6.1396: and whether one that says a buffer is decoded at other times than its own messages say.
+        let mut moved = false;
+        for (at, (_, first, source)) in self.streams.iter().enumerate() {
+            let (set, own) = match (source, source.told()) {
+                (_, Some(set)) => (Some(set.to_vec()), Made::Told),
+                (HdSource::Encoded(_), None) => {
+                    let unit = reader.read_coded(*first);
+                    let unit = unit.map_err(|error| io_error(source.path(), error))?;
+                    (h264_hrd::parameter_set(&unit), Made::Encoded)
+                }
+                _ => {
+                    let unit = reader.read_coded(*first);
+                    let unit = unit.map_err(|error| io_error(source.path(), error))?;
+                    let set = h264_hrd::parameter_set(&unit);
+                    let said = set.as_deref().and_then(h264_hrd::buffer_said).is_some();
+                    says |= said;
+                    moved |= said && self.moved.get(at).copied().unwrap_or(false);
+                    recorded.push((said, h264_hrd::kept_by(&unit).map(|keeps| keeps.frames())));
+                    (set, Made::Recorded)
+                }
+            };
+            parts.push((*first, set));
+            made.push(own);
+        }
+        let ours = made.iter().any(|made| *made != Made::Recorded);
+        let alike = recorded.iter().all(|said| Some(said) == recorded.first());
+        if !says || (!ours && alike && !moved) {
+            return Ok(None);
+        }
+        let Some(hrd) = Hrd::together(&parts, &made, &self.units) else {
+            return Ok(None);
+        };
+        let ends = parts.iter().skip(1).map(|(first, _)| *first);
+        let ends = ends.chain(std::iter::once(self.units.len()));
+        for ((((from, _), made), end), (base, _, source)) in
+            parts.iter().zip(&made).zip(ends).zip(&self.streams)
+        {
+            if *made == Made::Recorded
+                && !self.written_whole(reader, &hrd, (*from, end), (*base, source))?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(hrd))
+    }
+
+    /// Whether `hrd`'s parameters and messages are written into each of the title's access units `from..end`, a recording's
+    /// (`source`, whose first byte is `base` in the title's stream), as into its first one, and no longer than the
+    /// multiplexer plans for ([`Hrd::added`]; [`HdTitle::together`]). M6.1388: told once, then remembered in the media cache
+    /// by the file (its path, size and time), which of its pictures they are and what is written into its first one (the
+    /// parameter set: what is written into the others does not depend on the rest of the title but for that and where
+    /// the periods start, at its key pictures), so that a build again does not read the recording again for it.
+    fn written_whole(
+        &self,
+        reader: &HdReader,
+        hrd: &Hrd,
+        (from, end): (usize, usize),
+        (base, source): (u64, &HdSource),
+    ) -> Result<bool, BdError> {
+        use std::hash::{Hash, Hasher};
+        let read = |unit: usize| {
+            reader
+                .read_coded(unit)
+                .map_err(|error| io_error(source.path(), error))
+        };
+        let first = read(from)?;
+        let Some(written) = hrd.write(from, &first) else {
+            return Ok(false);
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        written.hash(&mut hasher);
+        for unit in self.units.get(from..end).unwrap_or_default() {
+            (unit.offset.saturating_sub(base), unit.len, unit.keyframe).hash(&mut hasher);
+        }
+        let kind = format!("h264together1{:016x}", hasher.finish());
+        if let Some(known) = disccraft_transcode::cached_blob(&kind, source.path()) {
+            return Ok(known == [1]);
+        }
+        let mut whole = true;
+        for unit in from..end {
+            let data = read(unit)?;
+            let written = hrd.write(unit, &data);
+            let longest = data.len().saturating_add(hrd.added(unit));
+            if written.is_none_or(|written| written.len() > longest) {
+                whole = false;
+                break;
+            }
+        }
+        disccraft_transcode::store_blob(&kind, source.path(), &[u8::from(whole)]);
+        for_tests::read_through(source.path());
+        Ok(whole)
+    }
+
     /// M6.931: what the title's units (read by `reader`) say of a player's buffer: those of H.264 that DiscCraft encoded,
     /// all of it (M6.934: whichever encoder made each of its files). M6.933: in another title, what NVIDIA's encoder said of
     /// its own in the encodes of earlier versions is taken out (M6.1165: and they say that a decoder keeps as many frames as
-    /// the clips do that go on the disc as they are). `None`: they go on the disc as they are.
+    /// the clips do that go on the disc as they are). M6.1349: and those that go on as they are with DiscCraft's HRD in place
+    /// of their own ([`HdSource::told`]), as they are DiscCraft's. `None`: they go on the disc as they are.
     fn hrd(&self, reader: &HdReader) -> Result<Option<Hrd>, BdError> {
         if self.codec != HdCodec::H264 {
             return Ok(None);
@@ -455,11 +691,15 @@ impl HdTitle {
                     .read_coded(*first)
                     .map_err(|error| io_error(source.path(), error))?;
                 let encoded = matches!(source, HdSource::Encoded(_));
-                if !encoded {
+                let told = source.told();
+                if !encoded && told.is_none() {
                     recorded.extend(h264_hrd::kept_by(&unit));
                 }
-                let set = encoded.then(|| h264_hrd::parameter_set(&unit));
-                Ok((*first, set.flatten()))
+                let set = match told {
+                    Some(set) => Some(set.to_vec()),
+                    None => encoded.then(|| h264_hrd::parameter_set(&unit)).flatten(),
+                };
+                Ok((*first, set))
             })
             .collect::<Result<Vec<_>, BdError>>()?;
         Ok(Hrd::beside(&parts, &recorded, &self.units))
@@ -497,7 +737,7 @@ fn source_video(project: &Project, source: TitleSource) -> BdVideo {
             .timelines
             .get(&TimelineId(id))
             .map_or(project.settings.bd_video, |timeline| {
-                project.title_bd_video(timeline)
+                disccraft_dvd::title_bd_video(project, timeline)
             }),
         TitleSource::Slideshow(_) => project.settings.bd_video,
     }
@@ -511,7 +751,7 @@ fn source_codec(project: &Project, source: TitleSource) -> BdCodec {
             .timelines
             .get(&TimelineId(id))
             .map_or(project.settings.bd_codec, |timeline| {
-                project.title_bd_codec(timeline)
+                disccraft_dvd::title_bd_codec(project, timeline)
             }),
         TitleSource::Slideshow(_) => project.settings.bd_codec,
     }
@@ -534,24 +774,22 @@ fn source_rates(
     budget: Option<&disccraft_dvd::HdBudget>,
 ) -> (u32, u32) {
     budget.map_or((0, 0), |budget| {
-        budget.rates_for(source_codec(project, source).mpeg2(source_video(project, source)))
+        let video = source_video(project, source);
+        budget.rates_for(video, source_codec(project, source).mpeg2(video))
     })
 }
 
-/// The options a title from `source`, shown 16:9 when `wide`, is encoded with at `rates`: in its HD format, or an SD
-/// Blu-ray's H.264 (M10.41). `None` when the disc's titles are not encoded for the Blu-ray.
+/// The options a title from `source`, shown 16:9 when `wide`, is encoded with at `rates`: in its HD format, an SD
+/// Blu-ray's H.264 (M10.41), or (M6.1414) an SD format of its own. `None` when the disc's titles are not encoded for the
+/// Blu-ray.
 fn title_options(
     project: &Project,
     source: TitleSource,
     wide: bool,
     rates: (u32, u32),
 ) -> Option<HdOptions> {
-    options(
-        source_codec(project, source),
-        source_video(project, source),
-        rates,
-    )
-    .or_else(|| sd_options(project, wide, rates))
+    let (choice, video) = (source_codec(project, source), source_video(project, source));
+    options(choice, video, rates).or_else(|| sd_options(project, (choice, video), wide, rates))
 }
 
 /// The options a slideshow's pictures are encoded with: `options` at the width the format `video` is coded at (M10.40:
@@ -565,20 +803,21 @@ fn slideshow_options(options: &HdOptions, video: BdVideo) -> HdOptions {
 
 /// M6.1290: whether slideshow `id` is rendered into `cache_dir` as [`hd_title`] encodes it at the rates of `budget`, and
 /// with the sound it is built with. A show's title is shown in the project's shape (as `disccraft_dvd` loads it).
+/// M6.1300: and each slide's tile.
 pub(crate) fn slideshow_rendered(
     project: &Project,
     id: u64,
     cache_dir: &Path,
     budget: Option<&disccraft_dvd::HdBudget>,
-) -> bool {
+) -> disccraft_dvd::RenderedShow {
     let source = TitleSource::Slideshow(id);
     let rates = source_rates(project, source, budget);
     let video = source_video(project, source);
-    let (Some(slideshow), Some(options)) = (
-        project.slideshows.get(&id),
-        title_options(project, source, project.settings.widescreen, rates),
-    ) else {
-        return false;
+    let Some(slideshow) = project.slideshows.get(&id) else {
+        return disccraft_dvd::RenderedShow::default();
+    };
+    let Some(options) = title_options(project, source, project.settings.widescreen, rates) else {
+        return disccraft_dvd::RenderedShow::not(slideshow);
     };
     disccraft_dvd::hd_slideshow_rendered(
         project,
@@ -590,7 +829,7 @@ pub(crate) fn slideshow_rendered(
 
 /// The part of the cache's file names that says how a title's video is coded: the format's id, then the coding
 /// when it is not the format's automatic one (1080i as H.264, M12.28; a progressive format as MPEG-2, M10.39), then
-/// HDV's narrower width (M6.388).
+/// HDV's narrower width (M6.388; M6.1388: of H.264 too).
 pub(crate) fn format_key(video: BdVideo, codec: HdCodec, narrow: Option<u32>) -> String {
     let mut key = video.id().to_owned();
     let mpeg2 = codec == HdCodec::Mpeg2;
@@ -611,22 +850,27 @@ const MOST_TITLES_AT_ONCE: usize = 4;
 /// several stretches at a time by itself, M6.1050, and short clips are several at a time, M6.1097: no more of them for all the
 /// titles together than for one). One title for every eight cores, up to [`MOST_TITLES_AT_ONCE`]; the progress of each comes
 /// back here. The first failure is returned: no further title is started after it, and those being made are given up.
+/// M6.1398: with what of the titles' video DiscCraft converted at a rate it worked out itself is not in time, which does
+/// not stop the build ([`over_room::check`]).
 pub(crate) fn hd_titles(
     project: &Project,
     titles: &[TitleStreams],
     cache_dir: &Path,
     budget: Option<&disccraft_dvd::HdBudget>,
     progress: &mut dyn FnMut(&str, f32),
-) -> Result<Vec<Option<HdTitle>>, BdError> {
+) -> Result<(Vec<Option<HdTitle>>, Vec<disccraft_dvd::ClipOverRoom>), BdError> {
     let made = |title: &TitleStreams, progress: &mut dyn FnMut(&str, f32)| {
         let rates = title_rates(project, title, budget);
         let made = hd_title(project, title, cache_dir, rates, progress)?;
-        if let Some(made) = &made {
-            over_room::check(project, title, made)?;
-        }
-        Ok(made)
+        let late = match &made {
+            Some(made) => over_room::check(project, title, made)?,
+            None => None,
+        };
+        Ok((made, late))
     };
-    several_titles(project, titles, &made, progress)
+    let made = several_titles(project, titles, &made, progress)?;
+    let (made, late): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+    Ok((made, late.into_iter().flatten().collect()))
 }
 
 /// M6.1097: the HD video of every title is made, several side by side as in a build, for the build that finds it in the cache.
@@ -687,7 +931,7 @@ pub(crate) fn hd_title(
 ) -> Result<Option<HdTitle>, BdError> {
     let video = title_video(project, title);
     let video_format = video;
-    // An HD title, or an SD Blu-ray's H.264 one (M10.41).
+    // An HD title, an SD Blu-ray's H.264 one (M10.41), or an SD one of a format of its own (M6.1414).
     let Some(options) = title_options(project, title.source, title.wide, rates) else {
         return Ok(None);
     };
@@ -734,6 +978,7 @@ pub(crate) fn hd_title(
                 subtitles,
                 places: None,
                 clips: Vec::new(),
+                moved: Vec::new(),
             }));
         }
     };
@@ -750,15 +995,18 @@ pub(crate) fn hd_title(
         width: coded_width,
         height,
         rate: (fps_num, fps_den),
-        interlaced: video_format.interlaced(),
+        interlaced: video_format.is_sd() || video_format.interlaced(),
     };
     // M6.388 / M6.393: a title whose clips that go on as they are are mostly HDV's 1440 x 1080 is made at 1440: those
     // join as they are, and its other clips and gaps are encoded at 1440 (shown 16:9). The disc's graphics stay
-    // 1920 x 1080. (A 1440 x 1080 format's title is that wide anyway: M10.40.)
-    let narrow = if options.codec == HdCodec::Mpeg2 && coded_width == width {
-        disccraft_dvd::narrow_mpeg2_width(project, timeline, format)
-    } else {
-        None
+    // 1920 x 1080. (A 1440 x 1080 format's title is that wide anyway: M10.40.) M6.1388: an H.264 title too (a camcorder's
+    // AVCHD, a broadcast recording), whose frame then stays one size from part to part; its 1920 x 1080 clips that go on as
+    // they are stay so.
+    let narrow = match options.codec {
+        _ if coded_width != width => None,
+        HdCodec::Mpeg2 => disccraft_dvd::narrow_mpeg2_width(project, timeline, format),
+        HdCodec::H264 => disccraft_dvd::narrow_h264_width(project, timeline, format),
+        HdCodec::Hevc => None,
     };
     let title_width = narrow.unwrap_or(coded_width);
     let options = HdOptions {
@@ -798,6 +1046,8 @@ pub(crate) fn hd_title(
             let gap = timeline.video_gap(clip);
             let pictures = plans.get(clip).copied().unwrap_or_default();
             if gap > 0 {
+                disccraft_dvd::check_gap_length(project, timeline, gap)
+                    .map_err(|error| BdError::Prepare(error.to_string()))?;
                 let _ = encodes.insert(parts.len(), None);
                 let black = pictures.start.saturating_sub(at).max(1);
                 parts.push(black_part(cache_dir, black, format_id, &options)?);
@@ -841,6 +1091,9 @@ pub(crate) fn hd_title(
                     Room {
                         // The only clip of its title.
                         alone: count == videos.len() && gap == 0,
+                        held: plans
+                            .get(clip.saturating_add(count).saturating_sub(1))
+                            .is_some_and(|plan| plan.held),
                         start: at,
                         until: plans
                             .get(clip.saturating_add(count).saturating_sub(1))
@@ -890,6 +1143,7 @@ pub(crate) fn hd_title(
                 quality: clip_quality(asset),
                 rendering: clip_rendering(asset),
                 mode: clip_mode(asset),
+                preset: clip_preset(asset),
                 ..options.clone()
             };
             let hidden = u32::try_from(hidden).map_err(|_| invalid("trim point out of range"))?;
@@ -925,6 +1179,20 @@ pub(crate) fn hd_title(
             });
             let _ = encodes.insert(parts.len(), Some(encode));
             parts.push((HdSource::Encoded(es), Vec::new()));
+        }
+        // M6.1344: black after the video, up to the end of the sound (Encore CS6 makes a title as long as its longest audio
+        // track; M6.1348: or its subtitles, or a chapter left past them), in the title's coding: that of a clip that goes
+        // on as it is alone, too.
+        if let Some((_, title_end)) = disccraft_dvd::black_after_video(project, timeline) {
+            disccraft_dvd::check_title_length(project, timeline, title_end)
+                .map_err(|error| BdError::Prepare(error.to_string()))?;
+            let end = hd_pictures(u64::from(title_end), standard_rate, (fps_num, fps_den));
+            let black = end.saturating_sub(at);
+            if black > 0 {
+                let _ = encodes.insert(parts.len(), None);
+                let (key, options) = in_coding(video, narrow, &options, title_codec);
+                parts.push(black_part(cache_dir, black, &key, &options)?);
+            }
         }
         for (clip, units) in to_encode.iter().zip(clips_encoded(&to_encode, progress)?) {
             if let Some((_, made)) = parts.get_mut(clip.part) {
@@ -976,21 +1244,25 @@ pub(crate) fn hd_title(
         .iter()
         .map(|time| places.as_ref().map_or(*time, |places| places.time(*time)))
         .collect();
+    // (The black of a chapter in the black after the video is in the title's coding, M6.1344.)
+    let (made_key, made_options) = in_coding(video, narrow, &options, title_codec);
     let made = ChapterTitle {
         cache_dir,
-        format: format_id,
+        format: &made_key,
         rate: title_rate(project, video_format),
-        options: &options,
+        options: &made_options,
     };
     let pieces = on_chapters(parts, (&encodes, &starts), &chapters, &made, progress)?;
     // M6.1030: and the joins in the player's buffer in time.
     let parts = in_time(pieces, &made, progress)?;
     let parts = if title_codec == HdCodec::H264 {
+        // M6.1383: a picture alone (a chapter's group of one, a gap of one) apart from the IDR pictures beside it.
+        let parts = crate::alone::told_apart(parts)?;
         as_they_say(parts, (fps_num, fps_den))
     } else {
         parts
     };
-    let (streams, units) = join_hd_clips(parts, (fps_num, fps_den))?;
+    let (streams, units, moved) = join_hd_clips_moved(parts, (fps_num, fps_den))?;
     let mut subtitles = disccraft_dvd::subtitle_tracks_sized(
         project,
         timeline,
@@ -1014,7 +1286,27 @@ pub(crate) fn hd_title(
         subtitles,
         places,
         clips,
+        moved,
     }))
+}
+
+/// The key of the format `video` (`narrow`: a narrower title's width, M6.393 / M6.1388) in `codec`, and `options` in it: a title's
+/// own (M6.1344: a clip that goes on the disc as it is alone may be of the other coding than the disc's).
+fn in_coding(
+    video: BdVideo,
+    narrow: Option<u32>,
+    options: &HdOptions,
+    codec: HdCodec,
+) -> (String, HdOptions) {
+    let options = HdOptions {
+        codec,
+        ..options.clone()
+    };
+    let mut key = format_key(video, codec, narrow);
+    if video.is_sd() {
+        key.push_str(&sd_key(&options));
+    }
+    (key, options)
 }
 
 /// A clip of a title that is encoded.
@@ -1159,8 +1451,12 @@ fn kept_clips(
 ) -> Result<Option<KeptClips>, BdError> {
     use disccraft_dvd::Passthrough;
     let alone = room.alone;
-    // M6.994: one whose pictures change on the way is encoded.
-    if disccraft_dvd::plays_other_kinds(project, source) {
+    // M6.994: one whose pictures change on the way is encoded. M6.1334: and one whose headers ask a decoder for a buffer
+    // larger than its level allows (Encore CS6 converts such MPEG-2). M6.1349: H.264 that needs no more than a player has
+    // goes on as it is, with DiscCraft's HRD ([`HdSource::told`]). M6.1361: and H.264 that would not play right as it is.
+    if disccraft_dvd::plays_other_kinds(project, source)
+        || disccraft_dvd::bd_player_misfit_in(project, source, Some(format)).is_some()
+    {
         return Ok(None);
     }
     let prepare = |error: disccraft_dvd::DvdError| BdError::Prepare(error.to_string());
@@ -1179,11 +1475,11 @@ fn kept_clips(
     // HD MPEG-2 (HDV, a broadcast recording: M10.22; an .m2v: M6.370) goes on the disc as it is too: as the
     // only clip of its title, or (M6.385) beside the title's other clips when the title's video is MPEG-2 and
     // the file's pictures are the title's width (the disc's 1920, or HDV's 1440: M6.388 / M6.393). Trimmed,
-    // it is cut at its GOPs.
+    // it is cut at its GOPs. M6.1317: not with a GOP longer than a second (Encore CS6 converts it).
     let joins = options.codec == HdCodec::Mpeg2
         && disccraft_transcode::probe_video(source).is_ok_and(|probe| probe.width == options.width);
     let passthrough = match passthrough {
-        None if alone || joins => {
+        None if (alone || joins) && disccraft_dvd::bd_mpeg2_long_gop(project, source).is_none() => {
             disccraft_dvd::demux_mpeg2_for_bd(source, cache_dir, format).map_err(prepare)?
         }
         other => other,
@@ -1278,7 +1574,7 @@ fn kept_clips(
             later,
         }));
     }
-    if room.until.is_some() && !alone {
+    if room.until.is_some() && (!alone || room.held) {
         let units = found.units().map_err(prepare)?;
         if let Some(kept) = fitted(frames_of(&units, hd), progress)? {
             return Ok(kept);
@@ -1315,6 +1611,8 @@ fn kept_clips(
 struct Room {
     /// They are all the title has.
     alone: bool,
+    /// M6.1393: the last of them holds its last picture after its pictures: as long as the timeline has it, alone too.
+    held: bool,
     /// The picture of the title they start with.
     start: u64,
     /// The frame of the timeline they end at, if it is known.
@@ -1328,7 +1626,7 @@ impl Room {
     /// pictures): up to the one nearest their end on the timeline. The last ones are as they are, unless the title would be
     /// more than a picture from its length on the timeline.
     fn pictures(&self, natural: u64, (standard, hd): ((u32, u32), (u32, u32))) -> u64 {
-        let Some(until) = self.until.filter(|_| !self.alone) else {
+        let Some(until) = self.until.filter(|_| !self.alone || self.held) else {
             return natural;
         };
         // (Times the two rates: whole numbers.)
@@ -1499,6 +1797,7 @@ fn own_clip(
             ..clip_rendering(asset)
         },
         mode: clip_mode(asset),
+        preset: clip_preset(asset),
         ..options.clone()
     };
     let mut key = format_key(
@@ -1666,17 +1965,41 @@ fn clip_mode(asset: &disccraft_project::Asset) -> disccraft_transcode::RateMode 
     }
 }
 
-/// What besides the format and rates makes a clip's encode another one: its quality, rendering and way of keeping
-/// the rate.
-fn clip_coding(asset: &disccraft_project::Asset) -> ClipCoding {
-    (clip_quality(asset), clip_rendering(asset), clip_mode(asset))
+/// M6.1328: what a clip of `asset` is encoded with of its own Blu-ray setting besides its rates (its preset's GOP and least
+/// rate; M6.1332, its field order); DiscCraft's without one.
+fn clip_preset(asset: &disccraft_project::Asset) -> disccraft_transcode::hd::HdPreset {
+    if asset.bluray_transcode.is_none() {
+        return disccraft_transcode::hd::HdPreset::default();
+    }
+    disccraft_transcode::hd::HdPreset {
+        gop: disccraft_transcode::GopShape {
+            m: asset.bluray_gop_m,
+            n: asset.bluray_gop_n,
+        },
+        min_kbps: asset.bluray_min_kbps.unwrap_or(0),
+        field_top_first: asset
+            .bluray_field_order
+            .and_then(disccraft_project::FieldOrder::top_first),
+    }
 }
 
-/// A clip's quality, rendering and way of keeping the rate ([`clip_coding`]).
+/// What besides the format and rates makes a clip's encode another one: its quality, rendering, way of keeping the rate
+/// and (M6.1328) its own GOP and least rate.
+fn clip_coding(asset: &disccraft_project::Asset) -> ClipCoding {
+    (
+        clip_quality(asset),
+        clip_rendering(asset),
+        clip_mode(asset),
+        clip_preset(asset),
+    )
+}
+
+/// A clip's quality, rendering, way of keeping the rate and own GOP and least rate ([`clip_coding`]).
 pub(crate) type ClipCoding = (
     u8,
     disccraft_transcode::Rendering,
     disccraft_transcode::RateMode,
+    disccraft_transcode::hd::HdPreset,
 );
 
 /// The target and peak bit rates (kbit/s) a clip of `asset` is encoded at: the asset's own Blu-ray transcode
@@ -1720,6 +2043,8 @@ struct ClipPictures {
     until: Option<u64>,
     /// Another clip comes after it.
     followed: bool,
+    /// M6.1393: its last picture is held after its pictures ([`disccraft_dvd::held_seconds`]).
+    held: bool,
 }
 
 impl ClipPictures {
@@ -1774,12 +2099,18 @@ fn clip_pictures(
             followed: clip.saturating_add(1) < videos.len(),
             ..ClipPictures::default()
         };
-        let seconds = project
+        let pictures_seconds = project
             .assets
             .get(video)
             .and_then(|asset| disccraft_transcode::probe_video(&asset.media_file()).ok())
             .map(|probe| probe.seconds);
-        if let Some(seconds) = seconds {
+        // M6.1393: a QuickTime movie whose sound plays on after its pictures is shown as long as its sound, its last
+        // picture held (as Encore CS6's clip of it is): its encode makes as many pictures, and one that goes on the disc as
+        // it is has those after its own encoded ([`Room::held`]).
+        let held = disccraft_dvd::held_seconds(project, *video);
+        plan.held = held.is_some();
+        let seconds = pictures_seconds.map(|pictures| held.unwrap_or(pictures));
+        if let Some((seconds, pictures_seconds)) = seconds.zip(pictures_seconds) {
             // `as` saturates, and takes what is no number as 0.
             let whole = (seconds * f64::from(standard.0) / f64::from(standard.1)).round() as u64;
             let trim = timeline.video_trim(clip);
@@ -1794,12 +2125,13 @@ fn clip_pictures(
             let second = |frame: u64| frame as f64 * f64::from(standard.1) / f64::from(standard.0);
             let end = trim
                 .end
-                .map_or(seconds, |end| second(u64::from(end)).min(seconds));
+                .map_or(seconds, |end| second(u64::from(end)).min(seconds))
+                .min(pictures_seconds);
             let natural = ((end - second(start)).max(0.0) * f64::from(hd.0)
                 / f64::from(hd.1.max(1)))
             .round()
             .max(1.0) as u64;
-            plan.own = (count != natural && plan.followed).then_some(count);
+            plan.own = (count != natural && (plan.followed || plan.held)).then_some(count);
             plan.natural = natural;
             plan.until = Some(frames);
         }
@@ -1895,18 +2227,20 @@ pub(crate) fn frame_to_90k(frame: i64, rate: (u32, u32)) -> Option<i64> {
 /// M6.788: gives the clip that starts at `first` of `units` and what is before it decoding times one after the other, in
 /// frames of `rate`. A clip whose pictures wait for fewer others to be shown than this one's do (an encode, in front of a
 /// camcorder's) has its last ones decoded with this one's first: those, and as many before them as it takes, are decoded
-/// earlier.
+/// earlier. M6.1396: the units whose decoding times it changed, if any.
 fn decoded_in_turn(
     units: &mut [AccessUnit],
     first: usize,
     rate: (u32, u32),
-) -> Result<(), BdError> {
+) -> Result<Option<std::ops::RangeInclusive<usize>>, BdError> {
     let out_of_range = || invalid("HD time stamp out of range");
     let frame = |time: i64| frame_of_90k(time, rate).ok_or_else(out_of_range);
     let time = |frame: i64| frame_to_90k(frame, rate).ok_or_else(out_of_range);
     if first == 0 {
-        return Ok(());
+        return Ok(None);
     }
+    // (M6.1396: the units it moves.)
+    let mut moved: Option<std::ops::RangeInclusive<usize>> = None;
     // The I picture of an open group whose leading pictures are not of the clip: decoded where the last of those would be,
     // not before them, so the clip before it keeps its times.
     if let Some([key, next]) = units
@@ -1916,6 +2250,7 @@ fn decoded_in_turn(
         let latest = frame(next.dts)?.saturating_sub(1).min(frame(key.pts)?);
         if frame(key.dts)? < latest {
             key.dts = time(latest)?;
+            moved = Some(first..=first);
         }
     }
     for at in (1..=first).rev() {
@@ -1930,8 +2265,10 @@ fn decoded_in_turn(
             break;
         }
         before.dts = time(latest)?;
+        let end = moved.as_ref().map_or(at - 1, |moved| *moved.end());
+        moved = Some(at - 1..=end);
     }
-    Ok(())
+    Ok(moved)
 }
 
 /// The frames (of `rate`) a clip of `units` lasts: to the end of the last picture it shows, though one before it is
@@ -1955,7 +2292,21 @@ pub(crate) fn join_hd_clips(
     parts: Vec<(HdSource, Vec<AccessUnit>)>,
     rate: (u32, u32),
 ) -> Result<(Vec<(u64, usize, HdSource)>, Vec<AccessUnit>), BdError> {
-    let mut streams = Vec::with_capacity(parts.len());
+    join_hd_clips_moved(parts, rate).map(|(streams, units, _)| (streams, units))
+}
+
+/// The streams and the units of [`join_hd_clips`], and which of the streams have pictures decoded at other times than in
+/// their own clip ([`decoded_in_turn`]: M6.1396).
+pub(crate) type Joined = (Vec<(u64, usize, HdSource)>, Vec<AccessUnit>, Vec<bool>);
+
+/// [`join_hd_clips`], and which of the streams have pictures decoded at other times than in their own clip (M6.1396:
+/// [`decoded_in_turn`]): the times their own messages say are not the disc's.
+pub(crate) fn join_hd_clips_moved(
+    parts: Vec<(HdSource, Vec<AccessUnit>)>,
+    rate: (u32, u32),
+) -> Result<Joined, BdError> {
+    let mut streams: Vec<(u64, usize, HdSource)> = Vec::with_capacity(parts.len());
+    let mut retimed: Vec<bool> = Vec::with_capacity(parts.len());
     let mut units = Vec::new();
     let mut base = 0_u64;
     let mut frames_before = 0_i64;
@@ -1988,17 +2339,26 @@ pub(crate) fn join_hd_clips(
                 keyframe: unit.keyframe,
             });
         }
-        decoded_in_turn(&mut units, first, rate)?;
+        let changed = decoded_in_turn(&mut units, first, rate)?;
+        if let Some(changed) = &changed {
+            // (Each stream before it whose units reach into those it moved.)
+            let starts = streams.iter().map(|(_, start, _)| *start);
+            let ends = starts.clone().skip(1).chain(std::iter::once(first));
+            for ((start, end), retimed) in starts.zip(ends).zip(retimed.iter_mut()) {
+                *retimed |= start <= *changed.end() && *changed.start() < end;
+            }
+        }
         frames_before = frames_before
             .checked_add(frames)
             .ok_or_else(|| invalid("too many HD pictures"))?;
         // A clip without pictures has no bytes to find.
         if end > base {
             streams.push((base, first, path));
+            retimed.push(changed.is_some_and(|changed| *changed.end() >= first));
         }
         base = end;
     }
-    Ok((streams, units))
+    Ok((streams, units, retimed))
 }
 
 /// Whether the HD video of every timeline clip that plays `asset` is in `cache_dir`, encoded for the project as
@@ -2013,13 +2373,18 @@ pub(crate) fn hd_transcoded(
         return false;
     };
     let mut clips = 0usize;
-    for timeline in project.timelines.values() {
+    // (M6.1321: on an SD Blu-ray, its HD titles: the others' video is a DVD's.)
+    let titles = project.timelines.values();
+    for timeline in titles.filter(|timeline| disccraft_dvd::encodes_title(project, timeline)) {
+        // (M6.1388: worked out once a title.)
+        let mut narrow = None;
         for (clip, video) in timeline.videos().into_iter().enumerate() {
             if video != asset {
                 continue;
             }
             clips += 1;
-            let cached = clip_paths(project, cache_dir, &budget, (timeline, clip, asset))
+            let narrow = *narrow.get_or_insert_with(|| narrow_of(project, timeline));
+            let cached = clip_paths(project, cache_dir, &budget, (timeline, clip, asset), narrow)
                 .is_some_and(|(es, index, _)| es.is_file() && index.is_file());
             if !cached {
                 return false;
@@ -2041,19 +2406,19 @@ fn clip_paths(
         usize,
         disccraft_project::AssetId,
     ),
+    narrow: Option<u32>,
 ) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
-    // In its own format (M6.325) and codec (M10.39), at that codec's rates.
-    let format = project.asset_bd_video(asset);
-    let codec = codec(project.asset_bd_codec(asset), format);
-    let rates = budget.rates_for(codec == HdCodec::Mpeg2);
+    // In its title's format (its video's own, M6.325, or M6.1321 the HD one it is kept in on an SD disc) and codec (M10.39),
+    // at that codec's rates, as [`hd_title`] makes it.
+    let format = disccraft_dvd::title_bd_video(project, timeline);
+    let codec = codec(disccraft_dvd::title_bd_codec(project, timeline), format);
+    let rates = budget.rates_for(format, codec == HdCodec::Mpeg2);
     let found = project.assets.get(&asset)?;
     // At the asset's own bit rate, when it has one.
     let rates = chosen_rates(project, timeline, found, clip_rates(found, rates));
     let coding = clip_coding(found);
     // As many pictures as a build makes of it (M6.810).
-    let rate = format
-        .hd()
-        .map_or_else(|| standard_rate(project), |(_, _, num, den)| (num, den));
+    let (_, rate) = format.coded(project.settings.standard);
     let pictures = clip_pictures(project, timeline, rate)
         .get(clip)
         .and_then(|pictures| pictures.own);
@@ -2063,7 +2428,7 @@ fn clip_paths(
         &media,
         (
             (
-                title_key(project, timeline, format, codec).as_str(),
+                title_key(project, timeline, (format, codec), narrow).as_str(),
                 title_rate(project, format),
             ),
             rates,
@@ -2072,6 +2437,13 @@ fn clip_paths(
         Stretch::Clip(timeline.video_trim(clip), pictures, 0),
     )
     .ok()
+}
+
+/// M6.1388: [`title_narrow`] of `timeline`'s title in its format and codec, as [`clip_paths`] takes them.
+fn narrow_of(project: &Project, timeline: &disccraft_project::Timeline) -> Option<u32> {
+    let format = disccraft_dvd::title_bd_video(project, timeline);
+    let codec = codec(disccraft_dvd::title_bd_codec(project, timeline), format);
+    title_narrow(project, timeline, format, codec)
 }
 
 /// M6.572: the HD video (an elementary stream) of clip `clip` of timeline `timeline` in `cache_dir`, as the disc
@@ -2086,7 +2458,8 @@ pub(crate) fn hd_clip_video(
     let budget = disccraft_dvd::hd_budget(project).ok()??;
     let timeline = project.timeline(timeline)?;
     let asset = *timeline.videos().get(clip)?;
-    let (es, index, _) = clip_paths(project, cache_dir, &budget, (timeline, clip, asset))?;
+    let narrow = narrow_of(project, timeline);
+    let (es, index, _) = clip_paths(project, cache_dir, &budget, (timeline, clip, asset), narrow)?;
     (es.is_file() && index.is_file()).then_some(es)
 }
 
@@ -2101,13 +2474,16 @@ pub(crate) fn revert_hd(
         return 0;
     };
     let mut removed = 0usize;
-    for timeline in project.timelines.values() {
+    let titles = project.timelines.values();
+    for timeline in titles.filter(|timeline| disccraft_dvd::encodes_title(project, timeline)) {
+        let mut narrow = None;
         for (clip, video) in timeline.videos().into_iter().enumerate() {
             if video != asset {
                 continue;
             }
+            let narrow = *narrow.get_or_insert_with(|| narrow_of(project, timeline));
             let Some((es, index, scan)) =
-                clip_paths(project, cache_dir, &budget, (timeline, clip, asset))
+                clip_paths(project, cache_dir, &budget, (timeline, clip, asset), narrow)
             else {
                 continue;
             };
@@ -2233,6 +2609,43 @@ fn hash_shown_otherwise(source: &Path, hasher: &mut std::collections::hash_map::
     }
 }
 
+/// M6.1316: adds to the name of an SD Blu-ray's H.264 encode (`format`, [`sd_key`]) of `source` what it makes otherwise than
+/// before: the picture in the middle of the frame as on a DVD (it was fitted into all 720 pixels), and on an NTSC one
+/// (`rate` frames a second, `interlaced`) fields made of pictures of their own times the bottom one first. Other encodes'
+/// names stay as they were.
+fn hash_sd_frame(
+    source: &Path,
+    (format, rate, interlaced): (&str, (u32, u32), bool),
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+) {
+    use std::hash::Hash;
+    let Some((standard, wide)) = sd_frame(format) else {
+        return;
+    };
+    if disccraft_transcode::moved_on_an_sd_blu_ray(source, standard, wide) {
+        "active width".hash(hasher);
+    }
+    if interlaced
+        && standard == disccraft_transcode::Standard::Ntsc
+        && disccraft_transcode::makes_its_fields(source, rate)
+    {
+        "made bottom first".hash(hasher);
+    }
+}
+
+/// M6.1316: the TV standard of an SD Blu-ray's H.264 coded as `format` says ([`format_key`] and [`sd_key`]: its lines,
+/// and `w` when it is shown 16:9), and whether it is 16:9; `None` for an HD format's.
+fn sd_frame(format: &str) -> Option<(disccraft_transcode::Standard, bool)> {
+    let rest = format.strip_prefix(BdVideo::Sd.id())?;
+    rest.split('-').find_map(|part| match part {
+        "480" => Some((disccraft_transcode::Standard::Ntsc, false)),
+        "480w" => Some((disccraft_transcode::Standard::Ntsc, true)),
+        "576" => Some((disccraft_transcode::Standard::Pal, false)),
+        "576w" => Some((disccraft_transcode::Standard::Pal, true)),
+        _ => None,
+    })
+}
+
 /// Adds to an encode's name what makes its pictures move otherwise than they did before, for `source` in a format of `rate`
 /// (numerator, denominator) frames a second, `interlaced` or not, with Encore's frame blending (`blends`) or without.
 fn hash_pace(
@@ -2270,13 +2683,37 @@ fn hash_pace(
     }
 }
 
+/// M6.1328: what an own Blu-ray preset adds to an encode's keys: its GOP's M of 2 and its N (DiscCraft's own, M 3, leaves
+/// the keys as they were); M6.1332, its field order in an `interlaced` format (Automatic leaves them as they were).
+fn hash_preset(
+    preset: &disccraft_transcode::hd::HdPreset,
+    interlaced: bool,
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+) {
+    if preset.gop.m.is_some_and(|m| m < 3) {
+        "gop-m:2".hash(hasher);
+    }
+    if let Some(n) = preset.gop.n {
+        "gop-n".hash(hasher);
+        n.hash(hasher);
+    }
+    if let Some(top_first) = preset.field_top_first.filter(|_| interlaced) {
+        (if top_first {
+            "fields:upper"
+        } else {
+            "fields:lower"
+        })
+        .hash(hasher);
+    }
+}
+
 /// Where the HD encode of `source` in `format` (of `rate` frames a second, `interlaced` or not) is kept, of the part of it
 /// that `stretch` names: the ES, its index and, for one-pass VBR, the scan of its frames (M6.760: `hd-<key>.scan`, the key
 /// without the rates, so an encode at only another rate reads it; [`transcode_h264_range`]).
 pub(crate) fn cached_paths(
     cache_dir: &Path,
     source: &Path,
-    ((format, (rate, interlaced)), rates, (quality, rendering, mode)): (
+    ((format, (rate, interlaced)), rates, (quality, rendering, mode, preset)): (
         (&str, ((u32, u32), bool)),
         (u32, u32),
         ClipCoding,
@@ -2365,6 +2802,7 @@ pub(crate) fn cached_paths(
         (interlaced, rendering.frame_blend),
         &mut hasher,
     );
+    hash_sd_frame(source, (format, rate, interlaced), &mut hasher);
     // M6.790: interlaced video with more than 8-bit 4:2:0 was encoded with its two fields' colours mixed, or scaled a
     // field at a time.
     if disccraft_transcode::is_interlaced_with_full_chroma(source) {
@@ -2378,6 +2816,10 @@ pub(crate) fn cached_paths(
     // M6.799: the fields of some H.264 (its order counts against its `pic_struct`) were taken the wrong way round.
     if disccraft_transcode::fields_were_swapped(source) {
         "swapped fields".hash(&mut hasher);
+    }
+    // M6.1385: the pictures of another size than the first ones (HD after SD) were drawn with the first ones' pixels.
+    if disccraft_transcode::drew_others_with_its_pixels(source) {
+        "others' own pixels".hash(&mut hasher);
     }
     hash_wrong_pictures(source, rate, stretch, &mut hasher);
     let resized = !rendering.max_quality
@@ -2409,6 +2851,12 @@ pub(crate) fn cached_paths(
             disccraft_transcode::RateMode::Vbr2Pass => "vbr2pass".hash(hasher),
             disccraft_transcode::RateMode::Cbr => "cbr".hash(hasher),
         }
+        hash_preset(&preset, interlaced, hasher);
+    }
+    // M6.1328: and a least rate of its own in VBR (not the scan's).
+    if preset.min_kbps > 0 && mode != disccraft_transcode::RateMode::Cbr {
+        "min".hash(&mut hasher);
+        preset.min_kbps.min(rates.0).hash(&mut hasher);
     }
     let key = hasher.finish();
     let scan = scan.finish();
@@ -2418,6 +2866,37 @@ pub(crate) fn cached_paths(
         (mode == disccraft_transcode::RateMode::Vbr)
             .then(|| disccraft_dvd::cache::file(cache_dir, &format!("hd-{scan:016x}.scan"))),
     ))
+}
+
+/// M6.1388: what tests count of [`HdTitle::together`].
+pub(crate) mod for_tests {
+    use std::path::Path;
+    use std::sync::{Mutex, PoisonError};
+
+    /// The marks whose recordings are counted, and how many times they were read through.
+    static COUNTED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+    /// A recording at `path` was read through for [`super::HdTitle::together`].
+    pub(super) fn read_through(path: &Path) {
+        let path = path.to_string_lossy();
+        let mut counted = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
+        for (mark, count) in counted.iter_mut() {
+            if path.contains(mark.as_str()) {
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    /// How many times a recording whose path has `mark` in it was read through for it, since the first time this was asked of
+    /// `mark` (which counts none).
+    pub(crate) fn reads(mark: &str) -> u64 {
+        let mut counted = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, count)) = counted.iter().find(|(known, _)| known == mark) {
+            return *count;
+        }
+        counted.push((mark.to_owned(), 0));
+        0
+    }
 }
 
 #[cfg(test)]
@@ -2457,6 +2936,7 @@ mod tests {
             subtitles: Vec::new(),
             places: None,
             clips: Vec::new(),
+            moved: Vec::new(),
         }
     }
 
@@ -2511,6 +2991,26 @@ mod tests {
             // Within a Blu-ray's 40 Mbps of video, the menus too.
             for (target, max) in [rates, super::menu_rates(BdCodec::Auto, video)] {
                 assert!(target <= max && max <= 40_000, "{video:?}");
+            }
+        }
+    }
+
+    /// M6.1420: the DVD crate codes the start of a still menu's video as the build codes its menus, to count it.
+    #[test]
+    fn the_still_menus_are_counted_as_they_are_coded() {
+        for video in BdVideo::ALL {
+            for codec in BdCodec::ALL {
+                let settings = disccraft_project::DiscSettings {
+                    kind: disccraft_project::DiscKind::BluRay,
+                    bd_video: video,
+                    bd_codec: codec,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    disccraft_dvd::hd_menu_options(&settings),
+                    options(codec, video, super::menu_rates(codec, video)),
+                    "{video:?} {codec:?}"
+                );
             }
         }
     }
@@ -2880,6 +3380,7 @@ mod tests {
         // 226 frames from picture 290 on: to 470.4.
         let room = Room {
             alone: false,
+            held: false,
             start: 290,
             until: Some(588),
             last: false,
@@ -2898,6 +3399,12 @@ mod tests {
             ..last
         };
         assert_eq!(alone.pictures(999, FILM), 999);
+        // M6.1393: alone too, one whose last picture is held after its own is as long as the timeline has it.
+        let held = Room {
+            held: true,
+            ..alone
+        };
+        assert_eq!(held.pictures(120, FILM), 180);
         let unknown = Room {
             until: None,
             ..room
@@ -2924,6 +3431,7 @@ mod tests {
             natural: 80,
             until: Some(688),
             followed: true,
+            held: false,
         };
         assert_eq!(clip.starting(470, FILM), (None, 0));
         let planned = ClipPictures {

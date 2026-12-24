@@ -36,11 +36,19 @@ pub(crate) struct Window {
     pub(crate) images: Vec<(egui::TextureId, egui::Rect)>,
     /// What assistive technology was told of the last pass, with `ctx.enable_accesskit()` ([`Window::unnamed`]).
     nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
+    /// M6.1445: the node assistive technology was told has the keyboard (a control inside a group has it, where egui's
+    /// focus is the group's).
+    pub(crate) told_focus: Option<egui::accesskit::NodeId>,
     /// The boxes the last pass drew in the line of the keyboard's mark (M6.1186, [`crate::accessible::mark_focus`]).
     pub(crate) focus_marks: Vec<egui::Rect>,
+    /// M6.1445: the boxes the last pass drew, outlined or filled, and their colour: among them craft-ui's focus rings
+    /// and the shade of a control with the keyboard.
+    pub(crate) outlines: Vec<(egui::Rect, egui::Color32)>,
     /// Whether the UI runtime takes the window's keys before each pass, as the app has it do from eframe's
     /// `raw_input_hook` (`framework_input`): the keys of its window commands (Ctrl+F6 to the next panel).
     pub(crate) runtime_keys: bool,
+    /// The pictures a renderer would have ([`Window::keep_pictures`]).
+    renderer: Option<crate::graphics::tests::Renderer>,
     _sandbox: Sandbox,
 }
 
@@ -71,7 +79,10 @@ impl Window {
             images: Vec::new(),
             nodes: Vec::new(),
             focus_marks: Vec::new(),
+            told_focus: None,
+            outlines: Vec::new(),
             runtime_keys: false,
+            renderer: None,
             _sandbox: sandbox,
         }
     }
@@ -84,6 +95,28 @@ impl Window {
             screen,
             ..Self::new()
         }
+    }
+
+    /// M6.1355: the pictures of the window (which has had no pass yet) are kept for another renderer, as the app has it do, and
+    /// each pass fails that paints with a picture the renderer was not given.
+    pub(crate) fn keep_pictures(&mut self) {
+        crate::graphics::KeptPictures::keep(&self.ctx);
+        self.renderer = Some(crate::graphics::tests::Renderer::default());
+    }
+
+    /// The colour in the middle of `picture` as the renderer has it ([`Self::keep_pictures`]).
+    pub(crate) fn middle_of(&self, picture: &egui::TextureHandle) -> [u8; 3] {
+        self.renderer
+            .as_ref()
+            .and_then(|renderer| renderer.middle(picture.id()))
+            .unwrap_or_else(|| panic!("the picture is not there"))
+    }
+
+    /// The window is drawn by a new renderer from now on, which has no picture yet (its graphics device was lost).
+    pub(crate) fn new_renderer(&mut self, drawn_by: crate::graphics::DrawnBy) {
+        self.renderer = Some(crate::graphics::tests::Renderer::default());
+        let missing = crate::graphics::KeptPictures::give_again(&self.ctx);
+        self.app.window_renewed(&self.ctx, drawn_by, missing);
     }
 
     /// The window has the focus from now on, or another app's.
@@ -156,9 +189,13 @@ impl Window {
         }
         let mut output = self.ctx.run_ui(input, |ui| app.ui(ui));
         app.dialogs.show_pending(None::<&eframe::Frame>);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.paint(&mut output);
+        }
         output.textures_delta.clear();
         if let Some(update) = output.platform_output.accesskit_update.take() {
             self.nodes = update.nodes;
+            self.told_focus = Some(update.focus);
         }
         self.cut.clear();
         for clipped in &output.shapes {
@@ -181,6 +218,10 @@ impl Window {
         for clipped in &output.shapes {
             focus_marks(&clipped.shape, &mut self.focus_marks);
         }
+        self.outlines.clear();
+        for clipped in &output.shapes {
+            outlines(&clipped.shape, &mut self.outlines);
+        }
         &self.shown
     }
 
@@ -201,6 +242,11 @@ impl Window {
         output.viewport_commands.into_values().flatten().collect()
     }
 
+    /// M6.1397: the window is `size` points large from the next pass on (as when it is dragged larger).
+    pub(crate) fn resize(&mut self, size: egui::Vec2) {
+        self.screen.0 = size;
+    }
+
     /// A few passes with no input (what a gesture opened is laid out and drawn).
     pub(crate) fn settle(&mut self) -> &[(String, egui::Rect)] {
         for _ in 0..3 {
@@ -209,17 +255,52 @@ impl Window {
         &self.shown
     }
 
-    /// Passes until the media files opened are read (their status line is over), at most two minutes.
+    /// M6.1325: passes until the Timeline Viewer has measured the length of timeline `id` (at most `LONGEST_WAIT`),
+    /// then a few to settle: the viewer asks for it without waiting (`asset.probe` on a thread of its own), and until
+    /// it is known each pass fits the view to the window again, taking back a zoom made meanwhile. Whether it is
+    /// measured.
+    pub(crate) fn settle_timeline(&mut self, id: u64) -> bool {
+        let started = std::time::Instant::now();
+        while !self.app.timeline_lengths.contains_key(&id)
+            && started.elapsed() < disccraft_test_support::LONGEST_WAIT
+        {
+            let _ = self.pass(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = self.settle();
+        self.app.timeline_lengths.contains_key(&id)
+    }
+
+    /// Passes until the media files opened are read (their status line is over), at most `LONGEST_WAIT`. M6.1357: by what
+    /// the engine says is still being opened (`asset.pending`), after a first pass whose drawing asks for the files it
+    /// needs: it went by the window's own flag, which a pass sets only once it has seen a file being opened, so on a busy
+    /// computer a file still being read could be taken for one read (a timeline a frame long).
     pub(crate) fn settle_media(&mut self) -> &[(String, egui::Rect)] {
         let reading = crate::i18n::tl!("Reading media…");
         let started = std::time::Instant::now();
-        while (self.app.media_pending || self.app.status == reading)
-            && started.elapsed() < std::time::Duration::from_secs(120)
+        let _ = self.pass(Vec::new());
+        while (self.app.media_pending || self.app.status == reading || self.media_opening())
+            && started.elapsed() < disccraft_test_support::LONGEST_WAIT
         {
             let _ = self.pass(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         self.settle()
+    }
+
+    /// M6.1357: whether the engine is still opening a media file of the project (its length, or its pictures).
+    fn media_opening(&mut self) -> bool {
+        let answer = self
+            .app
+            .session
+            .execute("asset.pending", &serde_json::json!({}))
+            .unwrap_or_default();
+        ["pending", "opening"].iter().any(|list| {
+            answer
+                .get(*list)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|ids| !ids.is_empty())
+        })
     }
 
     /// What the last pass drew that takes clicks and does not say what it is, after `ctx.enable_accesskit()`.
@@ -412,6 +493,56 @@ impl Window {
         self.settle()
     }
 
+    /// M6.1352: [`Self::click_at`] with the primary button and `modifiers` held (Shift+click: held keys are their own
+    /// event, as the platform sends them).
+    pub(crate) fn click_with_keys(
+        &mut self,
+        at: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> &[(String, egui::Rect)] {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let _ = self.pass(vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::PointerMoved(at),
+            button(true),
+        ]);
+        let _ = self.pass(vec![button(false)]);
+        let _ = self.pass(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        self.settle()
+    }
+
+    /// M6.1352: [`Self::drag`] with `modifiers` held all the way (a Shift+drag).
+    pub(crate) fn drag_with_keys(
+        &mut self,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> &[(String, egui::Rect)] {
+        let button = |at, pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let _ = self.pass(vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::PointerMoved(from),
+            button(from, true),
+        ]);
+        for step in 1..=4_u8 {
+            let at = from + (to - from) * (f32::from(step) / 4.0);
+            let _ = self.pass(vec![egui::Event::PointerMoved(at)]);
+        }
+        let _ = self.pass(vec![button(to, false)]);
+        let _ = self.pass(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        self.settle()
+    }
+
     /// Clicks the field showing `field`, selects what it holds, types `typed` over it and presses Enter.
     pub(crate) fn type_into(&mut self, field: &str, typed: &str) -> &[(String, egui::Rect)] {
         let _ = self.click(field);
@@ -443,6 +574,56 @@ fn focus_marks(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
             out.push(rect.rect);
         }
         egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| focus_marks(shape, out)),
+        _ => {}
+    }
+}
+
+/// The boxes and lines painted (M6.1445): each rect's stroke and its fill, and (M6.1454) each line, path and circle
+/// (where it lies and its colour), those of paint chunks moved by the chunk's transform: craft-ui marks a dock tab
+/// with the tab's outline as a path, which a look at the rects alone did not see.
+fn outlines(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+    let solid = |color: &egui::epaint::ColorMode| match color {
+        egui::epaint::ColorMode::Solid(color) => *color,
+        egui::epaint::ColorMode::UV(_) => egui::Color32::WHITE,
+    };
+    match shape {
+        egui::Shape::Rect(rect) => {
+            if rect.stroke.width > 0.0 {
+                out.push((rect.rect, rect.stroke.color));
+            }
+            if rect.fill.a() > 0 {
+                out.push((rect.rect, rect.fill));
+            }
+        }
+        egui::Shape::LineSegment { points, stroke } if stroke.width > 0.0 => {
+            out.push((egui::Rect::from_two_pos(points[0], points[1]), stroke.color));
+        }
+        egui::Shape::Path(path) if path.stroke.width > 0.0 || path.fill.a() > 0 => {
+            let color = if path.stroke.width > 0.0 {
+                solid(&path.stroke.color)
+            } else {
+                path.fill
+            };
+            out.push((egui::Rect::from_points(&path.points), color));
+        }
+        egui::Shape::Circle(circle) if circle.stroke.width > 0.0 => {
+            out.push((
+                egui::Rect::from_center_size(circle.center, egui::Vec2::splat(circle.radius * 2.0)),
+                circle.stroke.color,
+            ));
+        }
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| outlines(shape, out)),
+        egui::Shape::PaintChunk(shapes) => {
+            for clipped in shapes.iter() {
+                let mut inner = Vec::new();
+                outlines(&clipped.shape, &mut inner);
+                out.extend(
+                    inner
+                        .into_iter()
+                        .map(|(rect, color)| (clipped.transform_after_tessellation * rect, color)),
+                );
+            }
+        }
         _ => {}
     }
 }

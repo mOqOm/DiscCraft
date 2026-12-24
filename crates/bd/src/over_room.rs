@@ -1,10 +1,12 @@
 //! M6.1031: whether a title's video, once it is made, is in a player's buffer in time beside its sound. What goes on the
 //! disc as it is was asked before the build (`disccraft_dvd::refusal`) where its file tells; here it is certain, and so is
 //! what came of a bit rate chosen for a clip. A disc that such a title would be wrong on is not written, and the one that is
-//! there stays: Encore's build stops too.
+//! there stays: Encore's build stops too. M6.1398: what DiscCraft converted at a bit rate it worked out itself does not stop
+//! it, and the build's report tells of it ([`OverRoom::Own`]). M6.1408: beside the title's subtitles too, as they go on
+//! the disc ([`disccraft_dvd::subtitle_graphics`]).
 
 use disccraft_dvd::{ClipOverRoom, OverRoom, TitleAudio, TitleSource, TitleStreams};
-use disccraft_m2tsmux::{Buffer, MuxConfig, Picture, Room, Sound, StreamKind};
+use disccraft_m2tsmux::{Buffer, Graphic, MuxConfig, Picture, Room, Sound, StreamKind};
 use disccraft_project::{Asset, Project, Tick, Timeline, TimelineId};
 use disccraft_transcode::hd::HdCodec;
 
@@ -107,8 +109,11 @@ struct Allowed {
 }
 
 impl Allowed {
-    fn new(codec: HdCodec) -> Self {
+    /// Of video coded as `codec`, SD when `sd`.
+    fn new(codec: HdCodec, sd: bool) -> Self {
         let bits = match codec {
+            // (M6.1414: main level's, of an SD title.)
+            HdCodec::Mpeg2 if sd => 1_835_008.0,
             HdCodec::Mpeg2 => 9_781_248.0,
             HdCodec::H264 | HdCodec::Hevc => f64::from(disccraft_transcode::h264_hrd::CPB_SIZE),
         };
@@ -131,34 +136,43 @@ impl Allowed {
     }
 }
 
-/// Whether the video `hd` of `title` can be sent in time.
+/// Whether the video `hd` of `title` can be sent in time. M6.1398: `Some` when it cannot only for what DiscCraft converted at
+/// a rate it worked out itself ([`OverRoom::Own`]): the disc is made all the same, and the build's report tells of it.
 ///
 /// # Errors
 ///
 /// [`BdError::Invalid`] when it cannot, with where and why. Not for video that DiscCraft converts at a rate of its own.
-pub(crate) fn check(project: &Project, title: &TitleStreams, hd: &HdTitle) -> Result<(), BdError> {
+pub(crate) fn check(
+    project: &Project,
+    title: &TitleStreams,
+    hd: &HdTitle,
+) -> Result<Option<ClipOverRoom>, BdError> {
     let TitleSource::Timeline(id) = title.source else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(timeline) = project.timelines.get(&TimelineId(id)) else {
-        return Ok(());
+        return Ok(None);
     };
     let start = to_90k(title.first_pts)?;
     let sounds = sounds(&title.audio, start)?;
-    let Some(over) = over(project, timeline, (&sounds.0, sounds.1, start), hd) else {
-        return Ok(());
+    let graphics = disccraft_dvd::subtitle_graphics(&hd.subtitles, (hd.width, hd.height), start);
+    let judged = ((&sounds.0[..], &graphics[..]), sounds.1, start);
+    let Some(over) = over(project, timeline, judged, hd, false) else {
+        return Ok(over(project, timeline, judged, hd, true));
     };
-    let problem = over.problem(&project.settings);
+    let problem = over.problem(project);
     Err(invalid(&format!("\"{}\" {problem}", timeline.name)))
 }
 
 /// The first clip of `timeline` that is not in time, of those it is asked of, in its video `hd` beside `sounds` (`bits` a
-/// second), all from `start` on (90 kHz).
+/// second) and `graphics`, all from `start` on (90 kHz). With `worked_out` (M6.1398), what DiscCraft converted at a rate it
+/// worked out itself is asked of too, and found first ([`OverRoom::Own`]).
 fn over(
     project: &Project,
     timeline: &Timeline,
-    (sounds, bits, start): (&[Sound], u32, u64),
+    ((sounds, graphics), bits, start): ((&[Sound], &[Graphic]), u32, u64),
     hd: &HdTitle,
+    worked_out: bool,
 ) -> Option<ClipOverRoom> {
     let videos = timeline.videos();
     let asset = |clip: usize| project.assets.get(videos.get(clip)?);
@@ -171,11 +185,12 @@ fn over(
         })
         .collect();
     let buffer = match hd.codec {
+        HdCodec::Mpeg2 if hd.video.is_sd() => Buffer::MainLevel,
         HdCodec::Mpeg2 => Buffer::HighLevel,
         HdCodec::H264 | HdCodec::Hevc => Buffer::H264,
     };
     let from = i64::try_from(start).ok()?;
-    let mut allowed = Allowed::new(hd.codec);
+    let mut allowed = Allowed::new(hd.codec, hd.video.is_sd());
     let mut sources = hd.streams.iter().peekable();
     let mut own = false;
     let mut pictures = Vec::with_capacity(hd.units.len());
@@ -191,15 +206,28 @@ fn over(
         let bytes = match peaks.get(clip).copied().flatten() {
             _ if own => unit.len.into(),
             Some(peak) => allowed.of(decoded, unit.len.into(), peak),
+            None if worked_out => unit.len.into(),
             None => 0,
         };
         pictures.push(Picture { decoded, bytes });
         clips.push((clip, own));
     }
-    let room = Room::beside(sounds, &MuxConfig::default());
+    let room = Room::beside(sounds, &MuxConfig::default()).with_graphics(graphics);
     let stretch = room.late(pictures.iter().copied(), buffer, 0).next()?;
     let (until, _) = *clips.get(*stretch.end())?;
     let clip = room.most_over(&pictures, &stretch, |at| Some(clips.get(at)?.0))?;
+    // (M6.1398: what is told of then is a clip DiscCraft worked out a rate for: the last one up to there, when the one most
+    // over is another.)
+    let worked = |clip: usize| {
+        clips.contains(&(clip, false)) && peaks.get(clip).copied().flatten().is_none()
+    };
+    let clip = match clips.get(..=*stretch.end()) {
+        Some(before) if worked_out && !worked(clip) => {
+            let mut before = before.iter().rev().map(|(clip, _)| *clip);
+            before.find(|clip| worked(*clip))?
+        }
+        _ => clip,
+    };
     let own = clips.contains(&(clip, true));
     let (from, late) = (
         pictures.get(*stretch.start())?,
@@ -209,7 +237,9 @@ fn over(
     Some(ClipOverRoom {
         timeline: timeline.id,
         clip: asset(clip)?.name.clone(),
-        over: if own {
+        over: if worked_out {
+            OverRoom::Own
+        } else if own {
             OverRoom::AsItIs
         } else {
             OverRoom::Made
@@ -220,6 +250,7 @@ fn over(
         }),
         sound_kbps: bits / 1000,
         room_kbps: room.kbps(from.decoded),
+        subtitles: !graphics.is_empty(),
     })
 }
 
@@ -301,19 +332,32 @@ mod tests {
             subtitles: Vec::new(),
             places: None,
             clips: [0, 150, 300].map(|first| first * 3003).to_vec(),
+            moved: Vec::new(),
         };
         (project, title, hd)
     }
 
-    fn judged(
+    fn judged(judge: &(Project, TimelineId, HdTitle), seconds: usize) -> Option<ClipOverRoom> {
+        judged_as(judge, seconds, false)
+    }
+
+    /// [`judged`], what DiscCraft converted at a rate it worked out itself asked of too (`worked_out`, M6.1398).
+    fn judged_as(
         (project, title, hd): &(Project, TimelineId, HdTitle),
         seconds: usize,
+        worked_out: bool,
     ) -> Option<ClipOverRoom> {
         let start = START / 300;
         let (sounds, bits) = sounds(&[large_sound(seconds)], start).unwrap();
         assert_eq!(bits, 13_824_000);
         let timeline = project.timelines.get(title).unwrap();
-        over(project, timeline, (&sounds, bits, start), hd)
+        over(
+            project,
+            timeline,
+            ((&sounds, &[]), bits, start),
+            hd,
+            worked_out,
+        )
     }
 
     fn at_a_rate(kbps: u32, max_kbps: u32) -> BlurayTranscode {
@@ -409,9 +453,9 @@ mod tests {
         assert_eq!(verdicts[0], verdicts[1]);
     }
 
-    /// What DiscCraft converts at a rate of its own never stops the build; at a rate chosen for the clip it does when the
-    /// video takes it. A peak over the room with a target under it is lowered to the room, and an encoder that makes
-    /// more than it was asked for does not stop the build either.
+    /// What DiscCraft converts at a rate of its own never stops the build (M6.1398: the build's report tells of it); at a
+    /// rate chosen for the clip it does when the video takes it. A peak over the room with a target under it is lowered to
+    /// the room, and an encoder that makes more than it was asked for does not stop the build either.
     #[test]
     fn converted_video_is_told_when_its_rate_was_chosen() {
         let made = HdSource::Encoded(PathBuf::from("other.m2v"));
@@ -419,6 +463,27 @@ mod tests {
         let dir = disccraft_test_support::TempDir::new("bd-chosen-rates").unwrap();
         let sound = project.add_asset(&wav(&dir).unwrap()).unwrap();
         project.timeline_mut(title).unwrap().audio = vec![AudioTrack::of(sound)];
+        // M6.1398: at a rate of its own, the build's report tells of it.
+        let judge = (project.clone(), title, hd);
+        assert_eq!(judged(&judge, 15), None);
+        let told = judged_as(&judge, 15, true).unwrap();
+        assert_eq!((told.over, &*told.clip), (OverRoom::Own, "other"));
+        assert!((6.6..6.8).contains(&told.time.seconds()), "{told:?}");
+        assert_eq!((told.room_kbps, told.sound_kbps), (31_618, 13_824));
+        assert!((34_000..37_000).contains(&told.video_kbps), "{told:?}");
+        // (The window's words are made of it: `ui-egui`'s check window.)
+        let said = told.problem(&project);
+        assert!(
+            said.starts_with("may not send \"other\" in time at ")
+                && said
+                    .contains(": converted at the bit rate DiscCraft worked out for it, it takes ")
+                && said.contains(" kbit/s of sound a Blu-ray's stream has room for 31618 kbit/s; ")
+                && said.contains("; the disc was made all the same, and a player may stop there; "),
+            "{said}"
+        );
+        // (Not where it is in time.)
+        assert_eq!(judged_as(&self::title(40, &made), 15, true), None);
+        let hd = judge.2;
         let mut chosen = |kbps: Option<(u32, u32)>, hd: HdTitle| {
             let other = project.timelines.get(&title).unwrap().videos()[1];
             project.assets.get_mut(&other).unwrap().bluray_transcode =

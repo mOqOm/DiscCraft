@@ -4,14 +4,14 @@
 
 > **In this chapter**
 >
-> - Learn the names and roles of each part of the screen (menu bar, toolbar, panels)
+> - Learn the names and roles of each part of the screen (menu bar, Tools panel, panels)
 > - Change the panel layout and save it as a workspace
 
-Below the menu bar is the toolbar. At the very bottom is the status bar. The space between them is filled by panels
-(docked tab groups). The status bar shows the result of the previous operation and the progress during a build (a
+Below the menu bar is the Tools panel, a strip with the tools. At the very bottom is the status bar. The space between
+them is filled by panels (docked tab groups). The status bar shows the result of the previous operation and the progress during a build (a
 DiscCraft-only feature not found in Encore).
 
-![Screen layout: 1 Menu Bar, 2 Toolbar, 3 Project / Menus / Timelines / Build Panels, 4 Monitor / Menu Viewer / Flowchart, 5 Properties / Disc etc., 6 Library / Layers, 7 Timeline Viewer / Slideshow Viewer, 8 Status Bar](../images/en/screen/window-parts.png)
+![Screen layout: 1 Menu Bar, 2 Tools Panel, 3 Project / Menus / Timelines / Build Panels, 4 Monitor / Menu Viewer / Flowchart, 5 Properties / Disc etc., 6 Library / Layers, 7 Timeline Viewer / Slideshow Viewer, 8 Status Bar](../images/en/screen/window-parts.png)
 
 ## 4.1 Menu Bar
 
@@ -24,17 +24,17 @@ Encore's defaults by default. Commonly used items:
 - **Edit ▸ Preferences…**, **Edit ▸ History ▸** (rewind multiple operations from the list of undoable actions)
 - **Object ▸** (Convert to Button / Convert to Replacement Layer / Convert to Object, Create Subpicture, Thread Text into New Frame / Remove Text Threading, Specify Link…,
   Drop Shadow…, Flip, Rotate, Arrange, Align, Distribute)
-- **Menu ▸** (New Menu, Create Chapter Index, Replace Menu…, Add New Page, Edit Color Set…, Set User Operations…, Save
+- **Menu ▸** (New Menu, Create Chapter Index, Replace Menu…, Add New Page, Edit Menu Color Set…, Set User Operations…, Save
   Menu as File…, Save Menu as Template…, Set End Action…)
 - **Timeline ▸** (New Timeline / New Slideshow / New Chapter Playlist, add and remove tracks, import and export
   subtitles, add chapter points)
 - **View ▸** (Zoom, the menu alone or with one of its three subpictures, Safe Areas, Button Routing, Guides, Chapter Names)
-- **Window ▸** (Workspace, show/hide panels)
+- **Window ▸** (Workspace, show/hide panels, the Tools panel too)
 - **Help ▸** (Join the ArtCraft Discord… / ArtCraft Website / DiscCraft on GitHub / Report an Issue… / DiscCraft Help…
   (F1) / Reveal Log Files… / System Compatibility Report… / Check for Updates… / About DiscCraft). **DiscCraft Help…**
   opens this manual.
 
-## 4.2 Toolbar
+## 4.2 Tools Panel
 
 Menu editing tools are on the left, and workspace selection is on the far right.
 
@@ -51,6 +51,11 @@ Menu editing tools are on the left, and workspace selection is on the far right.
 To the right of these are the **Edit Menu in PhotoCraft** (Shift+Ctrl+M) and **Preview** (Alt+Ctrl+Space) buttons. The
 selected tool has a pressed-in appearance. Tools under the mouse cursor are outlined, and their icons turn gold.
 
+As in Encore, the tools are a panel (**Window ▸ Tools**, Ctrl+F4), at first a strip along the top that has no tab.
+Drag the dots at its left end to move it: dropped on a group, it becomes a tab there (**Tools**), with the tools above
+the **Workspace:** list; dropped on the top edge of the window, it is a strip again. **Window ▸ Tools** closes it and
+opens it where it was.
+
 ## 4.3 Panels
 
 By default, panels are arranged as follows.
@@ -66,8 +71,10 @@ By default, panels are arranged as follows.
 - **Project**: A list of all items (assets, timelines, menus, slideshows, playlists, chapter playlists, folders).
   Columns can be sorted, shown/hidden, and resized. **Move to Folder** moves an item into a folder or to the **Project root** (no folder).
   A click chooses a folder; a double-click, Enter or a click on its triangle opens or closes it, and **Edit ▸ Rename**
-  renames the chosen one. A new folder goes beside the chosen item or inside the chosen folder, and so does a new menu,
-  timeline or imported asset. Ctrl+click and Shift+click choose several rows; a drag moves them into a folder, onto an
+  renames the chosen one. **File ▸ New ▸ Folder…** asks for the new folder's name first (**New Folder Name**, with
+  **Untitled Folder** chosen, or **Untitled Folder 2** and so on when a folder there has that name; **Cancel** makes none). A new folder goes beside the chosen item or inside the chosen
+  folder, and so does a new menu, timeline or imported asset. As in Encore, folders are sorted with the other items by
+  the sorted column. Ctrl+click and Shift+click choose several rows; a drag moves them into a folder, onto an
   item's row into that item's folder, or onto the empty part of the panel to the top ([26.1](26-screen-reference.md#261-project-panel)).
   Right-click options include Open / Rename… / Set as First Play /
   Replace Asset… / Show in Explorer / Delete, etc.
@@ -79,18 +86,23 @@ By default, panels are arranged as follows.
   timeline offers Set as First Play / Copy / Clear / Rename… / Open / Preview from Here. Right-clicking a chapter offers
   Clear / Open / Preview from Here (the title starting from that chapter). The first chapter cannot be deleted.
 - **Build**: [Build Panel](14-build.md#14-building)
-- **Monitor**: Playback of the built disc and preview of timelines.
+- **Monitor**: Playback of the built disc and preview of timelines and [slideshows](07-slideshows.md#7-making-slideshows)
+  (of the viewer in front).
 
   > **Details**
   >
   > - The buttons on the bottom control bar follow Encore's layout: Zoom and Safe Area buttons on the left; in the
-  >   middle, five subtitle buttons | Previous Frame / Play/Stop / Next Frame | Previous Chapter / Current Chapter
-  >   Number / Next Chapter / Add Chapter Point; on the right, playback speed (0.5× to 8×. J slows down, L speeds up, K
+  >   middle, five subtitle buttons | Step Backward / Play/Stop / Step Forward (with Alt, to the previous / next GOP) | Previous Chapter / Current Chapter
+  >   Number / Next Chapter / Add Chapter; on the right, playback speed (0.5× to 8×. J slows down, L speeds up, K
   >   stops. Useful for finding where to place chapter points. Up to 2× plays audio without pitch change; faster than
   >   that mutes audio) and **Open Build Output**; at the far right, the current time in orange.
   > - When the Monitor is narrow, speed, Open Build Output, and subtitle buttons hide in that order.
   > - Below the bar is a scrubber with chapter flags.
   > - Home / End moves the playhead to the start / end.
+  > - Moving the playhead while the Monitor plays plays on from there, as in Encore (while it is dragged the playback
+  >   waits, until the button is let go). Adding or deleting a clip, an audio clip or a slide stops the playback; other
+  >   edits, such as a trim, play on with what is there now.
+  > - **Play** on a timeline or slideshow with nothing on it goes one frame on, in black, and stops.
   > - Poster frames are set in the Timeline menu.
 - **Menu Viewer**: The canvas for menus. Tab names match the open menu's name. The tab's ▼ lists **Close** (closes this
   menu in the viewer and shows the one opened before it), **Close All** (empties the viewer) and the menus opened in
@@ -112,10 +124,12 @@ By default, panels are arranged as follows.
   background is fixed).
 - **Library**: DiscCraft-specific presets (menus / buttons / images / backgrounds / layer sets / shapes / replacement
   layers) and your own items (including text items). Below the preview are icon buttons for each type. Clicking one
-  shows only that type (clicking the currently sole visible type again shows all). Ctrl+Click adds or removes a type
-  from the view. The list is outlined, with type icons before names (type name in tooltip on row hover). To the right
+  shows only that type, as in Encore. Ctrl+Click adds or removes a type from the view (to show them all again, Ctrl+Click
+  the hidden ones). The list is outlined, with type icons before names (type name in tooltip on row hover). To the right
   below are icon buttons: **Place**, **Replace**, **Set Background**, **New Menu**, **Add Item**, **Delete Item** (names
-  in tooltips; unusable items for the selection are dimmed).
+  in tooltips; unusable items for the selection are dimmed). A star on an icon marks the set's default menu, the one
+  **File ▸ New ▸ Menu** makes, and its default button, the one a timeline dragged onto a menu makes
+  ([9.1](09-menus.md#91-how-to-create-them)).
 - **Timeline Viewer**: A timeline (waveform) shaped like FilmCraft, with rulers and track headers in Encore's style. Top
   left shows **Timeline:** and **Source timecode:**, with orange timecodes below (Source indicates where the playhead position is
   within the clip file).
@@ -153,7 +167,7 @@ menu with the Panel Menu's items plus **Close Other Panels in Frame**. Layouts a
 
 The **≡** at the right end of each group's tab strip opens the Panel Menu: **Undock Panel**, **Undock Frame** (for the
 whole group), **Close Panel**, **Close Frame**, **Maximize Frame** (the group fills the window; click again, now showing
-**Restore Frame Size**, to restore other groups). Flowchart and Library have their own items below them.
+**Restore Frame Size**, to restore other groups). Flowchart, Library and Character have their own items below them.
 
 **Window ▸ Workspace** lists four built-in workspaces and any you have saved.
 
@@ -165,5 +179,5 @@ whole group), **Close Panel**, **Close Frame**, **Maximize Frame** (the group fi
 | Build | Build Panel and Disc |
 
 **New Workspace…** saves the current layout with a name (max 32 workspaces, names up to 64 characters). **Delete
-Workspace** and **Reset "Name"** are also here. You can also switch via the **Workspace** combo box at the right end of
-the toolbar.
+Workspace** and **Reset “‹name›”** are also here. You can also switch via the **Workspace** combo box at the right end of
+the Tools panel.

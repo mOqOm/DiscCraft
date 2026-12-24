@@ -5,14 +5,16 @@
 //! - **Shared fixtures:** some binaries make the same file under `target/fixtures/` when it is missing. Until a
 //!   run has passed with the fixtures there (`target/fixtures/.parallel-ready`), the binaries run one at a time.
 //!   A binary that fails among others is run again alone before it counts as failed.
-//! - **Hangs:** a binary that runs longer than the timeout is stopped and fails (M6.349's hang held a run for
-//!   50 minutes).
+//! - **Hangs:** a binary whose log says nothing new for the timeout (no test of it ended) is stopped and fails
+//!   (M6.349's hang held a run for 50 minutes). M6.1342: until then the timeout was for all of its tests together,
+//!   which a slow or busy computer needs longer for with nothing wrong ([`Progress`]).
 //! - **Output:** one line per binary as it finishes; the whole output of a failing one.
 //! - **Temporary folder:** each binary gets `target/xtask-test-tmp` as its temporary folder; a passing run that
 //!   leaves something of DiscCraft's there fails (M6.629, [`crate::test_temp`]). What the first run of a binary
 //!   that then passed alone left to be looked at again goes beside the logs (M6.726).
+//! - **Speed:** Windows is asked not to slow the binaries down to save power (M6.1342: [`FULL_SPEED`]).
 //! - **Settings:** `DISCCRAFT_TEST_JOBS` (binaries at once; default a quarter of the logical CPUs, 2 to 8) and
-//!   `DISCCRAFT_TEST_TIMEOUT` (seconds; default 900).
+//!   `DISCCRAFT_TEST_TIMEOUT` (seconds without a test ending; default 900).
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -49,7 +51,7 @@ pub fn run(root: &Path) -> Result<()> {
     let mut binaries: Vec<TestBinary> = build
         .artifacts
         .iter()
-        .filter(|artifact| artifact.test)
+        .filter(|artifact| artifact.test && artifact.target != FULL_SPEED)
         .filter_map(|artifact| {
             let executable = artifact.executable.clone()?;
             let package = artifact
@@ -64,6 +66,12 @@ pub fn run(root: &Path) -> Result<()> {
             })
         })
         .collect();
+    let full_speed = build
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.target == FULL_SPEED)
+        .and_then(|artifact| artifact.executable.clone())
+        .filter(|_| cfg!(windows));
     let built = started.elapsed().as_secs_f64();
 
     let target = root.join("target");
@@ -87,6 +95,7 @@ pub fn run(root: &Path) -> Result<()> {
     let places = Places {
         logs: &logs,
         temp: &temp,
+        full_speed: full_speed.as_deref(),
     };
     println!(
         "==> {} test binaries, {jobs} at a time{}",
@@ -130,7 +139,11 @@ pub fn run(root: &Path) -> Result<()> {
     for outcome in &failed {
         println!("\n---- {} ----", outcome.binary.label);
         if outcome.timed_out {
-            println!("stopped after {} s", timeout.as_secs());
+            println!(
+                "stopped after {:.0} s: no test ended in the last {} s, or it ran {MOST_TIMEOUTS} times that long",
+                outcome.seconds,
+                timeout.as_secs()
+            );
         }
         println!("{}", fs::read_to_string(&outcome.log).unwrap_or_default());
     }
@@ -190,11 +203,19 @@ pub fn run(root: &Path) -> Result<()> {
     }
 }
 
-/// Where a test binary's log and temporary files go.
+/// The example of disccraft-platform that has Windows not slow a program down to save power (M6.1342). Windows judges by
+/// itself which programs to slow down, for minutes at a time, also while somebody uses the computer; what sets it off was
+/// not found out. On a computer with two kinds of processors a program then got no time at all on the faster ones and did a
+/// tenth of its work, and all of it again once it had asked not to be slowed down. A gate took 1,328 s that way instead of
+/// 493, and the UI sweep ran out of its time. (A program of its own, as xtask calls no foreign function.)
+const FULL_SPEED: &str = "full_speed";
+
+/// Where a test binary's log and temporary files go, and the program that has it not slowed down.
 #[derive(Clone, Copy)]
 struct Places<'a> {
     logs: &'a Path,
     temp: &'a Path,
+    full_speed: Option<&'a Path>,
 }
 
 /// Runs `binaries` `jobs` at a time (in the order given), printing each as it finishes.
@@ -343,6 +364,14 @@ fn run_one(binary: &TestBinary, timeout: Duration, places: Places<'_>) -> Outcom
             return outcome;
         }
     };
+    if let Some(full_speed) = places.full_speed {
+        // (Not taken: the binary runs as it would have.)
+        let _ = Command::new(full_speed)
+            .arg(child.id().to_string())
+            .stdin(Stdio::null())
+            .status();
+    }
+    let mut progress = Progress::new(started);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -353,7 +382,7 @@ fn run_one(binary: &TestBinary, timeout: Duration, places: Places<'_>) -> Outcom
                 }
                 break;
             }
-            Ok(None) if started.elapsed() > timeout => {
+            Ok(None) if progress.is_stuck(length_of(&log), Instant::now(), timeout) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 outcome.timed_out = true;
@@ -365,6 +394,43 @@ fn run_one(binary: &TestBinary, timeout: Duration, places: Places<'_>) -> Outcom
     }
     outcome.seconds = started.elapsed().as_secs_f64();
     outcome
+}
+
+/// How many times the timeout a test binary may run in all, whatever it says.
+const MOST_TIMEOUTS: u32 = 4;
+
+/// M6.1342: whether a test binary gets on. Its log gets a line for each test that ends, so one that says nothing new for the
+/// timeout hangs; how long all of its tests take together depends on the computer and on what else runs there.
+struct Progress {
+    started: Instant,
+    /// When the log last grew, and its length since.
+    grew: Instant,
+    length: u64,
+}
+
+impl Progress {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            grew: started,
+            length: 0,
+        }
+    }
+
+    /// Whether the binary, its log `length` bytes long at `now`, is to be stopped.
+    fn is_stuck(&mut self, length: u64, now: Instant, timeout: Duration) -> bool {
+        if length != self.length {
+            self.length = length;
+            self.grew = now;
+        }
+        now.duration_since(self.grew) > timeout
+            || now.duration_since(self.started) > timeout.saturating_mul(MOST_TIMEOUTS)
+    }
+}
+
+/// How long the file is now (0: it cannot be read).
+fn length_of(file: &Path) -> u64 {
+    fs::metadata(file).map_or(0, |data| data.len())
 }
 
 /// Adds how the binary ended (`exit code: 0xc0000005`) to the end of its log.
@@ -460,8 +526,35 @@ fn timeout() -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{Next, Queue, TestBinary, failed_tests};
+    use super::{Next, Progress, Queue, TestBinary, failed_tests};
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    /// M6.1342: a binary whose tests go on ending is let run, one that says nothing more is stopped, and so is one that
+    /// never comes to an end.
+    #[test]
+    fn a_binary_that_gets_on_is_not_stopped() {
+        let timeout = Duration::from_secs(900);
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut progress = Progress::new(start);
+        assert!(!progress.is_stuck(0, at(899), timeout));
+        assert!(!progress.is_stuck(40, at(900), timeout));
+        assert!(
+            !progress.is_stuck(40, at(1_800), timeout),
+            "a test ended at 900"
+        );
+        assert!(progress.is_stuck(40, at(1_801), timeout));
+        assert!(!progress.is_stuck(80, at(1_802), timeout));
+        assert!(!progress.is_stuck(120, at(2_700), timeout));
+        assert!(!progress.is_stuck(160, at(3_600), timeout));
+        assert!(
+            progress.is_stuck(200, at(3_601), timeout),
+            "no end in sight"
+        );
+        let mut silent = Progress::new(start);
+        assert!(silent.is_stuck(0, at(901), timeout));
+    }
 
     /// M6.638: a binary on the card waits while another runs; the others go past it.
     #[test]

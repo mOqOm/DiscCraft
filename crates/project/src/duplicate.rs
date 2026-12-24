@@ -1,6 +1,7 @@
 //! Copies of a project's items (Encore: Copy and Paste, or Duplicate, in the Project panel): a menu with its
 //! pages, a timeline, a slideshow, a playlist or a chapter playlist gets a twin with a name of its own, in the same
-//! folder. Links to other items are kept; a link the item had to itself points at the copy.
+//! folder. Links to other items are kept; a link the item had to itself points at the copy. M6.1444: the copy is
+//! named as Encore names it, "<name> copy" (`crate::names`).
 //!
 //! M6.1242: a subtitle track whose file another track shows too gets a copy of its own before an edit
 //! ([`Project::own_subtitle_asset`]).
@@ -94,13 +95,12 @@ impl Project {
                 .find(|(from, _)| *from == page)
                 .map(|(_, to)| *to)
         };
-        let names: Vec<String> = self.menus.values().map(|menu| menu.name.clone()).collect();
-        let taken: Vec<&str> = names.iter().map(String::as_str).collect();
         let copies: Vec<_> = twins
             .iter()
             .filter_map(|(page, twin)| {
                 let mut copy = self.menu_twin(*page, *twin, &twin_of)?;
-                copy.name = copy_name(&copy.name, &taken);
+                // M6.1444: "<name> copy", numbered as Encore numbers it (it was "<name> 2"). The pages share the name.
+                copy.name = self.menu_copy_name(&copy.name);
                 copy.page_of = copy.page_of.and_then(twin_of);
                 Some(copy)
             })
@@ -200,8 +200,7 @@ impl Project {
             )));
         };
         let twin = TimelineId(self.alloc_id()?);
-        let names: Vec<&str> = self.timelines.values().map(|t| t.name.as_str()).collect();
-        copy.name = copy_name(&copy.name, &names);
+        copy.name = self.timeline_copy_name(&copy.name);
         copy.id = twin;
         let retarget = |link: &mut Link| {
             if let Link::Timeline { id: target, .. } = link
@@ -215,6 +214,11 @@ impl Project {
         retarget(&mut copy.popup_menu);
         retarget(&mut copy.parental_alternative);
         copy.override_link.iter_mut().for_each(retarget);
+        // M6.1310: and its chapters' end actions and overrides, as the timeline's own.
+        for chapter in &mut copy.chapters {
+            retarget(&mut chapter.end_action);
+            chapter.override_link.iter_mut().for_each(retarget);
+        }
         let _ = self.timelines.insert(twin, copy);
         self.place_like(id.0, twin.0);
         Ok(twin)
@@ -227,8 +231,7 @@ impl Project {
             )));
         };
         let twin = self.alloc_id()?;
-        let names: Vec<&str> = self.slideshows.values().map(|s| s.name.as_str()).collect();
-        copy.name = copy_name(&copy.name, &names);
+        copy.name = self.timeline_copy_name(&copy.name);
         copy.id = twin;
         let retarget = |link: &mut Link| {
             if matches!(link, Link::Slideshow { id: target } if *target == id) {
@@ -250,8 +253,7 @@ impl Project {
             )));
         };
         let twin = self.alloc_id()?;
-        let names: Vec<&str> = self.playlists.values().map(|p| p.name.as_str()).collect();
-        copy.name = copy_name(&copy.name, &names);
+        copy.name = self.playlist_copy_name(&copy.name);
         copy.id = twin;
         if matches!(copy.end_action, Link::Playlist { id: target } if target == id) {
             copy.end_action = Link::Playlist { id: twin };
@@ -268,12 +270,7 @@ impl Project {
             )));
         };
         let twin = self.alloc_id()?;
-        let names: Vec<&str> = self
-            .chapter_playlists
-            .values()
-            .map(|p| p.name.as_str())
-            .collect();
-        copy.name = copy_name(&copy.name, &names);
+        copy.name = self.timeline_copy_name(&copy.name);
         copy.id = twin;
         let retarget = |link: &mut Link| {
             // M6.1266: a link to one of its own entries goes to the same entry of the copy.
@@ -389,7 +386,8 @@ mod tests {
         };
         assert_ne!(twin, timeline);
         let copy = project.timeline(twin).ok_or("no copy")?;
-        assert_eq!(copy.name, "Feature 2");
+        // M6.1444: named as Encore names a copy (it was "Feature 2").
+        assert_eq!(copy.name, "Feature copy");
         assert_eq!(copy.video, asset);
         // Its loop is its own; its link to the menu is kept; it sits in the same folder.
         assert_eq!(
@@ -423,7 +421,7 @@ mod tests {
             return Err("not a menu".into());
         };
         let copy = project.menu(menu_twin).ok_or("no copy")?;
-        assert_eq!(copy.name, "Top 2");
+        assert_eq!(copy.name, "Top copy");
         assert_eq!(
             copy.end_action,
             Link::Menu {
@@ -431,13 +429,13 @@ mod tests {
                 button: None
             }
         );
-        // A second copy takes the next number.
+        // A second copy takes the next number (Encore's "Top copy 2").
         let again = project.duplicate(Duplicate::Menu(menu))?;
         assert_eq!(
             project
                 .menu(crate::ids::MenuId(again.id()))
                 .map(|m| m.name.clone()),
-            Some("Top 3".to_owned())
+            Some("Top copy 2".to_owned())
         );
         // What is not there cannot be copied.
         assert!(project.duplicate(Duplicate::Slideshow(9999)).is_err());

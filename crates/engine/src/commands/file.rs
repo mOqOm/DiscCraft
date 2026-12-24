@@ -32,7 +32,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Save",
         menu: &["File"],
         shortcut: Some("Ctrl+S"),
-        params: r#"{"path"?: string, "moveCache"?: bool (false: the transcodes beside the old project file stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
+        params: r#"{"path"?: string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
         enabled: always_enabled,
         run: run_save,
         journal: false,
@@ -42,7 +42,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Save As",
         menu: &["File"],
         shortcut: Some("Ctrl+Shift+S"),
-        params: r#"{"path": string, "moveCache"?: bool (false: the transcodes beside the old project file stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
+        params: r#"{"path": string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
         enabled: always_enabled,
         run: run_save_as,
         journal: false,
@@ -107,13 +107,26 @@ fn run_save(session: &mut Session, params: &Value) -> CommandResult {
 
 /// Saves the project to `target`; with `"moveCache": false` its transcodes stay where they are (M6.1132: an agent may
 /// read that folder only).
+///
+/// M6.1356: a project saved for the first time takes the transcodes its builds kept beside their output into its own
+/// cache, as the window's first save does (M6.636: [`disccraft_build::adopt_output_cache`]; while a build or a
+/// transcode works in them, once it ends: M6.685). The next build of the saved project converted everything again.
 fn save(session: &mut Session, command: &str, (target, params): (&Path, &Value)) -> CommandResult {
-    let saved = if opt_bool(params, "moveCache")? == Some(false) {
-        session.save_alone(target)
-    } else {
+    let unsaved = session
+        .unsaved_cache
+        .clone()
+        .filter(|_| session.path.is_none());
+    let moves = opt_bool(params, "moveCache")? != Some(false);
+    let saved = if moves {
         session.save(Some(target))
+    } else {
+        session.save_alone(target)
     };
     let saved = saved.map_err(|error| format!("{command}: {error}"))?;
+    if moves && let Some(old) = unsaved {
+        let own = disccraft_build::project_cache_dir(&saved, session.project.settings.kind);
+        let _ = disccraft_build::adopt_output_cache(&old, &own, false);
+    }
     Ok(saved_at(session, &saved))
 }
 

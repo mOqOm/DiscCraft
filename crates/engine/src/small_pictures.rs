@@ -6,6 +6,9 @@
 //! [`MOST_MAKERS`] threads, one photo at a time each, of a photo made smaller while it is read
 //! ([`disccraft_photo::small_picture`]). The last ones are kept in memory, and the thumbnails between runs too, beside the
 //! videos' (`disccraft_transcode::cached_blob`).
+//!
+//! M6.1419: so are the videos' thumbnails ([`video`]), each made by a thread that opens its file. They were made by the
+//! window's pass that found the file open, and only a few files stay open (`disccraft_transcode`'s `MAX_OPEN`).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -36,6 +39,8 @@ struct Key {
     edge: u32,
     over_black: bool,
     remembered: bool,
+    /// M6.1419: a video's thumbnail ([`video`]; the three before are not of it).
+    video: bool,
 }
 
 /// A small picture, or why there is none.
@@ -92,15 +97,30 @@ pub(crate) fn get(
     (edge, over_black, remembered): (u32, bool, bool),
     wait: bool,
 ) -> Option<Made> {
+    got(key_of(path, (edge, over_black, remembered), false), wait)
+}
+
+/// M6.1419: the thumbnail of the video at `path` (`crate::commands::video_thumbnail`), as [`get`] gives a still's.
+pub(crate) fn video(path: &Path, wait: bool) -> Option<Made> {
+    got(key_of(path, (0, false, true), true), wait)
+}
+
+/// The key of the file at `path` as it is now.
+fn key_of(path: &Path, (edge, over_black, remembered): (u32, bool, bool), video: bool) -> Key {
     let metadata = std::fs::metadata(path).ok();
-    let key = Key {
+    Key {
         path: path.to_path_buf(),
         length: metadata.as_ref().map_or(0, std::fs::Metadata::len),
         modified: metadata.and_then(|metadata| metadata.modified().ok()),
         edge,
         over_black,
         remembered,
-    };
+        video,
+    }
+}
+
+/// The small picture of `key`: kept, made now (`wait`), or made on a thread of its own (`None` until it is ready).
+fn got(key: Key, wait: bool) -> Option<Made> {
     {
         let mut state = state();
         if let Some(made) = state.made(&key) {
@@ -129,7 +149,7 @@ pub(crate) fn get(
     Some(made)
 }
 
-/// Whether a small picture of the still at `path` is being made, or waits to be.
+/// Whether a small picture of the still (or the thumbnail of the video) at `path` is being made, or waits to be.
 pub(crate) fn making(path: &Path) -> bool {
     let state = state();
     let mut keys = state.waiting.iter().chain(&state.making);
@@ -148,7 +168,11 @@ fn make_all() {
             state.making.push(key.clone());
             key
         };
-        let turn = disccraft_photo::Turn::to_read(&key.path);
+        let turn = match key.video {
+            // (As a file opened ahead: `disccraft_transcode::warm`.)
+            true => disccraft_photo::Turn::to_open(&key.path),
+            false => disccraft_photo::Turn::to_read(&key.path),
+        };
         let made = std::panic::catch_unwind(|| make(&key))
             .unwrap_or_else(|_| Err("the picture cannot be read".to_owned()));
         drop(turn);
@@ -161,6 +185,9 @@ fn make_all() {
 
 fn make(key: &Key) -> Result<Small, String> {
     let path = key.path.as_path();
+    if key.video {
+        return crate::commands::video_thumbnail(path);
+    }
     if key.remembered
         && let Some(small) = disccraft_transcode::cached_blob(BLOB, path).and_then(|b| read(&b))
     {

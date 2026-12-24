@@ -23,6 +23,19 @@ pub fn text() -> &'static str {
     release().unwrap_or(concat!(env!("CARGO_PKG_VERSION"), " (development build)"))
 }
 
+/// The commit this build was made from, its first twelve digits (M6.1360): `DISCCRAFT_COMMIT`, which the release workflow
+/// sets. `None` for a build from the source.
+#[must_use]
+pub fn commit() -> Option<&'static str> {
+    commit_of(option_env!("DISCCRAFT_COMMIT"))
+}
+
+fn commit_of(commit: Option<&str>) -> Option<&str> {
+    let commit = commit?.trim();
+    let hex = commit.chars().all(|c| c.is_ascii_hexdigit());
+    (hex && !commit.is_empty()).then(|| commit.get(..12).unwrap_or(commit))
+}
+
 /// The version in the release tag `tag`. (The workflow sets an empty one when it builds without a release.)
 fn release_of(tag: Option<&str>) -> Option<&str> {
     let tag = tag?.trim();
@@ -32,7 +45,7 @@ fn release_of(tag: Option<&str>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{number, release, release_of, text};
+    use super::{commit_of, number, release, release_of, text};
 
     #[test]
     fn a_tag_is_the_release_it_names() {
@@ -46,6 +59,22 @@ mod tests {
             (Some("0.2.0-beta.1"), Some("0.2.0-beta.1")),
         ] {
             assert_eq!(release_of(tag), version, "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn a_commit_is_twelve_digits() {
+        for (commit, said) in [
+            (None, None),
+            (Some(""), None),
+            (Some("main"), None),
+            (
+                Some("f2e25c7712ab34cd56ef7890f2e25c7712ab34cd\n"),
+                Some("f2e25c7712ab"),
+            ),
+            (Some("f2e25c77"), Some("f2e25c77")),
+        ] {
+            assert_eq!(commit_of(commit), said, "{commit:?}");
         }
     }
 

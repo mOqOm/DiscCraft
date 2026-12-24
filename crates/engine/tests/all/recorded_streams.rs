@@ -108,12 +108,13 @@ fn an_hd_elementary_stream_is_cut_where_it_goes_on_a_bluray_as_it_is() {
     };
     assert_eq!(trim("out", 59), json!({"start": 0, "end": 58}));
     assert_eq!(trim("in", 11), json!({"start": 12, "end": 58}));
-    // (The clip's 10th picture is the first one that the file's GOP after it shows.)
+    // (The file's 22nd picture is the first one that its GOP after the clip's head shows. M6.1307: the clip stays where it
+    // is when its head is trimmed, so the timeline's frames are the file's.)
     let mut chapter = |frame: i64| {
         let params = json!({"timeline": timeline, "time": frame * FRAME});
         run("timeline.addChapter", params)["time"].clone()
     };
-    assert_eq!(chapter(15), json!(10 * FRAME));
+    assert_eq!(chapter(25), json!(22 * FRAME));
 
     // M6.990: the same file beside it, cut where the first clip is, so that nothing is missing between the two (24 is that
     // GOP's I picture).
@@ -121,19 +122,28 @@ fn an_hd_elementary_stream_is_cut_where_it_goes_on_a_bluray_as_it_is() {
         let timeline = run("timeline.create", json!({ "asset": asset }))["timeline"].clone();
         let params = json!({"timeline": timeline, "asset": asset});
         run("timeline.appendVideo", params);
-        let mut trim = |clip: u32, edge: &str, time: i64| {
-            let time = time * FRAME;
-            let params = json!({"timeline": timeline, "clip": clip, "edge": edge, "time": time});
-            run("timeline.trimVideo", params)
+        // A trim of an edge, or (no edge) the clip moved.
+        let mut edit = |clip: u32, edge: &str, time: i64| {
+            let mut params = json!({"timeline": timeline, "clip": clip, "time": time * FRAME});
+            let command = if edge.is_empty() {
+                "timeline.moveVideo"
+            } else {
+                params["edge"] = json!(edge);
+                "timeline.trimVideo"
+            };
+            run(command, params)
         };
-        assert_eq!(trim(0, "out", first), json!({"start": 0, "end": 22}));
+        // (M6.1307: a trim leaves the second clip where it is; it is moved up to the first's end.)
+        assert_eq!(edit(0, "out", first), json!({"start": 0, "end": 22}));
+        let _ = edit(1, "", 22);
         // (Its file starts on the timeline where the first clip ends.)
-        let cut = trim(1, "in", 22 + second);
+        let cut = edit(1, "in", 22 + second);
         assert_eq!(cut, json!({"start": 22, "end": null}));
         // Taken back, and away from the other's: on the I picture after it.
-        assert_eq!(trim(1, "in", 0), json!({"start": 0, "end": null}));
-        assert_eq!(trim(0, "out", 47), json!({"start": 0, "end": 46}));
-        let cut = trim(1, "in", 46 + second);
+        assert_eq!(edit(1, "in", 0), json!({"start": 0, "end": null}));
+        let _ = edit(1, "", 46);
+        assert_eq!(edit(0, "out", 47), json!({"start": 0, "end": 46}));
+        let cut = edit(1, "in", 46 + second);
         assert_eq!(cut, json!({"start": 24, "end": null}));
     }
 }
@@ -192,7 +202,8 @@ fn chapters_in_hd_transport_streams_say_where_they_start() {
             json!({"timeline": timeline, "chapter": 1, "time": 29 * FRAME}),
         );
         assert_eq!(moved["playsFrom"], Value::Null);
-        // The clip starts on the I picture before it.
+        // The clip starts on the I picture before it. (M6.1307: the clip stays where it is when its head is trimmed: its
+        // head is at frame 15 of the timeline.)
         let trimmed = run(
             "timeline.trimVideo",
             json!({"timeline": timeline, "clip": 0, "edge": "in", "time": 15 * FRAME}),
@@ -200,9 +211,9 @@ fn chapters_in_hd_transport_streams_say_where_they_start() {
         assert_eq!(trimmed["start"], json!(15));
         let moved = run(
             "timeline.moveChapter",
-            json!({"timeline": timeline, "chapter": 1, "time": 8 * FRAME}),
+            json!({"timeline": timeline, "chapter": 1, "time": 23 * FRAME}),
         );
-        assert_eq!(moved["playsFrom"], json!("00:00:00:00"));
+        assert_eq!(moved["playsFrom"], json!("00:00:00:15"));
         assert_eq!(moved["framesEarly"], json!(8));
     }
 }

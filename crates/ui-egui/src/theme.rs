@@ -369,6 +369,9 @@ pub(crate) const TEXT_WEAK: Shade = Shade::gray(156, 105).role(ColorToken::TextM
 /// theme's accent (M9.88).
 pub(crate) const DROP_ACCENT: Shade =
     Shade::same(rgb(0x4a, 0x90, 0xff)).role(ColorToken::AccentSolid);
+/// The inside of a handle of a layer chosen with the direct selection tool (M6.1331: Encore's white squares in a blue
+/// line), the same in both looks as the picture under it.
+pub(crate) const HANDLE_FILL: Shade = Shade::gray(255, 255).role(ColorToken::SurfaceRaised);
 /// The menu canvas's guides and handles (a text box's edges, a graphic's handles): the theme's accent text (M9.88).
 pub(crate) const GUIDE_ACCENT: Shade = Shade::same(rgb(120, 200, 255)).role(ColorToken::AccentText);
 /// 選択の地。
@@ -719,6 +722,15 @@ pub(crate) fn sort_header(
     let response = ui
         .add(egui::Label::new(label).sense(Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    // M6.1445: a column's heading is a stop of Tab that sorts by Enter or Space as by a click. It was told as a text,
+    // with no mark of the keyboard: Tab went over the headings of the Project panel unseen. Outlined as a button drawn by
+    // hand is while it has the keyboard.
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColumnHeader, true, label));
+    // (The text's own value goes: the name says it, and a screen reader read it twice.)
+    let _ = ui
+        .ctx()
+        .accesskit_node_builder(response.id, |node| node.clear_value());
+    crate::accessible::note_button_focus(&response);
     if response.clicked() {
         if sort.column == column {
             sort.ascending = !sort.ascending;
@@ -1142,7 +1154,9 @@ pub(crate) fn group_box(
             size,
             ui.visuals().text_color(),
         ));
-        let heading = ui.add(egui::Label::new(title).sense(Sense::click()));
+        // M6.1445: the title takes a click but not the keyboard: the triangle is the group's one stop of Tab (Space or
+        // Enter opens and closes it); the title was a second stop, with no mark of the keyboard.
+        let heading = ui.add(egui::Label::new(title).sense(Sense::CLICK));
         let mark = ui.interact(mark, id.with("mark"), Sense::click());
         let mark = mark.named(title, (true, open));
         if heading.clicked() || mark.clicked() {
@@ -1269,6 +1283,9 @@ pub(crate) const PICTURE_NOTE: Color32 = gray(160);
 pub(crate) const ON_CONTENT: Color32 = rgb(255, 255, 255);
 /// Black over the content: a clip's edge, the edge of a colour's swatch, a number on a light badge.
 pub(crate) const EDGE_ON_CONTENT: Color32 = rgb(0, 0, 0);
+/// The guides over a menu in the Menu Viewer (M6.1305): Encore's, an opaque cyan whether they are locked or not
+/// (docs/encore-behavior.md 9.73).
+pub(crate) const GUIDE_LINE: Color32 = rgb(51, 255, 255);
 /// A mask's ink, where only the shape counts: the library's shape previews, a picture's mask, text laid out only to be
 /// measured.
 pub(crate) const MASK: Color32 = rgb(255, 255, 255);

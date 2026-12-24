@@ -70,7 +70,12 @@ fn progressive_formats_can_be_mpeg2() {
     p.settings.bd_video = BdVideo::Hd720p59;
     let fast = p.add_asset(&video).unwrap();
     let slow = p.add_asset(&film).unwrap();
-    p.assets.get_mut(&fast).unwrap().bluray_codec = Some(BdCodec::Mpeg2);
+    {
+        // (The disc's format: SD video's titles are SD by themselves, M6.1414.)
+        let asset = p.assets.get_mut(&fast).unwrap();
+        asset.bluray_video = Some(BdVideo::Hd720p59);
+        asset.bluray_codec = Some(BdCodec::Mpeg2);
+    }
     {
         let asset = p.assets.get_mut(&slow).unwrap();
         asset.bluray_video = Some(BdVideo::Hd1080p23);

@@ -20,7 +20,10 @@ fn fixture() -> Option<PathBuf> {
 fn wait_until(what: &str, done: &dyn Fn() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+        assert!(
+            start.elapsed() < disccraft_test_support::LONGEST_WAIT,
+            "{what}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }

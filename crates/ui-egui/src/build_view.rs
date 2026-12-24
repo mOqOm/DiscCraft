@@ -386,7 +386,7 @@ impl DiscCraftApp {
         }
         if check {
             self.check_window.open = true;
-            self.check_project();
+            self.check_project(ui.ctx());
         }
     }
 
@@ -569,7 +569,7 @@ impl DiscCraftApp {
                         self.capacity_combo(ui);
 
                         if ui.push_button(tl!("Refresh Usage")).clicked() {
-                            self.update_usage();
+                            self.update_usage(ui.ctx());
                         }
                     });
                     ui.end_row();

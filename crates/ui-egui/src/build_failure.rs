@@ -139,6 +139,9 @@ impl DiscCraftApp {
             let stops = crate::check_window::stops_named_in(&self.session.project, &error);
             (!stops.is_empty()).then_some(Reason::Items(stops))
         });
+        // M6.1439: a Blu-ray clip the build found was not in time once it was made (no item the check names stops it).
+        let reason =
+            reason.or_else(|| crate::check_window::over_room_words(&error).map(Reason::Words));
         self.status = match &reason {
             Some(Reason::Words(words)) => words.clone(),
             Some(Reason::Items(items)) => {
@@ -224,7 +227,6 @@ mod tests {
     use super::{SystemError, words_of};
     use crate::i18n::{Language, tl};
     use crate::ui_test::Window;
-    use serde_json::json;
 
     /// The system's numbers on each system, and what is none of them.
     #[test]
@@ -268,9 +270,13 @@ mod tests {
         assert!(window.app.build_failure.is_none() && !window.shows(tl!("Build Failed")));
 
         // What the build refuses at its start: the item by its name, with Check Project's words.
-        let menu = window.run("menu.create", json!({ "name": "Extras" }))["menu"].clone();
-        let link = json!({ "target": { "menu": menu, "button": null } });
-        let _ = window.run("nav.setFirstPlay", link);
+        let project = &mut window.app.session.project;
+        let gone = std::path::Path::new("nowhere/Extras.png");
+        let gone = project.add_asset(gone).unwrap();
+        let show = project.add_slideshow(None).unwrap();
+        let second = disccraft_project::Tick(254_016_000_000);
+        project.add_slide(show, gone, second).unwrap();
+        project.settings.first_play = disccraft_project::Link::Slideshow { id: show };
         let refused = disccraft_build::build(
             &window.app.session.project,
             &disccraft_build::BuildOptions {
@@ -283,7 +289,38 @@ mod tests {
         );
         window.app.handle_build_result(refused);
         let _ = window.settle();
-        let row = format!("Extras: {}", tl!("The menu has no buttons."));
+        let row = format!("Extras: {}", tl!("The file is offline."));
         assert!(window.shows(&row), "{:?}", window.shown);
+    }
+
+    /// M6.1439: a Blu-ray clip the build finds is not in time once it is made (`disccraft_dvd::ClipOverRoom`, the build's
+    /// own check: no item of the project's check stops it) is told in the window's language, as the check window tells it,
+    /// with the build's English below. The dialog and the status bar had the English alone.
+    #[test]
+    fn a_clip_not_in_time_is_told_in_the_windows_language() {
+        let mut window = Window::new();
+        window.app.language = Language::Ja;
+        let _ = window.settle();
+        let error = "invalid project: \"Movie\" cannot send \"movie\" in time at 00;00;07;00: converted at the bit \
+                     rate chosen for it, it takes 34210 kbit/s, and beside 13824 kbit/s of sound a Blu-ray's stream has \
+                     room for 31626 kbit/s; choose a lower bit rate, use Dolby Digital in place of LPCM, or fewer sounds";
+        assert_eq!(words_of(error), None);
+        window.app.handle_build_result(Err(error.to_owned()));
+        let _ = window.settle();
+        let words = crate::check_window::over_room_words(error).unwrap();
+        assert!(
+            !words.is_ascii() && words.contains("movie"),
+            "not in Japanese: {words}"
+        );
+        assert_eq!(window.app.status, words);
+        assert!(
+            window.shows(&words) && window.shows(error),
+            "{:?}",
+            window.shown
+        );
+        assert_eq!(
+            crate::check_window::over_room_words("mux error: mux rate exceeded"),
+            None
+        );
     }
 }

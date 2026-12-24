@@ -494,7 +494,7 @@ impl DiscCraftApp {
                 .map(|graphic| self.graphic_layer_name(graphic))
                 .unwrap_or_default(),
             // The layer's name, as Encore (and the PSD) call it, not a word of the interface.
-            LayerRow::Background => "Background".to_owned(),
+            LayerRow::Background => BACKGROUND.to_owned(),
         }
     }
 
@@ -727,6 +727,9 @@ enum PsdClick {
     ShowButton((usize, usize)),
     /// The eye of a layer that is no button set nor page (M6.1261): the layer's id, and whether it is to be hidden.
     LayerEye(u32, bool),
+    /// M6.1331: with the direct selection tool, a layer that is no group: choose it (adding it to the chosen layers, or
+    /// taking it away), as Encore's Direct Selection does, with the button over the set it is in.
+    Layer(u32, bool),
     /// Another layer: the page's menu.
     Menu,
 }
@@ -807,6 +810,25 @@ impl DiscCraftApp {
         } else {
             tree
         };
+        // M6.1324: a picture set under all the PSD's layers is a locked Background layer of its own under them, as
+        // Encore's Set Background adds it.
+        let under;
+        let tree = if menu.background.picture_under_layers() {
+            let mut more = tree.to_vec();
+            more.push(disccraft_photo::PsdTreeNode {
+                id: None,
+                name: BACKGROUND.to_owned(),
+                visible: true,
+                group: false,
+                page: None,
+                button: None,
+                children: Vec::new(),
+            });
+            under = more;
+            under.as_slice()
+        } else {
+            tree
+        };
         // DiscCraft's own layers of the page, above the PSD's: the buttons that draw none of its sets.
         let mut own: Vec<LayerRow> = match owners.get(&viewed_page) {
             Some(owners) => (0..menu.buttons.len())
@@ -841,10 +863,27 @@ impl DiscCraftApp {
                 .unwrap_or(node.page == Some(viewed_page))
         };
         let mut clicked = None;
+        // M6.1305: the bottom layer a motion video (or the black after it) takes the place of.
+        let replaced = project
+            .menu(root)
+            .is_some_and(|menu| menu.background.without_bottom_layer());
+        let renamed = tree
+            .last()
+            .filter(|bottom| replaced && !bottom.group)
+            .map(|bottom| PsdTreeNode {
+                name: BACKGROUND.to_owned(),
+                ..bottom.clone()
+            });
         for row in psd_rows(tree, &open) {
-            let Some(node) = psd_node(tree, &row.path) else {
+            let Some(mut node) = psd_node(tree, &row.path) else {
                 continue;
             };
+            let background = psd_background(tree, &row.path, replaced);
+            if background == Some(true)
+                && let Some(renamed) = &renamed
+            {
+                node = renamed;
+            }
             if psd_owning_button(tree, &row.path)
                 .is_some_and(|set| owner(set) == PsdSetOwner::Deleted)
             {
@@ -857,7 +896,8 @@ impl DiscCraftApp {
                 let hidden = menu.buttons.get(index)?.hidden;
                 let selected = self.selection == Selection::Menu(menu.id)
                     && self.button_selected(index)
-                    && self.selected_part.is_none();
+                    && self.selected_part.is_none()
+                    && self.selected_psd_layers.is_empty();
                 Some((hidden, selected))
             });
             let shown = node.page == Some(viewed_page);
@@ -872,21 +912,20 @@ impl DiscCraftApp {
                 flips: node
                     .id
                     .filter(|_| node.button.is_none() && node.page.is_none() && !highlight),
+                locked: background.is_some(),
             };
-            // What a click on the row's name does.
-            let choice = match (node.button, node.page) {
-                (Some(button), _) => PsdClick::Button(button, false),
-                (None, Some(page)) => PsdClick::ShowPage(page),
-                (None, None) => psd_owning_button(tree, &row.path)
-                    .map_or(PsdClick::Menu, |button| PsdClick::Button(button, false)),
-            };
+            let direct = self.tool == crate::menu_text::Tool::DirectSelection;
+            let choice = psd_row_choice(tree, &row.path, node, direct);
+            let chosen = node
+                .id
+                .is_some_and(|id| !node.group && self.chosen_psd_layers(viewed).contains(&id));
             keyed.push(PsdKeyRow::Tree(choice, node.button));
             if let Some(click) = self.psd_row(
                 ui,
                 &mut keys,
                 (node, &row),
                 (open(&row.path, node), eye),
-                (state, shown),
+                (state, shown, chosen),
             ) {
                 clicked = Some(match click {
                     PsdClick::Menu => psd_owning_button(tree, &row.path)
@@ -973,6 +1012,29 @@ impl DiscCraftApp {
                     self.toggle_layer(&found, LayerRow::Button(index), true);
                 }
             }
+            PsdClick::Layer(layer, add) => {
+                // The page whose button is over the layer's set, else the one in the viewer.
+                let target = self.layer_set_page(&pages, viewed, layer).unwrap_or(viewed);
+                let found = self.session.project.menu(target).cloned();
+                if let Some(found) = found
+                    && let Some(boxes) =
+                        crate::psd_layer_tool::layer_boxes(&self.session.project, &found)
+                {
+                    let mut picked = if add {
+                        self.chosen_psd_layers(target)
+                    } else {
+                        Vec::new()
+                    };
+                    match picked.iter().position(|known| *known == layer) {
+                        Some(at) if add => {
+                            let _ = picked.remove(at);
+                        }
+                        Some(_) => {}
+                        None => picked.push(layer),
+                    }
+                    self.choose_psd_layers(&found, &boxes, picked);
+                }
+            }
             PsdClick::LayerEye(layer, hide) => {
                 let params = json!({"menu": viewed.0, "layer": layer, "hidden": hide});
                 if self.run_command("menu.setPsdLayerHidden", params).is_some() {
@@ -999,12 +1061,12 @@ impl DiscCraftApp {
         keys: &mut crate::list_keys::Rows,
         (node, row): (&PsdTreeNode, &PsdRow),
         (open, eye_state): (bool, PsdEye),
-        (state, shown): (Option<(bool, bool)>, bool),
+        (state, shown, chosen): (Option<(bool, bool)>, bool, bool),
     ) -> Option<PsdClick> {
         let (rect, response) = row_space(ui, ("psd", &row.path));
         let visuals = ui.visuals().clone();
         let painter = ui.painter();
-        let selected = state.is_some_and(|(_, selected)| selected);
+        let selected = state.is_some_and(|(_, selected)| selected) || chosen;
         if selected {
             painter.rect_filled(rect, 0.0, visuals.selection.bg_fill.gamma_multiply(0.6));
         } else if shown {
@@ -1049,6 +1111,10 @@ impl DiscCraftApp {
             let flips = eye_state.flips.is_some();
             glyph(eye, Icon::Eye, if flips { color } else { faint });
         }
+        if eye_state.locked {
+            // M6.1305: Encore's lock on the background's layer, which cannot be taken off.
+            glyph(lock, Icon::Lock, faint);
+        }
         if node.button.is_some() {
             let mark = Rect::from_center_size(mark.center(), EYE_MARK);
             painter.rect_filled(mark, EYE_RADIUS, faint);
@@ -1081,11 +1147,14 @@ impl DiscCraftApp {
         glyph(icon_rect, icon, if visible { color } else { faint });
         let tint = if visible { color } else { faint };
         let response = paint_name(ui, response, icon_rect.max.x, &node.name, tint).item(|| {
-            let marks = if hidden { tl!("hidden") } else { "" };
+            let marks = joined(
+                if hidden { tl!("hidden") } else { "" },
+                if eye_state.locked { tl!("locked") } else { "" },
+            );
             let chosen = selected || shown;
             Item::branch(
                 &node.name,
-                marks,
+                &marks,
                 chosen,
                 (row.depth, node.group.then_some(open)),
             )
@@ -1117,7 +1186,29 @@ impl DiscCraftApp {
         if let Some(page) = node.page {
             return Some(PsdClick::ShowPage(page));
         }
+        if let Some(id) = node
+            .id
+            .filter(|_| !node.group && self.tool == crate::menu_text::Tool::DirectSelection)
+        {
+            let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+            return Some(PsdClick::Layer(id, add));
+        }
         Some(PsdClick::Menu)
+    }
+
+    /// M6.1331: the menu of the page whose button set holds the PSD layer `layer` (by the tool's boxes of the menu in
+    /// the viewer, `viewed`), from `pages` (each page's menu by its number in the PSD).
+    fn layer_set_page(
+        &self,
+        pages: &std::collections::HashMap<usize, MenuId>,
+        viewed: MenuId,
+        layer: u32,
+    ) -> Option<MenuId> {
+        let project = &self.session.project;
+        let menu = project.menu(viewed)?;
+        let boxes = crate::psd_layer_tool::layer_boxes(project, menu)?;
+        let page = boxes.layers.iter().find(|found| found.id == layer)?.page?;
+        pages.get(&page).copied()
     }
 }
 
@@ -1131,12 +1222,32 @@ pub(crate) fn psd_eye_at(name: egui::Pos2, depth: usize) -> egui::Pos2 {
 }
 
 /// The eye of a row of a PSD's layer tree (M6.1261): whether the menu shows the layer (its own eye, or the PSD's), and
-/// the layer's id when a click flips it (a layer that is no button set nor page, and has an id).
+/// the layer's id when a click flips it (a layer that is no button set nor page, and has an id). M6.1305: and whether
+/// the row shows a lock ([`psd_background`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PsdEye {
     visible: bool,
     flips: Option<u32>,
+    locked: bool,
 }
+
+/// M6.1305: how Encore's Layers panel shows the bottom layer of a menu's PSD (docs/encore-behavior.md 9.18): the
+/// row at `path` of `tree` when it is the bottom layer of the PSD (at its top level, and no group), and whether it is
+/// named "Background" there. Once a motion video takes its place (`replaced`: or the black left when the video was
+/// taken away), Encore renames it Background and locks it; one named Background in the PSD is locked from the start.
+/// Only the panel shows it so: the PSD and the menu stay as they are. `None`: not the bottom layer, or neither.
+pub(crate) fn psd_background(tree: &[PsdTreeNode], path: &[usize], replaced: bool) -> Option<bool> {
+    let [index] = path else {
+        return None;
+    };
+    let node = tree.get(*index)?;
+    let bottom = index.saturating_add(1) == tree.len() && !node.group;
+    let named = node.name.trim() == BACKGROUND;
+    (bottom && (replaced || named)).then_some(replaced && !named)
+}
+
+/// The name Encore gives the background's layer (the PSD's word, not one of the interface).
+const BACKGROUND: &str = "Background";
 
 /// A row of a PSD menu's Layers panel, for the keys (M6.1186): one of DiscCraft's own layers, or one of the PSD's
 /// with what a click on its name does and the button set it is.
@@ -1303,6 +1414,24 @@ fn layer_icon(menu: &Menu, row: LayerRow) -> Icon {
     }
 }
 
+/// What a click on the name of `node` (the PSD tree's row at `path`) does: a set selects its button, a page group shows
+/// its page, a layer in a set selects the set's button, another selects the menu; M6.1331: with the direct selection
+/// tool (`direct`), a layer that is no group is chosen itself.
+fn psd_row_choice(
+    tree: &[PsdTreeNode],
+    path: &[usize],
+    node: &PsdTreeNode,
+    direct: bool,
+) -> PsdClick {
+    match (node.button, node.page, node.id) {
+        (Some(button), _, _) => PsdClick::Button(button, false),
+        (None, Some(page), _) => PsdClick::ShowPage(page),
+        (None, None, Some(id)) if direct && !node.group => PsdClick::Layer(id, false),
+        (None, None, _) => psd_owning_button(tree, path)
+            .map_or(PsdClick::Menu, |button| PsdClick::Button(button, false)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LayerRow, PanelRow, layer_rows, panel_rows};
@@ -1319,6 +1448,33 @@ mod tests {
             button: None,
             children,
         }
+    }
+
+    /// M6.1305, as Encore's Layers panel shows a PSD menu (docs/encore-behavior.md 9.18): the bottom layer a motion
+    /// video takes the place of is named Background there and locked; one named Background in the PSD is locked from
+    /// the start. Not a layer above it, nor one in a group, nor a group at the bottom.
+    #[test]
+    fn a_psds_bottom_layer_is_encores_background() {
+        use super::psd_background;
+        let tree = vec![
+            node("(+) Play", vec![node("art", Vec::new())]),
+            node("Deco", Vec::new()),
+            node("Paper", Vec::new()),
+        ];
+        assert_eq!(psd_background(&tree, &[2], true), Some(true));
+        assert_eq!(psd_background(&tree, &[2], false), None);
+        assert_eq!(psd_background(&tree, &[1], true), None);
+        assert_eq!(psd_background(&tree, &[0, 0], true), None);
+        let named = vec![node("Deco", Vec::new()), node("Background", Vec::new())];
+        assert_eq!(psd_background(&named, &[1], false), Some(false));
+        assert_eq!(psd_background(&named, &[1], true), Some(false));
+        let grouped = vec![
+            node("Deco", Vec::new()),
+            node("Back", vec![node("sky", Vec::new())]),
+        ];
+        assert_eq!(psd_background(&grouped, &[1], true), None);
+        assert_eq!(psd_background(&grouped, &[1, 0], true), None);
+        assert_eq!(psd_background(&[], &[0], true), None);
     }
 
     /// M6.620: a PSD's layer tree is read once for every window while the file is as it was, and again once it is
@@ -1514,6 +1670,7 @@ mod tests {
         let _ = project.add_button(menu, "Two".to_owned(), None, Link::NotSet)?;
         let mut menu = project.menu(menu).ok_or("menu")?.clone();
         menu.texts.push(disccraft_project::MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,

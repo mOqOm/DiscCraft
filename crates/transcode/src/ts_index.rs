@@ -36,6 +36,9 @@ struct Made {
     is_cut: bool,
     /// Whether the file states when each picture is shown (a DVD's says it once a packet, which may hold several).
     says_all: bool,
+    /// M6.1410: the parts of the video whose pictures are of another kind than its first ones, as the reading that made the
+    /// index saw them ([`crate::kinds_seen`]); `None` when it did not see them all.
+    seen: Option<Arc<[(f64, f64)]>>,
 }
 /// An index being made or made (`None`: not such a stream, or unreadable).
 type Slot = Arc<OnceLock<Option<Made>>>;
@@ -59,6 +62,17 @@ static SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 #[must_use]
 pub fn scans() -> u64 {
     SCANS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// M6.1416: whether the index of `path` as it is now has been made in this process (for tests; M6.1462: of other crates too).
+#[must_use]
+pub fn is_made(path: &Path) -> bool {
+    let Some(key) = key_of(path) else {
+        return false;
+    };
+    let kept = kept().lock().ok();
+    kept.and_then(|kept| kept.slots.get(&key).map(|slot| slot.get().is_some()))
+        .unwrap_or(false)
 }
 
 fn key_of(path: &Path) -> Option<Key> {
@@ -164,22 +178,53 @@ pub fn was_read_as_clocked(path: &Path) -> bool {
     was
 }
 
+/// The remembered fact of [`kinds_seen`].
+const SEEN: &str = "kinds seen";
+
+/// M6.1410: the parts of the video of `path` whose pictures are of another kind than its first ones
+/// ([`crate::other_kinds`]), as the reading that made its index saw them ([`crate::kinds_seen`]), in this run or (remembered)
+/// before; `None` when it did not see them all (the index was kept from before, or the file was not read in turn).
+pub(crate) fn kinds_seen(path: &Path) -> Option<Arc<[(f64, f64)]>> {
+    if let Some(seen) = made(path).and_then(|(_, made)| made.seen) {
+        return Some(seen);
+    }
+    let text = crate::media_cache::fact(SEEN, path)?;
+    crate::picture_kinds::parts_in(&text).map(Arc::from)
+}
+
 /// M6.783: whether the index of `path` leaves out pictures at which a recording in it is cut.
 pub(crate) fn is_cut(path: &Path) -> bool {
     made(path).is_some_and(|(_, made)| made.is_cut)
 }
 
+/// The kind of [`crate::media_cache::find_fact`] while an index is made for an edit put off ([`made`]).
+const MAKING: &str = "index";
+
 fn made(path: &Path) -> Option<(fs::File, Made)> {
     let key = key_of(path)?;
     let source = fs::File::open(path).ok()?;
     let slot = slot_of(&key)?;
+    // M6.1428: an edit the window puts off (`crate::PutOff`) does not wait for the index of a program or transport stream to
+    // be made, a reading of all of it (1.1 to 1.5 seconds for a 30-minute MPEG-2 transport stream, at the first chapter on
+    // its DVD timeline): it is made on a thread of its own (`crate::warming` is true of the file meanwhile), and the edit
+    // is made again once it is.
+    if slot.get().is_none()
+        && crate::puts_off()
+        && (crate::ts_probe::looks_like_ts(path) || crate::ts_probe::looks_like_ps(path))
+        && crate::media_cache::find_fact(path, MAKING, make_ahead)
+    {
+        crate::note_unread(path);
+        return None;
+    }
     let made = slot
         .get_or_init(|| {
             let _ = SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut file = crate::programmes::index_of(path, &source)?;
+            slower::read(path);
+            let (mut file, seen) = crate::programmes::index_of(path, &source)?;
             // (Where recordings are joined is looked up first: without its last pictures, one may overlap the next one
             // by too little to tell.)
             let mut joints = crate::ts_clock::recordings(&mut file);
+            let is_joined = !joints.is_empty();
             let says_all = !crate::ts_clock::fill_in(&mut file, &joints);
             let is_cut = crate::cut_ends::take_out(path, &source, &mut file, &mut joints);
             let as_clocked = Arc::new(file);
@@ -187,14 +232,147 @@ fn made(path: &Path) -> Option<(fs::File, Made)> {
                 Some(file) => (Arc::new(file), joints),
                 None => (Arc::clone(&as_clocked), Vec::new()),
             };
+            let seen = seen
+                .and_then(|seen| {
+                    crate::picture_kinds::parts_seen(&file, &as_clocked, &seen, is_joined)
+                })
+                .map(Arc::<[(f64, f64)]>::from);
+            if let Some(parts) = &seen {
+                crate::media_cache::remember(SEEN, path, &crate::picture_kinds::text(parts));
+            }
             Some(Made {
                 as_clocked,
                 file,
                 joints: joints.into(),
                 is_cut,
                 says_all,
+                seen,
             })
         })
         .clone()?;
     Some((source, made))
+}
+
+pub use slower::slow_indexes_for_tests;
+
+/// M6.1468, for tests: an index that takes as long to make as a long file's on a busy machine (as the GOPs' in
+/// `crate::mpeg2_groups`).
+mod slower {
+    use std::path::Path;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    /// The marks of the files whose indexes are made slower, and how much.
+    static SLOWER: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+    /// The delay a test asked for the file at `path` (its path has the mark in it).
+    fn delay(path: &Path) -> Option<Duration> {
+        let slower = SLOWER.lock().unwrap_or_else(PoisonError::into_inner);
+        if slower.is_empty() {
+            return None;
+        }
+        let path = path.to_string_lossy();
+        let found = slower.iter().find(|(mark, _)| path.contains(mark.as_str()));
+        found.map(|(_, delay)| *delay)
+    }
+
+    /// Before the index of `path` is made: as much later as a test says (until the delay is over, or the test ends it).
+    pub(super) fn read(path: &Path) {
+        let started = Instant::now();
+        while let Some(left) = delay(path).map(|delay| delay.saturating_sub(started.elapsed())) {
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+    }
+
+    /// M6.1468, for tests: the indexes of the files whose path has `mark` in it are made `delay` later (a long file on a busy
+    /// machine); a zero delay ends it, also for those being made.
+    #[doc(hidden)]
+    pub fn slow_indexes_for_tests(mark: &str, delay: Duration) {
+        let mut slower = SLOWER.lock().unwrap_or_else(PoisonError::into_inner);
+        slower.retain(|(known, _)| known != mark);
+        if !delay.is_zero() {
+            slower.push((mark.to_owned(), delay));
+        }
+    }
+}
+
+/// M6.1468: makes the index of the program or transport stream `path` on a thread of its own when this process has not
+/// made it ([`crate::media_cache::find_fact`]: [`crate::warming`] is true of the file meanwhile), beside the media reader's
+/// opening of a file not opened yet ([`crate::warm`]) and the reading of its GOPs (`crate::read_groups_ahead`), which read
+/// all of it too: what the window works out once they are done (the estimate, the check) then finds it made.
+pub fn read_ahead(path: &Path) {
+    if (crate::ts_probe::looks_like_ts(path) || crate::ts_probe::looks_like_ps(path))
+        && !is_made(path)
+    {
+        let _ = crate::media_cache::find_fact(path, MAKING, make_ahead);
+    }
+}
+
+/// M6.1428: makes the index of `path` on the thread of [`crate::media_cache::find_fact`], for an edit put off ([`made`]).
+///
+/// M6.1477: and what an edit that brings files in asks of it, remembered of the file: only a few indexes are kept
+/// ([`KEPT`]), and one edit asks about all of its files. With more recordings than that whose sound streams change on the
+/// way, some index was gone each time the edit was made again: it was put off for good.
+fn make_ahead(path: &Path) {
+    if made(path).is_some() && crate::ts_probe::looks_like_ts(path) {
+        let _ = crate::starts_after_the_pictures(path, 0);
+        let _ = crate::audio_stream_languages(path);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use disccraft_test_support::{LONGEST_WAIT, TempDir};
+    use std::time::{Duration, Instant};
+
+    /// M6.1428: an edit the window puts off does not wait for the index of a transport stream to be made (the first
+    /// chapter on the DVD timeline of a 30-minute MPEG-2 one held the window for 1.1 to 1.5 seconds in a release build, as
+    /// its index was made for where its GOPs are). It is made on a thread of its own (here as slowly as a long one's), and
+    /// the file is named as one still read, so the edit is taken back; once it is made, the edit is told it.
+    #[test]
+    fn an_edit_put_off_does_not_wait_for_a_transport_streams_index() {
+        /// Longer than the test takes on a busy machine; ended by the test.
+        const INDEXED_SLOWLY: Duration = Duration::from_secs(30);
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            return;
+        };
+        let dir = TempDir::new("ts-index-put-off").unwrap();
+        let mark = "indexed slowly";
+        let path = dir.join(format!("{mark}.ts"));
+        let made = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc2=size=320x240:rate=25:duration=1"])
+            .args(["-c:v", "mpeg2video"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        crate::slow_opens_for_tests(mark, INDEXED_SLOWLY);
+        let _pass = crate::NoWait::begin(true);
+        {
+            let _edit = crate::PutOff::begin(true);
+            let asked = crate::asked_unread();
+            assert!(super::open(&path).is_none(), "not waited for");
+            assert_ne!(crate::asked_unread(), asked);
+            assert_eq!(crate::unread(), std::slice::from_ref(&path));
+            assert!(crate::warming(&path), "made on a thread of its own");
+            assert!(!super::is_made(&path));
+        }
+        crate::slow_opens_for_tests(mark, Duration::ZERO);
+        let began = Instant::now();
+        while crate::warming(&path) {
+            assert!(began.elapsed() < LONGEST_WAIT);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(super::is_made(&path));
+        let _edit = crate::PutOff::begin(true);
+        let asked = crate::asked_unread();
+        assert!(super::open(&path).is_some());
+        assert_eq!(crate::asked_unread(), asked, "made, the edit is told it");
+        assert!(crate::unread().is_empty());
+    }
 }

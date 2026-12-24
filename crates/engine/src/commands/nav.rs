@@ -37,6 +37,16 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         journal: true,
     },
     CommandSpec {
+        id: "nav.setMainTimeline",
+        label: "Set Main Timeline",
+        menu: &["Disc"],
+        shortcut: None,
+        params: r#"{"target": a timeline or a chapter playlist Link (its chapter or entry is dropped)}"#,
+        enabled: always_enabled,
+        run: run_set_main_timeline,
+        journal: true,
+    },
+    CommandSpec {
         id: "flowchart.moveNode",
         label: "Move Flowchart Node",
         menu: &["Flowchart"],
@@ -166,6 +176,17 @@ fn run_set_first_play_override(session: &mut Session, params: &Value) -> Command
         None => LinkStreams::default(),
     };
     settings.first_play_override = target;
+    Ok(empty_object())
+}
+
+/// M6.1310: the disc's main timeline (Encore's Main Timeline): a timeline or a whole chapter playlist; a DVD numbers a
+/// timeline's title 1 ([`disccraft_project::Project::set_main_timeline`]). Like Encore's, it cannot be cleared.
+fn run_set_main_timeline(session: &mut Session, params: &Value) -> CommandResult {
+    let target = req_link(params, "target")?;
+    session
+        .project
+        .set_main_timeline(&target)
+        .map_err(|error| error.to_string())?;
     Ok(empty_object())
 }
 
@@ -420,6 +441,76 @@ mod tests {
             settings(&session),
             (Link::chapter_playlist(chapters), two_off)
         );
+        Ok(())
+    }
+
+    /// M6.1310: the disc's main timeline takes a timeline or a whole chapter playlist (the chapter or entry named is
+    /// dropped, as in Encore's field), keeps the first timeline unsaved, refuses anything else and is undone.
+    #[test]
+    fn the_main_timeline_takes_a_timeline_or_a_chapter_playlist() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{Link, TimelineId};
+        let mut session = Session::new();
+        let asset = session
+            .project
+            .add_asset(std::path::Path::new("movie.mp4"))?
+            .0;
+        let mut timelines = Vec::new();
+        for _ in 0..2 {
+            let made = session.execute("timeline.create", &json!({ "asset": asset }))?;
+            timelines.push(
+                made.get("timeline")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("timeline")?,
+            );
+        }
+        let [first, second] = [timelines[0], timelines[1]];
+        let list = session
+            .project
+            .add_chapter_playlist(TimelineId(second), None)?;
+        let main = |session: &Session| session.project.main_title();
+        assert_eq!(
+            main(&session),
+            Link::Timeline {
+                id: TimelineId(first),
+                chapter: 0
+            }
+        );
+        session.execute(
+            "nav.setMainTimeline",
+            &json!({"target": {"timeline": second, "chapter": 0}}),
+        )?;
+        assert_eq!(
+            main(&session),
+            Link::Timeline {
+                id: TimelineId(second),
+                chapter: 0
+            }
+        );
+        session.execute(
+            "nav.setMainTimeline",
+            &json!({"target": {"chapterPlaylist": list, "entry": 0}}),
+        )?;
+        assert_eq!(main(&session), Link::chapter_playlist(list));
+        for refused in [
+            json!("notSet"),
+            json!("stop"),
+            json!("lastMenu"),
+            json!({"timeline": 999}),
+        ] {
+            assert!(
+                session
+                    .execute("nav.setMainTimeline", &json!({ "target": refused }))
+                    .is_err(),
+                "{refused}"
+            );
+        }
+        session.execute(
+            "nav.setMainTimeline",
+            &json!({"target": {"timeline": first}}),
+        )?;
+        assert_eq!(session.project.settings.main_timeline, Link::NotSet);
+        session.execute("edit.undo", &json!({}))?;
+        assert_eq!(main(&session), Link::chapter_playlist(list));
         Ok(())
     }
 

@@ -248,6 +248,28 @@ impl FrameCounter {
         None
     }
 
+    /// M6.1448: how many of `bytes`, the stream's next ones, [`Self::feed`] takes without a start code ending or a header
+    /// being read among them, for [`Self::pass`] to take at once: those up to and with the next `01` byte (the last byte
+    /// of a start code follows one). None while a header is read, or when the first of them ends a start code. (Fed one
+    /// at a time, the bytes between the start codes were most of the time of a look at a long video.)
+    #[must_use]
+    pub fn quiet(&self, bytes: &[u8]) -> usize {
+        if self.header.is_some() || self.last & 0x00FF_FFFF == 0x0000_0001 {
+            return 0;
+        }
+        first_one(bytes).map_or(bytes.len(), |at| at.saturating_add(1))
+    }
+
+    /// Takes `bytes` as [`Self::feed`] takes each of them (giving `None` for each), when [`Self::quiet`] says so of them.
+    pub fn pass(&mut self, bytes: &[u8]) {
+        let last = bytes
+            .get(bytes.len().saturating_sub(4)..)
+            .unwrap_or_default();
+        for &byte in last {
+            self.last = self.last << 8 | u32::from(byte);
+        }
+    }
+
     /// Reads byte `at` of the header after start code `code`; whether more of it is wanted.
     fn read(&mut self, code: u8, at: u8, byte: u8) -> bool {
         match (code, at) {
@@ -304,6 +326,23 @@ impl FrameCounter {
     }
 }
 
+/// Where the first `01` byte of `bytes` is, eight bytes at a time.
+fn first_one(bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let mut at = 0_usize;
+    for word in bytes.as_chunks::<8>().0 {
+        // A byte of 01 is 00 here, and only such a byte makes a high bit stay in the test (one less, and not set before).
+        let x = u64::from_le_bytes(*word) ^ ONES;
+        if x.wrapping_sub(ONES) & !x & HIGHS != 0 {
+            break;
+        }
+        at = at.saturating_add(8);
+    }
+    let found = bytes.get(at..)?.iter().position(|&byte| byte == 1)?;
+    at.checked_add(found)
+}
+
 fn es_err(msg: &str) -> EsError {
     EsError(msg.to_string())
 }
@@ -350,21 +389,21 @@ fn reader_at(data: &[u8], offset: usize) -> Result<BitReader<'_>, EsError> {
     BitReader::new(data, start).ok_or_else(|| es_err("truncated start code"))
 }
 
+/// Where the first start code (`00 00 01`, with its code after it in `data`) is from `from` on.
 fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
-    let mut i = from;
-    while let Some(end) = i.checked_add(4) {
-        if end > data.len() {
-            break;
+    // M6.1448: from one `01` byte to the next (it was each byte in turn, most of the time of reading a long video).
+    let mut at = from.checked_add(2)?;
+    loop {
+        let one = at.checked_add(first_one(data.get(at..)?)?)?;
+        if one.checked_add(2)? > data.len() {
+            return None;
         }
-        if data.get(i).copied() == Some(0)
-            && data.get(i.checked_add(1)?).copied() == Some(0)
-            && data.get(i.checked_add(2)?).copied() == Some(1)
-        {
-            return Some(i);
+        let start = one.checked_sub(2)?;
+        if data.get(start..one) == Some(&[0, 0][..]) {
+            return Some(start);
         }
-        i = i.checked_add(1)?;
+        at = one.checked_add(1)?;
     }
-    None
 }
 
 fn parse_sequence_header(data: &[u8], offset: usize) -> Result<SequenceInfo, EsError> {
@@ -1342,6 +1381,106 @@ mod tests {
             (counter.frames(), counter.frame_duration()),
             (2, Some(900_000))
         );
+    }
+
+    /// M6.1448: the bytes [`FrameCounter::quiet`] tells of, passed over at once, leave the counter as feeding each does, and
+    /// no start code is among them, in whatever pieces the stream comes.
+    #[test]
+    fn quiet_bytes_are_taken_as_each_one_is() {
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut byte = || next().to_le_bytes()[0];
+        // Headers, extensions, pictures and slices, whose bytes are often 00 and 01 (and so make start codes of their own).
+        let mut bytes = Vec::new();
+        for _ in 0..4000 {
+            match byte() % 8 {
+                0 => bytes.extend([0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x34]),
+                1 => bytes.extend([0, 0, 1, 0xB5, 0x14, 0x8A, 0, 1]),
+                2 => bytes.extend([0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF3, byte() & 0x82]),
+                3 => bytes.extend([0, 0, 1, 0]),
+                _ => {
+                    for _ in 0..byte() {
+                        let filler = byte();
+                        bytes.push(match filler % 4 {
+                            0 => 0,
+                            1 => 1,
+                            _ => byte(),
+                        });
+                    }
+                }
+            }
+        }
+        let mut each = FrameCounter::default();
+        let codes: Vec<(usize, u8)> = (bytes.iter().enumerate())
+            .filter_map(|(at, byte)| Some((at, each.feed(*byte)?)))
+            .collect();
+        assert!(codes.len() > 2000, "{}", codes.len());
+        assert!(each.fields() > 500);
+        for piece in [1, 2, 3, 5, 8, 9, 64, 1000, bytes.len()] {
+            let mut counter = FrameCounter::default();
+            let (mut found, mut at, mut passed) = (Vec::new(), 0, 0);
+            for chunk in bytes.chunks(piece) {
+                let mut rest = chunk;
+                while let Some((&byte, after)) = rest.split_first() {
+                    let quiet = counter.quiet(rest);
+                    if quiet > 0 {
+                        let (some, left) = rest.split_at(quiet);
+                        counter.pass(some);
+                        (at, passed, rest) = (at + quiet, passed + quiet, left);
+                        continue;
+                    }
+                    if let Some(code) = counter.feed(byte) {
+                        found.push((at, code));
+                    }
+                    (at, rest) = (at + 1, after);
+                }
+            }
+            assert_eq!(found, codes, "in pieces of {piece}");
+            assert_eq!(
+                format!("{counter:?}"),
+                format!("{each:?}"),
+                "in pieces of {piece}"
+            );
+            // (Most of them, but for pieces of a byte or two.)
+            assert!(
+                piece < 8 || passed * 4 > bytes.len() * 3,
+                "{passed} of {}",
+                bytes.len()
+            );
+        }
+    }
+
+    /// M6.1448: the start codes are found where looking at each byte in turn finds them.
+    #[test]
+    fn start_codes_are_found_as_byte_by_byte() {
+        let each = |data: &[u8], from: usize| {
+            (from..data.len().saturating_sub(3)).find(|&at| data[at..at + 3] == [0, 0, 1])
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut byte = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            [0, 0, 1, 0xB3, seed.to_le_bytes()[1]][usize::from(seed.to_le_bytes()[0] % 5)]
+        };
+        for length in (0..40).chain([255, 256, 1000, 4099]) {
+            let data: Vec<u8> = (0..length).map(|_| byte()).collect();
+            for from in (0..length + 3).step_by(1 + length / 50) {
+                assert_eq!(
+                    super::find_start_code(&data, from),
+                    each(&data, from),
+                    "{data:?} from {from}"
+                );
+            }
+        }
+        assert_eq!(super::find_start_code(&[0, 0, 1, 0xB3], 0), Some(0));
+        assert_eq!(super::find_start_code(&[0, 0, 1], 0), None);
+        assert_eq!(super::find_start_code(&[7, 0, 0, 1, 0], usize::MAX), None);
     }
 
     #[test]

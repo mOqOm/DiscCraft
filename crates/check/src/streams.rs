@@ -44,13 +44,49 @@ pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
         );
         warning("bdLongGop", text)
     }));
+    // M6.1334: kept as it is with the source's video though it asks for a buffer over its level's (converted otherwise).
+    // M6.1343: or H.264 asking for more than a Blu-ray player has. M6.1361: or H.264 of which a decoder keeps more frames
+    // than it says or its level allows, or whose own messages say times it cannot be decoded at. M6.1398: or pictures are
+    // missing that its own messages do not say (also where the project does not keep its source's video).
+    let misfits = disccraft_dvd::bd_player_misfits(project).into_iter();
+    problems.extend(misfits.filter_map(|(asset, misfit)| match misfit {
+        disccraft_dvd::BdMisfit::Buffer(buffer) => {
+            let whose = if buffer.disc {
+                "a Blu-ray player"
+            } else {
+                "its level"
+            };
+            let text = format!(
+                "asset {} asks for a buffer of {} bits at {} bit/s, more than the {} bits at {} bit/s of {whose}, and goes on \
+                 the disc as it is",
+                asset.0, buffer.asked.1, buffer.asked.0, buffer.most.1, buffer.most.0
+            );
+            Some(warning("bdBigBuffer", text))
+        }
+        disccraft_dvd::BdMisfit::Frames { kept, room } => {
+            let text = format!(
+                "asset {} has a decoder keep {kept} frames, more than the {room} it says or its level allows, and goes on the \
+                 disc as it is",
+                asset.0
+            );
+            Some(warning("bdKeptFrames", text))
+        }
+        disccraft_dvd::BdMisfit::Times => {
+            let text = format!(
+                "asset {} has pictures whose messages say other times than they are decoded at, and goes on the disc as it is",
+                asset.0
+            );
+            Some(warning("bdOwnTimes", text))
+        }
+        disccraft_dvd::BdMisfit::LongGop(_) => None,
+    }));
     let paces = disccraft_dvd::pace_misfits(project).into_iter();
     problems.extend(paces.map(|misfit| warning("picturesLeftOut", misfit.message())));
     // (What cannot be in time stops the build: M6.1031.)
     let over = disccraft_dvd::clips_over_room(project).into_iter();
     let over = over.filter(|over| over.over != disccraft_dvd::OverRoom::AsItIs);
     problems.extend(over.map(|over| {
-        let problem = over.problem(&project.settings);
+        let problem = over.problem(project);
         warning(
             "timelineBitrateTooHigh",
             format!("timeline {} {problem}", over.timeline.0),
@@ -58,14 +94,20 @@ pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
     }));
     check_gaps(project, problems);
     check_characters(project, problems);
+    check_overflows(project, problems);
+}
+
+/// The subtitles whose text does not fit: M6.1470, one result a subtitle track, with the in point of its first such
+/// subtitle and the out point of its last, the last track first, as Encore lists them (docs/encore-behavior.md 9.118);
+/// one a slide.
+fn check_overflows(project: &Project, problems: &mut Vec<Problem>) {
     for overflow in disccraft_dvd::streams::overflowing_subtitles(project) {
-        // One result a subtitle, with its track and its in and out points, as Encore lists them.
         let place = match overflow.span {
             Some((start, end)) => format!(
                 "subtitle track {}, {} to {}",
                 overflow.track,
-                disccraft_project::format_time(start, &project.settings),
-                disccraft_project::format_time(end, &project.settings)
+                item_time(project, overflow.kind, overflow.id, start),
+                item_time(project, overflow.kind, overflow.id, end)
             ),
             None => format!("slide {}", overflow.number),
         };
@@ -81,6 +123,16 @@ pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
 
 /// The most characters a problem names.
 const MOST_CHARACTERS: usize = 8;
+
+/// A time in the item of `kind` (`timeline` or `slideshow`) and `id`: in a timeline's, its title's frames, as the window
+/// counts them (M6.1406: an HD Blu-ray's 1080p23.976 title counts 24 a second, without dropping any).
+fn item_time(project: &Project, kind: &str, id: u64, time: disccraft_project::Tick) -> String {
+    if kind == "timeline" {
+        disccraft_dvd::timeline_timecode(project, disccraft_project::TimelineId(id), time)
+    } else {
+        disccraft_project::format_time(time, &project.settings)
+    }
+}
 
 /// Characters with their numbers, as a window has no font for them either; the first few.
 fn named(characters: &[char]) -> String {
@@ -116,7 +168,7 @@ fn check_characters(project: &Project, problems: &mut Vec<Problem>) {
             format!(
                 "subtitle track {}, {}",
                 missing.track,
-                disccraft_project::format_time(missing.start, &project.settings)
+                item_time(project, missing.kind, missing.id, missing.start)
             )
         } else {
             format!("slide {}", missing.slide)
@@ -133,18 +185,29 @@ fn check_characters(project: &Project, problems: &mut Vec<Problem>) {
     }
 }
 
-/// The subtitles of a Blu-ray timeline that follow the one before too closely (Encore's 字幕の間隔).
+/// The subtitle tracks of Blu-ray timelines whose subtitles follow the one before too closely: as Encore CS6's Subtitle
+/// Gaps (M6.1354, docs/encore-behavior.md 9.95), one row a track, with how many gaps and where the first is.
 pub(crate) fn check_gaps(project: &Project, problems: &mut Vec<Problem>) {
-    for gap in disccraft_dvd::streams::close_subtitles(project) {
+    let gaps = disccraft_dvd::streams::close_subtitles(project);
+    let mut done: Vec<(u64, usize)> = Vec::new();
+    for gap in &gaps {
+        if done.contains(&(gap.timeline, gap.track)) {
+            continue;
+        }
+        done.push((gap.timeline, gap.track));
+        let count = gaps
+            .iter()
+            .filter(|other| (other.timeline, other.track) == (gap.timeline, gap.track))
+            .count();
         problems.push(warning(
             "subtitleSpacing",
             format!(
-                "timeline {} subtitle gap of {} frame(s): subtitle track {}, {} to {}",
+                "timeline {} subtitles too close for Blu-ray output: subtitle track {}, {} gap(s) under 5 frames, the first {} to {}",
                 gap.timeline,
-                gap.frames,
                 gap.track,
-                disccraft_project::format_time(gap.span.0, &project.settings),
-                disccraft_project::format_time(gap.span.1, &project.settings)
+                count,
+                item_time(project, "timeline", gap.timeline, gap.span.0),
+                item_time(project, "timeline", gap.timeline, gap.span.1)
             ),
         ));
     }
@@ -164,7 +227,7 @@ fn too_high(rate: &TimelineRate) -> Problem {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_characters, rate_problem};
+    use super::{check_characters, check_overflows, item_time, rate_problem};
     use disccraft_dvd::TimelineRate;
     use disccraft_project::{Project, SubtitleCue, SubtitleTrack, Tick};
 
@@ -198,6 +261,74 @@ mod tests {
         problems.clear();
         check_characters(&project, &mut problems);
         assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    /// M6.1470, as Encore's Check Project (docs/encore-behavior.md 9.118, measured in the VM): the subtitles whose text
+    /// does not fit are listed once a subtitle track, from the first such subtitle's in point to the last one's out point
+    /// (one between them that fits is in it), the last track first; a track whose subtitles all fit is not listed.
+    #[test]
+    fn overflowing_subtitles_are_listed_once_a_track() {
+        let mut project = Project::default();
+        let tall = ["line"; 30].join("\n");
+        // Tenths of a second.
+        let tenth = 25_401_600_000_i64;
+        let cue = |from: i64, to: i64, text: &str| SubtitleCue {
+            start: Tick(from * tenth),
+            end: Tick(to * tenth),
+            text: text.to_owned(),
+            look: disccraft_project::CueLook::default(),
+            image: None,
+        };
+        // As the tracks measured in Encore: one that fits, two tall ones, tall-short-tall, short-tall-short.
+        let tracks = [
+            vec![cue(10, 20, "a")],
+            vec![cue(10, 20, &tall), cue(30, 40, &tall)],
+            vec![cue(10, 20, &tall), cue(20, 25, "a"), cue(25, 30, &tall)],
+            vec![cue(10, 13, "a"), cue(13, 20, &tall), cue(20, 30, "b")],
+        ];
+        let timeline = project.add_empty_timeline(None).unwrap();
+        for (index, cues) in tracks.into_iter().enumerate() {
+            let asset = project
+                .add_asset(std::path::Path::new(&format!("track{index}.srt")))
+                .unwrap();
+            project.assets.get_mut(&asset).unwrap().cues = Some(cues);
+            project
+                .timeline_mut(timeline)
+                .unwrap()
+                .subtitles
+                .push(SubtitleTrack {
+                    stream: 0,
+                    asset,
+                    language: "en".to_owned(),
+                    group: 0,
+                    spans: Vec::new(),
+                });
+        }
+        let mut problems = Vec::new();
+        check_overflows(&project, &mut problems);
+        let at = |tenths: i64| item_time(&project, "timeline", timeline.0, Tick(tenths * tenth));
+        let expected: Vec<String> = [(4, 13, 20), (3, 10, 30), (2, 10, 40)]
+            .into_iter()
+            .map(|(track, from, to)| {
+                format!(
+                    "timeline {} subtitle overflow: subtitle track {track}, {} to {}",
+                    timeline.0,
+                    at(from),
+                    at(to)
+                )
+            })
+            .collect();
+        let said: Vec<&str> = problems
+            .iter()
+            .map(|problem| problem.message.as_str())
+            .collect();
+        assert_eq!(said, expected);
+        assert!(
+            problems
+                .iter()
+                .all(|problem| problem.code == "subtitleTextOverflow"),
+            "{problems:?}"
+        );
     }
 
     /// M6.822: characters that would be boxes on the disc are named once a track, with the first subtitle's time.
@@ -259,6 +390,7 @@ mod tests {
             video,
             audio,
             packed: audio,
+            subtitles: false,
         };
         assert!(rate_problem(&rate(8_000_000, 1_536_000)).is_none());
         assert!(rate_problem(&rate(9_608_000, 192_000)).is_none());

@@ -39,9 +39,10 @@ pub fn stay_awake(what: Awake) -> bool {
 const SOON: Duration = Duration::from_secs(2);
 
 /// Does `work`, which may take a moment or hours (a command of an agent's, M6.1092), with the computer awake for as long.
-/// Beside what [`stay_awake`] asked for, which stays as it is.
+/// Beside what [`stay_awake`] asked for, which stays as it is. M6.1350: at full speed too.
 pub fn awake_during<T>(work: impl FnOnce() -> T) -> T {
-    during(SOON, || imp::hold(Awake::Working), work)
+    let hold = || (imp::hold(Awake::Working), crate::at_full_speed());
+    during(SOON, hold, work)
 }
 
 /// Does `work`; when it takes longer than `soon`, what `hold` gives is kept until it is done. On a thread of its own:
@@ -291,7 +292,7 @@ mod program_tests {
         );
         assert_eq!(ASKED.load(Ordering::SeqCst), 0);
         let held = during(Duration::from_millis(1), hold, || {
-            let until = Instant::now() + Duration::from_secs(30);
+            let until = Instant::now() + disccraft_test_support::LONGEST_WAIT;
             while ASKED.load(Ordering::SeqCst) == 0 && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -299,6 +300,20 @@ mod program_tests {
         });
         assert_eq!(held, (1, 0), "held while it goes on");
         assert_eq!(LET_GO.load(Ordering::SeqCst), 1);
+    }
+
+    /// M6.1350: longer work is not slowed down to save power either.
+    #[test]
+    fn long_work_goes_on_at_full_speed() {
+        use std::time::{Duration, Instant};
+        let fast = super::awake_during(|| {
+            let until = Instant::now() + disccraft_test_support::LONGEST_WAIT;
+            while !crate::priority::is_at_full_speed() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            crate::priority::is_at_full_speed()
+        });
+        assert!(fast);
     }
 
     /// M6.1092: the desktop is asked for the display, and not to sleep only where the program is not there.

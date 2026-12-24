@@ -100,6 +100,9 @@ pub(crate) fn hot_timecode(
             .margin(egui::vec2(1.0, 0.0))
             .show(&mut child);
         let field = output.response.clone();
+        // M6.1463: the time's name, as before typing ("Playhead"): assistive technology read the field by the time
+        // typed in it only, and nothing when it was emptied.
+        crate::accessible::name_field(&field, name);
         if fresh {
             field.request_focus();
             output
@@ -215,5 +218,49 @@ mod tests {
         for width in &widths {
             assert!((width - first).abs() < 0.01, "{widths:?}");
         }
+    }
+
+    /// M6.1463: the field a click opens to type a time in has the time's name for assistive technology, also when what
+    /// is typed is emptied (the deep sweep found it with no name: it was read by the typed time only).
+    #[test]
+    fn the_typed_time_has_its_name() {
+        use egui::accesskit::Role;
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        ctx.enable_accesskit();
+        let id = Id::unique("a typed time");
+        // The fields shown with `typed` in the field, as a click opens it (with the time) and as it is once emptied.
+        let fields_with = |typed: &str| {
+            ctx.data_mut(|data| data.insert_temp(id.with("editing"), (typed.to_owned(), true)));
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let at = (egui::pos2(100.0, 50.0), Align2::CENTER_CENTER);
+                let font = FontId::proportional(12.5);
+                let _ = hot_timecode(ui, id, at, ("Playhead", "00;00;05;03"), font);
+            });
+            output.textures_delta.clear();
+            let nodes = output
+                .platform_output
+                .accesskit_update
+                .map(|update| update.nodes)
+                .unwrap_or_default();
+            nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::TextInput)
+                .map(|(_, node)| {
+                    let name = node.label().unwrap_or("").to_owned();
+                    (name, node.value().unwrap_or("").to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        let named = |value: &str| [("Playhead".to_owned(), value.to_owned())];
+        assert_eq!(fields_with("00;00;05;03"), named("00;00;05;03"));
+        assert_eq!(fields_with(""), named(""), "the field, emptied");
     }
 }

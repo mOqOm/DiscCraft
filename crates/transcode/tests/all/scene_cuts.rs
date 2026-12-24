@@ -100,6 +100,7 @@ fn a_new_scene_starts_an_hd_mpeg2_gop() {
         mode: RateMode::Vbr,
         interlaced: false,
         wide: false,
+        preset: Default::default(),
     };
     let intra = |name: &str, graph: &str| {
         let clip = clip(&ffmpeg, &dir, name, ("1280x720", "60000/1001"), graph);

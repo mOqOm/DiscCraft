@@ -273,12 +273,18 @@ impl Pictures for Fit {
 /// [`crate::demux_h264_for_bd`] of an MP4 / QuickTime file.
 pub(crate) fn demux_h264(
     path: &Path,
-    cache_dir: &Path,
+    cache_dir: Option<&Path>,
     format: BdVideoFormat,
+    keys: crate::demux::Keys,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Option<H264Samples>, DvdError> {
-    let mut open = || fit(path, format).map(|fit| Box::new(fit) as Box<dyn Pictures>);
-    demux_pictures(path, cache_dir, format, &mut open, progress)
+    let mut open = || pictures(path, format);
+    demux_pictures(path, cache_dir, (format, keys), &mut open, progress)
+}
+
+/// The H.264 pictures of the MP4 file `path`, when a title of `format` takes them as they are.
+pub(crate) fn pictures(path: &Path, format: BdVideoFormat) -> Option<Box<dyn Pictures>> {
+    fit(path, format).map(|fit| Box::new(fit) as Box<dyn Pictures>)
 }
 
 #[cfg(test)]

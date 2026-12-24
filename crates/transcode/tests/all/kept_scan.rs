@@ -95,6 +95,7 @@ fn hd_video(input: &Path, dir: &Path, kbps: u32, scan: Option<&Path>) -> Vec<u8>
         mode: RateMode::Vbr,
         interlaced: false,
         wide: false,
+        preset: Default::default(),
     };
     transcode_h264_range(
         input,

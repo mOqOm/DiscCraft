@@ -1,11 +1,12 @@
 //! What the sounds of a clip leave its video of the stream, as [`crate::mux_m2ts`] plans it, and whether a player's buffer
 //! can make up for pictures that take more (M6.1031). The same for the multiplexer and for whoever asks before there is
-//! anything to multiplex: what is said to fit is sent so that it fits.
+//! anything to multiplex: what is said to fit is sent so that it fits. M6.1408: and what graphics beside it take, when they
+//! are asked about ([`Room::with_graphics`]).
 
 use std::ops::RangeInclusive;
 
 use crate::buffer::MAIN_LEVEL_LEAK;
-use crate::mux::{packet_time, packets_of};
+use crate::mux::{GRAPHICS_WINDOW, IN_TIME, packet_time, packets_of};
 use crate::packet::pes_packet;
 use crate::{EsInput, MuxConfig, StreamKind, UnitData};
 
@@ -84,6 +85,14 @@ pub fn unit_packets(kind: StreamKind, bytes: usize) -> u64 {
     packets_of(header.saturating_add(bytes))
 }
 
+/// M6.1408: a unit of graphics beside a video (a segment of a Blu-ray's subtitles): when it is decoded (90 kHz), and its
+/// bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Graphic {
+    pub decoded: u64,
+    pub bytes: usize,
+}
+
 /// A picture of a video: when it is decoded (90 kHz), and its bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Picture {
@@ -130,6 +139,8 @@ pub struct Room {
     packet_time: u64,
     /// Until when each sound plays (27 MHz), and the share of the mux rate it takes, as parts in a thousand.
     sounds: Vec<(u64, u64)>,
+    /// M6.1408: what graphics take of the mux rate from each time on (27 MHz) until the next one, as parts in a million.
+    graphics: Vec<(u64, u64)>,
 }
 
 impl Room {
@@ -150,7 +161,102 @@ impl Room {
         Self {
             packet_time,
             sounds: sounds.iter().filter_map(share).collect(),
+            graphics: Vec::new(),
         }
+    }
+
+    /// M6.1408: this, with `graphics` beside the video too, each unit's packets spread over the time the multiplexer sends
+    /// it in: from a second before it is decoded (its window) until it is to be in. They took of what was counted as the
+    /// video's (the multiplexer sends a unit whose time comes before video that is ahead of its own), and a title with many
+    /// subtitles was late though it was said to be in time.
+    #[must_use]
+    pub fn with_graphics(mut self, graphics: &[Graphic]) -> Self {
+        let mut changes: Vec<(u64, i128)> = Vec::with_capacity(graphics.len().saturating_mul(2));
+        for unit in graphics {
+            let deadline = unit.decoded.saturating_mul(TICKS);
+            let from = deadline.saturating_sub(GRAPHICS_WINDOW);
+            let packets = unit_packets(StreamKind::Pgs, unit.bytes);
+            // (No less than its packets take at the mux rate: one decoded at the start comes at once.)
+            let busy = packets.saturating_mul(self.packet_time);
+            let until = deadline
+                .saturating_sub(IN_TIME)
+                .max(from.saturating_add(busy).saturating_add(1));
+            let busy = u128::from(busy) * 1_000_000;
+            let share = busy.div_ceil(u128::from(until - from));
+            let share = i128::try_from(share).unwrap_or(i128::from(u64::MAX));
+            changes.push((from, share));
+            changes.push((until, -share));
+        }
+        changes.sort_unstable_by_key(|(time, _)| *time);
+        let mut steps: Vec<(u64, u64)> = Vec::with_capacity(changes.len());
+        let mut total = 0_i128;
+        for (time, change) in changes {
+            total = total.saturating_add(change);
+            let share = u64::try_from(total.max(0)).unwrap_or(u64::MAX);
+            match steps.last_mut() {
+                Some((at, last)) if *at == time => *last = share,
+                _ => steps.push((time, share)),
+            }
+        }
+        self.graphics = steps;
+        self
+    }
+
+    /// What the graphics take at `time` (27 MHz), parts in a million of the mux rate.
+    fn graphics_at(&self, time: u64) -> u64 {
+        let after = self.graphics.partition_point(|(from, _)| *from <= time);
+        let step = after.checked_sub(1).and_then(|at| self.graphics.get(at));
+        step.map_or(0, |(_, share)| *share)
+    }
+
+    /// When what the graphics take changes next after `time` (27 MHz).
+    fn graphics_change(&self, time: u64) -> Option<u64> {
+        let after = self.graphics.partition_point(|(from, _)| *from <= time);
+        self.graphics.get(after).map(|(from, _)| *from)
+    }
+
+    /// M6.1408: how much less than [`Self::kbps`] video encoded at a peak is to have beside the graphics
+    /// ([`Self::with_graphics`]), kilobits a second: `least`, or more where the graphics take more than that for long
+    /// enough to come to more than a quarter of a player's `buffer` (what the multiplexer sends ahead of them makes up for
+    /// less, besides what the encoder's own buffer takes of it). Subtitles now and then take less than a hundredth of the
+    /// stream (what M6.1402 leaves) but for a moment; many tracks of subtitles every half second take several times that.
+    #[must_use]
+    pub fn graphics_margin(&self, buffer: Buffer, least: u32) -> u32 {
+        // Kilobits a second of video that a part in a million of the mux rate is.
+        let part = TS_PAYLOAD as f64 * 8.0 * 27.0 / 1000.0 / self.packet_time.max(1) as f64;
+        let allowed = buffer.bytes() as f64 * 8.0 / 1000.0 / 4.0;
+        // Whether what the graphics take more than `margin` comes to more than that in some stretch.
+        let over = |margin: u32| {
+            let mut run = 0.0_f64;
+            self.graphics
+                .array_windows()
+                .any(|[(from, share), (until, _)]| {
+                    let kbps = *share as f64 * part;
+                    let seconds = until.saturating_sub(*from) as f64 / 27_000_000.0;
+                    run = (run + (kbps - f64::from(margin)) * seconds).max(0.0);
+                    run > allowed
+                })
+        };
+        if !over(least) {
+            return least;
+        }
+        let most = self
+            .graphics
+            .iter()
+            .map(|(_, share)| *share)
+            .max()
+            .unwrap_or(0);
+        // `as` saturates.
+        let (mut low, mut high) = (least, (most as f64 * part).ceil() as u32);
+        while high.saturating_sub(low) > 1 {
+            let margin = low + (high - low) / 2;
+            if over(margin) {
+                low = margin;
+            } else {
+                high = margin;
+            }
+        }
+        high.max(least)
     }
 
     /// Beside the sounds among `streams`, whose units come from `readers` (as [`crate::mux_m2ts_with`]'s do).
@@ -203,7 +309,7 @@ impl Room {
         // (The sounds only end on the way: a packet sent earlier has no more room. Each turn counts one more of them.)
         let mut start = end;
         let mut time = 0;
-        for _ in 0..=self.sounds.len() {
+        for _ in 0..=self.sounds.len().saturating_add(self.graphics.len()) {
             let slower = self.fastest(start).max(usual).max(least);
             if slower == time {
                 break;
@@ -222,19 +328,25 @@ impl Room {
     }
 
     /// The bytes of video for `buffer` that come from `from` to `until` (27 MHz), at `least` kilobits a second or what
-    /// there is room for when that is more.
+    /// there is room for when that is more. M6.1408: less what the graphics take then, of either.
     fn comes(&self, from: u64, until: u64, buffer: Buffer, least: u32) -> f64 {
+        let leak = (buffer.leak() > 0).then(|| TS_PAYLOAD as f64 / buffer.leak() as f64);
+        let least = f64::from(least) / 8.0 / 27_000.0;
+        // The bytes a tick of a part in a million of the mux rate.
+        let part = TS_PAYLOAD as f64 / self.packet_time.max(1) as f64 / 1_000_000.0;
         let mut bytes = 0.0;
         let mut at = from;
         while at < until {
-            // Up to where a sound ends.
+            // Up to where a sound ends, or what the graphics take changes.
             let ends = self.sounds.iter().map(|(end, _)| end.saturating_add(1));
+            let ends = ends.chain(self.graphics_change(at));
             let next = ends.filter(|end| *end > at).min().unwrap_or(until);
             let next = next.min(until);
-            let packet = self.fastest(at).max(buffer.leak()).max(1);
-            let room = TS_PAYLOAD as f64 / packet as f64;
-            let least = f64::from(least) / 8.0 / 27_000.0;
-            bytes += next.saturating_sub(at) as f64 * room.max(least);
+            let packet = self.fastest(at).max(1);
+            let taken = self.graphics_at(at) as f64 * part;
+            let room = TS_PAYLOAD as f64 / packet as f64 - taken;
+            let room = leak.map_or(room, |leak| room.min(leak));
+            bytes += next.saturating_sub(at) as f64 * room.max(least - taken).max(0.0);
             at = next;
         }
         bytes

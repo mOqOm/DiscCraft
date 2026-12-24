@@ -4,7 +4,9 @@
 //! The track is read once and kept as the build has it: a DVD's subpicture units, a Blu-ray's display sets (moved with
 //! the timeline's clips, and drawn anew where the disc's frame is another). Only the picture shown is decoded.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use disccraft_project::{DiscKind, SubtitleTrack, Tick};
 
@@ -55,6 +57,98 @@ enum Pictures {
 impl std::fmt::Debug for PictureTrack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "PictureTrack({} pictures)", self.times.len())
+    }
+}
+
+/// The most files whose times [`picture_subtitles_end`] remembers.
+const KNOWN_FILES: usize = 64;
+
+/// A file's size and time of change (nanoseconds).
+type Stamp = Option<(u64, u128)>;
+
+/// When the pictures of a file show (90 kHz, in the file), by its path, the stream, and the stamps of it and of a VobSub's
+/// `.sub`; `None` for one that cannot be read.
+type Known = Mutex<HashMap<(PathBuf, u8, [Stamp; 2]), Option<Arc<[(i64, i64)]>>>>;
+
+fn stamp(path: &Path) -> Stamp {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
+    Some((metadata.len(), modified))
+}
+
+/// M6.1354: where on the timeline the last picture that `track` shows of the subtitle file `path` (a `.sup`, or the `.idx`
+/// of a VobSub) ends: a title goes on to it, as to the end of a subtitle of text (Encore CS6). A last picture without an
+/// end of its own (no stop time, nor a later picture that takes its place) is not counted. `None` when the track shows
+/// none, or the file cannot be read. The file is read once as it is (its times only: no picture is drawn).
+#[must_use]
+pub fn picture_subtitles_end(path: &Path, track: &SubtitleTrack) -> Option<Tick> {
+    file_times(path, track.stream)?
+        .iter()
+        .filter_map(|(start, end)| {
+            track.on_timeline(
+                Tick(start.saturating_mul(TICKS)),
+                Tick(end.saturating_mul(TICKS)),
+            )
+        })
+        .map(|(_, end)| end)
+        .max()
+}
+
+/// When each picture of stream `stream` of the file `path` shows (90 kHz, in the file), remembered for the file as it is.
+fn file_times(path: &Path, stream: u8) -> Option<Arc<[(i64, i64)]>> {
+    static KNOWN: OnceLock<Known> = OnceLock::new();
+    let file = subtitle_file(path);
+    let stream = if file == SubtitleFile::VobSub {
+        stream
+    } else {
+        0
+    };
+    let stamps = [
+        stamp(path),
+        if file == SubtitleFile::VobSub {
+            stamp(&path.with_extension("sub"))
+        } else {
+            None
+        },
+    ];
+    let key = (path.to_path_buf(), stream, stamps);
+    let known = KNOWN.get_or_init(Mutex::default);
+    if let Some(found) = known.lock().ok()?.get(&key) {
+        return found.clone();
+    }
+    let found = std::panic::catch_unwind(|| read_times(path, file, stream))
+        .ok()
+        .flatten()
+        .map(Arc::from);
+    let mut known = known.lock().ok()?;
+    if known.len() >= KNOWN_FILES {
+        known.clear();
+    }
+    let _ = known.insert(key, found.clone());
+    found
+}
+
+/// [`file_times`] read from the file.
+fn read_times(path: &Path, file: SubtitleFile, stream: u8) -> Option<Vec<(i64, i64)>> {
+    match file {
+        SubtitleFile::Text => None,
+        SubtitleFile::VobSub => {
+            let vobsub = crate::vobsub::read_vobsub(path, stream).ok()?;
+            let times = crate::vobsub::unit_times(&vobsub.units);
+            Some(
+                times
+                    .into_iter()
+                    .map(|(from, to)| (from.saturating_mul(90), to.saturating_mul(90)))
+                    .collect(),
+            )
+        }
+        SubtitleFile::Pgs => Some(crate::pgs_spu::shown_times(
+            &crate::sup::read_sup(path).ok()?,
+        )),
     }
 }
 
@@ -356,6 +450,76 @@ mod tests {
         assert!(
             PictureTrack::read(Path::new("a.srt"), Dvd, (720, 480), &track(Vec::new())).is_err()
         );
+    }
+
+    /// M6.1354: where the last picture of a track ends on the timeline, from the file's times: a `.sup`'s last display
+    /// set, a VobSub's stop time (a whole number of 1024 / 90000 s, just before it), moved with the timeline's clips; a
+    /// last picture without an end of its own is not counted.
+    #[test]
+    fn the_end_of_a_tracks_pictures_is_read_from_their_times() {
+        let dir = TempDir::new("picture-track-end").unwrap();
+        let whole = track(Vec::new());
+        let sup = sup(dir.path());
+        assert_eq!(super::picture_subtitles_end(&sup, &whole), Some(tenths(60)));
+        let idx = vobsub(dir.path(), 480);
+        let end = super::picture_subtitles_end(&idx, &whole).unwrap();
+        assert!(tenths(59) < end && end <= tenths(60), "{end:?}");
+        let trimmed = track(vec![SubtitleSpan {
+            start: tenths(20),
+            end: None,
+            offset: tenths(-20),
+        }]);
+        assert_eq!(
+            super::picture_subtitles_end(&sup, &trimmed),
+            Some(tenths(40))
+        );
+        let end = super::picture_subtitles_end(&idx, &trimmed).unwrap();
+        assert!(tenths(39) < end && end <= tenths(40), "{end:?}");
+        // A track that shows none of them.
+        let none = track(vec![SubtitleSpan {
+            start: tenths(70),
+            end: None,
+            offset: tenths(0),
+        }]);
+        assert_eq!(super::picture_subtitles_end(&sup, &none), None);
+        // The file written again with a last unit without a stop time: it is read again, and that one is not counted
+        // (the one before it ends at its stop time).
+        let unit = |stop: Option<u32>| {
+            disccraft_spu::encode_spu(
+                &disccraft_spu::Bitmap {
+                    width: 8,
+                    height: 2,
+                    pixels: vec![1; 16],
+                },
+                &disccraft_spu::SpuParams {
+                    x: 320,
+                    y: 400,
+                    colors: [0, 1, 2, 3],
+                    alpha: [0, 15, 8, 0],
+                    forced: false,
+                    stop_delay: stop
+                        .map(|seconds| disccraft_spu::spu_delay_from_90k(seconds * 90_000)),
+                },
+            )
+            .unwrap()
+        };
+        let header = format!(
+            "size: 720x480\npalette: 000000, ffffff, ff0000{}\n",
+            ", 000000".repeat(13)
+        );
+        let units = [(1.0, unit(Some(2))), (5.0, unit(None))];
+        let (text, sub) = disccraft_transcode::vobsub_files(&header, Some("en"), &units);
+        std::fs::write(&idx, text).unwrap();
+        std::fs::write(idx.with_extension("sub"), sub).unwrap();
+        let end = super::picture_subtitles_end(&idx, &whole).unwrap();
+        assert!(tenths(29) < end && end <= tenths(30), "{end:?}");
+        assert_eq!(
+            super::picture_subtitles_end(&dir.join("none.sup"), &whole),
+            None
+        );
+        let srt = dir.join("a.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nA\n").unwrap();
+        assert_eq!(super::picture_subtitles_end(&srt, &whole), None);
     }
 
     /// The pictures move with the timeline's clips, and one of which a part was cut out shows for the rest.

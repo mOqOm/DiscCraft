@@ -15,13 +15,15 @@
 
 mod cmd;
 mod compile;
+mod place;
 
 pub use cmd::{
     Cmd, add_gprm, call_ss_vmgm_pgcn, exit, if_eq_goto, if_eq_link_pgcn, if_eq_link_pgn,
-    if_sprm_ge_goto, jump_ss_vmgm_pgcn, jump_tt, jump_vts_tt, link_pgcn, link_pgn, mov_gprm,
-    set_gprm, set_hl_btnn, set_tmp_pml,
+    if_sprm_ge_goto, jump_ss_vmgm_pgcn, jump_ss_vtsm, jump_tt, jump_vts_tt, link_pgcn, link_pgn,
+    mov_gprm, rsm, set_gprm, set_hl_btnn, set_tmp_pml,
 };
 pub use compile::{
-    ChapterPlaylistNav, CompiledNav, HiddenKind, HiddenPgc, MAX_PGC_COMMANDS, MenuNav, NavError,
-    TitleNav, compile, counted_loop_to_program,
+    ChapterEnd, ChapterPlaylistNav, CompiledNav, HiddenKind, HiddenPgc, MAX_PGC_COMMANDS, MenuNav,
+    NavError, TitleNav, compile, counted_loop_to_program,
 };
+pub use place::{AsideMenus, DiscMenus, TitleSetMenus, VmgmMenu, place_menus};

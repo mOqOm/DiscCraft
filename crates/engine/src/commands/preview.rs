@@ -64,14 +64,17 @@ struct BdLayout {
     /// チャプター再生リストの順）と、再生する視聴制限の版（[`disccraft_project::Timeline::parental_variants`] の
     /// 番号。視聴制限のチャプターのあるタイムラインだけ）。
     titles: BTreeMap<u32, (u32, Option<usize>)>,
+    /// M6.1310: タイムラインの部分（チャプターの終了時のアクション）のプレイリストごとの、その最初のチャプター
+    /// （0 から。[`disccraft_project::Project::bd_chapter_parts`]）。マーク m はチャプター m + これ。
+    parts: BTreeMap<u32, u32>,
     /// メニューのプレイリストの最初の番号（プロジェクトのメニューの順に続く）。
     menu_base: u32,
 }
 
 /// ビルドした Blu-ray のプレイリストの番号の並び（Blu-ray のビルドと同じ）: タイムラインのタイトル、視聴制限の
 /// チャプターの代わりの映像の隠しタイトル（M6.548）、スライドショー、中身のあるチャプター再生リスト、視聴制限の版
-/// （M6.548）、そしてメニューが 1 つずつ（M6.555: 再生リストはプレイリストを持たず、項目のタイトルのプレイリストを
-/// 順に再生する）。M6.552: タイトルのプレイリストを、プレビューが知らせるタイトルの番号と版に読み替える表も（隠し
+/// （M6.548）、タイムラインの部分（M6.1310: チャプターの終了時のアクションで分けたもの）、そしてメニューが 1 つずつ
+/// （M6.555: 再生リストはプレイリストを持たず、項目のタイトルのプレイリストを順に再生する）。M6.552: タイトルのプレイリストを、プレビューが知らせるタイトルの番号と版に読み替える表も（隠し
 /// タイトルはタイトルとして数えない。版はそのタイムラインのタイトルの別の版）。
 fn bd_layout(project: &Project) -> BdLayout {
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -86,9 +89,18 @@ fn bd_layout(project: &Project) -> BdLayout {
     );
     let mut titles = BTreeMap::new();
     let title_of = |index: usize| count(index).saturating_add(1);
+    // M6.1310: the title the preview reports for a timeline is its DVD title (the main timeline's is 1); its playlist
+    // stays in the timelines' order, as the Blu-ray numbers them.
+    let order = project.dvd_timeline_order();
+    let reported = |id: &TimelineId| {
+        order
+            .iter()
+            .position(|known| known == id)
+            .map_or(0, title_of)
+    };
     for (index, id) in project.timelines.keys().enumerate() {
         let parental = versions.iter().any(|(timeline, _)| timeline == id);
-        titles.insert(title_of(index), (title_of(index), parental.then_some(0)));
+        titles.insert(title_of(index), (reported(id), parental.then_some(0)));
     }
     let mut next = timelines.saturating_add(hidden).saturating_add(1);
     for index in 0..project.slideshows.len() {
@@ -106,13 +118,21 @@ fn bd_layout(project: &Project) -> BdLayout {
         next = next.saturating_add(1);
     }
     for (timeline, variant) in versions {
-        if let Some(index) = project.timelines.keys().position(|id| *id == timeline) {
-            titles.insert(next, (title_of(index), Some(variant)));
+        if project.timelines.contains_key(&timeline) {
+            titles.insert(next, (reported(&timeline), Some(variant)));
         }
+        next = next.saturating_add(1);
+    }
+    let mut parts = BTreeMap::new();
+    // M6.1378: a part of a parental version plays that version.
+    for (timeline, version, first) in project.bd_chapter_parts() {
+        titles.insert(next, (reported(&timeline), version));
+        parts.insert(next, count(first));
         next = next.saturating_add(1);
     }
     BdLayout {
         titles,
+        parts,
         menu_base: next,
     }
 }
@@ -231,13 +251,46 @@ impl BdPreview {
         Ok(())
     }
 
-    /// プレーヤーのチャプター番号（画面の再生が次のチャプターへ進んだときも）: 再生中のプレイリストのマーク。
+    /// M6.1310: 再生中のプレイリストがタイムラインの部分なら、その最初のチャプター（0 から）とマークの数。
+    fn part(&self) -> Option<(u32, u32)> {
+        let BdLocation::Playing { playlist, .. } = self.state.location else {
+            return None;
+        };
+        let first = self.layout.parts.get(&playlist).copied()?;
+        let marks = self
+            .disc
+            .playlists
+            .get(&playlist)
+            .map_or(0, |found| found.marks);
+        Some((first, marks))
+    }
+
+    /// プレーヤーのチャプター番号（画面の再生が次のチャプターへ進んだときも）: 再生中のプレイリストのマーク
+    /// （M6.1310: タイムラインの部分では、その部分の中の端まで）。
     fn chapter(&mut self, chapter: u16) -> Result<(), String> {
+        let mark = u32::from(chapter.saturating_sub(1));
+        let mark = match self.part() {
+            Some((first, marks)) => mark.saturating_sub(first).min(marks.saturating_sub(1)),
+            None => mark,
+        };
         let mut vm = BdVm::restore(&self.disc, self.state.clone());
-        vm.jump_mark(u32::from(chapter.saturating_sub(1)))
-            .map_err(|error| error.to_string())?;
+        vm.jump_mark(mark).map_err(|error| error.to_string())?;
         self.state = vm.state().clone();
         Ok(())
+    }
+
+    /// M6.1310: the playlist played on into chapter `chapter` ([`Preview::played_into`]): past a part of a timeline's
+    /// last chapter the part has ended, and its movie object goes on (the chapter's end action); otherwise its mark.
+    fn played_into(&mut self, chapter: u16) -> Result<(), String> {
+        if let Some((first, marks)) = self.part()
+            && u32::from(chapter.saturating_sub(1)) >= first.saturating_add(marks)
+        {
+            let mut vm = BdVm::restore(&self.disc, self.state.clone());
+            vm.finish().map_err(|error| error.to_string())?;
+            self.state = vm.state().clone();
+            return Ok(());
+        }
+        self.chapter(chapter)
     }
 
     fn streams(&mut self, audio: Option<u8>, subtitle: Option<Option<u8>>) {
@@ -305,8 +358,14 @@ impl BdPreview {
                     }
                 })
             }
+            // M6.1310: a timeline's part's marks are its chapters from its first.
             BdLocation::Playing { playlist, mark } => json!({
-                "title": { "title": self.title(playlist).0, "chapter": mark.saturating_add(1) }
+                "title": {
+                    "title": self.title(playlist).0,
+                    "chapter": mark
+                        .saturating_add(1)
+                        .saturating_add(self.layout.parts.get(&playlist).copied().unwrap_or(0)),
+                }
             }),
         };
         // M6.552: the title a parental version is of, and the version.
@@ -400,9 +459,11 @@ fn popup_menus(project: &Project) -> Vec<Vec<u16>> {
         .chapter_playlists
         .values()
         .map(|list| project.timeline(list.timeline).map_or_else(Vec::new, popup));
+    // By the title the preview reports (M6.1310: the main timeline's first).
     project
-        .timelines
-        .values()
+        .dvd_timeline_order()
+        .into_iter()
+        .filter_map(|id| project.timeline(id))
         .map(popup)
         .chain(
             project
@@ -667,6 +728,39 @@ impl Preview {
         Ok(())
     }
 
+    /// M6.1310: the title playing has played on into chapter `chapter`: each chapter it leaves behind has ended, and
+    /// its end action (Encore's chapter End Action, the commands of its last cell) runs; one that goes elsewhere leaves
+    /// the title there. A chapter before the one playing is a jump ([`Self::chapter`]).
+    pub(crate) fn played_into(&mut self, chapter: u16) -> Result<(), String> {
+        if let Some(bd) = self.bd.as_mut() {
+            return bd.played_into(chapter);
+        }
+        let model = self.model.as_ref().ok_or("preview is not open")?;
+        let mut vm = Vm::restore_with_registers(model, self.location, self.registers)
+            .map_err(|error| error.to_string())?;
+        let Location::Title { title, .. } = *vm.location() else {
+            return Err("not in a title".to_string());
+        };
+        let here = |location: &Location| match *location {
+            Location::Title {
+                title: now,
+                chapter,
+            } if now == title => Some(chapter),
+            _ => None,
+        };
+        // (M6.1363: one that goes back in the title is not played on from there: chapters that go back were ended again and
+        // again.)
+        while let Some(now) = here(vm.location()).filter(|now| *now < chapter) {
+            vm.end_chapter().map_err(|error| error.to_string())?;
+            if here(vm.location()) != Some(now.saturating_add(1)) {
+                break;
+            }
+        }
+        self.location = *vm.location();
+        self.registers = vm.registers();
+        Ok(())
+    }
+
     /// プレーヤーのオーディオ / 字幕のキー: オーディオトラック（1〜8）と字幕トラック（1〜32、`Some(None)` は消す）。
     pub(crate) fn streams(
         &mut self,
@@ -873,13 +967,29 @@ impl Start {
         // The titles are the timelines, the slideshows and the chapter playlists, each by its id.
         let shows = project.timelines.len();
         let lists = shows.saturating_add(project.slideshows.len());
-        let (before, index) = match self {
+        // M6.1375: one with nothing to play is a timeline with nothing on it there.
+        let start = match self {
+            Self::Slideshow(id) | Self::ChapterPlaylist(id)
+                if project.timelines.contains_key(&TimelineId(id)) =>
+            {
+                Self::Timeline(TimelineId(id))
+            }
+            start => start,
+        };
+        let (before, index) = match start {
             Self::Menu(id) => {
                 let index = project.menus.keys().position(|key| *key == id)?;
                 let pgcn = u16::try_from(index.saturating_add(1)).ok()?;
                 return Some(Location::Menu { pgcn, button });
             }
-            Self::Timeline(id) => (0, project.timelines.keys().position(|key| *key == id)?),
+            // M6.1310: the main timeline's title is 1.
+            Self::Timeline(id) => (
+                0,
+                project
+                    .dvd_timeline_order()
+                    .iter()
+                    .position(|key| *key == id)?,
+            ),
             Self::Slideshow(id) => (shows, project.slideshows.keys().position(|key| *key == id)?),
             Self::ChapterPlaylist(id) => {
                 let mut keys = project.chapter_playlists.keys();
@@ -938,7 +1048,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Go to Chapter",
         menu: &["Preview"],
         shortcut: None,
-        params: r#"{"chapter": n}"#,
+        params: r#"{"chapter": n, "played"?: bool}"#,
         enabled: enabled_open,
         run: run_chapter,
         journal: false,
@@ -1104,7 +1214,12 @@ fn run_chapter(session: &mut Session, params: &Value) -> CommandResult {
         .and_then(Value::as_u64)
         .and_then(|n| u16::try_from(n).ok())
         .ok_or_else(|| "parameter \"chapter\" must be a chapter number".to_string())?;
-    session.preview.chapter(chapter)?;
+    // M6.1310: the picture played into the chapter, so the chapters before it ended: their end actions run.
+    if params.get("played").and_then(Value::as_bool) == Some(true) {
+        session.preview.played_into(chapter)?;
+    } else {
+        session.preview.chapter(chapter)?;
+    }
     Ok(session.preview.state())
 }
 
@@ -1481,6 +1596,65 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1363: chapters whose end actions go back in their own title (a part of it that plays again and again) take the
+    /// preview back there when the picture plays into the chapter after them, on a DVD and on a Blu-ray. The preview had
+    /// run the end actions of chapters 1 and 2 in turn for ever (the window stood still), and one that plays its own
+    /// chapter again was passed over.
+    #[test]
+    fn chapters_that_go_back_in_their_title_are_played_again() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{Chapter, DiscKind, Link, Tick};
+        let dir = disccraft_test_support::TempDir::new("engine-preview-chapter-loop")?;
+        let video = dir.join("movie.m2v");
+        std::fs::write(&video, b"")?;
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            // The chapter whose end action goes to a chapter of the same timeline (from 0), and where the preview is after
+            // it has played from the first chapter into the second, the third and the fourth.
+            for (ending, target, shown) in [
+                (2, 0, [2, 1, 4]),
+                (2, 1, [2, 2, 4]),
+                (1, 0, [1, 3, 4]),
+                (1, 2, [3, 3, 4]),
+            ] {
+                let mut session = Session::new();
+                session.project.settings.kind = kind;
+                let asset = session.project.add_asset(&video)?;
+                let id = session.project.add_timeline(asset, None)?;
+                session.project.settings.first_play = Link::Timeline { id, chapter: 0 };
+                let rate = session.project.settings.frame_rate();
+                let timeline = session.project.timeline_mut(id).ok_or("timeline")?;
+                for frames in [90, 180, 270] {
+                    timeline.chapters.push(Chapter {
+                        time: Tick(rate.tick_of(frames).0),
+                        ..Default::default()
+                    });
+                }
+                timeline
+                    .chapters
+                    .get_mut(ending - 1)
+                    .ok_or("chapter")?
+                    .end_action = Link::Timeline {
+                    id,
+                    chapter: target,
+                };
+                for (from, into, there) in [(1, 2, shown[0]), (2, 3, shown[1]), (3, 4, shown[2])] {
+                    session.execute("preview.open", &json!({}))?;
+                    session.execute("preview.chapter", &json!({ "chapter": from }))?;
+                    let state = session.execute(
+                        "preview.chapter",
+                        &json!({ "chapter": into, "played": true }),
+                    )?;
+                    assert_eq!(
+                        state.pointer("/location/title/chapter"),
+                        Some(&json!(there)),
+                        "{kind:?}: the end of chapter {ending} goes to {}, played from {from} into {into}",
+                        target + 1
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// M6.257: the preview's player can have a parental level; a disc of a higher level does not play on it.
     #[test]
     fn the_previews_player_has_a_parental_level() -> Result<(), Box<dyn Error>> {
@@ -1592,6 +1766,7 @@ mod tests {
             time: Tick(30 * 8_475_667_200),
             name: String::new(),
             poster: None,
+            ..Default::default()
         });
         edited.parental_chapters = vec![ParentalChapter {
             chapter: 1,
@@ -1891,6 +2066,32 @@ mod tests {
             ]
         );
         assert_eq!(layout.menu_base, 8);
+        // M6.1378: with an end action on its first chapter, each version plays in two parts (8 to 13), as its version,
+        // from chapters 1 and 2; the menu after them.
+        let found = project.timeline_mut(parental).ok_or("no timeline")?;
+        found.chapters.first_mut().ok_or("no chapter")?.end_action = disccraft_project::Link::Stop;
+        let layout = bd_layout(&project);
+        let parts: Vec<(u32, Option<(u32, Option<usize>)>, Option<u32>)> = (8..14)
+            .map(|playlist| {
+                (
+                    playlist,
+                    layout.titles.get(&playlist).copied(),
+                    layout.parts.get(&playlist).copied(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (8, Some((2, Some(0))), Some(0)),
+                (9, Some((2, Some(0))), Some(1)),
+                (10, Some((2, Some(1))), Some(0)),
+                (11, Some((2, Some(1))), Some(1)),
+                (12, Some((2, Some(2))), Some(0)),
+                (13, Some((2, Some(2))), Some(1)),
+            ]
+        );
+        assert_eq!(layout.menu_base, 14);
         Ok(())
     }
 
@@ -2431,9 +2632,89 @@ mod tests {
         assert!(!preview.is_open());
     }
 
-    /// M6.1168: the preview opens a project with a timeline without video that nothing leads to (it refused it, though
-    /// the disc is built without it): it counts the menus and the titles as they are on the disc, says what is left off,
-    /// and starts at such an item when it is asked for. The built disc's numbers are the same ones (a built Blu-ray's
+    /// M6.1375: a button that leads to nothing and a menu without buttons do not stop the build, whose answer tells of the
+    /// errors the disc has, and the preview plays them as the built disc does: on a DVD that button's menu comes up on its
+    /// first button, on a Blu-ray it does nothing, and the Title Button leaves the menu without buttons.
+    #[test]
+    fn a_disc_with_errors_is_built_and_previews_the_same() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{DiscKind, Link, Tick, TimelineId};
+        let dir = disccraft_test_support::TempDir::new("preview-errors")?;
+        let picture = dir.join("slide.png");
+        {
+            let mut encoder = png::Encoder::new(std::fs::File::create(&picture)?, 16, 16);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()?
+                .write_image_data(&[90; 16 * 16 * 3])?;
+        }
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let mut session = Session::new();
+            let project = &mut session.project;
+            project.settings.kind = kind;
+            let slide = project.add_asset(&picture)?;
+            let show = project.add_slideshow(Some("Film".to_owned()))?;
+            project.add_slide(show, slide, Tick(254_016_000_000))?;
+            let main = project.add_menu(Some("Main".to_owned()))?;
+            let bare = project.add_menu(Some("Bare".to_owned()))?;
+            let to = |id| Link::Menu { id, button: None };
+            let gone = Link::Timeline {
+                id: TimelineId(99),
+                chapter: 0,
+            };
+            for (label, link) in [
+                ("Play", Link::Slideshow { id: show }),
+                ("Gone", gone),
+                ("Bare", to(bare)),
+            ] {
+                project.add_button(main, label.to_owned(), None, link)?;
+            }
+            project.settings.first_play = to(main);
+            project.settings.title_remote = to(main);
+
+            let out = dir.join(format!("{kind:?}"));
+            let params = json!({ "output": "folder", "path": out.to_string_lossy() });
+            let report = session.execute("build.start", &params)?;
+            let problems = report.get("problems").and_then(Value::as_array);
+            let codes: Vec<_> = problems
+                .ok_or("problems")?
+                .iter()
+                .map(|problem| problem.get("code").and_then(Value::as_str))
+                .collect();
+            assert_eq!(codes, [Some("missingTarget")], "{kind:?}: {report}");
+
+            let at =
+                |pgcn: u16, button: u8| Some(json!({ "menu": { "pgcn": pgcn, "button": button } }));
+            let after_gone = match kind {
+                DiscKind::Dvd => at(1, 1),
+                DiscKind::BluRay => at(1, 2),
+            };
+            for of in [json!({}), json!({ "path": out.to_string_lossy() })] {
+                let press = |session: &mut Session, keys: &[&str]| {
+                    let mut state = session.execute("preview.open", &of)?;
+                    for key in keys {
+                        state = session.execute("preview.key", &json!({ "key": key }))?;
+                    }
+                    Ok::<_, String>(state.get("location").cloned())
+                };
+                let place = press(&mut session, &["2"])?;
+                assert_eq!(place, after_gone, "{kind:?} {of}");
+                let place = press(&mut session, &["3"])?;
+                let pgcn = place.as_ref().and_then(|at| at.pointer("/menu/pgcn"));
+                assert_eq!(pgcn, Some(&json!(2)), "{kind:?} {of}: {place:?}");
+                // Nothing to press there.
+                let pressed = press(&mut session, &["3", "down", "enter"])?;
+                assert_eq!(pressed, place, "{kind:?} {of}");
+                let place = press(&mut session, &["3", "title"])?;
+                assert_eq!(place, at(1, 1), "{kind:?} {of}");
+            }
+        }
+        Ok(())
+    }
+
+    /// M6.1168: the preview opens a project with a slideshow whose picture is gone that nothing leads to (it refused it,
+    /// though the disc is built without it): it counts the menus and the titles as they are on the disc, says what is left
+    /// off, and starts at such an item when it is asked for. The built disc's numbers are the same ones (a built Blu-ray's
     /// menus were not found).
     #[test]
     fn what_is_left_off_the_disc_is_not_in_the_preview() -> Result<(), Box<dyn Error>> {
@@ -2451,15 +2732,17 @@ mod tests {
         for kind in [DiscKind::Dvd, DiscKind::BluRay] {
             let mut session = Session::new();
             session.project.settings.kind = kind;
-            let unused = session.execute("timeline.create", &json!({ "name": "Unused" }))?;
-            let unused = unused.get("timeline").and_then(Value::as_u64);
+            let gone = session.project.add_asset(&dir.join("gone.png"))?;
+            let second = Tick(254_016_000_000);
+            let unused = session.project.add_slideshow(Some("Unused".to_owned()))?;
+            session.project.add_slide(unused, gone, second)?;
             let bare = session.project.add_menu(Some("Bare".to_owned()))?;
+            let menu = session.project.menu_mut(bare).ok_or("menu")?;
+            menu.background = disccraft_project::MenuBackground::image(gone);
             let main = session.project.add_menu(Some("Main".to_owned()))?;
             let slide = session.project.add_asset(&picture)?;
             let show = session.project.add_slideshow(Some("Film".to_owned()))?;
-            session
-                .project
-                .add_slide(show, slide, Tick(254_016_000_000))?;
+            session.project.add_slide(show, slide, second)?;
             let play = Link::Slideshow { id: show };
             session
                 .project
@@ -2477,7 +2760,7 @@ mod tests {
             let menu = Some(json!({ "menu": { "pgcn": 1, "button": 1 } }));
             let title = Some(json!({ "title": { "title": 1, "chapter": 1 } }));
             let left = json!([
-                { "kind": "timeline", "id": unused, "name": "Unused" },
+                { "kind": "slideshow", "id": unused, "name": "Unused" },
                 { "kind": "menu", "id": bare.0, "name": "Bare" },
             ]);
 
@@ -2504,12 +2787,11 @@ mod tests {
                 "{kind:?}: {state}"
             );
             assert_eq!(state.get("leftOff"), Some(&left));
-            // (And says what is wrong with it.)
-            let from = json!({ "from": { "timeline": unused } });
-            let refused = session.execute("preview.open", &from).err();
+            let from = json!({ "from": { "slideshow": unused } });
+            let state = session.execute("preview.open", &from)?;
             assert!(
-                refused.is_some_and(|why| why.contains("has no video")),
-                "{kind:?}"
+                state.pointer("/location/title").is_some(),
+                "{kind:?}: {state}"
             );
             for from in [json!({ "menu": 99 }), json!({ "disc": 1 }), json!(5)] {
                 let open = session.execute("preview.open", &json!({ "from": from }));

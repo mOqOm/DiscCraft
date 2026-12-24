@@ -27,15 +27,59 @@ const UNSETTLED: usize = 16;
 
 /// Whether the video at `input` is film: progressive, with 23.976 or 24 pictures a second all along (or MPEG-2 film with
 /// 3:2 pulldown). A file whose rate changes, or whose pictures are unevenly spaced, is not. The answer is remembered.
+///
+/// M6.1422: an edit the window puts off ([`crate::PutOff`]) is not held while it is found (an NTSC DVD's timeline counts
+/// its timecodes in its first clip's rate: an edit that gives a time on it opened the file on the window's thread while it
+/// was not open yet, just after the project was opened: up to 1.7 seconds for a 30-minute MPEG-2 transport stream). It is
+/// found on a thread of its own ([`known_film`]), the file named as one still read ([`crate::note_unread`]): the edit is
+/// taken back and made again once it is found.
 #[must_use]
 pub fn is_film(input: &Path) -> bool {
-    const FACT: &str = "film source";
-    if let Some(known) = crate::media_cache::fact(FACT, input) {
+    if crate::puts_off() {
+        if let Some(known) = known_film(input) {
+            return known;
+        }
+        crate::note_unread(input);
+        return false;
+    }
+    found_film(input)
+}
+
+/// [`is_film`] on this thread, as long as it takes.
+fn found_film(input: &Path) -> bool {
+    if let Some(known) = crate::media_cache::fact(FILM, input) {
         return known == "1";
     }
-    let film = look(input);
-    crate::media_cache::remember(FACT, input, if film { "1" } else { "0" });
+    // M6.1441: what it asks of the file, of the source it opens first.
+    let film = {
+        let _held = crate::source::Held::first();
+        look(input)
+    };
+    crate::media_cache::remember(FILM, input, if film { "1" } else { "0" });
     film
+}
+
+/// The remembered fact of [`is_film`].
+const FILM: &str = "film source";
+
+/// M6.1415: [`is_film`] when it is known without reading the file, for the window, whose pass does not wait on a file (an
+/// NTSC DVD's timeline counts its timecodes in its first clip's rate): `None` while it is still to be found, which is then
+/// begun on a thread of its own (`crate::warming` is true of the file meanwhile). A file that is not there is not film;
+/// one that cannot be told is remembered as not film, so it is not looked at again and again.
+#[must_use]
+pub fn known_film(input: &Path) -> Option<bool> {
+    if let Some(known) = crate::media_cache::fact(FILM, input) {
+        return Some(known == "1");
+    }
+    let find = |path: &Path| {
+        if std::panic::catch_unwind(|| found_film(path)).is_err() {
+            crate::media_cache::remember(FILM, path, "0");
+        }
+    };
+    if !crate::media_cache::find_fact(input, FILM, find) {
+        return Some(found_film(input));
+    }
+    None
 }
 
 /// M6.955: how many pictures a second the MP4, QuickTime or Matroska file at `input` shows, by their times: a Matroska
@@ -274,5 +318,70 @@ mod tests {
             assert_eq!(is_film(&path), film, "{name}, remembered");
         }
         assert!(!is_film(&dir.path().join("missing.mkv")));
+    }
+
+    /// M6.1415: whether a file is film is told without waiting for it to be read: `None` at first, while it is found on a
+    /// thread of its own (and the file is being read meanwhile, `crate::warming`), then what it is, remembered. A file that
+    /// is not there is not film, nor one that cannot be read as a video, and that answer is kept too.
+    #[test]
+    fn film_is_known_without_waiting_for_its_file() {
+        use super::known_film;
+        let dir = TempDir::new("film-source-known").unwrap();
+        let film = file(dir.path(), "23.976.mkv", |index| {
+            rounded(index, 24_000.0, 1001.0)
+        });
+        let video = file(dir.path(), "29.97.mkv", |index| {
+            rounded(index, 30_000.0, 1001.0)
+        });
+        let junk = dir.path().join("junk.mkv");
+        std::fs::write(&junk, [0x1A, 0x45, 0xDF, 0xA3, 1, 2, 3]).unwrap();
+        for (path, is) in [(&film, true), (&video, false), (&junk, false)] {
+            assert_eq!(known_film(path), None, "{}", path.display());
+            // (Asked again meanwhile: still to be found, or found.)
+            let began = std::time::Instant::now();
+            while crate::warming(path) {
+                assert!(known_film(path).is_none_or(|found| found == is));
+                assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(known_film(path), Some(is), "{}", path.display());
+        }
+        assert_eq!(known_film(&dir.path().join("missing.mkv")), Some(false));
+    }
+
+    /// M6.1422: an edit the window puts off does not wait for whether its video is film (a chapter on an NTSC DVD's
+    /// timeline held the window for as long as the file was looked at: up to 1.7 seconds for a 30-minute MPEG-2 transport
+    /// stream not open yet). The file is looked at on a thread of its own (here as slowly as a long one), and named as one
+    /// still read, so the edit is taken back; once it is found, the edit is told it.
+    #[test]
+    fn an_edit_put_off_does_not_wait_for_whether_its_video_is_film() {
+        /// Longer than the test takes on a busy machine; ended by the test.
+        const LOOKED_AT_SLOWLY: std::time::Duration = std::time::Duration::from_secs(30);
+        let dir = TempDir::new("film-source-put-off").unwrap();
+        let mark = "looked at slowly";
+        let film = file(dir.path(), &format!("{mark} 23.976.mkv"), |index| {
+            rounded(index, 24_000.0, 1001.0)
+        });
+        crate::slow_opens_for_tests(mark, LOOKED_AT_SLOWLY);
+        let _pass = crate::NoWait::begin(true);
+        {
+            let _edit = crate::PutOff::begin(true);
+            let asked = crate::asked_unread();
+            assert!(!is_film(&film), "not waited for");
+            assert_ne!(crate::asked_unread(), asked);
+            assert_eq!(crate::unread(), std::slice::from_ref(&film));
+            assert!(crate::warming(&film), "looked at on a thread of its own");
+        }
+        crate::slow_opens_for_tests(mark, std::time::Duration::ZERO);
+        let began = std::time::Instant::now();
+        while crate::warming(&film) {
+            assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _edit = crate::PutOff::begin(true);
+        let asked = crate::asked_unread();
+        assert!(is_film(&film));
+        assert_eq!(crate::asked_unread(), asked, "found, the edit is made");
+        assert!(crate::unread().is_empty());
     }
 }

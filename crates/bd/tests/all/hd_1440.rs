@@ -62,8 +62,9 @@ fn project(video: &PathBuf) -> Project {
     p.settings.kind = DiscKind::BluRay;
     p.settings.bd_video = BdVideo::Hd1440i59;
     let own = [
-        ("plain", None, None),
-        ("h264", None, Some(BdCodec::H264)),
+        // (The disc's format: SD video's titles are SD by themselves, M6.1414.)
+        ("plain", Some(BdVideo::Hd1440i59), None),
+        ("h264", Some(BdVideo::Hd1440i59), Some(BdCodec::H264)),
         ("film", Some(BdVideo::Hd1440p23), Some(BdCodec::Mpeg2)),
         ("cinema", Some(BdVideo::Hd1440p24), Some(BdCodec::H264)),
     ];

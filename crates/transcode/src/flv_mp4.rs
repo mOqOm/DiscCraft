@@ -1,7 +1,7 @@
 //! M6.1074: samples that are somewhere in a file ([`crate::flv`]) shown as an MP4 file: the tables of one are made and put
 //! in front of it, and the file itself is their `mdat`, so that nothing is copied and all that is known about MP4 files
 //! holds. The boxes are those of ISO/IEC 14496-12, the sample entries of 14496-14 and 14496-1 (`esds`) and of 14496-15
-//! (`avcC`).
+//! (`avcC`, and `hvcC` since M6.1404); M6.1404's others are made in [`crate::flv_codings`].
 //!
 //! An FLV has its times in whole milliseconds. Those of pictures are put back in step with the frame rate they were
 //! rounded from, when all of them are within a millisecond of it.
@@ -10,8 +10,6 @@ use std::io;
 use std::sync::Arc;
 
 use filmcraft_media::reader::{ByteReader, SharedReader};
-
-use crate::flv::Sound;
 
 /// The clock of the whole file.
 const CLOCK: u32 = 90_000;
@@ -104,9 +102,73 @@ fn rate_of(times: &[i64]) -> Option<((u32, u32), Vec<i64>)> {
     best.map(|(rate, _, numbers)| (rate, numbers))
 }
 
+impl Sample {
+    /// The same sample decoded at `time`, and shown as much later than that as it was.
+    fn at(self, time: i64) -> Self {
+        let later = self.shown.saturating_sub(self.decoded);
+        Self {
+            decoded: time,
+            shown: time.saturating_add(later),
+            ..self
+        }
+    }
+}
+
+/// M6.1434: the frames `samples` of a stream (in the order they are decoded) with a time that a damaged tag gives put
+/// where it belongs. One that is not between the two beside it, when they are in order, goes halfway between them; the
+/// first, when it is not from 0 (an FLV counts its times from its first tag, at 0) to the second, a frame before the
+/// second; the last, when it is earlier than the one before or later than it by more than all those before last
+/// together, a frame after the one before (a frame: as long as the two next to that one are apart). Times that go on
+/// in order stay, with a pause too, and so do those of a recording that starts again from an earlier time. One damaged
+/// tag made a stream of seconds last hours, or a frame longer than FilmCraft counts (an overflow).
+pub(crate) fn in_place(mut samples: Vec<Sample>) -> Vec<Sample> {
+    for at in 0..samples.len() {
+        let time = |at: Option<usize>| Some(samples.get(at?)?.decoded);
+        let (before, after) = (time(at.checked_sub(1)), time(at.checked_add(1)));
+        let Some(sample) = samples.get(at).copied() else {
+            break;
+        };
+        let own = sample.decoded;
+        let put = match (before, after) {
+            (Some(before), Some(after)) => between(before, own, after),
+            (None, after) => first(own, after, time(at.checked_add(2))),
+            (Some(before), None) => last(time(Some(0)), (time(at.checked_sub(2)), before), own),
+        };
+        if let (Some(put), Some(slot)) = (put, samples.get_mut(at)) {
+            *slot = sample.at(put);
+        }
+    }
+    samples
+}
+
+/// Where the time `own` between `before` and `after` belongs ([`in_place`]); `None`: where it is.
+fn between(before: i64, own: i64, after: i64) -> Option<i64> {
+    let halfway = before.saturating_add(after.saturating_sub(before) / 2);
+    (before <= after && !(before..=after).contains(&own)).then_some(halfway)
+}
+
+/// Where the first time `own`, before `next` and `then`, belongs ([`in_place`]); `None`: where it is.
+fn first(own: i64, next: Option<i64>, then: Option<i64>) -> Option<i64> {
+    let Some(next) = next else {
+        return (own < 0).then_some(0);
+    };
+    let frame = then.map_or(0, |then| then.saturating_sub(next).max(0));
+    let put = next.saturating_sub(frame).max(0);
+    (next >= 0 && !(0..=next).contains(&own)).then_some(put)
+}
+
+/// Where the last time `own`, behind `before` and `earlier`, of a stream that starts at `start`, belongs
+/// ([`in_place`]); `None`: where it is.
+fn last(start: Option<i64>, (earlier, before): (Option<i64>, i64), own: i64) -> Option<i64> {
+    let frame = earlier.map_or(0, |earlier| before.saturating_sub(earlier).max(0));
+    let others = before.saturating_sub(start.unwrap_or(before));
+    let is_late = earlier.is_some() && own.saturating_sub(before) > others;
+    (own < before || is_late).then_some(before.saturating_add(frame))
+}
+
 impl Track {
-    /// The pictures `samples` of H.264 with the decoder's configuration `avcc`.
-    pub(crate) fn of_video(samples: Vec<Sample>, avcc: &[u8], size: (u32, u32)) -> Option<Self> {
+    /// The pictures `samples` of `size`, whose coding the sample entry `entry` describes.
+    pub(crate) fn of_video(samples: Vec<Sample>, entry: Vec<u8>, size: (u32, u32)) -> Option<Self> {
         // (Counted from the first picture decoded; each is decoded, then shown.)
         let start = samples.first()?.decoded;
         let decoded = samples.iter().map(|sample| sample.decoded);
@@ -137,22 +199,25 @@ impl Track {
             hidden: 0,
             samples,
             times,
-            entry: avc1(avcc, size)?,
+            entry,
         })
     }
 
-    /// The frames `samples` of `sound`, each of so many samples, of which there are so many a second in so many channels.
+    /// The frames `samples` of sound, of `lengths` samples each, of which there are `rate` a second, whose coding the
+    /// sample entry `entry` describes; the first `hidden` of them are not heard (M6.1404: Opus's pre-skip).
     pub(crate) fn of_sound(
         samples: Vec<Sample>,
-        (length, rate, channels): (u32, u32, u8),
-        sound: &Sound,
+        lengths: &[u32],
+        (rate, hidden): (u32, u32),
+        entry: Vec<u8>,
     ) -> Option<Self> {
         let starts = samples.first()?.decoded;
         let in_samples = |time: i64| time.saturating_mul(i64::from(rate)) / 1000;
         let mut at = 0_i64;
         let mut next = samples.iter().skip(1);
         let mut times = Vec::with_capacity(samples.len());
-        for _ in &samples {
+        for length in lengths.get(..samples.len())? {
+            let length = *length;
             at = at.saturating_add(i64::from(length));
             let stated = next
                 .next()
@@ -167,23 +232,26 @@ impl Track {
             size: None,
             clock: Some(rate).filter(|rate| *rate > 0)?,
             starts,
-            hidden: 0,
+            hidden: i64::from(hidden),
             samples,
             times,
-            entry: mp4a(sound, rate, channels)?,
+            entry,
         })
     }
 
     /// Sound beside pictures that start at `picture` (milliseconds): when it is ahead of them by no more than its coder
     /// puts in front of it, that is not heard, as in an MP4 file, which says so (an FLV cannot). The pictures would start a
-    /// frame late for it otherwise.
+    /// frame late for it otherwise. (M6.1404: what it says itself is not heard, Opus's pre-skip, is part of that.)
     pub(crate) fn beside(&mut self, picture: i64) {
         let clock = i64::from(self.clock.max(1));
         let ahead = picture.saturating_sub(self.starts);
         // (And a millisecond for the rounding of the times.)
         if (1..=CODERS_LEAD * 1000 / clock + 1).contains(&ahead) {
-            self.hidden = ahead.saturating_mul(clock) / 1000;
-            self.starts = picture;
+            let lead = ahead.saturating_mul(clock) / 1000;
+            if lead > self.hidden {
+                self.hidden = lead;
+                self.starts = picture;
+            }
         }
     }
 
@@ -314,7 +382,7 @@ impl Track {
 }
 
 /// A box of `parts`.
-fn boxed(name: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn boxed(name: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
     let length: usize = parts.iter().map(|part| part.len()).sum();
     let size = u32::try_from(length.saturating_add(8)).unwrap_or(u32::MAX);
     let mut bytes = Vec::with_capacity(length.saturating_add(8));
@@ -333,7 +401,7 @@ fn table(name: &[u8; 4], version: u8, count: usize, entries: &[u8]) -> Vec<u8> {
 }
 
 /// The bytes of 32-bit numbers one behind the other.
-fn words(values: impl IntoIterator<Item = u32>) -> Vec<u8> {
+pub(crate) fn words(values: impl IntoIterator<Item = u32>) -> Vec<u8> {
     values.into_iter().flat_map(u32::to_be_bytes).collect()
 }
 
@@ -349,11 +417,16 @@ fn counted<T: PartialEq>(values: impl Iterator<Item = T>) -> Vec<(u32, T)> {
     runs
 }
 
-/// The sample entry of H.264.
-fn avc1(avcc: &[u8], (width, height): (u32, u32)) -> Option<Vec<u8>> {
+/// The sample entry `name` of pictures of `size`, with the box of their decoder's configuration `config` (14496-12
+/// 12.1.3, a VisualSampleEntry).
+pub(crate) fn visual(
+    name: &[u8; 4],
+    config: &[u8],
+    (width, height): (u32, u32),
+) -> Option<Vec<u8>> {
     let [width, height] = [u16::try_from(width).ok()?, u16::try_from(height).ok()?];
     Some(boxed(
-        b"avc1",
+        name,
         &[
             // Reserved, which data (the first), and reserved again.
             &[0, 0, 0, 0, 0, 0, 0, 1],
@@ -365,13 +438,35 @@ fn avc1(avcc: &[u8], (width, height): (u32, u32)) -> Option<Vec<u8>> {
             &[0, 1],
             &[0; 32],
             &[0, 24, 0xFF, 0xFF],
-            &boxed(b"avcC", &[avcc]),
+            config,
         ],
     ))
 }
 
-/// The sample entry of AAC or MP3: an `esds` with the descriptors of 14496-1 7.2.6.
-fn mp4a(sound: &Sound, rate: u32, channels: u8) -> Option<Vec<u8>> {
+/// The sample entry `name` of sound in `channels` of `bits` at `rate`, with the box `config` (14496-12 12.2.3, an
+/// AudioSampleEntry).
+pub(crate) fn audible(
+    name: &[u8; 4],
+    (channels, bits, rate): (u8, u8, u32),
+    config: &[u8],
+) -> Vec<u8> {
+    boxed(
+        name,
+        &[
+            &[0, 0, 0, 0, 0, 0, 0, 1],
+            &[0; 8],
+            // Channels, bits, reserved, and the rate (0 when it does not fit).
+            &[0, channels, 0, bits, 0, 0, 0, 0],
+            &u16::try_from(rate).unwrap_or(0).to_be_bytes(),
+            &[0, 0],
+            config,
+        ],
+    )
+}
+
+/// The sample entry of AAC (`config`: its AudioSpecificConfig) or MP3 (`None`): an `esds` with the descriptors of
+/// 14496-1 7.2.6.
+pub(crate) fn mp4a(config: Option<&[u8]>, rate: u32, channels: u8) -> Option<Vec<u8>> {
     let descriptor = |tag: u8, body: &[u8]| -> Option<Vec<u8>> {
         // (The length in four groups of seven bits.)
         let length = u32::try_from(body.len())
@@ -386,28 +481,18 @@ fn mp4a(sound: &Sound, rate: u32, channels: u8) -> Option<Vec<u8>> {
         ];
         Some([&[tag][..], &length, body].concat())
     };
-    let (kind, specific) = match sound {
-        Sound::Aac(config) => (0x40, descriptor(5, config)?),
+    let (kind, specific) = match config {
+        Some(config) => (0x40, descriptor(5, config)?),
         // MPEG-1's, or of MPEG-2's lower rates.
-        Sound::Mp3 if rate >= 32_000 => (0x6B, Vec::new()),
-        Sound::Mp3 => (0x69, Vec::new()),
+        None if rate >= 32_000 => (0x6B, Vec::new()),
+        None => (0x69, Vec::new()),
     };
     // What it is, that it is sound, and no buffer size or bit rates.
     let config = [&[kind, 0x15][..], &[0; 11], &specific].concat();
     let parts = [descriptor(4, &config)?, descriptor(6, &[2])?].concat();
     let es = descriptor(3, &[&[0, 1, 0][..], &parts].concat())?;
-    Some(boxed(
-        b"mp4a",
-        &[
-            &[0, 0, 0, 0, 0, 0, 0, 1],
-            &[0; 8],
-            // Channels of 16 bits, reserved, and the rate (0 when it does not fit).
-            &[0, channels, 0, 16, 0, 0, 0, 0],
-            &u16::try_from(rate).unwrap_or(0).to_be_bytes(),
-            &[0, 0],
-            &boxed(b"esds", &[&[0; 4], &es]),
-        ],
-    ))
+    let esds = boxed(b"esds", &[&[0; 4], &es]);
+    Some(audible(b"mp4a", (channels, 16, rate), &esds))
 }
 
 /// `reader`, in which the samples of `tracks` are, as an MP4 file.
@@ -482,6 +567,52 @@ impl ByteReader for Behind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M6.1434: a time that a damaged tag gives is put where it belongs ([`in_place`]), and times that go on in order,
+    /// with a pause, from later than 0 or from before it, or that start again from 0, stay as they are.
+    #[test]
+    fn a_time_out_of_place_is_put_where_it_belongs() {
+        let of = |times: &[i64]| -> Vec<Sample> {
+            let sample = |time: &i64| Sample {
+                place: 0,
+                size: 1,
+                decoded: *time,
+                shown: time + 80,
+                is_key: true,
+            };
+            times.iter().map(sample).collect()
+        };
+        let steady: Vec<i64> = (0..10).map(|number| number * 40).collect();
+        let kept: [&[i64]; 6] = [
+            &steady,
+            &[0, 40, 80, 5000, 5040, 5080, 5120],
+            &[1234, 1274, 1314],
+            &[-80, -40, 0, 40],
+            &[0, 40, 80, 120, 0, 40, 80],
+            &[7],
+        ];
+        for times in kept {
+            assert_eq!(in_place(of(times)), of(times), "{times:?}");
+        }
+        let (early, late) = (i64::from(i32::MIN), 8_388_608);
+        for (at, time) in [
+            (0, early),
+            (0, late),
+            (1, early),
+            (4, early),
+            (4, late),
+            (8, late),
+            (9, early),
+            (9, late),
+            (9, -1),
+        ] {
+            let mut times = steady.clone();
+            *times.get_mut(at).unwrap() = time;
+            assert_eq!(in_place(of(&times)), of(&steady), "{at}: {time}");
+        }
+        assert_eq!(in_place(of(&[early])), of(&[0]));
+        assert_eq!(in_place(of(&[0, early])), of(&[0, 0]));
+    }
 
     /// M6.1074: times in whole milliseconds are those of the frame rate they were rounded from, however they were rounded.
     #[test]

@@ -58,6 +58,17 @@ struct Times {
 /// [`parameter_set`]) they have, when DiscCraft's encoders made them (`None`: they go on the disc as they are).
 pub type Part = (usize, Option<Vec<u8>>);
 
+/// M6.1384: who made a part of a title ([`Hrd::together`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Made {
+    /// DiscCraft's encoders.
+    Encoded,
+    /// A recording that goes on the disc as it is with DiscCraft's HRD parameters in place of its own (M6.1349, [`Hrd::told`]).
+    Told,
+    /// A recording that goes on the disc as it is, with its own.
+    Recorded,
+}
+
 /// A sequence parameter set of a title's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Set {
@@ -67,18 +78,22 @@ struct Set {
     sps: Sps,
     /// `seq_parameter_set_id`.
     id: u32,
+    /// M6.1349: the pictures are shown a frame apart all the time ([`with_hrd`]'s `even`: M6.1398, the set says a fixed
+    /// frame rate then, and only then).
+    even: bool,
 }
 
 impl Set {
-    /// The parameter set `own` with what [`with_hrd`] gives it.
-    fn new(own: &[u8], even: Option<bool>, keeps: Option<Keeps>) -> Option<Self> {
+    /// The parameter set `own` with what [`with_hrd_of`] gives it, of a part `made` so.
+    fn new(own: &[u8], even: Option<bool>, keeps: Option<Keeps>, made: Made) -> Option<Self> {
         let sps = h264_sps::parse(own.get(1..)?)?;
-        let (made, id) = with_hrd(own, even, keeps)?;
+        let (made, id) = with_hrd_of(own, even, keeps, made)?;
         Some(Self {
             own: own.to_vec(),
             made,
             sps,
             id,
+            even: even == Some(true),
         })
     }
 
@@ -130,6 +145,21 @@ impl Hrd {
         Self::beside(parts, &[], units)
     }
 
+    /// M6.1349: the buffer of a recording that goes on the disc as it is, with DiscCraft's HRD parameters and messages in
+    /// place of its own (its sequence parameter set `set`, [`parameter_set`]; its access units `units`, in the order they are
+    /// decoded in), when the model of the decoder holds all of its pictures ([`initial_delays`]) and its level is 4.0 or 4.1
+    /// (4.0 says 4.1 then, [`with_hrd`]). `None` otherwise: a lower level has less room than the buffer (and the frames it
+    /// lets a decoder keep are not 4.1's), and what it says of its buffer would only be taken out ([`Hrd::of`]).
+    #[must_use]
+    pub fn told(set: &[u8], units: &[AccessUnit]) -> Option<Self> {
+        let level = h264_sps::parse(set.get(1..)?)?.level;
+        if !matches!(level, 40 | 41) {
+            return None;
+        }
+        // (M6.1407: a recording's, [`with_hrd_of`].)
+        Self::said_waiting(&[(0, Some(set.to_vec()))], &[Made::Told], units)
+    }
+
     /// M6.1165: [`Hrd::of`] a title with `recorded` parts that go on the disc as they are, which say how many frames a decoder
     /// keeps ([`kept_by`]): the others say no fewer, for the same reason that those of one title say the same.
     #[must_use]
@@ -138,7 +168,38 @@ impl Hrd {
         Self::said(parts, units).or_else(|| Self::unsaid(parts, recorded, units))
     }
 
+    /// M6.1384: the one buffer of a title whose `parts` are recordings that go on the disc as they are and parts that
+    /// DiscCraft made (`made`, part by part), each with its sequence parameter set ([`parameter_set`]): DiscCraft's HRD
+    /// parameters and messages in the recordings' too, as [`Hrd::told`] writes them in one recording's (its pictures stay as
+    /// they are), so that the times and the buffer go on from part to part as in a title of DiscCraft's own (M6.934) and all
+    /// of its parameter sets say that a decoder keeps as many frames. Of a part DiscCraft encoded, which may be decoded
+    /// sooner than it has to be for a recording behind it, that is as many more ([`Keeps::waiting`], as [`Hrd::beside`] says
+    /// it). M6.1388: a recording at level 3.2 says 4.1 then, as one at 4.0 does: the buffer is more than 3.2 allows, and 4.1
+    /// takes all that 3.2 does (Table A-1: larger sizes, rates, frames and buffers, the same vectors, a smaller compression
+    /// ratio; Table A-4: more slices a second, 245,760 / 24 against 216,000 / 60, and the same smallest parts that refer to
+    /// two pictures). Not one at 3.1 or below: 3.1 lets those parts be smaller than 8x8, and 3.0 a macroblock more vectors,
+    /// which only its pictures' macroblocks tell. `None` when a recording's level is not 3.2, 4.0 or 4.1, or the buffer
+    /// does not hold all of the pictures ([`initial_delays`]): [`Hrd::beside`] then.
+    #[must_use]
+    pub fn together(parts: &[Part], made: &[Made], units: &[AccessUnit]) -> Option<Self> {
+        if made.len() != parts.len() {
+            return None;
+        }
+        for ((_, set), made) in parts.iter().zip(made) {
+            let level = h264_sps::parse(set.as_deref()?.get(1..)?)?.level;
+            if *made == Made::Recorded && !matches!(level, 32 | 40 | 41) {
+                return None;
+            }
+        }
+        Self::said_waiting(parts, made, units)
+    }
+
     fn said(parts: &[Part], units: &[AccessUnit]) -> Option<Self> {
+        Self::said_waiting(parts, &[], units)
+    }
+
+    /// [`Hrd::said`], the parts that are [`Made::Encoded`] of `made` beside the others' times ([`Hrd::together`]).
+    fn said_waiting(parts: &[Part], made: &[Made], units: &[AccessUnit]) -> Option<Self> {
         let own = parts
             .iter()
             .map(|(_, set)| set.as_deref())
@@ -146,10 +207,20 @@ impl Hrd {
         let first = h264_sps::parse(own.first()?.get(1..)?)?;
         let clock = Clock::of(&first)?;
         let even = clock.shows_evenly(units);
+        let behind = made.contains(&Made::Recorded);
         let keeps = own
             .iter()
             .enumerate()
-            .map(|(part, set)| keeps(set, units_of(parts, part, units)?))
+            .map(|(part, set)| {
+                let units = units_of(parts, part, units)?;
+                let said = keeps(set, units)?;
+                let early = behind && made.get(part) == Some(&Made::Encoded);
+                Some(if early {
+                    said.waiting(set, units)
+                } else {
+                    said
+                })
+            })
             .reduce(|one, other| Some(one?.and(other?)))?;
         // (What cannot be told stays unsaid, if it is the same in all parts.)
         if keeps.is_none() && own.iter().any(|set| Some(set) != own.first()) {
@@ -157,8 +228,10 @@ impl Hrd {
         }
         let mut sets = Vec::new();
         let mut numbered = Vec::with_capacity(parts.len());
-        for ((from, _), own) in parts.iter().zip(own) {
-            let set = Set::new(own, Some(even), keeps)?;
+        for (part, ((from, _), own)) in parts.iter().zip(own).enumerate() {
+            // (A part not told is DiscCraft's: [`Hrd::of`].)
+            let made = made.get(part).copied().unwrap_or(Made::Encoded);
+            let set = Set::new(own, Some(even), keeps, made)?;
             // (Their pictures are of one size, and as many a second.)
             let shape = |sps: &Sps| (sps.width, sps.height, sps.frame_mbs_only);
             if shape(&set.sps) != shape(&first) || !Clock::of(&set.sps)?.is_as(&clock) {
@@ -223,7 +296,7 @@ impl Hrd {
                         (None, None) => keeps(set, units).filter(|keeps| keeps.late > 0),
                     };
                     let says = own.is_some() || buffer_said(set).is_some();
-                    says.then(|| Set::new(set, None, own))?
+                    says.then(|| Set::new(set, None, own, Made::Encoded))?
                 });
                 (*from, made.map(|set| number_of(&mut sets, set)))
             })
@@ -238,6 +311,12 @@ impl Hrd {
     /// The parameter set of the access unit `unit`.
     fn set(&self, unit: usize) -> Option<&Set> {
         set_at(&self.sets, &self.parts, unit)
+    }
+
+    /// M6.1402: whether [`Hrd::write`] writes into the access unit `unit` (else it stays as it is: a recording's).
+    #[must_use]
+    pub fn covers(&self, unit: usize) -> bool {
+        self.set(unit).is_some()
     }
 
     /// The bytes [`Hrd::write`] adds to the access unit `unit`, at the most.
@@ -267,7 +346,13 @@ impl Hrd {
         let pictures = pictures(data, &nals);
         let mut out = Vec::with_capacity(data.len().checked_add(self.added(unit))?);
         for (number, picture) in pictures.iter().enumerate() {
-            let structure = pic_struct(data, picture, &set.sps)?;
+            let structure = match pic_struct(data, picture, &set.sps)? {
+                // M6.1349: a frame said to be shown twice or three times, though the pictures are shown a frame apart (as
+                // all of NVIDIA's encoder's export of a camera's 1080p 23.976 clip are said to be), is said to be a frame,
+                // as its time is (E.2.1: with `fixed_frame_rate_flag`, each shows as long as that says).
+                7 | 8 if set.even => 0,
+                structure => structure,
+            };
             // Two pictures are the two fields of a frame, the second a tick after the first.
             let field = matches!(structure, 1 | 2);
             if pictures.len() > if field { 2 } else { 1 } {
@@ -425,7 +510,7 @@ fn start_code(data: &[u8], from: usize) -> Option<usize> {
 }
 
 /// The NAL units `nals` of `unit`, picture by picture (7.4.1.2.3, 7.4.1.2.4).
-fn pictures<'a>(unit: &[u8], nals: &'a [Nal]) -> Vec<&'a [Nal]> {
+pub(crate) fn pictures<'a>(unit: &[u8], nals: &'a [Nal]) -> Vec<&'a [Nal]> {
     let mut found = Vec::new();
     let (mut from, mut coded) = (0, false);
     for (at, nal) in nals.iter().enumerate() {
@@ -446,7 +531,8 @@ fn pictures<'a>(unit: &[u8], nals: &'a [Nal]) -> Vec<&'a [Nal]> {
 }
 
 /// How the picture `nals` of `unit` is shown (D.2.3, table D-1): a field picture by its slices, a frame by the encoder's own
-/// timing message, or a frame when all of the stream's are. `None` when nothing says it.
+/// timing message (M6.1349: also shown twice or three times), or a frame when all of the stream's are. `None` when nothing
+/// says it.
 fn pic_struct(unit: &[u8], nals: &[Nal], sps: &Sps) -> Option<u32> {
     let slice = nals.iter().find(|nal| nal.kind < SEI)?;
     let coding = h264_sps::picture_coding(unit.get(slice.from..slice.end)?, sps)?;
@@ -459,7 +545,7 @@ fn pic_struct(unit: &[u8], nals: &[Nal], sps: &Sps) -> Option<u32> {
             .find_map(|nal| read_timing(unit.get(nal.start..nal.end)?, bits))
     });
     match told {
-        Some((.., shown @ (0 | 3 | 4))) => Some(shown),
+        Some((.., shown @ (0 | 3 | 4 | 7 | 8))) => Some(shown),
         None if sps.frame_mbs_only => Some(0),
         _ => None,
     }
@@ -508,12 +594,31 @@ fn other_messages(nal: &[u8]) -> Option<Option<Vec<u8>>> {
     Some(Some(out))
 }
 
-/// The sequence parameter set `set` (a NAL unit) with HRD parameters in its VUI, in place of its own if it has any, and what
-/// it `keeps`, everything else as it is, and its `seq_parameter_set_id`. `even`: the pictures are shown a frame apart all the
-/// time, which a hardware encoder leaves unsaid (`fixed_frame_rate_flag`); without it, the set has no HRD parameters, only
-/// the pictures say how they are shown. Without `keeps`, it says of that what it said. `None` when it has no clock
-/// ([`Clock::of`]).
+/// The sequence parameter set `set` (a NAL unit) with HRD parameters in its VUI, in place of its own if it has any, and
+/// what it `keeps`, everything else as it is, and its `seq_parameter_set_id`. `even`: the pictures are shown a frame
+/// apart all the time, which a hardware encoder leaves unsaid (`fixed_frame_rate_flag`); M6.1398: and where they are not,
+/// it is not said, also where the set said it (a recording with pictures missing here and there: E.2.1 has every picture
+/// shown as long as the flag says). Without it, the set has no HRD parameters, only the pictures say how they are shown,
+/// and the flag stays as it was. Without `keeps`, it says of that what it said. M6.1313: a
+/// pixel shape that table E-1 has, given as an Extended_SAR, is said by its number. `None` when it has no clock
+/// ([`Clock::of`]). Of DiscCraft's encoders: [`with_hrd_of`].
 fn with_hrd(set: &[u8], even: Option<bool>, keeps: Option<Keeps>) -> Option<(Vec<u8>, u32)> {
+    with_hrd_of(set, even, keeps, Made::Encoded)
+}
+
+/// [`with_hrd`] of a part `made` so. M6.1407: where the set says nothing of the sizes of a picture and a macroblock and
+/// `keeps` is said, the set says that, as DiscCraft's other encoders do: none of its own (0: no limit, E.2.1), what is
+/// inferred without them of a recording's (a picture no more than half its size as samples, `max_bytes_per_pic_denom` 2,
+/// and a macroblock no more than its samples and 128 bits, `max_bits_per_mb_denom` 1). The inferred sizes said of NVIDIA's
+/// fields (the sets of DiscCraft's binding say nothing of them) were more than some of its pictures: an SD field of noise
+/// after calm pictures took 139,993 bytes, where half of one is 129,600. DiscCraft's other H.264 (the processor's, and a
+/// card's frames) says 0.
+fn with_hrd_of(
+    set: &[u8],
+    even: Option<bool>,
+    keeps: Option<Keeps>,
+    made: Made,
+) -> Option<(Vec<u8>, u32)> {
     let place = h264_sps::hrd_place(set.get(1..)?)?.checked_add(8)?;
     let whole = plain(set, usize::MAX).bytes;
     // The profile, the constraints and the level are before the identifier.
@@ -544,9 +649,20 @@ fn with_hrd(set: &[u8], even: Option<bool>, keeps: Option<Keeps>) -> Option<(Vec
         return None;
     }
     let mut out = Writer::default();
-    out.copy(&whole, 0, place);
+    // M6.1313: a shape of table E-1 given as an Extended_SAR is said by its number (an SD Blu-ray's 10:11 as 3: a
+    // Blu-ray's SD video has the table's shapes; the encoder gives them as an Extended_SAR), the rest as it is.
+    match h264_sps::table_aspect(set.get(1..)?) {
+        Some((at, number)) => {
+            let at = at.checked_add(8)?;
+            out.copy(&whole, 0, at);
+            out.write(u32::from(number), 8);
+            // aspect_ratio_idc (255), sar_width and sar_height.
+            out.copy(&whole, at.checked_add(40)?, place);
+        }
+        None => out.copy(&whole, 0, place),
+    }
     if let Some(even) = even {
-        out.bit(fixed || even);
+        out.bit(even);
         for _ in 0..2 {
             out.bit(true);
             write_hrd(&mut out);
@@ -565,9 +681,15 @@ fn with_hrd(set: &[u8], even: Option<bool>, keeps: Option<Keeps>) -> Option<(Vec
             out.copy(&whole, from, bits.at);
             let _own = (bits.ue()?, bits.ue()?);
         } else {
-            // bitstream_restriction_flag, and what is inferred without it of the vectors and the sizes.
+            // bitstream_restriction_flag, motion_vectors_over_pic_boundaries_flag, the sizes (M6.1407: DiscCraft's no limit,
+            // a recording's what is inferred) and what is inferred of the vectors.
             out.write(0b11, 2);
-            for value in [2, 1, 15, 15] {
+            let sizes = if made == Made::Encoded {
+                [0, 0]
+            } else {
+                [2, 1]
+            };
+            for value in sizes.into_iter().chain([15, 15]) {
                 out.ue(value);
             }
         }
@@ -581,6 +703,13 @@ fn with_hrd(set: &[u8], even: Option<bool>, keeps: Option<Keeps>) -> Option<(Vec
     let sps = h264_sps::parse(set.get(1..)?)?;
     if let Some(level) = keeps.and_then(|keeps| level_for(&sps, keeps.frames)) {
         *out.bytes.get_mut(3)? = level;
+    }
+    // M6.1349: level 4.0 has 30 Mbit/s for the NAL units of High profile and 24 of Main, less than the buffer is filled at: such
+    // a set says 4.1, which takes all that 4.0 does (Table A-1: the same sizes, rates and frames, larger buffers, and a
+    // smaller compression ratio), as a Blu-ray's video may be. (A recording that goes on a disc as it is, M6.1349; DiscCraft's
+    // own encoders say 4.1.) M6.1388: and so does 3.2 ([`Hrd::together`]).
+    if even.is_some() && matches!(out.bytes.get(3), Some(&(32 | 40))) {
+        *out.bytes.get_mut(3)? = 41;
     }
     let mut made = Vec::with_capacity(out.bytes.len() + 8);
     escape(&mut made, &out.bytes, &mut 0);
@@ -597,6 +726,12 @@ pub struct Keeps {
 }
 
 impl Keeps {
+    /// M6.1388: the frames a decoder keeps (`max_dec_frame_buffering`).
+    #[must_use]
+    pub fn frames(self) -> u32 {
+        self.frames
+    }
+
     /// What is enough for both.
     fn and(self, other: Self) -> Self {
         Self {
@@ -691,6 +826,106 @@ fn keeps(set: &[u8], units: &[AccessUnit]) -> Option<Keeps> {
         late: u32::from(!sps.frame_mbs_only),
         frames: allowed(&sps).filter(|_| in_turn)?,
     })
+}
+
+/// M6.1349: the frames a decoder of the stream whose sequence parameter set is `set` (a NAL unit) has room for: as many as
+/// it says, when it says it ([`keeps`], which DiscCraft's HRD parameters say too), and no more than its level allows.
+pub(crate) fn room(set: &[u8]) -> Option<u32> {
+    let allowed = allowed(&h264_sps::parse(set.get(1..)?)?)?;
+    let said = kept(set)?.map_or(allowed, |keeps| keeps.frames);
+    Some(said.min(allowed))
+}
+
+/// M6.1402: a recording that goes on a disc as it is, says no HRD parameters (nor is given DiscCraft's, [`Hrd::covers`]) and
+/// says a fixed frame rate (`fixed_frame_rate_flag`, E.2.1), with pictures missing here and there on the disc: its sequence
+/// parameter set says no fixed rate (the flag 0, which is always true: E.2.1 has the pictures of a fixed rate each shown as
+/// long as the clock says, and asks nothing of the others), that one bit; all else stays as it is, and so does every bit of
+/// its pictures and messages (a decoder decodes them alike: the VUI only says how they are timed and shown, and neither the
+/// frames it keeps nor anything else of it changes). M6.1398 gives DiscCraft's own HRD parameters and messages to a
+/// recording that says its buffer, whose messages count its pictures a frame apart (the flag is said as its title's
+/// pictures are then).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfixed {
+    /// The parameter set (a NAL unit), and the one that takes its place.
+    own: Vec<u8>,
+    made: Vec<u8>,
+    /// Its pictures may be coded as two fields, each with the parameter sets in front of it (NVIDIA's encoder repeats them).
+    fields: bool,
+}
+
+impl Unfixed {
+    /// Of the recording whose first access unit is `unit` (Annex B); `None` when it says no fixed rate, has no clock, or says
+    /// HRD parameters.
+    #[must_use]
+    pub fn of(unit: &[u8]) -> Option<Self> {
+        let nals = nals(unit, true);
+        let nal = nals.iter().find(|nal| nal.kind == SPS)?;
+        let own = unit.get(nal.start..nal.end)?;
+        let sps = h264_sps::parse(own.get(1..)?)?;
+        let _ = Clock::of(&sps)?;
+        // (fixed_frame_rate_flag is the last of the clock's fields, before the HRD parameters' flags.)
+        let place = h264_sps::hrd_place(own.get(1..)?)?
+            .checked_add(8)?
+            .checked_sub(1)?;
+        let mut whole = plain(own, usize::MAX).bytes;
+        let mut bits = Reader {
+            data: &whole,
+            at: place,
+        };
+        if !bits.bit()? || skip_hrds(&mut bits)?.is_some() {
+            return None;
+        }
+        let byte = whole.get_mut(place / 8)?;
+        *byte &= !(0x80_u8 >> (place % 8));
+        // (Up to the byte with the bit that ends it: what is after it is not the NAL unit's, 7.4.1.)
+        let last = whole.iter().rposition(|byte| *byte != 0)?;
+        let mut made = Vec::with_capacity(own.len() + 2);
+        escape(&mut made, whole.get(..=last)?, &mut 0);
+        Some(Self {
+            own: own.to_vec(),
+            made,
+            fields: !sps.frame_mbs_only,
+        })
+    }
+
+    /// The most bytes an access unit gets longer: emulation prevention may take a byte more, before each picture.
+    #[must_use]
+    pub fn added(&self) -> usize {
+        let pictures = if self.fields { 2 } else { 1 };
+        pictures * self.made.len().saturating_sub(self.own.len())
+    }
+
+    /// The access unit `data` with the parameter set in place of the recording's own, wherever that is in it. `None` when it
+    /// has none, or more than [`Unfixed::added`] counts: it stays as it is.
+    #[must_use]
+    pub fn write(&self, data: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(data.len().checked_add(self.added())?);
+        let (mut copied, mut written) = (0, 0_usize);
+        for nal in nals(data, !self.fields) {
+            if nal.kind == SPS && data.get(nal.start..nal.end)? == self.own {
+                out.extend_from_slice(data.get(copied..nal.start)?);
+                out.extend_from_slice(&self.made);
+                copied = nal.end;
+                written += 1;
+            }
+        }
+        out.extend_from_slice(data.get(copied..)?);
+        let most = data.len().checked_add(self.added())?;
+        (written > 0 && out.len() <= most).then_some(out)
+    }
+}
+
+/// M6.1361: the frames a decoder keeps of the stream whose first access unit (Annex B) is `unit`, as the sequence parameter
+/// set in it says (`max_dec_frame_buffering`), when it says it and its level allows that many. `None` otherwise.
+#[must_use]
+pub fn said_room(unit: &[u8]) -> Option<u32> {
+    let nals = nals(unit, true);
+    let nal = nals.iter().find(|nal| nal.kind == SPS)?;
+    let set = unit.get(nal.start..nal.end)?;
+    let allowed = allowed(&h264_sps::parse(set.get(1..)?)?)?;
+    kept(set)?
+        .map(|keeps| keeps.frames)
+        .filter(|frames| *frames <= allowed)
 }
 
 /// The least level of a Blu-ray's at which a decoder keeps `frames` pictures of the size of `sps`, when its own level has
@@ -963,8 +1198,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_parameter_set_gets_the_buffer_and_stays_as_it_is_otherwise() {
+        // (M6.1398: `fixed_frame_rate_flag` is whether the pictures are a frame apart all the time, whatever the set said.)
         for (set, said, even) in [
             (&FRAMES[..], 0, false),
+            (&FRAMES, 0, true),
             (&FIELDS, 1, false),
             (&FIFTY, 0, false),
             (&CARD, 0, true),
@@ -978,8 +1215,10 @@ pub(crate) mod tests {
                     .any(|bytes| matches!(bytes, [0, 0, 0..3]))
             );
             let after = h264_sps::parse(&made[1..]).unwrap();
+            // (M6.1334: the set says the buffer it now has, of the NAL units and of the VCL ones.)
             let same = Sps {
                 pic_timing: Some((18, 18)),
+                hrd: [Some((BIT_RATE, CPB_SIZE)); 2],
                 ..before
             };
             assert_eq!(after, same);
@@ -989,7 +1228,8 @@ pub(crate) mod tests {
             let (own, new) = (bits_of(set), bits_of(&made));
             let longer = new.len() - own.len();
             assert_eq!(own[..place - 1], new[..place - 1]);
-            assert_eq!((own[place - 1], new[place - 1]), (!even, true));
+            let fixed = set != &CARD[..];
+            assert_eq!((own[place - 1], new[place - 1]), (fixed, even));
             assert_eq!(own[place..place + 3], [false, false, said == 1]);
             assert_eq!(own[place + 3..], new[place + 3 + longer..]);
             let whole = plain(&made, usize::MAX).bytes;
@@ -1016,6 +1256,186 @@ pub(crate) mod tests {
         }
     }
 
+    /// M6.1402: the parameter set of a recording that says a fixed frame rate and no buffer says no fixed rate, that one bit,
+    /// all else as it is (also where the bits around it look like a start code), and its access units get it wherever they
+    /// have the recording's own; nothing else of them changes. Not one that says no fixed rate, nor one that says a buffer.
+    #[test]
+    fn a_recording_without_a_buffer_says_no_fixed_rate() {
+        let (start, after) = (
+            [0, 0, 0, 1],
+            [
+                0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x33,
+            ],
+        );
+        for set in [&FRAMES[..], &FIELDS, &FIFTY] {
+            let unit = [&start[..], set, &after].concat();
+            let unfixed = Unfixed::of(&unit).unwrap();
+            assert_eq!(unfixed.fields, set == &FIELDS[..]);
+            let place = h264_sps::hrd_place(&set[1..]).unwrap() + 8;
+            let (own, new) = (bits_of(set), bits_of(&unfixed.made));
+            assert_eq!(own.len(), new.len());
+            assert_eq!((own[place - 1], new[place - 1]), (true, false));
+            let changed: Vec<usize> = (0..own.len()).filter(|at| own[*at] != new[*at]).collect();
+            assert_eq!(changed, [place - 1]);
+            assert!(
+                !unfixed
+                    .made
+                    .array_windows()
+                    .any(|bytes| matches!(bytes, [0, 0, 0..3]))
+            );
+            let parsed = |set: &[u8]| h264_sps::parse(&set[1..]).unwrap();
+            assert_eq!(parsed(&unfixed.made), parsed(set));
+            let written = unfixed.write(&unit).unwrap();
+            assert_eq!(written, [&start[..], &unfixed.made, &after].concat());
+            assert!(written.len() <= unit.len() + unfixed.added());
+            // (Before each field, as NVIDIA's encoder has it; a frame's are before its slices.)
+            let twice = unfixed.write(&[&unit[..], &unit].concat()).unwrap();
+            let made = twice.windows(unfixed.made.len());
+            let made = made.filter(|bytes| *bytes == &unfixed.made[..]).count();
+            assert_eq!(made, if unfixed.fields { 2 } else { 1 });
+            // One without it stays as it is, and the set is not written twice.
+            assert_eq!(unfixed.write(&after), None);
+            assert_eq!(Unfixed::of(&written), None);
+            for at in 0..unit.len() {
+                let _ = Unfixed::of(&unit[..at]);
+                let _ = unfixed.write(&unit[..at]);
+            }
+        }
+        for set in [&CARD[..], &OLD_FIELDS, &OLD_FRAMES] {
+            assert_eq!(Unfixed::of(&[&start[..], set, &after].concat()), None);
+        }
+    }
+
+    /// M6.1349: a set of level 4.0 says 4.1 with the buffer (whose rate is more than 4.0 has), and stays 4.0 without it.
+    #[test]
+    fn a_level_4_set_says_4_1_with_the_buffer() {
+        let mut set = FRAMES;
+        set[3] = 40;
+        assert_eq!(h264_sps::parse(&set[1..]).unwrap().level, 40);
+        let (made, _) = with(&set, false);
+        let after = h264_sps::parse(&made[1..]).unwrap();
+        assert_eq!(
+            (after.level, after.hrd),
+            (41, [Some((BIT_RATE, CPB_SIZE)); 2])
+        );
+        let (made, _) = with_hrd(&set, None, None).unwrap();
+        assert_eq!(h264_sps::parse(&made[1..]).unwrap().level, 40);
+    }
+
+    /// M6.1349: a recording is told of DiscCraft's buffer when the model holds its pictures, at level 4.0 (said as 4.1) or 4.1.
+    #[test]
+    fn a_recording_is_told_of_the_buffer_it_fits() {
+        let units = index(&[60_000; 14], 7);
+        assert!(Hrd::told(&FRAMES, &units).is_some());
+        // Pictures of 8 Mbit each, a frame apart: far more than comes at 40 Mbit/s.
+        assert!(Hrd::told(&FRAMES, &index(&[1_000_000; 14], 7)).is_none());
+        let mut lower = FRAMES;
+        lower[3] = 32;
+        assert!(Hrd::told(&lower, &units).is_none());
+        let mut four = FRAMES;
+        four[3] = 40;
+        let hrd = Hrd::told(&four, &units).unwrap();
+        let first = unit(&[&DELIMITER, &four, &PICTURE_SET, &SIGNED, &IDR, &SECOND]);
+        let written = hrd.write(0, &first).unwrap();
+        assert!(written.len() <= first.len() + hrd.added(0));
+        let sps = h264_sps::first_in_annex_b(&written).unwrap();
+        assert_eq!((sps.level, sps.hrd), (41, [Some((BIT_RATE, CPB_SIZE)); 2]));
+    }
+
+    /// M6.1407: what a parameter set says of the sizes of a picture and a macroblock (`max_bytes_per_pic_denom`,
+    /// `max_bits_per_mb_denom`), if it says them.
+    fn sizes_said(set: &[u8]) -> Option<(u32, u32)> {
+        let whole = plain(set, usize::MAX).bytes;
+        let at = h264_sps::hrd_place(&set[1..]).unwrap() + 8;
+        let mut bits = Reader { data: &whole, at };
+        if skip_hrds(&mut bits).unwrap().is_some() {
+            let _low_delay = bits.bit().unwrap();
+        }
+        let _pictures_say = bits.bit().unwrap();
+        if !bits.bit().unwrap() {
+            return None;
+        }
+        let _vectors_over_the_edge = bits.bit().unwrap();
+        Some((bits.ue().unwrap(), bits.ue().unwrap()))
+    }
+
+    /// M6.1407: DiscCraft's own stream whose parameter set says nothing of the sizes of its pictures (NVIDIA's fields, of
+    /// DiscCraft's binding) says that they have no limit, where it is told how many frames a decoder keeps: it said what is
+    /// inferred without them, half a picture's samples, and an SD field of noise after calm pictures took more. A recording's
+    /// says what is inferred, as before; a set that says them keeps what it says.
+    #[test]
+    fn disccraft_s_pictures_have_no_size_said() {
+        // (I P P …, as NVIDIA's encoder makes them: how many frames a decoder keeps is told then, [`keeps`].)
+        let units: Vec<AccessUnit> = (0..14)
+            .map(|at| AccessUnit {
+                offset: at as u64 * 60_000,
+                len: 60_000,
+                pts: film(at as i64),
+                dts: film(at as i64 - 1),
+                keyframe: at % 7 == 0,
+            })
+            .collect();
+        let first = |set: &[u8]| unit(&[&DELIMITER, set, &PICTURE_SET, &IDR, &SECOND]);
+        let written = |hrd: Hrd, set: &[u8]| {
+            let written = hrd.write(0, &first(set)).unwrap();
+            assert!(written.len() <= first(set).len() + hrd.added(0));
+            of(&written)[1].to_vec()
+        };
+        assert_eq!(sizes_said(&CARD_FRAMES), None);
+        let own = written(Hrd::new(&CARD_FRAMES, &units).unwrap(), &CARD_FRAMES);
+        assert_eq!(sizes_said(&own), Some((0, 0)));
+        let told = written(Hrd::told(&CARD_FRAMES, &units).unwrap(), &CARD_FRAMES);
+        assert_eq!(sizes_said(&told), Some((2, 1)));
+        // (All else alike.)
+        let (own, told) = (bits_of(&own), bits_of(&told));
+        let place = h264_sps::hrd_place(&CARD_FRAMES[1..]).unwrap() + 8;
+        assert_eq!(own[..place], told[..place]);
+        // The processor's says them: 0, as it is.
+        assert_eq!(sizes_said(&FRAMES), Some((0, 0)));
+        let own = written(Hrd::new(&FRAMES, &units).unwrap(), &FRAMES);
+        assert_eq!(sizes_said(&own), Some((0, 0)));
+    }
+
+    /// M6.1349: a frame said to be shown twice (or three times) is said to be a frame when the pictures are shown a frame
+    /// apart, and as it is said otherwise.
+    #[test]
+    fn a_frame_said_to_be_doubled_is_said_as_it_is_shown() {
+        // The parameter sets with HRD parameters, whose pictures say how they are shown, as NVIDIA's encoder writes them
+        // with a constant bit rate.
+        for own in [&FRAMES[..], &CARD_FRAMES] {
+            let (set, _) = with(own, true);
+            let bits = h264_sps::parse(&set[1..]).unwrap().pic_timing.unwrap();
+            for structure in [7, 8] {
+                let message = picture_timing((0, 0), structure, bits);
+                let first = unit(&[&DELIMITER, &set, &PICTURE_SET, &message, &IDR]);
+                let told = parameter_set(&first).unwrap();
+                let shown = |hrd: &Hrd| {
+                    let written = hrd.write(0, &first).unwrap();
+                    let sps = h264_sps::first_in_annex_b(&written).unwrap();
+                    of(&written)
+                        .iter()
+                        .filter(|nal| nal[0] & 0x1F == SEI)
+                        .find_map(|nal| read_timing(nal, sps.pic_timing?))
+                        .map(|(.., shown)| shown)
+                };
+                let even = Hrd::new(&told, &index(&[60_000; 14], 7)).unwrap();
+                assert_eq!(shown(&even), Some(0), "{structure}");
+                // Two frames apart: as it is said.
+                let apart: Vec<AccessUnit> = (0..4)
+                    .map(|at| AccessUnit {
+                        offset: at as u64 * 60_000,
+                        len: 60_000,
+                        pts: film(2 * at as i64),
+                        dts: film(2 * at as i64 - 2),
+                        keyframe: at == 0,
+                    })
+                    .collect();
+                let apart = Hrd::new(&told, &apart).unwrap();
+                assert_eq!(shown(&apart), Some(structure), "{structure}");
+            }
+        }
+    }
+
     /// M6.933: an encode made before NVIDIA's encoder was told to say nothing of the buffer: its parameter sets of 1080i
     /// 59.94 and 1080p 23.976, which ask for 40 Mbit and for 30.
     #[test]
@@ -1032,7 +1452,9 @@ pub(crate) mod tests {
             let (made, _) = with(old, true);
             assert_eq!(made, with(set, true).0);
             assert_eq!(buffer_said(&made), Some(u64::from(CPB_SIZE)));
-            assert_eq!(with(old, false).0, made);
+            // (M6.1398: a fixed frame rate only where the title's pictures are a frame apart, whatever the old one said.)
+            assert_eq!(with(old, false).0, with(set, false).0);
+            assert_ne!(with(old, false).0, made);
         }
         let with = [&[0x67][..], &SPS_1080I].concat();
         assert_eq!(buffer_said(&with), Some(49_600_000));
@@ -1265,7 +1687,7 @@ pub(crate) mod tests {
         assert_eq!(set, FRAMES);
         let index = index(&[60_000; 14], 7);
         let hrd = Hrd::new(&set, &index).unwrap();
-        let made = with(&FRAMES, false).0;
+        let made = with(&FRAMES, true).0;
         let timing =
             |removed, shown, structure| picture_timing((removed, shown), structure, (18, 18));
         let written = hrd.write(0, &first).unwrap();
@@ -1584,7 +2006,20 @@ pub(crate) mod tests {
         let place = h264_sps::hrd_place(&CARD_FRAMES[1..]).unwrap() + 8;
         let added = bits_of(&with_hrd(&CARD_FRAMES, Some(true), most).unwrap().0);
         assert_eq!(bits_of(&CARD_FRAMES)[place..], [false; 4]);
-        let text: String = added[added.len() - 34..]
+        let text: String = added[added.len() - 30..]
+            .iter()
+            .map(|bit| if *bit { '1' } else { '0' })
+            .collect();
+        assert_eq!(
+            text,
+            ["11", "1", "1", "000010000", "000010000", "010", "00101"].concat()
+        );
+        // M6.1407: no limit of the sizes of DiscCraft's pictures; a recording's are what is inferred without them.
+        let told = with_hrd_of(&CARD_FRAMES, Some(true), most, Made::Told)
+            .unwrap()
+            .0;
+        let told = bits_of(&told);
+        let text: String = told[told.len() - 34..]
             .iter()
             .map(|bit| if *bit { '1' } else { '0' })
             .collect();
@@ -1671,6 +2106,68 @@ pub(crate) mod tests {
         assert_eq!(kept_by(&[]), None);
     }
 
+    /// M6.1384: a title of a part DiscCraft encoded and a recording behind it has one buffer, which the recording's parameter
+    /// set and messages say too; the encode, decoded sooner than it has to be, keeps as many more frames as [`Hrd::beside`]
+    /// says, and so does the recording's set. A recording of another level than 3.2 (M6.1388: which says 4.1), 4.0 or 4.1 has
+    /// none; a title of DiscCraft's own parts has the one it had.
+    #[test]
+    fn recordings_and_encodes_have_one_buffer() {
+        // I P B B twice, the first two `sooner` than the first one has to be.
+        let shown = [0, 3, 1, 2];
+        let index = |sooner: i64| -> Vec<AccessUnit> {
+            (0..8)
+                .map(|at| AccessUnit {
+                    offset: at as u64 * 60_000,
+                    len: 60_000,
+                    pts: film(at as i64 / 4 * 4 + shown[at % 4]),
+                    dts: film(at as i64 - 1 - if at < 4 { sooner } else { 0 }),
+                    keyframe: at % 4 == 0,
+                })
+                .collect()
+        };
+        let first = unit(&[&DELIMITER, &FRAMES, &PICTURE_SET, &IDR]);
+        let set = parameter_set(&first);
+        let parts = [(0, set.clone()), (4, set.clone())];
+        let made = [Made::Encoded, Made::Recorded];
+        let hrd = Hrd::together(&parts, &made, &index(1)).unwrap();
+        let written = hrd.write(4, &first).unwrap();
+        assert!(written.len() <= first.len() + hrd.added(4));
+        let nals = of(&written);
+        assert_eq!(buffer_said(nals[1]), Some(CPB_SIZE.into()));
+        // One frame more than the processor's set says, as beside the recording that keeps its own.
+        let more = Some(Keeps { late: 1, frames: 4 });
+        assert_eq!(kept(nals[1]).unwrap(), more);
+        let own = kept(&FRAMES).unwrap().unwrap();
+        let beside = Hrd::beside(&[parts[0].clone(), (4, None)], &[own], &index(1)).unwrap();
+        let encode = of(&beside.write(0, &first).unwrap())[1].to_vec();
+        assert_eq!(kept(&encode).unwrap(), more);
+        assert_eq!(kept(of(&hrd.write(0, &first).unwrap())[1]).unwrap(), more);
+        // Its buffering period starts with it, and it is taken out five frames after the first picture (ten ticks).
+        assert_eq!(nals[3], buffering_period(0, FILLED));
+        assert_eq!(nals[4], picture_timing((10, 2), 0, (18, 18)));
+        // A recording at level 3.1, and a title that is not told who made which part.
+        let at_level = |level| {
+            let mut low = FRAMES;
+            low[3] = level;
+            unit(&[&DELIMITER, &low, &PICTURE_SET, &IDR])
+        };
+        let lower = |first: &[u8]| [(0, set.clone()), (4, parameter_set(first))];
+        assert!(Hrd::together(&lower(&at_level(31)), &made, &index(1)).is_none());
+        assert!(Hrd::together(&parts, &made[..1], &index(1)).is_none());
+        // M6.1388: one at 3.2 says 4.1.
+        let low = at_level(32);
+        let hrd = Hrd::together(&lower(&low), &made, &index(1)).unwrap();
+        let written = hrd.write(4, &low).unwrap();
+        assert_eq!(of(&written)[1][3], 41);
+        assert_eq!(buffer_said(of(&written)[1]), Some(CPB_SIZE.into()));
+        // DiscCraft's own: as it was.
+        let own = Hrd::together(&parts, &[Made::Encoded, Made::Told], &index(0)).unwrap();
+        let was = Hrd::of(&parts, &index(0)).unwrap();
+        for at in [0, 4] {
+            assert_eq!(own.write(at, &first), was.write(at, &first));
+        }
+    }
+
     /// M6.1087: a parameter set that is told to keep more frames than its level allows says a level that does.
     #[test]
     fn a_level_has_room_for_the_frames_kept() {
@@ -1682,14 +2179,15 @@ pub(crate) mod tests {
             assert_eq!(kept(&made).unwrap(), keeps);
             h264_sps::parse(&made[1..]).unwrap().level
         };
-        // Of 1080 lines: two at levels 3.1 and 3.2, four at 4 and 4.1.
+        // Of 1080 lines: two at levels 3.1 and 3.2, four at 4 and 4.1. (M6.1349: 4.0 says 4.1, for the buffer's rate is more
+        // than 4.0 has: they were 4.0. M6.1388: and so does 3.2, a recording's beside what DiscCraft encodes.)
         assert_eq!(
             [31, 32, 40, 41].map(|level| said(level, 2)),
-            [31, 32, 40, 41]
+            [31, 41, 41, 41]
         );
         assert_eq!(
             [31, 32, 40, 41].map(|level| said(level, 4)),
-            [40, 40, 40, 41]
+            [41, 41, 41, 41]
         );
         // More than any allows, and a level that is not known: as it was.
         assert_eq!([31, 41, 51].map(|level| said(level, 9)), [31, 41, 51]);

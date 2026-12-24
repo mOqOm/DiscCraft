@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use disccraft_mpeg2venc::encoder::{PictureStats, slice_code};
 use disccraft_project::Tick;
 use disccraft_transcode::RateMode;
-use disccraft_transcode::hd::{AccessUnit, HdCodec, HdOptions, HdPart, mpeg2_gop};
+use disccraft_transcode::hd::{AccessUnit, HdCodec, HdOptions, HdPart};
 
 use super::hd::{
     ClipCoding, HdSource, Stretch, black_part, cached_paths, encoded, frame_of_90k, frame_to_90k,
@@ -28,9 +28,14 @@ use super::hd::{
 };
 use super::{BdError, invalid};
 
-/// The fewest pictures between two starts of an encoder: two IDR pictures next to each other must tell themselves apart
-/// (`idr_pic_id`), which two encodes' do not.
+/// The fewest pictures between two starts of an encoder where groups are encoded again around a join
+/// ([`super::clip_joins`]): two IDR pictures next to each other must tell themselves apart (`idr_pic_id`), which two
+/// encodes' do not.
 pub(crate) const NEAREST: u64 = 2;
+/// M6.1383: the fewest pictures between a chapter and the start of a group before it: one. A picture that is a group of its
+/// own is numbered apart from the IDR pictures beside it ([`super::alone`]); before, a chapter one picture after the start
+/// of a group started with it, a picture early.
+const ON_CHAPTER: u64 = 1;
 /// The steps (kbit/s) of the rate a group is encoded again at, and the least of them.
 pub(crate) const RATE_STEP: u32 = 500;
 /// The hundredths of the size the pictures had that they are encoded again in: less only when a player's buffer would not
@@ -279,15 +284,16 @@ struct Again {
 
 /// The pictures of a clip of `units` that have to be encoded again (`rate`: the clip's frames a second) for a group to start
 /// with each of its pictures `chapters` (in order), none longer than `longest` pictures and none shorter than a quarter of a
-/// `second` of them, where the clip has room (so few share no bits with the I picture they start with). A chapter on the
-/// clip's second picture, or on its last, has no room at all.
+/// `second` of them, where the clip has room (so few share no bits with the I picture they start with). M6.1383: a chapter on
+/// the clip's second picture, on its last one, or right after another chapter has a group too, the picture before it or
+/// the chapter's own picture a group alone.
 fn again(
     units: &[AccessUnit],
     rate: (u32, u32),
     chapters: &[u64],
     (longest, second): (u64, u64),
 ) -> Vec<Again> {
-    let apart = (second / 4).max(NEAREST);
+    let apart = (second / 4).max(ON_CHAPTER);
     let count = u64::try_from(units.len()).unwrap_or(u64::MAX);
     // The pictures a group starts with that nothing before them is shown after (a closed group): the clip can be cut there.
     let mut keys: Vec<u64> = Vec::new();
@@ -307,13 +313,13 @@ fn again(
     }
     let mut found: Vec<Again> = Vec::new();
     for &chapter in chapters {
-        if keys.binary_search(&chapter).is_ok() || chapter.saturating_add(NEAREST) > count {
+        if keys.binary_search(&chapter).is_ok() || chapter.saturating_add(ON_CHAPTER) > count {
             continue;
         }
         let before = keys.partition_point(|key| key.saturating_add(apart) <= chapter);
         let Some(&first) = keys
             .get(before.saturating_sub(1))
-            .filter(|key| key.saturating_add(NEAREST) <= chapter)
+            .filter(|key| key.saturating_add(ON_CHAPTER) <= chapter)
         else {
             continue;
         };
@@ -324,7 +330,7 @@ fn again(
                 if last
                     .starts
                     .last()
-                    .is_some_and(|start| start.saturating_add(NEAREST) <= chapter)
+                    .is_some_and(|start| start.saturating_add(ON_CHAPTER) <= chapter)
                 {
                     last.starts.push(chapter);
                     last.end = last.end.max(end);
@@ -344,7 +350,7 @@ fn again(
         let ends = again.starts.iter().skip(1).chain([&again.end]);
         for (&start, &end) in again.starts.iter().zip(ends) {
             let pictures = end.saturating_sub(start);
-            let groups = pictures.div_ceil(longest.max(NEAREST)).max(1);
+            let groups = pictures.div_ceil(longest.max(ON_CHAPTER)).max(1);
             starts.extend((0..groups).map(|group| start + pictures * group / groups));
         }
         again.starts = starts;
@@ -358,12 +364,14 @@ fn again(
 }
 
 /// The lengths a gap of `pictures` black ones is made in, for a group to start with each of `chapters` (in order) that has
-/// room (M6.878).
+/// room (M6.878). M6.1383: each of them inside it, a picture apart too.
 fn black(pictures: u64, chapters: &[u64]) -> Vec<u64> {
     let mut lengths = Vec::new();
     let mut from = 0_u64;
     for &chapter in chapters {
-        if chapter >= from.saturating_add(NEAREST) && chapter.saturating_add(NEAREST) <= pictures {
+        if chapter >= from.saturating_add(ON_CHAPTER)
+            && chapter.saturating_add(ON_CHAPTER) <= pictures
+        {
             lengths.push(chapter.saturating_sub(from));
             from = chapter;
         }
@@ -507,7 +515,7 @@ pub(crate) fn pictures_again(
     progress: &mut dyn FnMut(f32),
 ) -> Result<Option<Part>, BdError> {
     let out_of_range = || invalid("trim point out of range");
-    let (quality, rendering, _) = encode.coding;
+    let (quality, rendering, _, preset) = encode.coding;
     let start = u32::try_from(range.start).map_err(|_| out_of_range())?;
     let from = trim_tick(start, title.rate.0)?;
     let pictures = disccraft_dvd::Encoded {
@@ -521,7 +529,7 @@ pub(crate) fn pictures_again(
         (
             (title.format, title.rate),
             (options.target_kbps, options.max_kbps),
-            (quality, rendering, options.mode),
+            (quality, rendering, options.mode, preset),
         ),
         Stretch::Pictures(pictures, like, like_pictures.as_deref().map(fingerprint)),
     )?;
@@ -651,7 +659,8 @@ pub(crate) fn on_chapters<'a>(
             continue;
         };
         let mpeg2 = encode.options.codec == HdCodec::Mpeg2;
-        let longest = if mpeg2 { mpeg2_gop(second) } else { second };
+        // M6.1328: the encode's own (an asset's own N).
+        let longest = disccraft_transcode::hd::longest_gop(&encode.options);
         let found = again(
             &part.1,
             rate,
@@ -910,17 +919,21 @@ mod tests {
         );
         // The last group ends with the clip.
         assert_eq!(cuts(230, &[228]), [(vec![216, 228], 230)]);
-        // No room for a group: the clip's second picture, and its last one.
-        assert!(cuts(230, &[1, 229]).is_empty());
+        // M6.1383: the clip's second picture (the first one alone), and its last one (alone).
+        assert_eq!(
+            cuts(230, &[1, 229]),
+            [(vec![0, 1], 24), (vec![216, 229], 230)]
+        );
     }
 
-    /// A chapter beside the start of a group: no group of one picture, and none longer than a second.
+    /// A chapter beside the start of a group: none longer than a second, and none of one picture but where a chapter has
+    /// no other room (M6.1383).
     #[test]
     fn a_chapter_beside_a_group_is_cut_with_the_next_one() {
         assert_eq!(cuts(240, &[25]), [(vec![0, 12, 25], 48)]);
         assert_eq!(cuts(240, &[23]), [(vec![0, 23, 35], 48)]);
-        // Two that are too near: the first one of them.
-        assert_eq!(cuts(240, &[30, 31]), [(vec![24, 30], 48)]);
+        // M6.1383: two a picture apart: the first one alone.
+        assert_eq!(cuts(240, &[30, 31]), [(vec![24, 30, 31], 48)]);
         // Four pictures before the next group: up to the one after that, in two halves.
         assert_eq!(cuts(240, &[44]), [(vec![24, 44, 58], 72)]);
         // Two in groups that meet.
@@ -945,12 +958,14 @@ mod tests {
         assert!(again(&[], RATE, &[30], (24, 24)).is_empty());
     }
 
-    /// M6.878: the black between two clips is cut at its chapters, when there are two pictures on both sides.
+    /// M6.878: the black between two clips is cut at its chapters. M6.1383: one a picture from another, or from the gap's
+    /// start or end, too.
     #[test]
     fn a_gap_is_cut_at_its_chapters() {
         assert_eq!(black(50, &[]), [50]);
         assert_eq!(black(50, &[0]), [50]);
-        assert_eq!(black(50, &[1, 20, 21, 30, 49]), [20, 10, 20]);
+        assert_eq!(black(50, &[1, 20, 21, 30, 49]), [1, 19, 1, 9, 19, 1]);
+        assert_eq!(black(50, &[50]), [50]);
     }
 
     #[test]
@@ -1007,6 +1022,7 @@ mod tests {
             mode: RateMode::Cbr,
             interlaced: false,
             wide: true,
+            preset: Default::default(),
         };
         let again = |options: &HdOptions, share| {
             options_again(options, ((30, 48), &units, RATE), (50_000, share, false))
@@ -1054,6 +1070,7 @@ mod tests {
             mode: RateMode::Vbr,
             interlaced: false,
             wide: true,
+            preset: Default::default(),
         }
     }
 
@@ -1224,7 +1241,12 @@ mod tests {
             source,
             from: disccraft_project::Tick(0),
             options: options.clone(),
-            coding: (5, disccraft_transcode::Rendering::default(), RateMode::Vbr),
+            coding: (
+                5,
+                disccraft_transcode::Rendering::default(),
+                RateMode::Vbr,
+                Default::default(),
+            ),
             label: String::new(),
         };
         let encoded = |cache: &str, like: (Option<[u32; 3]>, Option<Vec<PictureStats>>)| {
