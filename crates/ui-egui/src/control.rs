@@ -178,20 +178,32 @@ impl crate::app::DiscCraftApp {
                 "project": self.session.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
                 "unsaved": self.session.dirty,
                 // M6.1132: where the transcodes of a project not saved yet are, which its first save takes along (the
-                // bridge checks that folder too).
-                "cache": self.unsaved_cache().map(|path| path.to_string_lossy().into_owned()),
+                // bridge checks that folder too). M6.1356: those of the channel's builds when the window's builds
+                // kept none.
+                "cache": self
+                    .unsaved_cache()
+                    .filter(|own| own.is_dir())
+                    .or_else(|| self.session.unsaved_cache().map(std::path::Path::to_path_buf))
+                    .or_else(|| self.unsaved_cache())
+                    .map(|path| path.to_string_lossy().into_owned()),
                 "status": self.status,
                 "language": self.language.code(),
                 "playing": self.is_playing(),
                 "job": self.running_job(),
             }))),
-            // (A command that builds may take hours: M6.1092.)
-            "command" | "engine.execute" => now(disccraft_platform::awake_during(|| {
-                self.control_command(params)
-            })),
+            // (A command that builds may take hours: M6.1092. M6.1367: it waits for what is worked out of a video on a thread of
+            // its own, as the command line's does: the window's own commands do not.)
+            "command" | "engine.execute" => {
+                let _wait = disccraft_build::NoWait::begin(false);
+                now(disccraft_platform::awake_during(|| {
+                    self.control_command(params)
+                }))
+            }
             "inspect" => {
-                // M6.694: the check reads the documents it needs, waiting for them (as a command does).
+                // M6.694: the check reads the documents it needs, waiting for them (as a command does). M6.1367: and what is
+                // worked out of a video on a thread of its own.
                 let _wait = disccraft_photo::NoWait::begin(false);
+                let _wait_media = disccraft_build::NoWait::begin(false);
                 let inspect = self.session.execute("project.inspect", &Value::Null);
                 let check = self.session.execute("project.check", &Value::Null);
                 now(inspect.and_then(|inspect| {
@@ -221,7 +233,7 @@ impl crate::app::DiscCraftApp {
     }
 
     /// `command`: an engine command on the window's project.
-    fn control_command(&mut self, params: &Value) -> Result<Value, String> {
+    pub(crate) fn control_command(&mut self, params: &Value) -> Result<Value, String> {
         let id = params
             .get("command")
             .and_then(Value::as_str)
@@ -230,6 +242,11 @@ impl crate::app::DiscCraftApp {
         let command_params = params.get("params").cloned().unwrap_or(Value::Null);
         if let Some(why) = self.held_command(&id, &command_params) {
             return Err(format!("{id}: {why}"));
+        }
+        // M6.1413: what the window put off is made first, as the tools wait for what is read (a save, a build or another
+        // project went on without it).
+        if !self.put_off.is_empty() {
+            self.make_put_off(true);
         }
         match (id.as_str(), command_params.get("path")) {
             ("file.open", Some(Value::String(path))) => {
@@ -242,15 +259,25 @@ impl crate::app::DiscCraftApp {
                 // As File ▸ Save: the panels stay as they are, and a new project takes its transcodes along.
                 // (Unless it is told to leave them: M6.1132.)
                 let stays = command_params.get("moveCache") == Some(&Value::Bool(false));
-                let unsaved_cache = self.unsaved_cache().filter(|_| !stays);
+                // (M6.1356: the engine's save takes along what the channel's builds kept beside their output; the
+                // window takes its own, when that is another folder: each is moved once.)
+                let engines = self
+                    .session
+                    .unsaved_cache()
+                    .map(std::path::Path::to_path_buf);
+                let unsaved_cache = self
+                    .unsaved_cache()
+                    .filter(|own| !stays && Some(own) != engines.as_ref());
                 let value = self.run_command_for(&id, command_params)?;
                 self.adopt_cache(unsaved_cache);
                 if let Some(path) = self.session.path.clone() {
                     self.remember(&path);
+                    self.remember_build_place();
                 }
                 Ok(value)
             }
             ("file.new", _) => {
+                self.remember_build_place();
                 let value = self.run_command_for(&id, command_params)?;
                 self.reset_state();
                 self.preload_viewers();
@@ -475,7 +502,7 @@ mod tests {
             let mut client = ControlClient::connect(address, &TOKEN.to_ascii_uppercase()).unwrap();
             client.call("ping", json!({}))
         });
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
         while !client.is_finished() && Instant::now() < deadline {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.serve_control(ui);
@@ -505,7 +532,7 @@ mod tests {
                 .map(|(method, params)| client.call(method, params))
                 .collect::<Vec<_>>()
         });
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
         while !client.is_finished() && Instant::now() < deadline {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.serve_control(ui);
@@ -639,6 +666,71 @@ mod tests {
             assert!(replies[1].is_ok(), "{replies:?}");
             assert_eq!(cache.exists(), !moves);
             assert_eq!(dir.join("Trip.cache").exists(), moves);
+        }
+    }
+
+    /// M6.1356: the first save over the channel takes along the transcodes that builds over the channel kept beside
+    /// their output (the engine's save does), and those of the window's builds at its Location, each folder once; also
+    /// File ▸ Save As… in the window. `status` says the channel's when the window's builds kept none.
+    #[test]
+    fn a_first_save_takes_the_channels_transcodes_along() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let command =
+            |id: &str, params: Value| ("command", json!({ "command": id, "params": params }));
+        let keep = |cache: &std::path::Path| {
+            std::fs::create_dir_all(cache).unwrap();
+            std::fs::write(cache.join("c.m2v"), b"m2v").unwrap();
+        };
+        // [the channel's build elsewhere, at the window's Location, saved from the window's menu]
+        for case in 0..3 {
+            let dir = disccraft_test_support::TempDir::new("control-channel-cache").unwrap();
+            let mut app = crate::app::DiscCraftApp::new(&ctx);
+            app.control = Some(start(&ctx, 0, Some(TOKEN)).unwrap());
+            app.build_path = dir.join("out").to_string_lossy().into_owned();
+            let at = if case == 1 {
+                dir.join("out")
+            } else {
+                dir.join("chan")
+            };
+            // (An empty project builds nothing; what counts is where its transcodes go.)
+            let _ = exchange(
+                &mut app,
+                &ctx,
+                vec![command(
+                    "build.start",
+                    json!({ "output": "folder", "path": at }),
+                )],
+            );
+            let channels = app.session.unsaved_cache().unwrap().to_path_buf();
+            assert!(channels.starts_with(&at), "{}", channels.display());
+            assert_eq!(case == 1, app.unsaved_cache().as_ref() == Some(&channels));
+            keep(&channels);
+            let path = dir.join("Trip.dcproj");
+            if case == 2 {
+                let window = app.unsaved_cache().unwrap();
+                keep(&window);
+                app.save_project_to(&ctx, &path, true, None);
+                assert!(!window.exists());
+            } else {
+                let replies = exchange(
+                    &mut app,
+                    &ctx,
+                    vec![
+                        ("status", json!({})),
+                        command("file.saveAs", json!({ "path": path })),
+                    ],
+                );
+                assert_eq!(
+                    replies[0].as_ref().unwrap()["cache"],
+                    json!(channels.to_string_lossy())
+                );
+                assert!(replies[1].is_ok(), "{replies:?}");
+            }
+            assert!(dir.join("Trip.cache").join("DVD").join("c.m2v").is_file());
+            // (In the window's menu, its own went first, and the channel's stays where it was.)
+            assert_eq!(channels.exists(), case == 2, "{case}");
+            assert_eq!(app.session.unsaved_cache(), None);
         }
     }
 
@@ -832,7 +924,7 @@ mod tests {
                 .any(|menu| menu.name == "Probe")
         };
         let mut probe_seen = false;
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
         // The whole window runs, as the desktop app runs it; a few passes more once the client is done.
         let mut after = 0;
         while after < 5 && Instant::now() < deadline {
@@ -912,19 +1004,34 @@ mod tests {
             ));
         }
         let sent = calls.len();
+        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&answered);
         let client = std::thread::spawn(move || {
             let mut client = ControlClient::connect(address, TOKEN).unwrap();
             calls
                 .into_iter()
-                .filter(|(method, params)| client.call(method, params.clone()).is_ok())
+                .filter(|(method, params)| {
+                    let taken = client.call(method, params.clone()).is_ok();
+                    let _ = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    taken
+                })
                 .count()
         });
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !client.is_finished() && Instant::now() < deadline {
+        // Until every answer has come, each in at most `LONGEST_WAIT` (M6.1369: all of them in a minute, which a machine
+        // whose every processor was busy ran past with nothing wrong: each answer waits for a pass of the window).
+        let (mut heard, mut since) = (0, Instant::now());
+        while !client.is_finished() {
+            let now = answered.load(std::sync::atomic::Ordering::SeqCst);
+            if now != heard {
+                (heard, since) = (now, Instant::now());
+            }
+            assert!(
+                since.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "an answer did not come ({heard} of {sent})"
+            );
             let _ = window.pass(Vec::new());
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(client.is_finished(), "an answer did not come");
         let taken = client.join().unwrap();
         assert!(taken > 0 && taken < sent, "{taken} of {sent}");
         let _ = window.settle();

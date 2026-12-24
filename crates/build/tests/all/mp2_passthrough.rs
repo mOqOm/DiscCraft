@@ -89,19 +89,35 @@ fn an_mp2_file_is_passed_through_on_a_pal_dvd() {
     };
     let vob = build_to(&project, "pal");
     assert_eq!(audio_of(&ffprobe, &vob), "mp2,48000,2");
-    // The stream decodes without an error.
-    let decoded = Command::new(&ffmpeg)
-        .args(["-v", "error", "-xerror", "-i"])
+    // The stream decodes without an error, and so does the video, the black after it too.
+    for stream in ["0:a:0", "0:v:0"] {
+        let decoded = Command::new(&ffmpeg)
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&vob)
+            .args(["-map", stream, "-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success() && decoded.stderr.is_empty(),
+            "{stream}: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+    }
+    // M6.1344: the title goes on past its two seconds of video to the end of the three seconds of sound, black after
+    // the video: 75 frames of PAL.
+    let counted = Command::new(&ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0", "-count_frames"])
+        .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
         .arg(&vob)
-        .args(["-map", "0:a:0", "-f", "null", "-"])
         .output()
         .unwrap();
-    assert!(
-        decoded.status.success() && decoded.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&decoded.stderr)
+    assert_eq!(
+        String::from_utf8_lossy(&counted.stdout)
+            .trim()
+            .trim_end_matches(','),
+        "75"
     );
-    // The frames on the disc are the file's (the title is as long as its two seconds of video).
+    // The frames on the disc are the file's, all of them (125 frames of 24 ms: the sound's three seconds).
     let copied = Command::new(&ffmpeg)
         .args(["-v", "error", "-i"])
         .arg(&vob)
@@ -111,13 +127,9 @@ fn an_mp2_file_is_passed_through_on_a_pal_dvd() {
     assert!(copied.status.success());
     let source = std::fs::read(&mp2).unwrap();
     // 224 kbit/s: 672 bytes a frame of 24 ms.
-    assert!(copied.stdout.len() >= 672 * 80, "{}", copied.stdout.len());
-    assert_eq!(copied.stdout.len() % 672, 0);
-    assert!(copied.stdout.len() < source.len());
-    assert!(
-        copied.stdout == source[..copied.stdout.len()],
-        "the frames differ"
-    );
+    assert_eq!(source.len(), 672 * 125);
+    assert_eq!(copied.stdout.len(), source.len());
+    assert!(copied.stdout == source, "the frames differ");
 
     // An NTSC player need not decode MPEG audio: there the file is converted.
     project.settings.standard = VideoStandard::Ntsc;

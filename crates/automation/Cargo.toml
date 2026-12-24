@@ -23,6 +23,8 @@ serde_json.workspace = true
 
 [dev-dependencies]
 disccraft-test-support.workspace = true
+# M6.1457: the clip of the media cache's test.
+disccraft-mpeg2venc.workspace = true
 # The bridge test's stand-in window serves the same control channel the application does.
 craft-automation = { workspace = true, features = ["ui"] }
 craft-ui.workspace = true

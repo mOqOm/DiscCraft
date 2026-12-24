@@ -473,6 +473,20 @@ pub(crate) fn in_order(path: &Path, file: &File) -> Vec<Option<usize>> {
     order
 }
 
+/// M6.1416, M6.1433: [`in_order`] from the programme map table at the head of the transport stream at `path`, without its
+/// index (which reads all of the file): the PIDs of the sound streams the media reader lists ([`ts_streams::ts_sound_pids`]),
+/// then of those of [`listed_sound`]. `None` when the head has no table. Where the reader counts more streams, some came in on
+/// the way (a table of another version).
+pub(crate) fn head_order(path: &Path) -> Option<Vec<u16>> {
+    let mut order = ts_streams::ts_sound_pids(path)?;
+    let own = listed_sound(path).into_iter();
+    order.extend(own.filter_map(|(id, _)| match id {
+        StreamId::Pid(pid) => Some(pid),
+        StreamId::Ps { .. } => None,
+    }));
+    Some(order)
+}
+
 /// Whether the transport stream at `path` has any of that sound, whatever it says it is (M6.1115).
 pub(crate) fn has_private_sound(path: &Path) -> bool {
     !private_sound(path).is_empty()
@@ -482,29 +496,34 @@ pub(crate) fn has_private_sound(path: &Path) -> bool {
 /// (M6.1113) the DTS of a program stream, which it does not list beside other sound. None for any other file. Only the file's
 /// head is read (a Blu-ray's clips have many gigabytes); the answer is remembered.
 fn private_sound(path: &Path) -> Vec<PrivateSound> {
+    // M6.1376: kept while the file stays as it is. Whether a clip's sound can be had, the Dolby Digital beside its Dolby
+    // TrueHD and the sound a disc leaves out ask it of each clip's file, and each read the head of the file: the project
+    // check of 2,000 clips read it some 4,000 times.
+    static KNOWN: crate::Answers<(), Vec<PrivateSound>> = crate::Answers::new();
+    KNOWN
+        .of(path, (), || private_sound_now(path))
+        .unwrap_or_default()
+}
+
+/// [`private_sound`] from the file (or what the probe cache remembers of it); `None` when it cannot be read.
+fn private_sound_now(path: &Path) -> Option<Vec<PrivateSound>> {
     // ("private sound" was told before M6.1072, without the Dolby Digital beside Dolby TrueHD.)
     const FACT: &str = "private sound 2";
     const BETWEEN: char = '|';
     let read = |length: u64| crate::programmes::head_of(path, length);
-    let is_one = |head: Vec<u8>| {
-        ts_streams::packet_layout(&head).is_some() || ps_streams::is_program_stream(&head)
-    };
-    if !read(HEAD).is_some_and(is_one) {
-        return Vec::new();
+    let head = read(HEAD)?;
+    if !(ts_streams::packet_layout(&head).is_some() || ps_streams::is_program_stream(&head)) {
+        return Some(Vec::new());
     }
     if let Some(told) = crate::media_cache::fact(FACT, path) {
-        return told
-            .split(BETWEEN)
-            .filter_map(PrivateSound::heard)
-            .collect();
+        let told = told.split(BETWEEN).filter_map(PrivateSound::heard);
+        return Some(told.collect());
     }
-    let Some(head) = read(ts_streams::HEAD_BYTES) else {
-        return Vec::new();
-    };
+    let head = read(ts_streams::HEAD_BYTES)?;
     let found = private(&head);
     let told: Vec<String> = found.iter().map(PrivateSound::told).collect();
     crate::media_cache::remember(FACT, path, &told.join(&BETWEEN.to_string()));
-    found
+    Some(found)
 }
 
 /// [`private_sound`] of the bytes of a file's head.

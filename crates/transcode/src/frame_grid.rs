@@ -777,6 +777,7 @@ mod tests {
             mode: crate::RateMode::Vbr,
             interlaced: false,
             wide: false,
+            preset: Default::default(),
         };
         let (hd, index) = (dir.path().join("hd.m2v"), dir.path().join("hd.idx"));
         let input = file(dir.path(), "24.mkv", |index| rounded(index, (24, 1), 44.4));
@@ -892,6 +893,7 @@ mod tests {
             mode: crate::RateMode::Vbr,
             interlaced: false,
             wide: true,
+            preset: Default::default(),
         };
         let mut behind = MenuVideo::hd(&film, &options).unwrap();
         let levels: Vec<u8> = (0..160)

@@ -37,6 +37,9 @@ pub struct Sps {
     /// a picture timing SEI message has before its `pic_struct` (`cpb_removal_delay` and `dpb_output_delay`, D.1.3;
     /// 0 without HRD parameters).
     pub pic_timing: Option<(u8, u8)>,
+    /// M6.1334: the most bit/s and the largest buffer (bits) the HRD parameters ask for (E.2.2), of the NAL units and of the
+    /// VCL ones; `None` where the stream leaves them out. (Held at `u32::MAX`: many times any level's.)
+    pub hrd: [Option<(u32, u32)>; 2],
 }
 
 /// The fields of a sequence parameter set that a slice header's first fields depend on (7.3.3).
@@ -103,9 +106,14 @@ struct Extras {
     pic_timing: Option<(u8, u8)>,
     /// M6.1034: the highest rate of the HRD parameters ([`max_rate`]).
     max_rate: Option<u64>,
+    /// M6.1334: what the HRD parameters of the NAL units and of the VCL ones ask for ([`Sps::hrd`]).
+    hrd: [Option<(u64, u64)>; 2],
     mbaff: bool,
     /// M6.931: where `nal_hrd_parameters_present_flag` is ([`hrd_place`]).
     hrd_at: Option<usize>,
+    /// M6.1313: where an Extended_SAR's `aspect_ratio_idc` is, and the number table E-1 has for its shape
+    /// ([`table_aspect`]).
+    table_aspect: Option<(usize, u8)>,
 }
 
 /// The pixel shapes of `aspect_ratio_idc` 1 to 16 (Table E-1).
@@ -128,6 +136,14 @@ const PIXEL_ASPECTS: [(u32, u32); 16] = [
     (2, 1),
 ];
 
+/// M6.1313: the number table E-1 gives pixels of `shape` (`aspect_ratio_idc` 1 to 16), when it has them.
+fn table_number((width, height): (u32, u32)) -> Option<u8> {
+    let same =
+        |&(w, h): &(u32, u32)| u64::from(w) * u64::from(height) == u64::from(h) * u64::from(width);
+    let index = PIXEL_ASPECTS.iter().position(same)?;
+    u8::try_from(index.checked_add(1)?).ok()
+}
+
 /// Reads on from `frame_mbs_only_flag` (already read), filling `extras` as far as the bytes go.
 fn read_extras(bits: &mut Bits<'_>, frame_mbs_only: bool, extras: &mut Extras) -> Option<()> {
     if !frame_mbs_only {
@@ -142,9 +158,12 @@ fn read_extras(bits: &mut Bits<'_>, frame_mbs_only: bool, extras: &mut Extras) -
     }
     // VUI parameters.
     if bits.read(1)? == 1 {
+        let at = bits.passed;
         let idc = bits.read(8)?;
         extras.pixel_aspect = if idc == 255 {
-            Some((bits.read(16)?, bits.read(16)?)).filter(|(w, h)| *w > 0 && *h > 0)
+            let shape = Some((bits.read(16)?, bits.read(16)?)).filter(|(w, h)| *w > 0 && *h > 0);
+            extras.table_aspect = shape.and_then(table_number).map(|number| (at, number));
+            shape
         } else {
             usize::try_from(idc)
                 .ok()
@@ -176,22 +195,29 @@ fn read_extras(bits: &mut Bits<'_>, frame_mbs_only: bool, extras: &mut Extras) -
         let _fixed_frame_rate = bits.read(1)?;
     }
     extras.hrd_at = Some(bits.passed);
-    extras.pic_timing = read_pic_timing(bits, &mut extras.max_rate)?;
+    let timing = read_pic_timing(bits, &mut extras.hrd);
+    extras.max_rate = extras.hrd.iter().flatten().map(|(rate, _)| *rate).max();
+    extras.pic_timing = timing?;
     Some(())
 }
 
 /// M6.645: reads on from the VUI's timing: the HRD parameters (their delays' bits) and whether pictures say how
-/// they are shown ([`Sps::pic_timing`]). The highest rate they say goes to `max_rate`.
-fn read_pic_timing(bits: &mut Bits<'_>, max_rate: &mut Option<u64>) -> Option<Option<(u8, u8)>> {
-    let mut hrd = || -> Option<Option<(u8, u8)>> {
+/// they are shown ([`Sps::pic_timing`]). What they ask for goes to `said` (M6.1334: the NAL units' and the VCL ones').
+fn read_pic_timing(
+    bits: &mut Bits<'_>,
+    said: &mut [Option<(u64, u64)>; 2],
+) -> Option<Option<(u8, u8)>> {
+    let mut hrd = |which: usize| -> Option<Option<(u8, u8)>> {
         if bits.read(1)? == 0 {
             return Some(None);
         }
-        let (delays, rate) = hrd_parameters(bits)?;
-        *max_rate = (*max_rate).max(Some(rate));
+        let (delays, asked) = hrd_parameters(bits)?;
+        if let Some(slot) = said.get_mut(which) {
+            *slot = Some(asked);
+        }
         Some(Some(delays))
     };
-    let (nal, vcl) = (hrd()?, hrd()?);
+    let (nal, vcl) = (hrd(0)?, hrd(1)?);
     if nal.is_some() || vcl.is_some() {
         let _low_delay = bits.read(1)?;
     }
@@ -201,26 +227,29 @@ fn read_pic_timing(bits: &mut Bits<'_>, max_rate: &mut Option<u64>) -> Option<Op
 /// The most coded picture buffer specifications HRD parameters have (`cpb_cnt_minus1` up to 31, E.2.2).
 const MAX_CPB_COUNT: u32 = 32;
 
-/// Reads HRD parameters (E.1.2): the bits of `cpb_removal_delay` and of `dpb_output_delay`, and the highest bit rate.
-fn hrd_parameters(bits: &mut Bits<'_>) -> Option<((u8, u8), u64)> {
+/// Reads HRD parameters (E.1.2): the bits of `cpb_removal_delay` and of `dpb_output_delay`, and the highest bit rate
+/// and (M6.1334) the largest buffer (bits) of their buffers (E.2.2).
+fn hrd_parameters(bits: &mut Bits<'_>) -> Option<((u8, u8), (u64, u64))> {
     let count = bits.ue()?.checked_add(1)?;
     if count > MAX_CPB_COUNT {
         return None;
     }
     // bit_rate_scale, cpb_size_scale.
-    let scale = bits.read(8)? >> 4;
-    let mut rate = 0;
+    let scales = bits.read(8)?;
+    let (scale, size_scale) = (scales >> 4, scales & 0xF);
+    let (mut rate, mut size) = (0, 0);
     for _ in 0..count {
         let value = u64::from(bits.ue()?).checked_add(1)?;
         rate = rate.max(value.checked_shl(scale.checked_add(6)?)?);
-        let _cpb_size = bits.ue()?;
+        let value = u64::from(bits.ue()?).checked_add(1)?;
+        size = size.max(value.checked_shl(size_scale.checked_add(4)?)?);
         let _cbr = bits.read(1)?;
     }
     let _initial_delay = bits.read(5)?;
     let removal = u8::try_from(bits.read(5)?).ok()?.checked_add(1)?;
     let output = u8::try_from(bits.read(5)?).ok()?.checked_add(1)?;
     let _time_offset = bits.read(5)?;
-    Some(((removal, output), rate))
+    Some(((removal, output), (rate, size)))
 }
 
 /// The first sequence parameter set (NAL type 7) in Annex B `data`.
@@ -257,6 +286,13 @@ pub(crate) fn max_rate(payload: &[u8]) -> Option<u64> {
 /// before its VUI's `nal_hrd_parameters_present_flag` (E.1.1); `None` when it has no VUI parameters.
 pub(crate) fn hrd_place(payload: &[u8]) -> Option<usize> {
     read(payload)?.1.hrd_at
+}
+
+/// M6.1313: of a sequence parameter set's `payload` (as in [`parse`], emulation prevention not counted) whose VUI gives
+/// its pixels' shape as an Extended_SAR (`aspect_ratio_idc` 255, with `sar_width` and `sar_height`) though table E-1
+/// has that shape: how many bits are before its `aspect_ratio_idc`, and the table's number for the shape.
+pub(crate) fn table_aspect(payload: &[u8]) -> Option<(usize, u8)> {
+    read(payload)?.1.table_aspect
 }
 
 /// [`parse`], and what else is read on the way.
@@ -325,6 +361,12 @@ fn read(payload: &[u8]) -> Option<(Sps, Extras)> {
         video_format: extras.video_format,
         primaries_transfer: extras.primaries_transfer,
         pic_timing: extras.pic_timing,
+        hrd: extras.hrd.map(|said| {
+            said.map(|(rate, size)| {
+                let held = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
+                (held(rate), held(size))
+            })
+        }),
     };
     Some((sps, extras))
 }
@@ -781,6 +823,8 @@ pub(crate) mod tests {
                 primaries_transfer: Some((1, 1)),
                 // HRD parameters with 13- and 7-bit delays, then pic_struct_present_flag (as ffmpeg's trace reads it).
                 pic_timing: Some((13, 7)),
+                // M6.1334: the NAL units' rate and buffer (no VCL HRD parameters).
+                hrd: [Some((49_600_000, 49_600_000)), None],
             })
         );
         assert_eq!(super::max_rate(&SPS_1080I), Some(49_600_000));

@@ -14,6 +14,15 @@
 //! as the film is, and only its last pictures make up for the field or two the clip has more or less. Shared evenly over
 //! the clip, the pictures were up to two fields from their places by its end, and a chapter there, whose GOP was started
 //! on the picture of its time in the film, started one picture early: 1.5 frames.
+//!
+//! M6.1405: and so is that of film with interlaced video in it (a TV series' DVD, a recording), whose interlaced pictures
+//! have their fields in the order they were taken, which cannot change. Such a clip was left as it was: cut where a GOP
+//! starts on a frame's second field, it was a field shorter or longer than the timeline has it, so every clip after it was
+//! a field early or late, and where it met another clip the same field came twice (the second one in the place of the
+//! first: a frame's lines a line too high or too low for a field). Now the clips are paced together, each from the field it
+//! starts on: its film pictures before an interlaced one have it start on its own first field, those after the last one
+//! end the clip where the timeline does, and the next clip's first field follows its last one (a film clip after it may
+//! start on a frame's second field too). Where both are interlaced pictures that do not follow each other, that stays.
 
 use std::fs;
 use std::io::{BufReader, Read, Result, Seek, SeekFrom, Write};
@@ -22,12 +31,43 @@ use std::io::{BufReader, Read, Result, Seek, SeekFrom, Write};
 const TOP_FIELD_FIRST: u8 = 0x80;
 const REPEAT_FIRST_FIELD: u8 = 0x02;
 
+/// What a picture is, as it is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A frame whose fields are of one moment (a progressive frame): it may be shown for two or three of them, either
+    /// first. Where the byte with its flags is in the file, and the byte.
+    Film(u64, u8),
+    /// M6.1405: a frame whose fields are not (an interlaced one): two of them, the top one first or not.
+    Interlaced(bool),
+    /// A field picture, or one whose picture coding extension was not found: so many fields, as they are.
+    Other(u64),
+}
+
+impl Kind {
+    /// The fields it is shown for now.
+    fn fields(self) -> u64 {
+        match self {
+            Self::Film(_, byte) => 2 + u64::from(byte & REPEAT_FIRST_FIELD != 0),
+            Self::Interlaced(_) => 2,
+            Self::Other(fields) => fields,
+        }
+    }
+
+    /// Whether its top field is first, and whether that cannot change; `None` when that is not known.
+    fn first(self) -> Option<(bool, bool)> {
+        match self {
+            Self::Film(_, byte) => Some((byte & TOP_FIELD_FIRST != 0, false)),
+            Self::Interlaced(top) => Some((top, true)),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 /// A picture of the stream, in the order it is coded.
 struct Picture {
     /// The GOP it is in, and its place there as it is shown: the order the pictures are shown in.
     shown: (u32, u16),
-    /// Where the byte with its flags is in the file, and the byte.
-    flags: Option<(u64, u8)>,
+    kind: Kind,
 }
 
 /// How the pictures of a clip share its fields.
@@ -40,11 +80,20 @@ pub(crate) enum Share {
     AsTheyDo,
 }
 
+/// M6.1405: a stretch of a title's joined video: its bytes, and the frames its film is shown for on the timeline with how
+/// its pictures share them; `None` for one that is not film (converted video, black), which stays as it is.
+pub(crate) struct Stretch {
+    pub(crate) bytes: (u64, u64),
+    pub(crate) film: Option<(u64, Share)>,
+}
+
 /// The most fields a clip is made longer or shorter by at its end: what its first and last pictures leave of a frame.
 const MOST_FIELDS: u64 = 2;
 /// M6.1217: the most fields the last pictures of film made 23.976 pictures a second make up for: what rounding its pictures
 /// and the clip's frames leaves (a picture is two fields and a half); with more, the pictures share the clip's evenly.
 const MOST_MADE_UP: u64 = 4;
+/// M6.1405: the bytes of a stretch that is not film read for its first picture: a GOP's.
+const FIRST_BYTES: u64 = 4 << 20;
 
 /// The fields picture `index` of `pictures` is shown for when they share `fields` evenly from a frame's first field on:
 /// (the first field it is shown in, the first field the next one is).
@@ -106,58 +155,218 @@ fn at_the_end(mut shown: Vec<u64>, fields: u64, most: u64) -> Vec<u64> {
     shown
 }
 
-/// Has the film pictures of the MPEG-2 video in the bytes `range` of `file` shown for `frames` frames of the disc in all:
-/// each for two or three fields, shared as `share` says, from a frame's first field on. Nothing is changed when there are
-/// too few or too many pictures for that (a film picture is shown for two or three fields), or when one is not a film
-/// picture.
-pub(crate) fn pace(
-    file: &mut fs::File,
-    range: (u64, u64),
-    frames: u64,
-    share: Share,
-) -> Result<bool> {
-    let mut pictures = pictures(file, range)?;
-    pictures.sort_by_key(|picture| picture.shown);
-    let Some(flags) = pictures
+/// M6.1405: of `wanted` fields and those next to it, the one nearest to `wanted` that is `odd` or not (any when `None`),
+/// and nearer to `own` of two as near.
+fn of_parity(wanted: u64, own: u64, odd: Option<bool>) -> u64 {
+    match odd {
+        Some(odd) if (wanted % 2 == 1) != odd => {
+            let (less, more) = (wanted.saturating_sub(1), wanted.saturating_add(1));
+            if wanted > 0 && less.abs_diff(own) < more.abs_diff(own) {
+                less
+            } else {
+                more
+            }
+        }
+        _ => wanted,
+    }
+}
+
+/// Has the film of the `stretches` of the joined video `file` shown for as long as the timeline has each ([`plan`]), one
+/// after the other: each from the field the one before it ends on, and ending where the next one's first field follows.
+/// For each, whether its film was paced: `false` for one that is not film, or whose pictures cannot be (a film picture
+/// is shown for two or three fields).
+pub(crate) fn pace_all(file: &mut fs::File, stretches: &[Stretch]) -> Result<Vec<bool>> {
+    // (Without film there is nothing to read.)
+    if stretches.iter().all(|stretch| stretch.film.is_none()) {
+        return Ok(vec![false; stretches.len()]);
+    }
+    let mut found = Vec::with_capacity(stretches.len());
+    for stretch in stretches {
+        let pictures = match stretch.film {
+            Some(_) => pictures(file, stretch.bytes)?,
+            None => {
+                let (from, to) = stretch.bytes;
+                pictures(file, (from, to.min(from.saturating_add(FIRST_BYTES))))?
+            }
+        };
+        found.push(in_shown_order(pictures));
+    }
+    // The first field of each that cannot change: of one that is not film, or whose first picture is interlaced.
+    let firsts: Vec<Option<bool>> = stretches
         .iter()
-        .map(|picture| picture.flags)
-        .collect::<Option<Vec<(u64, u8)>>>()
-    else {
-        return Ok(false);
+        .zip(&found)
+        .map(|(stretch, kinds)| {
+            let (top, fixed) = kinds.first()?.first()?;
+            (fixed
+                || stretch.film.is_none()
+                || kinds.iter().any(|kind| matches!(kind, Kind::Other(_))))
+            .then_some(top)
+        })
+        .collect();
+    // Whether the next field is a bottom one (a frame's second, as a title starts with a top one unless its first picture
+    // says otherwise), and how many fields the video so far is longer than the timeline has it.
+    let mut odd = firsts.first().copied().flatten().is_some_and(|top| !top);
+    let mut late = 0_i64;
+    let mut paced = Vec::with_capacity(stretches.len());
+    for (index, (stretch, kinds)) in stretches.iter().zip(&found).enumerate() {
+        let own_first = kinds
+            .first()
+            .and_then(|kind| kind.first())
+            .map(|(top, _)| !top);
+        let Some((frames, share)) = stretch.film else {
+            // (Two fields a picture, as many as the timeline has, from its own first one.)
+            odd = own_first.unwrap_or(odd);
+            paced.push(false);
+            continue;
+        };
+        let timeline = i64::try_from(frames.saturating_mul(2)).unwrap_or(i64::MAX);
+        let wanted = u64::try_from(timeline.saturating_sub(late)).unwrap_or(0);
+        // Whether it is to end before a bottom field: when the next one starts with one that cannot change.
+        let ends_odd = firsts
+            .get(index.saturating_add(1))
+            .copied()
+            .flatten()
+            .map(|top| !top);
+        let (starts_odd, fields) = match plan(kinds, (odd, wanted, ends_odd), share) {
+            Some((starts_odd, shown)) => {
+                write(file, kinds, &shown, starts_odd)?;
+                paced.push(true);
+                (starts_odd, shown.iter().sum::<u64>())
+            }
+            None => {
+                paced.push(false);
+                let natural = kinds.iter().map(|kind| kind.fields()).sum::<u64>();
+                (own_first.unwrap_or(odd), natural)
+            }
+        };
+        late = late
+            .saturating_add(i64::try_from(fields).unwrap_or(i64::MAX))
+            .saturating_sub(timeline);
+        odd = starts_odd != (fields % 2 == 1);
+    }
+    Ok(paced)
+}
+
+/// Whether the pictures `kinds` (in the order they are shown) start on a frame's second field, and the fields each is shown
+/// for: from a bottom field when `odd` (or as the first one is, when it is interlaced), in a clip of `wanted` fields that
+/// ends before a bottom field as `ends_odd` says: film pictures as `share` says ([`steadily`], or [`at_the_end`] of those
+/// after the last interlaced picture), and before an interlaced picture one of them a field longer or shorter, when it
+/// would not start on its own first field. `None` when its pictures cannot be: one that is neither film nor an interlaced
+/// frame, too few or too many of them.
+fn plan(
+    kinds: &[Kind],
+    (odd, wanted, ends_odd): (bool, u64, Option<bool>),
+    share: Share,
+) -> Option<(bool, Vec<u64>)> {
+    if kinds.is_empty() || kinds.iter().any(|kind| matches!(kind, Kind::Other(_))) {
+        return None;
+    }
+    let own: Vec<u64> = kinds.iter().map(|kind| kind.fields()).collect();
+    let natural: u64 = own.iter().sum();
+    // (An interlaced picture starts on its own first field, whatever the field before it.)
+    let odd = match kinds.first() {
+        Some(Kind::Interlaced(top)) => !top,
+        _ => odd,
     };
-    let fields = frames.saturating_mul(2);
-    let shown = match share {
-        Share::AsFilm => steadily(u64::try_from(flags.len()).unwrap_or(u64::MAX), fields),
-        Share::AsTheyDo => {
-            let now = flags
-                .iter()
-                .map(|(_, byte)| 2 + u64::from(byte & REPEAT_FIRST_FIELD != 0));
-            Some(at_the_end(now.collect(), fields, MOST_FIELDS))
+    // Whether its length is odd: from a bottom field it ends before a top one then.
+    let length_odd = ends_odd.map(|ends_odd| ends_odd != odd);
+    let all_film = kinds.iter().all(|kind| matches!(kind, Kind::Film(..)));
+    if all_film {
+        let count = u64::try_from(kinds.len()).ok()?;
+        return match share {
+            Share::AsFilm => {
+                let fields = of_parity(wanted, count.saturating_mul(5) / 2, length_odd);
+                steadily(count, fields).map(|shown| (odd, shown))
+            }
+            Share::AsTheyDo => {
+                let fields = of_parity(wanted, natural, length_odd);
+                // (Out of reach, as they are, but for a field where the next one needs it.)
+                let shown = at_the_end(own, fields, MOST_FIELDS);
+                let fields = of_parity(shown.iter().sum(), natural, length_odd);
+                Some((odd, at_the_end(shown, fields, 1)))
+            }
+        };
+    }
+    let mut shown = own;
+    // The film pictures since the last interlaced one, and where they start.
+    let (mut run, mut at) = (0_usize, u64::from(odd));
+    for (index, kind) in kinds.iter().enumerate() {
+        let Kind::Interlaced(top) = kind else {
+            continue;
+        };
+        let pictures = shown.get_mut(run..index)?;
+        let before: u64 = pictures.iter().sum();
+        // (An even field is a top one.)
+        if (at.saturating_add(before) % 2 == 0) != *top && !pictures.is_empty() {
+            let total: u64 = shown.iter().sum();
+            let longer = total < wanted;
+            let pictures = shown.get_mut(run..index)?;
+            let (from, to) = match (longer, pictures.contains(&2), pictures.contains(&3)) {
+                (true, true, _) | (false, true, false) => (2, 3),
+                _ => (3, 2),
+            };
+            if let Some(picture) = pictures.iter_mut().rev().find(|fields| **fields == from) {
+                *picture = to;
+            }
         }
-    };
-    let Some(shown) = shown else {
-        return Ok(false);
-    };
+        let pictures = shown.get(run..index)?;
+        at = at
+            .saturating_add(pictures.iter().sum::<u64>())
+            .saturating_add(2);
+        run = index.saturating_add(1);
+    }
+    // Those after the last one end the clip where the timeline does.
+    let before: u64 = shown.get(..run)?.iter().sum();
+    let pictures = shown.get_mut(run..)?;
+    if !pictures.is_empty() {
+        let theirs: u64 = pictures.iter().sum();
+        let length = of_parity(wanted, before.saturating_add(theirs), length_odd);
+        let fitted = at_the_end(
+            pictures.to_vec(),
+            length.saturating_sub(before),
+            MOST_FIELDS,
+        );
+        let all = before.saturating_add(fitted.iter().sum::<u64>());
+        let length = of_parity(all, natural, length_odd);
+        let fitted = at_the_end(fitted, length.saturating_sub(before), 1);
+        for (picture, fields) in pictures.iter_mut().zip(fitted) {
+            *picture = fields;
+        }
+    }
+    Some((odd, shown))
+}
+
+/// Writes the flags of the film pictures among `kinds` that are shown for the fields `shown` say, from a frame's second
+/// field on when `odd`.
+fn write(file: &mut fs::File, kinds: &[Kind], shown: &[u64], odd: bool) -> Result<()> {
+    let mut field = u64::from(odd);
     let mut changes = Vec::new();
-    let mut field = 0_u64;
-    for ((at, old), shown) in flags.into_iter().zip(shown) {
-        let mut new = old & !(TOP_FIELD_FIRST | REPEAT_FIRST_FIELD);
-        if field.is_multiple_of(2) {
-            new |= TOP_FIELD_FIRST;
+    for (kind, fields) in kinds.iter().zip(shown) {
+        if let Kind::Film(at, old) = *kind {
+            let mut new = old & !(TOP_FIELD_FIRST | REPEAT_FIRST_FIELD);
+            if field.is_multiple_of(2) {
+                new |= TOP_FIELD_FIRST;
+            }
+            if *fields > 2 {
+                new |= REPEAT_FIRST_FIELD;
+            }
+            if new != old {
+                changes.push((at, new));
+            }
         }
-        if shown > 2 {
-            new |= REPEAT_FIRST_FIELD;
-        }
-        field = field.saturating_add(shown);
-        if new != old {
-            changes.push((at, new));
-        }
+        field = field.saturating_add(*fields);
     }
     for (at, byte) in changes {
         let _ = file.seek(SeekFrom::Start(at))?;
         file.write_all(&[byte])?;
     }
-    Ok(true)
+    Ok(())
+}
+
+/// What `pictures` are, in the order they are shown.
+fn in_shown_order(mut pictures: Vec<Picture>) -> Vec<Kind> {
+    pictures.sort_by_key(|picture| picture.shown);
+    pictures.into_iter().map(|picture| picture.kind).collect()
 }
 
 /// The pictures of the MPEG-2 video in the bytes `from..to` of `file`.
@@ -199,19 +408,26 @@ fn pictures(file: &mut fs::File, (from, to): (u64, u64)) -> Result<Vec<Picture>>
                         .map_or(0, |(high, low)| u16::from(high) << 2 | u16::from(low >> 6));
                     pictures.push(Picture {
                         shown: (gops, reference),
-                        flags: None,
+                        kind: Kind::Other(2),
                     });
                 }
-                // The picture coding extension: of a frame picture that is a progressive frame.
+                // The picture coding extension: its picture's structure, its flags, and whether it is a progressive frame.
                 Some(0xB5) if byte(4).is_some_and(|first| first >> 4 == 8) => {
-                    let film = byte(6).is_some_and(|byte| byte & 0x03 == 0x03)
-                        && byte(8).is_some_and(|byte| byte & 0x80 != 0);
                     let place = base
                         .saturating_add(u64::try_from(found).unwrap_or(u64::MAX))
                         .saturating_add(7);
-                    if let (Some(picture), true, Some(flags)) = (pictures.last_mut(), film, byte(7))
-                    {
-                        picture.flags = Some((place, flags));
+                    let structure = byte(6).map(|byte| byte & 0x03);
+                    let progressive = byte(8).map(|byte| byte & 0x80 != 0);
+                    let kind = match (structure, byte(7), progressive) {
+                        (Some(3), Some(flags), Some(true)) => Kind::Film(place, flags),
+                        (Some(3), Some(flags), Some(false)) if flags & REPEAT_FIRST_FIELD == 0 => {
+                            Kind::Interlaced(flags & TOP_FIELD_FIRST != 0)
+                        }
+                        (Some(1 | 2), ..) => Kind::Other(1),
+                        _ => Kind::Other(2),
+                    };
+                    if let Some(picture) = pictures.last_mut() {
+                        picture.kind = kind;
                     }
                 }
                 _ => {}
@@ -230,6 +446,15 @@ fn pictures(file: &mut fs::File, (from, to): (u64, u64)) -> Result<Vec<Picture>>
 mod tests {
     use super::*;
 
+    /// [`pace_all`] of the one stretch `range` of `file`.
+    fn pace(file: &mut fs::File, range: (u64, u64), frames: u64, share: Share) -> Result<bool> {
+        let stretch = Stretch {
+            bytes: range,
+            film: Some((frames, share)),
+        };
+        Ok(pace_all(file, &[stretch])?[0])
+    }
+
     /// A stream of `gops` GOPs of three pictures, coded in the order 2, 0, 1 of their turns to be shown.
     fn stream(gops: u16) -> Vec<u8> {
         let mut bytes = vec![0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24];
@@ -247,12 +472,13 @@ mod tests {
 
     /// (top_field_first, the fields it is shown for) of each picture, in the order they are shown.
     fn shown(file: &mut fs::File, length: u64) -> Vec<(bool, u64)> {
-        let mut found = pictures(file, (0, length)).unwrap();
-        found.sort_by_key(|picture| picture.shown);
+        let found = in_shown_order(pictures(file, (0, length)).unwrap());
         found
             .iter()
-            .map(|picture| {
-                let flags = picture.flags.unwrap().1;
+            .map(|kind| {
+                let Kind::Film(_, flags) = kind else {
+                    panic!("{kind:?}");
+                };
                 (
                     flags & TOP_FIELD_FIRST != 0,
                     2 + u64::from(flags & REPEAT_FIRST_FIELD != 0),
@@ -402,5 +628,133 @@ mod tests {
         }
         // A clip that is much longer on the timeline than its pictures stays as it is.
         assert_eq!(at_the_end(own.clone(), 60, MOST_FIELDS), own);
+    }
+
+    /// M6.1405: of film with interlaced pictures in it, a film picture before an interlaced one is a field longer or
+    /// shorter (towards the clip's length) when that one would not start on its own first field, the film pictures after
+    /// the last one end the clip where the timeline does, and one that starts with an interlaced picture starts on its
+    /// own first field.
+    #[test]
+    fn interlaced_pictures_start_on_their_own_fields() {
+        let film = |fields: u64| Kind::Film(0, if fields == 3 { REPEAT_FIRST_FIELD } else { 0 });
+        // Five film pictures (13 fields), then four interlaced ones whose bottom field is first.
+        let mut kinds: Vec<Kind> = [3, 2, 3, 2, 3].map(film).to_vec();
+        kinds.extend([Kind::Interlaced(false); 4]);
+        let shown = |kinds: &[Kind], odd, wanted, ends| {
+            plan(kinds, (odd, wanted, ends), Share::AsTheyDo).unwrap()
+        };
+        // On a top field: they follow each other as they are (21 fields, one fewer than the 11 frames).
+        assert_eq!(
+            shown(&kinds, false, 22, None),
+            (false, vec![3, 2, 3, 2, 3, 2, 2, 2, 2])
+        );
+        // On a bottom one: a film picture a field longer, towards the clip's length; or shorter, when it is long.
+        assert_eq!(
+            shown(&kinds, true, 22, None),
+            (true, vec![3, 2, 3, 3, 3, 2, 2, 2, 2])
+        );
+        assert_eq!(
+            shown(&kinds, true, 20, None),
+            (true, vec![3, 2, 3, 2, 2, 2, 2, 2, 2])
+        );
+        // Film after them ends the clip where the timeline does, and before the field the next clip starts on.
+        kinds.extend([2, 3, 2].map(film));
+        assert_eq!(shown(&kinds, false, 28, None).1[9..], [2, 3, 2]);
+        assert_eq!(shown(&kinds, false, 29, None).1[9..], [2, 3, 3]);
+        assert_eq!(shown(&kinds, false, 28, Some(true)).1[9..], [2, 3, 3]);
+        assert_eq!(shown(&kinds, false, 28, Some(false)).1[9..], [2, 3, 2]);
+        // (Out of reach, as they are, but for the field the next one needs.)
+        assert_eq!(shown(&kinds, false, 40, None).1[9..], [2, 3, 2]);
+        assert_eq!(shown(&kinds, false, 40, Some(true)).1[9..], [2, 3, 3]);
+        // One that starts with an interlaced picture starts on its first field, whatever the field before it.
+        let interlaced = [Kind::Interlaced(false), Kind::Interlaced(false), film(2)];
+        let first = plan(&interlaced, (false, 6, None), Share::AsTheyDo).unwrap();
+        assert_eq!(first, (true, vec![2, 2, 2]));
+        // A field picture is not paced.
+        assert_eq!(
+            plan(
+                &[film(2), Kind::Other(1)],
+                (false, 4, None),
+                Share::AsTheyDo
+            ),
+            None
+        );
+    }
+
+    /// (top_field_first, the fields it is shown for) of each picture of the bytes `range` of `file`, in the order they are
+    /// shown: a film picture's or an interlaced one's.
+    fn fields_of(file: &mut fs::File, range: (u64, u64)) -> Vec<(bool, u64)> {
+        let found = in_shown_order(pictures(file, range).unwrap());
+        found
+            .iter()
+            .map(|kind| match *kind {
+                Kind::Film(_, flags) => (
+                    flags & TOP_FIELD_FIRST != 0,
+                    2 + u64::from(flags & REPEAT_FIRST_FIELD != 0),
+                ),
+                Kind::Interlaced(top) => (top, 2),
+                Kind::Other(_) => panic!("{kind:?}"),
+            })
+            .collect()
+    }
+
+    /// M6.1405: film next to video that is not (converted video, here interlaced with its bottom field first) ends before
+    /// that video's first field and starts on the field after its last one, a field longer to make up for the field it was
+    /// shorter before it. Both started on a top field and were as long as the timeline has them: the same field came twice
+    /// at both joints.
+    #[test]
+    fn film_meets_other_video_on_its_fields() {
+        // A GOP of three pictures coded in the order 2, 0, 1, each with the flags `flags` and the progressive_frame
+        // `progressive` of its picture coding extension.
+        let gop = |flags: u8, progressive: u8| {
+            let mut bytes = vec![0, 0, 1, 0xB8, 0, 8, 0, 0x40];
+            for reference in [2_u16, 0, 1] {
+                let [high, low] = (reference << 6).to_be_bytes();
+                bytes.extend_from_slice(&[0, 0, 1, 0x00, high, low, 0, 0]);
+                bytes.extend_from_slice(&[0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF3, flags, progressive]);
+                bytes.extend_from_slice(&[0, 0, 1, 0x01, 0x55, 0x55]);
+            }
+            bytes
+        };
+        let mut bytes = vec![0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24];
+        let mut ends = vec![0_u64];
+        // Film, interlaced video, film: each picture two fields, the bottom one first.
+        for progressive in [0x80, 0x00, 0x80] {
+            bytes.extend(gop(0x41, progressive));
+            ends.push(bytes.len() as u64);
+        }
+        let dir = disccraft_test_support::TempDir::new("film-pace").unwrap();
+        let path = dir.path().join("joined.m2v");
+        fs::write(&path, &bytes).unwrap();
+        let mut file = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let stretch = |index: usize, film| Stretch {
+            bytes: (ends[index], ends[index + 1]),
+            film,
+        };
+        let stretches = [
+            stretch(0, Some((4, Share::AsTheyDo))),
+            stretch(1, None),
+            stretch(2, Some((3, Share::AsTheyDo))),
+        ];
+        assert_eq!(
+            pace_all(&mut file, &stretches).unwrap(),
+            [true, false, true]
+        );
+        let stretch = |index: usize| (ends[index], ends[index + 1]);
+        // Seven fields for eight from a top field: the video starts on a bottom one, as its first picture says.
+        assert_eq!(
+            fields_of(&mut file, stretch(0)),
+            [(true, 2), (true, 2), (true, 3)]
+        );
+        assert_eq!(fields_of(&mut file, stretch(1)), [(false, 2); 3]);
+        // From the bottom field its last picture leaves, seven fields for six.
+        assert_eq!(
+            fields_of(&mut file, stretch(2)),
+            [(false, 2), (false, 2), (false, 3)]
+        );
     }
 }

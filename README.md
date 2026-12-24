@@ -115,6 +115,7 @@ The releases carry packages built on GitHub's runners:
 | Linux (x86_64, aarch64) | `.AppImage` (with `.zsync` for updates), `.flatpak`, `.deb`, `.rpm`, `.pkg.tar.zst` (Arch), `.tar.gz` |
 | Linux (riscv64) | `.deb`, `.rpm`, `.tar.gz` |
 | Source of the AppImages' runtime (see below) | `disccraft-…-appimage-runtime-source.tar.gz`. Not needed to run DiscCraft |
+| Symbols of the Linux and macOS programs | `disccraft-symbols-….tar.xz`. Not needed to run DiscCraft: the developers look up crash records in them |
 
 **Only the Windows x64 build is verified.** The others are built and packaged automatically and nothing more; nobody has
 opened their window or checked a disc they made. Nothing is signed with a developer certificate: Windows SmartScreen asks

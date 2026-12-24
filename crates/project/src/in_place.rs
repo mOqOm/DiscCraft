@@ -244,6 +244,11 @@ fn in_use(path: &Path) -> bool {
 mod tests {
     use super::*;
     use disccraft_test_support::TempDir;
+    #[cfg(windows)]
+    use disccraft_test_support::{
+        LONGEST_WAIT,
+        held::{Held, hold, share},
+    };
     use std::error::Error;
 
     /// A part and the file it is to replace, in `dir`.
@@ -323,45 +328,49 @@ mod tests {
         Ok(())
     }
 
-    /// `path` opened by another thread, as a virus scanner opens a new file (sharing reading and writing, not deleting),
-    /// until `release` says so or it has held it `most`.
+    /// A wait that lets `held` go at its first pause (the other program is done with the file after a moment), then
+    /// pauses, counting the pauses in `waits`. M6.1369: the file was held for 300 ms, which on a busy machine had passed
+    /// before the plain change was tried, or had not ended before the tries did.
     #[cfg(windows)]
-    fn hold(
-        path: &Path,
-        most: Duration,
-    ) -> Result<(std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>), Box<dyn Error>> {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const READ_AND_WRITE: u32 = 0x3;
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(READ_AND_WRITE)
-            .open(path)?;
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let thread = std::thread::spawn(move || {
-            let _ = released.recv_timeout(most);
-            drop(held);
-        });
-        Ok((thread, release))
+    fn letting_go<'a>(
+        held: &'a mut Option<Held>,
+        waits: &'a mut usize,
+    ) -> impl FnMut(Duration) + 'a {
+        move |pause| {
+            *waits += 1;
+            if let Some(held) = held.take() {
+                held.release();
+            }
+            std::thread::sleep(pause);
+        }
     }
 
-    /// A file being replaced that another program reads for a moment: Windows refuses the rename (access denied, the
-    /// error a build ended with), and it is tried again until the file is let go.
+    /// A file being replaced that another program reads for a moment (as a virus scanner opens a new file, sharing
+    /// reading and writing, not deleting): Windows refuses the rename (access denied, the error a build ended with), and
+    /// it is tried again until the file is let go.
     #[cfg(windows)]
     #[test]
     fn a_file_held_for_a_moment_is_replaced_when_let_go() -> Result<(), Box<dyn Error>> {
         let dir = TempDir::new("finish-held-moment")?;
         let (part, path) = files(&dir, true)?;
-        let (thread, _release) = hold(&path, Duration::from_millis(300))?;
+        let mut held = Some(hold(&path, share::READ_WRITE, LONGEST_WAIT)?);
         assert_eq!(
             fs::rename(&part, &path)
                 .err()
                 .and_then(|error| error.raw_os_error()),
             Some(5)
         );
-        finish_file(&part, &path)?;
+        let mut waits = 0;
+        finished(
+            &part,
+            &path,
+            Keep::Neither,
+            &mut letting_go(&mut held, &mut waits),
+            &pauses(),
+        )?;
+        assert!(waits >= 1);
         assert_eq!(fs::read(&path)?, b"new");
         assert!(!part.exists());
-        thread.join().map_err(|_| "the holding thread failed")?;
         Ok(())
     }
 
@@ -371,16 +380,23 @@ mod tests {
     fn a_part_held_for_a_moment_is_put_in_place_when_let_go() -> Result<(), Box<dyn Error>> {
         let dir = TempDir::new("finish-part-held")?;
         let (part, path) = files(&dir, false)?;
-        let (thread, _release) = hold(&part, Duration::from_millis(300))?;
+        let mut held = Some(hold(&part, share::READ_WRITE, LONGEST_WAIT)?);
         assert_eq!(
             fs::rename(&part, &path)
                 .err()
                 .and_then(|error| error.raw_os_error()),
             Some(32)
         );
-        finish_cached(&part, &path)?;
+        let mut waits = 0;
+        finished(
+            &part,
+            &path,
+            Keep::There,
+            &mut letting_go(&mut held, &mut waits),
+            &pauses(),
+        )?;
+        assert!(waits >= 1);
         assert_eq!(fs::read(&path)?, b"new");
-        thread.join().map_err(|_| "the holding thread failed")?;
         Ok(())
     }
 
@@ -391,12 +407,11 @@ mod tests {
     fn a_file_held_for_long_is_reported_in_use() -> Result<(), Box<dyn Error>> {
         let dir = TempDir::new("finish-held-long")?;
         let (part, path) = files(&dir, true)?;
-        let (thread, release) = hold(&path, Duration::from_secs(60))?;
+        let held = hold(&path, share::READ_WRITE, LONGEST_WAIT)?;
         let mut waits = 0;
         let pauses = pauses();
         let result = finished(&part, &path, Keep::Neither, &mut |_| waits += 1, &pauses);
-        let _ = release.send(());
-        thread.join().map_err(|_| "the holding thread failed")?;
+        held.release();
         assert_eq!(
             result.err().and_then(|error| error.raw_os_error()),
             Some(32)
@@ -414,12 +429,11 @@ mod tests {
     fn a_cached_file_made_meanwhile_and_held_is_kept_at_once() -> Result<(), Box<dyn Error>> {
         let dir = TempDir::new("finish-cached-held")?;
         let (part, path) = files(&dir, true)?;
-        let (thread, release) = hold(&path, Duration::from_secs(60))?;
+        let held = hold(&path, share::READ_WRITE, LONGEST_WAIT)?;
         let mut waits = 0;
         let pauses = pauses();
         let result = finished(&part, &path, Keep::There, &mut |_| waits += 1, &pauses);
-        let _ = release.send(());
-        thread.join().map_err(|_| "the holding thread failed")?;
+        held.release();
         result?;
         assert_eq!(waits, 0);
         assert_eq!(fs::read(&path)?, b"old");
@@ -432,22 +446,33 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_file_held_for_a_moment_is_removed_or_written_when_let_go() -> Result<(), Box<dyn Error>> {
-        use disccraft_test_support::held::{hold, share};
         let dir = TempDir::new("retried-held")?;
         let path = dir.join("VTS_01_1.VOB");
         let refused = |result: io::Result<()>| result.err().and_then(|error| error.raw_os_error());
         fs::write(&path, b"old")?;
-        let held = hold(&path, share::READ_WRITE, Duration::from_millis(300))?;
+        let mut held = Some(hold(&path, share::READ_WRITE, LONGEST_WAIT)?);
         assert_eq!(refused(fs::remove_file(&path)), Some(32));
-        retried(&path, || fs::remove_file(&path))?;
+        let mut waits = 0;
+        retried_with(
+            &path,
+            &mut || fs::remove_file(&path),
+            &mut letting_go(&mut held, &mut waits),
+            &pauses(),
+        )?;
+        assert!(waits >= 1);
         assert!(!path.exists());
-        held.release();
         fs::write(&path, b"old")?;
-        let held = hold(&path, share::READ, Duration::from_millis(300))?;
+        let mut held = Some(hold(&path, share::READ, LONGEST_WAIT)?);
         assert_eq!(refused(fs::write(&path, b"new")), Some(32));
-        retried(&path, || fs::write(&path, b"new"))?;
+        let mut waits = 0;
+        retried_with(
+            &path,
+            &mut || fs::write(&path, b"new"),
+            &mut letting_go(&mut held, &mut waits),
+            &pauses(),
+        )?;
+        assert!(waits >= 1);
         assert_eq!(fs::read(&path)?, b"new");
-        held.release();
         Ok(())
     }
 
@@ -458,32 +483,38 @@ mod tests {
     #[test]
     fn a_folder_with_a_file_held_for_a_moment_is_renamed_and_removed() -> Result<(), Box<dyn Error>>
     {
-        use disccraft_test_support::held::{hold, share};
         const SHARE_ALL: u32 = 0x7;
         let dir = TempDir::new("folder-held")?;
         let (from, to) = (dir.join("old.cache"), dir.join("new.cache"));
         let refused = |result: io::Result<()>| result.err().and_then(|error| error.raw_os_error());
         fs::create_dir_all(from.join("inside"))?;
         fs::write(from.join("inside").join("made.m2v"), b"made")?;
-        let held = hold(
-            &from.join("inside").join("made.m2v"),
-            SHARE_ALL,
-            Duration::from_millis(300),
-        )?;
+        let inside = from.join("inside").join("made.m2v");
+        let mut held = Some(hold(&inside, SHARE_ALL, LONGEST_WAIT)?);
         assert_eq!(refused(fs::rename(&from, &to)), Some(5));
-        rename(&from, &to)?;
+        let mut waits = 0;
+        finished(
+            &from,
+            &to,
+            Keep::Neither,
+            &mut letting_go(&mut held, &mut waits),
+            &pauses(),
+        )?;
+        assert!(waits >= 1);
         assert_eq!(fs::read(to.join("inside").join("made.m2v"))?, b"made");
         assert!(!from.exists());
-        held.release();
-        let held = hold(
-            &to.join("inside").join("made.m2v"),
-            share::READ_WRITE,
-            Duration::from_millis(300),
-        )?;
+        let inside = to.join("inside").join("made.m2v");
+        let mut held = Some(hold(&inside, share::READ_WRITE, LONGEST_WAIT)?);
         assert_eq!(refused(fs::remove_dir_all(&to)), Some(32));
-        retried(&to, || fs::remove_dir_all(&to))?;
+        let mut waits = 0;
+        retried_with(
+            &to,
+            &mut || fs::remove_dir_all(&to),
+            &mut letting_go(&mut held, &mut waits),
+            &pauses(),
+        )?;
+        assert!(waits >= 1);
         assert!(!to.exists());
-        held.release();
         Ok(())
     }
 

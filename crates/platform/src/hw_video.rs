@@ -149,15 +149,30 @@ pub fn hardware_speed() -> HardwareSpeed {
 }
 
 /// Uses the system's hardware encoders for the HD transcodes' H.264 (M12.40) and HEVC (M12.44) when `on`:
-/// registers [`transcode_factory`] with the transcodes, or takes it away.
+/// registers [`transcode_factory`] with the transcodes, or takes it away. M6.1471: and tells them who made the system's
+/// first H.264 encoder, the one [`transcode_factory`] opens for frames ([`made_by_nvidia`]).
 pub fn use_for_transcodes(on: bool) {
     let factory: disccraft_transcode::hd::HardwareFactory = transcode_factory;
     disccraft_transcode::hd::set_hardware_encoder(on.then_some(factory));
+    let nvidia = on
+        && hardware_h264_encoders()
+            .first()
+            .is_some_and(|name| made_by_nvidia(name));
+    disccraft_transcode::hd::set_hardware_maker(if nvidia {
+        disccraft_transcode::hd::HardwareMaker::Nvidia
+    } else {
+        disccraft_transcode::hd::HardwareMaker::Other
+    });
     // M12.55: and NVIDIA's decoder and encoder together for the sources they take (`DISCCRAFT_GPU_DECODE=0` leaves
     // them to the encoder alone, to compare).
     let gpu: disccraft_transcode::hd::GpuFactory = gpu_transcode_factory;
     let wanted = on && std::env::var_os("DISCCRAFT_GPU_DECODE").is_none_or(|value| value != "0");
     disccraft_transcode::hd::set_gpu_transcoder(wanted.then_some(gpu));
+}
+
+/// M6.1471: whether the hardware encoder named `name` (as the system names it: "NVIDIA H.264 Encoder MFT") is NVIDIA's.
+fn made_by_nvidia(name: &str) -> bool {
+    name.to_ascii_uppercase().contains("NVIDIA")
 }
 
 /// How many HD transcodes of [`gpu_transcode_factory`] the graphics card finished (for a test to tell which way a
@@ -1091,6 +1106,26 @@ mod buffer_tests {
         config.codec = HardwareCodec::H264;
         config.max_bitrate = 18_000_000;
         assert_eq!(super::buffer_bits(&config), 18_000_000);
+    }
+}
+
+#[cfg(test)]
+mod maker_tests {
+    use super::made_by_nvidia;
+
+    /// M6.1471: NVIDIA's encoder is told by its name, as the system gives it; other makers' are not NVIDIA's.
+    #[test]
+    fn nvidias_encoder_is_told_by_its_name() {
+        assert!(made_by_nvidia("NVIDIA H.264 Encoder MFT"));
+        assert!(made_by_nvidia("nvidia hevc encoder mft"));
+        for name in [
+            "Intel\u{ae} Quick Sync Video H.264 Encoder MFT",
+            "AMDh264Encoder",
+            "H264 Encoder MFT",
+            "",
+        ] {
+            assert!(!made_by_nvidia(name), "{name}");
+        }
     }
 }
 

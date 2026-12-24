@@ -14,8 +14,9 @@ Choose **File ▸ New ▸ Playlist**, give it a name, and drag items (timelines,
 can move items up or down, delete them, or double-click to open them. Buttons in menus can link to playlists.
 
 As in Encore, **Specify Link…** in the ▶ beside the list adds an item in the **Specify Link…** dialog, where **Audio:**
-and **Subtitle:** choose the tracks to switch to before that item plays. The list shows them after the item's name,
-such as "; A2, S3". To change them, delete the item and add it again.
+and **Subtitle:** choose the tracks to switch to before that item plays. As in Encore, the list does not show them:
+hold the pointer over the item to see them in its tip, such as "A2, S3". To change them, delete the item and add it
+again.
 
 As in Encore, an item can also play a timeline from one of its chapters, or a chapter playlist from one of its items.
 In the ▶'s **Specify Link**, a timeline opens onto its chapters and a chapter playlist onto the whole list and its
@@ -72,9 +73,11 @@ timeline in the order they will play (allowing you to watch extras in any order)
 - If the menu open in the viewer has chapter buttons, **Create Multi-Page Chapter Index** uses that menu as the template
   for all pages. Fill the menu as described above. For any missing buttons, add more pages from the same menu (the menu
   itself is page 0, followed by page 1, page 2…), assigning the chapters that continue from the previous page. Buttons
-  of type **Next** link to the next page, and buttons of type **Previous** link to the previous page. Remove unused
-  items on each page: chapter buttons after the last chapter, **Next** on the last page, and **Previous** on the first
-  page (keep any **Previous / Next** buttons that are already linked elsewhere, such as to the Main Menu).
+  of type **Next** link to the next page, and buttons of type **Previous** link to the previous page. What a page has
+  no use for stops being a button and is hidden, as in Encore: chapter buttons after the last chapter, **Next** on the
+  last page, and **Previous** on the first page (any **Previous / Next** buttons that are already linked elsewhere, such
+  as to the Main Menu, stay). A button's text becomes a text with its eye off in the Layers panel, and a PSD button
+  a layer set with its eye off; the eye shows them again.
 - After adding or deleting chapters, use **Create Multi-Page Chapter Index** again on the first page to bring the pages
   up to date. The pages that exist are used again and keep your changes; the last page gets its missing buttons back,
   pages are added when there are more chapters, and pages left without a chapter are removed.

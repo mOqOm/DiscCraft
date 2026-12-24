@@ -102,6 +102,7 @@ pub(crate) fn extended_timeline(
             time: rate.tick_of(0),
             name: String::new(),
             poster: None,
+            ..Default::default()
         }];
         let (length, sound) = frames_of(&one)?;
         extended.more_video.push(parental.alternative);
@@ -109,6 +110,7 @@ pub(crate) fn extended_timeline(
             time: rate.tick_of(i64::from(frames)),
             name: String::new(),
             poster: None,
+            ..Default::default()
         });
         if let Some(track) = extended.audio.first_mut().filter(|_| sound) {
             track.more.push(AudioClip {

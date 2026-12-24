@@ -78,7 +78,7 @@ fn project(dir: &Path, video: BdVideo, loops: MenuLoops) -> Project {
 }
 
 /// 16-bit stereo at 48 kHz whose samples count from 1.
-fn numbered_wav(samples: u32) -> Vec<u8> {
+pub(crate) fn numbered_wav(samples: u32) -> Vec<u8> {
     let size = samples * 4;
     let mut wav = Vec::new();
     wav.extend_from_slice(b"RIFF");
@@ -98,15 +98,15 @@ fn numbered_wav(samples: u32) -> Vec<u8> {
 
 /// The built menu: its clip's pictures (in the order they are decoded), its sound's samples of one channel, the length of
 /// its playlist and its mark (45 kHz from its start), and the commands of its movie object.
-struct Built {
-    pictures: Vec<Vec<u8>>,
-    sound: Vec<u16>,
-    length: u32,
+pub(crate) struct Built {
+    pub(crate) pictures: Vec<Vec<u8>>,
+    pub(crate) sound: Vec<u16>,
+    pub(crate) length: u32,
     mark: Option<u32>,
     commands: Vec<NavCommand>,
 }
 
-fn built(project: &Project, dir: &Path) -> Built {
+pub(crate) fn built(project: &Project, dir: &Path) -> Built {
     build_bdmv(project, dir).unwrap();
     let bdmv = dir.join("BDMV");
     let playlist =
@@ -163,7 +163,7 @@ fn sound_goes_on(sound: &[u16], plays: usize, (play, from): (usize, usize)) {
 }
 
 /// A time of 23.976 pictures a second, in 45 kHz.
-fn of_film(pictures: u64) -> u32 {
+pub(crate) fn of_film(pictures: u64) -> u32 {
     (pictures * 1_876_875 / 1000) as u32
 }
 

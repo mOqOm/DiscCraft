@@ -136,6 +136,40 @@ impl DiscCraftApp {
         }
     }
 
+    /// M6.1304: the New Folder Name dialog (Encore's New ▸ Folder…): the name, Untitled Folder at first and chosen to
+    /// be typed over; OK (Enter) makes the folder, Cancel makes none.
+    pub(crate) fn folder_name_window(&mut self, ui: &mut Ui) {
+        let Some((mut name, parent)) = self.folder_name_dialog.clone() else {
+            return;
+        };
+        let mut submitted = false;
+        let answer = crate::widgets::dialog("folder_name_dialog", tl!("New Folder Name"))
+            .button(tl!("OK"), DialogRole::Accept)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                let field = crate::widgets::Text::singleline(&mut name)
+                    .label(tl!("New Folder Name"))
+                    .desired_width(300.0)
+                    .focus_when_none()
+                    .select_on_focus()
+                    .show(ui);
+                submitted |= field.submitted();
+            });
+        let done = match answer {
+            DialogAnswer::Picked(0) => Some(true),
+            DialogAnswer::Picked(_) | DialogAnswer::Closed => Some(false),
+            DialogAnswer::Open => submitted.then_some(true),
+        };
+        match done {
+            Some(true) => {
+                self.folder_name_dialog = None;
+                let _ = self.create_folder_named(&name, parent);
+            }
+            Some(false) => self.folder_name_dialog = None,
+            None => self.folder_name_dialog = Some((name, parent)),
+        }
+    }
+
     /// リンクの総覧。フローチャート実装までの代替表示。
     fn link_overview(&mut self, ui: &mut Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {

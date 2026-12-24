@@ -1,11 +1,11 @@
 //! M6.1031: the clips of a Blu-ray title whose video is more than its sound leaves it of the stream. Video that goes on the
 //! disc as it is and cannot be in a player's buffer in time stops the build, as Encore's does ("Total bitrate is too high
-//! near time = …"); a bit rate chosen for a clip that is converted is judged by what is made of it.
+//! near time = …"); a bit rate chosen for a clip that is converted is judged by what is made of it. M6.1408: beside the
+//! title's subtitles too, as they go on the disc (`crate::subtitle_load`).
 
-use disccraft_m2tsmux::{Buffer, MuxConfig, Picture, Room, Sound, StreamKind};
+use disccraft_m2tsmux::{Buffer, Graphic, MuxConfig, Picture, Room, Sound, StreamKind};
 use disccraft_project::{
-    AssetId, AudioTrack, DiscKind, DiscSettings, Project, Tick, Timeline, TimelineId,
-    VideoStandard, format_time,
+    AssetId, AudioTrack, DiscKind, Project, Tick, Timeline, TimelineId, VideoStandard,
 };
 
 use super::hd_budget::{Title, frame_seconds, goes_as_it_is, sound_in_stream, video_room_kbps};
@@ -23,6 +23,12 @@ pub enum OverRoom {
     Chosen,
     /// What was made of it at a bit rate of its own is not in time: this stops a build.
     Made,
+    /// M6.1398: what DiscCraft made of it at a bit rate it worked out itself is not in time. The build tells of it when the
+    /// title's video is made (nothing tells before: DiscCraft's encoder is asked for no more than there is room for, and
+    /// its pictures are seldom over it), and the disc is made all the same. M6.1402: the encoder is asked for a hundredth
+    /// less than the multiplexer has room for (the pictures' packets): it was asked for up to what the sound leaves the
+    /// video by the budget's count, which beside much LPCM is more, and a busy stretch after a calm one was not in time.
+    Own,
 }
 
 /// A clip of a Blu-ray title that is more than the title's sound leaves the video of the stream.
@@ -41,36 +47,52 @@ pub struct ClipOverRoom {
     pub sound_kbps: u32,
     /// What that leaves the video, kilobits a second.
     pub room_kbps: u32,
+    /// M6.1408: the title's subtitles are counted beside the video too: what it takes is with them.
+    pub subtitles: bool,
 }
 
 impl ClipOverRoom {
-    /// What is wrong with it, to follow the title's name.
+    /// What is wrong with it, to follow the title's name. (M6.1406: its time in the title's frames, as the window
+    /// counts them: [`crate::timeline_timecode`].)
     #[must_use]
-    pub fn problem(&self, settings: &DiscSettings) -> String {
+    pub fn problem(&self, project: &Project) -> String {
         // (The window's own words are made of this text's numbers: `ui-egui`'s check window.)
-        let time = format_time(self.time, settings);
+        let time = crate::timeline_timecode(project, self.timeline, self.time);
         let (clip, needed) = (&self.clip, self.video_kbps);
         let room = format!(
             "beside {} kbit/s of sound a Blu-ray's stream has room for {} kbit/s",
             self.sound_kbps, self.room_kbps
         );
-        let sound = "use Dolby Digital in place of LPCM, or fewer sounds";
+        // (M6.1408: the window tells of the subtitles by these words.)
+        let (with, sound) = if self.subtitles {
+            (
+                ", with the subtitles,",
+                "use Dolby Digital in place of LPCM, fewer sounds or fewer subtitle tracks",
+            )
+        } else {
+            (",", "use Dolby Digital in place of LPCM, or fewer sounds")
+        };
         match self.over {
             OverRoom::AsItIs => format!(
-                "cannot send \"{clip}\" in time at {time}: as it is, it takes {needed} kbit/s, and {room}; convert the \
-                 clip, give it a lower bit rate, {sound}"
+                "cannot send \"{clip}\" in time at {time}: as it is{with} it takes {needed} kbit/s, and {room}; convert \
+                 the clip, give it a lower bit rate, {sound}"
             ),
             OverRoom::Made => format!(
-                "cannot send \"{clip}\" in time at {time}: converted at the bit rate chosen for it, it takes {needed} \
-                 kbit/s, and {room}; choose a lower bit rate, {sound}"
+                "cannot send \"{clip}\" in time at {time}: converted at the bit rate chosen for it{with} it takes \
+                 {needed} kbit/s, and {room}; choose a lower bit rate, {sound}"
             ),
             OverRoom::Near => format!(
-                "may not send \"{clip}\" in time at {time}: as it is, it takes {needed} kbit/s, and {room}; the build \
-                 stops if it does not"
+                "may not send \"{clip}\" in time at {time}: as it is{with} it takes {needed} kbit/s, and {room}; the \
+                 build stops if it does not"
             ),
             OverRoom::Chosen => format!(
                 "may not send \"{clip}\" in time: its bit rate of {needed} kbit/s was chosen, and {room}; the build stops \
                  if the video takes that much"
+            ),
+            OverRoom::Own => format!(
+                "may not send \"{clip}\" in time at {time}: converted at the bit rate DiscCraft worked out for it{with} \
+                 it takes {needed} kbit/s, and {room}; the disc was made all the same, and a player may stop there; choose \
+                 a lower bit rate for the clip, {sound}"
             ),
         }
     }
@@ -101,18 +123,48 @@ pub fn title_room_kbps(project: &Project, timeline: &Timeline) -> Option<u32> {
     Some(video_room_kbps(sound_in_stream(timeline, sound)))
 }
 
+/// M6.1402: what the sound of `timeline` leaves its video of a Blu-ray's stream as the multiplexer sends it
+/// (`disccraft_m2tsmux::Room`), kilobits a second: what is in time is counted by it ([`clips_over_room`], and the build's
+/// own check of what it made).
+pub(super) fn stream_room_kbps(project: &Project, timeline: &Timeline) -> u32 {
+    Room::beside(&sounds(project, timeline, false), &MuxConfig::default()).kbps(0)
+}
+
+/// M6.1408: the most that video of `timeline` encoded at a rate DiscCraft works out may peak at, kilobits a second: what its
+/// sound leaves ([`stream_room_kbps`]) less a hundredth (M6.1402: what a picture's PES header and its last packet take of
+/// the stream, which the encoder does not count), or less what its subtitles take more than that for long
+/// ([`Room::graphics_margin`], a player's `buffer`): four tracks of subtitles every half second took more than three
+/// hundredths, and the multiplexer was late. Subtitles now and then leave it as it was.
+pub(super) fn stream_peak_kbps(project: &Project, timeline: &Timeline, buffer: Buffer) -> u32 {
+    let room = Room::beside(&sounds(project, timeline, false), &MuxConfig::default());
+    let kbps = room.kbps(0);
+    let graphics = title_graphics(project, timeline);
+    let room = room.with_graphics(graphics.as_ref().map_or(&[], |load| &load.graphics[..]));
+    kbps.saturating_sub(room.graphics_margin(buffer, kbps / 100))
+}
+
+/// M6.1408: the units of the subtitles of a Blu-ray's `timeline` from its start on, as the build makes them; `None` while
+/// they are worked out on a thread of their own (for a thread that does not wait).
+fn title_graphics(
+    project: &Project,
+    timeline: &Timeline,
+) -> Option<std::sync::Arc<crate::subtitle_load::Load>> {
+    let frame = crate::subtitle_load::bd_frame(project, timeline);
+    crate::subtitle_load::bd_load(project, timeline, frame)
+}
+
 fn of_title(project: &Project, timeline: &Timeline) -> Option<Vec<ClipOverRoom>> {
     let sound_kbps = title_sound(project, timeline, f64::INFINITY).ok()?.playing / 1000;
     let name = |video: AssetId| Some(project.assets.get(&video)?.name.clone());
     let mut found = as_they_are(project, timeline, sound_kbps).unwrap_or_default();
     // M6.1059: as the video that goes on the disc as it is has it. (What the encoder's own rate is made from,
     // [`title_room_kbps`], may be a little more: what DiscCraft takes by itself is not called too fast.)
-    let room_kbps = Room::beside(&sounds(project, timeline, false), &MuxConfig::default()).kbps(0);
+    let room_kbps = stream_room_kbps(project, timeline);
     let own = title_room_kbps(project, timeline).unwrap_or(0);
     let most = room_kbps.max(own.min(room_kbps.saturating_add(room_kbps / SURELY)));
     let videos = timeline.videos().into_iter();
     let chosen = videos
-        .filter(|_| project.settings.bd_encodes_titles())
+        .filter(|_| crate::encodes_title(project, timeline))
         .filter_map(|id| Some((id, super::fixed_video_bitrate(project, id)? / 1000)))
         .filter(|(_, kbps)| *kbps > most)
         .max_by_key(|(_, kbps)| *kbps);
@@ -125,6 +177,7 @@ fn of_title(project: &Project, timeline: &Timeline) -> Option<Vec<ClipOverRoom>>
             video_kbps,
             sound_kbps,
             room_kbps,
+            subtitles: false,
         });
     }
     Some(found)
@@ -139,7 +192,7 @@ struct Own {
 }
 
 /// How long the subtitles and whatever else is not counted may need of the stream: one part in a hundred, three with
-/// subtitles.
+/// subtitles (M6.1408: while they are not known; once they are, they are counted where they are).
 const RESERVE: (u64, u64) = (1, 3);
 /// What video that is said to stop the build takes more than there is room for: one part in two hundred.
 const SURELY: u32 = 200;
@@ -171,6 +224,9 @@ fn as_they_are(
         .flat_map(|(at, clip)| clip.pictures.iter().map(move |_| at))
         .collect();
     let config = MuxConfig::default();
+    // M6.1408: its subtitles as they go on the disc.
+    let graphics = title_graphics(project, timeline);
+    let shown: &[Graphic] = graphics.as_ref().map_or(&[], |load| &load.graphics[..]);
     let mut found: Vec<(usize, ClipOverRoom)> = Vec::new();
     for over in [OverRoom::Near, OverRoom::AsItIs] {
         let surely = over == OverRoom::AsItIs;
@@ -178,14 +234,14 @@ fn as_they_are(
         let mut sounds = sounds(project, timeline, surely);
         let left = Room::beside(&sounds, &config);
         if !surely {
-            let share = if timeline.subtitles.is_empty() {
+            let share = if timeline.subtitles.is_empty() || graphics.is_some() {
                 RESERVE.0
             } else {
                 RESERVE.1
             };
             sounds.push(Sound::share(share, 100, (0, WITHOUT_END), &config));
         }
-        let room = Room::beside(&sounds, &config);
+        let room = Room::beside(&sounds, &config).with_graphics(shown);
         let least = if surely {
             left.kbps(0) + left.kbps(0) / SURELY
         } else {
@@ -226,6 +282,7 @@ fn as_they_are(
                     video_kbps: needed,
                     sound_kbps,
                     room_kbps: left.kbps(first.decoded),
+                    subtitles: !shown.is_empty(),
                 },
             ));
         }
@@ -241,7 +298,7 @@ fn own_clips(project: &Project, timeline: &Timeline) -> Vec<Own> {
         VideoStandard::Ntsc => (30_000, 1001),
         VideoStandard::Pal => (25, 1),
     };
-    let format = crate::BdVideoFormat::of(project);
+    let format = crate::BdVideoFormat::of_asset(project, timeline.video);
     let title = format.map(|_| Title::of(project, timeline));
     let videos = timeline.videos();
     let mut own = Vec::new();
@@ -299,7 +356,10 @@ fn own_clips(project: &Project, timeline: &Timeline) -> Vec<Own> {
                 pictures: pictures.collect(),
             });
         }
-        let whole = probe_seconds(&path).unwrap_or(0.0).max(0.0);
+        // (M6.1393: a movie whose last picture is held, as long as it is shown.)
+        let whole = super::held_at(project, &path)
+            .unwrap_or_else(|| probe_seconds(&path).unwrap_or(0.0))
+            .max(0.0);
         for clip in clip..clip.saturating_add(count) {
             let trim = timeline.video_trim(clip);
             let start = (f64::from(trim.start) * frame).min(whole);
@@ -446,6 +506,17 @@ mod tests {
         Ok(std::fs::write(path, stream)?)
     }
 
+    /// `frames` pictures of `bytes` each at `path` (the bytes after a picture are stuffing).
+    fn steady(path: &Path, frames: usize, bytes: usize) -> Result<(), Box<dyn Error>> {
+        let mut stream = Vec::new();
+        for picture in flat_pictures()?.iter().cycle().take(frames) {
+            let end = stream.len() + bytes;
+            stream.extend_from_slice(picture);
+            stream.resize(end, 0);
+        }
+        Ok(std::fs::write(path, stream)?)
+    }
+
     /// A 1080i Blu-ray with a title of the clips `videos` and the sound `sound`.
     fn project(videos: &[&Path], sound: &Path) -> Result<(Project, TimelineId), Box<dyn Error>> {
         let mut project = Project::default();
@@ -534,7 +605,8 @@ mod tests {
     }
 
     /// M6.1161: sound that starts after the last picture stops the build at its start when nothing may be left off, and
-    /// Project Check names its track. It stopped once everything was converted.
+    /// Project Check names its track. It stopped once everything was converted. M6.1344: the title goes on over black to the
+    /// last whole frame of the sound, so what is left off is what plays inside the frame after that.
     #[test]
     fn sound_past_the_end_of_the_video_is_told_beforehand() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("sound-past-end")?;
@@ -549,7 +621,8 @@ mod tests {
             (&short, 1, None, true),
             (&long, 0, None, true),
             (&long, 0, Some(60), false),
-            (&long, 0, Some(61), true),
+            // (Black for the 61st frame, and the sound ends with it.)
+            (&long, 0, Some(61), false),
         ] {
             let case = format!("{sound:?} {start} {end:?}");
             let (mut project, title) = project(&[&film], &short)?;
@@ -604,7 +677,7 @@ mod tests {
             let seconds = clip.time.seconds();
             assert!((4.0..4.2).contains(&seconds), "{seconds}");
             assert!((33_000..36_000).contains(&clip.video_kbps), "{clip:?}");
-            let time = disccraft_project::format_time(clip.time, &project.settings);
+            let time = crate::timeline_timecode(&project, clip.timeline, clip.time);
             let text = format!(
                 "cannot send \"long\" in time at {time}: as it is, it takes {} kbit/s, and beside 13824 kbit/s of sound a \
                  Blu-ray's stream has room for 31618 kbit/s; convert the clip, give it a lower bit rate, use Dolby \
@@ -684,15 +757,15 @@ mod tests {
         );
         let near = found.iter().find_map(|(clip, project)| {
             let clip = clip.as_ref().filter(|clip| clip.over == OverRoom::Near)?;
-            Some((clip, &project.settings))
+            Some((clip, project))
         });
-        let (near, settings) = near.ok_or("none is near")?;
+        let (near, project) = near.ok_or("none is near")?;
         assert_eq!(
-            near.problem(settings),
+            near.problem(project),
             format!(
                 "may not send \"near\" in time at {}: as it is, it takes {} kbit/s, and beside 13824 kbit/s of sound a \
                  Blu-ray's stream has room for 31618 kbit/s; the build stops if it does not",
-                disccraft_project::format_time(near.time, settings),
+                crate::timeline_timecode(project, near.timeline, near.time),
                 near.video_kbps
             )
         );
@@ -728,6 +801,38 @@ mod tests {
         let found = clips_over_room(&project);
         let names: Vec<_> = found.iter().map(|clip| (clip.over, &*clip.clip)).collect();
         assert_eq!(names, [(OverRoom::AsItIs, "all")]);
+        Ok(())
+    }
+
+    /// M6.1408: video that goes on the disc as it is near what the sound leaves it (30.7 Mbit/s beside room for 31.6) is not in
+    /// time beside subtitles that come thick and fast (four tracks every half second, 2.6 Mbit/s of 1080's): that stops the
+    /// build, and is said with them. It was said to be in time, and the multiplexer stopped at it. Subtitles now and then
+    /// leave it in time, as without them.
+    #[test]
+    fn subtitles_beside_video_as_it_is_are_counted() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("over-room-subtitles")?;
+        let path = dir.join("steady.m2v");
+        steady(&path, 300, 128_000)?;
+        let sound = wav(&dir.join("large.wav"), (6, 96_000), 11)?;
+        for (tracks, count, every, stops) in [(0, 0, 1, false), (1, 4, 6, false), (4, 20, 1, true)]
+        {
+            let (mut project, title) = project(&[&path], &sound)?;
+            crate::subtitle_load::give_subtitles(&mut project, title, tracks, (count, every))?;
+            let found = clips_over_room(&project);
+            let over = if stops { &[OverRoom::AsItIs][..] } else { &[] };
+            assert_eq!(kinds(&found), over, "{tracks}: {found:?}");
+            assert_eq!(refusal(&project).is_some(), stops, "{tracks}");
+            if let Some(clip) = found.first() {
+                assert!(clip.subtitles);
+                assert_eq!(clip.room_kbps, 31_618);
+                let text = clip.problem(&project);
+                assert!(
+                    text.contains(": as it is, with the subtitles, it takes ")
+                        && text.ends_with(", fewer sounds or fewer subtitle tracks"),
+                    "{text}"
+                );
+            }
+        }
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 use crate::link::Link;
-use crate::model::{AssetKind, DiscKind, MAX_AUDIO_TRACKS, Project};
+use crate::model::{AssetKind, DiscKind, MAX_AUDIO_TRACKS, MAX_SUBTITLE_TRACKS, Project};
 use serde::{Deserialize, Serialize};
 
 /// Problem severity.
@@ -59,6 +59,51 @@ impl Project {
         crate::check_menu::check_menus(self, &mut problems);
         crate::check_lists::check_lists(self, &mut problems);
         problems
+    }
+
+    /// M6.1322: an asset whose own GOP (N Frames) is longer than this DVD takes: the build makes it that long. M6.1328: and
+    /// than this Blu-ray takes ([`crate::model::bd_gop_most`] at the frame rate its titles are made at: two seconds of H.264
+    /// whose peak is 15 Mbit/s or less), its titles made in Blu-ray format `video` (`mpeg2`, else H.264): M6.1326, the
+    /// project alone knows the asset's own format or the disc's ([`Project::asset_bd_video`]); the whole check
+    /// (disccraft-check) tells it in the format the build makes it in, which may be its file's. M6.1359: a DVD's made
+    /// `film` (3:2 pulldown on NTSC, 14 pictures at most): the project alone knows only the asset's preset; the whole
+    /// check tells it also of a film video with another preset, which the DVD makes film.
+    pub fn shortened_gop(
+        &self,
+        asset: &crate::model::Asset,
+        (video, mpeg2, film): (crate::BdVideo, bool, bool),
+    ) -> Option<Problem> {
+        let (frames, most, disc) = match self.settings.kind {
+            DiscKind::Dvd if asset.transcode_kbps.is_some() => {
+                let frames = asset.transcode_gop_n?;
+                let film = film && self.settings.standard == crate::VideoStandard::Ntsc;
+                let most = crate::model::dvd_gop_most(self.settings.standard, film);
+                (u32::from(frames), u32::from(most), "DVD")
+            }
+            DiscKind::BluRay => {
+                let peak = asset.bluray_transcode.as_ref()?.max_kbps;
+                let frames = asset.bluray_gop_n?;
+                let (_, rate) = video.coded(self.settings.standard);
+                let h264 = !mpeg2;
+                // An SD Blu-ray's MPEG-2 is made by the DVD's encoder, to a DVD's GOP (NTSC 18, PAL 15).
+                let most = if video == crate::BdVideo::Sd && !h264 {
+                    u32::from(crate::model::dvd_gop_most(self.settings.standard, false))
+                } else {
+                    crate::model::bd_gop_most(rate, h264 && peak <= 15_000)
+                };
+                (u32::from(frames), most, "Blu-ray")
+            }
+            DiscKind::Dvd => return None,
+        };
+        (frames > most).then(|| {
+            warning(
+                "gopShortened",
+                format!(
+                    "asset {} has its own GOP of {frames} frames, more than the {most} a {disc} allows, and is made {most} frames long",
+                    asset.id.0
+                ),
+            )
+        })
     }
 
     /// The manual layer break: its timeline must exist; it is used only by a dual-layer DVD (DVD9).
@@ -139,13 +184,8 @@ impl Project {
 
     fn check_timelines(&self, problems: &mut Vec<Problem>) {
         for timeline in self.timelines.values() {
-            // M6.579: an empty timeline (New Timeline with no video) has nothing to play until a video is put on it.
-            if timeline.is_empty() {
-                problems.push(error(
-                    "emptyTimeline",
-                    format!("timeline {} has no video", timeline.id.0),
-                ));
-            }
+            // (M6.579 – M6.1357 said that an empty timeline, New Timeline with nothing on it, had no video. M6.1358: Encore
+            // CS6 says nothing of it and builds it as a moment of black and silence, and so does DiscCraft.)
             for video in timeline.videos() {
                 if !self.assets.contains_key(&video) {
                     problems.push(error(
@@ -246,6 +286,13 @@ impl Project {
             if let Some(link) = &timeline.override_link {
                 self.check_link(link, problems);
             }
+            // M6.1310: its chapters' end actions and overrides.
+            for chapter in &timeline.chapters {
+                self.check_link(&chapter.end_action, problems);
+                if let Some(link) = &chapter.override_link {
+                    self.check_link(link, problems);
+                }
+            }
         }
         for slideshow in self.slideshows.values() {
             self.check_link(&slideshow.menu_remote, problems);
@@ -290,6 +337,15 @@ impl Project {
             ));
             if let Some(link) = &timeline.override_link {
                 links.push((format!("timeline {id} (override)"), link));
+            }
+            for (index, chapter) in timeline.chapters.iter().enumerate() {
+                links.push((
+                    format!("timeline {id} chapter {index} (end action)"),
+                    &chapter.end_action,
+                ));
+                if let Some(link) = &chapter.override_link {
+                    links.push((format!("timeline {id} chapter {index} (override)"), link));
+                }
             }
         }
         for (id, slideshow) in &self.slideshows {
@@ -418,16 +474,19 @@ impl Project {
                     format!("timeline {} has more than 8 audio tracks", timeline.id.0),
                 ));
             }
+            // (M6.1368: nor with these.)
+            if timeline.subtitles.len() > MAX_SUBTITLE_TRACKS {
+                problems.push(error(
+                    "tooManySubtitles",
+                    format!(
+                        "timeline {} has more than 32 subtitle tracks",
+                        timeline.id.0
+                    ),
+                ));
+            }
         }
         if self.settings.kind != DiscKind::Dvd {
             return;
-        }
-
-        if self.timelines.len() > 99 {
-            problems.push(error(
-                "tooManyTitles",
-                "DVD supports at most 99 titles".to_string(),
-            ));
         }
 
         for timeline in self.timelines.values() {
@@ -435,15 +494,6 @@ impl Project {
                 problems.push(error(
                     "tooManyChapters",
                     format!("timeline {} has more than 99 chapters", timeline.id.0),
-                ));
-            }
-            if timeline.subtitles.len() > 32 {
-                problems.push(error(
-                    "tooManySubtitles",
-                    format!(
-                        "timeline {} has more than 32 subtitle tracks",
-                        timeline.id.0
-                    ),
                 ));
             }
         }
@@ -548,6 +598,14 @@ impl Project {
                     format!("asset {} is offline", asset.id.0),
                 ));
             }
+            let made = (
+                self.asset_bd_video(asset.id),
+                self.asset_bd_mpeg2(asset.id),
+                asset.transcode_film,
+            );
+            if let Some(problem) = self.shortened_gop(asset, made) {
+                problems.push(problem);
+            }
             if let Some(cues) = &asset.cues
                 && let Some(reason) = subtitle_cues_problem(cues)
             {
@@ -631,6 +689,101 @@ mod tests {
         let p = valid_project()?;
         let problems = p.check();
         assert!(!has_errors(&problems));
+        Ok(())
+    }
+
+    /// M6.1322: an asset's own GOP longer than the DVD takes is made that long, and the check says so: 18 frames is an NTSC
+    /// DVD's longest, not a PAL one's (15) nor film's (14); a Blu-ray's or an automatic setting's is not checked.
+    #[test]
+    fn a_gop_longer_than_the_dvd_takes_is_shortened() -> Result<(), Box<dyn Error>> {
+        let mut p = valid_project()?;
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.transcode_kbps = Some(6000);
+        asset.transcode_gop_n = Some(18);
+        assert!(!has_code(&p.check(), "gopShortened"));
+        p.settings.standard = crate::VideoStandard::Pal;
+        let problems = p.check();
+        assert!(has_warning_code(&problems, "gopShortened"));
+        assert!(
+            problems.iter().any(|problem| problem
+                .message
+                .starts_with("asset 1 has its own GOP of 18 frames")
+                && problem.message.ends_with("made 15 frames long")),
+            "{problems:?}"
+        );
+        p.settings.standard = crate::VideoStandard::Ntsc;
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.transcode_film = true;
+        assert!(has_warning_code(&p.check(), "gopShortened"));
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.transcode_gop_n = Some(14);
+        assert!(!has_code(&p.check(), "gopShortened"));
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.transcode_gop_n = Some(18);
+        p.settings.kind = DiscKind::BluRay;
+        assert!(!has_code(&p.check(), "gopShortened"));
+        p.settings.kind = DiscKind::Dvd;
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.transcode_kbps = None;
+        assert!(!has_code(&p.check(), "gopShortened"));
+        Ok(())
+    }
+
+    /// M6.1328: on a Blu-ray, an asset's own GOP longer than a second of its titles' frame rate is made that long (two
+    /// seconds of H.264 whose peak is 15 Mbit/s or less); without a Blu-ray setting of its own it is not checked.
+    #[test]
+    fn a_gop_longer_than_the_blu_ray_takes_is_shortened() -> Result<(), Box<dyn Error>> {
+        let mut p = valid_project()?;
+        p.settings.kind = DiscKind::BluRay;
+        p.settings.bd_video = crate::BdVideo::Hd1080p23;
+        p.settings.bd_codec = crate::BdCodec::H264;
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.bluray_gop_n = Some(25);
+        assert!(!has_code(&p.check(), "gopShortened"));
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.bluray_transcode = Some(crate::BlurayTranscode {
+            kbps: 20_000,
+            max_kbps: 30_000,
+            preset: String::new(),
+            quality: crate::BEST_QUALITY,
+            mode: crate::TranscodeMode::default(),
+        });
+        let problems = p.check();
+        assert!(
+            problems.iter().any(|problem| problem.code == "gopShortened"
+                && problem
+                    .message
+                    .contains("more than the 24 a Blu-ray allows")),
+            "{problems:?}"
+        );
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.bluray_gop_n = Some(24);
+        assert!(!has_code(&p.check(), "gopShortened"));
+        // Two seconds of H.264 at 15 Mbit/s or less; MPEG-2 a second at any rate.
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.bluray_gop_n = Some(48);
+        if let Some(transcode) = asset.bluray_transcode.as_mut() {
+            transcode.max_kbps = 15_000;
+            transcode.kbps = 12_000;
+        }
+        assert!(!has_code(&p.check(), "gopShortened"));
+        p.settings.bd_codec = crate::BdCodec::Mpeg2;
+        assert!(has_warning_code(&p.check(), "gopShortened"));
+        // An SD Blu-ray's MPEG-2 is made by the DVD's encoder, to a DVD's GOP.
+        p.settings.bd_video = crate::BdVideo::Sd;
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.bluray_gop_n = Some(19);
+        let problems = p.check();
+        assert!(
+            problems.iter().any(|problem| problem.code == "gopShortened"
+                && problem
+                    .message
+                    .contains("more than the 18 a Blu-ray allows")),
+            "{problems:?}"
+        );
+        let asset = p.assets.get_mut(&AssetId(1)).ok_or("missing asset")?;
+        asset.bluray_gop_n = Some(18);
+        assert!(!has_code(&p.check(), "gopShortened"));
         Ok(())
     }
 
@@ -747,16 +900,19 @@ mod tests {
                 time: Tick::ZERO,
                 name: "Chapter 1".to_string(),
                 poster: None,
+                ..Default::default()
             },
             Chapter {
                 time: Tick(100),
                 name: "Chapter 2".to_string(),
                 poster: None,
+                ..Default::default()
             },
             Chapter {
                 time: Tick(50),
                 name: "Chapter 3".to_string(),
                 poster: None,
+                ..Default::default()
             },
         ];
         let problems = p.check();
@@ -863,10 +1019,35 @@ mod tests {
                 time: Tick(i64::from(i)),
                 name: format!("Chapter {}", i),
                 poster: None,
+                ..Default::default()
             })
             .collect();
         let problems = p.check();
         assert!(has_code(&problems, "tooManyChapters"));
+        Ok(())
+    }
+
+    /// M6.1368: a timeline with more subtitle tracks than either kind of disc has.
+    #[test]
+    fn too_many_subtitle_tracks() -> Result<(), Box<dyn Error>> {
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let mut p = valid_project()?;
+            p.settings.kind = kind;
+            let asset = p.add_asset(std::path::Path::new("/lines.srt"))?;
+            let track = crate::SubtitleTrack {
+                asset,
+                stream: 0,
+                language: String::new(),
+                group: 0,
+                spans: Vec::new(),
+            };
+            let timeline = p.timeline_mut(TimelineId(2)).ok_or("missing timeline")?;
+            timeline.subtitles = vec![track.clone(); 32];
+            assert!(!has_code(&p.check(), "tooManySubtitles"), "{kind:?}");
+            let timeline = p.timeline_mut(TimelineId(2)).ok_or("missing timeline")?;
+            timeline.subtitles.push(track);
+            assert!(has_code(&p.check(), "tooManySubtitles"), "{kind:?}");
+        }
         Ok(())
     }
 

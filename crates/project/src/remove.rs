@@ -1,7 +1,8 @@
 //! Removing whole objects (timelines, menus, slideshows, playlists, chapter playlists, assets) from a project.
 //!
 //! Removing an object also clears every link that points at it (first play, the Title button, button links,
-//! end actions, menu remotes and overrides) back to [`Link::NotSet`], and drops a removed timeline from the
+//! end actions, menu remotes and overrides) back to [`Link::NotSet`] (the main timeline takes the first play's title,
+//! M6.1310), and drops a removed timeline from the
 //! playlists that play it (its chapter playlists go with it). An asset can only be removed while nothing uses it.
 
 use crate::ids::{AssetId, MenuId, TimelineId};
@@ -44,6 +45,7 @@ impl Project {
 
     /// Remove a timeline, drop it from playlists, remove its chapter playlists and clear links to it.
     pub fn remove_timeline(&mut self, id: TimelineId) -> Result<(), ProjectError> {
+        let was_main = self.main_title() == Link::Timeline { id, chapter: 0 };
         if self.timelines.remove(&id).is_none() {
             return Err(ProjectError::Invalid(format!(
                 "timeline {id} does not exist"
@@ -57,6 +59,9 @@ impl Project {
             let _ = self.remove_chapter_playlist(chapter_playlist);
         }
         self.clear_links(Target::Timeline(id));
+        if was_main {
+            self.main_title_removed();
+        }
         self.drop_places(id.0);
         // The manual layer break goes with its timeline: it is chosen automatically again (M6.864).
         if self
@@ -80,6 +85,7 @@ impl Project {
 
     /// Remove a chapter playlist and clear links to it.
     pub fn remove_chapter_playlist(&mut self, id: u64) -> Result<(), ProjectError> {
+        let was_main = self.main_title() == Link::chapter_playlist(id);
         if self.chapter_playlists.remove(&id).is_none() {
             return Err(ProjectError::Invalid(format!(
                 "chapter playlist {id} does not exist"
@@ -90,6 +96,9 @@ impl Project {
             playlist.retain_items(|item| item.chapter_playlist() != Some(id));
         }
         self.clear_links(Target::ChapterPlaylist(id));
+        if was_main {
+            self.main_title_removed();
+        }
         self.drop_places(id);
         Ok(())
     }
@@ -264,7 +273,11 @@ impl Project {
     /// Every link in the project, as [`Project::visit_links`] visits them (M6.1266: to read them without changing).
     pub(crate) fn links(&self) -> Vec<&Link> {
         let settings = &self.settings;
-        let mut links = vec![&settings.first_play, &settings.title_remote];
+        let mut links = vec![
+            &settings.first_play,
+            &settings.title_remote,
+            &settings.main_timeline,
+        ];
         links.extend(settings.first_play_override.as_ref());
         for menu in self.menus.values() {
             links.push(&menu.end_action);
@@ -282,6 +295,11 @@ impl Project {
                 &timeline.parental_alternative,
             ]);
             links.extend(timeline.override_link.as_ref());
+            // M6.1310: its chapters' end actions and overrides.
+            for chapter in &timeline.chapters {
+                links.push(&chapter.end_action);
+                links.extend(chapter.override_link.as_ref());
+            }
         }
         for slideshow in self.slideshows.values() {
             links.extend([&slideshow.end_action, &slideshow.menu_remote]);
@@ -299,6 +317,8 @@ impl Project {
     pub(crate) fn visit_links(&mut self, mut visit: impl FnMut(&mut Link)) {
         visit(&mut self.settings.first_play);
         visit(&mut self.settings.title_remote);
+        // M6.1310: the main timeline (a timeline from its start or a whole chapter playlist).
+        visit(&mut self.settings.main_timeline);
         if let Some(link) = self.settings.first_play_override.as_mut() {
             visit(link);
         }
@@ -321,6 +341,12 @@ impl Project {
             visit(&mut timeline.parental_alternative);
             if let Some(link) = timeline.override_link.as_mut() {
                 visit(link);
+            }
+            for chapter in &mut timeline.chapters {
+                visit(&mut chapter.end_action);
+                if let Some(link) = chapter.override_link.as_mut() {
+                    visit(link);
+                }
             }
         }
         for slideshow in self.slideshows.values_mut() {
@@ -436,6 +462,9 @@ mod tests {
         }
         for timeline in project.timelines.values_mut() {
             set_override(&mut timeline.override_link);
+            for chapter in &mut timeline.chapters {
+                set_override(&mut chapter.override_link);
+            }
         }
         for show in project.slideshows.values_mut() {
             set_override(&mut show.override_link);
@@ -447,9 +476,10 @@ mod tests {
         let mut visited = Vec::new();
         project.visit_links(|link| visited.push(link.clone()));
         assert_eq!(read, visited);
-        // Every place there is: the disc's three, the menu's two and its button's two, the timeline's five, the
-        // slideshow's three, the playlist's one and the chapter playlist's two.
-        assert_eq!(read.len(), 18, "{read:?}");
+        // Every place there is: the disc's four (M6.1310: its main timeline), the menu's two and its button's two, the
+        // timeline's five and its chapter's two (M6.1310), the slideshow's three, the playlist's one and the chapter
+        // playlist's two.
+        assert_eq!(read.len(), 21, "{read:?}");
         Ok(())
     }
 

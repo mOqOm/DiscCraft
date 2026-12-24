@@ -86,6 +86,7 @@ fn options((width, height): (u32, u32), rate: (u32, u32)) -> HdOptions {
         mode: RateMode::Vbr,
         interlaced: true,
         wide: true,
+        preset: Default::default(),
     }
 }
 

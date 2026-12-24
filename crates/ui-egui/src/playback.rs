@@ -3,13 +3,16 @@
 //! 1 つ目のオーディオトラック（なければ映像のファイルの音）を、OS の既定の出力デバイスで鳴らす
 //! （[`crate::audio_out`]）。速さ（M6.427）はモニターの速さのメニューと J / K / L で変え、2 倍までは音の高さを保って鳴らす。
 
+use crate::monitor_show::OnMonitor;
+use std::collections::BTreeMap;
+
 use crate::DiscCraftApp;
 use crate::i18n::{tl, tlf};
 
 use disccraft_engine::{Player, PlayerAudio, PlayerFrame, PlayerStatus};
 use disccraft_project::{AssetId, AudioTrack, TimelineId};
 
-/// 再生ヘッドを利用者が動かしたとみなすずれ（秒）。これより動いていたら再生を止める。
+/// 再生ヘッドを利用者が動かしたとみなすずれ（秒）。M6.1437: これより動いていたら、Encore と同じくそこから再生を続ける。
 const MOVED_BY_USER: f64 = 0.25;
 
 /// The speeds the Monitor plays a timeline at (M6.427), slowest first: the speed menu, and the steps of J and L.
@@ -35,8 +38,8 @@ pub(crate) fn speed_step(speed: f64, up: bool) -> f64 {
 
 /// 再生中のタイムライン。
 pub(crate) struct Playback {
-    /// 再生しているタイムライン。
-    timeline: TimelineId,
+    /// 再生しているタイムライン（M6.1424: かスライドショー）。
+    shown: OnMonitor,
     /// 映像のアセット（モニターのフレームのキャッシュのキー）。
     asset: u64,
     /// 鳴っている音（出力デバイスがないときは `None`）。落とすと止まるので、持っておくだけ。
@@ -56,31 +59,193 @@ pub(crate) struct Playback {
     offset: f64,
     /// 再生しているクリップがタイムライン上で終わる位置（秒）。次のクリップがあれば、そこから続ける。
     clip_end: f64,
+    /// The project's revision when [`Self::played`] was last looked at.
+    revision: u64,
+    /// What is played, by which an edit that changes it is told (M6.1437).
+    played: Played,
+}
+
+/// M6.1437: what a playback plays of the project. An edit that takes a clip, a slide or a sound away or adds one (or the
+/// undo of one) stops it, and any other goes on with what is there now, as Encore's Monitor does
+/// (docs/encore-behavior.md 9.105).
+#[derive(Clone, PartialEq)]
+pub(crate) struct Played {
+    /// The clips', slides' and sounds' assets, in the order of their numbers.
+    pieces: Vec<AssetId>,
+    /// The files they are played from.
+    files: Vec<std::path::PathBuf>,
+    /// How they are laid out.
+    layout: PlayedLayout,
+}
+
+#[derive(Clone, PartialEq)]
+enum PlayedLayout {
+    /// A timeline's: only its video clips and audio tracks.
+    Timeline(Option<Box<PlayedTimeline>>),
+    /// A slideshow's: its drawing, its sounds in order, and whether they go round.
+    Show(
+        Option<std::sync::Arc<disccraft_engine::ViewedShow>>,
+        Vec<AssetId>,
+        bool,
+    ),
+}
+
+#[derive(Clone, PartialEq)]
+struct PlayedTimeline {
+    clips: Vec<AssetId>,
+    trims: Vec<disccraft_project::ClipTrim>,
+    gaps: Vec<u32>,
+    scales: Vec<disccraft_project::SlideScale>,
+    audio: Vec<AudioTrack>,
+}
+
+/// M6.1437: a playback that goes on from the playhead once the mouse button is let go: the playhead was moved, or what it
+/// plays was changed, and a drag does either many times over.
+pub(crate) struct PlayOn {
+    on: OnMonitor,
+    played: Played,
 }
 
 impl DiscCraftApp {
     /// 再生中か。
     pub(crate) fn is_playing(&self) -> bool {
-        self.playback.is_some()
+        self.playback.is_some() || self.play_on.is_some()
+    }
+
+    /// What `on` plays now.
+    fn played(&mut self, on: OnMonitor) -> Played {
+        let (mut pieces, layout) = match on {
+            OnMonitor::Timeline(id) => {
+                let found = self.session.project.timeline(id).map(|timeline| {
+                    let clips: Vec<AssetId> = std::iter::once(timeline.video)
+                        .chain(timeline.more_video.iter().copied())
+                        .filter(|asset| *asset != disccraft_project::NO_VIDEO)
+                        .collect();
+                    // (Not the language, which nobody hears.)
+                    let audio: Vec<AudioTrack> = timeline
+                        .audio
+                        .iter()
+                        .map(|track| AudioTrack {
+                            language: String::new(),
+                            ..track.clone()
+                        })
+                        .collect();
+                    PlayedTimeline {
+                        clips,
+                        trims: timeline.video_trims.clone(),
+                        gaps: timeline.video_gaps.clone(),
+                        scales: timeline.still_scales.clone(),
+                        audio,
+                    }
+                });
+                let pieces = found.as_ref().map_or_else(Vec::new, |found| {
+                    let sounds = found.audio.iter().flat_map(|track| {
+                        std::iter::once(track.asset)
+                            .filter(|_| !track.is_empty())
+                            .chain(track.more.iter().map(|clip| clip.asset))
+                    });
+                    found.clips.iter().copied().chain(sounds).collect()
+                });
+                (pieces, PlayedLayout::Timeline(found.map(Box::new)))
+            }
+            OnMonitor::Show(id) => {
+                let drawn = self.viewed_show(id).map(|(show, _)| show);
+                let show = self.session.project.slideshow(id);
+                let sounds = show.map_or_else(Vec::new, disccraft_project::Slideshow::audio_list);
+                let slides = show.map_or(&[][..], |show| &show.slides[..]);
+                let pieces = slides
+                    .iter()
+                    .map(|slide| slide.asset)
+                    .chain(sounds.iter().copied())
+                    .collect::<Vec<_>>();
+                let looped = show.is_some_and(|show| show.loop_audio);
+                (pieces, PlayedLayout::Show(drawn, sounds, looped))
+            }
+        };
+        pieces.sort_unstable();
+        let files = pieces
+            .iter()
+            .filter_map(|asset| self.session.project.assets.get(asset))
+            .map(|asset| asset.media_file().into_owned())
+            .collect();
+        Played {
+            pieces,
+            files,
+            layout,
+        }
+    }
+
+    /// M6.1437: plays on from the playhead of `on`: where it was moved to, or with what an edit has made. At its end there
+    /// is nothing more to play.
+    fn play_from_here(&mut self, ctx: &egui::Context, on: OnMonitor) {
+        self.stop_playback();
+        let here = self.monitor_playhead(ctx, on);
+        let half = 0.5 / self.shown_fps(on);
+        if here + half < self.monitor_seconds(on) {
+            self.start_on_monitor(ctx, on, here);
+        }
+    }
+
+    /// The frames a second of what the Monitor shows (at least one).
+    fn shown_fps(&self, on: OnMonitor) -> f64 {
+        match on {
+            OnMonitor::Timeline(_) => self.playback_fps(),
+            OnMonitor::Show(_) => {
+                let (num, den) = self.monitor_rate(on);
+                f64::from(num) / f64::from(den.max(1))
+            }
+        }
+        .max(1.0)
+    }
+
+    /// Whether `on` has nothing to play: no clips, slides or sounds.
+    fn nothing_to_play(&self, on: OnMonitor) -> bool {
+        let project = &self.session.project;
+        match on {
+            OnMonitor::Timeline(id) => project
+                .timeline(id)
+                .is_some_and(disccraft_project::Timeline::plays_nothing),
+            OnMonitor::Show(id) => project
+                .slideshow(id)
+                .is_some_and(|show| show.slides.is_empty() && show.audio_list().is_empty()),
+        }
     }
 
     /// 再生 / 停止を切り替える。タイムラインビューアのタイムラインを、再生ヘッドの位置から（終わりにいれば
     /// 頭から）再生する。
     pub(crate) fn toggle_playback(&mut self, ctx: &egui::Context) {
-        if self.playback.take().is_some() {
+        if self.is_playing() {
+            self.stop_playback();
             return;
         }
-        let Some(id) = self.viewer_timeline() else {
+        let Some(on) = self.on_monitor() else {
             self.status = tl!("Select a timeline first").to_string();
             return;
         };
-        let duration = self.timeline_seconds(id);
-        let fps = self.playback_fps();
-        let mut from = crate::timeline_view::playhead_seconds(ctx, id);
-        if duration > 0.0 && from >= duration - 1.0 / fps {
+        let duration = self.monitor_seconds(on);
+        let fps = self.shown_fps(on);
+        // M6.1437: an empty timeline or slideshow plays one frame of black and stops on it, as in Encore.
+        if self.nothing_to_play(on) {
+            self.show_monitor();
+            self.set_monitor_playhead(ctx, on, 1.0 / fps);
+            return;
+        }
+        let mut from = self.monitor_playhead(ctx, on);
+        // At its last frame (or past it): from the start. M6.1427: half a frame early counts too. A playback ends on its
+        // last frame's time, one frame before the end, and for many lengths that came out a little under the subtraction
+        // (12 seconds of NTSC, 15 frames), so Play played the last frame again and stopped.
+        if duration > 0.0 && from >= duration - 1.5 / fps {
             from = 0.0;
         }
-        self.start_playback_at(ctx, id, from);
+        self.start_on_monitor(ctx, on, from);
+    }
+
+    /// Plays what the Monitor shows from `from` seconds.
+    fn start_on_monitor(&mut self, ctx: &egui::Context, on: OnMonitor, from: f64) {
+        match on {
+            OnMonitor::Timeline(id) => self.start_playback_at(ctx, id, from),
+            OnMonitor::Show(id) => self.start_show_at(ctx, id, from),
+        }
     }
 
     /// Plays the timeline in the viewer at `speed` (M6.427): when it plays, again from where it is at the new
@@ -91,11 +256,11 @@ impl DiscCraftApp {
         }
         self.playback_speed = speed;
         if let Some(playing) = self.playback.take() {
-            let id = playing.timeline;
+            let on = playing.shown;
             // The old player stops before the new one starts (one sound at a time).
             drop(playing);
-            let here = crate::timeline_view::playhead_seconds(ctx, id);
-            self.start_playback_at(ctx, id, here);
+            let here = self.monitor_playhead(ctx, on);
+            self.start_on_monitor(ctx, on, here);
         }
     }
 
@@ -122,12 +287,19 @@ impl DiscCraftApp {
     /// K (M6.427): stops the playback.
     pub(crate) fn stop_playback(&mut self) {
         self.playback = None;
+        self.play_on = None;
     }
 
     /// Edit ▸ Ripple Delete: the video clip under the playhead of the timeline in the viewer goes, and the clips
-    /// after it move up (Encore: Ripple Delete on the selected clip). A timeline's only clip stays. M6.1230: a chosen
-    /// subtitle clip goes, and the clips after it on its track move up.
+    /// after it move up (Encore: Ripple Delete on the selected clip). M6.1357: a timeline's only clip goes too and
+    /// leaves the video track empty, as in Encore. M6.1230: a chosen subtitle clip goes, and the clips after it on
+    /// its track move up.
     pub(crate) fn ripple_delete_at_playhead(&mut self, ctx: &egui::Context) {
+        // M6.1352: several clips chosen together: each track closes up on its own (Encore).
+        if let Some((id, picks)) = self.several_chosen() {
+            self.ripple_delete_clips(id, &picks);
+            return;
+        }
         if let Some(chosen) = self.chosen_subtitle_clip() {
             self.ripple_delete_subtitle_clip(chosen);
             return;
@@ -137,8 +309,7 @@ impl DiscCraftApp {
         };
         let here = crate::timeline_view::playhead_seconds(ctx, id);
         let clips = self.timeline_clips(id);
-        if clips.len() < 2 {
-            self.status = tl!("A timeline's only clip cannot be removed").to_owned();
+        if clips.is_empty() {
             return;
         }
         // The chosen video clip (Encore: the selected clip), else the one under the playhead.
@@ -168,6 +339,10 @@ impl DiscCraftApp {
         let Some(id) = self.viewer_timeline() else {
             return;
         };
+        // M6.1323: a gap has no frame (Encore greys the item there).
+        if self.playhead_in_gap == Some(id) {
+            return;
+        }
         let here = crate::timeline_view::playhead_seconds(ctx, id);
         let Some(timeline) = self.session.project.timeline(id) else {
             return;
@@ -190,6 +365,9 @@ impl DiscCraftApp {
         let Some(id) = self.viewer_timeline() else {
             return;
         };
+        if self.playhead_in_gap == Some(id) {
+            return;
+        }
         let here = crate::timeline_view::playhead_seconds(ctx, id);
         let clips = self.timeline_clips(id);
         let Some((clip, local)) = clip_at(&clips, here) else {
@@ -227,16 +405,44 @@ impl DiscCraftApp {
     }
 
     /// タイムライン `id` を `from`（秒）から再生する。再生するのは `from` にあるビデオクリップで、終わりに来て
-    /// 次のクリップがあれば `poll_playback` がそこから続ける。
+    /// 次のクリップがあれば `poll_playback` がそこから続ける。M6.1323: クリップの間の空きは、Encore のモニターと
+    /// 同じく（ディスクと同じく）黒で、その長さだけ再生する（オーディオトラックの音は続く）。それまでは空きを
+    /// 飛ばして次のクリップへ進み、トラックの音が空きの分だけ遅れた。
     fn start_playback_at(&mut self, ctx: &egui::Context, id: TimelineId, from: f64) {
         let fps = self.playback_fps();
         let clips = self.timeline_clips(id);
-        let Some((clip, local)) = clip_at(&clips, from) else {
+        // M6.1335: a sound-only timeline plays black, with its sound, to its end (as a gap before a clip there); M6.1344: so
+        // does the black after the video, when the sound goes on past it.
+        let sound_only = self.black_until(id, &clips, from).map(|end| ClipSpan {
+            asset: disccraft_project::NO_VIDEO,
+            start: end,
+            duration: 0.0,
+            source: 0.0,
+        });
+        let found = match sound_only {
+            Some(end) => Some((end, 0.0)),
+            None => clip_at(&clips, from),
+        };
+        let Some((clip, local)) = found else {
             return;
         };
+        // In a gap: black up to the clip after it.
+        let gap = sound_only.is_some() || in_gap(&clips, from);
         let video = clip.asset;
-        let offset = clip.start - clip.source;
-        let clip_end = clip.start + clip.duration;
+        // M6.1336: a still clip shows its picture up to its end, and has no sound of its own.
+        let still = if gap {
+            None
+        } else {
+            self.still_clip_at(id, &clips, &clip)
+                .and_then(|(index, _)| {
+                    disccraft_engine::still_clip_frame(&self.session.project, id, index)
+                })
+        };
+        let (offset, clip_end) = if gap {
+            (0.0, clip.start)
+        } else {
+            (clip.start - clip.source, clip.start + clip.duration)
+        };
         // 聞くのは、見出しのスピーカーで選んだオーディオトラック（Encore と同じく、初めは最後に足したトラック）。
         let heard = self.heard_audio(id).unwrap_or(0);
         let heard_track = self
@@ -249,10 +455,11 @@ impl DiscCraftApp {
             .as_ref()
             .map_or(0.0, |track| f64::from(track.start) / fps);
         // The part of its file the clip plays (its in and out points trimmed), seconds.
+        // (M6.1380: up to the end of a video's sound that goes on after its pictures.)
         let (trim_start, trim_end) = heard_track.as_ref().map_or((0.0, None), |track| {
             (
                 f64::from(track.trim_start) / fps,
-                track.trim_end.map(|end| f64::from(end) / fps),
+                disccraft_engine::audio_track_until(&self.session.project, track, 1.0 / fps),
             )
         });
         // A track of several clips plays as parts, from where the playback starts.
@@ -275,24 +482,21 @@ impl DiscCraftApp {
             .as_ref()
             .is_some_and(|track| self.is_dts_track(track));
         let track = heard_track.map(|track| track.asset);
-        let Some(path) = self
+        let path = self
             .session
             .project
             .assets
             .get(&video)
-            .map(|asset| asset.media_file().into_owned())
-        else {
+            .map(|asset| asset.media_file().into_owned());
+        if path.is_none() && !gap {
             return;
-        };
+        }
 
         // Encore と同じくモニターで見せる（ビルド結果のプレビュー中なら閉じる）。
-        if self.preview.open {
-            self.close_preview();
-        }
-        self.show_panel(crate::workspace::Panel::Monitor);
+        self.show_monitor();
         crate::timeline_view::set_playhead_seconds(ctx, id, from);
 
-        // 音: 1 つ目のオーディオトラック、なければ映像のファイルの音を、出力デバイスの周波数で。
+        // 音: 1 つ目のオーディオトラック、なければ映像のファイルの音を、出力デバイスの周波数で（空きは無音）。
         let audio_path = match track {
             Some(asset) => self
                 .session
@@ -300,7 +504,8 @@ impl DiscCraftApp {
                 .assets
                 .get(&asset)
                 .map(|asset| asset.media_file().into_owned()),
-            None => Some(path.clone()),
+            None if gap || still.is_some() => None,
+            None => path.clone(),
         };
         // Faster than the sound is played (M6.427): silent.
         let speed = self.playback_speed;
@@ -310,17 +515,7 @@ impl DiscCraftApp {
             self.status = crate::undecoded::not_heard_words();
             heard = false;
         }
-        let device = if heard {
-            match crate::audio_out::AudioDevice::open_default() {
-                Ok(device) => Some(device),
-                Err(message) => {
-                    self.status = tlf!("Playing without sound: {message}", message = message);
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let device = if heard { self.sound_device() } else { None };
         let player_audio = match (&device, audio_path) {
             (Some(device), Some(audio)) => Some(PlayerAudio {
                 stream,
@@ -336,7 +531,55 @@ impl DiscCraftApp {
         // The frames at the disc's frame size, as its still frames, or smaller (Preferences ▸ General ▸ Playback
         // quality, M6.341).
         let size = self.playback_quality.size(self.monitor_frame_size(id));
-        let player = Player::start_at_speed(path, player_audio, local, fps, Some(size), speed);
+        let player = match (path, still) {
+            (_, Some(still)) => {
+                Player::start_still((still, player_audio), (from, clip_end), fps, speed)
+            }
+            // M6.1393: a movie whose last picture is held after its pictures plays on to its clip's end, as on the disc.
+            (Some(path), None)
+                if !gap
+                    && disccraft_engine::held_seconds(&self.session.project, video).is_some() =>
+            {
+                Player::start_held(
+                    (path, player_audio),
+                    (local, clip_end - offset),
+                    (fps, None),
+                    (Some(size), speed),
+                )
+            }
+            (Some(path), None) if !gap => {
+                // M6.1466: up to the clip's out point (its file played on to its end, the next clip that much late).
+                let until = (clip.duration > 0.0).then_some(clip_end - offset);
+                let from = (local, until);
+                Player::start_at_speed((path, player_audio), from, fps, Some(size), speed)
+            }
+            _ => Player::start_black(player_audio, (from, clip_end), fps, Some(size), speed),
+        };
+        self.begin_playback(OnMonitor::Timeline(id), (player, device), from);
+        if let Some(playback) = self.playback.as_mut() {
+            playback.asset = video.0;
+            playback.track_audio = track.is_some();
+            playback.offset = offset;
+            playback.clip_end = clip_end;
+        }
+        ctx.request_repaint();
+    }
+
+    /// Brings the Monitor forward to play there, and ends the preview of a built disc.
+    pub(crate) fn show_monitor(&mut self) {
+        if self.preview.open {
+            self.close_preview();
+        }
+        self.show_panel(crate::workspace::Panel::Monitor);
+    }
+
+    /// `player` plays `shown` from `from` seconds, its sound (when it has some) on `device`.
+    pub(crate) fn begin_playback(
+        &mut self,
+        shown: OnMonitor,
+        (player, device): (Player, Option<crate::audio_out::AudioDevice>),
+        from: f64,
+    ) {
         let audio = match (device, player.audio()) {
             (Some(device), Some(feed)) => match device.play(feed) {
                 Ok(out) => Some(out),
@@ -347,36 +590,89 @@ impl DiscCraftApp {
             },
             _ => None,
         };
+        // (A slideshow's own: its times are the show's.)
+        let asset = match shown {
+            OnMonitor::Show(id) => id,
+            OnMonitor::Timeline(_) => 0,
+        };
+        self.play_on = None;
+        let played = self.played(shown);
         self.playback = Some(Playback {
-            timeline: id,
-            asset: video.0,
+            revision: self.session.revision,
+            played,
+            shown,
+            asset,
             _audio: audio,
-            track_audio: track.is_some(),
+            track_audio: true,
             audio_error_shown: false,
             no_picture_shown: false,
             player,
             last: from,
-            offset,
-            clip_end,
+            offset: 0.0,
+            clip_end: f64::INFINITY,
         });
-        ctx.request_repaint();
     }
 
     /// 描くたびに呼ぶ: 新しいフレームをモニターに映して再生ヘッドを進め、終わりや失敗で止める。
     pub(crate) fn poll_playback(&mut self, ctx: &egui::Context) {
+        if let Some((show, slide)) = self.slide_to_show.take() {
+            self.stop_playback();
+            self.show_slide_after_removal(ctx, show, slide);
+        }
+        if let Some(PlayOn { on, played }) = self.play_on.take() {
+            if self.on_monitor() != Some(on) || self.played(on).pieces != played.pieces {
+                return;
+            }
+            if ctx.input(|input| input.pointer.any_down()) {
+                self.play_on = Some(PlayOn { on, played });
+            } else {
+                self.play_from_here(ctx, on);
+            }
+            return;
+        }
         let Some(playback) = self.playback.as_ref() else {
             return;
         };
-        let id = playback.timeline;
-        let here = crate::timeline_view::playhead_seconds(ctx, id);
-        // ほかのタイムラインに移ったり、再生ヘッドを動かしたりしたら止める。
-        if self.viewer_timeline() != Some(id) || (here - playback.last).abs() > MOVED_BY_USER {
+        let on = playback.shown;
+        let here = self.monitor_playhead(ctx, on);
+        // ほかのタイムラインに移ったら止める。
+        if self.on_monitor() != Some(on) {
             self.playback = None;
             return;
         }
+        // M6.1437: as in Encore, a playhead moved while it plays plays on from there (it stopped), and so does an edit that
+        // leaves the clips and slides there are; one that adds or removes some stops it (it played on what was there when it
+        // began).
+        let mut again = (here - playback.last).abs() > MOVED_BY_USER;
+        if playback.revision != self.session.revision {
+            let now = self.played(on);
+            let Some(playback) = self.playback.as_mut() else {
+                return;
+            };
+            playback.revision = self.session.revision;
+            if now.pieces != playback.played.pieces {
+                self.playback = None;
+                return;
+            }
+            again |= now != playback.played;
+        }
+        if again {
+            let Some(playback) = self.playback.take() else {
+                return;
+            };
+            self.play_on = Some(PlayOn {
+                on,
+                played: playback.played,
+            });
+            // (Once more: at once with no button held.)
+            self.poll_playback(ctx);
+            return;
+        }
+        let Some(playback) = self.playback.as_ref() else {
+            return;
+        };
 
-        let frame = playback.player.take_frame();
-        let status = playback.player.status();
+        let (frame, status) = playback.player.poll();
         let no_picture = playback.player.no_picture();
         let announce = !playback.no_picture_shown;
         // オーディオトラックの音をデコードできなければ、一度だけ知らせる（映像はそのまま再生する）。
@@ -405,7 +701,7 @@ impl DiscCraftApp {
         }
         if let Some(frame) = frame {
             self.monitor_note = no_picture;
-            self.show_played_frame(ctx, id, &frame);
+            self.show_played_frame(ctx, on, &frame);
         }
         match status {
             PlayerStatus::Playing => ctx.request_repaint(),
@@ -413,6 +709,9 @@ impl DiscCraftApp {
                 // 次のクリップがあれば、つなぎ目から続ける。
                 let next = self.playback.as_ref().map(|playback| playback.clip_end);
                 self.playback = None;
+                let OnMonitor::Timeline(id) = on else {
+                    return;
+                };
                 let total = self.timeline_seconds(id);
                 if let Some(next) = next
                     && next < total - 0.5 / self.playback_fps()
@@ -422,15 +721,18 @@ impl DiscCraftApp {
                 }
             }
             PlayerStatus::Failed(message) => {
-                self.status = tlf!("Cannot play: {message}", message = message);
+                self.status = tlf!(
+                    "Cannot play: {message}",
+                    message = crate::undecoded::error_words(&message)
+                );
                 self.playback = None;
             }
         }
     }
 
     /// 再生したフレームをモニターのフレームにし、再生ヘッドをその位置に置く。
-    fn show_played_frame(&mut self, ctx: &egui::Context, id: TimelineId, frame: &PlayerFrame) {
-        let fps = self.playback_fps();
+    fn show_played_frame(&mut self, ctx: &egui::Context, on: OnMonitor, frame: &PlayerFrame) {
+        let fps = self.shown_fps(on);
         let Some(playback) = self.playback.as_mut() else {
             return;
         };
@@ -449,8 +751,15 @@ impl DiscCraftApp {
         let seconds = (frame.seconds + playback.offset).min(playback.clip_end);
         let key = (seconds * fps).round() as i64;
         self.monitor_frame = Some((playback.asset, key, texture));
+        // M6.1443: a still picture asked for before it played is not wanted any more (it came up for a moment when the
+        // playback stopped).
+        self.monitor_loader.forget();
+        self.monitor_wanted = None;
         playback.last = seconds;
-        crate::timeline_view::set_playhead_seconds(ctx, id, seconds);
+        self.set_monitor_playhead(ctx, on, seconds);
+        if let OnMonitor::Show(id) = on {
+            self.follow_show(id, seconds);
+        }
     }
 
     /// テレビ方式のフレームレート（フレーム / 秒）。
@@ -498,6 +807,86 @@ pub(crate) fn in_gap(spans: &[ClipSpan], seconds: f64) -> bool {
     !inside && spans.iter().any(|clip| clip.start > seconds)
 }
 
+/// The video clips of each timeline the engine measured ([`DiscCraftApp::timeline_clips`]), by the clips and trims they
+/// were measured for, while the project stays as it was (M6.1370: one timeline was kept, and the Project panel, which
+/// lists the length of every timeline, measured each one again on every pass: 200 timelines of 10 clips took a second).
+/// M6.1376: an edit that leaves the assets and the disc's settings as they were keeps the clips of the timelines it
+/// did not change (each edit, undo or chapter had all 200 timelines measured again, half a second).
+#[derive(Default)]
+pub(crate) struct ClipCache {
+    /// The project (its document and revision) the clips were measured in.
+    at: Option<(u64, u64)>,
+    /// What else the clips' lengths depend on, as it was then.
+    looks: Option<ClipLooks>,
+    /// By timeline: the key of its clips, trims and gaps, and its clips.
+    timelines: BTreeMap<TimelineId, (Vec<u64>, Vec<ClipSpan>)>,
+}
+
+/// M6.1376: what the lengths of a timeline's clips depend on besides the timeline: the assets that can be clips (not
+/// their names and descriptions) and the disc's settings (its frame rate).
+#[derive(PartialEq)]
+struct ClipLooks {
+    assets: Vec<disccraft_project::Asset>,
+    settings: disccraft_project::DiscSettings,
+}
+
+impl ClipLooks {
+    fn of(project: &disccraft_project::Project) -> Self {
+        use disccraft_project::AssetKind;
+        let clips = project.assets.values();
+        let clips =
+            clips.filter(|asset| !matches!(asset.kind, AssetKind::Audio | AssetKind::Subtitle));
+        Self {
+            assets: clips
+                .map(|asset| disccraft_project::Asset {
+                    name: String::new(),
+                    description: String::new(),
+                    ..asset.clone()
+                })
+                .collect(),
+            settings: project.settings.clone(),
+        }
+    }
+}
+
+impl ClipCache {
+    /// The clips of timeline `id` measured for `key`, if they were, in the project `at` or in one before it that
+    /// `looks` the same.
+    fn get(
+        &mut self,
+        at: (u64, u64),
+        looks: impl FnOnce() -> ClipLooks,
+        id: TimelineId,
+        key: &[u64],
+    ) -> Option<Vec<ClipSpan>> {
+        if self.at != Some(at) {
+            let now = looks();
+            let same = self.at.is_some_and(|(document, _)| document == at.0)
+                && self.looks.as_ref() == Some(&now);
+            if !same {
+                self.timelines.clear();
+            }
+            self.at = Some(at);
+            self.looks = Some(now);
+        }
+        let (kept, spans) = self.timelines.get(&id)?;
+        (kept.as_slice() == key).then(|| spans.clone())
+    }
+
+    fn keep(&mut self, at: (u64, u64), id: TimelineId, key: Vec<u64>, spans: Vec<ClipSpan>) {
+        if self.at == Some(at) {
+            let _ = self.timelines.insert(id, (key, spans));
+        }
+    }
+
+    /// Forgets every timeline's clips (another project, or a file read again).
+    pub(crate) fn clear(&mut self) {
+        self.timelines.clear();
+        self.at = None;
+        self.looks = None;
+    }
+}
+
 impl DiscCraftApp {
     /// The video clips of timeline `id` (Encore: the clips butted together on the video track, each trimmed).
     /// A timeline of one whole clip is its video, measured by the asset's own length; others are measured by the
@@ -529,11 +918,13 @@ impl DiscCraftApp {
         }
         key.push(u64::MAX);
         key.extend(timeline.video_gaps.iter().map(|gap| u64::from(*gap)));
-        if let Some((cached_id, cached_key, spans)) = &self.clip_cache
-            && *cached_id == id
-            && *cached_key == key
+        let now = (self.session.document(), self.session.revision);
+        let project = &self.session.project;
+        if let Some(spans) = self
+            .clip_cache
+            .get(now, || ClipLooks::of(project), id, &key)
         {
-            return spans.clone();
+            return spans;
         }
         let seconds = |value: Option<&serde_json::Value>| {
             value
@@ -558,15 +949,143 @@ impl DiscCraftApp {
                 })
             })
             .collect();
-        self.clip_cache = Some((id, key, spans.clone()));
+        self.clip_cache.keep(now, id, key, spans.clone());
         spans
     }
 
-    /// How long timeline `id` plays: its clips added up.
+    /// How long timeline `id` plays: its clips added up (M6.1335: a sound-only one, its sound; M6.1344: to the end of its
+    /// sound when that goes on past the clips, as in Encore CS6; M6.1348: and of its subtitles, and 12 frames past a
+    /// chapter an edit left past those, as the disc's title: [`Self::title_end_seconds`]).
     pub(crate) fn timeline_seconds(&mut self, id: TimelineId) -> f64 {
-        self.timeline_clips(id)
+        let video = self
+            .timeline_clips(id)
             .last()
-            .map_or(0.0, |clip| clip.start + clip.duration)
+            .map_or(0.0, |clip| clip.start + clip.duration);
+        self.title_end_seconds(id, video)
+    }
+
+    /// M6.1348: where the title of timeline `id`, whose video ends at `video` seconds, ends on the disc
+    /// (`crate::timeline_view::title_seconds`, as `disccraft_dvd::title_end_frame`): the end of its video, its sound and its
+    /// subtitles (M6.1354: also those that are a disc's own pictures), and 12 frames past a chapter at or after those.
+    pub(crate) fn title_end_seconds(&mut self, id: TimelineId, video: f64) -> f64 {
+        let chapters: Vec<f64> = self
+            .session
+            .project
+            .timeline(id)
+            .map(|timeline| {
+                timeline
+                    .chapters
+                    .iter()
+                    .skip(1)
+                    .map(|chapter| crate::timeline_view::ticks_to_seconds(chapter.time.0))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.end_seconds(id, video, chapters)
+    }
+
+    /// M6.1348: where what timeline `id` plays ends, its video ending at `video` seconds: the end of its video, its sound
+    /// and its subtitles, without the black after a chapter left past them (where nothing new is put).
+    pub(crate) fn content_end_seconds(&mut self, id: TimelineId, video: f64) -> f64 {
+        self.end_seconds(id, video, Vec::new())
+    }
+
+    /// The end of timeline `id` (its video ending at `video`) by `crate::timeline_view::title_seconds`, counting the
+    /// chapters at `chapters` (seconds).
+    fn end_seconds(&mut self, id: TimelineId, video: f64, chapters: Vec<f64>) -> f64 {
+        let fps = self.playback_fps().max(1.0);
+        let sound = self.sound_end_seconds(id);
+        let tracks = self
+            .session
+            .project
+            .timeline(id)
+            .map_or(0, |timeline| timeline.subtitles.len());
+        let subtitles: Vec<f64> = (0..tracks)
+            .flat_map(|track| {
+                // M6.1354: a disc's own pictures (a VobSub, a `.sup`) by their times in the file, as the build.
+                if self.picture_track_path(id, track).is_some() {
+                    return self
+                        .picture_subtitles_seconds(id, track)
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                }
+                self.track_cues(id, track)
+                    .iter()
+                    .map(|cue| cue.end)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        crate::timeline_view::title_seconds((video, sound), subtitles, chapters, fps)
+    }
+
+    /// M6.1348: whether a chapter point can go at `seconds` of timeline `id`: up to the end of its video, its sound and
+    /// its subtitles, not in the black that a chapter an edit left past them goes on with (Encore CS6 greys Add Chapter
+    /// Point there; the engine refuses it).
+    pub(crate) fn chapter_fits(&mut self, id: TimelineId, seconds: f64) -> bool {
+        let clips = self.timeline_clips(id);
+        // (While a clip's length cannot be read, the engine decides.)
+        if clips.iter().any(|clip| clip.duration <= 0.0) {
+            return true;
+        }
+        let video = clips.last().map_or(0.0, |clip| clip.start + clip.duration);
+        let half = 0.5 / self.playback_fps().max(1.0);
+        seconds <= self.content_end_seconds(id, video) + half
+    }
+}
+
+impl DiscCraftApp {
+    /// M6.1344: where the black after the video of timeline `id` (of `clips`) ends when `seconds` is in it: the end of its
+    /// sound, which goes on past the video (as on the disc, and in Encore CS6's Monitor; M6.1348: or of its subtitles, or
+    /// 12 frames past a chapter left past those: [`Self::title_end_seconds`]). On a sound-only timeline, all of it is
+    /// black. `None` elsewhere, and while the length of a clip cannot be read.
+    pub(crate) fn black_until(
+        &mut self,
+        id: TimelineId,
+        clips: &[ClipSpan],
+        seconds: f64,
+    ) -> Option<f64> {
+        let sound_only = self
+            .session
+            .project
+            .timeline(id)
+            .is_some_and(disccraft_project::Timeline::is_sound_only);
+        if !sound_only && (clips.is_empty() || clips.iter().any(|clip| clip.duration <= 0.0)) {
+            return None;
+        }
+        let video = clips.last().map_or(0.0, |clip| clip.start + clip.duration);
+        let half = 0.5 / self.playback_fps().max(1.0);
+        let end = self.title_end_seconds(id, video);
+        (seconds >= video && seconds <= end && end > video + half).then_some(end)
+    }
+
+    /// M6.1335 / M6.1344: when the sound of timeline `id` ends: the end of its longest audio track, in the sound's whole
+    /// frames (as the build's black and Encore's DVD: `disccraft_dvd::sound_only_frames`). `None` without an audio track.
+    /// A file whose length is not known yet counts as none.
+    pub(crate) fn sound_end_seconds(&mut self, id: TimelineId) -> Option<f64> {
+        let tracks = self
+            .session
+            .project
+            .timeline(id)
+            .filter(|timeline| !timeline.audio.is_empty())?
+            .audio
+            .clone();
+        let fps = self.playback_fps().max(1.0);
+        let mut end = 0.0_f64;
+        for track in &tracks {
+            for (_, clip) in track.clips() {
+                let file = self.asset_sound_seconds(clip.asset);
+                let trim_start = f64::from(clip.trim_start) / fps;
+                let out = match (clip.trim_end.map(|end| f64::from(end) / fps), file) {
+                    (Some(out), Some(file)) => out.min(file),
+                    (Some(out), None) => out,
+                    (None, Some(file)) => file,
+                    (None, None) => continue,
+                };
+                end = end.max(f64::from(clip.start) / fps + (out - trim_start).max(0.0));
+            }
+        }
+        let frames = (end * fps + 0.001).floor().max(1.0);
+        Some(frames / fps)
     }
 }
 
@@ -737,3 +1256,471 @@ mod speed_tests {
         assert_eq!(labels, ["0.5×", "1×", "1.5×", "2×", "4×", "8×"]);
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod clip_cache_tests {
+    use disccraft_project::TimelineId;
+    use serde_json::json;
+
+    /// M6.1370: the clips of every timeline are kept while the project stays as it is. One timeline's were kept, and
+    /// the Project panel, which lists every timeline's length, had the engine measure each one again (reading their
+    /// files) on every pass of the window: a project of 200 timelines of 10 clips took a second a pass.
+    #[test]
+    fn each_timelines_clips_are_measured_once() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("clip-cache").unwrap();
+        let video = dir.join("clip.m2v");
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=size=720x480:rate=30000/1001:duration=1"])
+            .args(["-c:v", "mpeg2video", "-g", "15", "-f", "mpeg2video"])
+            .arg(&video)
+            .status();
+        assert!(made.unwrap().success());
+        let mut window = crate::ui_test::Window::new();
+        let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let mut timelines = Vec::new();
+        for _ in 0..2 {
+            let made = window.run("timeline.create", json!({ "asset": asset }));
+            let id = TimelineId(made["timeline"].as_u64().unwrap());
+            let _ = window.run(
+                "timeline.appendVideo",
+                json!({ "timeline": id.0, "asset": asset }),
+            );
+            timelines.push(id);
+        }
+        let measured: Vec<_> = timelines
+            .iter()
+            .map(|id| window.app.timeline_clips(*id))
+            .collect();
+        assert!(
+            measured.iter().all(|clips| clips.len() == 2),
+            "{measured:?}"
+        );
+        // With the file gone, a timeline measured again has no clips: both are still had, after one another.
+        std::fs::rename(&video, dir.join("away.m2v")).unwrap();
+        for _ in 0..2 {
+            for (id, clips) in timelines.iter().zip(&measured) {
+                assert_eq!(&window.app.timeline_clips(*id), clips);
+            }
+        }
+        // M6.1376: an edit of one timeline's clips has that one measured again, and not the other.
+        if let Some(edited) = window.app.session.project.timeline_mut(timelines[0]) {
+            edited.video_gaps = vec![0, 15];
+        }
+        window.app.session.changed();
+        assert!(window.app.timeline_clips(timelines[0]).is_empty());
+        assert_eq!(window.app.timeline_clips(timelines[1]), measured[1]);
+        // Nor an edit of what is not a clip's length (the name of a timeline, of an asset).
+        for (kind, id) in [
+            ("timeline", timelines[1].0),
+            ("asset", asset.as_u64().unwrap()),
+        ] {
+            let renamed = window.app.session.execute(
+                "project.rename",
+                &json!({ "kind": kind, "id": id, "name": "Renamed" }),
+            );
+            assert!(renamed.is_ok(), "{renamed:?}");
+            assert_eq!(window.app.timeline_clips(timelines[1]), measured[1]);
+        }
+        // Once an asset changes otherwise, every timeline is measured again.
+        if let Some(clip) = window.app.session.project.assets.values_mut().next() {
+            clip.pixel_aspect = Some((1, 1));
+        }
+        window.app.session.changed();
+        assert!(window.app.timeline_clips(timelines[1]).is_empty());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod gap_tests {
+    use crate::app::Selection;
+    use disccraft_project::TimelineId;
+    use serde_json::json;
+
+    /// M6.1323: the Monitor plays a gap between two clips black for as long as it is, as Encore's does (and the disc), and
+    /// then the clip after it; it skipped the gap, and an audio track went on that much behind the picture.
+    #[test]
+    fn the_monitor_plays_a_gap_black_then_the_next_clip() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("monitor-gap").unwrap();
+        let video = dir.join("clip.m2v");
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=size=720x480:rate=30000/1001:duration=1"])
+            .args(["-c:v", "mpeg2video", "-g", "15", "-f", "mpeg2video"])
+            .arg(&video)
+            .status();
+        assert!(made.unwrap().success());
+        let mut window = crate::ui_test::Window::new();
+        let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let made = window.run("timeline.create", json!({ "asset": asset }));
+        let id = TimelineId(made["timeline"].as_u64().unwrap());
+        let _ = window.run(
+            "timeline.appendVideo",
+            json!({ "timeline": id.0, "asset": asset }),
+        );
+        let _ = window.run(
+            "timeline.moveVideo",
+            json!({ "timeline": id.0, "clip": 1, "timecode": "00:00:01;15" }),
+        );
+        window.app.select(Selection::Timeline(id));
+        let _ = window.pass(Vec::new());
+        let clips = window.app.timeline_clips(id);
+        assert_eq!(clips.len(), 2, "{clips:?}");
+        let gap = (clips[0].start + clips[0].duration, clips[1].start);
+        assert!(gap.1 - gap.0 > 0.4, "{clips:?}");
+        let ctx = window.ctx.clone();
+        // From the middle of the gap: black up to the next clip.
+        window.app.start_playback_at(&ctx, id, gap.0 + 0.1);
+        let playback = window.app.playback.as_ref().unwrap();
+        assert_eq!(playback.offset, 0.0);
+        assert!((playback.clip_end - gap.1).abs() < 1e-9);
+        let started = std::time::Instant::now();
+        let mut black = 0;
+        let fps = 30_000.0 / 1_001.0;
+        // `as`: a few seconds.
+        let frames = (gap.0 * fps).round() as i64..(gap.1 * fps).round() as i64;
+        // Until it gets there (M6.1357, M6.1369: at most `LONGEST_WAIT`, only against a hang; it was ten seconds, which a
+        // busy computer could take). M6.1472: a frame of the gap is counted when a poll of it shows one, also the poll that
+        // goes on to the next clip (the last frame comes with the end); a busy computer can hold this thread up past the
+        // whole gap, and that frame was all it showed.
+        while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
+            let in_gap = window
+                .app
+                .playback
+                .as_ref()
+                .is_some_and(|playback| playback.clip_end <= gap.1 + 1e-9);
+            if !in_gap {
+                break;
+            }
+            window.app.poll_playback(&ctx);
+            if let Some((_, key, texture)) = &window.app.monitor_frame
+                && texture.name() == "monitor_frame"
+                && frames.contains(key)
+            {
+                black += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // It took the gap's time, and the clip after it plays from its start.
+        assert!(started.elapsed().as_secs_f64() >= gap.1 - gap.0 - 0.1 - 0.05);
+        assert!(black > 0);
+        let playback = window.app.playback.as_ref().unwrap();
+        assert!((playback.clip_end - (clips[1].start + clips[1].duration)).abs() < 1e-9);
+        assert!((playback.offset - (clips[1].start - clips[1].source)).abs() < 1e-9);
+        window.app.stop_playback();
+    }
+
+    /// M6.1335: a sound-only timeline (File ▸ Import ▸ Timeline… of a sound) plays black in the Monitor for as long as its
+    /// sound, to the frame, and its Set Poster Frame is grey; it was a timeline that did not play.
+    #[test]
+    fn a_sound_only_timeline_plays_black_to_its_end() {
+        let dir = disccraft_test_support::TempDir::new("monitor-sound-only").unwrap();
+        let wav = dir.join("song.wav");
+        // 0.52 seconds of mono silence at 48 kHz: 15.58 frames of NTSC, so 15 whole ones.
+        let samples: u32 = 24_960;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + samples * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend([1, 0, 1, 0]);
+        bytes.extend(48_000_u32.to_le_bytes());
+        bytes.extend(96_000_u32.to_le_bytes());
+        bytes.extend([2, 0, 16, 0]);
+        bytes.extend(b"data");
+        bytes.extend((samples * 2).to_le_bytes());
+        bytes.resize(bytes.len() + (samples * 2) as usize, 0);
+        std::fs::write(&wav, bytes).unwrap();
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("timeline.import", json!({ "paths": [wav] }));
+        let id = TimelineId(made["timelines"][0].as_u64().unwrap());
+        window.app.select(Selection::Timeline(id));
+        window
+            .app
+            .show_panel(crate::workspace::Panel::TimelineViewer);
+        let _ = window.settle_media();
+        let fps = 30_000.0 / 1_001.0;
+        let seconds = window.app.timeline_seconds(id);
+        assert!((seconds - 15.0 / fps).abs() < 1e-9, "{seconds}");
+        assert_eq!(window.app.playhead_in_gap, Some(id), "no frame to take");
+        let ctx = window.ctx.clone();
+        window.app.start_playback_at(&ctx, id, 0.0);
+        let playback = window.app.playback.as_ref().unwrap();
+        assert!((playback.clip_end - seconds).abs() < 1e-9);
+        let started = std::time::Instant::now();
+        let mut black = 0;
+        // Until it gets there (M6.1357, M6.1369: at most `LONGEST_WAIT`, only against a hang; it was ten seconds, which a
+        // busy computer could take). M6.1472: a frame is counted before the end is: the last one comes with it, and a busy
+        // computer can hold this thread up past the whole playback.
+        while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
+            window.app.poll_playback(&ctx);
+            if let Some((_, _, texture)) = &window.app.monitor_frame
+                && texture.name() == "monitor_frame"
+            {
+                black += 1;
+            }
+            if window.app.playback.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(window.app.playback.is_none(), "it ends");
+        assert!(started.elapsed().as_secs_f64() >= seconds - 0.1);
+        assert!(black > 0);
+    }
+
+    /// M6.1344: a timeline whose sound goes on past its video is as long as the sound's whole frames, as in Encore CS6: the
+    /// Monitor shows black after the video and Set Poster Frame is grey there, a chapter goes on any frame of it, and the
+    /// playback goes on from the video's end over black to the sound's. M6.1348: a chapter left past the sound by its trim
+    /// makes the timeline go on in black to 12 frames after it, where Add Chapter Point is grey.
+    #[test]
+    fn sound_past_the_video_plays_black_after_it() {
+        let dir = disccraft_test_support::TempDir::new("monitor-sound-past-video").unwrap();
+        let video = dir.join("film.m2v");
+        crate::evening_tests::video(&video, 1);
+        let wav = dir.join("song.wav");
+        // 2 seconds of mono silence at 48 kHz: 59.94 frames of NTSC, so 59 whole ones.
+        let samples: u32 = 96_000;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + samples * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend([1, 0, 1, 0]);
+        bytes.extend(48_000_u32.to_le_bytes());
+        bytes.extend(96_000_u32.to_le_bytes());
+        bytes.extend([2, 0, 16, 0]);
+        bytes.extend(b"data");
+        bytes.extend((samples * 2).to_le_bytes());
+        bytes.resize(bytes.len() + (samples * 2) as usize, 0);
+        std::fs::write(&wav, bytes).unwrap();
+        let mut window = crate::ui_test::Window::new();
+        let film = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let made = window.run("timeline.create", json!({ "asset": film }));
+        let id = TimelineId(made["timeline"].as_u64().unwrap());
+        let song = window.run("asset.import", json!({ "path": wav }))["asset"].clone();
+        let _ = window.run(
+            "timeline.addAudioTrack",
+            json!({ "timeline": id.0, "asset": song }),
+        );
+        window.app.select(Selection::Timeline(id));
+        window
+            .app
+            .show_panel(crate::workspace::Panel::TimelineViewer);
+        let _ = window.settle_media();
+        let fps = 30_000.0 / 1_001.0;
+        let seconds = window.app.timeline_seconds(id);
+        assert!((seconds - 59.0 / fps).abs() < 1e-9, "{seconds}");
+        let ctx = window.ctx.clone();
+        // On the video, a picture to take; after it, black.
+        crate::timeline_view::set_playhead_seconds(&ctx, id, 0.5);
+        let _ = window.settle();
+        assert_eq!(window.app.playhead_in_gap, None);
+        crate::timeline_view::set_playhead_seconds(&ctx, id, 45.0 / fps);
+        let _ = window.settle();
+        assert_eq!(window.app.playhead_in_gap, Some(id), "no frame to take");
+        let clips = window.app.timeline_clips(id);
+        assert_eq!(
+            window.app.black_until(id, &clips, 45.0 / fps),
+            Some(seconds)
+        );
+        // A chapter on any frame after the video, none past the sound.
+        let rate = window.app.session.project.settings.frame_rate();
+        let added = window.run(
+            "timeline.addChapter",
+            json!({ "timeline": id.0, "time": rate.tick_of(47).0 }),
+        );
+        assert_eq!(added["time"].as_i64(), Some(rate.tick_of(47).0));
+        // From the video's end: black up to the sound's.
+        window.app.start_playback_at(&ctx, id, 30.0 / fps);
+        let playback = window.app.playback.as_ref().unwrap();
+        assert!((playback.clip_end - seconds).abs() < 1e-9);
+        window.app.stop_playback();
+        assert!(window.app.chapter_fits(id, 58.0 / fps));
+        // M6.1348: the sound trimmed to frame 40, the chapter at 47 stays past its end, as in Encore CS6; the timeline
+        // goes on in black to 12 frames after it (the disc's title), where no chapter point can be added.
+        let _ = window.run(
+            "timeline.trimAudio",
+            json!({ "timeline": id.0, "track": 0, "edge": "out", "time": rate.tick_of(40).0 }),
+        );
+        let _ = window.settle();
+        let seconds = window.app.timeline_seconds(id);
+        assert!((seconds - 59.0 / fps).abs() < 1e-9, "{seconds}");
+        let clips = window.app.timeline_clips(id);
+        assert_eq!(
+            window.app.black_until(id, &clips, 50.0 / fps),
+            Some(seconds)
+        );
+        assert!(window.app.chapter_fits(id, 40.0 / fps));
+        assert!(!window.app.chapter_fits(id, 50.0 / fps));
+        crate::timeline_view::set_playhead_seconds(&ctx, id, 50.0 / fps);
+        let _ = window.settle();
+        assert_eq!(window.app.playhead_past_content, Some(id));
+        crate::timeline_view::set_playhead_seconds(&ctx, id, 35.0 / fps);
+        let _ = window.settle();
+        assert_eq!(window.app.playhead_past_content, None);
+        // Without the chapter, the timeline ends with the sound.
+        let _ = window.run(
+            "timeline.removeChapter",
+            json!({ "timeline": id.0, "chapter": 1 }),
+        );
+        let seconds = window.app.timeline_seconds(id);
+        assert!((seconds - 40.0 / fps).abs() < 1e-9, "{seconds}");
+    }
+
+    /// M6.1427: played to its end, Play plays the timeline again from the start. It played its last frame again and
+    /// stopped when that frame's time came out a little under the end less a frame (here 15 frames; a slideshow of 12
+    /// seconds too).
+    #[test]
+    fn a_timeline_played_to_its_end_plays_again_from_the_start() {
+        let dir = disccraft_test_support::TempDir::new("monitor-again").unwrap();
+        let wav = dir.join("song.wav");
+        // 0.52 seconds of mono silence at 48 kHz: 15 whole frames of NTSC.
+        let samples: u32 = 24_960;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + samples * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend([1, 0, 1, 0]);
+        bytes.extend(48_000_u32.to_le_bytes());
+        bytes.extend(96_000_u32.to_le_bytes());
+        bytes.extend([2, 0, 16, 0]);
+        bytes.extend(b"data");
+        bytes.extend((samples * 2).to_le_bytes());
+        bytes.resize(bytes.len() + (samples * 2) as usize, 0);
+        std::fs::write(&wav, bytes).unwrap();
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("timeline.import", json!({ "paths": [wav] }));
+        let id = TimelineId(made["timelines"][0].as_u64().unwrap());
+        window.app.select(Selection::Timeline(id));
+        window
+            .app
+            .show_panel(crate::workspace::Panel::TimelineViewer);
+        let _ = window.settle_media();
+        let seconds = window.app.timeline_seconds(id);
+        let ctx = window.ctx.clone();
+        window.app.toggle_playback(&ctx);
+        assert!(window.app.is_playing());
+        let started = std::time::Instant::now();
+        while window.app.is_playing() && started.elapsed() < disccraft_test_support::LONGEST_WAIT {
+            window.app.poll_playback(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let end = crate::timeline_view::playhead_seconds(&ctx, id);
+        assert!(end > seconds - 0.1, "{end} of {seconds}");
+        window.app.toggle_playback(&ctx);
+        assert!(window.app.is_playing());
+        let again = crate::timeline_view::playhead_seconds(&ctx, id);
+        assert!(again.abs() < 1e-9, "{end} -> {again}");
+        window.app.stop_playback();
+    }
+
+    /// M6.1437: a timeline that plays, as in Encore's Monitor: moved, it plays on from there (once the button is let go), and
+    /// so it does when a clip is trimmed; a chapter leaves it alone, and a clip added or taken away stops it. An empty one
+    /// plays one frame. It stopped when it was moved and went on when it was edited.
+    #[test]
+    fn a_timeline_moved_or_edited_while_it_plays() {
+        let dir = disccraft_test_support::TempDir::new("monitor-edited").unwrap();
+        let wav = |name: &str| {
+            let path = dir.join(name);
+            // A minute of 8 kHz mono silence.
+            let mut bytes = b"RIFF".to_vec();
+            bytes.extend((36 + 960_000_u32).to_le_bytes());
+            bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            bytes.extend(8_000_u32.to_le_bytes());
+            bytes.extend(16_000_u32.to_le_bytes());
+            bytes.extend(b"\x02\0\x10\0data");
+            bytes.extend(960_000_u32.to_le_bytes());
+            bytes.resize(44 + 960_000, 0);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("timeline.import", json!({ "paths": [wav("one.wav")] }));
+        let id = TimelineId(made["timelines"][0].as_u64().unwrap());
+        window.app.select(Selection::Timeline(id));
+        window
+            .app
+            .show_panel(crate::workspace::Panel::TimelineViewer);
+        let _ = window.settle_media();
+        let ctx = window.ctx.clone();
+        let at = |ctx: &egui::Context| crate::timeline_view::playhead_seconds(ctx, id);
+        window.app.toggle_playback(&ctx);
+        let _ = window.pass(Vec::new());
+        // Moved with the button held: it waits, and plays from there once it is let go.
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(2.0, 2.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = window.pass(vec![
+            egui::Event::PointerMoved(egui::pos2(2.0, 2.0)),
+            button(true),
+        ]);
+        crate::timeline_view::set_playhead_seconds(&ctx, id, 30.0);
+        let _ = window.pass(Vec::new());
+        assert!(window.app.playback.is_none() && window.app.is_playing());
+        let _ = window.pass(vec![button(false)]);
+        assert!(window.app.playback.is_some());
+        assert!(at(&ctx) >= 30.0, "{}", at(&ctx));
+        // A chapter: the same playback.
+        let began = window.app.playback.as_ref().unwrap().last;
+        let _ = window.run(
+            "timeline.addChapter",
+            json!({ "timeline": id.0, "time": 10 * 254_016_000_000_i64 }),
+        );
+        let _ = window.pass(Vec::new());
+        assert!(window.app.playback.as_ref().unwrap().last > began - 0.1);
+        // Trimmed to 40 seconds: it goes on, to the new end.
+        let _ = window.run(
+            "timeline.trimAudio",
+            json!({ "timeline": id.0, "track": 0, "edge": "out", "time": 40 * 254_016_000_000_i64 }),
+        );
+        let _ = window.pass(Vec::new());
+        let playback = window.app.playback.as_ref().unwrap();
+        let end = playback.clip_end;
+        assert!(end < 45.0, "{end}");
+        // Past the end: it stops there.
+        crate::timeline_view::set_playhead_seconds(&ctx, id, end);
+        let _ = window.pass(Vec::new());
+        assert!(!window.app.is_playing());
+        // Another sound, then without the sounds. (From a frame's start: it shows the frame a time is in, and a busy computer
+        // can stop it before the next one, M6.1472.)
+        crate::timeline_view::set_playhead_seconds(&ctx, id, 150.0 * 1001.0 / 30_000.0);
+        window.app.toggle_playback(&ctx);
+        let two = window.run("asset.import", json!({ "path": wav("two.wav") }))["asset"].clone();
+        let _ = window.pass(Vec::new());
+        assert!(window.app.is_playing(), "an asset is no edit of it");
+        let _ = window.run(
+            "timeline.addAudioTrack",
+            json!({ "timeline": id.0, "asset": two }),
+        );
+        let _ = window.pass(Vec::new());
+        assert!(!window.app.is_playing());
+        assert!((5.0..10.0).contains(&at(&ctx)), "{}", at(&ctx));
+        for _ in 0..2 {
+            let _ = window.run(
+                "timeline.removeAudioTrack",
+                json!({ "timeline": id.0, "track": 0 }),
+            );
+        }
+        let _ = window.pass(Vec::new());
+        window.app.toggle_playback(&ctx);
+        let _ = window.pass(Vec::new());
+        assert!(!window.app.is_playing());
+        assert!((at(&ctx) - 1001.0 / 30_000.0).abs() < 1e-6, "{}", at(&ctx));
+    }
+}
+
+#[cfg(test)]
+#[path = "trimmed_play_tests.rs"]
+mod trimmed_play_tests;

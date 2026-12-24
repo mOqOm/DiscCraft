@@ -34,7 +34,7 @@ pub(crate) struct BuiltClip {
 }
 
 /// Where the units of a stream come from as the clip is written.
-type Reader = Box<dyn disccraft_m2tsmux::UnitData + Send + Sync>;
+pub(crate) type Reader = Box<dyn disccraft_m2tsmux::UnitData + Send + Sync>;
 
 /// A title clip with its elementary streams ready to multiplex (nothing written yet).
 pub(crate) struct PreparedClip {
@@ -208,15 +208,29 @@ pub(crate) fn prepare_clip(
         coding: match hd {
             Some(hd) => match crate::hd::coding_of(hd.video, hd.codec) {
                 Some(coding) => coding,
-                // An SD disc's H.264 (M10.41): 480i or 576i, 4:3 or 16:9 as the title is.
-                None if hd.codec == disccraft_transcode::hd::HdCodec::H264 => {
-                    StreamCoding::H264Video {
-                        video_format: video_format(settings.standard),
-                        frame_rate: frame_rate(settings.standard),
-                        aspect: if title.wide { 3 } else { 2 },
+                // An SD disc's H.264 (M10.41), or an SD title of a format of its own (M6.1414): 480i or 576i, 4:3 or 16:9
+                // as the title is.
+                None => {
+                    let standard = hd
+                        .video
+                        .sd_standard(settings.standard)
+                        .unwrap_or(settings.standard);
+                    let (video_format, frame_rate) = (video_format(standard), frame_rate(standard));
+                    let aspect = if title.wide { 3 } else { 2 };
+                    if hd.codec == disccraft_transcode::hd::HdCodec::Mpeg2 {
+                        StreamCoding::Mpeg2Video {
+                            video_format,
+                            frame_rate,
+                            aspect,
+                        }
+                    } else {
+                        StreamCoding::H264Video {
+                            video_format,
+                            frame_rate,
+                            aspect,
+                        }
                     }
                 }
-                None => return Err(invalid("an HD title on an SD disc")),
             },
             None => video_coding(settings, title.wide),
         },
@@ -230,7 +244,7 @@ pub(crate) fn prepare_clip(
     let marks = chapter_marks(presentation_start, &title.chapter_starts)?;
     let mut readers: Vec<Reader> = vec![match hd {
         Some(hd) => Box::new(hd.reader()?),
-        None => Box::new(picture_reader(title)?),
+        None => Box::new(picture_reader(&title.video, &title.video_data)?),
     }];
     readers.extend(sound);
     let mut prepared = PreparedClip {
@@ -319,7 +333,7 @@ impl PreparedClip {
 }
 
 /// The units of a clip's first streams.
-fn units_of(readers: &[Reader]) -> Vec<Option<&dyn disccraft_m2tsmux::UnitData>> {
+pub(crate) fn units_of(readers: &[Reader]) -> Vec<Option<&dyn disccraft_m2tsmux::UnitData>> {
     let units = readers.iter();
     units
         .map(|reader| Some(reader.as_ref() as &dyn disccraft_m2tsmux::UnitData))
@@ -394,7 +408,7 @@ fn build_inputs(
         None => EsInput {
             pid: VIDEO_PID,
             kind: StreamKind::Mpeg2Video,
-            units: picture_units_of(&title.video, |_| Ok(Vec::new()))?,
+            units: picture_times(&title.video)?,
         },
     };
     let (mut audio_inputs, mut streams, readers) = audio_inputs(title)?;
@@ -481,8 +495,8 @@ fn pg_inputs(
     Ok((inputs, streams))
 }
 
-/// Subtitle bitmaps → PGS display sets. Palette: 0 transparent, 1 white text, 2 black outline. What would be shown
-/// past the video's `end` is left off (M6.806): the clip would go on past its last picture with it.
+/// Subtitle bitmaps → PGS display sets ([`disccraft_dvd::pgs_subtitle`]). What would be shown past the video's `end` is
+/// left off (M6.806): the clip would go on past its last picture with it.
 fn pg_units(
     track: &SubtitleTrack,
     width: u16,
@@ -512,25 +526,8 @@ fn pg_units(
         if start >= end {
             continue;
         }
-        subtitles.push(disccraft_pgs::Subtitle {
-            forced: false,
-            start,
-            end: to_90k(cue.end)?.min(end),
-            x: cue.bitmap.x,
-            y: cue.bitmap.y,
-            width: cue.bitmap.width,
-            height: cue.bitmap.height,
-            pixels: cue.bitmap.pixels.clone(),
-            palette: {
-                let [[fr, fg, fb, fa], [sr, sg, sb, sa], [ar, ag, ab, aa]] = cue.colors;
-                vec![
-                    disccraft_pgs::rgba_to_entry(0, [0, 0, 0, 0], height),
-                    disccraft_pgs::rgba_to_entry(1, [fr, fg, fb, fa], height),
-                    disccraft_pgs::rgba_to_entry(2, [sr, sg, sb, sa], height),
-                    disccraft_pgs::rgba_to_entry(3, [ar, ag, ab, aa], height),
-                ]
-            },
-        });
+        let shown = (start, to_90k(cue.end)?.min(end));
+        subtitles.push(disccraft_dvd::pgs_subtitle(cue, shown, height));
     }
     let segments = disccraft_pgs::encode_subtitles(&subtitles, width, height)
         .map_err(|e| BdError::Unsupported(format!("subtitles: {e}")))?;
@@ -598,7 +595,7 @@ fn segments_until(segments: &[PgSegment], end: i64) -> Vec<PgSegment> {
 }
 
 /// The pictures of an SD title or the frames of a sound track, read one at a time as the multiplexer writes them.
-struct PartReader {
+pub(crate) struct PartReader {
     stream: Arc<dyn VideoBytes + Send + Sync>,
     /// Where each is in the stream.
     parts: Vec<std::ops::Range<usize>>,
@@ -606,7 +603,7 @@ struct PartReader {
 
 impl PartReader {
     /// A reader of the parts of `stream` at `places` (where each starts, and its length).
-    fn new(
+    pub(crate) fn new(
         stream: &Arc<dyn VideoBytes + Send + Sync>,
         places: impl Iterator<Item = (usize, usize)>,
     ) -> Result<Self, BdError> {
@@ -675,13 +672,13 @@ impl disccraft_m2tsmux::UnitData for LpcmReader {
     }
 }
 
-/// A reader of an SD title's pictures for the multiplexer.
-fn picture_reader(title: &TitleStreams) -> Result<PartReader, BdError> {
-    let pictures = title.video.pictures.iter();
-    PartReader::new(
-        &title.video_data,
-        pictures.map(|picture| (picture.offset, picture.len)),
-    )
+/// A reader of the pictures of an SD title's or menu's `video`, whose bytes are `data`, for the multiplexer.
+pub(crate) fn picture_reader(
+    video: &VideoStream,
+    data: &Arc<dyn VideoBytes + Send + Sync>,
+) -> Result<PartReader, BdError> {
+    let pictures = video.pictures.iter();
+    PartReader::new(data, pictures.map(|picture| (picture.offset, picture.len)))
 }
 
 /// The access units of a title's HD video, timed from the title's first picture (where its audio starts too). An
@@ -731,20 +728,36 @@ fn hd_presentation_times(title: &TitleStreams, hd: &HdTitle) -> Result<(u32, u32
     Ok((start, end))
 }
 
-/// The access units of a parsed MPEG-2 video stream (`video_data` its bytes), for the multiplexer.
-pub(crate) fn picture_units(
-    video: &VideoStream,
-    video_data: &[u8],
-) -> Result<Vec<EsUnit>, BdError> {
-    picture_units_of(video, |range| {
-        video_data
-            .get(range)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| invalid("picture data out of range"))
-    })
+/// The access units of a parsed MPEG-2 video stream without the pictures' bytes, which a reader gives ([`picture_reader`]).
+pub(crate) fn picture_times(video: &VideoStream) -> Result<Vec<EsUnit>, BdError> {
+    picture_units_of(video, |_| Ok(Vec::new()))
 }
 
-/// [`picture_units`] with each picture's bytes as `data` gives them.
+/// The LPCM `stream` as the stream `pid` that starts at `start_90k`: the times of its units, and what makes them of its
+/// `samples` as the clip is written.
+pub(crate) fn lpcm_input(
+    pid: u16,
+    (stream, samples): (&LpcmStream, &Arc<dyn VideoBytes + Send + Sync>),
+    start_90k: u64,
+) -> Result<(EsInput, Reader), BdError> {
+    let wrong = |error: disccraft_m2tsmux::M2tsError| BdError::Mux(error.to_string());
+    let units = disccraft_m2tsmux::LpcmUnits::new(
+        stream.channels,
+        stream.channel_mask,
+        (stream.bits, stream.sample_rate),
+    )
+    .map_err(wrong)?;
+    let times = units.times(samples.len(), start_90k).map_err(wrong)?;
+    let input = EsInput {
+        pid,
+        kind: StreamKind::Lpcm,
+        units: times.into_iter().map(sound_unit).collect(),
+    };
+    let samples = Arc::clone(samples);
+    Ok((input, Box::new(LpcmReader { samples, units })))
+}
+
+/// The access units of a parsed MPEG-2 video stream, for the multiplexer, with each picture's bytes as `data` gives them.
 fn picture_units_of(
     video: &VideoStream,
     data: impl Fn(std::ops::Range<usize>) -> Result<Vec<u8>, BdError>,
@@ -797,24 +810,9 @@ fn audio_inputs(
                 language,
             } => {
                 let coding = lpcm_coding(stream, *language)?;
-                let units = disccraft_m2tsmux::LpcmUnits::new(
-                    stream.channels,
-                    stream.channel_mask,
-                    (stream.bits, stream.sample_rate),
-                )
-                .map_err(|error| BdError::Mux(error.to_string()))?;
-                let times = units
-                    .times(samples.len(), start_pts)
-                    .map_err(|error| BdError::Mux(error.to_string()))?;
-                inputs.push(EsInput {
-                    pid,
-                    kind: StreamKind::Lpcm,
-                    units: times.into_iter().map(sound_unit).collect(),
-                });
-                readers.push(Box::new(LpcmReader {
-                    samples: Arc::clone(samples),
-                    units,
-                }));
+                let (input, reader) = lpcm_input(pid, (stream, samples), start_pts)?;
+                inputs.push(input);
+                readers.push(reader);
                 streams.push(Stream { pid, coding });
             }
             TitleAudio::Ac3 {
@@ -1088,7 +1086,7 @@ pub(crate) fn write_m2ts(path: &Path, inputs: &[EsInput]) -> Result<(M2tsLayout,
 }
 
 /// [`write_m2ts`], the units of each input that has one in `readers` read from it.
-fn write_m2ts_with(
+pub(crate) fn write_m2ts_with(
     path: &Path,
     inputs: &[EsInput],
     readers: &[Option<&dyn disccraft_m2tsmux::UnitData>],
@@ -1431,7 +1429,7 @@ mod tests {
         assert!(title.audio.is_empty());
 
         let mut in_memory = prepared.inputs.clone();
-        let units = picture_units(&title.video, &stream).unwrap();
+        let units = picture_units_of(&title.video, |range| Ok(stream[range].to_vec())).unwrap();
         for (input, unit) in in_memory[0].units.iter_mut().zip(units) {
             input.data = unit.data;
         }

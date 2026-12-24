@@ -14,7 +14,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Build",
         menu: &["File"],
         shortcut: None,
-        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"}"#,
+        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time)}"#,
         enabled: always_enabled,
         run: run_build,
         journal: false,
@@ -54,7 +54,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Slideshow Render Status",
         menu: &["File", "Render"],
         shortcut: None,
-        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"slideshows": [{"slideshow": id, "rendered": bool (in that build's cache for the show as it is now: File ▸ Render ▸ Slideshow, or a build; false without "path")}]}"#,
+        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"slideshows": [{"slideshow": id, "rendered": bool (in that build's cache for the show as it is now: File ▸ Render ▸ Slideshow, or a build; false without "path"), "slides": [bool] (each slide's tile: its Pan & Zoom and the transitions into and out of it rendered there)}]}"#,
         enabled: always_enabled,
         run: run_render_status,
         journal: false,
@@ -78,12 +78,13 @@ fn status_options(session: &Session, params: &Value) -> Result<Option<BuildOptio
 }
 
 /// M6.1290: whether each slideshow is rendered into the cache of the build given (`output` and `path`), for the show as it
-/// is now: Encore's red or green line over the tiles of its slides that have their own transition or Pan & Zoom.
+/// is now; M6.1300: and each slide's tile, Encore's red or green line over the tiles of its slides that have a transition
+/// out of them or Pan & Zoom.
 fn run_render_status(session: &mut Session, params: &Value) -> CommandResult {
     let shows = match status_options(session, params)? {
         Some(options) => disccraft_build::rendered_slideshows(&session.project, &options),
-        None => (session.project.slideshows.keys())
-            .map(|show| (*show, false))
+        None => (session.project.slideshows.iter())
+            .map(|(id, show)| (*id, disccraft_build::RenderedShow::not(show)))
             .collect(),
     };
     let shows = shows
@@ -91,7 +92,9 @@ fn run_render_status(session: &mut Session, params: &Value) -> CommandResult {
         .map(|(show, rendered)| {
             object(&[
                 ("slideshow", Value::from(show)),
-                ("rendered", Value::from(rendered)),
+                ("rendered", Value::from(rendered.whole)),
+                // M6.1300: each slide's tile (Encore's line over it).
+                ("slides", Value::from(rendered.slides)),
             ])
         })
         .collect();
@@ -101,6 +104,10 @@ fn run_render_status(session: &mut Session, params: &Value) -> CommandResult {
 /// Every asset's transcode status. With the build output (`output` and `path`), transcodes already in that
 /// build's cache are reported as `"transcoded"`.
 fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult {
+    // M6.1431: of the files as they are now, each looked at once, and what each asset's clips make of its file found once
+    // for the three questions of each asset.
+    let _look = disccraft_transcode::OneLook::new();
+    let _same = disccraft_dvd::ProjectLook::new(&session.project);
     // Only an existing cache counts: checking it means probing every timeline for the bitrate budget.
     let cache = status_options(session, params)?
         .map(|options| disccraft_build::cache_dir(&options))
@@ -202,6 +209,14 @@ fn project_cache(session: &Session, params: &Value) -> Result<Option<PathBuf>, S
         .map(|file| disccraft_build::project_cache_dir(file, session.project.settings.kind)))
 }
 
+/// M6.1356: a project not saved yet keeps its transcodes beside the output, which its first save takes along
+/// ([`Session::unsaved_cache`]); not a cache named for builds to share.
+fn note_unsaved_cache(session: &mut Session, options: &BuildOptions) {
+    if session.path.is_none() && options.cache.is_none() && options.project_cache.is_none() {
+        session.unsaved_cache = Some(disccraft_build::output_cache_dir(options));
+    }
+}
+
 /// The build a transcode command speaks of: where it writes, and so where its cache is.
 fn transcode_options(session: &Session, params: &Value) -> Result<BuildOptions, String> {
     let output = parse_output(&req_str(params, "output")?)?;
@@ -221,6 +236,7 @@ fn transcode_options(session: &Session, params: &Value) -> Result<BuildOptions, 
 /// Encore's Transcode Now: makes the build's transcodes (of one asset's timelines, or all) without writing a disc.
 fn run_transcode(session: &mut Session, params: &Value) -> CommandResult {
     let options = transcode_options(session, params)?;
+    note_unsaved_cache(session, &options);
     let asset = crate::params::opt_u64(params, "asset")?.map(disccraft_project::AssetId);
     let started = std::time::Instant::now();
     disccraft_build::transcode_now(&session.project, &options, asset, &mut |_, _| {})?;
@@ -256,6 +272,7 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
         audio_language,
         project_cache: project_cache(session, params)?,
     };
+    note_unsaved_cache(session, &options);
 
     let report = disccraft_build::build(&session.project, &options)?;
     // M6.515: a DVD image's layer break goes into the project (saved with it).
@@ -300,7 +317,33 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
             "leftOff",
             Value::Array(report.left_off.iter().map(left_off_json).collect()),
         ),
+        (
+            "problems",
+            Value::Array(built_with(&session.project, &report)),
+        ),
     ]))
+}
+
+/// M6.1375: the errors of the project's check a disc was built with all the same, as the window's Ignore and Continue
+/// builds it (a link that leads to nothing, a button outside the frame), as `project.check` has them. M6.1398: then what
+/// the build found when it made the titles' video, which `project.check` cannot tell before (a clip DiscCraft converted at
+/// a bit rate it worked out itself that a player may not have in time: `timelineBitrateTooHigh`).
+fn built_with(
+    project: &disccraft_project::Project,
+    report: &disccraft_build::BuildReport,
+) -> Vec<Value> {
+    let built = disccraft_dvd::without(project, &report.left_off);
+    let errors = built.check().into_iter();
+    let errors = errors.filter(|problem| problem.severity == disccraft_project::Severity::Error);
+    errors
+        .chain(report.warnings.iter().cloned())
+        .map(|problem| {
+            object(&[
+                ("code", Value::from(problem.code)),
+                ("message", Value::from(problem.message)),
+            ])
+        })
+        .collect()
 }
 
 /// M6.1143: an item a build leaves off the disc, as nothing leads to it and it would stop the build.
@@ -422,28 +465,46 @@ mod tests {
         Ok(())
     }
 
-    /// M6.1290: every slideshow is listed; none is rendered into a build's cache that is not there.
+    /// M6.1290: every slideshow is listed; none is rendered into a build's cache that is not there. M6.1300: nor any of
+    /// its slides' tiles.
     #[test]
     fn render_status_lists_every_slideshow() -> Result<(), Box<dyn Error>> {
         use serde_json::json;
         let dir = disccraft_test_support::TempDir::new("engine-render-status")?;
+        let picture = dir.join("slide.png");
+        std::fs::write(
+            &picture,
+            disccraft_test_support::pictures::stored_png(16, 16, [10, 20, 30]),
+        )?;
         let mut session = Session::new();
         let shows = [
             session.project.add_slideshow(None)?,
             session.project.add_slideshow(None)?,
         ];
-        let shows_of = |result: &Value| -> Vec<(u64, bool)> {
+        let asset = session.project.add_asset(&picture)?;
+        for _ in 0..2 {
+            session
+                .project
+                .add_slide(shows[1], asset, disccraft_project::Tick(254_016_000_000))?;
+        }
+        let shows_of = |result: &Value| -> Vec<(u64, bool, Vec<bool>)> {
             let listed = result.get("slideshows").and_then(Value::as_array);
             listed
                 .into_iter()
                 .flatten()
                 .filter_map(|entry| {
                     let show = entry.get("slideshow").and_then(Value::as_u64)?;
-                    Some((show, entry.get("rendered").and_then(Value::as_bool)?))
+                    let slides = entry.get("slides").and_then(Value::as_array)?;
+                    let slides = slides.iter().filter_map(Value::as_bool).collect();
+                    Some((
+                        show,
+                        entry.get("rendered").and_then(Value::as_bool)?,
+                        slides,
+                    ))
                 })
                 .collect()
         };
-        let none = shows.map(|show| (show, false));
+        let none = vec![(shows[0], false, vec![]), (shows[1], false, vec![false; 2])];
         let result = session.execute("slideshow.renderStatus", &object(&[]))?;
         assert_eq!(shows_of(&result), none);
         let params = json!({ "output": "folder", "path": dir.join("disc") });
@@ -477,6 +538,91 @@ mod tests {
             super::project_cache(&session, &Value::Null)?,
             Some(dir.join("later").join("Journey.cache").join("DVD"))
         );
+        Ok(())
+    }
+
+    /// M6.1356: the first `file.save` / `file.saveAs` takes the transcodes the builds and Transcode Now of the project
+    /// not saved yet kept beside their output into its own cache, as the window's first save does (M6.636): the next
+    /// build of the saved project converted everything again. Not with `"moveCache": false`, not a cache named for
+    /// builds to share, and only at the first save (a new project starts afresh).
+    #[test]
+    fn the_first_save_takes_the_transcodes_beside_the_output() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-first-save-cache")?;
+        let kept = |folder: &std::path::Path| -> Result<std::path::PathBuf, Box<dyn Error>> {
+            let file = folder.join("disccraft-cache").join("aaaa.m2v");
+            std::fs::create_dir_all(file.parent().ok_or("parent")?)?;
+            std::fs::write(&file, b"m2v")?;
+            Ok(file)
+        };
+        for (command, output) in [("build.start", "folder"), ("build.transcode", "iso")] {
+            let mut session = Session::new();
+            let name = format!("{output}-{}", command.len());
+            let path = match output {
+                "folder" => dir.join(&name).join("disc"),
+                _ => dir.join(&name).join("disc.iso"),
+            };
+            // (An empty project builds nothing; what counts is where its transcodes go.)
+            let _ = session.execute(command, &json!({ "output": output, "path": path }));
+            let options = disccraft_build::BuildOptions {
+                output: super::parse_output(output)?,
+                path: path.clone(),
+                cache: None,
+                audio_language: None,
+                project_cache: None,
+            };
+            let beside = disccraft_build::output_cache_dir(&options);
+            assert_eq!(session.unsaved_cache(), Some(beside.as_path()));
+            let file = kept(beside.parent().ok_or("parent")?)?;
+            let saved = dir.join(&name).join("Trip.dcproj");
+            session.execute("file.saveAs", &json!({ "path": saved }))?;
+            assert!(!file.exists(), "{command}");
+            let own = dir
+                .join(&name)
+                .join("Trip.cache")
+                .join("DVD")
+                .join("aaaa.m2v");
+            assert!(own.is_file(), "{command}");
+            assert_eq!(session.unsaved_cache(), None);
+        }
+        // Told to leave them, or a cache named for builds to share: they stay.
+        for (params, shared) in [(json!({ "moveCache": false }), false), (json!({}), true)] {
+            let mut session = Session::new();
+            let folder = dir.join(format!("stays-{shared}"));
+            let shared_cache = folder.join("shared");
+            let mut build = json!({ "output": "folder", "path": folder.join("disc") });
+            if shared {
+                build["cache"] = json!(shared_cache);
+            }
+            let _ = session.execute("build.start", &build);
+            let file = if shared {
+                std::fs::create_dir_all(&shared_cache)?;
+                let file = shared_cache.join("aaaa.m2v");
+                std::fs::write(&file, b"m2v")?;
+                file
+            } else {
+                kept(&folder.join("disc"))?
+            };
+            let mut params = params;
+            params["path"] = json!(folder.join("Trip.dcproj"));
+            session.execute("file.saveAs", &params)?;
+            assert!(file.is_file(), "{params}");
+            assert!(!folder.join("Trip.cache").exists(), "{params}");
+        }
+        // A new project after a build forgets where that build kept its transcodes.
+        let mut session = Session::new();
+        let folder = dir.join("new");
+        let _ = session.execute(
+            "build.start",
+            &json!({ "output": "folder", "path": folder.join("disc") }),
+        );
+        let file = kept(&folder.join("disc"))?;
+        session.execute("file.new", &json!({ "kind": "dvd", "standard": "ntsc" }))?;
+        session.execute(
+            "file.saveAs",
+            &json!({ "path": folder.join("Trip.dcproj") }),
+        )?;
+        assert!(file.is_file());
         Ok(())
     }
 

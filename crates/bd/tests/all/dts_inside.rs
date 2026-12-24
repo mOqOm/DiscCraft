@@ -104,12 +104,13 @@ fn title(project: &Project, dir: &TempDir, name: &str) -> PathBuf {
 }
 
 /// Checks the sound of the title `file`: `heard` says what second of the sound `sound` should be heard at a second of the
-/// title, and each frame there is the one of that time within half a frame.
+/// title, and each frame there is the one of that time within half a frame; and that it lasts `lasts` seconds.
 fn check(
     dir: &TempDir,
     file: &Path,
     (coding, sound): (&Coding, &[Vec<u8>]),
     heard: impl Fn(f64) -> Option<f64>,
+    lasts: f64,
 ) {
     let taken = format!("taken.{}", coding.extension);
     let length = coding.frame();
@@ -157,9 +158,12 @@ fn check(
         }
     }
     assert!(own * 2 > taken.len(), "{own} of {}: {file:?}", taken.len());
-    // It lasts as long as the picture.
+    // It lasts as long as the title.
     let end = first + taken.len() as f64 * length;
-    assert!((3.95..4.05).contains(&end), "{end}: {file:?}");
+    assert!(
+        (lasts - 0.05..lasts + 0.05).contains(&end),
+        "{end}: {file:?}"
+    );
     // And a decoder finds nothing wrong with it.
     let decoded = Command::new(ffmpeg().unwrap())
         .args(["-v", "error", "-err_detect", "crccheck+explode", "-i"])
@@ -233,9 +237,14 @@ fn goes_on_the_disc(dir: &TempDir, coding: &Coding, made: &str, files: &[&str]) 
         // The video's own sound.
         let name = format!("{kind:?}-{file}");
         let built = title(&project, dir, &name);
-        check(dir, &built, sound, |time| {
-            Some(time - LATE).filter(|at| *at >= 0.0)
-        });
+        // (As long as the picture.)
+        check(
+            dir,
+            &built,
+            sound,
+            |time| Some(time - LATE).filter(|at| *at >= 0.0),
+            4.0,
+        );
         // From its second 1 on, half a second in, for a second; then its start again at second 2.
         let track = AudioTrack {
             start: 15,
@@ -252,7 +261,15 @@ fn goes_on_the_disc(dir: &TempDir, coding: &Coding, made: &str, files: &[&str]) 
         project.timeline_mut(timeline).unwrap().audio = vec![track];
         let built = title(&project, dir, &format!("{name}-track"));
         let at = |frames: u32| f64::from(frames) * PICTURE;
-        check(dir, &built, sound, |time| {
+        // M6.1344: the clip from second 2 on plays the file's 4 seconds or so (as long as DiscCraft finds its sound in the
+        // file), past the picture: the title goes on over black to the last whole frame of the timeline in it, as in Encore.
+        let sounded = disccraft_dvd::with_clip_sounds(&project);
+        let (_, sound_end) =
+            disccraft_dvd::black_after_video(&sounded, sounded.timeline(timeline).unwrap())
+                .unwrap();
+        assert!((179..=184).contains(&sound_end), "{sound_end}: {name}");
+        let lasts = f64::from(sound_end) * PICTURE;
+        let heard = |time| {
             if time >= at(60) {
                 Some(time - at(60) - LATE).filter(|at| *at >= 0.0)
             } else if (at(15)..at(45)).contains(&time) {
@@ -260,7 +277,8 @@ fn goes_on_the_disc(dir: &TempDir, coding: &Coding, made: &str, files: &[&str]) 
             } else {
                 None
             }
-        });
+        };
+        check(dir, &built, sound, heard, lasts);
     }
 }
 

@@ -1,11 +1,12 @@
 //! A title set's menus (the VTSM): the VTSM_PGCI_UT, and with a menu VOBS (`VTS_xx_0.VOB`) its cell addresses and
 //! VOBU map.
 //!
-//! DiscCraft keeps every menu in the VMGM, so the title set's menu domain it writes is one command-only root menu
+//! DiscCraft keeps the menus in the VMGM, so the title set's menu domain it writes is one command-only root menu
 //! (what the remote's MENU key calls during a title of that set): a PGC with no cells whose pre commands jump to the
-//! VMGM (the timeline's "menu remote"), and no VTSM_VOBS, VTSM_C_ADT or VTSM_VOBU_ADMAP. Another tool's title set
-//! may have its menus there (Encore: the root menu and the menus with their cells in `VTS_xx_0.VOB`); the reader
-//! takes those too (M6.714), and the writer writes them (for the tests).
+//! VMGM (the timeline's "menu remote"), and no VTSM_VOBS, VTSM_C_ADT or VTSM_VOBU_ADMAP. M6.1301: the menus of the other
+//! aspect ratio than the first menu's go into a title set's menus, with their cells in `VTS_xx_0.VOB` and their own
+//! attributes ([`MenuAttributes`]). Another tool's title set may have its menus there (Encore: the root menu and the
+//! menus with their cells in `VTS_xx_0.VOB`); the reader takes those too (M6.714).
 //!
 //! Layout: as the VMGM's tables ([`crate::menu`]). The menu existence flags of a language unit: `0x80` root, `0x40`
 //! subpicture, `0x20` audio, `0x10` angle, `0x08` PTT (chapter) menu; a PGC's category word: bit 31 an entry PGC,
@@ -13,6 +14,7 @@
 //! parental management mask (MPUCoder's ifo_vts page).
 
 use crate::IfoError;
+use crate::attr::{AudioAttr, VideoAttr};
 use crate::bytes::{Reader, Writer};
 use crate::menu::{CellAddress, read_pgci_ut, write_pgci_ut};
 use crate::pgc::Pgc;
@@ -46,6 +48,21 @@ pub struct VtsMenus {
     pub vobu_starts: Vec<u32>,
     /// Sectors of the menu VOBS (`VTS_xx_0.VOB`); 0 for none, when no PGC has cells.
     pub vobs_sectors: u32,
+    /// M6.1301: the menus' own attributes (VTSI_MAT 0x100 to 0x15B); `None`: the title's video at full size, without
+    /// audio or subpicture streams (DiscCraft's command-only root menu). Read for a set with a menu VOBS.
+    pub attributes: Option<MenuAttributes>,
+}
+
+/// The attributes of a title set's menus with a menu VOBS (M6.1301): DiscCraft's menus of the other aspect ratio than
+/// the disc's first menu, as Encore puts each aspect ratio's menus into a title set of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuAttributes {
+    /// The menus' video (VTSM_V_ATR, 0x100).
+    pub video: VideoAttr,
+    /// Their one audio stream, if they have sound (VTSM_AST_Ns and VTSM_AST_ATR, 0x102 and 0x104).
+    pub audio: Option<AudioAttr>,
+    /// Whether they have their subpicture stream (VTSM_SPST_Ns, 0x154: the buttons' highlights).
+    pub subpicture: bool,
 }
 
 impl VtsMenus {
@@ -62,6 +79,7 @@ impl VtsMenus {
             cells: Vec::new(),
             vobu_starts: Vec::new(),
             vobs_sectors: 0,
+            attributes: None,
         }
     }
 
@@ -141,6 +159,7 @@ pub(crate) fn read_vtsm_pgci_ut(
         cells: Vec::new(),
         vobu_starts: Vec::new(),
         vobs_sectors: 0,
+        attributes: None,
     };
     if unit.existence != menus.existence() {
         return Err(IfoError("bad VTSM_PGCI_UT menu existence".to_string()));

@@ -14,7 +14,7 @@ use crate::model::{DiscKind, Project};
 /// page names a palette of its own (ids up to 254, M10.28). Encore's 9-page menu has 9 palettes (GitHub issue #13).
 pub const MAX_COMPOSED_PAGES: usize = 254;
 /// The most buttons a page of a composition has (its button's index + 1 is kept in a byte).
-pub const MAX_COMPOSED_BUTTONS: usize = 254;
+pub const MAX_COMPOSED_BUTTONS: usize = crate::menu::MOST_MENU_BUTTONS;
 
 impl Project {
     /// The first page of `menu`: itself, unless it is a later page.
@@ -52,6 +52,20 @@ impl Project {
         }
     }
 
+    /// M6.1304: the menus that are set as a Blu-ray pop-up menu (their first pages), which a DVD has no such thing for:
+    /// its build makes them ordinary menus, and no title opens one over itself. Encore warns of them, among the
+    /// features a DVD does not support, when a DVD build starts (docs/encore-behavior.md 9.10).
+    pub fn popups_a_dvd_lacks(&self) -> Vec<MenuId> {
+        if self.settings.kind != DiscKind::Dvd {
+            return Vec::new();
+        }
+        self.menus
+            .values()
+            .filter(|menu| menu.popup && menu.page_of.is_none())
+            .map(|menu| menu.id)
+            .collect()
+    }
+
     /// The menu `id`, when it is set as a Blu-ray pop-up menu and has buttons.
     fn pops_up(&self, id: MenuId) -> Option<MenuId> {
         let has_buttons = self.menu_pages(id).iter().any(|page| {
@@ -62,6 +76,30 @@ impl Project {
             .get(&id)
             .filter(|menu| menu.popup && has_buttons)
             .map(|_| id)
+    }
+
+    /// M6.1298: whether a button on the menu `menu` belongs to (any of its pages: one colour set for them all, M6.1267)
+    /// is in the third highlight group, which DiscCraft had before as Encore has two ([`crate::HIGHLIGHT_GROUPS`]):
+    /// such a menu keeps it, to pick and to colour; any other offers groups 1 and 2.
+    pub fn uses_third_highlight_group(&self, menu: MenuId) -> bool {
+        self.menu_pages(menu).iter().any(|page| {
+            self.menu(*page).is_some_and(|found| {
+                found
+                    .buttons
+                    .iter()
+                    .any(|button| button.highlight_group > crate::HIGHLIGHT_GROUPS)
+            })
+        })
+    }
+
+    /// The highlight groups a button of the menu `menu` picks from: Encore's 2, or 3 on a menu that has a button in the
+    /// third ([`Project::uses_third_highlight_group`]).
+    pub fn highlight_groups(&self, menu: MenuId) -> u8 {
+        if self.uses_third_highlight_group(menu) {
+            3
+        } else {
+            crate::HIGHLIGHT_GROUPS
+        }
     }
 
     /// The pages of the menu `menu` belongs to, the first page first.
@@ -250,16 +288,19 @@ impl Project {
 
 /// The settings Encore has once for a menu, whichever of its pages shows (docs/encore-behavior.md 9.51), which every
 /// page of a DiscCraft menu has alike (M6.1267, [`Project::follow_menu_settings`]): the colour set (its own, the
-/// automatic one made of the highlight colour and the PSD's layer colours, [`Menu::color_set_or_default`], or the
-/// project's Menu Default, M6.1275) and Automatically Route Buttons. The end action and the override stay each page's
-/// (a page that goes on by itself, M6.898).
+/// automatic one made of the highlight colour and the PSD's layer colours, [`Menu::color_set_or_default`], the
+/// project's Menu Default, M6.1275, or one of its named sets, M6.1377) and Automatically Route Buttons. The end action
+/// and the override stay each page's (a page that goes on by itself, M6.898).
 #[derive(Clone, PartialEq)]
 struct MenuWide {
     color_set: Option<crate::ColorSet>,
     own_color_set: bool,
+    color_set_name: Option<String>,
     highlight_color: [u8; 3],
     subpicture_colors: [Option<[u8; 3]>; 3],
     second_subpicture_colors: [Option<[u8; 3]>; 3],
+    subpicture_opacities: [Option<u8>; 3],
+    second_subpicture_opacities: [Option<u8>; 3],
     auto_route: bool,
 }
 
@@ -268,9 +309,12 @@ impl MenuWide {
         Self {
             color_set: menu.color_set,
             own_color_set: menu.own_color_set,
+            color_set_name: menu.color_set_name.clone(),
             highlight_color: menu.highlight_color,
             subpicture_colors: menu.subpicture_colors,
             second_subpicture_colors: menu.second_subpicture_colors,
+            subpicture_opacities: menu.subpicture_opacities,
+            second_subpicture_opacities: menu.second_subpicture_opacities,
             auto_route: menu.auto_route,
         }
     }
@@ -278,9 +322,12 @@ impl MenuWide {
     fn give(&self, menu: &mut Menu) {
         menu.color_set = self.color_set;
         menu.own_color_set = self.own_color_set;
+        menu.color_set_name.clone_from(&self.color_set_name);
         menu.highlight_color = self.highlight_color;
         menu.subpicture_colors = self.subpicture_colors;
         menu.second_subpicture_colors = self.second_subpicture_colors;
+        menu.subpicture_opacities = self.subpicture_opacities;
+        menu.second_subpicture_opacities = self.second_subpicture_opacities;
         menu.auto_route = self.auto_route;
     }
 }
@@ -318,6 +365,53 @@ fn shares_background(pages: &[&Menu]) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::{Link, MenuBackground, MenuLoops, Project};
+
+    /// M6.1304: a DVD project names its pop-up menus (by their first pages), which its DVD has none of; a Blu-ray's
+    /// are none of a DVD's concern.
+    #[test]
+    fn a_dvd_names_the_popup_menus_it_lacks() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        project.settings.kind = crate::DiscKind::Dvd;
+        let main = project.add_menu(None)?;
+        let popup = project.add_menu(None)?;
+        assert!(project.popups_a_dvd_lacks().is_empty());
+        let page = project.add_menu_page(popup)?;
+        for id in [popup, page] {
+            project.menu_mut(id).ok_or("missing menu")?.popup = true;
+        }
+        assert_eq!(project.popups_a_dvd_lacks(), [popup]);
+        assert!(!project.popups_a_dvd_lacks().contains(&main));
+        project.settings.kind = crate::DiscKind::BluRay;
+        assert!(project.popups_a_dvd_lacks().is_empty());
+        Ok(())
+    }
+
+    /// M6.1298: a menu offers Encore's two highlight groups; one with a button in the third (made before), on any of
+    /// its pages, keeps it for all its pages; another menu does not.
+    #[test]
+    fn only_a_menu_with_a_button_in_group_three_keeps_it() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut project = Project::default();
+        let main = project.add_menu(None)?;
+        let page = project.add_menu_page(main)?;
+        let other = project.add_menu(None)?;
+        for menu in [main, page, other] {
+            let _ = project.add_button(menu, "A".to_owned(), None, Link::Stop)?;
+        }
+        let groups =
+            |project: &Project| [main, page, other].map(|menu| project.highlight_groups(menu));
+        assert_eq!(groups(&project), [2, 2, 2]);
+        project
+            .menu_mut(page)
+            .and_then(|menu| menu.buttons.first_mut())
+            .ok_or("button")?
+            .highlight_group = 3;
+        assert_eq!(groups(&project), [3, 3, 2]);
+        assert!(
+            project.uses_third_highlight_group(main) && !project.uses_third_highlight_group(other)
+        );
+        Ok(())
+    }
 
     /// M6.898: a setting goes to the pages that have it as the page it is set on, whichever page that is; a page that
     /// was given its own keeps it.

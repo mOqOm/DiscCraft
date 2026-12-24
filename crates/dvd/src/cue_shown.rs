@@ -58,7 +58,7 @@ pub fn subtitle_picture(
         .into_iter()
         .filter_map(|index| cues.get(index))
         .filter(|cue| cue_shows(cue))
-        .map(|cue| draw(cue, (colors, group), size))
+        .filter_map(|cue| draw(cue, (colors, group), size).transpose())
         .collect::<Result<Vec<_>, _>>()?;
     Ok(one_at_a_time(drawn, size.1)
         .into_iter()
@@ -67,27 +67,27 @@ pub fn subtitle_picture(
 }
 
 /// One subtitle drawn for a frame of `size` pixels, with its own colour group, stroke and place where it has them,
-/// else the track's.
+/// else the track's. `None` for a picture subtitle with nothing to draw (M6.1303: all of its background colour).
 pub(crate) fn draw(
     cue: &Cue,
     (colors, group): (&SubtitleColorSet, u8),
     (width, height): (u16, u16),
-) -> Result<Drawn<CueColors>, DvdError> {
-    let style = CueStyle {
-        outline: cue.look.outline(),
-        vertical: cue.look.vertical(),
-        horizontal: cue.look.justify.unwrap_or_default(),
+) -> Result<Option<Drawn<CueColors>>, DvdError> {
+    // M6.1306: with its own text frame, when it has one.
+    let style = CueStyle::of(&cue.look);
+    let Some(bitmap) = render_any_cue(cue, width, height, style)
+        .map_err(|e| DvdError::Invalid(format!("subtitle: {e}")))?
+    else {
+        return Ok(None);
     };
-    let bitmap = render_any_cue(cue, width, height, style)
-        .map_err(|e| DvdError::Invalid(format!("subtitle: {e}")))?;
-    Ok(Drawn {
+    Ok(Some(Drawn {
         start: cue.start,
         end: cue.end,
         bitmap,
         fixed: cue.image.is_some(),
         look: cue_colors(colors.group(cue.look.group.unwrap_or(group))),
         runs_on: false,
-    })
+    }))
 }
 
 /// A colour group as the red, green, blue and alpha of the letters, the stroke and the anti-alias colour.
@@ -176,7 +176,7 @@ mod tests {
             let whole = cues
                 .iter()
                 .filter(|cue| disccraft_menu::subtitle::cue_shows(cue))
-                .map(|cue| draw(cue, (&colors, 1), size).unwrap())
+                .filter_map(|cue| draw(cue, (&colors, 1), size).unwrap())
                 .collect();
             let disc = one_at_a_time(whole, size.1);
             let mut seen = 0;

@@ -10,8 +10,9 @@
 //! file there).
 //!
 //! Then random mixes of careful and hostile values for all of a command's keys, so that the runs reach past the
-//! first checks (seeded: a run repeats). `DISCCRAFT_SWEEP=deep` runs many more of them; `DISCCRAFT_SWEEP_TRACE=1`
-//! prints each command before it runs (to find one that aborts the process).
+//! first checks (seeded: a run repeats). `DISCCRAFT_SWEEP=deep` runs many more of them, `DISCCRAFT_SWEEP_SEED=<n>`
+//! other ones (M6.1453); `DISCCRAFT_SWEEP_TRACE=1` prints each command before it runs (to find one that aborts the
+//! process).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -287,7 +288,8 @@ impl Dice {
     }
 }
 
-/// Runs `id` with `params` on a thread of its own, at most a minute: the panics it made, or that it did not end.
+/// Runs `id` with `params` on a thread of its own, at most [`disccraft_test_support::LONGEST_WAIT`] (M6.1369: it was a
+/// minute, which a busy machine can take): the panics it made, or that it did not end.
 fn run_one(session: &mut Session, id: &str, params: &Value) -> Result<(), String> {
     if std::env::var_os("DISCCRAFT_SWEEP_TRACE").is_some() {
         eprintln!("{id} {}", truncated(params));
@@ -300,13 +302,16 @@ fn run_one(session: &mut Session, id: &str, params: &Value) -> Result<(), String
     let watching = Arc::clone(&finished);
     let name = format!("{id} {}", truncated(params));
     let watchdog = std::thread::spawn(move || {
-        while started.elapsed() < Duration::from_secs(60) {
+        while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
             if watching.lock().map(|done| *done).unwrap_or(true) {
                 return;
             }
             std::thread::park_timeout(Duration::from_millis(200));
         }
-        eprintln!("command sweep: {name} has run for a minute");
+        eprintln!(
+            "command sweep: {name} has run for {} s",
+            disccraft_test_support::LONGEST_WAIT.as_secs()
+        );
         std::process::exit(101);
     });
     let result = catch_unwind(AssertUnwindSafe(|| session.execute(id, params)));
@@ -346,6 +351,10 @@ fn every_command_takes_hostile_parameters_without_a_panic() {
     let started = Instant::now();
     let values = hostile(&dir);
     let deep = std::env::var("DISCCRAFT_SWEEP").is_ok_and(|value| value == "deep");
+    let seed: u64 = std::env::var("DISCCRAFT_SWEEP_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or(0);
     let mut problems: BTreeMap<String, String> = BTreeMap::new();
     let mut runs = 0_usize;
     for spec in commands() {
@@ -374,7 +383,14 @@ fn every_command_takes_hostile_parameters_without_a_panic() {
         // Random mixes of careful and hostile values for all the keys (`DISCCRAFT_SWEEP=deep`: many more).
         let careful = plausible(&ids);
         let mixes = if deep { 3_000 } else { 120 };
-        let mut dice = Dice(0x9e37_79b9_7f4a_7c15 ^ spec.id.len() as u64 ^ (runs as u64) << 20);
+        // M6.1453: `DISCCRAFT_SWEEP_SEED=<n>` (else 0) gives other mixes (never a state of 0, where xorshift stays).
+        let mut dice = Dice(
+            (0x9e37_79b9_7f4a_7c15
+                ^ spec.id.len() as u64
+                ^ (runs as u64) << 20
+                ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d))
+            .max(1),
+        );
         for _ in 0..mixes {
             let mut params = Map::new();
             for name in &names {

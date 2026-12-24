@@ -9,7 +9,7 @@ use disccraft_build::{BuildOptions, OutputKind, build};
 use disccraft_engine::Session;
 use disccraft_project::{
     AudioTrack, DiscKind, GraphicKind, Link, Menu, MenuBackground, MenuId, MenuLoops, Project,
-    Rect, SubtitleDefault, SubtitleTrack, Tick, TimelineId,
+    Rect, SubtitleDefault, SubtitleTrack, Tick, TimelineId, UserOp,
 };
 use disccraft_test_support::ffmpeg;
 use serde_json::json;
@@ -382,19 +382,51 @@ fn film(ffmpeg: &Path, dir: &Path) -> (Project, TimelineId, MenuId) {
 }
 
 /// The menu made of the one on the disc of `p`, in a DVD project: with the answer of the import, the project's
-/// session and the menu.
+/// session and the menu. M6.1447: a disc that plays nothing before its menu gives the same when what it plays before
+/// the menu is asked for too.
 fn imported(p: &Project, dir: &Path) -> (serde_json::Value, Session, Menu) {
     let disc = build_disc(p, dir);
-    let mut session = Session::new();
-    let made = session
-        .execute(
-            "menu.importBluray",
-            &json!({ "path": disc.to_string_lossy() }),
-        )
-        .unwrap();
+    let import = |before_menu: bool| {
+        let mut session = Session::new();
+        let made = session
+            .execute(
+                "menu.importBluray",
+                &json!({ "path": disc.to_string_lossy(), "beforeMenu": before_menu }),
+            )
+            .unwrap();
+        let id = MenuId(made["menu"].as_u64().unwrap());
+        let menu = session.project.menu(id).unwrap().clone();
+        (made, session, menu)
+    };
+    let (made, session, menu) = import(false);
+    let (also, other, same) = import(true);
     let _ = std::fs::remove_dir_all(&disc);
-    let id = MenuId(made["menu"].as_u64().unwrap());
-    let menu = session.project.menu(id).unwrap().clone();
+    assert_eq!(also["beforeMenu"], json!([]), "{also}");
+    assert_eq!(made["timelines"], also["timelines"], "{also}");
+    let buttons = |menu: &Menu| -> Vec<_> {
+        let buttons = menu.buttons.iter();
+        let kept = buttons.map(|button| {
+            (
+                button.rect,
+                button.link.clone(),
+                button.audio,
+                button.subtitle,
+            )
+        });
+        kept.collect()
+    };
+    assert_eq!(buttons(&menu), buttons(&same));
+    let start = |session: &Session| {
+        let settings = &session.project.settings;
+        let kept = (&settings.first_play, &settings.first_play_override);
+        (
+            kept.0.clone(),
+            kept.1.clone(),
+            settings.audio_default,
+            settings.subtitle_default,
+        )
+    };
+    assert_eq!(start(&session), start(&other));
     (made, session, menu)
 }
 
@@ -621,16 +653,23 @@ fn a_button_keeps_the_sound_and_the_subtitles_it_chooses() {
         (button.audio, button.subtitle) = (audio, subtitle);
         button.auto_activate = index == 2;
     }
-    // What the disc chooses before its menu is not the buttons'.
+    // What the disc chooses before its menu is not the buttons'. M6.1447: it is the project's (it was dropped, and the
+    // buttons that choose nothing played the first sound).
     p.settings.audio_default = Some(3);
     p.settings.subtitle_default = SubtitleDefault::Stream(2);
-    let (made, _, menu) = imported(&p, dir);
+    let (made, session, menu) = imported(&p, dir);
     let found: Vec<_> = menu
         .buttons
         .iter()
         .map(|button| (button.audio, button.subtitle))
         .collect();
     assert_eq!(found, wanted, "{made}");
+    let settings = &session.project.settings;
+    assert_eq!(
+        (settings.audio_default, settings.subtitle_default),
+        (Some(3), SubtitleDefault::Stream(2)),
+        "{made}"
+    );
     let auto = menu.buttons.iter().map(|button| button.auto_activate);
     assert_eq!(auto.collect::<Vec<_>>(), [false, false, true, false, false]);
 }
@@ -767,4 +806,179 @@ fn a_button_keeps_its_stream_when_one_before_it_holds_nothing() {
     let mut session = Session::of(session.project.clone(), None);
     let menu = menu_of(session.execute("menu.importBluray", &path).unwrap());
     assert_eq!(found(&session, menu), wanted);
+}
+
+/// M6.1447: what a disc plays before its menu (a warning that cannot be skipped, a logo) comes in when it is asked for:
+/// as timelines that the disc plays first, one after another, and then the menu, the warning with the operations the
+/// disc prohibits on it. Without the asking the disc starts with the menu, as before. Either way the sound the disc
+/// chooses before its menu is the project's. A disc that goes round without a menu is an error, not a wait.
+#[test]
+fn what_the_disc_plays_before_its_menu_comes_in_first() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("bluray-menu-before").unwrap();
+    let dir = dir.path();
+    let (mut p, film, menu) = film(&ffmpeg, dir);
+    for (index, language) in ["ja", "en"].into_iter().enumerate() {
+        let path = dir.join(format!("{language}.ac3"));
+        let ok = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency={}:r=48000", 300 + 200 * index))
+            .args(["-t", "6", "-ac", "2", "-c:a", "ac3", "-b:a", "192k"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let asset = p.add_asset(&path).unwrap();
+        p.timeline_mut(film).unwrap().audio.push(AudioTrack {
+            language: language.to_string(),
+            ..AudioTrack::of(asset)
+        });
+    }
+    let to_film = Link::Timeline {
+        id: film,
+        chapter: 0,
+    };
+    p.add_button(menu, "Play".to_string(), None, to_film)
+        .unwrap();
+    let mut first = Vec::new();
+    for name in ["warning", "logo"] {
+        let path = dir.join(format!("{name}.m2v"));
+        video(&ffmpeg, &path, 1);
+        let asset = p.add_asset(&path).unwrap();
+        first.push(p.add_timeline(asset, Some(name.to_string())).unwrap());
+    }
+    let (warning, logo) = (first[0], first[1]);
+    let to_menu = Link::Menu {
+        id: menu,
+        button: None,
+    };
+    let skipping = vec![
+        UserOp::NextChapter,
+        UserOp::FastForward,
+        UserOp::TitleMenu,
+        UserOp::RootMenu,
+    ];
+    {
+        let warning = p.timeline_mut(warning).unwrap();
+        warning.prohibited_ops = skipping.clone();
+        warning.end_action = Link::Timeline {
+            id: logo,
+            chapter: 0,
+        };
+    }
+    p.timeline_mut(logo).unwrap().end_action = to_menu.clone();
+    p.settings.first_play = Link::Timeline {
+        id: warning,
+        chapter: 0,
+    };
+    p.settings.audio_default = Some(2);
+    let disc = build_disc(&p, dir);
+    let path = disc.to_string_lossy().into_owned();
+    let seconds = |session: &Session, id: TimelineId| {
+        let asset = session.project.timeline(id).unwrap().video;
+        let asset = &session.project.assets[&asset];
+        disccraft_transcode::probe_seconds(Path::new(&asset.path))
+            .unwrap()
+            .round() as u32
+    };
+
+    // Not asked for: the menu first, as before; the disc's sound is the project's.
+    let mut session = Session::new();
+    let made = session
+        .execute("menu.importBluray", &json!({ "path": path }))
+        .unwrap();
+    let menu_id = MenuId(made["menu"].as_u64().unwrap());
+    let new_menu = Link::Menu {
+        id: menu_id,
+        button: None,
+    };
+    assert_eq!(made["beforeMenu"], json!([]), "{made}");
+    assert_eq!(made["timelines"].as_array().unwrap().len(), 1, "{made}");
+    assert_eq!(session.project.settings.first_play, new_menu);
+    assert_eq!(session.project.settings.audio_default, Some(2));
+
+    // Asked for: the warning, the logo, then the menu.
+    let mut session = Session::new();
+    let made = session
+        .execute(
+            "menu.importBluray",
+            &json!({ "path": path, "beforeMenu": true }),
+        )
+        .unwrap();
+    let menu_id = MenuId(made["menu"].as_u64().unwrap());
+    let new_menu = Link::Menu {
+        id: menu_id,
+        button: None,
+    };
+    let before: Vec<TimelineId> = made["beforeMenu"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| TimelineId(id.as_u64().unwrap()))
+        .collect();
+    let [new_warning, new_logo] = before[..] else {
+        panic!("{made}");
+    };
+    assert_eq!(made["timelines"].as_array().unwrap().len(), 3, "{made}");
+    let project = &session.project;
+    assert_eq!(
+        project.settings.first_play,
+        Link::Timeline {
+            id: new_warning,
+            chapter: 0
+        }
+    );
+    assert_eq!(project.settings.first_play_override, None);
+    assert_eq!(project.settings.audio_default, Some(2));
+    let found = project.timeline(new_warning).unwrap();
+    assert_eq!(
+        found.end_action,
+        Link::Timeline {
+            id: new_logo,
+            chapter: 0
+        }
+    );
+    assert_eq!(found.prohibited_ops, skipping);
+    let found = project.timeline(new_logo).unwrap();
+    assert_eq!(found.end_action, new_menu);
+    assert!(
+        found.prohibited_ops.is_empty(),
+        "{:?}",
+        found.prohibited_ops
+    );
+    assert_eq!(
+        (seconds(&session, new_warning), seconds(&session, new_logo)),
+        (1, 1)
+    );
+    let menu = session.project.menu(menu_id).unwrap();
+    let Link::Timeline { id: new_film, .. } = menu.buttons[0].link else {
+        panic!("{:?}", menu.buttons[0].link);
+    };
+    assert_eq!(seconds(&session, new_film), 6);
+    assert_eq!(
+        session.project.timeline(new_film).unwrap().end_action,
+        new_menu
+    );
+    let check = session.execute("project.check", &json!({})).unwrap();
+    assert_eq!(check["errors"], 0, "{check}");
+
+    // A disc that goes from the warning to the logo and back for ever.
+    p.timeline_mut(logo).unwrap().end_action = Link::Timeline {
+        id: warning,
+        chapter: 0,
+    };
+    let _ = std::fs::remove_dir_all(&disc);
+    let disc = build_disc(&p, dir);
+    let mut session = Session::new();
+    let error = session
+        .execute(
+            "menu.importBluray",
+            &json!({ "path": disc.to_string_lossy(), "beforeMenu": true }),
+        )
+        .unwrap_err();
+    assert!(error.contains("no menu"), "{error}");
 }

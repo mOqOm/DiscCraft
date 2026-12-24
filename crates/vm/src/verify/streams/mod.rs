@@ -12,6 +12,8 @@ mod found;
 mod h264;
 mod kept;
 mod mpeg2;
+mod parts;
+mod shown;
 
 use super::Out;
 use super::Severity::{Error, Warning};

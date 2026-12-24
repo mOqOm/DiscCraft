@@ -11,6 +11,8 @@ publish.workspace = true
 disccraft-ac3enc.workspace = true
 craft-media.workspace = true
 disccraft-transcode.workspace = true
+# M6.1441: whether what is left off the disc is found on a few threads (not while this one does not wait for documents).
+disccraft-photo.workspace = true
 disccraft-nav.workspace = true
 disccraft-menu.workspace = true
 disccraft-mpeg2venc.workspace = true

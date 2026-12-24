@@ -1,11 +1,13 @@
 //! M12.40: a registered hardware H.264 encoder makes an HD transcode's progressive one-pass H.264: it gets every
 //! picture as NV12 with its time and the Blu-ray settings (4 slices, a one-second GOP, 90 % of the target as the
-//! average), and its access units are the stream and its index. M12.47: a two-pass encode is its one pass, and when
-//! the size came out off the target a second at a corrected average, which replaces the first. A video whose encoder
-//! cannot start or fails on the way is encoded again on the CPU. M12.44: the same encoder makes
+//! average: M6.1429, of a video shorter than 36 seconds), and its access units are the stream and its index. M12.47: a
+//! two-pass encode is its one pass, and when the size came out off the target a second at a corrected average, which
+//! replaces the first (M6.1425: and a one-pass encode over its target by more than a hundredth is made again lower). A
+//! video whose encoder cannot start or fails on the way is encoded again on the CPU. M12.44: the same encoder makes
 //! HEVC Main 10 from P010 pictures, also when two passes were asked for (HEVC is made in one), and every access unit
 //! gets a delimiter and every IDR picture the parameter sets. M12.51: an interlaced format's H.264 goes to the
-//! hardware too, its frames to be coded as fields in the source's order. A fake encoder stands for the hardware;
+//! hardware too, its frames to be coded as fields in the source's order. M6.1355: a graphics card lost while it makes
+//! the whole transcode leaves the video to the CPU. A fake encoder stands for the hardware;
 //! ffmpeg makes the source (skipped without it).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -18,8 +20,9 @@ use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use disccraft_project::Tick;
 use disccraft_transcode::RateMode;
 use disccraft_transcode::hd::{
-    HardwareCodec, HardwareConfig, HardwarePacket, HardwareVideo, HdCodec, HdOptions, HdPart,
-    read_h264_index, set_hardware_encoder, transcode_h264, transcode_h264_part,
+    GpuShows, GpuSource, GpuVideo, HardwareCodec, HardwareConfig, HardwarePacket, HardwareVideo,
+    HdCodec, HdOptions, HdPart, read_h264_index, set_gpu_transcoder, set_hardware_encoder,
+    transcode_h264, transcode_h264_part,
 };
 
 static PICTURES: AtomicUsize = AtomicUsize::new(0);
@@ -168,12 +171,49 @@ fn refusing(_config: &HardwareConfig) -> Result<Box<dyn HardwareVideo>, String> 
     Err("no hardware encoder".to_string())
 }
 
+/// M6.1355: the coded pictures the lost graphics card took.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+/// A graphics card that codes a unit for each picture it takes, and is lost at the tenth.
+struct LostPartWay;
+
+impl GpuVideo for LostPartWay {
+    fn push(
+        &mut self,
+        _unit: &[u8],
+        pts: i64,
+        _shows: &mut dyn GpuShows,
+    ) -> Result<Vec<HardwarePacket>, String> {
+        let taken = TAKEN.fetch_add(1, Ordering::SeqCst) + 1;
+        if taken == 10 {
+            return Err("the graphics card was lost".to_string());
+        }
+        Ok(vec![HardwarePacket {
+            data: UNIT.to_vec(),
+            pts,
+            key: taken == 1,
+        }])
+    }
+
+    fn finish(&mut self, _shows: &mut dyn GpuShows) -> Result<Vec<HardwarePacket>, String> {
+        Err("the graphics card was lost".to_string())
+    }
+}
+
+fn lost_part_way(
+    _source: &GpuSource,
+    _config: &HardwareConfig,
+) -> Result<Box<dyn GpuVideo>, String> {
+    Ok(Box::new(LostPartWay))
+}
+
 /// The output of one transcode: its pictures, its index and its stream.
 type Made = (u64, Vec<disccraft_transcode::hd::AccessUnit>, Vec<u8>);
 
 /// M12.47: two passes on the hardware, run on `options` with `run` (the fake registered, `pictures` pictures counted
 /// so far). The fake's units are far under the target (an easy video): its one pass is kept, no second. A first pass
-/// 10 % over the target: a second pass at an average 1000 / 1100 as high takes its place, nothing left beside it.
+/// 10 % over the target: a second pass at an average 1000 / 1100 as high (M6.1425: and a hundredth less) takes its
+/// place, nothing left beside it. M6.1425: a one-pass encode (`options`) 10 % over is made again so too.
 fn two_passes_on_the_hardware(
     options: &HdOptions,
     pictures: usize,
@@ -193,7 +233,14 @@ fn two_passes_on_the_hardware(
     assert_eq!(units.len(), pictures);
     assert!(bytes.contains(&0xBB) && !bytes.contains(&0xAA));
     let mean = SIZED_MEAN.load(Ordering::SeqCst);
-    assert!((4_850_000..4_950_000).contains(&mean), "{mean}");
+    assert!((4_850_000..4_870_000).contains(&mean), "{mean}");
+    assert!(!dir.join("out.h264.second").exists() && !dir.join("out.idx.second").exists());
+    SIZED_MEAN.store(0, Ordering::SeqCst);
+    let (_, units, bytes) = run(options);
+    assert_eq!(units.len(), pictures);
+    assert!(bytes.contains(&0xBB) && !bytes.contains(&0xAA));
+    let mean = SIZED_MEAN.load(Ordering::SeqCst);
+    assert!((4_850_000..4_870_000).contains(&mean), "{mean}");
     assert!(!dir.join("out.h264.second").exists() && !dir.join("out.idx.second").exists());
     set_hardware_encoder(Some(fake));
 }
@@ -218,6 +265,21 @@ fn short_parts_are_the_processors(options: &HdOptions, source: &Path, out: (&Pat
         assert_eq!(read_h264_index(out.1).unwrap().len(), 9);
     }
     assert_eq!(PICTURES.load(Ordering::SeqCst), before);
+}
+
+/// M6.1355: the whole transcode on a graphics card that is lost at its tenth picture, and whose encoder does not open any
+/// more: nothing of what it made stays, the CPU encodes the video from its start (`units` and `bytes`, as without a card).
+fn a_lost_card_leaves_the_video_to_the_cpu(
+    options: &HdOptions,
+    (units, bytes): (&[disccraft_transcode::hd::AccessUnit], &[u8]),
+    run: &dyn Fn(&HdOptions) -> Made,
+) {
+    set_gpu_transcoder(Some(lost_part_way));
+    let (_, after_the_loss, whole) = run(options);
+    set_gpu_transcoder(None);
+    assert_eq!(TAKEN.load(Ordering::SeqCst), 10);
+    assert_eq!(after_the_loss, units);
+    assert!(whole == bytes, "not the stream the CPU makes");
 }
 
 #[test]
@@ -267,6 +329,7 @@ fn a_registered_hardware_encoder_makes_progressive_hd_h264() {
         mode: RateMode::Vbr,
         interlaced: false,
         wide: true,
+        preset: Default::default(),
     };
     let (es, index) = (dir.join("out.h264"), dir.join("out.idx"));
     let run = |options: &HdOptions| {
@@ -297,6 +360,7 @@ fn a_registered_hardware_encoder_makes_progressive_hd_h264() {
     let (_, units, bytes) = run(&options);
     assert_eq!(units.len(), pictures);
     assert_ne!(bytes, UNIT.repeat(pictures));
+    a_lost_card_leaves_the_video_to_the_cpu(&options, (&units, &bytes), &run);
     set_hardware_encoder(Some(fake));
     let before = PICTURES.load(Ordering::SeqCst);
     FAIL_AT.store(i64::try_from(before + 5).unwrap(), Ordering::SeqCst);

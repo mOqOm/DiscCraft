@@ -955,8 +955,10 @@ impl DiscCraftApp {
         format: disccraft_project::TextFormat,
     ) -> Option<serde_json::Value> {
         // Encore の文字パネルのうち DiscCraft が描けるもの: 太字 / 斜体 / 下線 / 打ち消し線 / 大文字、行揃え、
-        // トラッキング、行送り。
-        let mut change: Option<serde_json::Value> = None;
+        // トラッキング、行送り。M6.1318: パネルのメニューで選んだ禁則方法とぶら下がりも、パネルが見せているものへ。
+        let mut change: Option<serde_json::Value> = self.character_change.take();
+        self.character_format = Some(format);
+        let asian = self.asian_text_shown();
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Style:"));
             // M6.1004: in two lines where the panel is narrow (the last ones were outside of it).
@@ -1097,98 +1099,68 @@ impl DiscCraftApp {
                 ));
             }
         });
-        // Encore の 詰め（日本語の文字のまわりの空きを詰める割合）と 文字組み（約物の幅）。
-        let mut tsume = format.tsume;
-        ui.horizontal(|ui| {
-            crate::properties::prop_label(ui, tl!("Tsume:"));
-            let response = ui
-                .add(
-                    crate::widgets::Number::new(&mut tsume)
-                        .range(0..=disccraft_project::MAX_TSUME)
-                        .suffix(" %"),
-                )
-                .tip(tl!(
-                    "Takes this much of the blank around Japanese characters out"
-                ));
-            if (response.drag_stopped() || (response.changed() && !response.dragged()))
-                && tsume != format.tsume
-            {
-                change = Some(json!({ "tsume": tsume }));
-            }
-        });
-        ui.horizontal(|ui| {
-            crate::properties::prop_label(ui, tl!("Mojikumi:"));
-            use disccraft_project::TextMojikumi;
-            let name = |mode: TextMojikumi| match mode {
-                TextMojikumi::None => tl!("None"),
-                TextMojikumi::PunctuationHalf => tl!("Half-width punctuation"),
-                TextMojikumi::LineEndHalf => tl!("Half-width punctuation at line ends"),
-                TextMojikumi::LineEndFull => tl!("Full-width punctuation at line ends"),
-                TextMojikumi::PunctuationFull => tl!("Full-width punctuation"),
-            };
-            if let Some(mode) = crate::select::Choice::new(tl!("Mojikumi:"), format.mojikumi)
-                .options(TextMojikumi::ALL.map(|mode| (mode, name(mode))))
-                .width(crate::properties::field_width(ui, 0.0).min(170.0))
-                .show(ui)
-                .picked
-            {
-                change = Some(json!({ "mojikumi": mode.as_str() }));
-            }
-        });
-        // Encore の 禁則処理（段落テキストの行頭・行末に置かない文字）。
-        ui.horizontal(|ui| {
-            crate::properties::prop_label(ui, tl!("Kinsoku:"));
-            use disccraft_project::TextKinsoku;
-            let name = |mode: TextKinsoku| match mode {
-                TextKinsoku::None => tl!("None"),
-                TextKinsoku::Strong => tl!("Strong kinsoku"),
-                TextKinsoku::Weak => tl!("Weak kinsoku"),
-            };
-            let shown = crate::select::Choice::new(tl!("Kinsoku:"), format.kinsoku)
-                .options(TextKinsoku::ALL.map(|mode| (mode, name(mode))))
-                .width(crate::properties::field_width(ui, 0.0).min(170.0))
-                .tooltip(tl!(
-                    "Where the lines of a text that wraps at a width may not break"
-                ))
-                .show(ui);
-            if let Some(mode) = shown.picked {
-                change = Some(json!({ "kinsoku": mode.as_str() }));
-            }
-        });
-        // Encore の 禁則方法（追い込み優先 / 追い出し優先 / 追い出しのみ）と ぶら下がり。
-        ui.horizontal(|ui| {
-            crate::properties::prop_label(ui, tl!("Kinsoku method:"));
-            use disccraft_project::TextKinsokuMethod;
-            let name = |mode: TextKinsokuMethod| match mode {
-                TextKinsokuMethod::PushInFirst => tl!("Push In First"),
-                TextKinsokuMethod::PushOutFirst => tl!("Push Out First"),
-                TextKinsokuMethod::PushOutOnly => tl!("Push Out Only"),
-            };
-            let shown = crate::select::Choice::new(tl!("Kinsoku method:"), format.kinsoku_method)
-                .options(TextKinsokuMethod::ALL.map(|mode| (mode, name(mode))))
-                .enabled(format.kinsoku != disccraft_project::TextKinsoku::None)
-                .width(crate::properties::field_width(ui, 0.0).min(170.0))
-                .tooltip(tl!(
-                    "How a character that may not start a line is kept off it: taken into the line above, or the character before it taken down"
-                ))
-                .show(ui);
-            if let Some(mode) = shown.picked {
-                change = Some(json!({ "kinsokuMethod": mode.as_str() }));
-            }
-        });
-        ui.horizontal(|ui| {
-            crate::properties::prop_label(ui, "");
-            let mut hanging = format.hanging_punctuation;
-            if ui
-                .check(&mut hanging, tl!("Hanging punctuation"))
-                .tip(tl!(
-                    "A full-width comma or full stop that does not fit hangs past the end of the line"
-                ))
-                .changed()
-            {
-                change = Some(json!({ "hangingPunctuation": hanging }));
-            }
-        });
+        // M6.1318: パネルのメニューの Show Asian Text Options（Encore の）が入のときだけ。禁則方法とぶら下がりは
+        // Encore と同じくパネルのメニューに（`character_panel_menu`）。
+        if asian {
+            // Encore の 詰め（日本語の文字のまわりの空きを詰める割合）と 文字組み（約物の幅）。
+            let mut tsume = format.tsume;
+            ui.horizontal(|ui| {
+                crate::properties::prop_label(ui, tl!("Tsume:"));
+                let response = ui
+                    .add(
+                        crate::widgets::Number::new(&mut tsume)
+                            .range(0..=disccraft_project::MAX_TSUME)
+                            .suffix(" %"),
+                    )
+                    .tip(tl!(
+                        "Takes this much of the blank around Japanese characters out"
+                    ));
+                if (response.drag_stopped() || (response.changed() && !response.dragged()))
+                    && tsume != format.tsume
+                {
+                    change = Some(json!({ "tsume": tsume }));
+                }
+            });
+            ui.horizontal(|ui| {
+                crate::properties::prop_label(ui, tl!("Mojikumi:"));
+                use disccraft_project::TextMojikumi;
+                let name = |mode: TextMojikumi| match mode {
+                    TextMojikumi::None => tl!("None"),
+                    TextMojikumi::PunctuationHalf => tl!("Half-width punctuation"),
+                    TextMojikumi::LineEndHalf => tl!("Half-width punctuation at line ends"),
+                    TextMojikumi::LineEndFull => tl!("Full-width punctuation at line ends"),
+                    TextMojikumi::PunctuationFull => tl!("Full-width punctuation"),
+                };
+                if let Some(mode) = crate::select::Choice::new(tl!("Mojikumi:"), format.mojikumi)
+                    .options(TextMojikumi::ALL.map(|mode| (mode, name(mode))))
+                    .width(crate::properties::field_width(ui, 0.0).min(170.0))
+                    .show(ui)
+                    .picked
+                {
+                    change = Some(json!({ "mojikumi": mode.as_str() }));
+                }
+            });
+            // Encore の 禁則処理（段落テキストの行頭・行末に置かない文字）。
+            ui.horizontal(|ui| {
+                crate::properties::prop_label(ui, tl!("Kinsoku:"));
+                use disccraft_project::TextKinsoku;
+                let name = |mode: TextKinsoku| match mode {
+                    TextKinsoku::None => tl!("None"),
+                    TextKinsoku::Strong => tl!("Strong kinsoku"),
+                    TextKinsoku::Weak => tl!("Weak kinsoku"),
+                };
+                let shown = crate::select::Choice::new(tl!("Kinsoku:"), format.kinsoku)
+                    .options(TextKinsoku::ALL.map(|mode| (mode, name(mode))))
+                    .width(crate::properties::field_width(ui, 0.0).min(170.0))
+                    .tooltip(tl!(
+                        "Where the lines of a text that wraps at a width may not break"
+                    ))
+                    .show(ui);
+                if let Some(mode) = shown.picked {
+                    change = Some(json!({ "kinsoku": mode.as_str() }));
+                }
+            });
+        }
         // Encore's カーニング (M6.344): メトリクス, or a number between every two characters (1/1000 em).
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Kerning:"));
@@ -1665,6 +1637,7 @@ mod tests {
     /// A text "Hello world" of 32 px.
     fn hello() -> disccraft_project::MenuText {
         disccraft_project::MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,

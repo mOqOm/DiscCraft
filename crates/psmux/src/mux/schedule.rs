@@ -55,10 +55,10 @@ const SUB_STREAM_BASE: u8 = 0x20;
 /// Length of the subpicture sub stream id byte.
 const SUB_ID_LEN: usize = 1;
 /// Maximum subpicture SPU bytes in a first PES packet with PTS.
-const SUB_FIRST_CAPACITY: usize =
+pub(crate) const SUB_FIRST_CAPACITY: usize =
     SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE - PTS_ONLY_LEN - SUB_ID_LEN;
 /// Maximum subpicture SPU bytes in a continuation PES packet without PTS.
-const SUB_CONT_CAPACITY: usize = SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE - SUB_ID_LEN;
+pub(crate) const SUB_CONT_CAPACITY: usize = SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE - SUB_ID_LEN;
 
 /// How long before it is decoded a video pack is sent at the most (27 MHz, 0.9 s; M6.912): data may stay in the
 /// decoder's buffer for a second (ITU-T H.222.0 2.5.2.3), except for still pictures.
@@ -131,8 +131,8 @@ enum AudioKind<'a> {
         /// The substream number of the first audio stream.
         base: u8,
     },
-    /// DVD LPCM stream.
-    Lpcm(&'a LpcmStream),
+    /// DVD LPCM stream, and its samples.
+    Lpcm(&'a LpcmStream, &'a dyn super::VideoBytes),
     /// MPEG audio: whole frames in an MPEG audio stream's own PES packets (stream ids from 0xC0).
     Mpeg {
         /// The frames of the stream.
@@ -256,12 +256,12 @@ pub(crate) fn init_audio_states<'a>(input: &MuxInput<'a>) -> Result<Vec<AudioSta
                     started: false,
                 });
             }
-            AudioSource::Lpcm(lpcm) => {
-                if lpcm.frame_bytes == 0 && !lpcm.data.is_empty() {
+            AudioSource::Lpcm(lpcm, samples) => {
+                if lpcm.frame_bytes == 0 && !samples.is_empty() {
                     return Err(invalid("LPCM frame_bytes must be non-zero"));
                 }
                 states.push(AudioState {
-                    kind: AudioKind::Lpcm(lpcm),
+                    kind: AudioKind::Lpcm(lpcm, *samples),
                     next_frame: 0,
                     next_byte: 0,
                     start_pts: input.audio_start_pts,
@@ -323,8 +323,18 @@ pub(crate) fn has_small_buffer(audio_states: &[AudioState<'_>]) -> bool {
         .any(|audio| audio.small_buffer().is_some())
 }
 
-/// Mux one VOBU: placeholder NAV pack, then scheduled data packs. With `keep`, sound is not sent before its decoder's
-/// buffer has room for it.
+/// How the sound whose decoder's buffer is small goes in a VOBU.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Keep {
+    /// It is not sent before the buffer has room for it (M6.919).
+    pub(crate) room: bool,
+    /// M6.1379: what is heard of the sound before this (27 MHz: the end of a cell a player may leave for another place)
+    /// goes in this VOBU, however long it waits for room; M6.1440: also where it goes ahead of its room, and no frame
+    /// heard from then on starts in it.
+    pub(crate) until: Option<i64>,
+}
+
+/// Mux one VOBU: placeholder NAV pack, then scheduled data packs, the sound as `keep` says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mux_vobu(
     input: &MuxInput<'_>,
@@ -343,7 +353,7 @@ pub(crate) fn mux_vobu(
     rem: i128,
     first_nav: bool,
     video_buffer: &mut VideoBuffer,
-    keep: bool,
+    keep: Keep,
 ) -> Result<(VobuRecord, u32, i128, i128), MuxError> {
     let _ = cell_id;
     let gop = gops.get(gop_idx).ok_or_else(|| invalid("missing GOP"))?;
@@ -421,7 +431,7 @@ pub(crate) fn mux_vobu(
             audio_states,
             subpicture_states,
             &mut ref_last,
-            &mut first_audio,
+            (&mut first_audio, keep.until),
             nav_sector,
             &mut sector,
         )?;
@@ -488,7 +498,7 @@ fn choose_candidate(
     subpicture_states: &[SubpictureState<'_>],
     next_gop_dts: Option<i64>,
     video_buffer: &mut VideoBuffer,
-    (now, keep): (i128, bool),
+    (now, keep): (i128, Keep),
 ) -> Result<Option<Chosen>, MuxError> {
     let mut best = video_deadline(gop, video, state, total_payload_len)?
         .map(|deadline| (Candidate::Video, deadline));
@@ -530,7 +540,7 @@ fn choose_candidate(
 fn choose_audio(
     audio_states: &[AudioState<'_>],
     next_gop_dts: Option<i64>,
-    (now, keep): (i128, bool),
+    (now, keep): (i128, Keep),
 ) -> Result<(Option<(Candidate, i64)>, Option<Chosen>), MuxError> {
     let mut best: Option<(Candidate, i64)> = None;
     let mut waiting: Option<Chosen> = None;
@@ -541,10 +551,11 @@ fn choose_audio(
         }
         let pts = audio.next_pts()?;
         let usual = i128::from(pts) - pack::LEAD;
-        let room = if keep { audio.room_at()? } else { None };
+        let room = if keep.room { audio.room_at()? } else { None };
         let ready = room.map_or(usual, i128::from).max(usual);
-        // (What waits for longer than the next VOBU can goes with that one.)
-        if next_gop_dts.is_some_and(|dts| ready >= i128::from(dts) - pack::LEAD) {
+        // (What waits for longer than the next VOBU can goes with that one, but at the end of a cell it is to be in.)
+        let in_cell = keep.until.is_some_and(|end| pts < end);
+        if !in_cell && next_gop_dts.is_some_and(|dts| ready >= i128::from(dts) - pack::LEAD) {
             continue;
         }
         if ready > usual && ready > now {
@@ -682,7 +693,7 @@ fn emit_pack(
     audio_states: &mut [AudioState<'_>],
     subpicture_states: &mut [SubpictureState<'_>],
     ref_last: &mut [Option<u32>; 3],
-    first_audio: &mut [Option<u32>; 8],
+    (first_audio, until): (&mut [Option<u32>; 8], Option<i64>),
     nav_sector: u32,
     sector: &mut [u8; SECTOR],
 ) -> Result<(), MuxError> {
@@ -704,7 +715,7 @@ fn emit_pack(
             sector_idx,
             stream_index,
             audio_states,
-            first_audio,
+            (first_audio, until),
             sector,
         ),
         Candidate::Subpicture(stream_index) => {
@@ -780,14 +791,14 @@ fn emit_audio_pack(
     sector_idx: u32,
     stream_index: usize,
     audio_states: &mut [AudioState<'_>],
-    first_audio: &mut [Option<u32>; 8],
+    (first_audio, until): (&mut [Option<u32>; 8], Option<i64>),
     sector: &mut [u8; SECTOR],
 ) -> Result<(), MuxError> {
     let state = audio_states
         .get_mut(stream_index)
         .ok_or_else(|| invalid("missing audio state"))?;
     let tells_size = state.tells_buffer_size();
-    let (payload, pts, starts) = state.build_payload(stream_index, tells_size)?;
+    let (payload, pts, starts) = state.build_payload(stream_index, tells_size, until)?;
     let stream_id = state.pes_stream_id(stream_index)?;
     // A PTS only where a frame starts in the packet (H.222.0 2.7.5).
     let (mut flags2, mut optional) = if starts > 0 {
@@ -1102,11 +1113,11 @@ impl<'a> AudioState<'a> {
                 .len()
                 .checked_sub(self.next_frame)
                 .ok_or_else(|| invalid("AC-3 frame index overflow")),
-            AudioKind::Lpcm(lpcm) => match lpcm.data.len().checked_div(lpcm.frame_bytes) {
+            AudioKind::Lpcm(lpcm, samples) => match samples.len().checked_div(lpcm.frame_bytes) {
                 Some(total) => total
                     .checked_sub(self.next_frame)
                     .ok_or_else(|| invalid("LPCM frame index overflow")),
-                None if lpcm.data.is_empty() => Ok(0),
+                None if samples.is_empty() => Ok(0),
                 None => Err(invalid("LPCM frame_bytes must be non-zero")),
             },
         }
@@ -1119,7 +1130,7 @@ impl<'a> AudioState<'a> {
                 .get(self.next_frame)
                 .map(|frame| frame.pts)
                 .ok_or_else(|| invalid("missing AC-3 frame")),
-            AudioKind::Lpcm(_) => lpcm_pts(self.start_pts, self.next_frame),
+            AudioKind::Lpcm(..) => lpcm_pts(self.start_pts, self.next_frame),
         }
     }
 
@@ -1129,7 +1140,7 @@ impl<'a> AudioState<'a> {
         match self.kind {
             AudioKind::Framed { .. } => None,
             AudioKind::Mpeg { .. } => Some(MPEG_AUDIO_BUFFER),
-            AudioKind::Lpcm(lpcm) => {
+            AudioKind::Lpcm(lpcm, _) => {
                 let ahead = usize::try_from(pack::LEAD / i128::from(LPCM_FRAME_PTS)).unwrap_or(0);
                 let holds = ahead
                     .saturating_mul(lpcm.frame_bytes)
@@ -1167,7 +1178,7 @@ impl<'a> AudioState<'a> {
                     frames.get(heard).map(|frame| frame.pts)
                 }))
             }
-            AudioKind::Lpcm(lpcm) => {
+            AudioKind::Lpcm(lpcm, _) => {
                 let sent = self.next_frame.saturating_mul(lpcm.frame_bytes);
                 over(sent, LPCM_DATA_CAPACITY)
                     .map(|over| {
@@ -1193,11 +1204,13 @@ impl<'a> AudioState<'a> {
     }
 
     /// Build one audio PES payload and return its 90 kHz PTS. With `tells_size` the packet's header is longer by the
-    /// decoder's buffer size.
+    /// decoder's buffer size. Where `until` is given (27 MHz, M6.1440), no frame heard from then on starts in it, but
+    /// for its first.
     fn build_payload(
         &mut self,
         stream_index: usize,
         tells_size: bool,
+        until: Option<i64>,
     ) -> Result<(Vec<u8>, i64, usize), MuxError> {
         let kind = self.kind;
         let capacity = |full: usize| match tells_size {
@@ -1209,10 +1222,14 @@ impl<'a> AudioState<'a> {
         let mpeg = capacity(MPEG_AUDIO_DATA_CAPACITY);
         let (payload, pts, count) = match kind {
             AudioKind::Framed { frames, data, base } => {
-                self.build_ac3_payload(frames, data, base, stream_index, framed)?
+                self.build_ac3_payload((frames, data), base, stream_index, (framed, until))?
             }
-            AudioKind::Lpcm(lpcm) => self.build_lpcm_payload(lpcm, stream_index, lpcm_room)?,
-            AudioKind::Mpeg { frames, data } => self.build_mpeg_payload(frames, data, mpeg)?,
+            AudioKind::Lpcm(lpcm, samples) => {
+                self.build_lpcm_payload((lpcm, samples), stream_index, (lpcm_room, until))?
+            }
+            AudioKind::Mpeg { frames, data } => {
+                self.build_mpeg_payload((frames, data), (mpeg, until))?
+            }
         };
         Ok((payload, to_90k(pts), count))
     }
@@ -1221,7 +1238,7 @@ impl<'a> AudioState<'a> {
     /// the substream byte), or the MPEG audio stream of its number.
     fn pes_stream_id(&self, stream_index: usize) -> Result<u8, MuxError> {
         match self.kind {
-            AudioKind::Framed { .. } | AudioKind::Lpcm(_) => Ok(PRIVATE_STREAM_ID),
+            AudioKind::Framed { .. } | AudioKind::Lpcm(..) => Ok(PRIVATE_STREAM_ID),
             AudioKind::Mpeg { .. } => u8::try_from(stream_index)
                 .ok()
                 .filter(|index| *index < 8)
@@ -1230,12 +1247,12 @@ impl<'a> AudioState<'a> {
         }
     }
 
-    /// Build one PES payload of whole MPEG audio frames (as many as fit in `capacity`), timed by the first of them.
+    /// Build one PES payload of whole MPEG audio frames (as many as fit in `capacity`, and start before `until`), timed
+    /// by the first of them.
     fn build_mpeg_payload(
         &mut self,
-        frames: &[crate::es::Ac3Frame],
-        data: &[u8],
-        capacity: usize,
+        (frames, data): (&[crate::es::Ac3Frame], &[u8]),
+        (capacity, until): (usize, Option<i64>),
     ) -> Result<(Vec<u8>, i64, usize), MuxError> {
         let mut payload = Vec::with_capacity(capacity);
         let mut index = self.next_frame;
@@ -1244,7 +1261,9 @@ impl<'a> AudioState<'a> {
             .map(|frame| frame.pts)
             .ok_or_else(|| invalid("no MPEG audio frames"))?;
         while let Some(frame) = frames.get(index) {
-            if frame.len > capacity - payload.len() {
+            if frame.len > capacity - payload.len()
+                || ends_before(until, frame.pts, !payload.is_empty())
+            {
                 break;
             }
             let end = frame
@@ -1270,13 +1289,13 @@ impl<'a> AudioState<'a> {
     /// (a pack of whole frames only leaves up to a frame's length unused: 11 % of the mux rate of 448 kbit/s 5.1).
     /// The header counts the frames that start in the pack and points at the first of them, whose PTS the pack carries.
     /// DTS frames are packed the same way, but whole (see `whole_frames`).
+    /// Where `until` is given (M6.1440), a frame heard from then on does not start in it, but for its first.
     fn build_ac3_payload(
         &mut self,
-        frames: &[crate::es::Ac3Frame],
-        data: &[u8],
+        (frames, data): (&[crate::es::Ac3Frame], &[u8]),
         base: u8,
         stream_index: usize,
-        capacity: usize,
+        (capacity, until): (usize, Option<i64>),
     ) -> Result<(Vec<u8>, i64, usize), MuxError> {
         let sub_id = sub_stream_id(base, stream_index)?;
         // DTS frames (substreams from 0x88) do not run on into the next pack: a pack holds whole frames.
@@ -1291,6 +1310,9 @@ impl<'a> AudioState<'a> {
                 break;
             };
             if whole_frames && byte == 0 && frame.len > capacity - audio.len() {
+                break;
+            }
+            if byte == 0 && ends_before(until, frame.pts, !audio.is_empty()) {
                 break;
             }
             if byte == 0 {
@@ -1353,16 +1375,16 @@ impl<'a> AudioState<'a> {
     /// Build one LPCM PES payload.
     fn build_lpcm_payload(
         &mut self,
-        lpcm: &LpcmStream,
+        (lpcm, source): (&LpcmStream, &dyn super::VideoBytes),
         stream_index: usize,
-        capacity: usize,
+        (capacity, until): (usize, Option<i64>),
     ) -> Result<(Vec<u8>, i64, usize), MuxError> {
         let sub_id = sub_stream_id(0xA0, stream_index)?;
         if lpcm.frame_bytes == 0 {
             return Err(invalid("LPCM frame_bytes must be non-zero"));
         }
 
-        let total_frames = lpcm.data.len() / lpcm.frame_bytes;
+        let total_frames = source.len() / lpcm.frame_bytes;
         if self.next_frame >= total_frames {
             return Err(invalid("no LPCM frames"));
         }
@@ -1375,7 +1397,17 @@ impl<'a> AudioState<'a> {
             return Err(invalid("LPCM frame too large"));
         }
 
-        let count = remaining.min(max_frames);
+        let mut count = remaining.min(max_frames);
+        // The frames heard from `until` on wait for the next packet (M6.1440).
+        while count > 1
+            && ends_before(
+                until,
+                lpcm_pts(self.start_pts, self.next_frame.saturating_add(count - 1))?,
+                true,
+            )
+        {
+            count -= 1;
+        }
         let count_u8 = u8::try_from(count).map_err(|_| invalid("too many LPCM frames"))?;
         let payload_len = count
             .checked_mul(lpcm.frame_bytes)
@@ -1387,10 +1419,7 @@ impl<'a> AudioState<'a> {
         let byte_end = byte_start
             .checked_add(payload_len)
             .ok_or_else(|| invalid("LPCM payload overflow"))?;
-        let samples = lpcm
-            .data
-            .get(byte_start..byte_end)
-            .ok_or_else(|| invalid("LPCM data out of range"))?;
+        let samples = source.bytes(byte_start..byte_end)?;
 
         let frame_no = u8::try_from(self.next_frame % 20)
             .map_err(|_| invalid("LPCM frame number overflow"))?;
@@ -1424,7 +1453,7 @@ impl<'a> AudioState<'a> {
         payload.push(frame_no);
         payload.push(attr);
         payload.push(0x80);
-        payload.extend_from_slice(samples);
+        payload.extend_from_slice(&samples);
 
         let pts = lpcm_pts(self.start_pts, self.next_frame)?;
         self.next_frame = self
@@ -1516,6 +1545,12 @@ impl<'a> SubpictureState<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether a frame heard from `pts` on waits for the next packet: `until` (M6.1440) ends the packet before it, where it
+/// is `not_first` in the packet.
+fn ends_before(until: Option<i64>, pts: i64, not_first: bool) -> bool {
+    not_first && until.is_some_and(|end| pts >= end)
 }
 
 /// Compute an LPCM frame PTS in 27 MHz units.

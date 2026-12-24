@@ -223,6 +223,43 @@ impl SubtitleTrack {
         self.set_stretches(spans);
     }
 
+    /// M6.1307: an edge of a clip, its head when `head` or else its end, is taken back from `from` to `to` on the timeline
+    /// and nothing else moves: the subtitles its trim had cut off there are shown again, as far back as the file goes and
+    /// as the stretch beside it allows. Without a stretch cut there nothing changes.
+    pub(crate) fn uncover(&mut self, (from, to): (Tick, Tick), head: bool) {
+        let mut spans = self.stretches();
+        let file_end = |span: &SubtitleSpan| span.end.map_or(i64::MAX, |end| end.0);
+        if head {
+            let by = from.0.saturating_sub(to.0);
+            let Some(at) = spans.iter().position(|span| span.shown().0 == from.0) else {
+                return;
+            };
+            let limit = at
+                .checked_sub(1)
+                .and_then(|before| spans.get(before))
+                .map_or(0, file_end)
+                .max(0);
+            if let Some(span) = spans.get_mut(at).filter(|_| by > 0) {
+                let back = span.start.0.saturating_sub(by).max(limit);
+                span.start = Tick(back.min(span.start.0));
+            }
+        } else {
+            let by = to.0.saturating_sub(from.0);
+            let Some(at) = spans.iter().position(|span| span.shown().1 == from.0) else {
+                return;
+            };
+            let limit = spans
+                .get(at.saturating_add(1))
+                .map_or(i64::MAX, |span| span.start.0);
+            if let Some(span) = spans.get_mut(at).filter(|_| by > 0)
+                && let Some(end) = span.end
+            {
+                span.end = Some(Tick(end.0.saturating_add(by).min(limit).max(end.0)));
+            }
+        }
+        self.set_stretches(spans);
+    }
+
     /// The clip that plays from `start` to `end` moves along the track by `by`, its subtitles with it; those that were
     /// shown where it plays now go. (`end` is `Tick(i64::MAX)` for the last clip: nothing comes after it.)
     pub(crate) fn move_with_clip(&mut self, (start, end): (Tick, Tick), by: Tick) {

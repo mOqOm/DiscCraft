@@ -311,6 +311,7 @@ fn label_text(
         value.round().clamp(0.0, f32::from(u16::MAX)) as u16
     };
     MenuText {
+        frame_scale: None,
         text: text.to_owned(),
         x: pixels(x),
         y: pixels(y),
@@ -634,6 +635,7 @@ mod tests {
             time: Tick(seconds * 254_016_000_000),
             name: name.to_owned(),
             poster: None,
+            ..Default::default()
         };
         project.timeline_mut(id).ok_or("timeline")?.chapters = vec![
             chapter(0, "Opening"),

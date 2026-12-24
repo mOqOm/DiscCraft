@@ -24,6 +24,8 @@ disccraft-spu.workspace = true
 disccraft-transcode.workspace = true
 # M6.710: the structural check of the discs the tests build, and the slides it builds them from.
 disccraft-vm.workspace = true
+# M6.1375: the commands a built disc is to have.
+disccraft-nav.workspace = true
 png.workspace = true
 # The video of a title whose image is counted (M6.1010).
 disccraft-mpeg2venc.workspace = true

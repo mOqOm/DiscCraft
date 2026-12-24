@@ -5,10 +5,12 @@
 //! 続行、キャンセル = 中止。ウィンドウの × も同じ確認を通す。
 
 use crate::DiscCraftApp;
+use crate::app::Selection;
 use crate::i18n::{tl, tlf};
 use crate::new_project::NewProjectForm;
 
 use craft_ui::sections::DialogRole;
+use disccraft_project::TimelineId;
 use egui::Context;
 use std::path::PathBuf;
 
@@ -27,6 +29,29 @@ pub(crate) enum PendingAction {
     NewProject(Box<NewProjectForm>),
 }
 
+/// M6.1307: a Delete that takes timelines with it, waiting on the question Encore asks once before it deletes them
+/// (Yes / No).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingRemoval {
+    /// What was to be deleted.
+    pub(crate) selection: Selection,
+    /// Whether the rows chosen with it go too ([`DiscCraftApp::remove_chosen`]).
+    pub(crate) chosen: bool,
+    /// The timelines it takes (those chosen, and those in a folder that goes).
+    pub(crate) timelines: Vec<TimelineId>,
+}
+
+/// M6.1374: a colour set's Delete, waiting on the question Encore asks first (Yes / No; encore-behavior.md 9.58 and
+/// 9.80). It deleted the set at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingSetRemoval {
+    /// The command that deletes it: `colorset.delete` (a timeline's, from the Properties panel or Timeline ▸ Edit Timeline
+    /// Color Set…) or `menucolorset.delete` (a menu's, from Menu ▸ Edit Menu Color Set…).
+    pub(crate) command: &'static str,
+    /// The set's name.
+    pub(crate) name: String,
+}
+
 impl DiscCraftApp {
     /// 未保存の変更があれば確認を出してから、なければすぐ `action` を実行する。
     ///
@@ -34,11 +59,15 @@ impl DiscCraftApp {
     /// went around it). While a build, Transcode Now or Render of the project runs, closing, opening or making a
     /// project asks first whether to stop it ([`Self::show_stop_prompt`]); it went on in the background for a
     /// project no longer open. Exit is as the window's ×: a build that is cut short leaves nothing that looks done
-    /// (M6.684).
+    /// (M6.684). M6.1413: with edits put off (made once the GOPs of a video just imported are read), once they are made:
+    /// the user takes them as made.
     pub(crate) fn confirm_or_run(&mut self, ctx: &Context, action: PendingAction) {
         if self.disc.is_writing() {
             self.status =
                 tl!("A disc is being written. Stop it or wait for it to finish first.").to_owned();
+            return;
+        }
+        if self.waits_for_put_off(crate::put_off::AfterPutOff::Action(action.clone())) {
             return;
         }
         if action != PendingAction::Exit && self.jobs_running() {
@@ -145,6 +174,106 @@ impl DiscCraftApp {
         }
     }
 
+    /// M6.1307: the question before timelines are deleted, as Encore asks it, once for the whole Delete (Yes / No): one
+    /// timeline is named, several are "the selected timelines". Yes deletes all; No deletes the rest of what was chosen
+    /// but keeps the timelines and the folders they are in (as Encore, which deleted a menu chosen with them).
+    pub(crate) fn show_removal_prompt(&mut self, ui: &mut egui::Ui) {
+        let Some(pending) = &self.pending_removal else {
+            return;
+        };
+        let question = match pending.timelines.as_slice() {
+            [] => {
+                self.pending_removal = None;
+                return;
+            }
+            [timeline] => {
+                let name = self
+                    .session
+                    .project
+                    .timeline(*timeline)
+                    .map(|found| found.name.clone())
+                    .unwrap_or_default();
+                tlf!(
+                    "Delete the timeline “{name}” from the project? The chapter playlists made from it are deleted too.",
+                    name = name
+                )
+            }
+            _ => tl!(
+                "Delete the selected timelines from the project? The chapter playlists made from them are deleted too."
+            )
+            .to_string(),
+        };
+        let answer = crate::widgets::dialog("confirm_timeline_removal", "DiscCraft")
+            .button(tl!("Yes"), DialogRole::Accept)
+            .button(tl!("No"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(360.0);
+                ui.label(question.as_str());
+            });
+        let yes = match answer {
+            crate::widgets::DialogAnswer::Open => return,
+            crate::widgets::DialogAnswer::Picked(0) => true,
+            crate::widgets::DialogAnswer::Picked(_) => false,
+            crate::widgets::DialogAnswer::Closed => {
+                self.pending_removal = None;
+                return;
+            }
+        };
+        let Some(pending) = self.pending_removal.take() else {
+            return;
+        };
+        self.removal_asked = true;
+        if yes {
+            if pending.chosen {
+                self.remove_chosen(pending.selection);
+            } else {
+                self.remove_object(pending.selection);
+            }
+        } else {
+            self.remove_all_but_timelines(&pending);
+        }
+        self.removal_asked = false;
+    }
+
+    /// M6.1374: the question before a colour set is deleted, as Encore asks it: Yes deletes the set (a menu's Color Set
+    /// dialog that shows it then shows the menu's own copy of its colours, as before), No keeps it.
+    pub(crate) fn show_set_removal_prompt(&mut self, ui: &mut egui::Ui) {
+        let Some(pending) = self.pending_set_removal.clone() else {
+            return;
+        };
+        let answer = crate::widgets::dialog("confirm_color_set_removal", tl!("Delete Color Set"))
+            .button(tl!("Yes"), DialogRole::Accept)
+            .button(tl!("No"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(360.0);
+                ui.label(tlf!("Delete the color set “{name}”?", name = pending.name));
+            });
+        match answer {
+            crate::widgets::DialogAnswer::Open => {}
+            crate::widgets::DialogAnswer::Picked(0) => {
+                self.pending_set_removal = None;
+                let deleted =
+                    self.run_command(pending.command, serde_json::json!({ "name": pending.name }));
+                // M6.1377: as Encore's, the Menu Color Set dialog of the set deleted shows Menu Default (the menus on
+                // the set went to it).
+                if let Some(dialog) = self.color_set_dialog.as_mut()
+                    && deleted.is_some()
+                    && pending.command == "menucolorset.delete"
+                    && dialog.named.as_ref() == Some(&pending.name)
+                {
+                    dialog.named = None;
+                    dialog.kind = disccraft_project::MenuColorSetKind::MenuDefault;
+                    if let Some(set) = self.session.project.menu_default_color_set {
+                        dialog.draft = set;
+                    }
+                }
+            }
+            crate::widgets::DialogAnswer::Picked(_) | crate::widgets::DialogAnswer::Closed => {
+                self.pending_set_removal = None;
+            }
+        }
+    }
+
     /// Asks the running build, Transcode Now or Render to stop (as the Progress panel's Stop).
     fn stop_jobs(&mut self) {
         if self.build_job.on_thread() || self.transcode_job.on_thread() {
@@ -203,6 +332,8 @@ impl DiscCraftApp {
         if self.allow_close {
             // M9.71: DiscCraft quits; the autosaved copy goes (a crash leaves it for the next start).
             self.recovery_exiting();
+            // M6.1403: the Build panel's place, for the next time the project is opened.
+            self.remember_build_place();
             return CloseDecision::Close;
         }
         if self.disc.is_writing() {
@@ -212,11 +343,16 @@ impl DiscCraftApp {
             .to_owned();
             return CloseDecision::Hold;
         }
+        // M6.1413: not before the edits put off are made (then it asks about them, as below).
+        if self.waits_for_put_off(crate::put_off::AfterPutOff::Action(PendingAction::Exit)) {
+            return CloseDecision::Hold;
+        }
         if self.session.dirty {
             self.pending_action = Some(PendingAction::Exit);
             return CloseDecision::Hold;
         }
         self.recovery_exiting();
+        self.remember_build_place();
         CloseDecision::Close
     }
 }
@@ -234,7 +370,12 @@ enum Choice {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
 
     use super::PendingAction;
     use crate::i18n::{tl, tlf};
@@ -412,5 +553,113 @@ mod tests {
         window.app.confirm_or_run(&ctx, PendingAction::Exit);
         assert!(window.app.stop_prompt.is_none());
         assert!(window.app.allow_close);
+    }
+
+    /// M6.1307: Encore asks before it deletes a timeline from the project (Yes / No), once for each timeline a Delete
+    /// takes, those in a folder that goes with it too. No keeps everything; Yes deletes it (one step of Edit ▸ Undo).
+    /// Other items go without a question, as before.
+    #[test]
+    fn deleting_a_timeline_asks_first() {
+        use crate::app::Selection;
+        use disccraft_project::TimelineId;
+        let mut window = Window::new();
+        let mut timeline = |name: &str| {
+            TimelineId(
+                window.run("timeline.create", json!({ "name": name }))["timeline"]
+                    .as_u64()
+                    .unwrap(),
+            )
+        };
+        let (feature, extra, more) = (timeline("Feature"), timeline("Extra"), timeline("More"));
+        let question = |name: &str| {
+            tlf!(
+                "Delete the timeline “{name}” from the project? The chapter playlists made from it are deleted too.",
+                name = name
+            )
+        };
+        let there =
+            |window: &Window, id: TimelineId| window.app.session.project.timeline(id).is_some();
+
+        window.app.remove_object(Selection::Timeline(feature));
+        let _ = window.settle();
+        assert!(window.shows(&question("Feature")), "{:?}", window.shown);
+        let _ = window.click(tl!("No"));
+        assert!(window.app.pending_removal.is_none());
+        assert!(there(&window, feature), "No keeps it");
+
+        window.app.remove_object(Selection::Timeline(feature));
+        let _ = window.settle();
+        let _ = window.click(tl!("Yes"));
+        assert!(!there(&window, feature), "Yes deletes it");
+        assert_eq!(window.app.status, tl!("Deleted"));
+
+        // Two timelines chosen with a menu: one question for both, as Encore asks it; No keeps the timelines and still
+        // deletes the menu (as Encore did).
+        let selected = tl!(
+            "Delete the selected timelines from the project? The chapter playlists made from them are deleted too."
+        );
+        let menu = disccraft_project::MenuId(
+            window.run("menu.create", json!({ "name": "Main" }))["menu"]
+                .as_u64()
+                .unwrap(),
+        );
+        let picks = vec![
+            Selection::Timeline(extra),
+            Selection::Timeline(more),
+            Selection::Menu(menu),
+        ];
+        window.app.select(Selection::Timeline(extra));
+        window.app.project_picks = picks;
+        window.app.remove_chosen(Selection::Timeline(extra));
+        let _ = window.settle();
+        assert!(window.shows(selected), "{:?}", window.shown);
+        assert!(!window.shows(&question("Extra")));
+        let _ = window.click(tl!("No"));
+        assert!(window.app.pending_removal.is_none());
+        assert!(
+            there(&window, extra) && there(&window, more),
+            "No keeps them"
+        );
+        assert!(
+            !window.app.session.project.menus.contains_key(&menu),
+            "the menu goes"
+        );
+
+        // A folder with two timelines in it: the same one question; No keeps the folder and both.
+        let folder = window.run("project.createFolder", json!({ "name": "Extras" }))["folder"]
+            .as_u64()
+            .unwrap();
+        for id in [extra, more] {
+            let _ = window.run(
+                "project.moveToFolder",
+                json!({ "id": id.0, "folder": folder }),
+            );
+        }
+        window.app.remove_object(Selection::Folder(folder));
+        let _ = window.settle();
+        assert!(window.shows(selected), "{:?}", window.shown);
+        let _ = window.click(tl!("No"));
+        assert!(there(&window, extra) && there(&window, more));
+        assert!(window.app.session.project.folders.contains_key(&folder));
+
+        window.app.remove_object(Selection::Folder(folder));
+        let _ = window.settle();
+        let _ = window.click(tl!("Yes"));
+        assert!(window.app.pending_removal.is_none(), "asked once");
+        assert!(!there(&window, extra) && !there(&window, more));
+        assert!(!window.app.session.project.folders.contains_key(&folder));
+        let _ = window.run("edit.undo", json!({}));
+        assert!(
+            there(&window, extra) && there(&window, more),
+            "one step of Undo"
+        );
+
+        // A folder without timelines goes at once.
+        let empty = window.run("project.createFolder", json!({ "name": "Empty" }))["folder"]
+            .as_u64()
+            .unwrap();
+        window.app.remove_object(Selection::Folder(empty));
+        assert!(window.app.pending_removal.is_none());
+        assert!(!window.app.session.project.folders.contains_key(&empty));
     }
 }

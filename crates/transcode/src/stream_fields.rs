@@ -62,10 +62,27 @@ impl FieldsFrom {
 
     /// Whether the stream's top field comes first.
     pub(crate) fn top_first(self) -> bool {
+        self.top_first_made(true)
+    }
+
+    /// M6.1316: whether the stream's top field comes first, when it makes the fields of pictures of their own times (a
+    /// source of another rate) with the top one first if `made_top_first` (an NTSC SD Blu-ray's the bottom one, as
+    /// Encore's): an interlaced source of the stream's rate keeps its own order.
+    pub(crate) fn top_first_made(self, made_top_first: bool) -> bool {
         match self {
             Self::Fields(top_first) => top_first,
-            Self::Frames | Self::Moments => true,
+            Self::Frames | Self::Moments => made_top_first,
         }
+    }
+}
+
+/// M6.1316: the pictures of a frame's two fields, the earlier one first, as its top field's and its bottom field's: the
+/// earlier in the bottom field when the stream shows it first (`top_first` false).
+pub(crate) fn top_and_bottom<T>([first, second]: [T; 2], top_first: bool) -> [T; 2] {
+    if top_first {
+        [first, second]
+    } else {
+        [second, first]
     }
 }
 

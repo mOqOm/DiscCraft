@@ -6,11 +6,16 @@
 //! M6.1180: so does a Blu-ray's. There the player plays the menu's playlist again, and the pictures, the sound and the keys
 //! stop for half a second to a second each time, however long the loop is: it gets more plays in a row than a DVD's.
 
+use std::ops::Range;
+use std::sync::Arc;
+
 use disccraft_project::{DiscKind, MenuLoops};
-use disccraft_psmux::es::{LpcmStream, VideoStream};
+use disccraft_psmux::es::VideoStream;
+use disccraft_psmux::mux::MuxError;
 use disccraft_transcode::hd::{AccessUnit, HdCodec, HdOptions};
 
 use super::play::{DVD_BITRATE, frame_time};
+use super::sources::{MenuBytes, MenuSound, joined, resized};
 
 /// A DVD's loop as long as this is played once between two jumps back (seconds), and a shorter one until it is.
 const DVD_LONG_ENOUGH: u32 = 10;
@@ -19,6 +24,17 @@ const DVD_LONG_ENOUGH: u32 = 10;
 const BLURAY_LONG_ENOUGH: u32 = 20;
 const BLURAY_TOGETHER: u32 = 30;
 const SEQUENCE_END: [u8; 4] = [0, 0, 1, 0xB7];
+
+/// Where the MPEG-2 video `data` ends without its sequence end code, if it has one.
+fn without_the_end(data: &MenuBytes) -> Option<usize> {
+    let end = data.len().checked_sub(SEQUENCE_END.len())?;
+    let last = data.bytes(end..data.len()).ok()?;
+    Some(if last == SEQUENCE_END {
+        end
+    } else {
+        data.len()
+    })
+}
 
 /// The plays in a row of a loop of `part` frames at `rate` (numerator, denominator) on a disc of `kind`.
 fn plays_in_a_row(kind: DiscKind, part: u64, (num, den): (u32, u32)) -> u64 {
@@ -128,7 +144,7 @@ impl Run {
 
     /// One play's MPEG-2 `video` (`data`), coded with a GOP that starts on the loop point's picture, as the disc has it.
     /// `None` when no GOP starts there.
-    pub(super) fn video(self, data: &[u8], video: &VideoStream) -> Option<Vec<u8>> {
+    pub(super) fn video(self, data: &MenuBytes, video: &VideoStream) -> Option<MenuBytes> {
         let first = video.pictures.iter().map(|picture| picture.pts).min()?;
         let mut shown: Vec<_> = video.pictures.iter().collect();
         shown.sort_by_key(|picture| picture.pts);
@@ -136,17 +152,26 @@ impl Run {
         if !(from.gop_start && from.closed_gop && from.has_sequence_header) || from.pts < first {
             return None;
         }
-        let whole = data.strip_suffix(&SEQUENCE_END).unwrap_or(data);
-        let part = whole.get(from.offset..)?;
-        let later = usize::try_from(self.loops_there().checked_sub(1)?).ok()?;
-        let length = part.len().checked_mul(later)?.checked_add(data.len())?;
-        let mut all = Vec::with_capacity(length.checked_add(SEQUENCE_END.len())?);
-        all.extend_from_slice(whole);
-        for _ in 0..later {
-            all.extend_from_slice(part);
+        let whole = without_the_end(data)?;
+        if from.offset >= whole {
+            return None;
         }
-        all.extend_from_slice(&SEQUENCE_END);
-        Some(all)
+        let ended: MenuBytes = Arc::new(SEQUENCE_END.to_vec());
+        let plays = self.plays_of(data, 0..whole, from.offset);
+        Some(joined(plays.chain([(ended, 0..SEQUENCE_END.len())])))
+    }
+
+    /// The bytes of the plays on the disc, one of which is `play` of `data`, a loop starting at its byte `start`.
+    fn plays_of(
+        self,
+        data: &MenuBytes,
+        play: Range<usize>,
+        start: usize,
+    ) -> impl Iterator<Item = (MenuBytes, Range<usize>)> {
+        (0..self.loops_there()).map(move |loops| {
+            let from = if loops == 0 { play.start } else { start };
+            (Arc::clone(data), from..play.end)
+        })
     }
 
     /// One play's HD video (`data`, its access units `units`), coded with a group that starts on the loop point's picture, as
@@ -154,9 +179,9 @@ impl Run {
     /// too empty at its end.
     pub(super) fn units(
         self,
-        (data, units): (&[u8], &[AccessUnit]),
+        (data, units): (&MenuBytes, &[AccessUnit]),
         options: &HdOptions,
-    ) -> Option<(Vec<u8>, Vec<AccessUnit>)> {
+    ) -> Option<(MenuBytes, Vec<AccessUnit>)> {
         let rate = (options.fps_num, options.fps_den);
         let time = |frame: u64| frame_time(frame, rate, 90_000);
         let start = time(self.intro)?;
@@ -174,22 +199,22 @@ impl Run {
             return None;
         }
         // (MPEG-2 video may end with a sequence end, which is the end of all the plays'.)
+        let last = units.last()?;
+        let end = usize::try_from(last.offset.checked_add(u64::from(last.len))?).ok()?;
         let whole = match options.codec {
-            HdCodec::Mpeg2 => data.strip_suffix(&SEQUENCE_END).unwrap_or(data),
-            _ => data,
+            HdCodec::Mpeg2 => without_the_end(&resized(data, end))?,
+            _ => end,
         };
         let begin = usize::try_from(part.first()?.offset).ok()?;
-        let again = whole.get(begin..)?;
-        let mut all = whole.to_vec();
+        let again = whole.checked_sub(begin)?;
         let mut there = units.to_vec();
         if let Some(last) = there.last_mut() {
-            let cut = data.len().checked_sub(whole.len())?;
-            last.len = last.len.checked_sub(u32::try_from(cut).ok()?)?;
+            last.len = last.len.checked_sub(u32::try_from(end - whole).ok()?)?;
         }
         let part: Vec<AccessUnit> = there.get(from..)?.to_vec();
         for play in 1..self.loops_there() {
             let later = time(self.part.checked_mul(play)?)?;
-            let moved = u64::try_from(all.len().checked_sub(begin)?).ok()?;
+            let moved = u64::try_from(again).ok()?.checked_mul(play)?;
             for unit in &part {
                 there.push(AccessUnit {
                     offset: unit.offset.checked_add(moved)?,
@@ -198,9 +223,9 @@ impl Run {
                     ..unit.clone()
                 });
             }
-            all.extend_from_slice(again);
         }
-        let fits = disccraft_transcode::hd::data_fits_the_buffer(&all, &there, options)
+        let all = joined(self.plays_of(data, 0..whole, begin));
+        let fits = fits_the_buffer((&all, &there), options)
             && disccraft_transcode::hd::late_groups(&there, options, 0).is_none();
         fits.then_some((all, there))
     }
@@ -208,41 +233,44 @@ impl Run {
     /// One play's 16-bit `sound`, of the length of its pictures, as the disc has it: each loop's after the one before
     /// without a break, also where the menu's `seconds` end a moment before its last picture does and the sound with them
     /// (but for a menu whose sound would be more than a frame ahead of its pictures at the end).
-    pub(super) fn sound(self, sound: &LpcmStream, rate: (u32, u32), seconds: f64) -> LpcmStream {
-        let sample = usize::from(sound.channels) * 2;
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    pub(super) fn sound(
+        self,
+        sound: &MenuSound,
+        rate: (u32, u32),
+        seconds: f64,
+    ) -> Result<MenuSound, MuxError> {
+        let stream = &sound.stream;
+        let sample = usize::from(stream.channels) * 2;
         // The bytes before a frame.
         let at = |frame: u64| {
-            let samples = frame_time(frame, rate, sound.sample_rate).unwrap_or(0);
-            usize::try_from(samples)
-                .unwrap_or(0)
-                .saturating_mul(sample)
-                .min(MOST_SOUND)
+            let samples = frame_time(frame, rate, stream.sample_rate).unwrap_or(0);
+            usize::try_from(samples).unwrap_or(0).saturating_mul(sample)
         };
-        let mut play = sound.data.clone();
         let whole = at(self.intro.saturating_add(self.part));
-        play.resize(whole, 0);
-        // `as` saturates, and a menu is minutes at most.
+        let play = resized(&sound.samples, whole);
+        // `as` saturates, and a menu is hours at most.
         let told =
-            ((seconds * f64::from(sound.sample_rate)).round() as usize).saturating_mul(sample);
-        let silent = |from: &usize| play.iter().skip(*from).all(|byte| *byte == 0);
+            ((seconds * f64::from(stream.sample_rate)).round() as usize).saturating_mul(sample);
+        // (What is after it is less than a frame's.)
+        let rest = whole.saturating_sub(told).min(at(2));
+        let rest = play.bytes(whole.saturating_sub(rest)..whole)?;
+        let silent = rest.iter().all(|byte| *byte == 0);
         let later = usize::try_from(self.loops_there().saturating_sub(1)).unwrap_or(usize::MAX);
         let together = |from: &usize| (whole - *from).saturating_mul(later) <= at(1);
         let end = Some(told)
             .filter(|told| *told > 0 && *told < whole)
-            .filter(|told| silent(told) && together(told))
+            .filter(|told| silent && together(told))
             .unwrap_or(whole);
-        let part = play.get(at(self.intro)..end).unwrap_or_default();
-        let total = at(self.frames());
-        let mut data = Vec::with_capacity(total);
-        data.extend_from_slice(play.get(..end).unwrap_or_default());
-        for _ in 1..self.loops_there() {
-            data.extend_from_slice(part);
-        }
-        data.resize(total.next_multiple_of(sound.frame_bytes.max(1)), 0);
-        LpcmStream {
-            data,
-            ..sound.clone()
-        }
+        let all = joined(self.plays_of(&play, 0..end, at(self.intro)));
+        let total = at(self.frames()).next_multiple_of(stream.frame_bytes.max(1));
+        Ok(MenuSound {
+            stream: stream.clone(),
+            samples: resized(&all, total),
+        })
     }
 }
 
@@ -270,11 +298,22 @@ pub(super) fn fits_main_level(video: &VideoStream) -> bool {
     true
 }
 
-/// More sound than a menu has: the longest, with the plays of a short one, takes 58 MB.
-const MOST_SOUND: usize = 1 << 28;
+/// Whether a Blu-ray player's buffer holds the access units of `data` encoded with `options` at their maximum bit rate.
+pub(super) fn fits_the_buffer(
+    (data, units): (&MenuBytes, &[AccessUnit]),
+    options: &HdOptions,
+) -> bool {
+    disccraft_transcode::hd::units_fit_the_buffer(units, options, &mut |unit| {
+        let start = usize::try_from(unit.offset).ok()?;
+        let end = start.checked_add(usize::try_from(unit.len).ok()?)?;
+        data.bytes(start..end).ok()
+    })
+}
 
 #[cfg(test)]
 mod tests {
+    use disccraft_psmux::es::LpcmStream;
+
     use super::*;
 
     const NTSC: (u32, u32) = (30_000, 1001);
@@ -381,25 +420,32 @@ mod tests {
     /// The sound of a loop goes on with the next one's first sample: eight seconds of it are a moment shorter than the 240
     /// pictures.
     #[test]
-    fn the_sound_goes_on_from_play_to_play() {
+    fn the_sound_goes_on_from_play_to_play() -> Result<(), MuxError> {
         let rate = NTSC;
         let samples = 8 * 48_000;
         let sample = |at: usize| ((at % 30_000) as u16 + 1).to_be_bytes();
         let frame_bytes = 160;
         let mut data: Vec<u8> = (0..samples).flat_map(sample).collect();
         data.resize(240 * 1001 * 48 / 30 * 2, 0);
-        let sound = LpcmStream {
-            sample_rate: 48_000,
-            channels: 1,
-            bits: 16,
-            data,
-            frame_bytes,
-            channel_mask: 0,
+        let sound = MenuSound {
+            stream: LpcmStream {
+                sample_rate: 48_000,
+                channels: 1,
+                bits: 16,
+                data: Vec::new(),
+                frame_bytes,
+                channel_mask: 0,
+            },
+            samples: Arc::new(data),
+        };
+        let heard_in = |run: Run, sound: &MenuSound, seconds: f64| {
+            let all = run.sound(sound, rate, seconds)?.samples;
+            all.bytes(0..all.len())
         };
         for (start, plays) in [(None, 2), (Some(150), 4)] {
             let run = Run::of(DVD, MenuLoops::Forever, 240, start, rate);
             let intro = start.unwrap_or(0) as usize * 1001 * 48 / 30;
-            let all = run.sound(&sound, rate, 8.0).data;
+            let all = heard_in(run, &sound, 8.0)?;
             let whole = run.frames() as usize * 1001 * 48 / 30;
             assert_eq!(all.len(), (whole * 2).next_multiple_of(frame_bytes));
             let heard = samples + (plays - 1) * (samples - intro);
@@ -414,17 +460,18 @@ mod tests {
             assert!(all[heard * 2..].iter().all(|byte| *byte == 0));
         }
         // Half a frame short in each of ten plays, the last one's sound would be heard a sixth of a second early.
-        let sound = LpcmStream {
-            data: vec![1; 2 * (48_048 - 600)],
+        let sound = MenuSound {
+            samples: Arc::new(vec![1; 2 * (48_048 - 600)]),
             ..sound
         };
         let run = Run::of(DVD, MenuLoops::Forever, 30, None, rate);
-        let all = run.sound(&sound, rate, (48_048.0 - 600.0) / 48_000.0).data;
+        let all = heard_in(run, &sound, (48_048.0 - 600.0) / 48_000.0)?;
         for play in 0..10 {
             let at = play * 48_048 * 2;
             assert!(all[at..at + 2 * 47_448].iter().all(|byte| *byte == 1));
             let quiet = &all[at + 2 * 47_448..(at + 2 * 48_048).min(all.len())];
             assert!(quiet.iter().all(|byte| *byte == 0), "{play}");
         }
+        Ok(())
     }
 }

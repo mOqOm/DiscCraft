@@ -259,6 +259,19 @@ fn the_encode_shows_the_same_moment_at_the_same_time() {
             "{rate}: given to the fields"
         );
         let film = rate == "24000/1001";
+        // The Project Preview shows the fields in the order the encode makes them, as the engine's `kept_fields` asks:
+        // M6.1319, on a DVD a progressive source's the bottom one first, as Encore's DVD makes them (this had taken
+        // them for the top one first), which the encode's headers say.
+        let made = disccraft_dvd::made_fields(&project);
+        let top_first = disccraft_transcode::made_fields_top_first(&source, ntsc, made);
+        if !film {
+            assert_eq!(top_first, Some(false), "{rate}: the bottom field first");
+            assert_eq!(
+                disccraft_transcode::field_type(&encoded),
+                Some(disccraft_transcode::FieldType::LowerFirst),
+                "{rate}: the encode's fields"
+            );
+        }
         for seconds in [0.5_f64, 1.4, 2.6] {
             if film {
                 let (_, _, ours) = disccraft_transcode::frame_at(&encoded, seconds).unwrap();
@@ -273,20 +286,26 @@ fn the_encode_shows_the_same_moment_at_the_same_time() {
                 );
                 continue;
             }
-            each_field_shows_its_moment(&encoded, seconds, fps, &footage_frame);
+            each_field_shows_its_moment(
+                &encoded,
+                (seconds, fps),
+                top_first.unwrap(),
+                &footage_frame,
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
 /// The 12 fields of six frames (10 pictures of 25 a second) of the 29.97 encode `encoded` from `seconds` each show the
-/// frame of the `fps` footage (`footage_frame`) at the field's own time: as the Project Preview shows them, and in the
-/// encode's lines. Those by their brightness: read whole, a frame of two pictures has the colours of either in both (a
-/// line of colour lies beside lines of the two), so its RGB is some 8 dB less like the footage's.
+/// frame of the `fps` footage (`footage_frame`) at the field's own time: as the Project Preview shows them (the top
+/// field first if `top_first`), and in the encode's lines. Those by their brightness: read whole, a frame of two
+/// pictures has the colours of either in both (a line of colour lies beside lines of the two), so its RGB is some 8 dB
+/// less like the footage's.
 fn each_field_shows_its_moment(
     encoded: &Path,
-    seconds: f64,
-    fps: f64,
+    (seconds, fps): (f64, f64),
+    top_first: bool,
     footage_frame: &dyn Fn(i32) -> Vec<u8>,
 ) {
     let disc = 30_000.0 / 1001.0;
@@ -295,11 +314,12 @@ fn each_field_shows_its_moment(
     let mut of_two = 0;
     for frame in first..first + 6 {
         let (_, _, whole) = reader.frame((frame as f64 + 0.5) / disc).unwrap();
-        // The top field is the first; a picture that starts within a millisecond of a field is the field's.
+        // The first field is the top one if `top_first`; a picture that starts within a millisecond of a field is the
+        // field's.
         let [top, bottom] = [true, false].map(|top| {
-            let field = 2 * frame + i64::from(!top);
+            let field = 2 * frame + i64::from(top != top_first);
             let expected = ((field as f64 / (2.0 * disc) + 0.001) * fps).floor() as i32;
-            let (_, _, shown) = reader.disc_field(field, (disc, true), (720, 480)).unwrap();
+            let (_, _, shown) = reader.disc_field(field, (disc, top_first), (720, 480)).unwrap();
             let (seen, seen_score) = looks_like(&shown, expected, footage_frame);
             let (best, score) = looks_like(&field_lines(&whole, top), expected, |number| {
                 field_lines(&footage_frame(number), top)

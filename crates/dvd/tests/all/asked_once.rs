@@ -10,7 +10,7 @@ use disccraft_project::{AudioTrack, Project};
 use disccraft_psmux::mux::{MuxInput, mux_vobs};
 
 /// `frames` NTSC pictures, each of one shade, with a GOP every 15.
-fn video(frames: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+pub(crate) fn video(frames: usize) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut encoder = Encoder::new(EncoderConfig {
         standard: disccraft_mpeg2venc::Standard::Ntsc,
         gop_size: 15,
@@ -35,7 +35,7 @@ fn video(frames: usize) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 /// `stream` as a program stream.
-fn packed(stream: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+pub(crate) fn packed(stream: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     let parsed = disccraft_psmux::es::parse_video(stream, 27_000_000)?;
     let mut sink = disccraft_psmux::sink::MemorySink::default();
     let _ = mux_vobs(

@@ -10,6 +10,16 @@ use disccraft_test_support::{ffmpeg, ffprobe, fixtures, make_fixture};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The name of the M10.22 test's HD MPEG-2 transport stream `width` wide. (M6.1334: the 1440 one with High-1440's buffer:
+/// it had 9 Mbit, more than the level allows, and is converted now. A new name, so that it is made again.)
+fn hd_mpeg2_name(width: u32) -> String {
+    if width == 1440 {
+        "mpeg2_1440x1080i_h14.m2ts".to_owned()
+    } else {
+        format!("mpeg2_{width}x1080i.m2ts")
+    }
+}
+
 /// Three seconds of interlaced 1080i H.264 with a key picture every second (closed GOPs, B pictures), and a tone
 /// that is 440 Hz in the first second, 880 Hz in the second and 1320 Hz in the third.
 fn fixture(ffmpeg: &Path, container: &str) -> Option<PathBuf> {
@@ -356,8 +366,8 @@ fn hd_mpeg2_in_a_transport_stream_goes_on_the_disc_as_it_is() {
         eprintln!("ffmpeg / ffprobe not found; skipping");
         return;
     };
-    for (width, level) in [(1440_u32, "6"), (1920, "4")] {
-        let video = fixtures().join(format!("mpeg2_{width}x1080i.m2ts"));
+    for (width, level, buffer) in [(1440_u32, "6", "7340032"), (1920, "4", "9M")] {
+        let video = fixtures().join(hd_mpeg2_name(width));
         if !video.is_file() {
             std::fs::create_dir_all(fixtures()).unwrap();
             let part = disccraft_test_support::temp_path(&video);
@@ -367,9 +377,10 @@ fn hd_mpeg2_in_a_transport_stream_goes_on_the_disc_as_it_is() {
                 .args(["-f", "lavfi", "-i"])
                 .arg("sine=frequency=440:sample_rate=48000")
                 .args(["-t", "3", "-c:v", "mpeg2video", "-pix_fmt", "yuv420p"])
-                // Main profile at High-1440 (6) or High (4) level, interlaced, two B pictures, a GOP of 15.
+                // Main profile at High-1440 (6) or High (4) level, interlaced, two B pictures, a GOP of 15, and the buffer
+                // the level has at the most (M6.1334).
                 .args(["-profile:v", "4", "-level:v", level])
-                .args(["-b:v", "18M", "-maxrate", "25M", "-bufsize", "9M"])
+                .args(["-b:v", "18M", "-maxrate", "25M", "-bufsize", buffer])
                 .args(["-vf", "setfield=tff", "-flags", "+ildct+ilme"])
                 .args(["-bf", "2", "-g", "15"])
                 .args(["-aspect", "16:9", "-ac", "2", "-c:a", "ac3", "-b:a", "192k"])
@@ -457,8 +468,20 @@ fn hd_mpeg2_in_a_transport_stream_goes_on_the_disc_as_it_is() {
             text.contains("Mpeg2Video { video_format: 4, frame_rate: 4, aspect: 3 }"),
             "{text}"
         );
-        // On a disc of another format it is encoded like any other video (it can be decoded).
+        // M6.1326: on a disc of another format it stays in its own, as Encore CS6 keeps it (a 1080i title on a 720p disc);
+        // given another format of its own (Transcode Settings) it is encoded like any other video (it can be decoded).
+        // (It was encoded on the 720p disc: every title was in the disc's format.)
         p.settings.bd_video = BdVideo::Hd720p59;
+        let title = p.timelines.values().next().unwrap();
+        let kept = if width == 1440 {
+            BdVideo::Hd1440i59
+        } else {
+            BdVideo::Hd1080i59
+        };
+        assert_eq!(disccraft_dvd::title_bd_video(&p, title), kept, "{width}");
+        let estimate = disccraft_dvd::estimate(&p).unwrap();
+        assert!(estimate.transcode_seconds.abs() < 1e-9, "{estimate:?}");
+        p.assets.get_mut(&v).unwrap().bluray_video = Some(BdVideo::Hd720p59);
         let estimate = disccraft_dvd::estimate(&p).unwrap();
         assert!(estimate.transcode_seconds > 2.0, "{estimate:?}");
         if std::env::var_os("DISCCRAFT_KEEP_OUTPUT").is_none() {
@@ -593,9 +616,12 @@ fn trimmed_and_joined(width: u32) {
         eprintln!("ffmpeg not found; skipping");
         return;
     };
-    let video = fixtures().join(format!("mpeg2_{width}x1080i.m2ts"));
+    let video = fixtures().join(hd_mpeg2_name(width));
     if !video.is_file() {
-        eprintln!("mpeg2_{width}x1080i.m2ts fixture not found (made by the M10.22 test); skipping");
+        eprintln!(
+            "{} fixture not found (made by the M10.22 test); skipping",
+            hd_mpeg2_name(width)
+        );
         return;
     }
     let mut p = Project::default();
@@ -674,11 +700,11 @@ fn trimmed_and_joined(width: u32) {
 /// beside one 1920 clip: the disc's width (the 1440 clip encoded).
 #[test]
 fn a_title_of_mostly_hdv_clips_is_made_at_1440() {
-    let narrow = fixtures().join("mpeg2_1440x1080i.m2ts");
+    let narrow = fixtures().join(hd_mpeg2_name(1440));
     let full = fixtures().join("mpeg2_1920x1080i.m2ts");
     if !narrow.is_file() || !full.is_file() {
         eprintln!(
-            "mpeg2_1440x1080i.m2ts / mpeg2_1920x1080i.m2ts fixtures not found (made by the M10.22 test); skipping"
+            "mpeg2_1440x1080i_h14.m2ts / mpeg2_1920x1080i.m2ts fixtures not found (made by the M10.22 test); skipping"
         );
         return;
     }
@@ -747,10 +773,10 @@ fn an_hdv_clip_joins_a_clip_encoded_at_1440() {
         eprintln!("ffmpeg / ffprobe not found; skipping");
         return;
     };
-    let narrow = fixtures().join("mpeg2_1440x1080i.m2ts");
+    let narrow = fixtures().join(hd_mpeg2_name(1440));
     let sd = fixtures().join("ntsc.m2v");
     if !narrow.is_file() || !sd.is_file() {
-        eprintln!("mpeg2_1440x1080i.m2ts / ntsc.m2v fixtures not found; skipping");
+        eprintln!("mpeg2_1440x1080i_h14.m2ts / ntsc.m2v fixtures not found; skipping");
         return;
     }
     let mut p = Project::default();
@@ -774,6 +800,11 @@ fn an_hdv_clip_joins_a_clip_encoded_at_1440() {
     let out = fixtures().join("bd_hdv_mixed_out");
     let _ = std::fs::remove_dir_all(&out);
     let _ = build_bdmv(&p, &out).unwrap();
+    // M6.1388: the SD clip's Blu-ray Transcode Status and the Project Preview find its encode (they looked for it at
+    // 1920 x 1080).
+    let cache = out.join("disccraft-cache");
+    assert!(disccraft_bd::hd_transcoded(&p, &cache, b));
+    assert!(disccraft_bd::hd_clip_video(&p, &cache, t, 1).is_some());
     let stream = out.join("BDMV/STREAM/00001.m2ts");
     // Every picture 1440 x 1080, shown 16:9.
     let probe = Command::new(&ffprobe)

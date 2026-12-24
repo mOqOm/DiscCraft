@@ -54,6 +54,14 @@ use crate::sandbox::Sandbox;
 /// The window's size in the sweep (points).
 const SCREEN: egui::Vec2 = egui::vec2(1600.0, 1000.0);
 
+/// M6.1463: the passes with nothing a double click is given before the pass that looks. Both its clicks come in one
+/// pass, and craft-ui reads a press's phases one a pass: the first click's release gives way to the second press in that
+/// pass, which then reads its press and its release in the passes after it, and a control of a sheet in Properties or of
+/// the chapter playlist's lists is done a pass later still (its click, in the pass after the one it came in). With fewer,
+/// the second click was done at the next gesture, which then had two undo steps ("Add Chapter + Delete Entry", "Set
+/// Slideshow Manual Advance + Create Slide Subtitle"), and the gesture that made it one.
+pub(crate) const PASSES_AFTER_DOUBLE_CLICK: usize = 2;
+
 /// What is selected when an action runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pick {
@@ -627,6 +635,7 @@ impl World {
                 name: name.to_owned(),
                 kind,
                 set: set.to_owned(),
+                default_for: Vec::new(),
             };
             let items = vec![
                 item(
@@ -654,7 +663,7 @@ impl World {
             app.user_library = UserLibrary {
                 items,
                 sets: vec!["Mine".to_owned()],
-                unread: Vec::new(),
+                ..UserLibrary::default()
             };
         }
         // M6.621: the PSD's pages and layer tree read here, outside the timed passes, into the caches the window draws
@@ -752,6 +761,12 @@ impl World {
             let output = ctx.run_ui(input, |ui| {
                 if let Some(action) = action.take() {
                     app.run_action(ui, action);
+                    // M6.1453: the Blu-ray import's dialog, which opens only for a disc's folder (the sweep has none).
+                    if action == Action::ImportBluray && app.bluray_dialog.is_none() {
+                        let missing = std::env::temp_dir().join("disccraft-sweep-no-bluray");
+                        app.bluray_dialog =
+                            Some(crate::bluray_import::BlurayDraft::sample(&missing));
+                    }
                 }
                 app.ui(ui);
             });
@@ -1842,12 +1857,58 @@ struct Sweep {
     dir: PathBuf,
     clicked: HashSet<String>,
     report: Report,
-    deadline: Instant,
+    clock: Clock,
+    /// M6.1453: the checks of `DISCCRAFT_SWEEP_ROUNDTRIP` ([`Sweep::check_round_trip`]).
+    round_trip: RoundTrip,
+}
+
+/// How long a sweep has worked, and how long it may.
+///
+/// M6.1342: what counts is the processor time of the sweep's own thread, not the clock on the wall. The sweeps run side
+/// by side, more of them than there are processors free beside the gate's other tests, and a sweep that waits for a
+/// processor has done nothing: on a machine three to eleven times slower than a quiet one eight of the ten windows'
+/// sweeps ended at half of their gestures ("ran out of time") with nothing wrong. A sweep that goes on for ever, or
+/// a window that has become many times slower, uses its thread's time as before, however busy the machine is; a pass
+/// that waits (for a lock, for a program) is found by the watchdog ([`FROZEN_PASS`]).
+#[derive(Clone, Copy)]
+struct Clock {
+    started: Instant,
+    /// The thread's processor time when the sweep started; `None` where the system does not say it (the clock on the
+    /// wall counts then).
+    computed: Option<Duration>,
+    limit: Duration,
+}
+
+impl Clock {
+    fn start(limit: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            computed: disccraft_platform::cpu_time::of_this_thread(),
+            limit,
+        }
+    }
+
+    /// How long the sweep has worked. (Of the thread that started it.)
+    fn worked(&self) -> Duration {
+        match (
+            self.computed,
+            disccraft_platform::cpu_time::of_this_thread(),
+        ) {
+            (Some(before), Some(now)) => now.saturating_sub(before),
+            _ => self.started.elapsed(),
+        }
+    }
+
+    fn is_up(&self) -> bool {
+        self.worked() >= self.limit
+    }
 }
 
 /// M6.696: with `DISCCRAFT_SWEEP_TIMES=<file>`, each pass of at least `DISCCRAFT_SWEEP_TIMES_MS` (else 100) ms is
 /// written to the end of that file as a line: the milliseconds, the sweep's name and the gestures that led there
-/// (tab-separated): to find the passes that are slow without being a problem.
+/// (tab-separated): to find the passes that are slow without being a problem. M6.1453: how long the pass worked, as
+/// [`is_slow`] counts it (where the system says it), not the clock: on a machine running many sweeps at once, passes
+/// of a tenth of a second took seconds on the clock.
 fn record_pass_time(name: &str, took: Duration, path: &[String]) {
     static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Some(file) = std::env::var_os("DISCCRAFT_SWEEP_TIMES") else {
@@ -1875,8 +1936,17 @@ fn record_pass_time(name: &str, took: Duration, path: &[String]) {
 
 /// M6.697: with `DISCCRAFT_SWEEP_UNDO=<file>`, each action or gesture that left more than one undo step is written to
 /// the end of that file as a line: the steps, the sweep's name, the steps' labels and the gestures that led there
-/// (tab-separated): one thing the user did should be one Edit ▸ Undo.
-fn record_undo_steps(name: &str, world: &World, before: usize, path: &[String]) {
+/// (tab-separated): one thing the user did should be one Edit ▸ Undo. M6.1453: but for a double click (two clicks), the
+/// window's whole history is written beside the file too (`<file>.histories/`), for `DISCCRAFT_SWEEP_REPLAY`, and its
+/// name is the line's last column. M6.1463: for a double click too, but for one whose steps all have one label (its two
+/// clicks).
+fn record_undo_steps(
+    name: &str,
+    world: &World,
+    before: usize,
+    path: &[String],
+    history: &[String],
+) {
     static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Some(file) = std::env::var_os("DISCCRAFT_SWEEP_UNDO") else {
         return;
@@ -1888,13 +1958,36 @@ fn record_undo_steps(name: &str, world: &World, before: usize, path: &[String]) 
     if added.len() < 2 {
         return;
     }
+    let _guard = WRITE.lock();
+    let mut replay = String::new();
+    let two_clicks = path
+        .last()
+        .is_some_and(|last| last.contains("(double click"))
+        && added.iter().all(|label| added.first() == Some(label));
+    if !two_clicks {
+        static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut folder = std::ffi::OsString::from(&file);
+        folder.push(".histories");
+        let folder = PathBuf::from(folder);
+        let numbered = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let history_file = folder.join(format!(
+            "{}-{}-{numbered}.txt",
+            name.replace([',', ' ', '/'], "_"),
+            std::process::id()
+        ));
+        if std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&history_file, history.join("\n")))
+            .is_ok()
+        {
+            replay = format!("\t{}", history_file.display());
+        }
+    }
     let line = format!(
-        "{}\t{name}\t{}\t{}\n",
+        "{}\t{name}\t{}\t{}{replay}\n",
         added.len(),
         added.join(" + "),
         path.join(" ▸ ")
     );
-    let _guard = WRITE.lock();
     if let Ok(mut out) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1905,8 +1998,185 @@ fn record_undo_steps(name: &str, world: &World, before: usize, path: &[String]) 
     }
 }
 
+/// M6.1453: with `DISCCRAFT_SWEEP_ROUNDTRIP=<file>`, each action or gesture that changed the project is checked: Edit ▸
+/// Undo of the steps it added brings back the project as it was, Edit ▸ Redo brings back what it made, and the project
+/// saved and opened again (as File ▸ Open does) is the same. What fails is written to the end of that file as a line:
+/// the check (`undo`, `redo`, `reopen`, and `no step` for a change that made no undo step), the sweep's name, where the
+/// project differs and how, and the gestures that led there (tab-separated). Past [`disccraft_engine::UNDO_LIMIT`] the
+/// oldest step goes as a new one comes: how many a gesture added is not known there, and its undo is not checked.
+#[derive(Default)]
+struct RoundTrip {
+    /// The project as the last gesture left it: what the next one starts from.
+    last: Option<Before>,
+    /// The changes checked.
+    checked: usize,
+    /// The changes whose undo was not checked: more steps than [`MOST_STEPS_UNDONE`] (M6.1463: and no longer those at
+    /// the undo limit).
+    passed_over: usize,
+    /// The lines written.
+    found: usize,
+}
+
+/// The most undo steps one gesture's check takes back (Edit ▸ Undo that many times, then Redo).
+const MOST_STEPS_UNDONE: usize = 20;
+
+/// The project before a gesture, with its session's document, revision and undo steps.
+struct Before {
+    document: u64,
+    revision: u64,
+    steps: usize,
+    project: disccraft_project::Project,
+}
+
+impl Before {
+    fn of(session: &disccraft_engine::Session) -> Self {
+        Self {
+            document: session.document(),
+            revision: session.revision,
+            steps: session.undo_depth(),
+            project: session.project.clone(),
+        }
+    }
+
+    /// Whether `session` is still where this was taken (nothing changed since; the words of the display language
+    /// follow it without a revision).
+    fn is_now(&self, session: &disccraft_engine::Session) -> bool {
+        self.document == session.document()
+            && self.revision == session.revision
+            && self.steps == session.undo_depth()
+            && self.project.words == session.project.words
+    }
+}
+
+/// Whether `now` is the project `was`, the words of the display language apart: they are the session's, which an undo
+/// and a redo give the project they bring back.
+/// (M6.1463: it was the same whenever the words were, which they almost always are: the checks of the round trip saw
+/// only a change of the display language.)
+fn same(was: &disccraft_project::Project, now: &disccraft_project::Project) -> bool {
+    if was.words == now.words {
+        return was == now;
+    }
+    let mut now = now.clone();
+    now.words = was.words;
+    *was == now
+}
+
+/// Where `now` differs from `was` (the first place, as a JSON pointer, with both values), when what is saved differs.
+fn difference(was: &disccraft_project::Project, now: &disccraft_project::Project) -> String {
+    let as_json = |project| serde_json::to_value(project).map_err(|error| error.to_string());
+    let (json_was, json_now) = match (as_json(was), as_json(now)) {
+        (Ok(json_was), Ok(json_now)) => (json_was, json_now),
+        (Err(error), _) | (_, Err(error)) => return format!("(not written as JSON: {error})"),
+    };
+    if let Some(found) = first_difference(&json_was, &json_now, "") {
+        return found;
+    }
+    // What is not saved.
+    if was.words != now.words {
+        return format!("(not saved) /words: {:?} → {:?}", was.words, now.words);
+    }
+    let sound_unknown = was.assets.iter().find_map(|(id, asset)| {
+        let now = now.assets.get(id)?;
+        (asset.sound_unknown != now.sound_unknown).then(|| {
+            format!(
+                "(not saved) /assets/{}/sound_unknown: {} → {}",
+                id.0, asset.sound_unknown, now.sound_unknown
+            )
+        })
+    });
+    sound_unknown.unwrap_or_else(|| "(in what is not saved)".to_owned())
+}
+
+/// The first place where `now` differs from `was`, under `at`.
+fn first_difference(was: &Value, now: &Value, at: &str) -> Option<String> {
+    let short = |value: Option<&Value>| {
+        value.map_or_else(
+            || "(none)".to_owned(),
+            |value| {
+                let text = value.to_string();
+                if text.chars().count() > 120 {
+                    format!("{}…", text.chars().take(120).collect::<String>())
+                } else {
+                    text
+                }
+            },
+        )
+    };
+    match (was, now) {
+        (Value::Object(a), Value::Object(b)) => a.keys().chain(b.keys()).find_map(|key| {
+            let at = format!("{at}/{key}");
+            match (a.get(key), b.get(key)) {
+                (Some(x), Some(y)) => first_difference(x, y, &at),
+                (x, y) => Some(format!("{at}: {} → {}", short(x), short(y))),
+            }
+        }),
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => a
+            .iter()
+            .zip(b)
+            .enumerate()
+            .find_map(|(n, (x, y))| first_difference(x, y, &format!("{at}/{n}"))),
+        _ if was == now => None,
+        _ => Some(format!("{at}: {} → {}", short(Some(was)), short(Some(now)))),
+    }
+}
+
+/// `project` saved in `dir` and opened again as File ▸ Open opens it: where what the file keeps differs, if it does.
+fn reopened(dir: &Path, project: &disccraft_project::Project) -> Option<String> {
+    let file = dir.join("round-trip.dcproj");
+    if let Err(error) = disccraft_project::save(project, &file) {
+        return Some(format!("not saved: {error}"));
+    }
+    let opened = disccraft_engine::Session::open(&file);
+    let _ = std::fs::remove_file(&file);
+    match opened {
+        Ok(opened) => {
+            let as_json = |project| disccraft_project::to_json(project).unwrap_or_default();
+            if as_json(project) == as_json(&opened.project) {
+                None
+            } else {
+                Some(difference(project, &opened.project))
+            }
+        }
+        Err(error) => Some(format!("not opened: {error}")),
+    }
+}
+
+/// M6.1453: `DISCCRAFT_SWEEP_SEED=<n>` (else 0): what deep mode types into the fields, and the command sweep's mixes.
+fn sweep_seed() -> u64 {
+    std::env::var("DISCCRAFT_SWEEP_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or(0)
+}
+
+/// What deep mode types into a field (then Enter): `-1` (M6.607), with a seed other than 0 one of [`TYPED`] chosen by
+/// the seed and the field, so that runs with other seeds put other values in.
+fn typed_into(field: &str) -> &'static str {
+    const TYPED: [&str; 10] = [
+        "-1",
+        "0",
+        "4294967296",
+        "0.5",
+        "1e400",
+        "abc",
+        "",
+        "名前 2",
+        "99:99:99:99",
+        "-0.0001",
+    ];
+    let seed = sweep_seed();
+    if seed == 0 {
+        return TYPED[0];
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    (seed, field).hash(&mut hasher);
+    let n = usize::try_from(hasher.finish() % TYPED.len() as u64).unwrap_or(0);
+    TYPED[n]
+}
+
 /// A pass slower than this is a problem (the window would stop answering for that long):
-/// `DISCCRAFT_SWEEP_SLOW_SECS`, else 10 s (`cargo xtask coverage` allows more, its build is slower).
+/// `DISCCRAFT_SWEEP_SLOW_SECS`, else 10 s (`cargo xtask coverage` allows more, its build is slower). What counts is how
+/// long the pass worked ([`is_slow`]).
 fn slow_pass() -> Duration {
     Duration::from_secs(
         std::env::var("DISCCRAFT_SWEEP_SLOW_SECS")
@@ -1916,7 +2186,31 @@ fn slow_pass() -> Duration {
     )
 }
 
-/// A pass that has not ended in this long is a freeze: the watchdog stops the tests with how it was reached.
+/// Whether a pass that took `took` on the clock and worked for `worked` (its thread's processor time, where the system
+/// says it) is a problem ([`slow_pass`]).
+///
+/// M6.1369: only the time it worked counts. On a machine with more threads than processors a single pass waited 30 to
+/// 72 s for a processor while it worked for a tenth of a second, far more than the passes of the minute around it (which
+/// M6.1342 measured it against); a pass that waits for a lock or a program is the watchdog's ([`FROZEN_PASS`]). The clock
+/// on the wall counts where the system does not say how long a thread worked.
+fn is_slow(took: Duration, worked: Option<Duration>, limit: Duration) -> bool {
+    worked.map_or(took > limit, |worked| worked > limit)
+}
+
+/// Runs `pass`, and says how long it took on the clock and how long its thread worked (where the system says it).
+fn timed<T>(pass: impl FnOnce() -> T) -> (T, Duration, Option<Duration>) {
+    let started = Instant::now();
+    let worked_before = disccraft_platform::cpu_time::of_this_thread();
+    let result = pass();
+    let took = started.elapsed();
+    let worked = worked_before
+        .zip(disccraft_platform::cpu_time::of_this_thread())
+        .map(|(before, now)| now.saturating_sub(before));
+    (result, took, worked)
+}
+
+/// A pass that has not ended in this long is a freeze: the watchdog stops the tests with how it was reached. (On the
+/// clock: a pass that waits for a lock or a program works for none of it. The slowest pass on a busy machine took 72 s.)
 const FROZEN_PASS: Duration = Duration::from_secs(180);
 
 /// The pass each sweep is in: when it started and how it was reached.
@@ -1933,12 +2227,10 @@ fn start_watchdog() {
             .spawn(|| {
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
-                    let frozen = IN_PASS.lock().ok().and_then(|passes| {
-                        passes
-                            .iter()
-                            .find(|(_, (since, _))| since.elapsed() > FROZEN_PASS)
-                            .map(|(name, (_, path))| format!("{name}: {path}"))
-                    });
+                    let frozen = IN_PASS
+                        .lock()
+                        .ok()
+                        .and_then(|passes| frozen_pass(&passes, Instant::now(), FROZEN_PASS));
                     if let Some(frozen) = frozen {
                         eprintln!(
                             "UI sweep: a pass has not ended in {} s (the window froze): {frozen}",
@@ -1951,6 +2243,19 @@ fn start_watchdog() {
     });
 }
 
+/// The first of `passes` (a sweep's name, when its pass started, how it was reached) that has not ended in `limit` at
+/// `now`: the sweep's name and the path.
+fn frozen_pass(
+    passes: &BTreeMap<String, (Instant, String)>,
+    now: Instant,
+    limit: Duration,
+) -> Option<String> {
+    passes
+        .iter()
+        .find(|(_, (since, _))| now.saturating_duration_since(*since) > limit)
+        .map(|(name, (_, path))| format!("{name}: {path}"))
+}
+
 /// The file the settings of this process's windows are kept in.
 fn settings_file() -> Option<PathBuf> {
     crate::workspace::settings_dir().map(|dir| dir.join("config.toml"))
@@ -1958,8 +2263,8 @@ fn settings_file() -> Option<PathBuf> {
 
 impl Sweep {
     /// One run: a new window with `pick` selected and `action` run, then clicks on what it shows; `base` is what
-    /// the window shows with nothing run (its controls are clicked once per selection).
-    fn run(&mut self, pick: Pick, action: Option<Action>, base: &HashSet<String>) -> Option<Seen> {
+    /// the window shows with nothing run (its controls are clicked once per selection). `None` when a panic stopped it.
+    fn run(&mut self, pick: Pick, action: Option<Action>, base: &HashSet<String>) -> Option<()> {
         self.settings = settings_file().and_then(|file| std::fs::read(file).ok());
         let mut world = World::new(&self.dir, self.depth, pick);
         self.report.runs += 1;
@@ -1969,26 +2274,49 @@ impl Sweep {
             action.map_or("(nothing run)".to_owned(), |a| format!("{a:?}")),
         ];
         self.history.clone_from(&path);
-        let steps_before = world.app.session.undo_depth();
-        let mut seen = self.pass(
-            &mut world,
-            Vec::new(),
-            egui::Modifiers::NONE,
-            action,
-            &path,
-            true,
-        )?;
-        for _ in 0..2 {
-            seen = self.pass(
-                &mut world,
-                Vec::new(),
-                egui::Modifiers::NONE,
-                None,
-                &path,
-                true,
-            )?;
+        self.press_all(&mut world, (pick, action), base, &mut path)?;
+        self.finish_background(&mut world, &path)
+    }
+
+    /// M6.1342: the work the window has on threads of its own (a disc label, a menu's PSD) goes on after the last gesture:
+    /// the window looks on until it is done, so that it is seen to end and what it says is read, and nothing of it is
+    /// written once the sweep's folder is removed.
+    fn finish_background(&mut self, world: &mut World, path: &[String]) -> Option<()> {
+        let started = Instant::now();
+        while world.app.has_background_work() {
+            if started.elapsed() > FROZEN_PASS {
+                self.note(
+                    &format!(
+                        "work on a thread of its own has not ended in {} s",
+                        FROZEN_PASS.as_secs()
+                    ),
+                    path,
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let none = egui::Modifiers::NONE;
+            let _ = self.pass(world, Vec::new(), none, None, path, false)?;
         }
-        record_undo_steps(&self.name, &world, steps_before, &path);
+        Some(())
+    }
+
+    /// The gestures of a run in `world` (`path`: how it was reached): what `action` shows, else the window's own.
+    fn press_all(
+        &mut self,
+        world: &mut World,
+        (pick, action): (Pick, Option<Action>),
+        base: &HashSet<String>,
+        path: &mut Vec<String>,
+    ) -> Option<()> {
+        let steps_before = world.app.session.undo_depth();
+        let project_before = self.round_trip_before(world);
+        let mut seen = self.pass(world, Vec::new(), egui::Modifiers::NONE, action, path, true)?;
+        for _ in 0..2 {
+            seen = self.pass(world, Vec::new(), egui::Modifiers::NONE, None, path, true)?;
+        }
+        record_undo_steps(&self.name, world, steps_before, path, &self.history);
+        self.check_round_trip(world, project_before, path);
         // The window's own controls once per selection (all of them in the run with nothing run), the ones an action
         // opened once for that action.
         let root = path[1].clone();
@@ -2014,7 +2342,7 @@ impl Sweep {
         // What the window showed before the last gesture: what it shows now and did not then is what the gesture
         // opened (a menu's items, a dialog), done first.
         let mut before: HashSet<String> = HashSet::new();
-        while clicks < budget && Instant::now() < self.deadline {
+        while clicks < budget && !self.clock.is_up() {
             // Enough of what the window's last gesture opened: closed, back to the window's own gestures.
             let limited = action.is_none() && since_base >= self.depth.opened;
             if limited && since_base == self.depth.opened {
@@ -2022,22 +2350,15 @@ impl Sweep {
                 for _ in 0..2 {
                     let none = egui::Modifiers::NONE;
                     let _ = self.pass(
-                        &mut world,
+                        world,
                         press(egui::Key::Escape, none),
                         none,
                         None,
-                        &path,
+                        path,
                         false,
                     )?;
                 }
-                seen = self.pass(
-                    &mut world,
-                    Vec::new(),
-                    egui::Modifiers::NONE,
-                    None,
-                    &path,
-                    true,
-                )?;
+                seen = self.pass(world, Vec::new(), egui::Modifiers::NONE, None, path, true)?;
             }
             // What the action (or the last click) opened comes first, the closing buttons last; the drags and the
             // items on canvases when the rest has been done.
@@ -2090,8 +2411,10 @@ impl Sweep {
                 .map(|shown| shown.key.clone())
                 .collect();
             let steps_before = world.app.session.undo_depth();
-            seen = self.perform(&mut world, &control, &mut path)?;
-            record_undo_steps(&self.name, &world, steps_before, &path);
+            let project_before = self.round_trip_before(world);
+            seen = self.perform(world, &control, path)?;
+            record_undo_steps(&self.name, world, steps_before, path, &self.history);
+            self.check_round_trip(world, project_before, path);
             // Back to the window when what is open has nothing left to do (Escape closes it).
             let done = |seen: &Seen, clicked: &HashSet<String>| {
                 let mut open = seen
@@ -2106,16 +2429,16 @@ impl Sweep {
             }
             if action.is_some() && done(&seen, &self.clicked) {
                 seen = self.pass(
-                    &mut world,
+                    world,
                     press(egui::Key::Escape, egui::Modifiers::NONE),
                     egui::Modifiers::NONE,
                     None,
-                    &path,
+                    path,
                     true,
                 )?;
             }
         }
-        Some(seen)
+        Some(())
     }
 
     /// Does `control`'s gesture in `world` (`path`: how it was reached): what the window shows after it.
@@ -2133,13 +2456,24 @@ impl Sweep {
                 let mut events = click(at, primary);
                 if control.text && self.depth.typing {
                     events.extend(press(egui::Key::A, egui::Modifiers::COMMAND));
-                    events.push(egui::Event::Text("-1".to_owned()));
+                    // (Nothing typed: the field emptied.)
+                    match typed_into(&control.key) {
+                        "" => events.extend(press(egui::Key::Backspace, none)),
+                        text => events.push(egui::Event::Text(text.to_owned())),
+                    }
                     events.extend(press(egui::Key::Enter, none));
                 }
                 vec![(events, none)]
             }
             Gesture::RightClick => vec![(click(at, secondary), none)],
-            Gesture::DoubleClick => vec![(double_click(at), none)],
+            // M6.1463: and passes with nothing for its second click ([`PASSES_AFTER_DOUBLE_CLICK`]).
+            Gesture::DoubleClick => {
+                let mut steps = vec![(double_click(at), none)];
+                steps.extend(
+                    std::iter::repeat_with(|| (Vec::new(), none)).take(PASSES_AFTER_DOUBLE_CLICK),
+                );
+                steps
+            }
             Gesture::Input { events, modifiers } => {
                 let mut all = vec![egui::Event::PointerMoved(at)];
                 all.extend(events.iter().cloned());
@@ -2200,25 +2534,24 @@ impl Sweep {
         look: bool,
     ) -> Option<Seen> {
         self.report.passes += 1;
-        let started = Instant::now();
         if let Ok(mut passes) = IN_PASS.lock() {
-            let _ = passes.insert(self.name.clone(), (started, path.join(" ▸ ")));
+            let _ = passes.insert(self.name.clone(), (Instant::now(), path.join(" ▸ ")));
         }
-        let result = world.pass(events, modifiers, action, look);
+        let (result, took, worked) = timed(|| world.pass(events, modifiers, action, look));
         if let Ok(mut passes) = IN_PASS.lock() {
             let _ = passes.remove(&self.name);
         }
-        let took = started.elapsed();
-        record_pass_time(&self.name, took, path);
-        if took > slow_pass() {
-            self.note(
-                &format!(
-                    "a pass took {:.0} s ({})",
-                    took.as_secs_f64(),
-                    path.last().map_or("", String::as_str)
-                ),
-                path,
+        record_pass_time(&self.name, worked.unwrap_or(took), path);
+        if is_slow(took, worked, slow_pass()) {
+            let mut what = format!(
+                "a pass took {:.0} s ({})",
+                took.as_secs_f64(),
+                path.last().map_or("", String::as_str)
             );
+            if let Some(worked) = worked {
+                let _ = write!(what, ", at work for {:.1} s", worked.as_secs_f64());
+            }
+            self.note(&what, path);
         }
         match result {
             Ok(seen) => {
@@ -2242,7 +2575,9 @@ impl Sweep {
                     self.note(&format!("a row the keys pass over: {}", row.what), &path);
                 }
                 let status = world.app.status.to_lowercase();
-                if status.contains("unexpectedly") || status.contains("panicked") {
+                // ("internal error": work on a thread of its own panicked.)
+                let stopped = ["unexpectedly", "panicked", "internal error"];
+                if stopped.iter().any(|word| status.contains(word)) {
                     self.note(&format!("status: {}", world.app.status), path);
                 }
                 Some(seen)
@@ -2291,6 +2626,112 @@ impl Sweep {
             );
         }
         let _ = self.report.problems.insert(what.to_owned(), text);
+    }
+
+    /// The project before a gesture, for [`Sweep::check_round_trip`] (that the last check left, while nothing changed
+    /// since): `None` without `DISCCRAFT_SWEEP_ROUNDTRIP`.
+    fn round_trip_before(&mut self, world: &World) -> Option<Before> {
+        std::env::var_os("DISCCRAFT_SWEEP_ROUNDTRIP")?;
+        let session = &world.app.session;
+        Some(match self.round_trip.last.take() {
+            Some(last) if last.is_now(session) => last,
+            _ => Before::of(session),
+        })
+    }
+
+    /// M6.1453: the checks of `DISCCRAFT_SWEEP_ROUNDTRIP` ([`RoundTrip`]) of what a gesture did to the project.
+    fn check_round_trip(&mut self, world: &mut World, before: Option<Before>, path: &[String]) {
+        static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let (Some(file), Some(before)) = (std::env::var_os("DISCCRAFT_SWEEP_ROUNDTRIP"), before)
+        else {
+            return;
+        };
+        let session = &world.app.session;
+        // A new or another project (New Project, Open), or nothing changed.
+        if session.document() != before.document || session.revision == before.revision {
+            self.round_trip.last = Some(Before::of(session));
+            return;
+        }
+        let after = session.project.clone();
+        let steps = session.undo_depth();
+        let mut found = Vec::new();
+        if !same(&before.project, &after) {
+            self.round_trip.checked += 1;
+            if steps > before.steps && steps - before.steps <= MOST_STEPS_UNDONE {
+                let added = steps - before.steps;
+                for _ in 0..added {
+                    world.app.undo();
+                }
+                if !same(&before.project, &world.app.session.project) {
+                    found.push((
+                        "undo",
+                        difference(&before.project, &world.app.session.project),
+                    ));
+                }
+                for _ in 0..added {
+                    world.app.redo();
+                }
+                if !same(&after, &world.app.session.project) {
+                    found.push(("redo", difference(&after, &world.app.session.project)));
+                }
+            } else if steps == before.steps && steps >= disccraft_engine::UNDO_LIMIT {
+                // M6.1463: a full history drops its oldest step for each new one, so the steps it added are as many
+                // undos as bring the project before back (most gestures of a long sweep come here: their undo was not
+                // checked).
+                let mut undone = 0;
+                let mut first = None;
+                let back = loop {
+                    if undone == MOST_STEPS_UNDONE {
+                        break false;
+                    }
+                    world.app.undo();
+                    undone += 1;
+                    let now = &world.app.session.project;
+                    if same(&before.project, now) {
+                        break true;
+                    }
+                    first.get_or_insert_with(|| difference(&before.project, now));
+                };
+                if !back {
+                    let first = first.unwrap_or_default();
+                    found.push((
+                        "undo",
+                        format!("(not back in {MOST_STEPS_UNDONE} undos; after one) {first}"),
+                    ));
+                }
+                for _ in 0..undone {
+                    world.app.redo();
+                }
+                if !same(&after, &world.app.session.project) {
+                    found.push(("redo", difference(&after, &world.app.session.project)));
+                }
+            } else if steps == before.steps {
+                found.push(("no step", difference(&before.project, &after)));
+            } else if steps >= before.steps {
+                self.round_trip.passed_over += 1;
+            }
+            // (Fewer steps: the gesture was an undo, which takes nothing back.)
+            if let Some(how) = reopened(&self.dir, &after) {
+                found.push(("reopen", how));
+            }
+        }
+        self.round_trip.last = Some(Before::of(&world.app.session));
+        if found.is_empty() {
+            return;
+        }
+        self.round_trip.found += found.len();
+        let _guard = WRITE.lock();
+        if let Ok(mut out) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+        {
+            use std::io::Write as _;
+            for (check, how) in found {
+                let line = format!("{check}\t{}\t{how}\t{}\n", self.name, path.join(" ▸ "));
+                let _ = out.write_all(line.as_bytes());
+            }
+        }
     }
 
     /// The controls the window shows with `pick` selected and nothing run.
@@ -2354,9 +2795,8 @@ fn sweep(pick: Pick, share: Share) {
             Share::Actions(n) => n + 1,
         }
     ));
-    let started = Instant::now();
-    // `DISCCRAFT_SWEEP_LIMIT_SECS` (`cargo xtask coverage`: its build is slower), else 10 minutes (a busy machine
-    // takes twice as long as a quiet one), 3 hours deep.
+    // How long the sweep's thread may work ([`Clock`]): `DISCCRAFT_SWEEP_LIMIT_SECS` (`cargo xtask coverage`: its build
+    // is slower), else 10 minutes, 3 hours deep.
     let limit = std::env::var("DISCCRAFT_SWEEP_LIMIT_SECS")
         .ok()
         .and_then(|secs| secs.parse().ok())
@@ -2377,7 +2817,8 @@ fn sweep(pick: Pick, share: Share) {
         dir: dir.clone(),
         clicked: HashSet::new(),
         report: Report::default(),
-        deadline: started + limit,
+        clock: Clock::start(limit),
+        round_trip: RoundTrip::default(),
     };
     let base = sweep.base(pick);
     match share {
@@ -2398,7 +2839,7 @@ fn sweep(pick: Pick, share: Share) {
                 }
                 before = now;
             }
-            if Instant::now() >= sweep.deadline {
+            if sweep.clock.is_up() {
                 sweep.report.problem(
                     "the sweep ran out of time",
                     &[format!("{pick:?}"), "(the window)".to_owned()],
@@ -2412,7 +2853,7 @@ fn sweep(pick: Pick, share: Share) {
                 .clicked
                 .extend(base.iter().map(|key| format!("{pick:?}/{key}")));
             for action in Action::ALL.into_iter().skip(n).step_by(2) {
-                if Instant::now() >= sweep.deadline {
+                if sweep.clock.is_up() {
                     sweep.report.problem(
                         "the sweep ran out of time",
                         &[format!("{pick:?}"), format!("{action:?}")],
@@ -2439,11 +2880,12 @@ fn sweep(pick: Pick, share: Share) {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    remove_folder(&dir);
     let report = &sweep.report;
     let mut text = format!(
         "UI sweep ({name}): {} gestures in the window, {} runs, {} passes, {} gestures ({} clicks, {} double \
-         clicks, {} keys and turns of the wheel, {} drags, {} right clicks) in {:.0} s; kept from happening: {:?}\n",
+         clicks, {} keys and turns of the wheel, {} drags, {} right clicks) in {:.0} s, {:.0} s of them at work; kept \
+         from happening: {:?}\n",
         base.len(),
         report.runs,
         report.passes,
@@ -2453,16 +2895,38 @@ fn sweep(pick: Pick, share: Share) {
         report.done[2],
         report.done[3],
         report.done[4],
-        started.elapsed().as_secs_f64(),
+        sweep.clock.started.elapsed().as_secs_f64(),
+        sweep.clock.worked().as_secs_f64(),
         Sandbox::noted()
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>(),
     );
+    if std::env::var_os("DISCCRAFT_SWEEP_ROUNDTRIP").is_some() {
+        let checks = &sweep.round_trip;
+        let _ = writeln!(
+            text,
+            "round trip: {} changes checked, {} of them without their undo checked, {} lines written",
+            checks.checked, checks.passed_over, checks.found
+        );
+    }
     for (what, path) in &report.problems {
         let _ = writeln!(text, "- {what}\n    {path}");
     }
     println!("{text}");
     assert!(report.problems.is_empty(), "{text}");
+}
+
+/// Removes a sweep's folder: tried again for a while (at most [`disccraft_test_support::LONGEST_WAIT`]), as a thread of
+/// a window that is gone may still write a file there.
+fn remove_folder(dir: &Path) {
+    let started = Instant::now();
+    while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
+        let _ = std::fs::remove_dir_all(dir);
+        if !dir.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The sweep's tests: for each kind of selection, the window's own gestures and the two halves of the actions.
@@ -2516,6 +2980,87 @@ pub(crate) fn filled(dir: &Path) -> (egui::Context, DiscCraftApp) {
     let mut world = World::new(dir, Depth::from_env(), Pick::Menu);
     world.select(Pick::Menu);
     (world.ctx, world.app)
+}
+
+/// M6.1342: a sweep's time is what its thread works, not what it waits.
+#[test]
+fn a_sweep_that_waits_uses_none_of_its_time() {
+    if disccraft_platform::cpu_time::of_this_thread().is_none() {
+        return;
+    }
+    let clock = Clock::start(Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!clock.is_up(), "{:?}", clock.worked());
+    let mut sum = 0_u64;
+    while !clock.is_up() {
+        for n in 0..10_000_u64 {
+            sum = std::hint::black_box(sum.wrapping_add(n));
+        }
+        let waited = clock.started.elapsed();
+        assert!(
+            waited < disccraft_test_support::LONGEST_WAIT,
+            "it did not count"
+        );
+    }
+}
+
+/// M6.1369: a pass that works for longer than the limit is a problem however busy the machine is, and one that only takes
+/// long on the clock (it waited for a processor) is not.
+#[test]
+fn a_slow_pass_is_told_from_a_busy_machine() {
+    let limit = Duration::from_secs(10);
+    let ms = Duration::from_millis;
+    assert!(is_slow(ms(10_500), Some(ms(10_100)), limit));
+    assert!(is_slow(ms(72_000), Some(ms(12_000)), limit));
+    assert!(!is_slow(ms(72_000), Some(ms(100)), limit));
+    assert!(!is_slow(ms(9_000), Some(ms(8_000)), limit));
+    // Where the system does not say how long a thread worked, the clock on the wall counts, as before.
+    assert!(is_slow(ms(12_100), None, limit));
+    assert!(!is_slow(ms(9_000), None, limit));
+}
+
+/// M6.1369: a pass made slow on purpose: one that works for longer than the limit is noted as slow, one that waits is not
+/// slow but, waiting on, is found by the watchdog with how it was reached.
+#[test]
+fn a_pass_that_works_long_is_slow_and_one_that_waits_is_frozen() {
+    let limit = Duration::from_millis(200);
+    // Works: the thread's time goes past the limit.
+    let ((), took, worked) = timed(|| {
+        let clock = Clock::start(Duration::from_millis(400));
+        let mut sum = 0_u64;
+        while !clock.is_up() {
+            for n in 0..10_000_u64 {
+                sum = std::hint::black_box(sum.wrapping_add(n));
+            }
+        }
+    });
+    assert!(is_slow(took, worked, limit), "{took:?} {worked:?}");
+    // Waits: twice the limit on the clock, little of it at work.
+    let ((), took, worked) = timed(|| std::thread::sleep(limit * 2));
+    if worked.is_some() {
+        assert!(!is_slow(took, worked, limit), "{took:?} {worked:?}");
+    }
+    // Waits on: the watchdog sees it, and how it was reached, once it has gone on for longer than its limit.
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let started = Instant::now();
+    let frozen =
+        std::thread::spawn(move || wait.recv_timeout(disccraft_test_support::LONGEST_WAIT));
+    let passes = BTreeMap::from([(
+        "ui_sweep_example".to_owned(),
+        (started, "Menu ▸ Open".to_owned()),
+    )]);
+    assert_eq!(frozen_pass(&passes, started, limit), None);
+    while started.elapsed() <= limit {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!frozen.is_finished());
+    assert_eq!(
+        frozen_pass(&passes, Instant::now(), limit).as_deref(),
+        Some("ui_sweep_example: Menu ▸ Open")
+    );
+    let _ = go_on.send(());
+    assert!(frozen.join().is_ok_and(|ended| ended.is_ok()));
+    assert_eq!(frozen_pass(&BTreeMap::new(), Instant::now(), limit), None);
 }
 
 /// M6.606: the sweep's project opens the project preview: the preview's code is in the sweep. (A chapter playlist with no
@@ -2946,6 +3491,44 @@ fn the_sweeps_text_and_picture_selections_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// M6.1453: whether a gesture's name in a replayed history is the control's: the same, or the same but for its numbers
+/// where both have a date and a time (the modified time a panel shows, "2026/12/24 09:47", is the time of the run).
+/// M6.1463: or both name a folder of the sweep's own ("書き出しました: …\disccraft-sweep-36256-Menu-2\saved.cs": the
+/// process's number differs from run to run, and its count of digits too).
+fn same_label(shown: &str, written: &str) -> bool {
+    let loose = |text: &str| {
+        text.contains(':') && (text.contains('/') || text.contains("disccraft-sweep-"))
+    };
+    // Each run of digits as one "0".
+    let numbers = |text: &str| {
+        let mut out = String::new();
+        let mut digits = false;
+        for c in text.chars() {
+            if !(digits && c.is_ascii_digit()) {
+                out.push(if c.is_ascii_digit() { '0' } else { c });
+            }
+            digits = c.is_ascii_digit();
+        }
+        out
+    };
+    shown == written || (loose(shown) && loose(written) && numbers(shown) == numbers(written))
+}
+
+#[test]
+fn a_replay_passes_over_the_numbers_of_the_run() {
+    assert!(same_label("2026/12/24 11:45", "2026/12/24 09:47"));
+    let saved = |folder: &str, file: &str| format!("書き出しました: C:\\t\\{folder}\\{file}");
+    assert!(same_label(
+        &saved("disccraft-sweep-1234-Menu-2", "saved.cs"),
+        &saved("disccraft-sweep-36256-Menu-2", "saved.cs")
+    ));
+    assert!(!same_label(
+        &saved("disccraft-sweep-1234-Menu-2", "saved.cs"),
+        &saved("disccraft-sweep-1234-Menu-2", "other.cs")
+    ));
+    assert!(!same_label("Button 1", "Button 2"));
+}
+
 /// M6.609: replays a window's history the sweep wrote with a problem (`DISCCRAFT_SWEEP_REPLAY=<file>`: the selection,
 /// the action or "(nothing run)", then a gesture's name a line; `DISCCRAFT_SWEEP=deep` when the sweep was deep), and
 /// prints how long each gesture's passes took: to see the problem again in a window of its own. Does nothing without
@@ -2989,7 +3572,8 @@ fn ui_sweep_replay() {
         dir: dir.clone(),
         clicked: HashSet::new(),
         report: Report::default(),
-        deadline: Instant::now() + Duration::from_secs(3600),
+        clock: Clock::start(Duration::from_secs(3600)),
+        round_trip: RoundTrip::default(),
     };
     if let Some(to) = settings_file()
         && let Ok(settings) = std::fs::read(Path::new(&file).with_extension("toml"))
@@ -3014,7 +3598,7 @@ fn ui_sweep_replay() {
             shown
                 .controls
                 .iter()
-                .find(|control| control.label == label)
+                .find(|control| same_label(&control.label, label))
                 .cloned()
         };
         let mut control = find(&shown);
@@ -3031,10 +3615,22 @@ fn ui_sweep_replay() {
         };
         path.push(label.to_owned());
         let started = Instant::now();
+        let steps_before = world.app.session.undo_depth();
         seen = sweep.perform(&mut world, &control, &mut path);
         let took = started.elapsed().as_secs_f64();
         if took > 0.5 {
             println!("step {step}: {took:.2} s  {label}");
+        }
+        // M6.1453: the undo steps a gesture added, when more than one (as `DISCCRAFT_SWEEP_UNDO` notes them).
+        let labels = world.app.session.undo_labels();
+        if let Some(added) = labels.get(steps_before.min(labels.len())..)
+            && added.len() > 1
+        {
+            println!(
+                "step {step}: {} undo steps  {label}: {}",
+                added.len(),
+                added.join(" + ")
+            );
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

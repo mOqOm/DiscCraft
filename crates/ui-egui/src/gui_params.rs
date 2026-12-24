@@ -18,9 +18,16 @@ pub(crate) fn add_audio_track(timeline: u64, asset: u64, language: &str) -> Valu
     json!({ "timeline": timeline, "asset": asset, "language": language })
 }
 
-/// `timeline.addSubtitleTrack` のパラメータ。
+/// `timeline.addSubtitleTrack` のパラメータ。M6.1333: the file's text subtitles without a place of their own come in as
+/// Encore's import dialog first places them, left aligned in the title-safe frame (a tenth in from each edge).
 pub(crate) fn add_subtitle_track(timeline: u64, asset: u64, language: &str) -> Value {
-    json!({ "timeline": timeline, "asset": asset, "language": language })
+    json!({
+        "timeline": timeline,
+        "asset": asset,
+        "language": language,
+        "justify": disccraft_project::SubtitleJustify::Left.as_str(),
+        "frame": disccraft_project::CueLook::TITLE_SAFE,
+    })
 }
 
 /// `timeline.removeAudioTrack` / `timeline.removeSubtitleTrack` のパラメータ。
@@ -85,12 +92,13 @@ pub(crate) fn create_named(name: &str) -> Value {
     json!({ "name": name })
 }
 
-/// `slideshow.create` のパラメータ。スライドの長さは、Encore の初期値（6 秒）と違うときだけ渡す。
-pub(crate) fn create_slideshow(name: &str, still_seconds: u32) -> Value {
+/// `slideshow.create` のパラメータ。スライドの長さは、Encore の初期値（6 秒）と違うときだけ渡す。名前は渡さず、
+/// プロジェクトが Encore と同じく付ける（M6.1444）。
+pub(crate) fn create_slideshow(still_seconds: u32) -> Value {
     if still_seconds == 6 {
-        json!({ "name": name })
+        json!({})
     } else {
-        json!({ "name": name, "slideSeconds": still_seconds })
+        json!({ "slideSeconds": still_seconds })
     }
 }
 
@@ -424,11 +432,13 @@ mod tests {
             },
         )?;
         session.execute("menu.setEndAction", &menu_end)?;
-        session.execute("menu.setDuration", &menu_duration(menu, Some(30)))?;
+        for seconds in [30, disccraft_project::MAX_MENU_SECONDS] {
+            session.execute("menu.setDuration", &menu_duration(menu, Some(seconds)))?;
+        }
         session.execute("menu.setDuration", &menu_duration(menu, None))?;
         assert!(
             session
-                .execute("menu.setDuration", &menu_duration(menu, Some(255)))
+                .execute("menu.setDuration", &menu_duration(menu, Some(64_801)))
                 .is_err()
         );
 

@@ -247,3 +247,289 @@ fn b_pictures_with_3_2_pulldown() {
         assert!(quality > 30.0, "frame {index}: PSNR {quality:.1} dB");
     }
 }
+
+/// M6.1340: how a sequence of [`long_groups`] is coded.
+struct Long {
+    b_frames: u8,
+    /// A regular (open) GOP every this many frames.
+    gop: usize,
+    /// Closed GOPs (chapters) at these frames.
+    chapters: &'static [usize],
+    pulldown: bool,
+    /// One-pass VBR's target, with its scan (the peak is a DVD's 9.8 Mbit/s).
+    bitrate: u32,
+}
+
+/// M6.1340: `sources` coded as `how` says, with open regular GOPs and one-pass VBR's scan of as many B pictures: the
+/// pictures in decoding order and the elementary stream.
+fn long_groups(how: &Long, sources: &[Frame420]) -> (Vec<CodedPicture>, Vec<u8>) {
+    use disccraft_mpeg2venc::encoder::{GopStart, Scan, SceneCuts};
+    let mut encoder = Encoder::new(EncoderConfig {
+        standard: Standard::Ntsc,
+        gop_size: how.gop as u16,
+        bitrate: how.bitrate,
+        max_bitrate: 9_800_000,
+        wide: false,
+        format: Format::Sd,
+        pulldown: how.pulldown,
+    })
+    .unwrap();
+    encoder.set_b_frames(how.b_frames);
+    encoder.set_look_ahead(true);
+    encoder.set_open_gops(true);
+    encoder.set_frame_count(sources.len() as u64);
+    let start = |index: usize| {
+        if index == 0 || how.chapters.contains(&index) {
+            GopStart::Closed
+        } else if index.is_multiple_of(how.gop) {
+            GopStart::Open
+        } else {
+            GopStart::Continue
+        }
+    };
+    let mut scan = Scan::new();
+    scan.set_open_gops(true);
+    scan.set_b_frames(how.b_frames);
+    let mut cuts = SceneCuts::new();
+    for (index, frame) in sources.iter().enumerate() {
+        scan.push_look(&cuts.look(frame), start(index));
+    }
+    encoder.set_scan(scan);
+    let mut pictures = Vec::new();
+    for (index, frame) in sources.iter().enumerate() {
+        pictures.extend(encoder.push(frame, start(index)).unwrap());
+    }
+    pictures.extend(encoder.flush().unwrap());
+    let mut es: Vec<u8> = pictures
+        .iter()
+        .flat_map(|picture| picture.data.clone())
+        .collect();
+    es.extend_from_slice(&encoder.finish());
+    (pictures, es)
+}
+
+/// M6.1340: the most B pictures in a row between reference pictures, in display order.
+fn longest_b_run(pictures: &[CodedPicture]) -> usize {
+    let mut shown: Vec<&CodedPicture> = pictures.iter().collect();
+    shown.sort_by_key(|picture| picture.display);
+    let mut run = 0;
+    shown.iter().fold(0, |longest, picture| {
+        run = if picture.stats.bidirectional {
+            run + 1
+        } else {
+            0
+        };
+        longest.max(run)
+    })
+}
+
+/// M6.1340: the four f_codes of a picture's coding extension (forward horizontal and vertical, backward horizontal and
+/// vertical; 15 where unused).
+fn f_codes(picture: &[u8]) -> Option<[u8; 4]> {
+    let at = picture
+        .windows(5)
+        .position(|bytes| bytes[..4] == [0, 0, 1, 0xB5] && bytes[4] >> 4 == 8)?;
+    let (a, b, c) = (
+        *picture.get(at + 4)?,
+        *picture.get(at + 5)?,
+        *picture.get(at + 6)?,
+    );
+    Some([a & 15, b >> 4, b & 15, c >> 4])
+}
+
+/// M6.1340: the least the VBV buffer of a DVD holds after a picture is taken out of it, in bits: full at first, filled
+/// at the peak for `fields[i]` fields after picture `i` (in decoding order) is taken out.
+fn least_fullness(pictures: &[CodedPicture], fields: &[f64]) -> f64 {
+    let size = Format::Sd.vbv_bits() as f64;
+    let field = 9_800_000.0 * 1001.0 / 60000.0;
+    let mut fullness = size;
+    pictures
+        .iter()
+        .zip(fields)
+        .fold(f64::INFINITY, |least, (picture, fields)| {
+            fullness -= picture.stats.bits as f64;
+            let least = least.min(fullness);
+            fullness = (fullness + fields * field).min(size);
+            least
+        })
+}
+
+/// M6.1340: Encore's M Frames of 4 to 8 on a DVD, 3 to 7 B pictures between reference pictures: in display order, every
+/// frame once and close to its source, no more B pictures in a row than asked and more than M 3's, motion vectors
+/// within main profile at main level (f_code at most 5), GOPs no longer than 18 pictures, a chapter's GOP closed (no
+/// picture of it shown before its I picture), the VBV buffer never short, near the target rate, and no decoder errors.
+#[test]
+fn up_to_seven_b_pictures_keep_to_a_dvd() {
+    let sources: Vec<Frame420> = (0..75).map(|t| panning(720, 480, t)).collect();
+    for b_frames in 3..=7 {
+        let how = Long {
+            b_frames,
+            gop: usize::from(b_frames + 1) * if b_frames < 5 { 4 } else { 2 },
+            chapters: &[40],
+            pulldown: false,
+            bitrate: 5_000_000,
+        };
+        let (pictures, es) = long_groups(&how, &sources);
+        let mut shown: Vec<u64> = pictures.iter().map(|picture| picture.display).collect();
+        shown.sort_unstable();
+        assert_eq!(shown, (0..75).collect::<Vec<u64>>(), "{b_frames}");
+        let longest = longest_b_run(&pictures);
+        assert!(
+            (3..=usize::from(b_frames)).contains(&longest),
+            "{b_frames}: {longest} B pictures in a row"
+        );
+        for picture in &pictures {
+            let codes = f_codes(&picture.data).unwrap();
+            assert!(
+                codes
+                    .iter()
+                    .all(|&code| (1..=5).contains(&code) || code == 15),
+                "{b_frames}: frame {} f_codes {codes:?}",
+                picture.display
+            );
+        }
+        // GOPs in decoding order, from one GOP header to the next.
+        let mut lengths = Vec::new();
+        for picture in &pictures {
+            match lengths.last_mut() {
+                Some(length) if !picture.gop_start => *length += 1,
+                _ => lengths.push(1),
+            }
+        }
+        assert!(
+            lengths.iter().all(|&length| length <= 18),
+            "{b_frames}: {lengths:?}"
+        );
+        let chapter = pictures
+            .iter()
+            .position(|picture| picture.display == 40)
+            .unwrap();
+        assert!(pictures[chapter].gop_start, "{b_frames}");
+        assert!(
+            pictures[chapter..]
+                .iter()
+                .all(|picture| picture.display >= 40),
+            "{b_frames}: a picture before the chapter after its I picture"
+        );
+        let least = least_fullness(&pictures, &vec![2.0; pictures.len()]);
+        assert!(least >= 0.0, "{b_frames}: the buffer is {least} bits short");
+        let target = 5_000_000.0 * 1001.0 / 30000.0 * sources.len() as f64;
+        let ratio = (es.len() * 8) as f64 / target;
+        assert!(
+            (0.8..1.15).contains(&ratio),
+            "{b_frames}: {ratio:.2} of the target"
+        );
+        let decoded = decode(&es);
+        assert_eq!(decoded.len(), sources.len());
+        let mean = decoded
+            .iter()
+            .zip(&sources)
+            .map(|(picture, source)| psnr(&picture.y, &source.y))
+            .sum::<f64>()
+            / sources.len() as f64;
+        eprintln!(
+            "M {}: {ratio:.3} of the target, {mean:.2} dB, longest B run {longest}, GOPs {lengths:?}",
+            b_frames + 1
+        );
+        for (index, (picture, source)) in decoded.iter().zip(&sources).enumerate() {
+            let quality = psnr(&picture.y, &source.y);
+            assert!(
+                quality > 30.0,
+                "{b_frames}: frame {index}: PSNR {quality:.1} dB"
+            );
+        }
+    }
+}
+
+/// M6.1340: film by 3:2 pulldown with M 8 (seven B pictures): each picture repeats a field by its place in display
+/// order, GOPs of at most 14 pictures (35 fields), the buffer never short at the pace the pictures are coded in nor as a
+/// decoder empties it (a reference picture goes when the one before it has been shown), and no decoder errors.
+#[test]
+fn seven_b_pictures_with_3_2_pulldown() {
+    let sources: Vec<Frame420> = (0..56).map(|t| panning(720, 480, t)).collect();
+    let how = Long {
+        b_frames: 7,
+        gop: 8,
+        chapters: &[28],
+        pulldown: true,
+        bitrate: 4_000_000,
+    };
+    let (pictures, es) = long_groups(&how, &sources);
+    assert!(longest_b_run(&pictures) > 2);
+    for picture in &pictures {
+        assert_eq!(
+            shown_fields(&picture.data),
+            Some(pulldown_flags(picture.display)),
+            "picture {}",
+            picture.display
+        );
+    }
+    let mut lengths = Vec::new();
+    for picture in &pictures {
+        match lengths.last_mut() {
+            Some(length) if !picture.gop_start => *length += 1,
+            _ => lengths.push(1),
+        }
+    }
+    assert!(lengths.iter().all(|&length| length <= 14), "{lengths:?}");
+    let fields = |display: u64| if pulldown_flags(display).1 { 3.0 } else { 2.0 };
+    let paced: Vec<f64> = pictures
+        .iter()
+        .map(|picture| fields(picture.display))
+        .collect();
+    // As a decoder takes them out: a reference picture's period is the one shown before it.
+    let mut reference = 3.0;
+    let emptied: Vec<f64> = pictures
+        .iter()
+        .map(|picture| {
+            let own = fields(picture.display);
+            if picture.stats.bidirectional {
+                own
+            } else {
+                std::mem::replace(&mut reference, own)
+            }
+        })
+        .collect();
+    for periods in [&paced, &emptied] {
+        let least = least_fullness(&pictures, periods);
+        assert!(least >= 0.0, "the buffer is {least} bits short");
+    }
+    let decoded = decode(&es);
+    assert_eq!(decoded.len(), sources.len());
+    for (index, (picture, source)) in decoded.iter().zip(&sources).enumerate() {
+        let quality = psnr(&picture.y, &source.y);
+        assert!(quality > 30.0, "frame {index}: PSNR {quality:.1} dB");
+    }
+}
+
+/// M6.1340: a scan foretells by its own B pictures: one of more than two is kept with them (and read back so), one of
+/// two as before M6.1340, and a count over seven is not read.
+#[test]
+fn a_scan_keeps_its_b_pictures() {
+    use disccraft_mpeg2venc::encoder::{GopStart, Scan};
+    let sources: Vec<Frame420> = (0..20).map(|t| panning(176, 144, t)).collect();
+    let scan = |b_frames: Option<u8>| {
+        let mut scan = Scan::new();
+        if let Some(b_frames) = b_frames {
+            scan.set_b_frames(b_frames);
+        }
+        for frame in &sources {
+            scan.push(frame, GopStart::Continue);
+        }
+        scan.to_bytes().unwrap()
+    };
+    let two = scan(None);
+    assert_eq!(&two[..8], b"DCSCAN03");
+    assert_eq!(scan(Some(2)), two);
+    let seven = scan(Some(7));
+    assert_eq!(&seven[..8], b"DCSCANB3");
+    assert_eq!(&seven[8..16], &7u64.to_le_bytes());
+    // The same frames and costs after the counts of pictures (which the B pictures change).
+    assert_eq!(&seven[16..24], &two[8..16]);
+    assert_eq!(&seven[48..], &two[40..]);
+    let read = Scan::from_bytes(&seven).unwrap();
+    assert_eq!(read.to_bytes().unwrap(), seven);
+    let mut eight = seven.clone();
+    eight[8] = 8;
+    assert!(Scan::from_bytes(&eight).is_none());
+}

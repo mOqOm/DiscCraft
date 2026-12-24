@@ -90,8 +90,13 @@ fn project(
 fn encoded(project: &Project, menu: MenuId, dir: &Path) -> (MotionMenu, VideoStream) {
     let menu = project.menu(menu).unwrap();
     let play = encode_motion_menu(project, menu, &dir.join("cache")).unwrap();
-    let video = parse_video(&play.video, 0).unwrap();
+    let video = parse_video(&all_of(&play.video), 0).unwrap();
     (play, video)
+}
+
+/// The bytes of a menu's video.
+pub(crate) fn all_of(video: &disccraft_dvd::MenuBytes) -> Vec<u8> {
+    video.bytes(0..video.len()).unwrap()
 }
 
 /// The corner luma sample of each picture (the buttons are elsewhere), in display order.
@@ -135,7 +140,7 @@ fn later_plays_start_on_the_loop_points_picture() {
             .find(|picture| picture.pts == first.unwrap() + start)
             .unwrap();
         assert!(gop.gop_start && gop.closed_gop, "{standard:?}: {gop:?}");
-        for (index, luma) in lumas(&play.video).into_iter().enumerate() {
+        for (index, luma) in lumas(&all_of(&play.video)).into_iter().enumerate() {
             let level = LEVELS[usize::from(index as u64 >= loops)];
             assert!(
                 luma.abs_diff(level) <= 3,
@@ -400,6 +405,65 @@ fn a_short_loop_of_much_detail_is_coded_with_all_its_plays() {
     assert_eq!(built.lumas.len(), 360);
 }
 
+/// M6.1401: a menu plays all of the sound it has, and all of the video behind it: the sound ended after two minutes, and a
+/// loop was 30 seconds at most.
+#[test]
+fn a_menu_is_as_long_as_its_sound_or_its_video() {
+    let dir = TempDir::new("moving-menus-whole").unwrap();
+    // 35 seconds, bright from the 800th picture on.
+    let (mut project, menu, frames) = project(&dir, VideoStandard::Pal, 35, 800);
+    assert_eq!(frames, 875);
+    let place = |at: usize| (at / 4) as u16;
+    let wav = dir.join("sound.wav");
+    let samples: Vec<[i16; 2]> = (0..125 * 48_000).map(|at| [place(at) as i16; 2]).collect();
+    std::fs::write(&wav, stereo_wav(&samples)).unwrap();
+    let sound = project.add_asset(&wav).unwrap();
+    let video = project.menu(menu).unwrap().background.clone();
+    let MenuBackground::Video { asset, .. } = video else {
+        panic!("{video:?}");
+    };
+    let whole = disccraft_dvd::loop_seconds(&project, asset).unwrap();
+    assert_eq!(whole, 35);
+
+    let found = project.menu_mut(menu).unwrap();
+    found.loop_point = None;
+    found.audio = Some(sound);
+    // (The sound under a video ends with it.)
+    for (background, pictures) in [
+        (
+            MenuBackground::Video {
+                asset,
+                seconds: whole,
+                layers: None,
+            },
+            875,
+        ),
+        (
+            MenuBackground::Color {
+                color: [40, 40, 40],
+            },
+            125 * 25,
+        ),
+    ] {
+        let moves = matches!(background, MenuBackground::Video { .. });
+        project.menu_mut(menu).unwrap().background = background;
+        let seconds = disccraft_dvd::menu_play_seconds(&project, menu).unwrap();
+        assert!((seconds - pictures as f64 / 25.0).abs() < 0.01, "{seconds}");
+        let built = menu_vob(&project, &dir.join(format!("disc-{pictures}")));
+        assert_eq!(built.cells, [(0, pictures)]);
+        assert_eq!(built.lumas.len() as u64, pictures);
+        if moves {
+            assert!(built.lumas[790].abs_diff(LEVELS[0]) <= 3);
+            assert!(built.lumas[874].abs_diff(LEVELS[1]) <= 3);
+        }
+        let heard = pictures as usize * 1920;
+        assert!(built.sound.len() >= heard * 2, "{}", built.sound.len());
+        for at in 0..heard {
+            assert_eq!(built.sound[at * 2..][..2], [place(at); 2], "at {at}");
+        }
+    }
+}
+
 /// 16-bit stereo at 48 kHz.
 fn stereo_wav(samples: &[[i16; 2]]) -> Vec<u8> {
     let size = samples.len() as u32 * 4;
@@ -429,10 +493,10 @@ fn a_play_is_the_same_every_time() {
     let (project, menu, _) = project(&dir, VideoStandard::Ntsc, 2, 22);
     let (one, _) = encoded(&project, menu, &dir.join("one"));
     let (two, _) = encoded(&project, menu, &dir.join("two"));
-    assert!(one.video == two.video);
+    assert!(all_of(&one.video) == all_of(&two.video));
     // Taken from the cache the third time.
     let (three, _) = encoded(&project, menu, &dir.join("one"));
-    assert!(one.video == three.video && three.loop_start == one.loop_start);
+    assert!(all_of(&one.video) == all_of(&three.video) && three.loop_start == one.loop_start);
 }
 
 /// An HD Blu-ray's: MPEG-2 starts a GOP on the loop point's picture, H.264 has an interval that comes to it.
@@ -456,6 +520,7 @@ fn an_hd_menu_can_be_entered_at_its_loop_point() {
             mode: disccraft_transcode::RateMode::Vbr,
             interlaced: false,
             wide: true,
+            preset: Default::default(),
         };
         let found = project.menu(menu).unwrap();
         let play = encode_hd_motion_menu(&project, found, &dir.join("cache"), &options).unwrap();
@@ -487,6 +552,7 @@ fn moving_bar(path: &Path, (width, height): (u32, u32), rate: (u32, u32), fields
         mode: disccraft_transcode::RateMode::Vbr,
         interlaced: fields,
         wide: true,
+        preset: Default::default(),
     };
     let mut encoder = H264Frames::of_fields(&options, fields.then_some(true)).unwrap();
     let (width, height) = (width as usize, height as usize);
@@ -527,7 +593,7 @@ fn a_background_moves_as_smoothly_as_its_video() {
             layers: None,
         };
         let (play, _) = encoded(&project, menu, &dir);
-        each_field_has_its_moment(&play.video, size, rate, fields);
+        each_field_has_its_moment(&all_of(&play.video), size, rate, fields);
     }
 }
 
@@ -602,7 +668,7 @@ fn a_buttons_video_moves_as_smoothly_as_a_title() {
         found.animate_buttons = true;
         found.duration_seconds = Some(1);
         let (play, _) = encoded(&project, menu, &dir);
-        each_field_has_its_moment(&play.video, size, rate, fields);
+        each_field_has_its_moment(&all_of(&play.video), size, rate, fields);
     }
 }
 
@@ -641,8 +707,9 @@ fn each_button_plays_its_own_chapter() {
     let (play, _) = encoded(&project, menu, &dir);
     let mut decoder = craft_video::mpeg2::Decoder::new();
     let mut frames = Vec::new();
-    for range in craft_video::mpeg2::access_units(&play.video) {
-        frames.extend(decoder.decode(&play.video[range], 0).unwrap());
+    let video = all_of(&play.video);
+    for range in craft_video::mpeg2::access_units(&video) {
+        frames.extend(decoder.decode(&video[range], 0).unwrap());
     }
     assert!(frames.len() > 20);
     for (index, frame) in frames.iter().enumerate() {

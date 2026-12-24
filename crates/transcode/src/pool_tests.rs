@@ -14,7 +14,7 @@ use crate::slideshow::{Motion, SlideFit, SlideInput, SlideTransition, Transition
 use crate::{Standard, TranscodeOptions};
 
 /// How long the work of a test may take: many times what a slow PC takes for it.
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: Duration = disccraft_test_support::LONGEST_WAIT;
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -75,9 +75,9 @@ fn show(images: Vec<PathBuf>, out: PathBuf) -> Job {
             transition,
             &[],
             false,
-            &video,
-            &audio,
-            &options(),
+            (&video, &audio),
+            (&options(), false),
+            None,
             &mut |_| {},
         );
         assert_eq!(made.unwrap().frames, slides.len() as u64 * 12);

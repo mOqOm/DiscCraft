@@ -22,6 +22,8 @@ struct Looked {
     answers: HashMap<&'static str, HashMap<PathBuf, Box<dyn Any>>>,
     /// Which clips play each file, once asked.
     plays: Option<Rc<Plays>>,
+    /// Which assets are behind the first clip of a title, by that clip's, once asked.
+    behind: Option<Rc<HashMap<AssetId, Vec<AssetId>>>>,
 }
 
 /// Which clips of a project play each file, and which of its assets are each file: found in one walk through them, where
@@ -115,6 +117,7 @@ impl<'a> ProjectLook<'a> {
                     at,
                     answers: HashMap::new(),
                     plays: None,
+                    behind: None,
                 });
             }
             (!held).then_some(at)
@@ -182,6 +185,19 @@ pub(crate) fn plays_of(project: &Project) -> Option<Rc<Plays>> {
             .plays
             .get_or_insert_with(|| Rc::new(Plays::of(project)));
         Some(Rc::clone(plays))
+    })
+}
+
+/// M6.1414: the assets of the clips behind the first one of the titles each asset of `project` starts
+/// ([`crate::title_format::titles_clips_behind`]), while it is looked at.
+pub(crate) fn behind_of(project: &Project) -> Option<Rc<HashMap<AssetId, Vec<AssetId>>>> {
+    let at = where_it_is(project);
+    LOOKED.with_borrow_mut(|looked| {
+        let held = looked.iter_mut().find(|looked| looked.at == at)?;
+        let behind = held
+            .behind
+            .get_or_insert_with(|| Rc::new(crate::title_format::titles_clips_behind(project)));
+        Some(Rc::clone(behind))
     })
 }
 

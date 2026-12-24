@@ -35,6 +35,49 @@ fn video_with_sound(ffmpeg: &Path) -> PathBuf {
 }
 
 /// The audio and video streams of the title's VOB as "codec,type" lines (the navigation packets left out).
+/// The samples of audio stream `stream` of `file`, made mono.
+fn samples(ffmpeg: &Path, file: &Path, stream: usize) -> Vec<i16> {
+    let out = Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args([
+            "-map",
+            &format!("0:a:{stream}"),
+            "-ac",
+            "1",
+            "-f",
+            "s16le",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
+        .collect()
+}
+
+/// The bit rates of the audio streams of `file`, in their order.
+fn bit_rates(ffprobe: &Path, file: &Path) -> Vec<u64> {
+    let out = Command::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "a"])
+        .args(["-show_entries", "stream=bit_rate", "-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().trim_end_matches(',').parse().ok())
+        .collect()
+}
+
 fn streams(ffprobe: &Path, vob: &Path) -> Vec<String> {
     let out = Command::new(ffprobe)
         .args([
@@ -177,4 +220,146 @@ fn a_title_of_two_clips_without_tracks_has_their_sound() {
         .unwrap_or(0.0);
     assert!((3.8..4.4).contains(&seconds), "{seconds}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M6.1357: an audio track whose clips were all taken off (Encore keeps it) is a sound stream of the title, in its place
+/// and silent: a moment of Dolby Digital (M6.1358: Encore CS6's, 1.28 seconds at 128 kbit/s). Without it a build stopped
+/// with "referenced asset does not exist", and so did the estimate.
+#[test]
+fn an_empty_audio_track_is_a_moment_of_silence() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("ffmpeg / ffprobe not found; skipping");
+        return;
+    };
+    let video = video_with_sound(&ffmpeg);
+    let dir = disccraft_test_support::TempDir::new("empty-track").unwrap();
+    let mut project = Project::default();
+    let v = project.add_asset(&video).unwrap();
+    let t = project.add_timeline(v, Some("Main".to_string())).unwrap();
+    let mut empty = AudioTrack::empty();
+    empty.language = "ja".to_owned();
+    project.timeline_mut(t).unwrap().audio = vec![empty, AudioTrack::of(v)];
+    project.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+    assert!(disccraft_dvd::build_stops(&project).is_empty());
+    assert!(disccraft_dvd::estimate(&project).is_ok());
+    let out = dir.join("out");
+    let report = build(
+        &project,
+        &BuildOptions {
+            output: OutputKind::Folder,
+            path: out.clone(),
+            cache: Some(dir.join("cache")),
+            audio_language: Some("en".to_owned()),
+            project_cache: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.titles, 1);
+    let vob = out.join("VIDEO_TS").join("VTS_01_1.VOB");
+    assert_eq!(
+        streams(&ffprobe, &vob),
+        ["ac3,audio", "ac3,audio", "mpeg2video,video"]
+    );
+    // The first stream is the empty track's: 1.28 seconds of silence (40 frames of 1,536 samples) at 128 kbit/s; the
+    // second plays the sine to the end.
+    let silence = samples(&ffmpeg, &vob, 0);
+    assert_eq!(silence.len(), 40 * 1_536);
+    assert!(silence.iter().all(|sample| *sample == 0));
+    assert_eq!(bit_rates(&ffprobe, &vob).first().copied(), Some(128_000));
+    let sine = samples(&ffmpeg, &vob, 1);
+    assert!(sine.len() > 90_000, "{}", sine.len());
+    assert!(sine.iter().any(|sample| sample.unsigned_abs() > 1_000));
+
+    // A Blu-ray Disc too: two Dolby Digital streams beside the video.
+    project.settings.kind = disccraft_project::DiscKind::BluRay;
+    let out = dir.join("bd");
+    let _ = build(
+        &project,
+        &BuildOptions {
+            output: OutputKind::Folder,
+            path: out.clone(),
+            cache: Some(dir.join("bd-cache")),
+            audio_language: Some("en".to_owned()),
+            project_cache: None,
+        },
+    )
+    .unwrap();
+    let m2ts = std::fs::read_dir(out.join("BDMV").join("STREAM"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .max_by_key(|path| std::fs::metadata(path).map_or(0, |found| found.len()))
+        .unwrap();
+    // (ffprobe tells a transport stream's streams once more under its program.)
+    let found = streams(&ffprobe, &m2ts);
+    let count = |kind: &str| found.iter().filter(|line| *line == kind).count();
+    assert_eq!(
+        count("ac3,audio"),
+        2 * count("mpeg2video,video"),
+        "{found:?}"
+    );
+    assert!(count("mpeg2video,video") > 0, "{found:?}");
+}
+
+/// M6.1358: a timeline with nothing on it is built, as Encore CS6 builds it (docs/encore-behavior.md 9.97): its title is
+/// 1.28 seconds of black (38 frames of NTSC) with 1.28 seconds of silent Dolby Digital at 128 kbit/s.
+/// Its build stopped with "has no video".
+#[test]
+fn an_empty_timeline_is_a_moment_of_black_and_silence() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("ffmpeg / ffprobe not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("empty-timeline").unwrap();
+    let mut project = Project::default();
+    let t = project
+        .add_empty_timeline(Some("Nothing".to_owned()))
+        .unwrap();
+    project.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+    assert_eq!(disccraft_dvd::build_stops(&project), []);
+    assert!(disccraft_dvd::estimate(&project).is_ok());
+    let out = dir.join("out");
+    let report = build(
+        &project,
+        &BuildOptions {
+            output: OutputKind::Folder,
+            path: out.clone(),
+            cache: Some(dir.join("cache")),
+            audio_language: Some("en".to_owned()),
+            project_cache: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.titles, 1);
+    let vob = out.join("VIDEO_TS").join("VTS_01_1.VOB");
+    assert_eq!(streams(&ffprobe, &vob), ["ac3,audio", "mpeg2video,video"]);
+    let silence = samples(&ffmpeg, &vob, 0);
+    assert_eq!(silence.len(), 40 * 1_536);
+    assert!(silence.iter().all(|sample| *sample == 0));
+    assert_eq!(bit_rates(&ffprobe, &vob), [128_000]);
+    // The black: 38 frames (Encore's end cell is not made: docs/encore-behavior.md 10.1).
+    let frames = Command::new(&ffprobe)
+        .args(["-v", "error", "-select_streams", "v", "-count_frames"])
+        .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+        .arg(&vob)
+        .output()
+        .unwrap();
+    let frames = String::from_utf8_lossy(&frames.stdout).trim().to_owned();
+    assert_eq!(frames.trim_end_matches(','), "38");
+
+    // A Blu-ray Disc too (Encore's has a frame of black and no sound: DiscCraft's is the DVD's title).
+    project.settings.kind = disccraft_project::DiscKind::BluRay;
+    let out = dir.join("bd");
+    let _ = build(
+        &project,
+        &BuildOptions {
+            output: OutputKind::Folder,
+            path: out.clone(),
+            cache: Some(dir.join("bd-cache")),
+            audio_language: Some("en".to_owned()),
+            project_cache: None,
+        },
+    )
+    .unwrap();
+    assert!(out.join("BDMV").join("index.bdmv").is_file());
 }

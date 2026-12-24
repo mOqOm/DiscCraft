@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Maximum number of VMGM PGCs.
-const MAX_VTGM_PGCN: usize = 999;
+pub(crate) const MAX_VTGM_PGCN: usize = 999;
 
 /// Maximum number of titles.
 const MAX_TITLES: usize = 99;
@@ -227,6 +227,21 @@ pub enum HiddenKind {
     /// Hidden PGC with the next commands of the hidden PGC before it, whose own would be more than
     /// [`MAX_PGC_COMMANDS`] (M6.945: a disc of more than 127 menus, say).
     GoesOn,
+    /// M6.1310: hidden PGC a chapter's end action goes through when its link takes more than the one command a cell has
+    /// (an override to set, a menu's button, an audio or subtitle to select): the title's cell command calls it.
+    ChapterEnd {
+        /// Title number.
+        title: u8,
+        /// Chapter number, one-based.
+        chapter: u16,
+    },
+    /// M6.1301: hidden PGC a menu in a title set's menus plays a title through (`JumpTT` is for the VMGM's menus and
+    /// the first play alone): the menus of the other aspect ratio than the first menu's on a DVD
+    /// ([`crate::place_menus`]).
+    TitleFromTitleSetMenu {
+        /// Title number.
+        title: u8,
+    },
 }
 
 /// Compiled hidden VMGM PGC.
@@ -256,6 +271,18 @@ pub struct TitleNav {
     pub menu_remote: Vec<Cmd>,
     /// Prohibited user operations while the title plays (the DVD PGC field).
     pub prohibited_ops: u32,
+    /// M6.1310: the end actions of the title's chapters (Encore's chapter End Action), in chapter order: the command the
+    /// last cell of each runs as it ends.
+    pub chapter_ends: Vec<ChapterEnd>,
+}
+
+/// M6.1310: a chapter's end action as its last cell's command ([`TitleNav::chapter_ends`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChapterEnd {
+    /// The chapter (program), one-based.
+    pub chapter: u16,
+    /// The cell command.
+    pub command: Cmd,
 }
 
 /// Compiled navigation for one slideshow.
@@ -401,7 +428,7 @@ pub fn compile(project: &Project) -> Result<CompiledNav, NavError> {
         menu_buttons: project
             .menus
             .iter()
-            .map(|(id, menu)| (*id, menu.buttons.len()))
+            .map(|(id, menu)| (*id, project.buttons_on_disc(menu).len()))
             .collect(),
     };
 
@@ -577,7 +604,8 @@ fn build_menu_pgcn(project: &Project) -> Result<MenuPgcMap, NavError> {
     Ok(map)
 }
 
-/// Builds the title number maps: timelines, then slideshows, then chapter playlists.
+/// Builds the title number maps: timelines, then slideshows, then chapter playlists. M6.1310: the disc's main timeline
+/// first, as Encore's DVD numbers it (docs/encore-behavior.md 9.77); its title set keeps its place.
 fn build_title_maps(
     project: &Project,
 ) -> Result<(TimelineTitleMap, SlideshowTitleMap, ChapterPlaylistTitleMap), NavError> {
@@ -585,9 +613,9 @@ fn build_title_maps(
     let mut slideshow_title = SlideshowTitleMap::new();
     let mut next = 1usize;
 
-    for id in project.timelines.keys() {
+    for id in project.dvd_timeline_order() {
         let title = title_number(next)?;
-        timeline_title.insert(*id, title);
+        timeline_title.insert(id, title);
         next = next
             .checked_add(1)
             .ok_or_else(|| NavError::Invalid("too many titles".to_string()))?;
@@ -769,7 +797,8 @@ fn title_button_select(project: &Project, ctx: &Context) -> Option<Cmd> {
     let Link::Menu { id, button } = &project.settings.title_remote else {
         return None;
     };
-    let own = project.menus.get(id).and_then(default_highlight)?;
+    let own = project.menus.get(id);
+    let own = own.and_then(|menu| default_highlight(project, menu))?;
     let named = button.and_then(|button| button.checked_add(1))?;
     (named != u32::from(own))
         .then(|| select_button(ctx, *id, *button))
@@ -817,7 +846,7 @@ fn compile_menus(
         // Lines 1 to 4: highlight the menu's own button, or the one a link asked for (Encore's link to a menu's
         // button). The HLI forces no button, so a motion menu's later plays (LinkPGN) keep the viewer's.
         let mut pre = Vec::new();
-        if let Some(own) = default_highlight(menu) {
+        if let Some(own) = default_highlight(project, menu) {
             pre.extend([
                 cmd::set_hl_btnn(own),
                 cmd::if_eq_goto(GPRM_SELECT, 0, 4),
@@ -827,8 +856,9 @@ fn compile_menus(
         }
         pre.push(cmd::set_gprm(GPRM_LAST_MENU, pgcn));
 
-        let mut buttons = Vec::with_capacity(menu.buttons.len());
-        for (index, button) in menu.buttons.iter().enumerate() {
+        let on_disc = project.buttons_on_disc(menu);
+        let mut buttons = Vec::with_capacity(on_disc.len());
+        for (index, button) in on_disc.iter().enumerate() {
             // A button with an override, or one that selects an audio / subtitle track, goes through a hidden
             // PGC that sets those first (a button command is a single VM command).
             let number = override_of(&button.link, button.override_link.as_ref())
@@ -942,6 +972,7 @@ fn compile_titles(project: &Project, ctx: &mut Context) -> Result<Vec<TitleNav>,
             (&timeline.menu_remote, timeline.menu_remote_streams),
             title,
         )?;
+        let chapter_ends = compile_chapter_ends(ctx, timeline, title, &overrides)?;
 
         titles.push(TitleNav {
             timeline: *id,
@@ -951,10 +982,57 @@ fn compile_titles(project: &Project, ctx: &mut Context) -> Result<Vec<TitleNav>,
             menu_remote,
             prohibited_ops: disccraft_project::dvd_uop_mask(&timeline.prohibited_ops)
                 | disccraft_project::dvd_uop_mask(&project.settings.prohibited_ops),
+            chapter_ends,
         });
     }
 
     Ok(titles)
+}
+
+/// M6.1310: the cell commands of a timeline's chapters that have an end action (Encore's chapter End Action and Override):
+/// each, run as its chapter's last cell ends, sets the chapter's override and goes where its end action goes. A cell has
+/// one command: a link that takes more goes through a hidden PGC of the VMGM ([`HiddenKind::ChapterEnd`]).
+fn compile_chapter_ends(
+    ctx: &mut Context,
+    timeline: &disccraft_project::Timeline,
+    title: u8,
+    overrides: &[(Link, LinkStreams)],
+) -> Result<Vec<ChapterEnd>, NavError> {
+    let mut ends = Vec::new();
+    for (index, chapter) in timeline.chapters.iter().enumerate() {
+        if chapter.end_action.is_not_set() {
+            continue;
+        }
+        let number = u16::try_from(index.saturating_add(1))
+            .map_err(|_| NavError::Invalid("too many chapters".to_string()))?;
+        let override_number = override_of(&chapter.end_action, chapter.override_link.as_ref())
+            .and_then(|target| override_number_of(overrides, target, chapter.override_streams));
+        let mut commands = set_override(ctx, override_number);
+        let jump = link_command(ctx, &chapter.end_action, Some(title))?;
+        commands.extend(streams_then(chapter.end_action_streams, jump));
+        let command = match commands.as_slice() {
+            [one] => *one,
+            _ => {
+                let mut pre = set_override(ctx, override_number);
+                let jump = link_command(ctx, &chapter.end_action, None)?;
+                pre.extend(streams_then(chapter.end_action_streams, jump));
+                let (pgcn, slot) = push_hidden(
+                    ctx,
+                    HiddenKind::ChapterEnd {
+                        title,
+                        chapter: number,
+                    },
+                )?;
+                set_hidden_pre(ctx, slot, pre)?;
+                cmd::call_ss_vmgm_pgcn(pgcn, 0)
+            }
+        };
+        ends.push(ChapterEnd {
+            chapter: number,
+            command,
+        });
+    }
+    Ok(ends)
 }
 
 /// Compiles a title's root menu (the remote's MENU key). The root menu lives in the title set, so it jumps to the
@@ -1349,8 +1427,8 @@ fn link_menu(
 
 /// The button (one-based) a menu highlights when it is entered without one of its own: its default (the last
 /// button when the default is out of range). `None` for a menu without buttons.
-fn default_highlight(menu: &disccraft_project::Menu) -> Option<u8> {
-    let count = menu.buttons.len();
+fn default_highlight(project: &Project, menu: &disccraft_project::Menu) -> Option<u8> {
+    let count = project.buttons_on_disc(menu).len();
     if count == 0 {
         return None;
     }
@@ -1706,6 +1784,13 @@ fn override_targets(project: &Project) -> Vec<(Link, LinkStreams)> {
     );
     for timeline in project.timelines.values() {
         add(effective_override(timeline), timeline.override_streams);
+        // M6.1310: and its chapters' overrides.
+        for chapter in &timeline.chapters {
+            add(
+                override_of(&chapter.end_action, chapter.override_link.as_ref()),
+                chapter.override_streams,
+            );
+        }
     }
     for slideshow in project.slideshows.values() {
         add(
@@ -1724,7 +1809,7 @@ fn override_targets(project: &Project) -> Vec<(Link, LinkStreams)> {
             override_of(&menu.end_action, menu.override_link.as_ref()),
             menu.override_streams,
         );
-        for button in &menu.buttons {
+        for button in project.buttons_on_disc(menu) {
             add(
                 override_of(&button.link, button.override_link.as_ref()),
                 button.override_streams,
@@ -2800,6 +2885,110 @@ mod tests {
             nav.titles
                 .iter()
                 .all(|title| title.pre.starts_with(&forget))
+        );
+        Ok(())
+    }
+
+    /// M6.1310: a chapter's end action is its last cell's command: one command as it is (a menu), a link that takes
+    /// more (an override to set first) by way of a hidden PGC the cell calls. A chapter without one has none.
+    #[test]
+    fn a_chapters_end_action_is_its_cells_command() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(std::path::Path::new("movie.mp4"))?;
+        let warning = project.add_timeline(asset, None)?;
+        let feature = project.add_timeline(asset, None)?;
+        let main = project.add_menu(Some("Main".to_string()))?;
+        let extras = project.add_menu(Some("Extras".to_string()))?;
+        {
+            let first = project.timeline_mut(warning).ok_or("missing timeline")?;
+            for time in [30, 60] {
+                first.chapters.push(disccraft_project::Chapter {
+                    time: disccraft_project::Tick(time),
+                    ..Default::default()
+                });
+            }
+            let chapters = &mut first.chapters;
+            let one = chapters.get_mut(0).ok_or("chapter")?;
+            one.end_action = Link::Menu {
+                id: main,
+                button: None,
+            };
+            let three = chapters.get_mut(2).ok_or("chapter")?;
+            three.end_action = Link::Timeline {
+                id: feature,
+                chapter: 0,
+            };
+            three.override_link = Some(Link::Menu {
+                id: extras,
+                button: None,
+            });
+        }
+
+        let nav = compile(&project)?;
+        let ends = nav
+            .titles
+            .iter()
+            .find(|title| title.timeline == warning)
+            .map(|title| title.chapter_ends.clone())
+            .ok_or("missing title")?;
+        let hidden = find_hidden(&nav, |kind| {
+            matches!(
+                kind,
+                HiddenKind::ChapterEnd {
+                    title: 1,
+                    chapter: 3
+                }
+            )
+        })?;
+        assert_eq!(
+            ends,
+            [
+                super::ChapterEnd {
+                    chapter: 1,
+                    command: cmd::call_ss_vmgm_pgcn(1, 0),
+                },
+                super::ChapterEnd {
+                    chapter: 3,
+                    command: cmd::call_ss_vmgm_pgcn(hidden, 0),
+                },
+            ]
+        );
+        // The hidden PGC sets the chapter's override (to Extras) and then plays the feature.
+        let pre = nav
+            .hidden
+            .iter()
+            .find(|found| found.pgcn == hidden)
+            .map(|found| found.pre.clone())
+            .ok_or("missing hidden PGC")?;
+        let target = find_hidden(&nav, |kind| {
+            matches!(kind, HiddenKind::Override { number: 1 })
+        })?;
+        let to_extras = nav
+            .hidden
+            .iter()
+            .find(|found| found.pgcn == target)
+            .map(|found| found.pre.clone())
+            .ok_or("missing override PGC")?;
+        assert_eq!(
+            to_extras,
+            vec![cmd::set_gprm(super::GPRM_OVERRIDE, 0), cmd::link_pgcn(2)]
+        );
+        assert_eq!(
+            pre.get(..2),
+            Some(
+                &[
+                    cmd::set_gprm(super::GPRM_OVERRIDE, 1),
+                    cmd::set_gprm(super::GPRM_KEEP, 1)
+                ][..]
+            )
+        );
+        assert_eq!(pre.last(), Some(&cmd::jump_tt(2)));
+        // The feature has none.
+        assert!(
+            nav.titles
+                .iter()
+                .find(|title| title.timeline == feature)
+                .is_some_and(|title| title.chapter_ends.is_empty())
         );
         Ok(())
     }

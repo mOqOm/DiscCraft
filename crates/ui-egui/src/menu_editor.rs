@@ -4,9 +4,7 @@ use crate::app::{DiscCraftApp, Selection, rgb_to_f32};
 use crate::button_edit::moved;
 use crate::i18n::{tl, tlf};
 
-use disccraft_project::{
-    Link, Menu, MenuBackground, MenuId, Project, Rect, TimelineId, format_time,
-};
+use disccraft_project::{Link, Menu, MenuBackground, MenuId, Project, Rect, TimelineId};
 
 use egui::{self, Context, Ui};
 use std::collections::hash_map::DefaultHasher;
@@ -279,6 +277,28 @@ pub(crate) fn dragged_rect(
 /// The outline of a button that overlaps another one (red, as in Encore's Menu Viewer).
 const OVERLAP_COLOR: egui::Color32 = crate::theme::rgb(0xff, 0x30, 0x30);
 
+/// M6.1469 (docs/encore-behavior.md 9.117): Encore's marquee in the Menu Viewer is a grey of 134 laid over the menu at
+/// half strength (premultiplied here), with an edge of a light grey of 214 at half strength, about 2 px wide, and corners
+/// rounded by about 4 px.
+pub(crate) const MARQUEE_FILL: egui::Color32 = crate::theme::rgba_premultiplied(67, 67, 67, 128);
+/// The edge of the marquee (see [`MARQUEE_FILL`]).
+pub(crate) const MARQUEE_EDGE: egui::Color32 = crate::theme::rgba_premultiplied(107, 107, 107, 128);
+/// How wide the marquee's edge is, in points.
+pub(crate) const MARQUEE_EDGE_WIDTH: f32 = 2.0;
+/// How round the marquee's corners are, in points.
+pub(crate) const MARQUEE_ROUNDING: f32 = 4.0;
+
+/// Draws the Menu Viewer's marquee over `area` (screen points).
+pub(crate) fn draw_marquee(painter: &egui::Painter, area: egui::Rect) {
+    let _ = painter.rect(
+        area,
+        MARQUEE_ROUNDING,
+        MARQUEE_FILL,
+        egui::Stroke::new(MARQUEE_EDGE_WIDTH, MARQUEE_EDGE),
+        egui::StrokeKind::Middle,
+    );
+}
+
 impl DiscCraftApp {
     pub(crate) fn menu_editor(&mut self, ui: &mut Ui, id: MenuId) {
         let Some(menu) = self.session.project.menu(id).cloned() else {
@@ -366,6 +386,7 @@ impl DiscCraftApp {
         self.draw_menu_texts(ui, menu, frame, canvas);
         self.draw_buttons(ui, menu, frame, canvas, None);
         self.draw_selected_part(ui, menu, frame, canvas);
+        self.draw_chosen_psd_layers(ui, menu, frame, canvas);
         self.draw_rotate_preview(ui, menu, frame, canvas);
         self.draw_guides(ui, menu, frame, canvas);
         if self.show_routing {
@@ -374,12 +395,15 @@ impl DiscCraftApp {
         }
         // 手前にポップアップ（右クリックメニューなど）があるときは、キャンバスの押下として扱わない。
         let under_pointer = response.contains_pointer();
-        if under_pointer {
+        // M6.1469: the part of the viewer that shows, the ground around the menu with it (a guide is grabbed there too).
+        let viewer = crate::guides::viewer_ground(ui, canvas);
+        let over_viewer = ui.rect_contains_pointer(viewer);
+        if under_pointer || over_viewer {
             let pointer = ui.input(|i| i.pointer.interact_pos());
             let over_guide = match self.guide_drag {
                 Some(drag) => menu.guides.get(drag.index).map(|guide| guide.orientation),
                 None => pointer
-                    .and_then(|point| self.hit_guide(menu, frame, canvas, point))
+                    .and_then(|point| self.hit_guide(menu, frame, canvas, viewer, point))
                     .map(|(_, guide)| guide.orientation),
             };
             let cursor = match self.tool {
@@ -393,6 +417,8 @@ impl DiscCraftApp {
                         }
                     })
                 }
+                // On the ground the other tools have the viewer's pointer.
+                _ if !under_pointer => None,
                 crate::menu_text::Tool::Move => Some(egui::CursorIcon::Move),
                 crate::menu_text::Tool::DirectSelection => None,
                 crate::menu_text::Tool::Rotate => Some(egui::CursorIcon::Crosshair),
@@ -409,7 +435,10 @@ impl DiscCraftApp {
         }
         self.handle_canvas_drag(ui, menu, frame, canvas, under_pointer);
         self.tell_menu_objects(ui, menu, &response, |rect| to_canvas(rect, frame, canvas));
-        if self.canvas_drag.is_none() && self.marquee.is_none() {
+        if self.canvas_drag.is_none()
+            && self.marquee.is_none()
+            && !self.nudge_psd_layers(ui.ctx(), menu)
+        {
             self.nudge_buttons(ui.ctx(), menu, frame);
         }
         self.canvas_context_menu(ui, menu, frame, &response);
@@ -488,7 +517,13 @@ impl DiscCraftApp {
                 crate::properties::with_resume(&link_targets(&self.session.project, true));
             let here =
                 crate::properties::link_back_here(&crate::flowchart::Port::Button { menu, index });
-            if let Some(link) = self.link_menu(ui, &current, &targets, here) {
+            if let Some(link) = self.link_menu(
+                ui,
+                &current,
+                &targets,
+                here,
+                crate::properties::Pick::Targets,
+            ) {
                 chosen = Some(link);
             }
         });
@@ -909,6 +944,9 @@ impl DiscCraftApp {
     ) {
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let released = ui.input(|i| i.pointer.any_released());
+        // M6.1469: the part of the viewer that shows, with the ground around the menu.
+        let viewer = crate::guides::viewer_ground(ui, canvas);
+        let over_viewer = ui.rect_contains_pointer(viewer);
 
         if self.text_drag.is_some() {
             self.continue_text_drag(ui, menu, frame, canvas);
@@ -922,6 +960,10 @@ impl DiscCraftApp {
             self.continue_part_drag(ui, menu, frame, canvas);
             return;
         }
+        if self.layer_drag.is_some() {
+            self.continue_layer_drag(ui, menu, frame, canvas);
+            return;
+        }
         if self.rotate_drag.is_some() {
             self.continue_rotate_drag(ui, menu, frame, canvas);
             return;
@@ -931,7 +973,7 @@ impl DiscCraftApp {
             return;
         }
         if let Some(drag) = self.guide_drag {
-            self.continue_guide_drag(menu, drag, pointer, released, frame, canvas);
+            self.continue_guide_drag(ui, menu, drag, frame, canvas, viewer);
             return;
         }
         if let Some(drag) = self.canvas_drag.clone() {
@@ -995,7 +1037,15 @@ impl DiscCraftApp {
         if !ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
             return;
         }
-        if !under_pointer || !canvas.contains(point) {
+        let on_canvas = under_pointer && canvas.contains(point);
+        // M6.1469 (docs/encore-behavior.md 9.117): with the Selection Tool, as in Encore, the viewer's ground around the
+        // menu takes a press too: on a guide's line it grabs the guide, elsewhere it starts a marquee, as on an empty
+        // place of the menu. The press decides; a marquee goes over the guides.
+        let on_ground = !on_canvas
+            && self.tool == crate::menu_text::Tool::Selection
+            && over_viewer
+            && viewer.contains(point);
+        if !on_canvas && !on_ground {
             return;
         }
         let modifiers = ui.input(|i| i.modifiers);
@@ -1006,9 +1056,12 @@ impl DiscCraftApp {
             self.zoom_menu_viewer(!modifiers.alt);
             return;
         }
-        // ダイレクト選択ツールは、ボタンの中の部品（文字 / ビデオサムネール）を選んで動かす。
+        // ダイレクト選択ツールは、PSD のメニューではそのレイヤーを 1 つずつ選んで動かし（M6.1331）、ほかではボタンの中の
+        // 部品（文字 / ビデオサムネール）を選んで動かす。
         if self.tool == crate::menu_text::Tool::DirectSelection {
-            self.press_direct_selection(menu, frame, canvas, point, released);
+            if !self.press_psd_layers(menu, frame, canvas, point, (released, modifiers.shift)) {
+                self.press_direct_selection(menu, frame, canvas, point, released);
+            }
             return;
         }
         // 回転ツールは、選んでいるテキスト / 画像を中心のまわりに回す。
@@ -1028,12 +1081,12 @@ impl DiscCraftApp {
             return;
         }
         // ガイドはボタンより手前でつかめる（ロック中は素通り）。
-        if let Some((index, guide)) = self.hit_guide(menu, frame, canvas, point) {
+        if let Some((index, guide)) = self.hit_guide(menu, frame, canvas, viewer, point) {
             if !released {
                 self.guide_drag = Some(crate::guides::GuideDrag {
                     menu: menu.id,
                     index,
-                    position: guide.position,
+                    place: guide.place(),
                 });
             }
             return;
@@ -1176,7 +1229,8 @@ impl DiscCraftApp {
         }
     }
 
-    /// 範囲選択中: 枠を描き、離したら枠にかかるボタンを選ぶ。
+    /// 範囲選択中: 枠を描き、枠にかかるボタンを選ぶ。M6.1469 (docs/encore-behavior.md 9.117): as in Encore, the buttons
+    /// are chosen while the marquee is dragged, not only when it is let go, and it is drawn as Encore's.
     fn continue_marquee(
         &mut self,
         ui: &Ui,
@@ -1195,18 +1249,11 @@ impl DiscCraftApp {
             return;
         };
         let area = egui::Rect::from_two_pos(marquee.origin, point);
-        if !released {
-            let painter = ui.painter();
-            painter.rect_filled(area, 0.0, crate::theme::white_alpha(24));
-            let _ = painter.rect_stroke(
-                area,
-                0.0,
-                egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::white_alpha(200)),
-                egui::StrokeKind::Inside,
-            );
-            return;
+        if released {
+            self.marquee = None;
+        } else {
+            draw_marquee(ui.painter(), area);
         }
-        self.marquee = None;
         let mut hits = marquee.base.clone();
         for (index, button) in menu.buttons.iter().enumerate() {
             // Hidden and locked buttons (the Layers panel) are not picked.
@@ -1216,6 +1263,9 @@ impl DiscCraftApp {
             if area.intersects(to_canvas(button.rect, frame, canvas)) && !hits.contains(&index) {
                 hits.push(index);
             }
+        }
+        if hits == self.selected_buttons {
+            return;
         }
         if hits.is_empty() {
             self.selected_buttons.clear();
@@ -1318,7 +1368,7 @@ impl DiscCraftApp {
                 });
             }
             Err(error) => {
-                self.status = error.to_string();
+                self.status = crate::undecoded::error_words(&error.to_string());
                 self.menu_texture = None;
             }
         }
@@ -1357,7 +1407,9 @@ impl DiscCraftApp {
                         thumbnail.source.asset,
                         thumbnail.source.start,
                         Some(ThumbnailAsk {
-                            bright: !thumbnail.source.poster && !menu.plays_buttons(),
+                            // (M6.1324: a picture kept in a converted button's frame is a still one.)
+                            bright: !thumbnail.source.poster
+                                && (!menu.plays_buttons() || thumbnail.kept),
                             title: self.session.project.thumbnail_title_wide(&thumbnail.source),
                         }),
                     )?
@@ -1404,7 +1456,7 @@ impl DiscCraftApp {
             _ => None,
         };
         for (rgb, width, height) in popup_picture.iter().chain(video_picture.iter()) {
-            if let Ok(rendered) = disccraft_menu::render_menu_with(
+            if let Ok(rendered) = disccraft_menu::render_disc_menu(
                 &self.session.project,
                 menu,
                 disccraft_menu::MenuPictures {
@@ -1416,7 +1468,7 @@ impl DiscCraftApp {
             }
         }
         // 新しいメニュー（ボタンがまだない）も、背景とテキストを出す。
-        disccraft_menu::render_menu_with(
+        disccraft_menu::render_disc_menu(
             &self.session.project,
             menu,
             disccraft_menu::MenuPictures {
@@ -1534,22 +1586,7 @@ impl DiscCraftApp {
                 serde_json::Value::from(if wide { "16:9" } else { "4:3" }),
             );
         }
-        let value = self.run_query_quiet("asset.frame", asked);
-        if crate::project_panel::is_pending(value.as_ref()) {
-            self.media_pending = true;
-            return None;
-        }
-        let frame = value.and_then(|value| {
-            let width = usize::try_from(value.get("width")?.as_u64()?).ok()?;
-            let height = usize::try_from(value.get("height")?.as_u64()?).ok()?;
-            let rgb: Vec<u8> = value
-                .get("rgb")?
-                .as_array()?
-                .iter()
-                .map(|byte| byte.as_u64().and_then(|b| u8::try_from(b).ok()))
-                .collect::<Option<Vec<u8>>>()?;
-            Some((std::sync::Arc::new(rgb), width, height))
-        });
+        let frame = self.asset_frame(&asked)?.and_then(frame_bytes);
         let _ = self.timed_frames.insert(key, frame.clone());
         frame
     }
@@ -1569,22 +1606,7 @@ impl DiscCraftApp {
         } else {
             serde_json::json!({ "asset": asset.0, "seconds": 0.0, "wait": false })
         };
-        let value = self.run_query_quiet("asset.frame", params);
-        if crate::project_panel::is_pending(value.as_ref()) {
-            self.media_pending = true;
-            return None;
-        }
-        let frame = value.and_then(|value| {
-            let width = usize::try_from(value.get("width")?.as_u64()?).ok()?;
-            let height = usize::try_from(value.get("height")?.as_u64()?).ok()?;
-            let rgb: Vec<u8> = value
-                .get("rgb")?
-                .as_array()?
-                .iter()
-                .map(|byte| byte.as_u64().and_then(|b| u8::try_from(b).ok()))
-                .collect::<Option<Vec<u8>>>()?;
-            Some((std::sync::Arc::new(rgb), width, height))
-        });
+        let frame = self.asset_frame(&params)?.and_then(frame_bytes);
         let _ = self.first_frames.insert((asset.0, wide), frame.clone());
         frame
     }
@@ -1615,6 +1637,18 @@ impl DiscCraftApp {
 
         self.bg_color = rgb_to_f32(background);
     }
+}
+
+/// A picture of `asset.frame` as the editor keeps it: its RGB24 and its size (`None` when they do not agree).
+fn frame_bytes(
+    picture: disccraft_engine::FramePicture,
+) -> Option<(std::sync::Arc<Vec<u8>>, usize, usize)> {
+    let width = usize::try_from(picture.width).ok()?;
+    let height = usize::try_from(picture.height).ok()?;
+    if picture.rgb.len() != width.checked_mul(height)?.checked_mul(3)? {
+        return None;
+    }
+    Some((std::sync::Arc::new(picture.rgb), width, height))
 }
 
 /// The shape the menu is shown at: 16:9 for a widescreen menu or an HD frame (square pixels), else 4:3.
@@ -1720,9 +1754,51 @@ pub(crate) fn menu_hash(menu: &Menu) -> u64 {
     hasher.finish()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread listed the link targets (M6.1376).
+    static LISTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// M6.1376: [`link_targets`] of the project in a document and revision, in a language.
+pub(crate) type KeptTargets = (
+    (u64, u64, crate::i18n::Language),
+    std::rc::Rc<Vec<(String, Link)>>,
+);
+
+impl DiscCraftApp {
+    /// M6.1376: [`link_targets`] of the window's project, kept until the project changes or the language does. The
+    /// Properties panel's link rows asked for them on every pass, each row: of a project of 4,000 chapters, a tenth of
+    /// each pass.
+    pub(crate) fn kept_link_targets(
+        &self,
+        include_chapters: bool,
+    ) -> std::rc::Rc<Vec<(String, Link)>> {
+        let at = (
+            self.session.document(),
+            self.session.revision,
+            crate::i18n::current(),
+        );
+        let mut kept = self.kept_targets.borrow_mut();
+        let slot = kept.get_mut(usize::from(include_chapters));
+        if let Some(Some((when, targets))) = slot.as_deref()
+            && *when == at
+        {
+            return std::rc::Rc::clone(targets);
+        }
+        let targets = std::rc::Rc::new(link_targets(&self.session.project, include_chapters));
+        if let Some(slot) = slot {
+            *slot = Some((at, std::rc::Rc::clone(&targets)));
+        }
+        targets
+    }
+}
+
 /// Returns selectable link targets. A chapter playlist comes with its entries (M6.1266: Encore's ▶ and Specify Link
 /// list them for every link but the Title button's, which takes the whole list alone and filters them out).
 pub(crate) fn link_targets(project: &Project, include_chapters: bool) -> Vec<(String, Link)> {
+    #[cfg(test)]
+    LISTED.with(|listed| listed.set(listed.get() + 1));
     let mut targets = vec![
         (tl!("Not set").to_string(), Link::NotSet),
         (tl!("Stop").to_string(), Link::Stop),
@@ -1740,10 +1816,12 @@ pub(crate) fn link_targets(project: &Project, include_chapters: bool) -> Vec<(St
                     },
                 ));
             } else {
+                // (M6.1406: in its title's frames, as the Timeline Viewer counts them.)
+                let rate = crate::title_formats::timeline_timecode_rate(project, timeline);
                 for (index, chapter) in timeline.chapters.iter().enumerate() {
                     let chapter_label = crate::timeline_view::chapter_label(&chapter.name, index);
 
-                    let time = format_time(chapter.time, &project.settings);
+                    let time = disccraft_project::format_time_at(chapter.time, rate);
                     let chapter_index = u32::try_from(index).unwrap_or(0);
 
                     targets.push((
@@ -1915,6 +1993,40 @@ fn menu_link_label(project: &Project, id: MenuId, button: Option<u32>) -> String
             format!("{name}:{button}")
         }
         None => format!("{name}:{}", tl!("Default")),
+    }
+}
+
+#[cfg(test)]
+mod kept_targets_tests {
+    /// M6.1376: the Properties panel's link rows take the targets listed once for the project as it is: they were
+    /// listed for each row on every pass (a tenth of each pass, with 4,000 chapters).
+    #[test]
+    fn the_link_targets_are_listed_once_until_the_project_changes() {
+        let mut window = crate::ui_test::Window::new();
+        let id = disccraft_project::TimelineId(window.timeline_with_video());
+        window.app.select(crate::app::Selection::Timeline(id));
+        let _ = window.settle();
+        assert!(
+            window.shows(crate::i18n::tl!("End Action:")),
+            "the timeline's links are shown"
+        );
+        let listed = || super::LISTED.with(std::cell::Cell::get);
+        let before = listed();
+        for _ in 0..5 {
+            let _ = window.pass(Vec::new());
+        }
+        assert_eq!(listed() - before, 0, "listed again for the same project");
+        let _ = window.run(
+            "project.rename",
+            serde_json::json!({ "kind": "timeline", "id": id.0, "name": "Renamed" }),
+        );
+        let _ = window.pass(Vec::new());
+        assert!(
+            listed() > before,
+            "the renamed timeline's targets were not listed again"
+        );
+        let renamed = window.app.kept_link_targets(false);
+        assert!(renamed.iter().any(|(name, _)| name.contains("Renamed")));
     }
 }
 

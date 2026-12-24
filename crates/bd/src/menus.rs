@@ -5,7 +5,7 @@ use disccraft_bdmv::mobj::NavCommand;
 use disccraft_bdmv::mpls;
 use disccraft_bdmv::{Stream, StreamCoding};
 use disccraft_m2tsmux::{
-    AUDIO_PID, EsInput, EsUnit, IG_PID, M2tsLayout, StreamKind, VIDEO_PID, bd_lpcm_units,
+    AUDIO_PID, EsInput, EsUnit, IG_PID, M2tsLayout, StreamKind, UnitData, VIDEO_PID,
 };
 use disccraft_menu::{
     ButtonGeometry, HighlightLayer, MenuPictures, RenderedMenu, render_disc_menu,
@@ -17,7 +17,8 @@ use disccraft_pgs::ig::{
 };
 use disccraft_pgs::{PaletteEntry, TimedSegment, entry_to_rgba, rgba_to_entry};
 use disccraft_project::{Link, Menu, MenuLoops, Project, VideoStandard, opacity_to_alpha};
-use disccraft_psmux::es::{PictureType, VideoStream, parse_video};
+use disccraft_psmux::es::{PictureType, VideoStream, parse_video, parse_video_reader};
+use disccraft_transcode::h264_hrd::Hrd;
 
 use crate::clip;
 use crate::pieces::{Drawn, Rect, lay_out};
@@ -154,7 +155,7 @@ fn write_motion_menu_clip(
     }
     let motion = disccraft_dvd::encode_motion_menu(project, menu, cache_dir)
         .map_err(|error| BdError::Prepare(error.to_string()))?;
-    let parsed = parse_video(&motion.video, START_DTS_27MHZ).map_err(video_error)?;
+    let parsed = parse_video_reader(motion.read_video(), START_DTS_27MHZ).map_err(video_error)?;
     let start = parsed
         .pictures
         .iter()
@@ -183,19 +184,13 @@ fn write_motion_menu_clip(
     let mut inputs = vec![EsInput {
         pid: VIDEO_PID,
         kind: StreamKind::Mpeg2Video,
-        units: clip::picture_units(&parsed, &motion.video)?,
+        units: clip::picture_times(&parsed)?,
     }];
+    // (M6.1401: its pictures and its sound are read as the clip is written.)
+    let pictures = clip::picture_reader(&parsed, &motion.video)?;
+    let mut readers: Vec<clip::Reader> = vec![Box::new(pictures)];
     if let Some(audio) = &motion.audio {
-        let units = bd_lpcm_units(&audio.data, audio.channels, start_90k).map_err(video_error)?;
-        inputs.push(EsInput {
-            pid: AUDIO_PID,
-            kind: StreamKind::Lpcm,
-            units,
-        });
-        streams.audio = Some(Stream {
-            pid: AUDIO_PID,
-            coding: clip::lpcm_coding(audio, None)?,
-        });
+        streams.audio = Some(add_sound(audio, start_90k, (&mut inputs, &mut readers))?);
     }
     inputs.push(EsInput {
         pid: IG_PID,
@@ -204,7 +199,8 @@ fn write_motion_menu_clip(
     });
 
     let m2ts_path = stream_path(dirs, menu_clip.number);
-    let (layout, m2ts_bytes) = clip::write_m2ts(&m2ts_path, &inputs)?;
+    let (layout, m2ts_bytes) =
+        clip::write_m2ts_with(&m2ts_path, &inputs, &clip::units_of(&readers))?;
     let in_time = clip::to_45k(start)?;
     let out_time = clip::to_45k(end)?;
     let clpi_bytes = write_menu_clpi(dirs, menu_clip.number, &layout, &streams, in_time, out_time)?;
@@ -254,31 +250,14 @@ fn write_hd_motion_menu_clip(
     };
     let mut units = Vec::with_capacity(motion.units.len());
     for unit in &motion.units {
-        let begin = usize::try_from(unit.offset).map_err(|_| invalid("unit offset too large"))?;
-        let end = begin
-            .checked_add(usize::try_from(unit.len).map_err(|_| invalid("unit too large"))?)
-            .ok_or_else(|| invalid("unit range overflow"))?;
         units.push(EsUnit {
             pts: at(unit.pts)?,
             dts: at(unit.dts)?,
-            data: motion
-                .data
-                .get(begin..end)
-                .ok_or_else(|| invalid("unit outside its stream"))?
-                .to_vec(),
+            data: Vec::new(),
             random_access: unit.keyframe,
         });
     }
-    if let Some(hrd) = units
-        .first()
-        .and_then(|first| crate::hd::menu_hrd(options.codec, &first.data, &motion.units))
-    {
-        for (number, unit) in units.iter_mut().enumerate() {
-            if let Some(data) = hrd.write(number, &unit.data) {
-                unit.data = data;
-            }
-        }
-    }
+    let pictures = CodedPictures::of(&motion, options.codec)?;
     let frame = i64::from(options.fps_den)
         .saturating_mul(90_000)
         .checked_div(i64::from(options.fps_num.max(1)))
@@ -322,17 +301,9 @@ fn write_hd_motion_menu_clip(
         kind: crate::hd::kind(project.settings.bd_codec, project.settings.bd_video),
         units,
     }];
+    let mut readers: Vec<clip::Reader> = vec![Box::new(pictures)];
     if let Some(audio) = &motion.audio {
-        let units = bd_lpcm_units(&audio.data, audio.channels, start_90k).map_err(video_error)?;
-        inputs.push(EsInput {
-            pid: AUDIO_PID,
-            kind: StreamKind::Lpcm,
-            units,
-        });
-        streams.audio = Some(Stream {
-            pid: AUDIO_PID,
-            coding: clip::lpcm_coding(audio, None)?,
-        });
+        streams.audio = Some(add_sound(audio, start_90k, (&mut inputs, &mut readers))?);
     }
     inputs.push(EsInput {
         pid: IG_PID,
@@ -341,7 +312,8 @@ fn write_hd_motion_menu_clip(
     });
 
     let m2ts_path = stream_path(dirs, menu_clip.number);
-    let (layout, m2ts_bytes) = clip::write_m2ts(&m2ts_path, &inputs)?;
+    let (layout, m2ts_bytes) =
+        clip::write_m2ts_with(&m2ts_path, &inputs, &clip::units_of(&readers))?;
     let to_45k = |time: u64| u32::try_from(time / 2).map_err(|_| invalid("time too large"));
     let in_time = to_45k(start_90k)?;
     let out_time = to_45k(end_90k)?;
@@ -368,6 +340,74 @@ fn write_hd_motion_menu_clip(
     let playlist_bytes = write_menu_playlist(dirs, menu_clip.number, streams, &play)?;
 
     add_bytes(add_bytes(m2ts_bytes, clpi_bytes)?, playlist_bytes)
+}
+
+/// Adds a motion menu's sound, which starts at `start_90k`, to the `inputs` and `readers` of its clip.
+fn add_sound(
+    audio: &disccraft_dvd::MenuSound,
+    start_90k: u64,
+    (inputs, readers): (&mut Vec<EsInput>, &mut Vec<clip::Reader>),
+) -> Result<Stream, BdError> {
+    let sound = (&audio.stream, &audio.samples);
+    let (input, reader) = clip::lpcm_input(AUDIO_PID, sound, start_90k)?;
+    inputs.push(input);
+    readers.push(reader);
+    Ok(Stream {
+        pid: AUDIO_PID,
+        coding: clip::lpcm_coding(&audio.stream, None)?,
+    })
+}
+
+/// The pictures of an HD motion menu, read one at a time as the multiplexer writes them (M6.1401), H.264 with the buffer
+/// they were made for in them (M6.931).
+struct CodedPictures {
+    coded: clip::PartReader,
+    hrd: Option<Hrd>,
+}
+
+impl CodedPictures {
+    fn of(
+        motion: &disccraft_dvd::HdMotionMenu,
+        codec: disccraft_transcode::hd::HdCodec,
+    ) -> Result<Self, BdError> {
+        // (`as` never cuts on a target of 32 bits or more: a unit's length is one of 32.)
+        let places = motion.units.iter().map(|unit| {
+            let start = usize::try_from(unit.offset).unwrap_or(usize::MAX);
+            (start, unit.len as usize)
+        });
+        let coded = clip::PartReader::new(&motion.data, places)?;
+        let hrd = match motion.units.is_empty() {
+            true => None,
+            false => {
+                let first = coded.read(0).map_err(|err| BdError::Mux(err.to_string()))?;
+                crate::hd::menu_hrd(codec, &first, &motion.units)
+            }
+        };
+        Ok(Self { coded, hrd })
+    }
+}
+
+impl UnitData for CodedPictures {
+    fn read(&self, unit: usize) -> std::io::Result<Vec<u8>> {
+        let data = self.coded.read(unit)?;
+        Ok(match &self.hrd {
+            // (One that is not made like the others stays as it is.)
+            Some(hrd) => hrd.write(unit, &data).unwrap_or(data),
+            None => data,
+        })
+    }
+
+    fn len(&self, unit: usize) -> usize {
+        let added = self.hrd.as_ref().map_or(0, |hrd| hrd.added(unit));
+        self.coded.len(unit).saturating_add(added)
+    }
+
+    fn size(&self, unit: usize) -> std::io::Result<usize> {
+        match &self.hrd {
+            Some(_) => self.read(unit).map(|data| data.len()),
+            None => self.coded.size(unit),
+        }
+    }
 }
 
 /// The playlist mark a motion menu's later plays start from (45 kHz): the picture found for its loop point, or with none
@@ -2042,6 +2082,24 @@ fn build_buttons(
     normal_objects: bool,
 ) -> Result<Vec<IgButton>, BdError> {
     let mut buttons = Vec::new();
+    // M6.1375: a menu without buttons has one that shows and does nothing, as Encore CS6 writes it.
+    if rendered.buttons.is_empty() {
+        buttons.push(IgButton {
+            id: 0,
+            numeric_value: 0xFFFF,
+            auto_action: false,
+            x: 0,
+            y: 0,
+            upper: 0,
+            lower: 0,
+            left: 0,
+            right: 0,
+            normal_object: 0xFFFF,
+            selected_object: 0xFFFF,
+            activated_object: 0xFFFF,
+            commands: Vec::new(),
+        });
+    }
 
     for index in 0..rendered.buttons.len() {
         let geometry = rendered
@@ -2114,10 +2172,9 @@ fn neighbour(value: u8, index: usize) -> Result<u16, BdError> {
     u16::try_from(number).map_err(|_| invalid("too many buttons"))
 }
 
+/// The button that a page of `count` selects: its `default`, or the last one. (A page without buttons has an empty one.)
 pub(crate) fn default_selected(default: u32, count: usize) -> Result<u16, BdError> {
-    let last_index = count
-        .checked_sub(1)
-        .ok_or_else(|| invalid("menu has no buttons"))?;
+    let last_index = count.saturating_sub(1);
     let last = u32::try_from(last_index).map_err(|_| invalid("too many buttons"))?;
     let selected = if default >= last {
         last_index

@@ -126,6 +126,8 @@ pub struct NearUnits<'a, S: ?Sized> {
     stream: usize,
     /// The unit read last, and where in the file reading it began.
     last: Option<(usize, u64)>,
+    /// M6.1448: the file read in blocks, of which the last few are kept ([`Self::in_blocks`]).
+    blocks: Option<Blocks<Whole<'a, S>>>,
 }
 
 impl<'a, S: ByteSource + ?Sized> NearUnits<'a, S> {
@@ -136,6 +138,18 @@ impl<'a, S: ByteSource + ?Sized> NearUnits<'a, S> {
             file,
             stream,
             last: None,
+            blocks: None,
+        }
+    }
+
+    /// M6.1448: [`Self::new`] for the units of a program stream read one after another, through blocks of the file of which
+    /// the last few are kept: each unit was read with the 128 KiB and more after it, the pictures and the sound of a
+    /// program stream a dozen times its size (17 GB of a 1.5 GB file). (Not a transport stream's, whose units are read
+    /// with little more than their own packets: through blocks, all of the file was read for its sound.)
+    pub fn in_blocks(source: &'a S, file: &'a File, stream: usize) -> Self {
+        Self {
+            blocks: Some(Blocks::new(Whole(source))),
+            ..Self::new(source, file, stream)
         }
     }
 
@@ -149,7 +163,10 @@ impl<'a, S: ByteSource + ?Sized> NearUnits<'a, S> {
             return Ok(bytes);
         }
         self.last = None;
-        self.file.read_unit(self.source, self.stream, unit)
+        match &self.blocks {
+            Some(blocks) => self.file.read_unit(blocks, self.stream, unit),
+            None => self.file.read_unit(self.source, self.stream, unit),
+        }
     }
 
     /// The unit from about where it is; `None` when it is not whole there.
@@ -164,13 +181,12 @@ impl<'a, S: ByteSource + ?Sized> NearUnits<'a, S> {
         if end >= length {
             return None;
         }
-        let near = UpTo {
-            source: Some(self.source),
-            end,
-            first: Cell::new(None),
+        let bytes = match &self.blocks {
+            Some(blocks) => up_to(blocks, end, self.file, (self.stream, unit)),
+            None => up_to(self.source, end, self.file, (self.stream, unit)),
         };
-        let bytes = self.file.read_unit(&near, self.stream, unit).ok()?;
-        self.last = Some((unit, near.first.get()?));
+        let (bytes, first) = bytes?;
+        self.last = Some((unit, first));
         (u32::try_from(bytes.len()) == Ok(size)).then_some(bytes)
     }
 
@@ -198,6 +214,39 @@ pub fn read_unit<S: ByteSource + ?Sized>(
     unit: usize,
 ) -> Result<Vec<u8>> {
     NearUnits::new(source, file, stream).read(unit)
+}
+
+/// Unit `unit` of stream `stream` of `file`, read from `source` as a file that ends at `end`, and where reading it began.
+fn up_to<S: ByteSource + ?Sized>(
+    source: &S,
+    end: u64,
+    file: &File,
+    (stream, unit): (usize, usize),
+) -> Option<(Vec<u8>, u64)> {
+    let near = UpTo {
+        source: Some(source),
+        end,
+        first: Cell::new(None),
+    };
+    let bytes = file.read_unit(&near, stream, unit).ok()?;
+    Some((bytes, near.first.get()?))
+}
+
+/// A file a [`NearUnits`] reads through blocks: the one it was given.
+struct Whole<'a, S: ?Sized>(&'a S);
+
+impl<S: ByteSource + ?Sized> ByteSource for Whole<'_, S> {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_at(offset, buf)
+    }
+
+    fn content_version(&self) -> Option<Vec<u8>> {
+        self.0.content_version()
+    }
 }
 
 #[cfg(test)]

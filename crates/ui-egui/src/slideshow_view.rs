@@ -100,6 +100,7 @@ impl DiscCraftApp {
                 && let Some(first) = added.first().copied()
             {
                 self.choose_slides(id, first, &added);
+                self.go_to_slide(ui.ctx(), id, first);
                 self.selection = crate::app::Selection::Slideshow(id);
             }
             return;
@@ -108,8 +109,10 @@ impl DiscCraftApp {
         let settings = self.session.project.settings.clone();
         let mut start = disccraft_project::Tick::ZERO;
         let lengths = self.slide_ticks(id);
-        // M6.1290: whether the show is rendered, as last worked out (none yet: no line).
-        let rendered = self.render_lines.rendered(id);
+        // M6.1290: whether the show is rendered, as last worked out (none yet: no line); M6.1300: tile by tile.
+        let rendered: Vec<Option<bool>> = (0..slides.len())
+            .map(|index| self.render_lines.rendered(id, index))
+            .collect();
         // M6.1294: the show's transition, which a slide that matches it marks too.
         let default = self
             .session
@@ -127,7 +130,11 @@ impl DiscCraftApp {
                     texture: self.asset_thumbnail(ui.ctx(), slide.asset),
                     moves: slide.effect.is_some(),
                     transition: transition_out_of(slides, index, default),
-                    line: rendered.filter(|_| has_render_line(slides, index, default)),
+                    line: rendered
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .filter(|_| has_render_line(slides, index, default)),
                 };
                 start = disccraft_project::Tick(start.0.saturating_add(length));
                 tile
@@ -163,6 +170,8 @@ impl DiscCraftApp {
         };
         let mut focus = None;
         let mut picked = None;
+        // M6.1424: the tile clicked, which the Monitor goes to.
+        let mut clicked = None;
         let mut places = Vec::with_capacity(tiles.len());
         let mut ids = Vec::with_capacity(tiles.len());
         // M6.1186: the tile that has the keyboard, which the slide keys go from.
@@ -211,6 +220,7 @@ impl DiscCraftApp {
                 if response.clicked() {
                     let modifiers = ui.input(|input| input.modifiers);
                     picked = Some(picked_slides(&chosen, index, modifiers));
+                    clicked = Some(index);
                 } else if crate::widgets::asks_menu(&response) && !is_chosen {
                     focus = Some(index);
                 }
@@ -262,10 +272,13 @@ impl DiscCraftApp {
             picked = Some(Some((index, vec![index])));
         }
         if let Some(moved) = self.drop_slides(ui, id, &places, area) {
+            // M6.1437: and the Monitor goes to the first of them, as in Encore (a playback goes on from there).
+            clicked = moved.first().copied();
             picked = Some(moved.first().map(|first| (*first, moved.clone())));
         }
         // M6.1280: pictures from the Project panel go in at the gap, and are chosen (as in Encore).
         if let Some(added) = self.drop_pictures(ui, id, &places, area) {
+            clicked = added.first().copied();
             picked = Some(added.first().map(|first| (*first, added.clone())));
         }
         if off_tiles.clicked() && picked.is_none() && self.slide_focus.is_some() {
@@ -283,6 +296,9 @@ impl DiscCraftApp {
                 self.slide_picks.clear();
             }
             None => {}
+        }
+        if let Some(index) = clicked {
+            self.go_to_slide(ui.ctx(), id, index);
         }
         // Delete で選んだスライドを外す（入力欄にフォーカスがないとき）。M6.1276: all the chosen ones, in one step.
         if focused.is_some()
@@ -313,6 +329,7 @@ impl DiscCraftApp {
                 self.remove_slide(id, index);
                 self.slide_focus = None;
                 self.slide_picks.clear();
+                self.slides_removed(id, index);
             }
         }
     }
@@ -533,7 +550,7 @@ impl DiscCraftApp {
     }
 
     /// M6.1276: removes the chosen slides in one step (`slideshow.removeSlides`, Encore's Remove Slides); none is
-    /// chosen afterwards, as in Encore.
+    /// chosen afterwards, as in Encore (M6.1437: while the show plays, the slide after them, [`Self::slides_removed`]).
     pub(crate) fn remove_chosen_slides(&mut self) {
         let Some((show, _)) = self.slide_focus else {
             return;
@@ -541,11 +558,14 @@ impl DiscCraftApp {
         let slides = self.chosen_slides(show);
         self.slide_focus = None;
         self.slide_picks.clear();
-        if !slides.is_empty() {
-            let _ = self.run_command(
+        if let Some(first) = slides.first().copied() {
+            let removed = self.run_command(
                 "slideshow.removeSlides",
                 serde_json::json!({ "slideshow": show, "slides": slides }),
             );
+            if removed.is_some() {
+                self.slides_removed(show, first);
+            }
         }
     }
 
@@ -1149,7 +1169,7 @@ struct Tile {
     /// own). M6.1294: its own or the show's, as [`transition_out_of`].
     transition: Option<TransitionKind>,
     /// M6.1290: the line of a slide with a transition out of it or Pan & Zoom ([`has_render_line`]), and whether its
-    /// show is rendered (`None`: no line, or not known yet).
+    /// show is rendered (`None`: no line, or not known yet); M6.1300: whether the pieces it stands for are.
     line: Option<bool>,
 }
 
@@ -1377,7 +1397,12 @@ fn a_fitted_show_is_as_long_as_its_sound() {
         ..Default::default()
     };
     window.app.durations.insert(sound.0, probe);
-    assert_eq!(window.app.slideshow_ticks(show), 6 * SECOND);
+    // M6.1430: not fitted, its slides' own lengths and then black to the last whole frame of its sound.
+    assert_eq!(window.app.slide_ticks(show), [2 * SECOND, 4 * SECOND]);
+    assert_eq!(
+        window.app.slideshow_ticks(show),
+        1798 * 1001 * SECOND / 30_000
+    );
     let project = &mut window.app.session.project;
     project.slideshow_mut(show).unwrap().fit_to_audio = true;
     assert_eq!(window.app.slide_ticks(show), [30 * SECOND, 30 * SECOND]);
@@ -1441,6 +1466,10 @@ fn a_dragged_slide_moves_to_the_gap() {
     let _ = window.drag(from, to);
     assert_eq!(order(&window), ["a.png", "c.png", "d.png", "b.png"]);
     assert_eq!(window.app.slide_focus, Some((show, 3)));
+    // M6.1437: the Monitor goes to it, as in Encore.
+    let on = crate::monitor_show::OnMonitor::Show(show);
+    let playhead = window.app.monitor_playhead(&window.ctx, on);
+    assert!((15.0..18.0).contains(&playhead), "{playhead}");
     // b onto the left half of a: before it, at the start.
     let (from, to) = (tile(&mut window, 3), tile(&mut window, 0) - side);
     let _ = window.drag(from, to);
@@ -1532,6 +1561,9 @@ fn pictures_are_dropped_in_and_the_slide_menu_works() {
     let _ = window.drag(from, to);
     assert_eq!(order(&window), ["a.png", "c.png", "b.png"]);
     assert_eq!(window.app.chosen_slides(show), [1]);
+    let on = crate::monitor_show::OnMonitor::Show(show);
+    let playhead = window.app.monitor_playhead(&window.ctx, on);
+    assert!((6.0..9.0).contains(&playhead), "{playhead}");
     // A sound adds nothing.
     let (from, to) = (window.text_at("e.wav"), tile(&mut window, 0));
     let _ = window.drag(from, to);
@@ -1680,7 +1712,7 @@ fn the_line_and_the_mark_follow_encore_s_tiles() {
 }
 
 /// M6.1290: a slide with its own transition or Pan & Zoom says whether its show is rendered, as its line shows it; one
-/// with neither has no line.
+/// with neither has no line. M6.1300: each tile says its own.
 #[cfg(test)]
 #[test]
 fn a_lined_slide_says_whether_its_show_is_rendered() {
@@ -1736,9 +1768,10 @@ fn a_lined_slide_says_whether_its_show_is_rendered() {
         !third.contains(tl!("Not rendered")) && !third.contains(tl!("Rendered")),
         "{third}"
     );
-    // Rendered, as an answer says.
-    window.app.render_lines.know(show, true);
+    // Rendered, as an answer says: the first tile, not the second.
+    window.app.render_lines.know(show, vec![true, false, true]);
     let _ = window.pass(Vec::new());
     assert!(said(&window, 1).ends_with(tl!("Rendered")));
+    assert!(said(&window, 2).ends_with(tl!("Not rendered")));
     assert!(!said(&window, 3).contains(tl!("Rendered")));
 }

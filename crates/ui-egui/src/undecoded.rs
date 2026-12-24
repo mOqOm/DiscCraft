@@ -43,7 +43,23 @@ pub(crate) fn error_words(message: &str) -> String {
             reason = reason
         );
     }
-    message.to_owned()
+    // M6.1439: work that ended in a panic (a thread of the window's, the player's, the check's): DiscCraft's own error, said
+    // as a build says it. And Undo or Redo pressed with nothing to undo or redo.
+    if message.starts_with("internal error") || message.ends_with(" stopped unexpectedly") {
+        return internal_words().to_owned();
+    }
+    match message {
+        "nothing to undo" => tl!("Nothing to undo").to_owned(),
+        "nothing to redo" => tl!("Nothing to redo").to_owned(),
+        _ => message.to_owned(),
+    }
+}
+
+/// M6.1439: what is said of an error of DiscCraft's own (a panic caught, a thread that ended without an answer).
+pub(crate) fn internal_words() -> &'static str {
+    tl!(
+        "DiscCraft met an error of its own. Please report it with the log files (Help ▸ Reveal Log Files…)."
+    )
 }
 
 /// What to say of a command's `answer` about the sound of a video it put on a timeline: what was left out (M6.962), and
@@ -217,6 +233,22 @@ mod tests {
             error_words("asset 3 does not exist"),
             "asset 3 does not exist"
         );
+        // M6.1439: an error of DiscCraft's own, and Undo or Redo with nothing to do, in the window's language.
+        set_current(Language::Ja);
+        for message in [
+            "internal error while writing files",
+            "internal error while writing the PSD",
+            "internal error while reading subtitles",
+            "the check of the project stopped unexpectedly",
+            "the player stopped unexpectedly",
+        ] {
+            assert_eq!(error_words(message), internal_words(), "{message}");
+        }
+        assert!(!internal_words().is_ascii());
+        assert_eq!(error_words("nothing to undo"), tl!("Nothing to undo"));
+        assert_eq!(error_words("nothing to redo"), tl!("Nothing to redo"));
+        assert!(!error_words("nothing to undo").is_ascii());
+        set_current(Language::En);
         assert_eq!(source_words(&serde_json::json!({ "timeline": 3 })), None);
     }
 }

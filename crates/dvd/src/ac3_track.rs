@@ -64,7 +64,7 @@ pub(crate) fn plays_its_ac3(project: &Project, asset: AssetId) -> bool {
     let track = AudioTrack::of(asset);
     let is_converted = || {
         let path = project.assets.get(&asset).map(|asset| asset.media_file());
-        crate::BdVideoFormat::of(project).is_none()
+        crate::BdVideoFormat::of_asset(project, asset).is_none()
             && path.is_some_and(|path| !passes_through(project, &path))
     };
     match of_track(project, &track) {

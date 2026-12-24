@@ -182,14 +182,15 @@ impl Places {
 
 /// The frames (`standard` a second) `clip` sounds for, `None` when its file cannot be read.
 fn length_of(project: &Project, clip: &AudioClip, standard: (u32, u32)) -> Option<u32> {
-    let end = match clip.trim_end {
-        Some(end) => end,
-        None => {
-            let asset = project.assets.get(&clip.asset)?;
-            let seconds = disccraft_transcode::probe_audio_seconds(&asset.media_file()).ok()?;
-            // `as` saturates, and takes what is no number as 0.
-            (seconds * f64::from(standard.0) / f64::from(standard.1.max(1))).ceil() as u32
-        }
+    // (M6.1380: a video's sound to its own end when it goes on after its pictures.)
+    let file = disccraft_dvd::clip_sound_seconds(project, clip.asset).map(|seconds| {
+        // `as` saturates, and takes what is no number as 0.
+        (seconds * f64::from(standard.0) / f64::from(standard.1.max(1))).ceil() as u32
+    });
+    // (M6.1368: an out point past the end of the file is its end.)
+    let end = match (clip.trim_end, file) {
+        (Some(end), Some(file)) => end.min(file),
+        (end, file) => end.or(file)?,
     };
     Some(end.saturating_sub(clip.trim_start)).filter(|length| *length > 0)
 }

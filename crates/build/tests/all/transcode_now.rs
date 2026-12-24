@@ -7,7 +7,7 @@ use disccraft_build::{
     BuildOptions, OutputKind, TranscodeStatus, build, cache_dir, revert_to_original, transcode_now,
     transcode_status,
 };
-use disccraft_project::{BdVideo, DiscKind, Link, Project};
+use disccraft_project::{AssetId, BdVideo, DiscKind, Link, Project};
 use disccraft_test_support::{ffmpeg, fixtures};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,6 +48,36 @@ fn written(cache: &std::path::Path) -> Vec<(PathBuf, std::time::SystemTime)> {
         .collect();
     videos.sort();
     videos
+}
+
+/// M6.1387: `project`'s video `a` beside a timeline with nothing on it, which takes next to nothing of the disc: both of its
+/// videos transcoded into the cache of a build with `options`, as `status` tells. The Project panel said Untranscoded for
+/// every video (the rates stopped at its video, which it has not), and Revert to Original left the video's conversion in
+/// the cache. Transcode Now there makes what the status looks for.
+fn beside_an_empty_timeline(
+    project: &Project,
+    options: &BuildOptions,
+    a: AssetId,
+    status: &dyn Fn(&Project) -> (TranscodeStatus, TranscodeStatus),
+) {
+    let mut beside = project.clone();
+    beside
+        .add_empty_timeline(Some("Nothing".to_string()))
+        .unwrap();
+    assert_eq!(
+        status(&beside),
+        (TranscodeStatus::Transcoded, TranscodeStatus::Transcoded)
+    );
+    assert!(revert_to_original(&beside, options, a).unwrap() >= 2);
+    assert_eq!(
+        status(&beside),
+        (TranscodeStatus::Untranscoded, TranscodeStatus::Transcoded)
+    );
+    transcode_now(&beside, options, Some(a), &mut |_, _| {}).unwrap();
+    assert_eq!(
+        status(&beside),
+        (TranscodeStatus::Transcoded, TranscodeStatus::Transcoded)
+    );
 }
 
 #[test]
@@ -127,6 +157,8 @@ fn transcode_now_fills_the_builds_cache() {
     assert_eq!(revert_to_original(&project, &options, a).unwrap(), 0);
     transcode_now(&project, &options, Some(a), &mut |_, _| {}).unwrap();
     assert_eq!(status(&project).0, TranscodeStatus::Transcoded);
+
+    beside_an_empty_timeline(&project, &options, a, &status);
 
     // An HD Blu-ray: its titles' H.264 is made ahead in the same way.
     project.settings.kind = DiscKind::BluRay;

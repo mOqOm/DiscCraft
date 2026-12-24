@@ -58,6 +58,7 @@ fn hd((width, height): (u32, u32), rate: (u32, u32), interlaced: bool) -> HdOpti
         mode: RateMode::Vbr,
         interlaced,
         wide: false,
+        preset: Default::default(),
     }
 }
 

@@ -100,7 +100,7 @@ fn a_menu_with_texts_of_a_megabyte_is_drawn() {
     }
 }
 
-/// Far more than a menu can be given (64 texts, 64 pictures, 36 buttons).
+/// Far more than a menu can be given (64 texts, 64 pictures, 254 buttons).
 #[test]
 fn a_menu_with_thousands_of_items_is_drawn() {
     let (project, mut menu) = project();

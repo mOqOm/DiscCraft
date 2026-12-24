@@ -14,7 +14,7 @@
 //!
 //! 選んだワークスペースとその並び、表示言語、最近使ったプロジェクトは設定ファイルに保存する。
 
-use crate::i18n::{self, Language, t};
+use crate::i18n::{self, Language, t, tlf};
 
 use craft_behavior::Axis;
 use craft_behavior::dock::{Action, DockError, Node, Permissions, SplitSize, Workspace};
@@ -69,11 +69,15 @@ pub(crate) enum Panel {
     Metadata,
     /// Styles (Encore: Window ▸ Styles, Ctrl+F2): text looks put on the selected text or buttons.
     Styles,
+    /// Tools (Encore: Window ▸ Tools, Ctrl+F4): the tools, Preview and the choice of the workspace. M6.1308: a panel, as in
+    /// Encore, at first a strip along the top with no tab; before, a bar above the panels that Window ▸ Tools showed or
+    /// hid (M6.339).
+    Tools,
 }
 
 impl Panel {
     /// すべてのパネル（テストと、マニュアルの画面の撮影の `show`）。
-    pub(crate) const ALL: [Panel; 18] = [
+    pub(crate) const ALL: [Panel; 19] = [
         Panel::Project,
         Panel::Menus,
         Panel::Timelines,
@@ -92,6 +96,7 @@ impl Panel {
         Panel::Character,
         Panel::Metadata,
         Panel::Styles,
+        Panel::Tools,
     ];
 
     /// パネルの名前（ウィンドウメニューと同じ）。文字列は英語で書き、`i18n/locales/ja/` のカタログで日本語に引く。
@@ -115,6 +120,7 @@ impl Panel {
             Panel::Character => "Character",
             Panel::Metadata => "Metadata",
             Panel::Styles => "Styles",
+            Panel::Tools => "Tools",
         })
     }
 
@@ -133,6 +139,8 @@ impl Panel {
             }
             Library | Layers | Styles => &[Library, Layers, Properties, Disc],
             TimelineViewer | SlideshowViewer => &[TimelineViewer, SlideshowViewer, Monitor],
+            // Along the top ([`with_tools`]), not beside another panel.
+            Tools => &[],
         }
     }
 }
@@ -188,6 +196,7 @@ impl Dock {
     ) -> Result<Vec<Panel>, DockError> {
         let mut workspace = self.workspace.as_ref().clone();
         let closed = workspace.apply_all(actions, false, permissions)?;
+        fit_tools(&mut workspace);
         self.workspace = std::sync::Arc::new(workspace);
         Ok(closed)
     }
@@ -202,6 +211,7 @@ impl Dock {
     ) -> Result<(), DockError> {
         let mut workspace = self.workspace.as_ref().clone();
         workspace.set_visible(panel, visible, fallback, false, permissions)?;
+        fit_tools(&mut workspace);
         self.workspace = std::sync::Arc::new(workspace);
         Ok(())
     }
@@ -226,6 +236,94 @@ impl Dock {
         workspace.replace(with.workspace.as_ref().clone());
         self.workspace = std::sync::Arc::new(workspace);
         self.saved = with.saved;
+    }
+
+    /// M6.1308: an arrangement of the versions before the Tools panel, with the panel along the top as in the
+    /// workspaces' own arrangements (closed there when Window ▸ Tools was off: `closed`), and so the reset target of a
+    /// named workspace. Whether the panel was added and is shown.
+    pub(crate) fn add_tools(&mut self, closed: bool) -> bool {
+        let known = self.workspace.layout().contains(&Panel::Tools)
+            || self
+                .workspace
+                .hidden()
+                .iter()
+                .any(|(panel, _)| *panel == Panel::Tools);
+        if !known {
+            let layout = self.workspace.layout();
+            let root = Some(match layout.root.clone() {
+                Some(root) => with_tools(root),
+                None => tabs(&[Panel::Tools], 0),
+            });
+            let mut workspace = Workspace::from_parts(
+                DockLayout::new(root, layout.floating.clone()),
+                self.workspace.hidden().to_vec(),
+                self.workspace.floated().to_vec(),
+            );
+            if closed {
+                let _ = workspace.apply(Action::close(Panel::Tools), false, permissions);
+            }
+            if workspace.validate().is_ok() {
+                self.workspace = std::sync::Arc::new(workspace);
+            }
+        }
+        let added = !known && self.workspace.layout().contains(&Panel::Tools);
+        if let Some(saved) = &mut self.saved
+            && !saved.contains(&Panel::Tools)
+            && let Some(root) = saved.root.clone()
+        {
+            let with = DockLayout::new(Some(with_tools(root)), saved.floating.clone());
+            if with.validate().is_ok() {
+                *saved = with;
+            }
+        }
+        added
+    }
+
+    /// M6.1308: the arrangement as the versions before the Tools panel read it: without the panel, which they do not
+    /// know (they drop an arrangement that names it, and use the workspace's own). `null` when a place still names it
+    /// (a panel floated out of its group): they use the workspace's own arrangement then.
+    fn without_tools(&self) -> serde_json::Value {
+        fn strip(workspace: &mut Workspace<Panel>) {
+            if workspace.layout().contains(&Panel::Tools) {
+                let _ = workspace.apply(Action::close(Panel::Tools), false, permissions);
+            }
+            // The panels closed beside it go back by it: they are forgotten too (they reopen beside their neighbours).
+            let beside: Vec<Panel> = workspace
+                .hidden()
+                .iter()
+                .filter(|(panel, location)| {
+                    *panel == Panel::Tools
+                        || serde_json::to_value(location).map_or(true, |value| names_tools(&value))
+                })
+                .map(|(panel, _)| *panel)
+                .collect();
+            workspace.forget_hidden(|panel| beside.contains(panel));
+        }
+        let mut workspace = self.workspace.as_ref().clone();
+        strip(&mut workspace);
+        let saved = self.saved.as_ref().map(|layout| {
+            let mut workspace = Workspace::new(layout.clone());
+            strip(&mut workspace);
+            workspace.layout().clone()
+        });
+        let earlier = Dock {
+            workspace: std::sync::Arc::new(workspace),
+            saved,
+        };
+        match serde_json::to_value(&earlier) {
+            Ok(value) if !names_tools(&value) => value,
+            _ => serde_json::Value::Null,
+        }
+    }
+}
+
+/// Whether the saved arrangement `value` names the Tools panel (M6.1308), which the versions before do not know.
+fn names_tools(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => text == "tools",
+        serde_json::Value::Array(items) => items.iter().any(names_tools),
+        serde_json::Value::Object(fields) => fields.values().any(names_tools),
+        _ => false,
     }
 }
 
@@ -339,7 +437,96 @@ pub(crate) fn standard_layout() -> DockLayout {
     let bottom = tabs(&[TimelineViewer, SlideshowViewer], 0);
     // 左は全体の 35%: 右の列を除いた 78% のうちの 0.45。
     let main = above(0.64, beside(0.45, left, center), bottom);
-    DockLayout::new(Some(beside(0.78, main, right)), Vec::new())
+    DockLayout::new(Some(with_tools(beside(0.78, main, right))), Vec::new())
+}
+
+/// The height of the Tools panel's group along the top (M6.1308): a strip with no tab, as Encore's under the menu bar
+/// (as tall as the bar above the panels was).
+pub(crate) const TOOLS_HEIGHT: f32 = 28.0;
+
+/// `panels` with the Tools panel above them, as tall as its strip (Encore's arrangements all start so).
+fn with_tools(panels: Node<Panel>) -> Node<Panel> {
+    Node::split(
+        Axis::Y,
+        SplitSize::FixedFirst(TOOLS_HEIGHT),
+        tabs(&[Panel::Tools], 0),
+        panels,
+    )
+}
+
+/// Whether `node` is a group of the Tools panel alone.
+fn lone_tools(node: &Node<Panel>) -> bool {
+    matches!(node, Node::Tabs { panels, .. } if panels.as_slice() == [Panel::Tools])
+}
+
+/// Whether the Tools panel is alone in a group above or below other panels (M6.1308): Encore's strip, as at first.
+/// Beside them or alone in the window it is a panel with its tools on rows.
+pub(crate) fn tools_in_row(layout: &DockLayout) -> bool {
+    fn find(node: &Node<Panel>) -> bool {
+        match node {
+            Node::Split {
+                axis,
+                first,
+                second,
+                ..
+            } => {
+                (*axis == Axis::Y && (lone_tools(first) || lone_tools(second)))
+                    || find(first)
+                    || find(second)
+            }
+            _ => false,
+        }
+    }
+    layout.root.as_ref().is_some_and(find)
+}
+
+/// M6.1308: the Tools panel alone above or below other panels keeps the strip's height, as in Encore, where it went
+/// along the top edge or the edge of a group (a drop there gives it half of the room).
+fn fit_tools(workspace: &mut Workspace<Panel>) {
+    fn fit(node: &mut Node<Panel>) -> bool {
+        let Node::Split {
+            axis,
+            size,
+            first,
+            second,
+            ..
+        } = node
+        else {
+            return false;
+        };
+        let wanted = if *axis != Axis::Y {
+            None
+        } else if lone_tools(first) {
+            Some(SplitSize::FixedFirst(TOOLS_HEIGHT))
+        } else if lone_tools(second) {
+            Some(SplitSize::FixedSecond(TOOLS_HEIGHT))
+        } else {
+            None
+        };
+        let mut changed = false;
+        if let Some(wanted) = wanted
+            && *size != wanted
+        {
+            *size = wanted;
+            changed = true;
+        }
+        let first = fit(first);
+        let second = fit(second);
+        changed || first || second
+    }
+    let mut layout = workspace.layout().clone();
+    if let Some(root) = &mut layout.root
+        && fit(root)
+    {
+        let fitted = Workspace::from_parts(
+            layout,
+            workspace.hidden().to_vec(),
+            workspace.floated().to_vec(),
+        );
+        if fitted.validate().is_ok() {
+            workspace.replace(fitted);
+        }
+    }
 }
 
 impl WorkspacePreset {
@@ -410,13 +597,18 @@ const LEGACY_FILE: &str = "workspace.json";
 /// The unit tests create the app, which saves its layout and choices: they keep their settings in a temporary folder
 /// of their own, so a test run never writes the user's (before M9.62 it wrote `workspace.json`). M6.1147: each thread,
 /// and so each test, has its own in there. With one for all, the windows of tests side by side wrote one file at the
-/// same time, and one that could not said so in its status bar, in place of what its test had put there.
+/// same time, and one that could not said so in its status bar, in place of what its test had put there. M6.1426: the
+/// folder is removed when its thread ends (`TEST_SETTINGS`), the test's end: each test process had left one in the
+/// temporary folder, with a folder for each of its threads (482 of them by 2026-12-23, from the `cargo test` runs that
+/// do not point the temporary folder elsewhere as `cargo xtask test` does).
 pub(crate) fn settings_dir() -> Option<PathBuf> {
     #[cfg(test)]
     {
-        let process = format!("disccraft-test-settings-{}", std::process::id());
-        let thread = TEST_THREAD.with(|number| number.to_string());
-        Some(std::env::temp_dir().join(process).join(thread))
+        // After the thread's values are gone (what a value of its own does as it goes), nothing is read or written.
+        TEST_SETTINGS
+            .try_with(|dir| dir.as_ref().map(|dir| dir.path().to_path_buf()))
+            .ok()
+            .flatten()
     }
     #[cfg(not(test))]
     {
@@ -424,13 +616,25 @@ pub(crate) fn settings_dir() -> Option<PathBuf> {
     }
 }
 
-// The number of a test's thread ([`settings_dir`]).
+// The settings folder of a test's thread ([`settings_dir`]): `disccraft-test-settings-<process>-<n>` in the temporary
+// folder, removed with what is in it when the thread ends (M6.1426).
 #[cfg(test)]
 thread_local! {
-    static TEST_THREAD: usize = {
-        static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    };
+    static TEST_SETTINGS: Option<disccraft_test_support::TempDir> =
+        disccraft_test_support::TempDir::new("test-settings").ok();
+    static TEST_USER: Option<disccraft_test_support::TempDir> =
+        disccraft_test_support::TempDir::new("test-user").ok();
+}
+
+/// What stands for the user's folder `name` (the home folder, Documents) in a test (M6.1451): one in a folder of its
+/// thread's, and so of the test's own, removed with what is in it when the thread ends, as [`settings_dir`]'s. It is
+/// not there until something is made in it.
+#[cfg(test)]
+pub(crate) fn test_user_folder(name: &str) -> Option<PathBuf> {
+    TEST_USER
+        .try_with(|dir| dir.as_ref().map(|dir| dir.path().join(name)))
+        .ok()
+        .flatten()
 }
 
 /// How the settings store is opened for the folder `dir`: `config.toml` there, with the settings file of the versions
@@ -498,37 +702,16 @@ fn without_preferences(saved: &Saved) -> Saved {
         column_widths: saved.column_widths.clone(),
         recent: saved.recent.clone(),
         quality_presets: saved.quality_presets.clone(),
+        quality_preset_fields: saved.quality_preset_fields.clone(),
         hide_tools: saved.hide_tools,
         ..Saved::default()
     }
 }
 
-/// The user's config folder: `%APPDATA%` on Windows, [`xdg_config_dir`] elsewhere.
+/// The user's config folder: `%APPDATA%` on Windows, the XDG one elsewhere (M6.1457: the engine's, which the command line
+/// finds the media cache by too).
 pub(crate) fn config_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    }
-
-    #[cfg(not(windows))]
-    {
-        xdg_config_dir(
-            std::env::var_os("XDG_CONFIG_HOME"),
-            std::env::var_os("HOME"),
-        )
-    }
-}
-
-/// The config folder of the XDG Base Directory Specification: `$XDG_CONFIG_HOME`, and `.config` in the home folder when
-/// that is not set, empty or not a whole path (M6.971: an empty one put the settings into whatever folder DiscCraft was
-/// started in).
-#[cfg(any(not(windows), test))]
-fn xdg_config_dir(
-    config_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    chosen_dir(config_home.map(PathBuf::from))
-        .or_else(|| chosen_dir(home.map(PathBuf::from)).map(|home| home.join(".config")))
+    disccraft_engine::own_folders::config_dir()
 }
 
 /// 保存された設定を読む。失敗時は既定（プリセットは初期設定、言語はシステム言語）。M9.62: `config.toml` から
@@ -561,15 +744,35 @@ pub(crate) fn load_workspace() -> (WorkspaceId, Dock, Vec<String>) {
     {
         id = WorkspaceId::Preset(settings.workspace);
     }
-    let dock = saved_dock(&settings, &id).unwrap_or_else(|| default_dock(&settings, &id));
+    let dock = saved_dock(&settings, &id).unwrap_or_else(|| {
+        let mut dock = default_dock(&settings, &id);
+        // M6.1308: Window ▸ Tools off before the Tools panel, with no arrangement saved.
+        if settings.hide_tools {
+            let _ = dock.apply_all([Action::close(Panel::Tools)], permissions);
+        }
+        dock
+    });
     (id, dock, users)
 }
 
 /// `id` のワークスペースの保存した並び（読めて、正しいときだけ）。
 pub(crate) fn saved_dock(settings: &Saved, id: &WorkspaceId) -> Option<Dock> {
     let saved = settings.arrangements.iter().find(|saved| &saved.id == id)?;
-    let dock = serde_json::from_value::<Dock>(saved.dock.clone()).ok()?;
+    // M6.1308: the arrangement with the Tools panel; else that of a version before it (or written for them), which
+    // gets the panel along the top, closed when Window ▸ Tools was off.
+    if let Some(dock) = saved.with_tools.as_ref().and_then(read_dock) {
+        return Some(dock);
+    }
+    let mut dock = read_dock(&saved.dock)?;
+    let _ = dock.add_tools(settings.hide_tools);
+    Some(dock)
+}
+
+/// A saved arrangement, when it reads and is a right one.
+fn read_dock(value: &serde_json::Value) -> Option<Dock> {
+    let mut dock = serde_json::from_value::<Dock>(value.clone()).ok()?;
     dock.validate().ok()?;
+    fit_tools(std::sync::Arc::make_mut(&mut dock.workspace));
     Some(dock)
 }
 
@@ -623,7 +826,13 @@ pub(crate) fn save_in(dir: &Path, settings: &Saved) -> Result<(), String> {
     let (mut store, _report) =
         craft_settings::SettingsStore::<Saved>::open_with(store_options(Some(dir)));
     store.set(settings.clone());
-    store.flush().map_err(|error| error.to_string())
+    // (M6.1439: craft-settings's words for a file not written, in the window's language; the system's words inside.)
+    store.flush().map_err(|error| match error {
+        craft_settings::error::SettingsError::Io(error) => {
+            tlf!("The settings could not be saved: {error}", error = error)
+        }
+        other => other.to_string(),
+    })
 }
 
 /// 使っているワークスペースとその並び、名前を付けたワークスペースの一覧を保存する（ほかの設定は維持）。
@@ -640,10 +849,13 @@ pub(crate) fn save_workspace(
     settings.user_workspaces = users.to_vec();
     let value = serde_json::to_value(dock).map_err(|error| error.to_string())?;
     settings.arrangements.retain(|saved| &saved.id != id);
+    // M6.1308: also as the versions before the Tools panel read it, and whether it is shown for their bar.
     settings.arrangements.push(SavedDock {
         id: id.clone(),
-        dock: value,
+        dock: dock.without_tools(),
+        with_tools: Some(value),
     });
+    settings.hide_tools = !dock.layout().contains(&Panel::Tools);
     // 消したワークスペースの並びは残さない。
     settings.arrangements.retain(|saved| match &saved.id {
         WorkspaceId::Preset(_) => true,
@@ -842,6 +1054,25 @@ pub(crate) fn save_audio_device(name: Option<&str>) -> Result<(), String> {
     save(&settings)
 }
 
+/// The buffer sizes Audio Hardware Settings offers, in samples (M6.1315: Encore's Buffer Size).
+pub(crate) const AUDIO_BUFFER_SAMPLES: std::ops::RangeInclusive<u32> = 64..=8192;
+
+/// Reads the buffer size of the audio output (Audio Hardware Settings ▸ Buffer Size, M6.1315), in samples, within
+/// [`AUDIO_BUFFER_SAMPLES`]; `None`: the device's own.
+pub(crate) fn load_audio_buffer() -> Option<u32> {
+    load_settings()
+        .audio_buffer
+        .map(|samples| samples.clamp(*AUDIO_BUFFER_SAMPLES.start(), *AUDIO_BUFFER_SAMPLES.end()))
+}
+
+/// Saves the audio output device and its buffer size together (Audio Hardware Settings' OK; the other settings stay).
+pub(crate) fn save_audio_hardware(name: Option<&str>, buffer: Option<u32>) -> Result<(), String> {
+    let mut settings = load_settings();
+    settings.audio_device = name.filter(|name| !name.is_empty()).map(str::to_owned);
+    settings.audio_buffer = buffer;
+    save(&settings)
+}
+
 /// The folder the library content (`library.json`) is kept in: the one chosen in Preferences ▸ Media, else
 /// `disccraft` beside the settings. `None` when the system has no settings folder and none is chosen.
 pub(crate) fn library_dir() -> Option<PathBuf> {
@@ -864,9 +1095,10 @@ pub(crate) fn media_cache_dir() -> Option<PathBuf> {
     chosen_dir(load_settings().media_cache_dir).or_else(default_media_cache_dir)
 }
 
-/// The media cache's folder when none is chosen (beside the settings, as [`default_library_dir`]).
+/// The media cache's folder when none is chosen (beside the settings, as [`default_library_dir`]). M6.1457: the command
+/// line finds the same folder (`disccraft_engine::own_folders::media_cache_dir_in`).
 pub(crate) fn default_media_cache_dir() -> Option<PathBuf> {
-    settings_dir().map(|dir| dir.join("media-cache"))
+    settings_dir().map(|dir| disccraft_engine::own_folders::default_media_cache_dir(&dir))
 }
 
 /// A chosen folder that can be used: a full path (a relative one would move with the working directory).
@@ -930,11 +1162,6 @@ pub(crate) fn save_playback_quality(quality: PlaybackQuality) -> Result<(), Stri
     save(&settings)
 }
 
-/// Reads whether the toolbar is hidden (Window ▸ Tools off).
-pub(crate) fn load_hide_tools() -> bool {
-    load_settings().hide_tools
-}
-
 /// Reads the interface's theme (Preferences ▸ Interface, M9.81). A config.toml from before has the brightness of
 /// M6.480 instead: its light look becomes the light appearance, with DiscCraft's palette.
 pub(crate) fn load_theme_choice() -> crate::theme_choice::ThemeChoice {
@@ -957,13 +1184,6 @@ pub(crate) fn save_theme_choice(choice: &crate::theme_choice::ThemeChoice) -> Re
     let mut settings = load_settings();
     settings.theme = Some(choice.clone());
     settings.appearance = None;
-    save(&settings)
-}
-
-/// Saves whether the toolbar is hidden (the other settings stay).
-pub(crate) fn save_hide_tools(hide: bool) -> Result<(), String> {
-    let mut settings = load_settings();
-    settings.hide_tools = hide;
     save(&settings)
 }
 
@@ -1005,6 +1225,44 @@ pub(crate) fn load_sound_at_end() -> bool {
 pub(crate) fn save_sound_at_end(on: bool) -> Result<(), String> {
     let mut settings = load_settings();
     settings.silent_at_end = !on;
+    save(&settings)
+}
+
+/// Reads whether the warning of a DVD build of a project with features a DVD lacks is turned off (M6.1304).
+pub(crate) fn load_hide_dvd_features_warning() -> bool {
+    load_settings().hide_dvd_features_warning
+}
+
+/// Saves whether the warning of a DVD build of a project with features a DVD lacks is turned off (the other settings
+/// stay).
+pub(crate) fn save_hide_dvd_features_warning(hide: bool) -> Result<(), String> {
+    let mut settings = load_settings();
+    settings.hide_dvd_features_warning = hide;
+    save(&settings)
+}
+
+/// M6.1391: reads whether the notice of a menu with more buttons than a DVD's page has is turned off.
+pub(crate) fn load_hide_many_buttons_warning() -> bool {
+    load_settings().hide_many_buttons_warning
+}
+
+/// M6.1391: saves whether the notice of a menu with more buttons than a DVD's page has is turned off (the other settings
+/// stay).
+pub(crate) fn save_hide_many_buttons_warning(hide: bool) -> Result<(), String> {
+    let mut settings = load_settings();
+    settings.hide_many_buttons_warning = hide;
+    save(&settings)
+}
+
+/// M6.1336: reads whether the still duration of a picture put on a timeline is not asked (Don't show again).
+pub(crate) fn load_hide_still_duration() -> bool {
+    load_settings().hide_still_duration
+}
+
+/// M6.1336: saves whether the still duration of a picture put on a timeline is not asked (the other settings stay).
+pub(crate) fn save_hide_still_duration(hide: bool) -> Result<(), String> {
+    let mut settings = load_settings();
+    settings.hide_still_duration = hide;
     save(&settings)
 }
 
@@ -1072,6 +1330,27 @@ pub(crate) struct QualityPreset {
     pub(crate) quality: u8,
     /// A Blu-ray preset's peak rate (kbit/s); `None`: a DVD preset.
     pub(crate) bluray_max_kbps: Option<u32>,
+    /// A DVD preset's frame rate is 23.976 (M6.1315, Encore's Frame Rate of an MPEG2-DVD preset): film, progressive
+    /// pictures shown by 3:2 pulldown, as Encore's "NTSC DV 23.976 …" presets (an NTSC project's only); else 29.97 (or
+    /// a PAL project's 25).
+    pub(crate) film: bool,
+    /// A DVD preset's own GOP (M6.1322, Encore's GOP Settings): M Frames (2 or 3) and N Frames; `None`: DiscCraft's own
+    /// (M 3, N the longest the DVD takes). M6.1328: a Blu-ray preset's too (N up to
+    /// [`disccraft_project::MAX_BD_GOP_N_FRAMES`]).
+    pub(crate) gop_m: Option<u8>,
+    pub(crate) gop_n: Option<u8>,
+    /// A DVD preset's Dolby Digital bit rate (M6.1322, Encore's Audio ▸ Bitrate [kbps]); `None`: by the channels (192
+    /// kbit/s stereo, 448 5.1). M6.1328: a Blu-ray preset's too (up to 640).
+    pub(crate) audio_kbps: Option<u32>,
+    /// M6.1328: the least rate (kbit/s) VBR keeps to (Encore's Minimum Bitrate; a Blu-ray preset's MPEG-2 only); `None`:
+    /// none.
+    pub(crate) min_kbps: Option<u32>,
+    /// M6.1332: the field order (Encore's Field Order: a DVD preset's progressive, upper or lower, a Blu-ray one's upper or
+    /// lower); `None`: Automatic (based on source).
+    pub(crate) field_order: Option<disccraft_project::FieldOrder>,
+    /// M6.1332: a Blu-ray preset's codec, whose formats it is offered for; automatic: either (a DVD preset's, and the
+    /// Blu-ray presets of the versions before). An H.264 one has no GOP and no least rate (Encore's).
+    pub(crate) codec: disccraft_project::BdCodec,
 }
 
 impl QualityPreset {
@@ -1090,6 +1369,13 @@ impl QualityPreset {
             audio,
             quality,
             bluray_max_kbps: None,
+            film: false,
+            gop_m: None,
+            gop_n: None,
+            audio_kbps: None,
+            min_kbps: None,
+            field_order: None,
+            codec: disccraft_project::BdCodec::Auto,
         }
     }
 }
@@ -1130,6 +1416,13 @@ impl From<StoredPreset> for QualityPreset {
                 audio: dd,
                 quality,
                 bluray_max_kbps: Some(max_kbps),
+                film: false,
+                gop_m: None,
+                gop_n: None,
+                audio_kbps: None,
+                min_kbps: None,
+                field_order: None,
+                codec: disccraft_project::BdCodec::Auto,
             },
             StoredPreset::Rated(name, kbps, mode, audio, quality) => {
                 Self::dvd(&name, kbps, mode, audio, quality)
@@ -1152,6 +1445,13 @@ impl From<QualityPreset> for StoredPreset {
             audio,
             quality,
             bluray_max_kbps,
+            film: _,
+            gop_m: _,
+            gop_n: _,
+            audio_kbps: _,
+            min_kbps: _,
+            field_order: _,
+            codec: _,
         } = preset;
         if let Some(max_kbps) = bluray_max_kbps {
             StoredPreset::Bluray(name, kbps, max_kbps, mode, quality, BlurayTag::Bluray)
@@ -1170,11 +1470,34 @@ impl From<QualityPreset> for StoredPreset {
 /// Reads the user's quality presets (name, kbit/s, encoding): at most [`MAX_QUALITY_PRESETS`], names of at most 60
 /// characters, rates inside what a transcode setting takes.
 pub(crate) fn load_quality_presets() -> Vec<QualityPreset> {
+    quality_presets_of(&load_settings())
+}
+
+/// The user's quality presets as `settings` keeps them: each with the fields kept beside the list (M6.1315).
+fn quality_presets_of(settings: &Saved) -> Vec<QualityPreset> {
     sane_quality_presets(
-        load_settings()
+        settings
             .quality_presets
-            .into_iter()
-            .map(QualityPreset::from)
+            .iter()
+            .cloned()
+            .map(|stored| {
+                let mut preset = QualityPreset::from(stored);
+                // (M6.1328: a Blu-ray preset's too; it has no film.)
+                if let Some(fields) = settings
+                    .quality_preset_fields
+                    .iter()
+                    .find(|fields| fields.name == preset.name)
+                {
+                    preset.film = fields.film;
+                    preset.gop_m = fields.gop_m;
+                    preset.gop_n = fields.gop_n;
+                    preset.audio_kbps = fields.audio_kbps;
+                    preset.min_kbps = fields.min_kbps;
+                    preset.field_order = fields.field_order;
+                    preset.codec = fields.codec;
+                }
+                preset
+            })
             .collect(),
     )
 }
@@ -1182,11 +1505,74 @@ pub(crate) fn load_quality_presets() -> Vec<QualityPreset> {
 /// Saves the user's quality presets (the other settings stay).
 pub(crate) fn save_quality_presets(presets: &[QualityPreset]) -> Result<(), String> {
     let mut settings = load_settings();
-    settings.quality_presets = sane_quality_presets(presets.to_vec())
-        .into_iter()
-        .map(StoredPreset::from)
-        .collect();
+    set_quality_presets(&mut settings, presets);
     save(&settings)
+}
+
+/// `presets` into `settings`: the list as the versions before read it, and the fields they do not know beside it.
+fn set_quality_presets(settings: &mut Saved, presets: &[QualityPreset]) {
+    let presets = sane_quality_presets(presets.to_vec());
+    settings.quality_preset_fields = presets
+        .iter()
+        .map(|preset| PresetFields {
+            name: preset.name.clone(),
+            film: preset.film,
+            gop_m: preset.gop_m,
+            gop_n: preset.gop_n,
+            audio_kbps: preset.audio_kbps,
+            min_kbps: preset.min_kbps,
+            field_order: preset.field_order,
+            codec: preset.codec,
+        })
+        .filter(|fields| *fields != PresetFields::of(&fields.name))
+        .collect();
+    settings.quality_presets = presets.into_iter().map(StoredPreset::from).collect();
+}
+
+/// A quality preset's fields that the settings of 0.1.0-alpha.30 and before cannot hold in their list (M6.1315), kept
+/// beside it by the preset's name: those versions keep them as they are and read the list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PresetFields {
+    /// The preset's name.
+    pub(crate) name: String,
+    /// [`QualityPreset::film`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) film: bool,
+    /// [`QualityPreset::gop_m`] (M6.1322).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gop_m: Option<u8>,
+    /// [`QualityPreset::gop_n`] (M6.1322).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gop_n: Option<u8>,
+    /// [`QualityPreset::audio_kbps`] (M6.1322).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) audio_kbps: Option<u32>,
+    /// [`QualityPreset::min_kbps`] (M6.1328).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) min_kbps: Option<u32>,
+    /// [`QualityPreset::field_order`] (M6.1332).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) field_order: Option<disccraft_project::FieldOrder>,
+    /// [`QualityPreset::codec`] (M6.1332).
+    #[serde(default, skip_serializing_if = "disccraft_project::BdCodec::is_auto")]
+    pub(crate) codec: disccraft_project::BdCodec,
+}
+
+impl PresetFields {
+    /// The fields of a preset that sets none of them.
+    fn of(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            film: false,
+            gop_m: None,
+            gop_n: None,
+            audio_kbps: None,
+            min_kbps: None,
+            field_order: None,
+            codec: disccraft_project::BdCodec::Auto,
+        }
+    }
 }
 
 /// Presets as they are kept: named, within the limits.
@@ -1201,6 +1587,14 @@ pub(crate) fn sane_quality_presets(presets: Vec<QualityPreset>) -> Vec<QualityPr
                 )
             };
             let kbps = rate(preset.kbps);
+            let dvd = preset.bluray_max_kbps.is_none();
+            // M6.1332: a Blu-ray preset's codec (a DVD one has none); an H.264 one has no GOP and no least rate.
+            let codec = if dvd {
+                disccraft_project::BdCodec::Auto
+            } else {
+                preset.codec
+            };
+            let mpeg2 = codec != disccraft_project::BdCodec::H264;
             QualityPreset {
                 name: preset.name.trim().chars().take(60).collect::<String>(),
                 kbps,
@@ -1212,6 +1606,55 @@ pub(crate) fn sane_quality_presets(presets: Vec<QualityPreset>) -> Vec<QualityPr
                 ),
                 // A peak below the rate is the rate.
                 bluray_max_kbps: preset.bluray_max_kbps.map(|max| rate(max).max(kbps)),
+                // Film is a DVD preset's; its own GOP and Dolby Digital rate (M6.1322; M6.1328: a Blu-ray preset's too)
+                // within what its disc takes.
+                film: preset.film && dvd,
+                // M6.1340: a DVD preset's M of 2 to 8, a Blu-ray one's 2 or 3.
+                gop_m: preset.gop_m.filter(|m| {
+                    mpeg2
+                        && if dvd {
+                            disccraft_project::GOP_M_FRAMES.contains(m)
+                        } else {
+                            disccraft_project::BD_GOP_M_FRAMES.contains(m)
+                        }
+                }),
+                gop_n: preset.gop_n.filter(|_| mpeg2).map(|n| {
+                    n.clamp(
+                        1,
+                        if dvd {
+                            disccraft_project::MAX_GOP_N_FRAMES
+                        } else {
+                            disccraft_project::MAX_BD_GOP_N_FRAMES
+                        },
+                    )
+                }),
+                audio_kbps: preset.audio_kbps.and_then(|kbps| {
+                    let listed: &[u32] = if dvd {
+                        &disccraft_project::DVD_AC3_KBPS
+                    } else {
+                        &disccraft_project::BD_AC3_KBPS
+                    };
+                    listed
+                        .iter()
+                        .copied()
+                        .find(|rate| *rate >= kbps)
+                        .or(listed.last().copied())
+                }),
+                // M6.1328: a least rate inside what a transcode setting takes, no more than the rate.
+                min_kbps: preset
+                    .min_kbps
+                    .filter(|_| mpeg2)
+                    .map(|min| rate(min).min(kbps)),
+                // M6.1332: of the orders its disc and frame rate offer (a Blu-ray's no progressive one; film's no upper
+                // or lower).
+                field_order: preset.field_order.filter(|order| {
+                    use disccraft_project::FieldOrder;
+                    match order {
+                        FieldOrder::Progressive => dvd,
+                        FieldOrder::Upper | FieldOrder::Lower => !(dvd && preset.film),
+                    }
+                }),
+                codec,
             }
         })
         .filter(|preset| !preset.name.is_empty())
@@ -1280,6 +1723,51 @@ pub(crate) fn forget_recent(path: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(settings.recent)
 }
 
+/// M6.1403: how many projects' Build panel places the settings keep (the latest first).
+pub(crate) const BUILD_PLACE_LIMIT: usize = 50;
+
+/// M6.1403: the Build panel's Location and output of a project, kept by the project's file for the next time it is
+/// opened (both went back to the start). The project file does not hold them, so a copy of it on another machine does
+/// not point at a folder of this one.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BuildPlace {
+    /// The project's file.
+    pub(crate) project: PathBuf,
+    /// The Location the user chose (empty: the default beside the project, which DiscCraft fills in).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) location: String,
+    /// The output: `folder`, `iso` or `ddp`.
+    #[serde(default)]
+    pub(crate) output: String,
+}
+
+/// M6.1403: keeps `place` as its project's (the latest first, [`BUILD_PLACE_LIMIT`] at the most). The default (no
+/// Location, a folder) is not kept: the project's place is forgotten. Nothing is written when nothing changes.
+pub(crate) fn remember_build_place(place: BuildPlace) -> Result<(), String> {
+    let mut settings = load_settings();
+    let before = settings.build_places.clone();
+    settings
+        .build_places
+        .retain(|kept| kept.project != place.project);
+    if !place.location.is_empty() || place.output != "folder" {
+        settings.build_places.insert(0, place);
+        settings.build_places.truncate(BUILD_PLACE_LIMIT);
+    }
+    if settings.build_places == before {
+        return Ok(());
+    }
+    save(&settings)
+}
+
+/// M6.1403: the Build panel's place kept for `project`.
+pub(crate) fn build_place(project: &Path) -> Option<BuildPlace> {
+    load_settings()
+        .build_places
+        .into_iter()
+        .find(|kept| kept.project == project)
+}
+
 /// ワークスペースの並び。読めないもの（新しい版のパネルなど）があってもほかを失わないよう JSON のまま持つ。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1287,8 +1775,38 @@ pub(crate) struct SavedDock {
     /// どのワークスペースの並びか。
     pub(crate) id: WorkspaceId,
     /// craft-ui の `Workspace`。`config.toml` には JSON の文字列として書く（M9.62: 並びには TOML にない null がある）。
+    /// M6.1308: without the Tools panel, as the versions before read it.
     #[serde(with = "dock_text")]
     pub(crate) dock: serde_json::Value,
+    /// M6.1308: the arrangement with the Tools panel (the versions before keep `dock` only, and leave this out when they
+    /// save). `None`: `dock` with the panel along the top.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_dock_text"
+    )]
+    pub(crate) with_tools: Option<serde_json::Value>,
+}
+
+/// [`dock_text`] for an arrangement that may be left out.
+mod optional_dock_text {
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        dock: &Option<serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match dock {
+            Some(dock) => super::dock_text::serialize(dock, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<serde_json::Value>, D::Error> {
+        super::dock_text::deserialize(deserializer).map(Some)
+    }
 }
 
 /// A saved arrangement as `config.toml` keeps it (M9.62): its JSON as a string, since the arrangement holds nulls,
@@ -1322,8 +1840,9 @@ mod dock_text {
 
 /// DiscCraft's settings, as craft-settings keeps them (M9.62).
 impl craft_settings::Settings for Saved {
-    const APP_ID: &'static str = "disccraft";
-    const SCHEMA_VERSION: u32 = 1;
+    // (M6.1457: the command line reads the media cache's folder of these, as `disccraft_engine::own_folders` names them.)
+    const APP_ID: &'static str = disccraft_engine::own_folders::SETTINGS_APP_ID;
+    const SCHEMA_VERSION: u32 = disccraft_engine::own_folders::SETTINGS_SCHEMA;
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -1365,6 +1884,10 @@ pub(crate) struct Saved {
     /// Preferences ▸ Audio/Video Output: the audio output device's name. `None`: the system's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) audio_device: Option<String>,
+    /// Audio Hardware Settings ▸ Buffer Size: the audio output's buffer, in samples (M6.1315). `None`: the device's
+    /// own. (0.1.0-alpha.30 does not know it, and keeps it as it is.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) audio_buffer: Option<u32>,
     /// Preferences ▸ Memory: how many transcodes run at a time. `None`: one for every core.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parallel_transcodes: Option<u32>,
@@ -1372,6 +1895,10 @@ pub(crate) struct Saved {
     /// not one-pass VBR).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) quality_presets: Vec<StoredPreset>,
+    /// M6.1315: the fields of the quality presets that the list above cannot hold in the shape 0.1.0-alpha.30 reads
+    /// (it would drop the whole list), by preset name; only those that set one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) quality_preset_fields: Vec<PresetFields>,
     /// Preferences ▸ Audio/Video Output: where the video goes out: 0 a window of its own, `n` full screen on
     /// display `n`. `None`: nowhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1386,7 +1913,8 @@ pub(crate) struct Saved {
     /// Preferences ▸ Media: the folder of the media cache. `None`: beside the settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) media_cache_dir: Option<PathBuf>,
-    /// Window ▸ Tools is off: the toolbar under the menu bar is hidden (M6.339).
+    /// Window ▸ Tools is off: the toolbar under the menu bar is hidden (M6.339). M6.1308: whether the Tools panel is
+    /// closed in the arrangement last saved, written for the versions before, and read for an arrangement of theirs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) hide_tools: bool,
     /// Preferences ▸ Memory: HD H.264 on the system's hardware encoder (M12.40).
@@ -1420,15 +1948,33 @@ pub(crate) struct Saved {
     /// `None`: the default (10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) autosave_minutes: Option<u32>,
+    /// M6.1304: Don't show again was ticked in the warning a DVD build of a project with features a DVD lacks gives
+    /// (Encore's); Preferences ▸ General ▸ Reset Warning Dialogs shows it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hide_dvd_features_warning: bool,
+    /// M6.1336: Don't show again was ticked in Edit Still Duration (Encore's): a picture put on a timeline is as long as
+    /// the Preferences' still duration without asking; Reset Warning Dialogs asks again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hide_still_duration: bool,
+    /// M6.1391: Don't show again was ticked in Too Many Buttons (Encore's), the notice of a menu imported with more buttons
+    /// than a DVD's page has; Reset Warning Dialogs shows it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hide_many_buttons_warning: bool,
+    /// M6.1403: the Build panel's Location and output of each project (the latest first). (0.1.0-alpha.30 does not know
+    /// them, and keeps them as they are.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) build_places: Vec<BuildPlace>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Dock, Node, Panel, Saved, SavedDock, WorkspaceId, WorkspacePreset, default_dock,
-        permissions, saved_dock, standard_layout,
+        Dock, DockLayout, Node, Panel, Saved, SavedDock, SplitSize, TOOLS_HEIGHT, WorkspaceId,
+        WorkspacePreset, default_dock, fit_tools, names_tools, permissions, saved_dock,
+        standard_layout, tabs, tools_in_row,
     };
     use crate::i18n::{self, Language};
+    use craft_behavior::Axis;
     use craft_behavior::dock::{Action, DockPlacement, PanelState};
     use std::path::PathBuf;
 
@@ -1609,10 +2155,12 @@ mod tests {
                 SavedDock {
                     id: id.clone(),
                     dock: serde_json::to_value(&dock).unwrap_or_default(),
+                    with_tools: None,
                 },
                 SavedDock {
                     id: WorkspaceId::Preset(WorkspacePreset::Menu),
                     dock: serde_json::json!({"layout": {"root": 7}}),
+                    with_tools: None,
                 },
             ],
             ..Saved::default()
@@ -1694,6 +2242,339 @@ mod tests {
         assert!(!shown.contains("hideTools"), "{shown}");
     }
 
+    /// M6.1308: every workspace has the Tools panel along the top. An arrangement is also written without it, which
+    /// 0.1.0-alpha.30 reads (it drops one that names a panel it does not know); one without it gets it along the top,
+    /// closed when the bar was off, and reopened it goes back there.
+    #[test]
+    fn the_tools_panel_is_a_strip_and_alpha_30_reads_the_arrangement_without_it() {
+        for preset in WorkspacePreset::ALL {
+            assert!(tools_in_row(preset.dock().layout()), "{preset:?}");
+        }
+        let mut dock = WorkspacePreset::Standard.dock();
+        let moved = dock.apply(
+            Action::move_beside(Panel::Tools, Panel::Properties, DockPlacement::tab(None)),
+            permissions,
+        );
+        assert!(moved.is_ok(), "{moved:?}");
+        assert!(dock.layout().contains(&Panel::Tools) && !tools_in_row(dock.layout()));
+        let earlier = dock.without_tools();
+        assert!(earlier.is_object() && !names_tools(&earlier), "{earlier}");
+        let id = WorkspaceId::User("Mine".to_owned());
+        let saved =
+            |dock: &serde_json::Value, with_tools: Option<serde_json::Value>, hide_tools| Saved {
+                hide_tools,
+                arrangements: vec![SavedDock {
+                    id: id.clone(),
+                    dock: dock.clone(),
+                    with_tools,
+                }],
+                ..Saved::default()
+            };
+        // This version reads the arrangement with the panel.
+        let with = serde_json::to_value(&dock).ok();
+        assert_eq!(saved_dock(&saved(&earlier, with, false), &id), Some(dock));
+        // alpha.30's (or the one written for it): the panel along the top, closed when its bar was off.
+        let read = saved_dock(&saved(&earlier, None, false), &id);
+        assert!(
+            read.as_ref()
+                .is_some_and(|read| tools_in_row(read.layout())),
+            "{read:?}"
+        );
+        let read = saved_dock(&saved(&earlier, None, true), &id);
+        assert!(
+            read.as_ref()
+                .is_some_and(|read| !read.layout().contains(&Panel::Tools)),
+            "{read:?}"
+        );
+        let mut read = read.unwrap_or_else(|| WorkspacePreset::Menu.dock());
+        assert!(
+            read.set_visible(Panel::Tools, true, None, permissions)
+                .is_ok()
+        );
+        assert!(tools_in_row(read.layout()));
+    }
+
+    /// M6.1308: dropped alone on the top or bottom edge (which gives it half of the room), the Tools panel keeps the
+    /// strip's height; beside other panels it is left as it is.
+    #[test]
+    fn the_tools_strip_keeps_its_height() {
+        let height =
+            |workspace: &craft_behavior::dock::Workspace<Panel>| match &workspace.layout().root {
+                Some(Node::Split {
+                    size: SplitSize::FixedFirst(height) | SplitSize::FixedSecond(height),
+                    ..
+                }) => Some(*height),
+                _ => None,
+            };
+        for (axis, tools_first) in [(Axis::Y, true), (Axis::Y, false), (Axis::X, true)] {
+            let (first, second) = match tools_first {
+                true => (tabs(&[Panel::Tools], 0), tabs(&[Panel::Project], 0)),
+                false => (tabs(&[Panel::Project], 0), tabs(&[Panel::Tools], 0)),
+            };
+            let root = Node::split(axis, SplitSize::Ratio(0.5), first, second);
+            let mut workspace =
+                craft_behavior::dock::Workspace::new(DockLayout::new(Some(root), Vec::new()));
+            fit_tools(&mut workspace);
+            let fixed = height(&workspace);
+            match axis {
+                Axis::Y => assert!(
+                    fixed.is_some_and(|fixed| (fixed - TOOLS_HEIGHT).abs() < f32::EPSILON),
+                    "{fixed:?}"
+                ),
+                _ => assert_eq!(fixed, None),
+            }
+            assert_eq!(tools_in_row(workspace.layout()), axis == Axis::Y);
+        }
+    }
+
+    /// M6.1315: a DVD preset's 23.976 frame rate (film) is kept beside the list of presets, by name, so that 0.1.0-alpha.30
+    /// still reads the list (a longer entry would have it drop them all); a Blu-ray preset is never film.
+    #[test]
+    fn a_film_preset_keeps_the_list_alpha_30_reads() {
+        use super::{QualityPreset, StoredPreset, quality_presets_of, set_quality_presets};
+        use disccraft_project::{TranscodeAudio, TranscodeMode};
+        let film = QualityPreset {
+            film: true,
+            ..QualityPreset::dvd(
+                "Film",
+                6_000,
+                TranscodeMode::Vbr2Pass,
+                TranscodeAudio::DolbyDigital,
+                5,
+            )
+        };
+        let video = QualityPreset::dvd("Video", 5_000, TranscodeMode::Vbr, TranscodeAudio::Pcm, 5);
+        let hd = QualityPreset {
+            bluray_max_kbps: Some(30_000),
+            film: true,
+            ..QualityPreset::dvd(
+                "HD",
+                20_000,
+                TranscodeMode::Vbr,
+                TranscodeAudio::DolbyDigital,
+                5,
+            )
+        };
+        let mut saved = Saved::default();
+        set_quality_presets(&mut saved, &[film.clone(), video.clone(), hd.clone()]);
+        assert_eq!(
+            saved.quality_presets,
+            [
+                StoredPreset::Encoded("Film".to_owned(), 6_000, TranscodeMode::Vbr2Pass),
+                StoredPreset::Full(
+                    "Video".to_owned(),
+                    5_000,
+                    TranscodeMode::Vbr,
+                    TranscodeAudio::Pcm
+                ),
+                StoredPreset::Bluray(
+                    "HD".to_owned(),
+                    20_000,
+                    30_000,
+                    TranscodeMode::Vbr,
+                    5,
+                    super::BlurayTag::Bluray
+                ),
+            ]
+        );
+        let text = serde_json::to_string(&saved).unwrap_or_default();
+        assert!(
+            text.contains("\"qualityPresetFields\":[{\"name\":\"Film\",\"film\":true}]"),
+            "{text}"
+        );
+        let read: Saved = serde_json::from_str(&text).unwrap_or_default();
+        let hd = QualityPreset { film: false, ..hd };
+        assert_eq!(quality_presets_of(&read), [film, video, hd]);
+    }
+
+    /// M6.1322: a DVD preset's own GOP and Dolby Digital rate are kept beside the list as its film is, within what a
+    /// DVD takes (an M of 2 or 3, an N of 1 to 18, a rate AC-3 has up to 448 kbit/s). M6.1328: a Blu-ray preset's too
+    /// (an N up to 60, a rate up to 640), and either's least rate (no more than its rate). M6.1340: a DVD one's M of 2 to
+    /// 8, a Blu-ray one's still 2 or 3.
+    #[test]
+    fn a_presets_gop_and_sound_rate_are_kept_beside_the_list() {
+        use super::{QualityPreset, quality_presets_of, set_quality_presets};
+        use disccraft_project::{TranscodeAudio, TranscodeMode};
+        let dvd = QualityPreset::dvd(
+            "Own",
+            6_000,
+            TranscodeMode::Vbr,
+            TranscodeAudio::DolbyDigital,
+            5,
+        );
+        let own = QualityPreset {
+            gop_m: Some(2),
+            gop_n: Some(12),
+            audio_kbps: Some(448),
+            ..dvd.clone()
+        };
+        let hd = QualityPreset {
+            name: "HD".to_owned(),
+            bluray_max_kbps: Some(30_000),
+            gop_m: Some(2),
+            audio_kbps: Some(448),
+            ..dvd.clone()
+        };
+        let hd = QualityPreset {
+            gop_n: Some(48),
+            min_kbps: Some(1_500),
+            ..hd
+        };
+        let mut saved = Saved::default();
+        set_quality_presets(&mut saved, &[own.clone(), hd.clone()]);
+        let text = serde_json::to_string(&saved).unwrap_or_default();
+        assert!(
+            text.contains(
+                "\"qualityPresetFields\":[{\"name\":\"Own\",\"gopM\":2,\"gopN\":12,\"audioKbps\":448},{\"name\":\"HD\",\"gopM\":2,\"gopN\":48,\"audioKbps\":448,\"minKbps\":1500}]"
+            ),
+            "{text}"
+        );
+        let read: Saved = serde_json::from_str(&text).unwrap_or_default();
+        assert_eq!(quality_presets_of(&read), [own, hd.clone()]);
+        // A Blu-ray preset's within what a Blu-ray takes; a least rate no more than the rate.
+        let loud_hd = QualityPreset {
+            gop_m: Some(4),
+            gop_n: Some(90),
+            audio_kbps: Some(600),
+            min_kbps: Some(40_000),
+            ..hd
+        };
+        let sane = super::sane_quality_presets(vec![loud_hd]);
+        assert_eq!(
+            sane.iter()
+                .map(|preset| (
+                    preset.gop_m,
+                    preset.gop_n,
+                    preset.audio_kbps,
+                    preset.min_kbps
+                ))
+                .collect::<Vec<_>>(),
+            [(None, Some(60), Some(640), Some(6_000))]
+        );
+        let long = QualityPreset {
+            gop_m: Some(8),
+            gop_n: Some(16),
+            ..dvd.clone()
+        };
+        let sane = super::sane_quality_presets(vec![long]);
+        assert_eq!(
+            sane.iter()
+                .map(|preset| (preset.gop_m, preset.gop_n))
+                .collect::<Vec<_>>(),
+            [(Some(8), Some(16))]
+        );
+        // Out of what a DVD takes: kept within it.
+        let odd = QualityPreset {
+            gop_m: Some(9),
+            gop_n: Some(40),
+            audio_kbps: Some(200),
+            ..dvd.clone()
+        };
+        let sane = super::sane_quality_presets(vec![odd]);
+        assert_eq!(
+            sane.iter()
+                .map(|preset| (preset.gop_m, preset.gop_n, preset.audio_kbps))
+                .collect::<Vec<_>>(),
+            [(None, Some(18), Some(224))]
+        );
+        let loud = QualityPreset {
+            audio_kbps: Some(640),
+            gop_n: Some(0),
+            ..dvd
+        };
+        let sane = super::sane_quality_presets(vec![loud]);
+        assert_eq!(
+            sane.iter()
+                .map(|preset| (preset.gop_n, preset.audio_kbps))
+                .collect::<Vec<_>>(),
+            [(Some(1), Some(448))]
+        );
+    }
+
+    /// M6.1332: a preset's field order and a Blu-ray preset's codec are kept beside the list too, within what the preset
+    /// offers (a Blu-ray one no progressive order, film no upper or lower one; a DVD one no codec); an H.264 preset keeps
+    /// no GOP and no least rate.
+    #[test]
+    fn a_presets_field_order_and_codec_are_kept_beside_the_list() {
+        use super::{QualityPreset, quality_presets_of, set_quality_presets};
+        use disccraft_project::{BdCodec, FieldOrder, TranscodeAudio, TranscodeMode};
+        let dvd = QualityPreset {
+            field_order: Some(FieldOrder::Progressive),
+            ..QualityPreset::dvd(
+                "Own",
+                6_000,
+                TranscodeMode::Vbr,
+                TranscodeAudio::DolbyDigital,
+                5,
+            )
+        };
+        let hd = QualityPreset {
+            name: "HD".to_owned(),
+            bluray_max_kbps: Some(30_000),
+            field_order: Some(FieldOrder::Lower),
+            codec: BdCodec::Mpeg2,
+            ..dvd.clone()
+        };
+        let mut saved = Saved::default();
+        set_quality_presets(&mut saved, &[dvd.clone(), hd.clone()]);
+        let text = serde_json::to_string(&saved).unwrap_or_default();
+        assert!(
+            text.contains(
+                "\"qualityPresetFields\":[{\"name\":\"Own\",\"fieldOrder\":\"progressive\"},{\"name\":\"HD\",\"fieldOrder\":\"lower\",\"codec\":\"mpeg2\"}]"
+            ),
+            "{text}"
+        );
+        let read: Saved = serde_json::from_str(&text).unwrap_or_default();
+        assert_eq!(quality_presets_of(&read), [dvd.clone(), hd.clone()]);
+        let kept = |preset: QualityPreset| {
+            super::sane_quality_presets(vec![preset])
+                .into_iter()
+                .map(|preset| (preset.field_order, preset.codec))
+                .collect::<Vec<_>>()
+        };
+        // A Blu-ray preset has no progressive order, film no upper or lower one, a DVD preset no codec.
+        let progressive_hd = QualityPreset {
+            field_order: Some(FieldOrder::Progressive),
+            ..hd.clone()
+        };
+        assert_eq!(kept(progressive_hd), [(None, BdCodec::Mpeg2)]);
+        let film = QualityPreset {
+            film: true,
+            field_order: Some(FieldOrder::Upper),
+            codec: BdCodec::H264,
+            ..dvd.clone()
+        };
+        assert_eq!(kept(film), [(None, BdCodec::Auto)]);
+        let film = QualityPreset { film: true, ..dvd };
+        assert_eq!(kept(film), [(Some(FieldOrder::Progressive), BdCodec::Auto)]);
+        // An H.264 preset sets no GOP and no least rate; one for either codec keeps them, as before.
+        let h264 = QualityPreset {
+            codec: BdCodec::H264,
+            gop_m: Some(2),
+            gop_n: Some(24),
+            min_kbps: Some(2_000),
+            ..hd.clone()
+        };
+        let sane = super::sane_quality_presets(vec![h264.clone()]);
+        assert_eq!(
+            sane.iter()
+                .map(|preset| (preset.gop_m, preset.gop_n, preset.min_kbps))
+                .collect::<Vec<_>>(),
+            [(None, None, None)]
+        );
+        let either = QualityPreset {
+            codec: BdCodec::Auto,
+            ..h264
+        };
+        let sane = super::sane_quality_presets(vec![either]);
+        assert_eq!(
+            sane.iter()
+                .map(|preset| (preset.gop_m, preset.gop_n, preset.min_kbps))
+                .collect::<Vec<_>>(),
+            [(Some(2), Some(24), Some(2_000))]
+        );
+    }
+
     #[test]
     fn settings_without_a_language_stay_unset() {
         let saved: Saved = serde_json::from_str("{\"workspace\":\"standard\"}").unwrap_or_default();
@@ -1721,6 +2602,29 @@ mod tests {
         assert_eq!(WorkspacePreset::Standard.label(), "Default");
 
         i18n::set_current(Language::Ja);
+    }
+
+    /// M6.1426: a test's settings folder (in the temporary folder) goes with the test's thread, with what was saved in
+    /// it, and each thread has its own. Before, each test process left one in the temporary folder, with a folder for
+    /// each of its threads.
+    #[test]
+    fn a_test_threads_settings_folder_goes_with_it() {
+        let used = || {
+            let dir = super::settings_dir();
+            if let Some(dir) = &dir {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::write(dir.join("config.toml"), "x");
+            }
+            dir.filter(|dir| dir.join("config.toml").is_file())
+        };
+        let first = std::thread::spawn(used).join().ok().flatten();
+        let second = std::thread::spawn(used).join().ok().flatten();
+        let (Some(first), Some(second)) = (first, second) else {
+            panic!("no settings folder");
+        };
+        assert!(first.starts_with(std::env::temp_dir()), "{first:?}");
+        assert_ne!(first, second);
+        assert!(!first.exists() && !second.exists(), "{first:?} {second:?}");
     }
 
     /// A settings folder of a test's own (removed first).
@@ -1753,10 +2657,12 @@ mod tests {
                 SavedDock {
                     id: WorkspaceId::Preset(WorkspacePreset::Standard),
                     dock: dock.clone(),
+                    with_tools: None,
                 },
                 SavedDock {
                     id: WorkspaceId::User("Mine".to_owned()),
-                    dock,
+                    dock: dock.clone(),
+                    with_tools: Some(dock),
                 },
             ],
             column_widths: [
@@ -1789,6 +2695,7 @@ mod tests {
                 quality: Some(PlaybackQuality::Draft),
             }),
             audio_device: Some("Speakers (USB)".to_owned()),
+            audio_buffer: Some(1024),
             parallel_transcodes: Some(3),
             quality_presets: vec![
                 StoredPreset::Plain("Small".to_owned(), 3000),
@@ -1815,6 +2722,16 @@ mod tests {
                     super::BlurayTag::Bluray,
                 ),
             ],
+            quality_preset_fields: vec![super::PresetFields {
+                name: "Pcm".to_owned(),
+                film: true,
+                gop_m: Some(2),
+                gop_n: Some(9),
+                audio_kbps: Some(384),
+                min_kbps: Some(2000),
+                field_order: Some(disccraft_project::FieldOrder::Upper),
+                codec: disccraft_project::BdCodec::Auto,
+            }],
             video_output: Some(2),
             video_output_in_background: true,
             library_dir: Some(PathBuf::from(r"D:\library")),
@@ -1832,6 +2749,21 @@ mod tests {
             check_updates_at_start: true,
             silent_at_end: true,
             autosave_minutes: Some(5),
+            hide_dvd_features_warning: true,
+            hide_still_duration: true,
+            hide_many_buttons_warning: true,
+            build_places: vec![
+                super::BuildPlace {
+                    project: PathBuf::from(r"D:\films\movie.dcproj"),
+                    location: r"E:\discs".to_owned(),
+                    output: "iso".to_owned(),
+                },
+                super::BuildPlace {
+                    project: PathBuf::from(r"D:\films\other.dcproj"),
+                    location: String::new(),
+                    output: "ddp".to_owned(),
+                },
+            ],
         }
     }
 
@@ -1904,6 +2836,7 @@ mod tests {
             column_widths: saved.column_widths.clone(),
             recent: saved.recent.clone(),
             quality_presets: saved.quality_presets.clone(),
+            quality_preset_fields: saved.quality_preset_fields.clone(),
             hide_tools: saved.hide_tools,
             ..Saved::default()
         };
@@ -1964,7 +2897,7 @@ mod tests {
         let chosen = std::env::temp_dir().join("chosen");
         let own = Some(home.join(".config"));
         let folder = |config_home: Option<&str>| {
-            super::xdg_config_dir(
+            disccraft_engine::own_folders::xdg_config_dir(
                 config_home.map(Into::into),
                 Some(home.clone().into_os_string()),
             )
@@ -1973,8 +2906,45 @@ mod tests {
         for none in [None, Some(""), Some("settings")] {
             assert_eq!(folder(none), own, "{none:?}");
         }
-        assert_eq!(super::xdg_config_dir(None, None), None);
-        assert_eq!(super::xdg_config_dir(None, Some("".into())), None);
+        assert_eq!(
+            disccraft_engine::own_folders::xdg_config_dir(None, None),
+            None
+        );
+        assert_eq!(
+            disccraft_engine::own_folders::xdg_config_dir(None, Some("".into())),
+            None
+        );
+    }
+
+    /// M6.1457: the command line finds the media cache where the application keeps it, as the engine reads the application's
+    /// settings: beside them, or in the folder chosen in Preferences ▸ Media (not a relative one), among the other settings.
+    #[test]
+    fn the_command_line_finds_the_media_cache_where_the_application_keeps_it() {
+        let dir = super::settings_dir().unwrap();
+        assert_eq!(
+            disccraft_engine::own_folders::settings_dir(),
+            super::config_dir().map(|config| config.join("disccraft"))
+        );
+        let found = || disccraft_engine::own_folders::media_cache_dir_in(&dir);
+        assert_eq!(Some(found()), super::media_cache_dir());
+        assert_eq!(found(), dir.join("media-cache"));
+        let widths = [("project:0".to_owned(), 120.0)].into_iter().collect();
+        super::save_column_widths(&widths).unwrap();
+        let chosen = dir.join("chosen cache");
+        for choice in [
+            Some(chosen.as_path()),
+            Some(std::path::Path::new("relative")),
+            None,
+        ] {
+            super::save_media_cache_dir(choice).unwrap();
+            assert_eq!(Some(found()), super::media_cache_dir(), "{choice:?}");
+            assert_eq!(
+                found() == chosen,
+                choice == Some(chosen.as_path()),
+                "{choice:?}"
+            );
+        }
+        assert_eq!(super::load_settings().column_widths, widths);
     }
 
     /// M6.1147: the tests' windows run side by side in one process and each saves its layout and choices. All wrote one
@@ -2011,7 +2981,7 @@ mod tests {
         #[cfg(windows)]
         let wanted = std::env::var_os("APPDATA").map(PathBuf::from);
         #[cfg(not(windows))]
-        let wanted = super::xdg_config_dir(
+        let wanted = disccraft_engine::own_folders::xdg_config_dir(
             std::env::var_os("XDG_CONFIG_HOME"),
             std::env::var_os("HOME"),
         );

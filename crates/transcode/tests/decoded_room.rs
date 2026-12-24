@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(120);
+const WAIT: Duration = disccraft_test_support::LONGEST_WAIT;
 
 #[test]
 fn conversions_have_room_for_their_decoded_pictures() {
@@ -64,6 +64,7 @@ fn conversions_have_room_for_their_decoded_pictures() {
         mode: RateMode::Vbr,
         interlaced: false,
         wide: false,
+        preset: Default::default(),
     };
     let (es, index) = (dir.join("video.es"), dir.join("video.idx"));
     transcode_h264(&clip, &es, &index, &options, &mut seen).unwrap();

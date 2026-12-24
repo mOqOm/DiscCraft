@@ -12,6 +12,8 @@ use disccraft_transcode::hd::{
 use disccraft_transcode::{RateMode, Rendering};
 use std::path::{Path, PathBuf};
 
+use super::moving_menus::all_of;
+
 const TICKS_PER_SECOND: i64 = 254_016_000_000;
 const SIZE: (usize, usize) = (1920, 1080);
 
@@ -30,6 +32,7 @@ fn options(codec: HdCodec, target: u32, max: u32) -> HdOptions {
         mode: RateMode::Vbr,
         interlaced: false,
         wide: true,
+        preset: Default::default(),
     }
 }
 
@@ -147,7 +150,7 @@ fn a_menu_that_fades_in_from_black_is_in_time() {
     let first = encoded();
     // M6.1180: the loop of half a second from the frame 60 on is there 60 times in a row.
     let pictures = 60 + 60 * 12;
-    check(&first.data, &first.units, pictures);
+    check(&all_of(&first.data), &first.units, pictures);
     let held = waiting(&first.units, 40);
     assert!(held <= 30e6 && held > 20e6, "{held}");
     assert!(fits_the_buffer(&first.units, &options));
@@ -165,7 +168,8 @@ fn a_menu_that_fades_in_from_black_is_in_time() {
     // From the cache, unless the one there is late.
     let index = hurried(&cache);
     let again = encoded();
-    assert!(again.data == first.data && times(&again.units) == times(&first.units));
+    let same = all_of(&again.data) == all_of(&first.data);
+    assert!(same && times(&again.units) == times(&first.units));
     // (The cache has the one play.)
     assert_eq!(read_h264_index(&index).unwrap(), first.units[..72]);
 }

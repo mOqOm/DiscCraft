@@ -765,7 +765,8 @@ fn subtitles_follow_the_timelines_clips() {
     let untouched = serde_json::to_string(&session.project).unwrap();
     assert!(!untouched.contains("\"spans\""));
 
-    // Five seconds off the head: the first subtitle goes, the second has two seconds left.
+    // Five seconds off the head: the first subtitle goes, the second has two seconds left. (M6.1307: the picture stays
+    // where it is, and so do they; before, they moved up five seconds.)
     let trim = |session: &mut Session, clip: usize, edge: &str, seconds: f64| {
         session
             .execute(
@@ -775,7 +776,7 @@ fn subtitles_follow_the_timelines_clips() {
             .unwrap();
     };
     trim(&mut session, 0, "in", 5.0);
-    let trimmed = [(0, 2000), (3000, 4000)];
+    let trimmed = [(5000, 7000), (8000, 9000)];
     assert_eq!(shown(&mut session, 0), trimmed);
     // Taken from the video again, they are the same track (M6.871); those added now are where the clip plays them.
     let take = |session: &mut Session| {
@@ -801,14 +802,14 @@ fn subtitles_follow_the_timelines_clips() {
     assert_eq!(opened, session.project);
 
     // Two seconds of the head back: from three seconds of the file on.
-    trim(&mut session, 0, "in", -2.0);
-    assert_eq!(shown(&mut session, 0), [(1000, 4000), (5000, 6000)]);
+    trim(&mut session, 0, "in", 3.0);
+    assert_eq!(shown(&mut session, 0), [(4000, 7000), (8000, 9000)]);
     // All of it.
-    trim(&mut session, 0, "in", -3.0);
+    trim(&mut session, 0, "in", 0.0);
     assert_eq!(shown(&mut session, 0), own);
     // One step back is the trim and its subtitles.
     session.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(shown(&mut session, 0), [(1000, 4000), (5000, 6000)]);
+    assert_eq!(shown(&mut session, 0), [(4000, 7000), (8000, 9000)]);
     session.execute("edit.redo", &json!({})).unwrap();
 
     // A second clip, with subtitles of its own from a file for the whole timeline.
@@ -836,11 +837,11 @@ fn subtitles_follow_the_timelines_clips() {
             &json!({"timeline": timeline, "asset": file}),
         )
         .unwrap();
-    // The second clip's head: the first clip's subtitles stay.
+    // The second clip's head: the first clip's subtitles stay, and so do the second's after its new head (M6.1307).
     trim(&mut session, 1, "in", 14.0);
-    assert_eq!(shown(&mut session, 1), [(8000, 9000), (11000, 12000)]);
+    assert_eq!(shown(&mut session, 1), [(8000, 9000), (15000, 16000)]);
     assert_eq!(shown(&mut session, 0), own);
-    // Two seconds further along, behind black.
+    // Two seconds back, into the empty track the trim left, behind black.
     session
         .execute(
             "timeline.moveVideo",
@@ -978,9 +979,11 @@ fn the_subtitles_of_every_clip_are_taken() {
         )
     };
     assert_eq!(take(&mut session), (json!(1), json!(1), json!(0)));
-    let all = [("One", 10), ("Two", 50), ("Four", 130), ("Five", 150)];
+    // (M6.1307: the third clip's picture stays where it is after the trim, and so do its subtitles; before, they moved up
+    // two seconds.)
+    let all = [("One", 10), ("Two", 50), ("Four", 150), ("Five", 170)];
     expect(&mut session, 0, &all);
-    expect(&mut session, 1, &[("四", 130)]);
+    expect(&mut session, 1, &[("四", 150)]);
     let id = disccraft_project::TimelineId(timeline);
     let languages: Vec<String> = session
         .project
@@ -1003,7 +1006,7 @@ fn the_subtitles_of_every_clip_are_taken() {
     assert!(!disccraft_project::has_errors(&session.project.check()));
 
     // The head of the third clip back: the subtitle the trim had cut off with it.
-    trim(&mut session, -2);
+    trim(&mut session, 0);
     let whole = [
         ("One", 10),
         ("Two", 50),

@@ -33,20 +33,20 @@ been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 | Windows / Linux | Mac | Action |
 |---|---|---|
 | Ctrl+M / Ctrl+T / Ctrl+G | ⌘M / ⌘T / ⌘G | **New Menu** / **New Timeline** / **New Slideshow** |
-| Shift+Ctrl+N | ⇧⌘N | **File ▸ New ▸ Folder**: a new folder in the Project panel, beside the chosen item, inside the chosen folder, at the top with nothing chosen (only while the Project panel is the one in use) |
+| Shift+Ctrl+N | ⇧⌘N | **File ▸ New ▸ Folder…**: a new folder in the Project panel, named first in **New Folder Name**, beside the chosen item, inside the chosen folder, at the top with nothing chosen (only while the Project panel is the one in use) |
 | Ctrl+Z / Shift+Ctrl+Z | ⌘Z / ⇧⌘Z | **Undo** / **Redo** |
 | Ctrl+X / Ctrl+C / Ctrl+V / Ctrl+D | ⌘X / ⌘C / ⌘V / ⌘D | **Cut** / **Copy** / **Paste** / **Duplicate** (Also of the subtitle clip selected in the Timeline Viewer: Paste puts it at the playhead; Duplicate copies the subtitle track shown in the Monitor. See [11.2](11-subtitles.md#112-editing)) |
 | Shift+Ctrl+V | ⇧⌘V | **Paste as Subpicture** (The copied graphic layer becomes the selected button's subpicture) |
-| Delete | ⌦ | **Clear** (Also of the clip selected in the Timeline Viewer: video, audio or subtitle. See [6.2](06-timelines.md#62-multiple-video-clips)) |
-| Ctrl+A / Shift+Ctrl+A | ⌘A / ⇧⌘A | Select All / Deselect All (of the menu's buttons; in the Project panel, of its rows; in the Slideshow Viewer, of the slides) |
+| Delete | ⌦ | **Clear** (Also of the clips selected in the Timeline Viewer: video, audio or subtitle. See [6.2](06-timelines.md#62-multiple-video-clips)) |
+| Ctrl+A / Shift+Ctrl+A | ⌘A / ⇧⌘A | Select All / Deselect All (of the menu's buttons; in the Project panel, of its rows; in the Slideshow Viewer, of the slides; in the Timeline Viewer, of the clips) |
 | Alt+Ctrl+R | ⌥⌘R | **Rename…** |
 | Ctrl+E | ⌘E | **Edit Original** |
-| Ctrl+W | ⌘W | **Close** (Closes the selected menu, timeline, slideshow, or chapter playlist in its viewer; the one opened there before it is shown, if any. The items remain.) |
-| Shift+Delete, Shift+Backspace | ⇧⌦, ⇧⌫ | **Ripple Delete** (Removes the selected clip in the Timeline Viewer, else the video clip under the playhead, and closes the gap behind it; a subtitle clip closes up only its track) |
+| Ctrl+W | ⌘W | **Close** (Closes the menu, timeline, slideshow, or chapter playlist shown in the viewer you clicked last; the one opened there before it is shown, if any. The items remain. With another panel in use, such as the Project panel, it does nothing.) |
+| Shift+Delete, Shift+Backspace | ⇧⌦, ⇧⌫ | **Ripple Delete** (Removes the selected clips in the Timeline Viewer, else the video clip under the playhead, and closes the gap behind them; a subtitle clip closes up only its track, and with several clips each track closes up on its own) |
 | Alt+Shift+Ctrl+R / Alt+Shift+Ctrl+H | ⌥⇧⌘R / ⌥⇧⌘H | **Replace Asset…** / **Locate Asset…** (For the asset selected in the Project panel) |
 | Shift+`*` on the numeric keypad, Shift+Ctrl+8 | ⇧`*` on the numeric keypad, ⇧⌘8 | **Set Poster Frame** (For the chapter at the playhead. Pressing only `*` on the numeric keypad, or `*` on the main keyboard, adds a chapter point) |
 | Ctrl+F | ⌘F | **Update Markers from Source (Replace All Markers)** (For the timeline in the Timeline Viewer) |
-| Alt+Ctrl+T | ⌥⌘T | **Move Track to View** (Scrolls the timeline to the active audio track) |
+| Alt+Ctrl+T | ⌥⌘T | **Bring Tracks Into View** (Scrolls the timeline just far enough to show the chosen audio and subtitle tracks) |
 | Shift+Ctrl+F | ⇧⌘F | **Save Frame as File…** (Saves the frame at the playhead in the Timeline Viewer as a PNG with square pixels) |
 | Shift+Ctrl+M | ⇧⌘M | **Edit Menu in PhotoCraft** |
 | Ctrl+K | ⌘K, ⌘, | **Preferences…** (in the app menu, DiscCraft, on a Mac, where ⌘, opens it too) |
@@ -75,7 +75,7 @@ been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 | + / - / \\ | + / - / \\ | **Zoom In** / **Zoom Out** / **Fit in Window** (the Menu Viewer when it is in front, otherwise the Timeline Viewer) |
 | Ctrl+. / Ctrl+, | ⌘. / — | **Zoom In** / **Zoom Out** too |
 | Ctrl+1 | ⌘1 | **Actual Size**: the Menu Viewer at 100% |
-| Ctrl+2 | ⌘2 | **Show Menu Image**: the menu without its subpicture highlights |
+| Ctrl+2 | ⌘2 | **Show Menu Image**: the menu without its subpicture highlights (like Ctrl+3 to 5, only while working in the Menu Viewer) |
 | ← / → | ← / → | Back 1 Frame / Forward 1 Frame |
 | Wheel over the Timeline Viewer's ruler or tracks | Wheel | Scroll the timeline sideways: forward in time (rolled down) / back (rolled up), as in Encore; two fingers on a trackpad scroll it too, up and down or sideways |
 | Ctrl+wheel over the Timeline Viewer | ⌘+wheel | Back 1 Frame (rolled up) / Forward 1 Frame (rolled down), a frame a notch, as ← / → |
@@ -83,8 +83,8 @@ been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 | Home / End | Home / End | Go to Start of Timeline / Go to End of Timeline |
 | Page Up / Page Down | Page Up / Page Down | Go to the previous / next chapter point, or the start or end of a video clip |
 | `*` (numeric keypad) | `*` (numeric keypad) | **Add Chapter Point** |
-| Ctrl+3 / Ctrl+4 / Ctrl+5 | ⌘3 / ⌘4 / ⌘5 | Show Subpicture: Normal / Selected / Activated (until Ctrl+2 or another of them) |
-| Ctrl+6 / Ctrl+7 / Ctrl+8 | ⌘6 / ⌘7 / ⌘8 | Show Safe Area / Button Route / **Chapter Names** |
+| Ctrl+3 / Ctrl+4 / Ctrl+5 | ⌘3 / ⌘4 / ⌘5 | Show Subpicture: Normal / Selected / Activated (until Ctrl+2 or another of them; only while working in the Menu Viewer: in another panel the menu items are grey and the keys do nothing, as in Encore) |
+| Ctrl+6 / Ctrl+7 / Ctrl+8 | ⌘6 / ⌘7 / ⌘8 | Show Safe Area / Button Route / **Chapter Names** (Ctrl+7 only while working in the Menu Viewer, as in Encore; the item in the View menu works anywhere) |
 | Ctrl+: / Shift+Ctrl+: / Alt+Ctrl+: | ⌘: / ⇧⌘: / ⌥⌘: | **Show Guides** / **Snap to Guides** / **Lock Guides** |
 | Shift+Alt+Ctrl+: | ⌥⇧⌘: | **New Guide…** |
 
@@ -96,7 +96,7 @@ been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 | F2 / F3 / F4 / F5 | F2 / F3 / F4 / F5 | **Build** / **Character** / **Check Project** / **Flowchart** |
 | F6 / F7 / F8 / F9 / F10 | F6 / F7 / F8 / F9 / F10 | Layers / Library / Menus / Monitor / Progress |
 | F11 / F12 / Ctrl+F2 / Ctrl+F3 | F11 / F12 / ⌘F2 / ⌘F3 | Project / Properties / Styles / Timelines |
-| Ctrl+F4 | ⌘F4 | Tools: Show/hide the toolbar below the menu bar (Persists to the next launch) |
+| Ctrl+F4 | ⌘F4 | Tools: Close or open the Tools panel (at first the strip below the menu bar), kept with the workspace |
 | Alt+Shift+1 to 9 | ⌥⇧1 to 9 | **Window ▸ Workspace**: the first to the ninth workspace of the list |
 | Alt+letter | — | Opens the menu of the menu bar with that letter (File F, Edit E, Object O, Menu M, Timeline T, View V, Window W, Help H; in Japanese the letter shows after the name, as in **ファイル(F)**). In the open menu, an item's letter chooses it: Alt+H and then S opens the System Compatibility Report. The arrow keys and Enter choose too. Windows and Linux |
 | Ctrl+F6 / Shift+Ctrl+F6 | ⌘F6 / ⇧⌘F6 | The keyboard goes to the next / previous panel, to its first control (Tab then goes on inside the panel) |
@@ -130,6 +130,11 @@ Page Up / Page Down, Delete) work there as after a click on it. In the Menu View
 keyboard to the canvas, and the panel's keys work there as after a click on it (in the Menu Viewer the arrows move the
 chosen buttons and Delete removes them). Tab and Esc leave them.
 
+Tab also stops on the headings of a table's columns (Enter or Space sorts by that column, as a click) and on the buttons
+drawn as a picture (the Tools panel's, a panel's menu ≡, a group's triangle); they are outlined so too. In a panel that
+scrolls (Properties), the control Tab goes to (a text or number field, a list, a check box, a button) is scrolled into
+sight.
+
 The others belong to the panel clicked last, or the one the keyboard went into last:
 
 | Windows / Linux | Mac | Action |
@@ -154,3 +159,20 @@ In the preview's window ([13.1](13-preview.md#131-project-preview-preview-withou
 | Home / Insert | Home / — | The remote's Title / Menu |
 | End | End | Run the End Action |
 | Ctrl+= / Ctrl+- | ⌘= / ⌘- | Show the picture larger (100%) / smaller (50%) (also + / - on the numeric keypad) |
+
+## 19.8 Dialogs
+
+When a dialog opens, the keyboard is on its first field (its text chosen, to be typed over), or on its default button
+when it has no field. Tab and Shift+Tab go round the dialog's controls and stay in it; a group of radio buttons is one
+stop, and its arrows choose. In **Preferences**, the list of pages on the left is one stop of Tab, and ↑ / ↓ / Home /
+End choose the page.
+
+| Windows / Linux | Mac | Action |
+|---|---|---|
+| Enter | Return | The default button (**OK**, **Close**, **Yes**), also from a field: what was typed there counts. Not while the default button is grey, and not the Enter that ends typing with an input method (the next Enter is the dialog's) |
+| Esc | Esc | **Cancel**: the dialog closes and changes nothing |
+| Space | Space | Press the button or the check box that has the keyboard |
+
+When the dialog closes, the keyboard goes back to what had it before it opened (a row, the timeline, a field), and the
+next key works there. While typing in a dialog's field, the window's shortcuts (Space, Delete, the letters of the
+tools, Ctrl+Z, Ctrl+D…) do not run: the keys go into the field.

@@ -174,6 +174,140 @@ fn subpicture_layers_keep_their_own_colours() {
     assert_eq!(at(third, 15, 0)[3], 0);
 }
 
+/// M6.1346: a `(=n)` layer colours its pixels from an alpha of 64 on, whatever the layer's opacity, as Encore CS6
+/// takes it (docs/encore-behavior.md 9.87, 9.91: a ramp of alpha 0 to 255 is coloured from 64 on, layers at 40 % and
+/// 20 % opacity wholly); its rich-colour picture keeps its opacity, and the button's place is the set's as before.
+#[test]
+fn a_subpicture_layer_is_coloured_from_alpha_64_whatever_its_opacity() {
+    let mut b = PsdBuilder::new(W, H);
+    b.push_layer(LayerSpec::new(
+        "Background",
+        0,
+        0,
+        W,
+        H,
+        solid(W, H, [0, 0, 80, 255]),
+    ));
+    // A ramp: alpha 4 x at x.
+    b.begin_group(GroupSpec::new("(+) Ramp"));
+    let mut ramp = Vec::new();
+    for _ in 0..4 {
+        for x in 0..64_u8 {
+            ramp.extend_from_slice(&[255, 255, 255, x * 4]);
+        }
+    }
+    b.push_layer(LayerSpec::new(
+        "(=1) ramp",
+        0,
+        0,
+        64,
+        4,
+        PixelData::Rgba8(ramp),
+    ));
+    b.end_group().unwrap();
+    // Opaque pixels in layers at 20 % and 40 % opacity.
+    for (name, top, opacity) in [("(+) Faint", 20, 51_u8), ("(+) Half", 34, 102)] {
+        b.begin_group(GroupSpec::new(name));
+        let mut layer = LayerSpec::new("(=1)", 8, top, 20, 6, solid(20, 6, [250, 200, 0, 255]));
+        layer.opacity = opacity;
+        b.push_layer(layer);
+        b.end_group().unwrap();
+    }
+    b.composite(solid(W, H, [0, 0, 80, 255]));
+    let path =
+        std::env::temp_dir().join(format!("disccraft-photo-alpha-{}.psd", std::process::id()));
+    std::fs::write(&path, b.to_bytes().unwrap()).unwrap();
+    let menu = load_psd_menu(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let ramp = &menu.buttons[0];
+    let sub = ramp.subpicture.as_ref().expect("ramp's subpicture");
+    let width = usize::try_from(sub.width).unwrap();
+    let left = usize::try_from(ramp.x).unwrap();
+    // Alpha 60 at x 15 is not coloured, 64 at x 16 is.
+    assert_eq!(sub.values[15 - left], 0);
+    assert_eq!(sub.values[16 - left], 1);
+    assert!(sub.values[16 - left..width].iter().all(|value| *value == 1));
+    for (button, opacity) in [(&menu.buttons[1], 51_u8), (&menu.buttons[2], 102)] {
+        assert_eq!(
+            (button.x, button.width, button.height),
+            (8, 20, 6),
+            "{}",
+            button.name
+        );
+        let sub = button.subpicture.as_ref().expect("subpicture");
+        assert!(
+            sub.values.iter().all(|value| *value == 1),
+            "{}",
+            button.name
+        );
+        assert_eq!(sub.colors[0], Some([250, 200, 0]), "{}", button.name);
+        // Its rich-colour picture as it is drawn.
+        let layer = sub.layers[0].as_deref().expect("(=1) layer");
+        assert!(
+            layer[3].abs_diff(opacity) <= 1,
+            "{} {}",
+            button.name,
+            layer[3]
+        );
+    }
+}
+
+/// M6.1464: the opacity of the layer each subpicture colour was taken from is kept with it (Encore's automatic colour
+/// set draws a layer below 100 % fainter, docs/encore-behavior.md 9.115): a `(=1)` layer at 40 % and a `(=2)` one at
+/// 20 % over one set, a `(=1)` layer at 100 % in another; 255 where a button has no such layer.
+#[test]
+fn a_subpicture_colour_keeps_its_layers_opacity() {
+    let mut b = PsdBuilder::new(W, H);
+    b.push_layer(LayerSpec::new(
+        "Background",
+        0,
+        0,
+        W,
+        H,
+        solid(W, H, [0, 0, 80, 255]),
+    ));
+    b.begin_group(GroupSpec::new("(+) Faint"));
+    for (name, top, opacity) in [("(=1) light", 4, 102_u8), ("(=2) lighter", 8, 51)] {
+        let mut layer = LayerSpec::new(name, 4, top, 20, 4, solid(20, 4, [255, 255, 255, 255]));
+        layer.opacity = opacity;
+        b.push_layer(layer);
+    }
+    b.end_group().unwrap();
+    b.begin_group(GroupSpec::new("(+) Full"));
+    b.push_layer(LayerSpec::new(
+        "(=1)",
+        4,
+        20,
+        20,
+        4,
+        solid(20, 4, [255, 255, 255, 255]),
+    ));
+    b.end_group().unwrap();
+    b.composite(solid(W, H, [0, 0, 80, 255]));
+    let path = std::env::temp_dir().join(format!(
+        "disccraft-photo-opacity-{}.psd",
+        std::process::id()
+    ));
+    std::fs::write(&path, b.to_bytes().unwrap()).unwrap();
+    let menu = load_psd_menu(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let faint = menu.buttons[0]
+        .subpicture
+        .as_ref()
+        .expect("faint subpicture");
+    assert_eq!(
+        faint.colors,
+        [Some([255, 255, 255]), Some([255, 255, 255]), None]
+    );
+    assert_eq!(faint.opacities, [102, 51, u8::MAX]);
+    let full = menu.buttons[1]
+        .subpicture
+        .as_ref()
+        .expect("full subpicture");
+    assert_eq!(full.opacities, [u8::MAX; 3]);
+}
+
 /// M6.336: a subpicture layer's colour (for Encore's automatic colour set) is its last opaque pixel, as Encore takes
 /// it: green then red gives red.
 #[test]

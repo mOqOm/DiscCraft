@@ -1,6 +1,8 @@
 //! M6.1290: whether each slideshow is rendered into the build's cache, for the line over the tiles of its slides in the
-//! Slideshow viewer (Encore draws a red line over the thumbnail of a slide with its own transition or Pan & Zoom until
-//! File ▸ Render ▸ Slideshows, a green one after: docs/encore-behavior.md 9.10).
+//! Slideshow viewer (Encore draws a red line over the thumbnail of a slide with a transition out of it or Pan & Zoom until
+//! File ▸ Render ▸ Slideshows, a green one after: docs/encore-behavior.md 9.10). M6.1300: each tile on its own, by the
+//! pieces it stands for (its pan and zoom, the transitions into and out of it), so that a change turns red only the tiles
+//! whose pieces it changes, as Encore's.
 //!
 //! Working it out reads every slide's file and probes the project's media for the rates the build gives the shows
 //! (`slideshow.renderStatus`, by the keys the build finds them by), so it is worked out on a snapshot of the project on a
@@ -21,14 +23,14 @@ use crate::app::DiscCraftApp;
 /// How long what can change the answer must have stopped before the shows are looked at again.
 const SETTLE: Duration = Duration::from_millis(500);
 
-/// An answer: each show and whether it is rendered (`None`: it could not be worked out).
-type Answer = Option<BTreeMap<u64, bool>>;
+/// An answer: each show and whether each of its slides' tiles is rendered (`None`: it could not be worked out).
+type Answer = Option<BTreeMap<u64, Vec<bool>>>;
 
 /// What the tiles know of the shows' rendering, and the question being worked out.
 #[derive(Default)]
 pub(crate) struct RenderLines {
-    /// The last answer: each show and whether it is rendered.
-    known: BTreeMap<u64, bool>,
+    /// The last answer: each show and whether each of its slides' tiles is rendered.
+    known: BTreeMap<u64, Vec<bool>>,
     /// What to ask with (`slideshow.renderStatus`'s parameters), and since when it is due, while it is.
     due: Option<(Instant, Value)>,
     /// The answer being worked out.
@@ -36,9 +38,10 @@ pub(crate) struct RenderLines {
 }
 
 impl RenderLines {
-    /// Whether slideshow `show` is rendered, as last worked out; `None` before the first answer for it.
-    pub(crate) fn rendered(&self, show: u64) -> Option<bool> {
-        self.known.get(&show).copied()
+    /// Whether the tile of slide `slide` of slideshow `show` is rendered, as last worked out; `None` before the first
+    /// answer for it.
+    pub(crate) fn rendered(&self, show: u64, slide: usize) -> Option<bool> {
+        self.known.get(&show)?.get(slide).copied()
     }
 
     /// Something that can change the answer happened: the shows are asked about again with `params` (as
@@ -70,9 +73,9 @@ impl RenderLines {
 
 #[cfg(test)]
 impl RenderLines {
-    /// Takes `rendered` for `show` as an answer would say it.
-    pub(crate) fn know(&mut self, show: u64, rendered: bool) {
-        let _ = self.known.insert(show, rendered);
+    /// Takes `tiles` for `show`'s slides as an answer would say them.
+    pub(crate) fn know(&mut self, show: u64, tiles: Vec<bool>) {
+        let _ = self.known.insert(show, tiles);
     }
 }
 
@@ -114,16 +117,17 @@ fn start(
     answer
 }
 
-/// The shows of `slideshow.renderStatus`'s answer, and whether each is rendered.
-fn parse(value: &Value) -> BTreeMap<u64, bool> {
+/// The shows of `slideshow.renderStatus`'s answer, and whether each of their slides' tiles is rendered.
+fn parse(value: &Value) -> BTreeMap<u64, Vec<bool>> {
     let shows = value.get("slideshows").and_then(Value::as_array);
     shows
         .into_iter()
         .flatten()
         .filter_map(|entry| {
             let show = entry.get("slideshow").and_then(Value::as_u64)?;
-            let rendered = entry.get("rendered").and_then(Value::as_bool)?;
-            Some((show, rendered))
+            let slides = entry.get("slides").and_then(Value::as_array)?;
+            let tiles = slides.iter().map(|tile| tile.as_bool().unwrap_or(false));
+            Some((show, tiles.collect()))
         })
         .collect()
 }
@@ -175,26 +179,26 @@ mod tests {
     #[test]
     fn an_answer_is_read_and_a_broken_one_keeps_what_was_known() {
         let mut lines = RenderLines::default();
-        assert_eq!(lines.rendered(1), None);
-        let answer = json!({ "slideshows": [{ "slideshow": 1, "rendered": true }, { "slideshow": 2, "rendered": false }] });
+        assert_eq!(lines.rendered(1, 0), None);
+        let answer = json!({ "slideshows": [
+            { "slideshow": 1, "rendered": true, "slides": [true, false] },
+            { "slideshow": 2, "rendered": false, "slides": [false] },
+        ] });
         let (send, job) = mpsc::channel();
         send.send(Some(parse(&answer))).unwrap();
         lines.job = Some(job);
         lines.take_answer(false);
-        assert_eq!(
-            (lines.rendered(1), lines.rendered(2)),
-            (Some(true), Some(false))
-        );
+        let known = |lines: &RenderLines| {
+            [(1, 0), (1, 1), (1, 2), (2, 0)].map(|(show, slide)| lines.rendered(show, slide))
+        };
+        assert_eq!(known(&lines), [Some(true), Some(false), None, Some(false)]);
         // One that could not be worked out (the thread stopped) leaves the colours as they were.
         let (send, job) = mpsc::channel::<Answer>();
         drop(send);
         lines.job = Some(job);
         lines.take_answer(false);
         assert!(lines.job.is_none());
-        assert_eq!(
-            (lines.rendered(1), lines.rendered(2)),
-            (Some(true), Some(false))
-        );
+        assert_eq!(known(&lines), [Some(true), Some(false), None, Some(false)]);
     }
 
     /// While edits keep coming, nothing is asked: the shows are looked at once they stop for a moment.
@@ -232,7 +236,7 @@ mod tests {
         window.app.poll_render_lines(&ctx);
         assert_eq!(lines(&window), (false, true));
         window.app.render_lines.take_answer(true);
-        assert_eq!(window.app.render_lines.rendered(show), Some(false));
+        assert_eq!(window.app.render_lines.rendered(show, 0), Some(false));
         assert_eq!(lines(&window), (false, false));
     }
 }

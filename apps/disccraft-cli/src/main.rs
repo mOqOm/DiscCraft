@@ -21,7 +21,7 @@ mod room;
 use clap::{Parser, Subcommand};
 use disccraft_build::{BuildOptions, OutputKind, Source};
 use disccraft_engine::{Session, commands};
-use disccraft_project::{DiscKind, Project};
+use disccraft_project::{Project, Severity};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,6 +49,10 @@ const MAX_SCRIPT_BYTES: u64 = 16 * 1024 * 1024;
     about = "DiscCraft headless CLI"
 )]
 struct Cli {
+    /// Do not keep what is learnt of media files (their length, their indexes) in DiscCraft's media cache, the folder
+    /// the application keeps it in, for the next runs (also DISCCRAFT_NO_MEDIA_CACHE=1). Not --cache's transcodes
+    #[arg(long, global = true)]
+    no_media_cache: bool,
     #[command(subcommand)]
     command: Sub,
 }
@@ -256,11 +260,46 @@ fn main() -> ExitCode {
     }
 }
 
+/// M6.1457: the environment variable that turns the media cache off, as `--no-media-cache` does (`1`).
+const NO_MEDIA_CACHE: &str = "DISCCRAFT_NO_MEDIA_CACHE";
+
+/// M6.1457: whether `command` keeps what it learns of media files in the application's media cache, as the application
+/// does: those that open a project, and the MCP server of its own project (behind `--bridge` the window keeps its own).
+/// `inspect`, which only reads a project, and the commands that say they write nothing do not use it.
+fn keeps_media_facts(command: &Sub) -> bool {
+    matches!(
+        command,
+        Sub::Exec { .. }
+            | Sub::Run { .. }
+            | Sub::Build { .. }
+            | Sub::DiscLabel { .. }
+            | Sub::Mcp { bridge: None, .. }
+    )
+}
+
+/// M6.1457: keeps what is learnt of media files in the application's media cache (the folder chosen in its Preferences ▸
+/// Media, else the one beside its settings, which are read and not written), as the application does, unless `off`
+/// (`--no-media-cache`) or DISCCRAFT_NO_MEDIA_CACHE=1 says not to. A folder that cannot be made or written is done
+/// without, without a word, as before.
+fn keep_media_cache(off: bool) {
+    let off_here = std::env::var_os(NO_MEDIA_CACHE).is_some_and(|value| value == "1");
+    if off || off_here {
+        return;
+    }
+    if let Some(dir) = disccraft_engine::own_folders::media_cache_folder() {
+        disccraft_engine::enable_media_cache(&dir);
+    }
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    if keeps_media_facts(&cli.command) {
+        keep_media_cache(cli.no_media_cache);
+    }
     // M6.1064: a build or a disc being written does not stand still because nobody touches the computer. (The MCP server
     // waits for its agent most of the time, and asks while a command runs, M6.1092; what only tells something is done at
     // once.)
-    if matches!(
+    // M6.1350: nor is it slowed down to save power while the console is minimized or behind another window.
+    let _held = matches!(
         cli.command,
         Sub::Exec { .. }
             | Sub::Run { .. }
@@ -269,9 +308,11 @@ fn run(cli: Cli) -> Result<(), String> {
             | Sub::Burn { .. }
             | Sub::Verify { .. }
             | Sub::CheckDisc { .. }
-    ) {
+    )
+    .then(|| {
         let _ = disccraft_platform::stay_awake(disccraft_platform::Awake::Working);
-    }
+        disccraft_platform::at_full_speed()
+    });
     match cli.command {
         Sub::Commands { json } => list_commands(json),
         Sub::Exec {
@@ -908,13 +949,15 @@ fn build_project(
         // A closed error stream is not a reason to panic.
         let _ = writeln!(std::io::stderr(), "{warning}");
     }
-    // M6.1149: and what will not move smoothly in the Blu-ray format that was chosen.
-    if session.project.settings.kind == DiscKind::BluRay {
+    // M6.1149: and what will not move smoothly in the Blu-ray format that was chosen. M6.1375: and what is wrong with the
+    // disc but does not stop its build (a link that leads to nothing): the window asks whether to go on.
+    let goes_on = disccraft_build::certain_stops(&session.project).is_empty();
+    let problems = disccraft_check::check_project(&session.project).into_iter();
+    for problem in problems.filter(|problem| {
+        problem.code == "picturesLeftOut" || (goes_on && problem.severity == Severity::Error)
+    }) {
         use std::io::Write;
-        let problems = disccraft_check::check_project(&session.project).into_iter();
-        for problem in problems.filter(|problem| problem.code == "picturesLeftOut") {
-            let _ = writeln!(std::io::stderr(), "warning: {}", problem.message);
-        }
+        let _ = writeln!(std::io::stderr(), "warning: {}", problem.message);
     }
     let mut params = Map::new();
     params.insert("output".to_string(), Value::String(output.to_string()));
@@ -1016,6 +1059,15 @@ fn print_build_summary(result: &Value) -> Result<(), String> {
             of("kind"),
             of("name")
         );
+    }
+    // M6.1398: and what the build found as it made the titles' video: a clip DiscCraft converted at a bit rate of its own
+    // that a player may not have in time. (The check's errors it was built with were told before it.)
+    let problems = result.get("problems").and_then(Value::as_array).into_iter();
+    let found = problems.flatten().filter(|problem| {
+        problem.get("code").and_then(Value::as_str) == Some("timelineBitrateTooHigh")
+    });
+    for message in found.filter_map(|problem| problem.get("message")?.as_str()) {
+        eprintln!("warning: {message}");
     }
     say(&format!("Wrote: {output}"))?;
     say(&format!(

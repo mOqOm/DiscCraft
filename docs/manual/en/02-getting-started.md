@@ -106,6 +106,41 @@ What needs it now are these projects (they are saved as ones for alpha.30 and la
   Pan & Zoom is off, or with **Random Pan & Zoom** on beside a slide whose Pan & Zoom is off ([7](07-slideshows.md);
   alpha.29 would not read the new pans, would lose the kept ones, and would give that slide a random pan and zoom)
 
+Projects with one of the following are saved as ones for 0.1.0-alpha.31 and later, so alpha.30 and alpha.29 do not open
+them:
+
+- a subtitle that has a text frame of its own (added in the Monitor or imported from a file,
+  [11.2](11-subtitles.md#112-editing)). alpha.30 would set it where a subtitle file's subtitles go
+- a chapter with an **End Action:** or an **Override:** ([6.3](06-timelines.md#63-chapter-points)). alpha.30 would play
+  the chapter on into the next
+- a **Main Timeline:** other than the first timeline ([10.1](10-navigation.md#101-first-play-and-title-button)). alpha.30
+  would number a DVD's titles as before
+- a video whose quality preset sets its own GOP, Dolby Digital bit rate, minimum bit rate or field order
+  ([5.3](05-assets.md#53-about-assets)). alpha.30 would transcode it without them
+- a **Timeline Default** color set of other colors ([11.3](11-subtitles.md#113-appearance)). alpha.30 would show the
+  subtitles in DiscCraft's colors
+- a timeline with a still clip ([6.1](06-timelines.md#61-creation)). alpha.30 would take the picture for a video it cannot
+  read
+- a timeline with an audio track whose clips were all taken off ([6.2](06-timelines.md#62-multiple-video-clips)). alpha.30
+  would take the empty track for one of a sound file that is missing
+- a program stream or QuickTime video, imported or put in with **Replace Asset…** in this version, whose sound goes on
+  for a second or more after its last picture ([6.1](06-timelines.md#61-creation)). alpha.30 would end its sound, and a
+  QuickTime movie's clip, with its pictures
+- a menu on one of the project's named color sets (its **Color Set:** shows the set's name,
+  [9.4](09-menus.md#94-colors-and-highlights)). alpha.30 would keep the menu's colors as its own, which the set would no
+  longer change
+- a timeline or a slideshow on one of the project's named subtitle color sets (its **Color Set:** shows the set's name,
+  [11.3](11-subtitles.md#113-appearance)). alpha.30 would keep the colors as its own, which the set would no longer
+  change
+- a menu made from a PSD whose background picture lies under all its layers
+  ([9.5](09-menus.md#95-backgrounds-and-motion-menus)). alpha.30 would show black through the PSD's clear parts
+- a button of a PSD converted to an object with its video frame ([9.2](09-menus.md#92-buttons)). alpha.30 would put the
+  frame back where the PSD has it, without its picture
+- a menu made from a PSD with layers moved or resized with the **Direct Select Tool** ([9.2](09-menus.md#92-buttons)).
+  alpha.30 would put the layers back
+- menu text, or a button with text, made in this version ([9.3](09-menus.md#93-text-and-shapes)). alpha.30 would draw the
+  text at its old width (1 on 4:3, 3/4 on 16:9)
+
 0.1.0-alpha.28 also opens projects saved by alpha.29 and later, but loses these parts of them without a word:
 
 - subtitles that followed a trimmed, cleared or moved video clip ([11](11-subtitles.md)) go back to the file's own

@@ -98,7 +98,7 @@ fn units_are_read_from_about_where_they_are() -> Result<(), Box<dyn Error>> {
             .map(|unit| file.read_unit(&source, number, unit))
             .collect::<Result<_, _>>()?;
         let before = source.read.replace(0);
-        let mut near = NearUnits::new(&source, &file, number);
+        let mut near = NearUnits::in_blocks(&source, &file, number);
         let units: Vec<Vec<u8>> = (0..count)
             .map(|unit| near.read(unit))
             .collect::<Result<_, _>>()?;
@@ -110,6 +110,13 @@ fn units_are_read_from_about_where_they_are() -> Result<(), Box<dyn Error>> {
         assert!(
             read * 2 < before,
             "{read} bytes of stream {number}, not less than half of {before}"
+        );
+        // M6.1448: about the file once (it was each unit with the 128 KiB after it), and the last megabyte, whose units are
+        // read as far as the file goes, again.
+        let most = source.bytes.len() + (1 << 20);
+        assert!(
+            read <= most,
+            "{read} bytes of stream {number}, more than {most}"
         );
 
         // Not one after another, and one of them alone.

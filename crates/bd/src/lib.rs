@@ -10,6 +10,7 @@
     clippy::unreachable
 )]
 
+mod alone;
 mod at_a_time;
 mod at_pictures;
 mod chapter_gops;
@@ -38,6 +39,8 @@ use clip::BuiltClip;
 pub use clip::ClipForImage;
 use menus::{MenuClip, MenuDirs};
 mod uo;
+/// M6.1447: the user operations another disc's UO mask table prohibits.
+pub use uo::prohibited_by;
 
 pub use menus::PAGE_PICTURE_BUTTON;
 use nav::{MenuMotion, MenuNav, TitleMap, TitleNav};
@@ -98,6 +101,9 @@ pub struct BdBuildReport {
     pub titles: Vec<BdTitleReport>,
     /// Total size of all written files in bytes.
     pub total_bytes: u64,
+    /// M6.1398: the clips that DiscCraft converted at a bit rate it worked out itself and a player may not have in time
+    /// beside their title's sound ([`disccraft_dvd::OverRoom::Own`]): the disc was made all the same.
+    pub late: Vec<disccraft_dvd::ClipOverRoom>,
 }
 
 /// Build a BDMV folder using a cache directory inside `out_dir`.
@@ -127,6 +133,14 @@ pub fn hd_transcoded(
     project.settings.kind == DiscKind::BluRay && hd::hd_transcoded(project, cache_dir, asset)
 }
 
+/// M6.1388: for tests, how many times a build read a recording whose path has `mark` in it through to tell whether DiscCraft's
+/// HRD is written into it beside what it encodes (once, then remembered in the media cache), since this was first asked of
+/// `mark` (which counts none).
+#[must_use]
+pub fn together_reads_for_tests(mark: &str) -> u64 {
+    hd::for_tests::reads(mark)
+}
+
 /// M6.572: the HD video of clip `clip` of `timeline` as the disc carries it, in the build's transcode cache
 /// `cache_dir`: an elementary stream of the clip's trimmed stretch, from its in point. `None` when the project's
 /// titles are not encoded for the Blu-ray (an SD MPEG-2 disc: see `disccraft_dvd::transcoded_video`), or the clip is
@@ -138,7 +152,8 @@ pub fn hd_clip_video(
     timeline: disccraft_project::TimelineId,
     clip: usize,
 ) -> Option<std::path::PathBuf> {
-    if project.settings.kind != DiscKind::BluRay || !project.settings.bd_encodes_titles() {
+    // (M6.1321: an HD title of an SD Blu-ray is encoded here too.)
+    if !disccraft_dvd::encodes_title(project, project.timeline(timeline)?) {
         return None;
     }
     hd::hd_clip_video(project, cache_dir, timeline, clip)
@@ -155,7 +170,7 @@ pub fn revert_transcodes(
     cache_dir: &Path,
     asset: disccraft_project::AssetId,
 ) -> Result<usize, BdError> {
-    let hd = if project.settings.bd_encodes_titles() {
+    let hd = if disccraft_dvd::encodes_any_title(project) {
         hd::revert_hd(project, cache_dir, asset)
     } else {
         0
@@ -180,10 +195,18 @@ pub fn transcode_now(
     if project.settings.kind != DiscKind::BluRay {
         return Err(invalid("project is not a Blu-ray project"));
     }
-    // An SD disc's MPEG-2 is a DVD's; HD and SD H.264 (M10.41) are made here.
-    if !project.settings.bd_encodes_titles() {
-        return disccraft_dvd::transcode_now(project, cache_dir, only, progress)
-            .map_err(|error| BdError::Prepare(error.to_string()));
+    // M6.1335: a sound-only timeline plays over black; M6.1336: a still clip plays a video of its picture.
+    let sounded = disccraft_dvd::as_built(project, cache_dir, &hd::still_format)
+        .map_err(|error| BdError::Prepare(error.to_string()))?;
+    let project: &Project = &sounded;
+    // An SD disc's MPEG-2 is a DVD's; HD and SD H.264 (M10.41) are made here, and (M6.1321) the HD titles of an SD disc.
+    let sd = !project.settings.bd_encodes_titles();
+    if sd {
+        disccraft_dvd::transcode_now(project, cache_dir, only, progress)
+            .map_err(|error| BdError::Prepare(error.to_string()))?;
+        if !disccraft_dvd::has_hd_on_sd(project) {
+            return Ok(());
+        }
     }
     // The rates are the whole project's; the titles made are the ones asked for.
     let hd_budget =
@@ -193,6 +216,12 @@ pub fn transcode_now(
         wanted
             .timelines
             .retain(|_, timeline| disccraft_dvd::timeline_uses(timeline, asset));
+        wanted.slideshows.clear();
+    }
+    if sd {
+        wanted
+            .timelines
+            .retain(|_, timeline| disccraft_dvd::hd_on_sd(project, timeline));
         wanted.slideshows.clear();
     }
     let titles = load_title_streams_for_hd(&wanted, cache_dir, progress)
@@ -237,18 +266,22 @@ pub fn render_slideshows(
 /// ([`disccraft_dvd::rendered_slideshows`]); an HD (or SD H.264) disc's pictures as encoded at the rates the whole project
 /// gives its titles, and their sound. None is when those rates cannot be worked out.
 #[must_use]
-pub fn rendered_slideshows(project: &Project, cache_dir: &Path) -> BTreeMap<u64, bool> {
+pub fn rendered_slideshows(
+    project: &Project,
+    cache_dir: &Path,
+) -> BTreeMap<u64, disccraft_dvd::RenderedShow> {
     if !project.settings.bd_encodes_titles() {
         return disccraft_dvd::rendered_slideshows(project, cache_dir);
     }
     let budget = disccraft_dvd::hd_budget(project);
     project
         .slideshows
-        .keys()
-        .map(|id| {
-            let rendered = budget.as_ref().is_ok_and(|budget| {
-                hd::slideshow_rendered(project, *id, cache_dir, budget.as_ref())
-            });
+        .iter()
+        .map(|(id, slideshow)| {
+            let rendered = match &budget {
+                Ok(budget) => hd::slideshow_rendered(project, *id, cache_dir, budget.as_ref()),
+                Err(_) => disccraft_dvd::RenderedShow::not(slideshow),
+            };
             (*id, rendered)
         })
         .collect()
@@ -344,8 +377,11 @@ fn build(
             "keeping source video needs an HD Blu-ray video profile",
         ));
     }
+    // M6.1335: a sound-only timeline plays over black; M6.1336: a still clip plays a video of its picture.
+    let sounded = disccraft_dvd::as_built(project, cache_dir, &hd::still_format)
+        .map_err(|error| BdError::Prepare(error.to_string()))?;
     // M6.548: the videos that play in place of parental chapters, as hidden titles (their clips).
-    let (expanded, parental_clips) = project
+    let (expanded, parental_clips) = sounded
         .with_parental_clips()
         .map_err(|error| invalid(&error.to_string()))?;
     let project = &expanded;
@@ -370,7 +406,8 @@ fn build(
     // title at its own format's codec's).
     let hd_budget =
         disccraft_dvd::hd_budget(project).map_err(|error| BdError::Prepare(error.to_string()))?;
-    let hd_titles = hd::hd_titles(project, &titles, cache_dir, hd_budget.as_ref(), progress)?;
+    let (hd_titles, late) =
+        hd::hd_titles(project, &titles, cache_dir, hd_budget.as_ref(), progress)?;
     // M6.829: the sound and the chapters of a title whose clips go on the disc as they are, where its pictures are.
     let titles = titles
         .into_iter()
@@ -436,6 +473,8 @@ fn build(
         &mut pending,
         next_playlist,
     )?;
+    let next_playlist =
+        write_chapter_segments(project, &dirs, &mut output, &mut pending, next_playlist)?;
     let menu_navs = build_menu_navs(project, next_playlist)?;
 
     let map = TitleMap {
@@ -492,6 +531,7 @@ fn build(
         bdmv: dirs.bdmv,
         titles: output.reports,
         total_bytes: output.total_bytes,
+        late,
     };
     Ok((report, output.later.unwrap_or_default().1))
 }
@@ -522,6 +562,9 @@ struct BuildOutput {
     /// The titles that are slideshows advanced by hand (Encore's 手動で進める): a still after every slide.
     /// The slideshow titles with slides that are advanced by hand: which of each title's slides are held.
     manual_titles: std::collections::BTreeMap<u16, Vec<bool>>,
+    /// M6.1378: each title's parental versions below the top one, in order, each the play item of each chapter (one a
+    /// chapter, as their playlists have them), which [`write_chapter_segments`] splits into the versions' parts.
+    parental_items: BTreeMap<u16, Vec<Vec<mpls::PlayItem>>>,
     backup_files: Vec<(PathBuf, PathBuf, u64)>,
     total_bytes: u64,
 }
@@ -598,6 +641,11 @@ struct PendingPopup {
     /// The other playlists of the title, by their numbers, which have its pop-up too: its chapter playlists' and its
     /// parental versions' (M6.849: they had none).
     others: Vec<(u16, mpls::PlayList)>,
+    /// M6.1321: the HD format of a title kept HD on an SD Blu-ray (`disccraft_dvd::hd_on_sd`), whose pop-up is drawn on
+    /// that format's frame (Encore's is the SD menu scaled up to 1920 x 1080), as the menus would be on such a disc.
+    /// M6.1326: and of a title of an HD Blu-ray in an HD format of another frame or rate than the disc's. M6.1414: or in an
+    /// SD one (the HD menu made smaller).
+    on_hd: Option<(disccraft_project::BdVideo, disccraft_project::BdCodec)>,
 }
 
 /// The name the title from `source` has in the project.
@@ -681,6 +729,7 @@ fn write_title_clips(
                 built: built.clone(),
                 pages,
                 others: Vec::new(),
+                on_hd: own_frame_format(project, title.source),
             }),
             None => record_title_files(dirs, output, number, &built, None)?,
         }
@@ -898,15 +947,30 @@ fn write_popup_titles(
     pending: Vec<PendingPopup>,
 ) -> Result<(), BdError> {
     let menus: Vec<&Menu> = project.menus.values().collect();
+    // M6.1321: the project as it would be with its menus on each HD frame a pop-up is drawn on.
+    let mut on_hd: Vec<(
+        (disccraft_project::BdVideo, disccraft_project::BdCodec),
+        Project,
+    )> = Vec::new();
+    for format in pending.iter().filter_map(|item| item.on_hd) {
+        if on_hd.iter().all(|(made, _)| *made != format) {
+            on_hd.push((format, project_on_hd_frame(project, format)));
+        }
+    }
     let mut next_clip = next_free_clip(&dirs.clipinf)?;
     for item in pending {
         let commands = popup_commands(&menus, &item.pages, navigation)?;
+        let drawn = item
+            .on_hd
+            .and_then(|format| on_hd.iter().find(|(made, _)| *made == format))
+            .map_or(project, |(_, drawn)| drawn);
+        let drawn_menus: Vec<&Menu> = drawn.menus.values().collect();
         let pages = item
             .pages
             .iter()
             .zip(&commands)
             .map(|(index, commands)| {
-                let menu = menus
+                let menu = drawn_menus
                     .get(*index)
                     .copied()
                     .ok_or_else(|| invalid("missing pop-up menu"))?;
@@ -914,7 +978,7 @@ fn write_popup_titles(
             })
             .collect::<Result<Vec<_>, BdError>>()?;
         let start_90k = u64::from(POPUP_CLIP_START) * 2;
-        let (units, stream) = menus::popup_ig_units(project, &pages, start_90k)?;
+        let (units, stream) = menus::popup_ig_units(drawn, &pages, start_90k)?;
         let clip_number = next_clip;
         next_clip = next_clip
             .checked_add(1)
@@ -934,6 +998,49 @@ fn write_popup_titles(
         )?;
     }
     Ok(())
+}
+
+/// The HD format and codec of the title from `source` when its pop-up is drawn on a frame of its own: M6.1321, a title kept
+/// HD on an SD Blu-ray; M6.1326 (and M6.325's own formats), an HD title of another frame size or rate than the disc's
+/// (720p on a 1080 disc, 1080i25 on a 1080i 29.97 one); M6.1414, an SD title on an HD disc: a pop-up's graphics are of its
+/// title's video. `None` for every other title.
+fn own_frame_format(
+    project: &Project,
+    source: TitleSource,
+) -> Option<(disccraft_project::BdVideo, disccraft_project::BdCodec)> {
+    let TitleSource::Timeline(id) = source else {
+        return None;
+    };
+    let timeline = project.timelines.get(&TimelineId(id))?;
+    let video = disccraft_dvd::title_bd_video(project, timeline);
+    let other_frame =
+        project.settings.bd_video.hd().is_some() && video.hd() != project.settings.bd_video.hd();
+    (disccraft_dvd::hd_on_sd(project, timeline) || other_frame)
+        .then(|| (video, disccraft_dvd::title_bd_codec(project, timeline)))
+}
+
+/// M6.1321: `project` as an HD Blu-ray in `format` would be, its menus moved onto that frame as when a disc becomes HD
+/// ([`Project::retarget_menus`]: a 4:3 menu in the middle, a 16:9 one filling it; M6.1326: an HD menu scaled to the other
+/// HD frame; M6.1414: or to the SD frame of an SD title, of its TV standard): what a pop-up over a title of its own frame
+/// ([`own_frame_format`]) is drawn from, at the title's size and rate.
+fn project_on_hd_frame(
+    project: &Project,
+    (video, codec): (disccraft_project::BdVideo, disccraft_project::BdCodec),
+) -> Project {
+    let mut drawn = project.clone();
+    drawn.settings.bd_codec = codec;
+    match video.sd_standard(project.settings.standard) {
+        Some(standard) => {
+            drawn.settings.bd_video = disccraft_project::BdVideo::Sd;
+            drawn.settings.standard = standard;
+            drawn.fit_menus(&project.settings);
+        }
+        None => {
+            drawn.settings.bd_video = video;
+            drawn.retarget_menus(&project.settings);
+        }
+    }
+    drawn
 }
 
 /// The number after the highest clip in `clipinf` (title and menu clips are numbered from 1).
@@ -1088,6 +1195,8 @@ fn push_title_nav(
                 ),
                 versions: Vec::new(),
                 items: Vec::new(),
+                segments: Vec::new(),
+                version_segments: Vec::new(),
             });
         }
         TitleSource::Slideshow(id) => {
@@ -1107,6 +1216,8 @@ fn push_title_nav(
                 parental: title_parental(project, slideshow.parental_level, &Link::NotSet),
                 versions: Vec::new(),
                 items: Vec::new(),
+                segments: Vec::new(),
+                version_segments: Vec::new(),
             });
         }
     }
@@ -1160,6 +1271,8 @@ fn write_project_playlists(project: &Project, output: &mut BuildOutput) -> Resul
                     (*item, stream_commands(streams.audio, streams.subtitle))
                 })
                 .collect(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
         });
         output.playlist_titles.insert(playlist.id, title_number);
 
@@ -1227,6 +1340,8 @@ fn write_chapter_playlists(
             parental: title_parental(project, playlist.parental_level, &Link::NotSet),
             versions: Vec::new(),
             items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
         });
         output
             .chapter_playlist_titles
@@ -1316,6 +1431,11 @@ fn write_parental_versions(
             u32::from(title),
         )];
         for (version_age, items, marks) in lists {
+            output
+                .parental_items
+                .entry(title)
+                .or_default()
+                .push(items.clone());
             let number = next;
             let list = mpls::PlayList {
                 sub_paths: Vec::new(),
@@ -1340,6 +1460,254 @@ fn write_parental_versions(
         }
     }
     Ok(next)
+}
+
+/// M6.1310: Encore's chapter End Action on a Blu-ray (docs/encore-behavior.md 9.77): a timeline whose chapters have end
+/// actions plays in parts, split after each chapter with one but its last, each part a playlist of its own over the
+/// title's clip (one play item, from the GOP its first chapter starts in, as a chapter playlist's entry, with a mark at
+/// each of its chapters), numbered from `start`; the title's navigation gets its parts ([`nav::TitleNav::segments`]).
+/// With an end action on its last chapter alone it is one part, its own playlist. Its own playlist stays whole for a
+/// project playlist's item. M6.1378: a timeline with parental versions plays each of them in the same parts, as the
+/// DVD does: the top one's as above, then each other version's, its playlist's play items of those chapters
+/// ([`nav::TitleNav::version_segments`]; one part: the version's own playlist). Returns the next playlist number.
+fn write_chapter_segments(
+    project: &Project,
+    dirs: &Directories,
+    output: &mut BuildOutput,
+    pending: &mut [PendingPopup],
+    start: u16,
+) -> Result<u16, BdError> {
+    let mut next = start;
+    for timeline in project.timelines.values() {
+        let Some(title) = output.timeline_titles.get(&timeline.id.0).copied() else {
+            continue;
+        };
+        let index = usize::from(
+            title
+                .checked_sub(1)
+                .ok_or_else(|| invalid("invalid title number"))?,
+        );
+        let Some(versions) = output.navs.get(index).map(|nav| nav.versions.clone()) else {
+            continue;
+        };
+        let parts = {
+            let Some(built) = built_clip(output, title)? else {
+                continue;
+            };
+            chapter_parts(timeline, built)?
+        };
+        if parts.is_empty() {
+            continue;
+        }
+        let uo_mask = uo::uo_mask(&[&timeline.prohibited_ops, &project.settings.prohibited_ops]);
+        let single = parts.len() == 1;
+        let bounds: Vec<(usize, Option<&disccraft_project::Chapter>)> =
+            parts.iter().map(|part| (part.first, part.last)).collect();
+        let mut segments = Vec::with_capacity(parts.len());
+        for part in parts {
+            let playlist = if single {
+                u32::from(title)
+            } else {
+                let list = mpls::PlayList {
+                    sub_paths: Vec::new(),
+                    items: vec![part.item],
+                    marks: part.marks,
+                    uo_mask,
+                    playback: mpls::Playback::Sequential,
+                };
+                write_part_playlist(dirs, output, pending, (title, &mut next), list)?
+            };
+            segments.push(part_segment(timeline, playlist, part.first, part.last)?);
+        }
+        let lower = output
+            .parental_items
+            .get(&title)
+            .cloned()
+            .unwrap_or_default();
+        let mut version_segments = Vec::with_capacity(lower.len());
+        for (below, items) in lower.into_iter().enumerate() {
+            let own = versions
+                .get(below.saturating_add(1))
+                .map(|(_, playlist)| *playlist)
+                .ok_or_else(|| invalid("a parental version was not built"))?;
+            let mut version = Vec::with_capacity(bounds.len());
+            for (part, (first, last)) in bounds.iter().copied().enumerate() {
+                let playlist = if single {
+                    own
+                } else {
+                    let after = bounds
+                        .get(part.saturating_add(1))
+                        .map_or(items.len(), |(after, _)| *after);
+                    let items = items
+                        .get(first..after)
+                        .ok_or_else(|| invalid("a parental version has other chapters"))?
+                        .to_vec();
+                    let marks = items
+                        .iter()
+                        .enumerate()
+                        .map(|(at, item)| {
+                            Ok(mpls::PlayListMark {
+                                play_item: u16::try_from(at)
+                                    .map_err(|_| invalid("playlist too long"))?,
+                                time: item.in_time,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, BdError>>()?;
+                    let list = mpls::PlayList {
+                        sub_paths: Vec::new(),
+                        items,
+                        marks,
+                        uo_mask,
+                        playback: mpls::Playback::Sequential,
+                    };
+                    write_part_playlist(dirs, output, pending, (title, &mut next), list)?
+                };
+                version.push(part_segment(timeline, playlist, first, last)?);
+            }
+            version_segments.push(version);
+        }
+        if let Some(nav) = output.navs.get_mut(index) {
+            nav.segments = segments;
+            nav.version_segments = version_segments;
+        }
+    }
+    Ok(next)
+}
+
+/// M6.1310: writes the playlist `list` of a part of title `title` as number `next`, which it moves on; returns the
+/// number.
+fn write_part_playlist(
+    dirs: &Directories,
+    output: &mut BuildOutput,
+    pending: &mut [PendingPopup],
+    (title, next): (u16, &mut u16),
+    list: mpls::PlayList,
+) -> Result<u32, BdError> {
+    let number = *next;
+    write_other_playlist(dirs, output, pending, (title, number), list)?;
+    *next = next
+        .checked_add(1)
+        .ok_or_else(|| invalid("too many playlists"))?;
+    Ok(u32::from(number))
+}
+
+/// M6.1310: the navigation of a part of `timeline` that plays `playlist` from chapter `first` (from 0) and ends with
+/// chapter `last`: where it goes is that chapter's end action, else the timeline's.
+fn part_segment(
+    timeline: &disccraft_project::Timeline,
+    playlist: u32,
+    first: usize,
+    last: Option<&disccraft_project::Chapter>,
+) -> Result<nav::Segment, BdError> {
+    let (end_action, override_link, streams) =
+        match last.filter(|chapter| !chapter.end_action.is_not_set()) {
+            Some(chapter) => (
+                &chapter.end_action,
+                chapter.override_link.as_ref(),
+                (chapter.end_action_streams, chapter.override_streams),
+            ),
+            None => (
+                &timeline.end_action,
+                timeline.override_link.as_ref(),
+                (timeline.end_action_streams, timeline.override_streams),
+            ),
+        };
+    Ok(nav::Segment {
+        playlist,
+        first: u32::try_from(first).map_err(|_| invalid("too many chapters"))?,
+        end_action: end_action.clone(),
+        end_override: effective_override(end_action, override_link),
+        end_streams: end_streams(streams.0, streams.1),
+    })
+}
+
+/// M6.1310: a part of a timeline's title ([`write_chapter_segments`]).
+struct ChapterPart<'a> {
+    /// Its first chapter (the title's mark, from 0).
+    first: usize,
+    /// Its span of the title's clip.
+    item: mpls::PlayItem,
+    /// A mark at each of its chapters.
+    marks: Vec<mpls::PlayListMark>,
+    /// Its last chapter.
+    last: Option<&'a disccraft_project::Chapter>,
+}
+
+/// M6.1310: the parts of `timeline`'s title ([`write_chapter_segments`]) over its clip `built`; none when no chapter has
+/// an end action.
+fn chapter_parts<'a>(
+    timeline: &'a disccraft_project::Timeline,
+    built: &BuiltClip,
+) -> Result<Vec<ChapterPart<'a>>, BdError> {
+    let count = built.marks.len();
+    if timeline
+        .chapters
+        .iter()
+        .take(count)
+        .all(|chapter| chapter.end_action.is_not_set())
+    {
+        return Ok(Vec::new());
+    }
+    // (The preview of a built disc counts them as the project does: `bd_chapter_parts`.)
+    let firsts: Vec<usize> = timeline
+        .chapter_end_parts()
+        .into_iter()
+        .filter(|first| *first < count)
+        .collect();
+    // Where a part starts in the clip: the GOP its first chapter's mark is in (as a chapter playlist's entry does), or
+    // the mark itself when the chapter before starts in that GOP too.
+    let boundary = |first: usize| -> Result<u32, BdError> {
+        let missing = || invalid("chapter is out of range");
+        let Some(before) = first.checked_sub(1) else {
+            return Ok(built.play_item.in_time);
+        };
+        let mark = built.marks.get(first).copied().ok_or_else(missing)?;
+        let before = built.marks.get(before).copied().ok_or_else(missing)?;
+        let gop = built
+            .entry_points
+            .iter()
+            .copied()
+            .filter(|point| *point <= mark && *point >= built.play_item.in_time)
+            .max()
+            .unwrap_or(mark);
+        Ok(if gop > before { gop } else { mark })
+    };
+    let mut parts = Vec::with_capacity(firsts.len());
+    for (part, first) in firsts.iter().copied().enumerate() {
+        let after = firsts.get(part.saturating_add(1)).copied();
+        let in_time = boundary(first)?;
+        let out_time = match after {
+            Some(after) => boundary(after)?,
+            None => built.play_item.out_time,
+        };
+        if out_time <= in_time {
+            return Err(invalid("a chapter with an end action is empty"));
+        }
+        let last = after.unwrap_or(count).saturating_sub(1);
+        let marks = std::iter::once(in_time)
+            .chain(
+                built
+                    .marks
+                    .get(first.saturating_add(1)..=last)
+                    .unwrap_or_default()
+                    .iter()
+                    .copied(),
+            )
+            .map(|time| mpls::PlayListMark { play_item: 0, time })
+            .collect();
+        let item = mpls::PlayItem {
+            in_time,
+            out_time,
+            ..built.play_item.clone()
+        };
+        parts.push(ChapterPart {
+            first,
+            item,
+            marks,
+            last: timeline.chapters.get(last),
+        });
+    }
+    Ok(parts)
 }
 
 /// The PlayItems of a chapter playlist's entries over its master clip: one per entry, from the chapter's mark
@@ -1506,10 +1874,6 @@ fn build_menu_navs(project: &Project, start: u16) -> Result<Vec<MenuNav>, BdErro
     let places = pages::menu_pages(project);
 
     for (index, menu) in project.menus.values().enumerate() {
-        if menu.buttons.is_empty() {
-            return Err(invalid("menu has no buttons"));
-        }
-
         let buttons = menu
             .buttons
             .iter()

@@ -54,6 +54,7 @@ fn options() -> HdOptions {
         mode: disccraft_transcode::RateMode::Vbr,
         interlaced: false,
         wide: false,
+        preset: Default::default(),
     }
 }
 
@@ -1065,10 +1066,15 @@ fn interlaced_sources_become_moments_of_their_fields_on_the_card() {
             assert_eq!(frames, FRAMES as u64, "{order}");
             for (at, (a, b)) in card.iter().zip(&cpu).enumerate() {
                 for (parity, field) in [(0, "top"), (1, "bottom")] {
+                    // M6.1316: the picture is in the middle 704 columns, as a DVD's, between 8 black ones on each
+                    // side.
                     let mean = |plane: &[u8]| {
                         let lines = plane.as_chunks::<720>().0.iter().skip(parity).step_by(2);
-                        let sum: f64 = lines.flatten().map(|v| f64::from(*v)).sum();
-                        sum / (plane.len() / 2) as f64
+                        let sum: f64 = lines
+                            .flat_map(|line| &line[8..712])
+                            .map(|v| f64::from(*v))
+                            .sum();
+                        sum / (plane.len() / 720 / 2 * 704) as f64
                     };
                     // The first field is the moment 2 x frame, the second the one after it.
                     let first = (parity == 0) == top_first;

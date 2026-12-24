@@ -92,6 +92,25 @@ impl DecodedSpu {
         encode::encode_changed(&self.bitmap, &self.params, &self.changes)
     }
 
+    /// M6.1446: the unit as an SPU byte string that shows `looks` one after another, as [`decode_looks`] gives them
+    /// (the first from its start, whatever its time), up to its stop time: its colours and contrasts and those in the
+    /// lines they change. As [`Self::encode`] with the colours of the one look for one, and with its own for none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encode`]; also when the looks' times do not go up to before the stop time, or there are more of them
+    /// than a unit is read with.
+    pub fn encode_looks(&self, looks: &[Look]) -> Result<Vec<u8>, SpuError> {
+        if looks.is_empty() {
+            return self.encode();
+        }
+        let mut looks = looks.to_vec();
+        if let Some(first) = looks.first_mut() {
+            first.delay = 0;
+        }
+        encode::encode_looks(&self.bitmap, &self.params, &looks)
+    }
+
     /// What each pixel shows, line by line: its palette index in the high four bits, its alpha value in the low ones.
     #[must_use]
     pub fn shown(&self) -> Vec<u8> {

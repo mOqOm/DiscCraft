@@ -121,7 +121,7 @@ fn passed_through_video_says_the_titles_shape() {
     project
         .set_asset_pixel_aspect(asset, Some((40, 33)))
         .unwrap();
-    disccraft_dvd::sync_media_choices(&project);
+    let _joined = disccraft_dvd::sync_media_choices(&project);
     assert!(disccraft_dvd::asset_goes_as_is(&project, asset));
     let wide = built(&project, "wide");
     assert_eq!(display_aspect(&ffprobe, &wide), "16:9");

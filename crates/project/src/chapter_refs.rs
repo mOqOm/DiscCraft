@@ -278,6 +278,64 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1427: a chapter moved (timeline.moveChapter, its flag dragged, or moved with its clips) keeps its end action
+    /// and override (M6.1310) with what they select, and what they name follows the chapters as the rest does. A moved
+    /// chapter lost them: it went on into the next chapter.
+    #[test]
+    fn a_moved_chapter_keeps_its_end_action_and_override() -> Result<(), Box<dyn Error>> {
+        let (mut project, timeline, _, _) = project()?;
+        let at = |name: &str, project: &Project| {
+            project.timeline(timeline).and_then(|found| {
+                found
+                    .chapters
+                    .iter()
+                    .position(|chapter| chapter.name == name)
+            })
+        };
+        let streams = crate::link::LinkStreams {
+            audio: Some(2),
+            ..Default::default()
+        };
+        if let Some(found) = project.timelines.get_mut(&timeline) {
+            let c = &mut found.chapters[2];
+            c.end_action = Link::Stop;
+            c.end_action_streams = streams;
+            // To B.
+            c.override_link = Some(Link::Timeline {
+                id: timeline,
+                chapter: 1,
+            });
+            c.override_streams = streams;
+        }
+        // C past D, then B past C.
+        let _ = project.move_chapter(timeline, 2, Tick(35 * TICKS_PER_SECOND))?;
+        let _ = project.move_chapter(timeline, 1, Tick(40 * TICKS_PER_SECOND))?;
+        let (Some(b), Some(c)) = (at("B", &project), at("C", &project)) else {
+            panic!("chapters B and C");
+        };
+        let chapter = &project.timelines[&timeline].chapters[c];
+        assert_eq!(chapter.end_action, Link::Stop);
+        assert_eq!(chapter.end_action_streams, streams);
+        assert_eq!(
+            chapter.override_link,
+            Some(Link::Timeline {
+                id: timeline,
+                chapter: u32::try_from(b)?,
+            })
+        );
+        assert_eq!(chapter.override_streams, streams);
+        // The others have none.
+        assert!(
+            project.timelines[&timeline]
+                .chapters
+                .iter()
+                .enumerate()
+                .all(|(index, chapter)| index == c
+                    || (chapter.end_action == Link::NotSet && chapter.override_link.is_none()))
+        );
+        Ok(())
+    }
+
     /// M6.840: "Chapter N" stays the number of its chapter; a name of its own, and a number that was another's, stay.
     #[test]
     fn default_names_follow_the_numbers() -> Result<(), Box<dyn Error>> {

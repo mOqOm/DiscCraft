@@ -175,10 +175,78 @@ impl<'a> Viewer<'a> {
         self.follow(&link, From::Title);
     }
 
-    pub fn title_ends(&mut self) {
-        let At::Title(item, _) = self.at else {
+    /// M6.1310: the end action of a chapter of `item` from `chapter` on, the first there is (Encore's chapter End
+    /// Action), with its override: a timeline's own; a chapter playlist plays its entries without them, and so does a
+    /// Blu-ray's project playlist its items.
+    fn chapter_end(&self, item: PlaylistItem, chapter: u16) -> Option<(Link, Option<Link>)> {
+        let PlaylistItem::Timeline(id) = item else {
+            return None;
+        };
+        if self.blu_ray() && self.queue.is_some() {
+            return None;
+        }
+        self.project.timelines[&id]
+            .chapters
+            .iter()
+            .skip(usize::from(chapter).saturating_sub(1))
+            .find(|found| found.end_action != Link::NotSet)
+            .map(|found| (found.end_action.clone(), found.override_link.clone()))
+    }
+
+    /// M6.1310: a chapter's end action leaves the title: the playlist and what replaced the title's end action go, and
+    /// the chapter's override counts. On a Blu-ray what replaces the title's end action goes there first, as Encore's
+    /// does (a DVD's cell command does not look).
+    fn leave_by(&mut self, link: &Link, other: Option<&Link>) {
+        self.overtaken |= self.left.take().is_some();
+        self.queue = None;
+        if self.blu_ray()
+            && let Some(instead) = self.instead.take()
+        {
+            self.follow(&instead, From::Title);
+            return;
+        }
+        self.instead = instead(link, other);
+        self.follow(link, From::Title);
+    }
+
+    /// M6.1310: the chapter playing has played to its end: its end action, else the next chapter (after the last, the
+    /// title's end).
+    pub fn chapter_ends(&mut self) {
+        let At::Title(item, chapter) = self.at else {
             return;
         };
+        let own = match item {
+            PlaylistItem::Timeline(id) => self.project.timelines[&id]
+                .chapters
+                .get(usize::from(chapter).saturating_sub(1))
+                .filter(|found| found.end_action != Link::NotSet)
+                .map(|found| (found.end_action.clone(), found.override_link.clone())),
+            _ => None,
+        };
+        if let Some((link, other)) = own {
+            self.leave_by(&link, other.as_ref());
+            return;
+        }
+        let chapters = match item {
+            PlaylistItem::Timeline(id) => self.project.timelines[&id].chapters.len(),
+            _ => 0,
+        };
+        if usize::from(chapter) >= chapters {
+            self.title_ends();
+        } else {
+            self.at = At::Title(item, chapter + 1);
+        }
+    }
+
+    pub fn title_ends(&mut self) {
+        let At::Title(item, chapter) = self.at else {
+            return;
+        };
+        // M6.1310: the chapters' end actions first, each as its chapter ends.
+        if let Some((link, other)) = self.chapter_end(item, chapter) {
+            self.leave_by(&link, other.as_ref());
+            return;
+        }
         self.overtaken |= self.left.take().is_some();
         if let Some((id, index)) = self.queue {
             match self.project.playlists[&id].items.get(index + 1) {
@@ -529,6 +597,17 @@ pub fn random_project(
         found.end_action = end;
         found.override_link = other;
         found.menu_remote = remote;
+        // M6.1310: now and then a chapter's own end action and override.
+        let chapters = found.chapters.len();
+        for index in 0..chapters {
+            if !dice.one_in(4) {
+                continue;
+            }
+            let (end, other) = (places.link(dice), places.other(dice));
+            let chapter = &mut project.timeline_mut(*id).unwrap().chapters[index];
+            chapter.end_action = end;
+            chapter.override_link = other;
+        }
     }
     for id in &places.slideshows {
         let (end, other) = (places.link(dice), places.other(dice));
@@ -573,6 +652,16 @@ pub fn described(project: &Project) -> String {
             found.override_link,
             found.menu_remote
         ));
+        for (index, chapter) in found.chapters.iter().enumerate() {
+            if chapter.end_action != Link::NotSet {
+                lines.push(format!(
+                    "    chapter {}: end {:?} over {:?}",
+                    index + 1,
+                    chapter.end_action,
+                    chapter.override_link
+                ));
+            }
+        }
     }
     for (id, found) in &project.slideshows {
         lines.push(format!(

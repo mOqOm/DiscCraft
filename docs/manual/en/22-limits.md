@@ -8,9 +8,10 @@
 
 | Item | Limit |
 |---|---|
-| Buttons | 36 per menu |
+| Buttons | 254 per menu. A DVD has the first 36 of a menu |
 | Buttons on a 16:9 DVD menu (including highlights for 4:3 TVs) | 18 |
-| Menu duration | 254 s |
+| Menu duration | 18 hours (64,800 s). A menu with a video, a sound or motion buttons: 6 hours |
+| Moving menus of a DVD (video, sound, motion buttons) | 1 GB together for the menus of one aspect ratio (about 37 minutes of video with sound, or 50 minutes of sound over a still picture; [17.6](17-advanced.md#176-adding-sound-and-motion-to-motion-menus)) |
 | Video clips in a timeline | 99 |
 | Chapters | 99 per title |
 | DVD titles | 99 |
@@ -33,20 +34,22 @@
 Other rules:
 
 - Button highlights do not overlap on the disc (they can overlap in the editing screen).
-- A timeline must have video as its first track (an empty timeline can be made, but the project check reports it as an
-  error and it cannot be built).
+- A timeline plays video, a still clip or sound (a timeline of sound only plays black with its sound). An empty timeline
+  is built as 1.28 seconds of black and silence, as in Encore.
 - MPEG-2 that goes directly onto a disc cuts at GOP boundaries (trims and chapters snap to the nearest GOP boundary).
   Converted footage cuts at frame positions.
 - On a DVD, a title and the part after its last chapter are at least 0.4 seconds long: a shorter one holds its last
   picture that long.
 - 16:9 menus on SD use the same 720×480 frame, stretched horizontally for display (HD Blu-ray uses a 1920×1080 frame).
-  The aspect ratio of DVD menus is common across the entire disc (a menu imported from a PSD is 4:3 or 16:9 by the
-  PSD, as in Encore, so the project check tells when they differ).
-- On a DVD, a converted video or a slide lies in the middle 704 of the frame's 720 pixels, with 8 pixels of black at
-  each side, as Encore makes it: players show those 704 as the 4:3 or 16:9 picture. A 16:9 picture on a 4:3 DVD is
-  720 wide and 368 lines high. Video already 720 wide stays as it is. On a PAL DVD the picture is the middle 702
-  (Encore's PAL pixel of 1.0940): a slide is 702 wide from pixel 9, a converted video 704 (to a multiple of four
-  pixels). Picture subtitles (`.sup`) from an HD video follow the title's picture, and a button's video thumbnail
+  A DVD shows each menu at its own aspect ratio (as in Encore, the menus of the other aspect ratio than the first
+  menu's go into a title set's menus: 4:3 ones into the first title set's, 16:9 ones into the second's, or the first's
+  when there is one). The aspect ratio of SD Blu-ray menus is common across the entire disc (a
+  menu imported from a PSD is 4:3 or 16:9 by the PSD, as in Encore, so the project check tells when they differ).
+- On a DVD and on an SD Blu-ray, a converted video or a slide lies in the middle 704 of the frame's 720 pixels, with 8
+  pixels of black at each side, as Encore makes it: players show those 704 as the 4:3 or 16:9 picture. A 16:9 picture
+  on a 4:3 disc is 720 wide and 368 lines high. Video already 720 wide stays as it is. On a PAL disc the picture is the middle 702
+  (Encore's PAL pixel of 1.0940): a slide, and a converted video on a DVD, is 702 wide from pixel 9 (as Encore makes it),
+  a converted video on an SD Blu-ray 704 from pixel 8 (to a multiple of four pixels). Picture subtitles (`.sup`) from an HD video follow the title's picture, and a button's video thumbnail
   shows the title's whole frame, its black sides too, in the menu editor and on the disc, as Encore does. A PSD
   menu is fitted so too, at the shape of the PSD's pixel aspect ratio (a 640×480 one of square pixels 704 wide, a
   720×480 one of 0.9091 over the whole frame, and at its own shape on an HD Blu-ray too; a menu made before this
@@ -56,10 +59,12 @@ Other rules:
   and a 5.1 one stays 5.1.
 - MPEG-2 video compatible with DVD (widths of 720 / 704 / 352) is not transcoded. Clips within a single title must have
   the same width. Video with GOPs of more than 18 frames (NTSC) or 15 (PAL) in the part that plays is transcoded for a
-  DVD (only those GOPs, when they are up to a quarter of it and the video is 720 wide). On a Blu-ray, video used as it is keeps its GOPs; the project check tells of those of more than a second (two up to
+  DVD (only those GOPs, when they are up to a quarter of it and the video is 720 wide). On a Blu-ray, MPEG-2 with a GOP of more than a second (more than 30 frames at
+  1080i 25) is converted, as in Encore (with **Keep source video** on it goes on as it is, and the project check tells of
+  the GOP); H.264 used as it is keeps its GOPs, and the project check tells of those of more than a second (two up to
   15 Mbit/s).
 - MPEG-1 video (VCD `.mpg`, `.m1v`) can be placed directly onto a DVD in 4:3 if it is 352x240 (NTSC) or 352x288 (PAL)
   and the bitrate indicated by the stream is up to 1.856 Mbps. For files marked as variable bitrate, the entire file is
   measured; if no single second exceeds 1.856 Mbps, it is used as-is; otherwise, it is transcoded. MPEG audio is
-  converted to Dolby Digital. Do not mix MPEG-1 and MPEG-2 clips in a single title. On Blu-ray, MPEG-1 is always
-  transcoded.
+  converted to Dolby Digital, in time with the pictures (also where it starts after the first picture, as on many
+  Video CDs). Do not mix MPEG-1 and MPEG-2 clips in a single title. On Blu-ray, MPEG-1 is always transcoded.

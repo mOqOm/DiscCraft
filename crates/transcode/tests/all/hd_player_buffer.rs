@@ -32,6 +32,7 @@ fn options() -> HdOptions {
         mode: RateMode::Vbr,
         interlaced: false,
         wide: false,
+        preset: Default::default(),
     }
 }
 

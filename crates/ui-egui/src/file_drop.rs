@@ -39,6 +39,24 @@ pub(crate) fn video_extensions() -> Vec<&'static str> {
 /// The most files one drop imports (a folder of thousands of pictures would otherwise stall the window).
 const MAX_DROPPED_FILES: usize = 500;
 
+/// The video and sound files among [`MEDIA_EXTENSIONS`]: what File ▸ Import ▸ Timeline… lists first (M6.1335: a sound
+/// makes a timeline of its own too, as in Encore).
+pub(crate) fn timeline_extensions() -> Vec<&'static str> {
+    let makes_a_timeline = |extension: &&str| {
+        let file = format!("file.{extension}");
+        matches!(
+            disccraft_project::AssetKind::guess_from_path(Path::new(&file)),
+            disccraft_project::AssetKind::Video
+                | disccraft_project::AssetKind::Audio
+                | disccraft_project::AssetKind::Image
+        )
+    };
+    MEDIA_EXTENSIONS
+        .into_iter()
+        .filter(makes_a_timeline)
+        .collect()
+}
+
 /// Whether a dropped file is one DiscCraft imports: its name says so, or (M6.568) its first bytes name a format
 /// DiscCraft reads (a movie with no extension or a wrong one). The files inside a dropped folder go by their names.
 fn is_dropped_media(path: &Path) -> bool {

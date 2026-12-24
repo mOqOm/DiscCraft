@@ -12,6 +12,16 @@ use disccraft_project::{
 use egui::Ui;
 use serde_json::json;
 
+/// What Edit ▸ Copy kept for Edit ▸ Paste as Subpicture.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CopiedLayer {
+    /// A graphic layer (an image or a shape).
+    Graphic(MenuGraphic),
+    /// M6.1386: a layer of a menu's PSD chosen with the Direct Selection tool (Encore copies one): the menu and the
+    /// layer's PSD layer id.
+    Psd(MenuId, u32),
+}
+
 /// A graphic being moved or resized on the menu viewer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GraphicDrag {
@@ -80,6 +90,12 @@ pub(crate) fn shape_label(shape: ShapeKind) -> &'static str {
         ShapeKind::RoundedRectangle => tl!("Rounded Rectangle"),
         ShapeKind::Ellipse => tl!("Ellipse"),
     }
+}
+
+/// What can be dropped on a menu.
+fn drop_words() -> String {
+    tl!("Drop an image, a video, a timeline, a menu, a slideshow or a playlist on the menu")
+        .to_owned()
 }
 
 impl DiscCraftApp {
@@ -286,36 +302,53 @@ impl DiscCraftApp {
         }) else {
             return false;
         };
-        self.graphic_clipboard = Some(graphic);
+        self.layer_clipboard = Some(CopiedLayer::Graphic(graphic));
         self.status =
             tl!("Copied the layer: select a button and choose Paste as Subpicture").to_string();
         true
     }
 
-    /// Edit ▸ Paste as Subpicture (Shift+Ctrl+V, Encore): the copied layer's shape, where it covers the one button
-    /// chosen, becomes colour 1 of that button's subpicture.
+    /// M6.1386: Edit ▸ Copy with layers of the menu's PSD chosen with the Direct Selection tool keeps the main one (the
+    /// last chosen) for Edit ▸ Paste as Subpicture, as Encore copies a layer. Returns whether one was chosen.
+    pub(crate) fn copy_chosen_psd_layer(&mut self) -> bool {
+        let Some(menu) = self.edit_menu_target() else {
+            return false;
+        };
+        let Some(layer) = self.chosen_psd_layers(menu).last().copied() else {
+            return false;
+        };
+        self.layer_clipboard = Some(CopiedLayer::Psd(menu, layer));
+        self.status =
+            tl!("Copied the layer: select a button and choose Paste as Subpicture").to_string();
+        true
+    }
+
+    /// Edit ▸ Paste as Subpicture (Shift+Ctrl+V, Encore): the copied layer's shape, centred on the one button chosen
+    /// (M6.1318, as in Encore), becomes colour 1 of that button's subpicture.
     pub(crate) fn paste_as_subpicture(&mut self) {
         let Some(menu) = self.edit_menu_target() else {
             return;
         };
-        let (Some(graphic), [button]) = (
-            self.graphic_clipboard.clone(),
+        let (Some(copied), [button]) = (
+            self.layer_clipboard.clone(),
             self.selected_buttons.as_slice(),
         ) else {
             self.status = tl!("Copy a layer and select one button first").to_string();
             return;
         };
         let button = *button;
-        let Ok(graphic) = serde_json::to_value(&graphic) else {
-            return;
+        let params = match copied {
+            CopiedLayer::Graphic(graphic) => {
+                let Ok(graphic) = serde_json::to_value(&graphic) else {
+                    return;
+                };
+                json!({ "menu": menu.0, "button": button, "graphic": graphic })
+            }
+            CopiedLayer::Psd(source, layer) => json!({
+                "menu": menu.0, "button": button, "psdLayer": { "menu": source.0, "layer": layer },
+            }),
         };
-        if self
-            .run_command(
-                "button.pasteSubpicture",
-                json!({ "menu": menu.0, "button": button, "graphic": graphic }),
-            )
-            .is_some()
-        {
+        if self.run_command("button.pasteSubpicture", params).is_some() {
             self.status = tl!("Pasted as the button's subpicture").to_string();
         }
     }
@@ -412,8 +445,9 @@ impl DiscCraftApp {
     /// A Project panel row dropped on the menu canvas (Encore: dragging assets and timelines into a menu): an
     /// image becomes a graphic at the drop point; a timeline, slideshow, playlist or chapter playlist becomes a
     /// button there, named after it and linked to it.
-    /// A pick whip dropped on the menu (Encore): on a button it links to the menu at that button, elsewhere to the
-    /// menu. The button under it is outlined while it hovers.
+    /// A pick whip dropped on a menu button links to the menu at that button (Encore). Off the buttons the canvas
+    /// is no drop target (Encore links nothing there, M6.1311); the button under the whip is lit and framed
+    /// while it hovers.
     fn menu_pick_whip(
         &mut self,
         ui: &Ui,
@@ -421,7 +455,7 @@ impl DiscCraftApp {
         frame: (u16, u16),
         response: &egui::Response,
     ) {
-        use crate::pickwhip::{PickWhip, exact_link_for_drop, released};
+        use crate::pickwhip::{PickWhip, button_link_for_drop, released};
         let Some(point) = ui
             .ctx()
             .pointer_hover_pos()
@@ -433,39 +467,31 @@ impl DiscCraftApp {
             .hit_button(menu, frame, response.rect, point)
             .map(|(index, _)| index);
         let root = self.session.project.menu_root(menu.id);
-        let link = disccraft_project::Link::Menu {
-            id: menu.id,
-            button: button.and_then(|index| u32::try_from(index).ok()),
-        };
-        let node = crate::flowchart::NodeId::Menu(root);
-        // Outlined when a drop links here; the tether says whether it does (M6.518). An asset field's pick whip is
-        // refused (M6.520).
+        // Marked when a drop links here; the pointer says whether it does (M6.518, M6.1311). An asset field's pick
+        // whip is refused (M6.520).
         crate::pickwhip::refuse_asset_whip(response);
         if let Some(payload) = response.dnd_hover_payload::<PickWhip>() {
-            let links = exact_link_for_drop(payload.0, node, link.clone()).is_some();
+            let links = button_link_for_drop(payload.0, root, menu.id, button).is_some();
             crate::pickwhip::aim(ui.ctx(), links);
-            if links {
-                let area = button
-                    .and_then(|index| menu.buttons.get(index))
-                    .map_or(response.rect, |found| {
-                        to_canvas(found.rect, frame, response.rect)
-                    });
-                crate::pickwhip::mark_target(ui.painter(), area);
+            if links && let Some(found) = button.and_then(|index| menu.buttons.get(index)) {
+                let area = to_canvas(found.rect, frame, response.rect);
+                crate::pickwhip::mark_button(ui.painter(), area);
             }
         }
         if let Some(payload) = released::<PickWhip>(response)
-            && let Some((command, base, link)) = exact_link_for_drop(payload.0, node, link)
+            && let Some((command, base, link)) =
+                button_link_for_drop(payload.0, root, menu.id, button)
         {
             self.apply_link(command, base, &link);
         }
         // M6.579: a chapter marker dragged from the Timeline panel onto a button links the button to that chapter
-        // (Encore); the button is outlined while it hovers.
+        // (Encore); the button is lit and framed while it hovers.
         use crate::timeline_view::ChapterLink;
         if let Some(index) = button {
             if response.dnd_hover_payload::<ChapterLink>().is_some()
                 && let Some(found) = menu.buttons.get(index)
             {
-                crate::pickwhip::mark_target(
+                crate::pickwhip::mark_button(
                     ui.painter(),
                     to_canvas(found.rect, frame, response.rect),
                 );
@@ -541,10 +567,14 @@ impl DiscCraftApp {
                     Some(index) => self.replace_layer_image(menu.id, index, AssetId(id)),
                     None => self.place_image_at(menu.id, AssetId(id), Some((x, y))),
                 }
+            } else if asset.kind == AssetKind::Video {
+                // M6.1467: a timeline is made of a video, and a button that plays it (Encore).
+                let menu = menu.id;
+                self.once_opened(AssetId(id), move |app| {
+                    app.drop_video_on_menu(menu, id, (x, y));
+                });
             } else {
-                self.status =
-                    tl!("Drop an image, a timeline, a slideshow or a playlist on the menu")
-                        .to_string();
+                self.status = drop_words();
             }
             return;
         }
@@ -560,6 +590,13 @@ impl DiscCraftApp {
             Some((slideshow.name.clone(), Link::Slideshow { id }))
         } else if let Some(playlist) = project.playlists.get(&id) {
             Some((playlist.name.clone(), Link::Playlist { id }))
+        } else if let Some(menu) = project.menu(MenuId(id)) {
+            // M6.1467: a menu too, as in Encore.
+            let link = Link::Menu {
+                id: menu.id,
+                button: None,
+            };
+            Some((menu.name.clone(), link))
         } else {
             project
                 .chapter_playlists
@@ -567,12 +604,41 @@ impl DiscCraftApp {
                 .map(|list| (list.name.clone(), Link::chapter_playlist(id)))
         };
         let Some((label, link)) = dropped else {
-            self.status =
-                tl!("Drop an image, a timeline, a slideshow or a playlist on the menu").to_string();
+            self.status = drop_words();
             return;
         };
+        self.drop_link_on_menu(menu.id, (&label, &link), (x, y));
+    }
+
+    /// M6.1467: a new timeline of the video `asset`, and the button that plays it on `menu` at `at`.
+    fn drop_video_on_menu(&mut self, menu: MenuId, asset: u64, at: (u16, u16)) {
+        let made = self.run_command("timeline.create", crate::gui_params::timeline_create(asset));
+        let made = made.as_ref().and_then(|value| value.get("timeline"));
+        let Some(id) = made.and_then(serde_json::Value::as_u64).map(TimelineId) else {
+            return;
+        };
+        self.place_new_item(id.0);
+        self.first_timeline_plays_first(id);
+        let timeline = self.session.project.timelines.get(&id);
+        let name = timeline.map(|timeline| timeline.name.clone());
+        let link = Link::Timeline { id, chapter: 0 };
+        self.drop_link_on_menu(menu, (&name.unwrap_or_default(), &link), at);
+    }
+
+    /// The button that plays `link`, called `label`, on `menu` at `at` (frame pixels).
+    fn drop_link_on_menu(
+        &mut self,
+        menu: MenuId,
+        (label, link): (&str, &Link),
+        (x, y): (u16, u16),
+    ) {
+        // M6.1467: the Library's default button, as in Encore; without one (a set with no button) a plain one.
+        if self.drop_as_default_button(menu, link, (x, y)) {
+            return;
+        }
+        let frame = disccraft_project::frame_size(&self.session.project.settings);
         // A default-sized button centred on the drop point (kept inside the frame).
-        let size = disccraft_project::auto_button_rect(0, &project.settings);
+        let size = disccraft_project::auto_button_rect(0, &self.session.project.settings);
         let rect = clamp_rect(
             Rect {
                 x: x.saturating_sub(size.w / 2),
@@ -582,8 +648,8 @@ impl DiscCraftApp {
             },
             frame,
         );
-        let mut params = json!({ "menu": menu.id.0, "label": label, "rect": { "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h } });
-        if let (Some(map), Ok(target)) = (params.as_object_mut(), serde_json::to_value(&link)) {
+        let mut params = json!({ "menu": menu.0, "label": label, "rect": { "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h } });
+        if let (Some(map), Ok(target)) = (params.as_object_mut(), serde_json::to_value(link)) {
             let _ = map.insert("target".to_owned(), target);
         }
         let added = self.run_command("menu.addButton", params);
@@ -593,7 +659,7 @@ impl DiscCraftApp {
             .and_then(serde_json::Value::as_u64)
             .and_then(|index| usize::try_from(index).ok())
         {
-            self.select_only_button(menu.id, index);
+            self.select_only_button(menu, index);
         }
     }
 
@@ -943,14 +1009,16 @@ mod replacement_tests {
 mod drop_tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+    use super::drop_words;
     use crate::app::Selection;
-    use crate::i18n::tl;
     use crate::workspace::Panel;
-    use disccraft_project::MenuId;
+    use disccraft_project::{Link, MenuId};
     use serde_json::json;
 
     /// M6.622: items dragged from the Project panel onto the menu in the viewer: a picture becomes an image layer, a
-    /// timeline a button linked to it (named after it), a sound says what can be dropped there.
+    /// timeline a button linked to it, a sound says what can be dropped there. M6.1467, as in Encore: the button is the
+    /// Library's default one with its own text (it was a plain one named after the timeline); another menu makes one too,
+    /// and a video one that plays the timeline made of it.
     #[test]
     fn project_items_dropped_on_the_menu_become_layers_and_buttons() {
         let dir =
@@ -1000,14 +1068,48 @@ mod drop_tests {
             "{}",
             window.app.status
         );
-        assert_eq!(buttons.last().unwrap().label, "Feature Film");
+        assert_eq!(buttons.last().unwrap().label, crate::i18n::tl!("Button"));
+
+        let made = window.run("menu.create", json!({ "name": "Extras" }));
+        let extras = MenuId(made["menu"].as_u64().unwrap());
+        let _ = window.settle();
+        let from = window.text_at("Extras");
+        let _ = window.drag(from, canvas(&window));
+        let to_menu = menu_now(&window).buttons.last().unwrap().link.clone();
+        let extras = Link::Menu {
+            id: extras,
+            button: None,
+        };
+        assert_eq!(to_menu, extras, "{}", window.app.status);
+
+        let _ = window.run("asset.import", json!({ "path": dir.join("video.mp4") }));
+        let _ = window.settle();
+        let known: Vec<_> = window
+            .app
+            .session
+            .project
+            .timelines
+            .keys()
+            .copied()
+            .collect();
+        let from = window.text_at("video.mp4");
+        let _ = window.drag(from, canvas(&window));
+        let link = menu_now(&window).buttons.last().unwrap().link.clone();
+        let made = window.app.session.project.timelines.keys();
+        let made: Vec<_> = made.filter(|id| !known.contains(id)).collect();
+        assert_eq!(made.len(), 1, "a new timeline: {}", window.app.status);
+        assert_eq!(
+            link,
+            Link::Timeline {
+                id: *made[0],
+                chapter: 0
+            }
+        );
+        assert_eq!(menu_now(&window).buttons.len(), before.buttons.len() + 3);
 
         let from = window.text_at("sound.wav");
         let _ = window.drag(from, canvas(&window));
-        assert_eq!(
-            window.app.status,
-            tl!("Drop an image, a timeline, a slideshow or a playlist on the menu")
-        );
+        assert_eq!(window.app.status, drop_words());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

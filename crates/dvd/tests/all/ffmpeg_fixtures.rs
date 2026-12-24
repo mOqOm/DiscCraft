@@ -632,7 +632,10 @@ fn cut_and_joined(
 
 /// M6.350: an MPEG-1 system stream as a VCD has it (352x240, 1150 kbit/s constant, MPEG audio at 44.1 kHz) goes on a
 /// DVD with its MPEG-1 video as it is: the title set says MPEG-1 at 352x240 (its menus MPEG-2), the VOB holds
-/// MPEG-1 video whose pictures are the source's, and the 44.1 kHz sound is converted.
+/// MPEG-1 video whose pictures are the source's, and the 44.1 kHz sound is converted. M6.1442: the media readers read
+/// its sound (craft-libs #7300; our own demultiplexer took it out before), also as a VCD's track is copied off the
+/// disc (2324-byte packs, empty sectors among them, the sound starting half a second after the pictures): heard as
+/// long after the start of the title as after the first picture in the file.
 #[test]
 fn a_vcd_mpeg1_stream_goes_on_as_it_is() -> Result<(), Box<dyn Error>> {
     let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
@@ -642,18 +645,39 @@ fn a_vcd_mpeg1_stream_goes_on_as_it_is() -> Result<(), Box<dyn Error>> {
     let _guard = FIXTURE_LOCK.lock().map_err(|_| "fixture lock poisoned")?;
     let fixtures = fixtures();
     fs::create_dir_all(&fixtures)?;
-    let mpg = fixtures.join("vcd_mpeg1.mpg");
-    make_fixture(&mpg, |part| {
+    let make = |part: &Path, (late, packs): (&str, &str)| {
         Command::new(&ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .args(["testsrc=size=352x240:rate=30000/1001", "-f", "lavfi", "-i"])
-            .args(["sine=frequency=440:sample_rate=44100", "-t", "3"])
+            .args(["testsrc=size=352x240:rate=30000/1001", "-itsoffset", late])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100",
+                "-t",
+                "3",
+            ])
             .args(["-c:v", "mpeg1video", "-b:v", "1150k", "-maxrate", "1150k"])
             .args(["-minrate", "1150k", "-bufsize", "327680", "-g", "15"])
-            .args(["-c:a", "mp2", "-b:a", "224k", "-f", "vcd"])
+            .args([
+                "-c:a",
+                "mp2",
+                "-b:a",
+                "224k",
+                "-f",
+                "vcd",
+                "-packetsize",
+                packs,
+            ])
             .arg(part)
             .status()
             .is_ok_and(|status| status.success())
+    };
+    let mpg = fixtures.join("vcd_mpeg1.mpg");
+    make_fixture(&mpg, |part| make(part, ("0", "2048")))?;
+    let ripped = fixtures.join("vcd_mpeg1_ripped.mpg");
+    make_fixture(&ripped, |part| {
+        make(part, ("0.5", "2324")) && with_empty_sectors(part, 2324).is_ok()
     })?;
     let frames = |path: &Path| -> Result<Vec<String>, Box<dyn Error>> {
         let out = Command::new(&ffmpeg)
@@ -667,31 +691,90 @@ fn a_vcd_mpeg1_stream_goes_on_as_it_is() -> Result<(), Box<dyn Error>> {
             .filter_map(|line| line.rsplit(',').next().map(|hash| hash.trim().to_string()))
             .collect())
     };
+    // When the sound starts after the first picture (seconds), in the source as ffprobe tells, and in a VOB as it is
+    // heard: its first loud sample.
+    let late_in_source = |path: &Path| -> Result<f64, Box<dyn Error>> {
+        let out = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=start_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()?;
+        let starts: Vec<f64> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.trim().trim_end_matches(',').parse().ok())
+            .collect();
+        match starts[..] {
+            [video, audio] => Ok(audio - video),
+            _ => Err(format!("start times {starts:?}").into()),
+        }
+    };
+    let heard_after = |vob: &Path| -> Result<f64, Box<dyn Error>> {
+        let out = Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(vob)
+            .args([
+                "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000", "-",
+            ])
+            .output()?;
+        let loud = out
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|sample| i16::from_le_bytes(*sample).unsigned_abs() > 3000)
+            .ok_or("no sound")?;
+        Ok(loud as f64 / 48_000.0)
+    };
 
-    let mut project = Project::default();
-    project.settings.kind = DiscKind::Dvd;
-    project.settings.standard = VideoStandard::Ntsc;
-    let video = project.add_asset(&mpg)?;
-    let _ = project.add_timeline(video, Some("VCD".to_string()))?;
-    let dir = temp_dir("vcd_mpeg1");
-    let _ = fs::remove_dir_all(&dir);
-    let result = (|| -> Result<(), Box<dyn Error>> {
-        let _ = build_video_ts(&project, &dir)?;
-        let ifo = fs::read(dir.join("VIDEO_TS").join("VTS_01_0.IFO"))?;
-        // Menus MPEG-2 (0x43); the title MPEG-1 (coding mode 0), 4:3, 352x240.
-        assert_eq!(ifo.get(0x100..0x102), Some(&[0x43, 0x00][..]));
-        assert_eq!(ifo.get(0x200..0x202), Some(&[0x03, 0x18][..]));
-        let vob = dir.join("VIDEO_TS").join("VTS_01_1.VOB");
-        let streams = probe_codecs(&ffprobe, &vob)?;
-        expect_contains(&streams, "mpeg1video")?;
-        expect_contains(&streams, "ac3")?;
-        let (source, disc) = (frames(&mpg)?, frames(&vob)?);
-        assert!(source.len() >= 89, "{}", source.len());
-        assert_eq!(disc, source);
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&dir);
-    result
+    for (source, name) in [(&mpg, "VCD"), (&ripped, "Ripped")] {
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::Dvd;
+        project.settings.standard = VideoStandard::Ntsc;
+        let video = project.add_asset(source)?;
+        let _ = project.add_timeline(video, Some(name.to_string()))?;
+        let dir = temp_dir(&format!("vcd_mpeg1_{name}"));
+        let _ = fs::remove_dir_all(&dir);
+        let result = (|| -> Result<(), Box<dyn Error>> {
+            let _ = build_video_ts(&project, &dir)?;
+            let ifo = fs::read(dir.join("VIDEO_TS").join("VTS_01_0.IFO"))?;
+            // Menus MPEG-2 (0x43); the title MPEG-1 (coding mode 0), 4:3, 352x240.
+            assert_eq!(ifo.get(0x100..0x102), Some(&[0x43, 0x00][..]));
+            assert_eq!(ifo.get(0x200..0x202), Some(&[0x03, 0x18][..]));
+            let vob = dir.join("VIDEO_TS").join("VTS_01_1.VOB");
+            let streams = probe_codecs(&ffprobe, &vob)?;
+            expect_contains(&streams, "mpeg1video")?;
+            expect_contains(&streams, "ac3")?;
+            let (pictures, disc) = (frames(source)?, frames(&vob)?);
+            assert!(pictures.len() >= 89, "{name}: {}", pictures.len());
+            assert_eq!(disc, pictures, "{name}");
+            let (late, heard) = (late_in_source(source)?, heard_after(&vob)?);
+            assert!((heard - late).abs() < 0.03, "{name}: {heard} s, {late} s");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result?;
+    }
+    Ok(())
+}
+
+/// `path` (an MPEG-1 system stream of `pack`-byte packs) with a sector of zeros after every twentieth pack, as a VCD's
+/// track copied off the disc has empty sectors.
+fn with_empty_sectors(path: &Path, pack: usize) -> std::io::Result<()> {
+    let bytes = fs::read(path)?;
+    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 20);
+    for (index, chunk) in bytes.chunks(pack).enumerate() {
+        out.extend_from_slice(chunk);
+        if index % 20 == 19 {
+            out.resize(out.len() + pack, 0);
+        }
+    }
+    fs::write(path, out)
 }
 
 /// M6.362: an MPEG-1 stream marked variable (bit rate field all ones) goes on a DVD as it is when its measured peak

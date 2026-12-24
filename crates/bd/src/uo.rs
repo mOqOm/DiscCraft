@@ -67,9 +67,19 @@ pub(crate) fn uo_mask(lists: &[&[UserOp]]) -> u64 {
         .fold(0, |mask, field| mask | (1_u64 << (63 - field)))
 }
 
+/// M6.1447: the user operations that the UO mask table `mask` (field 0 in the most significant bit) of another disc
+/// prohibits, in UOP order: each whose Blu-ray fields are all set (one without a field is never among them).
+pub fn prohibited_by(mask: u64) -> Vec<UserOp> {
+    let is_set = |field: &u32| mask & (1_u64 << (63 - field)) != 0;
+    UserOp::ALL
+        .into_iter()
+        .filter(|op| !fields(*op).is_empty() && fields(*op).iter().all(is_set))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::uo_mask;
+    use super::{prohibited_by, uo_mask};
     use disccraft_project::UserOp;
 
     #[test]
@@ -85,5 +95,29 @@ mod tests {
         );
         // Selecting buttons covers the seven button operations.
         assert_eq!(uo_mask(&[&[UserOp::ButtonSelect]]).count_ones(), 7);
+    }
+
+    /// M6.1447: a disc's UO mask table is read back as the operations it prohibits.
+    #[test]
+    fn a_uo_mask_is_read_back_as_user_operations() {
+        assert!(prohibited_by(0).is_empty());
+        let skipping = [
+            UserOp::NextChapter,
+            UserOp::FastForward,
+            UserOp::TitleMenu,
+            UserOp::RootMenu,
+        ];
+        assert_eq!(prohibited_by(uo_mask(&[&skipping])), skipping);
+        // The time and chapter search covers the plays by time and by chapter; one of the seven button fields
+        // alone is not selecting buttons.
+        assert_eq!(
+            prohibited_by(uo_mask(&[&[UserOp::TimeSearch]])),
+            [UserOp::TimePlay, UserOp::ChapterPlay, UserOp::TimeSearch]
+        );
+        assert!(prohibited_by(1 << (63 - 14)).is_empty());
+        // Everything: every operation a Blu-ray has.
+        let all = prohibited_by(u64::MAX);
+        assert_eq!(all.len(), 18, "{all:?}");
+        assert!(!all.contains(&UserOp::AudioMenu) && all.contains(&UserOp::ButtonSelect));
     }
 }

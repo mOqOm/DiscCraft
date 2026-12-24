@@ -166,7 +166,7 @@ pub fn render_cue(text: &str, frame_width: u16, frame_height: u16) -> Result<Cue
     render_cue_styled(text, frame_width, frame_height, CueStyle::default())
 }
 
-/// How a cue is drawn (Encore's subtitle Stroke and Alignment).
+/// How a cue is drawn (Encore's subtitle Stroke and Alignment, and its text frame).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CueStyle {
     /// The outline around the letters, in pixels of an SD frame (0: none); in an HD one as many times wider as the
@@ -176,6 +176,10 @@ pub struct CueStyle {
     pub vertical: u8,
     /// Which side the lines are set to: centred in the frame, or from an edge of the title-safe area.
     pub horizontal: disccraft_project::SubtitleJustify,
+    /// The subtitle's own text frame ([`disccraft_project::CueLook::frame`], M6.1306): the lines are broken to its
+    /// width and set to its sides, between its top and its bottom. `None`: the subtitle area of the subtitles before it
+    /// (the title-safe width, 8 % from the top and the bottom), drawn as it was.
+    pub frame: Option<[u16; 4]>,
 }
 
 impl Default for CueStyle {
@@ -185,8 +189,36 @@ impl Default for CueStyle {
             outline: 2,
             vertical: 100,
             horizontal: disccraft_project::SubtitleJustify::Center,
+            frame: None,
         }
     }
+}
+
+impl CueStyle {
+    /// A subtitle's own look: its stroke, its place and its text frame (an invalid frame is left out).
+    #[must_use]
+    pub fn of(look: &disccraft_project::CueLook) -> Self {
+        Self {
+            outline: look.outline(),
+            vertical: look.vertical(),
+            horizontal: look.justify.unwrap_or_default(),
+            frame: look.own_frame(),
+        }
+    }
+}
+
+/// A text frame's edges in pixels of a `frame_width` by `frame_height` frame: left, top, right and bottom.
+fn frame_edges(frame: [u16; 4], frame_width: u16, frame_height: u16) -> [f32; 4] {
+    let units = f32::from(disccraft_project::CueLook::FRAME_UNITS);
+    let [left, top, right, bottom] =
+        frame.map(|edge| f32::from(edge.min(disccraft_project::CueLook::FRAME_UNITS)));
+    let (width, height) = (f32::from(frame_width), f32::from(frame_height));
+    [
+        width * left / units,
+        height * top / units,
+        width * right / units,
+        height * bottom / units,
+    ]
 }
 
 /// Whether a subtitle's text does not fit the subtitle area of a frame: wider than the title-safe width (a line
@@ -194,28 +226,49 @@ impl Default for CueStyle {
 /// text reaches into the edges a television may hide, or off the frame. Text that cannot be laid out fits.
 #[must_use]
 pub fn cue_overflows(text: &str, frame_width: u16, frame_height: u16) -> bool {
-    static KNOWN: KnownTexts<(u16, u16), bool> = KnownTexts::new();
-    KNOWN.of(text, (frame_width, frame_height), || {
-        overflows(text, frame_width, frame_height)
+    cue_overflows_in(text, None, frame_width, frame_height)
+}
+
+/// [`cue_overflows`] for a subtitle with its own text frame (M6.1306, [`CueStyle::frame`]): text wider than the frame
+/// (a line that cannot be broken) or taller than it, as Encore's check reports a subtitle that runs out of its box.
+/// Without one, the title-safe area as before.
+#[must_use]
+pub fn cue_overflows_in(
+    text: &str,
+    frame: Option<[u16; 4]>,
+    frame_width: u16,
+    frame_height: u16,
+) -> bool {
+    static KNOWN: KnownTexts<(Option<[u16; 4]>, u16, u16), bool> = KnownTexts::new();
+    KNOWN.of(text, (frame, frame_width, frame_height), || {
+        overflows(text, frame, frame_width, frame_height)
     })
 }
 
-/// [`cue_overflows`], laid out to see.
-fn overflows(text: &str, frame_width: u16, frame_height: u16) -> bool {
+/// [`cue_overflows_in`], laid out to see.
+fn overflows(text: &str, frame: Option<[u16; 4]>, frame_width: u16, frame_height: u16) -> bool {
     let text = drawn_text(text);
     if !text_shows(&text) || frame_width == 0 || frame_height == 0 {
         return false;
     }
-    let safe_width = title_safe_width(frame_width);
-    let [x0, y0, x1, y1] = lay_out(&text, Align::Center, frame_width, frame_height).bounds;
+    // The title-safe height as well: Encore's subtitle text frame is the title-safe box (80 % of the frame each
+    // way; ten lines of the default size fit an NTSC frame), and its check reports text that runs out of it.
+    let (box_width, room) = match frame {
+        None => (
+            title_safe_width(frame_width),
+            f32::from(frame_height) * (1.0 - 2.0 * SIDE_MARGIN),
+        ),
+        Some(frame) => {
+            let [left, top, right, bottom] = frame_edges(frame, frame_width, frame_height);
+            (right - left, bottom - top)
+        }
+    };
+    let [x0, y0, x1, y1] = lay_out(&text, Align::Center, box_width, frame_height).bounds;
     let (width, height) = (x1 - x0, y1 - y0);
     if !width.is_finite() || !height.is_finite() {
         return false;
     }
-    // The title-safe height as well: Encore's subtitle text frame is the title-safe box (80 % of the frame each
-    // way; ten lines of the default size fit an NTSC frame), and its check reports text that runs out of it.
-    let room = f32::from(frame_height) * (1.0 - 2.0 * SIDE_MARGIN);
-    width > safe_width + 1.0 || height > room
+    width > box_width + 1.0 || height > room
 }
 
 /// [`render_cue`] with a chosen outline and vertical place.
@@ -247,7 +300,15 @@ pub fn render_cue_styled(
         disccraft_project::SubtitleJustify::Center => Align::Center,
         disccraft_project::SubtitleJustify::Right => Align::Right,
     };
-    let layout = lay_out(&text, align, frame_width, frame_height);
+    // M6.1306: a subtitle with its own text frame is broken to the frame's width; one without, to the title-safe width.
+    let edges = cue_style
+        .frame
+        .map(|frame| frame_edges(frame, frame_width, frame_height));
+    let wrap = edges.map_or_else(
+        || title_safe_width(frame_width),
+        |[left, _, right, _]| right - left,
+    );
+    let layout = lay_out(&text, align, wrap, frame_height);
     if layout.glyphs.is_empty() {
         return Err(MenuError::Invalid(
             "cue text produced no glyphs".to_string(),
@@ -263,16 +324,34 @@ pub fn render_cue_styled(
         return Err(MenuError::Invalid("cue bounds are not finite".to_string()));
     }
 
-    // Left and right stand on the title-safe edges (a tenth of the frame in from each side, as Encore's subtitle
-    // text frame).
-    let x = match cue_style.horizontal {
-        disccraft_project::SubtitleJustify::Left => frame_w_f * SIDE_MARGIN - x0,
-        disccraft_project::SubtitleJustify::Center => (frame_w_f - text_w) * 0.5 - x0,
-        disccraft_project::SubtitleJustify::Right => frame_w_f * (1.0 - SIDE_MARGIN) - x1,
+    let (x, top, bottom) = match edges {
+        None => {
+            // Left and right stand on the title-safe edges (a tenth of the frame in from each side, as Encore's
+            // subtitle text frame).
+            let x = match cue_style.horizontal {
+                disccraft_project::SubtitleJustify::Left => frame_w_f * SIDE_MARGIN - x0,
+                disccraft_project::SubtitleJustify::Center => (frame_w_f - text_w) * 0.5 - x0,
+                disccraft_project::SubtitleJustify::Right => frame_w_f * (1.0 - SIDE_MARGIN) - x1,
+            };
+            // The subtitle area leaves the same margin at the top and the bottom; at 100 % the text stands on its
+            // bottom.
+            (
+                x,
+                frame_h_f * BOTTOM_MARGIN,
+                frame_h_f * (1.0 - BOTTOM_MARGIN),
+            )
+        }
+        // M6.1306: the subtitle's own text frame, as Encore's box: its lines from its left or right edge or about its
+        // middle, between its top and its bottom (at 100 % the lines stand on its bottom and stack up from there).
+        Some([left, top, right, bottom]) => {
+            let x = match cue_style.horizontal {
+                disccraft_project::SubtitleJustify::Left => left - x0,
+                disccraft_project::SubtitleJustify::Center => (left + right - text_w) * 0.5 - x0,
+                disccraft_project::SubtitleJustify::Right => right - x1,
+            };
+            (x, top, bottom)
+        }
     };
-    // The subtitle area leaves the same margin at the top and the bottom; at 100 % the text stands on its bottom.
-    let top = frame_h_f * BOTTOM_MARGIN;
-    let bottom = frame_h_f * (1.0 - BOTTOM_MARGIN);
     let room = bottom - top - (y1 - y0);
     let y = top + room * f32::from(cue_style.vertical.min(100)) / 100.0 - y0;
 
@@ -300,12 +379,8 @@ pub fn render_cue_styled(
     })
 }
 
-/// The most a channel of a picture subtitle's pixel may differ from a mapped colour and still be taken as that
-/// colour (pictures saved with a little noise, as JPEG pictures are).
-const IMAGE_COLOR_TOLERANCE: u8 = 24;
-
 /// A cue as a 2-bit subpicture: its picture when it has one ([`render_image_cue`]), else its text drawn in
-/// `style` ([`render_cue_styled`]).
+/// `style` ([`render_cue_styled`]). `None` for a picture with nothing to draw.
 ///
 /// # Errors
 ///
@@ -315,10 +390,10 @@ pub fn render_any_cue(
     frame_width: u16,
     frame_height: u16,
     style: CueStyle,
-) -> Result<CueBitmap, MenuError> {
+) -> Result<Option<CueBitmap>, MenuError> {
     match &cue.image {
         Some(image) => render_image_cue(image, frame_width, frame_height),
-        None => render_cue_styled(&cue.text, frame_width, frame_height, style),
+        None => render_cue_styled(&cue.text, frame_width, frame_height, style).map(Some),
     }
 }
 
@@ -383,8 +458,9 @@ fn title_safe_width(frame_width: u16) -> f32 {
     f32::from(frame_width) * (1.0 - 2.0 * SIDE_MARGIN)
 }
 
-/// A subtitle's text in lines no wider than the title-safe area, each character in a family that has it.
-fn lay_out(text: &str, align: Align, frame_width: u16, frame_height: u16) -> Arc<Layout> {
+/// A subtitle's text in lines no wider than `width` (the title-safe area, or the subtitle's text frame), each character
+/// in a family that has it.
+fn lay_out(text: &str, align: Align, width: f32, frame_height: u16) -> Arc<Layout> {
     #[cfg(test)]
     tests::LAID_OUT.with(|count| count.set(count.get() + 1));
     let size = font_size(frame_height);
@@ -398,7 +474,7 @@ fn lay_out(text: &str, align: Align, frame_width: u16, frame_height: u16) -> Arc
         .collect();
     let para = ParagraphStyle {
         align,
-        width: Some(title_safe_width(frame_width)),
+        width: Some(width),
         ..ParagraphStyle::default()
     };
     layout_rich(text, &text_style(family, size), &runs, &para)
@@ -520,17 +596,19 @@ pub(crate) fn bundled_font_has(c: char) -> bool {
 /// image script without `Display_Area`) keeps its own size from the frame's top left corner. What runs past the
 /// frame is cut. As in Encore's Map Colors, pixels of the background colour are transparent, those of the fill
 /// and the outline colour are drawn in the colour group's fill and stroke, and any other colour as the nearest of
-/// the three ([`image_pixel_value`]; pixels less than half opaque are transparent).
+/// the three or of pure blue, drawn in the group's anti-alias colour ([`image_pixel_value`]; pixels less than half
+/// opaque are transparent). `None` when none of its pixels in
+/// the frame is drawn (a picture all of the background colour, or an area off the frame): nothing is shown then
+/// (M6.1303: Encore imports such a picture and its check says nothing; this was an error, which stopped the build).
 ///
 /// # Errors
 ///
-/// When the frame size is zero, the picture cannot be read, or none of its pixels in the frame is the fill or the
-/// outline colour.
+/// When the frame size is zero or the picture cannot be read.
 pub fn render_image_cue(
     image: &disccraft_project::CueImage,
     frame_width: u16,
     frame_height: u16,
-) -> Result<CueBitmap, MenuError> {
+) -> Result<Option<CueBitmap>, MenuError> {
     if frame_width == 0 || frame_height == 0 {
         return Err(MenuError::Invalid(
             "frame dimensions must be non-zero".to_string(),
@@ -580,10 +658,7 @@ pub fn render_image_cue(
         }
     }
     let Some((x0, y0, x1, y1)) = drawn else {
-        return Err(MenuError::Invalid(format!(
-            "subtitle picture {}: none of its pixels in the frame is the fill or the outline colour",
-            image.path
-        )));
+        return Ok(None);
     };
     let too_big = || MenuError::Invalid(format!("subtitle picture {} is too large", image.path));
     let box_width = u16::try_from(x1 - x0 + 1).map_err(|_| too_big())?;
@@ -609,13 +684,13 @@ pub fn render_image_cue(
             ),
         }
     }
-    Ok(CueBitmap {
+    Ok(Some(CueBitmap {
         x,
         y,
         width: box_width,
         height: rows,
         pixels,
-    })
+    }))
 }
 
 /// A picture subtitle's file as RGBA pixels (width, height, row-major RGBA), for Map Colors to show and sample.
@@ -630,10 +705,12 @@ pub fn load_picture(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), MenuE
 }
 
 /// The subpicture value of one RGBA pixel of a picture subtitle: 0 transparent (the background), 1 the fill, 2 the
-/// outline. Every colour is taken as the nearest of the three mapped colours (by the sum of the squared differences
-/// of red, green and blue), the fill first and then the outline on a tie, as Encore maps them (M6.1268: grey, dark
-/// grey, red and yellow patches of its DVD build; a pure blue came out as its fourth colour, which is not copied).
-/// Pixels less than half opaque are transparent.
+/// outline, 3 the anti-alias colour. Every colour is taken as the nearest of the three mapped colours and of a pure
+/// blue, [`IMAGE_FOURTH_COLOR`] (by the sum of the squared differences of red, green and blue), the blue first, then
+/// the fill and the outline on a tie, as Encore maps them (M6.1268: grey, dark grey, red and yellow patches of its
+/// DVD build; M6.1359, docs/encore-behavior.md 9.96: 18 shades of blue, magenta and cyan, with two sets of mapped
+/// colours: those nearest the blue, magenta and cyan too, were drawn in its fourth colour). A blue the user mapped
+/// to one of the three stays that one's. Pixels less than half opaque are transparent.
 #[must_use]
 pub fn image_pixel_value(pixel: &[u8], colors: &disccraft_project::ImageCueColors) -> u8 {
     let (Some(&red), Some(&green), Some(&blue), Some(&alpha)) =
@@ -650,84 +727,23 @@ pub fn image_pixel_value(pixel: &[u8], colors: &disccraft_project::ImageCueColor
             .map(|(a, b)| u32::from(a.abs_diff(b)).pow(2))
             .sum::<u32>()
     };
-    // `min_by_key` keeps the first of equals: the fill, then the outline, then the background.
-    [
+    let mapped = [
         (colors.fill, FILL),
         (colors.outline, OUTLINE),
         (colors.background, TRANSPARENT),
-    ]
-    .into_iter()
-    .min_by_key(|(color, _)| distance(*color))
-    .map_or(TRANSPARENT, |(_, value)| value)
+    ];
+    let blue_mapped = mapped.iter().any(|(color, _)| *color == IMAGE_FOURTH_COLOR);
+    // `min_by_key` keeps the first of equals: the blue, the fill, then the outline, then the background.
+    std::iter::once((IMAGE_FOURTH_COLOR, ANTIALIAS))
+        .filter(|_| !blue_mapped)
+        .chain(mapped)
+        .min_by_key(|(color, _)| distance(*color))
+        .map_or(TRANSPARENT, |(_, value)| value)
 }
 
-/// Encore's Map Colors before anything is picked: the picture's commonest colour is the background, the next the
-/// fill and the next the outline (colours closer than the tolerance count as one). In a picture with transparent
-/// pixels the commonest opaque colour is the fill and the next the outline, and the background is a colour the
-/// picture does not use. A missing colour is the fill's.
-///
-/// # Errors
-///
-/// When the picture cannot be read.
-pub fn guess_image_colors(
-    path: &std::path::Path,
-) -> Result<disccraft_project::ImageCueColors, MenuError> {
-    let picture = disccraft_photo::load_image(path)
-        .map_err(|error| MenuError::Invalid(format!("{}: {error}", path.display())))?;
-    let mut counts: std::collections::HashMap<[u8; 3], u64> = std::collections::HashMap::new();
-    let mut transparent = false;
-    for &[red, green, blue, alpha] in picture.rgba.as_chunks::<4>().0 {
-        if alpha < 128 {
-            transparent = true;
-        } else {
-            let count = counts.entry([red, green, blue]).or_insert(0);
-            *count = count.saturating_add(1);
-        }
-    }
-    let mut colors: Vec<([u8; 3], u64)> = counts.into_iter().collect();
-    colors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let near = |a: [u8; 3], b: [u8; 3]| {
-        a.iter()
-            .zip(b)
-            .all(|(x, y)| x.abs_diff(y) <= IMAGE_COLOR_TOLERANCE)
-    };
-    let mut picked: Vec<[u8; 3]> = Vec::new();
-    for (color, _) in colors {
-        if picked.len() == 3 {
-            break;
-        }
-        if !picked.iter().any(|chosen| near(*chosen, color)) {
-            picked.push(color);
-        }
-    }
-    let at = |index: usize| picked.get(index).copied();
-    let (background, fill, outline) = if transparent {
-        let fill = at(0).unwrap_or([255, 255, 255]);
-        let outline = at(1).unwrap_or(fill);
-        // A colour far from both, so that no opaque pixel is taken for the background.
-        let unused = [
-            [0, 255, 0],
-            [255, 0, 255],
-            [0, 0, 255],
-            [255, 0, 0],
-            [0, 255, 255],
-            [255, 255, 0],
-        ]
-        .into_iter()
-        .find(|color| !near(*color, fill) && !near(*color, outline))
-        .unwrap_or([0, 255, 0]);
-        (unused, fill, outline)
-    } else {
-        let background = at(0).unwrap_or([0, 0, 0]);
-        let fill = at(1).unwrap_or(background);
-        (background, fill, at(2).unwrap_or(fill))
-    };
-    Ok(disccraft_project::ImageCueColors {
-        background,
-        fill,
-        outline,
-    })
-}
+/// The colour Encore's Map Colors takes as a picture subtitle's fourth (value 3, the colour group's anti-alias
+/// colour) besides the three it shows: pure blue (M6.1359, docs/encore-behavior.md 9.96).
+pub const IMAGE_FOURTH_COLOR: [u8; 3] = [0, 0, 255];
 
 /// A text whose lines end with a lone carriage return (old Macintosh files) with line feeds; any other as it is.
 pub(crate) fn with_line_feeds(text: &str) -> Cow<'_, str> {
@@ -1605,7 +1621,7 @@ mod tests {
         ];
         let ask = |height| texts.map(|text| cue_overflows(text, 720, height));
         for height in [480, 576] {
-            let looked = texts.map(|text| overflows(text, 720, height));
+            let looked = texts.map(|text| overflows(text, None, 720, height));
             assert!(looked[3] && looked[4] && !looked[0] && !looked[1] && !looked[2]);
             assert_eq!(ask(height), looked);
             LAID_OUT.with(|count| count.set(0));
@@ -1882,7 +1898,7 @@ mod reading_tests {
 mod text_tests {
     use super::{
         Cue, CueStyle, characters_without_a_font, cue_shows, drawn_text, fonts_for, has_ink,
-        lay_out, other_faces, render_cue, render_cue_styled, text_shows,
+        lay_out, other_faces, render_cue, render_cue_styled, text_shows, title_safe_width,
     };
     use disccraft_project::{CueLook, SubtitleJustify, Tick};
     use filmcraft_text::Align;
@@ -1927,7 +1943,7 @@ mod text_tests {
     #[test]
     fn characters_the_engine_draws_by_itself_are_not_named() {
         let drawn = |text: &str| {
-            let laid = lay_out(text, Align::Center, 720, 480);
+            let laid = lay_out(text, Align::Center, title_safe_width(720), 480);
             !laid.glyphs.iter().any(|glyph| glyph.id == 0)
         };
         assert!(drawn("a\u{1c80}") && !drawn("a\u{f0000}"));
@@ -1963,7 +1979,7 @@ mod text_tests {
                 continue;
             }
             tried += 1;
-            let layout = lay_out(&text, Align::Center, 720, 480);
+            let layout = lay_out(&text, Align::Center, title_safe_width(720), 480);
             assert!(!layout.glyphs.is_empty());
             // Glyph 0 of a font is the box it draws for a character it does not have.
             assert!(
@@ -2020,7 +2036,7 @@ mod text_tests {
 mod style_tests {
     use super::{
         ANTIALIAS, CueStyle, FILL, Mask, OUTLINE, Outline, bounding_box, characters_without_a_font,
-        cue_overflows, rasterize_pixels, render_cue, render_cue_styled,
+        cue_overflows, cue_overflows_in, rasterize_pixels, render_cue, render_cue_styled,
     };
 
     fn outlined(text: &str, (width, height): (u16, u16), outline: u8) -> super::CueBitmap {
@@ -2177,6 +2193,7 @@ mod style_tests {
                 outline: 0,
                 vertical: 100,
                 horizontal: disccraft_project::SubtitleJustify::Center,
+                frame: None,
             },
         )?;
         assert!(!bare.pixels.contains(&OUTLINE));
@@ -2190,6 +2207,7 @@ mod style_tests {
                 outline: 3,
                 vertical: 100,
                 horizontal: disccraft_project::SubtitleJustify::Center,
+                frame: None,
             },
         )?;
         assert_eq!(thick.width, usual.width + 2);
@@ -2202,6 +2220,7 @@ mod style_tests {
                 outline: 2,
                 vertical: 0,
                 horizontal: disccraft_project::SubtitleJustify::Center,
+                frame: None,
             },
         )?;
         // The area leaves 8 % at the top and the bottom: the line starts 38 lines down, its ink a little lower.
@@ -2215,6 +2234,7 @@ mod style_tests {
                 outline: 2,
                 vertical: 50,
                 horizontal: disccraft_project::SubtitleJustify::Center,
+                frame: None,
             },
         )?;
         assert!(top.y < middle.y && middle.y < usual.y);
@@ -2229,6 +2249,7 @@ mod style_tests {
                     outline: 2,
                     vertical: 100,
                     horizontal,
+                    frame: None,
                 },
             )
         };
@@ -2240,13 +2261,99 @@ mod style_tests {
         assert!(left.x < usual.x && usual.x < right.x);
         Ok(())
     }
+
+    /// M6.1306: a subtitle with its own text frame is set in it as Encore sets a subtitle in its box: from the frame's
+    /// left (or right, or about its middle), its lines standing on the frame's bottom at 100 % and on its top at 0 %, and
+    /// broken to its width; one that does not fit it runs out of it. Without a frame, as before.
+    #[test]
+    fn a_cue_is_set_in_its_own_frame() -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_project::{CueLook, SubtitleJustify};
+        let framed = |text: &str, horizontal, vertical, frame| {
+            render_cue_styled(
+                text,
+                720,
+                480,
+                CueStyle {
+                    outline: 2,
+                    vertical,
+                    horizontal,
+                    frame: Some(frame),
+                },
+            )
+        };
+        // Encore's first frame, the title-safe area: left on 72 and the bottom on 432 (90 % of 480), give or take the
+        // outline; the old area's bottom is 92 % (441.6).
+        let added = framed("Hello", SubtitleJustify::Left, 100, CueLook::TITLE_SAFE)?;
+        assert!((66..=76).contains(&added.x), "{}", added.x);
+        let bottom = added.y + added.height;
+        assert!((424..=436).contains(&bottom), "{bottom}");
+        let old = render_cue_styled(
+            "Hello",
+            720,
+            480,
+            CueStyle {
+                horizontal: SubtitleJustify::Left,
+                ..CueStyle::default()
+            },
+        )?;
+        assert_eq!(old.x, added.x);
+        assert!(old.y + old.height > bottom + 5, "{}", old.y + old.height);
+        // The old area as a frame is the subtitle of before.
+        let same = framed("Hello", SubtitleJustify::Left, 100, CueLook::OLD_AREA)?;
+        assert_eq!((same.x, same.y + same.height), (old.x, old.y + old.height));
+        // A frame of its own in the right half, from a fifth to two fifths down (360-648, 96-192).
+        let frame = [5_000, 2_000, 9_000, 4_000];
+        let up = framed("Hello", SubtitleJustify::Left, 100, frame)?;
+        assert!((354..=364).contains(&up.x), "{}", up.x);
+        assert!(
+            (184..=196).contains(&(up.y + up.height)),
+            "{}",
+            up.y + up.height
+        );
+        let top = framed("Hello", SubtitleJustify::Left, 0, frame)?;
+        assert!((90..=110).contains(&top.y), "{}", top.y);
+        let right = framed("Hello", SubtitleJustify::Right, 100, frame)?;
+        assert!(
+            (644..=654).contains(&(right.x + right.width)),
+            "{}",
+            right.x + right.width
+        );
+        let middle = framed("Hello", SubtitleJustify::Center, 100, frame)?;
+        let centre = middle.x + middle.width / 2;
+        assert!((499..=509).contains(&centre), "{centre}");
+        // Broken to the frame's width (288): more lines than in the title-safe area, none wider than the frame.
+        let long = "A line much longer than this narrow frame is wide";
+        let narrow = framed(long, SubtitleJustify::Left, 100, frame)?;
+        let wide = framed(long, SubtitleJustify::Left, 100, CueLook::TITLE_SAFE)?;
+        assert!(
+            narrow.height > wide.height,
+            "{} {}",
+            narrow.height,
+            wide.height
+        );
+        assert!(
+            narrow.x + narrow.width <= 654,
+            "{}",
+            narrow.x + narrow.width
+        );
+        // The project check: it fits the title-safe area, not a frame too low for its lines.
+        let low = [1_000, 8_000, 9_000, 9_000];
+        assert!(!cue_overflows_in(long, Some(CueLook::TITLE_SAFE), 720, 480));
+        assert!(!cue_overflows_in(long, None, 720, 480));
+        assert!(cue_overflows_in(
+            &format!("{long}\n{long}"),
+            Some(low),
+            720,
+            480
+        ));
+        assert!(!cue_overflows_in("Hello", Some(low), 720, 480));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod image_tests {
-    use super::{
-        FILL, OUTLINE, TRANSPARENT, guess_image_colors, image_pixel_value, render_image_cue,
-    };
+    use super::{ANTIALIAS, FILL, OUTLINE, TRANSPARENT, image_pixel_value, render_image_cue};
     use disccraft_project::{CueImage, ImageCueColors};
     use std::error::Error;
     use std::path::Path;
@@ -2307,6 +2414,8 @@ mod image_tests {
             ([100, 100, 100], OUTLINE),
             ([0, 160, 0], TRANSPARENT),
             ([100, 255, 100], TRANSPARENT),
+            // M6.1359: Encore's fourth colour.
+            (BLUE, ANTIALIAS),
         ] {
             assert_eq!(value(rgb), expected, "{rgb:?}");
         }
@@ -2318,6 +2427,43 @@ mod image_tests {
         assert_eq!(image_pixel_value(&[255, 255, 255], &colors), TRANSPARENT);
     }
 
+    /// M6.1359 (docs/encore-behavior.md 9.96): Encore's DVD build of 18 patches mapped with Map Colors' first colours
+    /// (background white, fill red, outline black): the blues, magenta and cyan nearest a pure blue (on a tie too)
+    /// take its fourth colour, the anti-alias colour; a blue mapped to one of the three stays that one's.
+    #[test]
+    fn colours_nearest_blue_take_the_fourth_colour() {
+        let colors = ImageCueColors::START;
+        let value = |rgb: [u8; 3]| image_pixel_value(&[rgb[0], rgb[1], rgb[2], 255], &colors);
+        for (rgb, expected) in [
+            ([0, 0, 255], ANTIALIAS),
+            ([0, 0, 200], ANTIALIAS),
+            ([0, 0, 150], ANTIALIAS),
+            ([0, 0, 110], OUTLINE),
+            ([0, 0, 80], OUTLINE),
+            ([60, 60, 255], ANTIALIAS),
+            ([120, 120, 255], ANTIALIAS),
+            ([180, 180, 255], TRANSPARENT),
+            ([0, 120, 255], ANTIALIAS),
+            ([120, 0, 255], ANTIALIAS),
+            ([255, 0, 255], ANTIALIAS),
+            ([0, 255, 255], ANTIALIAS),
+            ([0, 255, 0], OUTLINE),
+            ([128, 128, 128], TRANSPARENT),
+            ([255, 255, 0], FILL),
+            ([0, 0, 254], ANTIALIAS),
+            ([10, 10, 245], ANTIALIAS),
+            ([128, 0, 0], FILL),
+        ] {
+            assert_eq!(value(rgb), expected, "{rgb:?}");
+        }
+        let blue_outline = ImageCueColors {
+            outline: BLUE,
+            ..colors
+        };
+        assert_eq!(image_pixel_value(&[0, 0, 200, 255], &blue_outline), OUTLINE);
+        assert_eq!(image_pixel_value(&[0, 0, 100, 255], &blue_outline), OUTLINE);
+    }
+
     /// The picture is stretched to fill its area (M6.1268, as Encore), larger or smaller, nearest pixel by nearest
     /// pixel; the bitmap is the box around what is drawn, with an even height; what runs past the frame is cut.
     #[test]
@@ -2325,23 +2471,18 @@ mod image_tests {
         let dir = disccraft_test_support::TempDir::new("image-cue-draw")?;
         let path = dir.path().join("sub.png");
         write_picture(&path, 255)?;
-        let colors = guess_image_colors(&path)?;
-        // The commonest colour is the background, then the fill, then the outline.
-        assert_eq!(
-            colors,
-            ImageCueColors {
-                background: BLUE,
-                fill: WHITE,
-                outline: BLACK
-            }
-        );
+        let colors = ImageCueColors {
+            background: BLUE,
+            fill: WHITE,
+            outline: BLACK,
+        };
         // Twice its size: the red pixel, nearest to the outline, is drawn too.
         let image = CueImage {
             path: path.to_string_lossy().into_owned(),
             area: [100, 400, 180, 440],
             colors,
         };
-        let bitmap = render_image_cue(&image, 720, 480)?;
+        let bitmap = render_image_cue(&image, 720, 480)?.ok_or("drawn")?;
         assert_eq!(
             (bitmap.x, bitmap.y, bitmap.width, bitmap.height),
             (118, 406, 54, 30)
@@ -2363,7 +2504,8 @@ mod image_tests {
             },
             720,
             480,
-        )?;
+        )?
+        .ok_or("drawn")?;
         assert_eq!((half.x, half.y, half.width, half.height), (5, 2, 11, 6));
         assert_eq!(half.pixels.first(), Some(&FILL));
         assert_eq!(half.pixels.get(10), Some(&OUTLINE));
@@ -2377,7 +2519,8 @@ mod image_tests {
             },
             720,
             480,
-        )?;
+        )?
+        .ok_or("drawn")?;
         assert_eq!((cut.x, cut.y, cut.width, cut.height), (718, 476, 2, 4));
         assert!(cut.pixels.iter().all(|value| *value == OUTLINE));
 
@@ -2389,11 +2532,18 @@ mod image_tests {
             },
             720,
             480,
-        )?;
+        )?
+        .ok_or("drawn")?;
         assert_eq!((own.x, own.y, own.width, own.height), (9, 3, 27, 16));
 
-        // A picture whose every colour is nearest the background is refused, as is a frame of no size.
+        // M6.1303: a picture whose every colour is nearest the background draws nothing, as does an area off the frame
+        // (Encore imports such a picture and its check says nothing; this was an error, which stopped the build). A
+        // frame of no size is refused. (Its blue background transparent: M6.1359, the blue would take the fourth
+        // colour.)
+        let clear = dir.path().join("clear.png");
+        write_picture(&clear, 0)?;
         let nothing = CueImage {
+            path: clear.to_string_lossy().into_owned(),
             colors: ImageCueColors {
                 background: [128, 128, 128],
                 fill: [255, 0, 255],
@@ -2401,21 +2551,29 @@ mod image_tests {
             },
             ..image.clone()
         };
-        assert!(render_image_cue(&nothing, 720, 480).is_err());
+        assert_eq!(render_image_cue(&nothing, 720, 480)?, None);
+        let off = CueImage {
+            area: [720, 0, 800, 40],
+            ..image.clone()
+        };
+        assert_eq!(render_image_cue(&off, 720, 480)?, None);
         assert!(render_image_cue(&image, 0, 480).is_err());
         Ok(())
     }
 
-    /// A picture with a transparent background: the commonest opaque colour is the fill, and the background is
-    /// one the picture does not use.
+    /// A picture with a transparent background: its transparent pixels are not drawn, whatever the background colour
+    /// (here one the picture does not use; M6.1299: Map Colors starts with Encore's white, red and black, not with
+    /// colours guessed from the picture).
     #[test]
-    fn a_transparent_picture_takes_its_opaque_colours() -> Result<(), Box<dyn Error>> {
+    fn a_transparent_picture_draws_its_opaque_colours() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("image-cue-alpha")?;
         let path = dir.path().join("sub.png");
         write_picture(&path, 0)?;
-        let colors = guess_image_colors(&path)?;
-        assert_eq!((colors.fill, colors.outline), (WHITE, BLACK));
-        assert!(![WHITE, BLACK, [255, 0, 0]].contains(&colors.background));
+        let colors = ImageCueColors {
+            background: [0, 255, 0],
+            fill: WHITE,
+            outline: BLACK,
+        };
         let bitmap = render_image_cue(
             &CueImage {
                 path: path.to_string_lossy().into_owned(),
@@ -2424,7 +2582,8 @@ mod image_tests {
             },
             720,
             480,
-        )?;
+        )?
+        .ok_or("drawn")?;
         // The red pixel is opaque: nearest the outline, so drawn.
         assert_eq!(
             (bitmap.x, bitmap.y, bitmap.width, bitmap.height),

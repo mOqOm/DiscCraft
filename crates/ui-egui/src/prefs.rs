@@ -8,11 +8,13 @@
 //! まとまりは題名を枠に入れたグループ、長いページはスクロール。分類と項目は Encore のまま。
 
 use crate::DiscCraftApp;
+use crate::accessible::Accessible as _;
 use crate::i18n::{Language, tl, tlf};
 use crate::theme::Shade;
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 use craft_theme::ColorToken;
+use craft_ui::contract::{Props as _, Show as _};
 
 use disccraft_project::VideoStandard;
 use egui::Ui;
@@ -177,6 +179,21 @@ fn group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     ui.add_space(crate::theme::HAIR_GAP);
 }
 
+/// Audio Hardware Settings while it is open (M6.1315, Encore's window behind Audio Output Device…): the device and
+/// the buffer size chosen in it, saved on OK.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AudioHardware {
+    /// The output device, by name; `None`: the system's default.
+    device: Option<String>,
+    /// The buffer, in samples; `None`: the device's own.
+    buffer: Option<u32>,
+}
+
+/// The width of Audio Hardware Settings' body.
+const HARDWARE_WIDTH: f32 = 420.0;
+/// The width of its Samples slider.
+const SAMPLES_WIDTH: f32 = 200.0;
+
 /// 環境設定ダイアログの状態。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PrefsWindow {
@@ -204,6 +221,96 @@ impl DiscCraftApp {
             });
         if answer.accepted().is_some() {
             self.prefs.open = false;
+        }
+        self.audio_hardware_window(ui);
+    }
+
+    /// Audio Hardware Settings (M6.1315; Encore's opens from Audio Output Device…): the Output tab only (DiscCraft
+    /// records nothing), the device playback sounds on (one: DiscCraft plays to one device) and the buffer size. OK
+    /// keeps them.
+    fn audio_hardware_window(&mut self, ui: &mut Ui) {
+        let Some(mut draft) = self.audio_hardware.clone() else {
+            return;
+        };
+        let names = crate::audio_out::device_names();
+        let answer = crate::widgets::dialog("audio_hardware_dialog", tl!("Audio Hardware Settings"))
+            .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(HARDWARE_WIDTH);
+                // Encore's Input and Output tabs: Output alone.
+                let _ = crate::widgets::segmented(ui, tl!("Audio Hardware Settings"), true, [(true, tl!("Output"))]);
+                group(ui, tl!("Enable Devices"), |ui| {
+                    let current = draft.device.clone();
+                    let picked = crate::widgets::radio_group(ui, tl!("Enable Devices"), current.clone(), |ui| {
+                        let _ = crate::widgets::radio(ui, None::<String>, tl!("System default"));
+                        for name in &names {
+                            let _ = crate::widgets::radio(ui, Some(name.clone()), name.clone());
+                        }
+                        // A device that is not there now still shows by its name.
+                        if let Some(gone) = current.as_ref().filter(|gone| !names.contains(gone)) {
+                            let _ = crate::widgets::radio(ui, Some(gone.clone()), gone.clone());
+                        }
+                    });
+                    if let Some(picked) = picked {
+                        draft.device = picked;
+                    }
+                });
+                group(ui, tl!("Buffer Size"), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(tl!("Samples:"));
+                        let range = &crate::workspace::AUDIO_BUFFER_SAMPLES;
+                        let shown = draft.buffer.unwrap_or(*range.end() / 4);
+                        let slid = ui
+                            .scope(|ui| {
+                                ui.set_width(SAMPLES_WIDTH);
+                                craft_ui::value_drag::Slider::new(
+                                    craft_ui::contract::Bind::given(f64::from(shown)),
+                                    f64::from(*range.start())..=f64::from(*range.end()),
+                                )
+                                .step(32.0)
+                                .label(tl!("Samples:"))
+                                .show(ui)
+                            })
+                            .inner;
+                        if let Some(next) = slid.events.value().copied().filter(|next| next.is_finite()) {
+                            // `as` is exact for a value within the range.
+                            let samples = next.round().clamp(f64::from(*range.start()), f64::from(*range.end())) as u32;
+                            draft.buffer = Some(samples);
+                        }
+                        match draft.buffer {
+                            Some(samples) => ui.label(samples.to_string()),
+                            None => ui.weak(tl!("The device's own")),
+                        };
+                        if ui
+                            .add_enabled(draft.buffer.is_some(), crate::theme::dialog_button(tl!("Default")))
+                            .clicked()
+                        {
+                            draft.buffer = None;
+                        }
+                    });
+                });
+                ui.label(
+                    egui::RichText::new(tl!(
+                        "Where playback in the Monitor and the previews sounds, from the next time it starts. A larger buffer plays more smoothly on a busy computer and starts the sound later."
+                    ))
+                    .weak()
+                    .small(),
+                );
+            });
+        match answer.accepted() {
+            Some(true) => {
+                self.audio_hardware = None;
+                match crate::workspace::save_audio_hardware(draft.device.as_deref(), draft.buffer) {
+                    Ok(()) => {
+                        crate::audio_out::choose_device(draft.device);
+                        crate::audio_out::choose_buffer(draft.buffer);
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Some(false) => self.audio_hardware = None,
+            None => self.audio_hardware = Some(draft),
         }
     }
 
@@ -238,6 +345,9 @@ impl DiscCraftApp {
     }
 
     /// The category list (M6.512, as FilmCraft's): a framed list whose rows fill its width, the chosen one shaded.
+    /// M6.1445: a list as the panels' are (M6.1186, M6.1187): one stop of Tab, ↑ / ↓ / Home / End choose the page, the
+    /// row with the keyboard is outlined, and Esc closes the dialog from it. Each row was a stop of Tab of its own,
+    /// with no mark of the keyboard, the arrows did nothing, and Esc only took the keyboard off the row.
     fn prefs_categories(&mut self, ui: &mut Ui) {
         let (list, _) =
             ui.allocate_exact_size(egui::vec2(LIST_WIDTH, BODY_HEIGHT), egui::Sense::hover());
@@ -250,6 +360,7 @@ impl DiscCraftApp {
         );
         let font = egui::TextStyle::Body.resolve(ui.style());
         let mut top = list.min.y + 1.0;
+        let mut keys = crate::list_keys::Rows::new("prefs_categories");
         for category in PrefsCategory::ALL {
             let row = egui::Rect::from_min_size(
                 egui::pos2(list.min.x + 1.0, top),
@@ -283,17 +394,17 @@ impl DiscCraftApp {
                 galley,
                 color,
             );
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::Role::ListItem,
-                    ui.is_enabled(),
-                    chosen,
-                    category.label(),
-                )
-            });
+            let response =
+                response.item(|| crate::accessible::Item::entry(category.label(), "", chosen));
+            keys.row(ui, &response, chosen);
             if response.clicked() {
                 self.prefs.category = category;
             }
+        }
+        if let Some(pressed) = keys.pressed(ui.ctx(), false)
+            && let Some(category) = PrefsCategory::ALL.get(pressed.row())
+        {
+            self.prefs.category = *category;
         }
     }
 
@@ -340,6 +451,33 @@ impl DiscCraftApp {
                 "How large the Monitor plays a title's pictures: High at full size, Draft at half, Automatic at half only for HD larger than 1280 × 720."
             ),
         );
+        // M6.1304: as Encore's, the warnings turned off with Don't show again come back (grey while none is).
+        // (M6.1391: Edit Still Duration alone turned off left it grey.)
+        let hidden = crate::workspace::load_hide_dvd_features_warning()
+            || crate::workspace::load_hide_still_duration()
+            || crate::workspace::load_hide_many_buttons_warning();
+        let reset = field(ui, "", |ui| {
+            ui.add_enabled(
+                hidden,
+                crate::theme::dialog_button(tl!("Reset Warning Dialogs")),
+            )
+            .clicked()
+        });
+        note(
+            ui,
+            tl!("Shows again the warnings turned off with Don't show again."),
+        );
+        if reset && let Err(error) = crate::workspace::save_hide_dvd_features_warning(false) {
+            self.status = error;
+        }
+        // M6.1391: and Too Many Buttons.
+        if reset && let Err(error) = crate::workspace::save_hide_many_buttons_warning(false) {
+            self.status = error;
+        }
+        // M6.1336: and Edit Still Duration.
+        if reset && let Err(error) = crate::workspace::save_hide_still_duration(false) {
+            self.status = error;
+        }
         // M9.71: the autosave of a project with unsaved changes.
         let minutes = crate::workspace::load_autosave_minutes().unwrap_or(10);
         let mut chosen = None;
@@ -414,7 +552,12 @@ impl DiscCraftApp {
                     .suffix(tl!(" s")),
             );
         });
-        note(ui, tl!("The slide duration of new slideshows."));
+        note(
+            ui,
+            tl!(
+                "The slide duration of new slideshows, and the length of a picture put on a timeline."
+            ),
+        );
         field(ui, tl!("Subtitle duration:"), |ui| {
             let _ = ui.add(
                 crate::widgets::Number::new(&mut prefs.subtitle_seconds)
@@ -443,8 +586,17 @@ impl DiscCraftApp {
                 "The language of new tracks (a code such as ja or en). Empty uses the disc's audio language."
             ),
         );
-        field(ui, "", |ui| {
-            let _ = ui.check(&mut prefs.snap_subtitles, tl!("Snap subtitle clips"));
+        // M6.1303: Encore's drop-down list, Disabled (the default) or Enabled; it was a checkbox.
+        field(ui, tl!("Snap subtitle clips:"), |ui| {
+            let chosen =
+                crate::select::Choice::new(tl!("Snap subtitle clips:"), prefs.snap_subtitles)
+                    .options([(false, tl!("Disabled")), (true, tl!("Enabled"))])
+                    .width(CHOICE_WIDTH)
+                    .show(ui)
+                    .picked;
+            if let Some(snap) = chosen {
+                prefs.snap_subtitles = snap;
+            }
         });
         note(
             ui,
@@ -461,18 +613,33 @@ impl DiscCraftApp {
         }
     }
 
-    /// "Audio/Video Output" (Encore: the audio output device, and video out to DV or another monitor): the device
-    /// playback sounds on. Video goes to DiscCraft's own Monitor only.
+    /// "Audio/Video Output", as Encore's: Audio Out has the button that opens Audio Hardware Settings (the device
+    /// playback sounds on and its buffer, M6.1315); Video Out has the same device as a list, and where the video goes
+    /// out (DiscCraft's own: a window or another display).
     fn prefs_audio_video(&mut self, ui: &mut Ui) {
+        group(ui, tl!("Audio Out"), |ui| {
+            if ui.push_button(tl!("Audio Output Device…")).clicked() {
+                self.audio_hardware = Some(AudioHardware {
+                    device: crate::workspace::load_audio_device(),
+                    buffer: crate::workspace::load_audio_buffer(),
+                });
+            }
+        });
+        group(ui, tl!("Video Out"), |ui| self.prefs_video_out(ui));
+    }
+
+    /// Preferences ▸ Audio/Video Output ▸ Video Out: the audio device (Audio Hardware Settings' too), where the video
+    /// goes out and whether it stays up in the background.
+    fn prefs_video_out(&mut self, ui: &mut Ui) {
         let current = crate::workspace::load_audio_device();
         let names = crate::audio_out::device_names();
         let mut chosen: Option<Option<String>> = None;
-        field(ui, tl!("Audio output device:"), |ui| {
+        field(ui, tl!("Audio Device:"), |ui| {
             // A device that is not there now still shows by its name.
             let shown = current
                 .clone()
                 .unwrap_or_else(|| tl!("System default").to_string());
-            chosen = crate::select::Choice::new(tl!("Audio output device:"), current.clone())
+            chosen = crate::select::Choice::new(tl!("Audio Device:"), current.clone())
                 .option(None, tl!("System default"))
                 .options(names.iter().map(|name| (Some(name.clone()), name.clone())))
                 .unlisted(shown)
@@ -517,9 +684,9 @@ impl DiscCraftApp {
         };
         let current = self.video_output;
         let mut output = current;
-        field(ui, tl!("Video output:"), |ui| {
+        field(ui, tl!("Video Device:"), |ui| {
             let displays = 1..=u32::try_from(displays.len()).unwrap_or(0);
-            if let Some(picked) = crate::select::Choice::new(tl!("Video output:"), current)
+            if let Some(picked) = crate::select::Choice::new(tl!("Video Device:"), current)
                 .options(
                     [VideoOutput::Off, VideoOutput::Window]
                         .into_iter()
@@ -538,7 +705,7 @@ impl DiscCraftApp {
         let toggled = field(ui, "", |ui| {
             ui.check(
                 &mut background_off,
-                tl!("Disable video output when in the background"),
+                tl!("Disable video output when in the background."),
             )
             .changed()
         });
@@ -649,6 +816,7 @@ impl DiscCraftApp {
             {
                 let removed = disccraft_engine::clear_media_cache();
                 app.durations.clear();
+                crate::title_formats::clear();
                 app.thumbnails.clear();
                 app.status = tlf!("Media cache cleaned: {n} files", n = removed);
             }
@@ -735,7 +903,7 @@ impl DiscCraftApp {
         if open {
             self.user_library = crate::user_library::UserLibrary::load();
             self.styles.user = crate::styles_panel::UserStyles::load();
-            self.library.set = crate::library_panel::LibrarySet::default();
+            self.library.set = crate::library_panel::LibrarySet::left_with(&self.user_library);
             self.library.selected = None;
             self.styles.selected = None;
         } else if let Err(error) = self
@@ -743,7 +911,7 @@ impl DiscCraftApp {
             .save()
             .and_then(|()| self.styles.user.save())
         {
-            self.status = error;
+            self.status = tlf!("Could not save the library: {error}", error = error);
         }
     }
 
@@ -1208,5 +1376,33 @@ mod tests {
                 .collect();
             assert!(clashes.is_empty(), "{category:?}: {clashes:?}");
         }
+    }
+
+    /// M6.1303: Snap subtitle clips is Encore's drop-down list (Disabled, the default, or Enabled) under its label; it
+    /// was a checkbox. (Nothing is chosen here: the tests share the saved preferences.)
+    #[test]
+    fn snapping_subtitle_clips_is_a_drop_down_list() {
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        window.app.prefs.open = true;
+        window.app.prefs.category = PrefsCategory::Timelines;
+        let _ = window.settle();
+        let snap = window.app.timeline_prefs.snap_subtitles;
+        let shown = if snap { "Enabled" } else { "Disabled" };
+        assert!(window.shows("Snap subtitle clips:") && window.shows(shown));
+        let told = window.told();
+        assert!(
+            told.iter()
+                .all(|(_, node)| node.role() != egui::accesskit::Role::CheckBox
+                    || !node
+                        .label()
+                        .is_some_and(|label| label.starts_with("Snap subtitle clips"))),
+            "no checkbox"
+        );
+        assert!(told.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::ComboBox
+                && node.label() == Some("Snap subtitle clips")
+        }));
     }
 }

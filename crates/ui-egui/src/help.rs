@@ -8,6 +8,7 @@
 
 use crate::actions::Action;
 use crate::app::DiscCraftApp;
+use crate::crash_log::without_user;
 use crate::i18n::{Language, tl, tlf};
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
@@ -50,7 +51,7 @@ pub(crate) fn version_text() -> String {
 
 /// The log file this run writes (craft-platform's `disccraft.log`, or `disccraft-<pid>.log` beside a running
 /// DiscCraft), once it is open.
-static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+pub(crate) static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 
 /// Adds a line to the log (one line however many lines `text` has): the commands run, their errors and the status
 /// messages (M9.73: through the `log` crate into craft-platform's log file).
@@ -71,34 +72,6 @@ pub fn enable_media_cache() {
     if let Some(dir) = crate::workspace::media_cache_dir() {
         disccraft_engine::enable_media_cache(&dir);
     }
-}
-
-/// The log and the crash log (M9.73, craft-libs' craft-platform as the other Craft apps keep theirs): DiscCraft's
-/// records and the libraries' warnings go to `disccraft.log` in [`logs_dir`] from the start of the run (the two runs
-/// before stay as `.1` and `.2`), and a panic is written with its backtrace to a crash log there. Called once by the
-/// application at start (not by tests).
-pub fn install_crash_log() {
-    const NAMES: craft_platform::logs::LogNames = craft_platform::logs::LogNames::new("disccraft");
-    let logger = craft_platform::logs::install(NAMES);
-    // (M6.1170: a crash record said 0.1.0 of every release.)
-    let version = version::text();
-    craft_platform::logs::crash::install("DiscCraft", version, None);
-    let (Some(logger), Some(dir)) = (logger, logs_dir()) else {
-        return;
-    };
-    match logger.attach_dir(&dir) {
-        Ok(path) => {
-            log::info!(
-                "DiscCraft {} on {} ({})",
-                version,
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            );
-            let _ = LOG_FILE.set(path);
-        }
-        Err(error) => log::warn!("no log file: {error}"),
-    }
-    craft_platform::logs::crash::install("DiscCraft", version, Some(dir));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -177,10 +150,11 @@ fn readable_files() -> (String, String, String, String) {
     (video, audio, images, subtitles)
 }
 
-/// The report as text, for the clipboard (one `label: value` line a row).
+/// The report as text, for the clipboard (one `label: value` line a row), without the name of the user's folder: it goes
+/// into reports of problems (M6.1360).
 pub(crate) fn report_text(rows: &[(&str, String)]) -> String {
     rows.iter()
-        .map(|(label, value)| format!("{label}: {value}\n"))
+        .map(|(label, value)| format!("{label}: {}\n", without_user(value)))
         .collect()
 }
 
@@ -242,7 +216,7 @@ impl DiscCraftApp {
             Err(error) => tlf!(
                 "Could not open {path}: {reason}",
                 path = url,
-                reason = error
+                reason = crate::photocraft::not_opened_words(&error)
             ),
         };
     }

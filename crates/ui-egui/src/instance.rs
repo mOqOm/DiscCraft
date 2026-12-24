@@ -261,9 +261,11 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    /// The requests of `instance`, waiting a moment for them: the server takes `app.activate` on its own threads.
+    /// The requests of `instance`, waiting for them (at most [`disccraft_test_support::LONGEST_WAIT`]): the server
+    /// takes `app.activate` on its own threads.
     fn requests(instance: &mut Instance) -> Vec<Request> {
-        for _ in 0..100 {
+        let started = std::time::Instant::now();
+        while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
             let taken = instance.take();
             if !taken.is_empty() {
                 return taken;
@@ -347,7 +349,8 @@ mod tests {
         let later_opens = |window: &mut crate::ui_test::Window, path: &std::path::Path| {
             assert!(hand_off_in(&dir, Some(path), later, allow));
             let mut commands = Vec::new();
-            for _ in 0..100 {
+            let started = std::time::Instant::now();
+            while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
                 commands = window.hidden_pass();
                 if !commands.is_empty() {
                     break;

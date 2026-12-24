@@ -2,8 +2,9 @@
 //! the pixel aspect ratio the file says, or one chosen here, and whether a picture's alpha channel is ignored.
 //!
 //! The dialog is Encore's: "Use the asset's pixel aspect ratio: <the file's>" / "Specify pixel aspect ratio:
-//! [list]" / "Ignore alpha channel" (for pictures: video assets carry none) / OK and Cancel. A picture the size of a
-//! DVD frame has SD pixels of its own (Encore: "SD NTSC (0.9091)").
+//! [list]" / "Ignore alpha channel" (for pictures: video assets carry none) / OK and Cancel. M6.1297: the file's is
+//! named as Encore names it (square, or standard definition's at 4:3 or 16:9: a 720 x 480 PNG that says nothing is
+//! "SD NTSC (0.9091)", though drawn of square pixels; the engine's `asset.pixelAspect` gives it as "named").
 
 use crate::widgets::CraftWidgets as _;
 use disccraft_project::{AssetId, AssetKind};
@@ -31,6 +32,8 @@ pub(crate) struct InterpretDraft {
     asset: AssetId,
     /// The file's own pixel aspect ratio; `None` when the file cannot be opened as video.
     file: Option<(u32, u32)>,
+    /// M6.1297: the one Encore names the file's own (`None` when the file cannot be opened).
+    named: Option<(u32, u32)>,
     /// "Specify pixel aspect ratio" is chosen.
     specify: bool,
     /// The ratio specified.
@@ -62,6 +65,19 @@ pub(crate) fn aspect_text(aspect: (u32, u32)) -> String {
     }
 }
 
+/// M6.1297: how Encore's Interpret Footage names a pixel aspect ratio of an asset's own (not as its list names them):
+/// square, and standard definition's at 4:3 and 16:9; another (none Encore names) by its numbers.
+fn named_text(aspect: (u32, u32)) -> String {
+    match aspect {
+        (1, 1) => tl!("Square Pixels (1.0)").to_string(),
+        (10, 11) => tl!("SD NTSC (0.9091)").to_string(),
+        (40, 33) => tl!("SD NTSC Widescreen (1.2121)").to_string(),
+        (128, 117) => tl!("SD PAL (1.0940)").to_string(),
+        (512, 351) => tl!("SD PAL Widescreen (1.4587)").to_string(),
+        _ => aspect_text(aspect),
+    }
+}
+
 /// `[width, height]` of a command's result.
 fn pair(value: Option<&Value>) -> Option<(u32, u32)> {
     let part = |index: usize| {
@@ -89,6 +105,7 @@ impl DiscCraftApp {
             return;
         };
         let file = pair(found.get("file"));
+        let named = pair(found.get("named"));
         let chosen = pair(found.get("chosen"));
         let picture = self
             .session
@@ -99,6 +116,7 @@ impl DiscCraftApp {
         self.interpret_footage_dialog = Some(InterpretDraft {
             asset,
             file,
+            named,
             specify: chosen.is_some(),
             // Encore's list starts at Square Pixels when nothing is chosen.
             chosen: chosen.unwrap_or((1, 1)),
@@ -121,13 +139,11 @@ impl DiscCraftApp {
             .show(ui, |ui| {
                 ui.set_width(420.0);
                 ui.label(tl!("Pixel Aspect Ratio"));
-                // Encore names a DVD-sized picture's own shape "SD NTSC (0.9091)" (a 720 x 480 PNG; the PAL one by
-                // the same pattern).
-                let own = match draft.file {
-                    Some((8, 9) | (9, 10)) if draft.picture => tl!("SD NTSC (0.9091)").to_string(),
-                    Some((16, 15)) if draft.picture => tl!("SD PAL (1.0940)").to_string(),
-                    Some(aspect) => aspect_text(aspect),
-                    None => tl!("Unknown").to_string(),
+                // As Encore names it (M6.1297), else the file's.
+                let own = match (draft.named, draft.file) {
+                    (Some(aspect), _) => named_text(aspect),
+                    (None, Some(aspect)) => aspect_text(aspect),
+                    (None, None) => tl!("Unknown").to_string(),
                 };
                 // The two ways as one group: the file's, or one chosen in the list beside the second.
                 let shown_aspect = draft.chosen;
@@ -227,7 +243,26 @@ impl DiscCraftApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHOICES, choice_of};
+    use super::{CHOICES, choice_of, named_text};
+
+    /// M6.1297: the file's own is named as Encore's Interpret Footage names it, not as its list does (in the
+    /// interface's language: the tests share it).
+    #[test]
+    fn an_assets_own_pixels_are_named_as_encore_names_them() {
+        use crate::i18n::{Language, t};
+        for (aspect, name) in [
+            ((1, 1), "Square Pixels (1.0)"),
+            ((10, 11), "SD NTSC (0.9091)"),
+            ((40, 33), "SD NTSC Widescreen (1.2121)"),
+            ((128, 117), "SD PAL (1.0940)"),
+            ((512, 351), "SD PAL Widescreen (1.4587)"),
+        ] {
+            assert_eq!(named_text(aspect), t(name), "{name}");
+            assert!(Language::Ja.has(name), "{name}");
+        }
+        // None Encore names: its numbers.
+        assert_eq!(named_text((8, 9)), "8:9 (0.8889)");
+    }
 
     #[test]
     fn a_ratio_is_named_when_it_is_one_of_the_offered() {

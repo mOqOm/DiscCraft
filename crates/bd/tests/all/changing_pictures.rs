@@ -185,9 +185,25 @@ fn a_dvds_video_that_changes_its_shape_is_converted() {
         ClipTrim::default(),
     );
     assert!(as_it_is && pictures.len() == 2 * PICTURES);
-    // An HD part after it stopped the build.
+    // An HD part after it stopped the build. M6.1385: it is drawn with its own square pixels, between bars above and
+    // below it as thick as those of the 16:9 SD part after the 4:3 one (16:9 in 4:3): it was drawn with the SD part's
+    // pixels, a fifteenth too wide, and its bars were 3 % of the lines thicker.
+    let (_, letterboxed) = built(
+        &ffmpeg,
+        &dir.join("shapes.ts"),
+        &dir.join("disc"),
+        None,
+        ClipTrim::default(),
+    );
+    let letterbox = letterboxed[PICTURES + PICTURES / 2].0;
+    assert!((letterbox - 0.75).abs() < 0.05, "{letterbox}");
     let hd = of(("1280x720", "16:9"));
-    let video = joined(&ffmpeg, &dir, &[narrow, hd], "sizes.ts");
+    let video = joined(&ffmpeg, &dir, &[narrow, hd.clone()], "sizes.ts");
+    // (Its conversions in the cache are made again.)
+    assert!(disccraft_transcode::drew_others_with_its_pixels(&video));
+    assert!(!disccraft_transcode::drew_others_with_its_pixels(
+        &dir.join("same.ts")
+    ));
     let (as_it_is, pictures) = built(
         &ffmpeg,
         &video,
@@ -197,6 +213,29 @@ fn a_dvds_video_that_changes_its_shape_is_converted() {
     );
     assert!(!as_it_is);
     assert_eq!(pictures.len(), 2 * PICTURES);
+    for (number, (lines, _)) in pictures[PICTURES..].iter().enumerate() {
+        assert!(
+            (lines - letterbox).abs() < 0.01,
+            "sizes.ts, HD picture {number}: {lines}, not {letterbox}"
+        );
+    }
+    // M6.1385: after a 16:9 SD part, one of 16:9 HD is as high as it (it was drawn 64/45 too wide, at 70 % of its lines).
+    let video = joined(&ffmpeg, &dir, &[wide, hd], "wide-sizes.ts");
+    let (as_it_is, pictures) = built(
+        &ffmpeg,
+        &video,
+        &dir.join("disc"),
+        None,
+        ClipTrim::default(),
+    );
+    assert!(!as_it_is);
+    assert_eq!(pictures.len(), 2 * PICTURES);
+    for (number, (lines, _)) in pictures.iter().enumerate() {
+        assert!(
+            (lines - letterbox).abs() < 0.01,
+            "wide-sizes.ts, picture {number}: {lines}, not {letterbox}"
+        );
+    }
 }
 
 #[test]
@@ -225,4 +264,86 @@ fn a_blu_rays_video_that_changes_its_size_is_converted() {
         let video = joined(&ffmpeg, &dir, &[hd.clone(), sd.clone()], name);
         check(&ffmpeg, &dir, &video, Some(BdCodec::H264), (1.0, 0.75));
     }
+}
+
+/// `count` white pictures of `size` in the shape `aspect`, every one a key picture, coded as `coding` says, in `name`.
+fn keys(
+    ffmpeg: &Path,
+    dir: &TempDir,
+    (size, aspect): (&str, &str),
+    count: usize,
+    coding: &str,
+    name: &str,
+) -> PathBuf {
+    let out = dir.join(name);
+    let args = format!(
+        "-f lavfi -i color=white:size={size}:rate=25 -frames:v {count} -pix_fmt yuv420p {coding} -aspect {aspect} \
+         -f mpegts @"
+    );
+    assert!(run(ffmpeg, &args, &[&out]), "{name}");
+    out
+}
+
+/// M6.1410: a part of two pictures of another shape among 3000 key pictures (a broadcast's advertisement in a recording
+/// of hours) was not seen: of so many, 1024 were looked at, and the two were between two of them. The video went on the
+/// disc as it was, two pictures of 16:9 in a title of 4:3 (or of HD in a DVD's), and nothing said so. The reading that
+/// makes the index sees every sequence header and parameter set now.
+#[test]
+fn a_short_part_among_many_key_pictures_is_seen() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("short-kinds").unwrap();
+    let mpeg2 = "-c:v mpeg2video -b:v 1M -g 1 -bf 0";
+    // (The sampling looked at the pictures 1522, 1525 and 1528 of 2999.)
+    let parts = |coding: &str, kinds: [(&str, &str); 2], name: &str| {
+        let before = keys(&ffmpeg, &dir, kinds[0], 1526, coding, "before.ts");
+        let short = keys(&ffmpeg, &dir, kinds[1], 2, coding, "between.ts");
+        let after = keys(&ffmpeg, &dir, kinds[0], 1472, coding, "after.ts");
+        joined(&ffmpeg, &dir, &[before, short, after], name)
+    };
+    let is_short = |others: &[(f64, f64)]| matches!(others, [(from, to)] if (from - 61.04).abs() < 0.05 && (to - 61.12).abs() < 0.05);
+    let narrow = ("352x288", "4:3");
+    for name in ["short.ts", "short.vob", "short.mpg", "short.m2ts"] {
+        let video = parts(mpeg2, [narrow, ("352x288", "16:9")], name);
+        let others = disccraft_transcode::other_kinds(&video);
+        assert!(is_short(&others), "{name}: {others:?}");
+    }
+    let video = parts(mpeg2, [narrow, ("1440x1080", "16:9")], "hd.ts");
+    let others = disccraft_transcode::other_kinds(&video);
+    assert!(is_short(&others), "hd.ts: {others:?}");
+    // It is converted.
+    let mut p = Project::default();
+    p.settings.standard = VideoStandard::Pal;
+    p.settings.kind = DiscKind::Dvd;
+    let v = p.add_asset(&video).unwrap();
+    let t = p.add_timeline(v, Some("Main".to_string())).unwrap();
+    p.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+    assert!(!disccraft_dvd::asset_goes_as_is(&p, v));
+    let h264 = "-c:v libx264 -preset ultrafast -crf 30 -x264-params keyint=1:aud=1";
+    if run(
+        &ffmpeg,
+        "-f lavfi -i color=white:size=352x288 -frames:v 1 -c:v libx264 -f null -",
+        &[],
+    ) {
+        let video = parts(h264, [narrow, ("704x576", "4:3")], "h264.ts");
+        let others = disccraft_transcode::other_kinds(&video);
+        assert!(is_short(&others), "h264.ts: {others:?}");
+    } else {
+        eprintln!("ffmpeg cannot make H.264 (no libx264?); skipping its part");
+    }
+    // Recordings joined as they were made, whose clocks say the same times again: the change in the second one is at
+    // the start of it, not of the first one.
+    let first = keys(&ffmpeg, &dir, narrow, 24, mpeg2, "first.ts");
+    let second = keys(&ffmpeg, &dir, ("352x288", "16:9"), 24, mpeg2, "second.ts");
+    let mut bytes = std::fs::read(&first).unwrap();
+    bytes.extend(std::fs::read(&second).unwrap());
+    let video = dir.join("again.ts");
+    std::fs::write(&video, bytes).unwrap();
+    let others = disccraft_transcode::other_kinds(&video);
+    assert!(
+        matches!(others[..], [(from, to)] if (from - 0.96).abs() < 0.05 && to.is_infinite()),
+        "again.ts: {others:?}"
+    );
 }

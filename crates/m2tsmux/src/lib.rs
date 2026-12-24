@@ -27,8 +27,8 @@ pub use lpcm::{
 };
 pub use mux::{STOPPED, mux_m2ts, mux_m2ts_stoppable, mux_m2ts_with, plan_m2ts};
 pub use psi::crc32_mpeg;
-pub use read::pes_payloads;
-pub use room::{Buffer, Picture, Room, Sound, unit_packets};
+pub use read::{PesPlace, pes_payloads, pes_places};
+pub use room::{Buffer, Graphic, Picture, Room, Sound, unit_packets};
 
 use std::fmt;
 

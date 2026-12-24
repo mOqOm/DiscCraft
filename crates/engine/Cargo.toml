@@ -23,6 +23,8 @@ disccraft-psmux.workspace = true
 disccraft-motion.workspace = true
 disccraft-menu.workspace = true
 roxmltree.workspace = true
+# M6.1457: where the application keeps its media cache, read from its settings (`own_folders`).
+craft-settings.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 png.workspace = true
@@ -38,6 +40,8 @@ disccraft-spu.workspace = true
 disccraft-ac3enc.workspace = true
 # MPEG-2 streams with soft pulldown (M6.812).
 disccraft-mpeg2venc.workspace = true
+# Pictures for still clips (M6.1336).
+png.workspace = true
 
 [lints]
 workspace = true

@@ -8,18 +8,29 @@
     clippy::indexing_slicing
 )]
 
+mod window;
+
+use disccraft_platform::crash::Trial as Crash;
+use disccraft_ui_egui::graphics::KeptPictures;
 use disccraft_ui_egui::{
     DiscCraftApp, ResetQuestion, apply_theme, enable_media_cache, framework, install_crash_log,
-    install_fonts,
+    install_fonts, log_the_end,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// M6.500: mimalloc as the allocator. A transcode asks for pictures of megabytes many times a second; the system's
 /// allocator gave each fresh pages (half a million page faults a second), on which several transcodes side by side
 /// waited for one another. mimalloc reuses its own pages: five clips at once went 1.8 times as fast.
+#[cfg(not(windows))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+/// M6.1360: on Windows, what it refuses is in the crash log. (The program ends then, and no panic says so.)
+#[cfg(windows)]
+#[global_allocator]
+static GLOBAL: disccraft_platform::crash::Recording<mimalloc::MiMalloc> =
+    disccraft_platform::crash::Recording(mimalloc::MiMalloc);
 
 struct AppWrapper {
     /// DiscCraft, once it has started.
@@ -31,6 +42,8 @@ struct AppWrapper {
 
 impl AppWrapper {
     fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Self {
+        // M6.1355: the pictures given to the window's renderer, for another one.
+        KeptPictures::keep(&cc.egui_ctx);
         // The UI runtime the panels' docking and the menu bar are built on (M9.54), before the fonts, which it notes.
         framework::install(&cc.egui_ctx);
         install_fonts(&cc.egui_ctx);
@@ -179,6 +192,24 @@ impl Launch {
     }
 }
 
+/// A crash made to happen, to see what is recorded of it (M6.1360, docs/testing.md): `DISCCRAFT_CRASH`, `panic`, `address`,
+/// `stack` or `memory`, and with `panic@5` five seconds after the window opened instead of before it.
+fn crash_asked_for(asked: &str) -> Option<(Crash, Option<Duration>)> {
+    let (crash, seconds) = match asked.split_once('@') {
+        Some((crash, seconds)) => (crash, Some(seconds.trim().parse().ok()?)),
+        None => (asked, None),
+    };
+    Some((
+        Crash::named(crash.trim())?,
+        seconds.map(Duration::from_secs),
+    ))
+}
+
+/// What `DISCCRAFT_CRASH` asks for.
+fn crash_in_the_environment() -> Option<(Crash, Option<Duration>)> {
+    crash_asked_for(&std::env::var("DISCCRAFT_CRASH").ok()?)
+}
+
 fn main() -> ExitCode {
     // M9.65: on Windows the update helper is a copy of this program started with `--finish-update`: it waits for
     // DiscCraft to exit, installs the update and starts the new DiscCraft.
@@ -197,6 +228,9 @@ fn main() -> ExitCode {
     }
     // A crash leaves the session log behind (Help ▸ Reveal Log Files… shows the folder).
     install_crash_log();
+    if let Some((crash, None)) = crash_in_the_environment() {
+        crash.happen();
+    }
     let launch = match Launch::parse(std::env::args_os().skip(1)) {
         Ok(launch) => launch,
         Err(error) => {
@@ -226,47 +260,20 @@ usage: disccraft [PROJECT] [--control <PORT>]"
         return ExitCode::FAILURE;
     }
 
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("DiscCraft")
-            // Like Encore, start maximized; the panels take their share of the screen.
-            .with_inner_size([1280.0, 800.0])
-            .with_maximized(true)
-            // Files dragged in from Explorer are imported into the project (as in Encore).
-            .with_drag_and_drop(true)
-            // The application icon (assets/app-icon) on the window and the taskbar, and the ID the Linux desktop
-            // file names (Wayland app ID, X11 window class).
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!(
-                    "../../../assets/app-icon/hicolor/256x256/apps/io.github.mOqOm.DiscCraft.png"
-                ))
-                .unwrap_or_default(),
-            )
-            .with_app_id("io.github.mOqOm.DiscCraft"),
-        ..Default::default()
-    };
-
-    match eframe::run_native(
-        "DiscCraft",
-        options,
-        Box::new(move |cc| Ok(Box::new(AppWrapper::new(cc, launch)))),
-    ) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            use std::io::Write;
-            // A closed error stream is not a reason to panic.
-            let _ = writeln!(std::io::stderr(), "DiscCraft could not start: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    let code = window::run(launch);
+    log_the_end();
+    code
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::Launch;
+    use super::{Crash, Launch, crash_asked_for, crash_in_the_environment};
+    use disccraft_ui_egui::install_crash_log;
     use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
 
     fn parse(args: &[&str]) -> Result<Launch, String> {
         Launch::parse(args.iter().map(std::ffi::OsString::from))
@@ -286,6 +293,97 @@ mod tests {
             &["--control", "70000"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_crash_is_asked_for_by_name() {
+        let five = Some(Duration::from_secs(5));
+        assert_eq!(crash_asked_for("panic"), Some((Crash::Panic, None)));
+        assert_eq!(crash_asked_for("stack@5"), Some((Crash::Stack, five)));
+        assert_eq!(crash_asked_for(" memory @ 5"), Some((Crash::Memory, five)));
+        for nothing in ["", "1", "panic@", "panic@soon", "@5"] {
+            assert_eq!(crash_asked_for(nothing), None, "{nothing:?}");
+        }
+    }
+
+    /// Not a test of its own: the program that [`crash_record`] starts, which crashes as `DISCCRAFT_CRASH` says.
+    #[test]
+    fn the_program_that_crashes() {
+        if std::env::var_os("DISCCRAFT_CRASH_TRIAL").is_some() {
+            install_crash_log();
+            crash_in_the_environment().unwrap().0.happen_quietly();
+        }
+    }
+
+    /// What is in the crash log after a DiscCraft with settings of its own crashed as `crash` says.
+    fn crash_record(crash: &str) -> String {
+        let home = disccraft_test_support::TempDir::new("crash-log").unwrap();
+        let ended = Command::new(std::env::current_exe().unwrap())
+            .args(["tests::the_program_that_crashes", "--exact", "--nocapture"])
+            .env("DISCCRAFT_CRASH", crash)
+            .env("DISCCRAFT_CRASH_TRIAL", "1")
+            .envs(
+                [
+                    "APPDATA",
+                    "LOCALAPPDATA",
+                    "HOME",
+                    "XDG_CONFIG_HOME",
+                    "XDG_DATA_HOME",
+                ]
+                .map(|name| (name, home.path())),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!ended.success(), "{crash}: {ended}");
+        crash_logs(home.path())
+    }
+
+    fn crash_logs(folder: &std::path::Path) -> String {
+        std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    crash_logs(&path)
+                } else if name.starts_with("crash-") {
+                    std::fs::read_to_string(&path).unwrap()
+                } else {
+                    String::new()
+                }
+            })
+            .collect()
+    }
+
+    /// M6.1360: a crash record says which build it is of and where it was, whatever ended the program, and not who used it.
+    #[test]
+    fn a_crash_leaves_its_places_and_not_the_user() {
+        let ends: &[(&str, &str)] = &[
+            ("panic", "mid > len (at crates"),
+            #[cfg(windows)]
+            ("address", "access violation (0xc0000005) at "),
+            #[cfg(windows)]
+            ("stack", "stack overflow (0xc00000fd) at "),
+            #[cfg(windows)]
+            ("memory", "no memory: "),
+        ];
+        let program = std::env::current_exe().unwrap();
+        let program = program.file_name().unwrap().to_str().unwrap();
+        for (crash, said) in ends {
+            let record = crash_record(crash);
+            assert_eq!(record.matches("=== DiscCraft ").count(), 1, "{record}");
+            assert_eq!(record.matches("\nbuild: DiscCraft ").count(), 1, "{record}");
+            assert!(record.contains(said), "{crash}: {record}");
+            let places = record.matches(&format!("\n  {program}+0x")).count();
+            assert!(places > 3, "{crash}: {record}");
+            // (The backtrace names source files in the folder of who built this.)
+            if let Some(user) = std::env::var_os(if cfg!(windows) { "USERNAME" } else { "USER" }) {
+                let folder = format!("Users\\{}\\", user.to_string_lossy());
+                assert!(!record.contains(&folder), "{crash}: {record}");
+            }
         }
     }
 }

@@ -220,7 +220,7 @@ impl ByteSource for Noted<'_> {
 }
 
 /// Where in the file unit `unit` of stream `stream` starts: where reading it begins.
-fn place(source: &fs::File, file: &File, (stream, unit): (usize, usize)) -> Option<u64> {
+pub(crate) fn place(source: &fs::File, file: &File, (stream, unit): (usize, usize)) -> Option<u64> {
     let noted = Noted {
         source,
         at: Cell::new(None),

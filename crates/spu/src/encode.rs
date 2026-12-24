@@ -1,8 +1,8 @@
 //! SPU encoder.
 
 use crate::{
-    Bitmap, LineChange, MAX_HEIGHT, MAX_SPU_SIZE, MAX_WIDTH, SpuError, SpuParams, rle::encode_line,
-    spu_error,
+    Bitmap, LineChange, Look, MAX_DCSQS, MAX_HEIGHT, MAX_SPU_SIZE, MAX_WIDTH, SpuError, SpuParams,
+    rle::encode_line, spu_error,
 };
 
 const HEADER_SIZE: usize = 4;
@@ -54,6 +54,141 @@ pub(crate) fn encode_changed(
         push_u8(&mut out, 0xFF);
     }
     Ok(out)
+}
+
+/// M6.1446: a unit of `bitmap` at `params`'s place that shows `looks` one after another (as [`crate::decode_looks`]
+/// gives them, the first from its start), up to `params`'s stop time: [`encode_changed`] with the one look's colours
+/// for one. More each come in a control sequence of their own at their time, with their colours and contrasts, and
+/// their colour changes when they have others than the look before.
+///
+/// # Errors
+///
+/// As [`encode_changed`]; also for no looks, for looks whose times do not go up from the start to before the stop time,
+/// and for more control sequences than a unit is read with (64).
+pub(crate) fn encode_looks(
+    bitmap: &Bitmap,
+    params: &SpuParams,
+    looks: &[Look],
+) -> Result<Vec<u8>, SpuError> {
+    let [first, rest @ ..] = looks else {
+        return Err(spu_error("no looks"));
+    };
+    let first_params = SpuParams {
+        colors: first.colors,
+        alpha: first.alpha,
+        ..params.clone()
+    };
+    if rest.is_empty() {
+        return encode_changed(bitmap, &first_params, &first.changes);
+    }
+    validate_inputs(bitmap, &first_params)?;
+    let sequences = looks
+        .len()
+        .saturating_add(usize::from(params.stop_delay.is_some()));
+    if sequences > MAX_DCSQS {
+        return Err(spu_error("too many looks"));
+    }
+    let first_changes = crate::changes::command(&first.changes)
+        .ok_or_else(|| spu_error("colour changes do not fit in a command"))?;
+    // The commands of each control sequence after the first, at its time.
+    let mut later: Vec<(u16, Vec<u8>)> = Vec::with_capacity(sequences);
+    let (mut delay, mut changes) = (0, &first.changes);
+    for look in rest {
+        if look.delay <= delay {
+            return Err(spu_error("looks out of order"));
+        }
+        validate_nibbles(look.colors)?;
+        validate_nibbles(look.alpha)?;
+        delay = look.delay;
+        let mut commands = Vec::new();
+        push_set_color(&mut commands, look.colors);
+        push_set_contr(&mut commands, look.alpha);
+        if look.changes != *changes {
+            commands.extend(changes_command(bitmap, params, look)?);
+            changes = &look.changes;
+        }
+        commands.push(0xFF);
+        later.push((look.delay, commands));
+    }
+    if let Some(stop) = params.stop_delay {
+        if stop <= delay {
+            return Err(spu_error("a look after the stop time"));
+        }
+        later.push((stop, vec![0x02, 0xFF]));
+    }
+    let (top_data, bottom_data) = encode_fields(bitmap)?;
+    let top_offset = HEADER_SIZE;
+    let bottom_offset = top_offset.saturating_add(top_data.len());
+    let first_offset = bottom_offset.saturating_add(bottom_data.len());
+    // Where each control sequence after the first starts, then where the last one ends.
+    let mut offsets = Vec::with_capacity(later.len().saturating_add(1));
+    let mut at = first_offset
+        .saturating_add(DCSQ1_LEN)
+        .saturating_add(first_changes.len());
+    for (_, commands) in &later {
+        offsets.push(at);
+        at = at.saturating_add(4).saturating_add(commands.len());
+    }
+    let pad = at % 2 == 1;
+    let total_size = at.saturating_add(usize::from(pad));
+    if total_size > MAX_SPU_SIZE {
+        return Err(spu_error("SPU too large"));
+    }
+    let mut out = Vec::with_capacity(total_size);
+    push_header(&mut out, total_size, first_offset)?;
+    out.extend_from_slice(&top_data);
+    out.extend_from_slice(&bottom_data);
+    push_u16(&mut out, 0);
+    push_u16_usize(&mut out, offsets.first().copied().unwrap_or(first_offset))?;
+    push_set_color(&mut out, first.colors);
+    push_set_contr(&mut out, first.alpha);
+    push_set_darea(&mut out, params.x, params.y, bitmap.width, bitmap.height)?;
+    push_set_dspxa(&mut out, top_offset, bottom_offset)?;
+    out.extend_from_slice(&first_changes);
+    push_u8(&mut out, if params.forced { 0x00 } else { 0x01 });
+    push_u8(&mut out, 0xFF);
+    for (number, (delay, commands)) in later.iter().enumerate() {
+        let own = offsets.get(number).copied().unwrap_or(first_offset);
+        let next = offsets
+            .get(number.saturating_add(1))
+            .copied()
+            .unwrap_or(own);
+        push_u16(&mut out, *delay);
+        push_u16_usize(&mut out, next)?;
+        out.extend_from_slice(commands);
+    }
+    if pad {
+        push_u8(&mut out, 0xFF);
+    }
+    Ok(out)
+}
+
+/// M6.1446: the CHG_COLCON of a later look whose colour changes are other than the look's before. One without any
+/// changes the whole picture at its left edge to its own colours: what shows is then as without changes, which a
+/// command naming no lines might not be read as.
+fn changes_command(bitmap: &Bitmap, params: &SpuParams, look: &Look) -> Result<Vec<u8>, SpuError> {
+    let whole;
+    let changes = if look.changes.is_empty() {
+        let last = params
+            .y
+            .checked_add(bitmap.height)
+            .and_then(|end| end.checked_sub(1))
+            .ok_or_else(|| spu_error("area overflow"))?;
+        whole = [LineChange {
+            first: params.y,
+            last,
+            columns: vec![crate::ColumnChange {
+                column: params.x,
+                colors: look.colors,
+                alpha: look.alpha,
+            }],
+        }];
+        &whole[..]
+    } else {
+        &look.changes[..]
+    };
+    crate::changes::command(changes)
+        .ok_or_else(|| spu_error("colour changes do not fit in a command"))
 }
 
 fn validate_inputs(bitmap: &Bitmap, params: &SpuParams) -> Result<(), SpuError> {
@@ -233,8 +368,8 @@ fn push_dcsq1(
     };
     push_u16_usize(out, next)?;
 
-    push_set_color(out, params);
-    push_set_contr(out, params);
+    push_set_color(out, params.colors);
+    push_set_contr(out, params.alpha);
     push_set_darea(out, params.x, params.y, bitmap.width, bitmap.height)?;
     push_set_dspxa(out, layout.top_offset, layout.bottom_offset)?;
     out.extend_from_slice(changes);
@@ -251,15 +386,15 @@ fn push_dcsq2(out: &mut Vec<u8>, delay: u16, offset: usize) -> Result<(), SpuErr
     Ok(())
 }
 
-fn push_set_color(out: &mut Vec<u8>, params: &SpuParams) {
-    let [c0, c1, c2, c3] = params.colors;
+fn push_set_color(out: &mut Vec<u8>, colors: [u8; 4]) {
+    let [c0, c1, c2, c3] = colors;
     push_u8(out, 0x03);
     push_u8(out, (c3 << 4) | c2);
     push_u8(out, (c1 << 4) | c0);
 }
 
-fn push_set_contr(out: &mut Vec<u8>, params: &SpuParams) {
-    let [a0, a1, a2, a3] = params.alpha;
+fn push_set_contr(out: &mut Vec<u8>, alpha: [u8; 4]) {
+    let [a0, a1, a2, a3] = alpha;
     push_u8(out, 0x04);
     push_u8(out, (a3 << 4) | a2);
     push_u8(out, (a1 << 4) | a0);
@@ -444,6 +579,175 @@ mod tests {
         let mut params = test_params(false, None);
         params.x = 1;
         assert!(encode_spu(&bitmap, &params).is_err());
+        Ok(())
+    }
+
+    /// A look of value 1 at `delay` in `alpha`, with `changes`.
+    fn look(delay: u16, alpha: u8, changes: Vec<crate::LineChange>) -> crate::Look {
+        crate::Look {
+            delay,
+            colors: [0, 1, 2, 3],
+            alpha: [0, alpha, 15, 15],
+            changes,
+        }
+    }
+
+    /// Lines 2 to 3 of a picture at (10, 20) in other colours from column 14 on (frame coordinates).
+    fn changed(alpha: u8) -> Vec<crate::LineChange> {
+        vec![crate::LineChange {
+            first: 22,
+            last: 23,
+            columns: vec![crate::ColumnChange {
+                column: 14,
+                colors: [0, 5, 6, 7],
+                alpha: [0, alpha, 15, 15],
+            }],
+        }]
+    }
+
+    /// A unit of `bitmap` at (10, 20) that shows the colours of `params` (stop time 100).
+    fn unit(bitmap: Bitmap) -> crate::DecodedSpu {
+        crate::DecodedSpu {
+            bitmap,
+            params: SpuParams {
+                x: 10,
+                y: 20,
+                ..test_params(false, Some(100))
+            },
+            changes: Vec::new(),
+        }
+    }
+
+    /// M6.1446: a unit that fades in, has some of its lines in other colours a while and fades out comes back with the
+    /// same looks at the same times: each its own control sequence, the picture once, the size even and in its field.
+    /// One that loses its changed lines shows as without them (the whole picture changed to its own colours).
+    #[test]
+    fn a_unit_with_looks_is_read_back_as_it_was_written() -> Result<(), SpuError> {
+        let unit = unit(test_bitmap(16, 6));
+        let looks = [
+            look(0, 3, Vec::new()),
+            look(10, 9, Vec::new()),
+            look(20, 15, changed(15)),
+            look(60, 15, changed(4)),
+            look(80, 7, Vec::new()),
+        ];
+        let data = unit.encode_looks(&looks)?;
+        assert_eq!(data.len() % 2, 0);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([data[0], data[1]])),
+            data.len()
+        );
+        let decoded = decode_spu(&data)?;
+        assert_eq!(decoded.bitmap, unit.bitmap);
+        assert_eq!((decoded.params.x, decoded.params.y), (10, 20));
+        assert_eq!(decoded.params.stop_delay, Some(100));
+        let read = crate::decode_looks(&data)?;
+        let times: Vec<u16> = read.iter().map(|look| look.delay).collect();
+        assert_eq!(times, [0, 10, 20, 60, 80]);
+        let shown = |look: &crate::Look| {
+            let mut now = unit.clone();
+            (now.params.colors, now.params.alpha) = (look.colors, look.alpha);
+            now.changes.clone_from(&look.changes);
+            now.shown()
+        };
+        for (written, read) in looks.iter().zip(&read) {
+            assert_eq!(shown(written), shown(read), "at {}", written.delay);
+        }
+        assert_eq!(read[..4], looks[..4]);
+        // Without a stop time the last look stays.
+        let mut endless = unit.clone();
+        endless.params.stop_delay = None;
+        let data = endless.encode_looks(&looks)?;
+        assert_eq!(crate::decode_looks(&data)?.len(), 5);
+        assert_eq!(decode_spu(&data)?.params.stop_delay, None);
+        Ok(())
+    }
+
+    /// M6.1446: a unit with one look is written byte for byte as before, with that look's colours (and the first one's
+    /// time is its start, whatever it says).
+    #[test]
+    fn one_look_is_written_as_before() -> Result<(), SpuError> {
+        let unit = unit(test_bitmap(16, 6));
+        assert_eq!(unit.encode_looks(&[])?, unit.encode()?);
+        let one = look(7, 9, changed(3));
+        let mut same = unit.clone();
+        same.params.alpha = one.alpha;
+        same.changes = changed(3);
+        assert_eq!(
+            unit.encode_looks(std::slice::from_ref(&one))?,
+            same.encode()?
+        );
+        let data = unit.encode_looks(&[one, look(30, 2, Vec::new())])?;
+        assert_eq!(crate::decode_looks(&data)?[0].delay, 0);
+        Ok(())
+    }
+
+    /// M6.1446: looks whose times do not go up, or that come at the stop time or after, are refused, as are more
+    /// control sequences than a unit is read with (64, the stop's counted) and a unit past 53,220 bytes.
+    #[test]
+    fn looks_past_the_limits_are_refused() -> Result<(), SpuError> {
+        let unit = unit(test_bitmap(16, 6));
+        let fine = [look(0, 3, Vec::new()), look(10, 9, Vec::new())];
+        assert!(unit.encode_looks(&fine).is_ok());
+        for wrong in [
+            [look(0, 3, Vec::new()), look(0, 9, Vec::new())],
+            [look(0, 3, Vec::new()), look(100, 9, Vec::new())],
+            [look(0, 3, Vec::new()), look(250, 9, Vec::new())],
+        ] {
+            assert!(unit.encode_looks(&wrong).is_err(), "{wrong:?}");
+        }
+        let fading = |count: u16| (0..count).map(|at| look(at, (at % 15) as u8, Vec::new()));
+        let mut long = unit.clone();
+        long.params.stop_delay = Some(1000);
+        let most: Vec<_> = fading(63).collect();
+        assert_eq!(crate::decode_looks(&long.encode_looks(&most)?)?.len(), 63);
+        assert!(long.encode_looks(&fading(64).collect::<Vec<_>>()).is_err());
+        long.params.stop_delay = None;
+        assert_eq!(
+            crate::decode_looks(&long.encode_looks(&fading(64).collect::<Vec<_>>())?)?.len(),
+            64
+        );
+        // Sixty looks each changing fifty groups of lines at fifteen columns: about 280 KB.
+        let many = |line: u16| crate::LineChange {
+            first: 20 + line % 6,
+            last: 20 + line % 6,
+            columns: (0..15)
+                .map(|column| crate::ColumnChange {
+                    column: 10 + column,
+                    colors: [0, (line % 16) as u8, 0, 0],
+                    alpha: [0, 15, 0, 0],
+                })
+                .collect(),
+        };
+        let heavy: Vec<_> = (0..60)
+            .map(|at| look(at, 15, (0..50).map(|line| many(line + at)).collect()))
+            .collect();
+        assert!(long.encode_looks(&heavy).is_err());
+        assert!(long.encode_looks(&heavy[..5]).is_ok());
+        Ok(())
+    }
+
+    /// M6.1446: what the hostile variants of a unit with looks decode to is written again without a panic, and what is
+    /// written reads back with the same picture.
+    #[test]
+    fn hostile_looks_are_written_again_without_a_panic() -> Result<(), SpuError> {
+        let unit = unit(test_bitmap(16, 6));
+        let looks = [
+            look(0, 3, Vec::new()),
+            look(10, 9, changed(15)),
+            look(60, 15, Vec::new()),
+        ];
+        let data = unit.encode_looks(&looks)?;
+        disccraft_test_support::hostile::for_each_variant(&data, 3000, |what, variant| {
+            let (Ok(decoded), Ok(looks)) = (decode_spu(variant), crate::decode_looks(variant))
+            else {
+                return;
+            };
+            if let Ok(again) = decoded.encode_looks(&looks) {
+                let read = decode_spu(&again).unwrap_or_else(|error| panic!("{what}: {error}"));
+                assert_eq!(read.bitmap, decoded.bitmap, "{what}");
+            }
+        });
         Ok(())
     }
 

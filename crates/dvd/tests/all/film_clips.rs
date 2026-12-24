@@ -82,7 +82,8 @@ fn film_clips_play_as_long_as_the_timeline_has_them() {
     }
     assert_clips_start(&mut project, timeline, &cache, &starts);
 
-    // Another preset makes 29.97 pictures a second, and so do frames that are to be blended.
+    // M6.1359: another preset (29.97) keeps film as film too, as Encore's (docs/encore-behavior.md 9.96); frames that
+    // are to be blended make 29.97 pictures a second.
     let film = |project: &Project| {
         let title = load_title_streams(project, &cache, &mut |_, _| {})
             .unwrap()
@@ -94,10 +95,15 @@ fn film_clips_play_as_long_as_the_timeline_has_them() {
     for asset in colors {
         project.assets.get_mut(&asset).unwrap().transcode_film = false;
     }
-    assert!(!film(&project));
+    assert!(film(&project));
+    assert_clips_start(&mut project, timeline, &cache, &starts);
     for asset in colors {
         let found = project.assets.get_mut(&asset).unwrap();
-        (found.transcode_kbps, found.frame_blend) = (None, true);
+        found.frame_blend = true;
+    }
+    assert!(!film(&project));
+    for asset in colors {
+        project.assets.get_mut(&asset).unwrap().transcode_kbps = None;
     }
     assert!(!film(&project));
 }
@@ -275,5 +281,124 @@ fn a_chapter_in_a_film_clip_starts_at_its_time() {
             away.abs() <= FIELD + FIELD / 4,
             "the chapter on frame {frame} starts {away} ticks from it"
         );
+    }
+}
+
+/// M6.1405: an MPEG-2 stream of film (ten pictures shown by 3:2 pulldown, 25 fields: one GOP) and then 20 interlaced
+/// pictures, the bottom field first as the film leaves them (GOPs of ten, on the fields 25 and 45), all of `luma`: film
+/// with video between, as a TV series' or a recording's DVD has it.
+fn mixed(dir: &TempDir, luma: u8) -> std::path::PathBuf {
+    let frame = Frame420 {
+        width: 720,
+        height: 480,
+        y: vec![luma; 720 * 480],
+        cb: vec![128; 360 * 240],
+        cr: vec![128; 360 * 240],
+    };
+    let config = |pulldown| EncoderConfig {
+        standard: Standard::Ntsc,
+        gop_size: 10,
+        bitrate: 6_000_000,
+        max_bitrate: 8_000_000,
+        wide: false,
+        format: Format::Sd,
+        pulldown,
+    };
+    let mut film = Encoder::new(config(true)).unwrap();
+    let mut stream = Vec::new();
+    for _ in 0..10 {
+        stream.extend(film.encode_frame(&frame).unwrap());
+    }
+    stream.extend(film.finish());
+    // (Without its end: the stream goes on.)
+    if stream.ends_with(&[0, 0, 1, 0xB7]) {
+        stream.truncate(stream.len() - 4);
+    }
+    let mut video = Encoder::new(config(false)).unwrap();
+    video.set_field_order(false);
+    for _ in 0..20 {
+        stream.extend(video.encode_frame(&frame).unwrap());
+    }
+    stream.extend(video.finish());
+    let path = dir.path().join(format!("mixed{luma}.m2v"));
+    std::fs::write(&path, stream).unwrap();
+    path
+}
+
+/// M6.1405: where clips of film with interlaced video in it meet, cut where a GOP starts on a frame's second field, the
+/// fields go on taking turns, and each clip starts within a field of its frame: on a DVD and on a standard-definition
+/// Blu-ray, which has the same pictures.
+#[test]
+fn mixed_film_cut_in_a_frame_keeps_its_fields_in_turn() {
+    use disccraft_project::DiscKind;
+    let dir = TempDir::new("mixed-film").unwrap();
+    let files = [235_u8, 16].map(|luma| mixed(&dir, luma));
+    // Frames: the GOPs start on 0, 13 (field 25) and 23 (field 45), and the file is 33 (65 fields).
+    let trims = [
+        (0, None),
+        (13, None),
+        (0, Some(13)),
+        (23, None),
+        (13, Some(23)),
+        (0, None),
+    ];
+    let mut starts = vec![0_u32];
+    for (start, end) in trims {
+        starts.push(starts.last().unwrap() + end.unwrap_or(33) - start);
+    }
+    for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+        let mut project = Project::default();
+        project.settings.kind = kind;
+        let colors = files.clone().map(|file| project.add_asset(&file).unwrap());
+        for color in colors {
+            assert!(disccraft_dvd::asset_goes_as_is(&project, color), "{kind:?}");
+        }
+        let timeline = timeline_of(&mut project, colors, &trims, &starts);
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let cache = dir.join(format!("cache-{kind:?}"));
+        let title = load_title_streams(&project, &cache, &mut |_, _| {})
+            .unwrap()
+            .remove(0);
+        let mut pictures = title.video.pictures.clone();
+        pictures.sort_by_key(|picture| picture.pts);
+        let lumas = lumas(&title);
+        // Each picture's first field is the other one than the last field before it.
+        let mut field = 0_i64;
+        let mut top = pictures[0].top_field_first;
+        let mut turns = Vec::new();
+        let mut changes = vec![0_i64];
+        for (at, picture) in pictures.iter().enumerate() {
+            let time = picture.pts - title.first_pts;
+            assert!(
+                time.abs_diff(field * FIELD) < FIELD as u64 / 4,
+                "{kind:?}: picture {at} is at {time}, not in field {field}"
+            );
+            if picture.top_field_first != top {
+                turns.push((at, field, picture.progressive_frame));
+            }
+            if at > 0 && lumas[at].abs_diff(lumas[at - 1]) > 100 {
+                changes.push(field);
+            }
+            let fields = if picture.repeat_first_field { 3 } else { 2 };
+            field += fields;
+            top = picture.top_field_first == (fields == 2);
+        }
+        changes.push(field);
+        eprintln!("{kind:?}: same field twice at (picture, field, progressive): {turns:?}");
+        eprintln!("{kind:?}: clips start in {changes:?}, the timeline's {starts:?}");
+        assert!(
+            turns.is_empty(),
+            "{kind:?}: the same field twice at {turns:?}"
+        );
+        for (change, start) in changes.iter().zip(&starts) {
+            assert!(
+                change.abs_diff(i64::from(*start) * 2) <= 1,
+                "{kind:?}: a clip starts in field {change}, not {}",
+                start * 2
+            );
+        }
     }
 }

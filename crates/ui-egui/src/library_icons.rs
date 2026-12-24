@@ -122,6 +122,20 @@ impl<'a> Pen<'a> {
             .add(PathShape::convex_polygon(points, self.color, Stroke::NONE));
     }
 
+    /// A star around `centre`, filled with `color` as a fan of triangles (it is not convex).
+    fn fill_star(&self, points: &[(f32, f32)], centre: (f32, f32), color: Color32) {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(self.at(centre), color);
+        for point in points {
+            mesh.colored_vertex(self.at(*point), color);
+        }
+        let count = u32::try_from(points.len()).unwrap_or(0);
+        for point in 0..count {
+            mesh.add_triangle(0, point + 1, (point + 1) % count + 1);
+        }
+        self.painter.add(mesh);
+    }
+
     fn circle(&self, centre: (f32, f32), radius: f32) {
         self.painter
             .circle_stroke(self.at(centre), radius * self.unit, self.stroke());
@@ -301,4 +315,28 @@ pub(crate) fn row_picture(painter: &Painter, centre: Pos2, group: LibraryGroup, 
         group,
         color,
     );
+}
+
+/// Paints the mark of the set's default menu, a star over the lower right of the picture [`row_picture`] draws at
+/// `centre` (M6.1452, where Encore puts its star).
+pub(crate) fn default_mark(painter: &Painter, centre: Pos2, color: Color32) {
+    let pen = Pen::new(
+        painter,
+        Rect::from_center_size(centre, vec2(PICTURE, PICTURE)),
+        color,
+    );
+    let middle = (12.0, 10.5);
+    let star = |outer: f32, inner: f32| -> Vec<(f32, f32)> {
+        let points = (0_u8..10).map(|point| {
+            let radius = if point % 2 == 0 { outer } else { inner };
+            let turn = f32::from(point) * std::f32::consts::PI / 5.0;
+            (
+                middle.0 + radius * turn.sin(),
+                middle.1 - radius * turn.cos(),
+            )
+        });
+        points.collect()
+    };
+    pen.fill_star(&star(7.0, 4.2), middle, theme::PANEL.get());
+    pen.fill_star(&star(5.8, 2.6), middle, color);
 }

@@ -376,8 +376,27 @@ impl Passthrough {
         }
     }
 
+    /// M6.1349: the same stream, H.264 left in its file, with the sequence parameter set whose HRD parameters and messages
+    /// DiscCraft writes in place of its own (`told`, [`crate::hrd_rewritten`]).
+    pub(crate) fn with_told(self, told: Option<std::sync::Arc<[u8]>>) -> Self {
+        match self {
+            Self::Samples(samples) => Self::Samples(samples.with_told(told)),
+            Self::Transport(ts) => Self::Transport(ts.with_told(told)),
+            other => other,
+        }
+    }
+
+    /// M6.1367: what a decoder's buffer takes of each of its units, when that was read on the way (a Matroska or MP4 file's
+    /// pictures read to tell how it plays: [`crate::demux::Keys::Unmarked`]).
+    pub(crate) fn taken(&self) -> Option<&[Option<disccraft_transcode::h264_kept::Taken>]> {
+        match self {
+            Self::Samples(samples) => samples.taken(),
+            _ => None,
+        }
+    }
+
     /// The file the units are read from.
-    fn file(&self) -> &Path {
+    pub(crate) fn file(&self) -> &Path {
         match self {
             Self::Samples(samples) => samples.path(),
             Self::Transport(ts) | Self::TransportMpeg2(ts) => ts.path(),
@@ -386,7 +405,7 @@ impl Passthrough {
     }
 
     /// Access unit `index` of `units` ([`Self::units`]) as Annex B bytes, read from `file` ([`Self::file`], opened).
-    fn read_unit(
+    pub(crate) fn read_unit(
         &self,
         file: &mut std::fs::File,
         units: &[AccessUnit],
@@ -634,6 +653,8 @@ pub struct CutPoints {
     keys: Vec<(i64, usize)>,
     /// Reads a unit; `None` when a clip can start on every key picture.
     read: Option<Box<dyn Fn(usize) -> Option<Vec<u8>> + Send>>,
+    /// Whether the file's own edit starts it inside a group of pictures ([`Passthrough::encoded_start`]).
+    hidden: bool,
 }
 
 impl std::fmt::Debug for CutPoints {
@@ -658,7 +679,14 @@ impl CutPoints {
             origin,
             rate,
             read: None,
+            hidden: false,
         }
+    }
+
+    /// M6.1368: whether the file plays from its start without a picture of it encoded: its own edit does not start it inside
+    /// a group of pictures.
+    pub(crate) fn starts_whole(&self) -> bool {
+        !self.hidden
     }
 
     /// The point nearest to the frame `asked` (of the disc's standard rate) at which a clip can be cut, of those on frames
@@ -771,6 +799,15 @@ impl CutPoints {
     }
 }
 
+/// Where the small indexes of files asked for their cut points are kept (a build keeps its own in its cache); what
+/// has not been changed for a month goes (M6.630).
+#[must_use]
+pub fn cut_index_dir() -> std::path::PathBuf {
+    let dir = disccraft_project::temporary_folder().join("disccraft-cut-index");
+    disccraft_transcode::temp_cache::tidy(&dir);
+    dir
+}
+
 /// Where the clips of `path` can be cut on `project`'s disc without encoding them: `None` when the file's video
 /// does not go on the disc as it is (not an HD Blu-ray, or H.264 the disc cannot carry). A Matroska or MP4
 /// file's pictures are indexed in `index_dir` (a small file); a transport stream is read where it is.
@@ -783,18 +820,25 @@ pub fn bd_cut_points(
     path: &Path,
     index_dir: &Path,
 ) -> Result<Option<CutPoints>, DvdError> {
-    // In the format of the file's titles (its asset's own, M6.325).
+    // In the format of the file's titles (its asset's own, M6.325). M6.1334: one asking for a buffer over its level's is
+    // converted (M6.1349: unless it needs no more than a player has). M6.1361: and H.264 that would not play right as it is.
     let Some(format) = crate::BdVideoFormat::of_path(project, path) else {
         return Ok(None);
     };
+    if crate::bd_player_misfit_in(project, path, Some(format)).is_some() {
+        return Ok(None);
+    }
     let rate = if project.settings.standard == disccraft_project::VideoStandard::Ntsc {
         (30_000, 1001)
     } else {
         (25, 1)
     };
-    // HD MPEG-2 that goes on the disc as it is (M6.385) is cut at its GOPs: every I picture starts one.
+    // HD MPEG-2 that goes on the disc as it is (M6.385) is cut at its GOPs: every I picture starts one. M6.1317: one with a
+    // GOP longer than a second is converted.
     if !crate::h264_fits_bd(path, format) {
-        if !crate::mpeg2_fits_bd(path, format) {
+        if !crate::mpeg2_fits_bd(path, format)
+            || crate::prepare::bd_mpeg2_long_gop(project, path).is_some()
+        {
             return Ok(None);
         }
         let Some(passthrough) = crate::demux_mpeg2_for_bd(path, index_dir, format)? else {
@@ -821,7 +865,9 @@ pub fn bd_cut_points(
     let file = RefCell::new(file);
     let start = passthrough.start(&units).unwrap_or_default();
     let cut = CutPoints::new(units.clone(), start, rate);
+    let hidden = passthrough.encoded_start().is_some();
     Ok(Some(CutPoints {
+        hidden,
         read: Some(Box::new(move |unit| {
             passthrough
                 .read_unit(&mut *file.try_borrow_mut().ok()?, &units, unit)

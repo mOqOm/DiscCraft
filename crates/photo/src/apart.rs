@@ -294,7 +294,9 @@ mod tests {
         }
         for _ in 0..CALLERS {
             assert!(
-                ended.recv_timeout(Duration::from_secs(60)).is_ok(),
+                ended
+                    .recv_timeout(disccraft_test_support::LONGEST_WAIT)
+                    .is_ok(),
                 "the reads stopped"
             );
         }
@@ -364,13 +366,14 @@ mod tests {
     /// opened on the picture pool), from `par_iter` on the pool, and on a thread of no pool, all come to their end.
     /// PhotoCraft's reader of PSDs reads one at a time (storytold/photocraft#24782): a read called on a thread of such a
     /// pool may wait for its turn for ever. Called so (PhotoCraft on the asking thread), this test stopped in about half of
-    /// its runs. A read that stops fails the test a minute after the asking ends, instead of stopping it.
+    /// its runs. A read that stops fails the test [`disccraft_test_support::LONGEST_WAIT`] after the asking ends,
+    /// instead of stopping it.
     #[test]
     fn photocraft_asked_from_a_busy_pool_and_threads_all_ends() {
         const DOCUMENTS: usize = 6;
         const SIZE: (u32, u32) = (1_024, 768);
         const ASKED_FOR: Duration = Duration::from_secs(3);
-        const WATCHED: Duration = Duration::from_secs(60);
+        const WATCHED: Duration = disccraft_test_support::LONGEST_WAIT;
         let dir = disccraft_test_support::TempDir::new("photo-pool-reads").unwrap();
         // PSDs of two layers of many shades, written by DiscCraft's own writer (PhotoCraft's).
         let documents: Vec<(PathBuf, Vec<u8>)> = (0..DOCUMENTS)

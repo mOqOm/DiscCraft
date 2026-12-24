@@ -171,6 +171,11 @@ impl Walk {
         self.push(project, &timeline.parental_alternative);
         // M6.579: the pop-up menu the title opens is reached from it.
         self.push(project, &timeline.popup_menu);
+        // M6.1310: and where its chapters' end actions and overrides go.
+        for chapter in &timeline.chapters {
+            self.push(project, &chapter.end_action);
+            self.push_override(project, &chapter.end_action, chapter.override_link.as_ref());
+        }
     }
 
     /// Queues edges from a menu.

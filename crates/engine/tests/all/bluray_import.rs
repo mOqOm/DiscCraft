@@ -306,6 +306,47 @@ fn subtitles_come_in(ffmpeg: &Path, disc: &Path) {
     assert!(disccraft_engine::take_bluray_subtitle(&json!({ "pid": 1 }), &|| true).is_err());
 }
 
+/// M6.1374: a clip of the Blu-ray `disc` imported on its own (`BDMV/STREAM/<n>.m2ts`) lists its PGS subtitles in their
+/// language, which the clip does not name but the disc's clip information (`BDMV/CLIPINF/<n>.clpi`) does, and its
+/// timeline's subtitle track is in it; a copy of the clip elsewhere (in `dir`) names none.
+fn a_clips_subtitles_have_the_discs_language(disc: &Path, dir: &Path) {
+    let streams = disc.join("BDMV").join("STREAM");
+    let clip = std::fs::read_dir(&streams)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| !disccraft_transcode::embedded_subtitles(path).is_empty())
+        .expect("a clip with subtitles");
+    let inside = disccraft_transcode::embedded_subtitles(&clip);
+    assert_eq!(inside[0].language, None, "the clip names none: {inside:?}");
+    let elsewhere = dir.join("loose.m2ts");
+    std::fs::copy(&clip, &elsewhere).unwrap();
+    let mut session = Session::new();
+    session.project.settings.kind = DiscKind::BluRay;
+    // The subtitles taken out go beside the project, not into the shared temporary folder.
+    session.path = Some(dir.join("loose.dcproj"));
+    let mut listed = |path: &Path| {
+        let made = session
+            .execute("asset.import", &json!({ "path": path.to_string_lossy() }))
+            .unwrap();
+        let probe = session
+            .execute("asset.probe", &json!({ "asset": made["asset"] }))
+            .unwrap();
+        (made["asset"].clone(), probe["subtitleStreams"].clone())
+    };
+    let (asset, of_disc) = listed(&clip);
+    assert_eq!(of_disc[0]["format"], "pgs", "{of_disc}");
+    assert_eq!(of_disc[0]["language"], "ja", "{of_disc}");
+    let (_, of_copy) = listed(&elsewhere);
+    assert_eq!(of_copy[0]["language"], serde_json::Value::Null, "{of_copy}");
+    let made = session
+        .execute("timeline.create", &json!({ "asset": asset }))
+        .unwrap();
+    let timeline = made["timeline"].as_u64().unwrap();
+    let found = session.project.timeline(TimelineId(timeline)).unwrap();
+    assert_eq!(found.subtitles.len(), 1, "{made}");
+    assert_eq!(found.subtitles[0].language, "ja");
+}
+
 /// M6.590: the DVD built of `session`'s project (in `dir`) has a subtitle stream, which ffprobe reads as a DVD's.
 fn assert_dvd_has_subtitles(session: &Session, dir: &Path) {
     let Some(ffprobe) = ffprobe() else {
@@ -478,6 +519,7 @@ fn a_blu_ray_playlist_becomes_a_timeline() {
     assert_eq!(clips["duration"].as_i64().unwrap() / FRAME, 120, "{clips}");
 
     subtitles_come_in(&ffmpeg, &disc);
+    a_clips_subtitles_have_the_discs_language(&disc, &dir);
 
     // Not a Blu-ray, and an image that is not mounted: errors, not panics.
     let error = session

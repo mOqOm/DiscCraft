@@ -86,6 +86,14 @@ pub(crate) enum Pieces {
         file: Arc<mpegts::File>,
         stream: usize,
     },
+    /// M6.1455: the units of streams of a transport stream, one stream after the other: sound that moved to another PID on the
+    /// way, heard as one (`crate::moved_sound`).
+    Chained {
+        source: Box<File>,
+        file: Arc<mpegts::File>,
+        /// Each stream, and the number of the piece its first unit is.
+        streams: Vec<(usize, usize)>,
+    },
 }
 
 /// Puts up to `size` bytes of `file` from `at` on behind those of `bytes`.
@@ -156,8 +164,40 @@ impl Stream {
                     && take(piece, &units.read(piece).unwrap_or_default())?
                 {}
             }
+            Pieces::Chained {
+                source,
+                file,
+                streams,
+            } => {
+                let mut open: Option<(usize, NearUnits<'_, File>)> = None;
+                for piece in wanted {
+                    let Some(&(stream, first)) =
+                        streams.iter().rev().find(|(_, first)| *first <= piece)
+                    else {
+                        break;
+                    };
+                    if open.as_ref().is_none_or(|(own, _)| *own != stream) {
+                        open = Some((stream, NearUnits::new(&**source, file, stream)));
+                    }
+                    let unit = piece.saturating_sub(first);
+                    let read = open.as_mut().and_then(|(_, units)| units.read(unit).ok());
+                    if !take(piece, &read.unwrap_or_default())? {
+                        break;
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// M6.1455: the number of the first piece of each stream it is made of, past the first ([`Pieces::Chained`]).
+    pub(crate) fn later_starts(&self) -> Vec<usize> {
+        match &self.pieces {
+            Pieces::Chained { streams, .. } => {
+                streams.iter().skip(1).map(|(_, first)| *first).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Its first frame.
@@ -326,6 +366,37 @@ pub(crate) fn in_stream(path: &Path, file: &Arc<mpegts::File>, stream: usize) ->
             source: Box::new(File::open(path).ok()?),
             file: Arc::clone(file),
             stream,
+        },
+    })
+}
+
+/// M6.1455: the streams `streams` of the index `file` of the transport stream at `path`, as one stream: the units of each after
+/// those of the one before, at their times (sound that moved to another PID on the way, `crate::moved_sound`).
+pub(crate) fn in_streams(
+    path: &Path,
+    file: &Arc<mpegts::File>,
+    streams: &[usize],
+) -> Option<Stream> {
+    let first = &file.streams.get(*streams.first()?)?.units;
+    let start = crate::leading::video_start_90k(file)
+        .or_else(|| first.iter().find_map(|unit| unit.pts))
+        .unwrap_or(0);
+    let time = |unit: &mpegts::Unit| unit.pts?.checked_sub(start);
+    let mut times = Vec::new();
+    let mut starts = Vec::with_capacity(streams.len());
+    for &stream in streams {
+        starts.push((stream, times.len()));
+        times.extend(file.streams.get(stream)?.units.iter().map(time));
+    }
+    Some(Stream {
+        count: times.len(),
+        times,
+        starts: 0,
+        heard: 0,
+        pieces: Pieces::Chained {
+            source: Box::new(File::open(path).ok()?),
+            file: Arc::clone(file),
+            streams: starts,
         },
     })
 }

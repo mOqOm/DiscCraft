@@ -672,7 +672,7 @@ impl DiscCraftApp {
                 .map_or(Value::Null, |variant| serde_json::json!(variant))
         } else if place == "preview/discPicture" {
             // M6.572: what the playing title's picture is: "disc" (the disc's), "source" (footage a build still
-            // encodes), null when nothing says.
+            // encodes), null when nothing says. M6.1367: "checking" while it is not known yet.
             use crate::preview_playback::DiscPicture;
             match self
                 .preview_playback
@@ -682,6 +682,7 @@ impl DiscCraftApp {
                 DiscPicture::Unknown => Value::Null,
                 DiscPicture::Disc => Value::from("disc"),
                 DiscPicture::Source => Value::from("source"),
+                DiscPicture::Checking(..) => Value::from("checking"),
             }
         } else if place == "preview/fields" {
             // M6.574: whether the playing title is shown a field at a time: "topFirst", "bottomFirst" or null.

@@ -141,7 +141,8 @@ impl TransitionKind {
 
 /// Encore's Direction of a transition (M6.1286, docs/encore-behavior.md 9.65): the way it goes across the frame, in the
 /// order of Encore's list. Wipe and Slide go every way; the kinds that go one way across or down take a slanting one
-/// as across (Cube Spin goes only across); Clock Wipe's hand starts from that side; Page Turn turns from a corner.
+/// as across (Cube Spin turns from west to east whatever it is: M6.1351, 9.93); Clock Wipe's hand starts from that side;
+/// Page Turn turns from a corner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TransitionDirection {
@@ -864,6 +865,10 @@ pub struct Slideshow {
     /// The show's own colour set for its slides' subtitles (`None`: the default set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_colors: Option<crate::SubtitleColorSet>,
+    /// The project's named subtitle colour set the show is on (M6.1382, as a timeline's
+    /// [`crate::Timeline::subtitle_color_set_name`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_color_set_name: Option<String>,
     /// Action at slideshow end.
     #[serde(default)]
     pub end_action: Link,
@@ -1303,10 +1308,8 @@ impl Project {
     /// Adds a slideshow.
     pub fn add_slideshow(&mut self, name: Option<String>) -> Result<u64, ProjectError> {
         let id = self.alloc_id()?;
-        let name = name.unwrap_or_else(|| {
-            self.words
-                .slideshow(self.slideshows.len().saturating_add(1))
-        });
+        // M6.1444: "Untitled Slideshow", numbered as Encore numbers it.
+        let name = name.unwrap_or_else(|| self.timeline_name(self.words.untitled_slideshow()));
 
         self.slideshows.insert(
             id,
@@ -1335,6 +1338,7 @@ impl Project {
                 loop_audio: false,
                 fit_to_audio: false,
                 subtitle_colors: None,
+                subtitle_color_set_name: None,
             },
         );
 
@@ -1950,8 +1954,8 @@ impl Project {
     /// Adds a playlist.
     pub fn add_playlist(&mut self, name: Option<String>) -> Result<u64, ProjectError> {
         let id = self.alloc_id()?;
-        let name =
-            name.unwrap_or_else(|| self.words.playlist(self.playlists.len().saturating_add(1)));
+        // M6.1444: "Untitled Playlist", numbered as Encore numbers it.
+        let name = name.unwrap_or_else(|| self.untitled_playlist());
 
         self.playlists.insert(
             id,
@@ -2273,7 +2277,8 @@ mod tests {
 
         assert_eq!(
             project.slideshow(id).ok_or("missing slideshow")?.name,
-            "Slideshow 1"
+            // M6.1444: Encore's name (it was "Slideshow 1").
+            "Untitled Slideshow"
         );
 
         let index = project.add_slide(id, image, Tick(5000 * 254_016_000))?;
@@ -2775,7 +2780,8 @@ mod tests {
 
         assert_eq!(
             project.playlist(id).ok_or("missing playlist")?.name,
-            "Playlist 1"
+            // M6.1444: Encore's name (it was "Playlist 1").
+            "Untitled Playlist"
         );
 
         let index = project.add_playlist_item(id, timeline)?;
@@ -3133,27 +3139,27 @@ impl Project {
         Ok(())
     }
 
-    /// Gives a slideshow its own colour set for its slides' subtitles (`None`: back to the default).
+    /// Gives a slideshow its own colour set for its slides' subtitles (`None`, or the colours of the Timeline Default:
+    /// back on the project's Timeline Default, M6.1320). M6.1382: on a named set of the project, the colours are the
+    /// set's, as a timeline's ([`Project::set_timeline_subtitle_colors`]).
     pub fn set_slideshow_subtitle_colors(
         &mut self,
         id: u64,
         colors: Option<crate::SubtitleColorSet>,
     ) -> Result<(), ProjectError> {
-        if let Some(set) = &colors
-            && set
-                .groups
-                .iter()
-                .any(|group| group.fill.opacity > 100 || group.stroke.opacity > 100)
-        {
-            return Err(ProjectError::Invalid(
-                "opacity is 0 to 100 percent".to_string(),
-            ));
-        }
+        crate::model::check_subtitle_opacity(colors.as_ref())?;
+        let shared = self.timeline_default_colors();
         let slideshow = self
             .slideshows
             .get_mut(&id)
             .ok_or_else(|| ProjectError::Invalid("slideshow does not exist".to_string()))?;
-        slideshow.subtitle_colors = colors.filter(|set| *set != crate::SubtitleColorSet::default());
+        if let (Some(name), Some(set)) = (slideshow.named_subtitle_set().map(str::to_owned), colors)
+        {
+            self.give_subtitle_set(&name, set);
+            return Ok(());
+        }
+        slideshow.subtitle_color_set_name = None;
+        slideshow.subtitle_colors = colors.filter(|set| *set != shared);
         Ok(())
     }
 

@@ -781,6 +781,92 @@ fn a_parental_chapter_plays_its_version_by_age() {
     );
 }
 
+/// M6.1378: a timeline with parental versions runs its chapters' end actions on a Blu-ray, as one without them does and
+/// as the DVD does: each version plays in parts, and the part that ends with a chapter that has an end action goes
+/// where that end action does, whatever the player's age. A link to a later chapter plays it in the part of the
+/// version for the player's age, with the alternative video in place of the parental chapter.
+#[test]
+fn a_parental_versions_chapters_run_their_end_actions() {
+    let Some(video) = video() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let alternative = fixtures().join("bd_parental_alternative.m2v");
+    write_fixture(&alternative, std::fs::read(&video).unwrap()).unwrap();
+    let mut p = Project::default();
+    p.settings.kind = DiscKind::BluRay;
+    let v = p.add_asset(&video).unwrap();
+    let a = p.add_asset(&alternative).unwrap();
+    let t = p.add_timeline(v, Some("Main".to_string())).unwrap();
+    let other = p.add_timeline(v, Some("Other".to_string())).unwrap();
+    p.add_chapter(t, Tick(2 * TICKS_PER_SECOND), None).unwrap();
+    p.add_chapter(t, Tick(4 * TICKS_PER_SECOND), None).unwrap();
+    let found = p.timeline_mut(t).unwrap();
+    // Chapter 2 (index 1) for level 6 (seventeen); below it, the alternative.
+    found.parental_chapters = vec![disccraft_project::ParentalChapter {
+        chapter: 1,
+        level: 6,
+        alternative: a,
+    }];
+    // Chapter 1 ends in the other timeline.
+    found.chapters[0].end_action = Link::Timeline {
+        id: other,
+        chapter: 0,
+    };
+    p.timeline_mut(other).unwrap().end_action = Link::Stop;
+    p.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+
+    let out = fixtures().join("bd_parental_end_action_out");
+    let _ = build_bdmv(&p, &out).unwrap();
+    let disc = load_bdmv(&out).unwrap();
+    let mut firsts = Vec::new();
+    for age in [None, Some(17), Some(13)] {
+        let mut vm = BdVm::start_with_player(&disc, (None, None), age).unwrap();
+        let BdLocation::Playing { playlist, mark: 0 } = vm.state().location else {
+            panic!("{age:?}: not playing the title: {:?}", vm.state().location);
+        };
+        firsts.push(playlist);
+        vm.finish().unwrap();
+        assert_eq!(
+            vm.state().location,
+            BdLocation::Playing {
+                playlist: 2,
+                mark: 0
+            },
+            "{age:?}: chapter 1's end action plays the other timeline"
+        );
+    }
+    assert_eq!(firsts[0], firsts[1]);
+    assert_ne!(firsts[0], firsts[2], "the version's own part");
+
+    // Chapter 3 from a link: in the part after chapter 1, the alternative's clip first for a younger player.
+    p.settings.first_play = Link::Timeline { id: t, chapter: 2 };
+    let out = fixtures().join("bd_parental_end_action_link_out");
+    let _ = build_bdmv(&p, &out).unwrap();
+    let disc = load_bdmv(&out).unwrap();
+    let part = |age: Option<u8>| {
+        let vm = BdVm::start_with_player(&disc, (None, None), age).unwrap();
+        let BdLocation::Playing { playlist, mark } = vm.state().location else {
+            panic!("{age:?}: not playing: {:?}", vm.state().location);
+        };
+        assert_eq!(mark, 1, "{age:?}: chapter 3 is the part's second");
+        disccraft_bdmv::mpls::read_mpls(
+            &std::fs::read(
+                out.join("BDMV/PLAYLIST")
+                    .join(format!("{playlist:05}.mpls")),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let (own, version) = (part(None), part(Some(13)));
+    assert_eq!(own.marks.len(), 2);
+    assert_eq!(version.marks.len(), 2);
+    assert_eq!(version.items.len(), 2);
+    assert_ne!(version.items[0].clip, own.items[0].clip, "the alternative");
+    assert_eq!(version.items[1].clip, own.items[0].clip);
+}
+
 /// M6.1256: Encore's test of docs/encore-behavior.md 9.41 on a built Blu-ray: b ends at a with audio 3 and subtitle 2,
 /// and b's override plays a again with audio 2 and subtitle 3 when a ends. The player has those streams as a starts.
 #[test]

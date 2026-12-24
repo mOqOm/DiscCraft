@@ -3,13 +3,16 @@
 use crate::params::{opt_str, opt_u64, req_str, req_u64, req_usize};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{
-    AssetId, FULL_OPACITY, GraphicKind, Link, MAX_TEXT_SIZE, MIN_TEXT_SIZE, MenuGraphic, MenuId,
-    MenuText, Rect, ShapeKind, TextFormat, frame_size,
+    AssetId, FULL_OPACITY, GraphicKind, Link, MenuGraphic, MenuId, MenuText, Rect, ShapeKind,
+    frame_size,
 };
 use serde_json::Value;
 
 use super::menu::parse_color;
 use super::{always_enabled, empty_object, object};
+
+/// The parameters of `menu.movePsdLayers` and `menu.scalePsdLayers` (M6.1331).
+const PLACE_PSD_LAYERS: &str = r#"{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}"#;
 
 pub(crate) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -30,6 +33,28 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         params: r#"{"menu": id, "layer"?: id (a layer of the menu's PSD by its PSD layer id: no button set, page group, or (=n) layer in a button set), "name"?: string (without "layer": the topmost such layer of that name), "hidden": bool} → {"layer": id}"#,
         enabled: always_enabled,
         run: run_set_psd_layer_hidden,
+        journal: true,
+    },
+    // M6.1331: Encore's Direct Selection tool on a layer of the menu's PSD; a move is Encore's "Move" step, a resize
+    // its "Scale".
+    CommandSpec {
+        id: "menu.movePsdLayers",
+        label: "Move",
+        menu: &["Menu"],
+        shortcut: None,
+        params: PLACE_PSD_LAYERS,
+        enabled: always_enabled,
+        run: super::psd_layer_places::run_place_psd_layers,
+        journal: true,
+    },
+    CommandSpec {
+        id: "menu.scalePsdLayers",
+        label: "Scale",
+        menu: &["Menu"],
+        shortcut: None,
+        params: PLACE_PSD_LAYERS,
+        enabled: always_enabled,
+        run: super::psd_layer_places::run_place_psd_layers,
         journal: true,
     },
     CommandSpec {
@@ -801,6 +826,8 @@ fn run_convert_to_button(session: &mut Session, params: &Value) -> CommandResult
     let frame = frame_size(&session.project.settings);
     // The text's layer effects go with it (M6.342).
     let mut effects = disccraft_project::LayerEffects::default();
+    // M6.1345: the button's text keeps the width the text's characters had (the new button's own otherwise).
+    let mut frame_scale = None;
     let (label, rect) = match (text, graphic) {
         (Some(index), None) => {
             let index =
@@ -816,6 +843,7 @@ fn run_convert_to_button(session: &mut Session, params: &Value) -> CommandResult
             let rect = disccraft_menu::text_rect(menu, text);
             let label = text.text.lines().next().unwrap_or_default().to_owned();
             effects = text.effects;
+            frame_scale = Some(text.frame_scale);
             let menu = session
                 .project
                 .menu_mut(menu_id)
@@ -862,6 +890,9 @@ fn run_convert_to_button(session: &mut Session, params: &Value) -> CommandResult
         .and_then(|menu| menu.buttons.get_mut(index))
     {
         added.effects = effects;
+        if let Some(scale) = frame_scale {
+            added.label_frame_scale = scale;
+        }
     }
     let button = u64::try_from(index).map_err(|_| "button index is too large".to_string())?;
     Ok(object(&[("button", Value::from(button))]))
@@ -889,30 +920,16 @@ fn run_convert_to_object(session: &mut Session, params: &Value) -> CommandResult
     // A PSD button's set stays on the menu as a picture (M6.1254: as Encore's Convert to Object keeps it; Delete
     // takes it away): a plain group whose `(=n)` layers show (M6.1259, as Encore leaves it).
     menu.convert_psd_set(&button);
-    if button.label.trim().is_empty() {
+    // M6.1324, M6.1330: its video frame keeps the picture it showed, as its pixels, as Encore's does.
+    crate::kept_pictures::keep_converted(&mut session.project, menu_id, &button);
+    let menu = session
+        .project
+        .menu_mut(menu_id)
+        .ok_or_else(|| format!("menu {} does not exist", menu_id.0))?;
+    let Some(text) = MenuText::of_button(&button) else {
         return Ok(empty_object());
-    }
-    menu.texts.push(MenuText {
-        // The button's layer effects stay with its text (M6.342).
-        effects: button.effects,
-        box_width: None,
-        box_height: None,
-        text: button.label,
-        x: button.rect.x,
-        y: button.rect.y,
-        size: button.rect.h.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE),
-        color: None,
-        font: None,
-        font_style: None,
-        format: TextFormat::default(),
-        shadow: None,
-        orientation: Default::default(),
-        hidden: false,
-        locked: false,
-        vertical: false,
-        spans: Vec::new(),
-        thread: None,
-    });
+    };
+    menu.texts.push(text);
     let text = u64::try_from(menu.texts.len().saturating_sub(1))
         .map_err(|_| "text index is too large".to_string())?;
     Ok(object(&[("text", Value::from(text))]))

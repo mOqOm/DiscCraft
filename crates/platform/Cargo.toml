@@ -26,9 +26,13 @@ windows = { version = "0.62", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    # M6.1360: what ended the program without a panic, and where (the registers and the unwinding of
+    # `Win32_System_Diagnostics_Debug`).
+    "Win32_System_Kernel",
     # M12.51: NVIDIA's encoder interface (nvEncodeAPI64.dll) and CUDA (nvcuda.dll), loaded when used.
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_Threading",
     "Win32_System_Variant",
     # M6.1194: Ctrl and Shift held while DiscCraft starts reset the preferences (`GetAsyncKeyState`).
     "Win32_UI_Input_KeyboardAndMouse",
@@ -48,6 +52,11 @@ zbus.workspace = true
 disccraft-test-support.workspace = true
 # M12.69: a clip's times for the GPU transcode's test of a cut one.
 filmcraft-time.workspace = true
+
+# M6.1342: what `cargo xtask test` has its test programs run at full speed with; run as it is, not as a test.
+[[example]]
+name = "full_speed"
+harness = false
 
 # The workspace's lints, but `unsafe_code` denied instead of forbidden: this crate alone calls foreign functions
 # (AGENTS.md rule 1), in modules that allow it, each `unsafe` with its `// SAFETY:`.

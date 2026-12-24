@@ -137,12 +137,13 @@ fn a_video_with_a_long_gop_is_cut_on_any_frame_until_that_gop_is_left_out() {
         )
         .unwrap();
     assert_eq!(chapter["timecode"], "00;00;00;15");
-    // Taken in again (the clip starts on frame 15 of the file), it is converted again.
-    assert_eq!(trim(&mut session, &timeline, "out", 93), (15, Some(108)));
+    // Taken in again, it is converted again. (M6.1307: the clip stays where it is on the timeline when its head is
+    // trimmed, so the timeline's frames are the file's.)
+    assert_eq!(trim(&mut session, &timeline, "out", 108), (15, Some(108)));
     assert_eq!(status(&mut session).0, "untranscoded");
     // Cut on a frame inside a GOP meanwhile, it stays so without the long one: the build would refuse the cut.
-    assert_eq!(trim(&mut session, &timeline, "in", 5), (20, Some(108)));
-    assert_eq!(trim(&mut session, &timeline, "out", 38), (20, Some(58)));
+    assert_eq!(trim(&mut session, &timeline, "in", 20), (20, Some(108)));
+    assert_eq!(trim(&mut session, &timeline, "out", 58), (20, Some(58)));
     let (state, reason) = status(&mut session);
     assert_eq!(
         (state.as_str(), &reason["code"]),
@@ -174,10 +175,11 @@ fn a_long_gop_among_others_is_converted_alone() {
     assert_eq!(chapter(75), "00;00;02;10");
     assert_eq!(status(&mut session), ("unneeded".to_owned(), Value::Null));
     assert_eq!(trim(&mut session, &timeline, "in", 17), (15, None));
-    // (The clip starts on frame 15 of the file.) As much of the clip as that is too much for it: the whole is converted.
-    assert_eq!(trim(&mut session, &timeline, "out", 46), (15, Some(61)));
+    // As much of the clip as that is too much for it: the whole is converted. (M6.1307: the clip stays where it is on the
+    // timeline when its head is trimmed, so the timeline's frames are the file's.)
+    assert_eq!(trim(&mut session, &timeline, "out", 61), (15, Some(61)));
     assert_eq!(status(&mut session).0, "untranscoded");
-    assert_eq!(trim(&mut session, &timeline, "out", 37), (15, Some(52)));
+    assert_eq!(trim(&mut session, &timeline, "out", 52), (15, Some(52)));
     assert_eq!(status(&mut session), ("unneeded".to_owned(), Value::Null));
     let found = problems(&mut session);
     let told = |code: &str| found.iter().any(|problem| problem.0 == code);

@@ -77,6 +77,44 @@ pub fn kbps_for(channels: u16) -> u32 {
     }
 }
 
+/// M6.1322: the rates (kbit/s) a soundtrack can be chosen to have (Encore's Audio ▸ Bitrate of its DVD presets): AC-3's
+/// rates from the least the encoder makes stereo at to the most a DVD takes, [`FIVE_ONE_KBPS`].
+pub const CHOSEN_KBPS: [u32; 12] = [64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448];
+
+/// M6.1328: the rates (kbit/s) a Blu-ray's soundtrack can be chosen to have: [`CHOSEN_KBPS`] and AC-3's rates past them up
+/// to the most a Blu-ray's Dolby Digital may have, [`BLURAY_MOST_KBPS`].
+pub const BLURAY_KBPS: [u32; 15] = [
+    64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+];
+
+/// M6.1328: the most a Blu-ray's Dolby Digital may have, kbit/s (and AC-3's highest rate).
+pub const BLURAY_MOST_KBPS: u32 = 640;
+
+/// M6.1322: the least rate the encoder makes `channels` of audio at (found by trying each of AC-3's rates): 32 kbit/s
+/// mono, 64 stereo, 160 for 5.1.
+pub fn least_kbps(channels: u16) -> u32 {
+    match channels {
+        1 => 32,
+        0 | 2 => 64,
+        _ => 160,
+    }
+}
+
+/// M6.1322: the rate `channels` of audio are encoded at: `chosen` (one of [`CHOSEN_KBPS`]; M6.1328: or of [`BLURAY_KBPS`];
+/// another is taken as the next of them up, past the last as the last), at least [`least_kbps`] of them; [`kbps_for`] them
+/// when nothing is chosen.
+pub fn rate_for(channels: u16, chosen: Option<u32>) -> u32 {
+    let Some(chosen) = chosen else {
+        return kbps_for(channels);
+    };
+    let listed = BLURAY_KBPS
+        .iter()
+        .copied()
+        .find(|kbps| *kbps >= chosen)
+        .unwrap_or(BLURAY_MOST_KBPS);
+    listed.max(least_kbps(channels))
+}
+
 /// Encodes the 48 kHz 16-bit PCM WAV `wav` (one, two, or six channels: 5.1 in WAV's order, front left, front right,
 /// centre, LFE, surround left, surround right) into the raw AC-3 stream `out`, at [`kbps_for`] its channels: mono,
 /// stereo (2/0), or 3/2 with the LFE (M6.725).
@@ -90,6 +128,16 @@ pub fn kbps_for(channels: u16) -> u32 {
 /// [`Ac3Error::Io`] when a file cannot be read or written, [`Ac3Error::Unsupported`] for a WAV of another kind and
 /// [`Ac3Error::Encoder`] when the encoder refuses it.
 pub fn encode_wav(wav: &Path, out: &Path) -> Result<Encoded, Ac3Error> {
+    encode_wav_at(wav, out, None)
+}
+
+/// M6.1322: [`encode_wav`] at the rate [`rate_for`] its channels and `chosen` (Encore's Audio ▸ Bitrate of a preset;
+/// `None`: [`kbps_for`] them).
+///
+/// # Errors
+///
+/// As [`encode_wav`].
+pub fn encode_wav_at(wav: &Path, out: &Path, chosen: Option<u32>) -> Result<Encoded, Ac3Error> {
     let io = |path: &Path, error: std::io::Error| Ac3Error::Io {
         path: path.display().to_string(),
         message: error.to_string(),
@@ -105,10 +153,18 @@ pub fn encode_wav(wav: &Path, out: &Path) -> Result<Encoded, Ac3Error> {
     let data_start = reader.stream_position().map_err(|e| io(wav, e))?;
     drop(reader);
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    encode_data(wav, out, &format, data_start, SEGMENT_FRAMES, threads)
+    let kbps = rate_for(format.channels, chosen);
+    encode_data(
+        wav,
+        out,
+        &format,
+        data_start,
+        (SEGMENT_FRAMES, threads),
+        kbps,
+    )
 }
 
-/// [`encode_wav`] of the PCM at `data_start`, in segments of `segment_frames` AC-3 frames on up to `threads`
+/// [`encode_wav`] of the PCM at `data_start` at `kbps`, in segments of `segment_frames` AC-3 frames on up to `threads`
 /// threads.
 ///
 /// AC-3 frames are coded one by one; all a frame takes from the sound before it is the tail of the transform's
@@ -120,24 +176,24 @@ fn encode_data(
     out: &Path,
     format: &Format,
     data_start: u64,
-    segment_frames: u64,
-    threads: usize,
+    (segment_frames, threads): (u64, usize),
+    kbps: u32,
 ) -> Result<Encoded, Ac3Error> {
     let io = |path: &Path, error: std::io::Error| Ac3Error::Io {
         path: path.display().to_string(),
         message: error.to_string(),
     };
     let channels = usize::from(format.channels);
-    let kbps = kbps_for(format.channels);
     let frame_bytes = (channels * 2) as u64;
     // The priming samples come off the front of the source.
-    let priming = u64::from(new_encoder(format.channels)?.priming_samples());
+    let priming = u64::from(new_encoder(format.channels, kbps)?.priming_samples());
     let source = Source {
         wav,
         // Where the sound that is encoded starts, and its length in samples.
         start: data_start.saturating_add(priming.saturating_mul(frame_bytes)),
         samples: (format.data_bytes / frame_bytes).saturating_sub(priming),
         channels: format.channels,
+        kbps,
     };
     let segment_frames = segment_frames.max(LEAD_FRAMES + 1);
     // Every segment but the last is `segment_frames` whole frames; the last takes the rest (at least as much).
@@ -198,7 +254,7 @@ fn frame_len(kbps: u32) -> usize {
     kbps as usize * 4
 }
 
-fn new_encoder(channels: u16) -> Result<Encoder, Ac3Error> {
+fn new_encoder(channels: u16, kbps: u32) -> Result<Encoder, Ac3Error> {
     let (mode, lfe) = match channels {
         1 => (CodingMode::Mono, false),
         2 => (CodingMode::Stereo, false),
@@ -212,7 +268,7 @@ fn new_encoder(channels: u16) -> Result<Encoder, Ac3Error> {
     Encoder::new(Config {
         codec: Codec::Ac3,
         sample_rate: SAMPLE_RATE,
-        bitrate_kbps: kbps_for(channels),
+        bitrate_kbps: kbps,
         mode,
         lfe,
     })
@@ -227,6 +283,8 @@ struct Source<'a> {
     /// Its length, samples a channel.
     samples: u64,
     channels: u16,
+    /// The rate, kbit/s.
+    kbps: u32,
 }
 
 impl Source<'_> {
@@ -262,7 +320,7 @@ impl Source<'_> {
             )))
             .map_err(io)?;
 
-        let mut encoder = new_encoder(self.channels)?;
+        let mut encoder = new_encoder(self.channels, self.kbps)?;
         let mut packets = Vec::new();
         let mut bytes = vec![0u8; CHUNK_FRAMES * frame_bytes];
         let mut planes = vec![Vec::with_capacity(CHUNK_FRAMES); channels];
@@ -564,9 +622,10 @@ mod tests {
         let format = read_header(&mut Cursor::new(&bytes), bytes.len() as u64).unwrap();
         let one = dir.join("one.ac3");
         let many = dir.join("many.ac3");
-        let whole = encode_data(&input, &one, &format, 44, u64::MAX, 1).unwrap();
+        let kbps = kbps_for(format.channels);
+        let whole = encode_data(&input, &one, &format, 44, (u64::MAX, 1), kbps).unwrap();
         // Segments of 7 frames, 3 at a time (and a batch of one at the end).
-        let split = encode_data(&input, &many, &format, 44, 7, 3).unwrap();
+        let split = encode_data(&input, &many, &format, 44, (7, 3), kbps).unwrap();
         let (one, many) = (std::fs::read(&one).unwrap(), std::fs::read(&many).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(whole, split);
@@ -624,5 +683,47 @@ mod tests {
         for frame in data.chunks(768) {
             assert_eq!(&frame[0..2], &[0x0B, 0x77]);
         }
+    }
+
+    /// M6.1322: a chosen rate is the stream's, each of them for mono and stereo, and 5.1 at least its least.
+    #[test]
+    fn a_chosen_rate_is_the_streams() {
+        let dir =
+            std::env::temp_dir().join(format!("disccraft-ac3enc-rate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone = |channels: u16| -> Vec<i16> {
+            (0..9_000)
+                .flat_map(|n| {
+                    let v = (f64::from(n) * 2.0 * std::f64::consts::PI * 440.0 / 48_000.0).sin();
+                    vec![(v * 8000.0) as i16; usize::from(channels)]
+                })
+                .collect()
+        };
+        for channels in [1u16, 2, 6] {
+            let input = dir.join(format!("tone{channels}.wav"));
+            std::fs::write(&input, wav(channels, &tone(channels))).unwrap();
+            for chosen in BLURAY_KBPS {
+                let output = dir.join(format!("tone{channels}-{chosen}.ac3"));
+                let encoded = encode_wav_at(&input, &output, Some(chosen)).unwrap();
+                let kbps = chosen.max(least_kbps(channels));
+                assert_eq!(encoded.kbps, kbps, "{channels} channels at {chosen}");
+                let data = std::fs::read(&output).unwrap();
+                assert!(!data.is_empty());
+                assert_eq!(
+                    data.len() % (kbps as usize * 4),
+                    0,
+                    "{channels} at {chosen}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // Nothing chosen: by the channels; a rate between two of them is the next up, past the last the last.
+        assert_eq!(rate_for(2, None), STEREO_KBPS);
+        assert_eq!(rate_for(6, None), FIVE_ONE_KBPS);
+        assert_eq!(rate_for(2, Some(200)), 224);
+        assert_eq!(rate_for(2, Some(500)), 512);
+        assert_eq!(rate_for(2, Some(10_000)), BLURAY_MOST_KBPS);
+        assert_eq!(rate_for(6, Some(96)), 160);
+        assert_eq!(rate_for(1, Some(64)), 64);
     }
 }

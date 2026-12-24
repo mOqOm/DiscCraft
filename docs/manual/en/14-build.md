@@ -17,7 +17,7 @@ Choose **Window ▸ Build** (F2), or **File ▸ Build ▸ Folder…** / **Image�
 | Field | Description |
 |---|---|
 | Format / Output | DVD / Blu-ray, **Disc** (write to a recorder's disc), Folder (`VIDEO_TS` / `BDMV`), ISO Image, and for DVD also **DDP Image** (for pressing) |
-| Build | Start the build. When pressed, it first saves the project and runs checks. A project that cannot be saved is not built: a dialog says why |
+| Build | Start the build. When pressed, it first saves the project and runs checks. A project that cannot be saved is not built: a dialog says why. As in Encore, a DVD project with a menu set as a Blu-ray pop-up menu then shows **Features Not Supported on DVD**: the DVD is built without them, and **Cancel** builds nothing ([26.14](26-screen-reference.md#2614-dialogs)) |
 | Source | The current project, or a previously created **Disc image** / **Disc folder** (the list has those the output can be made from: [14.6](#146-about-output)). Enter its path in the field below the list or choose it via **Browse…** |
 | Destination | The location to export to. If empty, it creates files in the faint text location (next to the project) ([14.2](#142-destination)) |
 | Disc Info | Usage bar, disc name, size, DVD-ROM / BD-ROM Content ([14.3](#143-disc-info)) |
@@ -33,6 +33,8 @@ If empty, files are created in the location indicated by faint text: `<Project N
 `<Project Name>.iso` for images, and `<Project Name>_DDP` for DDP images. The first build, **Transcode Now** or
 **Render** writes that place into the field. As long as you do not choose another, it stays the default: it moves beside
 the project when you save it for the first time or under another name, and follows the output and the kind of disc.
+A place you chose and the output are there again the next time you open the project: DiscCraft keeps them in its
+settings for each project file (saved projects only; the project file does not hold them).
 
 > **Details**
 >
@@ -44,7 +46,8 @@ the project when you save it for the first time or under another name, and follo
 
 ## 14.3 Disc Info
 
-The usage bar (calculated by **Refresh Usage**) shows the remaining space on the disc. The disc name also becomes the
+The usage bar (calculated by **Refresh Usage**, beside the window: the status bar says **Usage updated** when it is
+done) shows the remaining space on the disc. The disc name also becomes the
 ISO volume label. Select the size from the list; for the last option, **Custom**, enter the value in GiB in the adjacent
 field (the **Custom size** field in the disc's Properties).
 
@@ -125,9 +128,15 @@ until the build finishes (including key operations and file drops).
 > - The computer does not go to sleep until the build is finished (a closed lid still puts it to sleep, and so does
 >   **Sleep** chosen by hand on Windows and macOS). On Linux this needs systemd or elogind (the Flatpak asks the desktop
 >   instead), and you at the computer itself, not over SSH
+> - On Windows the build is not slowed down to save power while the window is minimized or behind another (on battery too:
+>   it is done sooner). The same goes for **Transcode Now**, for writing and checking a disc, and for `disccraft-cli`. To
+>   save power instead, turn on **Efficiency mode** for DiscCraft in the Windows Task Manager beforehand: it stays on
 > - When the build is done the dialog stays: **The build is done.**, where the disc is, its titles, chapters and size, how
->   long it took, and what was left off it ([Chapter 12](12-check.md#12-checking-the-project)). **Open Folder** shows the
->   disc in the file manager, **OK** closes the dialog. Writing a disc ends the same way
+>   long it took, and what was left off it ([Chapter 12](12-check.md#12-checking-the-project)). Under **The disc was made,
+>   but a player may not play it right here:** it names what the build found as it made the titles' video: a clip that
+>   DiscCraft converted at a bit rate it worked out itself and that a Blu-ray player may not have in time beside the sound
+>   ([12.1](12-check.md#121-problems-and-what-to-do)). **Open Folder** shows the disc in the file manager, **OK** closes
+>   the dialog. Writing a disc ends the same way
 > - A sound tells that the build or the disc is done, or has failed, also while the window is minimized: the one Windows
 >   and macOS use for their own messages. On Linux the desktop's sound theme is played by `canberra-gtk-play`; a desktop
 >   without that program stays silent. It can be turned off ([18.1](18-preferences.md#181-general))
@@ -141,7 +150,8 @@ until the build finishes (including key operations and file drops).
 - Converted assets remain in `<Project Name>.cache` beside the project file (a folder each for DVD and Blu-ray; the
   conversion is skipped from the second time on, and folder and ISO builds use the same ones). The destination gets
   only the disc, and the `disccraft-cache` an earlier build left there is removed. A project not saved yet keeps them
-  in `disccraft-cache` at the destination and moves them beside the project file when it is first saved. **Save As**
+  in `disccraft-cache` at the destination and moves them beside the project file when it is first saved (also when a
+  command-line script, MCP or the control channel saves it with `file.save` / `file.saveAs`). **Save As**
   under another name or in another folder takes the cache along (not to another drive: the next build converts again).
   A project in a folder that can only be read keeps them at the destination, too. When a build goes through, what it did not use (conversions made before a
   setting changed, conversions of assets taken out of the project) is removed from there. Use the command line
@@ -179,6 +189,8 @@ until the build finishes (including key operations and file drops).
   - When the preview opens a disc and the check finds an error, the status bar says
     **The built disc has ‹n› structural errors: the Build panel's Result lists them**
   - For a Blu-ray, **Simulate** only checks the structure (there is no DVD VM to run)
+  - A DVD with 4:3 menus that Encore made is read too: their highlights group the buttons for a plain 4:3 picture, and
+    every grouping the DVD-Video format allows is read. DiscCraft marks a 4:3 menu's buttons the same way, as Encore does
 - With **Source** set to a disc made before, Build makes the output from it, and neither builds nor checks the project
   (as Encore's Use Source)
   - From a **Disc folder** (a folder holding `VIDEO_TS` or `BDMV`, that folder itself, or a drive with a disc in it): an

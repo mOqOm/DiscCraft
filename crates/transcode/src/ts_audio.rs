@@ -240,7 +240,7 @@ pub(crate) fn misplayed(
 
 /// M6.1130: the numbers in the index `file` of the sound streams that the media reader lists for it in `media`, in its
 /// order; `None` when they cannot be told. (It does not list DTS beside other sound, as on many a concert's DVD.)
-fn listed(file: &File, media: &Arc<dyn MediaSource>) -> Option<Vec<usize>> {
+pub(crate) fn listed(file: &File, media: &Arc<dyn MediaSource>) -> Option<Vec<usize>> {
     let sounds = |is_listed: fn(&Codec) -> bool| -> Vec<usize> {
         let sounds = file.streams.iter().enumerate();
         sounds
@@ -688,9 +688,10 @@ fn filled_in(stated: &[Option<i64>]) -> Vec<Option<i64>> {
 }
 
 /// Where taken-out sound is kept: the probe cache's folder, else a folder of the temporary one (what has not been
-/// changed for a month goes from it, M6.630).
+/// changed for a month goes from it, M6.630). M6.1457: the temporary one too while the probe cache's folder is not to be
+/// written (`NoCacheWrites`).
 fn cache_dir() -> Option<PathBuf> {
-    let dir = crate::media_cache::probe_cache_dir().unwrap_or_else(|| {
+    let dir = crate::media_cache::writable_cache_dir().unwrap_or_else(|| {
         let dir = disccraft_project::temporary_folder().join("disccraft-ts-audio");
         crate::temp_cache::tidy(&dir);
         dir

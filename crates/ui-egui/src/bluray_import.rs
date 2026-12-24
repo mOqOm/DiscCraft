@@ -51,6 +51,38 @@ pub(crate) struct BlurayDraft {
     show_short: bool,
     /// The disc's menu is made a DVD menu too (M6.430).
     with_menu: bool,
+    /// M6.1447: and what the disc plays before its menu (warnings, logos) comes in to play first.
+    before_menu: bool,
+}
+
+#[cfg(test)]
+impl BlurayDraft {
+    /// M6.1453: the dialog as it opens for a disc at `path` that is not there, with three playlists (one short, one
+    /// unreadable) and the first chosen: the UI sweep opens it after File ▸ Import ▸ Blu-ray…, whose folder it does
+    /// not choose (it has no disc), so that it presses what the dialog shows (its check boxes among them).
+    pub(crate) fn sample(path: &std::path::Path) -> Self {
+        let row = |playlist: u32, seconds: f64, problem: Option<&str>| Row {
+            playlist,
+            seconds,
+            chapters: 3,
+            clips: 1,
+            audio: "jpn LPCM".to_owned(),
+            problem: problem.map(str::to_owned),
+        };
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            title: Some("Disc Title".to_owned()),
+            rows: vec![
+                row(1, 7_200.0, None),
+                row(2, 30.0, None),
+                row(3, 600.0, Some("truncated at byte 12")),
+            ],
+            chosen: Some(1),
+            show_short: false,
+            with_menu: true,
+            before_menu: false,
+        }
+    }
 }
 
 /// The Blu-ray's subtitles being taken out on a thread of their own (M6.491): taking a stream out reads the clips'
@@ -91,6 +123,8 @@ impl SubtitleTaking {
                     }
                     let go_on = || !stopped.load(Ordering::Relaxed);
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // (M6.1350.)
+                        let _held = disccraft_platform::at_full_speed();
                         disccraft_engine::take_bluray_subtitle(&job, &go_on)
                     }))
                     .unwrap_or_else(|_| Err("internal error".to_owned()));
@@ -130,6 +164,20 @@ fn not_taken(name: String, outcome: &Result<(), String>) -> String {
         }
         _ => name,
     }
+}
+
+/// The streams of the disc's menu sound that `menu.importBluray` left out because a menu cannot have them (M6.1374:
+/// `jpn DTS`), from its `leftOut`.
+fn menu_sound_left_out(made: &Value) -> Vec<String> {
+    let after = format!(" ({})", disccraft_engine::NOT_MENU_SOUND);
+    made.get("leftOut")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|text| text.strip_suffix(after.as_str()))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// How the status bar names a stream the import left out (`text`, as the import does): M6.901: with the clip that has
@@ -270,6 +318,7 @@ impl DiscCraftApp {
             rows,
             show_short: false,
             with_menu: true,
+            before_menu: false,
         });
     }
 
@@ -346,6 +395,15 @@ impl DiscCraftApp {
                 .tip(tl!(
                     "The first menu the disc shows becomes a menu with a button for each of its buttons that plays something, at the same place, linked to the timelines of what it plays. A draft to arrange further."
                 ));
+            let _ = ui.add_enabled_ui(draft.with_menu, |ui| {
+                ui.check(
+                    &mut draft.before_menu,
+                    tl!("Also what it plays before the menu (warnings, logos)"),
+                )
+                .tip(tl!(
+                    "What the disc plays before its menu comes in too, as timelines that it plays first, one after another, and then the menu. What the disc prohibits while they play (skipping a warning) is prohibited on them too: Timeline ▸ Set Timeline User Operations… changes that."
+                ))
+            });
             ui.add_space(crate::theme::TIGHT_GAP);
             ui.small(tl!(
                 "The playlist's clips are laid out in order with its chapters, the sound DiscCraft reads (LPCM, AC-3) and its subtitles (PG). Encrypted discs cannot be read; a disc image is read once it is mounted as a drive."
@@ -356,7 +414,7 @@ impl DiscCraftApp {
                 self.bluray_dialog = None;
                 self.finish_bluray_import(&draft.path, playlist);
                 if draft.with_menu {
-                    self.import_bluray_menu(&draft.path);
+                    self.import_bluray_menu(&draft.path, draft.before_menu);
                 }
             }
             (Some(_), _) => self.bluray_dialog = None,
@@ -364,12 +422,13 @@ impl DiscCraftApp {
         }
     }
 
-    /// Makes the first menu the disc at `path` shows a menu of the project (M6.430), and opens it.
-    fn import_bluray_menu(&mut self, path: &str) {
+    /// Makes the first menu the disc at `path` shows a menu of the project (M6.430), and opens it; M6.1447: with what
+    /// the disc plays before it, when `before_menu`.
+    fn import_bluray_menu(&mut self, path: &str, before_menu: bool) {
         let before = self.status.clone();
         let Some(made) = self.run_command(
             "menu.importBluray",
-            json!({ "path": path, "subtitlesLater": true }),
+            json!({ "path": path, "subtitlesLater": true, "beforeMenu": before_menu }),
         ) else {
             self.status = format!(
                 "{before} {}",
@@ -394,13 +453,19 @@ impl DiscCraftApp {
         };
         self.place_new_item(menu);
         self.select(Selection::Menu(disccraft_project::MenuId(menu)));
-        self.status = format!(
-            "{before} {}",
+        let buttons = made.get("buttons").and_then(Value::as_u64).unwrap_or(0);
+        // M6.1374: the disc's menu sound that a menu cannot have (DTS, Dolby TrueHD), which the import leaves out.
+        let sound = menu_sound_left_out(&made);
+        let said = if sound.is_empty() {
+            tlf!("Its menu: {buttons} buttons.", buttons = buttons)
+        } else {
             tlf!(
-                "Its menu: {buttons} buttons.",
-                buttons = made.get("buttons").and_then(Value::as_u64).unwrap_or(0)
+                "Its menu: {buttons} buttons, without its sound ({streams}): a menu's sound is LPCM or Dolby Digital.",
+                buttons = buttons,
+                streams = sound.join(", ")
             )
-        );
+        };
+        self.status = format!("{before} {said}");
         self.take_subtitles_later(&made);
     }
 
@@ -641,6 +706,21 @@ mod tests {
         assert_eq!(left_out_text("jpn PG"), "jpn PG");
     }
 
+    /// M6.1374: the disc's menu sound a menu cannot have is told from the rest of what the import left out.
+    #[test]
+    fn the_menu_sound_left_out_is_told() {
+        let sound = |name: &str| format!("{name} ({})", disccraft_engine::NOT_MENU_SOUND);
+        let made = json!({
+            "leftOut": ["button 3", sound("jpn DTS"), "playlist 00002: unreadable", sound("eng Dolby TrueHD")]
+        });
+        assert_eq!(
+            super::menu_sound_left_out(&made),
+            ["jpn DTS", "eng Dolby TrueHD"]
+        );
+        assert!(super::menu_sound_left_out(&json!({ "leftOut": ["button 3"] })).is_empty());
+        assert!(super::menu_sound_left_out(&json!({})).is_empty());
+    }
+
     /// The texts painted in a frame and where.
     fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
         match shape {
@@ -655,7 +735,8 @@ mod tests {
 
     /// M6.615: the dialog lists the playlists (a short one only when asked, one that cannot be read marked), a
     /// click chooses one, and Import with a disc that is not there says why in the status bar and closes the dialog
-    /// (the disc's menu too). The coverage had never reached the dialog: the sweep has no Blu-ray.
+    /// (the disc's menu too). The coverage had never reached the dialog: the sweep has no Blu-ray. M6.1447: a click
+    /// asks for what the disc plays before its menu too.
     #[test]
     fn the_dialog_lists_chooses_and_imports_a_playlist() {
         use super::{BlurayDraft, Row};
@@ -684,6 +765,7 @@ mod tests {
             chosen: Some(1),
             show_short: false,
             with_menu: true,
+            before_menu: false,
         });
         let time = std::cell::Cell::new(0.0);
         let frame = |app: &mut crate::DiscCraftApp, events: Vec<egui::Event>| {
@@ -746,6 +828,16 @@ mod tests {
             app.bluray_dialog.as_ref().and_then(|draft| draft.chosen),
             Some(2)
         );
+        // M6.1447: what the disc plays before its menu, with the menu.
+        let shown = click(
+            &mut app,
+            &shown,
+            tl!("Also what it plays before the menu (warnings, logos)"),
+        );
+        assert_eq!(
+            app.bluray_dialog.as_ref().map(|draft| draft.before_menu),
+            Some(true)
+        );
         let _ = click(&mut app, &shown, tl!("Import"));
         assert!(app.bluray_dialog.is_none());
         // The status says why (the words around the reason, in whichever language).
@@ -771,7 +863,7 @@ mod tests {
         assert!(app.bluray_subtitles.is_some());
         let started = std::time::Instant::now();
         while app.bluray_subtitles.is_some()
-            && started.elapsed() < std::time::Duration::from_secs(120)
+            && started.elapsed() < disccraft_test_support::LONGEST_WAIT
         {
             app.poll_bluray_subtitles(&ctx);
             std::thread::sleep(std::time::Duration::from_millis(10));

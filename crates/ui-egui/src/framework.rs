@@ -68,6 +68,12 @@ static SIZES: LazyLock<Arc<craft_theme::AppSizes>> = LazyLock::new(|| {
     sizes
         .all
         .insert("space.gap.tight".to_owned(), Number(GROUP_GAP));
+    // M6.1308: the least room of a group as low as the Tools panel's strip; the other panels keep the Compact set's
+    // floor as their own limits (`dock::PANE_LEAST`).
+    sizes.all.insert(
+        "size.pane.least".to_owned(),
+        Number(crate::workspace::TOOLS_HEIGHT),
+    );
     Arc::new(sizes)
 });
 
@@ -302,6 +308,8 @@ impl egui::Plugin for WindowInputs {
     fn input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
         // M6.1187: Tab on a row of a list leaves the list (before the runtime moves the keyboard to the next row).
         crate::list_keys::tab_out_of_list(ctx, input);
+        // M6.1445: the keys pressed show the mark of the keyboard, those the runtime takes too.
+        crate::accessible::note_keys(input, ctx);
         let viewport = input.viewport_id;
         // The window lost the keyboard to another one with a menu of the bar open: the menu closes, as a Windows menu
         // does. (Left open, the runtime's menu no longer took its letters once the window had the keyboard back.)

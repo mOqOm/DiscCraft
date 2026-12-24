@@ -190,6 +190,33 @@ fn open(path: &Path) -> Option<(fs::File, Arc<File>)> {
     disccraft_transcode::ts_index::open(path)
 }
 
+/// M6.1462: reads `path` through for all that read all of it, at the same time, each on a thread of its own: the media
+/// reader's opening (what the file is, [`disccraft_transcode::probe_video`]), DiscCraft's index of a program or transport
+/// stream ([`open`]) and (`gops`) its MPEG-2 GOPs (M6.1468; as the window reads them of each video it opens, also those of
+/// a program stream whose GOPs the build takes from its index). Each is made once and kept as when it is asked for alone
+/// (what asks for one being made waits for it), so every answer is as without it. It ends when all have. (One that cannot
+/// be read is read again by what asks for it, and fails there.)
+pub(crate) fn read_together(path: &Path, gops: bool) {
+    std::thread::scope(|scope| {
+        let index = || {
+            let _ = std::panic::catch_unwind(|| is_container(path) && open(path).is_some());
+        };
+        let groups = || {
+            let _ = std::panic::catch_unwind(|| disccraft_transcode::groups(path).is_some());
+        };
+        let named = |name: &str| std::thread::Builder::new().name(name.to_string());
+        let index = named("read-together-index").spawn_scoped(scope, index);
+        let groups = gops.then(|| named("read-together-gops").spawn_scoped(scope, groups));
+        let _ = std::panic::catch_unwind(|| disccraft_transcode::probe_video(path).is_ok());
+        if let Ok(index) = index {
+            let _ = index.join();
+        }
+        if let Some(Ok(groups)) = groups {
+            let _ = groups.join();
+        }
+    });
+}
+
 fn probe_file(path: &Path, standard: VideoStandard, max_ac3_kbps: u32) -> Option<Probe> {
     let (source, file) = open(path)?;
     let video = file.find(Kind::Video, |codec| *codec == Codec::Mpeg2Video);
@@ -780,7 +807,12 @@ pub(crate) fn demux_to_cache(
     let write = || -> Result<(), DvdError> {
         let created = fs::File::create(&partial).map_err(|err| crate::io_error(&partial, err))?;
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, created);
-        let mut read = NearUnits::new(&source, &file, stream);
+        // M6.1448: a program stream's units through blocks of it.
+        let mut read = if crate::prepare::is_program_stream_file(path) {
+            NearUnits::in_blocks(&source, &file, stream)
+        } else {
+            NearUnits::new(&source, &file, stream)
+        };
         let mut put = |bytes: &[u8]| {
             let written = writer.write_all(bytes);
             written.map_err(|err| crate::io_error(&partial, err))
@@ -838,9 +870,26 @@ pub struct BdVideoFormat {
 }
 
 impl BdVideoFormat {
-    /// The HD video of format `video`; `None` for SD.
+    /// Whether it is standard definition (720 x 480 or 720 x 576).
+    pub(crate) fn is_sd(self) -> bool {
+        self.height <= 576
+    }
+
+    /// The HD video of format `video`; `None` for a disc's SD. M6.1414: and the SD video of a title of a format of its own
+    /// ([`disccraft_project::BdVideo::Sd480i`]), which the Blu-ray build encodes as it does HD.
     #[must_use]
     pub fn of_video(video: disccraft_project::BdVideo) -> Option<Self> {
+        use disccraft_project::BdVideo;
+        if matches!(video, BdVideo::Sd480i | BdVideo::Sd576i) {
+            // (Each says its own standard.)
+            let ((width, height), rate) = video.coded(disccraft_project::VideoStandard::Ntsc);
+            return Some(Self {
+                width,
+                height,
+                rate,
+                interlaced: true,
+            });
+        }
         let (_, height, num, den) = video.hd()?;
         Some(Self {
             // The width its video is coded at (M10.40: a 1440 x 1080 format's 1440).
@@ -852,7 +901,8 @@ impl BdVideoFormat {
     }
 
     /// The HD video the titles of the video file `path` are made in on `project`'s disc: its asset's own HD format
-    /// (M6.325), else the project's; `None` when it is not a Blu-ray in an HD format.
+    /// (M6.325), else the project's, and (M6.1321) on an SD Blu-ray the HD format it is kept in
+    /// ([`crate::asset_bd_video`]); `None` when it is not a Blu-ray, or its titles are SD.
     #[must_use]
     pub fn of_path(project: &disccraft_project::Project, path: &Path) -> Option<Self> {
         if project.settings.kind != DiscKind::BluRay {
@@ -863,9 +913,28 @@ impl BdVideoFormat {
             .values()
             .find(|asset| asset.media_file().as_ref() == path)
             .map_or(project.settings.bd_video, |asset| {
-                project.asset_bd_video(asset.id)
+                crate::asset_bd_video(project, asset.id)
             });
         Self::of_video(video)
+    }
+
+    /// M6.1321: the video of the titles of the video file `path` that the Blu-ray build encodes: its HD format
+    /// ([`Self::of_path`]), else the project's ([`Self::of`]); `None` when they are a DVD's, or an SD Blu-ray's MPEG-2.
+    #[must_use]
+    pub fn of_file(project: &disccraft_project::Project, path: &Path) -> Option<Self> {
+        Self::of_path(project, path).or_else(|| Self::of(project))
+    }
+
+    /// M6.1321: [`Self::of_file`] of the file of video asset `asset`.
+    #[must_use]
+    pub fn of_asset(
+        project: &disccraft_project::Project,
+        asset: disccraft_project::AssetId,
+    ) -> Option<Self> {
+        match project.assets.get(&asset) {
+            Some(found) => Self::of_file(project, &found.media_file()),
+            None => Self::of(project),
+        }
     }
 
     /// The video of `project`'s titles that the Blu-ray build encodes: an HD format's, or (M10.41) an SD H.264
@@ -913,27 +982,26 @@ pub(crate) fn width_fits(width: u32, format: BdVideoFormat) -> bool {
 /// level 4.1, 4:2:0 at 8 bits, the format's size (in whole macroblocks; 1440 wide too for 1080 lines), and coded
 /// as the format is scanned (an interlaced format's stream may code fields, a progressive format's codes frames
 /// only). M6.556: and in the disc's colours: 16–235 (a full-range stream's blacks and whites would be shown wrong),
-/// with an HD format's BT.709 matrix (or none said; BT.601 too for standard definition). Other streams are converted,
-/// which moves their colours ([`disccraft_transcode`]'s plane path, M12.50).
+/// with an HD format's BT.709 matrix (or none said). Other streams are converted, which moves their colours
+/// ([`disccraft_transcode`]'s plane path, M12.50).
+///
+/// M6.1414: none of a title in standard definition, as in Encore: its pixels must be of one of two shapes that few encoders
+/// write (10:11 and 40:33, or 12:11 and 16:11), the title's, and its frames coded as interlaced ones.
 pub(crate) fn sps_fits(sps: &disccraft_transcode::h264_sps::Sps, format: BdVideoFormat) -> bool {
-    matches!(sps.profile, 77 | 100)
+    !format.is_sd()
+        && matches!(sps.profile, 77 | 100)
         && sps.level <= BD_MAX_H264_LEVEL
         && sps.yuv420_8bit
         && width_fits(sps.width, format)
         && sps.height == format.height.div_ceil(16).saturating_mul(16)
         && sps.frame_mbs_only != format.interlaced
         && !sps.full_range
-        && sps.matrix.is_none_or(|matrix| matrix_fits(matrix, format))
+        && sps.matrix.is_none_or(matrix_fits)
 }
 
-/// M6.556: whether `matrix_coefficients` `matrix` (H.264 Table E-5) is a Blu-ray's for `format`: BT.709 (1) or
-/// unspecified (2), and for standard definition also BT.601 (5, 6).
-fn matrix_fits(matrix: u8, format: BdVideoFormat) -> bool {
-    match matrix {
-        1 | 2 => true,
-        5 | 6 => format.height <= 576,
-        _ => false,
-    }
+/// M6.556: whether `matrix_coefficients` `matrix` (H.264 Table E-5) is an HD Blu-ray's: BT.709 (1) or unspecified (2).
+fn matrix_fits(matrix: u8) -> bool {
+    matches!(matrix, 1 | 2)
 }
 
 /// Whether `path`'s H.264 would go on a Blu-ray title of `format` as it is ([`demux_h264_for_bd`]), told from the
@@ -1076,6 +1144,10 @@ pub struct TsUnits {
     /// The access units: lengths, times (90 kHz from the first shown picture), key frames; offsets as in one
     /// stream of them.
     units: Vec<disccraft_transcode::hd::AccessUnit>,
+    /// M6.1349: the sequence parameter set (a NAL unit) whose HRD parameters and messages DiscCraft writes in place of the
+    /// stream's own, which ask for more of a buffer than a Blu-ray player has ([`crate::hrd_rewritten`]); `None`: they go on
+    /// the disc as they are.
+    told: Option<Arc<[u8]>>,
 }
 
 impl std::fmt::Debug for TsUnits {
@@ -1096,6 +1168,7 @@ impl PartialEq for TsUnits {
             && self.made == other.made
             && self.counted == other.counted
             && self.units == other.units
+            && self.told == other.told
     }
 }
 
@@ -1110,6 +1183,18 @@ impl TsUnits {
     #[must_use]
     pub fn units(&self) -> &[disccraft_transcode::hd::AccessUnit] {
         &self.units
+    }
+
+    /// M6.1349: the sequence parameter set whose HRD parameters and messages DiscCraft writes in place of the stream's own
+    /// (`disccraft_transcode::h264_hrd::Hrd::told`); `None`: they go on the disc as they are.
+    #[must_use]
+    pub fn told(&self) -> Option<&[u8]> {
+        self.told.as_deref()
+    }
+
+    /// The same units with [`Self::told`] `told`.
+    pub(crate) fn with_told(self, told: Option<Arc<[u8]>>) -> Self {
+        Self { told, ..self }
     }
 
     /// The units of `part` alone: a trimmed clip.
@@ -1160,6 +1245,7 @@ impl TsUnits {
             made,
             counted,
             units: part.units,
+            told: self.told.clone(),
         }
     }
 
@@ -1425,6 +1511,41 @@ pub fn narrow_mpeg2_width(
     timeline: &disccraft_project::Timeline,
     format: BdVideoFormat,
 ) -> Option<u32> {
+    // (M6.1317: one with a GOP longer than a second is converted; M6.1334: and one asking for a buffer over its level's.)
+    narrow_width(project, timeline, format, &|path| {
+        mpeg2_fits_bd(path, format)
+            && crate::bd_mpeg2_long_gop(project, path).is_none()
+            && crate::bd_player_misfit_in(project, path, Some(format)).is_none()
+    })
+}
+
+/// M6.1388: [`narrow_mpeg2_width`] of a title whose video is H.264: HDV's 1440, when more of the title's clips that go on
+/// as they are (H.264 that fits `format` and plays right as it is, without a Blu-ray preset of its own: a camcorder's
+/// AVCHD, a broadcast recording) are 1440 x 1080 than are 1920 x 1080. What the title encodes (its other clips, its gaps,
+/// the black after its video) is then 1440 x 1080 too (shown 16:9), so that the frame stays the same size from part to
+/// part (where it changes at an IDR picture, a decoder that goes by H.264 Annex C drops the pictures it has not shown yet:
+/// C.4.4) and one buffer is said all through (M6.1384). Its clips that go on as they are stay as they are, of either size.
+#[must_use]
+pub fn narrow_h264_width(
+    project: &disccraft_project::Project,
+    timeline: &disccraft_project::Timeline,
+    format: BdVideoFormat,
+) -> Option<u32> {
+    narrow_width(project, timeline, format, &|path| {
+        h264_fits_bd(path, format)
+            && !crate::plays_other_kinds(project, path)
+            && crate::bd_player_misfit_in(project, path, Some(format)).is_none()
+    })
+}
+
+/// HDV's 1440 when more of `timeline`'s clips that go on a 1920 x 1080 title of `format` as they are (`as_it_is`, of a
+/// clip's file; not one with a Blu-ray preset of its own) are 1440 x 1080 than are 1920 x 1080.
+fn narrow_width(
+    project: &disccraft_project::Project,
+    timeline: &disccraft_project::Timeline,
+    format: BdVideoFormat,
+    as_it_is: &dyn Fn(&Path) -> bool,
+) -> Option<u32> {
     const HDV_WIDTH: u32 = 1440;
     if (format.width, format.height) != (1920, 1080) {
         return None;
@@ -1439,7 +1560,7 @@ pub fn narrow_mpeg2_width(
         }
         let media = asset.media_file();
         let path: &Path = &media;
-        if !mpeg2_fits_bd(path, format) {
+        if !as_it_is(path) {
             continue;
         }
         match disccraft_transcode::probe_video(path).map(|probe| (probe.width, probe.height)) {
@@ -1490,6 +1611,153 @@ pub fn mpeg2_fits_bd(path: &Path, format: BdVideoFormat) -> bool {
     fits
 }
 
+/// M6.1334: what a video's own headers ask a decoder for, where that is more than their level allows: the bit/s and the
+/// buffer (bits) of MPEG-2's sequence header (`bit_rate` and `vbv_buffer_size`) or of H.264's HRD parameters, and the most
+/// the level has (ITU-T H.262 Tables 8-13 and 8-14; H.264 Table A-1, with A.3.1's factors). A Blu-ray player's decoder has
+/// the level's buffer, and a disc's video may ask no more (docs/formats/bdmv.md). M6.1343: or, of H.264 within its level,
+/// more than a Blu-ray's H.264 may ask for ([`BD_MOST_H264`]; `disc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BdBuffer {
+    /// What the headers ask for: bit/s and bits of buffer.
+    pub asked: (u64, u64),
+    /// The most the level allows of them (M6.1343: or a Blu-ray, with `disc`).
+    pub most: (u64, u64),
+    /// M6.1343: whether it is a Blu-ray's most that the video asks for more than, not its level's ([`BD_MOST_H264`]).
+    pub disc: bool,
+}
+
+/// M6.1343: the most bit/s and bits of buffer a Blu-ray's H.264 video may ask a decoder for, whatever its level allows:
+/// 40 Mbit/s and 30 Mbit (docs/formats/bdmv.md: what `check-disc --streams` holds a disc's H.264 to, and what DiscCraft's
+/// own encodes say, M6.931). Level 4.1 allows High profile 62.5 Mbit/s and a buffer of 78.125 Mbit, and graphics cards'
+/// encoders ask for a buffer of two seconds at their rate (NVIDIA's at 20 Mbit/s: 40 Mbit). A Blu-ray's MPEG-2 has its
+/// level's buffer, and 40 Mbit/s too, which `mpeg2_sequence_fits` holds it to.
+const BD_MOST_H264: (u64, u64) = (40_000_000, 30_000_000);
+
+/// M6.1334: what the video at `path` asks a decoder for, when it is more than its level allows ([`BdBuffer`]): MPEG-2 by
+/// its first sequence header, H.264 by its first sequence parameter set (the NAL units' HRD parameters, then the VCL ones').
+/// M6.1343: H.264 within its level that asks for more than a Blu-ray's [`BD_MOST_H264`] too, after that. Answered once per
+/// file (its size and time). `None` for video that asks no more, or says nothing of it.
+#[must_use]
+pub fn buffer_over_level(path: &Path) -> Option<BdBuffer> {
+    type Memo = Mutex<HashMap<(PathBuf, u64, u64), Option<BdBuffer>>>;
+    static MEMO: OnceLock<Memo> = OnceLock::new();
+
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos() as u64);
+    let key = (path.to_path_buf(), metadata.len(), modified);
+    let memo = MEMO.get_or_init(Mutex::default);
+    if let Some(known) = memo.lock().ok().and_then(|memo| memo.get(&key).copied()) {
+        return known;
+    }
+    let over = match mpeg2_sequence_of(path) {
+        Some(sequence) => mpeg2_over_level(&sequence),
+        None => h264_sps_of(path).and_then(|sps| h264_over_level(&sps)),
+    };
+    if let Ok(mut memo) = memo.lock() {
+        let _ = memo.insert(key, over);
+    }
+    over
+}
+
+/// The first sequence header (with its extension) of the MPEG-2 video at `path`: an elementary stream's, or that of a
+/// program or transport stream's video.
+fn mpeg2_sequence_of(path: &Path) -> Option<disccraft_psmux::es::SequenceInfo> {
+    let parse = |bytes: &[u8]| {
+        let at = bytes
+            .windows(4)
+            .position(|start| start == [0, 0, 1, 0xB3])?;
+        let parsed = disccraft_psmux::es::parse_video_head(bytes.get(at..)?, 0).ok()?;
+        Some(parsed.sequence).filter(|sequence| !sequence.is_mpeg1())
+    };
+    if let Some(head) = mpeg2_es_head(path) {
+        return parse(&head);
+    }
+    if !is_container(path) {
+        return None;
+    }
+    let (source, file) = open(path)?;
+    let index = file.find(Kind::Video, |codec| *codec == Codec::Mpeg2Video)?;
+    let units = 0..file.streams.get(index)?.units.len();
+    units
+        .take(UNITS_TO_A_SEQUENCE)
+        .find_map(|unit| parse(&file.read_unit(&source, index, unit).ok()?))
+}
+
+/// What MPEG-2 with `sequence` asks a decoder for, when it is more than its level allows (Table 8-13's rates, Table 8-14's
+/// buffers: Low 475 136 bits, Main 1 835 008, High-1440 7 340 032, High 9 781 248).
+fn mpeg2_over_level(sequence: &disccraft_psmux::es::SequenceInfo) -> Option<BdBuffer> {
+    let most = match sequence.profile_level & 0x0F {
+        10 => (4_000_000, 475_136),
+        8 => (15_000_000, 1_835_008),
+        6 => (60_000_000, 7_340_032),
+        4 => (80_000_000, 9_781_248),
+        _ => return None,
+    };
+    let asked = (
+        u64::from(sequence.bit_rate_400).saturating_mul(400),
+        u64::from(sequence.vbv_buffer_size).saturating_mul(16 * 1024),
+    );
+    let disc = false;
+    (asked.0 > most.0 || asked.1 > most.1).then_some(BdBuffer { asked, most, disc })
+}
+
+/// What H.264 with `sps` asks a decoder for, when it is more than its level allows: Table A-1's `MaxBR` and `MaxCPB` of the
+/// levels a Blu-ray's video is of, times A.3.1's factors (High profile 1 500 for the NAL units and 1 250 for the VCL
+/// ones; Main 1 200 and 1 000). M6.1343: else, when either HRD asks for more than a Blu-ray's [`BD_MOST_H264`] (just that
+/// much is not more: x264's Blu-ray settings ask for 40 Mbit/s and 30 Mbit). As `check-disc --streams` does, only video of
+/// those levels is looked at: a Blu-ray takes no other.
+fn h264_over_level(sps: &disccraft_transcode::h264_sps::Sps) -> Option<BdBuffer> {
+    let (rate, buffer): (u64, u64) = match sps.level {
+        30 => (10_000, 10_000),
+        31 => (14_000, 14_000),
+        32 => (20_000, 20_000),
+        40 => (20_000, 25_000),
+        41 | 42 => (50_000, 62_500),
+        _ => return None,
+    };
+    let factors: [u64; 2] = if sps.profile == 100 {
+        [1_500, 1_250]
+    } else {
+        [1_200, 1_000]
+    };
+    let said = sps
+        .hrd
+        .map(|said| said.map(|(rate, size)| (u64::from(rate), u64::from(size))));
+    let over = |asked: (u64, u64), most: (u64, u64), disc| {
+        (asked.0 > most.0 || asked.1 > most.1).then_some(BdBuffer { asked, most, disc })
+    };
+    let level = said.iter().zip(factors).find_map(|(asked, factor)| {
+        let most = (rate.saturating_mul(factor), buffer.saturating_mul(factor));
+        over((*asked)?, most, false)
+    });
+    level.or_else(|| {
+        said.iter()
+            .find_map(|asked| over((*asked)?, BD_MOST_H264, true))
+    })
+}
+
+/// The first sequence parameter set of the H.264 video at `path`: a Matroska, MP4 or transport stream file's.
+pub(crate) fn h264_sps_of(path: &Path) -> Option<disccraft_transcode::h264_sps::Sps> {
+    if crate::demux_mkv::is_matroska(path) {
+        crate::demux_mkv::sps_of(path)
+    } else if crate::demux_mp4::is_mp4(path) {
+        crate::demux_mp4::sps_of(path)
+    } else if is_container(path) {
+        open(path).and_then(|(source, file)| {
+            let index = file.find(Kind::Video, |codec| *codec == Codec::H264)?;
+            disccraft_transcode::h264_sps::first_in_annex_b(
+                &file.read_unit(&source, index, 0).ok()?,
+            )
+        })
+    } else {
+        None
+    }
+}
+
 /// The first reason the video of a file does not go on a Blu-ray title as it is (M6.376), for the asset's
 /// properties: what a tester asked about (why a large MKV became a much smaller title).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1512,7 +1780,8 @@ pub enum BdMismatch {
     Bitrate(f64),
     /// Pictures are missing in the middle of it (M6.777).
     Gaps,
-    /// Its pictures start more than a second after its sound (M6.781).
+    /// Its pictures start more than a minute after its sound (M6.781: a second before M6.1381), or at a place a title cannot
+    /// start at.
     Start,
     /// Its pictures are shown turned (M6.847).
     Turned,
@@ -1523,6 +1792,8 @@ pub enum BdMismatch {
     /// The titles play pictures of another size, shape, rate or scan than its first ones (M6.994). [`bd_mismatch`] does not
     /// say it: the clips decide it ([`crate::plays_other_kinds`]).
     Changes,
+    /// M6.1414: its title is in standard definition, which is always converted (but on an SD Blu-ray in MPEG-2).
+    Sd,
 }
 
 /// Why the video of `path` is converted rather than going on a Blu-ray title of `format` as it is: the first
@@ -1532,21 +1803,10 @@ pub fn bd_mismatch(path: &Path, format: BdVideoFormat) -> Option<BdMismatch> {
     if video_fits_bd(path, format) {
         return None;
     }
-    let sps = if crate::demux_mkv::is_matroska(path) {
-        crate::demux_mkv::sps_of(path)
-    } else if crate::demux_mp4::is_mp4(path) {
-        crate::demux_mp4::sps_of(path)
-    } else if is_container(path) {
-        open(path).and_then(|(source, file)| {
-            let index = file.find(Kind::Video, |codec| *codec == Codec::H264)?;
-            disccraft_transcode::h264_sps::first_in_annex_b(
-                &file.read_unit(&source, index, 0).ok()?,
-            )
-        })
-    } else {
-        None
-    };
-    let Some(sps) = sps else {
+    if format.is_sd() {
+        return Some(BdMismatch::Sd);
+    }
+    let Some(sps) = h264_sps_of(path) else {
         return Some(BdMismatch::Codec);
     };
     if !matches!(sps.profile, 77 | 100) {
@@ -1579,7 +1839,7 @@ pub fn bd_mismatch(path: &Path, format: BdVideoFormat) -> Option<BdMismatch> {
     }
     let matrix = sps.matrix;
     if sps.full_range
-        || matrix.is_some_and(|matrix| !matrix_fits(matrix, format))
+        || matrix.is_some_and(|matrix| !matrix_fits(matrix))
         || disccraft_transcode::has_wide_colours(path)
     {
         return Some(BdMismatch::Colours);
@@ -1738,6 +1998,7 @@ pub fn demux_mpeg2_for_bd(
         made: Arc::new(made),
         counted: Arc::default(),
         units,
+        told: None,
     })))
 }
 
@@ -1759,15 +2020,45 @@ pub fn demux_h264_for_bd(
     format: BdVideoFormat,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Option<Passthrough>, DvdError> {
+    let found = h264_as_it_is(path, Some(cache_dir), format, Keys::Marked, progress)?;
+    // M6.1349: one that asks for more of a buffer than a player has, and needs no more, says what DiscCraft's encodes do.
+    // M6.1361: so does one whose own messages say times it cannot be decoded at.
+    Ok(found.map(|found| {
+        let told = crate::kept_hrd::told_of(path, format, &found);
+        found.with_told(told)
+    }))
+}
+
+/// M6.1361: whether [`h264_as_it_is`] marks the I pictures that open GOPs as key pictures ([`mark_open_gops`]). That reads
+/// each picture between two IDR pictures far apart (most graphics cards' exports have one IDR picture only): what is asked
+/// before a build of the frames a decoder keeps or of the times of the pictures does without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keys {
+    Marked,
+    /// Not marked, when nothing is kept in a cache (marked all the same otherwise). M6.1367: what a decoder's buffer takes
+    /// of each picture of a Matroska or MP4 file is read on the way then (`H264Samples::taken`), as its pictures are all read
+    /// for their times: what decides how it plays reads them once.
+    Unmarked,
+}
+
+/// [`demux_h264_for_bd`], keeping nothing in a cache when `cache_dir` is `None` (M6.1349: what [`crate::hrd_rewritten`]
+/// looks at, where the build will read it), its open GOPs marked as `keys` says.
+pub(crate) fn h264_as_it_is(
+    path: &Path,
+    cache_dir: Option<&Path>,
+    format: BdVideoFormat,
+    keys: Keys,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Option<Passthrough>, DvdError> {
     if is_never_as_it_is(path) || disccraft_transcode::has_wide_colours(path) {
         return Ok(None);
     }
     if crate::demux_mkv::is_matroska(path) {
-        let samples = crate::demux_mkv::demux_h264(path, cache_dir, format, progress)?;
+        let samples = crate::demux_mkv::demux_h264(path, cache_dir, format, keys, progress)?;
         return Ok(samples.map(Passthrough::Samples));
     }
     if crate::demux_mp4::is_mp4(path) {
-        let samples = crate::demux_mp4::demux_h264(path, cache_dir, format, progress)?;
+        let samples = crate::demux_mp4::demux_h264(path, cache_dir, format, keys, progress)?;
         return Ok(samples.map(Passthrough::Samples));
     }
     if !is_container(path) {
@@ -1787,12 +2078,14 @@ pub fn demux_h264_for_bd(
     };
 
     // M6.367: left in the file; what an earlier version copied into the cache goes.
-    let key = format!("{}-{}", audio_cache_key(path)?, format.key());
-    for extension in ["h264", "idx", "ok"] {
-        let _ = fs::remove_file(crate::cache::file(
-            cache_dir,
-            &format!("{key}.passthrough.{extension}"),
-        ));
+    if let Some(cache_dir) = cache_dir {
+        let key = format!("{}-{}", audio_cache_key(path)?, format.key());
+        for extension in ["h264", "idx", "ok"] {
+            let _ = fs::remove_file(crate::cache::file(
+                cache_dir,
+                &format!("{key}.passthrough.{extension}"),
+            ));
+        }
     }
     let unsupported =
         |what: String| DvdError::Unsupported(format!("demux {}: {what}", path.display()));
@@ -1863,10 +2156,12 @@ pub fn demux_h264_for_bd(
             return Ok(None);
         }
     }
-    mark_open_gops(&mut units, progress, &|unit| match *picks.get(unit)? {
-        (at, 0) => made.get(at).cloned(),
-        (first, _) => read(frames.partition_point(|frame| frame.unit < first)),
-    });
+    if keys == Keys::Marked || cache_dir.is_some() {
+        mark_open_gops(&mut units, progress, &|unit| match *picks.get(unit)? {
+            (at, 0) => made.get(at).cloned(),
+            (first, _) => read(frames.partition_point(|frame| frame.unit < first)),
+        });
+    }
     let mut offset = 0u64;
     for unit in &mut units {
         unit.offset = offset;
@@ -1882,6 +2177,7 @@ pub fn demux_h264_for_bd(
         made: Arc::new(made),
         counted: Arc::new(counted),
         units,
+        told: None,
     })))
 }
 
@@ -2158,6 +2454,23 @@ mod direct_tests {
         assert!(sps_fits(&with(false, Some(1)), format));
         assert!(sps_fits(&with(false, Some(2)), format));
         assert!(sps_fits(&with(false, None), format));
+        // M6.1414: a title in SD takes none as it is, coded in fields or not.
+        for video in [
+            disccraft_project::BdVideo::Sd480i,
+            disccraft_project::BdVideo::Sd576i,
+        ] {
+            let format = BdVideoFormat::of_video(video).ok_or("no format")?;
+            for frame_mbs_only in [false, true] {
+                let sd = Sps {
+                    width: format.width,
+                    height: format.height,
+                    level: 30,
+                    frame_mbs_only,
+                    ..with(false, Some(6))
+                };
+                assert!(!sps_fits(&sd, format));
+            }
+        }
         Ok(())
     }
 
@@ -2508,5 +2821,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// M6.1334: MPEG-2's sequence header and H.264's HRD parameters ask for no more than their level allows: High-1440's
+    /// 7 340 032 bits of buffer (Encore CS6 converts 1440 x 1080 of it with 9.01 Mbit), High's 9 781 248; level 4.1 High
+    /// profile H.264 has 62 500 000 x 1.5 bits for its NAL units and x 1.25 for the VCL ones. M6.1343: H.264 within its
+    /// level asks for no more than a Blu-ray's 40 Mbit/s and 30 Mbit either (the level's is told of first).
+    #[test]
+    fn a_buffer_over_the_levels_is_found() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{BdBuffer, h264_over_level, mpeg2_over_level};
+        use disccraft_psmux::es::SequenceInfo;
+        use disccraft_transcode::h264_sps::{Sps, parse};
+        let sequence = |profile_level, units| SequenceInfo {
+            width: 1440,
+            height: 1088,
+            aspect_code: 3,
+            frame_rate_code: 4,
+            bit_rate_400: 62_500,
+            vbv_buffer_size: units,
+            progressive_sequence: false,
+            profile_level,
+        };
+        // (ffmpeg's -bufsize 9M: 550 units of 16 384 bits; High-1440 has 448 of them.)
+        let found = mpeg2_over_level(&sequence(0x46, 550));
+        let most = (60_000_000, 7_340_032);
+        assert_eq!(
+            found,
+            Some(BdBuffer {
+                asked: (25_000_000, 9_011_200),
+                most,
+                disc: false
+            })
+        );
+        assert_eq!(mpeg2_over_level(&sequence(0x46, 448)), None);
+        assert_eq!(mpeg2_over_level(&sequence(0x44, 597)), None);
+        assert!(mpeg2_over_level(&sequence(0x44, 598)).is_some());
+        // Main level: a DVD's 1 835 008 bits.
+        assert_eq!(
+            mpeg2_over_level(&SequenceInfo {
+                bit_rate_400: 20_000,
+                ..sequence(0x48, 112)
+            }),
+            None
+        );
+        assert!(
+            mpeg2_over_level(&SequenceInfo {
+                bit_rate_400: 20_000,
+                ..sequence(0x48, 113)
+            })
+            .is_some()
+        );
+        let bytes = [
+            0x64, 0x00, 0x29, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xc0, 0x5b, 0x81, 0x01,
+            0x03, 0x20, 0x00, 0x00, 0x7d, 0x20, 0x00, 0x17, 0x70, 0x01, 0xe3, 0x06, 0x32, 0xc0,
+        ];
+        let sps = parse(&bytes).ok_or("no sps")?;
+        assert_eq!((sps.profile, sps.level, sps.hrd), (100, 41, [None, None]));
+        let with = |hrd| Sps { hrd, ..sps };
+        assert_eq!(h264_over_level(&sps), None);
+        assert_eq!(
+            h264_over_level(&with([Some((40_000_000, 30_000_000)), None])),
+            None
+        );
+        // M6.1343: within level 4.1's 93.75 Mbit, but more than a Blu-ray's 30 Mbit (M6.1334 let it be).
+        let (disc, most) = (true, (40_000_000, 30_000_000));
+        let asked = (40_000_000, 93_750_000);
+        assert_eq!(
+            h264_over_level(&with([Some((40_000_000, 93_750_000)), None])),
+            Some(BdBuffer { asked, most, disc })
+        );
+        // NVIDIA's encoder at 20 Mbit/s (a buffer of two seconds), its VCL HRD alike, and 1 bit/s too fast.
+        for hrd in [
+            [Some((20_000_000, 40_000_000)), None],
+            [None, Some((20_000_000, 40_000_000))],
+            [Some((40_000_001, 30_000_000)), None],
+        ] {
+            let asked = hrd.iter().find_map(|said| *said).ok_or("no hrd")?;
+            let asked = (u64::from(asked.0), u64::from(asked.1));
+            assert_eq!(
+                h264_over_level(&with(hrd)),
+                Some(BdBuffer { asked, most, disc })
+            );
+        }
+        // Level 4.0 High: 30 Mbit/s and 37.5 Mbit for the NAL units.
+        let level_4 = |hrd| Sps {
+            level: 40,
+            hrd,
+            ..sps
+        };
+        assert_eq!(
+            h264_over_level(&level_4([Some((30_000_000, 30_000_000)), None])),
+            None
+        );
+        let asked = (25_000_000, 35_000_000);
+        assert_eq!(
+            h264_over_level(&level_4([Some((25_000_000, 35_000_000)), None])),
+            Some(BdBuffer { asked, most, disc })
+        );
+        // Over the level and a Blu-ray both: the level's.
+        let (asked, most, disc) = ((30_000_000, 100_000_000), (75_000_000, 93_750_000), false);
+        assert_eq!(
+            h264_over_level(&with([Some((30_000_000, 100_000_000)), None])),
+            Some(BdBuffer { asked, most, disc })
+        );
+        let (asked, most) = ((30_000_000, 80_000_000), (62_500_000, 78_125_000));
+        assert_eq!(
+            h264_over_level(&with([None, Some((30_000_000, 80_000_000))])),
+            Some(BdBuffer { asked, most, disc })
+        );
+        Ok(())
     }
 }

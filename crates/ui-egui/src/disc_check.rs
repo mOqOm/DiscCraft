@@ -35,9 +35,12 @@ impl DiscCheck {
         let spawned = std::thread::Builder::new()
             .name("disc-check".to_owned())
             .spawn(move || {
-                let report =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| verify_disc(&disc)))
-                        .unwrap_or_else(|_| stopped_report());
+                let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // (M6.1350.)
+                    let _held = disccraft_platform::at_full_speed();
+                    verify_disc(&disc)
+                }))
+                .unwrap_or_else(|_| stopped_report());
                 let _ = send.send(report);
             });
         let (results, report) = match spawned {
@@ -58,7 +61,7 @@ impl DiscCheck {
     }
 
     /// Takes the report when it has come; `true` when it came just now.
-    fn poll(&mut self) -> bool {
+    pub(crate) fn poll(&mut self) -> bool {
         let Some(results) = &self.results else {
             return false;
         };
@@ -237,7 +240,10 @@ mod tests {
         let mut check = DiscCheck::start(dir.path().to_path_buf(), true);
         let started = Instant::now();
         while !check.poll() {
-            assert!(started.elapsed() < Duration::from_secs(120), "no report");
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "no report"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         let report = check.report.as_ref().unwrap();

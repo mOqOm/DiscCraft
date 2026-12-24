@@ -4,7 +4,9 @@
 
 mod files;
 mod left_off;
+mod lengths;
 mod rate;
+mod refused;
 mod room;
 pub use files::sound_left_out;
 pub use left_off::{
@@ -17,6 +19,7 @@ use crate::prepare::{self, file_gops};
 use disccraft_project::{
     AssetId, DiscKind, MenuId, Project, Tick, Timeline, TimelineId, format_time,
 };
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// One thing that stops a build.
@@ -61,7 +64,7 @@ impl BuildStop {
     /// The problem as a build that refuses it says it: the item by its name.
     fn named(&self, project: &Project) -> String {
         match self.item {
-            StopItem::Disc => self.text.clone(),
+            StopItem::Disc => with_its_name(project, &self.text),
             item => format!(
                 "\"{}\" {}",
                 item.name(project).unwrap_or_default(),
@@ -86,8 +89,16 @@ impl StopItem {
 }
 
 /// A message of the project's check with its item's name in place of the number: `"Extras" has overlapping buttons` for
-/// `menu 5 has overlapping buttons` (M6.1146).
+/// `menu 5 has overlapping buttons` (M6.1146). M6.1368: a chapter playlist's too.
 pub(crate) fn with_its_name(project: &Project, message: &str) -> String {
+    let list = message.strip_prefix("chapter playlist ").and_then(|rest| {
+        let (id, rest) = rest.split_once(' ')?;
+        let list = project.chapter_playlists.get(&id.parse().ok()?)?;
+        Some(format!("chapter playlist \"{}\" {rest}", list.name))
+    });
+    if let Some(list) = list {
+        return list;
+    }
     let (item, rest) = left_off::subject(project, message);
     match item.name(project) {
         Some(name) => format!("\"{name}\" {rest}"),
@@ -106,14 +117,16 @@ pub fn refusal(project: &Project) -> Option<String> {
 }
 
 /// Everything that stops a build of `project` at its files, its clips and chapters, its layer break, its bit rates (a DVD's
-/// sound that leaves its converted video too little, M6.1246), or for want of something to play or to press.
+/// sound that leaves its converted video too little, M6.1246), or for want of something to play.
 #[must_use]
 pub fn build_stops(project: &Project) -> Vec<BuildStop> {
     let _same = crate::ProjectLook::new(project);
     let mut stops = Vec::new();
     nothing_there(project, &mut stops);
+    refused::of_the_check(project, &mut stops);
     // (The picture's reason first: a file may have one for its sound too.)
     files::too_large(project, &mut stops);
+    needs_hd(project, &mut stops);
     files::check(project, &mut stops);
     if let Err(text) = project.disc_rom_content() {
         stops.push(BuildStop {
@@ -131,85 +144,81 @@ pub fn build_stops(project: &Project) -> Vec<BuildStop> {
             past_the_end(project, timeline, length, &mut stops);
             sound_past_the_end(project, timeline, length, &mut stops);
         }
+        lengths::too_long(project, timeline, &mut stops);
+        lengths::long_playlists(project, timeline, length, &mut stops);
+        let empty = lengths::nothing_left(project, timeline, &mut stops);
+        files::not_copied(project, timeline, &mut stops);
         files::parts_of_dts(project, timeline, &mut stops);
         files::flac_not_lpcm(project, timeline, &mut stops);
         if project.settings.kind == DiscKind::Dvd {
             let shared = shared_gops(project, timeline, length);
             stops.extend(shared.into_iter().filter(|stop| stop.code == SHARED));
         }
-        // (An HD Blu-ray converts a clip that starts elsewhere.)
-        if !project.settings.bd_encodes_titles() {
-            trims_in_gops(project, timeline, &mut stops);
+        // (An HD Blu-ray converts a clip that starts elsewhere, M6.1321: so does an HD title of an SD one.)
+        if !crate::encodes_title(project, timeline) {
+            trims_in_gops(project, timeline, &empty, &mut stops);
         }
     }
     stops
 }
 
-/// What the disc has nothing of: a title at all, the video of a timeline, the slides of a slideshow, the buttons of a
-/// menu. (Project Check warns of these while the project is being made; the disc cannot hold them.)
+/// A disc without a title. M6.1358: a timeline with nothing on it is built, as Encore CS6 builds it: a moment of black and
+/// silence ([`crate::with_silent_tracks`]). M6.1375: and so are a slideshow without a slide and a DVD's chapter playlist
+/// without an entry ([`Project::with_faults_as_built`]), and a menu without a button is a menu that nothing can be pressed
+/// on. (Project Check warns of each.)
 fn nothing_there(project: &Project, stops: &mut Vec<BuildStop>) {
-    let mut stop = |code, item, text: &str| {
-        stops.push(BuildStop {
-            code,
-            item,
-            text: text.to_owned(),
-        });
-    };
     if project.timelines.is_empty() && project.slideshows.is_empty() {
-        let text = "the project has no timeline or slideshow to put on a disc";
-        stop("noTitles", StopItem::Disc, text);
-    }
-    for timeline in project.timelines.values() {
-        if timeline.is_empty() {
-            let item = StopItem::Timeline(timeline.id);
-            stop("emptyTimeline", item, "has no video");
-        }
-    }
-    for slideshow in project.slideshows.values() {
-        if slideshow.slides.is_empty() {
-            let item = StopItem::Slideshow(slideshow.id);
-            stop("emptySlideshow", item, "has no slides");
-        }
-    }
-    for menu in project.menus.values() {
-        if menu.buttons.is_empty() {
-            let item = StopItem::Menu(menu.id);
-            stop("menuWithoutButtons", item, "has no buttons");
-        }
+        stops.push(BuildStop {
+            code: "noTitles",
+            item: StopItem::Disc,
+            text: "the project has no timeline or slideshow to put on a disc".to_owned(),
+        });
     }
 }
 
-/// How many frames of the disc `timeline` is long. `None` when a clip's length cannot be read.
+/// M6.1368: the options of an HD Blu-ray left on when it was made SD: the build refused them without a word in Project Check.
+fn needs_hd(project: &Project, stops: &mut Vec<BuildStop>) {
+    let settings = &project.settings;
+    if settings.kind != DiscKind::BluRay || settings.bd_video.hd().is_some() {
+        return;
+    }
+    let on = [
+        (settings.bd_source_video_only, "Keep Source Video"),
+        (
+            settings.bd_reject_audio_tail,
+            "Reject Blu-ray Audio Truncation",
+        ),
+    ];
+    let on = on.into_iter().filter(|(on, _)| *on);
+    stops.extend(on.map(|(_, option)| BuildStop {
+        code: "optionNeedsHd",
+        item: StopItem::Disc,
+        text: format!(
+            "{option} is on, which only an HD Blu-ray has: turn it off, or choose an HD video format"
+        ),
+    }));
+}
+
+/// How many frames of the disc `timeline` is long: its video, and (M6.1344) the black after it up to the end of its sound
+/// where the disc has that (M6.1348: or of its subtitles, or after a chapter left past them: [`prepare::black_after_video`]).
+/// `None` when a clip's length cannot be read. M6.1368: a timeline of sound alone is as long as the black made for it.
 fn timeline_frames(project: &Project, timeline: &Timeline) -> Option<i64> {
-    let mut length = 0_i64;
-    for (index, video) in timeline.videos().into_iter().enumerate() {
-        let clip = prepare::clip_length(project, video, timeline.video_trim(index))?;
-        length = length
-            .saturating_add(i64::from(timeline.video_gap(index)))
-            .saturating_add(clip);
+    if timeline.is_sound_only() {
+        return Some(i64::from(prepare::title_end_frame(project, timeline, 0)));
     }
-    Some(length)
+    let video = prepare::video_end_frame(project, timeline)?;
+    let title =
+        prepare::black_after_video(project, timeline).map_or(video, |(_, end)| i64::from(end));
+    Some(video.max(title))
 }
 
-/// The chapters and the manual layer break of `timeline` that are not on one of its `length` frames.
+/// The manual layer break of `timeline` when it is not on one of its `length` frames. (M6.1348: a chapter past the end of
+/// the rest makes the title go on past it, as in Encore CS6: [`prepare::title_end_frame`]. It stopped the build before.)
 fn past_the_end(project: &Project, timeline: &Timeline, length: i64, stops: &mut Vec<BuildStop>) {
     let rate = project.settings.frame_rate();
     let outside = |time: Tick| rate.frame_at(rate.snap_nearest(time)) >= length;
     let clock = |time: Tick| format_time(time, &project.settings);
     let end = clock(rate.tick_of(length));
-    for (index, chapter) in timeline.chapters.iter().enumerate().skip(1) {
-        if outside(chapter.time) {
-            stops.push(BuildStop {
-                code: "chapterPastEnd",
-                item: StopItem::Timeline(timeline.id),
-                text: format!(
-                    "chapter {} ({}) is past the end of the video ({end})",
-                    index + 1,
-                    clock(chapter.time)
-                ),
-            });
-        }
-    }
     if let Some(time) = prepare::layer_break_time(project, timeline).filter(|time| outside(*time)) {
         stops.push(BuildStop {
             code: "layerBreakPastEnd",
@@ -223,7 +232,8 @@ fn past_the_end(project: &Project, timeline: &Timeline, length: i64, stops: &mut
 }
 
 /// M6.1161: with Reject Blu-ray Audio Truncation, the audio tracks of `timeline` that go on after its `length` frames: an
-/// HD title is as long as its video. (It was found when the clip was written, after every conversion.)
+/// HD title is as long as its video, or (M6.1344) the whole frames of its sound after that, so what is left off is the sound
+/// inside the frame after them. (It was found when the clip was written, after every conversion.)
 fn sound_past_the_end(
     project: &Project,
     timeline: &Timeline,
@@ -241,8 +251,9 @@ fn sound_past_the_end(
         code: "soundPastEnd",
         item: StopItem::Timeline(timeline.id),
         text: format!(
-            "audio track {track} goes on past the end of the video ({}), and Reject Blu-ray Audio Truncation is on: trim its end or turn the option off",
-            format_time(end, settings)
+            "audio track {track} goes on past the end of the title ({}), and Reject Blu-ray Audio Truncation is on: trim its end or turn the option off",
+            // (M6.1406: in the title's frames, as the window counts them.)
+            disccraft_project::format_time_at(end, crate::timeline_timecode_rate(project, timeline))
         ),
     }));
 }
@@ -309,10 +320,16 @@ pub fn chapters_moved(project: &Project) -> Vec<BuildStop> {
 /// start there stopped the build, and an end there put the rest of the file on the disc.
 /// And the title's first one when the GOP it starts with needs the one before it and cannot be closed (MPEG-1 video, or
 /// fields coded as pictures).
-fn trims_in_gops(project: &Project, timeline: &Timeline, stops: &mut Vec<BuildStop>) {
+/// (M6.1368: `empty` are the clips with nothing left to play, which are told of already.)
+fn trims_in_gops(
+    project: &Project,
+    timeline: &Timeline,
+    empty: &BTreeSet<usize>,
+    stops: &mut Vec<BuildStop>,
+) {
     for (index, video) in timeline.videos().into_iter().enumerate() {
         let trim = timeline.video_trim(index);
-        if trim == disccraft_project::ClipTrim::default() {
+        if trim == disccraft_project::ClipTrim::default() || empty.contains(&index) {
             continue;
         }
         let problem = || {
@@ -444,7 +461,9 @@ fn timeline_gops(project: &Project, timeline: &Timeline) -> Option<Vec<f64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{StopItem, build_stops, chapters_moved, gops_taken_twice, refusal};
+    use super::{
+        StopItem, build_stops, chapters_moved, gops_taken_twice, refusal, timeline_frames,
+    };
     use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
     use disccraft_project::{
         AssetId, AudioTrack, ClipTrim, DiscKind, Link, MenuBackground, Project, Tick, TimelineId,
@@ -452,7 +471,7 @@ mod tests {
     use std::error::Error;
 
     /// `frames` NTSC pictures of grey with a GOP every 15.
-    fn video(frames: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    pub(super) fn video(frames: usize) -> Result<Vec<u8>, Box<dyn Error>> {
         let mut encoder = Encoder::new(EncoderConfig {
             standard: disccraft_mpeg2venc::Standard::Ntsc,
             gop_size: 15,
@@ -477,7 +496,7 @@ mod tests {
         Ok(stream)
     }
 
-    fn codes(project: &Project) -> Vec<&'static str> {
+    pub(super) fn codes(project: &Project) -> Vec<&'static str> {
         build_stops(project).iter().map(|stop| stop.code).collect()
     }
 
@@ -568,6 +587,31 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1368: the options that only an HD Blu-ray has, left on when it was made SD: the build refused them with nothing said
+    /// in Project Check. A DVD has neither.
+    #[test]
+    fn options_of_an_hd_blu_ray_are_told_of_on_an_sd_one() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("stops-needs-hd")?;
+        let path = dir.path().join("a.m2v");
+        std::fs::write(&path, video(30)?)?;
+        let mut project = Project::default();
+        let asset = project.add_asset(&path)?;
+        let _ = project.add_timeline(asset, None)?;
+        project.settings.bd_source_video_only = true;
+        project.settings.bd_reject_audio_tail = true;
+        assert!(codes(&project).is_empty());
+        project.settings.kind = DiscKind::BluRay;
+        assert!(project.settings.bd_video.hd().is_none());
+        assert_eq!(codes(&project), ["optionNeedsHd", "optionNeedsHd"]);
+        let said = refusal(&project).unwrap_or_default();
+        assert!(said.starts_with("Keep Source Video is on, "), "{said}");
+        project.settings.bd_source_video_only = false;
+        assert_eq!(codes(&project), ["optionNeedsHd"]);
+        project.settings.bd_reject_audio_tail = false;
+        assert!(codes(&project).is_empty());
+        Ok(())
+    }
+
     fn set_chapters(
         project: &mut Project,
         timeline: TimelineId,
@@ -581,6 +625,7 @@ mod tests {
                 time: rate.tick_of(*frame),
                 name: String::new(),
                 poster: None,
+                ..Default::default()
             })
             .collect();
         Ok(())
@@ -652,8 +697,9 @@ mod tests {
         Ok(())
     }
 
-    /// M6.867: a chapter or the layer break of a DVD9 at the end or past it (a project made before the commands kept
-    /// them inside).
+    /// M6.867: the layer break of a DVD9 at the end or past it (a project made before the commands kept it inside).
+    /// M6.1348: chapters there make the title go on in black to 12 frames after the last, as Encore CS6's DVD does
+    /// (docs/encore-behavior.md 9.92); they stopped the build before.
     #[test]
     fn what_is_past_the_end_is_found() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("stops-end")?;
@@ -668,19 +714,26 @@ mod tests {
         project.settings.capacity = disccraft_project::Capacity::Dvd9;
         project.settings.layer_break = layer_break(rate.tick_of(59));
         assert_eq!(refusal(&project), None);
-        set_chapters(&mut project, timeline, &[0, 60, 75])?;
         project.settings.layer_break = layer_break(rate.tick_of(60));
-        let past = ["chapterPastEnd", "chapterPastEnd", "layerBreakPastEnd"];
-        assert_eq!(codes(&project), past);
+        assert_eq!(codes(&project), ["layerBreakPastEnd"]);
         let message = refusal(&project).ok_or("nothing")?;
-        let first = "\"Film\" chapter 2 (00;00;02;00) is past the end of the video (00;00;02;00)";
-        assert!(message.starts_with(first), "{message}");
+        let said = "\"Film\" layer break (00;00;02;00) is past the end of the video (00;00;02;00)";
+        assert_eq!(message, said);
+        // Chapters past the end: the title goes on to 12 frames after the last of them, and nothing is wrong.
+        set_chapters(&mut project, timeline, &[0, 60, 75])?;
+        let found = project.timeline(timeline).ok_or("timeline")?;
+        assert_eq!(timeline_frames(&project, found), Some(87));
+        assert_eq!(refusal(&project), None);
+        project.settings.layer_break = layer_break(rate.tick_of(87));
+        assert_eq!(codes(&project), ["layerBreakPastEnd"]);
         // (A single-layer disc has no layer break.)
         project.settings.capacity = disccraft_project::Capacity::Dvd5;
-        assert_eq!(codes(&project), past[..2]);
-        // A Blu-ray's chapters are there as well.
+        assert!(codes(&project).is_empty());
+        // A Blu-ray's are the same.
         project.settings.kind = DiscKind::BluRay;
-        assert_eq!(codes(&project), past[..2]);
+        let found = project.timeline(timeline).ok_or("timeline")?;
+        assert_eq!(timeline_frames(&project, found), Some(87));
+        assert!(codes(&project).is_empty());
         Ok(())
     }
 
@@ -945,7 +998,7 @@ mod tests {
     }
 
     /// An RGB picture of 64 x 64 as a PNG.
-    fn picture() -> Result<Vec<u8>, Box<dyn Error>> {
+    pub(super) fn picture() -> Result<Vec<u8>, Box<dyn Error>> {
         let mut bytes = Vec::new();
         let mut encoder = png::Encoder::new(&mut bytes, 64, 64);
         encoder.set_color(png::ColorType::Rgb);
@@ -957,19 +1010,22 @@ mod tests {
         Ok(bytes)
     }
 
-    /// M6.867: a disc of nothing: no title at all, a timeline, a slideshow and a menu left empty.
+    /// M6.867: a disc of nothing: no title at all. (M6.1358: a timeline left empty is built. M6.1375: so are a slideshow, a
+    /// chapter playlist and a menu.)
     #[test]
     fn what_is_empty_is_found() -> Result<(), Box<dyn Error>> {
         let mut project = Project::default();
         assert_eq!(codes(&project), ["noTitles"]);
         let _ = project.add_menu(None)?;
-        assert_eq!(codes(&project), ["noTitles", "menuWithoutButtons"]);
+        assert_eq!(codes(&project), ["noTitles"]);
         let _ = project.add_slideshow(Some("Trip".to_owned()))?;
-        let _ = project.add_empty_timeline(None)?;
-        let empty = ["emptyTimeline", "emptySlideshow", "menuWithoutButtons"];
-        assert_eq!(codes(&project), empty);
-        let message = refusal(&project).ok_or("nothing")?;
-        assert!(message.contains("\"Trip\" has no slides; "), "{message}");
+        assert_eq!(refusal(&project), None);
+        let film = project.add_empty_timeline(None)?;
+        let _ = project.add_chapter_playlist(film, None)?;
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            project.settings.kind = kind;
+            assert_eq!(refusal(&project), None);
+        }
         Ok(())
     }
 
@@ -1026,7 +1082,7 @@ mod tests {
             &MuxInput {
                 video: &parsed,
                 video_data: &stream,
-                audio: vec![AudioSource::Lpcm(&sound)],
+                audio: vec![AudioSource::Lpcm(&sound, &sound.data)],
                 audio_start_pts: crate::source::START_DTS + 900_900,
                 subpictures: Vec::new(),
                 cell_starts: vec![0],

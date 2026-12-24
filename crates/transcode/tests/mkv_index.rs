@@ -59,7 +59,10 @@ fn matroska_indexes_are_kept_in_the_cache() {
     disccraft_transcode::warm(&video);
     let start = Instant::now();
     while disccraft_transcode::warming(&video) || !disccraft_transcode::media_open(&video) {
-        assert!(start.elapsed() < Duration::from_secs(60), "never opened");
+        assert!(
+            start.elapsed() < disccraft_test_support::LONGEST_WAIT,
+            "never opened"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     let unversioned = kept("mkv2u-");

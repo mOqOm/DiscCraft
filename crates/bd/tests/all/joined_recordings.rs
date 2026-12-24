@@ -42,9 +42,15 @@ fn reordered(
 
 /// A 720p50 disc of `video` alone in `out`, and the names of what its build left in its cache.
 fn disc(video: &Path, out: &Path) -> Vec<String> {
+    disc_of(video, out, false)
+}
+
+/// [`disc`], the source's video `kept` (Keep Source Video) or not.
+fn disc_of(video: &Path, out: &Path, kept: bool) -> Vec<String> {
     let mut p = Project::default();
     p.settings.kind = DiscKind::BluRay;
     p.settings.bd_video = BdVideo::Hd720p50;
+    p.settings.bd_source_video_only = kept;
     let asset = p.add_asset(video).unwrap();
     let timeline = p.add_timeline(asset, Some("Main".to_string())).unwrap();
     p.settings.first_play = Link::Timeline {
@@ -137,6 +143,9 @@ fn h264_recordings_joined_end_to_end_go_on_the_disc_as_they_are() {
 
 /// M6.1057: so do recordings whose pictures wait for more or fewer others to be shown (another camera's, a tuner's after a
 /// camera's): the last pictures of one are decoded a little earlier, before the first of the next. They were converted.
+/// M6.1361: where the project keeps its source's video. Otherwise these are converted again: decoded sooner than its own
+/// times, the first recording (no B pictures) has a decoder keep two frames, more than the one it says, as the disc's check
+/// said of the disc made of it as it was.
 #[test]
 fn recordings_that_reorder_their_pictures_otherwise_go_on_the_disc_as_they_are() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -160,11 +169,24 @@ fn recordings_that_reorder_their_pictures_otherwise_go_on_the_disc_as_they_are()
     std::fs::write(&video, joined).unwrap();
     let format = disccraft_dvd::BdVideoFormat::of_video(BdVideo::Hd720p50).unwrap();
     assert_eq!(disccraft_dvd::bd_mismatch(&video, format), None);
-    let out = dir.join("disc");
-    let cached = disc(&video, &out);
+    let cached = disc(&video, &dir.join("disc"));
+    assert!(
+        cached.iter().any(|name| name.starts_with("hd-")),
+        "{cached:?}"
+    );
+    let out = dir.join("kept");
+    let cached = disc_of(&video, &out, true);
     assert!(
         !cached.iter().any(|name| name.starts_with("hd-")),
         "{cached:?}"
+    );
+    let report = disccraft_vm::verify_streams(&out);
+    assert!(
+        report.problems.iter().any(|problem| problem
+            .message
+            .contains("a decoder keeps 2 pictures; the stream says 1")),
+        "{:?}",
+        report.problems
     );
     let clip = out.join("BDMV/STREAM/00001.m2ts");
     assert_eq!(own.len(), 300);

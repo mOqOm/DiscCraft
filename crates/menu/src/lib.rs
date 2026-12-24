@@ -36,8 +36,8 @@ use thiserror::Error;
 
 pub use disccraft_photo::{PsdTreeNode, psd_layer_tree};
 pub use disccraft_project::{Menu, Project, Rect};
-pub use draw::subpicture_from_png;
-pub use graphic::graphic_coverage;
+pub use draw::{layer_places, subpicture_from_png};
+pub use graphic::{SUBPICTURE_ALPHA, graphic_alpha};
 pub use highlight::HighlightLayer;
 pub use palette::{NORMAL_ENTRY as NORMAL_PALETTE_ENTRY, ycrcb_entry};
 pub use route::{auto_route, auto_route_with, button_routes};
@@ -167,12 +167,11 @@ pub struct RenderedMenu {
     pub buttons: Vec<ButtonGeometry>,
 }
 
-/// Renders a menu into a frame and highlight layer.
+/// Renders a menu into a frame and highlight layer (a clear pixel for a menu without buttons).
 ///
 /// # Errors
 ///
-/// Returns [`MenuError::Invalid`] when the menu has no buttons or when an
-/// image background cannot be used. Returns I/O or PNG errors when an image
+/// Returns [`MenuError::Invalid`] when an image background cannot be used. Returns I/O or PNG errors when an image
 /// background cannot be read.
 pub fn render_menu(project: &Project, menu: &Menu) -> Result<RenderedMenu, MenuError> {
     render_disc_menu(project, menu, MenuPictures::default())
@@ -199,23 +198,6 @@ pub fn button_highlight(
     highlight::build(&alone, draw::is_document_menu(project, menu))
 }
 
-/// Renders a menu for a disc like [`render_menu`], with `pictures` (a motion menu's frame, the buttons' video
-/// thumbnails).
-///
-/// # Errors
-///
-/// As [`render_menu`]; also when the background picture does not match its size.
-pub fn render_disc_menu(
-    project: &Project,
-    menu: &Menu,
-    pictures: MenuPictures<'_>,
-) -> Result<RenderedMenu, MenuError> {
-    if menu.buttons.is_empty() {
-        return Err(MenuError::Invalid("menu has no buttons".to_string()));
-    }
-    render(project, menu, pictures)
-}
-
 /// M6.1098: the size at which the picture of the video thumbnail of `button` is drawn in a menu of `project`; none when nothing
 /// of it is seen. A picture that is made so large ahead ([`fitted_thumbnail`]) gives the same menu and takes less room.
 #[must_use]
@@ -230,32 +212,15 @@ pub fn fitted_thumbnail(picture: &ThumbnailPicture<'_>, size: (u16, u16)) -> Opt
     draw::scale_thumbnail(picture, size)
 }
 
-/// Renders a menu for an editor like [`render_menu_preview`], with `pictures`.
-///
-/// # Errors
-///
-/// As [`render_menu_preview`]; also when the background picture does not match its size.
-pub fn render_menu_with(
-    project: &Project,
-    menu: &Menu,
-    pictures: MenuPictures<'_>,
-) -> Result<RenderedMenu, MenuError> {
-    render(project, menu, pictures)
-}
-
-/// Renders a menu for an editor: like [`render_menu`], but a menu without buttons (a new, blank menu) is shown too,
-/// with an empty highlight layer.
-///
-/// # Errors
-///
-/// As [`render_menu`], except for a menu without buttons.
-pub fn render_menu_preview(project: &Project, menu: &Menu) -> Result<RenderedMenu, MenuError> {
-    render(project, menu, MenuPictures::default())
-}
-
 /// Draws the menu: the background (or the picture under it), the pictures and shapes, the texts, the buttons'
 /// video thumbnails and the button texts, bottom to top.
-fn render(
+///
+/// `pictures`: a motion menu's frame, the buttons' video thumbnails.
+///
+/// # Errors
+///
+/// As [`render_menu`]; also when the background picture does not match its size.
+pub fn render_disc_menu(
     project: &Project,
     menu: &Menu,
     pictures: MenuPictures<'_>,
@@ -305,6 +270,7 @@ fn render(
     }
     draw_graphics_rgb(project, menu, width, height, &mut rgb);
     draw::draw_texts(menu, width, height, &mut rgb);
+    draw::draw_kept_pictures(menu, width, height, &mut rgb);
     draw::draw_thumbnails(menu, width, height, &mut rgb, pictures.thumbnails);
     draw::draw_labels(menu, width, height, &mut rgb);
 
@@ -338,7 +304,7 @@ pub fn render_menu_over_picture(
     width: usize,
     height: usize,
 ) -> Result<RenderedMenu, MenuError> {
-    render(
+    render_disc_menu(
         project,
         menu,
         MenuPictures {
@@ -950,6 +916,7 @@ fn menu_psd_additions(
         removed: deleted_sets(project, menu, page),
         objects: converted_sets(project, menu, page, (width, height)),
         eyes: draw::layer_eyes(menu),
+        places: draw::layer_places(menu),
     }
 }
 
@@ -1072,11 +1039,50 @@ fn converted_sets(
                 .converted_psd_set(set.layer_id, &set.name)
                 .and_then(|converted| {
                     let placed = draw::object_place(converted, set, &canvas);
-                    // The video frame is one of the group's layers now: it goes with them.
-                    place_at(set, placed, (false, None), &canvas)
+                    // The video frame is one of the group's layers now: it goes with them, or (M6.1324) where the
+                    // button had moved it on its own.
+                    let frame = menu
+                        .converted_thumbnail(converted)
+                        .filter(|button| button.thumbnail_offset != [0, 0])
+                        .and_then(|button| button.thumbnail_placed());
+                    place_at(set, placed, (frame.is_some(), frame), &canvas)
                 }),
+            // M6.1330: and the picture it keeps in its frame, as Encore's object does.
+            frame_picture: menu
+                .converted_psd_set(set.layer_id, &set.name)
+                .and_then(|converted| converted.thumbnail.as_ref()?.pixels.as_ref())
+                .and_then(|pixels| frame_picture(set, pixels)),
         })
         .collect()
+}
+
+/// M6.1330: `pixels`, the picture a converted button's video frame keeps, stretched over the box of `set`'s frame in its
+/// document, for its `(%)` layer there; `None` for a set without a frame.
+fn frame_picture(
+    set: &disccraft_photo::PsdButtonPicture,
+    pixels: &disccraft_project::KeptPicture,
+) -> Option<disccraft_photo::PsdFramePicture> {
+    let (bounds, _) = set.frame.as_ref()?;
+    let [_, _, w, h] = *bounds;
+    let (w, h) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
+    let mut rgb = vec![0u8; usize::from(w) * usize::from(h) * 3];
+    let scaled = draw::scale_rgb_into(
+        &pixels.rgb(),
+        usize::from(pixels.width()),
+        usize::from(pixels.height()),
+        w,
+        h,
+        &mut rgb,
+    );
+    scaled.then(|| disccraft_photo::PsdFramePicture {
+        bounds: *bounds,
+        rgba: rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|[r, g, b]| [*r, *g, *b, 255])
+            .collect(),
+    })
 }
 
 /// Whether the layered document `menu` follows (its PSD) shows the menu as DiscCraft has it, so that it can be
@@ -1107,6 +1113,7 @@ pub fn document_shows_menu(project: &Project, menu: &Menu) -> bool {
             || !deleted_sets(project, page, number).is_empty()
             || !converted_sets(project, page, number, frame).is_empty()
             || !page.psd_layer_eyes.is_empty()
+            || !page.psd_layer_places.is_empty()
     });
     let added = if pages.len() > 1 {
         !pages.iter().all(|page| {
@@ -1564,6 +1571,7 @@ mod tests {
         let menu = project.menu_mut(menu_id).ok_or("menu")?;
         menu.background = MenuBackground::Color { color: [0, 0, 0] };
         menu.texts.push(disccraft_project::MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -1638,6 +1646,7 @@ mod tests {
                     PsdLayer::Raster { name, .. } | PsdLayer::Text { name, .. } => {
                         out.push(name.clone());
                     }
+                    PsdLayer::Background { .. } => out.push("Background".to_owned()),
                 }
             }
         }
@@ -1670,6 +1679,7 @@ mod tests {
                 button.label = "Play".to_owned();
             }
             menu.texts.push(MenuText {
+                frame_scale: None,
                 effects: LayerEffects {
                     stroke: Some(StrokeEffect {
                         size: 2,
@@ -1735,6 +1745,7 @@ mod tests {
         menu.background = MenuBackground::Color { color: [0, 0, 0] };
         menu.text_color = [255, 255, 255];
         let text = |content: &str, x: u16, y: u16| MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -2008,12 +2019,11 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_without_buttons_is_shown_in_an_editor_but_not_built() -> Result<(), Box<dyn Error>> {
+    fn a_menu_without_buttons_has_a_clear_highlight() -> Result<(), Box<dyn Error>> {
         let mut project = Project::default();
         let menu_id = project.add_menu(None)?;
         let menu = project.menu(menu_id).ok_or("menu")?.clone();
-        assert!(render_menu(&project, &menu).is_err());
-        let preview = super::render_menu_preview(&project, &menu)?;
+        let preview = render_menu(&project, &menu)?;
         assert_eq!(preview.rgb.len(), 720 * 480 * 3);
         assert!(preview.buttons.is_empty());
         assert!(preview.highlight.pixels.iter().all(|pixel| *pixel == 0));
@@ -2029,6 +2039,7 @@ mod tests {
         let menu = project.menu_mut(menu_id).ok_or("menu")?;
         menu.background = MenuBackground::Color { color: [0, 0, 0] };
         menu.texts.push(disccraft_project::MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -2079,6 +2090,7 @@ mod tests {
         menu.background = MenuBackground::Color { color: [0, 0, 0] };
         menu.text_color = [255, 255, 255];
         let plain = MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -2111,7 +2123,7 @@ mod tests {
             style.color = Some([255, 0, 0])
         });
         menu.texts = vec![red.clone()];
-        let frame = crate::render_menu_preview(&project, &menu)?;
+        let frame = crate::render_menu(&project, &menu)?;
         let width = usize::from(frame.width);
         let middle = usize::from(base.x) + usize::from(base.w) / 2;
         let (mut red_left, mut red_right, mut white_left) = (0, 0, 0);
@@ -2165,6 +2177,7 @@ mod tests {
         menu.background = MenuBackground::Color { color: [0, 0, 0] };
         menu.text_color = [255, 255, 255];
         let plain = MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -2195,7 +2208,7 @@ mod tests {
             style.color = Some([255, 0, 0])
         });
         menu.texts = vec![red];
-        let frame = crate::render_menu_preview(&project, &menu)?;
+        let frame = crate::render_menu(&project, &menu)?;
         let width = usize::from(frame.width);
         let middle = usize::from(base.y) + usize::from(base.h) / 2;
         let (mut red_top, mut red_bottom, mut white_top) = (0, 0, 0);
@@ -2230,6 +2243,7 @@ mod tests {
         let menu_id = project.add_menu(None)?;
         let menu = project.menu(menu_id).ok_or("menu")?.clone();
         let point = MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -2272,12 +2286,12 @@ mod tests {
         let blank = {
             let mut menu = menu.clone();
             menu.texts.clear();
-            crate::render_menu_preview(&project, &menu)?.rgb
+            crate::render_menu(&project, &menu)?.rgb
         };
         let drawn = |text: &MenuText| -> Result<usize, Box<dyn Error>> {
             let mut menu = menu.clone();
             menu.texts = vec![text.clone()];
-            let frame = crate::render_menu_preview(&project, &menu)?;
+            let frame = crate::render_menu(&project, &menu)?;
             Ok(frame
                 .rgb
                 .chunks(3)
@@ -2315,6 +2329,7 @@ mod tests {
         let menu_id = project.add_menu(None)?;
         let menu = project.menu(menu_id).ok_or("menu")?.clone();
         let point = MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -2439,6 +2454,7 @@ mod tests {
         project.menu_mut(menu_id).ok_or("menu")?.background =
             MenuBackground::Color { color: [0, 0, 0] };
         let text = MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -2487,8 +2503,7 @@ mod tests {
         // The pixels lie in the box: render it and find the lit columns and rows.
         let mut with_text = menu.clone();
         with_text.texts.push(text.clone());
-        let picture = render_menu(&project, &with_text)
-            .or_else(|_| super::render_menu_preview(&project, &with_text))?;
+        let picture = render_menu(&project, &with_text)?;
         let width = usize::from(picture.width);
         let lit: Vec<(usize, usize)> = picture
             .rgb
@@ -2553,7 +2568,7 @@ mod tests {
             },
         )?;
         let menu = project.menu(menu_id).ok_or("menu")?.clone();
-        let picture = super::render_menu_preview(&project, &menu)?;
+        let picture = super::render_menu(&project, &menu)?;
         let lit = |x: usize, y: usize| {
             picture
                 .rgb
@@ -2570,6 +2585,7 @@ mod tests {
         assert!((140..=143).contains(&bounds.w), "{bounds:?}");
 
         let text = MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -2684,7 +2700,7 @@ mod tests {
             },
         )?;
         let menu = project.menu(menu_id).ok_or("menu")?.clone();
-        let rendered = super::render_menu_preview(&project, &menu)?;
+        let rendered = super::render_menu(&project, &menu)?;
         let pixel = |x: usize, y: usize| {
             let i = (y * 720 + x) * 3;
             rendered.rgb.get(i..i + 3).map(|p| [p[0], p[1], p[2]])
@@ -2696,6 +2712,41 @@ mod tests {
 
         let (_, _, layers) = super::menu_psd_layers(&project, &menu, None)?;
         assert_eq!(layers.len(), 3);
+        Ok(())
+    }
+
+    /// M6.1345: a button made now draws its text as wide as Encore draws a text made on its menu (NTSC 4:3: 11/10 of
+    /// the font's width), and keeps it when the menu turns 16:9; one from before M6.1345 is drawn as before.
+    #[test]
+    fn a_buttons_text_is_drawn_with_its_frame_scale() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let menu_id = project.add_menu(None)?;
+        let rect = Rect {
+            x: 100,
+            y: 100,
+            w: 400,
+            h: 80,
+        };
+        let _ = project.add_button(menu_id, "Wide words".to_owned(), Some(rect), Link::NotSet)?;
+        let mut menu = project.menu(menu_id).ok_or("menu")?.clone();
+        let button = menu.buttons.first().ok_or("button")?.clone();
+        assert_eq!(button.label_frame_scale, Some(11_000));
+        let old = disccraft_project::Button {
+            label_frame_scale: None,
+            ..button.clone()
+        };
+        let Some(scaled) = super::label_bounds(&menu, &button) else {
+            // No font on the system: nothing is drawn.
+            return Ok(());
+        };
+        let before = super::label_bounds(&menu, &old).ok_or("bounds")?;
+        let ratio = f64::from(scaled.w) / f64::from(before.w);
+        assert!((1.05..1.15).contains(&ratio), "{ratio}");
+        assert_eq!(scaled.h, before.h);
+        menu.widescreen = true;
+        assert_eq!(super::label_bounds(&menu, &button), Some(scaled));
+        let squeezed = super::label_bounds(&menu, &old).ok_or("bounds")?;
+        assert!(squeezed.w < before.w, "{squeezed:?} {before:?}");
         Ok(())
     }
 
@@ -3094,7 +3145,7 @@ mod tests {
             },
         )?;
         let menu = project.menu(menu_id).ok_or("menu")?.clone();
-        let rendered = super::render_menu_preview(&project, &menu)?;
+        let rendered = super::render_menu(&project, &menu)?;
         let pixel = |x: usize, y: usize| {
             let i = (y * 720 + x) * 3;
             rendered.rgb.get(i..i + 3).map(|p| [p[0], p[1], p[2]])
@@ -3118,7 +3169,7 @@ mod tests {
                 spread: 0,
             });
         }
-        let rendered = super::render_menu_preview(&project, &soft)?;
+        let rendered = super::render_menu(&project, &soft)?;
         let pixel = |x: usize, y: usize| {
             let i = (y * 720 + x) * 3;
             rendered.rgb.get(i..i + 3).map(|p| [p[0], p[1], p[2]])
@@ -3173,7 +3224,7 @@ mod tests {
                 replacement: false,
                 effects: Default::default(),
             }];
-            super::render_menu_preview(&project, &menu)
+            super::render_menu(&project, &menu)
         };
         let pixel = |rendered: &super::RenderedMenu, x: usize, y: usize| {
             let i = (y * 720 + x) * 3;
@@ -3229,6 +3280,7 @@ mod tests {
         let mut menu = project.menu(menu_id).ok_or("menu")?.clone();
         menu.background = MenuBackground::Color { color: [0, 0, 0] };
         menu.texts.push(disccraft_project::MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -3255,7 +3307,7 @@ mod tests {
                 if let Some(text) = menu.texts.first_mut() {
                     text.format.antialias = mode;
                 }
-                let rendered = super::render_menu_preview(&project, &menu)?;
+                let rendered = super::render_menu(&project, &menu)?;
                 let partial = rendered
                     .rgb
                     .chunks(3)
@@ -3267,13 +3319,24 @@ mod tests {
         use disccraft_project::TextAntialias as Aa;
         let (crisp_edge, crisp_light) = measure(Aa::Crisp)?;
         let (none_edge, _) = measure(Aa::None)?;
-        let (_, strong_light) = measure(Aa::Strong)?;
-        let (sharp_edge, _) = measure(Aa::Sharp)?;
-        let (smooth_edge, _) = measure(Aa::Smooth)?;
+        let (strong_edge, strong_light) = measure(Aa::Strong)?;
+        let (sharp_edge, sharp_light) = measure(Aa::Sharp)?;
+        let smooth = measure(Aa::Smooth)?;
         assert_eq!(none_edge, 0, "no anti-aliasing leaves no partly lit pixels");
-        assert!(strong_light > crisp_light);
-        assert!(sharp_edge < crisp_edge);
-        assert!(smooth_edge > crisp_edge);
+        // M6.1339, as Encore CS6 draws them (encore-behavior 9.87): Strong an eighth more light with fewer partly lit
+        // pixels (edge pixels filled up, not a power that keeps them part lit); Sharp a little steeper edge with
+        // about the same light; Smooth as Crisp.
+        let ratio = |a: f64, b: f64| a / b;
+        assert!(
+            (1.03..1.2).contains(&ratio(strong_light, crisp_light)) && strong_edge < crisp_edge,
+            "{strong_light} {strong_edge} / {crisp_light} {crisp_edge}"
+        );
+        assert!(
+            sharp_edge < crisp_edge && sharp_edge * 4 > crisp_edge * 3,
+            "{sharp_edge} / {crisp_edge}"
+        );
+        assert!((0.98..1.02).contains(&ratio(sharp_light, crisp_light)));
+        assert_eq!(smooth, (crisp_edge, crisp_light));
         Ok(())
     }
 
@@ -3298,7 +3361,7 @@ mod tests {
         let mut menu = project.menu(menu_id).ok_or("menu")?.clone();
         menu.background = MenuBackground::Color { color: [0, 0, 0] };
         let ink = |menu: &disccraft_project::Menu| -> Result<(f64, usize), Box<dyn Error>> {
-            let rendered = super::render_menu_preview(&project, menu)?;
+            let rendered = super::render_menu(&project, menu)?;
             let light = rendered.rgb.iter().map(|v| f64::from(*v)).sum();
             let partial = rendered
                 .rgb
@@ -3337,6 +3400,7 @@ mod tests {
         let mut menu = project.menu(menu_id).ok_or("menu")?.clone();
         menu.background = MenuBackground::Color { color: [0, 0, 0] };
         menu.texts.push(disccraft_project::MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -3357,7 +3421,7 @@ mod tests {
             thread: None,
         });
         let ink = |menu: &disccraft_project::Menu| -> Result<f64, Box<dyn Error>> {
-            let rendered = super::render_menu_preview(&project, menu)?;
+            let rendered = super::render_menu(&project, menu)?;
             Ok(rendered.rgb.iter().map(|v| f64::from(*v)).sum())
         };
         let regular = ink(&menu)?;
@@ -3379,6 +3443,7 @@ mod tests {
         let mut menu = project.menu(menu_id).ok_or("menu")?.clone();
         menu.background = MenuBackground::Color { color: [0, 0, 0] };
         menu.texts.push(disccraft_project::MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -3422,7 +3487,7 @@ mod tests {
 
         // Superscript: less ink, and its lowest ink is higher than the plain text's.
         let ink = |menu: &disccraft_project::Menu| -> Result<(usize, usize), Box<dyn Error>> {
-            let rendered = super::render_menu_preview(&project, menu)?;
+            let rendered = super::render_menu(&project, menu)?;
             let mut count = 0usize;
             let mut lowest = 0usize;
             for (i, pixel) in rendered.rgb.chunks(3).enumerate() {
@@ -3458,6 +3523,7 @@ mod tests {
         let menu_id = project.add_menu(None)?;
         let mut menu = project.menu(menu_id).ok_or("menu")?.clone();
         menu.texts.push(disccraft_project::MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -3485,7 +3551,7 @@ mod tests {
         let standing = super::text_rect(&turned, turned.texts.first().ok_or("text")?);
         assert_eq!((standing.w, standing.h), (flat.h, flat.w));
         // The ink lies inside the turned rectangle.
-        let rendered = super::render_menu_preview(&project, &turned)?;
+        let rendered = super::render_menu(&project, &turned)?;
         let lit = |x: usize, y: usize| {
             let i = (y * 720 + x) * 3;
             rendered
@@ -3617,6 +3683,7 @@ mod tests {
         let plain = project.menu(menu_id).ok_or("menu")?.clone();
         let mut with_text = plain.clone();
         with_text.texts.push(disccraft_project::MenuText {
+            frame_scale: None,
             effects: Default::default(),
             box_width: None,
             box_height: None,
@@ -3648,6 +3715,21 @@ mod tests {
             assert!(squeezed.w < rect.w && squeezed.w >= rect.w * 7 / 10);
         }
         assert_eq!(squeezed.h, rect.h);
+        // M6.1345: a text made with Encore's frame scale (NTSC 4:3: 11/10) is that much wider than one from before,
+        // on either aspect ratio (a 16:9 menu does not squeeze it again).
+        let mut scaled = with_text.clone();
+        if let Some(text) = scaled.texts.first_mut() {
+            text.frame_scale = Some(11_000);
+        }
+        let wider = super::text_rect(&scaled, scaled.texts.first().ok_or("text")?);
+        scaled.widescreen = true;
+        let kept = super::text_rect(&scaled, scaled.texts.first().ok_or("text")?);
+        assert_eq!(kept, wider);
+        assert_eq!(wider.h, rect.h);
+        if !filmcraft_text::families().is_empty() {
+            let ratio = f64::from(wider.w) / f64::from(rect.w);
+            assert!((1.05..1.15).contains(&ratio), "{ratio}");
+        }
 
         let before = render_menu(&project, &plain)?;
         let after = render_menu(&project, &with_text)?;
@@ -3849,17 +3931,6 @@ mod tests {
             let centre = ((cy - layer_y) as usize) * layer_w + (cx - layer_x) as usize;
             assert_eq!(rendered.highlight.pixels[centre], 0);
         }
-
-        Ok(())
-    }
-
-    #[test]
-    fn render_requires_buttons() -> Result<(), Box<dyn Error>> {
-        let mut project = Project::default();
-        let menu_id = project.add_menu(None)?;
-        let menu = project.menu(menu_id).ok_or("missing menu")?;
-
-        assert!(render_menu(&project, menu).is_err());
 
         Ok(())
     }

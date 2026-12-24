@@ -297,6 +297,35 @@ fn saving_elsewhere_leaves_the_transcodes_in_a_folder_that_may_only_be_read() {
     assert!(!places.write.join("copy.cache").exists());
 }
 
+/// M6.1356: the first save of a project takes the transcodes its builds kept beside their output along into its own cache
+/// (the guard checks that folder, a write root's), as the window's does: the server's own session left them there, and
+/// the next build of the saved project converted everything again.
+#[test]
+fn a_first_save_takes_the_transcodes_beside_the_output_along() {
+    let places = Places::new("roots-first-save");
+    let mut tools = places.tools();
+    tools
+        .run("file.new", json!({ "kind": "dvd", "standard": "ntsc" }))
+        .unwrap();
+    let disc = places.write.join("out").join("disc");
+    // (An empty project builds nothing; what counts is where its transcodes go.)
+    let _ = tools.run("build.start", json!({ "output": "folder", "path": disc }));
+    let kept = disc.join("disccraft-cache").join("a.m2v");
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, b"m2v").unwrap();
+    let file = places.write.join("show.dcproj");
+    tools.run("file.saveAs", json!({ "path": file })).unwrap();
+    assert!(!kept.exists());
+    assert!(
+        places
+            .write
+            .join("show.cache")
+            .join("DVD")
+            .join("a.m2v")
+            .is_file()
+    );
+}
+
 /// The folders kept beside a project are written when it is saved: one that is a link leads nowhere else.
 #[test]
 fn saving_follows_no_link_out_of_the_write_roots() {

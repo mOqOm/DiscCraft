@@ -1263,9 +1263,7 @@ mod tests {
 
     #[test]
     fn writes_a_udf250_image_of_a_small_tree() {
-        let dir = std::env::temp_dir().join("disccraft-udf250-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = disccraft_test_support::TempDir::new("udf250-tree").unwrap();
         let mut files = Vec::new();
         let paths = [
             "BDMV/index.bdmv",
@@ -1334,6 +1332,5 @@ mod tests {
             )
             .is_err()
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

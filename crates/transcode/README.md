@@ -20,9 +20,23 @@
 - Flash ビデオ（M6.1074、`flv` と `flv_mp4`）: 「Adobe Flash Video File Format Specification」Version 10.1（2010-08）の付属書 E
   （E.2 の見出し、E.4.1 のタグ、E.4.2 の音、E.4.3 の映像、AVCPacketType と CompositionTime）。Adobe が公開したもので、文書の表示は
   Creative Commons の表示・非営利 3.0（文書を写すときの条件。形式を読むプログラムへの条件はない）。文と図は写していない。2023 年からの拡張
-  （4 文字の名前の映像）は、Veovera Software Organization の「Enhanced RTMP」v2（Apache-2.0）で、断るときに名前を言うためだけに使う。
-  作る MP4 の表は ISO/IEC 14496-12（ISO のサイトで無料）の箱で、`esds` と `avcC` の中は 14496-1 と 14496-15 の形。
-  他の実装のソースは読んでいない。ffmpeg は、同じストリームの FLV と MP4 を作って比べることだけに使う。
+  （M6.1404）は、Veovera Software Organization の「Enhanced RTMP」v2（文書の版 v2-2026-11-22-r2、Apache-2.0。文は写していない）の
+  「Enhanced Audio」と「Enhanced Video」: 拡張の見出し（4 文字のコーデック、パケットの種類、その前の ModEx の合図、マルチトラックの
+  トラックとその長さ）と、HEVC、AV1、VP9、AAC、MP3、Opus、AC-3、E-AC-3、FLAC の各パケットの中身。トラックがいくつもあるときは、
+  種類ごとに最初に始まるトラックを読む。ModEx のナノ秒の時刻は使わない（ミリ秒の時刻をフレームレートに戻すので）。VP8 と VVC、
+  AC-4 と MPEG-H 3D Audio は読まずに名前を言う。
+  作る MP4 の表は ISO/IEC 14496-12（ISO のサイトで無料）の箱で、`esds` と `avcC` と `hvcC` の中は 14496-1 と 14496-15（8.3.3.1）の形。
+  M6.1404 の `flv_codings` が作るサンプルエントリーとピクチャーの大きさ、音のフレームの長さは: HEVC は ITU-T H.265 の 7.3.2.2.1
+  （`programmes` と同じ）、AV1 は AOMedia の「AV1 Bitstream & Decoding Process Specification」1.0.0 Errata 1（2019-01-08）の
+  5.3 と 5.5 と「AV1 Codec ISO Media File Format Binding」1.2.0（2019-12-12）の 2.3（`av1C`）、VP9 は WebM プロジェクトの
+  「VP9 Bitstream & Decoding Process Specification」0.6（2016-03-31）の 6.2 と「VP Codec ISO Media File Format Binding」1.0
+  （`vpcC`）、Opus は RFC 6716 の 3.1、RFC 7845 の 5.1（`OpusHead`）と「Encapsulation of Opus in ISO Base Media File Format」
+  0.6.8（2016-04-28）の 4.3（`dOps`）、AC-3 と E-AC-3 は ETSI TS 102 366 V1.4.1（2017-09）の 4.4.1、4.4.2、表 4.13、E.1.2、
+  F.4（`dac3`）、F.6（`dec3`）、FLAC は RFC 9639（2024-12）の 8.1、8.2、9.1 と Xiph.Org の「Encapsulation of FLAC in ISO Base
+  Media File Format」0.0.4 の 3.3.2（`dfLa`）。
+  他の実装のソースは読んでいない（veovera のリポジトリにある実装も）。ffmpeg は、同じストリームの FLV と MP4 を作って比べることだけに使う。
+  ffmpeg の書かない形（ModEx、マルチトラック、CodedFramesX、コマンド、4 文字の名前の H.264・AAC・MP3、見出しのない Opus）は、
+  テストで ffmpeg の FLV のタグを仕様の表のとおりに書き直して作る。
 - DVB 字幕（M6.1125、`dvb_subtitles`。どのストリームかは `ts_subtitles`）: DVB Document A009（2017-11。ETSI EN 300 743 V1.6.1 と同じ文。
   DVB のサイトで無料）の 5.1（エポックと表示セット、ページの時間切れ、言わないときの画面の大きさ）、7.1（PES パケット）、7.2（表示の定義、ページ、領域、
   色の表、オブジェクトの各セグメント。画素の符号は 7.2.5.2、ビットマップは 7.2.5.3）、10（送られる前の色）。ビットマップの行のフィルターは
@@ -47,6 +61,15 @@
 - 番組がいくつもあるトランスポートストリーム（M6.1151、`programmes`）: ITU-T H.222.0 v9（下と同じもの）の 2.4.4.3（番組の表 PAT）と 2.4.4.8
   （番組のストリームの表 PMT）、付属書 A（CRC）。絵の大きさは、ITU-T H.262 の 6.2.2.1、H.264（08/2021）の 7.3.2.1.1、
   H.265（08/2021）の 7.3.2.2.1 と 7.3.3（どれも ITU のサイトで無料）。
+- 索引を作る読みのあいだに見る、絵の種類の変わり目（M6.1410、`kinds_seen`）: ITU-T H.222.0 v9 の 2.4.3.2（トランスポートパケット、
+  transport_error_indicator と transport_scrambling_control）、2.4.3.6 / 2.4.3.7（PES パケットと PTS）、2.5.3.3（パック）、2.14.1
+  （AVC のアクセスユニットはデリミターで始まる）。ISO/IEC 11172-1 の 2.4.3.2 / 2.4.3.3（MPEG-1 システムのパックとパケット）。
+  ITU-T H.262 の 6.2.2.1（シーケンスヘッダー）と H.264（08/2021）の 7.3.1（NAL ユニットの見出し）、7.3.2.1.1。読み方は craft-media の
+  `mpegts` の read_at を外から記録して見た（中は読んでいない）。他の実装のソースは読んでいない。
+- 途中で音だけが別の PID に移る録画（M6.1449、`moved_sound`）: ITU-T H.222.0 v9（08/2023。下と同じもの）の 2.4.3.2（payload_unit_start_indicator）、
+  2.4.4.2（pointer_field）、2.4.4.8（PMT の program_number、version_number、current_next_indicator、ストリームの並び）。
+  前の音が消え、次の音が同じ番組の別の版の表に現れ、どちらも載る表がなく、映像の PID が両方の表にあることを確かめる。
+  新しく使った資料はこれだけで、他の実装のソースは読んでいない。
 - DVD の 24 ビットの LPCM の並び（M6.1124、`ts_audio`）: 米国特許 5,892,848（2 サンプル分の上の 16 ビット S2n、S2n+1 のあとに、下の 8 ビット e2n、e2n+1）。
 - Dolby TrueHD の中の Dolby Digital（M6.736、`bd_ac3`）:
   - ITU-T H.222.0 v9（08/2023。ITU のサイトで無料で公開されている）: 2.4.3.6 / 2.4.3.7（PES パケットの構文 Table 2-21、

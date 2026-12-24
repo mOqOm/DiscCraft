@@ -7,10 +7,10 @@ use crate::check_menu::rects_overlap;
 use crate::ids::MenuId;
 use crate::io::ProjectError;
 use crate::link::Link;
-use crate::menu::{Button, MAX_BUTTONS, Rect, frame_size};
+use crate::menu::{Button, MOST_MENU_BUTTONS, Rect, frame_size};
 use crate::model::Project;
 
-/// Most indexes one batch edit accepts (a menu holds at most [`MAX_BUTTONS`]; more means a bad request).
+/// Most indexes one batch edit accepts (a menu holds at most [`MOST_MENU_BUTTONS`]; more means a bad request).
 const MAX_BATCH: usize = 256;
 /// Grid step of the search for a free place to paste (disc pixels).
 const FREE_STEP: i32 = 8;
@@ -444,7 +444,7 @@ impl Project {
         if buttons.is_empty() {
             return Err(invalid("nothing to paste"));
         }
-        if start.saturating_add(buttons.len()) > MAX_BUTTONS {
+        if start.saturating_add(buttons.len()) > MOST_MENU_BUTTONS {
             return Err(invalid("menu has too many buttons"));
         }
 
@@ -879,6 +879,7 @@ mod tests {
         let mut project = Project::default();
         let menu = menu_with(&mut project, 1)?;
         let copy = Button {
+            label_frame_scale: None,
             effects: Default::default(),
             auto_activate: false,
             override_link: None,
@@ -1011,6 +1012,10 @@ mod tests {
         let mut project = Project::default();
         let menu = menu_with(&mut project, 4)?;
         let target = project.menu_mut(menu).ok_or("missing menu")?;
+        // Buttons from before M6.1345, whose texts alone would need schema 3.
+        for button in &mut target.buttons {
+            button.label_frame_scale = None;
+        }
         target.buttons[0].psd_layer = Some(40);
         let first = target.buttons[0].clone();
         target.convert_psd_set(&first);

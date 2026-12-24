@@ -19,10 +19,12 @@ use serde_json::Value;
 mod commands;
 pub mod files;
 mod gop;
+mod kept_pictures;
 pub mod metadata;
 pub mod metadata_edit;
 mod old_lengths;
 mod own_files;
+pub mod own_folders;
 mod params;
 mod player;
 mod session;
@@ -45,18 +47,32 @@ pub fn media_cache_dir() -> Option<std::path::PathBuf> {
     disccraft_transcode::probe_cache_dir()
 }
 
+/// M6.1457: while one is held, nothing is written to the media cache's folder (what is learnt is known until the program
+/// ends): a tool that says it changes nothing holds one (`disccraft_transcode::NoCacheWrites`).
+pub use disccraft_transcode::NoCacheWrites;
+
 /// Empties the media cache (Encore's Preferences ▸ Media ▸ Media Cache Database ▸ Clean): what was remembered of
 /// media files is forgotten and read again when next needed. Returns how many files went.
 pub fn clear_media_cache() -> usize {
     disccraft_transcode::clear_probe_cache()
 }
 
+/// M6.1393: how long a video whose last picture is held after its pictures is shown (a QuickTime movie whose sound plays
+/// on after them).
+pub use disccraft_dvd::held_seconds;
+/// M6.1424: a slideshow as the Monitor plays it, and where its slides are.
+pub use disccraft_dvd::{show_black, shown_black, viewed_slideshow};
+/// M6.1431: one look at the media files for several questions about a project (each file is looked at once), as the
+/// window's check and estimate made together.
+pub use disccraft_transcode::OneLook;
 /// Reads a media file again that could not be opened while another program held it (M6.1062).
 pub use disccraft_transcode::open_again as open_media_again;
+pub use disccraft_transcode::slideshow::{SlidePlace, ViewedShow};
 pub use player::{
-    AudioFeed, FrameLoader, FrameRequest, FrameSource, MAX_HEARD_SPEED, Player, PlayerAudio,
-    PlayerAudioPart, PlayerFrame, PlayerStatus, audio_stream_count, audio_track_parts, kept_fields,
-    remember_timeline_picture, remembered_timeline_picture,
+    AudioFeed, FrameLoader, FrameOf, FrameRequest, FrameSource, MAX_HEARD_SPEED, Player,
+    PlayerAudio, PlayerAudioPart, PlayerFrame, PlayerStatus, audio_stream_count, audio_track_parts,
+    audio_track_until, kept_fields, remember_timeline_picture, remembered_timeline_picture,
+    show_sound_parts, still_clip_frame,
 };
 pub use session::{Session, UNDO_LIMIT};
 pub use undecoded::{UndecodedMessage, is_dts_track, undecoded_file_message, undecoded_message};
@@ -85,5 +101,13 @@ pub struct CommandSpec {
     pub journal: bool,
 }
 
-pub use commands::{NO_DOLBY_DIGITAL, NOT_IN_CLIP, commands, find_command, take_bluray_subtitle};
+/// M6.1399: the error of a command run while its edits are put off (`disccraft_build::PutOff`, the window's) that needed an
+/// MPEG-2 video's GOPs still being read on a thread of their own (`disccraft_build::unread` names the files): nothing was
+/// changed, and the command is to be run again once they are read.
+pub const STILL_READING: &str = "still reading what the edit needs of a video";
+
+pub use commands::{
+    FrameAnswer, FrameAsked, FrameMaking, FramePicture, NO_DOLBY_DIGITAL, NOT_IN_CLIP,
+    NOT_MENU_SOUND, commands, find_command, frames_in_json, frames_made_here, take_bluray_subtitle,
+};
 pub use own_files::{clean_up as clean_up_left_files, subtitle_folder_of};

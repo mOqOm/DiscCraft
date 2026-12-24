@@ -130,6 +130,7 @@ fn flow_thread(menu: &mut Menu, id: u32) {
             text.font.clone_from(&first.font);
             text.font_style.clone_from(&first.font_style);
             text.format = first.format;
+            text.frame_scale = first.frame_scale;
             text.vertical = false;
             text.box_width = text.box_width.or(first.box_width);
             text.box_height = text.box_height.or(first.box_height);
@@ -233,6 +234,7 @@ mod tests {
     /// A frame of thread 7.
     fn frame(text: &str, (x, y): (u16, u16), part: u16) -> MenuText {
         MenuText {
+            frame_scale: None,
             text: text.to_owned(),
             x,
             y,

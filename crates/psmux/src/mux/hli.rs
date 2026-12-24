@@ -34,12 +34,17 @@ pub struct HliButton {
 pub struct Hli {
     /// Highlight start presentation time, 90 kHz.
     pub start_ptm: u32,
-    /// Buttons in order.
+    /// Buttons in order: the first button group's.
     pub buttons: Vec<HliButton>,
     /// The same buttons where a 4:3 television shows a 16:9 menu letterboxed: a second button group (display
     /// type letterbox; the first is then wide), at most 18 a group, as Encore writes a 16:9 menu. Empty for one
-    /// group.
+    /// group. Read: a later group whose display type has letterbox where the first's has not (M6.1309), so also
+    /// empty for groups of wide and pan/scan.
     pub letterbox: Vec<HliButton>,
+    /// The menu's picture is 16:9: BTN_MD says that its (first) button group is for wide, `0x1100` (with a letterbox
+    /// group `0x2120`). A 4:3 menu's one group is for normal (4:3), `0x1000`, as the format asks for a 4:3 picture
+    /// and Encore writes (M6.1312; it was `0x1100` too). Read: group 1's display type is not normal.
+    pub wide: bool,
     /// Default button, 1-based, 0 = none.
     pub default_button: u8,
     /// Button number offset (Encore's menu Offset, BTN_OFN as Encore writes it): the first button is number
@@ -65,13 +70,27 @@ const FORCED_ACTION_OFFSET: usize = 0x75;
 const SL_COLI_OFFSET: usize = 0x76;
 const BTN_IT_OFFSET: usize = 0x8E;
 
+/// HLI_SS: highlight information of its own.
 const STATUS_VALUE: u16 = 0x0001;
+/// HLI_SS: the highlight information of the VOBU before goes on (read: Encore CS6 writes it in the VOBUs after a menu's
+/// first, M6.1390).
+const STATUS_SAME: u16 = 0x0002;
 const END_PTM_VALUE: u32 = 0xFFFF_FFFF;
-/// BTN_MD: the number of button groups (bits 13..12) and each group's display type (bits 10..8, 6..4, 2..0;
-/// 1 = normal / wide, 2 = letterbox). One group of type 1.
-const BUTTON_MODE_ONE_GROUP: u16 = 0x1100;
+/// BTN_MD: the number of button groups (bits 13..12, 1 to 3) and each group's display type (bits 10..8, 6..4,
+/// 2..0), the displays it is for: bit 0 wide (16:9), bit 1 letterbox, bit 2 pan/scan, none normal (4:3).
+/// Source: US 2004/0151475 A1 [0343]–[0349] (`read_button_mode`). One group for normal: a 4:3 menu, as Encore
+/// writes it (M6.1312).
+const BUTTON_MODE_NORMAL: u16 = 0x1000;
+/// One group for wide: a 16:9 menu of more than 18 buttons (Encore turns the buttons past 18 into objects).
+const BUTTON_MODE_WIDE: u16 = 0x1100;
 /// Two groups, wide and letterbox (Encore's 16:9 menu).
 const BUTTON_MODE_WIDE_LETTERBOX: u16 = 0x2120;
+/// BTN_MD's reserved bits: 15, 14, 11, 7 and 3.
+const BUTTON_MODE_RESERVED: u16 = 0xC888;
+/// A display type's letterbox bit.
+const DISPLAY_LETTERBOX: u16 = 0b010;
+/// The display type that is reserved for button group 2 (all three displays).
+const DISPLAY_ALL: u16 = 0b111;
 const SL_COLI_LEN: usize = 8;
 const BTN_IT_LEN: usize = 18;
 const BTN_IT_COUNT: usize = 36;
@@ -120,16 +139,16 @@ pub fn read_hli(pci: &[u8]) -> Result<Option<Hli>, MuxError> {
     };
     let color_sets = read_color_sets(pci)?;
     let buttons = read_buttons(pci, 0, header.button_count)?;
-    let letterbox = if header.letterbox {
-        read_buttons(pci, TWO_GROUP_LEN, header.button_count)?
-    } else {
-        Vec::new()
+    let letterbox = match header.groups.letterbox {
+        Some(first) => read_buttons(pci, first, header.button_count)?,
+        None => Vec::new(),
     };
 
     Ok(Some(Hli {
         start_ptm: header.start_ptm,
         buttons,
         letterbox,
+        wide: header.groups.wide,
         default_button: header.default_button,
         button_offset: header.button_offset,
         color_sets,
@@ -141,7 +160,62 @@ struct HliHeader {
     default_button: u8,
     button_offset: u8,
     button_count: usize,
-    letterbox: bool,
+    groups: ButtonGroups,
+}
+
+/// The button groups of a BTN_MD in BTN_IT.
+struct ButtonGroups {
+    /// The entries of each group: 36, 18 or 12.
+    len: usize,
+    /// The entry the letterbox group starts at: a later group whose display type has letterbox, where the first's
+    /// has not.
+    letterbox: Option<usize>,
+    /// Group 1 is not for normal (4:3): the picture is 16:9.
+    wide: bool,
+}
+
+/// The button groups of BTN_MD `mode`, every one the DVD-Video format allows (M6.1309; US 2004/0151475 A1 of Toshiba
+/// and Pioneer, [0343]–[0349] and [0369], which lays out DVD-Video's BTN_MD and gives bit 15 to its own HD format):
+/// one group of any display type (normal is the one for a 4:3 video: Encore's and, from M6.1312,
+/// DiscCraft's 4:3 menu `0x1000`), two of different types and neither normal, group 2 not all three (Encore's 16:9 menu `0x2120`), or three
+/// of wide, letterbox and pan/scan alone; the types of the groups not there are 0, and the reserved bits clear.
+fn read_button_mode(mode: u16) -> Result<ButtonGroups, MuxError> {
+    let types = [(mode >> 8) & 0x7, (mode >> 4) & 0x7, mode & 0x7];
+    let [first, second, third] = types;
+    let count = (mode >> 12) & 0x3;
+    let allowed = match count {
+        1 => second == 0 && third == 0,
+        2 => first != 0 && second != 0 && second != DISPLAY_ALL && first != second && third == 0,
+        3 => {
+            types.iter().all(|kind| kind.is_power_of_two())
+                && first != second
+                && first != third
+                && second != third
+        }
+        _ => false,
+    };
+    if !allowed || mode & BUTTON_MODE_RESERVED != 0 {
+        return Err(invalid("bad HLI button mode"));
+    }
+
+    let count = usize::from(count);
+    let len = BTN_IT_COUNT
+        .checked_div(count)
+        .ok_or_else(|| invalid("bad HLI button mode"))?;
+    let letterbox = if first & DISPLAY_LETTERBOX == 0 {
+        types
+            .iter()
+            .take(count)
+            .position(|kind| kind & DISPLAY_LETTERBOX != 0)
+            .and_then(|group| group.checked_mul(len))
+    } else {
+        None
+    };
+    Ok(ButtonGroups {
+        len,
+        letterbox,
+        wide: first != 0,
+    })
 }
 
 fn validate_hli(hli: &Hli) -> Result<(), MuxError> {
@@ -156,6 +230,9 @@ fn validate_hli(hli: &Hli) -> Result<(), MuxError> {
     }
     if !hli.letterbox.is_empty() && hli.letterbox.len() != count {
         return Err(invalid("letterbox button count differs"));
+    }
+    if !hli.letterbox.is_empty() && !hli.wide {
+        return Err(invalid("letterbox buttons of a 4:3 menu"));
     }
     if usize::from(hli.button_offset).saturating_add(count) > BTN_IT_COUNT {
         return Err(invalid("button number offset too large"));
@@ -204,10 +281,12 @@ fn write_hli_header(hli: &Hli, pci: &mut [u8]) -> Result<(), MuxError> {
     put_u32_be(pci, START_PTM_OFFSET, hli.start_ptm)?;
     put_u32_be(pci, END_PTM_OFFSET, END_PTM_VALUE)?;
     put_u32_be(pci, BUTTON_SEL_END_OFFSET, END_PTM_VALUE)?;
-    let mode = if hli.letterbox.is_empty() {
-        BUTTON_MODE_ONE_GROUP
-    } else {
+    let mode = if !hli.letterbox.is_empty() {
         BUTTON_MODE_WIDE_LETTERBOX
+    } else if hli.wide {
+        BUTTON_MODE_WIDE
+    } else {
+        BUTTON_MODE_NORMAL
     };
     put_u16_be(pci, BUTTON_MODE_OFFSET, mode)?;
     // Encore writes the menu's Offset as it is (0 for most menus).
@@ -223,28 +302,19 @@ fn read_hli_header(pci: &[u8]) -> Result<Option<HliHeader>, MuxError> {
     if status == 0 {
         return Ok(None);
     }
-    if status != STATUS_VALUE {
+    if status != STATUS_VALUE && status != STATUS_SAME {
         return Err(invalid("bad HLI status"));
     }
 
-    let letterbox = match get_u16_be(pci, BUTTON_MODE_OFFSET)? {
-        BUTTON_MODE_ONE_GROUP => false,
-        BUTTON_MODE_WIDE_LETTERBOX => true,
-        _ => return Err(invalid("bad HLI button mode")),
-    };
+    let groups = read_button_mode(get_u16_be(pci, BUTTON_MODE_OFFSET)?)?;
 
     let button_offset = get_u8(pci, STARTING_BUTTON_OFFSET)?;
     if usize::from(button_offset) >= BTN_IT_COUNT {
         return Err(invalid("bad HLI button offset"));
     }
 
-    let most = if letterbox {
-        TWO_GROUP_LEN
-    } else {
-        BTN_IT_COUNT
-    };
     let button_count = usize::from(get_u8(pci, NUM_BUTTONS_OFFSET)?);
-    if button_count == 0 || button_count > most {
+    if button_count == 0 || button_count > groups.len {
         return Err(invalid("bad HLI button count"));
     }
 
@@ -265,12 +335,14 @@ fn read_hli_header(pci: &[u8]) -> Result<Option<HliHeader>, MuxError> {
 
     let start_ptm = get_u32_be(pci, START_PTM_OFFSET)?;
     let end_ptm = get_u32_be(pci, END_PTM_OFFSET)?;
-    if end_ptm != END_PTM_VALUE {
+    // Until the next highlight (`END_PTM_VALUE`, DiscCraft's own), or a time after the start: Encore CS6 ends the highlight
+    // of a menu with a duration at the menu's end (M6.1390).
+    if end_ptm <= start_ptm {
         return Err(invalid("bad HLI end PTM"));
     }
 
     let button_sel_end = get_u32_be(pci, BUTTON_SEL_END_OFFSET)?;
-    if button_sel_end != END_PTM_VALUE {
+    if !(start_ptm..=end_ptm).contains(&button_sel_end) {
         return Err(invalid("bad HLI button selection end PTM"));
     }
 
@@ -279,7 +351,7 @@ fn read_hli_header(pci: &[u8]) -> Result<Option<HliHeader>, MuxError> {
         default_button,
         button_offset,
         button_count,
-        letterbox,
+        groups,
     }))
 }
 
@@ -528,6 +600,7 @@ mod tests {
                 button_with_adj(1, 2, 3, 3),
             ],
             letterbox: Vec::new(),
+            wide: false,
             default_button: 2,
             button_offset: 0,
             color_sets: [
@@ -568,6 +641,7 @@ mod tests {
             // Buttons 2 and 3 exist so the adjacency numbers of button 1 are valid.
             buttons: vec![button.clone(), button.clone(), button],
             letterbox: Vec::new(),
+            wide: false,
             default_button: 1,
             button_offset: 0,
             color_sets: [[0u8; 8]; 3],
@@ -615,6 +689,7 @@ mod tests {
             start_ptm: 0,
             buttons: vec![wide.clone(), wide],
             letterbox: vec![letterbox.clone(), letterbox],
+            wide: true,
             default_button: 0,
             button_offset: 5,
             color_sets: [[0u8; 8]; 3],
@@ -628,12 +703,23 @@ mod tests {
         assert_eq!(entry, Some(vec![0x4C, 0x41, 0x06, 0x11, 0xF1, 0x26]));
         assert_eq!(read_hli(&pci)?.as_ref(), Some(&hli));
 
+        // One group for wide (a 16:9 menu of more than 18 buttons); a 4:3 menu's for normal, as Encore writes it
+        // (M6.1312).
         hli.letterbox.clear();
         hli.button_offset = 0;
         write_hli(&hli, &mut pci)?;
         assert_eq!(pci.get(0x6E..0x71), Some(&[0x11, 0x00, 0][..]));
         assert_eq!(pci.get(0x1D2..0x1D8), Some(&[0u8; 6][..]));
         assert_eq!(read_hli(&pci)?.as_ref(), Some(&hli));
+        hli.wide = false;
+        write_hli(&hli, &mut pci)?;
+        assert_eq!(pci.get(0x6E..0x71), Some(&[0x10, 0x00, 0][..]));
+        assert_eq!(read_hli(&pci)?.as_ref(), Some(&hli));
+
+        // Letterbox buttons are for a 16:9 menu.
+        hli.letterbox = hli.buttons.clone();
+        assert!(write_hli(&hli, &mut pci).is_err());
+        hli.wide = true;
 
         // A second group holds 18 buttons at most, as many as the first.
         hli.buttons = vec![button_with_adj(1, 1, 1, 1); 19];
@@ -655,6 +741,7 @@ mod tests {
             start_ptm: 0,
             buttons,
             letterbox: Vec::new(),
+            wide: false,
             default_button: 1,
             button_offset: 0,
             color_sets: [[0u8; 8]; 3],
@@ -669,6 +756,42 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1390: the highlight of a menu with a duration in Encore CS6's discs ends with the menu, and goes on in the VOBUs after
+    /// the first (HLI_SS 2). An end before the start is refused, and so is a selection that ends after the highlight.
+    #[test]
+    fn a_highlight_with_an_end_is_read() -> Result<(), MuxError> {
+        let hli = Hli {
+            start_ptm: 0x1518,
+            buttons: vec![button_with_adj(1, 1, 1, 1)],
+            letterbox: Vec::new(),
+            wide: false,
+            default_button: 0,
+            button_offset: 0,
+            color_sets: [[0u8; 8]; 3],
+        };
+        for (status, end, selection, read) in [
+            (1_u16, 0x0338_8D28_u32, 0x0338_8D28_u32, true),
+            (2, 0x0338_8D28, 0x0338_8D28, true),
+            (1, 0xFFFF_FFFF, 0x0338_8D28, true),
+            (1, 0x1518, 0x1518, false),
+            (1, 0x0338_8D28, 0xFFFF_FFFF, false),
+            (1, 0x0338_8D28, 0x1000, false),
+        ] {
+            let mut pci = vec![0u8; 979];
+            write_hli(&hli, &mut pci)?;
+            pci[0x60..0x62].copy_from_slice(&status.to_be_bytes());
+            pci[0x66..0x6A].copy_from_slice(&end.to_be_bytes());
+            pci[0x6A..0x6E].copy_from_slice(&selection.to_be_bytes());
+            let got = read_hli(&pci);
+            if read {
+                assert_eq!(got?.as_ref(), Some(&hli));
+            } else {
+                assert!(got.is_err(), "{end:#x} {selection:#x}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn corrupted_buffers_do_not_panic() -> Result<(), MuxError> {
         let short = [0u8; 10];
@@ -678,7 +801,7 @@ mod tests {
 
         let mut pci = vec![0u8; 979];
         if let Some(slot) = pci.get_mut(0x60..0x62) {
-            slot.copy_from_slice(&2u16.to_be_bytes());
+            slot.copy_from_slice(&4u16.to_be_bytes());
         }
         if read_hli(&pci).is_ok() {
             return Err(MuxError::Invalid("expected bad status error".to_string()));
@@ -699,6 +822,7 @@ mod tests {
             start_ptm: 0,
             buttons: vec![button_with_adj(1, 1, 1, 1)],
             letterbox: Vec::new(),
+            wide: false,
             default_button: 1,
             button_offset: 0,
             color_sets: [[0u8; 8]; 3],
@@ -707,6 +831,198 @@ mod tests {
             return Err(MuxError::Invalid("expected short write error".to_string()));
         }
 
+        Ok(())
+    }
+
+    fn button_at(x: (u16, u16), y: (u16, u16), adjacent: [u8; 4], command: [u8; 8]) -> HliButton {
+        let [up, down, left, right] = adjacent;
+        HliButton {
+            x1: x.0,
+            y1: y.0,
+            x2: x.1,
+            y2: y.1,
+            color_set: 1,
+            auto_action: false,
+            up,
+            down,
+            left,
+            right,
+            command,
+        }
+    }
+
+    /// Encore CS6's 4:3 menu (M6.1301, 2026-12-18: a DVD folder with a 4:3 and a 16:9 menu, the 4:3 one in
+    /// `VTS_01_0.VOB`; docs/encore-behavior.md 9.62): HL_GI, SL_COLI and BTN_IT of its NAV pack, four buttons, BTN_MD
+    /// `0x1000` (one group of display type normal, which the format asks for a 4:3 video). DiscCraft read it as an
+    /// error ("bad HLI button mode") until M6.1309. Its writer gives the same bytes (M6.1312; BTN_MD was `0x1100`).
+    #[test]
+    fn the_highlight_of_an_encore_4_3_menu_reads() -> Result<(), MuxError> {
+        const HL_GI: [u8; 22] = [
+            0x00, 0x01, 0x00, 0x00, 0x15, 0x18, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x10, 0x00, 0, 4, 4, 0, 0, 0,
+        ];
+        const SL_COLI: [[u8; 8]; 3] = [
+            [0x65, 0x40, 0x88, 0xF0, 0x98, 0x70, 0x88, 0xF0],
+            [0xCB, 0xA0, 0x88, 0x80, 0xFE, 0xD0, 0x88, 0x80],
+            [0; 8],
+        ];
+        const BTN_IT: [[u8; 18]; 4] = [
+            [
+                0x45, 0x01, 0x40, 0x05, 0x00, 0xAA, 3, 3, 2, 2, 0x30, 0x06, 0, 0x07, 0, 0xC0, 0, 0,
+            ],
+            [
+                0x57, 0xC2, 0x6C, 0x05, 0x00, 0xAA, 4, 4, 1, 1, 0x30, 0x06, 0, 0x06, 0, 0xC0, 0, 0,
+            ],
+            [
+                0x45, 0x01, 0x40, 0x0D, 0xC1, 0x36, 1, 1, 4, 4, 0x30, 0x05, 0, 0x01, 0, 0x01, 0, 0,
+            ],
+            [
+                0x57, 0xC2, 0x6C, 0x0D, 0xC1, 0x36, 2, 2, 3, 3, 0x56, 0x04, 0, 0, 0x10, 0, 0, 0x03,
+            ],
+        ];
+        let mut encore = vec![0u8; 979];
+        encore[0x60..0x76].copy_from_slice(&HL_GI);
+        encore[0x76..0x8E].copy_from_slice(SL_COLI.as_flattened());
+        encore[0x8E..0x8E + 4 * 18].copy_from_slice(BTN_IT.as_flattened());
+
+        let hli = read_hli(&encore)?.ok_or_else(|| MuxError::Invalid("missing HLI".to_string()))?;
+        let (left, right) = ((80, 320), (380, 620));
+        let (top, bottom) = ((80, 170), (220, 310));
+        let expected = Hli {
+            start_ptm: 5400,
+            buttons: vec![
+                button_at(
+                    left,
+                    top,
+                    [3, 3, 2, 2],
+                    [0x30, 0x06, 0, 0x07, 0, 0xC0, 0, 0],
+                ),
+                button_at(
+                    right,
+                    top,
+                    [4, 4, 1, 1],
+                    [0x30, 0x06, 0, 0x06, 0, 0xC0, 0, 0],
+                ),
+                button_at(
+                    left,
+                    bottom,
+                    [1, 1, 4, 4],
+                    [0x30, 0x05, 0, 0x01, 0, 0x01, 0, 0],
+                ),
+                button_at(
+                    right,
+                    bottom,
+                    [2, 2, 3, 3],
+                    [0x56, 0x04, 0, 0, 0x10, 0, 0, 0x03],
+                ),
+            ],
+            letterbox: Vec::new(),
+            wide: false,
+            default_button: 0,
+            button_offset: 0,
+            color_sets: SL_COLI,
+        };
+        assert_eq!(hli, expected);
+
+        let mut ours = vec![0u8; 979];
+        write_hli(&hli, &mut ours)?;
+        assert_eq!(ours, encore);
+        Ok(())
+    }
+
+    /// Three buttons from line `top`, routed among themselves.
+    fn group(top: u16) -> Vec<HliButton> {
+        (1..=3u8)
+            .map(|number| HliButton {
+                y1: top,
+                y2: top + 50,
+                ..button_with_adj(number % 3 + 1, number, number, number)
+            })
+            .collect()
+    }
+
+    /// A PCI of BTN_MD `mode` with `groups` where the format puts that many groups: from entry 1, 19 or 13 and 25.
+    fn with_groups(mode: u16, groups: &[Vec<HliButton>]) -> Result<Vec<u8>, MuxError> {
+        let hli = Hli {
+            start_ptm: 0,
+            buttons: groups.first().cloned().unwrap_or_default(),
+            letterbox: Vec::new(),
+            wide: false,
+            default_button: 1,
+            button_offset: 0,
+            color_sets: [[0u8; 8]; 3],
+        };
+        let mut pci = vec![0u8; 979];
+        write_hli(&hli, &mut pci)?;
+        pci[0x6E..0x70].copy_from_slice(&mode.to_be_bytes());
+        let len = 36 / groups.len().max(1);
+        for (at, buttons) in groups.iter().enumerate().skip(1) {
+            for (index, button) in buttons.iter().enumerate() {
+                super::write_btn_entry(button, &mut pci, super::entry_offset(at * len + index)?)?;
+            }
+        }
+        Ok(pci)
+    }
+
+    /// Every BTN_MD the DVD-Video format allows reads (US 2004/0151475 A1 [0343]–[0349], [0369]): one group of any
+    /// display type (`0x1000`, normal, is Encore's 4:3 menu; `0x1100`, wide, DiscCraft's), two groups of different
+    /// types none of them normal and group 2 not all three (`0x2120`, wide and letterbox, Encore's 16:9 menu), or three
+    /// of wide, letterbox and pan/scan alone, 36, 18 or 12 entries a group. The buttons are group 1's; the letterbox
+    /// buttons a later group's for letterbox, where group 1 is not for it; the picture is 16:9 where group 1 is not
+    /// for normal. Anything else is an error, as before.
+    #[test]
+    fn every_button_mode_the_format_allows_reads() -> Result<(), MuxError> {
+        let groups = [group(10), group(110), group(210)];
+        let one = (0..=7u16).map(|kind| (0x1000 | kind << 8, 1, None));
+        let more = [
+            (0x2120, 2, Some(1)),
+            (0x2140, 2, None),
+            (0x2410, 2, None),
+            (0x2420, 2, Some(1)),
+            (0x2160, 2, Some(1)),
+            (0x2340, 2, None),
+            (0x2610, 2, None),
+            (0x3124, 3, Some(1)),
+            (0x3142, 3, Some(2)),
+            (0x3214, 3, None),
+        ];
+        for (mode, count, letterbox) in one.chain(more) {
+            let hli = read_hli(&with_groups(mode, &groups[..count])?)?;
+            let letterbox = letterbox.map_or_else(Vec::new, |at: usize| groups[at].clone());
+            assert_eq!(
+                hli.as_ref().map(|hli| &hli.buttons),
+                Some(&groups[0]),
+                "{mode:#06x}"
+            );
+            let wide = (mode >> 8) & 0x7 != 0;
+            assert_eq!(hli.as_ref().map(|hli| hli.wide), Some(wide), "{mode:#06x}");
+            assert_eq!(hli.map(|hli| hli.letterbox), Some(letterbox), "{mode:#06x}");
+        }
+
+        let refused = [
+            // No group; a display type for a group not there; a reserved bit (15 is the HD group flag of the
+            // application's HD format, not DVD-Video's).
+            0x0000, 0x0100, 0x1010, 0x1001, 0x9100, 0x5100, 0x1900, 0x1180, 0x1108,
+            // Two groups: one normal, or none; the same type twice; group 2 for all three; a third type.
+            0x2020, 0x2100, 0x2110, 0x2170, 0x2121,
+            // Three groups: one for more than one display, the same twice, one for none.
+            0x3123, 0x3125, 0x3324, 0x3112, 0x3120,
+        ];
+        for mode in refused {
+            assert!(
+                read_hli(&with_groups(mode, &groups)?).is_err(),
+                "{mode:#06x}"
+            );
+        }
+
+        // Twelve buttons a group of three.
+        let thirteen = vec![button_with_adj(1, 1, 1, 1); 13];
+        let pci = with_groups(0x1000, std::slice::from_ref(&thirteen))?;
+        assert_eq!(
+            read_hli(&pci)?.map(|hli| hli.buttons),
+            Some(thirteen.clone())
+        );
+        assert!(read_hli(&with_groups(0x3124, &[thirteen])?).is_err());
         Ok(())
     }
 }

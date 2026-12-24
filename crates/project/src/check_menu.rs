@@ -4,7 +4,8 @@ use crate::check::{Problem, Severity};
 use crate::ids::{MenuId, TimelineId};
 use crate::link::Link;
 use crate::menu::{
-    LETTERBOX_MOST_BUTTONS, MAX_BUTTONS, MAX_MENU_SECONDS, Menu, MenuBackground, Rect, frame_size,
+    LETTERBOX_MOST_BUTTONS, MAX_BUTTONS, MAX_MENU_SECONDS, MAX_MOVING_MENU_SECONDS,
+    MOST_MENU_BUTTONS, Menu, MenuBackground, Rect, frame_size,
 };
 use crate::model::{AssetKind, Project};
 
@@ -13,9 +14,14 @@ pub(crate) fn check_menus(project: &Project, problems: &mut Vec<Problem>) {
     for menu in project.menus.values() {
         check_menu(project, menu, problems);
     }
-    // A disc's menus share one video attribute, so they all come out at the first menu's aspect ratio.
+    // An SD Blu-ray's menus share one video format, so they all come out at the first menu's aspect ratio. M6.1301: a
+    // DVD puts the menus of the other aspect ratio into a title set's menus, as Encore; an HD Blu-ray's frame is 16:9,
+    // and each menu keeps its shape in it.
     let wide = project.menus_wide();
-    if project.menus.values().any(|menu| menu.widescreen != wide) {
+    if project.settings.kind == crate::model::DiscKind::BluRay
+        && !crate::hd_frame::hd_frame(&project.settings)
+        && project.menus.values().any(|menu| menu.widescreen != wide)
+    {
         problems.push(warning(
             "menuAspectMix",
             format!(
@@ -67,11 +73,11 @@ fn check_unused_popups(project: &Project, problems: &mut Vec<Problem>) {
 /// ボタンはオブジェクトに変換されます。」). DiscCraft keeps them all in one group and warns: there the highlights
 /// are not on the letterboxed buttons.
 fn check_letterbox_buttons(project: &Project, problems: &mut Vec<Problem>) {
-    if project.settings.kind != crate::model::DiscKind::Dvd || !project.menus_wide() {
+    if project.settings.kind != crate::model::DiscKind::Dvd {
         return;
     }
     for menu in project.menus.values() {
-        if menu.buttons.len() > LETTERBOX_MOST_BUTTONS {
+        if project.menu_wide_on_disc(menu) && menu.buttons.len() > LETTERBOX_MOST_BUTTONS {
             problems.push(warning(
                 "wideMenuButtons",
                 format!(
@@ -86,7 +92,7 @@ fn check_letterbox_buttons(project: &Project, problems: &mut Vec<Problem>) {
 fn check_menu(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
     check_background(project, menu, problems);
     check_graphics(project, menu, problems);
-    check_button_count(menu, problems);
+    check_button_count(project, menu, problems);
     check_button_rects(project, menu, problems);
     check_default_button(menu, problems);
     check_buttons(project, menu, problems);
@@ -164,11 +170,13 @@ fn check_audio(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
     }
 }
 
-/// A still menu's duration must fit a DVD cell's still time (1 to 254 seconds).
+/// A still menu's duration must be one a disc can have. (What a disc has no room for of a moving menu's is told where the
+/// lengths of its video and its sound are known: M6.1401, `disccraft_dvd::menus_cut`.)
 fn check_duration(menu: &Menu, problems: &mut Vec<Problem>) {
-    if let Some(seconds) = menu.duration_seconds
-        && !(1..=MAX_MENU_SECONDS).contains(&seconds)
-    {
+    let Some(seconds) = menu.duration_seconds else {
+        return;
+    };
+    if !(1..=MAX_MENU_SECONDS).contains(&seconds) {
         problems.push(error(
             "menuDuration",
             format!(
@@ -213,11 +221,11 @@ fn check_background(project: &Project, menu: &Menu, problems: &mut Vec<Problem>)
             .assets
             .get(asset)
             .is_some_and(|a| a.kind == AssetKind::Video);
-        if !valid || !(1..=crate::MAX_LOOP_SECONDS).contains(seconds) {
+        if !valid || !(1..=MAX_MOVING_MENU_SECONDS).contains(seconds) {
             problems.push(error(
                 "missingAsset",
                 format!(
-                    "menu {} motion background needs a video asset and 1–30 seconds",
+                    "menu {} motion background needs a video asset and 1–{MAX_MOVING_MENU_SECONDS} seconds",
                     menu.id.0
                 ),
             ));
@@ -244,11 +252,16 @@ fn check_background(project: &Project, menu: &Menu, problems: &mut Vec<Problem>)
     }
 }
 
-fn check_button_count(menu: &Menu, problems: &mut Vec<Problem>) {
-    if menu.buttons.len() > MAX_BUTTONS {
+/// M6.1391: a DVD has the first [`MAX_BUTTONS`] of a menu's buttons, a Blu-ray all that a menu of DiscCraft takes.
+fn check_button_count(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
+    let most = match project.settings.kind {
+        crate::model::DiscKind::Dvd => MAX_BUTTONS,
+        crate::model::DiscKind::BluRay => MOST_MENU_BUTTONS,
+    };
+    if menu.buttons.len() > most {
         problems.push(error(
             "tooManyButtons",
-            format!("menu {} has more than {} buttons", menu.id.0, MAX_BUTTONS),
+            format!("menu {} has more than {most} buttons", menu.id.0),
         ));
     }
 }
@@ -280,9 +293,9 @@ fn rect_in_frame(rect: &Rect, frame_w: u16, frame_h: u16) -> bool {
         && bottom.is_some_and(|bottom| bottom <= u32::from(frame_h))
 }
 
-/// Overlapping buttons: editing may make them (as in Encore), the check reports them and a DVD build refuses them
-/// (a disc's button areas must not overlap). A Blu-ray's menus may have them (M6.1146: an error there too, though it was
-/// built).
+/// Overlapping buttons: editing may make them (as in Encore), the check reports them. A DVD's button areas should
+/// not overlap, but it is built with them, as Encore builds it (M6.1375: the build refused them). A Blu-ray's menus may
+/// have them (M6.1146).
 fn check_overlaps(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
     if has_overlapping_buttons(menu) {
         let told = match project.settings.kind {
@@ -725,6 +738,7 @@ mod tests {
             let menu_obj = project.menu_mut(menu).ok_or("missing menu")?;
             for index in 0..=MAX_BUTTONS {
                 menu_obj.buttons.push(Button {
+                    label_frame_scale: None,
                     effects: Default::default(),
                     name: format!("Button {index}"),
                     label: format!("Button {index}"),
@@ -765,6 +779,10 @@ mod tests {
 
         let problems = problems_for(&project);
         assert!(has_error_code(&problems, "tooManyButtons"));
+        // M6.1391: a Blu-ray has them all.
+        project.settings.kind = crate::DiscKind::BluRay;
+        let problems = problems_for(&project);
+        assert!(!has_error_code(&problems, "tooManyButtons"));
 
         Ok(())
     }
@@ -798,7 +816,34 @@ mod tests {
         project.menu_mut(menu).ok_or("menu")?.widescreen = false;
         assert!(!warns(&project));
         project.menu_mut(menu).ok_or("menu")?.widescreen = true;
+        // M6.1301: after a 4:3 menu (in a title set's menus) it is still 16:9.
+        let mut later = Project::default();
+        let _four = later.add_menu(None)?;
+        let wide = later.add_menu(None)?;
+        let buttons = project.menu(menu).ok_or("menu")?.buttons.clone();
+        let wide = later.menu_mut(wide).ok_or("menu")?;
+        wide.widescreen = true;
+        wide.buttons = buttons;
+        assert!(warns(&later));
         project.settings.kind = crate::model::DiscKind::BluRay;
+        assert!(!warns(&project));
+        Ok(())
+    }
+
+    /// M6.1301: a DVD puts the menus of the other aspect ratio than the first menu's into a title set's menus, and an
+    /// HD Blu-ray each menu at its shape into its 16:9 frame; an SD Blu-ray's menus share one video format and come out
+    /// at the first menu's aspect ratio.
+    #[test]
+    fn menus_of_both_aspect_ratios_warn_on_an_sd_bluray_alone() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let wide = project.add_menu(None)?;
+        project.menu_mut(wide).ok_or("menu")?.widescreen = true;
+        let _four = project.add_menu(None)?;
+        let warns = |project: &Project| has_warning_code(&problems_for(project), "menuAspectMix");
+        assert!(!warns(&project));
+        project.settings.kind = crate::model::DiscKind::BluRay;
+        assert!(warns(&project));
+        project.settings.bd_video = crate::model::BdVideo::Hd1080p24;
         assert!(!warns(&project));
         Ok(())
     }
@@ -883,19 +928,31 @@ mod tests {
     }
 
     #[test]
-    fn menu_duration_must_fit_a_cell_still_time() -> Result<(), Box<dyn Error>> {
+    fn menu_duration_must_be_one_a_disc_can_have() -> Result<(), Box<dyn Error>> {
         let mut project = Project::default();
         let menu = project.add_menu(None)?;
-        project
-            .menu_mut(menu)
-            .ok_or("missing menu")?
-            .duration_seconds = Some(255);
-        assert!(has_error_code(&problems_for(&project), "menuDuration"));
-        project
-            .menu_mut(menu)
-            .ok_or("missing menu")?
-            .duration_seconds = Some(30);
-        assert!(!has_error_code(&problems_for(&project), "menuDuration"));
+        let song = project.add_asset(Path::new("song.wav"))?;
+        // Seconds, with sound: whether it is refused.
+        for (seconds, sound, refused) in [
+            (0, false, true),
+            (30, false, false),
+            // M6.1390: was refused from 255 on.
+            (255, false, false),
+            (64_800, false, false),
+            (64_801, false, true),
+            (601, true, false),
+            (64_801, true, true),
+        ] {
+            let found = project.menu_mut(menu).ok_or("missing menu")?;
+            found.duration_seconds = Some(seconds);
+            found.audio = sound.then_some(song);
+            let problems = problems_for(&project);
+            assert_eq!(
+                has_error_code(&problems, "menuDuration"),
+                refused,
+                "{seconds}"
+            );
+        }
         Ok(())
     }
 

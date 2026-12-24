@@ -5,7 +5,12 @@ use std::time::{Duration, Instant};
 use cpu_time::ThreadTime;
 
 /// The longest anything may keep a test waiting, whatever it waits for: far more than a busy machine makes of a moment.
-pub const LONGEST_WAIT: Duration = Duration::from_secs(120);
+///
+/// M6.1369: a test waits for what it waits for to happen (an answer, a picture, a job's end), and this is only how long
+/// before it says that it did not come. Ten minutes: on a machine whose every processor was busy, a minute ran out for a
+/// test of the window that takes 2 s alone, with nothing wrong. (`cargo xtask test` stops a test binary that has not
+/// finished a test in 900 s.)
+pub const LONGEST_WAIT: Duration = Duration::from_secs(600);
 
 /// How much of the processor this thread has had since [`Effort::start`]. A clock on the wall also counts the time other
 /// programs and tests had it, and the disk: on a busy machine, a moment's work took longer than any limit that still finds a

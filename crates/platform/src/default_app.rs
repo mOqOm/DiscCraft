@@ -17,6 +17,75 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Why a file was not opened in another app or shown in the file manager (M6.1439): what the error of
+/// [`open_with_default_app`] and [`show_in_file_manager`] carries besides its English words, for the window to say it in its
+/// own language ([`not_opened`]). Other errors are the system's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotOpened {
+    /// No file was named.
+    NoFile,
+    /// The path names a folder or a device, not a file.
+    NotAFile,
+    /// The file is a program, a script or a launcher.
+    Program,
+    /// The file is of a kind DiscCraft does not open in other apps ([`KINDS`]).
+    OtherKind,
+    /// There is no file at the path.
+    Missing,
+    /// The system did not let it be opened.
+    Denied,
+    /// No app is set to open it, or none took it.
+    NoApp,
+}
+
+/// The error a [`NotOpened`] is carried in: its English words are those the error says.
+#[derive(Debug)]
+struct Refused {
+    path: PathBuf,
+    why: NotOpened,
+    /// What the opener said of it (`xdg-open: exit status: 3`), when it said something.
+    told: Option<String>,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.path.display();
+        match (self.why, &self.told) {
+            (NotOpened::NoFile, _) => write!(f, "no file to open"),
+            (NotOpened::NotAFile, _) => write!(f, "{path} is not a file; it is not opened"),
+            (NotOpened::Program, _) => write!(f, "{path} {PROGRAM}"),
+            (NotOpened::OtherKind, _) => write!(f, "{path} {UNKNOWN}"),
+            (NotOpened::Missing, _) => write!(f, "{path} was not found"),
+            (NotOpened::Denied, _) => write!(f, "access to {path} was denied"),
+            (NotOpened::NoApp, Some(told)) => write!(f, "no app opened {path} ({told})"),
+            (NotOpened::NoApp, None) => write!(f, "no app is set to open {path}"),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The error that says `why` of `path`, of `kind`.
+fn not_opened_error(kind: io::ErrorKind, path: &Path, why: NotOpened) -> io::Error {
+    let path = path.to_path_buf();
+    io::Error::new(
+        kind,
+        Refused {
+            path,
+            why,
+            told: None,
+        },
+    )
+}
+
+/// Why `error` of [`open_with_default_app`] or [`show_in_file_manager`] did not open the file, and the file's path; `None`
+/// for an error of the system's (whose words are its own).
+#[must_use]
+pub fn not_opened(error: &io::Error) -> Option<(&Path, NotOpened)> {
+    let refused = error.get_ref()?.downcast_ref::<Refused>()?;
+    Some((refused.path.as_path(), refused.why))
+}
+
 /// The names (extensions) of the files opened in other apps: what DiscCraft imports (a test of `disccraft-ui-egui` compares
 /// the two), and what a disc label may be made in. None of them runs code when its app opens it.
 const KINDS: [&[&str]; 6] = [VIDEO, SOUND, PICTURES, SUBTITLES, CRAFT, LABELS];
@@ -61,18 +130,14 @@ const HEAD: u64 = 1024;
 /// not there, the path holds a NUL, or the system could not open it (no app for the type).
 pub fn open_with_default_app(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty() {
-        return Err(io::Error::new(
+        return Err(not_opened_error(
             io::ErrorKind::InvalidInput,
-            "no file to open",
+            path,
+            NotOpened::NoFile,
         ));
     }
     let path = std::path::absolute(path)?;
-    let refused = |why: &str| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} {why}", path.display()),
-        )
-    };
+    let refused = |why| not_opened_error(io::ErrorKind::PermissionDenied, &path, why);
     // (By its name first: what may not be opened is not looked at either.)
     if let Some(why) = refused_name(&path) {
         return Err(refused(why));
@@ -82,20 +147,21 @@ pub fn open_with_default_app(path: &Path) -> io::Result<()> {
         return Err(refused(why));
     }
     if !real.is_file() {
-        return Err(refused("is not a file; it is not opened"));
+        return Err(refused(NotOpened::NotAFile));
     }
     if runs(&head(&real)?) {
-        return Err(refused(PROGRAM));
+        return Err(refused(NotOpened::Program));
     }
     imp::open(&path)
 }
 
 const PROGRAM: &str = "is a program or script; it is not opened";
 
+const UNKNOWN: &str = "is of a kind that DiscCraft does not open in other apps (it opens pictures, video, sound, \
+                       subtitles and disc labels); open it yourself if you know what it is";
+
 /// Why the file named `path` is not opened, when its name says so.
-fn refused_name(path: &Path) -> Option<&'static str> {
-    const UNKNOWN: &str = "is of a kind that DiscCraft does not open in other apps (it opens pictures, video, sound, \
-                           subtitles and disc labels); open it yourself if you know what it is";
+fn refused_name(path: &Path) -> Option<NotOpened> {
     // Windows: a stream of another file (`program.exe:x.png`). Elsewhere a name may hold a colon.
     let stream = cfg!(windows)
         && path
@@ -105,7 +171,7 @@ fn refused_name(path: &Path) -> Option<&'static str> {
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(opens_kind);
-    (stream || !known).then_some(UNKNOWN)
+    (stream || !known).then_some(NotOpened::OtherKind)
 }
 
 /// Whether DiscCraft opens files with this extension in other apps.
@@ -126,9 +192,10 @@ fn resolved(path: &Path) -> io::Result<PathBuf> {
     match std::fs::symlink_metadata(path) {
         // Some drives of other makers have no final path to tell; the file is there and no link.
         Ok(found) if found.is_file() => Ok(path.to_path_buf()),
-        _ if failed.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+        _ if failed.kind() == io::ErrorKind::NotFound => Err(not_opened_error(
             io::ErrorKind::NotFound,
-            format!("{} was not found", path.display()),
+            path,
+            NotOpened::Missing,
         )),
         _ => Err(io::Error::new(
             failed.kind(),
@@ -180,9 +247,10 @@ fn runs(head: &[u8]) -> bool {
 pub fn show_in_file_manager(path: &Path) -> io::Result<()> {
     let path = std::path::absolute(path)?;
     if std::fs::symlink_metadata(&path).is_err() {
-        return Err(io::Error::new(
+        return Err(not_opened_error(
             io::ErrorKind::NotFound,
-            format!("{} was not found", path.display()),
+            &path,
+            NotOpened::Missing,
         ));
     }
     imp::show(&path)
@@ -295,9 +363,10 @@ mod imp {
 
     pub(super) fn open(path: &Path) -> io::Result<()> {
         if dangerous(path) {
-            return Err(io::Error::new(
+            return Err(super::not_opened_error(
                 io::ErrorKind::PermissionDenied,
-                format!("{} {}", path.display(), super::PROGRAM),
+                path,
+                super::NotOpened::Program,
             ));
         }
         let Some(file) = wide(path.as_os_str()) else {
@@ -324,18 +393,21 @@ mod imp {
         let code = result.0 as isize;
         match code {
             33.. => Ok(()),
-            2 | 3 => Err(io::Error::new(
+            2 | 3 => Err(super::not_opened_error(
                 io::ErrorKind::NotFound,
-                format!("{} was not found", path.display()),
+                path,
+                super::NotOpened::Missing,
             )),
-            5 => Err(io::Error::new(
+            5 => Err(super::not_opened_error(
                 io::ErrorKind::PermissionDenied,
-                format!("access to {} was denied", path.display()),
+                path,
+                super::NotOpened::Denied,
             )),
-            31 => Err(io::Error::other(format!(
-                "no app is set to open {}",
-                path.display()
-            ))),
+            31 => Err(super::not_opened_error(
+                io::ErrorKind::Other,
+                path,
+                super::NotOpened::NoApp,
+            )),
             _ => Err(io::Error::other(format!(
                 "{} could not be opened (ShellExecute {code})",
                 path.display()
@@ -439,10 +511,11 @@ fn open_through(opener: &str, path: &Path) -> io::Result<()> {
             return if status.success() {
                 Ok(())
             } else {
-                Err(io::Error::other(format!(
-                    "no app opened {} ({opener}: {status})",
-                    path.display()
-                )))
+                Err(io::Error::other(Refused {
+                    path: path.to_path_buf(),
+                    why: NotOpened::NoApp,
+                    told: Some(format!("{opener}: {status}")),
+                }))
             };
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -590,6 +663,70 @@ mod tests {
         assert_eq!(missing.kind(), ErrorKind::NotFound, "{missing}");
         let missing = super::show_in_file_manager(&folder.join("gone.mov")).expect_err("missing");
         assert_eq!(missing.kind(), ErrorKind::NotFound, "{missing}");
+    }
+
+    /// M6.1439: why a file is not opened is carried in its error for the window to say in its own language, with the path,
+    /// and the English words are those it said before. An error of the system's carries none.
+    #[test]
+    fn why_a_file_is_not_opened_is_told() {
+        use super::{NotOpened, not_opened};
+        let folder = TempDir::new("open-why").expect("a folder");
+        let script = folder.join("holiday.png");
+        std::fs::write(&script, b"#!/bin/sh\n").expect("written");
+        let bundle = folder.join("slides.mov");
+        std::fs::create_dir(&bundle).expect("a folder");
+        let gone = folder.join("gone.mov");
+        let other = folder.join("notes.exe");
+        for (path, why, words) in [
+            (
+                Path::new(""),
+                NotOpened::NoFile,
+                "no file to open".to_owned(),
+            ),
+            (
+                script.as_path(),
+                NotOpened::Program,
+                format!(
+                    "{} is a program or script; it is not opened",
+                    script.display()
+                ),
+            ),
+            (
+                bundle.as_path(),
+                NotOpened::NotAFile,
+                format!("{} is not a file; it is not opened", bundle.display()),
+            ),
+            (
+                gone.as_path(),
+                NotOpened::Missing,
+                format!("{} was not found", gone.display()),
+            ),
+        ] {
+            let error = open_with_default_app(path).expect_err("not opened");
+            assert_eq!(error.to_string(), words);
+            let (told, said) = not_opened(&error).expect("a reason");
+            assert_eq!(said, why, "{error}");
+            if why != NotOpened::NoFile {
+                assert_eq!(told, path, "{error}");
+            }
+        }
+        let error = open_with_default_app(&other).expect_err("another kind");
+        assert_eq!(
+            not_opened(&error).map(|(_, why)| why),
+            Some(NotOpened::OtherKind)
+        );
+        assert!(
+            error
+                .to_string()
+                .ends_with("; open it yourself if you know what it is"),
+            "{error}"
+        );
+        let error = super::show_in_file_manager(&gone).expect_err("missing");
+        assert_eq!(
+            not_opened(&error).map(|(_, why)| why),
+            Some(NotOpened::Missing)
+        );
+        assert_eq!(not_opened(&std::io::Error::other("the system's")), None);
     }
 
     /// M6.1133: a link goes by what it leads to.

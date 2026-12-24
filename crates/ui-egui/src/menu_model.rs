@@ -52,6 +52,8 @@ pub(crate) trait MenuSink {
     fn action_as(&mut self, label: &str, action: Action, enabled: bool);
     /// An action's check row.
     fn check(&mut self, action: Action, checked: bool);
+    /// An action's check row that is grey unless `enabled` (M6.1305).
+    fn check_if(&mut self, action: Action, checked: bool, enabled: bool);
     /// A row that runs `command`; `radio` makes it one choice of a group (selected or not).
     fn command(&mut self, label: String, command: MenuCommand, enabled: bool, radio: Option<bool>);
     /// A row that only says something (greyed).
@@ -156,8 +158,12 @@ impl MenuSink for ModelSink<'_> {
     }
 
     fn check(&mut self, action: Action, checked: bool) {
+        self.check_if(action, checked, true);
+    }
+
+    fn check_if(&mut self, action: Action, checked: bool, enabled: bool) {
         let item = self
-            .action_item(action.label(), action, true)
+            .action_item(action.label(), action, enabled)
             .check(checked);
         self.nodes.push(item.into());
     }
@@ -257,6 +263,12 @@ impl MenuSink for EguiSink<'_> {
 
     fn check(&mut self, action: Action, checked: bool) {
         if menu_check(self.ui, action, checked) {
+            self.chosen.push(MenuCommand::Action(action));
+        }
+    }
+
+    fn check_if(&mut self, action: Action, checked: bool, enabled: bool) {
+        if crate::actions::menu_check_enabled(self.ui, action, checked, enabled) {
             self.chosen.push(MenuCommand::Action(action));
         }
     }

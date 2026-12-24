@@ -10,13 +10,14 @@ use crate::DiscCraftApp;
 use crate::accessible::{Accessible as _, Item};
 use crate::app::Selection;
 use crate::i18n::{tl, tlf};
-use crate::user_library::{FileItem, FileKind, LayerItem, UserItem, UserItemKind};
+use crate::menu_commands::MenuImport;
+use crate::user_library::{DefaultOf, FileItem, FileKind, LayerItem, UserItem, UserItemKind};
 use crate::widgets::CraftMenuRows as _;
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 use disccraft_project::{
     AssetId, AssetKind, GraphicKind, LAYER_PRESETS, LIBRARY, LibraryItem, LibraryKind, Link,
-    MenuGraphic, MenuId, ShapeKind, layer_preset, library_item,
+    MenuGraphic, MenuId, MenuSpec, ShapeKind, VideoStandard, layer_preset, library_item,
 };
 use egui::Ui;
 use serde_json::{Value, json};
@@ -53,6 +54,20 @@ pub(crate) enum LibrarySet {
     General,
     User,
     Own(usize),
+}
+
+impl LibrarySet {
+    /// The set `library` was left with (M6.1452).
+    pub(crate) fn left_with(library: &crate::user_library::UserLibrary) -> Self {
+        match library.shown_set.as_deref() {
+            None => Self::General,
+            Some("") => Self::User,
+            Some(name) => {
+                let index = library.sets.iter().position(|set| set == name);
+                index.map_or(Self::General, Self::Own)
+            }
+        }
+    }
 }
 
 /// The New Set / Rename Set dialog: the set being renamed (`None`: a new one) and the name typed.
@@ -169,8 +184,9 @@ struct LibraryRow {
 }
 
 /// The kinds shown after a click on the toggle of kind `index` (Encore's library, M6.485): a click shows that kind
-/// alone; a Ctrl+click (⌘ on a Mac) shows or hides it and leaves the others as they are. A click on the only kind
-/// shown shows every kind again (DiscCraft's way back to all of them in one click).
+/// alone, also when it is the only one shown (M6.1305: as in Encore, where every kind comes back with Ctrl+clicks; a
+/// click on the only kind shown showed them all again); a Ctrl+click (⌘ on a Mac) shows or hides it and leaves the
+/// others as they are.
 fn kinds_after_click(show: [bool; GROUPS], index: usize, add: bool) -> [bool; GROUPS] {
     let mut next = show;
     if add {
@@ -179,8 +195,7 @@ fn kinds_after_click(show: [bool; GROUPS], index: usize, add: bool) -> [bool; GR
         }
         return next;
     }
-    let alone: [bool; GROUPS] = std::array::from_fn(|kind| kind == index);
-    if show == alone { [true; GROUPS] } else { alone }
+    std::array::from_fn(|kind| kind == index)
 }
 
 impl DiscCraftApp {
@@ -214,8 +229,7 @@ impl DiscCraftApp {
             if let Some(set) = chosen
                 && set != self.library.set
             {
-                self.library.set = set;
-                self.library.selected = None;
+                self.show_library_set(set);
             }
         });
 
@@ -241,7 +255,7 @@ impl DiscCraftApp {
                 .tip(format!(
                     "{}\n{}",
                     group.hint(),
-                    tl!("Click: this kind only (again: every kind). Ctrl+click: add or remove it.")
+                    tl!("Click: this kind only. Ctrl+click: add or remove it.")
                 ));
                 if response.clicked() {
                     self.library.show = kinds_after_click(self.library.show, group.index(), add);
@@ -255,6 +269,271 @@ impl DiscCraftApp {
         let list_height = ui.available_height() - crate::library_icons::TOOLS_HEIGHT - spacing;
         self.library_list(ui, list_height);
         self.library_tools(ui, selected);
+    }
+
+    /// Shows `set`, and keeps it for the next start (M6.1452, as Encore does).
+    fn show_library_set(&mut self, set: LibrarySet) {
+        self.library.set = set;
+        self.library.selected = None;
+        self.user_library.shown_set = self.own_set_name(set);
+        if let Err(error) = self.user_library.save() {
+            self.status = tlf!("Could not save the library: {error}", error = error);
+        }
+    }
+
+    /// M6.1452: the default menu of the set shown, for the project's television standard (Encore keeps one for each).
+    /// `None` when the set has no menu.
+    pub(crate) fn library_default_menu(&self) -> Option<LibraryPick> {
+        self.library_default(DefaultOf::Menu)
+    }
+
+    /// The default menu or button of the set shown ([`Self::library_default_menu`]; M6.1467: its default button, which a
+    /// timeline dragged onto a menu makes).
+    pub(crate) fn library_default(&self, of: DefaultOf) -> Option<LibraryPick> {
+        let standard = self.session.project.settings.standard;
+        match self.own_set_name(self.library.set) {
+            None => {
+                let item = self.user_library.general_default(of, standard)?;
+                Some(LibraryPick::Preset(item.id))
+            }
+            Some(set) => self
+                .user_library
+                .own_default(of, &set, standard)
+                .map(LibraryPick::User),
+        }
+    }
+
+    /// Set as Default Menu, and (M6.1467) Set as Default Button.
+    fn set_library_default(&mut self, pick: LibraryPick) {
+        let standard = self.session.project.settings.standard;
+        match pick {
+            LibraryPick::Preset(id) => {
+                if let Some(item) = library_item(id) {
+                    self.user_library.set_general_default(item, standard);
+                }
+            }
+            LibraryPick::User(index) => self.user_library.set_own_default(index, standard),
+            LibraryPick::Image(_) | LibraryPick::Shape(_) | LibraryPick::Layers(_) => return,
+        }
+        if let Err(error) = self.user_library.save() {
+            self.status = tlf!("Could not save the library: {error}", error = error);
+        }
+    }
+
+    /// Whether `pick` can be taken out of the Library: one's own, and no default chosen for a set, of either standard
+    /// (M6.1452, as in Encore: another is chosen first). One whose file is gone can: it makes nothing.
+    fn library_removes(&self, pick: LibraryPick) -> bool {
+        match pick {
+            LibraryPick::User(index) => {
+                let item = self.user_library.items.get(index);
+                item.is_some_and(|item| {
+                    let gone = match &item.kind {
+                        UserItemKind::File(file) => !file.path().is_some_and(|path| path.is_file()),
+                        _ => false,
+                    };
+                    item.default_for.is_empty() || gone
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// New Menu with the Library's menu `pick` (or its background, M6.1467, as Encore's: a menu with no buttons); M6.1467:
+    /// or a pop-up menu, or a page of a menu, of it (`how`).
+    pub(crate) fn new_menu_from(&mut self, pick: LibraryPick, how: MenuImport) {
+        if let MenuImport::Page(menu) = how {
+            self.new_page_from(pick, menu);
+            return;
+        }
+        let popup = how == MenuImport::Popup;
+        let folder = self.new_item_folder;
+        match pick {
+            LibraryPick::Preset(id) => {
+                let made = library_item(id).and_then(|item| match item.kind {
+                    LibraryKind::Menu => self.make_library_menu(item, popup),
+                    LibraryKind::Background => {
+                        self.make_spec_menu(item_name(id), &shown_spec(item), popup)
+                    }
+                    LibraryKind::Button => None,
+                });
+                self.new_menu_made(made, folder);
+            }
+            LibraryPick::User(index) => match self.user_library.items.get(index).cloned() {
+                Some(UserItem {
+                    name,
+                    kind: UserItemKind::Menu(spec),
+                    ..
+                }) => {
+                    let made = self.make_spec_menu(&name, &spec, popup);
+                    self.new_menu_made(made, folder);
+                }
+                Some(UserItem {
+                    name,
+                    kind: UserItemKind::Background(background),
+                    ..
+                }) => {
+                    if let Some(empty) = library_item("menu.blank").map(shown_spec) {
+                        let spec = MenuSpec {
+                            background,
+                            ..empty
+                        };
+                        let made = self.make_spec_menu(&name, &spec, popup);
+                        self.new_menu_made(made, folder);
+                    }
+                }
+                Some(UserItem {
+                    kind: UserItemKind::File(file),
+                    ..
+                }) if matches!(file.kind, FileKind::Menu | FileKind::Background) => {
+                    self.library_file_menu_then(&file, how, move |app, made| {
+                        app.new_menu_made(made, folder);
+                    });
+                }
+                _ => {}
+            },
+            LibraryPick::Image(_) | LibraryPick::Shape(_) | LibraryPick::Layers(_) => {}
+        }
+    }
+
+    /// M6.1467: a new page of `menu` with the buttons of the Library's menu `pick`, over the menu's background (Encore's
+    /// Create New Menu Page). A PSD of the library comes with its picture, of which its buttons are part.
+    fn new_page_from(&mut self, pick: LibraryPick, menu: MenuId) {
+        let spec = match pick {
+            LibraryPick::Preset(id) => library_item(id).map(shown_spec),
+            LibraryPick::User(index) => match self.user_library.items.get(index).cloned() {
+                Some(UserItem {
+                    kind: UserItemKind::Menu(spec),
+                    ..
+                }) => Some(spec),
+                Some(UserItem {
+                    kind: UserItemKind::File(file),
+                    ..
+                }) => {
+                    self.library_file_menu_then(&file, MenuImport::Page(menu), |app, page| {
+                        if let Some(page) = page {
+                            app.select(Selection::Menu(MenuId(page)));
+                        }
+                    });
+                    return;
+                }
+                _ => None,
+            },
+            LibraryPick::Image(_) | LibraryPick::Shape(_) | LibraryPick::Layers(_) => None,
+        };
+        let Some(spec) = spec else {
+            return;
+        };
+        let added = self.run_command("menu.addPage", json!({ "menu": menu.0, "spec": spec }));
+        if let Some(page) = crate::app::menu_of(added.as_ref()) {
+            self.select(Selection::Menu(MenuId(page)));
+        }
+    }
+
+    /// M6.1467: what is dragged onto `menu` at `at` from the Project panel makes the default button of the set shown there,
+    /// linked to `link`, as in Encore: with the button's own text, not the name of what it plays. Whether there is one:
+    /// `false` makes nothing.
+    pub(crate) fn drop_as_default_button(
+        &mut self,
+        menu: MenuId,
+        link: &Link,
+        at: (u16, u16),
+    ) -> bool {
+        let Some(copy) = self.default_copy(DefaultOf::Button) else {
+            return false;
+        };
+        match copy.kind {
+            UserItemKind::Button(spec) => {
+                let placed = self.run_command(
+                    "library.place",
+                    json!({ "menu": menu.0, "button": spec, "x": at.0, "y": at.1 }),
+                );
+                self.link_dropped_button(menu, placed.as_ref(), link);
+                true
+            }
+            UserItemKind::File(file) if file.path().is_some_and(|path| path.is_file()) => {
+                let link = link.clone();
+                self.place_library_button_then(menu, &file, at, move |app, placed| {
+                    app.link_dropped_button(menu, placed.as_ref(), &link);
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Links the button `placed` in `menu` to `link`, and chooses it.
+    fn link_dropped_button(&mut self, menu: MenuId, placed: Option<&Value>, link: &Link) {
+        let index = placed
+            .and_then(|value| value.get("button"))
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok());
+        if let Some(index) = index {
+            self.set_button_link(menu, index, link);
+            self.select_only_button(menu, index);
+        }
+    }
+
+    /// The file of the item `pick` on this computer: of a file of the library's own, or of the project's picture.
+    fn library_item_path(&self, pick: LibraryPick) -> Option<std::path::PathBuf> {
+        match pick {
+            LibraryPick::User(index) => match &self.user_library.items.get(index)?.kind {
+                UserItemKind::File(file) => file.path(),
+                _ => None,
+            },
+            LibraryPick::Image(asset) => {
+                let asset = self.session.project.assets.get(&asset)?;
+                Some(std::path::PathBuf::from(&asset.path))
+            }
+            _ => None,
+        }
+        .filter(|path| path.is_file())
+    }
+
+    /// Whether `pick` is a button a set's default can be (not a picture, a shape, a text or layers, which are placed as one).
+    fn is_button_item(&self, pick: LibraryPick) -> bool {
+        match pick {
+            LibraryPick::Preset(_) => self.pick_kind(Some(pick)) == Some(LibraryKind::Button),
+            LibraryPick::User(index) => {
+                let item = self.user_library.items.get(index);
+                item.is_some_and(UserItem::is_button)
+            }
+            LibraryPick::Image(_) | LibraryPick::Shape(_) | LibraryPick::Layers(_) => false,
+        }
+    }
+
+    /// What a new set starts with (M6.1452, M6.1467, as Encore's New Set): the default menu and the default button of the
+    /// set shown, the defaults for both standards.
+    fn new_set_start(&self) -> Vec<UserItem> {
+        [DefaultOf::Menu, DefaultOf::Button]
+            .into_iter()
+            .filter_map(|of| self.default_copy(of))
+            .collect()
+    }
+
+    /// The default menu or button of the set shown as an item of one's own, the default for both standards.
+    fn default_copy(&self, of: DefaultOf) -> Option<UserItem> {
+        let (name, kind) = match self.library_default(of)? {
+            LibraryPick::Preset(id) => {
+                let item = library_item(id)?;
+                let spec = shown_spec(item);
+                let kind = match of {
+                    DefaultOf::Menu => UserItemKind::Menu(spec),
+                    DefaultOf::Button => UserItemKind::Button(spec.buttons.into_iter().next()?),
+                };
+                (item_name(id).to_owned(), kind)
+            }
+            LibraryPick::User(index) => {
+                let item = self.user_library.items.get(index)?;
+                (item.name.clone(), item.kind.clone())
+            }
+            _ => return None,
+        };
+        Some(UserItem {
+            name,
+            kind,
+            set: String::new(),
+            default_for: vec![VideoStandard::Ntsc, VideoStandard::Pal],
+        })
     }
 
     fn library_shows(&self, group: LibraryGroup) -> bool {
@@ -315,6 +594,10 @@ impl DiscCraftApp {
                         FileKind::Replacement => {
                             (LibraryGroup::Replacements, tl!("Replacement Layer"))
                         }
+                        FileKind::Background => (
+                            LibraryGroup::Backgrounds,
+                            kind_label(LibraryKind::Background),
+                        ),
                     },
                 };
                 if self.library_shows(group) {
@@ -384,6 +667,8 @@ impl DiscCraftApp {
     /// 種類の名前は行の上にマウスを置くと出る）。箱は `height` の高さで、行が多いと中だけがスクロールする。
     fn library_list(&mut self, ui: &mut Ui, height: f32) {
         let rows = self.library_rows();
+        let default_menu = self.library_default_menu();
+        let default_button = self.library_default(DefaultOf::Button);
         let (frame, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height.max(48.0)),
             egui::Sense::hover(),
@@ -418,6 +703,7 @@ impl DiscCraftApp {
                         egui::Sense::click_and_drag(),
                     );
                     let chosen = self.library.selected == Some(row.pick);
+                    let default = [default_menu, default_button].contains(&Some(row.pick));
                     if ui.is_rect_visible(rect) {
                         let painter = ui.painter();
                         if chosen {
@@ -435,6 +721,13 @@ impl DiscCraftApp {
                             row.group,
                             text,
                         );
+                        if default {
+                            crate::library_icons::default_mark(
+                                painter,
+                                egui::pos2(rect.min.x + 14.0, rect.center().y),
+                                text,
+                            );
+                        }
                         painter.text(
                             egui::pos2(rect.min.x + 28.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
@@ -443,9 +736,14 @@ impl DiscCraftApp {
                             text,
                         );
                     }
+                    let kind = match (default, default_menu == Some(row.pick)) {
+                        (false, _) => row.kind,
+                        (true, true) => tl!("Menu (default)"),
+                        (true, false) => tl!("Button (default)"),
+                    };
                     let response = response
-                        .item(|| Item::entry(&row.name, row.kind, chosen))
-                        .tip(row.kind);
+                        .item(|| Item::entry(&row.name, kind, chosen))
+                        .tip(kind);
                     keys.row(ui, &response, chosen);
                     // Encore: an item dragged into the menu viewer is placed where it is dropped.
                     if response.drag_started() {
@@ -500,6 +798,11 @@ impl DiscCraftApp {
                             kind: FileKind::Menu,
                             ..
                         }) => LibraryKind::Menu,
+                        // M6.1324: a flat PSD is a background, as in Encore's Library.
+                        UserItemKind::File(FileItem {
+                            kind: FileKind::Background,
+                            ..
+                        }) => LibraryKind::Background,
                         // A file's picture, layer set, replacement layer or button is placed.
                         UserItemKind::File(_) => LibraryKind::Button,
                         // A text item and layers are placed, as a button is.
@@ -521,7 +824,7 @@ impl DiscCraftApp {
         let placeable = kind == Some(LibraryKind::Button);
         let is_menu = kind == Some(LibraryKind::Menu);
         let is_background = kind == Some(LibraryKind::Background);
-        let is_user = matches!(selected, Some(LibraryPick::User(_)));
+        let removable = selected.is_some_and(|pick| self.library_removes(pick));
         let tools = [
             (
                 Tool::Place,
@@ -547,7 +850,7 @@ impl DiscCraftApp {
             (
                 Tool::NewMenu,
                 LibraryAction::NewMenu,
-                is_menu,
+                is_menu || is_background,
                 tl!("New Menu"),
                 tl!("Create a new menu from the selected menu"),
             ),
@@ -563,7 +866,7 @@ impl DiscCraftApp {
             (
                 Tool::Delete,
                 LibraryAction::Remove,
-                is_user,
+                removable,
                 tl!("Delete Item"),
                 tl!("Remove the selected item from the library"),
             ),
@@ -622,6 +925,7 @@ impl DiscCraftApp {
                 name,
                 kind: UserItemKind::Text(text),
                 set: String::new(),
+                default_for: Vec::new(),
             });
             return;
         }
@@ -638,6 +942,7 @@ impl DiscCraftApp {
                 name,
                 kind: UserItemKind::Layers(item),
                 set: String::new(),
+                default_for: Vec::new(),
             });
             return;
         }
@@ -665,6 +970,7 @@ impl DiscCraftApp {
                     name,
                     kind: UserItemKind::Button(spec),
                     set: String::new(),
+                    default_for: Vec::new(),
                 }
             }
             None => {
@@ -679,6 +985,7 @@ impl DiscCraftApp {
                     name,
                     kind: UserItemKind::Menu(spec),
                     set: String::new(),
+                    default_for: Vec::new(),
                 }
             }
         };
@@ -708,6 +1015,7 @@ impl DiscCraftApp {
             name: tlf!("{name} Layers", name = name),
             kind: UserItemKind::Layers(item),
             set: String::new(),
+            default_for: Vec::new(),
         });
     }
 
@@ -802,6 +1110,7 @@ impl DiscCraftApp {
         item.set = self.own_set_name(set).unwrap_or_default();
         match self.user_library.add(item) {
             Ok(index) => {
+                self.user_library.shown_set = self.own_set_name(set);
                 if let Err(error) = self.user_library.save() {
                     self.status = tlf!("Could not save the library: {error}", error = error);
                     return;
@@ -829,6 +1138,7 @@ impl DiscCraftApp {
     fn library_menu_items(&mut self, ui: &mut Ui, pick: LibraryPick) -> Option<LibraryAction> {
         let menu = self.viewer_menu();
         let kind = self.pick_kind(Some(pick));
+        let makes_menu = matches!(kind, Some(LibraryKind::Menu | LibraryKind::Background));
         let mut action = None;
         if ui
             .menu_item_enabled(
@@ -849,10 +1159,26 @@ impl DiscCraftApp {
             action = Some(LibraryAction::Replace);
         }
         if ui
-            .menu_item_enabled(kind == Some(LibraryKind::Menu), tl!("Create New Menu"))
+            .menu_item_enabled(makes_menu, tl!("Create New Menu"))
             .clicked()
         {
             action = Some(LibraryAction::NewMenu);
+        }
+        // M6.1467: Encore's Create New Pop-up Menu and Create New Menu Page.
+        if ui
+            .menu_item_enabled(makes_menu, tl!("Create New Pop-up Menu"))
+            .clicked()
+        {
+            action = Some(LibraryAction::NewPopupMenu);
+        }
+        if ui
+            .menu_item_enabled(
+                kind == Some(LibraryKind::Menu) && menu.is_some(),
+                tl!("Create New Menu Page"),
+            )
+            .clicked()
+        {
+            action = Some(LibraryAction::NewMenuPage);
         }
         if ui
             .menu_item_enabled(
@@ -863,11 +1189,45 @@ impl DiscCraftApp {
         {
             action = Some(LibraryAction::SetBackground);
         }
+        // Encore's: enabled for a menu, the one that is the default too (M6.1452), and a background (M6.1467).
+        ui.divider();
+        if ui
+            .menu_item_enabled(makes_menu, tl!("Set as Default Menu"))
+            .tip(tl!(
+                "New Menu makes this one while this set is shown, in projects of this television standard"
+            ))
+            .clicked()
+        {
+            action = Some(LibraryAction::SetDefault);
+        }
+        // M6.1467: Encore's, for a button.
+        if ui
+            .menu_item_enabled(self.is_button_item(pick), tl!("Set as Default Button"))
+            .tip(tl!(
+                "What is dragged onto a menu from the Project panel makes this one while this set is shown"
+            ))
+            .clicked()
+        {
+            action = Some(LibraryAction::SetDefault);
+        }
         if matches!(pick, LibraryPick::User(_)) {
             ui.divider();
-            if ui.menu_item(tl!("Delete")).clicked() {
+            if ui
+                .menu_item_enabled(self.library_removes(pick), tl!("Delete"))
+                .clicked()
+            {
                 action = Some(LibraryAction::Remove);
             }
+        }
+        // M6.1467: Encore's Reveal In Explorer (what DiscCraft makes itself has no file).
+        if ui
+            .menu_item_enabled(
+                self.library_item_path(pick).is_some(),
+                tl!("Show in Explorer"),
+            )
+            .clicked()
+        {
+            action = Some(LibraryAction::Reveal);
         }
         action
     }
@@ -889,41 +1249,37 @@ impl DiscCraftApp {
             return;
         };
         match (item.kind, action) {
-            (_, LibraryAction::Remove) => self.remove_user_item(index),
-            // M6.403: a file of the library's own.
-            (UserItemKind::File(file), LibraryAction::NewMenu) if file.kind == FileKind::Menu => {
-                self.library_file_menu(&file, None);
+            (_, LibraryAction::Remove) => {
+                if self.library_removes(LibraryPick::User(index)) {
+                    self.remove_user_item(index);
+                }
             }
+            // M6.403: a file of the library's own.
             (UserItemKind::File(file), LibraryAction::Replace) if file.kind == FileKind::Menu => {
                 let Some(menu) = self.viewer_menu() else {
                     self.status = tl!("Open a menu first").to_owned();
                     return;
                 };
-                self.library_file_menu(&file, Some(menu));
+                self.library_file_replaces(&file, menu);
             }
-            (UserItemKind::File(file), LibraryAction::Place) if file.kind != FileKind::Menu => {
+            // M6.1324: a flat PSD set as the open menu's background.
+            (UserItemKind::File(file), LibraryAction::SetBackground)
+                if file.kind == FileKind::Background =>
+            {
                 let Some(menu) = self.viewer_menu() else {
                     self.status = tl!("Open a menu first").to_owned();
                     return;
                 };
                 self.place_library_file(menu, &file, None);
             }
-            (UserItemKind::Menu(spec), LibraryAction::NewMenu) => {
-                let created = self.run_command(
-                    "library.newMenu",
-                    json!({ "spec": spec, "name": item.name }),
-                );
-                if let Some(id) =
-                    created.and_then(|value| value.get("menu").and_then(Value::as_u64))
-                {
-                    if self.session.project.settings.title_remote == Link::NotSet {
-                        self.set_title_remote(&Link::Menu {
-                            id: MenuId(id),
-                            button: None,
-                        });
-                    }
-                    self.select(Selection::Menu(MenuId(id)));
-                }
+            (UserItemKind::File(file), LibraryAction::Place)
+                if !matches!(file.kind, FileKind::Menu | FileKind::Background) =>
+            {
+                let Some(menu) = self.viewer_menu() else {
+                    self.status = tl!("Open a menu first").to_owned();
+                    return;
+                };
+                self.place_library_file(menu, &file, None);
             }
             (UserItemKind::Menu(spec), LibraryAction::Replace) => {
                 self.library_replace_menu(json!({ "spec": spec }));
@@ -967,16 +1323,38 @@ impl DiscCraftApp {
     }
 
     fn run_library_action(&mut self, pick: LibraryPick, action: LibraryAction) {
+        match action {
+            LibraryAction::SetDefault => {
+                self.set_library_default(pick);
+                return;
+            }
+            LibraryAction::NewMenu => {
+                self.new_menu_from(pick, MenuImport::Menu);
+                return;
+            }
+            LibraryAction::NewPopupMenu => {
+                self.new_menu_from(pick, MenuImport::Popup);
+                return;
+            }
+            LibraryAction::NewMenuPage => {
+                if let Some(menu) = self.viewer_menu() {
+                    self.new_menu_from(pick, MenuImport::Page(menu));
+                }
+                return;
+            }
+            LibraryAction::Reveal => {
+                if let Some(path) = self.library_item_path(pick) {
+                    self.reveal_in_file_manager(&path);
+                }
+                return;
+            }
+            _ => {}
+        }
         if let LibraryPick::User(index) = pick {
             self.run_user_action(index, action);
             return;
         }
         match (pick, action) {
-            (LibraryPick::Preset(id), LibraryAction::NewMenu) => {
-                if let Some(item) = library_item(id) {
-                    self.library_new_menu(item);
-                }
-            }
             (LibraryPick::Preset(id), LibraryAction::Replace) => {
                 self.library_replace_menu(json!({ "preset": id }));
             }
@@ -1020,7 +1398,16 @@ impl DiscCraftApp {
                 | LibraryPick::Layers(_),
                 _,
             )
-            | (LibraryPick::Preset(_), LibraryAction::AddItem | LibraryAction::Remove) => {}
+            | (
+                LibraryPick::Preset(_),
+                LibraryAction::AddItem
+                | LibraryAction::Remove
+                | LibraryAction::SetDefault
+                | LibraryAction::NewMenu
+                | LibraryAction::NewPopupMenu
+                | LibraryAction::NewMenuPage
+                | LibraryAction::Reveal,
+            ) => {}
         }
     }
 
@@ -1136,29 +1523,37 @@ impl DiscCraftApp {
         }
     }
 
-    /// メニューのプリセットから新しいメニューを作り、メニュービューアで開く。
-    /// 最初のメニューは（メニュー ▸ 新規メニューと同じく）ディスクのタイトルボタンになる。
-    fn library_new_menu(&mut self, item: &'static LibraryItem) {
+    /// Makes a menu of one saved in the Library, called `name`.
+    fn make_spec_menu(&mut self, name: &str, spec: &MenuSpec, popup: bool) -> Option<u64> {
+        // M6.1444, M6.1450: named by the session, as Encore numbers a menu of its library ("… 2").
+        let made = self.run_command(
+            "library.newMenu",
+            json!({ "spec": spec, "base": name, "popup": popup }),
+        );
+        crate::app::menu_of(made.as_ref())
+    }
+
+    /// Makes a menu of the preset `item`.
+    fn make_library_menu(&mut self, item: &'static LibraryItem, popup: bool) -> Option<u64> {
         let labels: Vec<String> = item
             .buttons
             .iter()
             .map(|button| label_text(button.label))
             .collect();
+        // M6.1444, M6.1450: named by the session, as Encore numbers a menu of its library ("PAL_Blue Sky Menu WIDE 2").
+        let base = item_name(item.id);
         let created = self.run_command(
             "library.newMenu",
-            json!({ "preset": item.id, "name": item_name(item.id), "labels": labels }),
+            json!({ "preset": item.id, "base": base, "labels": labels, "popup": popup }),
         );
-        let Some(id) = created.and_then(|value| value.get("menu").and_then(Value::as_u64)) else {
-            return;
-        };
-        if self.session.project.settings.title_remote == Link::NotSet {
-            self.set_title_remote(&Link::Menu {
-                id: MenuId(id),
-                button: None,
-            });
-        }
-        self.select(Selection::Menu(MenuId(id)));
-        self.status = tlf!("Created menu {name}", name = item_name(item.id));
+        let id = crate::app::menu_of(created.as_ref())?;
+        let name = self
+            .session
+            .project
+            .menu(MenuId(id))
+            .map_or_else(|| base.to_owned(), |menu| menu.name.clone());
+        self.status = tlf!("Created menu {name}", name = name);
+        Some(id)
     }
 
     /// 置き換え（Encore）: 選んだライブラリのメニューを、開いているメニューのデザインにする。リンクは番号で残す。
@@ -1435,7 +1830,7 @@ impl DiscCraftApp {
         if ui
             .menu_item_enabled(!importing, tl!("Add Items from Files…"))
             .tip(tl!(
-                "Copy files into the set shown: each is a menu, a button, a picture, a layer set or a replacement layer by its contents"
+                "Copy files into the set shown: each is a menu, a button, a picture, a background, a layer set or a replacement layer by its contents"
             ))
             .clicked()
         {
@@ -1505,6 +1900,7 @@ impl DiscCraftApp {
             SetAction::Delete(index) => {
                 let moved = self.user_library.remove_set(index);
                 self.library.set = LibrarySet::User;
+                self.user_library.shown_set = Some(String::new());
                 self.library.selected = None;
                 match self.user_library.save() {
                     Ok(()) => {
@@ -1554,9 +1950,28 @@ impl DiscCraftApp {
                         .user_library
                         .rename_set(index, &draft.name)
                         .map(|()| index),
-                    None => self.user_library.add_set(&draft.name),
+                    None => {
+                        let start = self.new_set_start();
+                        self.user_library.add_set(&draft.name).inspect(|index| {
+                            let set = self.user_library.sets.get(*index).cloned();
+                            for item in start {
+                                // (A library that holds no more leaves the set empty.)
+                                let set = set.clone().unwrap_or_default();
+                                let _ = self.user_library.add(UserItem { set, ..item });
+                            }
+                        })
+                    }
                 };
-                match result.and_then(|index| self.user_library.save().map(|()| index)) {
+                if let Ok(index) = &result {
+                    self.user_library.shown_set = self.own_set_name(LibrarySet::Own(*index));
+                }
+                let saved = |index| {
+                    let saved = self.user_library.save();
+                    saved
+                        .map(|()| index)
+                        .map_err(|error| tlf!("Could not save the library: {error}", error = error))
+                };
+                match result.and_then(saved) {
                     Ok(index) => {
                         self.library_set_dialog = None;
                         self.library.set = LibrarySet::Own(index);
@@ -1582,11 +1997,26 @@ enum LibraryAction {
     /// 置き換え（開いているメニューを選んだメニューのデザインに）。
     Replace,
     NewMenu,
+    /// ポップアップメニューを作成、メニューのページを作成、エクスプローラーで表示（M6.1467）。
+    NewPopupMenu,
+    NewMenuPage,
+    Reveal,
     SetBackground,
+    /// 既定のメニューにする（M6.1452）、既定のボタンにする（M6.1467）。
+    SetDefault,
     /// 項目を追加（開いているメニューをユーザーのセットへ）。
     AddItem,
     /// ユーザーの項目を外す。
     Remove,
+}
+
+/// The preset `item` as a menu of one's own: its button texts as the window shows them.
+fn shown_spec(item: &LibraryItem) -> MenuSpec {
+    let mut spec = MenuSpec::from(item);
+    for button in &mut spec.buttons {
+        button.label = label_text(&button.label);
+    }
+    spec
 }
 
 /// プリセットのプレビュー: メニューは背景とボタン（最初のボタンはハイライトの色の枠）、ボタンは画面の中央に 1 つ、
@@ -1751,6 +2181,7 @@ pub(crate) fn item_name(id: &str) -> &'static str {
 /// library does (M6.700: a new preset without one would stay English in a translated interface).
 fn translated_item_name(id: &str) -> Option<&'static str> {
     Some(match id {
+        "menu.blank" => tl!("Blank Menu"),
         "menu.plain-dark" => tl!("Plain Dark"),
         "menu.plain-light" => tl!("Plain Light"),
         "menu.bottom-bar" => tl!("Bottom Bar"),
@@ -1919,16 +2350,23 @@ mod tests {
             let mut writer = encoder.write_header().unwrap();
             writer.write_image_data(&[200_u8; 32 * 24 * 4]).unwrap();
         }
+        // M6.1324: a flat PSD (its one layer its Background) is a background, as in Encore's Library.
+        let paper = dir.join("Paper.psd");
+        disccraft_photo::write_flat_psd(&paper, 64, 48, &[180_u8; 64 * 48 * 4]).unwrap();
         let mut window = crate::ui_test::Window::new();
         window.app.user_library = crate::user_library::UserLibrary::default();
         // With another tab of the Library's dock in front: the files are still taken in (they were only while the
         // Library's tab was drawn).
         window.app.show_panel(crate::workspace::Panel::Layers);
         let _ = window.settle();
-        window.app.library_add_paths(vec![picture, psd]);
+        window.app.library_add_paths(vec![picture, psd, paper]);
         let started = std::time::Instant::now();
         while window.app.library_import.is_some() {
-            assert!(started.elapsed().as_secs() < 180, "{}", window.app.status);
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{}",
+                window.app.status
+            );
             let _ = window.pass(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1977,10 +2415,45 @@ mod tests {
             window.app.status
         );
 
+        // M6.1324: the flat PSD is listed as a background (without its extension, as Encore lists it), and Set
+        // Background puts it in the open menu.
+        let background = file_of(&window, FileKind::Background);
+        assert_eq!(window.app.user_library.items[background].name, "Paper");
+        assert_eq!(
+            window
+                .app
+                .pick_kind(Some(super::LibraryPick::User(background))),
+            Some(disccraft_project::LibraryKind::Background)
+        );
+        window
+            .app
+            .run_user_action(background, LibraryAction::SetBackground);
+        let started = std::time::Instant::now();
+        let set = |window: &crate::ui_test::Window| {
+            let menu = window.app.session.project.menu(target).unwrap();
+            match menu.background {
+                disccraft_project::MenuBackground::Image { asset, .. } => {
+                    window.app.session.project.assets[&asset]
+                        .path
+                        .ends_with(".psd")
+                }
+                _ => false,
+            }
+        };
+        while !set(&window) {
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{}",
+                window.app.status
+            );
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
         let menus = window.app.session.project.menus.len();
         window
             .app
-            .run_user_action(menu_file, LibraryAction::NewMenu);
+            .run_library_action(super::LibraryPick::User(menu_file), LibraryAction::NewMenu);
         assert!(
             window.app.session.project.menus.len() > menus,
             "{}",
@@ -2004,15 +2477,390 @@ mod tests {
         assert_eq!(window.app.status, tl!("Replaced the menu"));
     }
 
+    /// The names of the project's menus, in the order they were made.
+    fn menus(window: &crate::ui_test::Window) -> Vec<String> {
+        let mut menus: Vec<_> = window.app.session.project.menus.values().collect();
+        menus.sort_by_key(|menu| menu.id.0);
+        menus.into_iter().map(|menu| menu.name.clone()).collect()
+    }
+
+    /// The Library in front, in English, with no items of one's own.
+    fn library_window() -> crate::ui_test::Window {
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.app.show_panel(crate::workspace::Panel::Library);
+        let _ = window.settle();
+        window
+    }
+
+    /// M6.1452: New Menu makes the default menu of the set the Library shows, as Encore's (encore-behavior.md 9.114);
+    /// it made an empty menu. The General set's is Plain Dark until Set as Default Menu chooses another, one for each
+    /// television standard, whatever the disc is and whatever is chosen in the list.
+    #[test]
+    fn new_menu_makes_the_default_menu_of_the_set_shown() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::app::Selection;
+        use disccraft_project::{Link, VideoStandard};
+        let mut window = library_window();
+        window.app.session.project.settings.standard = VideoStandard::Pal;
+        window.app.create_menu();
+        assert_eq!(menus(&window), ["Plain Dark"]);
+        let project = &window.app.session.project;
+        let made = project.menus.values().next().unwrap();
+        assert!(!made.buttons.is_empty(), "the menu as it is in the library");
+        let link = Link::Menu {
+            id: made.id,
+            button: None,
+        };
+        assert_eq!(project.settings.first_play, link);
+        assert_eq!(project.settings.title_remote, link);
+        assert_eq!(window.app.selection, Selection::Menu(made.id));
+
+        // Another one, by the right-click menu; the list's choice alone changes nothing.
+        let _ = window.click("Plain Light");
+        window.app.create_menu();
+        assert_eq!(menus(&window)[1..], ["Plain Dark 2"]);
+        let _ = window.right_click_first("Blank Menu");
+        let _ = window.click("Set as Default Menu");
+        let _ = window.settle();
+        window.app.library.selected = None;
+        window.app.create_menu();
+        assert_eq!(menus(&window)[2..], ["Blank Menu"]);
+        let blank = window.app.session.project.menus.values();
+        let blank = blank.max_by_key(|menu| menu.id.0).unwrap();
+        assert!(blank.buttons.is_empty());
+        assert_eq!(blank.guides.len(), 8, "the safe areas' guides, as Encore's");
+        window.ctx.enable_accesskit();
+        let _ = window.settle();
+        assert!(
+            window.told_as("Blank Menu, Menu (default)").is_some(),
+            "the row tells it is the default"
+        );
+
+        // NTSC projects keep theirs, and a DVD's and a Blu-ray's are the same.
+        window.app.session.project.settings.standard = VideoStandard::Ntsc;
+        window.app.create_menu();
+        assert_eq!(menus(&window)[3..], ["Plain Dark 3"]);
+        window.app.session.project.settings.standard = VideoStandard::Pal;
+        window.app.session.project.settings.kind = disccraft_project::DiscKind::BluRay;
+        window.app.create_menu();
+        assert_eq!(menus(&window)[4..], ["Blank Menu 2"]);
+
+        // The next start's too.
+        let app = crate::DiscCraftApp::new(&eframe::egui::Context::default());
+        let kept = app
+            .user_library
+            .general_default(super::DefaultOf::Menu, VideoStandard::Pal);
+        assert_eq!(kept.unwrap().id, "menu.blank");
+    }
+
+    /// M6.1452: New Set starts with the default menu of the set shown, the new set's default, which cannot be deleted
+    /// until another is chosen; a set with no menu makes an empty menu.
+    #[test]
+    fn a_new_set_starts_with_the_default_menu_which_stays() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use super::{LibraryAction, LibraryPick, LibrarySet, SetNameDraft};
+        use crate::user_library::{UserItem, UserItemKind};
+        use disccraft_project::{MenuSpec, VideoStandard, library_item};
+        let mut window = library_window();
+        window.app.show_library_set(LibrarySet::User);
+        window.app.create_menu();
+        assert_eq!(menus(&window), ["Menu"], "no menu in the User set");
+
+        window.app.show_library_set(LibrarySet::General);
+        window.app.library_set_dialog = Some(SetNameDraft {
+            renaming: None,
+            name: "Weddings".to_owned(),
+        });
+        let _ = window.settle();
+        let _ = window.click("OK");
+        let _ = window.settle();
+        assert_eq!(window.app.library.set, LibrarySet::Own(0));
+        let items = &window.app.user_library.items;
+        let items: Vec<_> = items
+            .iter()
+            .map(|item| (item.name.as_str(), item.set.as_str()))
+            .collect();
+        let both = [("Plain Dark", "Weddings"), ("Wide Button", "Weddings")];
+        assert_eq!(items, both, "{}", window.app.status);
+        window.app.create_menu();
+        assert_eq!(menus(&window)[1..], ["Plain Dark"]);
+
+        // The default stays, by whatever asks for its removal, also as the other standard's.
+        let first = LibraryPick::User(0);
+        window.app.run_library_action(first, LibraryAction::Remove);
+        assert_eq!(window.app.user_library.items.len(), 2);
+        window.app.store_user_item(UserItem {
+            name: "Own".to_owned(),
+            kind: UserItemKind::Menu(MenuSpec::from(library_item("menu.plain-light").unwrap())),
+            set: String::new(),
+            default_for: Vec::new(),
+        });
+        let own = LibraryPick::User(2);
+        assert!(window.app.library_removes(own));
+        for standard in [VideoStandard::Pal, VideoStandard::Ntsc] {
+            assert!(!window.app.library_removes(first));
+            window.app.session.project.settings.standard = standard;
+            window
+                .app
+                .run_library_action(own, LibraryAction::SetDefault);
+        }
+        assert!(!window.app.library_removes(own));
+        window.app.create_menu();
+        assert_eq!(menus(&window)[2..], ["Own"]);
+        window.app.run_library_action(first, LibraryAction::Remove);
+        assert_eq!(window.app.user_library.items.len(), 2);
+
+        // The next start shows the set again, with its default.
+        let app = crate::DiscCraftApp::new(&eframe::egui::Context::default());
+        assert_eq!(app.library.set, LibrarySet::Own(0));
+        assert_eq!(app.library_default_menu(), Some(LibraryPick::User(1)));
+
+        // Its items go to the User set as plain items.
+        let _ = window.app.user_library.remove_set(0);
+        assert!(window.app.user_library.items[0].default_for.is_empty());
+    }
+
+    /// M6.1467: a timeline dragged onto a menu makes the default button of the set the Library shows, as in Encore: the one
+    /// chosen by Set as Default Button for the project's television standard. It made a plain button whatever the Library
+    /// showed. A new set starts with a copy of it, and it cannot be deleted while it is a default.
+    #[test]
+    fn a_timeline_dropped_on_a_menu_makes_the_default_button() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use super::{DefaultOf, LibraryPick, LibrarySet, SetNameDraft};
+        use crate::app::Selection;
+        use disccraft_project::{Link, MenuId, TimelineId, VideoStandard};
+        use serde_json::json;
+        let mut window = library_window();
+        window.app.session.project.settings.standard = VideoStandard::Pal;
+        let made = window.run("timeline.create", json!({ "name": "Feature Film" }));
+        let link = Link::Timeline {
+            id: TimelineId(made["timeline"].as_u64().unwrap()),
+            chapter: 0,
+        };
+        let made = window.run("menu.create", json!({}));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        window.app.show_panel(crate::workspace::Panel::Project);
+        window.app.show_panel(crate::workspace::Panel::Library);
+        let _ = window.settle();
+        // (Only a plain button takes the timeline's name: the default one has its own text, as in Encore.)
+        let drop = |window: &mut crate::ui_test::Window, plain: bool| {
+            let middle = disccraft_project::Rect {
+                x: 360,
+                y: 288,
+                w: 1,
+                h: 1,
+            };
+            let to = window.on_menu_canvas(middle).center();
+            let from = window.text_at("Feature Film");
+            let _ = window.drag(from, to);
+            let made = window.app.session.project.menu(menu).unwrap();
+            let button = made.buttons.last().unwrap().clone();
+            assert_eq!(button.link, link, "{}", window.app.status);
+            assert_eq!(button.label == "Feature Film", plain);
+            assert_eq!(window.app.selected_buttons, [made.buttons.len() - 1]);
+            // (Centred where it was dropped, within a pixel or two of the canvas.)
+            let centre = button.rect.x + button.rect.w / 2;
+            assert!((358..=362).contains(&centre), "{:?}", button.rect);
+            let _ = window.run(
+                "menu.removeButton",
+                json!({ "menu": menu.0, "button": made_len(window, menu) - 1 }),
+            );
+            let _ = window.settle();
+            (button.rect.w, button.rect.h)
+        };
+        let of_preset = |id: &str, window: &mut crate::ui_test::Window| {
+            let _ = window.run("library.place", json!({ "menu": menu.0, "preset": id }));
+            let rect = window.app.session.project.menu(menu).unwrap().buttons[0].rect;
+            let _ = window.run("menu.removeButton", json!({ "menu": menu.0, "button": 0 }));
+            (rect.w, rect.h)
+        };
+        let wide = of_preset("button.wide", &mut window);
+        let small = of_preset("button.small", &mut window);
+        assert_ne!(wide, small);
+        assert_eq!(drop(&mut window, false), wide);
+
+        window
+            .app
+            .set_library_default(LibraryPick::Preset("button.small"));
+        assert_eq!(drop(&mut window, false), small);
+        // One for both standards, unlike the menu; the menu chosen is another thing.
+        window.app.session.project.settings.standard = VideoStandard::Ntsc;
+        let ntsc = window.app.library_default(DefaultOf::Button);
+        assert_eq!(ntsc, Some(LibraryPick::Preset("button.small")));
+        window.app.session.project.settings.standard = VideoStandard::Pal;
+        let menu_default = window.app.library_default_menu();
+        assert_eq!(menu_default, Some(LibraryPick::Preset("menu.plain-dark")));
+
+        // A new set has a copy, the default there.
+        window.app.library_set_dialog = Some(SetNameDraft {
+            renaming: None,
+            name: "Weddings".to_owned(),
+        });
+        let _ = window.settle();
+        let _ = window.click("OK");
+        let _ = window.settle();
+        assert_eq!(window.app.library.set, LibrarySet::Own(0));
+        let own = window.app.library_default(DefaultOf::Button).unwrap();
+        assert_eq!(own, LibraryPick::User(1));
+        assert!(!window.app.library_removes(own));
+        assert_eq!(drop(&mut window, false), small);
+        // A set with no button: a plain one, as before.
+        window.app.show_library_set(LibrarySet::User);
+        assert_eq!(window.app.library_default(DefaultOf::Button), None);
+        let plain = disccraft_project::auto_button_rect(0, &window.app.session.project.settings);
+        assert_eq!(drop(&mut window, true), (plain.w, plain.h));
+    }
+
+    /// How many buttons `menu` has.
+    fn made_len(window: &crate::ui_test::Window, menu: disccraft_project::MenuId) -> usize {
+        window
+            .app
+            .session
+            .project
+            .menu(menu)
+            .map_or(0, |menu| menu.buttons.len())
+    }
+
+    /// M6.1467: the Library's right-click makes a pop-up menu, and a page of the open menu, of a menu there, as Encore's
+    /// Create New Pop-up Menu and Create New Menu Page; New ▸ Pop-up Menu makes one of the default menu.
+    #[test]
+    fn library_menus_make_popups_and_pages() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        let mut window = library_window();
+        window.app.create_popup_menu();
+        assert_eq!(menus(&window), ["Plain Dark"]);
+        let first = window.app.session.project.menus.values().next().unwrap();
+        assert!(first.popup);
+        let first = first.id;
+        // A pop-up menu is neither the First Play nor the title button; the first other menu is both.
+        let nothing = disccraft_project::Link::NotSet;
+        let settings = window.app.session.project.settings.clone();
+        assert_eq!(
+            (settings.first_play, settings.title_remote),
+            (nothing.clone(), nothing)
+        );
+
+        let _ = window.settle();
+        let _ = window.right_click_first("Plain Light");
+        let _ = window.click("Create New Pop-up Menu");
+        let _ = window.settle();
+        assert_eq!(menus(&window)[1..], ["Plain Light"]);
+        let light = window.app.session.project.menus.values();
+        let light = light.max_by_key(|menu| menu.id.0).unwrap().clone();
+        assert!(light.popup);
+
+        // A background makes one too, without buttons.
+        window.app.run_library_action(
+            super::LibraryPick::Preset("background.navy"),
+            super::LibraryAction::NewMenu,
+        );
+        let _ = window.settle();
+        assert_eq!(menus(&window)[2..], ["Navy"]);
+        let navy = window.app.session.project.menus.values();
+        let navy = navy.max_by_key(|menu| menu.id.0).unwrap().clone();
+        assert!(navy.buttons.is_empty() && !navy.popup);
+        let stands = disccraft_project::Link::Menu {
+            id: navy.id,
+            button: None,
+        };
+        let settings = window.app.session.project.settings.clone();
+        assert_eq!(
+            (settings.first_play, settings.title_remote),
+            (stands.clone(), stands)
+        );
+
+        // A page of the menu open in the viewer, with the other's buttons over the menu's own background.
+        window.app.select(crate::app::Selection::Menu(first));
+        let _ = window.settle();
+        let _ = window.right_click_first("Left List");
+        let _ = window.click("Create New Menu Page");
+        let _ = window.settle();
+        let project = &window.app.session.project;
+        let pages = project.menu_pages(first);
+        assert_eq!(pages.len(), 2, "{}", window.app.status);
+        let page = project.menu(pages[1]).unwrap();
+        assert_eq!(page.background, project.menu(first).unwrap().background);
+        let list = super::shown_spec(disccraft_project::library_item("menu.left-list").unwrap());
+        assert_eq!(page.text_color, list.text);
+        let labels = page.buttons.iter().map(|button| button.label.as_str());
+        let wanted = list.buttons.iter().map(|button| button.label.as_str());
+        assert_eq!(labels.collect::<Vec<_>>(), wanted.collect::<Vec<_>>());
+        assert_eq!(
+            window.app.selection,
+            crate::app::Selection::Menu(pages[1]),
+            "the page opens"
+        );
+    }
+
+    /// M6.1452: a default menu that is a file of the library goes in as New Menu's; with its file gone, New Menu says
+    /// so and makes nothing, as Encore.
+    #[test]
+    fn a_default_menu_file_is_made_and_a_missing_one_told() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+        use super::LibrarySet;
+        use crate::user_library::UserItemKind;
+        use disccraft_project::Link;
+        let files = disccraft_test_support::TempDir::new("library-default-file").unwrap();
+        let psd = crate::sweep_tests::write_menu_psd(files.path());
+        let mut window = library_window();
+        window.app.show_library_set(LibrarySet::User);
+        window.app.library_add_paths(vec![psd]);
+        let wait = |window: &mut crate::ui_test::Window,
+                    done: &dyn Fn(&crate::DiscCraftApp) -> bool| {
+            let started = std::time::Instant::now();
+            while !done(&window.app) {
+                assert!(
+                    started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "{}",
+                    window.app.status
+                );
+                let _ = window.pass(Vec::new());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        wait(&mut window, &|app| app.library_import.is_none());
+        window.app.create_menu();
+        wait(&mut window, &|app| !app.session.project.menus.is_empty());
+        let project = &window.app.session.project;
+        assert_ne!(project.settings.first_play, Link::NotSet);
+        assert_ne!(project.settings.title_remote, Link::NotSet);
+
+        let UserItemKind::File(file) = window.app.user_library.items[0].kind.clone() else {
+            panic!("a file was added")
+        };
+        let menus = window.app.session.project.menus.len();
+        let default = super::LibraryPick::User(0);
+        window
+            .app
+            .run_library_action(default, super::LibraryAction::SetDefault);
+        assert!(!window.app.library_removes(default));
+        std::fs::remove_file(file.path().unwrap()).unwrap();
+        window.app.create_menu();
+        let _ = window.settle();
+        assert_eq!(window.app.session.project.menus.len(), menus);
+        assert!(
+            window.app.library_removes(default),
+            "nothing to keep it for"
+        );
+        assert!(
+            window.app.status.contains("missing"),
+            "{}",
+            window.app.status
+        );
+    }
+
     /// Encore's kind toggles (M6.485): a click shows that kind alone, a Ctrl+click shows or hides it beside the
-    /// others; a click on the only kind shown shows them all again.
+    /// others. M6.1305: a click on the only kind shown leaves it alone, as in Encore (it showed them all again).
     #[test]
     fn a_kind_click_shows_that_kind_alone_and_ctrl_adds_it() {
         let all = [true; GROUPS];
         let menus_only = [true, false, false, false, false, false, false, false];
         assert_eq!(kinds_after_click(all, 0, false), menus_only);
-        // Again on the only one: every kind.
-        assert_eq!(kinds_after_click(menus_only, 0, false), all);
+        // Again on the only one: still that one alone.
+        assert_eq!(kinds_after_click(menus_only, 0, false), menus_only);
         // Another kind: that one alone.
         assert_eq!(
             kinds_after_click(menus_only, 2, false),

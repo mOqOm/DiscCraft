@@ -527,17 +527,12 @@ pub(crate) fn location_history(recent: &[PathBuf]) -> Vec<String> {
     folders
 }
 
-/// The user's Documents folder, if it can be found. (In tests a folder of the test run's in the temporary folder: a
-/// test that makes a project never writes into the user's Documents, M6.608.)
-fn documents_dir() -> Option<String> {
+/// The user's Documents folder, if it can be found. (In tests a folder of the test's own in the temporary folder: a
+/// test that makes a project never writes into the user's Documents, M6.608, nor into another test's, M6.1451.)
+pub(crate) fn documents_dir() -> Option<String> {
     #[cfg(test)]
     {
-        Some(
-            std::env::temp_dir()
-                .join(format!("disccraft-test-documents-{}", std::process::id()))
-                .display()
-                .to_string(),
-        )
+        crate::workspace::test_user_folder("Documents").map(|folder| folder.display().to_string())
     }
     #[cfg(not(test))]
     {

@@ -62,6 +62,9 @@ pub(crate) enum Samples {
     Chroma,
     /// That chroma made a sample a pixel (what the luma takes of it when a matrix changes).
     ChromaToPixels,
+    /// M6.1307: [`Samples::Chroma`] made for a picture that starts on an odd pixel of the frame (PAL's 702 from pixel 9):
+    /// the frame's chroma sample `c` lies on the picture's pixel `2c + 1`, not `2c`.
+    ChromaFromSecond,
 }
 
 impl Samples {
@@ -69,12 +72,15 @@ impl Samples {
     /// puts it, for `source` samples made `out`. With `r` = source / out: luma sample `p` is made at
     /// `(p + 1/2) r - 1/2`, and chroma sample `c` lies on luma sample `2c`, so it is made at half of
     /// `(2c + 1/2) r - 1/2`: `(1 - r) / 4` after `(c + 1/2) r - 1/2`. It had been taken for a sample between two pixels:
-    /// the colours of a 720 pixel picture made 1920 came out 0.83 pixels to one side, of a 1920 one made 720 0.31.
+    /// the colours of a 720 pixel picture made 1920 came out 0.83 pixels to one side, of a 1920 one made 720 0.31. On
+    /// luma sample `2c + 1` ([`Samples::ChromaFromSecond`]) it is made at half of `(2c + 3/2) r - 1/2`: `(1 + r) / 4`
+    /// after.
     fn shift(self, source: usize, out: usize) -> f64 {
         match self {
             Self::Pixels => 0.0,
-            Self::Chroma if out == 0 => 0.0,
+            Self::Chroma | Self::ChromaFromSecond if out == 0 => 0.0,
             Self::Chroma => (1.0 - source as f64 / out as f64) / 4.0,
+            Self::ChromaFromSecond => (1.0 + source as f64 / out as f64) / 4.0,
             Self::ChromaToPixels => 0.25,
         }
     }

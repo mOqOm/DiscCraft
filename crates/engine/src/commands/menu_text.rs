@@ -190,6 +190,11 @@ fn run_add_text(session: &mut Session, params: &Value) -> CommandResult {
     let font_style = name_param(params, "fontStyle")?.flatten();
     let mut format = TextFormat::default();
     FormatPatch::parse(params)?.apply(&mut format);
+    // M6.1345: drawn as Encore draws a text made now on this menu (it stays so when the menu's aspect ratio changes).
+    let frame_scale = session
+        .project
+        .menu(menu_id)
+        .map(|menu| disccraft_project::new_frame_scale(&session.project.settings, menu.widescreen));
     let Some(menu) = session.project.menu_mut(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };
@@ -215,6 +220,7 @@ fn run_add_text(session: &mut Session, params: &Value) -> CommandResult {
         vertical,
         spans: Vec::new(),
         thread: None,
+        frame_scale,
     });
     let index = u64::try_from(menu.texts.len().saturating_sub(1))
         .map_err(|_| "text index is too large".to_string())?;
@@ -1020,6 +1026,79 @@ mod tests {
             .and_then(serde_json::Value::as_u64)
             .ok_or("no menu id")?;
         Ok((session, menu))
+    }
+
+    /// M6.1345: a text made now is drawn as wide as Encore draws one on its menu (1 / the pixel aspect ratio: NTSC
+    /// 11/10 on 4:3 and 33/40 on 16:9, PAL 702/768 and 702/1024, 1 on an HD Blu-ray), and keeps it when the menu's
+    /// aspect ratio changes; a button made of it keeps it too, and the text made of that button again; a button made
+    /// now gets its menu's; it undoes with them.
+    #[test]
+    fn a_new_text_is_drawn_as_wide_as_encores() -> Result<(), Box<dyn Error>> {
+        let text_scale = |session: &Session, menu: MenuId, index: usize| {
+            session
+                .project
+                .menu(menu)
+                .and_then(|m| m.texts.get(index))
+                .and_then(|t| t.frame_scale)
+        };
+        let button_scale = |session: &Session, menu: MenuId, index: usize| {
+            session
+                .project
+                .menu(menu)
+                .and_then(|m| m.buttons.get(index))
+                .and_then(|b| b.label_frame_scale)
+        };
+        let add_text = |session: &mut Session, menu: MenuId| {
+            session.execute(
+                "menu.addText",
+                &json!({"menu": menu.0, "text": "Words", "x": 10, "y": 10}),
+            )
+        };
+        let mut session = Session::new();
+        let menu = session.project.add_menu(None)?;
+        add_text(&mut session, menu)?;
+        assert_eq!(text_scale(&session, menu, 0), Some(11_000));
+        session.execute("menu.setAspect", &json!({"menu": menu.0, "aspect": "16:9"}))?;
+        assert_eq!(text_scale(&session, menu, 0), Some(11_000));
+        add_text(&mut session, menu)?;
+        assert_eq!(text_scale(&session, menu, 1), Some(8_250));
+        session.execute("menu.addButton", &json!({"menu": menu.0, "label": "Play"}))?;
+        assert_eq!(button_scale(&session, menu, 0), Some(8_250));
+        // The 4:3 text as a button and back.
+        session.execute("menu.convertToButton", &json!({"menu": menu.0, "text": 0}))?;
+        assert_eq!(button_scale(&session, menu, 1), Some(11_000));
+        let back = session.execute(
+            "menu.convertToObject",
+            &json!({"menu": menu.0, "button": 1}),
+        )?;
+        let index = back
+            .get("text")
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or("text")?;
+        assert_eq!(text_scale(&session, menu, index), Some(11_000));
+        session.undo()?;
+        session.undo()?;
+        assert_eq!(text_scale(&session, menu, 0), Some(11_000));
+
+        // PAL, and an HD Blu-ray.
+        let mut session = Session::new();
+        session.project.settings.standard = disccraft_project::VideoStandard::Pal;
+        let menu = session.project.add_menu(None)?;
+        add_text(&mut session, menu)?;
+        session.execute("menu.setAspect", &json!({"menu": menu.0, "aspect": "16:9"}))?;
+        add_text(&mut session, menu)?;
+        assert_eq!(
+            (text_scale(&session, menu, 0), text_scale(&session, menu, 1)),
+            (Some(9_141), Some(6_855))
+        );
+        let mut session = Session::new();
+        session.project.settings.kind = disccraft_project::DiscKind::BluRay;
+        session.project.settings.bd_video = disccraft_project::BdVideo::Hd1080p23;
+        let menu = session.project.add_menu(None)?;
+        add_text(&mut session, menu)?;
+        assert_eq!(text_scale(&session, menu, 0), Some(10_000));
+        Ok(())
     }
 
     /// M6.389: characters of a text get formatting of their own; set for the whole text, a field is every

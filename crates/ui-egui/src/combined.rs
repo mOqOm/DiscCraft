@@ -185,6 +185,22 @@ pub(crate) fn port_link(project: &Project, port: &Port) -> Option<Link> {
         }
         Port::SlideshowOverride(id) => Some(or_not_set(&project.slideshow(id)?.override_link)),
         Port::SlideshowMenuRemote(id) => Some(project.slideshow(id)?.menu_remote.clone()),
+        // M6.1310: a chapter's end action and override.
+        Port::ChapterEndAction { timeline, chapter } => Some(
+            project
+                .timeline(timeline)?
+                .chapters
+                .get(chapter)?
+                .end_action
+                .clone(),
+        ),
+        Port::ChapterOverride { timeline, chapter } => Some(or_not_set(
+            &project
+                .timeline(timeline)?
+                .chapters
+                .get(chapter)?
+                .override_link,
+        )),
         _ => None,
     }
 }

@@ -39,7 +39,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Add New Page",
         menu: &["Menu"],
         shortcut: None,
-        params: r#"{"menu": id}"#,
+        params: r#"{"menu": id, "spec"?: MenuSpec (its buttons go on the page)}"#,
         enabled: always_enabled,
         run: run_add_page,
         journal: true,
@@ -119,7 +119,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Create Menu",
         menu: &["Menu"],
         shortcut: None,
-        params: r#"{"name"?: string}"#,
+        params: r#"{"name"?: string, "popup"?: bool}"#,
         enabled: always_enabled,
         run: run_create,
         journal: true,
@@ -129,7 +129,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Background",
         menu: &["Menu"],
         shortcut: None,
-        params: r##"{"menu": id, "color"?: "#RRGGBB", "asset"?: id, "withoutBottomLayer"?: bool, "video"?: id, "seconds"?: 1..30} (a menu made from a PSD keeps it over the video; "withoutBottomLayer": true with a PSD's "asset" draws it without its bottom layer, black in its place, as Encore leaves such a menu without its video)"##,
+        params: r##"{"menu": id, "color"?: "#RRGGBB", "asset"?: id, "withoutBottomLayer"?: bool, "video"?: id, "seconds"?: 1..21600} (a menu made from a PSD keeps it over the video; "withoutBottomLayer": true with a PSD's "asset" draws it without its bottom layer, black in its place, as Encore leaves such a menu without its video)"##,
         enabled: always_enabled,
         run: run_set_background,
         journal: true,
@@ -279,7 +279,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Paste as Subpicture",
         menu: &["Edit"],
         shortcut: Some("Shift+Ctrl+V"),
-        params: r#"{"menu": id, "button": index, "graphic": a menu graphic (as the project file holds it)}"#,
+        params: r#"{"menu": id, "button": index, "graphic"?: a menu graphic (as the project file holds it), "psdLayer"?: {"menu": id, "layer": PSD layer id} (one of the two: a layer of a menu's PSD, as the menu draws it)}"#,
         enabled: always_enabled,
         run: run_paste_subpicture,
         journal: true,
@@ -399,7 +399,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Menu Duration",
         menu: &["Menu"],
         shortcut: None,
-        params: r#"{"menu": id, "seconds": 1..254 | null}"#,
+        params: r#"{"menu": id, "seconds": 1..64800 | null}"#,
         enabled: always_enabled,
         run: run_set_duration,
         journal: true,
@@ -409,7 +409,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Menu Color Set",
         menu: &["Menu"],
         shortcut: None,
-        params: r##"{"menu": id, "group": 1..3, "selected"?: "#RRGGBB", "activated"?: "#RRGGBB"}"##,
+        params: r##"{"menu": id, "group": 1..2 (3 only on a menu that has a button in group 3, made before), "selected"?: "#RRGGBB", "activated"?: "#RRGGBB"}"##,
         enabled: always_enabled,
         run: run_set_color_set,
         journal: true,
@@ -469,7 +469,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Button Highlight Group",
         menu: &["Button"],
         shortcut: None,
-        params: r#"{"menu": id, "button": index, "group": 1..3}"#,
+        params: r#"{"menu": id, "button": index, "group": 1..2 (3 only on a menu that has a button in group 3, made before)}"#,
         enabled: always_enabled,
         run: run_set_highlight_group,
         journal: true,
@@ -497,12 +497,26 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
 ];
 
 fn run_create(session: &mut Session, params: &Value) -> CommandResult {
-    let name = opt_str(params, "name")?;
+    let popup = opt_popup(params)?;
+    // M6.1450: a menu given no name is numbered among the names the session gave, as in Encore.
+    let (name, numbered) = match opt_str(params, "name")? {
+        Some(name) => (name, false),
+        None => (
+            session.new_menu_name(session.project.words.menu_name()),
+            true,
+        ),
+    };
     let id = session
         .project
-        .add_menu(name)
+        .add_menu(Some(name.clone()))
         .map_err(|error| error.to_string())?;
-    // As in Encore, the first menu becomes the disc's title button.
+    if numbered {
+        session.note_menu_name(&name);
+    }
+    if popup && let Some(menu) = session.project.menu_mut(id) {
+        menu.popup = true;
+    }
+    // As in Encore, the first menu becomes the disc's title button (no pop-up menu does).
     session.project.adopt_title_remote(id);
     // Encore's blank menu comes with guides on the action-safe (5%) and title-safe (10%) lines, hidden until
     // the guides are shown.
@@ -514,6 +528,15 @@ fn run_create(session: &mut Session, params: &Value) -> CommandResult {
     Ok(object(&[("menu", Value::from(id.0))]))
 }
 
+/// Whether "popup" asks for a Blu-ray pop-up menu.
+pub(super) fn opt_popup(params: &Value) -> Result<bool, String> {
+    match opt_value(params, "popup") {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err("parameter \"popup\" must be true or false".to_string()),
+    }
+}
+
 /// The loop of a background video whose length cannot be read.
 const UNKNOWN_LOOP_SECONDS: u32 = 10;
 
@@ -521,7 +544,7 @@ fn run_set_background(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     let color = opt_str(params, "color")?;
     let asset = opt_u64(params, "asset")?;
-    // A video asset makes a motion menu: {"menu", "video": id, "seconds"?: 1..=30}; without seconds, as long as the video
+    // A video asset makes a motion menu: {"menu", "video": id, "seconds"?: 1..=21600}; without seconds, as long as the video
     // (M6.1145, as in Encore; 10 when its length cannot be read). A menu made from a
     // PSD keeps it over the video, which takes the place of its bottom layer (M6.402, as Encore does).
     let document = session
@@ -580,6 +603,11 @@ fn run_set_background(session: &mut Session, params: &Value) -> CommandResult {
                 if !without_bottom_layer && is_still_picture(session, asset) =>
             {
                 match document {
+                    // M6.1324: under a bottom layer that is no Background (one with a transparency channel), Encore adds
+                    // the picture as a Background layer of its own, under all the layers (docs/encore-behavior.md 9.79).
+                    Some(document) if !bottom_is_background(session, document) => {
+                        MenuBackground::document_under_picture(document, asset)
+                    }
                     Some(document) => MenuBackground::document_over_picture(document, asset),
                     None => MenuBackground::image(asset),
                 }
@@ -602,12 +630,21 @@ fn run_set_background(session: &mut Session, params: &Value) -> CommandResult {
     set_on_pages(session, menu_id, &background, |menu| &mut menu.background)
 }
 
-/// Whether `asset` is a still picture that is no layered document (a photo, a PNG, an SVG): one that takes the place of a
-/// PSD menu's bottom layer (M6.1293).
+/// Whether `asset` is a still picture that is no layered document (a photo, a PNG, an SVG), or (M6.1324) a flat PSD, its
+/// one layer its Background, as Encore's Library takes it: one that takes the place of a PSD menu's bottom layer
+/// (M6.1293).
 fn is_still_picture(session: &Session, asset: AssetId) -> bool {
     session.project.assets.get(&asset).is_some_and(|found| {
         found.kind == disccraft_project::AssetKind::Image
-            && !disccraft_photo::is_document(std::path::Path::new(&found.path))
+            && disccraft_photo::is_background_picture(std::path::Path::new(&found.path))
+    })
+}
+
+/// M6.1324: whether the bottom layer of the layered document `asset` is its Background (a picture set there takes its
+/// place; under one of another kind it goes under all the layers, as Encore adds it).
+fn bottom_is_background(session: &Session, asset: AssetId) -> bool {
+    session.project.assets.get(&asset).is_some_and(|found| {
+        disccraft_photo::bottom_is_background(std::path::Path::new(&found.path))
     })
 }
 
@@ -700,18 +737,42 @@ fn run_set_colors(session: &mut Session, params: &Value) -> CommandResult {
             set.groups[0].selected = color;
         }
         menu.subpicture_colors[0] = None;
+        menu.subpicture_opacities[0] = None;
     }
 
     Ok(empty_object())
+}
+
+/// M6.1298: the highlight group `group` given for a button or the colour set of the menu `menu`: 1 or 2, as Encore's
+/// colour sets have them; 3 only on a menu that already has a button in it (made before), which keeps it.
+pub(crate) fn highlight_group_param(
+    project: &disccraft_project::Project,
+    menu: MenuId,
+    group: u64,
+) -> Result<u8, String> {
+    let most = project.highlight_groups(menu);
+    u8::try_from(group)
+        .ok()
+        .filter(|group| (1..=most).contains(group))
+        .ok_or_else(|| {
+            if most > disccraft_project::HIGHLIGHT_GROUPS {
+                "parameter \"group\" must be 1, 2 or 3".to_string()
+            } else {
+                "parameter \"group\" must be 1 or 2 (a colour set has two highlight groups, as Encore's; 3 only on a \
+                 menu that has a button in group 3, made before)"
+                    .to_string()
+            }
+        })
 }
 
 /// One highlight group of the menu's colour set (Encore's Color Set): the selected and / or activated colour.
 fn run_set_color_set(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     let group = req_u64(params, "group")?;
-    if !(1..=3).contains(&group) {
-        return Err("parameter \"group\" must be 1, 2 or 3".to_string());
+    if session.project.menu(menu_id).is_none() {
+        return Err(format!("menu {} does not exist", menu_id.0));
     }
+    let group = u64::from(highlight_group_param(&session.project, menu_id, group)?);
     let selected = opt_str(params, "selected")?
         .map(|value| parse_color(&value))
         .transpose()?;
@@ -811,7 +872,9 @@ fn run_create_subpicture(session: &mut Session, params: &Value) -> CommandResult
                 path.extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("psd"))
             })
-            .map(|path| disccraft_photo::psd_button_artwork(&path))
+            .map(|path| {
+                disccraft_photo::psd_button_artwork(&path, &disccraft_menu::layer_places(menu))
+            })
             .transpose()
             .map_err(|error| error.to_string())?,
         None => None,
@@ -916,16 +979,21 @@ fn replace_subpicture(
 
 /// Encore's Edit ▸ Paste as Subpicture: the shape of a copied layer (an image or a shape) becomes colour 1 of the
 /// button's own subpicture (a `(=1)` layer), over what the subpicture had; a button without one gets one, so it is
-/// highlighted by that shape instead of its text or frame. Where the layer reaches past the button, the subpicture
-/// reaches as far and the button widens to it (M6.329: Encore's button set takes the layer in), its text and
-/// thumbnail staying where they are; a turned button widens in its own upright frame, turned with it (M6.360).
-/// Refused when the layer does not reach the button.
+/// highlighted by that shape instead of its text or frame. M6.1318: as in Encore, the shape is centred on the button
+/// (its rectangle, as the button set's layers outline it in Encore), wherever the layer lay; before, it stayed where
+/// the layer was and a layer that missed the button was refused. Where the shape reaches past the button, the
+/// subpicture reaches as far and the button widens to it (M6.329: Encore's button set takes the layer in), its text
+/// and thumbnail staying where they are; a turned button widens in its own upright frame, turned with it (M6.360).
+/// The subpicture ends at the frame's edges (Encore's set can reach past them); a shape centred past the left or top
+/// edge is cut there as Encore cuts it, not moved in (M6.1339). The shape's pixels a quarter opaque or more (64 of
+/// 255) are marked, as Encore marks them (M6.1339; before, half). M6.1386: a layer of a menu's PSD (chosen with the
+/// Direct Selection tool) is pasted too, as that menu draws it, as Encore pastes one (docs/encore-behavior.md 9.79);
+/// the button reaches as far as the layer's pixels that are not transparent, as Encore's (9.87; before, as far as the
+/// graphic's box, a transparent border too).
 fn run_paste_subpicture(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     let index = req_usize(params, "button")?;
-    let graphic: disccraft_project::MenuGraphic =
-        serde_json::from_value(req_value(params, "graphic")?.clone())
-            .map_err(|error| format!("parameter \"graphic\" is not a menu graphic: {error}"))?;
+    let copied = copied_layer(params)?;
     let frame = disccraft_project::frame_size(&session.project.settings);
     let button = session
         .project
@@ -942,32 +1010,24 @@ fn run_paste_subpicture(session: &mut Session, params: &Value) -> CommandResult 
     // Where the subpicture lies now (over the content box without one), and where the layer is.
     let current = button.subpicture_rect().unwrap_or(content);
     let turned = disccraft_project::normalized_angle(i32::from(button.orientation.angle)) != 0;
-    let layer = clip_to_frame(
-        disccraft_project::rotated_bounds(graphic.rect, graphic.orientation.angle),
-        frame,
-    );
     let pivot = button.content_centre();
     let angle = button.orientation.angle;
-    // A turned button's content is drawn turned about the content box's centre: the layer is met where it lies
-    // on screen.
-    let on_screen = disccraft_project::rotated_bounds_about(content, pivot, angle);
-    let layer = layer
-        .filter(|layer| overlaps(*layer, on_screen))
-        .ok_or_else(|| "the layer does not reach the button".to_string())?;
+    let pasted = match copied {
+        Copied::Graphic(graphic) => {
+            Pasted::of_graphic(&session.project, graphic, button.rect, frame)?
+        }
+        Copied::PsdLayer(source, layer) => {
+            Pasted::of_psd_layer(&session.project, (source, layer), button.rect, frame)?
+        }
+    };
+    let layer = pasted
+        .inked(frame)
+        .ok_or_else(|| "the layer draws nothing in the frame".to_string())?;
     let (area, covered) = if turned {
-        turned_coverage(
-            &session.project,
-            &graphic,
-            layer,
-            current,
-            (pivot, angle),
-            frame,
-        )?
+        turned_coverage(&pasted, layer, current, (pivot, angle))
     } else {
         let area = union(current, layer);
-        let covered = disccraft_menu::graphic_coverage(&session.project, &graphic, area, frame)
-            .ok_or_else(|| "the button has no size".to_string())?;
-        (area, covered)
+        (area, pasted.coverage(area))
     };
     let (width, height) = (usize::from(area.w), usize::from(area.h));
     // What the subpicture had, stretched over where it lay, now inside the wider area.
@@ -1030,15 +1090,12 @@ fn run_paste_subpicture(session: &mut Session, params: &Value) -> CommandResult 
 /// that frame; the subpicture's area (`current`, upright) widens to hold it, and each of its pixels takes the
 /// layer's coverage at the screen pixel it is drawn on. The area does not reach left of or above the frame's origin.
 fn turned_coverage(
-    project: &disccraft_project::Project,
-    graphic: &disccraft_project::MenuGraphic,
+    pasted: &Pasted,
     layer: disccraft_project::Rect,
     current: disccraft_project::Rect,
     ((cx, cy), angle): ((f32, f32), i16),
-    frame: (u16, u16),
-) -> Result<(disccraft_project::Rect, Vec<bool>), String> {
-    let on_screen = disccraft_menu::graphic_coverage(project, graphic, layer, frame)
-        .ok_or_else(|| "the layer has no size".to_string())?;
+) -> (disccraft_project::Rect, Vec<bool>) {
+    let on_screen = pasted.coverage(layer);
     let (sin, cos) = (f32::from(angle) / 10.0).to_radians().sin_cos();
     // Upright → screen, and screen → upright (as the highlight draws a turned subpicture).
     let to_screen = |x: f32, y: f32| {
@@ -1101,32 +1158,273 @@ fn turned_coverage(
             }
         }
     }
-    Ok((area, covered))
+    (area, covered)
 }
 
-/// The part of `rect` inside a frame of `frame` pixels; `None` when none is.
-fn clip_to_frame(
-    rect: disccraft_project::Rect,
-    frame: (u16, u16),
-) -> Option<disccraft_project::Rect> {
-    let x0 = rect.x.min(frame.0);
-    let y0 = rect.y.min(frame.1);
-    let x1 = rect.x.saturating_add(rect.w).min(frame.0);
-    let y1 = rect.y.saturating_add(rect.h).min(frame.1);
-    (x1 > x0 && y1 > y0).then_some(disccraft_project::Rect {
-        x: x0,
-        y: y0,
-        w: x1 - x0,
-        h: y1 - y0,
-    })
+/// What `button.pasteSubpicture` pastes.
+enum Copied {
+    /// A menu graphic (an image or a shape).
+    Graphic(disccraft_project::MenuGraphic),
+    /// A layer of a menu's PSD (M6.1386): the menu and the layer's PSD layer id.
+    PsdLayer(MenuId, u32),
 }
 
-/// Whether two rectangles share a pixel.
-fn overlaps(a: disccraft_project::Rect, b: disccraft_project::Rect) -> bool {
-    u32::from(a.x) < u32::from(b.x) + u32::from(b.w)
-        && u32::from(b.x) < u32::from(a.x) + u32::from(a.w)
-        && u32::from(a.y) < u32::from(b.y) + u32::from(b.h)
-        && u32::from(b.y) < u32::from(a.y) + u32::from(a.h)
+/// `button.pasteSubpicture`'s `graphic` or `psdLayer` (one of the two).
+fn copied_layer(params: &Value) -> Result<Copied, String> {
+    let given = |name: &str| params.get(name).filter(|value| !value.is_null());
+    match (given("graphic"), given("psdLayer")) {
+        (Some(graphic), None) => serde_json::from_value(graphic.clone())
+            .map(Copied::Graphic)
+            .map_err(|error| format!("parameter \"graphic\" is not a menu graphic: {error}")),
+        (None, Some(layer)) => {
+            let menu = layer.get("menu").and_then(Value::as_u64).ok_or_else(|| {
+                "parameter \"psdLayer\" needs \"menu\", the id of a menu".to_string()
+            })?;
+            let id = layer
+                .get("layer")
+                .and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| {
+                    "parameter \"psdLayer\" needs \"layer\", a PSD layer id".to_string()
+                })?;
+            Ok(Copied::PsdLayer(MenuId(menu), id))
+        }
+        _ => Err("give either \"graphic\" or \"psdLayer\"".to_string()),
+    }
+}
+
+/// A copied layer placed for Paste as Subpicture: how opaque it draws each pixel of its box, the box centred on the
+/// button, where that may put it past the frame's left or top edge. M6.1339: Encore cuts it there (a 300-wide layer
+/// pasted on a button at x 10..110 marks x 0..209 of the frame); before, the box was moved right or down to the edge.
+struct Pasted {
+    /// Where its box's top left corner is in the frame (left of or above the origin too).
+    at: (i32, i32),
+    /// The box's width.
+    width: usize,
+    /// Each pixel's alpha (of 255) over the box, row by row.
+    alpha: Vec<u8>,
+}
+
+impl Pasted {
+    /// A menu graphic (turned by its free angle), its box centred on `button`. To be drawn whole, it is drawn `pad`
+    /// pixels right of and below where it is centred, in a frame as much larger.
+    fn of_graphic(
+        project: &disccraft_project::Project,
+        graphic: disccraft_project::MenuGraphic,
+        button: disccraft_project::Rect,
+        frame: (u16, u16),
+    ) -> Result<Self, String> {
+        let (x, y) = centred_on_button(graphic.rect, button);
+        // Room for the box past the origin, and for its corners when it is turned by its free angle.
+        let reach = i32::from(graphic.rect.w) + i32::from(graphic.rect.h);
+        let place = |start: i32, side: u16| -> Option<(u16, u16, u16)> {
+            let pad = u16::try_from(reach + start.min(0).saturating_neg()).ok()?;
+            let at = u16::try_from(start + i32::from(pad)).ok()?;
+            Some((at, pad, side.checked_add(pad)?))
+        };
+        let too_large = || "the layer is too large".to_string();
+        let (at_x, pad_x, width) = place(x, frame.0).ok_or_else(too_large)?;
+        let (at_y, pad_y, height) = place(y, frame.1).ok_or_else(too_large)?;
+        let moved = disccraft_project::MenuGraphic {
+            rect: disccraft_project::Rect {
+                x: at_x,
+                y: at_y,
+                ..graphic.rect
+            },
+            ..graphic
+        };
+        let drawn = disccraft_project::rotated_bounds(moved.rect, moved.orientation.angle);
+        let alpha = disccraft_menu::graphic_alpha(project, &moved, drawn, (width, height))
+            .ok_or_else(|| "the layer has no size".to_string())?;
+        Ok(Self {
+            at: (
+                i32::from(drawn.x) - i32::from(pad_x),
+                i32::from(drawn.y) - i32::from(pad_y),
+            ),
+            width: usize::from(drawn.w),
+            alpha,
+        })
+    }
+
+    /// The layer `layer` of the PSD of menu `source` (M6.1386), as that menu draws it in its frame of `frame` pixels
+    /// (where it put the layer, M6.1331; shown or not, at full opacity): the box of its pixels centred on `button`.
+    fn of_psd_layer(
+        project: &disccraft_project::Project,
+        (source, layer): (MenuId, u32),
+        button: disccraft_project::Rect,
+        frame: (u16, u16),
+    ) -> Result<Self, String> {
+        let menu = project
+            .menu(source)
+            .ok_or_else(|| format!("menu {} does not exist", source.0))?;
+        let path = menu
+            .background
+            .document()
+            .and_then(|asset| project.assets.get(&asset))
+            .map(|asset| std::path::PathBuf::from(&asset.path))
+            .filter(|path| disccraft_photo::is_document(path))
+            .ok_or_else(|| format!("menu {} is not made from a layered document", source.0))?;
+        let found =
+            disccraft_photo::psd_layer_alpha(&path, &disccraft_menu::layer_places(menu), layer)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("the menu's document has no layer {layer} that draws"))?;
+        let canvas = disccraft_photo::picture_size(&path).map_err(|error| error.to_string())?;
+        let place = disccraft_project::CanvasPlace::of(menu, canvas, frame);
+        let (width, height, alpha) = on_frame_pixels(&found, &place)?;
+        let (x, y) = centred_on_button(
+            disccraft_project::Rect {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            },
+            button,
+        );
+        Ok(Self {
+            at: (x, y),
+            width: usize::from(width),
+            alpha,
+        })
+    }
+
+    /// The alpha it draws the frame pixel (`x`, `y`) with (0 outside its box).
+    fn alpha_at(&self, x: i32, y: i32) -> u8 {
+        let (Ok(dx), Ok(dy)) = (
+            usize::try_from(x.saturating_sub(self.at.0)),
+            usize::try_from(y.saturating_sub(self.at.1)),
+        ) else {
+            return 0;
+        };
+        if dx >= self.width {
+            return 0;
+        }
+        dy.checked_mul(self.width)
+            .and_then(|row| self.alpha.get(row + dx))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The part of a frame of `frame` pixels it draws anything on (alpha above 0): how far the button reaches, as
+    /// Encore's reaches as far as the layer's pixels that are not transparent (M6.1386, docs/encore-behavior.md 9.87;
+    /// before, as far as the graphic's box). `None` when it draws nothing there.
+    fn inked(&self, frame: (u16, u16)) -> Option<disccraft_project::Rect> {
+        if self.width == 0 {
+            return None;
+        }
+        let mut found: Option<(i32, i32, i32, i32)> = None;
+        for (row, values) in self.alpha.chunks_exact(self.width).enumerate() {
+            let y = self.at.1.saturating_add(i32::try_from(row).ok()?);
+            if y < 0 || y >= i32::from(frame.1) {
+                continue;
+            }
+            for (column, value) in values.iter().enumerate() {
+                let x = self.at.0.saturating_add(i32::try_from(column).ok()?);
+                if *value == 0 || x < 0 || x >= i32::from(frame.0) {
+                    continue;
+                }
+                found = Some(found.map_or((x, y, x + 1, y + 1), |(x0, y0, x1, y1)| {
+                    (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1))
+                }));
+            }
+        }
+        let (x0, y0, x1, y1) = found?;
+        let side = |value: i32| u16::try_from(value).ok();
+        Some(disccraft_project::Rect {
+            x: side(x0)?,
+            y: side(y0)?,
+            w: side(x1 - x0)?,
+            h: side(y1 - y0)?,
+        })
+    }
+
+    /// Which pixels of `area` (a rectangle of the frame, row by row) it marks: those it draws a quarter opaque or more
+    /// ([`disccraft_menu::SUBPICTURE_ALPHA`]).
+    fn coverage(&self, area: disccraft_project::Rect) -> Vec<bool> {
+        let mut covered = Vec::with_capacity(usize::from(area.w) * usize::from(area.h));
+        for y in 0..area.h {
+            for x in 0..area.w {
+                let alpha = self.alpha_at(
+                    i32::from(area.x) + i32::from(x),
+                    i32::from(area.y) + i32::from(y),
+                );
+                covered.push(alpha >= disccraft_menu::SUBPICTURE_ALPHA);
+            }
+        }
+        covered
+    }
+}
+
+/// The pixels of a layer of a PSD ([`disccraft_photo::LayerAlpha`], on its canvas) in the frame's pixels, where
+/// `place` puts the canvas in the frame: each pixel of the frame takes the alpha of the canvas pixel at its centre.
+/// The box's width and height, and the alpha over it row by row.
+fn on_frame_pixels(
+    found: &disccraft_photo::LayerAlpha,
+    place: &disccraft_project::CanvasPlace,
+) -> Result<(u16, u16, Vec<u8>), String> {
+    let too_large = || "the layer is too large".to_string();
+    let [kx, _, _, ky, ex, ey] = place.frame_to_canvas();
+    if !(kx.is_finite() && ky.is_finite() && kx > 0.0 && ky > 0.0) {
+        return Err(too_large());
+    }
+    let [left, top, width, height] = found.area;
+    // The box's edges in the frame (canvas pixels well within f64's exact integers).
+    let frame_at = |canvas: i64, scale: f64, offset: f64| (canvas as f64 - offset) / scale;
+    let x0 = frame_at(left, kx, ex).floor();
+    let y0 = frame_at(top, ky, ey).floor();
+    let x1 = frame_at(left.saturating_add(width), kx, ex).ceil();
+    let y1 = frame_at(top.saturating_add(height), ky, ey).ceil();
+    // Whole and checked to fit; `as` saturates.
+    let side = |value: f64| {
+        (1.0..=f64::from(u16::MAX))
+            .contains(&value)
+            .then_some(value as u16)
+    };
+    let (w, h) = (
+        side(x1 - x0).ok_or_else(too_large)?,
+        side(y1 - y0).ok_or_else(too_large)?,
+    );
+    let most = disccraft_photo::MAX_PRESS_PIXELS;
+    let pixels = usize::from(w)
+        .checked_mul(usize::from(h))
+        .filter(|pixels| u64::try_from(*pixels).is_ok_and(|pixels| pixels <= most))
+        .ok_or_else(too_large)?;
+    // The canvas pixel under a frame pixel's centre, from the box's corner; `as` saturates.
+    let under = |frame: f64, scale: f64, offset: f64, from: i64| {
+        ((scale * (frame + 0.5) + offset).floor() as i64).saturating_sub(from)
+    };
+    let mut alpha = Vec::with_capacity(pixels);
+    for row in 0..h {
+        let dy = under(y0 + f64::from(row), ky, ey, top);
+        for column in 0..w {
+            let dx = under(x0 + f64::from(column), kx, ex, left);
+            let value = if (0..width).contains(&dx) && (0..height).contains(&dy) {
+                usize::try_from(dy.saturating_mul(width).saturating_add(dx))
+                    .ok()
+                    .and_then(|at| found.alpha.get(at))
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            alpha.push(value);
+        }
+    }
+    Ok((w, h, alpha))
+}
+
+/// Where a box of `rect`'s size starts when its centre is the centre of `button` (a button's rectangle, where it is
+/// on screen, a turned button's too): where Encore's Paste as Subpicture puts the shape (M6.1318). It may be left
+/// of or above the frame's origin (M6.1339).
+fn centred_on_button(rect: disccraft_project::Rect, button: disccraft_project::Rect) -> (i32, i32) {
+    // In half pixels: the button's centre less half the shape, rounded down to a whole pixel.
+    let start = |at: u16, size: u16, shape: u16| {
+        let twice = 2 * i32::from(at) + i32::from(size) - i32::from(shape);
+        twice.div_euclid(2)
+    };
+    (
+        start(button.x, button.w, rect.w),
+        start(button.y, button.h, rect.h),
+    )
 }
 
 /// The smallest rectangle holding both.
@@ -1245,10 +1543,14 @@ fn run_set_popup_background(session: &mut Session, params: &Value) -> CommandRes
     {
         return Err(format!("timeline {} does not exist", timeline.0));
     }
+    // M6.1403: a time of the timeline counts its own frames (an HD title's on a Blu-ray).
+    let rate = timeline.map_or_else(
+        || session.project.settings.frame_rate(),
+        |timeline| super::timeline::timecode_rate(&session.project, timeline),
+    );
     let time = opt_str(params, "timecode")?
         .map(|text| {
-            disccraft_project::parse_time(&text, &session.project.settings)
-                .map_err(|error| error.to_string())
+            disccraft_project::parse_time_at(&text, rate).map_err(|error| error.to_string())
         })
         .transpose()?;
     if time.is_some_and(|time| time.0 < 0) {
@@ -1360,10 +1662,10 @@ fn run_set_highlight_group(session: &mut Session, params: &Value) -> CommandResu
     let menu_id = MenuId(req_u64(params, "menu")?);
     let button = req_usize(params, "button")?;
     let group = req_u64(params, "group")?;
-    let group = u8::try_from(group)
-        .ok()
-        .filter(|group| (1..=3).contains(group))
-        .ok_or_else(|| "parameter \"group\" must be 1, 2 or 3".to_string())?;
+    if session.project.menu(menu_id).is_none() {
+        return Err(format!("menu {} does not exist", menu_id.0));
+    }
+    let group = highlight_group_param(&session.project, menu_id, group)?;
     let Some(menu) = session.project.menu_mut(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };
@@ -1696,8 +1998,8 @@ fn run_set_label(session: &mut Session, params: &Value) -> CommandResult {
     Ok(empty_object())
 }
 
-/// Encore's menu "Offset": the first button's number on the remote's number keys, minus one. The offset plus
-/// the button count must fit the 36 numbers of a DVD menu.
+/// Encore's menu "Offset": the first button's number on the remote's number keys, minus one. On a DVD, the offset plus
+/// the count of the buttons that it has (M6.1391: a menu can have more) must fit the 36 numbers of its menu page.
 fn run_set_button_offset(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     let offset = req_u64(params, "offset")?;
@@ -1710,13 +2012,21 @@ fn run_set_button_offset(session: &mut Session, params: &Value) -> CommandResult
                 disccraft_project::MAX_BUTTON_OFFSET
             )
         })?;
-    let Some(menu) = session.project.menu_mut(menu_id) else {
+    let Some(menu) = session.project.menu(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };
-    if usize::from(offset).saturating_add(menu.buttons.len()) > 36 {
-        return Err("the offset plus the number of buttons must not exceed 36".to_string());
+    let pressed = session.project.buttons_on_disc(menu).len();
+    let most = disccraft_project::MAX_BUTTONS;
+    if session.project.settings.kind == disccraft_project::DiscKind::Dvd
+        && usize::from(offset).saturating_add(pressed) > most
+    {
+        return Err(format!(
+            "the offset plus the number of buttons must not exceed {most}"
+        ));
     }
-    menu.button_offset = offset;
+    if let Some(menu) = session.project.menu_mut(menu_id) {
+        menu.button_offset = offset;
+    }
     Ok(empty_object())
 }
 
@@ -2068,6 +2378,7 @@ fn run_apply_psd(session: &mut Session, params: &Value) -> CommandResult {
                     menu.background = menu.background.with_document(asset);
                     menu.psd_page = Some(disccraft_project::NO_PSD_PAGE);
                     menu.psd_layer_eyes.clear();
+                    menu.psd_layer_places.clear();
                 }
             }
         }
@@ -2148,6 +2459,11 @@ fn apply_psd_page(
         }
     }
 
+    // M6.1345: the text of a button made now is drawn as Encore draws a text made on this menu.
+    let label_frame_scale = session
+        .project
+        .menu(id)
+        .map(|menu| disccraft_project::new_frame_scale(&session.project.settings, menu.widescreen));
     let Some(menu) = session.project.menu_mut(id) else {
         return Err(format!("menu {} does not exist", id.0));
     };
@@ -2157,10 +2473,16 @@ fn apply_psd_page(
     // objects as plain groups (M6.1259); each of its sets is a button now.
     menu.deleted_psd_sets.clear();
     menu.converted_psd_sets.clear();
-    // And with the eyes set on its layers (M6.1261): its own eyes hold now.
+    // And with the eyes set on its layers (M6.1261) and its layers where they were moved (M6.1331): its own hold now.
     menu.psd_layer_eyes.clear();
-    menu.subpicture_colors = groups.first;
-    menu.second_subpicture_colors = groups.second;
+    menu.psd_layer_places.clear();
+    groups
+        .first
+        .give(&mut menu.subpicture_colors, &mut menu.subpicture_opacities);
+    groups.second.give(
+        &mut menu.second_subpicture_colors,
+        &mut menu.second_subpicture_opacities,
+    );
     // The texts and graphics were written into the PSD, which now shows them (M6.399: the graphics were drawn
     // twice).
     if clear {
@@ -2174,7 +2496,8 @@ fn apply_psd_page(
             Some(existing) => order.push(existing),
             None => {
                 let group = groups.groups.get(index).copied().unwrap_or(1);
-                menu.buttons.push(psd_button(button, group));
+                menu.buttons
+                    .push(psd_button(button, group, label_frame_scale));
                 order.push(menu.buttons.len().saturating_sub(1));
             }
         }
@@ -2292,8 +2615,13 @@ fn overlap(a: Rect, b: Rect) -> bool {
 
 /// A button made from a PSD's `(+)` group: its name, its place, video thumbnail and subpicture, its highlight group
 /// in the automatic colour set, no text (the text is in the picture) and no link.
-fn psd_button(found: &PsdMenuButton, highlight_group: u8) -> disccraft_project::Button {
+fn psd_button(
+    found: &PsdMenuButton,
+    highlight_group: u8,
+    label_frame_scale: Option<u16>,
+) -> disccraft_project::Button {
     disccraft_project::Button {
+        label_frame_scale,
         effects: Default::default(),
         name: found.name.clone(),
         label: String::new(),
@@ -2326,6 +2654,41 @@ fn psd_button(found: &PsdMenuButton, highlight_group: u8) -> disccraft_project::
     }
 }
 
+/// An error for a page of a PSD with more buttons than a menu takes. (M6.1391: a DVD's page has 36, and a PSD with more was
+/// refused in every project; Encore CS6 takes it in and says so.)
+fn few_enough(buttons: usize) -> Result<(), String> {
+    let most = disccraft_project::MOST_MENU_BUTTONS;
+    if buttons > most {
+        return Err(format!(
+            "a page of the PSD has {buttons} buttons; a menu holds at most {most}"
+        ));
+    }
+    Ok(())
+}
+
+/// An error for a menu spec (a user's library item) with more buttons than a menu takes.
+pub(super) fn check_spec_buttons(spec: &disccraft_project::MenuSpec) -> Result<(), String> {
+    let most = disccraft_project::MOST_MENU_BUTTONS;
+    if spec.buttons.len() > most {
+        return Err(format!("a menu spec holds at most {most} buttons"));
+    }
+    Ok(())
+}
+
+/// M6.1391: the menus among `made` with more buttons than the disc's page can have, each with their number, for the
+/// notice that Encore CS6 gives at a DVD's import: `[{"menu": id, "buttons": 40}]`, empty when there is none.
+fn past_the_disc(project: &disccraft_project::Project, made: &[MenuId]) -> Value {
+    let menus = made.iter().filter_map(|id| project.menu(*id));
+    let over = menus.filter(|menu| project.has_buttons_past_the_disc(menu));
+    over.map(|menu| {
+        object(&[
+            ("menu", Value::from(menu.id.0)),
+            ("buttons", Value::from(menu.buttons.len())),
+        ])
+    })
+    .collect()
+}
+
 /// Encore's ファイル ▸ 読み込み ▸ メニュー… / ポップアップメニュー… / メニューページ…: a layered PSD becomes a new menu
 /// named after the file (its picture the background, its `(+)` groups the buttons, the lowest group first as
 /// Encore numbers them), a Blu-ray
@@ -2335,11 +2698,7 @@ fn psd_button(found: &PsdMenuButton, highlight_group: u8) -> disccraft_project::
 /// as an empty first page, which a disc cannot use): the lowest group is the first page.
 fn run_import(session: &mut Session, params: &Value) -> CommandResult {
     let path = req_str(params, "path")?;
-    let popup = match opt_value(params, "popup") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => return Err("parameter \"popup\" must be true or false".to_string()),
-    };
+    let popup = opt_popup(params)?;
     let page_of = opt_u64(params, "pageOf")?.map(MenuId);
     if let Some(root) = page_of
         && session.project.menu(root).is_none()
@@ -2353,27 +2712,24 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
         None => psd_menu_wide(session, &path),
     };
     let (pages, asset, fit) = psd_buttons(session, &path, Fitting::New { wide })?;
-    for rects in &pages {
-        if rects.len() > disccraft_project::MAX_BUTTONS {
-            return Err(format!(
-                "a page of the PSD has {} buttons; a menu holds at most {}",
-                rects.len(),
-                disccraft_project::MAX_BUTTONS
-            ));
-        }
-    }
     let paged = pages.len() > 1;
     let start = usize::from(paged && pages.first().is_some_and(Vec::is_empty));
     let first_buttons = pages.get(start).map_or(0, Vec::len);
     // M6.1267: Encore's automatic colour set is the whole menu's: group 2 may be a later page's colours
     // (docs/encore-behavior.md 9.51). A PSD taken in as a page of a menu goes on from the menu's colours.
-    let known: Vec<[Option<[u8; 3]>; 3]> = page_of
+    let known: Vec<GroupColors> = page_of
         .and_then(|root| session.project.menu(root))
         .map(|menu| {
-            [menu.subpicture_colors, menu.second_subpicture_colors]
-                .into_iter()
-                .take_while(|colors| colors.iter().any(Option::is_some))
-                .collect()
+            [
+                GroupColors::of_menu(menu.subpicture_colors, menu.subpicture_opacities),
+                GroupColors::of_menu(
+                    menu.second_subpicture_colors,
+                    menu.second_subpicture_opacities,
+                ),
+            ]
+            .into_iter()
+            .take_while(|colors| !colors.is_empty())
+            .collect()
         })
         .unwrap_or_default();
     let groups = psd_groups_after(known, pages.iter().flatten());
@@ -2396,8 +2752,8 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
             id
         }
     };
-    session.project.adopt_title_remote(menu_id);
     let mut page_ids = Vec::new();
+    let mut made = vec![menu_id];
     for (index, rects) in pages.iter().enumerate().skip(start) {
         let id = if index == start {
             menu_id
@@ -2407,19 +2763,30 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
                 .add_menu_page(menu_id)
                 .map_err(|error| error.to_string())?;
             page_ids.push(Value::from(page.0));
+            made.push(page);
             page
         };
+        let label_frame_scale = session.project.menu(id).map(|menu| {
+            disccraft_project::new_frame_scale(&session.project.settings, menu.widescreen)
+        });
         let Some(menu) = session.project.menu_mut(id) else {
             return Err(format!("menu {} does not exist", id.0));
         };
         menu.background = MenuBackground::image(asset);
         menu.psd_fit = fit;
         menu.psd_page = paged.then(|| u16::try_from(index).ok()).flatten();
-        // (A page taken in for another menu: the eyes it took over were set on that menu's PSD, M6.1261.)
+        // (A page taken in for another menu: the eyes it took over were set on that menu's PSD, M6.1261, and so were
+        // the places of its layers, M6.1331.)
         menu.psd_layer_eyes.clear();
+        menu.psd_layer_places.clear();
         let page_groups = groups.page(&pages, index);
-        menu.subpicture_colors = page_groups.first;
-        menu.second_subpicture_colors = page_groups.second;
+        page_groups
+            .first
+            .give(&mut menu.subpicture_colors, &mut menu.subpicture_opacities);
+        page_groups.second.give(
+            &mut menu.second_subpicture_colors,
+            &mut menu.second_subpicture_opacities,
+        );
         if popup {
             menu.popup = true;
         }
@@ -2432,15 +2799,17 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
                     .copied()
                     .chain(std::iter::repeat(1)),
             )
-            .map(|(found, group)| psd_button(found, group))
+            .map(|(found, group)| psd_button(found, group, label_frame_scale))
             .collect();
         menu.default_button = 0;
     }
+    session.project.adopt_title_remote(menu_id);
     Ok(object(&[
         ("menu", Value::from(menu_id.0)),
         ("asset", Value::from(asset.0)),
         ("buttons", Value::from(first_buttons)),
         ("pages", Value::from(page_ids)),
+        ("buttonsNotOnDisc", past_the_disc(&session.project, &made)),
     ]))
 }
 
@@ -2454,21 +2823,95 @@ struct PsdMenuButton {
     thumbnail: Option<disccraft_project::ThumbnailArea>,
     /// Its `(=1)` / `(=2)` / `(=3)` layers.
     subpicture: Option<disccraft_project::Subpicture>,
-    /// The colours of those layers.
-    subpicture_colors: [Option<[u8; 3]>; 3],
+    /// The colours of those layers, and their opacities.
+    subpicture_colors: GroupColors,
     /// Its kind by the group name's prefix (`(+#)` / `(+>)` / `(+<)`).
     kind: disccraft_project::ButtonKind,
     /// Its `(+)` group's PSD layer id (M10.49).
     layer_id: Option<u32>,
 }
 
+/// The colours of a PSD button's `(=1)` to `(=3)` layers, or of a highlight group of Encore's automatic colour set made
+/// of them, with the opacity of each layer (0 to 255; M6.1464).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GroupColors {
+    colors: [Option<[u8; 3]>; 3],
+    opacities: [u8; 3],
+}
+
+impl GroupColors {
+    /// A button's: its subpicture's layers' colours and opacities.
+    fn of_button(sub: Option<&disccraft_photo::PsdSubpicture>) -> Self {
+        sub.map_or_else(Self::default, |sub| Self {
+            colors: sub.colors,
+            opacities: sub.opacities,
+        })
+    }
+
+    /// A menu's group: its colours ([`disccraft_project::Menu::subpicture_colors`]) and their layers' opacities
+    /// (`None` for 100 %).
+    fn of_menu(colors: [Option<[u8; 3]>; 3], opacities: [Option<u8>; 3]) -> Self {
+        Self {
+            colors,
+            opacities: opacities.map(|opacity| opacity.unwrap_or(u8::MAX)),
+        }
+    }
+
+    /// Writes them as a menu keeps them (an opacity only for a colour of a layer below 100 %).
+    fn give(&self, colors: &mut [Option<[u8; 3]>; 3], opacities: &mut [Option<u8>; 3]) {
+        *colors = self.colors;
+        for ((slot, opacity), color) in opacities.iter_mut().zip(self.opacities).zip(self.colors) {
+            *slot = color
+                .and(Some(opacity))
+                .filter(|opacity| *opacity < u8::MAX);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.colors.iter().all(Option::is_none)
+    }
+
+    /// Colour `index`'s place in the automatic colour set: its colour and the contrast its layer's opacity gives
+    /// (M6.1464: Encore tells the colours of layers of 5 % and 10 % opacity, both drawn at contrast 0, apart from none).
+    fn key(&self, index: usize) -> Option<([u8; 3], u8)> {
+        let color = (*self.colors.get(index)?)?;
+        let opacity = self.opacities.get(index).copied().unwrap_or(u8::MAX);
+        Some((color, disccraft_project::layer_contrast(opacity)))
+    }
+
+    /// Whether a button of `other`'s colours goes into this group: each colour both have is the same (M6.1464: a
+    /// button without a `(=2)` layer goes with one that has it).
+    fn takes(&self, other: &Self) -> bool {
+        (0..3).all(|index| match (self.key(index), other.key(index)) {
+            (Some(own), Some(theirs)) => own == theirs,
+            _ => true,
+        })
+    }
+
+    /// Takes the colours of `other`, a button put into this group, that the group has none of yet.
+    fn add(&mut self, other: &Self) {
+        for index in 0..3 {
+            if let (Some(slot @ None), Some(Some(color))) =
+                (self.colors.get_mut(index), other.colors.get(index))
+            {
+                *slot = Some(*color);
+                if let (Some(opacity), Some(theirs)) =
+                    (self.opacities.get_mut(index), other.opacities.get(index))
+                {
+                    *opacity = *theirs;
+                }
+            }
+        }
+    }
+}
+
 /// Encore's automatic colour set of a PSD menu (M6.336): the colours of highlight groups 1 and 2, and each button's
 /// group.
 struct PsdGroups {
-    /// Group 1's colours: the first button's with subpicture layers.
-    first: [Option<[u8; 3]>; 3],
-    /// Group 2's colours: the next button's whose colours differ.
-    second: [Option<[u8; 3]>; 3],
+    /// Group 1's colours: those of the first button with subpicture layers and of the buttons put with it.
+    first: GroupColors,
+    /// Group 2's colours: the next button's whose colours differ, and those of the buttons put with it.
+    second: GroupColors,
     /// Each button's highlight group (1 or 2).
     groups: Vec<u8>,
 }
@@ -2494,9 +2937,13 @@ impl PsdGroups {
 }
 
 /// Groups a PSD menu's buttons by their subpicture layers' colours as Encore's automatic colour set does: the first
-/// button's colours are group 1, the next different ones group 2; a button with a group's colours is in it, any
-/// other (or one without layers) in group 1. The buttons of a menu of pages are all its pages' in order, the first
-/// page's first: Encore has one colour set for the menu (M6.1267).
+/// button's colours are group 1, the next different ones group 2; a button whose colours go with a group's is in it
+/// (the first such group), any other (or one without layers) in group 1. Colours go with each other when each layer
+/// both have is of the same colour and draws at the same contrast ([`disccraft_project::layer_contrast`], M6.1464:
+/// Encore puts a button of `(=1)` at 40 % into another group than one of `(=1)` at 100 %, and one with a `(=2)` layer
+/// with one without), and a group takes the colours of the layers of the buttons put into it that it has none of
+/// yet. The buttons of a menu of pages are all its pages' in order, the first page's first: Encore has one colour set
+/// for the menu (M6.1267).
 fn psd_groups<'a>(buttons: impl IntoIterator<Item = &'a PsdMenuButton>) -> PsdGroups {
     psd_groups_after(Vec::new(), buttons)
 }
@@ -2504,29 +2951,34 @@ fn psd_groups<'a>(buttons: impl IntoIterator<Item = &'a PsdMenuButton>) -> PsdGr
 /// [`psd_groups`] going on from the colours of groups already `found` (a PSD taken in as a page of a menu with
 /// them).
 fn psd_groups_after<'a>(
-    mut found: Vec<[Option<[u8; 3]>; 3]>,
+    mut found: Vec<GroupColors>,
     buttons: impl IntoIterator<Item = &'a PsdMenuButton>,
 ) -> PsdGroups {
     let groups = buttons
         .into_iter()
         .map(|button| {
-            let colors = button.subpicture_colors;
-            if colors.iter().all(Option::is_none) {
+            let colors = &button.subpicture_colors;
+            if colors.is_empty() {
                 return 1;
             }
-            if let Some(index) = found.iter().position(|group| *group == colors) {
+            if let Some((index, group)) = found
+                .iter_mut()
+                .enumerate()
+                .find(|(_, group)| group.takes(colors))
+            {
+                group.add(colors);
                 return u8::try_from(index + 1).unwrap_or(1);
             }
             if found.len() < 2 {
-                found.push(colors);
+                found.push(*colors);
                 return u8::try_from(found.len()).unwrap_or(1);
             }
             1
         })
         .collect();
     PsdGroups {
-        first: found.first().copied().unwrap_or([None; 3]),
-        second: found.get(1).copied().unwrap_or([None; 3]),
+        first: found.first().copied().unwrap_or_default(),
+        second: found.get(1).copied().unwrap_or_default(),
         groups,
     }
 }
@@ -2561,9 +3013,28 @@ impl Fitting {
     }
 }
 
+/// A PSD button's subpicture as a button keeps it: its `(=n)` layers' values, and the layers in their own colours
+/// (M6.335, for rich-colour Blu-ray highlights).
+pub(crate) fn psd_subpicture(
+    sub: &disccraft_photo::PsdSubpicture,
+) -> Option<disccraft_project::Subpicture> {
+    let (width, height) = (
+        u16::try_from(sub.width).ok()?,
+        u16::try_from(sub.height).ok()?,
+    );
+    let mut made = disccraft_project::Subpicture::from_values(width, height, &sub.values)?;
+    made.color_layers = sub.layers.each_ref().map(|layer| {
+        layer
+            .as_deref()
+            .and_then(|rgba| disccraft_project::ColorLayer::from_rgba(width, height, rgba))
+    });
+    Some(made)
+}
+
 /// The buttons of a layered PSD menu (their names, places in the project's frame and video thumbnails) by page
 /// (the top level's first, then each `(#)` group's, M10.27; one page without groups), the PSD as an image asset (the
-/// same path reuses it), and where the PSD lies in the frame, as `fitting` says (M6.1285).
+/// same path reuses it), and where the PSD lies in the frame, as `fitting` says (M6.1285). An error for a PSD with more
+/// buttons than a menu takes ([`few_enough`]).
 fn psd_buttons(
     session: &mut Session,
     path: &str,
@@ -2571,6 +3042,10 @@ fn psd_buttons(
 ) -> Result<(Vec<Vec<PsdMenuButton>>, AssetId, Option<PsdFit>), String> {
     let psd = disccraft_photo::load_psd_menu(std::path::Path::new(path))
         .map_err(|error| error.to_string())?;
+    few_enough(psd.buttons.len())?;
+    for (_, buttons) in &psd.pages {
+        few_enough(buttons.len())?;
+    }
     let frame = disccraft_project::frame_size(&session.project.settings);
     let fit = fitting.fit(path, (psd.width, psd.height), frame);
     let place = disccraft_project::CanvasPlace::new((psd.width, psd.height), frame, fit.as_ref());
@@ -2581,20 +3056,7 @@ fn psd_buttons(
         let thumbnail = button
             .thumbnail
             .and_then(|area| disccraft_project::ThumbnailArea::within(rect, place.to_frame(area)));
-        let subpicture = button.subpicture.as_ref().and_then(|sub| {
-            let (width, height) = (
-                u16::try_from(sub.width).ok()?,
-                u16::try_from(sub.height).ok()?,
-            );
-            let mut made = disccraft_project::Subpicture::from_values(width, height, &sub.values)?;
-            // M6.335: the layers in their own colours, for rich-colour Blu-ray highlights.
-            made.color_layers = sub.layers.each_ref().map(|layer| {
-                layer
-                    .as_deref()
-                    .and_then(|rgba| disccraft_project::ColorLayer::from_rgba(width, height, rgba))
-            });
-            Some(made)
-        });
+        let subpicture = button.subpicture.as_ref().and_then(psd_subpicture);
         PsdMenuButton {
             name: button.name.clone(),
             kind: match button.kind {
@@ -2606,10 +3068,7 @@ fn psd_buttons(
             rect,
             thumbnail,
             subpicture,
-            subpicture_colors: button
-                .subpicture
-                .as_ref()
-                .map_or([None; 3], |sub| sub.colors),
+            subpicture_colors: GroupColors::of_button(button.subpicture.as_ref()),
             layer_id: button.layer_id,
         }
     };
@@ -2639,16 +3098,23 @@ fn psd_buttons(
     Ok((pages, asset, fit))
 }
 
-/// Encore's 新規ページを追加: an empty page after the menu's last page, with the first page's look and settings.
+/// Encore's 新規ページを追加: an empty page after the menu's last page, with the first page's look and settings; M6.1467:
+/// with the buttons of "spec", a menu of the library (Encore's Create New Menu Page there).
 fn run_add_page(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     if session.project.menu(menu_id).is_none() {
         return Err(format!("menu {} does not exist", menu_id.0));
     }
-    let page = session
-        .project
-        .add_menu_page(menu_id)
-        .map_err(|error| error.to_string())?;
+    let page = match params.get("spec") {
+        None => session.project.add_menu_page(menu_id),
+        Some(spec) => {
+            let spec: disccraft_project::MenuSpec = serde_json::from_value(spec.clone())
+                .map_err(|error| format!("parameter \"spec\" is not a menu spec: {error}"))?;
+            check_spec_buttons(&spec)?;
+            session.project.add_menu_page_from_spec(menu_id, &spec)
+        }
+    }
+    .map_err(|error| error.to_string())?;
     let number = session.project.menu_page_number(page);
     Ok(object(&[
         ("menu", Value::from(page.0)),
@@ -2678,11 +3144,23 @@ fn run_replace(session: &mut Session, params: &Value) -> CommandResult {
             fit = psd_fit;
             let rects = pages.into_iter().next().unwrap_or_default();
             let groups = psd_groups(&rects);
+            let (mut colors, mut opacities) = ([[None; 3]; 2], [[None; 3]; 2]);
+            for ((group, colors), opacities) in [groups.first, groups.second]
+                .iter()
+                .zip(&mut colors)
+                .zip(&mut opacities)
+            {
+                group.give(colors, opacities);
+            }
+            let [first_colors, second_colors] = colors;
+            let [first_opacities, second_opacities] = opacities;
             disccraft_project::MenuDesign {
                 background: MenuBackground::image(asset),
                 colors: None,
-                subpicture_colors: groups.first,
-                second_subpicture_colors: groups.second,
+                subpicture_colors: first_colors,
+                second_subpicture_colors: second_colors,
+                subpicture_opacities: first_opacities,
+                second_subpicture_opacities: second_opacities,
                 buttons: rects
                     .into_iter()
                     .zip(groups.groups.iter().copied().chain(std::iter::repeat(1)))
@@ -2709,9 +3187,7 @@ fn run_replace(session: &mut Session, params: &Value) -> CommandResult {
         (None, None, Some(spec)) => {
             let spec: disccraft_project::MenuSpec = serde_json::from_value(spec.clone())
                 .map_err(|error| format!("parameter \"spec\" is not a menu spec: {error}"))?;
-            if spec.buttons.len() > 36 {
-                return Err("a menu spec holds at most 36 buttons".to_string());
-            }
+            check_spec_buttons(&spec)?;
             session.project.menu_design_from_spec(&spec)
         }
         _ => return Err("give exactly one of \"path\", \"preset\" or \"spec\"".to_string()),
@@ -2725,11 +3201,14 @@ fn run_replace(session: &mut Session, params: &Value) -> CommandResult {
     }
     // The menu's own file it followed before goes (M6.399).
     session.project.drop_unused_menu_files();
-    Ok(empty_object())
+    Ok(object(&[(
+        "buttonsNotOnDisc",
+        past_the_disc(&session.project, &[menu_id]),
+    )]))
 }
 
 /// Make a movie rendered from the menu (EffectCraft) the menu's motion background: the movie becomes a video
-/// asset (the same path reuses it) looped for its length (1 to 30 seconds), and the button texts and text objects
+/// asset (the same path reuses it) looped for its length, and the button texts and text objects
 /// are cleared, as they are in the movie.
 fn run_apply_motion(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
@@ -2763,6 +3242,7 @@ fn run_apply_motion(session: &mut Session, params: &Value) -> CommandResult {
         layers: None,
     };
     menu.psd_layer_eyes.clear();
+    menu.psd_layer_places.clear();
     // No PSD is drawn over the movie (M6.1285).
     menu.psd_fit = None;
     menu.texts.clear();
@@ -2875,9 +3355,10 @@ mod tests {
     use serde_json::{Map, Value};
     use std::error::Error;
 
-    /// M6.284: Edit ▸ Paste as Subpicture — a copied layer's shape where it covers the button becomes colour 1 of
-    /// the button's subpicture, added to what it had; a layer that misses the button is refused. M6.329: a layer
-    /// that reaches past the button widens the subpicture and the button to it, the text staying where it was.
+    /// M6.284: Edit ▸ Paste as Subpicture — a copied layer's shape becomes colour 1 of the button's subpicture, added
+    /// to what it had. M6.1318: as in Encore, the shape is centred on the button wherever the layer lay (a layer away
+    /// from the button too). M6.329: a shape that reaches past the button widens the subpicture and the button to it,
+    /// the text staying where it was.
     #[test]
     fn a_layer_is_pasted_as_a_buttons_subpicture() -> Result<(), Box<dyn Error>> {
         let mut session = Session::new();
@@ -2898,7 +3379,7 @@ mod tests {
                 "opacity": 20,
             })
         };
-        // A 50 x 40 box over the button's left part, at 30 % into it.
+        // A 50 x 40 box over the button's left part: centred on the button, x 75..125 and y 20..60 in it.
         session.execute(
             "button.pasteSubpicture",
             &serde_json::json!({ "menu": menu.0, "button": 0, "graphic": shape(150, 110, 50, 40) }),
@@ -2916,10 +3397,11 @@ mod tests {
         let (width, height, pixels) = values(&session).ok_or("no subpicture")?;
         assert_eq!((width, height), (200, 80));
         let at = |pixels: &[u8], x: usize, y: usize| pixels.get(y * 200 + x).copied();
-        assert_eq!(at(&pixels, 50, 10), Some(1));
-        assert_eq!(at(&pixels, 99, 49), Some(1));
-        assert_eq!(at(&pixels, 100, 10), Some(0));
-        assert_eq!(at(&pixels, 49, 10), Some(0));
+        assert_eq!(at(&pixels, 75, 20), Some(1));
+        assert_eq!(at(&pixels, 124, 59), Some(1));
+        assert_eq!(at(&pixels, 125, 20), Some(0));
+        assert_eq!(at(&pixels, 74, 20), Some(0));
+        assert_eq!(at(&pixels, 100, 19), Some(0));
         assert_eq!(pixels.iter().filter(|value| **value == 1).count(), 50 * 40);
         let button = |session: &Session| {
             session
@@ -2929,40 +3411,31 @@ mod tests {
                 .cloned()
         };
         assert_eq!(button(&session).ok_or("button")?.rect, rect);
-        // A second layer adds to it, reaching 50 past the button's right and 70 past its bottom: the subpicture
+        // A second, 100 x 100, adds to it: centred on the button it reaches 10 above and below it, so the subpicture
         // covers both, the button widens to it and its content box (where the text is) stays.
         session.execute(
             "button.pasteSubpicture",
             &serde_json::json!({ "menu": menu.0, "button": 0, "graphic": shape(250, 150, 100, 100) }),
         )?;
         let (width, height, pixels) = values(&session).ok_or("no subpicture")?;
-        assert_eq!((width, height), (250, 150));
-        let wide = |pixels: &[u8], x: usize, y: usize| pixels.get(y * 250 + x).copied();
-        // The first layer where it was, the second past the button's corner.
-        assert_eq!(wide(&pixels, 60, 20), Some(1));
-        assert_eq!(wide(&pixels, 100, 10), Some(0));
-        assert_eq!(wide(&pixels, 249, 149), Some(1));
-        assert_eq!(wide(&pixels, 149, 49), Some(0));
+        assert_eq!((width, height), (200, 100));
+        let wide = |pixels: &[u8], x: usize, y: usize| pixels.get(y * 200 + x).copied();
+        // The first shape where it was (now 10 lower in the taller area), the second x 50..150 over the whole height.
+        assert_eq!(wide(&pixels, 76, 35), Some(1));
+        assert_eq!(wide(&pixels, 50, 0), Some(1));
+        assert_eq!(wide(&pixels, 149, 99), Some(1));
+        assert_eq!(wide(&pixels, 49, 5), Some(0));
+        assert_eq!(wide(&pixels, 10, 50), Some(0));
         let widened = button(&session).ok_or("button")?;
-        assert_eq!(
-            widened.rect,
-            disccraft_project::Rect {
-                x: 100,
-                y: 100,
-                w: 250,
-                h: 150
-            }
-        );
+        let tall = disccraft_project::Rect {
+            x: 100,
+            y: 90,
+            w: 200,
+            h: 100,
+        };
+        assert_eq!(widened.rect, tall);
         assert_eq!(widened.content_box(), rect);
-        assert_eq!(
-            widened.subpicture_rect(),
-            Some(disccraft_project::Rect {
-                x: 100,
-                y: 100,
-                w: 250,
-                h: 150
-            })
-        );
+        assert_eq!(widened.subpicture_rect(), Some(tall));
         // Taking the subpicture away fits the button to its content again.
         session.execute(
             "button.setSubpicture",
@@ -2970,18 +3443,16 @@ mod tests {
         )?;
         let fitted = button(&session).ok_or("button")?;
         assert_eq!((fitted.rect, fitted.body), (rect, None));
+        // A layer away from the button is pasted on it too (Encore's).
         session.execute(
             "button.pasteSubpicture",
-            &serde_json::json!({ "menu": menu.0, "button": 0, "graphic": shape(250, 150, 100, 100) }),
+            &serde_json::json!({ "menu": menu.0, "button": 0, "graphic": shape(0, 0, 50, 50) }),
         )?;
-        assert!(
-            session
-                .execute(
-                    "button.pasteSubpicture",
-                    &serde_json::json!({ "menu": menu.0, "button": 0, "graphic": shape(0, 0, 50, 50) }),
-                )
-                .is_err()
-        );
+        let (width, height, pixels) = values(&session).ok_or("no subpicture")?;
+        assert_eq!((width, height), (200, 80));
+        assert_eq!(at(&pixels, 100, 40), Some(1));
+        assert_eq!(at(&pixels, 74, 40), Some(0));
+        assert_eq!(button(&session).ok_or("button")?.rect, rect);
         assert!(
             session
                 .execute(
@@ -2993,8 +3464,255 @@ mod tests {
         Ok(())
     }
 
-    /// M6.360: on a button turned a quarter clockwise, a layer that reaches past it widens the subpicture in the
-    /// button's upright frame: drawn turned, the subpicture covers the layer where it lies on screen.
+    /// M6.1339: as Encore CS6 pastes (encore-behavior 9.87): a shape centred past the frame's left edge is cut there,
+    /// not moved in (300 wide on a button at x 10..110: x 0..209), and an image's pixels are marked from alpha 64 of
+    /// 255 on (a layer whose alpha runs 0 to 255 left to right: from its 65th column).
+    #[test]
+    fn a_pasted_layer_is_cut_at_the_frame_and_marked_from_a_quarter() -> Result<(), Box<dyn Error>>
+    {
+        let dir = disccraft_test_support::TempDir::new("paste-subpicture")?;
+        let ramp = dir.join("ramp.png");
+        let mut data = Vec::with_capacity(256 * 40 * 4);
+        for _ in 0..40 {
+            for alpha in 0..=255_u8 {
+                data.extend_from_slice(&[255, 255, 255, alpha]);
+            }
+        }
+        let mut encoder = png::Encoder::new(std::fs::File::create(&ramp)?, 256, 40);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(&data)?;
+        let mut session = Session::new();
+        let asset = session.project.add_asset(&ramp)?;
+        let menu = session.project.add_menu(None)?;
+        let rect = |x: u16, y: u16, w: u16, h: u16| disccraft_project::Rect { x, y, w, h };
+        for place in [rect(10, 300, 100, 70), rect(200, 100, 200, 70)] {
+            let _ = session
+                .project
+                .add_button(menu, String::new(), Some(place), Link::NotSet)?;
+        }
+        session.execute(
+            "button.pasteSubpicture",
+            &serde_json::json!({ "menu": menu.0, "button": 0, "graphic": {
+                "rect": { "x": 400, "y": 20, "w": 300, "h": 20 },
+                "kind": { "shape": { "shape": "rectangle", "color": [255, 255, 0] } },
+            } }),
+        )?;
+        session.execute(
+            "button.pasteSubpicture",
+            &serde_json::json!({ "menu": menu.0, "button": 1, "graphic": {
+                "rect": { "x": 232, "y": 400, "w": 256, "h": 40 },
+                "kind": { "image": { "asset": asset.0 } },
+            } }),
+        )?;
+        let buttons = session.project.menu(menu).ok_or("menu")?.buttons.clone();
+        let marked = |index: usize| -> Result<_, Box<dyn Error>> {
+            let button = buttons.get(index).ok_or("button")?;
+            let area = button.subpicture_rect().ok_or("no subpicture")?;
+            let values = button
+                .subpicture
+                .as_ref()
+                .and_then(|subpicture| subpicture.values())
+                .ok_or("no values")?;
+            let at = move |x: u16, y: u16| {
+                values
+                    .get(usize::from(y - area.y) * usize::from(area.w) + usize::from(x - area.x))
+                    .copied()
+            };
+            Ok((button.rect, area, at))
+        };
+        // Centred, the shape is x -90..210 and y 325..345: cut at the left edge.
+        let (button, area, at) = marked(0)?;
+        assert_eq!(area, rect(0, 300, 210, 70));
+        assert_eq!(button, area);
+        assert_eq!((at(0, 325), at(209, 344)), (Some(1), Some(1)));
+        assert_eq!((at(0, 324), at(100, 345)), (Some(0), Some(0)));
+        // The image, x 172..428 and y 115..155: alpha 63 at x 235 is not marked, alpha 64 at x 236 is. M6.1386: the
+        // button reaches its pixels that are not transparent, from x 173 (alpha 1), as Encore's (before, from 172).
+        let (button, area, at) = marked(1)?;
+        assert_eq!(area, rect(173, 100, 255, 70));
+        assert_eq!(button, area);
+        assert_eq!((at(235, 130), at(236, 130)), (Some(0), Some(1)));
+        assert_eq!((at(427, 115), at(427, 154)), (Some(1), Some(1)));
+        assert_eq!((at(300, 114), at(300, 155)), (Some(0), Some(0)));
+        Ok(())
+    }
+
+    /// M6.1386, as Encore CS6 pastes a layer of a menu's PSD (docs/encore-behavior.md 9.79, 9.87): the layer (hidden
+    /// too) as the menu draws it, its pixels' box centred on the button, marked from alpha 64; the button reaches its
+    /// pixels that are not transparent. Where the menu scaled it (the Direct Selection tool), as it is drawn there; on
+    /// a button of another menu too. A layer the PSD does not have, a menu without a PSD, and both or neither of the
+    /// two parameters are refused.
+    #[test]
+    fn a_psd_layer_is_pasted_as_a_buttons_subpicture() -> Result<(), Box<dyn Error>> {
+        use disccraft_photo::PsdLayer;
+        let dir = disccraft_test_support::TempDir::new("paste-psd-layer")?;
+        // A hidden ramp at x 233..488, y 400..440: alpha 1 to 255, left to right.
+        let mut ramp = vec![0_u8; 720 * 480 * 4];
+        for y in 400..440_usize {
+            for x in 233..488_usize {
+                let at = (y * 720 + x) * 4;
+                if let Some(pixel) = ramp.get_mut(at..at + 4) {
+                    pixel.copy_from_slice(&[255, 255, 0, u8::try_from(x - 232)?]);
+                }
+            }
+        }
+        let set = |name: &str, (x, y): (u32, u32)| {
+            psd_group(
+                &format!("(+) {name}"),
+                vec![psd_raster(
+                    "art",
+                    psd_fill(x, y, x + 200, y + 60, [200, 40, 40, 255]),
+                )],
+            )
+        };
+        let path = dir.join("Paste.psd");
+        write_menu_psd(
+            &path,
+            720,
+            480,
+            &[
+                psd_raster("Background", psd_fill(0, 0, 720, 480, [20, 30, 90, 255])),
+                PsdLayer::Raster {
+                    name: "Ramp".to_owned(),
+                    rgba: ramp,
+                    visible: false,
+                },
+                set("A", (200, 100)),
+                set("B", (420, 300)),
+            ],
+        )?;
+        let mut session = Session::new();
+        let imported = session.execute(
+            "menu.import",
+            &serde_json::json!({ "path": path.to_string_lossy() }),
+        )?;
+        let menu = MenuId(value_u64(&imported, "menu")?);
+        let tree = disccraft_photo::psd_layer_tree(&path)?;
+        let layer = psd_node(&tree, "Ramp")
+            .and_then(|node| node.id)
+            .ok_or("Ramp")?;
+        let rect = |x: u16, y: u16, w: u16, h: u16| disccraft_project::Rect { x, y, w, h };
+        let index = |session: &Session, name: &str| -> Result<usize, Box<dyn Error>> {
+            let found = session.project.menu(menu).ok_or("menu")?;
+            Ok(found
+                .buttons
+                .iter()
+                .position(|button| button.name == name)
+                .ok_or("button")?)
+        };
+        let a = index(&session, "A")?;
+        assert_eq!(
+            session.project.menu(menu).ok_or("menu")?.buttons[a].rect,
+            rect(200, 100, 200, 60)
+        );
+        let paste = |session: &mut Session, menu: MenuId, button: usize, from: Value| {
+            session.execute(
+                "button.pasteSubpicture",
+                &serde_json::json!({ "menu": menu.0, "button": button, "psdLayer": from }),
+            )
+        };
+        paste(
+            &mut session,
+            menu,
+            a,
+            serde_json::json!({ "menu": menu.0, "layer": layer }),
+        )?;
+        let marked = |session: &Session, menu: MenuId, index: usize| -> Result<_, Box<dyn Error>> {
+            let button = session
+                .project
+                .menu(menu)
+                .and_then(|menu| menu.buttons.get(index))
+                .cloned()
+                .ok_or("button")?;
+            let area = button.subpicture_rect().ok_or("no subpicture")?;
+            let values = button
+                .subpicture
+                .as_ref()
+                .and_then(|subpicture| subpicture.values())
+                .ok_or("no values")?;
+            let at = move |x: u16, y: u16| {
+                values
+                    .get(usize::from(y - area.y) * usize::from(area.w) + usize::from(x - area.x))
+                    .copied()
+            };
+            Ok((button.rect, area, at))
+        };
+        // Its 255 x 40 pixels centred on A (x 200..400, y 100..160): x 172..427, y 110..150, alpha a at x 171 + a.
+        let (button, area, at) = marked(&session, menu, a)?;
+        assert_eq!(area, rect(172, 100, 255, 60));
+        assert_eq!(button, area);
+        assert_eq!((at(234, 130), at(235, 130)), (Some(0), Some(1)));
+        assert_eq!((at(426, 110), at(426, 149)), (Some(1), Some(1)));
+        assert_eq!((at(300, 109), at(300, 150)), (Some(0), Some(0)));
+
+        // Scaled to 255 x 80 on the menu: pasted on B (x 420..620, y 300..360) as it is drawn, y 290..370.
+        session.execute(
+            "menu.scalePsdLayers",
+            &serde_json::json!({"menu": menu.0, "layers": [
+                {"layer": layer, "x": 233, "y": 360, "width": 255, "height": 80}
+            ]}),
+        )?;
+        let b = index(&session, "B")?;
+        paste(
+            &mut session,
+            menu,
+            b,
+            serde_json::json!({ "menu": menu.0, "layer": layer }),
+        )?;
+        // (Resampled: its edges within a pixel or two. Unscaled, it would be y 310..350.)
+        let (_, area, at) = marked(&session, menu, b)?;
+        assert!(
+            area.x.abs_diff(392) <= 2
+                && area.w.abs_diff(255) <= 2
+                && area.y.abs_diff(290) <= 1
+                && area.h.abs_diff(80) <= 2,
+            "{area:?}"
+        );
+        assert_eq!((at(600, 300), at(600, 360)), (Some(1), Some(1)));
+
+        // On a button of another menu.
+        let other = session.project.add_menu(None)?;
+        let _ = session.project.add_button(
+            other,
+            "Play".to_owned(),
+            Some(rect(100, 100, 300, 60)),
+            Link::NotSet,
+        )?;
+        paste(
+            &mut session,
+            other,
+            0,
+            serde_json::json!({ "menu": menu.0, "layer": layer }),
+        )?;
+        let (_, area, at) = marked(&session, other, 0)?;
+        assert!(
+            (area.x, area.w) == (100, 300) && area.y.abs_diff(90) <= 1 && area.h.abs_diff(80) <= 2,
+            "{area:?}"
+        );
+        assert_eq!((at(300, 95), at(300, 165)), (Some(1), Some(1)));
+
+        // Refused: a layer it does not have, a menu without a PSD, both and neither.
+        let refused = [
+            serde_json::json!({ "menu": menu.0, "button": a, "psdLayer": { "menu": menu.0, "layer": 9_999 } }),
+            serde_json::json!({ "menu": menu.0, "button": a, "psdLayer": { "menu": other.0, "layer": layer } }),
+            serde_json::json!({ "menu": menu.0, "button": a, "psdLayer": { "menu": menu.0, "layer": layer },
+                "graphic": { "rect": { "x": 0, "y": 0, "w": 10, "h": 10 },
+                    "kind": { "shape": { "shape": "rectangle", "color": [0, 0, 255] } } } }),
+            serde_json::json!({ "menu": menu.0, "button": a }),
+        ];
+        for params in refused {
+            assert!(
+                session.execute("button.pasteSubpicture", &params).is_err(),
+                "{params}"
+            );
+        }
+        Ok(())
+    }
+
+    /// M6.360: on a button turned a quarter clockwise, a shape that reaches past it widens the subpicture in the
+    /// button's upright frame: drawn turned, the subpicture covers the shape where it lies on screen (M6.1318: centred
+    /// on the button there).
     #[test]
     fn a_layer_is_pasted_on_a_turned_button() -> Result<(), Box<dyn Error>> {
         let mut session = Session::new();
@@ -3015,11 +3733,12 @@ mod tests {
         {
             button.orientation.angle = 900;
         }
-        // On screen the button covers x 260..340, y 140..340; the layer x 330..390, y 300..360 reaches past it.
+        // On screen the button covers x 260..340, y 140..340; the 60 x 240 shape, centred on it, x 270..330 and
+        // y 120..360, reaches past its top and bottom.
         session.execute(
             "button.pasteSubpicture",
             &serde_json::json!({ "menu": menu.0, "button": 0, "graphic": {
-                "rect": { "x": 330, "y": 300, "w": 60, "h": 60 },
+                "rect": { "x": 0, "y": 0, "w": 60, "h": 240 },
                 "kind": { "shape": { "shape": "rectangle", "color": [0, 0, 255] } },
             } }),
         )?;
@@ -3029,39 +3748,38 @@ mod tests {
             .and_then(|menu| menu.buttons.first())
             .cloned()
             .ok_or("button")?;
-        // Upright, the layer is x 360..420, y 150..210: the area holds it and the content box.
+        // Upright, the shape is x 180..420, y 210..270: the area holds it and the content box.
+        let near = |a: u16, b: u16| a.abs_diff(b) <= 1;
         let area = button.subpicture_rect().ok_or("no subpicture")?;
-        assert_eq!(
-            area,
-            disccraft_project::Rect {
-                x: 200,
-                y: 150,
-                w: 220,
-                h: 130
-            }
+        assert!(
+            near(area.x, 180) && area.y == 200 && near(area.w, 240) && area.h == 80,
+            "{area:?}"
         );
         assert_eq!(button.content_box(), rect);
         let subpicture = button.subpicture.as_ref().ok_or("no subpicture")?;
         let pixels = subpicture.values().ok_or("no values")?;
-        assert_eq!((subpicture.width, subpicture.height), (220, 130));
-        let at = |x: usize, y: usize| pixels.get((y - 150) * 220 + (x - 200)).copied();
-        assert_eq!(at(410, 160), Some(1));
-        assert_eq!(at(365, 205), Some(1));
-        assert_eq!(at(355, 205), Some(0));
-        assert_eq!(at(250, 250), Some(0));
+        let at = |x: u16, y: u16| {
+            pixels
+                .get(usize::from(y - area.y) * usize::from(area.w) + usize::from(x - area.x))
+                .copied()
+        };
+        assert_eq!(at(190, 240), Some(1));
+        assert_eq!(at(410, 265), Some(1));
+        assert_eq!(at(300, 240), Some(1));
+        assert_eq!(at(190, 205), Some(0));
+        assert_eq!(at(250, 275), Some(0));
         let count = pixels.iter().filter(|value| **value == 1).count();
-        assert!((3500..=3700).contains(&count), "{count}");
-        // The button's rectangle takes in the turned area: x 260..390, y 140..360 on screen.
-        let near = |a: u16, b: u16| a.abs_diff(b) <= 1;
+        assert!((14_000..=14_800).contains(&count), "{count}");
+        // The button's rectangle takes in the turned area: x 260..340, y 120..360 on screen.
         assert!(
             near(button.rect.x, 260)
-                && near(button.rect.y, 140)
-                && near(button.rect.w, 130)
-                && near(button.rect.h, 220),
+                && near(button.rect.y, 120)
+                && near(button.rect.w, 80)
+                && near(button.rect.h, 240),
             "{:?}",
             button.rect
         );
-        // The highlight shows the layer where it lies on screen.
+        // The highlight shows the shape where it lies on screen.
         let highlight = disccraft_menu::render_menu(
             &session.project,
             session.project.menu(menu).ok_or("menu")?,
@@ -3074,9 +3792,9 @@ mod tests {
                 .get(usize::from(dy) * usize::from(highlight.width) + usize::from(dx))
                 .copied()
         };
-        assert_ne!(shown(385, 355), Some(0));
-        assert_ne!(shown(335, 305), Some(0));
-        assert_eq!(shown(300, 240), Some(0));
+        assert_ne!(shown(300, 125), Some(0));
+        assert_ne!(shown(275, 355), Some(0));
+        assert_eq!(shown(265, 240), Some(0));
         Ok(())
     }
 
@@ -3263,10 +3981,9 @@ mod tests {
             w,
             h,
             &[
-                PsdLayer::Raster {
-                    name: "Background".to_owned(),
+                // (M6.1324: a Background, as Photoshop keeps one: a picture set takes its place.)
+                PsdLayer::Background {
                     rgba: [255, 255, 255, 255].repeat((w * h) as usize),
-                    visible: true,
                 },
                 PsdLayer::Group {
                     name: "(+) Play".to_owned(),
@@ -3329,8 +4046,10 @@ mod tests {
                 .menu(id)
                 .and_then(|menu| menu.buttons.first().map(|button| button.rect))
         };
-        // 864 x 480's (40, 40) 60 x 40: at x 3 + 40 x 713 / 864 on 16:9; at y 58 + 40 x 364 / 480 on 4:3.
-        assert_eq!(button_of(&session, wide), Some(rect(36, 40, 49, 40)));
+        // 864 x 480's (40, 40) 60 x 40 on 16:9: across by the PSD's exact width (M6.1366, 712.8 from x 3.6), from
+        // 3.6 + 40 x 712.8 / 864 (36.6, the nearest 37) to 3.6 + 100 x 712.8 / 864 (86.1). On 4:3 it moves with the
+        // PSD from 713 wide at x 3 to 720 at 0 (x 37 x 720 / 713 - 3, 34) and to y 58 + 40 x 364 / 480.
+        assert_eq!(button_of(&session, wide), Some(rect(37, 40, 49, 40)));
         session.execute(
             "menu.setAspect",
             &serde_json::json!({ "menu": wide.0, "aspect": "4:3" }),
@@ -3339,7 +4058,7 @@ mod tests {
             fit_of(&session, wide),
             Some((false, Some(rect(0, 58, 720, 364))))
         );
-        assert_eq!(button_of(&session, wide), Some(rect(33, 88, 49, 30)));
+        assert_eq!(button_of(&session, wide), Some(rect(34, 88, 49, 30)));
         session.execute(
             "menu.setAspect",
             &serde_json::json!({ "menu": narrow.0, "aspect": "16:9" }),
@@ -3383,7 +4102,9 @@ mod tests {
             menu.psd_fit,
             Some(disccraft_project::PsdFit {
                 canvas: [640, 480],
-                rect: rect(8, 0, 704, 480)
+                rect: rect(8, 0, 704, 480),
+                nearest: true,
+                exact_width: Some([704, 1]),
             })
         );
         let button = menu.buttons.first().ok_or("button")?;
@@ -3562,7 +4283,8 @@ mod tests {
                 )
                 .is_err()
         );
-        // A second 4:3 menu is a warning, not an error.
+        // A second 4:3 menu: a DVD puts it into a title set's menus (M6.1301), an SD Blu-ray shows it at 16:9 (a
+        // warning, not an error).
         let second = value_u64(&session.execute("menu.create", &obj(&[]))?, "menu")?;
         assert!(
             !session
@@ -3571,13 +4293,16 @@ mod tests {
                 .ok_or("menu")?
                 .widescreen
         );
-        assert!(
-            session
-                .project
+        let mixes = |project: &disccraft_project::Project| {
+            project
                 .check()
                 .iter()
                 .any(|problem| problem.code == "menuAspectMix")
-        );
+        };
+        assert!(!mixes(&session.project));
+        let mut sd_bluray = session.project.clone();
+        sd_bluray.settings.kind = disccraft_project::DiscKind::BluRay;
+        assert!(mixes(&sd_bluray));
         session.undo()?;
         session.undo()?;
         assert!(!session.project.menus_wide());
@@ -3650,6 +4375,61 @@ mod tests {
                 .map(|menu| menu.button_offset),
             Some(6)
         );
+        Ok(())
+    }
+
+    /// M6.1391 (docs/encore-behavior.md 9.104): a DVD project's menu takes more buttons than the 36 of a DVD's page, added,
+    /// pasted and from its library item, up to 254; the project check says so and the number keys' offset is held to the
+    /// buttons that the disc has. (The 37th was refused.)
+    #[test]
+    fn a_menu_takes_more_buttons_than_a_dvd_has() -> Result<(), Box<dyn Error>> {
+        let mut session = Session::new();
+        let menu = value_u64(&session.execute("menu.create", &obj(&[]))?, "menu")?;
+        let on = |rest: &[(&str, Value)]| {
+            let mut all = vec![("menu", Value::from(menu))];
+            all.extend(rest.iter().cloned());
+            obj(&all)
+        };
+        let add = on(&[("label", Value::from("More"))]);
+        for _ in 0..37 {
+            session.execute("menu.addButton", &add)?;
+        }
+        let buttons = |session: &Session| -> Result<Vec<disccraft_project::Button>, String> {
+            let found = session.project.menu(MenuId(menu));
+            Ok(found.ok_or("menu")?.buttons.clone())
+        };
+        let few: Vec<_> = buttons(&session)?.into_iter().take(3).collect();
+        let copies = on(&[("buttons", serde_json::to_value(&few)?)]);
+        session.execute("menu.pasteButtons", &copies)?;
+        assert_eq!(buttons(&session)?.len(), 40);
+        let said = |session: &Session| {
+            let problems = session.project.check().into_iter();
+            problems
+                .filter(|found| found.code == "tooManyButtons")
+                .count()
+        };
+        assert_eq!(said(&session), 1);
+        let offset = |value: u64| on(&[("offset", Value::from(value))]);
+        session.execute("menu.setButtonOffset", &offset(0))?;
+        assert!(session.execute("menu.setButtonOffset", &offset(1)).is_err());
+
+        // A Blu-ray's page has them all.
+        session.project.settings.kind = disccraft_project::DiscKind::BluRay;
+        assert_eq!(said(&session), 0);
+        session.execute("menu.setButtonOffset", &offset(1))?;
+
+        let spec = session.project.menu_spec(MenuId(menu)).ok_or("spec")?;
+        let spec = serde_json::to_value(&spec)?;
+        let made = session.execute("library.newMenu", &obj(&[("spec", spec)]))?;
+        let made = MenuId(value_u64(&made, "menu")?);
+        let found = session.project.menu(made).ok_or("library menu")?;
+        assert_eq!(found.buttons.len(), 40);
+
+        for _ in 40..disccraft_project::MOST_MENU_BUTTONS {
+            session.execute("menu.addButton", &add)?;
+        }
+        assert!(session.execute("menu.addButton", &add).is_err());
+        assert!(session.execute("menu.pasteButtons", &copies).is_err());
         Ok(())
     }
 
@@ -3794,6 +4574,60 @@ mod tests {
         assert_eq!(button(&session).map(|b| b.name), Some("Bonus".to_string()));
         session.undo()?;
         assert_eq!(button(&session).map(|b| b.name), Some("Extras".to_string()));
+        Ok(())
+    }
+
+    /// M6.1467: a pop-up menu does not become the title button, as in Encore (it did); a page made with a menu of the
+    /// library has its buttons over the menu's own background.
+    #[test]
+    fn a_popup_is_no_title_menu_and_a_page_takes_a_librarys_buttons() -> Result<(), Box<dyn Error>>
+    {
+        let mut session = Session::default();
+        let popup = serde_json::json!({ "popup": true });
+        let popup = value_u64(&session.execute("menu.create", &popup)?, "menu")?;
+        assert!(
+            session
+                .project
+                .menu(MenuId(popup))
+                .is_some_and(|menu| menu.popup)
+        );
+        assert_eq!(session.project.settings.title_remote, Link::NotSet);
+        let spec = disccraft_project::library_item("menu.plain-light")
+            .map(disccraft_project::MenuSpec::from)
+            .ok_or("no preset")?;
+        let from_library = serde_json::json!({ "spec": spec, "popup": true });
+        let made = session.execute("library.newMenu", &from_library)?;
+        let made = value_u64(&made, "menu")?;
+        assert!(
+            session
+                .project
+                .menu(MenuId(made))
+                .is_some_and(|menu| menu.popup)
+        );
+        let root = value_u64(
+            &session.execute("menu.create", &serde_json::json!({}))?,
+            "menu",
+        )?;
+        let title = Link::Menu {
+            id: MenuId(root),
+            button: None,
+        };
+        assert_eq!(session.project.settings.title_remote, title);
+
+        let colour = serde_json::json!({ "menu": root, "color": "#0a141e" });
+        session.execute("menu.setBackground", &colour)?;
+        let page = serde_json::json!({ "menu": root, "spec": spec });
+        let page = value_u64(&session.execute("menu.addPage", &page)?, "menu")?;
+        let first = session.project.menu(MenuId(root)).ok_or("no menu")?;
+        let page = session.project.menu(MenuId(page)).ok_or("no page")?;
+        assert_eq!(page.page_of, Some(MenuId(root)));
+        assert_eq!(page.background, first.background);
+        assert_eq!(page.text_color, spec.text);
+        let labels = page.buttons.iter().map(|button| button.label.clone());
+        let wanted = spec.buttons.iter().map(|button| button.label.clone());
+        assert_eq!(labels.collect::<Vec<_>>(), wanted.collect::<Vec<_>>());
+        let wrong = serde_json::json!({ "menu": root, "spec": 3 });
+        assert!(session.execute("menu.addPage", &wrong).is_err());
         Ok(())
     }
 
@@ -4096,6 +4930,103 @@ mod tests {
             menu.buttons.first().map(|button| button.highlight_group),
             Some(1)
         );
+        Ok(())
+    }
+
+    /// M6.1298: a new menu offers Encore's two highlight groups: group 3 is refused for a button and for the colour
+    /// set, and a whole set of two groups keeps the menu's third, one with a third that differs is refused. A menu
+    /// made before with a button in group 3 keeps it: its other buttons can join it, its colours can be changed, and
+    /// it loads and saves as it was.
+    #[test]
+    fn new_menus_offer_two_highlight_groups_and_old_ones_keep_the_third()
+    -> Result<(), Box<dyn Error>> {
+        let mut session = Session::new();
+        let menu = value_u64(&session.execute("menu.create", &obj(&[]))?, "menu")?;
+        for label in ["One", "Two"] {
+            session.execute(
+                "menu.addButton",
+                &obj(&[("menu", Value::from(menu)), ("label", Value::from(label))]),
+            )?;
+        }
+        let group = |button: u64, group: u64| {
+            obj(&[
+                ("menu", Value::from(menu)),
+                ("button", Value::from(button)),
+                ("group", Value::from(group)),
+            ])
+        };
+        let colour = |group: u64| {
+            obj(&[
+                ("menu", Value::from(menu)),
+                ("group", Value::from(group)),
+                ("selected", Value::from("#00FF00")),
+            ])
+        };
+        session.execute("button.setHighlightGroup", &group(0, 2))?;
+        session.execute("menu.setColorSet", &colour(2))?;
+        let refused = session
+            .execute("button.setHighlightGroup", &group(1, 3))
+            .err()
+            .ok_or("group 3 taken")?;
+        assert!(refused.contains("must be 1 or 2"), "{refused}");
+        assert!(session.execute("menu.setColorSet", &colour(3)).is_err());
+        let third = |session: &Session| {
+            session
+                .project
+                .menu(MenuId(menu))
+                .map(|found| found.color_set_or_default().groups[2])
+        };
+        let before = third(&session).ok_or("menu")?;
+        let mut set = serde_json::to_value(
+            session
+                .project
+                .menu(MenuId(menu))
+                .ok_or("menu")?
+                .color_set_or_default(),
+        )?;
+        // Two groups: the third stays the menu's.
+        let mut changed = set.clone();
+        if let Some(groups) = changed["groups"].as_array_mut() {
+            groups.truncate(2);
+            groups[1]["selected"] = serde_json::json!([1, 2, 3]);
+        }
+        session.execute(
+            "menu.replaceColorSet",
+            &obj(&[("menu", Value::from(menu)), ("colorSet", changed)]),
+        )?;
+        assert_eq!(third(&session), Some(before));
+        // A third that differs is refused, the same one taken (a set read and given back).
+        set["groups"][2]["selected"] = serde_json::json!([9, 9, 9]);
+        let replace = |set: &Value| obj(&[("menu", Value::from(menu)), ("colorSet", set.clone())]);
+        assert!(
+            session
+                .execute("menu.replaceColorSet", &replace(&set))
+                .is_err()
+        );
+        set["groups"][2] = serde_json::to_value(before)?;
+        session.execute("menu.replaceColorSet", &replace(&set))?;
+
+        // A menu made before with a button in group 3: as saved, it loads, keeps its set and saves the same.
+        session
+            .project
+            .menu_mut(MenuId(menu))
+            .and_then(|found| found.buttons.get_mut(1))
+            .ok_or("button")?
+            .highlight_group = 3;
+        let saved = disccraft_project::to_json(&session.project)?;
+        let loaded = disccraft_project::from_json(&saved)?;
+        assert_eq!(disccraft_project::to_json(&loaded)?, saved);
+        assert_eq!(loaded.highlight_groups(MenuId(menu)), 3);
+        // Its buttons can join group 3 and its colours change.
+        session.execute("button.setHighlightGroup", &group(0, 3))?;
+        session.execute("menu.setColorSet", &colour(3))?;
+        assert_eq!(
+            third(&session).map(|group| group.selected),
+            Some([0, 255, 0])
+        );
+        set["groups"][2]["selected"] = serde_json::json!([9, 9, 9]);
+        session.execute("menu.replaceColorSet", &replace(&set))?;
+        assert_eq!(third(&session).map(|group| group.selected), Some([9, 9, 9]));
         Ok(())
     }
 
@@ -4443,6 +5374,7 @@ mod tests {
                 removed: Vec::new(),
                 objects: Vec::new(),
                 eyes: Vec::new(),
+                places: Vec::new(),
                 name: "ページ 2".to_owned(),
                 layers: Vec::new(),
                 buttons: vec![PsdButtonAddition {
@@ -4726,7 +5658,8 @@ mod tests {
         let place = disccraft_project::CanvasPlace::of(menu, (720, 480), (720, 480));
         let button = menu.buttons.first().map(|button| button.rect);
         assert_eq!(button, Some(place.button_rect([100, 100, 200, 40])));
-        assert_eq!(button.map(|button| button.y), Some(112));
+        // 22 + 100 x 436 / 480 (112.8): the nearest 113, Encore's (M6.1366).
+        assert_eq!(button.map(|button| button.y), Some(113));
         let drawn = disccraft_menu::render_menu(&session.project, menu)?;
         let at = |x: usize, y: usize| {
             drawn
@@ -4766,6 +5699,8 @@ mod tests {
         let whole = PsdFit {
             canvas: [720, 480],
             rect: rect(0, 0, 720, 480),
+            nearest: false,
+            exact_width: None,
         };
         if let Some(menu) = session.project.menu_mut(id) {
             menu.psd_fit = Some(whole);
@@ -4913,6 +5848,72 @@ mod tests {
         )?;
         let found = session.project.menu(MenuId(plain)).ok_or("menu")?;
         assert_eq!(found.background, MenuBackground::image(small));
+
+        // M6.1324: a PSD whose bottom layer is no Background (it has a transparency channel; this one is white over its
+        // top half, clear under it) takes the picture under all its layers, its bottom layer kept, as Encore adds a
+        // Background layer there (docs/encore-behavior.md 9.79).
+        let clear = dir.path().join("clear.psd");
+        let mut paper = vec![0u8; 640 * 480 * 4];
+        for pixel in paper.as_chunks_mut::<4>().0.iter_mut().take(640 * 240) {
+            *pixel = [255, 255, 255, 255];
+        }
+        let mut mark = vec![0u8; 640 * 480 * 4];
+        for pixel in mark.as_chunks_mut::<4>().0.iter_mut().take(640 * 20) {
+            *pixel = [230, 20, 20, 255];
+        }
+        disccraft_photo::write_layered_psd(
+            &clear,
+            640,
+            480,
+            &[
+                disccraft_photo::PsdLayer::Raster {
+                    name: "paper".to_owned(),
+                    rgba: paper,
+                    visible: true,
+                },
+                disccraft_photo::PsdLayer::Group {
+                    name: "(+) Play".to_owned(),
+                    id: None,
+                    children: vec![disccraft_photo::PsdLayer::Raster {
+                        name: "art".to_owned(),
+                        rgba: mark,
+                        visible: true,
+                    }],
+                },
+            ],
+        )?;
+        let imported = session.execute(
+            "menu.import",
+            &serde_json::json!({ "path": clear.to_string_lossy() }),
+        )?;
+        let (under, document) = (
+            value_u64(&imported, "menu")?,
+            AssetId(value_u64(&imported, "asset")?),
+        );
+        session.execute(
+            "menu.setBackground",
+            &serde_json::json!({ "menu": under, "asset": small.0 }),
+        )?;
+        let found = session.project.menu(MenuId(under)).ok_or("menu")?;
+        assert_eq!(
+            found.background,
+            MenuBackground::document_under_picture(document, small)
+        );
+        assert!(found.background.picture_under_layers());
+        let drawn = disccraft_menu::render_menu(&session.project, found)?;
+        let at = |x: usize, y: usize| {
+            let i = (y * 720 + x) * 3;
+            drawn
+                .rgb
+                .get(i..i + 3)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default()
+        };
+        // The paper over the picture's top half; the picture under its clear half, white round the picture.
+        assert_eq!(
+            [at(360, 225), at(360, 258), at(100, 400), at(3, 400)],
+            [vec![255; 3], vec![0, 200, 0], vec![255; 3], vec![0; 3]]
+        );
         Ok(())
     }
 
@@ -6318,6 +7319,117 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1331, Encore CS6 2026-12-22 (docs/encore-behavior.md 9.85): the Direct Selection tool moves one layer of a
+    /// menu's PSD (Encore's Move step) or scales it (Scale) on the menu, undoably; a button over the set the layer is in
+    /// takes in the set as it is then (Encore's button covers its set's layers), and its video frame and highlight go
+    /// with their layers. A layer the PSD does not have, a group and a place outside reason are refused.
+    #[test]
+    fn a_psd_layer_is_moved_and_scaled_its_button_following() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("psd-layer-places")?;
+        let (mut session, menu) = menu_of_psd_layers(&dir)?;
+        let tree = disccraft_photo::psd_layer_tree(&dir.join("Layers.psd"))?;
+        let deco = psd_node(&tree, "Deco")
+            .and_then(|node| node.id)
+            .ok_or("Deco")?;
+        let white = |pixel: [u8; 3]| pixel.iter().all(|value| *value > 200);
+        assert!(white(drawn_pixel(&session, menu, 360, 230)?));
+
+        // Deco (100, 220, 520 x 20) moved 80 down: drawn there, undoably, as Encore's "Move".
+        let place = |layer: u32, [x, y, width, height]: [i64; 4]| serde_json::json!({"layer": layer, "x": x, "y": y, "width": width, "height": height});
+        let moved = session.execute(
+            "menu.movePsdLayers",
+            &serde_json::json!({"menu": menu.0, "layers": [place(deco, [100, 300, 520, 20])]}),
+        )?;
+        assert_eq!(moved["buttons"], serde_json::json!([]), "no set holds Deco");
+        assert_eq!(session.undo_label(), Some("Move"));
+        assert!(
+            white(drawn_pixel(&session, menu, 360, 310)?),
+            "where it went"
+        );
+        assert!(
+            !white(drawn_pixel(&session, menu, 360, 230)?),
+            "not where it was"
+        );
+        session.undo()?;
+        assert!(white(drawn_pixel(&session, menu, 360, 230)?));
+        assert!(
+            session
+                .project
+                .menu(menu)
+                .ok_or("menu")?
+                .psd_layer_places
+                .is_empty()
+        );
+        // Put where the PSD has it: no place kept.
+        session.execute(
+            "menu.movePsdLayers",
+            &serde_json::json!({"menu": menu.0, "layers": [place(deco, [100, 220, 520, 20])]}),
+        )?;
+        assert!(
+            session
+                .project
+                .menu(menu)
+                .ok_or("menu")?
+                .psd_layer_places
+                .is_empty()
+        );
+
+        // One's art (100, 100, 200 x 60, its highlight under it to 170) scaled to 300 x 90: One's button takes in
+        // the set as it is then, as Encore's "Scale".
+        let art = set_art(&tree, "(+) One")
+            .and_then(|(id, _)| id)
+            .ok_or("One's art")?;
+        let one = |session: &Session| -> Result<disccraft_project::Button, Box<dyn Error>> {
+            Ok(session.project.menu(menu).ok_or("menu")?.buttons[0].clone())
+        };
+        let before = one(&session)?;
+        let scaled = session.execute(
+            "menu.scalePsdLayers",
+            &serde_json::json!({"menu": menu.0, "layers": [place(art, [100, 100, 300, 90])]}),
+        )?;
+        assert_eq!(scaled["buttons"], serde_json::json!([0]));
+        assert_eq!(session.undo_label(), Some("Scale"));
+        let after = one(&session)?;
+        assert_eq!((after.rect.x, after.rect.y), (before.rect.x, before.rect.y));
+        assert!(
+            u32::from(after.rect.w) * 2 >= u32::from(before.rect.w) * 3 - 4
+                && u32::from(after.rect.w) * 2 <= u32::from(before.rect.w) * 3 + 4,
+            "{before:?} -> {after:?}"
+        );
+        assert!(after.rect.h > before.rect.h, "{before:?} -> {after:?}");
+        let red = |pixel: [u8; 3]| pixel[0] > 180 && pixel[1] < 100;
+        assert!(
+            red(drawn_pixel(&session, menu, 380, 180)?),
+            "the art scaled"
+        );
+        // The highlight stayed where it is: the subpicture made again over the button as it is now.
+        let sub = after.subpicture.as_ref().ok_or("no subpicture")?;
+        assert_eq!((sub.width, sub.height), (300, 90));
+        session.undo()?;
+        assert_eq!(one(&session)?, before);
+
+        // Refused: a layer the PSD does not have, a group, a place outside reason, no layers.
+        let titles = psd_node(&tree, "Titles")
+            .and_then(|node| node.id)
+            .ok_or("Titles")?;
+        for layers in [
+            serde_json::json!([place(99_999, [0, 0, 10, 10])]),
+            serde_json::json!([place(titles, [0, 0, 10, 10])]),
+            serde_json::json!([place(deco, [0, 0, 0, 10])]),
+            serde_json::json!([place(deco, [0, 0, 9000, 10])]),
+            serde_json::json!([place(deco, [99_999, 0, 10, 10])]),
+            serde_json::json!([]),
+            serde_json::json!("Deco"),
+        ] {
+            let params = serde_json::json!({"menu": menu.0, "layers": layers});
+            assert!(
+                session.execute("menu.movePsdLayers", &params).is_err(),
+                "{params}"
+            );
+        }
+        Ok(())
+    }
+
     /// M6.1261 (docs/encore-behavior.md 9.45): a button set's eye is no PSD layer's (M6.1277: it changes nothing),
     /// and the eye of a `(=n)` layer in a set (the button's highlight) is not flipped, as in Encore; a layer the menu's
     /// PSD does not have, or an eye that is no boolean, is refused.
@@ -6672,7 +7784,7 @@ mod tests {
         let (mut session, menu) = menu_of_three_psd_sets(&dir)?;
         // What the menu shows at a point: red, green, blue, white or the background.
         let seen = |session: &Session, menu: MenuId, points: &[(usize, usize)]| {
-            let drawn = disccraft_menu::render_menu_preview(
+            let drawn = disccraft_menu::render_menu(
                 &session.project,
                 session.project.menu(menu).ok_or("menu")?,
             )?;
@@ -6768,6 +7880,383 @@ mod tests {
         assert_eq!(undone.buttons.len(), 3);
         assert!(undone.converted_psd_sets.is_empty());
         assert_eq!(seen(&session, menu, &points)?, "r..g..b");
+        Ok(())
+    }
+
+    /// M6.1324, Encore CS6 2026-12-18 (docs/encore-behavior.md 9.79, D10): a PSD button whose video frame was moved
+    /// inside it (the Direct Select tool) and then converted to an object keeps the frame where it was moved, with the
+    /// picture the button showed in it, as Encore's object does: on the menu (the frame drawn there, the picture in it,
+    /// numbered after the buttons' thumbnails), in the menu's PSD (its `(%)` layer where it was moved) and in a menu
+    /// made from that PSD. Before, the frame went back to where the PSD has it, its own grey. (The picture kept as its
+    /// pixels: `a_converted_buttons_frame_keeps_its_picture_as_pixels`.)
+    #[test]
+    fn a_converted_buttons_moved_video_frame_stays_and_shows_its_link() -> Result<(), Box<dyn Error>>
+    {
+        use disccraft_photo::PsdLayer;
+        let dir = disccraft_test_support::TempDir::new("converted-frame")?;
+        let (w, h) = (720u32, 480u32);
+        let filled = |x0: u32, y0: u32, x1: u32, y1: u32, color: [u8; 4]| {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i..i + 4].copy_from_slice(&color);
+                }
+            }
+            rgba
+        };
+        let path = dir.join("Frames.psd");
+        write_menu_psd(
+            &path,
+            w,
+            h,
+            &[
+                PsdLayer::Raster {
+                    name: "Background".to_owned(),
+                    rgba: [20, 20, 60, 255].repeat((w * h) as usize),
+                    visible: true,
+                },
+                PsdLayer::Group {
+                    name: "(+) Chapter 1".to_owned(),
+                    id: Some(10),
+                    children: vec![
+                        PsdLayer::Raster {
+                            name: "(%) video".to_owned(),
+                            rgba: filled(100, 80, 300, 200, [128, 128, 128, 255]),
+                            visible: true,
+                        },
+                        PsdLayer::Raster {
+                            name: "Chapter 1".to_owned(),
+                            rgba: filled(120, 210, 280, 240, [240, 240, 240, 255]),
+                            visible: true,
+                        },
+                    ],
+                },
+                PsdLayer::Group {
+                    name: "(+) Play".to_owned(),
+                    id: Some(11),
+                    children: vec![PsdLayer::Raster {
+                        name: "Play".to_owned(),
+                        rgba: filled(500, 400, 600, 440, [240, 240, 240, 255]),
+                        visible: true,
+                    }],
+                },
+            ],
+        )?;
+        let mut session = Session::new();
+        let imported = session.execute(
+            "menu.import",
+            &serde_json::json!({ "path": path.to_string_lossy() }),
+        )?;
+        let menu = MenuId(value_u64(&imported, "menu")?);
+        // What a menu shows at a point: the grey frame, white, green (the video's picture) or the background.
+        let classify = |drawn: &disccraft_menu::RenderedMenu, points: &[(usize, usize)]| {
+            points
+                .iter()
+                .map(|(x, y)| {
+                    let i = (y * usize::from(drawn.width) + x) * 3;
+                    match drawn.rgb.get(i..i + 3) {
+                        Some([r, g, b]) if *r > 200 && *g > 200 && *b > 200 => 'w',
+                        Some([r, g, b]) if (100..160).contains(r) && r == g && g == b => 'g',
+                        Some([r, g, b]) if *g > 150 && *r < 50 && *b < 50 => 'v',
+                        _ => '.',
+                    }
+                })
+                .collect::<String>()
+        };
+        let seen = |session: &Session, menu: MenuId, points: &[(usize, usize)]| {
+            let drawn = disccraft_menu::render_menu(
+                &session.project,
+                session.project.menu(menu).ok_or("menu")?,
+            )?;
+            Ok::<_, Box<dyn Error>>(classify(&drawn, points))
+        };
+        // Where the PSD has the frame only, where it was moved to only, both, and the text.
+        let points = [(130, 85), (330, 205), (200, 150), (200, 225)];
+        session.execute(
+            "button.setThumbnailOffset",
+            &serde_json::json!({"menu": menu.0, "button": 0, "x": 60, "y": 10}),
+        )?;
+        let link = Link::Timeline {
+            id: disccraft_project::TimelineId(7),
+            chapter: 0,
+        };
+        if let Some(button) = session
+            .project
+            .menu_mut(menu)
+            .and_then(|found| found.buttons.first_mut())
+        {
+            button.link = link.clone();
+        }
+        assert_eq!(
+            seen(&session, menu, &points)?,
+            ".ggw",
+            "the button's frame, moved"
+        );
+
+        session.execute(
+            "menu.convertToObject",
+            &serde_json::json!({"menu": menu.0, "button": 0}),
+        )?;
+        let converted = session.project.menu(menu).ok_or("menu")?;
+        assert_eq!(converted.buttons.len(), 1);
+        assert_eq!(
+            seen(&session, menu, &points)?,
+            ".ggw",
+            "the object's frame, where it was moved"
+        );
+        // Its video thumbnail comes after the buttons', with the moved frame (no picture kept: the button linked to
+        // no video).
+        let holder = converted.thumbnail_holder(1).ok_or("no frame")?;
+        let frame = holder.thumbnail_placed().ok_or("no frame")?;
+        assert_eq!((frame.x, frame.y, frame.w, frame.h), (160, 90, 200, 120));
+        assert!(converted.thumbnail_holder(2).is_none());
+        // The video's picture in it, over the frame.
+        let green = [0u8, 200, 0].repeat(4);
+        let drawn = disccraft_menu::render_disc_menu(
+            &session.project,
+            converted,
+            disccraft_menu::MenuPictures {
+                background: None,
+                thumbnails: &[disccraft_menu::ThumbnailPicture {
+                    button: 1,
+                    rgb: &green,
+                    width: 2,
+                    height: 2,
+                }],
+            },
+        )?;
+        assert_eq!(classify(&drawn, &points), ".vvw");
+        // Hidden with the object by the menu's eye on its group.
+        session.execute(
+            "menu.setPsdLayerHidden",
+            &serde_json::json!({"menu": menu.0, "layer": 10, "hidden": true}),
+        )?;
+        let hidden = session.project.menu(menu).ok_or("menu")?;
+        assert!(
+            hidden
+                .thumbnail_holder(1)
+                .is_some_and(|holder| holder.hidden)
+        );
+        assert_eq!(seen(&session, menu, &points)?, "....");
+        session.undo()?;
+
+        // Written out, the frame is where it was moved: a menu made from that PSD shows it there.
+        let written = dir.join("written.psd");
+        let page = session.project.menu(menu).ok_or("menu")?.clone();
+        disccraft_menu::export_menu_psd(&session.project, &page, None, &written)?;
+        let imported = session.execute(
+            "menu.import",
+            &serde_json::json!({ "path": written.to_string_lossy() }),
+        )?;
+        let again = MenuId(value_u64(&imported, "menu")?);
+        assert_eq!(seen(&session, again, &points)?, ".ggw");
+
+        // Undo: the button again, its frame moved.
+        session.undo()?;
+        session.undo()?;
+        let undone = session.project.menu(menu).ok_or("menu")?;
+        assert_eq!(undone.buttons.len(), 2);
+        assert!(undone.converted_psd_sets.is_empty());
+        assert_eq!(seen(&session, menu, &points)?, ".ggw");
+        Ok(())
+    }
+
+    /// M6.1330, Encore CS6 2026-12-18 (docs/encore-behavior.md 9.79, D10): the picture a converted button's video frame
+    /// keeps is its pixels, as Encore's object keeps it: drawn on the menu where the frame was moved without being given
+    /// a thumbnail, kept when what it was taken from (a slideshow and its picture) is taken away, painted into the
+    /// frame's `(%)` layer of the menu's PSD, saved in the project file; a frame of a project saved by an M6.1324 build,
+    /// which keeps the picture of an asset, gets its pixels when the project is opened. Before (M6.1324), the asset
+    /// could not be taken away while the frame showed it.
+    #[test]
+    fn a_converted_buttons_frame_keeps_its_picture_as_pixels() -> Result<(), Box<dyn Error>> {
+        use disccraft_photo::PsdLayer;
+        let dir = disccraft_test_support::TempDir::new("converted-pixels")?;
+        let (w, h) = (720u32, 480u32);
+        let filled = |x0: u32, y0: u32, x1: u32, y1: u32, color: [u8; 4]| {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i..i + 4].copy_from_slice(&color);
+                }
+            }
+            rgba
+        };
+        let path = dir.join("Frames.psd");
+        write_menu_psd(
+            &path,
+            w,
+            h,
+            &[
+                PsdLayer::Raster {
+                    name: "Background".to_owned(),
+                    rgba: [20, 20, 60, 255].repeat((w * h) as usize),
+                    visible: true,
+                },
+                PsdLayer::Group {
+                    name: "(+) Chapter 1".to_owned(),
+                    id: Some(10),
+                    children: vec![
+                        PsdLayer::Raster {
+                            name: "(%) video".to_owned(),
+                            rgba: filled(100, 80, 300, 200, [128, 128, 128, 255]),
+                            visible: true,
+                        },
+                        PsdLayer::Raster {
+                            name: "Chapter 1".to_owned(),
+                            rgba: filled(120, 210, 280, 240, [240, 240, 240, 255]),
+                            visible: true,
+                        },
+                    ],
+                },
+                PsdLayer::Group {
+                    name: "(+) Play".to_owned(),
+                    id: Some(11),
+                    children: vec![PsdLayer::Raster {
+                        name: "Play".to_owned(),
+                        rgba: filled(500, 400, 600, 440, [240, 240, 240, 255]),
+                        visible: true,
+                    }],
+                },
+            ],
+        )?;
+        // A green picture, the slide of a slideshow the button links to.
+        let green = |name: &str| -> Result<std::path::PathBuf, Box<dyn Error>> {
+            let path = dir.join(name);
+            let mut encoder = png::Encoder::new(std::fs::File::create(&path)?, 16, 16);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()?
+                .write_image_data(&[0, 200, 0].repeat(16 * 16))?;
+            Ok(path)
+        };
+        let mut session = Session::new();
+        let imported = session.execute(
+            "menu.import",
+            &serde_json::json!({ "path": path.to_string_lossy() }),
+        )?;
+        let menu = MenuId(value_u64(&imported, "menu")?);
+        let picture = session.project.add_asset(&green("green.png")?)?;
+        let show = session.project.add_slideshow(None)?;
+        let _ =
+            session
+                .project
+                .add_slide(show, picture, disccraft_project::Tick(254_016_000_000))?;
+        session.execute(
+            "button.setThumbnailOffset",
+            &serde_json::json!({"menu": menu.0, "button": 0, "x": 60, "y": 10}),
+        )?;
+        if let Some(button) = session
+            .project
+            .menu_mut(menu)
+            .and_then(|found| found.buttons.first_mut())
+        {
+            button.link = Link::Slideshow { id: show };
+        }
+        // Where the PSD has the frame only, where it was moved to only, both, and the text: background, green (the
+        // picture), grey (the frame's own) or white.
+        let points = [(130, 85), (330, 205), (200, 150), (200, 225)];
+        let seen = |session: &Session, menu: MenuId| {
+            let drawn = disccraft_menu::render_menu(
+                &session.project,
+                session.project.menu(menu).ok_or("menu")?,
+            )?;
+            Ok::<_, Box<dyn Error>>(
+                points
+                    .iter()
+                    .map(|(x, y)| {
+                        let i = (y * usize::from(drawn.width) + x) * 3;
+                        match drawn.rgb.get(i..i + 3) {
+                            Some([r, g, b]) if *r > 200 && *g > 200 && *b > 200 => 'w',
+                            Some([r, g, b]) if (100..160).contains(r) && r == g && g == b => 'g',
+                            Some([r, g, b]) if *g > 150 && *r < 50 && *b < 50 => 'v',
+                            _ => '.',
+                        }
+                    })
+                    .collect::<String>(),
+            )
+        };
+        let kept = |session: &Session, menu: MenuId| {
+            session
+                .project
+                .menu(menu)
+                .and_then(|found| found.converted_thumbnails().next())
+                .map(|(_, kept)| kept.clone())
+        };
+
+        session.execute(
+            "menu.convertToObject",
+            &serde_json::json!({"menu": menu.0, "button": 0}),
+        )?;
+        let pixels = kept(&session, menu)
+            .and_then(|kept| kept.pixels)
+            .ok_or("no pixels kept")?;
+        assert_eq!((pixels.width(), pixels.height()), (200, 120));
+        assert_eq!(
+            seen(&session, menu)?,
+            ".vvw",
+            "drawn without a thumbnail given"
+        );
+
+        // The slideshow and its picture go (as Encore lets them); the picture stays.
+        for (kind, id) in [("slideshow", show), ("asset", picture.0)] {
+            session.execute(
+                "project.remove",
+                &serde_json::json!({"kind": kind, "id": id}),
+            )?;
+        }
+        assert!(!session.project.assets.contains_key(&picture));
+        assert_eq!(seen(&session, menu)?, ".vvw", "its asset gone");
+
+        // In the menu's PSD, the frame's layer has the picture where the frame was moved.
+        let written = dir.join("written.psd");
+        let page = session.project.menu(menu).ok_or("menu")?.clone();
+        disccraft_menu::export_menu_psd(&session.project, &page, None, &written)?;
+        let imported = session.execute(
+            "menu.import",
+            &serde_json::json!({ "path": written.to_string_lossy() }),
+        )?;
+        let again = MenuId(value_u64(&imported, "menu")?);
+        assert_eq!(seen(&session, again)?, ".vvw", "the PSD written out");
+
+        // Saved and opened again.
+        let file = dir.join("kept.dcproj");
+        let _ = session.save(Some(&file))?;
+        let opened = Session::open(&file)?;
+        assert_eq!(
+            kept(&opened, menu).and_then(|kept| kept.pixels),
+            Some(pixels)
+        );
+        assert_eq!(seen(&opened, menu)?, ".vvw", "opened again");
+
+        // As an M6.1324 build saved it: the picture of an asset, which gets its pixels when the project is opened.
+        let mut older = opened.project.clone();
+        let asset = older.add_asset(&green("again.png")?)?;
+        if let Some(frame) = older
+            .menu_mut(menu)
+            .and_then(|found| found.converted_psd_sets.first_mut())
+            .and_then(|converted| converted.thumbnail.as_mut())
+        {
+            frame.pixels = None;
+            frame.picture = Some(disccraft_project::ThumbnailSource {
+                asset,
+                start: disccraft_project::Tick::ZERO,
+                end: None,
+                on_timeline: None,
+                poster: false,
+                still: true,
+            });
+        }
+        let reopened = Session::of(older, None);
+        let frame = kept(&reopened, menu).ok_or("frame")?;
+        assert_eq!(
+            frame.pixels.map(|pixels| (pixels.width(), pixels.height())),
+            Some((200, 120))
+        );
+        assert_eq!(frame.picture, None);
+        assert_eq!(seen(&reopened, menu)?, ".vvw", "an older project's");
         Ok(())
     }
 
@@ -7993,6 +9482,91 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1464: Encore's automatic colour set tells the colours of `(=n)` layers apart by their colour and the contrast
+    /// their opacity gives, and puts a button into the first group whose colours go with its own (each layer both have
+    /// alike), which takes the colours it has none of (docs/encore-behavior.md 9.115; each case one of the PSDs measured
+    /// there, the buttons from the bottom set up).
+    #[test]
+    fn a_psds_buttons_are_grouped_as_encores_by_opacity_and_layers() {
+        const WHITE: [u8; 3] = [255, 255, 255];
+        const RED: [u8; 3] = [255, 0, 0];
+        const GREEN: [u8; 3] = [0, 255, 0];
+        let button = |layers: [Option<([u8; 3], u8)>; 3]| super::PsdMenuButton {
+            name: String::new(),
+            rect: disccraft_project::Rect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 10,
+            },
+            thumbnail: None,
+            subpicture: None,
+            subpicture_colors: super::GroupColors {
+                colors: layers.map(|layer| layer.map(|(color, _)| color)),
+                opacities: layers.map(|layer| layer.map_or(u8::MAX, |(_, opacity)| opacity)),
+            },
+            kind: disccraft_project::ButtonKind::Normal,
+            layer_id: None,
+        };
+        let one = |opacity: u8| button([Some((WHITE, opacity)), None, None]);
+        let two = |color: [u8; 3], opacity: u8| {
+            button([Some((WHITE, 255)), Some((color, opacity)), None])
+        };
+        let cases: [(&str, Vec<super::PsdMenuButton>, Vec<u8>); 9] = [
+            // 20 %, 40 %, 100 %: the third goes with neither, into group 1.
+            ("k5", vec![one(51), one(102), one(255)], vec![1, 2, 1]),
+            ("k6", vec![one(102), one(255), one(255)], vec![1, 2, 2]),
+            // 5 % and 10 % both draw at contrast 0.
+            ("p1", vec![one(13), one(26)], vec![1, 1]),
+            // A button with a (=2) layer goes with one without.
+            ("k8", vec![one(255), two(RED, 255), one(255)], vec![1, 1, 1]),
+            ("n1", vec![two(RED, 255), two(GREEN, 255)], vec![1, 2]),
+            (
+                "n2",
+                vec![one(255), two(RED, 255), two(GREEN, 255)],
+                vec![1, 1, 2],
+            ),
+            ("n3", vec![two(RED, 102), two(RED, 255)], vec![1, 2]),
+            (
+                "n4",
+                vec![
+                    one(255),
+                    button([Some((WHITE, 255)), None, Some((GREEN, 255))]),
+                ],
+                vec![1, 1],
+            ),
+            // M6.336's red, blue, blue, green.
+            (
+                "richf",
+                [RED, [0, 0, 255], [0, 0, 255], GREEN]
+                    .map(|color| button([Some((color, 255)), None, None]))
+                    .into_iter()
+                    .collect(),
+                vec![1, 2, 2, 1],
+            ),
+        ];
+        for (name, buttons, groups) in &cases {
+            assert_eq!(&super::psd_groups(buttons).groups, groups, "{name}");
+        }
+        // The groups' colours as a menu keeps them: k5's group 1 is the 20 % white and group 2 the 40 % one (the 100 %
+        // button in group 1 draws at group 1's); n2's group 1 took the red (=2) of its second button.
+        let mut menu = disccraft_project::Menu::default();
+        let k5 = super::psd_groups(&cases[0].1);
+        k5.first
+            .give(&mut menu.subpicture_colors, &mut menu.subpicture_opacities);
+        k5.second.give(
+            &mut menu.second_subpicture_colors,
+            &mut menu.second_subpicture_opacities,
+        );
+        assert_eq!(menu.subpicture_opacities, [Some(51), None, None]);
+        assert_eq!(menu.second_subpicture_opacities, [Some(102), None, None]);
+        let n2 = super::psd_groups(&cases[5].1);
+        assert_eq!(n2.first.colors, [Some(WHITE), Some(RED), None]);
+        assert_eq!(n2.second.colors, [Some(WHITE), Some(GREEN), None]);
+        let n4 = super::psd_groups(&cases[7].1);
+        assert_eq!(n4.first.colors, [Some(WHITE), None, Some(GREEN)]);
+    }
+
     #[test]
     fn create_menu_and_auto_buttons() -> Result<(), Box<dyn Error>> {
         let mut session = Session::new();
@@ -8211,7 +9785,8 @@ mod tests {
             .ok_or("expected object")?;
 
         assert_eq!(menu.get("id").and_then(Value::as_u64), Some(menu_id));
-        assert_eq!(menu.get("name").and_then(Value::as_str), Some("Menu 1"));
+        // M6.1444: the first menu's name has no number, as in Encore (it was the item number, "Menu 1").
+        assert_eq!(menu.get("name").and_then(Value::as_str), Some("Menu"));
         assert_eq!(menu.get("defaultButton").and_then(Value::as_u64), Some(0));
 
         let buttons = menu

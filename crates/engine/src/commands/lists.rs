@@ -124,7 +124,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Slideshow Subtitle Color Set",
         menu: &["Slideshow"],
         shortcut: None,
-        params: r#"{"slideshow": id, "groups": [{"fill": [r, g, b], "fillOpacity"?: 0-100, "stroke": [r, g, b], "strokeOpacity"?: 0-100, "antialias"?: [r, g, b], "antialiasOpacity"?: 0-100} x 3] | null}"#,
+        params: r#"{"slideshow": id, "groups": [{"fill": [r, g, b], "fillOpacity"?: 0-100, "stroke": [r, g, b], "strokeOpacity"?: 0-100, "antialias"?: [r, g, b], "antialiasOpacity"?: 0-100} x 3] | null (the project's Timeline Default), "timelineDefault"?: bool (the groups become the project's Timeline Default, which every timeline and slideshow without a set of its own shows, and this one goes on it)}"#,
         enabled: always_enabled,
         run: run_set_slideshow_colors,
         journal: true,
@@ -886,10 +886,15 @@ fn set_position(options: &mut TransitionOptions, value: &Value) -> Result<(), St
     Ok(())
 }
 
-/// The colour set of a slideshow's subtitles (the slides choose a group of it with Highlight).
+/// The colour set of a slideshow's subtitles (the slides choose a group of it with Highlight): its own, or the
+/// project's Timeline Default, which `"timelineDefault": true` changes (M6.1320).
 fn run_set_slideshow_colors(session: &mut Session, params: &Value) -> CommandResult {
     let id = req_u64(params, "slideshow")?;
     let colors = super::timeline::color_set_param(params)?;
+    if session.project.slideshow(id).is_none() {
+        return Err(format!("slideshow {id} does not exist"));
+    }
+    let colors = super::timeline::own_or_shared_colors(session, params, colors)?;
     session
         .project
         .set_slideshow_subtitle_colors(id, colors)

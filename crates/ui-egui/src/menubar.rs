@@ -18,6 +18,15 @@ use disccraft_build::OutputKind;
 use disccraft_project::{Align, Arrange, Axis};
 use egui::Ui;
 
+/// M6.1305: View ▸ Show Menu Image and Show Normal / Selected / Activated Subpicture, grey (and their keys doing
+/// nothing) unless the Menu Viewer is the panel in use ([`DiscCraftApp::highlight_views_usable`]).
+pub(crate) fn highlight_view(action: Action) -> bool {
+    matches!(
+        action,
+        Action::ShowMenuImage | Action::ShowNormal | Action::ShowSelected | Action::ShowActivated
+    )
+}
+
 /// M6.1272: the Edit menu's rows that are grey while the Properties panel is the one in use (Encore CS6: all but Undo,
 /// Redo, History and Preferences), whose keys then do nothing.
 pub(crate) fn greyed_in_properties(action: Action) -> bool {
@@ -76,6 +85,11 @@ impl DiscCraftApp {
         }
         // M9.55: the shortcuts pressed in a panel's own OS window in the last frame.
         pressed.append(&mut self.queued_actions);
+        // M6.1374: Ctrl+7 (View ▸ Show Button Routing) only while the Menu Viewer is the panel in use, as in Encore
+        // (encore-behavior.md 6.4, like Ctrl+2 to Ctrl+5). The View menu's row works anywhere (Encore not seen there).
+        if !self.highlight_views_usable() {
+            pressed.retain(|action| *action != Action::ShowRouting);
+        }
         let modal = ctx.memory(|memory| memory.top_modal_layer().is_some())
             || craft_ui::runtime::overlay::any_open(
                 &ctx,
@@ -96,6 +110,10 @@ impl DiscCraftApp {
 
         if !modal && !bar_has_keys {
             self.workspace_keys(&ctx);
+            // M6.1413: a new timeline's Timeline Viewer, in front by now.
+            if let Some(panel) = self.keyboard_soon.take() {
+                self.keyboard_to = Some(panel);
+            }
             self.panel_step_keys(&ctx);
         }
 
@@ -234,6 +252,7 @@ impl DiscCraftApp {
         m.submenu(tl!("New"), true, &mut |m| {
             m.action(Action::NewProject, true);
             m.action(Action::NewMenu, true);
+            m.action(Action::NewPopupMenu, true);
             // M6.579: with no video selected, an empty timeline (Encore).
             m.action(Action::NewTimeline, true);
             m.action(Action::NewSlideshow, true);
@@ -247,17 +266,8 @@ impl DiscCraftApp {
         m.action(Action::OpenProject, true);
         m.separator();
         m.action(Action::CloseProject, true);
-        // Encore: 閉じる（使っているビューアに出ているものを閉じる）。
-        m.action(
-            Action::CloseViewer,
-            matches!(
-                self.selection,
-                Selection::Menu(_)
-                    | Selection::Timeline(_)
-                    | Selection::Slideshow(_)
-                    | Selection::ChapterPlaylist(_)
-            ),
-        );
+        // Encore: 閉じる（使っているビューアに出ているものを閉じる。M6.1307: ほかのパネルを使っているときは灰色）。
+        m.action(Action::CloseViewer, self.viewer_to_close().is_some());
         m.action(Action::Save, true);
         m.action(Action::SaveAs, true);
         m.separator();
@@ -425,21 +435,24 @@ impl DiscCraftApp {
             open && self.viewer_timeline().is_some(),
         );
         // Encore: リップル削除（タイムラインビューアの再生ヘッドの下のクリップを消して詰める）。M6.1230: 選んだ字幕クリップも。
+        // M6.1352: and several clips chosen together.
         m.action(
             Action::RippleDelete,
             open && (self
                 .viewer_timeline()
                 .and_then(|id| self.session.project.timeline(id))
                 .is_some_and(|timeline| !timeline.more_video.is_empty())
-                || self.chosen_subtitle_clip().is_some()),
+                || self.chosen_subtitle_clip().is_some()
+                || self.several_chosen().is_some()),
         );
         m.separator();
         m.action(Action::Rename, open && self.selection != Selection::None);
         m.separator();
         m.action(Action::Clear, open && self.can_clear());
+        // M6.1354: also the picture of a still clip chosen in the Timeline Viewer, as in Encore CS6.
         m.action(
             Action::EditOriginal,
-            open && matches!(self.selection, Selection::Asset(_)),
+            open && self.edit_original_target().is_some(),
         );
         m.action(
             Action::EditMenuInPhotoCraft,
@@ -450,16 +463,26 @@ impl DiscCraftApp {
         let rows = self.active_panel == Some(Panel::Project);
         // M6.1276: in the Slideshow Viewer, its slides (as in Encore).
         let slides = self.active_panel == Some(Panel::SlideshowViewer);
+        // M6.1352: in the Timeline Viewer, its clips (as in Encore).
+        let timeline = self.select_all_timeline();
         let any_slide = self
             .viewer_slideshow()
             .and_then(|show| self.session.project.slideshow(show))
             .is_some_and(|show| !show.slides.is_empty());
         m.action(
             Action::SelectAll,
-            open && if slides { any_slide } else { menu || rows },
+            open && if slides {
+                any_slide
+            } else if let Some(id) = timeline {
+                self.session.project.timeline(id).is_some()
+            } else {
+                menu || rows
+            },
         );
         let deselect = if slides {
             self.slide_focus.is_some()
+        } else if let Some(id) = timeline {
+            !self.chosen_clips(id).is_empty()
         } else {
             !self.selected_buttons.is_empty() || (rows && self.selection != Selection::None)
         };
@@ -493,28 +516,45 @@ impl DiscCraftApp {
         let item = !selected && self.copyable_item(self.selection).is_some();
         let paste_buttons = menu && !self.button_clipboard.buttons.is_empty();
         let paste_item = self.copyable_item(self.project_clipboard).is_some();
-        // A graphic layer chosen in the menu is cut or copied for Paste as Subpicture (Encore).
+        // A graphic layer chosen in the menu is cut or copied for Paste as Subpicture (Encore); M6.1386: a layer of
+        // the menu's PSD chosen with the Direct Selection tool is copied (Encore's).
         let graphic = self
             .edit_menu_target()
             .is_some_and(|menu| self.selected_menu_graphic(menu).is_some());
+        let psd_layer = self
+            .edit_menu_target()
+            .is_some_and(|menu| !self.chosen_psd_layers(menu).is_empty());
         // M6.1230: the subtitle clip chosen in the Timeline Viewer, and one copied for Paste there; M6.1268: Duplicate
         // there copies the subtitle track the Monitor shows (Encore's Duplicate Track).
-        let cue = self.chosen_subtitle_clip().is_some();
+        // M6.1352: one subtitle clip alone; several clips chosen together (Encore: Cut takes them away; Copy keeps
+        // nothing to paste; both grey for subtitle clips alone).
+        let cue = self.chosen_subtitle_clip().is_some() && self.several_chosen().is_none();
+        let several = self.several_cut();
         let paste_cue = self.subtitle_paste_track().is_some();
         let track_copy = self.subtitle_track_to_duplicate().is_some();
         // M6.1272: grey while the Properties panel is the one in use (Encore).
         let open = !self.in_properties();
-        m.action(Action::Cut, open && (selected || graphic || cue));
-        m.action(Action::Copy, open && (selected || item || graphic || cue));
+        m.action(Action::Cut, open && (selected || graphic || cue || several));
+        m.action(
+            Action::Copy,
+            open && (selected || item || graphic || psd_layer || cue || several),
+        );
         m.action(
             Action::Paste,
             open && (paste_buttons || paste_item || paste_cue),
         );
         m.action(
             Action::PasteAsSubpicture,
-            open && menu && self.graphic_clipboard.is_some() && self.selected_buttons.len() == 1,
+            open && menu && self.layer_clipboard.is_some() && self.selected_buttons.len() == 1,
         );
         m.action(Action::Duplicate, open && (selected || item || track_copy));
+    }
+
+    /// M6.1305: whether View ▸ Show Menu Image and the three Show … Subpicture rows (Ctrl+2 to Ctrl+5) can be chosen:
+    /// as in Encore, only while the Menu Viewer is the panel in use (its canvas has the focus). Otherwise they are grey
+    /// and their keys do nothing ([`highlight_view`]); the Menu Viewer's own buttons for them work all the same.
+    pub(crate) fn highlight_views_usable(&self) -> bool {
+        self.active_panel == Some(Panel::MenuViewer) && self.panel_front(Panel::MenuViewer)
     }
 
     /// M6.1272: whether the Properties panel is the one in use, where Encore's Edit menu has only Undo, Redo, History
@@ -714,7 +754,12 @@ impl DiscCraftApp {
         m.action(Action::AddAudioTrack, timeline);
         m.action(Action::AddSubtitleTrack, timeline);
         let audio = self.track_count(TrackKind::Audio) > 0;
-        let subtitles = self.track_count(TrackKind::Subtitle) > 0;
+        // M6.1335: as in Encore, the subtitle track that goes is the chosen one, and none is chosen in a project as it is
+        // opened (greyed out until a header is clicked or a track added).
+        let subtitles = self.track_count(TrackKind::Subtitle) > 0
+            && self
+                .selected_timeline()
+                .is_some_and(|timeline| self.chosen_track(timeline, true).is_some());
         m.action(Action::RemoveAudioTrack, audio);
         m.action(Action::RemoveSubtitleTrack, subtitles);
         m.separator();
@@ -730,9 +775,18 @@ impl DiscCraftApp {
         });
         self.export_subtitles_menu(m);
         m.separator();
-        m.action(Action::AddChapterPoint, timeline);
+        // M6.1348: Encore greys it with the playhead past the end of the video, the sound and the subtitles (in the black
+        // after a chapter left past them).
+        let past = self
+            .viewer_timeline()
+            .is_some_and(|id| self.playhead_past_content == Some(id));
+        m.action(Action::AddChapterPoint, timeline && !past);
         m.action(Action::AddChapterPointsAtInterval, timeline);
-        m.action(Action::SetPosterFrame, timeline);
+        // M6.1323: Encore greys it (and Save Frame as File…) with the playhead in a gap of the timeline in the viewer.
+        let in_gap = self
+            .viewer_timeline()
+            .is_some_and(|id| self.playhead_in_gap == Some(id));
+        m.action(Action::SetPosterFrame, timeline && !in_gap);
         // FilmCraft のプロジェクトのマーカーをチャプターに（Encore は Premiere Pro のチャプターマーカーを読む）。
         m.action(Action::ImportFilmCraftMarkers, timeline);
         m.action(Action::ImportSourceChapters, timeline);
@@ -741,16 +795,18 @@ impl DiscCraftApp {
         // Encore と同じく最後に再生。再生中にもう一度選ぶと止まる。
         m.action(Action::EditTimelineColorSet, timeline);
         m.action(
-            Action::MoveTrackToView,
+            Action::BringTracksIntoView,
             self.viewer_timeline()
                 .and_then(|id| self.session.project.timeline(id))
-                .is_some_and(|timeline| !timeline.audio.is_empty()),
+                .is_some_and(|timeline| {
+                    !timeline.audio.is_empty() || !timeline.subtitles.is_empty()
+                }),
         );
         m.action(Action::SetTimelineUserOps, timeline);
-        m.action(Action::SaveFrameAsFile, timeline);
-        m.action(Action::Play, self.viewer_timeline().is_some());
-        m.action(Action::PlayFaster, self.viewer_timeline().is_some());
-        m.action(Action::PlaySlower, self.viewer_timeline().is_some());
+        m.action(Action::SaveFrameAsFile, timeline && !in_gap);
+        m.action(Action::Play, self.on_monitor().is_some());
+        m.action(Action::PlayFaster, self.on_monitor().is_some());
+        m.action(Action::PlaySlower, self.on_monitor().is_some());
         m.action(Action::StopPlayback, self.is_playing());
     }
 
@@ -797,14 +853,20 @@ impl DiscCraftApp {
         m.action(Action::ActualSize, self.panel_front(Panel::MenuViewer));
         m.separator();
         // M6.765: Encore の 4 つから 1 つ: ハイライトなし（Show Menu Image）か、どれかの状態のハイライト。
-        m.check(Action::ShowMenuImage, self.highlight_preview.is_none());
+        // M6.1305: Encore と同じく、メニュービューアのキャンバスにフォーカスがないと 4 つとも灰色。
+        let usable = self.highlight_views_usable();
+        m.check_if(
+            Action::ShowMenuImage,
+            self.highlight_preview.is_none(),
+            usable,
+        );
         let states = [
             (Action::ShowNormal, HighlightPreview::Normal),
             (Action::ShowSelected, HighlightPreview::Selected),
             (Action::ShowActivated, HighlightPreview::Activated),
         ];
         for (action, state) in states {
-            m.check(action, self.highlight_preview == Some(state));
+            m.check_if(action, self.highlight_preview == Some(state), usable);
         }
         m.separator();
         m.check(Action::ShowSafeAreas, self.show_safe_areas);
@@ -863,19 +925,9 @@ impl DiscCraftApp {
     }
 
     /// ウィンドウメニューの項目が今表示されているか（パネルはタブグループの前面に出ているか）。
-    /// Encore's ウィンドウ ▸ ツール (Ctrl+F4, M6.339): shows or hides the toolbar under the menu bar, and keeps the
-    /// choice for the next start.
-    fn toggle_tools(&mut self) {
-        self.show_tools = !self.show_tools;
-        if let Err(error) = crate::workspace::save_hide_tools(!self.show_tools) {
-            self.status = error;
-        }
-    }
-
     fn window_shown(&self, action: Action) -> bool {
         match (action, window_panel(action)) {
             (Action::WindowCheck, _) => self.check_window.open,
-            (Action::WindowTools, _) => self.show_tools,
             (_, Some(panel)) => self.panel_front(panel),
             _ => false,
         }
@@ -913,6 +965,10 @@ impl DiscCraftApp {
     pub(crate) fn run_action(&mut self, ui: &Ui, action: Action) {
         // M6.1272: what the Edit menu greys while the Properties panel is in use, its keys too (Encore).
         if self.in_properties() && greyed_in_properties(action) {
+            return;
+        }
+        // M6.1305: Ctrl+2 to Ctrl+5 only while the Menu Viewer is the panel in use (Encore).
+        if highlight_view(action) && !self.highlight_views_usable() {
             return;
         }
         self.session.begin_undo_group();
@@ -966,6 +1022,12 @@ impl DiscCraftApp {
             Action::Cut => {
                 if self.copy_selected_graphic() {
                     let _ = self.remove_selected_graphic();
+                } else if let Some((id, picks)) = self.several_chosen() {
+                    // M6.1352: several clips chosen together go, as Clear takes them (Encore; not subtitle clips alone,
+                    // for which Cut is grey).
+                    if crate::timeline_picks::cut_takes(&picks) {
+                        self.clear_clips(id, &picks);
+                    }
                 } else if let Some(chosen) = self.chosen_subtitle_clip() {
                     self.cut_subtitle_clip(ui.ctx(), chosen);
                 } else {
@@ -973,13 +1035,16 @@ impl DiscCraftApp {
                 }
             }
             Action::Copy => {
-                // A graphic layer chosen in the menu (for Paste as Subpicture); else menu buttons when some
-                // are chosen; else the item chosen in the Project panel. What was copied last is what Paste makes.
-                let graphic = self.copy_selected_graphic();
+                // A graphic layer chosen in the menu, or a layer of its PSD chosen with the Direct Selection tool
+                // (M6.1386), for Paste as Subpicture; else menu buttons when some are chosen; else the item chosen in
+                // the Project panel. What was copied last is what Paste makes.
+                let graphic = self.copy_selected_graphic() || self.copy_chosen_psd_layer();
                 if graphic {
                     // Kept for Paste as Subpicture.
                 } else if self.copy_buttons(ui.ctx()) {
                     self.project_clipboard = Selection::None;
+                } else if self.several_chosen().is_some() {
+                    // M6.1352: nothing of several clips is kept for Paste (Encore's stays greyed out).
                 } else if let Some(chosen) = self.chosen_subtitle_clip() {
                     // M6.1230: the subtitle clip chosen in the Timeline Viewer.
                     let _ = self.copy_subtitle_clip(ui.ctx(), chosen);
@@ -1039,6 +1104,7 @@ impl DiscCraftApp {
             | Action::ImportSlideshow
             | Action::Exit => self.run_file_action(ui, action),
             Action::NewMenu
+            | Action::NewPopupMenu
             | Action::NewTimeline
             | Action::NewSlideshow
             | Action::NewPlaylist
@@ -1050,7 +1116,7 @@ impl DiscCraftApp {
             Action::OpenDiscLabel => self.open_disc_label_file(),
             Action::CreateMultiPageChapterIndex => self.create_chapter_index(true),
             Action::CheckProject | Action::Preview | Action::BuildFolder | Action::BuildImage => {
-                self.run_build_action(action);
+                self.run_build_action(ui.ctx(), action);
             }
             Action::AddChapterPointsAtInterval => self.open_chapter_interval(),
             Action::Play => self.toggle_playback(ui.ctx()),
@@ -1059,8 +1125,8 @@ impl DiscCraftApp {
             Action::StopPlayback => self.stop_playback(),
             Action::AddAudioTrack => self.open_track_dialog(TrackKind::Audio),
             Action::AddSubtitleTrack => self.open_track_dialog(TrackKind::Subtitle),
-            Action::RemoveAudioTrack => self.remove_last_track(TrackKind::Audio),
-            Action::RemoveSubtitleTrack => self.remove_last_track(TrackKind::Subtitle),
+            Action::RemoveAudioTrack => self.remove_chosen_track(TrackKind::Audio),
+            Action::RemoveSubtitleTrack => self.remove_chosen_track(TrackKind::Subtitle),
             Action::ImportSubtitles => self.import_subtitles(),
             Action::ImportFabImageScript => self.import_image_script(true),
             Action::ImportImageScript => self.import_image_script(false),
@@ -1109,6 +1175,18 @@ impl DiscCraftApp {
             }
             Action::SelectAll if self.active_panel == Some(Panel::Project) => {
                 self.choose_all_rows();
+            }
+            // M6.1352: the clips of the timeline in the Timeline Viewer.
+            Action::SelectAll | Action::DeselectAll if self.select_all_timeline().is_some() => {
+                if let Some(id) = self.select_all_timeline() {
+                    if action == Action::SelectAll {
+                        self.choose_all_clips(id);
+                    } else {
+                        self.let_go_of_clips(id);
+                    }
+                    // (M6.1357: Select All chooses the chapter points together, none of them alone.)
+                    crate::timeline_view::set_selected_chapter(ui.ctx(), id, None);
+                }
             }
             // M6.1276: the slides of the Slideshow Viewer.
             Action::SelectAll | Action::DeselectAll
@@ -1165,10 +1243,10 @@ impl DiscCraftApp {
             Action::RippleDelete => self.ripple_delete_at_playhead(ui.ctx()),
             Action::SetPosterFrame => self.set_poster_frame_at_playhead(ui.ctx()),
             Action::SetTimelineUserOps => self.open_timeline_user_ops(),
-            Action::MoveTrackToView => self.move_track_to_view(ui.ctx()),
+            Action::BringTracksIntoView => self.bring_tracks_into_view(ui.ctx()),
             Action::SaveFrameAsFile => self.save_frame_as_file(ui.ctx()),
             Action::EditOriginal => {
-                if let Selection::Asset(asset) = self.selection {
+                if let Some(asset) = self.edit_original_target() {
                     self.edit_original(asset);
                 }
             }
@@ -1272,8 +1350,8 @@ impl DiscCraftApp {
             | Action::WindowLibrary
             | Action::WindowMenuViewer
             | Action::WindowSlideshowViewer
-            | Action::WindowTimelineViewer => self.toggle_window(action),
-            Action::WindowTools => self.toggle_tools(),
+            | Action::WindowTimelineViewer
+            | Action::WindowTools => self.toggle_window(action),
         }
     }
 
@@ -1315,8 +1393,12 @@ impl DiscCraftApp {
     fn run_create_action(&mut self, action: Action) {
         match (action, self.selection) {
             (Action::NewMenu, _) => self.create_menu(),
-            (Action::NewTimeline, Selection::Asset(asset)) => self.create_timeline(asset),
-            (Action::NewTimeline, _) => self.create_empty_timeline(),
+            (Action::NewPopupMenu, _) => self.create_popup_menu(),
+            // M6.1413: of the asset the Project panel has chosen (it stays chosen there after a timeline is made of it).
+            (Action::NewTimeline, _) => match self.project_selection() {
+                Selection::Asset(asset) => self.create_timeline(asset),
+                _ => self.create_empty_timeline(),
+            },
             (Action::NewSlideshow, _) => self.create_slideshow(),
             (Action::NewPlaylist, _) => self.create_playlist(),
             (Action::NewChapterPlaylist, Selection::Timeline(timeline)) => {
@@ -1326,8 +1408,8 @@ impl DiscCraftApp {
                 self.status = tl!("Select a timeline in the Project panel first").to_string();
             }
             (Action::AddButton, Selection::Menu(menu)) => self.add_button(menu),
-            // M6.1002 / M6.1269: its name is typed in its row; as in Encore, only from the Project panel (File ▸ New ▸
-            // Folder is grey elsewhere).
+            // M6.1002 / M6.1269: as in Encore, only from the Project panel (File ▸ New ▸ Folder… is grey elsewhere);
+            // M6.1304: its name is asked for in the New Folder Name dialog first.
             (Action::NewFolder, _) if self.active_panel == Some(Panel::Project) => {
                 self.create_folder(self.new_folder_place());
             }
@@ -1335,12 +1417,12 @@ impl DiscCraftApp {
         }
     }
 
-    fn run_build_action(&mut self, action: Action) {
+    fn run_build_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::CheckProject => {
                 // Encore では浮動パネルが開く。
                 self.check_window.open = true;
-                self.check_project();
+                self.check_project(ctx);
             }
             // Encore の ファイル ▸ プレビュー: ビルドせずに、プロジェクトプレビューの窓で。
             Action::Preview => self.open_project_preview(serde_json::json!({})),
@@ -1687,6 +1769,8 @@ fn window_panel(action: Action) -> Option<Panel> {
         Action::WindowMenuViewer => Panel::MenuViewer,
         Action::WindowSlideshowViewer => Panel::SlideshowViewer,
         Action::WindowTimelineViewer => Panel::TimelineViewer,
+        // M6.1308: a panel, as in Encore (before, the bar above the panels: M6.339).
+        Action::WindowTools => Panel::Tools,
         _ => return None,
     })
 }
@@ -1917,6 +2001,98 @@ mod tests {
             app.run_overlay_action(action);
             assert_eq!(app.highlight_preview, shown, "{action:?}");
         }
+    }
+
+    /// The View menu's check rows, and whether each can be chosen.
+    #[derive(Default)]
+    struct CheckRows(Vec<(crate::actions::Action, bool)>);
+
+    impl crate::menu_model::MenuSink for CheckRows {
+        fn action(&mut self, _: crate::actions::Action, _: bool) {}
+        fn action_as(&mut self, _: &str, _: crate::actions::Action, _: bool) {}
+        fn check(&mut self, action: crate::actions::Action, _: bool) {
+            self.0.push((action, true));
+        }
+        fn check_if(&mut self, action: crate::actions::Action, _: bool, enabled: bool) {
+            self.0.push((action, enabled));
+        }
+        fn command(&mut self, _: String, _: super::MenuCommand, _: bool, _: Option<bool>) {}
+        fn note(&mut self, _: &str) {}
+        fn separator(&mut self) {}
+        fn submenu(&mut self, _: &str, _: bool, build: &mut dyn FnMut(&mut dyn super::MenuSink)) {
+            build(self);
+        }
+    }
+
+    /// M6.1305, as in Encore: View ▸ Show Menu Image and Show Normal / Selected / Activated Subpicture are grey, and
+    /// Ctrl+2 to Ctrl+5 do nothing, unless the Menu Viewer is the panel in use (Encore: its canvas has the focus). The
+    /// other check rows of the View menu stay as they were.
+    #[test]
+    fn the_highlight_views_wait_for_the_menu_viewer() {
+        use crate::actions::Action;
+        use crate::app::Selection;
+        use crate::menu_editor::HighlightPreview;
+        use crate::workspace::Panel;
+        use egui::{Key, Modifiers};
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("menu.create", serde_json::json!({ "name": "Main" }));
+        let menu = made.get("menu").and_then(serde_json::Value::as_u64);
+        let menu = disccraft_project::MenuId(menu.unwrap_or_default());
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(Panel::MenuViewer);
+        let _ = window.settle();
+        let rows = |window: &crate::ui_test::Window| {
+            let mut rows = CheckRows::default();
+            window.app.view_menu(&mut rows);
+            rows.0
+        };
+        let views = [
+            Action::ShowMenuImage,
+            Action::ShowNormal,
+            Action::ShowSelected,
+            Action::ShowActivated,
+        ];
+        window.app.active_panel = Some(Panel::Project);
+        let grey = rows(&window);
+        for view in views {
+            assert!(grey.contains(&(view, false)), "{view:?} in {grey:?}");
+        }
+        assert!(grey.contains(&(Action::ShowSafeAreas, true)), "{grey:?}");
+        for key in [Key::Num3, Key::Num4, Key::Num5] {
+            window.app.active_panel = Some(Panel::Project);
+            let _ = window.press(key, Modifiers::COMMAND);
+            assert_eq!(window.app.highlight_preview, None, "{key:?}");
+        }
+        window.app.active_panel = Some(Panel::MenuViewer);
+        let usable = rows(&window);
+        for view in views {
+            assert!(usable.contains(&(view, true)), "{view:?} in {usable:?}");
+        }
+        let _ = window.press(Key::Num4, Modifiers::COMMAND);
+        assert_eq!(
+            window.app.highlight_preview,
+            Some(HighlightPreview::Selected)
+        );
+        // Ctrl+2 elsewhere leaves the highlights shown.
+        window.app.active_panel = Some(Panel::Project);
+        let _ = window.press(Key::Num2, Modifiers::COMMAND);
+        assert_eq!(
+            window.app.highlight_preview,
+            Some(HighlightPreview::Selected)
+        );
+        window.app.active_panel = Some(Panel::MenuViewer);
+        let _ = window.press(Key::Num2, Modifiers::COMMAND);
+        assert_eq!(window.app.highlight_preview, None);
+        // M6.1374: Ctrl+7 (Show Button Routing) too: nothing in the Project panel, a toggle in the Menu Viewer. The
+        // View menu's row stays as it was (Encore not seen there).
+        let routing = window.app.show_routing;
+        window.app.active_panel = Some(Panel::Project);
+        let _ = window.press(Key::Num7, Modifiers::COMMAND);
+        assert_eq!(window.app.show_routing, routing);
+        assert!(rows(&window).contains(&(Action::ShowRouting, true)));
+        window.app.active_panel = Some(Panel::MenuViewer);
+        let _ = window.press(Key::Num7, Modifiers::COMMAND);
+        assert_eq!(window.app.show_routing, !routing);
     }
 
     /// M6.766 (GitHub #97): Object ▸ Thread Text into New Frame threads the selected paragraph text into a new frame

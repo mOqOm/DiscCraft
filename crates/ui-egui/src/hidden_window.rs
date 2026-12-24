@@ -50,10 +50,18 @@ impl DiscCraftApp {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
+        if self.follow_the_jobs(ctx) {
+            ctx.request_repaint_after(LOOK_AGAIN);
+        }
+    }
+
+    /// What a pass of the window does for a job that runs (a build, the transcodes, a disc being written), with nothing drawn:
+    /// while the window is hidden, and while there is none (M6.1355). Gives whether a job still runs.
+    pub(crate) fn follow_the_jobs(&mut self, ctx: &Context) -> bool {
         if !self.job_running() && !self.transcode_job.is_running() {
             self.keep_awake(true);
             self.give_way();
-            return;
+            return false;
         }
         crate::i18n::set_current(self.language);
         self.poll_transcode_now(ctx);
@@ -65,8 +73,6 @@ impl DiscCraftApp {
         self.update_taskbar(ctx, running);
         self.keep_awake(true);
         self.give_way();
-        if running || self.transcode_job.is_running() {
-            ctx.request_repaint_after(LOOK_AGAIN);
-        }
+        running || self.transcode_job.is_running()
     }
 }

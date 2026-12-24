@@ -7,8 +7,10 @@
 //! move, go and come back with their clips as the sound does. A project holds nothing new for it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use disccraft_bdmv::outline::{OutlineStream, clip_streams};
 use disccraft_dvd::PicturePart;
 use disccraft_menu::subtitle_file::{read_subtitles, write_srt};
 use disccraft_project::{AssetKind, SubtitleSpan, SubtitleTrack, Tick, TimelineId};
@@ -22,6 +24,57 @@ use crate::{CommandResult, Session};
 
 /// Ticks in a millisecond.
 const MS: i64 = 254_016_000;
+
+/// The most of a clip information file that is read (M6.1374): a disc's are a few hundred kilobytes (its EP map), and
+/// the streams come before it.
+const MAX_CLIP_INFORMATION: u64 = 16 << 20;
+
+/// The subtitle tracks inside the video file `path` ([`disccraft_transcode::embedded_subtitles`]). M6.1374: a Blu-ray's
+/// clip (`BDMV/STREAM/<n>.m2ts`) names no languages: one it names none for takes the language the disc's clip
+/// information (`BDMV/CLIPINF/<n>.clpi`) gives its PID.
+pub(super) fn embedded_subtitles(path: &Path) -> Vec<EmbeddedSubtitle> {
+    let mut found = disccraft_transcode::embedded_subtitles(path);
+    let unnamed = |one: &EmbeddedSubtitle| one.language.is_none() && one.pid.is_some();
+    if !found.iter().any(unnamed) {
+        return found;
+    }
+    let streams = clip_information(path);
+    for one in found.iter_mut().filter(|one| unnamed(one)) {
+        let named = streams
+            .iter()
+            .find(|stream| stream.pid.is_some() && stream.pid == one.pid);
+        one.language = named
+            .map(OutlineStream::language_code)
+            .filter(|code| code != "und" && code.bytes().all(|byte| byte.is_ascii_alphabetic()));
+    }
+    found
+}
+
+/// The streams the disc's clip information names for the clip `path` when it is a Blu-ray's `BDMV/STREAM/<n>.m2ts`
+/// (M6.1374): none for another file, or when the clip information is not there or cannot be read.
+fn clip_information(path: &Path) -> Vec<OutlineStream> {
+    let stream_folder = path.parent().filter(|folder| {
+        let name = folder.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| name.eq_ignore_ascii_case("STREAM"))
+    });
+    let (Some(bdmv), Some(stem)) = (stream_folder.and_then(Path::parent), path.file_stem()) else {
+        return Vec::new();
+    };
+    let named = bdmv.join("CLIPINF").join(stem);
+    let read = |extension: &str| -> Option<Vec<u8>> {
+        let file = std::fs::File::open(named.with_extension(extension)).ok()?;
+        let mut data = Vec::new();
+        let _ = file
+            .take(MAX_CLIP_INFORMATION)
+            .read_to_end(&mut data)
+            .ok()?;
+        Some(data)
+    };
+    read("clpi")
+        .or_else(|| read("CLPI"))
+        .and_then(|data| clip_streams(&data).ok())
+        .unwrap_or_default()
+}
 
 /// M6.1041: a subtitle track inside a video that the timeline did not get: it was left out, and nothing was said.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,7 +344,7 @@ fn tracks_of(files: &[Option<PathBuf>]) -> Vec<Found> {
         };
         let inside = known
             .entry(file)
-            .or_insert_with(|| disccraft_transcode::embedded_subtitles(file));
+            .or_insert_with(|| embedded_subtitles(file));
         let language = |one: &EmbeddedSubtitle| {
             let code = one.language.as_deref()?;
             disccraft_bdmv::iso639_1(code)

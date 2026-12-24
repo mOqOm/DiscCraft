@@ -15,7 +15,8 @@ The issues are grouped by type. If you cannot find your problem, also try search
 | Problem | What to do first |
 |---|---|
 | Cannot find a panel | The **Window** menu lists all panels (you can reopen them here even if closed with ×) |
-| Panel layout is messed up | Choose **Window ▸ Workspace ▸ Reset "Name"** |
+| Panel layout is messed up | Choose **Window ▸ Workspace ▸ Reset “‹name›”** |
+| The window goes away for a moment and comes back | The graphics card started again: its driver was updated, or it stopped answering. DiscCraft makes its window anew where it was; the project, its unsaved changes, playback, open dialogs and what is running (a build, a conversion, writing a disc) go on. When the card does not come back, DiscCraft draws its window without it until it is started again, and when that cannot be done either, a box of the system's says so, with **Retry** and **Cancel** (see [23.5](#235-messages)). If it happens often, update the graphics card's driver |
 | Asset is "Offline" | You moved or renamed the asset file. Right-click in the Project panel and choose **Replace Asset…** to specify the new location. The other assets that moved with it are then found too |
 | The pop-up menu does not appear with the remote | Is it a Blu-ray project? Is **Set as Blu-ray Pop-up Menu** checked on the menu's **Pop-up** tab? Is the menu chosen as **Pop-up Menu** in the Properties of the timeline it should pop up over (**Check Project…** warns about a pop-up no timeline chooses)? A pop-up shows only while a title plays (not over a menu) |
 | No sound | Choose the track to listen to with the speaker in the track's header in the Timeline Viewer. DTS tracks do not play in the Monitor or Preview (but they are included on the disc). On Linux, sound needs ALSA (the `libasound2` package or its like) |
@@ -40,7 +41,7 @@ The issues are grouped by type. If you cannot find your problem, also try search
 | The build asks **The project has problems, so the disc may not play correctly. Do you want to look at them?** | Open **File ▸ Check Project…** and review the **Name** and **Problem** columns ([Chapter 12](12-check.md#12-checking-the-project)). If you cannot fix it, choose **Ignore and Continue** in the dialog ([12.1](12-check.md#121-problems-and-what-to-do)). Where the dialog says **The disc cannot be built until this is put right:**, the items it names have to be put right first |
 | Content does not fit on disc | Check content size using the usage bar in the Build panel (**Refresh Usage**). Solutions are: reduce content, lower bitrate, or use a larger disc ([17.10](17-advanced.md#1710-monitoring-disc-size-while-working)) |
 | The build says **Not Enough Free Space** | The drive it writes to has less room than the disc and the conversions take. An image that is already there makes no room: it stays until the new one is whole. Make room there, or choose another drive under **Location**. A saved project keeps its conversions beside it, so save it on a drive with room too |
-| The build stops with **cannot send "‹clip›" in time at ‹time›: …** | The clip's video and the title's sound are more than a Blu-ray plays there: a player would run out of pictures. The message says what the clip takes and what there is room for. Give the clip a lower bit rate (**Transcode Settings**), or use Dolby Digital in place of LPCM, or fewer audio tracks ([12.1](12-check.md#121-problems-and-what-to-do)) |
+| The build stops with **“‹clip›” goes on the disc as it is and cannot be sent in time at ‹time› beside the timeline's sound, so the build stops: …** or **“‹clip›”, converted at the bit rate chosen for it, cannot be sent in time at ‹time› beside the timeline's sound, so the build stops: …** | The clip's video and the title's sound are more than a Blu-ray plays there: a player would run out of pictures. The message says what the clip takes and what there is room for, and the build's own words (in English) are below it. Give the clip a lower bit rate (**Transcode Settings**), or use Dolby Digital in place of LPCM, or fewer audio tracks ([12.1](12-check.md#121-problems-and-what-to-do)) |
 | Build takes too long | Converting incompatible assets takes time. You can finish this before building with **Transcode Now** ([5.3](05-assets.md#53-about-assets)). The number of simultaneous conversions and Windows hardware encoders are set in Preferences under [18.7](18-preferences.md#187-memory) |
 | Cannot write to disc | If no recorder appears, check if a writable drive is connected and search again with **Refresh**. Write dual-layer DVDs to blank DVD+R DL discs. Writing is not yet supported on macOS and Linux; create an ISO image and write it with other software ([14.7](14-build.md#147-writing-to-a-disc)) |
 | Written disc does not play in player | First check if it works in Project Preview. Check the player manual to see if it supports that disc type (DVD-R, DVD+R, BD-R, etc.). Opening the ISO image with a PC player helps determine if the issue is with the disc or the image |
@@ -50,7 +51,7 @@ The issues are grouped by type. If you cannot find your problem, also try search
 
 | Problem | What to do first |
 |---|---|
-| Want to report an issue | Use **Copy** in **Help ▸ System Compatibility Report…** for environment info, and **Help ▸ Reveal Log Files…** for the log since this launch (`disccraft.log`), then attach them to **Help ▸ Report an Issue…**. For the command line, add what `disccraft-cli --version` says. The logs of the two launches before are `disccraft.1.log` / `.2.log`, and what happened when DiscCraft crashed is in `crash-<day>.log` in the same folder (on Windows, leave `disccraft.pdb` beside `disccraft.exe`: with it, the record names the place in DiscCraft where it stopped) |
+| Want to report an issue | Use **Copy** in **Help ▸ System Compatibility Report…** for environment info, and **Help ▸ Reveal Log Files…** for the log since this launch (`disccraft.log`), then attach them to **Help ▸ Report an Issue…**. For the command line, add what `disccraft-cli --version` says. The logs of the two launches before are `disccraft.1.log` / `.2.log`, and what happened when DiscCraft crashed is in `crash-<day>.log` in the same folder: attach that too. It has the version, the system and the places in DiscCraft where it stopped, from which the developers find the lines (on Windows, with `disccraft.pdb` left beside `disccraft.exe`, the record also names them itself). A `disccraft.log` that does not end with **DiscCraft was closed** is of a launch that did not end as it should; on Linux and macOS some crashes leave no more than that. The logs leave out the name of your user folder (`C:\Users\~\…`), but they name the files you opened, so look them over before you post them where others can read them |
 | Want to investigate playback compatibility in detail | Open the written folder or image in a PC player (VLC and the like) to see where it stops |
 | Want to know if a new version is available | **Help ▸ Check for Updates…** asks GitHub. If there is a newer version, it is shown with **Download** (which opens its release page). A copy installed from the Linux AppImage, .deb, .rpm or Flatpak is replaced with **Update and Restart** (once nothing is unsaved and no disc is being written, and no build, Transcode Now or Render runs: an update that is ready waits for them, then restarts DiscCraft). DiscCraft contacts GitHub only then, and at each start once that is turned on in [Preferences ▸ General](18-preferences.md#181-general) |
 
@@ -66,10 +67,12 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Media read** | The imported files have been read (length, size, thumbnails) |
 | **Usage updated** | **Refresh Usage** recounted the disc's size |
 | **Check updated** | **Check Project…** looked again |
-| **Imported as timelines** | **File ▸ Import ▸ Timeline…** made a timeline of each video |
+| **Imported as timelines** | **File ▸ Import ▸ Timeline…** made a timeline of each video, sound file or picture |
 | **Imported as a slideshow** | **File ▸ Import ▸ Slideshow…** made a slideshow of the pictures |
 | **Imported the menu** | A PSD or PhotoCraft file became a menu |
-| **Reading ‹name›…** | A PSD or PhotoCraft file is read before it is imported or placed; the window goes on meanwhile, and the import or placing happens once it is read |
+| **Reading ‹name›…** | A PSD or PhotoCraft file is read before it is imported or placed; where the GOPs of an MPEG-2 video just imported start (a transport stream's, at the first such edit), before a chapter, trim or move goes to them ([6.2](06-timelines.md#62-multiple-video-clips)); a video or sound file is opened before a timeline is made of it, or, on an NTSC DVD, a timeline's first video is looked at for whether it is film before an edit that gives a time on it ([6.1](06-timelines.md#61-creation)); the window goes on meanwhile, and the import, placing, timeline or edit is made once it is read |
+| **Reading ‹name›… The project is saved once it is read.** | A save waits for the edits made while the GOPs of an MPEG-2 video just imported are read, and saves the project with them ([6.2](06-timelines.md#62-multiple-video-clips)) |
+| **The edits made while it is read are made first, then DiscCraft goes on.** | In a dialog: closing the project or DiscCraft, opening or making another project, **Build**, **Transcode Now** or **Render** waits for those edits. **Cancel** gives up waiting; the edits are still made |
 | **Replaced the menu** | **Replace Menu…** or the Library's **Replace** swapped the menu's design, keeping its links |
 | **Added a video clip** | A video went onto the timeline |
 | **Added an audio clip** | A sound file went onto an audio track |
@@ -91,11 +94,10 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Save canceled** | The save dialog was closed without a place |
 | **Video output turned off** | The video output window closed (Preferences ▸ Audio/Video Output) |
 | **Command succeeded** | A change made in a panel went through (each change is a command, [25](25-commands.md)) |
-| **Drag a video from the Project panel onto the timeline** | An empty timeline was made: drag a video onto it ([6.1](06-timelines.md#61-creation)) |
+| **Drag a video from the Project panel onto the timeline** | An empty timeline was made: drag a video onto it (a picture or a sound file goes on too: [6.1](06-timelines.md#61-creation)) |
 | **Choose an item to rename** | Select an item in the Project panel first, then **Rename…** |
 | **Select a timeline first** | Select a timeline in the Project panel (or open one in the Timeline Viewer) first |
 | **No timeline selected** | The Timeline Viewer has no timeline open |
-| **A timeline's only clip cannot be removed** | A timeline needs a video; delete the timeline itself instead |
 | **The copied subtitle clip does not fit at the playhead** | **Paste** of a subtitle clip: the playhead is inside a clip, or the copy would run into the next one; move the playhead to a gap long enough ([11.2](11-subtitles.md#112-editing)) |
 | **Open a menu first** | Open a menu in the Menu Viewer first (double-click it in the Project panel) |
 | **A menu from the Library is made with New Menu or Replace Menu** | A menu preset cannot be placed into a menu: use **New Menu** or **Replace** |
@@ -111,10 +113,10 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Copy a layer and select one button first** | **Paste as Subpicture** needs a copied layer and one selected button |
 | **Pasted from another project: the links to its items are not set here.** | Buttons copied in another project keep their look. Their links led to that project's timelines and menus: set them anew |
 | **There is no room for the buttons on this menu** | Pasted buttons would not fit beside the others: make room or paste fewer |
-| **Buttons overlap: fix them before building a DVD (Check Project)** | A DVD cannot have overlapping highlights: move or resize the buttons |
+| **Buttons overlap: some DVD players may not select them well (Check Project)** | The disc can be built all the same, but it is better to move or resize the buttons so that they do not overlap |
 | **Drop the chapter marker on a button to link it** | A chapter marker dragged out of the timeline links only when it lands on a button |
-| **Drop an image, a timeline, a slideshow or a playlist on the menu** | What was dropped cannot go onto a menu |
-| **Drop audio, a video with sound or subtitles onto a timeline** | Only those make tracks on a timeline |
+| **Drop an image, a video, a timeline, a menu, a slideshow or a playlist on the menu** | What was dropped cannot go onto a menu |
+| **Drop audio, a video with sound or subtitles onto a timeline** | Only those make tracks on a timeline (a picture goes on as a still clip: [6.1](06-timelines.md#61-creation)) |
 | **No files DiscCraft can import were dropped** | None of the dropped files is a kind DiscCraft reads ([5.2](05-assets.md#52-supported-files)) |
 | **‹name›: DiscCraft cannot decode ‹DTS› sound** | DTS, Dolby TrueHD and MLP cannot be converted, so they cannot be used there ([5.2](05-assets.md#52-supported-files)): convert the file in another application first |
 | **‹name›: DTS sound goes on the disc as it is, so it cannot be on one track with other sound** | DiscCraft cannot convert DTS, and a track has one format ([6.4](06-timelines.md#64-tracks)): put the clip on a track of its own |
@@ -126,6 +128,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **This timeline has no menu remote** | The remote's Menu button does nothing here, as on a player: set the timeline's **Remote Menu** |
 | **Build first** | **Open Build Output** needs a build |
 | **Enter a timecode, a frame number (45f) or milliseconds (1501.5ms)** | The layer break's place could not be read |
+| **“‹text›” is not a time: type the hours, minutes, seconds and frames (00:00:04:14), or their digits alone (414)** | What was typed at a playhead (the timeline's **Playhead** or **Source**, the Monitor's) is not a time: 00:00:04:14 and 414 are both 4 seconds and 14 frames. The playhead stays where it was |
 | **Enter a chapter number** | **Go to Chapter** takes a number |
 | **A build or a transcode is already running** | Wait for it to finish or stop it |
 | **A build or a transcode of this project is running. Stop it?** | Asked before closing the project, opening another or making a new one while a build, Transcode Now or Render runs: **Stop** stops it, and the project closes once it has ended (asking about unsaved changes then); **Cancel** keeps both. **File ▸ Exit** does not ask, as the window's close box; neither ends DiscCraft while a disc is being written |
@@ -134,12 +137,15 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **The build thread ended** | The build ended unexpectedly: build again, and report it with the log if it repeats ([23.4](#234-reporting-and-new-versions)) |
 | **The Blu-ray has no playlists** | **Import from Blu-ray** found no playlist in that folder: choose the disc's top folder |
 | **Cannot find where to save settings** | The settings folder cannot be made ([2.4](02-getting-started.md#24-where-settings-are-stored)) |
+| **The settings could not be saved: ‹error›** | A setting changed, but its file could not be written: the reason is the system's. Check that the settings folder may be written ([2.4](02-getting-started.md#24-where-settings-are-stored)) |
+| **the system has no folder for settings** | Follows **Could not save the library: ‹error›** or **Could not save the styles: ‹error›**: the system names no folder for settings, and none is chosen for the library in Preferences ▸ Media |
 | **The menu image has an invalid size** | The menu's picture could not be drawn at its size: check its background |
 | **The command parameters are invalid** | A change could not be made: report it with the log ([23.4](#234-reporting-and-new-versions)) |
 | **Cannot convert the ID to a number** | An item's number could not be read: report it with the log |
 | **Undone** | **Edit ▸ Undo** took the last change back |
 | **Chapter at ‹time›: players start it at ‹time›, the last I-picture before it (the clip goes on the disc as it is)** | A chapter was added or moved in H.264 that goes onto an HD Blu-ray as it is. Move it to the time named for the start you see, or give the video a transcode preset: converted video starts exactly at each chapter ([17.1](17-advanced.md#171-scene-selection-menus-with-images)) |
 | **Can't Undo**, **Can't Redo** | The names of Undo and Redo in the Edit menu when there is nothing to undo or redo |
+| **Nothing to undo**, **Nothing to redo** | Undo or Redo was asked for (with its keys) when there was nothing to take back or bring back |
 | **Deleted** | The selected item was deleted |
 | **Saved: ‹path›** | The project was saved there |
 | **Opened: ‹path›** | The project was opened |
@@ -152,6 +158,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Could not save ‹path›: ‹reason›** | Nothing is lost yet: the changes are still in the window. Save under another name or in another folder with **File ▸ Save As…** |
 | **Other files found that had moved with it: ‹n›** | You showed one file with **Replace Asset…**, and other assets were found in the new place too |
 | **Exported: ‹path›** | The color set was written to that file |
+| **Color set name “‹name›” is already used. Assign a new name for the imported color set.** | **Import…** in the Menu Color Set dialog, or of a timeline's or slideshow's color set, read a file named as a set the project has. Click **New** to keep the set under the name offered (**Copy of ‹name›**) or one you type ([9.4](09-menus.md#94-colors-and-highlights), [11.3](11-subtitles.md#113-appearance)) |
 | **Blu-ray video set to ‹format›** | **Same as Source Frame Rate** gave the disc that format ([Matching the Disc's Frame Rate to a Video](05-assets.md#matching-the-discs-frame-rate-to-a-video)) |
 | **Language: ‹name› (could not save: ‹error›)** | The language changed, but the setting could not be saved: the next start uses the old one ([2.4](02-getting-started.md#24-where-settings-are-stored)) |
 | **Preferences reset to their defaults (Ctrl+Shift held at start)** | Ctrl+Shift were held while DiscCraft started and **Reset** was chosen, so the preferences went back to their defaults ([18. Preferences](18-preferences.md#18-preferences)) |
@@ -169,7 +176,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **A name in the Location ends with a dot or a space, which Windows does not keep: choose another name.** | As it says |
 | **A DDP image is made for a DVD only: build a Blu-ray folder or a Blu-ray image.** | [14.6](14-build.md#146-about-output) |
 | **A name in the ROM content is too long for a disc: shorten it.** | [14.3](14-build.md#143-disc-info) |
-| **DiscCraft met an error of its own. Please report it with the log files (Help ▸ Reveal Log Files…).** | [23.4](#234-reporting-and-new-versions) |
+| **DiscCraft met an error of its own. Please report it with the log files (Help ▸ Reveal Log Files…).** | A build stopped for an error of DiscCraft's; also said where other work of DiscCraft's stopped so (writing files or a menu's PSD, reading a subtitle file's pictures, the project's check, a playback, writing a disc, an export from FilmCraft) ([23.4](#234-reporting-and-new-versions)) |
 | **The destination path is not valid.** | Choose another place to build to in the Build panel |
 | **Cannot delete: ‹name› uses this asset.** | Take the asset out of that item first (an asset in use cannot be deleted) |
 | **Select two or more buttons** | **Align** and **Distribute** need two or more selected buttons |
@@ -217,26 +224,31 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Added ‹name› to the library**, **Added ‹n› items to the library** | The items are in the library's set |
 | **Added ‹n› items to the library; ‹n› files could not be taken** | Some files were not a kind the library takes |
 | **Adding to the library: ‹n› of ‹n›** | Files are being added |
-| **Could not add to the library: ‹error›**, **Could not save the library: ‹error›** | The library's folder could not be written: check it (Preferences ▸ Media) |
+| **Could not add to the library: ‹error›**, **Could not save the library: ‹error›**, **Could not save the styles: ‹error›** | The library's folder could not be written: check it (Preferences ▸ Media) |
 | **The library's file is missing: ‹name›** | A library item's file was moved or deleted |
 | **Set deleted; ‹n› items moved to the User set** | The set is gone; its items are in **User** |
 | **There is already a set named ‹name›** | Choose another name |
+| **The library holds at most ‹n› items**, **The library holds at most ‹n› sets** | The library is full: delete items or sets before adding more |
 | **The set holds at most ‹n› styles** | Delete a style before making another |
 | **The FilmCraft project has no sequences.** | There is nothing to take markers from |
 | **Added ‹n› chapters from FilmCraft markers (‹n› left out)** | Markers became chapter points (some, such as ones past the end, were left out) |
 | **FilmCraft (filmcraft-cli) was not found.** | Install FilmCraft, or put `filmcraft-cli` where DiscCraft finds it ([6.1](06-timelines.md#61-creation)) |
 | **FilmCraft is exporting ‹name›…**, **FilmCraft is still exporting.** | Wait for the export to finish |
+| **FilmCraft could not export the sequence.**, **FilmCraft could not export the sequence: ‹message›** | The export ended without the movie; FilmCraft's own words follow, when it said why. Open the project in FilmCraft and check the sequence |
+| **FilmCraft could not be started: ‹error›** | `filmcraft-cli` was found but did not start: the reason is the system's |
 | **Made timeline ‹name› from FilmCraft (‹n› chapters)** | The exported video became a timeline with its markers as chapters |
 | **Opened in PhotoCraft. Save there to update the menu.**, **PhotoCraft was not found; the PSD opened in its default app. Save there to update the menu.** | Edit the menu there; saving brings it back |
 | **Updated the menu from PhotoCraft.** | The saved PSD was read into the menu |
 | **Opened ‹name› in ‹application›. Save there to update it here.**, **Opened ‹name› in its default app. Save there to update it here.** | An asset opened in its editor: saving updates it here |
-| **‹path› is of a kind that DiscCraft does not open in other apps…**, **‹path› is a program or script; it is not opened** | DiscCraft opens only pictures, video, sound, subtitles, disc labels and documents of the Craft apps in other apps, as a project made by somebody else may name any file. Open the file yourself if you know what it is |
+| **‹path› is of a kind DiscCraft does not open in other apps (it opens pictures, video, sound, subtitles and disc labels): open it yourself if you know what it is**, **‹path› is a program or a script, so DiscCraft does not open it**, **‹path› is not a file, so it is not opened** | DiscCraft opens only pictures, video, sound, subtitles, disc labels and documents of the Craft apps in other apps, as a project made by somebody else may name any file. Open the file yourself if you know what it is |
+| **‹path› was not found**, **The system did not let ‹path› be opened**, **No app is set to open ‹path›**, **There is no file to open** | A file was to be opened in another app or shown in the file manager (also after **Cannot open the disc label ‹path›:** and the like): it is not there, the system refused it, or no app is set for its kind (choose one in the system's settings) |
 | **‹name› is offline.** | The asset's file is not there |
 | **EffectCraft was not found.** | Install EffectCraft to make a motion menu with it |
+| **EffectCraft could not make the menu's project.**, **EffectCraft could not make the menu's project: ‹message›** | EffectCraft's command-line program did not make the project for the motion menu; its own words follow, when it said why |
 | **Opened the menu in EffectCraft. Render it there; the movie becomes the menu's background.** | As it says |
 | **Updated the menu's motion from EffectCraft.** | The rendered movie is the menu's background now |
 | **Saved the frame: ‹path›** | The Monitor's picture was saved as an image |
-| **Playing without sound: ‹reason›**, **Cannot play the sound: ‹reason›** | The sound device could not be used: check Preferences ▸ Audio/Video Output |
+| **Playing without sound: ‹reason›**, **Cannot play the sound: ‹reason›** | The sound device could not be used: check Preferences ▸ Audio/Video Output. The reasons **the system has no sound output device** and **the sound output device takes samples of a kind DiscCraft does not make (‹format›)** are DiscCraft's, the others the system's |
 | **Playing the sound only (the picture cannot be decoded): ‹reason›** | The sound plays; the picture cannot be read ([Video That Cannot Decode Pictures](05-assets.md#video-that-cannot-decode-pictures)) |
 | **Cannot play: ‹reason›** | The file cannot be played: the reason says why |
 | **Preview opened: ‹path›** | **Open Build Output** opened the built disc |
@@ -245,6 +257,9 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Autosave failed: ‹error›** | The copy for recovery could not be written: save the project yourself |
 | **Recovered: ‹name›** | The autosaved copy was opened: save it |
 | **The autosaved copy could not be opened: ‹error›** | Open the project itself instead |
+| **The graphics card started again, and DiscCraft made its window anew. Your work goes on.** | Its driver was updated, or it stopped answering. Nothing is lost |
+| **The graphics card stopped working. DiscCraft draws its window without it until it is started again; your work goes on.** | The window may be slower. Save, and start DiscCraft again when the card works |
+| **DiscCraft cannot draw its window any more: the graphics card, or its driver, does not answer.** (in a box of the system's, with **Your unsaved work is kept. DiscCraft offers it the next time it starts.**, **Everything is saved.** or **Your unsaved work could not be kept: ‹error›**, **What DiscCraft is making goes on to its end, and DiscCraft closes after it.** while something runs, and **Retry makes the window again. Cancel closes DiscCraft.**) | **Retry** once the card works again (after a driver's update has ended, for example). With **Cancel**, a copy of the unsaved work stays, and the next start offers to recover it |
 | **Media cache cleaned: ‹n› files** | Preferences ▸ Media ▸ **Clean** forgot what it remembered of the media |
 | **Wrote the metadata to the sidecar ‹name›** | A file that cannot hold metadata got it in a file beside it |
 | **Too many workspaces; delete one first.** | Delete one of your workspaces before saving another |
@@ -255,12 +270,13 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Opened the disc label ‹path› in ‹application›.**, **Cannot open the disc label ‹path›: ‹reason›** | The label opened in its editor (or could not) |
 | **The disc label ‹path› is linked to the project: save the project to keep it.** | As it says |
 | **The disc label is no longer linked to the project (its file stays where it is).** | The link was removed; the file is not deleted |
+| **Making the disc label ‹path›…** | The label is being made; it opens when it is done |
 | **Disc label made: ‹path›. In ‹application›, print it at 100 % (not scaled to fit) on the printer's CD/DVD paper.** | Print it as it says |
 | **Disc label made: ‹path› (it could not be opened: ‹reason›)** | Open the file yourself |
 | **‹message› It is linked to the project: save the project to keep it.**, **‹message› Some chapters did not fit even at the smallest size: shorten them there.** | Added to the message above |
 | **Cannot make the disc label: ‹reason›** | The reason says why |
 | **The disc's menu was not made: ‹reason›** | **Import from Blu-ray** took the playlist, but not the disc's first menu |
-| **Imported playlist ‹n› of the Blu-ray: ‹n› clips, ‹n› chapters, ‹n› audio tracks** (and **Imported playlist ‹n› of the Blu-ray: ‹n› clips, ‹n› chapters, ‹n› audio tracks (left out: ‹streams›)**, **Its menu: ‹n› buttons.**) | The playlist became a timeline (streams DiscCraft does not read were left out; the motion menu has that many buttons). **‹stream› (not in clip ‹n›)**: that clip of the playlist has not got the same stream. An audio track is silent there; DTS cannot start partway, so its whole track is left out |
+| **Imported playlist ‹n› of the Blu-ray: ‹n› clips, ‹n› chapters, ‹n› audio tracks** (and **Imported playlist ‹n› of the Blu-ray: ‹n› clips, ‹n› chapters, ‹n› audio tracks (left out: ‹streams›)**, **Its menu: ‹n› buttons.**, **Its menu: ‹n› buttons, without its sound (‹streams›): a menu's sound is LPCM or Dolby Digital.**) | The playlist became a timeline (streams DiscCraft does not read were left out; the motion menu has that many buttons). **‹stream› (not in clip ‹n›)**: that clip of the playlist has not got the same stream. An audio track is silent there; DTS cannot start partway, so its whole track is left out. **Without its sound**: the disc's menu plays DTS or Dolby TrueHD sound, which a menu cannot have, so the menu is silent |
 | **‹message› Taking the subtitles and sound out of the Blu-ray: ‹n› of ‹n›**, **‹message› Tracks added from the Blu-ray: ‹n›**, **‹message› Tracks added from the Blu-ray: ‹n› (not taken out: ‹streams›)**, **‹message› Not taken out of the Blu-ray: ‹streams›** | Its subtitles and DTS sound (and the Dolby Digital of Dolby TrueHD sound) are taken out after the import, and become subtitle and audio tracks. A Dolby TrueHD stream without Dolby Digital in it is named among those not taken out as **‹stream› (no Dolby Digital in it)** |
 
 ### Writing a Disc

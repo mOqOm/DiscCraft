@@ -146,7 +146,7 @@ mod tests {
 
     fn wait_for_build(app: &mut DiscCraftApp) {
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(120) {
+        while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
             if let Some(result) = app.build_job.poll() {
                 app.handle_build_result(result);
                 return;

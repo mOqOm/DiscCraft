@@ -3,6 +3,7 @@
 use super::{BuildStop, StopItem};
 use crate::dts_track::DtsTrack;
 use crate::prepare;
+use crate::project_look::remembered;
 use crate::source::{SubtitleFile, subtitle_file};
 use disccraft_project::GraphicKind;
 use disccraft_project::{
@@ -45,6 +46,11 @@ fn parts(project: &Project) -> BTreeMap<AssetId, BTreeSet<Part>> {
             takes(asset, Part::Own);
         }
         for asset in timeline.videos() {
+            // M6.1336: a still clip's picture is read as a slide's.
+            if prepare::is_still(project, asset) {
+                takes(asset, Part::Slide);
+                continue;
+            }
             takes(asset, Part::Video);
             if timeline.audio.is_empty() {
                 takes(asset, Part::Title);
@@ -207,6 +213,139 @@ pub(super) fn too_large(project: &Project, stops: &mut Vec<BuildStop>) {
             });
         }
     }
+}
+
+/// M6.1368: the clips of `timeline` that a Blu-ray that keeps the source video ([`too_large`]) cannot copy: of another frame
+/// rate than its title, of a coding or a size the disc does not take, or from a frame no picture of theirs can be decoded at
+/// alone. The build found the first of them once the clips before it were on the disc.
+pub(super) fn not_copied(project: &Project, timeline: &Timeline, stops: &mut Vec<BuildStop>) {
+    let settings = &project.settings;
+    if settings.kind != DiscKind::BluRay
+        || !settings.bd_source_video_only
+        || settings.bd_video.hd().is_none()
+    {
+        return;
+    }
+    let video = crate::title_bd_video(project, timeline);
+    let Some(format) = crate::BdVideoFormat::of_video(video) else {
+        return;
+    };
+    let mpeg2 = crate::title_bd_codec(project, timeline).mpeg2(video);
+    let videos = timeline.videos();
+    let mut clip = 0;
+    while let Some(id) = videos.get(clip) {
+        // (The clips of one part of a file are copied as one.)
+        let (count, part) = timeline.video_stretch(clip);
+        let first = clip;
+        clip = clip.saturating_add(count.max(1));
+        let Some(asset) = project.assets.get(id) else {
+            continue;
+        };
+        if asset.bluray_transcode.is_some() || prepare::is_still(project, *id) {
+            continue;
+        }
+        let media = asset.media_file();
+        let Ok(probed) = disccraft_transcode::probe_video(&media) else {
+            continue;
+        };
+        if probed.width > 1920 || probed.height > 1080 {
+            // (Told by [`too_large`].)
+            continue;
+        }
+        let alone = count >= videos.len() && timeline.video_gap(first) == 0;
+        let start = timeline.video_trim(first).start;
+        let problem = uncopied(project, &media, (format, mpeg2, alone))
+            .or_else(|| cut_between(project, &media, start))
+            .or_else(|| held_after(project, *id, part, probed.seconds));
+        stops.extend(problem.map(|text| BuildStop {
+            code: "sourceNotCopied",
+            item: StopItem::Timeline(timeline.id),
+            text: format!(
+                "clip {} {text}, and Keep Source Video is on: turn it off, or choose a transcode preset for the clip",
+                first + 1
+            ),
+        }));
+    }
+}
+
+/// Why the video at `path` is not copied to a title of `format` (coded as MPEG-2 or H.264, `alone` in it): `None` when it is.
+fn uncopied(
+    project: &Project,
+    path: &Path,
+    (format, mpeg2, alone): (crate::BdVideoFormat, bool, bool),
+) -> Option<String> {
+    let own = remembered(project, "source frame rate", path, || {
+        disccraft_transcode::source_frame_rate(path).ok()
+    });
+    let Some((num, den)) = own else {
+        return Some("has frames of uneven lengths".to_owned());
+    };
+    let rate = |(num, den): (u32, u32)| f64::from(num) / f64::from(den.max(1));
+    if !crate::same_bd_rate(rate((num, den)), format.rate) {
+        return Some(format!(
+            "plays at {:.3} frames a second, not at its title's {:.3}",
+            rate((num, den)),
+            rate(format.rate)
+        ));
+    }
+    let fits =
+        prepare::fits_bd_title(project, path, format) && !prepare::plays_other_kinds(project, path);
+    if !fits {
+        return Some("cannot go on the disc as it is".to_owned());
+    }
+    // (H.264 and MPEG-2 do not join into one stream.)
+    let joins = alone || crate::mpeg2_fits_bd(path, format) == mpeg2;
+    (!joins).then(|| "is of another coding than its title".to_owned())
+}
+
+/// Why a clip that starts on the frame `start` of the video at `path` is not copied: nothing of it is decoded from there on.
+/// (The start of a file is a place to cut it at, unless an MP4's or a MOV's own edit starts it inside a group of pictures,
+/// or M6.1381 its pictures start more than a second after its sound: the frames before them are encoded.)
+fn cut_between(project: &Project, path: &Path, start: u32) -> Option<String> {
+    if start == 0 && !disccraft_transcode::starts_apart(path) {
+        return None;
+    }
+    let cuts = remembered(project, "Blu-ray cut points", path, || {
+        let cuts = crate::bd_cut_points(project, path, &crate::cut_index_dir());
+        std::rc::Rc::new(cuts.ok().flatten())
+    });
+    let cuts = cuts.as_ref().as_ref()?;
+    let at = i64::from(start);
+    let whole = if start == 0 {
+        cuts.starts_whole()
+    } else {
+        cuts.nearest(at, true, &|_| true) == Some(at)
+    };
+    if whole {
+        return None;
+    }
+    match disccraft_transcode::first_picture_seconds(path).filter(|late| start == 0 && *late > 0.0)
+    {
+        Some(late) => Some(format!(
+            "shows its first picture {late:.1} seconds after its sound"
+        )),
+        None => Some("starts on a frame that cannot be decoded without those before it".to_owned()),
+    }
+}
+
+/// M6.1393: why a QuickTime movie whose last picture is held after its pictures, to the end of its sound
+/// ([`prepare::held_seconds`]), is not copied: the pictures after its own are encoded. `trim` is the part of the file its
+/// clips play ([`Timeline::video_stretch`]), and `pictures` how long its own pictures play (seconds).
+fn held_after(
+    project: &Project,
+    asset: AssetId,
+    trim: disccraft_project::ClipTrim,
+    pictures: f64,
+) -> Option<String> {
+    let held = prepare::held_seconds(project, asset)?;
+    let frame = 1.0 / project.settings.frame_rate().as_f64();
+    let end = trim
+        .end
+        .map_or(held, |end| (f64::from(end) * frame).min(held));
+    let more = end - pictures;
+    (more >= frame).then(|| {
+        format!("holds its last picture {more:.1} seconds after it, to the end of its sound")
+    })
 }
 
 /// The audio tracks of `timeline` with clips of DTS beside clips of other sound (M6.962), or of DTS of another form: it

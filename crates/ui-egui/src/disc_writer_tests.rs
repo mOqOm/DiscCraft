@@ -59,6 +59,8 @@ impl Drives for MadeUp {
         progress: Arc<dyn Fn(BurnStep, f32) + Send + Sync>,
         cancel: Arc<AtomicBool>,
     ) -> Result<(), BurnError> {
+        // M6.1350: a disc being written waits for no slower processor.
+        assert!(disccraft_platform::priority::is_at_full_speed());
         let bytes =
             std::fs::read(&request.image).map_err(|error| BurnError::Image(error.to_string()))?;
         self.written.lock().unwrap().push((request.clone(), bytes));
@@ -89,12 +91,12 @@ fn window(recorder: &Arc<MadeUp>) -> Window {
     window
 }
 
-/// Passes until `done` (two minutes at most).
+/// Passes until `done` (at most [`disccraft_test_support::LONGEST_WAIT`], only against a hang).
 fn until(window: &mut Window, done: impl Fn(&Window) -> bool) {
     let started = Instant::now();
     while !done(window) {
         assert!(
-            started.elapsed() < Duration::from_secs(120),
+            started.elapsed() < disccraft_test_support::LONGEST_WAIT,
             "{} {:?}",
             window.app.status,
             window.app.disc.prompt
@@ -247,7 +249,7 @@ fn a_session_leaves_no_image_and_a_failed_build_says_so() {
     let started = Instant::now();
     while window.app.disc.is_busy() {
         assert!(
-            started.elapsed() < Duration::from_secs(120),
+            started.elapsed() < disccraft_test_support::LONGEST_WAIT,
             "{}",
             window.app.status
         );

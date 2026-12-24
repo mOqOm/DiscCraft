@@ -358,6 +358,7 @@ fn a_built_dvd_passes_and_each_defect_is_named_alike_in_its_folder_and_image() {
             cells: vmgm.cells.clone(),
             vobu_starts: vmgm.vobu_starts.clone(),
             vobs_sectors: vmgm.vobs_sectors,
+            attributes: None,
         });
         let data = disccraft_ifo::write_vtsi(&vtsi).unwrap();
         for name in ["VTS_01_0.IFO", "VTS_01_0.BUP"] {

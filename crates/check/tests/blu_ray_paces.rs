@@ -27,8 +27,18 @@ fn made(ffmpeg: &Path, dir: &TempDir, name: &str, rate: &str, options: &str) -> 
     made.then_some(out)
 }
 
-/// A Blu-ray in `format` with a title of the file at `path`.
+/// A Blu-ray in `format` with a title of the file at `path`, that format chosen for it in Transcode Settings (M6.1414: 25p
+/// left to itself is made 1080i50, whose fields show all of it).
 fn disc(path: &Path, format: BdVideo) -> Project {
+    let mut project = automatic(path, format);
+    for asset in project.assets.values_mut() {
+        asset.bluray_video = Some(format);
+    }
+    project
+}
+
+/// A Blu-ray in `format` with a title of the file at `path`, with no format chosen for it.
+fn automatic(path: &Path, format: BdVideo) -> Project {
     let mut project = Project::default();
     project.settings.standard = match format {
         BdVideo::Hd1080i50 | BdVideo::Hd720p50 => VideoStandard::Pal,
@@ -117,6 +127,28 @@ fn video_whose_pictures_do_not_fit_the_format_is_told_of() {
             .collect();
         assert_eq!(found, expected, "{name} in {}", format.id());
     }
+}
+
+/// M6.1414: a title left to itself is told of in the format it is made in: 25p on a disc of 1080p24 is 1080i50, which shows
+/// all of it, and 720p25 on one of 1080p23.976 is 720p23.976, which does not.
+#[test]
+fn video_with_no_format_chosen_is_told_of_in_the_one_it_takes() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("blu-ray-paces-automatic").unwrap();
+    let small = made(&ffmpeg, &dir, "small.mp4", "25", "");
+    let hd = made(&ffmpeg, &dir, "hd.mp4", "25", "-vf scale=1280:720");
+    let (Some(small), Some(hd)) = (small, hd) else {
+        eprintln!("this ffmpeg cannot make the videos; skipping");
+        return;
+    };
+    assert!(told(&automatic(&small, BdVideo::Hd1080p24)).is_empty());
+    assert!(told(&automatic(&hd, BdVideo::Hd1080i59)).is_empty());
+    let says = "timeline 2: \"hd\" has 25 pictures a second, 720p23.976 shows 23.976, and some are left out; \
+                all of them are shown by 720p50";
+    assert_eq!(told(&automatic(&hd, BdVideo::Hd1080p23)), [says]);
 }
 
 #[test]

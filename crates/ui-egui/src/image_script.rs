@@ -1,7 +1,8 @@
 //! タイムライン ▸ 字幕の読み込み ▸ FAB 画像スクリプト… / 画像スクリプト…（Encore と同じ）: スクリプトを選び（FAB は
 //! 絵のフォルダーも）、1 枚目の絵の上でスポイトを使って 背景 / 塗り（カラー 1）/ 輪郭（カラー 2）の色を決め
 //! （Encore の「カラーをマップ」）、タイムコードを 絶対 / 相対 から選んで、字幕トラックの追加ダイアログへ進む。
-//! 読み込みは engine の `subtitle.readImageScript` / `subtitle.importImageScript`。
+//! 色は Encore と同じく、最初は 背景 白 / 塗り 赤 / 輪郭 黒 で、そのあとは OK で決めた色から始まる（アプリを閉じるまで。
+//! M6.1299）。読み込みは engine の `subtitle.readImageScript` / `subtitle.importImageScript`。
 
 use crate::widgets::{CraftTips as _, CraftWidgets as _};
 use std::path::{Path, PathBuf};
@@ -68,16 +69,6 @@ impl ImageScriptImport {
 /// `#rrggbb`.
 fn hex(color: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
-}
-
-/// A `#rrggbb` colour.
-fn parse_hex(text: &str) -> Option<[u8; 3]> {
-    let digits = text.strip_prefix('#')?;
-    if digits.len() != 6 {
-        return None;
-    }
-    let channel = |at: usize| u8::from_str_radix(digits.get(at..at + 2)?, 16).ok();
-    Some([channel(0)?, channel(2)?, channel(4)?])
 }
 
 /// A Relative offset typed as a timecode (`-` in front moves the subtitles earlier), in ticks.
@@ -174,17 +165,8 @@ impl DiscCraftApp {
         let Some(read) = self.run_query("subtitle.readImageScript", Value::Object(params)) else {
             return;
         };
-        let color = |key: &str, fallback: [u8; 3]| {
-            read.pointer(&format!("/colors/{key}"))
-                .and_then(Value::as_str)
-                .and_then(parse_hex)
-                .unwrap_or(fallback)
-        };
-        let colors = ImageCueColors {
-            background: color("background", [0, 0, 255]),
-            fill: color("fill", [255, 255, 255]),
-            outline: color("outline", [0, 0, 0]),
-        };
+        // M6.1299: as in Encore, Encore's first colours, then those last confirmed with OK in this run of the app.
+        let colors = self.image_script_colors;
         let picture = read
             .get("first")
             .and_then(Value::as_str)
@@ -243,11 +225,13 @@ impl DiscCraftApp {
             .project
             .timeline_subtitle_colors(dialog.timeline)
             .group(0);
-        let (fill, stroke) = (
+        let (fill, stroke, antialias) = (
             crate::monitor::subtitle_color(group.fill),
             crate::monitor::subtitle_color(group.stroke),
+            crate::monitor::subtitle_color(group.antialias_color()),
         );
-        // The picture as the subtitle will be drawn, made again when a colour changes.
+        // The picture as the subtitle will be drawn, made again when a colour changes (M6.1359: what is nearest
+        // Encore's fourth colour, pure blue, in the anti-alias colour).
         if dialog.preview.as_ref().map(|(colors, _)| *colors) != Some(dialog.colors)
             && let Some(picture) = &dialog.picture
         {
@@ -260,6 +244,7 @@ impl DiscCraftApp {
                     match disccraft_menu::subtitle::image_pixel_value(pixel, &dialog.colors) {
                         1 => fill,
                         2 => stroke,
+                        3 => antialias,
                         _ => egui::Color32::TRANSPARENT,
                     }
                 })
@@ -423,6 +408,9 @@ impl DiscCraftApp {
             });
         match answer.accepted() {
             Some(true) => {
+                // M6.1299: the next import starts with these (Encore remembers the colours chosen until it is started
+                // again). Cancel keeps the ones before.
+                self.image_script_colors = dialog.colors;
                 let offset = if dialog.relative {
                     offset.unwrap_or(0)
                 } else {
@@ -474,14 +462,11 @@ impl DiscCraftApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{hex, parse_hex, parse_offset, pixel_at};
+    use super::{hex, parse_offset, pixel_at};
 
     #[test]
     fn colours_offsets_and_clicks_are_read() {
-        assert_eq!(parse_hex("#1eb43c"), Some([0x1e, 0xb4, 0x3c]));
         assert_eq!(hex([0x1e, 0xb4, 0x3c]), "#1eb43c");
-        assert_eq!(parse_hex("1eb43c"), None);
-        assert_eq!(parse_hex("#1eb43"), None);
         let settings = disccraft_project::DiscSettings {
             standard: disccraft_project::VideoStandard::Pal,
             ..disccraft_project::DiscSettings::default()
@@ -500,5 +485,128 @@ mod tests {
             Some((199, 99))
         );
         assert_eq!(pixel_at(rect, egui::pos2(5.0, 10.0), (200, 100)), None);
+    }
+
+    /// M6.1299: Map Colors starts as Encore's does: background white, fill red and outline black the first time in a
+    /// run of the app (it guessed them from the picture before), then with the colours last confirmed with OK (picked
+    /// here on the picture), which the import takes too; Cancel keeps those, and a new run starts again from Encore's.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn map_colors_starts_with_encores_colours_then_with_the_last_confirmed() {
+        use crate::i18n::tl;
+        use crate::ui_test::Window;
+        use disccraft_project::{AssetKind, ImageCueColors, TimelineId};
+        const BLUE: [u8; 3] = [0, 0, 255];
+        const GREEN: [u8; 3] = [0, 255, 0];
+        let dir = disccraft_test_support::TempDir::new("map-colours").unwrap();
+        // 40 x 20: the left half blue, the right half green.
+        {
+            let file = std::fs::File::create(dir.join("one.png")).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 40, 20);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let pixels: Vec<u8> = (0..20)
+                .flat_map(|_| (0..40).flat_map(|x| if x < 20 { BLUE } else { GREEN }))
+                .collect();
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        let fab = dir.join("fab.txt");
+        std::fs::write(&fab, "one.png 00;00;01;00 00;00;02;00 0 400 40 420\r\n").unwrap();
+        let folder = dir.path().to_path_buf();
+        // Timeline ▸ Import Subtitles ▸ FAB Image Script… with the script and its folder chosen: the colours the
+        // dialog starts with.
+        let open = |window: &mut Window, timeline: TimelineId| {
+            let ctx = window.ctx.clone();
+            window
+                .app
+                .read_image_script(&ctx, timeline, fab.clone(), Some(folder.clone()));
+            let _ = window.settle();
+            window
+                .app
+                .image_script_import
+                .as_ref()
+                .map(|dialog| dialog.colors)
+        };
+        // Where the dialog shows the picture, at `x` of its 40 pixels in the middle row.
+        let on_picture = |window: &Window, x: f32| {
+            let dialog = window.app.image_script_import.as_ref().unwrap();
+            let texture = dialog.picture.as_ref().unwrap().texture.id();
+            let (_, rect) = window
+                .images
+                .iter()
+                .find(|(painted, _)| *painted == texture)
+                .unwrap();
+            egui::pos2(
+                rect.min.x + rect.width() * (x + 0.5) / 40.0,
+                rect.center().y,
+            )
+        };
+
+        let mut window = Window::new();
+        let timeline = TimelineId(window.timeline_with_video());
+        assert_eq!(open(&mut window, timeline), Some(ImageCueColors::START));
+        // The fill (picked first) from the green half, then the background from the blue half; the outline stays.
+        let at = on_picture(&window, 30.0);
+        let _ = window.click_at(at, egui::PointerButton::Primary);
+        let _ = window.click(tl!("Background"));
+        let at = on_picture(&window, 5.0);
+        let _ = window.click_at(at, egui::PointerButton::Primary);
+        let chosen = ImageCueColors {
+            background: BLUE,
+            fill: GREEN,
+            outline: [0, 0, 0],
+        };
+        assert_eq!(
+            window
+                .app
+                .image_script_import
+                .as_ref()
+                .map(|dialog| dialog.colors),
+            Some(chosen)
+        );
+        let _ = window.click(tl!("OK"));
+        assert!(window.app.image_script_import.is_none());
+        let asset = window
+            .app
+            .session
+            .project
+            .assets
+            .values()
+            .find(|asset| asset.kind == AssetKind::Subtitle)
+            .unwrap();
+        let cues = asset.cues.as_ref().unwrap();
+        assert_eq!(
+            cues[0].image.as_ref().map(|image| image.colors),
+            Some(chosen)
+        );
+        // The track dialog that OK opens, left.
+        let _ = window.click(tl!("Cancel"));
+
+        // The next import starts with them.
+        assert_eq!(open(&mut window, timeline), Some(chosen));
+        // Changed and cancelled: the next one still starts with those confirmed.
+        let at = on_picture(&window, 5.0);
+        let _ = window.click_at(at, egui::PointerButton::Primary);
+        assert_eq!(
+            window
+                .app
+                .image_script_import
+                .as_ref()
+                .map(|dialog| dialog.colors.fill),
+            Some(BLUE)
+        );
+        let _ = window.click(tl!("Cancel"));
+        assert!(window.app.image_script_import.is_none());
+        assert_eq!(open(&mut window, timeline), Some(chosen));
+        drop(window);
+
+        // Another run of the app: Encore's again (they are not saved).
+        let mut window = Window::new();
+        let timeline = TimelineId(window.timeline_with_video());
+        assert_eq!(open(&mut window, timeline), Some(ImageCueColors::START));
     }
 }

@@ -50,7 +50,7 @@ pub(crate) enum Then {
     },
     /// The menu colour set dialog's Import…
     MenuColorsImport,
-    /// The menu colour set dialog's Export… of this set (as the command takes it).
+    /// The menu colour set dialog's Export… of this set (`{"colorSet", "name"}`, as the command takes them).
     MenuColorsExport(Box<serde_json::Value>),
     /// The disc label row's Choose…
     LinkDiscLabel,
@@ -88,11 +88,12 @@ pub(crate) enum Then {
     LibraryContentFolder,
     /// Preferences ▸ Media: the media cache's folder.
     MediaCacheFolder,
-    /// A subtitle colour set's Export… (`export`) or Import… for the owner `owner` (`id`).
+    /// A subtitle colour set's Export… (`export`: the name the file gives the set) or Import… for the owner `owner`
+    /// (`id`).
     SubtitleColors {
         owner: &'static str,
         id: u64,
-        export: bool,
+        export: Option<String>,
     },
     /// Timeline ▸ Import Subtitles ▸ Text Script… for this timeline.
     ImportSubtitles(TimelineId),
@@ -324,7 +325,7 @@ impl DiscCraftApp {
             Then::LibraryContentFolder => self.move_library(Some(&first)),
             Then::MediaCacheFolder => self.set_media_cache_dir(Some(&first)),
             Then::SubtitleColors { owner, id, export } => {
-                self.subtitle_colors_file(owner, id, export, &first);
+                self.subtitle_colors_file(ctx, (owner, id), export, &first);
             }
             Then::ImportSubtitles(timeline) => self.import_subtitles_from(timeline, &first),
             Then::ExportSubtitles(timeline, track) => {

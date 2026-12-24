@@ -2,8 +2,8 @@
 //! multiplexing it (M6.868).
 
 use super::schedule::{
-    LPCM_DATA_CAPACITY, MPEG_AUDIO_DATA_CAPACITY, VIDEO_NO_HDR_CAPACITY, VIDEO_PTS_CAPACITY,
-    VideoBuffer,
+    LPCM_DATA_CAPACITY, MPEG_AUDIO_DATA_CAPACITY, SUB_CONT_CAPACITY, SUB_FIRST_CAPACITY,
+    VIDEO_NO_HDR_CAPACITY, VIDEO_PTS_CAPACITY, VideoBuffer,
 };
 use super::{GopSpan, MuxError, gops_per_vobu, pack};
 
@@ -17,6 +17,25 @@ pub struct CodedPicture {
     /// A GOP starts with it.
     pub gop_start: bool,
 }
+
+/// M6.1408: a subpicture beside a title's video, as the multiplexer sends it: when it is shown (27 MHz, on the clock of
+/// the pictures' times), and its packs ([`subpicture_packs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subpicture {
+    pub pts: i64,
+    pub packs: u32,
+}
+
+/// M6.1408: the packs a subpicture of `bytes` takes: its first one has its time too.
+#[must_use]
+pub fn subpicture_packs(bytes: usize) -> u32 {
+    let rest = bytes.saturating_sub(SUB_FIRST_CAPACITY);
+    let packs = rest.div_ceil(SUB_CONT_CAPACITY).saturating_add(1);
+    u32::try_from(packs).unwrap_or(u32::MAX)
+}
+
+/// The most packs a subpicture takes (of the most bytes one has, 53,220: DVD-Video's limit).
+const MOST_SUBPICTURE_PACKS: u32 = 27;
 
 /// The packs (of 2,048 bytes) that a DVD's drive reads, in tenths of a pack a second.
 const PACKS: u64 = 10_080_000 * 10 / (2048 * 8);
@@ -106,21 +125,22 @@ pub fn rate_of_packs(packs: u32) -> u32 {
 }
 
 /// How `pictures` can be sent beside sound that takes `audio_rate` bits a second in its packs ([`packed_lpcm_rate`] and the
-/// others; Dolby Digital its own rate), and up to `subtitles` packs of subtitles at one time, once a second, wherever
-/// they are: in time is what has the room for those too.
+/// others; Dolby Digital its own rate) and `subpictures` (in the order they are shown). M6.1408: each subpicture's packs
+/// where they are, as the multiplexer sends them: up to so many packs of subtitles at one time once a second (M6.1037: three
+/// for each track) were counted for them, and four tracks of subtitles every half second were late though they were said
+/// to be in time (and only the sound was counted for what may be in time).
 #[must_use]
-pub fn sent(pictures: &[CodedPicture], audio_rate: u32, subtitles: u32) -> Sent {
-    let spare = SLACK.saturating_add(time_of_packs(subtitles));
-    let beside = audio_rate.saturating_add(rate_of_packs(subtitles));
+pub fn sent(pictures: &[CodedPicture], audio_rate: u32, subpictures: &[Subpicture]) -> Sent {
     // The sound starts with the picture shown first: up to a frame after the one decoded first is (whether they are the
     // same is not said here).
     let frame = pictures
         .first()
         .zip(pictures.get(1))
         .map_or(0, |(one, next)| next.dts.saturating_sub(one.dts));
-    if send(pictures, (beside, 0), -spare, &mut |_, _| ()).is_ok() {
+    let beside = |delay| ((audio_rate, delay), subpictures);
+    if send(pictures, beside(0), -SLACK, &mut |_, _| ()).is_ok() {
         Sent::InTime
-    } else if send(pictures, (audio_rate, frame), 2 * SLACK, &mut |_, _| ()).is_ok() {
+    } else if send(pictures, beside(frame), 2 * SLACK, &mut |_, _| ()).is_ok() {
         Sent::Barely
     } else {
         Sent::Late
@@ -134,18 +154,23 @@ pub fn spare_times(pictures: &[CodedPicture], audio_rate: u32) -> Vec<i64> {
     /// Later than anything is.
     const NEVER_LATE: i64 = 1 << 50;
     let mut spare = Vec::with_capacity(pictures.len());
-    let _ = send(pictures, (audio_rate, 0), NEVER_LATE, &mut |index, scr| {
-        let dts = pictures.get(index).map_or(0, |picture| picture.dts);
-        let left = i64::try_from(i128::from(dts) - scr).unwrap_or(i64::MIN);
-        // (A picture that went with the pack before it whole came with that.)
-        let before = spare.last().zip(index.checked_sub(1));
-        let before = before.and_then(|(left, before): (&i64, usize)| {
-            let step = dts.checked_sub(pictures.get(before)?.dts)?;
-            left.checked_add(step)
-        });
-        spare.resize(index, before.unwrap_or(left));
-        spare.push(left);
-    });
+    let _ = send(
+        pictures,
+        ((audio_rate, 0), &[]),
+        NEVER_LATE,
+        &mut |index, scr| {
+            let dts = pictures.get(index).map_or(0, |picture| picture.dts);
+            let left = i64::try_from(i128::from(dts) - scr).unwrap_or(i64::MIN);
+            // (A picture that went with the pack before it whole came with that.)
+            let before = spare.last().zip(index.checked_sub(1));
+            let before = before.and_then(|(left, before): (&i64, usize)| {
+                let step = dts.checked_sub(pictures.get(before)?.dts)?;
+                left.checked_add(step)
+            });
+            spare.resize(index, before.unwrap_or(left));
+            spare.push(left);
+        },
+    );
     let last = spare.last().copied().unwrap_or(0);
     spare.resize(pictures.len(), last);
     spare
@@ -179,12 +204,13 @@ fn vobu_starts(pictures: &[CodedPicture]) -> Vec<usize> {
     starts.collect()
 }
 
-/// Sends `pictures` beside sound of `audio_rate` bits a second that starts `delay` after the first is decoded, as the multiplexer does (a pack of the stream that is
-/// due first, at the mux rate, the video as far ahead as the decoder's buffer has room), without the bytes: an error
-/// where data come more than `slack` after they are decoded. `last` is told when each picture's last pack of its own goes.
+/// Sends `pictures` beside sound of `audio_rate` bits a second that starts `delay` after the first is decoded, and
+/// `subpictures`, as the multiplexer does (a pack of the stream that is due first, at the mux rate, the video as far
+/// ahead as the decoder's buffer has room), without the bytes: an error where data come more than `slack` after they are
+/// decoded. `last` is told when each picture's last pack of its own goes.
 fn send(
     pictures: &[CodedPicture],
-    (audio_rate, delay): (u32, i64),
+    ((audio_rate, delay), subpictures): ((u32, i64), &[Subpicture]),
     slack: i64,
     last: &mut dyn FnMut(usize, i128),
 ) -> Result<(), MuxError> {
@@ -204,6 +230,7 @@ fn send(
     let mut buffer = VideoBuffer::default();
     let (mut scr, mut rem) = (0_i128, 0_i128);
     let mut sound_due = first.dts.saturating_add(delay);
+    let mut subpictures = subpictures.iter().peekable();
     // The bytes of the picture that went with the pack before.
     let mut sent_ahead = 0_u64;
     for (index, picture) in pictures.iter().enumerate() {
@@ -222,6 +249,14 @@ fn send(
                 let due = sound_due.saturating_add(SLACK.max(slack));
                 (scr, rem) = pack::timed_scr("sound", scr, rem, due, ready)?;
                 sound_due = sound_due.saturating_add(lasts);
+            }
+            // M6.1408: and the subpictures shown before it, as theirs.
+            while let Some(shown) = subpictures.next_if(|shown| shown.pts < picture.dts) {
+                let ready = i128::from(shown.pts) - pack::LEAD;
+                let due = shown.pts.saturating_add(SLACK.max(slack));
+                for _ in 0..shown.packs.min(MOST_SUBPICTURE_PACKS) {
+                    (scr, rem) = pack::timed_scr("subpicture", scr, rem, due, ready)?;
+                }
             }
             let (earliest, _) = pack::next_scr(scr, rem, None)?;
             let room = buffer.room_at(earliest);
@@ -243,7 +278,7 @@ fn send(
 
 #[cfg(test)]
 mod tests {
-    use super::{CodedPicture, Sent, sent, spare_times};
+    use super::{CodedPicture, Sent, Subpicture, sent, spare_times, subpicture_packs};
     use crate::es::ac3::Ac3Frame;
     use crate::es::mpeg2v::{Picture, SequenceInfo};
     use crate::es::{Ac3Stream, LpcmStream, MpaStream, PictureType, VideoStream};
@@ -512,8 +547,8 @@ mod tests {
                     .unwrap_or(u32::MAX)
             };
             let refused = first(&|audio| muxes(&video, audio));
-            let barely = first(&|audio| sent(&coded, audio, 0) == Sent::InTime);
-            let late = first(&|audio| sent(&coded, audio, 0) != Sent::Late);
+            let barely = first(&|audio| sent(&coded, audio, &[]) == Sent::InTime);
+            let late = first(&|audio| sent(&coded, audio, &[]) != Sent::Late);
             assert!(
                 refused < u32::MAX
                     && (refused..=refused + 100_000).contains(&late)
@@ -593,7 +628,7 @@ mod tests {
                         frame_bytes,
                         channel_mask: 0,
                     };
-                    muxed_beside(video, AudioSource::Lpcm(&stream), Vec::new())
+                    muxed_beside(video, AudioSource::Lpcm(&stream, &stream.data), Vec::new())
                 }
                 Self::Mpeg(rate) => {
                     let frame = 648_000;
@@ -670,7 +705,7 @@ mod tests {
                 }
                 taken
             };
-            let said = |video: &VideoStream| sent(&coded(video), sound.packed(), 0);
+            let said = |video: &VideoStream| sent(&coded(video), sound.packed(), &[]);
             let taken = last(&|video| sound.muxed(video).is_some());
             let in_time = last(&|video| said(video) == Sent::InTime);
             let barely = last(&|video| said(video) != Sent::Late);
@@ -709,7 +744,7 @@ mod tests {
             }
             taken
         };
-        let said = |video: &VideoStream| sent(&coded(video), 448_000, 0);
+        let said = |video: &VideoStream| sent(&coded(video), 448_000, &[]);
         let taken = last(&|video| muxes(video, 448_000));
         let in_time = last(&|video| said(video) == Sent::InTime);
         let barely = last(&|video| said(video) != Sent::Late);
@@ -721,33 +756,48 @@ mod tests {
     }
 
     /// M6.1037: a video is said to be in time beside four tracks of subtitles only where the multiplexer takes it with
-    /// them, all at one time; it was also where they made it late.
+    /// them, all at one time; it was also where they made it late. M6.1408: and so beside four tracks of subtitles every
+    /// half second, which are counted where they are: as they were counted before (three packs of each track at one time,
+    /// once a second), what they leave the sound was more than the multiplexer takes.
     #[test]
     fn subtitles_at_one_time_are_counted_wherever_they_are() {
         let video = video(20, 9_200_000, 3);
         let coded = coded(&video);
-        // Three packs each, every second.
-        let units = |_| -> Vec<SubpictureUnit> {
-            let unit = |second: i64| SubpictureUnit {
-                pts: 8_100_000 + FRAME * (second * 30 + 7),
-                data: vec![1; 6_000],
+        // Three packs each, every second, and as many again half a second after them.
+        for (half, before) in [(false, 0), (true, 4)] {
+            let units = |track: usize| -> Vec<SubpictureUnit> {
+                let halves = (0..18).filter(|half_second| track < before || half_second % 2 == 0);
+                let unit = |half_second: i64| SubpictureUnit {
+                    pts: 8_100_000 + FRAME * (half_second * 15 + 7),
+                    data: vec![1; 6_000],
+                };
+                halves.map(unit).collect()
             };
-            (0..9).map(unit).collect()
-        };
-        let units: Vec<_> = (0..4).map(units).collect();
-        let first = |takes: &dyn Fn(u32) -> bool| {
-            (1..60_u32)
-                .map(|step| step * 32_000)
-                .find(|audio| !takes(*audio))
-                .unwrap_or(u32::MAX)
-        };
-        let refused = first(&|audio| muxed_with(&video, audio, units.clone()).is_some());
-        let without = first(&|audio| sent(&coded, audio, 0) == Sent::InTime);
-        let barely = first(&|audio| sent(&coded, audio, 12) == Sent::InTime);
-        let late = first(&|audio| sent(&coded, audio, 12) != Sent::Late);
-        assert!(
-            barely <= refused && refused < without && without <= late,
-            "refused {refused}, told {barely} (without them {without}) to {late}"
-        );
+            let units: Vec<_> = (0..4).map(units).collect();
+            let mut shown: Vec<Subpicture> = units
+                .iter()
+                .flatten()
+                .map(|unit| Subpicture {
+                    pts: unit.pts,
+                    packs: subpicture_packs(unit.data.len()),
+                })
+                .collect();
+            shown.sort_by_key(|unit| unit.pts);
+            assert!(shown.iter().all(|unit| unit.packs == 3));
+            let first = |takes: &dyn Fn(u32) -> bool| {
+                (1..60_u32)
+                    .map(|step| step * 32_000)
+                    .find(|audio| !takes(*audio))
+                    .unwrap_or(u32::MAX)
+            };
+            let refused = first(&|audio| muxed_with(&video, audio, units.clone()).is_some());
+            let without = first(&|audio| sent(&coded, audio, &[]) == Sent::InTime);
+            let barely = first(&|audio| sent(&coded, audio, &shown) == Sent::InTime);
+            let late = first(&|audio| sent(&coded, audio, &shown) != Sent::Late);
+            assert!(
+                barely <= refused && refused < without && refused <= late,
+                "{half}: refused {refused}, told {barely} (without them {without}) to {late}"
+            );
+        }
     }
 }

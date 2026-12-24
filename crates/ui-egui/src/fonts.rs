@@ -42,6 +42,23 @@ pub(crate) fn body_size() -> f32 {
     12.0
 }
 
+/// The interface's strong text at `size` (M6.1335: the name of the chosen track, which Encore sets in bold): the Craft
+/// stack's semibold family, its bold weight, or the regular one where the fonts installed have none (a test's). The
+/// stack's semibold family has Inter SemiBold for Latin letters and figures only; other scripts (Japanese) are drawn by
+/// the regular faces after it.
+pub(crate) fn strong_font(ctx: &Context, size: f32) -> FontId {
+    let semibold = egui::FontFamily::Name(craft_ui::fonts::SEMIBOLD.into());
+    let installed = ctx.fonts(|fonts| fonts.families().contains(&semibold));
+    FontId::new(
+        size,
+        if installed {
+            semibold
+        } else {
+            egui::FontFamily::Proportional
+        },
+    )
+}
+
 /// フローチャートの文字の書体（画面の文字と同じ組）。
 pub(crate) fn chart_font(size: f32) -> FontId {
     FontId::proportional(size)
@@ -224,6 +241,34 @@ mod tests {
             output.textures_delta.clear();
         }
         ctx
+    }
+
+    /// M6.1335: strong text draws in the Craft stack's semibold family where it is installed (Encore's bold name of the
+    /// chosen track), and in the regular one where it is not.
+    #[test]
+    fn strong_text_takes_the_stacks_semibold() {
+        let semibold = egui::FontFamily::Name(craft_ui::fonts::SEMIBOLD.into());
+        for language in ["en", "ja"] {
+            let ctx = context(language);
+            assert_eq!(strong_font(&ctx, 11.0), FontId::new(11.0, semibold.clone()));
+            let wide = |id: FontId| {
+                ctx.fonts_mut(|fonts| {
+                    fonts
+                        .layout_no_wrap("Audio 1:".to_owned(), id, egui::Color32::WHITE)
+                        .size()
+                        .x
+                })
+            };
+            assert!(
+                wide(strong_font(&ctx, 11.0)) > wide(FontId::proportional(11.0)),
+                "{language}: the semibold face is wider"
+            );
+        }
+        // (A context's fonts are there from its first pass on.)
+        let bare = Context::default();
+        let mut output = bare.run_ui(Default::default(), |_| {});
+        output.textures_delta.clear();
+        assert_eq!(strong_font(&bare, 11.0), FontId::proportional(11.0));
     }
 
     /// The menus' Japanese, the arrows and marks draw where the OS has a Japanese face (every Windows and macOS does).

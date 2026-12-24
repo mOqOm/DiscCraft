@@ -292,5 +292,6 @@ fn a_disc_of_source_video_only_refuses_it() {
     let mut p = disc(&cut, coding.video);
     p.settings.bd_source_video_only = true;
     let error = build_bdmv(&p, &dir.join("disc")).unwrap_err().to_string();
-    assert!(error.contains("cannot be copied"), "{error}");
+    let said = "cannot be decoded without those before it, and Keep Source Video is on";
+    assert!(error.contains(said), "{error}");
 }

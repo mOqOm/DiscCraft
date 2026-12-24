@@ -9,7 +9,8 @@ use disccraft_mpeg2venc::{Frame420, rgb_to_frame420, rgb_to_frame420_fields};
 use disccraft_project::{Menu, Project};
 use disccraft_transcode::hd::{AccessUnit, H264Frames, HdOptions};
 use disccraft_transcode::{
-    MenuRoom, MenuVideo, MenuVideoFrame, Standard, TranscodeError, TranscodeOptions, encode_frames,
+    MenuRoom, MenuVideo, MenuVideoFrame, Standard, TranscodeError, TranscodeOptions,
+    encode_frames_to,
 };
 use rayon::prelude::*;
 
@@ -23,8 +24,8 @@ pub(crate) const DVD_BITRATE: (u32, u32) = (6_000_000, 8_000_000);
 /// takes longer than the encoder.
 const DRAWN_AT_ONCE: u64 = 16;
 
-/// The most frames of a DVD's play kept for the encoder's second look at them: 30 seconds, the longest a video behind a
-/// menu loops (half a megabyte a frame). The ones after them are drawn again.
+/// The most frames of a DVD's play kept for the encoder's second look at them: 30 seconds (half a megabyte a frame). The ones
+/// after them are drawn again; M6.1401: and all of a play that is more than twice as long, of which they are a small part.
 const KEPT_FRAMES: usize = 900;
 
 /// What a play is drawn for.
@@ -102,21 +103,22 @@ impl<'a> Play<'a> {
         first.ok_or_else(|| TranscodeError::Encode("motion menu produced no frames".to_string()))
     }
 
-    /// The pictures of `pieces`, one piece after the other, as a DVD's MPEG-2 video, a GOP starting on the frames
-    /// `gop_starts` of it (where the later plays start) as well as regularly.
+    /// Gives `write` the pictures of `pieces`, one piece after the other, as a DVD's MPEG-2 video of the average and the peak
+    /// rate `rates`, a GOP starting on the frames `gop_starts` of it (where the later plays start) as well as regularly.
     pub(super) fn dvd_video(
         &self,
-        standard: Standard,
+        (standard, rates): (Standard, (u32, u32)),
         pieces: &[Range<u64>],
-        gop_starts: Vec<u64>,
-    ) -> Result<Vec<u8>, TranscodeError> {
-        let (video_bitrate, max_bitrate) = DVD_BITRATE;
+        gop_starts: &[u64],
+        write: &mut dyn FnMut(&[u8]) -> Result<(), TranscodeError>,
+    ) -> Result<(), TranscodeError> {
+        let (video_bitrate, max_bitrate) = rates;
         let options = TranscodeOptions {
             standard,
             video_bitrate,
             max_bitrate,
-            wide: self.project.menus_wide(),
-            gop_starts,
+            wide: self.project.menu_wide_on_disc(self.menu),
+            gop_starts: gop_starts.to_vec(),
             ..TranscodeOptions::default()
         };
         let top_first = self.top_first()?;
@@ -133,7 +135,12 @@ impl<'a> Play<'a> {
         let still = self.is_still();
         let mut kept: Vec<Frame420> = Vec::new();
         let frames = pieces.iter().map(|piece| piece.end - piece.start).sum();
-        encode_frames(
+        let most = match usize::try_from(frames) {
+            Ok(frames) if frames <= 2 * KEPT_FRAMES && !still => KEPT_FRAMES,
+            _ => 0,
+        };
+        encode_frames_to(
+            write,
             frames,
             &mut |take| {
                 let mut at = 0..frames;
@@ -148,8 +155,7 @@ impl<'a> Play<'a> {
                         drawn..piece.end,
                         &frame420,
                         &mut |index, frame: &Frame420| {
-                            if !still
-                                && kept.len() < KEPT_FRAMES
+                            if kept.len() < most
                                 && u64::try_from(kept.len()).is_ok_and(|kept| kept == index)
                             {
                                 kept.push(frame.clone());
@@ -165,15 +171,16 @@ impl<'a> Play<'a> {
         )
     }
 
-    /// The pictures of `pieces`, one piece after the other, as the video of a Blu-ray disc with HD menus, a GOP starting on
-    /// the frame `loop_frame` of it.
+    /// Writes the pictures of `pieces`, one piece after the other, to the file `es` as the video of a Blu-ray disc with HD
+    /// menus, a GOP starting on the frame `loop_frame` of it: its access units.
     pub(super) fn hd_video(
         &self,
         options: &HdOptions,
         pieces: &[Range<u64>],
         loop_frame: Option<u64>,
-    ) -> Result<(Vec<u8>, Vec<AccessUnit>), TranscodeError> {
-        let mut encoder = H264Frames::of_fields(options, self.top_first()?)?;
+        es: &Path,
+    ) -> Result<Vec<AccessUnit>, TranscodeError> {
+        let mut encoder = H264Frames::of_fields(options, self.top_first()?)?.into_file(es)?;
         if let Some(frame) = loop_frame {
             encoder.set_gop_starts(&[frame])?;
         }
@@ -197,7 +204,7 @@ impl<'a> Play<'a> {
         };
         let frames = pieces.iter().map(|piece| piece.end - piece.start).sum();
         encode(0..frames, &mut encoder)?;
-        encoder.finish_in_time(&mut |frames, encoder| encode(frames, encoder))
+        encoder.finish_in_file(&mut |frames, encoder| encode(frames, encoder))
     }
 
     /// Draws the pictures `frames` and gives them to `take` one after another as `make` makes them, each with its
@@ -210,9 +217,9 @@ impl<'a> Play<'a> {
     ) -> Result<(), TranscodeError> {
         let (project, menu) = (self.project, self.menu);
         let path = match (self.source, &self.moving) {
-            (MotionSource::Video { path, .. }, _) => Some(path),
-            (MotionSource::Still { .. }, Some(_)) => None,
-            (MotionSource::Still { .. }, None) => {
+            (MotionSource::Video { path }, _) => Some(path),
+            (MotionSource::Still, Some(_)) => None,
+            (MotionSource::Still, None) => {
                 let picture = make(draw(project, menu, None, &self.still)?)?;
                 return frames.try_for_each(|index| take(index, &picture));
             }
@@ -269,13 +276,15 @@ impl<'a> Play<'a> {
 
     /// Whether all its pictures are the same.
     fn is_still(&self) -> bool {
-        matches!(self.source, MotionSource::Still { .. }) && self.moving.is_none()
+        matches!(self.source, MotionSource::Still) && self.moving.is_none()
     }
 
     /// The video `path` behind the menu.
     fn background(&self, path: &Path) -> Result<MenuVideo, TranscodeError> {
         match self.format {
-            PlayFormat::Dvd(standard) => MenuVideo::dvd(path, standard, self.project.menus_wide()),
+            PlayFormat::Dvd(standard) => {
+                MenuVideo::dvd(path, standard, self.project.menu_wide_on_disc(self.menu))
+            }
             PlayFormat::Hd(options) => MenuVideo::hd(path, options),
         }
     }
@@ -283,8 +292,8 @@ impl<'a> Play<'a> {
     /// Of a play whose frames are two fields of two moments, whether the top one comes first.
     fn top_first(&self) -> Result<Option<bool>, TranscodeError> {
         let background = match self.source {
-            MotionSource::Video { path, .. } => Some(self.background(path)?),
-            MotionSource::Still { .. } => None,
+            MotionSource::Video { path } => Some(self.background(path)?),
+            MotionSource::Still => None,
         };
         Ok(self.fields_over(background.as_ref()))
     }

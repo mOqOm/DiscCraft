@@ -1,6 +1,7 @@
 use crate::ids::{AssetId, MenuId, TimelineId};
 use crate::io::ProjectError;
 use crate::link::{Link, LinkStreams};
+use crate::lists::SlideScale;
 use filmcraft_time::{FrameRate, Tick};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -121,6 +122,13 @@ pub struct DiscSettings {
     /// The audio and subtitle the Title button selects before it goes to its menu (Encore's Specify Link, M6.1262).
     #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
     pub title_remote_streams: LinkStreams,
+    /// M6.1310: Encore's Main Timeline (the disc's sheet, below the Title button): a timeline (from its start) or a
+    /// whole chapter playlist. A DVD numbers the timeline's title 1, the other titles after it in their order, as
+    /// Encore's does (docs/encore-behavior.md 9.77); a chapter playlist, and a Blu-ray, number them as before.
+    /// [`Link::NotSet`] is the first timeline, as Encore sets it when the first timeline is made: kept unsaved, so
+    /// that a project whose main timeline is its first one opens in DiscCraft 0.1.0-alpha.30 ([`Project::main_title`]).
+    #[serde(default, skip_serializing_if = "Link::is_not_set")]
+    pub main_timeline: Link,
     /// Where to go when the title the first play leads to has finished, instead of that title's end action
     /// (Encore's disc Override). Used when the first play plays a title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +181,12 @@ pub struct DiscSettings {
     /// M10.39).
     #[serde(default, skip_serializing_if = "BdCodec::is_auto")]
     pub bd_codec: BdCodec,
+    /// M6.1304: the disc has been a Blu-ray (it was made a DVD after), so its Blu-ray format and codec above are that
+    /// Blu-ray's, and they stay when it is made a Blu-ray again ([`Self::take_blu_ray_defaults`]), as Encore keeps a
+    /// project's Blu-ray settings beside its DVD ones (docs/encore-behavior.md 6.18). Without it, a Blu-ray in SD with
+    /// the automatic codec could not be told from a DVD that never was one, and took Encore's 1080i.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_blu_ray: bool,
     /// Fail if the Blu-ray HD multiplexer would discard audio units at the end of a title.
     /// This does not disable transcoding or override an explicit timeline edit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -301,10 +315,18 @@ pub enum BdVideo {
     /// 1440 x 1080 shown 16:9, interlaced, 50 fields (25 frames) per second.
     #[serde(rename = "1440i50")]
     Hd1440i50,
+    /// M6.1414: 720 x 480 interlaced, 59.94 fields (29.97 frames) per second, of a title on a disc of another format (an
+    /// HD Blu-ray, a PAL one): what [`BdVideo::of_source`] finds for its video. A title's only: no project and no asset
+    /// has it ([`BdVideo::ALL`] does not either), so no file says it.
+    #[serde(skip)]
+    Sd480i,
+    /// M6.1414: 720 x 576 interlaced, 50 fields (25 frames) per second, of a title as [`BdVideo::Sd480i`] is of one.
+    #[serde(skip)]
+    Sd576i,
 }
 
 impl BdVideo {
-    /// Every format, SD first.
+    /// Every format a project may have, SD first (not the SD ones of a single title, [`BdVideo::Sd480i`]).
     pub const ALL: [BdVideo; 13] = [
         BdVideo::Sd,
         BdVideo::Hd1080p23,
@@ -354,7 +376,43 @@ impl BdVideo {
 
     /// Whether this is SD (nothing written to the project file).
     pub fn is_sd(&self) -> bool {
-        *self == BdVideo::Sd
+        matches!(self, BdVideo::Sd | BdVideo::Sd480i | BdVideo::Sd576i)
+    }
+
+    /// M6.1414: the TV standard of the SD format on a disc of `disc`: the disc's own, or that of a title of its own
+    /// ([`BdVideo::Sd480i`], [`BdVideo::Sd576i`]). `None` for HD.
+    #[must_use]
+    pub fn sd_standard(self, disc: VideoStandard) -> Option<VideoStandard> {
+        match self {
+            BdVideo::Sd => Some(disc),
+            BdVideo::Sd480i => Some(VideoStandard::Ntsc),
+            BdVideo::Sd576i => Some(VideoStandard::Pal),
+            _ => None,
+        }
+    }
+
+    /// M6.1414: the size the format's video is coded at (1440 wide for the 1440 x 1080 formats) and its frames a second
+    /// (numerator, denominator), on a disc of `disc`: SD's too ([`BdVideo::hd`] has none for it).
+    #[must_use]
+    pub fn coded(self, disc: VideoStandard) -> ((u32, u32), (u32, u32)) {
+        if let (Some((_, height, num, den)), Some(width)) = (self.hd(), self.video_width()) {
+            return ((width, height), (num, den));
+        }
+        match self.sd_standard(disc).unwrap_or(disc) {
+            VideoStandard::Ntsc => ((720, 480), (30_000, 1001)),
+            VideoStandard::Pal => ((720, 576), (25, 1)),
+        }
+    }
+
+    /// M6.1414: the pictures (an interlaced format's fields) a second the format shows on a disc of `disc`.
+    fn shows(self, disc: VideoStandard) -> f64 {
+        let (_, (num, den)) = self.coded(disc);
+        let frames = f64::from(num) / f64::from(den.max(1));
+        if self.is_sd() || self.interlaced() {
+            frames * 2.0
+        } else {
+            frames
+        }
     }
 
     /// A profile with the same coded dimensions and the source's exact frame rate (M6.701, from GitHub PR #44): at
@@ -374,10 +432,77 @@ impl BdVideo {
         })
     }
 
+    /// M6.1414: the Blu-ray format whose video is `size` and has `fps` frames a second (within a part in two thousand:
+    /// 24 and 23.976 are a part in a thousand apart, and 30 is not 29.97), of the ones a Blu-ray's video may have:
+    /// 1920 x 1080 and 1440 x 1080 at 23.976, 24, 25 and 29.97 (the last two interlaced), 1280 x 720 at 23.976, 24, 50 and
+    /// 59.94, 720 x 480 at 29.97 and 720 x 576 at 25.
+    fn with_frames(size: (u32, u32), fps: f64) -> Option<Self> {
+        let titles = [BdVideo::Sd480i, BdVideo::Sd576i];
+        let formats = Self::ALL.into_iter().filter(|video| !video.is_sd());
+        formats.chain(titles).find(|video| {
+            // (Each of them says its own standard.)
+            let (own, (num, den)) = video.coded(VideoStandard::Ntsc);
+            let rate = f64::from(num) / f64::from(den.max(1));
+            own == size && ((fps - rate) / rate).abs() < 0.0005
+        })
+    }
+
+    /// M6.1414: the format a title of video of `size` at `fps` frames a second is made in where nothing else chooses one
+    /// (Encore CS6's "Automatic" of an asset), on a disc of this format and `standard`; `None` for the disc's own.
+    ///
+    /// Encore takes the first of these that is a Blu-ray format ([`BdVideo::with_frames`]), whatever the TV standard
+    /// (measured with 48 kinds of video, 31 of them in five projects: docs/encore-behavior.md 9.109): the video's size at its
+    /// rate, its size at the disc's rate, the disc's size at its rate, the disc's. (M6.1321 had found the first and the last on an SD
+    /// disc, M6.1326 the first on an HD one.)
+    ///
+    /// Where a viewer would lose by it, DiscCraft goes its own way (10.1): 1080 lines at a rate no format of theirs has
+    /// (30, 50, 59.94, 60) stay in the standard's interlaced format when Encore's shows fewer of the pictures (59.94 made
+    /// 23.976 on a 1080p23.976 disc) or fewer lines without showing more pictures (30 made 720p59.94); and SD of a picture a
+    /// field (480p59.94, 576p50) goes on an HD disc in HD, where a field has as many lines as its pictures.
+    #[must_use]
+    pub fn of_source(self, size: (u32, u32), fps: f64, standard: VideoStandard) -> Option<Self> {
+        if !(fps.is_finite() && fps > 0.0) {
+            return None;
+        }
+        let of = |(num, den): (u32, u32)| f64::from(num) / f64::from(den.max(1));
+        let (disc_size, disc_rate) = self.coded(standard);
+        let there = Self::with_frames(size, fps);
+        let elsewhere = || Self::with_frames(disc_size, fps);
+        let beside = Self::with_frames(size, of(disc_rate));
+        // A picture a field: half its lines in an SD format.
+        let halved =
+            beside.filter(|video| video.is_sd() && fps > of(video.coded(standard).1) * 1.5);
+        let found = match halved {
+            Some(_) => there.or_else(elsewhere),
+            None => there.or(beside).or_else(elsewhere),
+        };
+        let own = Self::with_frames(size, of(Self::Sd.coded(standard).1))
+            .filter(|own| there.is_none() && own.interlaced());
+        let found = match own {
+            Some(own) => {
+                let made = found.unwrap_or(self);
+                let fewer = made.shows(standard) < fps.min(own.shows(standard)) * 0.999;
+                let whole = fps < of(own.coded(standard).1) * 1.01;
+                let smaller = made.coded(standard).0.1 < size.1;
+                Some(if fewer || (smaller && whole) {
+                    own
+                } else {
+                    made
+                })
+            }
+            None => found,
+        };
+        // (1440 x 1080 on a 1920 x 1080 disc of its rate is the disc's, whose width its clips choose: M6.388.)
+        found.filter(|video| match (video.hd(), self.hd()) {
+            (None, None) => video.coded(standard) != (disc_size, disc_rate),
+            (own, disc) => own != disc,
+        })
+    }
+
     /// The name in project files and commands.
     pub fn id(self) -> &'static str {
         match self {
-            BdVideo::Sd => "sd",
+            BdVideo::Sd | BdVideo::Sd480i | BdVideo::Sd576i => "sd",
             BdVideo::Hd1080p23 => "1080p23.976",
             BdVideo::Hd1080p24 => "1080p24",
             BdVideo::Hd1080i59 => "1080i59.94",
@@ -404,7 +529,7 @@ impl BdVideo {
     /// ([`BdVideo::video_width`]).
     pub fn hd(self) -> Option<(u32, u32, u32, u32)> {
         match self {
-            BdVideo::Sd => None,
+            BdVideo::Sd | BdVideo::Sd480i | BdVideo::Sd576i => None,
             BdVideo::Hd1080p23 => Some((1920, 1080, 24_000, 1001)),
             BdVideo::Hd1080p24 => Some((1920, 1080, 24, 1)),
             BdVideo::Hd1080i59 => Some((1920, 1080, 30_000, 1001)),
@@ -468,9 +593,10 @@ impl DiscSettings {
 
     /// M6.1247: a DVD made a Blu-ray takes the Blu-ray format of Encore's project, [`BdVideo::blu_ray_default`] in
     /// H.264, when it has none of its own yet: SD with the automatic codec, the settings of every DVD project. A format
-    /// or a codec it had before (a Blu-ray made a DVD and a Blu-ray again) stays. Whether a change was made.
+    /// or a codec it had before (a Blu-ray made a DVD and a Blu-ray again) stays, M6.1304 SD with the automatic codec
+    /// too ([`Self::was_blu_ray`]). Whether a change was made.
     pub fn take_blu_ray_defaults(&mut self) -> bool {
-        if !(self.bd_video.is_sd() && self.bd_codec.is_auto()) {
+        if self.was_blu_ray || !(self.bd_video.is_sd() && self.bd_codec.is_auto()) {
             return false;
         }
         self.bd_video = BdVideo::blu_ray_default(self.standard);
@@ -567,6 +693,29 @@ impl AssetKind {
             return by_name;
         }
         Self::from_contents(&head, path, by_name)
+    }
+
+    /// M6.1380: whether the sound of the video file at `path` may go on after its pictures and be heard to its end
+    /// ([`Asset::sound_past_pictures`]): its first bytes are a program stream's or a QuickTime movie's (Encore's
+    /// importers make those two as long as their longest stream; docs/encore-behavior.md 9.103). False when it cannot
+    /// be read. (M6.1394: only those are read for it when they are imported.)
+    pub fn sound_may_pass_pictures(path: &Path) -> bool {
+        use std::io::Read;
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut head = Vec::with_capacity(craft_sniff::HEAD);
+        if file
+            .take(craft_sniff::HEAD as u64)
+            .read_to_end(&mut head)
+            .is_err()
+        {
+            return false;
+        }
+        matches!(
+            craft_sniff::identify(&head),
+            Some(craft_sniff::Kind::MpegPs | craft_sniff::Kind::QuickTime)
+        )
     }
 
     /// The kind of a file whose first bytes are `head`, named `path`, whose name says `by_name`. The bytes decide
@@ -770,6 +919,52 @@ pub struct Asset {
     /// (Encore's "High quality" presets' 5, "Low quality" ones' 2), [`MIN_QUALITY`] to [`BEST_QUALITY`].
     #[serde(default = "best_quality", skip_serializing_if = "is_best_quality")]
     pub transcode_quality: u8,
+    /// M6.1322: how far apart the reference pictures of the DVD transcode may be (Encore's GOP Settings ▸ M Frames,
+    /// [`GOP_M_FRAMES`]): up to M − 1 B pictures between two of them (DiscCraft's look-ahead puts fewer where they cost
+    /// less). `None`: 3, as before. With a rate of its own only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcode_gop_m: Option<u8>,
+    /// M6.1322: the frames of a GOP of the DVD transcode (Encore's GOP Settings ▸ N Frames, 1 to
+    /// [`MAX_GOP_N_FRAMES`]); a build makes one longer than the disc allows that long ([`dvd_gop_most`]), and the
+    /// project check says so. `None`: DiscCraft's (18 NTSC, 15 PAL, 12 film). With a rate of its own only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcode_gop_n: Option<u8>,
+    /// M6.1322: the bit rate (kbit/s) of the Dolby Digital the DVD transcode makes of the asset's sound (Encore's Audio ▸
+    /// Bitrate, one of [`DVD_AC3_KBPS`]; 5.1 takes at least 160). `None`: by its channels (96 mono, 192 stereo, 448 for
+    /// 5.1). With a rate of its own only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcode_audio_kbps: Option<u32>,
+    /// M6.1328: the least bit rate (kbit/s) the DVD transcode keeps to in VBR (Encore's Minimum Bitrate): each picture is
+    /// quantised fine enough to take its share of it, down to the finest quantiser. `None`: none, as before. With a rate of
+    /// its own only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcode_min_kbps: Option<u32>,
+    /// M6.1332: the order of the fields the DVD transcode makes (Encore's Field Order of a preset; [`FieldOrder`]).
+    /// `None`: "Automatic (based on source)", as before. With a rate of its own only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcode_field_order: Option<FieldOrder>,
+    /// M6.1328: the least bit rate (kbit/s) of the Blu-ray transcode in VBR, as [`Asset::transcode_min_kbps`]: MPEG-2's
+    /// only (the H.264 encoder's rate control keeps a target and a peak, no floor). With [`Asset::bluray_transcode`] only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluray_min_kbps: Option<u32>,
+    /// M6.1328: the M Frames of the Blu-ray transcode (as [`Asset::transcode_gop_m`], [`BD_GOP_M_FRAMES`]; the hardware
+    /// encoders and HEVC code no B pictures). With [`Asset::bluray_transcode`] only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluray_gop_m: Option<u8>,
+    /// M6.1328: the N Frames of the Blu-ray transcode (1 to [`MAX_BD_GOP_N_FRAMES`]); a build makes one longer than the
+    /// disc allows that long ([`bd_gop_most`]), and the project check says so. `None`: DiscCraft's (under a second for
+    /// MPEG-2, a second for H.264). With [`Asset::bluray_transcode`] only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluray_gop_n: Option<u8>,
+    /// M6.1328: the rate (kbit/s) of the Dolby Digital the Blu-ray transcode makes of the asset's sound (one of
+    /// [`BD_AC3_KBPS`]). `None`: by its channels, as on a DVD. With [`Asset::bluray_transcode`] only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluray_audio_kbps: Option<u32>,
+    /// M6.1332: the order of the fields of the Blu-ray transcode in an interlaced format (Encore's Field Order of a
+    /// Blu-ray preset: upper or lower; a progressive format's pictures stay progressive). `None`: "Automatic (based on
+    /// source)", as before. With [`Asset::bluray_transcode`] only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluray_field_order: Option<FieldOrder>,
     /// Encore's "Use Maximum Render Quality": its transcodes scale the pictures with the filtered scaler (fine
     /// detail averages out instead of aliasing). M6.649: on unless turned off (Encore's is off): an HD video made
     /// into a DVD came 2 to 3.4 dB nearer a filtered reference for 1 to 3 % more time. Stored only when off, so a
@@ -784,10 +979,135 @@ pub struct Asset {
     /// its menu, not listed among the assets (Encore shows such a menu as a menu only, M6.399).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub menu_file: bool,
+    /// M6.1380: the sound of this video plays on after its last picture, to its own end, where its file is a program stream
+    /// or a QuickTime movie whose sound goes on for a second or more after its pictures
+    /// (`disccraft_transcode::sound_past_pictures`; Encore's importers make those two as long as their longest stream,
+    /// docs/encore-behavior.md 9.103): its audio clips are as long as its sound. A program stream's title goes on in black
+    /// under it, and a clip put after it goes after its sound; since M6.1393 a QuickTime movie's video clip is as long as its
+    /// sound too, its last picture held to the end (`disccraft_transcode::held_seconds`, as Encore CS6's clip of it is), and
+    /// a clip put after it goes right after it. M6.1394: set on a program stream or QuickTime movie imported since (or put in
+    /// the place of another file), when its sound is found to go on so ([`AssetKind::sound_may_pass_pictures`]: the engine
+    /// reads it): a project that has one needs schema 3, which a reader of alpha.30 refuses. The videos of a project from
+    /// before (which does not say so) end their sound with their pictures, as they did, so that their discs stay as they
+    /// were.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sound_past_pictures: bool,
+    /// M6.1394: whether [`Self::sound_past_pictures`] is not known yet: the file's sound is being read on a thread of its own
+    /// (the window does not wait for it), and the mark is set once it is. Not saved: saving waits for it.
+    #[serde(skip)]
+    pub sound_unknown: bool,
+    /// M6.1456: the sound of this video's file, a recording whose sound moved to another PID on the way while its pictures
+    /// went on (`disccraft_transcode::moved_streams`), is heard as one sound: the stream it moved to is the later part of the
+    /// one before, and a timeline made of it has one audio track for both ([`Project::joined_sound_paths`]). Set on a
+    /// transport stream imported since (or put in the place of another file, when no timeline plays the stream the sound
+    /// moved to), once it is read: a project that has one needs schema 3. A project from before (which does not say so) keeps
+    /// a track of each stream, each silent half the time, as it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joins_moved_sound: bool,
+    /// M6.1456: whether [`Self::joins_moved_sound`] is not known yet: the file is being opened on a thread of its own, and
+    /// the mark is set once it is (as [`Self::sound_unknown`]). Not saved: saving waits for it.
+    #[serde(skip)]
+    pub moved_unknown: bool,
 }
 
 /// The best transcode quality (Encore's presets' 5): the encoder's whole motion search.
 pub const BEST_QUALITY: u8 = 5;
+
+/// M6.1322: the M Frames an asset's DVD transcode takes (Encore's GOP Settings: M6.1340, its DVD list of 2 to 8).
+pub const GOP_M_FRAMES: [u8; 7] = [2, 3, 4, 5, 6, 7, 8];
+
+/// M6.1340: the M Frames an asset's Blu-ray transcode takes (Encore's GOP Settings of an MPEG-2 Blu-ray preset: 2 or 3;
+/// [`GOP_M_FRAMES`] was both before).
+pub const BD_GOP_M_FRAMES: [u8; 2] = [2, 3];
+
+/// M6.1322: the most N Frames an asset's DVD transcode takes: an NTSC DVD's longest GOP ([`dvd_gop_most`]).
+pub const MAX_GOP_N_FRAMES: u8 = 18;
+
+/// M6.1322: the Dolby Digital rates (kbit/s) an asset's DVD transcode takes (Encore's Audio ▸ Bitrate): AC-3's rates
+/// from 64 to a DVD's most, 448.
+pub const DVD_AC3_KBPS: [u32; 12] = [64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448];
+
+/// M6.1328: the Dolby Digital rates (kbit/s) an asset's Blu-ray transcode takes: AC-3's from 64 to a Blu-ray's most, 640.
+pub const BD_AC3_KBPS: [u32; 15] = [
+    64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+];
+
+/// M6.1328: the most N Frames an asset's Blu-ray transcode takes: a second of 59.94 or 60 frames.
+pub const MAX_BD_GOP_N_FRAMES: u8 = 60;
+
+/// M6.1328: the longest GOP (frames) of a Blu-ray's video of `rate` (frames a second, numerator and denominator): a second
+/// of them, two of H.264 that is never faster than 15 Mbit/s (`slow_h264`; docs/formats/bdmv.md).
+#[must_use]
+pub fn bd_gop_most((num, den): (u32, u32), slow_h264: bool) -> u32 {
+    let second = (u64::from(num) + u64::from(den.max(1)) / 2) / u64::from(den.max(1));
+    let second = u32::try_from(second.max(1)).unwrap_or(u32::MAX);
+    if slow_h264 {
+        second.saturating_mul(2)
+    } else {
+        second
+    }
+}
+
+/// M6.1322: the longest GOP (frames) of a DVD of `standard`'s video: 18 NTSC (36 fields), 15 PAL (30), and 14 pictures
+/// of `film` shown by 3:2 pulldown (an NTSC DVD's; at most 36 fields).
+#[must_use]
+pub fn dvd_gop_most(standard: VideoStandard, film: bool) -> u8 {
+    match (standard, film) {
+        (VideoStandard::Ntsc, true) => 14,
+        (VideoStandard::Ntsc, false) => 18,
+        (VideoStandard::Pal, _) => 15,
+    }
+}
+
+/// M6.1332: the order of the fields a user's quality preset makes (Encore's Field Order of an export preset). Without one
+/// ("Automatic (based on source)") a transcode is made as before: an interlaced source at the disc's rate in its own
+/// order, the fields it makes of pictures of their own times in the disc's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FieldOrder {
+    /// "None (Progressive)": no fields, progressive pictures; an interlaced source's each made whole at the moment of its
+    /// first field (a DVD's only).
+    Progressive,
+    /// "Upper": the top field first.
+    Upper,
+    /// "Lower": the bottom field first.
+    Lower,
+}
+
+impl FieldOrder {
+    /// Every order, as Encore lists them.
+    pub const ALL: [FieldOrder; 3] = [
+        FieldOrder::Progressive,
+        FieldOrder::Upper,
+        FieldOrder::Lower,
+    ];
+
+    /// The name in command parameters and the file.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            FieldOrder::Progressive => "progressive",
+            FieldOrder::Upper => "upper",
+            FieldOrder::Lower => "lower",
+        }
+    }
+
+    /// The order named `id` ([`FieldOrder::id`]).
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|order| order.id() == id)
+    }
+
+    /// Whether the top field comes first; `None`: no fields.
+    #[must_use]
+    pub fn top_first(self) -> Option<bool> {
+        match self {
+            FieldOrder::Progressive => None,
+            FieldOrder::Upper => Some(true),
+            FieldOrder::Lower => Some(false),
+        }
+    }
+}
 
 /// The lowest transcode quality (Encore's quality slider's 1).
 pub const MIN_QUALITY: u8 = 1;
@@ -983,7 +1303,7 @@ pub struct CueImage {
 
 /// Encore's Map Colors for picture subtitles: the picture's colour taken as the background (transparent), as the
 /// fill (Color 1) and as the outline (Color 2). Any other colour of the picture is taken as the nearest of the
-/// three, as in Encore (M6.1268).
+/// three, as in Encore (M6.1268), or of a pure blue, drawn in the anti-alias colour (M6.1359: Encore's fourth).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageCueColors {
@@ -995,8 +1315,20 @@ pub struct ImageCueColors {
     pub outline: [u8; 3],
 }
 
+impl ImageCueColors {
+    /// M6.1299: the colours Encore's Map Colors starts with when it first opens after Encore is started: background
+    /// white, fill red and outline black. They are also what `subtitle.importImageScript` takes for a colour not
+    /// given.
+    pub const START: Self = Self {
+        background: [255, 255, 255],
+        fill: [255, 0, 0],
+        outline: [0, 0, 0],
+    };
+}
+
 /// How one subtitle is drawn where it differs from its track: Encore's Highlight (colour group), Stroke and
-/// Alignment of a subtitle clip. `None` takes the track's group, the medium stroke and the bottom.
+/// Alignment of a subtitle clip, and its text frame. `None` takes the track's group, the medium stroke, the bottom and
+/// DiscCraft's subtitle area.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CueLook {
@@ -1012,6 +1344,13 @@ pub struct CueLook {
     /// Which side its lines are set to (Encore: the paragraph alignment of the subtitle's text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify: Option<SubtitleJustify>,
+    /// The subtitle's own text frame (Encore's box of a subtitle on the Monitor, M6.1306): left, top, right and bottom
+    /// in hundredths of a percent of the frame's width and height (0 to 10,000; [`CueLook::TITLE_SAFE`] is Encore's
+    /// first one). The lines are broken to its width, set to its side and placed between its top and its bottom.
+    /// `None`: DiscCraft's subtitle area before M6.1306 ([`CueLook::OLD_AREA`]), which subtitles from files and those
+    /// of earlier versions keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[u16; 4]>,
 }
 
 /// The side a subtitle's lines are set to, inside the title-safe width.
@@ -1051,12 +1390,63 @@ impl SubtitleJustify {
 }
 
 impl CueLook {
-    /// Whether the values are ones a subtitle can have (a group of the set, at most 100 percent).
+    /// The text frame a subtitle added in the Monitor starts with, as in Encore: the title-safe area, a tenth of the
+    /// frame in from each side (M6.1306).
+    pub const TITLE_SAFE: [u16; 4] = [1_000, 1_000, 9_000, 9_000];
+
+    /// Where a subtitle without a frame of its own is set: a tenth of the frame in from the left and the right, and
+    /// 8 % from the top and the bottom (DiscCraft's subtitle area before M6.1306).
+    pub const OLD_AREA: [u16; 4] = [1_000, 800, 9_000, 9_200];
+
+    /// The whole of a frame's width or height in [`CueLook::frame`]'s units.
+    pub const FRAME_UNITS: u16 = 10_000;
+
+    /// The narrowest and the lowest a text frame can be, in [`CueLook::frame`]'s units (2 % of the frame).
+    pub const SMALLEST_FRAME: u16 = 200;
+
+    /// A subtitle added in the Monitor, as Encore adds one (M6.1306): left aligned, at the bottom of the title-safe
+    /// area.
+    #[must_use]
+    pub fn added() -> Self {
+        Self {
+            justify: Some(SubtitleJustify::Left),
+            frame: Some(Self::TITLE_SAFE),
+            ..Self::default()
+        }
+    }
+
+    /// Whether `frame` can be a subtitle's text frame: inside the frame, its right past its left and its bottom past
+    /// its top by at least [`CueLook::SMALLEST_FRAME`].
+    #[must_use]
+    pub fn frame_is_valid(frame: [u16; 4]) -> bool {
+        let [left, top, right, bottom] = frame;
+        right <= Self::FRAME_UNITS
+            && bottom <= Self::FRAME_UNITS
+            && right.saturating_sub(left) >= Self::SMALLEST_FRAME
+            && bottom.saturating_sub(top) >= Self::SMALLEST_FRAME
+    }
+
+    /// Whether the values are ones a subtitle can have (a group of the set, at most 100 percent, a frame inside the
+    /// picture).
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.group
             .is_none_or(|group| group < SubtitleColorSet::GROUPS)
             && self.align.is_none_or(|align| align <= 100)
+            && self.frame.is_none_or(Self::frame_is_valid)
+    }
+
+    /// The subtitle's own text frame, when it has one that can be ([`CueLook::frame_is_valid`]; a damaged file's is
+    /// left out).
+    #[must_use]
+    pub fn own_frame(&self) -> Option<[u16; 4]> {
+        self.frame.filter(|frame| Self::frame_is_valid(*frame))
+    }
+
+    /// Where the subtitle is set: its own text frame, else [`CueLook::OLD_AREA`].
+    #[must_use]
+    pub fn area(&self) -> [u16; 4] {
+        self.own_frame().unwrap_or(Self::OLD_AREA)
     }
 
     /// The outline's width in pixels (the medium stroke unless the subtitle has its own).
@@ -1076,7 +1466,7 @@ impl CueLook {
 pub const MAX_SUBTITLE_CUES: usize = 20_000;
 
 /// Timeline chapter marker.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Chapter {
     /// Chapter start time.
@@ -1089,13 +1479,27 @@ pub struct Chapter {
     /// own frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poster: Option<Tick>,
+    /// Where to go once the chapter has played (Encore's chapter End Action, M6.1310): not set plays on into the next
+    /// chapter, or (the last) to the timeline's own end action.
+    #[serde(default, skip_serializing_if = "Link::is_not_set")]
+    pub end_action: Link,
+    /// The audio and subtitle the chapter's end action selects (Encore's Specify Link).
+    #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
+    pub end_action_streams: LinkStreams,
+    /// Where to go when the title the chapter's end action plays has finished, instead of that title's end action
+    /// (Encore's chapter Override, M6.1310). Used when the end action plays a title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_link: Option<Link>,
+    /// The audio and subtitle the chapter's override selects.
+    #[serde(default, skip_serializing_if = "LinkStreams::is_no_change")]
+    pub override_streams: LinkStreams,
 }
 
 /// Audio track reference.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioTrack {
-    /// Referenced asset.
+    /// Referenced asset: the first clip's sound file, or [`NO_SOUND`] on a track that has no clips (M6.1357).
     pub asset: AssetId,
     /// Language code.
     #[serde(default)]
@@ -1146,7 +1550,22 @@ pub const MAX_AUDIO_CLIPS: usize = 99;
 /// The most audio tracks of a timeline, on a DVD and on a Blu-ray (a DVD's title carries no more streams).
 pub const MAX_AUDIO_TRACKS: usize = 8;
 
+/// The most subtitle tracks a title has, on a DVD and on a Blu-ray.
+pub const MAX_SUBTITLE_TRACKS: usize = 32;
+
 impl AudioTrack {
+    /// M6.1357: a track with no clips (Encore keeps a track whose every clip was taken off), with no language.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::of(NO_SOUND)
+    }
+
+    /// M6.1357: whether the track has no clips.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.asset == NO_SOUND && self.more.is_empty()
+    }
+
     /// A track of `asset`: the whole file from the start of the timeline, with no language.
     #[must_use]
     pub fn of(asset: AssetId) -> Self {
@@ -1165,7 +1584,11 @@ impl AudioTrack {
     /// (a file that a disc carries as it is can then go on it so).
     #[must_use]
     pub fn is_whole(&self) -> bool {
-        self.start == 0 && self.trim_start == 0 && self.trim_end.is_none() && self.more.is_empty()
+        self.start == 0
+            && self.trim_start == 0
+            && self.trim_end.is_none()
+            && self.more.is_empty()
+            && !self.is_empty()
     }
 
     /// The first clip: the track's own fields.
@@ -1180,10 +1603,11 @@ impl AudioTrack {
     }
 
     /// Every clip of the track with its number (0 the first clip, `n` the clip `more[n - 1]`), in the order
-    /// they start on the timeline.
+    /// they start on the timeline (none on an empty track).
     #[must_use]
     pub fn clips(&self) -> Vec<(usize, AudioClip)> {
         let mut clips: Vec<(usize, AudioClip)> = std::iter::once(self.first_clip())
+            .filter(|_| !self.is_empty())
             .chain(self.more.iter().copied())
             .enumerate()
             .collect();
@@ -1195,7 +1619,7 @@ impl AudioTrack {
     #[must_use]
     pub fn clip(&self, number: usize) -> Option<AudioClip> {
         match number.checked_sub(1) {
-            None => Some(self.first_clip()),
+            None => (!self.is_empty()).then(|| self.first_clip()),
             Some(index) => self.more.get(index).copied(),
         }
     }
@@ -1220,13 +1644,17 @@ impl AudioTrack {
         }
     }
 
-    /// Takes clip `number` off the track; the second clip becomes the first when the first goes. `false` when
-    /// there is no such clip or it is the track's only one.
+    /// Takes clip `number` off the track; the second clip becomes the first when the first goes. M6.1357: the
+    /// track's only clip goes too and leaves the track empty, as in Encore CS6. `false` when there is no such clip.
     pub fn remove_clip(&mut self, number: usize) -> bool {
         match number.checked_sub(1) {
             None => {
-                if self.more.is_empty() {
+                if self.is_empty() {
                     return false;
+                }
+                if self.more.is_empty() {
+                    self.clear();
+                    return true;
                 }
                 let next = self.more.remove(0);
                 let _ = self.set_clip(0, next);
@@ -1240,9 +1668,28 @@ impl AudioTrack {
         }
     }
 
-    /// Every sound file the track uses.
+    /// Every sound file the track uses (none on an empty track).
     pub fn assets(&self) -> impl Iterator<Item = AssetId> + '_ {
-        std::iter::once(self.asset).chain(self.more.iter().map(|clip| clip.asset))
+        std::iter::once(self.asset)
+            .filter(|asset| *asset != NO_SOUND)
+            .chain(self.more.iter().map(|clip| clip.asset))
+    }
+
+    /// M6.1357: takes every clip off the track; it keeps its language.
+    pub fn clear(&mut self) {
+        self.more.clear();
+        let _ = self.set_clip(0, Self::empty().first_clip());
+    }
+
+    /// M6.1357: puts `clip` on the track: in the first place on an empty track, else after the others (it returns its
+    /// number).
+    pub fn add_clip(&mut self, clip: AudioClip) -> usize {
+        if self.is_empty() {
+            let _ = self.set_clip(0, clip);
+            return 0;
+        }
+        self.more.push(clip);
+        self.more.len()
     }
 
     /// Whether the clip's in or out point is trimmed.
@@ -1403,6 +1850,32 @@ impl Project {
         Ok(())
     }
 
+    /// M6.1456: the files whose sound that moved to another PID on the way is heard as one, for the media reader
+    /// (`disccraft_transcode::JoinedSounds`): those of the videos that say so ([`Asset::joins_moved_sound`]). Not one that
+    /// another video of the project shows too and does not say so of (a project from before with a track of each stream):
+    /// what the media reader hears of a file is one for all of its assets.
+    #[must_use]
+    pub fn joined_sound_paths(&self) -> Vec<std::path::PathBuf> {
+        let videos = self
+            .assets
+            .values()
+            .filter(|asset| asset.kind == AssetKind::Video);
+        let (joined, apart): (Vec<&Asset>, Vec<&Asset>) =
+            videos.partition(|asset| asset.joins_moved_sound);
+        let apart: Vec<std::path::PathBuf> = apart
+            .iter()
+            .map(|asset| asset.media_file().into_owned())
+            .collect();
+        let mut paths: Vec<std::path::PathBuf> = joined
+            .iter()
+            .map(|asset| asset.media_file().into_owned())
+            .filter(|path| !apart.contains(path))
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     /// The files whose pictures have a pixel aspect ratio of the project's choosing, for the media reader
     /// (`disccraft_transcode::set_pixel_aspects`).
     #[must_use]
@@ -1501,36 +1974,61 @@ impl Project {
         Ok(())
     }
 
-    /// The colour set of a timeline's subtitles: its own, or the default.
+    /// The colour set of a timeline's subtitles: its own, or the project's Timeline Default.
     #[must_use]
     pub fn timeline_subtitle_colors(&self, id: TimelineId) -> SubtitleColorSet {
-        self.timeline(id)
-            .and_then(|timeline| timeline.subtitle_colors)
-            .unwrap_or_default()
+        self.subtitle_colors_or_default(
+            self.timeline(id)
+                .and_then(|timeline| timeline.subtitle_colors),
+        )
     }
 
-    /// Gives a timeline its own colour set (`None`: back to the default).
+    /// The project's Timeline Default colour set (M6.1320, [`Project::timeline_default_color_set`]): the one it was
+    /// given, else DiscCraft's.
+    #[must_use]
+    pub fn timeline_default_colors(&self) -> SubtitleColorSet {
+        self.timeline_default_color_set.unwrap_or_default()
+    }
+
+    /// The colours of the subtitles of a timeline or a slideshow whose own set is `own`: it, else the project's
+    /// Timeline Default (M6.1320).
+    #[must_use]
+    pub fn subtitle_colors_or_default(&self, own: Option<SubtitleColorSet>) -> SubtitleColorSet {
+        own.unwrap_or_else(|| self.timeline_default_colors())
+    }
+
+    /// Makes `colors` the project's Timeline Default (`None`: DiscCraft's colours), which every timeline and slideshow
+    /// without a set of its own shows (M6.1320, as Encore's Timeline Default).
+    pub fn set_timeline_default_colors(
+        &mut self,
+        colors: Option<SubtitleColorSet>,
+    ) -> Result<(), ProjectError> {
+        check_subtitle_opacity(colors.as_ref())?;
+        self.timeline_default_color_set = colors.filter(|set| *set != SubtitleColorSet::default());
+        Ok(())
+    }
+
+    /// Gives a timeline its own colour set (`None`, or the colours of the Timeline Default: back on the Timeline
+    /// Default). M6.1382: on a named set of the project, the colours are the set's, for every timeline and slideshow on
+    /// it (as in Encore); `None` takes it off the set.
     pub fn set_timeline_subtitle_colors(
         &mut self,
         id: TimelineId,
         colors: Option<SubtitleColorSet>,
     ) -> Result<(), ProjectError> {
-        if let Some(set) = &colors
-            && set.groups.iter().any(|group| {
-                group.fill.opacity > 100
-                    || group.stroke.opacity > 100
-                    || group.antialias.is_some_and(|color| color.opacity > 100)
-            })
-        {
-            return Err(ProjectError::Invalid(
-                "opacity is 0 to 100 percent".to_string(),
-            ));
-        }
+        check_subtitle_opacity(colors.as_ref())?;
+        let shared = self.timeline_default_colors();
         let timeline = self
             .timelines
             .get_mut(&id)
             .ok_or_else(|| ProjectError::Invalid("timeline does not exist".to_string()))?;
-        timeline.subtitle_colors = colors.filter(|set| *set != SubtitleColorSet::default());
+        if let (Some(name), Some(set)) = (timeline.named_subtitle_set().map(str::to_owned), colors)
+        {
+            self.give_subtitle_set(&name, set);
+            return Ok(());
+        }
+        timeline.subtitle_color_set_name = None;
+        timeline.subtitle_colors = colors.filter(|set| *set != shared);
         Ok(())
     }
 
@@ -1578,6 +2076,10 @@ pub const MAX_TIMELINE_CLIPS: usize = 99;
 /// out and a check reports the timeline as empty.
 pub const NO_VIDEO: AssetId = AssetId(0);
 
+/// M6.1357: the sound of an audio track with no clips ([`AudioTrack::is_empty`]), as [`NO_VIDEO`] is the video of an
+/// empty timeline.
+pub const NO_SOUND: AssetId = AssetId(0);
+
 /// One authored title timeline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1599,6 +2101,10 @@ pub struct Timeline {
     /// moved along the track leaves a gap, which plays black); clips past the end of the list have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub video_gaps: Vec<u32>,
+    /// M6.1336: how each still clip (a picture on the video track: Encore's still clip, as long as its trim) fills the
+    /// frame, by clip; clips past the end of the list, and video clips, scale with a matte (Encore's first choice).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub still_scales: Vec<SlideScale>,
     /// Audio tracks.
     #[serde(default)]
     pub audio: Vec<AudioTrack>,
@@ -1628,6 +2134,12 @@ pub struct Timeline {
     /// The timeline's own colour set for its subtitles (`None`: the default set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_colors: Option<SubtitleColorSet>,
+    /// The project's named subtitle colour set the timeline is on (M6.1382, Encore's: a set made with New in the
+    /// Timeline Color Set dialog, which every timeline and slideshow on it shares): `subtitle_colors` is then a copy of
+    /// `Project::subtitle_color_sets[name]`, which every change of either keeps the same
+    /// (`Project::follow_named_subtitle_sets`). `None`: the Timeline Default or a set of its own (Custom).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_color_set_name: Option<String>,
     /// Optional override link.
     #[serde(default)]
     pub override_link: Option<Link>,
@@ -1706,6 +2218,43 @@ impl ParentalVariant {
 }
 
 impl Timeline {
+    /// The timeline `id` named `name` with nothing on it: its first chapter at zero.
+    pub(crate) fn empty(id: TimelineId, name: String) -> Self {
+        Self {
+            parental_level: None,
+            parental_alternative: Link::NotSet,
+            parental_chapters: Vec::new(),
+            id,
+            name,
+            video: NO_VIDEO,
+            more_video: Vec::new(),
+            video_gaps: Vec::new(),
+            still_scales: Vec::new(),
+            subtitle_colors: None,
+            subtitle_color_set_name: None,
+            video_trims: Vec::new(),
+            audio: Vec::new(),
+            subtitles: Vec::new(),
+            chapters: vec![Chapter {
+                time: Tick::ZERO,
+                name: "Chapter 1".to_string(),
+                poster: None,
+                ..Default::default()
+            }],
+            end_action: Link::NotSet,
+            end_action_streams: Default::default(),
+            // Encore CS6: a new timeline's Menu Remote is "Return to Last Menu".
+            menu_remote: Link::LastMenu,
+            menu_remote_streams: Default::default(),
+            popup_menu: Link::NotSet,
+            override_link: None,
+            override_streams: Default::default(),
+            prohibited_ops: Vec::new(),
+            description: String::new(),
+            widescreen: None,
+        }
+    }
+
     /// The versions of the title its parental chapters make (M13.17), from the one for the highest levels (every
     /// chapter as it is) down; empty without parental chapters. With chapters for levels L1 > L2 > …, the versions are
     /// for levels L1 to 8, L2 to L1 − 1, …, and 1 to the lowest − 1, each playing the alternatives of the chapters
@@ -1772,6 +2321,11 @@ impl Timeline {
         (count, trim)
     }
 
+    /// M6.1336: how still clip `clip` (0 = the first) fills the frame.
+    pub fn still_scale(&self, clip: usize) -> SlideScale {
+        self.still_scales.get(clip).copied().unwrap_or_default()
+    }
+
     /// The frames of empty track in front of clip `clip` (0 = the first).
     pub fn video_gap(&self, clip: usize) -> u32 {
         self.video_gaps.get(clip).copied().unwrap_or(0)
@@ -1794,6 +2348,23 @@ impl Timeline {
     /// dropped on it becomes its first clip).
     pub fn is_empty(&self) -> bool {
         self.video == NO_VIDEO
+    }
+
+    /// Whether the timeline is sound only (M6.1335: Encore's timeline of a sound file, or an empty one an audio track
+    /// was added to): no video, and an audio track, which it plays over black for as long as its longest track.
+    pub fn is_sound_only(&self) -> bool {
+        self.is_empty() && self.has_sound()
+    }
+
+    /// Whether the timeline has nothing to play: no video and no sound (M6.1335; before, no video). M6.1357: its audio
+    /// tracks, if any, are empty.
+    pub fn plays_nothing(&self) -> bool {
+        self.is_empty() && !self.has_sound()
+    }
+
+    /// M6.1357: whether an audio track has a clip.
+    pub fn has_sound(&self) -> bool {
+        self.audio.iter().any(|track| !track.is_empty())
     }
 
     /// Whether this timeline is 16:9: its own choice, else the disc's.
@@ -1844,8 +2415,13 @@ pub struct Project {
     /// dialog), by name. A timeline or a slideshow takes a copy of one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subtitle_color_sets: BTreeMap<String, SubtitleColorSet>,
+    /// The Timeline Default colour set of the timelines' and slideshows' subtitles: one for the project, as Encore's
+    /// (M6.1320, docs/encore-behavior.md 9.80). Those without a set of their own show it, and changing it changes it
+    /// for all of them. `None`: DiscCraft's colours ([`SubtitleColorSet::default`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_default_color_set: Option<SubtitleColorSet>,
     /// The project's named menu colour sets (Encore: the sets made with New in the Menu Color Set dialog), by
-    /// name. A menu takes a copy of one.
+    /// name. The menus on one share it (M6.1377, [`Menu::color_set_name`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub menu_color_sets: BTreeMap<String, crate::ColorSet>,
     /// The menus' Menu Default colour set: one for the project, as Encore's (M6.1275). The menus on it (a `color_set`
@@ -1866,6 +2442,11 @@ pub struct Project {
     /// not say so, they go on for as long as the file's sound, and what is behind them moves up when it is opened.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ends_with_pictures: bool,
+    /// Whether the menus' loops of 30 seconds ([`crate::OLD_MAX_LOOP_SECONDS`]) are meant (M6.1401). In a project file from
+    /// before, which does not say so, they were the most a loop could be, and such a loop of a longer video becomes all
+    /// of the video when it is opened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plays_whole_videos: bool,
     /// The files that were gone when the project was opened in another folder than it was saved in, neither where they
     /// were nor beside it as they were (M6.967): their paths, and where they stood from the project's folder. A save
     /// writes those places again ([`crate::save`]), so that the files are found once they are brought along. In the
@@ -1904,10 +2485,13 @@ impl Project {
             ));
         }
         let _ = self.subtitle_color_sets.insert(name.to_owned(), set);
+        // M6.1382: every timeline and slideshow on it takes it.
+        self.give_subtitle_set(name, set);
         Ok(())
     }
 
-    /// Keeps the menu colour set `set` in the project under `name` (replacing a set of that name).
+    /// Keeps the menu colour set `set` in the project under `name`, replacing a set of that name: every menu on that
+    /// one takes it (M6.1377).
     pub fn save_menu_color_set(
         &mut self,
         name: &str,
@@ -1931,23 +2515,8 @@ impl Project {
             ));
         }
         let _ = self.menu_color_sets.insert(name.to_owned(), set);
+        self.give_named_color_set(name, set);
         Ok(())
-    }
-
-    /// Takes the named menu colour set out of the project (the menus that took a copy keep their colours).
-    pub fn remove_menu_color_set(&mut self, name: &str) -> Result<(), ProjectError> {
-        self.menu_color_sets
-            .remove(name.trim())
-            .map(|_| ())
-            .ok_or_else(|| ProjectError::Invalid(format!("there is no colour set \"{name}\"")))
-    }
-
-    /// Takes the named colour set out of the project (the timelines that took a copy keep their colours).
-    pub fn remove_subtitle_color_set(&mut self, name: &str) -> Result<(), ProjectError> {
-        self.subtitle_color_sets
-            .remove(name.trim())
-            .map(|_| ())
-            .ok_or_else(|| ProjectError::Invalid(format!("there is no colour set \"{name}\"")))
     }
 }
 
@@ -1964,16 +2533,35 @@ impl Default for Project {
             folders: BTreeMap::new(),
             placements: BTreeMap::new(),
             subtitle_color_sets: BTreeMap::new(),
+            timeline_default_color_set: None,
             menu_color_sets: BTreeMap::new(),
             menu_default_color_set: None,
             flowchart: BTreeMap::new(),
             next_id: 1,
             counts_last_pictures: true,
             ends_with_pictures: true,
+            plays_whole_videos: true,
             lost_places: BTreeMap::new(),
             words: crate::Words::default(),
         }
     }
+}
+
+/// Refuses a subtitle colour set with an opacity over 100 %.
+pub(crate) fn check_subtitle_opacity(
+    colors: Option<&SubtitleColorSet>,
+) -> Result<(), ProjectError> {
+    let over = |group: &crate::SubtitleGroup| {
+        group.fill.opacity > 100
+            || group.stroke.opacity > 100
+            || group.antialias.is_some_and(|color| color.opacity > 100)
+    };
+    if colors.is_some_and(|set| set.groups.iter().any(over)) {
+        return Err(ProjectError::Invalid(
+            "opacity is 0 to 100 percent".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn default_next_id() -> u64 {
@@ -2087,9 +2675,24 @@ impl Project {
                 bluray_video: None,
                 bluray_codec: None,
                 transcode_quality: BEST_QUALITY,
+                transcode_gop_m: None,
+                transcode_gop_n: None,
+                transcode_audio_kbps: None,
+                transcode_min_kbps: None,
+                transcode_field_order: None,
+                bluray_min_kbps: None,
+                bluray_gop_m: None,
+                bluray_gop_n: None,
+                bluray_audio_kbps: None,
+                bluray_field_order: None,
                 max_render_quality: true,
                 frame_blend: false,
                 menu_file: false,
+                // (M6.1394: the engine reads whether its sound goes on after its pictures. M6.1456: and whether it moved.)
+                sound_past_pictures: false,
+                sound_unknown: false,
+                joins_moved_sound: false,
+                moved_unknown: false,
             },
         );
         Ok(id)
@@ -2108,9 +2711,11 @@ impl Project {
     }
 
     /// Makes `menu` (its default button) the disc's title button when none is set yet, as Encore does for the
-    /// first menu made in a project.
+    /// first menu made in a project. M6.1467: not a pop-up menu, which Encore passes over (a pop-up menu shows over a
+    /// title, never by itself).
     pub fn adopt_title_remote(&mut self, menu: crate::ids::MenuId) {
-        if self.settings.title_remote == Link::NotSet && self.menus.contains_key(&menu) {
+        let stands = self.menus.get(&menu).is_some_and(|menu| !menu.popup);
+        if self.settings.title_remote == Link::NotSet && stands {
             self.settings.title_remote = Link::Menu {
                 id: menu,
                 button: None,
@@ -2119,10 +2724,10 @@ impl Project {
     }
 
     /// Add an empty timeline (M6.579: Encore's New Timeline with no video selected): no video yet ([`NO_VIDEO`]),
-    /// its first chapter at zero; named "Timeline n" unless `name` is given.
+    /// its first chapter at zero; named "Untitled Timeline" (numbered as Encore numbers it, M6.1444) unless `name` is
+    /// given.
     pub fn add_empty_timeline(&mut self, name: Option<String>) -> Result<TimelineId, ProjectError> {
-        let name =
-            name.unwrap_or_else(|| self.words.timeline(self.timelines.len().saturating_add(1)));
+        let name = name.unwrap_or_else(|| self.timeline_name(self.words.untitled_timeline()));
         self.insert_timeline(NO_VIDEO, name)
     }
 
@@ -2137,12 +2742,18 @@ impl Project {
             ));
         }
 
-        let default_name = self
-            .assets
-            .get(&video)
-            .map(|a| a.name.clone())
-            .unwrap_or_default();
-        let name = name.unwrap_or(default_name);
+        // M6.1444: the asset's name, numbered as Encore numbers it ("movie 2" for a second timeline of movie.mpg).
+        let name = match name {
+            Some(name) => name,
+            None => {
+                let base = self
+                    .assets
+                    .get(&video)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                self.timeline_name(&base)
+            }
+        };
         self.insert_timeline(video, name)
     }
 
@@ -2153,39 +2764,11 @@ impl Project {
         name: String,
     ) -> Result<TimelineId, ProjectError> {
         let id = crate::ids::TimelineId(self.alloc_id()?);
-        self.timelines.insert(
-            id,
-            Timeline {
-                parental_level: None,
-                parental_alternative: Link::NotSet,
-                parental_chapters: Vec::new(),
-                id,
-                name,
-                video,
-                more_video: Vec::new(),
-                video_gaps: Vec::new(),
-                subtitle_colors: None,
-                video_trims: Vec::new(),
-                audio: Vec::new(),
-                subtitles: Vec::new(),
-                chapters: vec![Chapter {
-                    time: Tick::ZERO,
-                    name: "Chapter 1".to_string(),
-                    poster: None,
-                }],
-                end_action: Link::NotSet,
-                end_action_streams: Default::default(),
-                // Encore CS6: a new timeline's Menu Remote is "Return to Last Menu".
-                menu_remote: Link::LastMenu,
-                menu_remote_streams: Default::default(),
-                popup_menu: Link::NotSet,
-                override_link: None,
-                override_streams: Default::default(),
-                prohibited_ops: Vec::new(),
-                description: String::new(),
-                widescreen: None,
-            },
-        );
+        let timeline = Timeline {
+            video,
+            ..Timeline::empty(id, name)
+        };
+        self.timelines.insert(id, timeline);
         Ok(id)
     }
 
@@ -2224,6 +2807,7 @@ impl Project {
                 time,
                 name,
                 poster: None,
+                ..Default::default()
             },
         );
         // The chapters from `pos` on are one later: what names them follows (M6.428).
@@ -2246,13 +2830,14 @@ impl Project {
         asset: AssetId,
         join: Tick,
     ) -> Result<usize, ProjectError> {
+        // M6.1336: a picture goes on as a still clip (its length is its trim: [`Project::append_still_clip`]).
         let is_video = self
             .assets
             .get(&asset)
-            .is_some_and(|found| found.kind == AssetKind::Video);
+            .is_some_and(|found| matches!(found.kind, AssetKind::Video | AssetKind::Image));
         if !is_video {
             return Err(ProjectError::Invalid(
-                "only a video asset goes on the video track".to_string(),
+                "only a video or a picture goes on the video track".to_string(),
             ));
         }
         let timeline = self
@@ -2281,8 +2866,46 @@ impl Project {
         self.add_chapter(tl, join, None)
     }
 
-    /// Takes video clip `clip` (1 = the second; the first stays) off timeline `tl`. The clip plays from `start` for
-    /// `duration`: its chapters go with it, and the clips and chapters after it move up by `duration`.
+    /// M6.1336: puts the picture `asset` on the end of timeline `tl`'s video track as a still clip of `frames` frames
+    /// (Encore's still clip, its length the Still Duration asked when it is put on), at `join`, as
+    /// [`Project::append_timeline_video`] puts a video: the chapter at its head, made when there is none. Returns that
+    /// chapter's index.
+    pub fn append_still_clip(
+        &mut self,
+        tl: TimelineId,
+        asset: AssetId,
+        join: Tick,
+        frames: u32,
+    ) -> Result<usize, ProjectError> {
+        let is_picture = self
+            .assets
+            .get(&asset)
+            .is_some_and(|found| found.kind == AssetKind::Image);
+        if !is_picture {
+            return Err(ProjectError::Invalid(
+                "a still clip is made of a picture".to_string(),
+            ));
+        }
+        if frames == 0 {
+            return Err(ProjectError::Invalid(
+                "a still clip lasts a frame at least".to_string(),
+            ));
+        }
+        let chapter = self.append_timeline_video(tl, asset, join)?;
+        let clip = self
+            .timeline(tl)
+            .map_or(0, |found| found.videos().len().saturating_sub(1));
+        let trim = ClipTrim {
+            start: 0,
+            end: Some(frames),
+        };
+        self.trim_timeline_video(tl, clip, trim, None)?;
+        Ok(chapter)
+    }
+
+    /// Takes video clip `clip` (0 = the first) off timeline `tl`. The clip plays from `start` for `duration`: its
+    /// chapters go with it, and the clips and chapters after it move up by `duration`. M6.1357: the only clip goes too,
+    /// as in Encore CS6, and leaves the video track empty ([`NO_VIDEO`]: a timeline of its sound alone, or of nothing).
     pub fn remove_timeline_video(
         &mut self,
         tl: TimelineId,
@@ -2293,7 +2916,7 @@ impl Project {
             .timelines
             .get_mut(&tl)
             .ok_or_else(|| ProjectError::Invalid("timeline does not exist".to_string()))?;
-        if clip > timeline.more_video.len() {
+        if timeline.is_empty() || clip > timeline.more_video.len() {
             return Err(ProjectError::Invalid(
                 "there is no such video clip to remove".to_string(),
             ));
@@ -2302,18 +2925,15 @@ impl Project {
             Some(index) => {
                 let _ = timeline.more_video.remove(index);
             }
-            // The first clip goes and the second takes its place; a timeline keeps at least one clip.
-            None => {
-                if timeline.more_video.is_empty() {
-                    return Err(ProjectError::Invalid(
-                        "a timeline's only video clip cannot be removed".to_string(),
-                    ));
-                }
-                timeline.video = timeline.more_video.remove(0);
-            }
+            // The first clip goes and the second takes its place; without one, the track is empty.
+            None if timeline.more_video.is_empty() => timeline.video = NO_VIDEO,
+            None => timeline.video = timeline.more_video.remove(0),
         }
         if clip < timeline.video_trims.len() {
             let _ = timeline.video_trims.remove(clip);
+        }
+        if clip < timeline.still_scales.len() {
+            let _ = timeline.still_scales.remove(clip);
         }
         // The empty stretch in front of the clip goes with it (the caller's range covers it).
         if clip < timeline.video_gaps.len() {
@@ -2325,7 +2945,9 @@ impl Project {
     /// Removes clip `clip` and leaves its place empty (Encore: Clear on a clip, as against Ripple Delete): the
     /// clips after it stay where they are, the one that followed getting `frames` more of empty track in front of
     /// it (the clip's length and the gap that was in front of it). The chapters inside `(start, duration)`, the
-    /// time the clip and its gap took, go; the others stay. The last clip just goes: nothing follows it.
+    /// time the clip and its gap took, go; the others stay. M6.1357: the last clip just goes, and what is after it (a
+    /// chapter and subtitles past the video) stays where it is too; it was moved up as by a ripple. The only clip goes as
+    /// well and leaves the track empty.
     pub fn clear_timeline_video(
         &mut self,
         tl: TimelineId,
@@ -2337,10 +2959,12 @@ impl Project {
             .timelines
             .get(&tl)
             .ok_or_else(|| ProjectError::Invalid("timeline does not exist".to_string()))?;
-        if clip >= timeline.more_video.len() {
-            // The last clip (or none such): as a plain removal.
-            return self.remove_timeline_video(tl, clip, (start, duration));
+        if timeline.is_empty() || clip > timeline.more_video.len() {
+            return Err(ProjectError::Invalid(
+                "there is no such video clip to remove".to_string(),
+            ));
         }
+        let last = clip == timeline.more_video.len();
         // Nothing moves: the range taken out is empty, so only the clip's own entries go.
         let end = Tick(start.0.saturating_add(duration.0));
         let inside: Vec<usize> = timeline
@@ -2360,6 +2984,9 @@ impl Project {
         };
         for track in &mut timeline.subtitles {
             track.clear(start, end);
+        }
+        if last {
+            return Ok(());
         }
         // The clip that followed is now clip `clip`.
         if timeline.video_gaps.len() <= clip {
@@ -2486,6 +3113,84 @@ impl Project {
             Some((range, keep_first)) => self.cut_timeline_range(tl, range, keep_first),
             None => Ok(()),
         }
+    }
+
+    /// M6.1307: sets how clip `clip` (0 = the first) of timeline `tl` is trimmed as Encore trims a clip by an edge: nothing
+    /// else moves. The edge, its head when `head` or else its end, goes from `from` to `to` on the timeline; what it takes
+    /// off or gives back is the empty track in front of the clip, `gaps.0`, or in front of the clip after it, `gaps.1`
+    /// (frames of the disc's standard; `None` leaves one as it is). The chapters on the frames it takes off go (the first
+    /// chapter never does), and so do the subtitles shown there (M6.820) and the poster frames and the like there; the
+    /// subtitles it had cut off there are shown again where it gives frames back. The chapter on a clip's head, and the layer
+    /// break there, go with the head.
+    pub fn trim_timeline_video_in_place(
+        &mut self,
+        tl: TimelineId,
+        (clip, trim): (usize, ClipTrim),
+        gaps: (Option<u32>, Option<u32>),
+        ((from, to), head): ((Tick, Tick), bool),
+    ) -> Result<(), ProjectError> {
+        self.trim_timeline_video(tl, clip, trim, None)?;
+        let timeline = self
+            .timelines
+            .get_mut(&tl)
+            .ok_or_else(|| ProjectError::Invalid("timeline does not exist".to_string()))?;
+        let mut set = |index: usize, frames: u32| {
+            if timeline.video_gaps.len() <= index {
+                timeline.video_gaps.resize(index.saturating_add(1), 0);
+            }
+            if let Some(slot) = timeline.video_gaps.get_mut(index) {
+                *slot = frames;
+            }
+        };
+        if let Some(frames) = gaps.0 {
+            set(clip, frames);
+        }
+        if let Some(frames) = gaps.1 {
+            set(clip.saturating_add(1), frames);
+        }
+        while timeline.video_gaps.last() == Some(&0) {
+            let _ = timeline.video_gaps.pop();
+        }
+        // What the edge takes off: from its old place to its new one at a head going on, the other way at an end going
+        // back.
+        let shrinks = if head { to > from } else { to < from };
+        let gone = shrinks.then(|| (from.min(to), from.max(to)));
+        let inside = |time: Tick| gone.is_some_and(|(start, end)| time >= start && time < end);
+        for track in &mut timeline.subtitles {
+            match gone {
+                Some((start, end)) => track.clear(start, end),
+                None => track.uncover((from, to), head),
+            }
+        }
+        let at_head = |time: Tick| head && time == from;
+        let left: Vec<usize> = timeline
+            .chapters
+            .iter()
+            .enumerate()
+            .filter(|(at, chapter)| *at > 0 && inside(chapter.time) && !at_head(chapter.time))
+            .map(|(at, _)| at)
+            .collect();
+        for at in left.into_iter().rev() {
+            self.remove_chapter(tl, at)?;
+        }
+        let moved_break = self
+            .settings
+            .layer_break
+            .filter(|point| point.timeline == tl && at_head(point.time));
+        self.map_moments(tl, &|time| (!inside(time)).then_some(time));
+        if let Some(point) = moved_break {
+            self.settings.layer_break = Some(crate::LayerBreakPoint { time: to, ..point });
+        }
+        if let Some(timeline) = self.timelines.get_mut(&tl).filter(|_| head) {
+            for chapter in timeline.chapters.iter_mut().skip(1) {
+                if chapter.time == from {
+                    chapter.time = to;
+                }
+            }
+        }
+        // Back in time order; one moved on to another is one.
+        self.sort_chapters(tl);
+        Ok(())
     }
 
     /// Makes room in timeline `tl` where clip `clip` grows by `by`, at its head (`head`) or its end, which is at
@@ -2726,14 +3431,8 @@ impl Project {
             .iter()
             .position(|c| c.time > time)
             .unwrap_or(timeline.chapters.len());
-        timeline.chapters.insert(
-            pos,
-            Chapter {
-                time,
-                name: old.name,
-                poster: old.poster,
-            },
-        );
+        // M6.1427: the whole chapter moves, its end action and override with it (they were left behind).
+        timeline.chapters.insert(pos, Chapter { time, ..old });
         // The chapter is now at `pos`, the ones it passed one place nearer its old one: what names them follows
         // (M6.428).
         self.remap_chapters(tl, &|old| {
@@ -2875,6 +3574,33 @@ mod render_quality_tests {
 
 #[cfg(test)]
 mod tests {
+    /// M6.1456: the files whose sound that moved is heard as one are those of the videos that say so, not one that another
+    /// video shows without saying so, nor that of an asset of another kind.
+    #[test]
+    fn moved_sound_is_one_for_the_videos_that_say_so() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{AssetKind, Project};
+        use std::path::{Path, PathBuf};
+        let mut project = Project::default();
+        let mut add =
+            |name: &str, kind: AssetKind, joins: bool| -> Result<(), Box<dyn std::error::Error>> {
+                let id = project.add_asset(Path::new(name))?;
+                let asset = project.assets.get_mut(&id).ok_or("asset")?;
+                asset.kind = kind;
+                asset.joins_moved_sound = joins;
+                Ok(())
+            };
+        add("joined.ts", AssetKind::Video, true)?;
+        add("joined.ts", AssetKind::Video, true)?;
+        add("both.ts", AssetKind::Video, true)?;
+        add("both.ts", AssetKind::Video, false)?;
+        add("apart.ts", AssetKind::Video, false)?;
+        add("captions.ts", AssetKind::Subtitle, true)?;
+        let absolute =
+            |name: &str| std::path::absolute(name).unwrap_or_else(|_| PathBuf::from(name));
+        assert_eq!(project.joined_sound_paths(), [absolute("joined.ts")]);
+        Ok(())
+    }
+
     /// M6.1247: a DVD's settings (SD, the automatic codec) take Encore's Blu-ray format of their TV standard, 1080i in
     /// H.264; a format or a codec of a Blu-ray before stays, and the model's own default is still SD.
     #[test]
@@ -2913,6 +3639,16 @@ mod tests {
             assert!(!settings.take_blu_ray_defaults(), "{video:?} {codec:?}");
             assert_eq!((settings.bd_video, settings.bd_codec), (video, codec));
         }
+        // M6.1304: a DVD that was a Blu-ray keeps the SD with the automatic codec it had there.
+        let mut settings = DiscSettings {
+            was_blu_ray: true,
+            ..Default::default()
+        };
+        assert!(!settings.take_blu_ray_defaults());
+        assert_eq!(
+            (settings.bd_video, settings.bd_codec),
+            (BdVideo::Sd, BdCodec::Auto)
+        );
     }
 
     /// M6.701: "Same as Source Frame Rate" keeps the format's size and takes the source's exact rate: 23.976 is not
@@ -2957,6 +3693,100 @@ mod tests {
             );
         }
         assert_eq!(BdVideo::Sd.with_source_frame_rate(24_000, 1001), None);
+    }
+
+    /// M6.1321, M6.1326, M6.1414: the format Encore's "Automatic" makes each kind of video in, as its discs were measured in
+    /// projects of these formats (docs/encore-behavior.md 9.81 and 9.109): `None` for the project's own.
+    #[test]
+    fn a_title_takes_the_format_encore_makes_of_its_video() {
+        use super::{BdVideo as V, VideoStandard};
+        const P23: f64 = 24_000.0 / 1001.0;
+        const P29: f64 = 30_000.0 / 1001.0;
+        const P59: f64 = 60_000.0 / 1001.0;
+        let ntsc = |video| (video, VideoStandard::Ntsc);
+        let discs = [
+            ntsc(V::Hd1080i59),
+            ntsc(V::Hd1080p23),
+            ntsc(V::Hd720p59),
+            (V::Hd1080i50, VideoStandard::Pal),
+            ntsc(V::Sd),
+        ];
+        let (i59, i50, p23) = (Some(V::Hd1080i59), Some(V::Hd1080i50), Some(V::Hd1080p23));
+        let (sd480, sd576) = (Some(V::Sd480i), Some(V::Sd576i));
+        let hd = (1920, 1080);
+        #[rustfmt::skip]
+        let cases = [
+            (hd, P23, [p23, None, p23, p23, p23]),
+            (hd, 24.0, [Some(V::Hd1080p24); 5]),
+            (hd, 25.0, [i50, i50, i50, None, i50]),
+            (hd, P29, [None, i59, i59, i59, i59]),
+            (hd, 50.0, [None, i59, Some(V::Hd720p50), None, i59]),
+            (hd, P59, [None, i59, None, None, i59]),
+            ((1440, 1080), 25.0, [Some(V::Hd1440i50), Some(V::Hd1440i50), Some(V::Hd1440i50), None, Some(V::Hd1440i50)]),
+            ((1440, 1080), P29, [None, Some(V::Hd1440i59), Some(V::Hd1440i59), Some(V::Hd1440i59), Some(V::Hd1440i59)]),
+            ((1440, 1080), P23, [Some(V::Hd1440p23), None, Some(V::Hd1440p23), Some(V::Hd1440p23), Some(V::Hd1440p23)]),
+            ((1280, 720), P23, [Some(V::Hd720p23); 5]),
+            ((1280, 720), 24.0, [Some(V::Hd720p24); 5]),
+            ((1280, 720), 25.0, [i50, Some(V::Hd720p23), None, None, None]),
+            ((1280, 720), P29, [None, Some(V::Hd720p23), None, i59, None]),
+            ((1280, 720), 30.0, [None, Some(V::Hd720p23), None, None, None]),
+            ((1280, 720), 50.0, [Some(V::Hd720p50); 5]),
+            ((1280, 720), P59, [Some(V::Hd720p59), Some(V::Hd720p59), None, Some(V::Hd720p59), Some(V::Hd720p59)]),
+            ((1280, 720), 60.0, [None, Some(V::Hd720p23), None, None, None]),
+            ((720, 480), P29, [sd480, sd480, sd480, sd480, None]),
+            ((720, 576), 25.0, [sd576, sd576, sd576, sd576, sd576]),
+            ((720, 480), P23, [sd480, None, Some(V::Hd720p23), p23, None]),
+            ((640, 480), P29, [None, i59, None, i59, None]),
+            ((1600, 900), 25.0, [i50, i50, None, None, None]),
+            ((1600, 900), P29, [None, i59, None, i59, None]),
+        ];
+        for (size, fps, formats) in cases {
+            for ((disc, standard), format) in discs.into_iter().zip(formats) {
+                let found = disc.of_source(size, fps, standard);
+                assert_eq!(found, format, "{size:?} at {fps} on {disc:?} {standard:?}");
+            }
+        }
+        // Nothing is said of video whose rate is not known, and a rate written rounded is the one it means.
+        assert_eq!(V::Hd1080i59.of_source(hd, 0.0, VideoStandard::Ntsc), None);
+        assert_eq!(
+            V::Hd1080i59.of_source(hd, f64::NAN, VideoStandard::Ntsc),
+            None
+        );
+        assert_eq!(V::Hd1080i59.of_source(hd, 23.98, VideoStandard::Ntsc), p23);
+        // The SD formats of a title are no project's.
+        assert!(!V::ALL.contains(&V::Sd480i) && !V::ALL.contains(&V::Sd576i));
+        assert!(serde_json::to_string(&V::Sd480i).is_err());
+        assert_eq!(V::from_id("sd"), Some(V::Sd));
+    }
+
+    /// M6.1414: where Encore's choice would lose what a viewer sees, a title is in DiscCraft's
+    /// (docs/encore-behavior.md 10.1).
+    #[test]
+    fn a_title_keeps_the_pictures_and_lines_encore_would_drop() {
+        use super::{BdVideo as V, VideoStandard::Ntsc, VideoStandard::Pal};
+        const P59: f64 = 60_000.0 / 1001.0;
+        let hd = (1920, 1080);
+        // 1080p of more pictures than a 1080p23.976 (or 24, or 720p23.976) disc shows: Encore drops most of them.
+        for fps in [30.0, 50.0, P59, 60.0] {
+            for disc in [V::Hd1080p23, V::Hd1080p24, V::Hd720p23] {
+                assert_eq!(disc.of_source(hd, fps, Ntsc), Some(V::Hd1080i59), "{fps}");
+            }
+            assert_eq!(V::Hd1080p23.of_source(hd, fps, Pal), Some(V::Hd1080i50));
+        }
+        let hdv = V::Hd1080p23.of_source((1440, 1080), P59, Ntsc);
+        assert_eq!(hdv, Some(V::Hd1440i59));
+        // 1080p30: Encore makes it 720p59.94, each picture twice; 1080i shows the same pictures with all their lines.
+        assert_eq!(V::Hd720p59.of_source(hd, 30.0, Ntsc), Some(V::Hd1080i59));
+        // As many pictures as 720p59.94 shows: Encore's.
+        assert_eq!(V::Hd720p59.of_source(hd, 60.0, Ntsc), None);
+        // SD of a picture a field: Encore's 480i has half the lines of each.
+        assert_eq!(V::Hd1080i59.of_source((720, 480), P59, Ntsc), None);
+        assert_eq!(V::Hd1080i50.of_source((720, 576), 50.0, Pal), None);
+        assert_eq!(V::Hd720p59.of_source((720, 480), P59, Ntsc), None);
+        assert_eq!(
+            V::Hd720p50.of_source((720, 480), P59, Pal),
+            Some(V::Hd720p59)
+        );
     }
 
     /// M13.17: chapters for levels 6 and 4 make three versions: 6 to 8 plays both chapters, 4 and 5 the first's

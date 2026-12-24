@@ -15,6 +15,7 @@ use craft_media::source::ByteSource;
 use filmcraft_media::reader::{ByteReader, SharedReader};
 
 use crate::Answers;
+use crate::kinds_seen::{Seen, Watched};
 use crate::media_cache::FileKey;
 use crate::ts_streams::{self, MappedStream};
 
@@ -123,16 +124,26 @@ pub(crate) fn head_of(path: &Path, length: u64) -> Option<Vec<u8>> {
     Some(head)
 }
 
-/// The index of the transport or program stream `path`, read through `source`, with the programme that is taken.
-pub(crate) fn index_of(path: &Path, source: &std::fs::File) -> Option<File> {
-    let index = match taken(path) {
-        Some(number) => mpegts::open(&OneProgramme {
-            file: source,
-            number,
-        }),
-        None => mpegts::open(source),
-    };
-    index.ok()
+/// The index of the transport or program stream `path`, read through `source`, with the programme that is taken; and
+/// (M6.1410) where the kinds of its video streams' pictures change, when the index read all of the file in turn
+/// ([`crate::kinds_seen`]).
+pub(crate) fn index_of(path: &Path, source: &std::fs::File) -> Option<(File, Option<Seen>)> {
+    match taken(path) {
+        Some(number) => {
+            let one = OneProgramme {
+                file: source,
+                number,
+            };
+            let watched = Watched::new(&one);
+            let index = mpegts::open(&watched).ok()?;
+            Some((index, watched.seen()))
+        }
+        None => {
+            let watched = Watched::new(source);
+            let index = mpegts::open(&watched).ok()?;
+            Some((index, watched.seen()))
+        }
+    }
 }
 
 /// `reader` of the file `path`, as the file of the programme that is taken.
@@ -289,10 +300,28 @@ fn list_in_packet(packet: &mut [u8; PACKET], number: u16) -> Option<()> {
     Some(())
 }
 
+thread_local! {
+    /// How many times this thread has read the head of a file ([`head_reads`]).
+    static HEAD_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has opened a file to read its head (for tests, M6.1370: a question asked again of a file
+/// that stays as it is reads none): through [`head_of`], and (M6.1376) to find what kind of file it is.
+#[must_use]
+pub fn head_reads() -> u64 {
+    HEAD_READS.get()
+}
+
+/// Opens the file `path` to read its first bytes (counted in [`head_reads`]).
+pub(crate) fn open_head(path: &Path) -> std::io::Result<std::fs::File> {
+    HEAD_READS.set(HEAD_READS.get().saturating_add(1));
+    std::fs::File::open(path)
+}
+
 /// The first `length` bytes of the file `path`.
 fn read_head(path: &Path, length: u64) -> Option<Vec<u8>> {
     let mut head = Vec::new();
-    let file = std::fs::File::open(path).ok()?;
+    let file = open_head(path).ok()?;
     let _ = file.take(length).read_to_end(&mut head).ok()?;
     Some(head)
 }
@@ -456,7 +485,7 @@ fn size_of(kind: u8, bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// The size of the pictures of an HEVC stream, as its first sequence parameter set says (ITU-T H.265 7.3.2.2.1).
-fn hevc_size(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn hevc_size(bytes: &[u8]) -> Option<(u32, u32)> {
     /// The most bytes of the set that are looked at: its size is near its start.
     const LOOKED_AT: usize = 160;
     // (NAL unit type 33.)

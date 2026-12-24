@@ -14,7 +14,7 @@ use disccraft_vm::{
     ButtonModel, DiscModel, MenuPgcModel, ParentalModel, TitleModel, TitleSetModel,
 };
 
-use disccraft_nav::{HiddenKind, compile};
+use disccraft_nav::{DiscMenus, HiddenKind, VmgmMenu, compile};
 
 use crate::{DvdError, LeftOff, StopItem, slideshow_ids};
 
@@ -42,6 +42,7 @@ pub fn preview_project(
     let disc = rest
         .as_ref()
         .unwrap_or(project)
+        .with_faults_as_built()
         .with_transitions_expanded()?;
     Ok((disc, left))
 }
@@ -50,84 +51,90 @@ pub fn preview_project(
 ///
 /// # Errors
 ///
-/// The errors of a build before any media is read: a project that fails its check, navigation that does not
-/// compile, a slideshow without slides. A Blu-ray project gives the model of the same disc as a DVD.
+/// The errors of a build before any media is read: an asset that is not in the project, a disc without a title or with
+/// more than it can hold, navigation that does not compile. A Blu-ray project gives the model of the same disc as a DVD.
 pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
-    let (title_count, _) =
-        crate::validate_contents_allowing(project, |code| match project.settings.kind {
-            // M6.513: buttons that overlap do not stop the preview (Encore previews such a menu; the build refuses it).
-            DiscKind::Dvd => code == "buttonsOverlap",
-            // M6.1168: what the project's check refuses for a DVD stops no Blu-ray: its build makes what it can of it.
-            DiscKind::BluRay => !["missingAsset", "emptyTimeline"].contains(&code),
-        })?;
+    model(project, false)
+}
+
+/// M6.1301: the disc model of `project` as the DVD build writes it, which [`disccraft_vm::load_video_ts`] reads back:
+/// the menus of the other aspect ratio than the first menu's in a title set's menus, which [`preview_model`] has in
+/// the VMGM (the preview plays the same, menus named by their VMGM PGCs). Their VMGM PGCs go there, and every title
+/// set has its root menu in its menus (the loader takes them all when one set has menus of its own).
+///
+/// # Errors
+///
+/// As [`preview_model`].
+pub fn disc_model(project: &Project) -> Result<DiscModel, DvdError> {
+    model(project, true)
+}
+
+/// [`preview_model`], or (`on_disc`) [`disc_model`].
+fn model(project: &Project, on_disc: bool) -> Result<DiscModel, DvdError> {
+    // (M6.1375: what the project's check has against it does not stop the preview, nor do links that lead to nothing.)
+    let project = &*project.with_faults_as_built();
+    let (title_count, _) = crate::validate_contents(project)?;
     let nav = compile(project)?;
     let invalid = |message: &str| DvdError::Invalid(message.to_string());
     if project.menus.len() != nav.menus.len() {
         return Err(invalid("menu count mismatch"));
     }
+    let placed = if on_disc {
+        crate::aside_menus::disc_menus(project, &nav)?
+    } else {
+        DiscMenus::in_the_vmgm(&nav)
+    };
 
-    // VMGM: the menus in `MenuId` order, then the hidden PGCs (the order `build_menus` writes them in).
-    let mut vmgm = Vec::with_capacity(nav.menus.len().saturating_add(nav.hidden.len()));
-    for (menu, nav_menu) in project.menus.values().zip(&nav.menus) {
-        let routes = disccraft_menu::button_routes(menu, &project.settings.routing);
-        if routes.len() != nav_menu.buttons.len() {
-            return Err(invalid("button command count mismatch"));
-        }
-        let buttons = nav_menu
-            .buttons
-            .iter()
-            .zip(routes)
-            .enumerate()
-            .map(|(index, (command, (up, down, left, right)))| {
-                // A route to nowhere stays on the button (as `hli_button` writes it).
-                let own = u8::try_from(index.saturating_add(1)).unwrap_or(1);
-                let stay = |target: u8| if target == 0 { own } else { target };
-                ButtonModel {
-                    command: *command,
-                    up: stay(up),
-                    down: stay(down),
-                    left: stay(left),
-                    right: stay(right),
-                    auto_action: menu
-                        .buttons
-                        .get(index)
-                        .is_some_and(|button| button.auto_activate),
+    // VMGM: the menus in `MenuId` order (M6.1301: or the PGCs that go to them in a title set's menus), then the hidden
+    // PGCs (the order `build_menus` writes them in).
+    let mut vmgm = Vec::with_capacity(placed.vmgm.len().saturating_add(placed.hidden.len()));
+    let mut title_menu = None;
+    for (menu, placed_menu) in project.menus.values().zip(&placed.vmgm) {
+        match placed_menu {
+            VmgmMenu::Own(nav_menu) => {
+                vmgm.push(menu_model(project, menu, nav_menu)?);
+                if nav_menu.title_menu {
+                    title_menu = title_menu.or(Some(nav_menu.pgcn));
                 }
-            })
-            .collect();
-        let (pre, post) = menu_commands(menu, nav_menu);
-        vmgm.push(MenuPgcModel {
-            pre,
-            post,
-            has_cells: true,
-            buttons,
-            default_button: 0,
-            prohibited_ops: nav_menu.prohibited_ops | crate::UOP_TIME_PLAY,
-            cell_commands: Vec::new(),
-        });
+            }
+            VmgmMenu::Door {
+                pgcn,
+                pre,
+                title_menu: door_is_title,
+                ..
+            } => {
+                vmgm.push(command_model(pre));
+                if *door_is_title {
+                    title_menu = title_menu.or(Some(*pgcn));
+                }
+            }
+        }
     }
-    for hidden in &nav.hidden {
-        vmgm.push(MenuPgcModel {
-            pre: hidden.pre.clone(),
-            post: Vec::new(),
-            has_cells: false,
-            buttons: Vec::new(),
-            default_button: 0,
-            prohibited_ops: crate::UOP_TIME_PLAY,
-            cell_commands: Vec::new(),
-        });
+    for hidden in &placed.hidden {
+        vmgm.push(command_model(&hidden.pre));
     }
-    let title_menu = nav
-        .menus
-        .iter()
-        .find(|menu| menu.title_menu)
-        .map(|menu| menu.pgcn)
-        .or_else(|| {
-            nav.hidden
-                .iter()
-                .find(|hidden| hidden.kind == HiddenKind::TitleButton)
-                .map(|hidden| hidden.pgcn)
-        });
+    let title_menu = title_menu.or_else(|| {
+        placed
+            .hidden
+            .iter()
+            .find(|hidden| hidden.kind == HiddenKind::TitleButton)
+            .map(|hidden| hidden.pgcn)
+    });
+    // M6.1301: the title set's root menu and its menus.
+    let set_menus = match &placed.title_set {
+        Some(set) => {
+            let mut menus = vec![command_model(&set.root)];
+            for nav_menu in &set.menus {
+                let menu = project
+                    .menus
+                    .get(&nav_menu.menu)
+                    .ok_or_else(|| invalid("menu does not exist"))?;
+                menus.push(menu_model(project, menu, nav_menu)?);
+            }
+            Some((set.vts, set.root.clone(), menus))
+        }
+        None => None,
+    };
 
     // Titles by number: each timeline, its chapter playlists (in its title set, sharing its root menu) and each
     // slideshow.
@@ -172,7 +179,15 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
                 chapters,
                 menu_remote: title_nav.menu_remote.clone(),
                 prohibited_ops: title_nav.prohibited_ops,
-                cell_commands: Vec::new(),
+                // M6.1310: the chapters' end actions, as the title's PGC has them.
+                cell_commands: title_nav
+                    .chapter_ends
+                    .iter()
+                    .map(|end| disccraft_vm::CellCommand {
+                        chapter: end.chapter,
+                        command: end.command,
+                    })
+                    .collect(),
             },
         )?;
         let mut set = vec![title_nav.title];
@@ -225,10 +240,13 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
             },
         )?;
     }
-    let titles = titles
+    let mut titles = titles
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| invalid("title numbers are not contiguous"))?;
+    if let Some((host, root, menus)) = set_menus {
+        with_title_set_menus(&mut titles, &mut title_sets, (host, &root, menus));
+    }
 
     let parental = (!parental_titles.is_empty()).then(|| {
         // Every title in title set 1 here: the build gives every set the same masks (`parental_table`).
@@ -263,6 +281,108 @@ fn title_set(titles: Vec<u8>) -> TitleSetModel {
     TitleSetModel {
         titles,
         ..TitleSetModel::default()
+    }
+}
+
+/// M6.1301: the title sets of a disc whose set `host` has menus of its own: there the root menu (`root`, which the
+/// MENU key runs during its titles) and `menus`, in every other set the root menu its titles' menu remote is, as the
+/// loader reads them.
+fn with_title_set_menus(
+    titles: &mut [TitleModel],
+    sets: &mut [TitleSetModel],
+    (host, root, menus): (u8, &[disccraft_vm::Cmd], Vec<MenuPgcModel>),
+) {
+    let mut menus = Some(menus);
+    for (index, set) in sets.iter_mut().enumerate() {
+        let title = |number: &u8| {
+            usize::from(*number)
+                .checked_sub(1)
+                .and_then(|index| titles.get(index))
+        };
+        let own = if usize::from(host) == index.saturating_add(1) {
+            menus.take()
+        } else {
+            set.titles
+                .first()
+                .and_then(title)
+                .filter(|first| !first.menu_remote.is_empty())
+                .map(|first| vec![command_model(&first.menu_remote)])
+        };
+        if let Some(own) = own {
+            set.menus = own;
+            set.entries = vec![(disccraft_ifo::ROOT_MENU, 1)];
+        }
+        if usize::from(host) == index.saturating_add(1) {
+            for number in &set.titles {
+                if let Some(title) = usize::from(*number)
+                    .checked_sub(1)
+                    .and_then(|index| titles.get_mut(index))
+                {
+                    title.menu_remote = root.to_vec();
+                }
+            }
+        }
+    }
+}
+
+/// The model of `menu` as `build_menus` writes it with `nav_menu`'s commands: its buttons, their routes and commands.
+fn menu_model(
+    project: &Project,
+    menu: &disccraft_project::Menu,
+    nav_menu: &disccraft_nav::MenuNav,
+) -> Result<MenuPgcModel, DvdError> {
+    let routes = disccraft_menu::button_routes(menu, &project.settings.routing);
+    let count = nav_menu.buttons.len();
+    if count != project.buttons_on_disc(menu).len() || routes.len() < count {
+        return Err(DvdError::Invalid(
+            "button command count mismatch".to_string(),
+        ));
+    }
+    let buttons = nav_menu
+        .buttons
+        .iter()
+        .zip(routes)
+        .enumerate()
+        .map(|(index, (command, (up, down, left, right)))| {
+            // A route to nowhere stays on the button (as `hli_button` writes it).
+            let own = u8::try_from(index.saturating_add(1)).unwrap_or(1);
+            let stay = |target: u8| crate::menus::staying(target, own, count);
+            ButtonModel {
+                command: *command,
+                up: stay(up),
+                down: stay(down),
+                left: stay(left),
+                right: stay(right),
+                auto_action: menu
+                    .buttons
+                    .get(index)
+                    .is_some_and(|button| button.auto_activate),
+            }
+        })
+        .collect();
+    let (pre, post) = menu_commands(menu, nav_menu);
+    Ok(MenuPgcModel {
+        pre,
+        post,
+        has_cells: true,
+        buttons,
+        default_button: 0,
+        prohibited_ops: nav_menu.prohibited_ops | crate::UOP_TIME_PLAY,
+        cell_commands: Vec::new(),
+    })
+}
+
+/// The model of a menu domain's PGC without cells that runs `pre` (a hidden PGC; M6.1301: a VMGM PGC that goes to a
+/// title set's menus, a title set's root menu).
+fn command_model(pre: &[disccraft_vm::Cmd]) -> MenuPgcModel {
+    MenuPgcModel {
+        pre: pre.to_vec(),
+        post: Vec::new(),
+        has_cells: false,
+        buttons: Vec::new(),
+        default_button: 0,
+        prohibited_ops: crate::UOP_TIME_PLAY,
+        cell_commands: Vec::new(),
     }
 }
 
@@ -304,10 +424,32 @@ mod tests {
     use disccraft_project::{Link, Project, Rect};
     use std::error::Error;
 
-    /// M6.513: a menu whose buttons overlap is previewed (as in Encore), while the build still refuses it, and the
+    /// M6.1358: a timeline with nothing on it is a title of the preview, as of the disc (Encore CS6 builds it, and so
+    /// does DiscCraft). The preview of a DVD stopped at "has no video".
+    #[test]
+    fn an_empty_timeline_is_a_title() -> Result<(), Box<dyn Error>> {
+        for kind in [
+            disccraft_project::DiscKind::Dvd,
+            disccraft_project::DiscKind::BluRay,
+        ] {
+            let mut project = Project::default();
+            project.settings.kind = kind;
+            let title = project.add_empty_timeline(Some("Nothing".to_owned()))?;
+            project.settings.first_play = Link::Timeline {
+                id: title,
+                chapter: 0,
+            };
+            let model = super::preview_model(&project)?;
+            assert_eq!(model.titles.len(), 1, "{kind:?}");
+        }
+        Ok(())
+    }
+
+    /// M6.513: a menu whose buttons overlap is previewed (as in Encore). M6.1375: and so is a button that leads to nothing,
+    /// which shows its menu again, and nothing stops the build of either. A file that is not in the project does, and the
     /// refusal names the problem in words (not as a debug dump).
     #[test]
-    fn overlapping_buttons_do_not_stop_the_preview() -> Result<(), Box<dyn Error>> {
+    fn what_the_check_finds_does_not_stop_the_preview() -> Result<(), Box<dyn Error>> {
         let dir =
             std::env::temp_dir().join(format!("disccraft-preview-overlap-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
@@ -346,14 +488,26 @@ mod tests {
             "{:?}",
             project.check()
         );
+        let button = project
+            .menu_mut(menu)
+            .and_then(|menu| menu.buttons.last_mut());
+        button.ok_or("button")?.link = Link::Playlist { id: 99 };
         let model = super::preview_model(&project)?;
-        assert_eq!(model.vmgm.first().map(|menu| menu.buttons.len()), Some(2));
+        let buttons = &model.vmgm.first().ok_or("menu")?.buttons;
+        let commands: Vec<_> = buttons.iter().map(|button| button.command).collect();
+        assert_eq!(
+            commands,
+            [disccraft_nav::jump_tt(1), disccraft_nav::link_pgcn(1)]
+        );
+        assert!(crate::validate_project(&project).is_ok());
+        let lost = disccraft_project::AssetId(99);
+        project.timeline_mut(title).ok_or("title")?.video = lost;
         let refused = crate::validate_project(&project)
             .err()
             .map(|error| error.to_string())
             .unwrap_or_default();
         assert!(
-            refused.contains("the project check found errors: \"Top\" has overlapping buttons"),
+            refused.contains("the project check found errors: \"Main\" "),
             "{refused}"
         );
         let _ = std::fs::remove_dir_all(&dir);

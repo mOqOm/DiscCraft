@@ -91,6 +91,7 @@ Confirming a menu button (pressing the Enter button on the remote). The color of
 
 The ratio of the screen's width to its height. 16:9 is widescreen, while 4:3 is the shape of older televisions. DVDs
 support both formats; choose one in **Advanced** when creating a new project, or change it later in the Disc panel.
+An HD Blu-ray Disc's titles are always 16:9, and its Disc panel and timelines show 16:9, greyed.
 
 → [2.2 New Project](02-getting-started.md#22-new-project) · Related: [TV mode](#tv-mode)
 
@@ -220,7 +221,7 @@ duplicating the video.
 
 *クリップ*
 
-Segments of video, audio, or subtitles arranged on the Timeline. You can also trim their start and end points.
+Segments of video, audio, or subtitles, or a picture (a still clip), arranged on the Timeline. You can also trim their start and end points.
 
 → [6.2 Multiple Video Clips](06-timelines.md#62-multiple-video-clips) · Related: [Timeline](#timeline)
 
@@ -276,8 +277,8 @@ nor play it.
 
 *継続時間*
 
-Length. You set the length of new slides (default 6 seconds) and the length of subtitles added in the Monitor (default 2
-seconds) in Preferences.
+Length. You set the length of new slides (default 6 seconds), the length a picture put on a timeline starts with, and the
+length of subtitles added in the Monitor (default 2 seconds) in Preferences.
 
 → [7. Making Slideshows](07-slideshows.md#7-making-slideshows), [18.3 Timeline](18-preferences.md#183-timeline) ·
 Related: [Slideshow](#slideshow)
@@ -352,8 +353,9 @@ converted during the build.
 
 A group of frames encoded together in compressed video. In MPEG-2 files that go directly onto a disc, chapter points and
 trim cuts can only be placed at the start of a GOP, so DiscCraft snaps them to the nearest GOP boundary. A DVD allows
-GOPs of up to 18 frames (NTSC) or 15 (PAL); MPEG-2 with longer ones is transcoded for it (a few of them alone). A Blu-ray's are up to a second
-long, or two up to 15 Mbit/s; the project check tells of longer ones.
+GOPs of up to 18 frames (NTSC) or 15 (PAL); MPEG-2 with longer ones is transcoded for it (a few of them alone). On a Blu-ray, MPEG-2 with GOPs
+longer than a second is converted; H.264 used as it is keeps them, and the project check tells of those longer than a
+second, or two up to 15 Mbit/s.
 
 → [6.2 Multiple Video Clips](06-timelines.md#62-multiple-video-clips) · Related: [MPEG-2](#mpeg-2), [Chapter](#chapter)
 
@@ -587,8 +589,8 @@ the parental level (None, or 1–8; 8 is the strictest). Discs with a higher lev
 
 Dragging the circle on the left of a Properties field and dropping it onto a link destination (an item in the Project
 panel, a box in the Flowchart, a chapter marker, etc.). This is faster than selecting from a long list. While you
-drag, a gold line runs from the circle to the pointer, and a destination a drop links to is marked gold (over a
-place it cannot link to, the line turns red). Esc cancels. The Motion tab's Video and Audio, a button's transition Asset, a menu's Background, a
+drag, a line runs from the circle to the pointer in Encore's colours, and a destination a drop links to is marked
+(over a place it cannot link to, the pointer shows a no-entry sign). Esc cancels. The Motion tab's Video and Audio, a button's transition Asset, a menu's Background, a
 slideshow's audio list and a chapter's Parental Alternative have one too; drop those onto an asset in the Project panel.
 
 → [17.7 Five Ways to Link Buttons](17-advanced.md#177-five-ways-to-link-buttons),

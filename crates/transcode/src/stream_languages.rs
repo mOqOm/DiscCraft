@@ -4,6 +4,9 @@
 //! track the language of its stream, so the disc names it (a DVD's audio stream attributes, a Blu-ray's stream
 //! table) as the file did.
 //!
+//! M6.1416: a transport stream's are read from the programme map table at its head, not from its index, which reads all of
+//! the file (1.8 seconds for a 30-minute recording, on the window's thread, each time a timeline was made of it).
+//!
 //! Matroska's `Language` is `eng` when a file does not say, and an MP4's `mdhd` is often left at its default too
 //! (`und`, or `eng` from a QuickTime writer), so a file whose sound streams all name English, or none, is taken to
 //! say nothing: only languages that tell the streams apart, or name something else, are kept.
@@ -34,7 +37,12 @@ pub fn audio_stream_languages(path: &Path) -> Vec<Option<String>> {
     ) {
         mp4(path).unwrap_or_default()
     } else if crate::ts_probe::looks_like_ts(path) {
-        transport_stream(path).unwrap_or_default()
+        // (From the index only where the head does not list the streams as the media reader does.)
+        let count = crate::audio_stream_count(path);
+        head_languages(path)
+            .filter(|named| named.len() == count)
+            .or_else(|| transport_stream(path))
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -96,11 +104,78 @@ fn matroska(path: &Path) -> Option<Vec<String>> {
 /// A transport stream's audio streams' languages, in the order the stream's index lists them (its programme's),
 /// from the index DiscCraft keeps of the file (`crate::ts_index`). M6.1040: without those the media reader does not list
 /// (with them, the languages of a file with DTS or Dolby TrueHD were none), then those DiscCraft lists ([`crate::listed`]).
+/// M6.1477: remembered of the file, as an edit the window puts off cannot wait for an index gone since.
 fn transport_stream(path: &Path) -> Option<Vec<String>> {
+    /// The remembered fact: the codes, one for each stream.
+    const FACT: &str = "index languages";
+    if let Some(told) = crate::media_cache::fact(FACT, path) {
+        return Some(match told.is_empty() {
+            true => Vec::new(),
+            false => told.split(',').map(str::to_owned).collect(),
+        });
+    }
+    let named = languages_by_the_index(path)?;
+    let is_code = |code: &String| {
+        let mut letters = code.chars();
+        letters.all(|letter| letter.is_ascii_alphanumeric() || letter == '-')
+    };
+    // (One stream without a language is told as none, and is as good as none.)
+    if named.iter().all(is_code) {
+        crate::media_cache::remember(FACT, path, &named.join(","));
+    }
+    Some(named)
+}
+
+/// [`transport_stream`] by the index of `path`.
+fn languages_by_the_index(path: &Path) -> Option<Vec<String>> {
     let (_, file) = crate::ts_index::open(path)?;
     let language = |number: Option<usize>| file.streams.get(number?)?.language.clone();
     let order = crate::undecoded::in_order(path, &file).into_iter();
     Some(order.map(language).map(Option::unwrap_or_default).collect())
+}
+
+/// M6.1416: the languages the programme map table at the head of the transport stream `path` names for its sound streams
+/// (ISO/IEC 13818-1 2.4.4.8, and 2.6.18 the ISO 639 language descriptor), in the order DiscCraft numbers them
+/// (`crate::undecoded::in_order`): those the media reader lists (`crate::ts_sound_pids`), then the ones of its own
+/// (`crate::undecoded::listed_sound`). Empty for a stream it names none for; `None` when the head has no table or lists no
+/// sound.
+fn head_languages(path: &Path) -> Option<Vec<String>> {
+    let head = crate::ts_streams::head_of(path)?;
+    let (_, streams) = crate::ts_streams::programme_map(&head)?;
+    let order = crate::undecoded::head_order(path)?;
+    if order.is_empty() {
+        return None;
+    }
+    let language = |pid: u16| {
+        let found = streams.iter().find(|(_, one, _)| *one == pid);
+        found
+            .and_then(|(_, _, descriptors)| iso_639(descriptors))
+            .unwrap_or_default()
+    };
+    Some(order.into_iter().map(language).collect())
+}
+
+/// The language the first ISO 639 language descriptor among a stream's `descriptors` names (ISO/IEC 13818-1 2.6.18: tag
+/// 10, then three letters and an audio type for each language); `None` when there is none, or it is not three letters.
+fn iso_639(descriptors: &[u8]) -> Option<String> {
+    /// The ISO 639 language descriptor's tag.
+    const ISO_639: u8 = 0x0A;
+    let mut at = 0usize;
+    while let (Some(&tag), Some(&length)) =
+        (descriptors.get(at), descriptors.get(at.checked_add(1)?))
+    {
+        let start = at.checked_add(2)?;
+        let end = start.checked_add(usize::from(length))?;
+        if tag == ISO_639 {
+            let code = descriptors.get(start..end)?.get(..3)?;
+            return code
+                .iter()
+                .all(u8::is_ascii_alphabetic)
+                .then(|| code.iter().map(|&letter| char::from(letter)).collect());
+        }
+        at = end;
+    }
+    None
 }
 
 fn mp4(path: &Path) -> Option<Vec<String>> {
@@ -118,6 +193,44 @@ fn mp4(path: &Path) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::telling;
+
+    /// M6.1416: a transport stream's languages are read from the programme map table at its head, as its index has them,
+    /// without reading all of the file to make the index (1.8 seconds for a 30-minute recording, on the window's thread,
+    /// each time a timeline was made of it).
+    #[test]
+    fn a_transport_streams_languages_are_read_from_its_head() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("ts-languages").unwrap();
+        let path = dir.join("two.ts");
+        let made = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi"])
+            .args([
+                "-i",
+                "testsrc2=size=320x240:rate=25:duration=1",
+                "-f",
+                "lavfi",
+            ])
+            .args(["-i", "sine=sample_rate=48000:duration=1"])
+            .args(["-map", "0:v", "-map", "1:a", "-map", "1:a"])
+            .args(["-c:v", "mpeg2video", "-c:a", "ac3"])
+            .args([
+                "-metadata:s:a:0",
+                "language=jpn",
+                "-metadata:s:a:1",
+                "language=fra",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let languages = super::audio_stream_languages(&path);
+        assert_eq!(languages, [Some("jpn".to_owned()), Some("fra".to_owned())]);
+        assert!(!crate::ts_index::is_made(&path), "the whole file was read");
+        // As the index has them.
+        assert_eq!(super::transport_stream(&path).map(telling), Some(languages));
+    }
 
     fn named(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_owned()).collect()

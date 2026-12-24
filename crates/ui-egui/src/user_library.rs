@@ -3,7 +3,10 @@
 //! set.
 
 use crate::i18n::{tl, tlf};
-use disccraft_project::{ButtonSpec, MenuGraphic, MenuSpec, MenuText};
+use disccraft_project::{
+    ButtonSpec, LibraryItem, LibraryKind, MenuGraphic, MenuSpec, MenuText, VideoStandard,
+    library_item,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -65,6 +68,9 @@ pub(crate) enum FileKind {
     LayerSet,
     /// A replacement layer: placed as a replacement layer.
     Replacement,
+    /// M6.1324: a background (a flat PSD, its one layer its Background): Set Background puts it in the menu, as Encore's
+    /// Library does.
+    Background,
 }
 
 impl From<disccraft_photo::LibraryFileKind> for FileKind {
@@ -75,6 +81,7 @@ impl From<disccraft_photo::LibraryFileKind> for FileKind {
             disccraft_photo::LibraryFileKind::Image => FileKind::Image,
             disccraft_photo::LibraryFileKind::LayerSet => FileKind::LayerSet,
             disccraft_photo::LibraryFileKind::Replacement => FileKind::Replacement,
+            disccraft_photo::LibraryFileKind::Background => FileKind::Background,
         }
     }
 }
@@ -102,7 +109,108 @@ pub(crate) struct UserItem {
     /// The set of one's own it is in (one of [`UserLibrary::sets`]); empty: the "User" set.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) set: String,
+    /// The television standards whose projects New Menu makes this menu in while its set is shown (M6.1452, Encore's
+    /// Set as Default Menu, a choice of each set and standard); M6.1467: both, of the button a timeline dragged onto a menu
+    /// makes (Set as Default Button: a set has one, for both standards, as Encore's).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) default_for: Vec<VideoStandard>,
 }
+
+impl UserItem {
+    /// Whether New Menu can make it: a menu saved from a project, or a menu file.
+    pub(crate) fn is_menu(&self) -> bool {
+        match &self.kind {
+            UserItemKind::Menu(_) => true,
+            UserItemKind::File(file) => file.kind == FileKind::Menu,
+            _ => false,
+        }
+    }
+
+    /// Whether it is a button: one saved from a menu, or a button's file.
+    pub(crate) fn is_button(&self) -> bool {
+        match &self.kind {
+            UserItemKind::Button(_) => true,
+            UserItemKind::File(file) => file.kind == FileKind::Button,
+            _ => false,
+        }
+    }
+
+    /// Whether it is a background: New Menu makes a menu of it without buttons.
+    pub(crate) fn is_background(&self) -> bool {
+        match &self.kind {
+            UserItemKind::Background(_) => true,
+            UserItemKind::File(file) => file.kind == FileKind::Background,
+            _ => false,
+        }
+    }
+
+    /// Which default it can be of its set (Encore's: a background the default menu too).
+    fn default_of(&self) -> Option<DefaultOf> {
+        match (self.is_menu() || self.is_background(), self.is_button()) {
+            (true, _) => Some(DefaultOf::Menu),
+            (_, true) => Some(DefaultOf::Button),
+            _ => None,
+        }
+    }
+}
+
+/// The two defaults of a set, as Encore's: its default menu, and (M6.1467) its default button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DefaultOf {
+    Menu,
+    Button,
+}
+
+impl DefaultOf {
+    /// Which default an item of `kind` can be.
+    fn of_kind(kind: LibraryKind) -> Self {
+        match kind {
+            LibraryKind::Menu | LibraryKind::Background => DefaultOf::Menu,
+            LibraryKind::Button => DefaultOf::Button,
+        }
+    }
+
+    /// The General set's, by its preset's id, until another is chosen.
+    fn first(self) -> &'static str {
+        match self {
+            DefaultOf::Menu => FIRST_DEFAULT_MENU,
+            DefaultOf::Button => FIRST_DEFAULT_BUTTON,
+        }
+    }
+}
+
+/// The General set's default menu for each standard, by the preset's id, where one was chosen (M6.1452), and its default
+/// button, one for both (M6.1467).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GeneralDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ntsc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    button: Option<String>,
+}
+
+impl GeneralDefaults {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn of(&mut self, of: DefaultOf, standard: VideoStandard) -> &mut Option<String> {
+        match (of, standard) {
+            (DefaultOf::Menu, VideoStandard::Ntsc) => &mut self.ntsc,
+            (DefaultOf::Menu, VideoStandard::Pal) => &mut self.pal,
+            (DefaultOf::Button, _) => &mut self.button,
+        }
+    }
+}
+
+/// The General set's default menu until another is chosen (Encore's sets each come with one).
+pub(crate) const FIRST_DEFAULT_MENU: &str = "menu.plain-dark";
+
+/// The General set's default button until another is chosen (M6.1467).
+pub(crate) const FIRST_DEFAULT_BUTTON: &str = "button.wide";
 
 /// A file of the library's own to be copied into the library's new folder (Preferences ▸ Media, M6.1000).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +246,13 @@ pub(crate) struct UserLibrary {
     /// "User".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sets: Vec<String>,
+    /// The General set's default menus (M6.1452); the others' are marked on their items ([`UserItem::default_for`]).
+    #[serde(default, skip_serializing_if = "GeneralDefaults::is_empty")]
+    pub(crate) general_defaults: GeneralDefaults,
+    /// The set the Library shows, by its name as in [`UserItem::set`] ("" is the User set); `None`: General. Kept for the
+    /// next start, as Encore keeps it (M6.1452: New Menu goes by it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shown_set: Option<String>,
     /// Items this version cannot read (a newer DiscCraft's), kept as they are and written back (M6.747).
     #[serde(skip)]
     pub(crate) unread: Vec<serde_json::Value>,
@@ -166,16 +281,27 @@ impl UserLibrary {
             .remove("sets")
             .and_then(|sets| serde_json::from_value(sets).ok())
             .unwrap_or_default();
+        let general_defaults = object
+            .remove("generalDefaults")
+            .and_then(|defaults| serde_json::from_value(defaults).ok())
+            .unwrap_or_default();
+        let shown_set = object
+            .remove("shownSet")
+            .and_then(|set| serde_json::from_value(set).ok())
+            .unwrap_or_default();
         Self {
             items,
             sets,
+            general_defaults,
+            shown_set,
             unread,
         }
     }
 
     /// Saves the library; a failure is reported as a message for the status bar.
     pub(crate) fn save(&self) -> Result<(), String> {
-        let path = library_path().ok_or_else(|| "no configuration folder".to_string())?;
+        let path = library_path()
+            .ok_or_else(|| tl!("the system has no folder for settings").to_owned())?;
         self.save_to(&path)
     }
 
@@ -244,7 +370,10 @@ impl UserLibrary {
     /// Adds an item (the newest last). Fails when the library is full.
     pub(crate) fn add(&mut self, item: UserItem) -> Result<usize, String> {
         if self.items.len() >= MAX_USER_ITEMS {
-            return Err(format!("the library holds at most {MAX_USER_ITEMS} items"));
+            return Err(tlf!(
+                "The library holds at most {n} items",
+                n = MAX_USER_ITEMS
+            ));
         }
         self.items.push(item);
         Ok(self.items.len().saturating_sub(1))
@@ -278,11 +407,78 @@ impl UserLibrary {
     /// Makes a set (Encore's New Set): its index.
     pub(crate) fn add_set(&mut self, name: &str) -> Result<usize, String> {
         if self.sets.len() >= MAX_USER_SETS {
-            return Err(format!("the library holds at most {MAX_USER_SETS} sets"));
+            return Err(tlf!(
+                "The library holds at most {n} sets",
+                n = MAX_USER_SETS
+            ));
         }
         let name = self.set_name(name, None)?;
         self.sets.push(name);
         Ok(self.sets.len().saturating_sub(1))
+    }
+
+    /// The General set's default menu (M6.1452) or button (M6.1467) in a project of `standard`.
+    pub(crate) fn general_default(
+        &self,
+        of: DefaultOf,
+        standard: VideoStandard,
+    ) -> Option<&'static LibraryItem> {
+        let chosen = self.general_defaults.clone().of(of, standard).take();
+        let preset = |id: &str| library_item(id).filter(|item| DefaultOf::of_kind(item.kind) == of);
+        chosen
+            .and_then(|id| preset(&id))
+            .or_else(|| preset(of.first()))
+    }
+
+    /// The default menu or button of the set of one's own named `set` ("" is the User set) in a project of `standard`
+    /// (M6.1452, M6.1467): the one chosen, else its first (no background), as Encore takes another one when the chosen one
+    /// is gone at its next start.
+    pub(crate) fn own_default(
+        &self,
+        of: DefaultOf,
+        set: &str,
+        standard: VideoStandard,
+    ) -> Option<usize> {
+        let those = || {
+            let items = self.items.iter().enumerate();
+            items.filter(|(_, item)| item.set == set && item.default_of() == Some(of))
+        };
+        those()
+            .find(|(_, item)| item.default_for.contains(&standard))
+            .or_else(|| those().find(|(_, item)| !item.is_background()))
+            .map(|(index, _)| index)
+    }
+
+    /// Makes the preset `item` the General set's default menu or button for `standard`.
+    pub(crate) fn set_general_default(&mut self, item: &LibraryItem, standard: VideoStandard) {
+        *self
+            .general_defaults
+            .of(DefaultOf::of_kind(item.kind), standard) = Some(item.id.to_owned());
+    }
+
+    /// Makes item `index`, a menu or a button, its set's default for `standard` (a button for both), in place of the one
+    /// before.
+    pub(crate) fn set_own_default(&mut self, index: usize, standard: VideoStandard) {
+        let Some((of, set)) = self
+            .items
+            .get(index)
+            .and_then(|item| Some((item.default_of()?, item.set.clone())))
+        else {
+            return;
+        };
+        for (other, item) in self.items.iter_mut().enumerate() {
+            if item.set == set && item.default_of() == Some(of) {
+                let every = [VideoStandard::Ntsc, VideoStandard::Pal];
+                let given = every
+                    .iter()
+                    .filter(|one| of == DefaultOf::Button || **one == standard);
+                item.default_for
+                    .retain(|kept| of != DefaultOf::Button && *kept != standard);
+                if other == index {
+                    item.default_for.extend(given);
+                }
+            }
+        }
     }
 
     /// Renames set `index`; its items go with it.
@@ -291,6 +487,9 @@ impl UserLibrary {
         let Some(old) = self.sets.get(index).cloned() else {
             return Err(format!("no set {index}"));
         };
+        if self.shown_set.as_ref() == Some(&old) {
+            self.shown_set = Some(name.clone());
+        }
         for item in self.items.iter_mut().filter(|item| item.set == old) {
             item.set.clone_from(&name);
         }
@@ -343,6 +542,8 @@ impl UserLibrary {
         let mut moved = 0;
         for item in self.items.iter_mut().filter(|item| item.set == old) {
             item.set.clear();
+            // The User set keeps its own default menu (M6.1452).
+            item.default_for.clear();
             moved += 1;
         }
         moved
@@ -373,11 +574,13 @@ mod tests {
             name: "Night".to_owned(),
             kind: UserItemKind::Background([1, 2, 3]),
             set: "Concerts".to_owned(),
+            default_for: Vec::new(),
         })?;
         library.add(UserItem {
             name: "Day".to_owned(),
             kind: UserItemKind::Background([4, 5, 6]),
             set: String::new(),
+            default_for: Vec::new(),
         })?;
         library.rename_set(concerts, "Live")?;
         assert_eq!(library.sets, ["Live"]);
@@ -398,6 +601,7 @@ mod tests {
             name: "Night".to_owned(),
             kind: UserItemKind::Background([1, 2, 3]),
             set: String::new(),
+            default_for: Vec::new(),
         })?;
         library.add(UserItem {
             name: "Play".to_owned(),
@@ -411,11 +615,13 @@ mod tests {
                 kind: disccraft_project::ButtonKind::Chapter,
             }),
             set: String::new(),
+            default_for: Vec::new(),
         })?;
         // M6.304: a text item keeps the whole text object.
         library.add(UserItem {
             name: "Chapters".to_owned(),
             kind: UserItemKind::Text(disccraft_project::MenuText {
+                frame_scale: None,
                 effects: Default::default(),
                 text: "Chapters".to_owned(),
                 x: 40,
@@ -439,6 +645,7 @@ mod tests {
                 thread: None,
             }),
             set: "Titles".to_owned(),
+            default_for: Vec::new(),
         })?;
         // M6.403: a file of the library's own keeps its copy and its kind.
         library.add(UserItem {
@@ -448,6 +655,7 @@ mod tests {
                 kind: super::FileKind::Menu,
             }),
             set: "Menus".to_owned(),
+            default_for: Vec::new(),
         })?;
         let text = serde_json::to_string(&library)?;
         assert!(text.contains(r#""file":{"file":"items/Citylights.psd","kind":"menu"}"#));
@@ -475,6 +683,7 @@ mod tests {
             name: "Day".to_owned(),
             kind: UserItemKind::Background([4, 5, 6]),
             set: String::new(),
+            default_for: Vec::new(),
         })?;
         library.save_to(&path)?;
         let back = UserLibrary::load_from(&path);

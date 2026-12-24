@@ -25,6 +25,7 @@ mod line_ends;
 mod manual;
 mod manual_coverage;
 mod sweep;
+mod symbolicate;
 mod test_modules;
 mod test_run;
 mod test_temp;
@@ -58,6 +59,7 @@ fn main() {
         Some("manual") => manual::run(&root, args.get(1..).unwrap_or_default()),
         Some("ci") => run_ci(&root),
         Some("sweep") => sweep::run(&root, args.get(1).is_some_and(|arg| arg == "--dry-run")),
+        Some("symbolicate") => symbolicate::run(args.get(1..).unwrap_or_default()),
         Some("coverage") => coverage::run(&root, args.get(1..).unwrap_or_default()),
         Some(_) | None => Err(usage()),
     };
@@ -69,7 +71,7 @@ fn main() {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask <fmt|clippy|test|layers|assets|line-ends|licenses [--target <triple>]... [--out <file>]|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>] [--comparisons <tag>]|ci|sweep [--dry-run]|coverage [--deep] [--all]>"
+    "usage: cargo xtask <fmt|clippy|test|layers|assets|line-ends|licenses [--target <triple>]... [--out <file>]|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>] [--comparisons <tag>]|ci|sweep [--dry-run]|coverage [--deep] [--all]|symbolicate <crash log> <symbols>...>"
         .to_string()
 }
 

@@ -1,0 +1,210 @@
+//! M6.1466: a clip whose out point is trimmed plays up to it, in the Monitor as in the Project Preview and on the disc, and
+//! what comes after it on the timeline plays from there. ffmpeg makes the videos; skipped without it.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::indexing_slicing)]
+
+use crate::app::Selection;
+use crate::ui_test::Window;
+use disccraft_project::TimelineId;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const FPS: f64 = 30_000.0 / 1_001.0;
+
+/// A stretch played (a clip, or the black up to one): the frame of the timeline it ends in front of, and its last frame shown.
+type Stretch = (i64, i64);
+
+/// `seconds` seconds of moving picture, with a tone when `sound`.
+fn video(ffmpeg: &Path, path: &Path, seconds: u32, sound: bool) -> PathBuf {
+    let mut command = std::process::Command::new(ffmpeg);
+    command.args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"]);
+    command.arg(format!(
+        "testsrc2=size=720x480:rate=30000/1001:duration={seconds}"
+    ));
+    if sound {
+        command.args(["-f", "lavfi", "-i"]);
+        command.arg(format!("sine=frequency=400:sample_rate=48000:d={seconds}"));
+        command.args(["-c:a", "ac3", "-b:a", "192k", "-f", "vob"]);
+    } else {
+        command.args(["-f", "mpeg2video"]);
+    }
+    let made = command
+        .args(["-c:v", "mpeg2video", "-b:v", "3M", "-g", "15"])
+        .arg(path)
+        .status();
+    assert!(made.unwrap().success());
+    path.to_path_buf()
+}
+
+/// `seconds` seconds of silence.
+fn silence(path: &Path, seconds: f64) -> PathBuf {
+    // `as`: a few seconds.
+    let bytes = (seconds * 48_000.0) as u32 * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + bytes).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend([1, 0, 1, 0]);
+    wav.extend(48_000_u32.to_le_bytes());
+    wav.extend(96_000_u32.to_le_bytes());
+    wav.extend([2, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend(bytes.to_le_bytes());
+    wav.resize(wav.len() + bytes as usize, 0);
+    std::fs::write(path, wav).unwrap();
+    path.to_path_buf()
+}
+
+/// The frame of the timeline at `seconds`.
+fn frame(seconds: f64) -> i64 {
+    // `as`: a few seconds.
+    (seconds * FPS).round() as i64
+}
+
+/// What the Monitor plays of timeline `id`, from its start until the playback ends.
+fn monitor(window: &mut Window, id: TimelineId) -> Vec<Stretch> {
+    let ctx = window.ctx.clone();
+    window.app.start_playback_at(&ctx, id, 0.0);
+    let mut played = Vec::new();
+    let mut shown = 0;
+    let started = Instant::now();
+    while let Some(playback) = window.app.playback.as_ref() {
+        let end = playback.clip_end;
+        window.app.poll_playback(&ctx);
+        if let Some((_, key, _)) = &window.app.monitor_frame {
+            shown = *key;
+        }
+        let now = window.app.playback.as_ref();
+        if now.is_none_or(|playback| (playback.clip_end - end).abs() > 1e-9) {
+            played.push((frame(end), shown));
+        }
+        assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    played
+}
+
+/// What the Project Preview plays of the project's first title, from its start until the title ends.
+fn preview(window: &mut Window) -> Vec<Stretch> {
+    let ctx = window.ctx.clone();
+    window.app.open_project_preview(json!({ "title": 1 }));
+    let mut played: Vec<Stretch> = Vec::new();
+    let started = Instant::now();
+    // (The clip after the first has a chapter of its own.)
+    while window
+        .app
+        .preview
+        .title
+        .is_some_and(|(title, _)| title == 1)
+    {
+        window.app.poll_preview_playback(&ctx);
+        if let Some((Some(end), Some(at))) = window
+            .app
+            .preview_playback
+            .as_ref()
+            .map(crate::preview_playback::PreviewPlayback::end_and_place)
+        {
+            let now = (frame(end), frame(at));
+            match played.last_mut() {
+                Some(last) if last.0 == now.0 => *last = now,
+                _ => played.push(now),
+            }
+        }
+        assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    window.app.project_preview = None;
+    let _ = window.app.run_query("preview.close", json!({}));
+    played
+}
+
+/// A project of kind `kind` whose timeline has the 3 s video `long`, trimmed to its frames `cut`, and after it the 1 s video
+/// `short` from frame `next` on, with `sound` as its audio track (without one: none).
+fn trimmed(
+    window: &mut Window,
+    kind: &str,
+    (long, short): (&Path, &Path),
+    (cut, next): ((i64, i64), i64),
+    sound: Option<&Path>,
+) -> TimelineId {
+    let _ = window.run("file.new", json!({ "kind": kind, "standard": "ntsc" }));
+    let long = window.run("asset.import", json!({ "path": long }))["asset"].clone();
+    let short = window.run("asset.import", json!({ "path": short }))["asset"].clone();
+    let made = window.run("timeline.create", json!({ "asset": long }));
+    let id = TimelineId(made["timeline"].as_u64().unwrap());
+    let tick = window.app.session.project.settings.frame_rate();
+    let _ = window.run(
+        "timeline.appendVideo",
+        json!({ "timeline": id.0, "asset": short }),
+    );
+    for (edge, at) in [("out", cut.1), ("in", cut.0)] {
+        let time = tick.tick_of(at).0;
+        let _ = window.run(
+            "timeline.trimVideo",
+            json!({ "timeline": id.0, "clip": 0, "edge": edge, "time": time }),
+        );
+    }
+    let _ = window.run(
+        "timeline.moveVideo",
+        json!({ "timeline": id.0, "clip": 1, "time": tick.tick_of(next).0 }),
+    );
+    // (The video's own sound came as a track.)
+    while !window.app.session.project.timelines[&id].audio.is_empty() {
+        let _ = window.run(
+            "timeline.removeAudioTrack",
+            json!({ "timeline": id.0, "track": 0 }),
+        );
+    }
+    if let Some(sound) = sound {
+        let sound = window.run("asset.import", json!({ "path": sound }))["asset"].clone();
+        let _ = window.run(
+            "timeline.addAudioTrack",
+            json!({ "timeline": id.0, "asset": sound }),
+        );
+    }
+    window.app.select(Selection::Timeline(id));
+    let _ = window.settle_media();
+    id
+}
+
+/// The stretches of the wanted ends, each played to its last frame and no further.
+fn to_their_ends(ends: &[i64]) -> Vec<Stretch> {
+    ends.iter().map(|end| (*end, end - 1)).collect()
+}
+
+/// The Monitor played a trimmed clip's file on to the file's end: the pictures cut away showed, the playhead waited at the
+/// clip's end, and what came after it started that much late.
+#[test]
+fn a_trimmed_clip_plays_up_to_its_out_point() {
+    let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("trimmed-play").unwrap();
+    let long = video(&ffmpeg, &dir.join("long.mpg"), 3, true);
+    let short = video(&ffmpeg, &dir.join("short.m2v"), 1, false);
+    let (much, little) = (
+        silence(&dir.join("much.wav"), 3.5),
+        silence(&dir.join("little.wav"), 0.5),
+    );
+    let files = (long.as_path(), short.as_path());
+    let mut window = Window::new();
+    for kind in ["dvd", "bluRay"] {
+        let mut check = |(cut, next), sound: Option<&Path>, ends: &[i64]| {
+            let id = trimmed(&mut window, kind, files, (cut, next), sound);
+            let wanted = to_their_ends(ends);
+            assert_eq!(monitor(&mut window, id), wanted, "{kind} {cut:?} {next}");
+            // (The Preview's last frame of a stretch goes with it: how far it came is not asked.)
+            let previewed: Vec<i64> = preview(&mut window).iter().map(|part| part.0).collect();
+            assert_eq!(previewed, ends, "{kind} {cut:?} {next}: the preview");
+        };
+        // The next clip right after it, with its own sound alone; both ends trimmed, and a gap after it.
+        check(((0, 30), 30), None, &[30, 60]);
+        check(((15, 30), 45), None, &[15, 30, 45, 75]);
+        // With a track that goes on past the video, and one that ends before the cut.
+        check(((0, 30), 40), Some(&much), &[30, 40, 70, 104]);
+        check(((0, 30), 30), Some(&little), &[30, 60]);
+    }
+}

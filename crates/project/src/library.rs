@@ -165,6 +165,17 @@ pub struct LibraryItem {
 /// The built-in library.
 pub const LIBRARY: &[LibraryItem] = &[
     LibraryItem {
+        // M6.1452: an empty menu, as New Menu made before it went by the Library's default menu; its colours are a new
+        // menu's.
+        id: "menu.blank",
+        name: "Blank Menu",
+        kind: LibraryKind::Menu,
+        background: [32, 32, 64],
+        text: [255, 255, 255],
+        highlight: [255, 208, 0],
+        buttons: &[],
+    },
+    LibraryItem {
         id: "menu.plain-dark",
         name: "Plain Dark",
         kind: LibraryKind::Menu,
@@ -982,7 +993,8 @@ impl Project {
 
         let menu_name = match name {
             Some(value) => value,
-            None => preset.name.to_string(),
+            // M6.1444: numbered as Encore numbers a menu of its library ("… WIDE 2").
+            None => self.menu_name(preset.name),
         };
         self.add_menu_from_spec(menu_name, &MenuSpec::from(preset), labels)
     }
@@ -1008,6 +1020,32 @@ impl Project {
             menu.buttons.clear();
             menu.default_button = 0;
         }
+        self.add_spec_buttons(menu_id, spec, labels)?;
+        Ok(menu_id)
+    }
+
+    /// M6.1467: a page of `menu` with the buttons of a menu spec, as Encore's Create New Menu Page makes one of a menu of
+    /// its library: the menu's background and what its pages share stay, the spec's background does not come.
+    pub fn add_menu_page_from_spec(
+        &mut self,
+        menu: MenuId,
+        spec: &MenuSpec,
+    ) -> Result<MenuId, ProjectError> {
+        let page = self.add_menu_page(menu)?;
+        if let Some(made) = self.menu_mut(page) {
+            made.text_color = spec.text;
+        }
+        self.add_spec_buttons(page, spec, &[])?;
+        Ok(page)
+    }
+
+    /// Adds the buttons of `spec` to `menu_id`, named by `labels` where given.
+    fn add_spec_buttons(
+        &mut self,
+        menu_id: MenuId,
+        spec: &MenuSpec,
+        labels: &[String],
+    ) -> Result<(), ProjectError> {
         for (index, button) in spec.buttons.iter().enumerate() {
             let label = match labels.get(index) {
                 Some(value) if !value.is_empty() => value.clone(),
@@ -1018,7 +1056,7 @@ impl Project {
             self.set_button_thumbnail(menu_id, index, button.thumbnail);
             self.set_button_kind(menu_id, index, button.kind);
         }
-        Ok(menu_id)
+        Ok(())
     }
 
     /// The open menu as a spec (what ライブラリ ▸ 項目を追加 saves): its colours (an image or video background

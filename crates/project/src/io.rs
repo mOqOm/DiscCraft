@@ -10,8 +10,9 @@ pub const FORMAT: &str = "disccraft-project";
 /// The newest schema version this build reads. A project is written as the oldest one that keeps all of it
 /// (M6.1212, [`crate::schema`]): 1, which 0.1.0-alpha.29 reads, unless it holds something alpha.29 would drop (2: a
 /// PSD menu's deleted or converted button sets, M6.1254 and M6.1259; the audio and subtitle of an end action, an
-/// override or another link, M6.1256 and M6.1262; the eyes set on a PSD menu's layers, M6.1261).
-pub const SCHEMA_VERSION: u32 = 2;
+/// override or another link, M6.1256 and M6.1262; the eyes set on a PSD menu's layers, M6.1261), or one alpha.30
+/// would drop (3: a subtitle's own text frame, M6.1306).
+pub const SCHEMA_VERSION: u32 = 3;
 /// Maximum accepted project file size in bytes.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -135,6 +136,11 @@ fn from_value(value: Value) -> Result<Project, ProjectError> {
     // M6.1267: a menu's pages have one colour set and one Automatically Route Buttons, as in Encore; a file whose pages
     // differ (saved before) is read so ([`Project::share_menu_settings`]).
     let _ = project.share_menu_settings();
+    // M6.1377: a menu on a named set of the project shares it; one named for a set the file does not have, or of other
+    // colours, keeps its colours as its own ([`Project::share_named_color_sets`]).
+    let _ = project.share_named_color_sets();
+    // M6.1382: so do the timelines and slideshows on a named subtitle colour set ([`Project::share_named_subtitle_sets`]).
+    let _ = project.share_named_subtitle_sets();
     // M6.1275: the menus' Menu Default is one set of the project, as in Encore; the menus on it carry it, and a file
     // from before, whose menus each kept their own, is read so ([`Project::share_menu_default`]).
     let _ = project.share_menu_default();
@@ -579,11 +585,12 @@ fn saved_by(value: &Value) -> Option<String> {
 /// A newer schema adds only what [`crate::schema::NEWER`] names, which older files lack: nothing to change yet
 /// (schema 2 adds optional fields: M6.1254, a PSD menu's deleted button sets; M6.1259, those converted to objects;
 /// M6.1256 and M6.1262, the audio and subtitle of an end action, an override or another link; M6.1261, the eyes set on
-/// a PSD menu's layers). M6.1276: a file of schema 1 gets its Random Pan & Zoom written into its slides after it is read
-/// (`Project::write_random_pan_zoom`).
+/// a PSD menu's layers; schema 3, M6.1306, a subtitle's own text frame). M6.1276: a file of schema 1 gets its Random
+/// Pan & Zoom written into its slides after it is read (`Project::write_random_pan_zoom`).
 fn migrate(value: &Value, version: u32) -> Result<(), ProjectError> {
     match version {
-        1 | 2 => Ok(()),
+        // M6.1306: version 3 adds a subtitle's own text frame; nothing of an older file changes.
+        1..=3 => Ok(()),
         other => Err(ProjectError::UnsupportedVersion {
             version: other,
             saved_by: saved_by(value),
@@ -762,12 +769,12 @@ mod tests {
 
     #[test]
     fn version_and_format_errors() -> Result<(), Box<dyn Error>> {
-        // This build reads schema 2 (M6.1254, M6.1256); 3 is newer.
-        let version_err = from_json(r#"{"format":"disccraft-project","version":3,"project":{}}"#);
+        // This build reads schema 3 (M6.1306); 4 is newer.
+        let version_err = from_json(r#"{"format":"disccraft-project","version":4,"project":{}}"#);
         assert_eq!(
             version_err,
             Err(ProjectError::UnsupportedVersion {
-                version: 3,
+                version: 4,
                 saved_by: None
             })
         );

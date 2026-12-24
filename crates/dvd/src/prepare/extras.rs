@@ -4,16 +4,21 @@
 
 use std::path::Path;
 
-use disccraft_project::{DiscKind, Menu, MenuBackground, Project, Timeline};
+use disccraft_project::{DiscKind, Project, Timeline};
 
 use super::asset_path;
-use super::hd_budget::{MUX_OVERHEAD_PER_MILLE, hd_menu_kbps};
+use super::hd_budget::MUX_OVERHEAD_PER_MILLE;
 use crate::DvdError;
-use crate::menus::DVD_BITRATE;
+use crate::menus::StillVideo;
 use crate::source::{SubtitleFile, subtitle_file};
 
 /// A menu's sound: 48 kHz 16-bit stereo LPCM, bits a second.
 const MENU_SOUND_BITRATE: f64 = 1_536_000.0;
+/// M6.1420: what a menu's sound and video take of a Blu-ray disc's stream: its sound 1.94 Mbit/s in its packets (measured,
+/// a menu's clip of a still picture in HD with 150 seconds of sound: 51.9 MB, 15.0 of it the pictures' video), its video
+/// 4.4 percent more than it is. (They were counted with 4 percent more for both, which a menu counted at its rate hid.)
+const MENU_SOUND_ON_BLU_RAY: f64 = 1_950_000.0;
+const MENU_VIDEO_ON_BLU_RAY: f64 = 1.05;
 /// What a still menu with a photo behind it takes (measured, with its buttons' pictures), bytes: on a DVD or a Blu-ray in
 /// SD, and in HD.
 const STILL_SD_BYTES: u64 = 200_000;
@@ -67,12 +72,10 @@ fn menu_bytes(project: &Project, probe: &dyn Fn(&Path) -> Result<f64, DvdError>)
             .iter()
             .any(|group| group.iter().skip(1).any(|page| *page == index))
     };
-    let video_bitrate = if hd(project) {
-        let mpeg2 = project.settings.bd_codec.mpeg2(project.settings.bd_video);
-        f64::from(hd_menu_kbps(mpeg2).0) * 1000.0
-    } else {
-        f64::from(DVD_BITRATE.0)
-    };
+    // M6.1401: as long as the disc has them, and at the rate it does. M6.1420: a menu as long as its sound is as long as the
+    // build finds its sound file (the titles' probe reads videos: such a menu without a duration of its own was left out).
+    let length = |path: &Path| crate::menus::sound_seconds(path).or_else(|_| probe(path));
+    let plays = crate::menus::plays(project, &length);
     let mut stills = 0_u64;
     let mut bits = 0.0_f64;
     for (_, menu) in project
@@ -83,14 +86,29 @@ fn menu_bytes(project: &Project, probe: &dyn Fn(&Path) -> Result<f64, DvdError>)
     {
         if menu.is_motion() {
             // M6.1179, M6.1180: a short loop is there several times.
-            let seconds = play_seconds(project, menu, probe);
-            let seconds = crate::menus::seconds_on_disc(project, menu, seconds);
-            let sound = if menu.audio.is_some() {
-                MENU_SOUND_BITRATE
-            } else {
-                0.0
+            let Some(play) = plays.get(&menu.id) else {
+                continue;
             };
-            bits += seconds * (video_bitrate + sound);
+            let seconds = crate::menus::seconds_on_disc(project, menu, play.seconds);
+            let has_sound = menu.audio.is_some();
+            // M6.1420: the video of a picture that stands still under its sound as large as it is coded, which is a fifth to
+            // a half of its rate (at its peak rate while that is worked out on a thread of its own, for the window).
+            let peak = f64::from(play.rates.1) * seconds;
+            let video = match crate::menus::still_video(project, menu, play) {
+                StillVideo::Bits(bits) => bits.min(peak),
+                StillVideo::NotYet => peak,
+                StillVideo::Moves => f64::from(play.rates.0) * seconds,
+            };
+            let sound = |rate: f64| if has_sound { rate * seconds } else { 0.0 };
+            bits += match project.settings.kind {
+                // (Of a DVD's at a low rate, the sound's packets are more of it.)
+                DiscKind::Dvd => {
+                    let there =
+                        (video + sound(MENU_SOUND_BITRATE)) * MUX_OVERHEAD_PER_MILLE / 1000.0;
+                    there.max(crate::menus::vob_bits(video, seconds, has_sound))
+                }
+                DiscKind::BluRay => video * MENU_VIDEO_ON_BLU_RAY + sound(MENU_SOUND_ON_BLU_RAY),
+            };
         } else {
             stills = stills.saturating_add(1);
         }
@@ -100,31 +118,9 @@ fn menu_bytes(project: &Project, probe: &dyn Fn(&Path) -> Result<f64, DvdError>)
     } else {
         STILL_SD_BYTES
     };
-    // `as` saturates; a menu is a few minutes at most.
-    let moving = (bits / 8.0 * MUX_OVERHEAD_PER_MILLE / 1000.0).max(0.0) as u64;
+    // `as` saturates; a menu is a few hours at most.
+    let moving = (bits / 8.0).max(0.0) as u64;
     moving.saturating_add(stills.saturating_mul(still))
-}
-
-/// How long one play of a moving menu is, as the build makes it ([`crate::menus`]): its video's length or its duration,
-/// else its sound's.
-fn play_seconds(
-    project: &Project,
-    menu: &Menu,
-    probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
-) -> f64 {
-    if let MenuBackground::Video { asset, seconds, .. } = menu.background {
-        return crate::menus::background_seconds(project, menu, asset, seconds);
-    }
-    if let Some(seconds) = menu.motion_seconds() {
-        return f64::from(seconds.min(disccraft_project::MAX_MENU_SECONDS));
-    }
-    menu.audio
-        .and_then(|id| asset_path(project, id).ok())
-        .and_then(|path| probe(&path).ok())
-        .filter(|seconds| seconds.is_finite())
-        .map_or(0.0, |seconds| {
-            seconds.clamp(1.0, f64::from(disccraft_project::MAX_MENU_AUDIO_SECONDS))
-        })
 }
 
 /// The most packs of subtitles a DVD's `timeline` has to send at once: where all of its tracks have one (M6.1037).
@@ -172,7 +168,7 @@ mod tests {
     use std::path::Path;
 
     use disccraft_project::{
-        Capacity, DiscKind, Link, MenuBackground, MenuId, Project, SubtitleTrack,
+        BdVideo, Capacity, DiscKind, Link, MenuBackground, MenuId, Project, SubtitleTrack,
     };
 
     use super::super::{budget_with_probe, estimate_with_probe};
@@ -270,29 +266,159 @@ mod tests {
         Ok(())
     }
 
-    /// A still picture with sound plays as long as its sound (two minutes at most), or its duration.
+    /// A still picture with sound plays as long as its sound, or its duration. M6.1401: all of the sound, where it was two
+    /// minutes at most; of two hours of it, what a DVD's menus have room for. M6.1420: its plain picture as large as it is
+    /// coded, a tenth of a second's sound (it was counted at the menus' 6 Mbit/s).
     #[test]
     fn a_menu_with_sound_plays_as_long_as_its_sound() -> Result<(), Box<dyn Error>> {
         let mut project = film(DiscKind::Dvd)?;
         let music = project.add_asset(Path::new("music.wav"))?;
         let menu = project.add_menu(None)?;
         project.menu_mut(menu).ok_or("menu")?.audio = Some(music);
-        let per_second = (6_000_000 + 1_536_000) * 104 / 100 / 8;
-        let whole = Extras::of(&project, &probe).menu_bytes;
-        assert!(whole.abs_diff(per_second * 120) < 1000, "{whole}");
+        let whole = Extras::of(&project, &|_| Ok(150.0)).menu_bytes;
+        let per_second = whole / 150;
+        assert!(
+            ((1_536_000 + 60_000) / 8..(2_000_000 + 60_000) / 8).contains(&per_second),
+            "{whole}"
+        );
+        let near = |bytes: u64, seconds: u64| {
+            bytes.abs_diff(per_second * seconds) < per_second * seconds / 50
+        };
+        // (At the lowest rate, with which the VOB file holds 52 minutes of it.)
+        let most = Extras::of(&project, &probe).menu_bytes;
+        assert!(near(most, 3_120), "{most}");
         project.menu_mut(menu).ok_or("menu")?.duration_seconds = Some(20);
         let part = Extras::of(&project, &probe).menu_bytes;
-        assert!(part.abs_diff(per_second * 20) < 1000, "{part}");
+        assert!(near(part, 20), "{part}");
         // M6.1179: a short loop is there until it makes ten seconds; played three times, so often and no more.
         let found = project.menu_mut(menu).ok_or("menu")?;
         found.duration_seconds = Some(8);
         let short = Extras::of(&project, &probe).menu_bytes;
-        assert!(short.abs_diff(per_second * 16) < 1000, "{short}");
+        assert!(near(short, 16), "{short}");
         let found = project.menu_mut(menu).ok_or("menu")?;
         found.loops = Some(disccraft_project::MenuLoops::Times(3));
         found.end_action = Link::Stop;
         let three = Extras::of(&project, &probe).menu_bytes;
-        assert!(three.abs_diff(per_second * 24) < 1000, "{three}");
+        assert!(near(three, 24), "{three}");
+        Ok(())
+    }
+
+    /// Reads a video as two hours long (`.mp4`), and no sound file, as the titles' probe.
+    fn videos_only(path: &Path) -> Result<f64, DvdError> {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("mp4") => Ok(7200.0),
+            _ => Err(DvdError::Unsupported("no video".to_owned())),
+        }
+    }
+
+    /// A menu with the sound at `path` behind its plain picture on `project`'s disc.
+    fn with_sound(project: &mut Project, path: &Path) -> Result<MenuId, Box<dyn Error>> {
+        let music = project.add_asset(path)?;
+        let menu = project.add_menu(None)?;
+        project.menu_mut(menu).ok_or("menu")?.audio = Some(music);
+        Ok(menu)
+    }
+
+    /// M6.1420: a menu as long as its sound file counts its sound as long as the build reads it, where it took nothing of the
+    /// disc (the titles' probe reads no sound file), and as much with a duration as long (counted at the menus' rate of 6
+    /// Mbit/s, 15 in HD): its plain picture as it is coded.
+    #[test]
+    fn a_menu_as_long_as_its_sound_file_is_counted() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("disccraft-menu-sound-bytes")?;
+        let path =
+            super::super::hd_budget::tests::wav(&dir.path().join("music.wav"), (2, 48_000), 40)?;
+        let discs = [
+            (DiscKind::Dvd, BdVideo::Sd),
+            (DiscKind::BluRay, BdVideo::Sd),
+            (DiscKind::BluRay, BdVideo::Hd1080p23),
+        ];
+        for (kind, video) in discs {
+            let mut project = film(kind)?;
+            project.settings.bd_video = video;
+            let menu = with_sound(&mut project, &path)?;
+            let bytes = Extras::of(&project, &videos_only).menu_bytes;
+            let sound = 40 * 1_536_000 / 8;
+            assert!(
+                (sound..sound + 40 * 2_000_000 / 8).contains(&bytes),
+                "{video:?} {bytes}"
+            );
+            project.menu_mut(menu).ok_or("menu")?.duration_seconds = Some(40);
+            assert_eq!(
+                Extras::of(&project, &videos_only).menu_bytes,
+                bytes,
+                "{video:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// M6.1420: on a disc with room for all of it the titles' rate stays as it was, and so their transcodes, with a menu as
+    /// long as its sound file (which was not counted) or with a duration as long (counted at the menus' rate).
+    #[test]
+    fn a_disc_with_room_keeps_its_rate() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("disccraft-menu-sound-room")?;
+        let path =
+            super::super::hd_budget::tests::wav(&dir.path().join("music.wav"), (2, 48_000), 60)?;
+        let hour = |path: &Path| videos_only(path).map(|seconds| seconds / 2.0);
+        let rates = |project: &Project| -> Result<(u32, Option<u32>), Box<dyn Error>> {
+            let hd = super::super::hd_budget::hd_budget_with_probe(project, &hour)?;
+            Ok((
+                budget_with_probe(project, &hour)?.video_bitrate,
+                hd.map(|hd| hd.target_kbps),
+            ))
+        };
+        let discs = [
+            (DiscKind::Dvd, BdVideo::Sd, Capacity::Dvd5),
+            (DiscKind::BluRay, BdVideo::Sd, Capacity::Bd25),
+            (DiscKind::BluRay, BdVideo::Hd1080p23, Capacity::Bd25),
+        ];
+        for (kind, video, capacity) in discs {
+            let mut project = film(kind)?;
+            project.settings.bd_video = video;
+            project.settings.capacity = capacity;
+            let plain = rates(&project)?;
+            let menu = with_sound(&mut project, &path)?;
+            assert_eq!(rates(&project)?, plain, "{video:?}");
+            project.menu_mut(menu).ok_or("menu")?.duration_seconds = Some(60);
+            assert_eq!(rates(&project)?, plain, "{video:?}");
+        }
+        Ok(())
+    }
+
+    /// M6.1420: the window's thread does not wait while the start of a still menu's video is coded on a thread of its own: it
+    /// counts it at its peak rate, more than it is, and once it is known as large as it is coded, as a thread that waits.
+    #[test]
+    fn the_window_counts_a_still_menu_at_its_peak_until_it_is_coded() -> Result<(), Box<dyn Error>>
+    {
+        let dir = disccraft_test_support::TempDir::new("disccraft-menu-sound-ahead")?;
+        let path =
+            super::super::hd_budget::tests::wav(&dir.path().join("music.wav"), (2, 48_000), 30)?;
+        let mut project = film(DiscKind::Dvd)?;
+        let menu = with_sound(&mut project, &path)?;
+        // (A name no other test's menu has: what is known of it is not known before.)
+        project.menu_mut(menu).ok_or("menu")?.name = "Counted at its peak first".to_owned();
+        let (at_peak, asked) = {
+            let _window = disccraft_transcode::NoWait::begin(true);
+            let before = disccraft_transcode::not_waited();
+            let bytes = Extras::of(&project, &videos_only).menu_bytes;
+            (bytes, disccraft_transcode::not_waited() != before)
+        };
+        assert!(asked);
+        let started = std::time::Instant::now();
+        while crate::menus::still_menu_working_out_for(&path) && started.elapsed().as_secs() < 120 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let known = {
+            let _window = disccraft_transcode::NoWait::begin(true);
+            let before = disccraft_transcode::not_waited();
+            let bytes = Extras::of(&project, &videos_only).menu_bytes;
+            assert_eq!(disccraft_transcode::not_waited(), before);
+            bytes
+        };
+        assert!(known < at_peak, "{known} {at_peak}");
+        assert_eq!(Extras::of(&project, &videos_only).menu_bytes, known);
+        // 30 seconds of the menus' peak rate, 8 Mbit/s, and its sound.
+        assert!(at_peak > 30 * (8_000_000 + 1_536_000) / 8, "{at_peak}");
         Ok(())
     }
 
@@ -308,7 +434,11 @@ mod tests {
             Ok::<_, Box<dyn Error>>(Extras::of(&project, &probe).menu_bytes)
         };
         let (long, short) = (bytes(20)?, bytes(8)?);
-        assert!((short * 20).abs_diff(long * 32) < 20_000, "{long} {short}");
+        // (M6.1420: its video as its GOPs are coded, the first two of each play as large as the start of one.)
+        assert!(
+            (short * 20).abs_diff(long * 32) < long * 32 / 100,
+            "{long} {short}"
+        );
         Ok(())
     }
 

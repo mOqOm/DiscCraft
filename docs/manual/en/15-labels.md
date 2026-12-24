@@ -26,7 +26,8 @@ Choose **File ▸ Create Disc Label…** to open the dialog.
 | Chapters | Whether to include a list of named chapters in the lower half |
 
 Click **Create** to write `<ProjectName> Disc Label.designcraft` next to the project and open it in DesignCraft. If the
-project has not been saved yet, it is written to the Craft folder in the home directory.
+project has not been saved yet, it is written to the Craft folder in the home directory. Making it may take a few
+seconds; you can go on working in DiscCraft meanwhile, and the label opens when it is done.
 
 ## 15.2 Label Contents
 

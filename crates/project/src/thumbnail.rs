@@ -209,34 +209,43 @@ impl Button {
 }
 
 /// Where a button's video thumbnail takes its picture: a video asset and the time of its still picture, which is
-/// also where a moving thumbnail starts and loops back to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// also where a moving thumbnail starts and loops back to. (M6.1324: kept in a project file as the picture of a button
+/// converted to an object, [`crate::ConvertedThumbnail::picture`].)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThumbnailSource {
     /// The video.
     pub asset: AssetId,
     /// The still picture: the chapter's poster frame, or the chapter (a time in the file).
     pub start: Tick,
     /// Where the part of the file the timeline plays ends, when it was trimmed (`None`: at its end).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<Tick>,
     /// The timeline it is on and the time there (`None` for a slideshow's slide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_timeline: Option<(TimelineId, Tick)>,
     /// Whether the chapter has a poster frame. Without one, a still thumbnail shows the chapter's first bright
     /// (non-black) frame from `start`, and a moving one plays from `start` (Encore).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub poster: bool,
     /// Whether the asset is a still picture (a slideshow's first slide): the thumbnail shows it as it is, and it
     /// does not move.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub still: bool,
 }
 
 /// One video thumbnail of a menu: the button, its area in the frame and its picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MenuThumbnail {
-    /// The button's index.
+    /// The button's index (M6.1324: past the buttons, a converted button's frame, [`Menu::thumbnail_holder`]).
     pub button: usize,
     /// The thumbnail's area in the frame.
     pub rect: Rect,
     /// Where its picture comes from.
     pub source: ThumbnailSource,
+    /// M6.1324: the picture kept in the video frame of a button converted to an object: a still picture, as a still
+    /// thumbnail shows it, which a menu's Animate Buttons does not play (Encore).
+    pub kept: bool,
 }
 
 /// How many frames of the disc a video is shown for, when that is known (asked for the clips in front of the one a
@@ -374,10 +383,13 @@ impl Project {
         )
     }
 
-    /// The video thumbnails of `menu` that have a picture: each button with a thumbnail area and a link to a video
-    /// (`frames` as for [`Project::thumbnail_source`]).
+    /// The video thumbnails of `menu` that have a picture: each button with a thumbnail area and a link to a video,
+    /// then (M6.1324) each video frame of a button converted to an object, which shows what its button linked to as
+    /// Encore's does, numbered on from the buttons ([`Menu::thumbnail_holder`]) (`frames` as for
+    /// [`Project::thumbnail_source`]).
     pub fn menu_thumbnails(&self, menu: &Menu, frames: ClipFrames<'_>) -> Vec<MenuThumbnail> {
-        menu.buttons
+        let buttons = menu
+            .buttons
             .iter()
             .enumerate()
             .filter_map(|(button, found)| {
@@ -385,9 +397,95 @@ impl Project {
                     button,
                     rect: found.thumbnail_rect()?,
                     source: self.thumbnail_source(&found.link, frames)?,
+                    kept: false,
                 })
-            })
-            .collect()
+            });
+        // (M6.1330: a frame that keeps its pixels is drawn with them, by the menu itself.)
+        let kept = menu
+            .converted_thumbnails()
+            .enumerate()
+            .filter_map(|(number, (frame, kept))| {
+                let source = kept.picture.filter(|picture| {
+                    kept.pixels.is_none() && self.assets.contains_key(&picture.asset)
+                })?;
+                Some(MenuThumbnail {
+                    button: menu.buttons.len().checked_add(number)?,
+                    rect: frame.thumbnail_rect()?,
+                    source,
+                    kept: true,
+                })
+            });
+        buttons.chain(kept).collect()
+    }
+
+    /// M6.1330: keeps in the video frame of the PSD button set that `button` of `menu` was converted to (Object ▸
+    /// Convert to Object, [`Menu::convert_psd_set`]) the picture the button's frame showed, of what it linked to, as
+    /// its pixels at the frame's size (`pixels`), as Encore keeps it ([`crate::ConvertedThumbnail::pixels`]). Nothing
+    /// for a frame that keeps a picture already (its set converted before).
+    pub fn keep_converted_pixels(
+        &mut self,
+        menu: crate::MenuId,
+        button: &Button,
+        pixels: crate::KeptPicture,
+    ) {
+        let Some(set) = crate::DeletedPsdSet::of(button) else {
+            return;
+        };
+        let frame = self.menu_mut(menu).and_then(|found| {
+            found
+                .converted_psd_sets
+                .iter_mut()
+                .find(|converted| converted.set == set)?
+                .thumbnail
+                .as_mut()
+        });
+        if let Some(frame) = frame.filter(|frame| frame.picture.is_none() && frame.pixels.is_none())
+        {
+            frame.pixels = Some(pixels);
+        }
+    }
+
+    /// M6.1330: the video frames of converted buttons that keep the picture of an asset there is (as an M6.1324 build
+    /// kept it, [`crate::ConvertedThumbnail::picture`]) but not its pixels: each one's menu, its place among the
+    /// menu's converted sets, the frame as a button that has only it, and the picture.
+    pub fn frames_without_pixels(&self) -> Vec<(crate::MenuId, usize, Button, ThumbnailSource)> {
+        let mut found = Vec::new();
+        for menu in self.menus.values() {
+            if menu.background.document().is_none() {
+                continue;
+            }
+            for (index, converted) in menu.converted_psd_sets.iter().enumerate() {
+                let Some(kept) = converted.thumbnail.as_ref() else {
+                    continue;
+                };
+                let Some(source) = kept.picture.filter(|source| {
+                    kept.pixels.is_none() && self.assets.contains_key(&source.asset)
+                }) else {
+                    continue;
+                };
+                if let Some(frame) = menu.converted_thumbnail(converted) {
+                    found.push((menu.id, index, frame, source));
+                }
+            }
+        }
+        found
+    }
+
+    /// M6.1330: keeps `pixels` in the video frame of the converted set `index` of `menu` ([`Project::frames_without_pixels`]),
+    /// in place of the picture of an asset it kept.
+    pub fn keep_frame_pixels(
+        &mut self,
+        menu: crate::MenuId,
+        index: usize,
+        pixels: crate::KeptPicture,
+    ) {
+        let frame = self
+            .menu_mut(menu)
+            .and_then(|found| found.converted_psd_sets.get_mut(index)?.thumbnail.as_mut());
+        if let Some(frame) = frame {
+            frame.pixels = Some(pixels);
+            frame.picture = None;
+        }
     }
 }
 
@@ -559,6 +657,144 @@ mod tests {
             ),
             None
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+    /// M6.1324, Encore CS6 2026-12-18 (docs/encore-behavior.md 9.79, D10): the video frame of a PSD button converted to
+    /// an object keeps the picture the button showed, numbered after the buttons' thumbnails, where the button had it
+    /// (moved on its own too): a poster frame set afterwards and the timeline taken away do not change it, the video
+    /// it shows is in use, and the frame's move scales with the menu's.
+    #[test]
+    fn a_converted_buttons_frame_keeps_its_picture_after_the_buttons()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{MenuBackground, ThumbnailArea};
+        let dir = std::env::temp_dir().join(format!(
+            "disccraft-converted-thumbnail-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let (video, psd) = (dir.join("clip.m2v"), dir.join("menu.psd"));
+        std::fs::write(&video, b"")?;
+        std::fs::write(&psd, b"")?;
+        let mut project = Project::default();
+        let asset = project.add_asset(&video)?;
+        if let Some(found) = project.assets.get_mut(&asset) {
+            found.kind = crate::AssetKind::Video;
+        }
+        let timeline = project.add_timeline(asset, Some("Movie".to_owned()))?;
+        let _ = project.add_chapter(timeline, Tick(1000), None)?;
+        let _ = project.add_chapter(timeline, Tick(2000), None)?;
+        let document = project.add_asset(&psd)?;
+        let menu = project.add_menu(None)?;
+        let rect = Rect {
+            x: 100,
+            y: 100,
+            w: 200,
+            h: 100,
+        };
+        let link = Link::Timeline {
+            id: timeline,
+            chapter: 2,
+        };
+        let _ = project.add_button(menu, "Chapter".to_owned(), Some(rect), link.clone())?;
+        let _ = project.add_button(menu, "Play".to_owned(), None, Link::Stop)?;
+        let frames = |_| None;
+        let found = project.menu_mut(menu).ok_or("menu")?;
+        found.background = MenuBackground::image(document);
+        let mut button = found.buttons.remove(0);
+        button.psd_layer = Some(5);
+        button.thumbnail = Some(ThumbnailArea::WHOLE);
+        button.thumbnail_offset = [20, 10];
+        found.convert_psd_set(&button);
+        // As an M6.1324 build kept it: the picture of what the button linked to.
+        let picture = project.thumbnail_source(&button.link, &frames);
+        if let Some(kept) = project
+            .menu_mut(menu)
+            .and_then(|found| found.converted_psd_sets.first_mut())
+            .and_then(|converted| converted.thumbnail.as_mut())
+        {
+            kept.picture = picture;
+        }
+
+        let shown = |project: &Project| -> Result<Vec<(usize, Rect, Tick, bool)>, String> {
+            let menu = project.menu(menu).ok_or("menu")?;
+            Ok(project
+                .menu_thumbnails(menu, &frames)
+                .into_iter()
+                .map(|found| (found.button, found.rect, found.source.start, found.kept))
+                .collect())
+        };
+        assert_eq!(shown(&project)?, [(1, rect, Tick(2000), true)]);
+        let holder = project
+            .menu(menu)
+            .and_then(|found| found.thumbnail_holder(1))
+            .ok_or("frame")?;
+        assert_eq!(
+            holder.thumbnail_placed(),
+            Some(Rect {
+                x: 120,
+                y: 110,
+                ..rect
+            })
+        );
+        assert_eq!(holder.link, Link::NotSet);
+
+        // Kept as it was: a poster frame set afterwards and the chapter before it taken away do not change it.
+        project.set_poster_frame(timeline, 2, Some(Tick(2500)))?;
+        project.remove_chapter(timeline, 1)?;
+        assert_eq!(shown(&project)?, [(1, rect, Tick(2000), true)]);
+
+        // Moved into a frame twice as large, its own move twice as far.
+        let found = project.menu_mut(menu).ok_or("menu")?;
+        crate::hd_frame::move_menu(found, [2.0, 0.0, 2.0, 0.0], (1920, 1080));
+        let holder = found.thumbnail_holder(1).ok_or("frame")?;
+        assert_eq!(
+            holder.thumbnail_placed(),
+            Some(Rect {
+                x: 240,
+                y: 220,
+                w: 400,
+                h: 200
+            })
+        );
+
+        // The timeline taken away, the picture stays.
+        project.remove_timeline(timeline)?;
+        assert_eq!(
+            shown(&project)?.first().map(|found| found.2),
+            Some(Tick(2000))
+        );
+
+        // M6.1330: made its pixels (when the project is opened), it is no thumbnail of the asset any more, which can
+        // go, as in Encore; the pixels stay. A frame that keeps a picture takes no other.
+        let without = project.frames_without_pixels();
+        assert_eq!(without.len(), 1);
+        let (found_menu, index, frame, source) = without.first().cloned().ok_or("frame")?;
+        assert_eq!((found_menu, index, source.start), (menu, 0, Tick(2000)));
+        assert_eq!(
+            frame.thumbnail_placed().map(|place| (place.w, place.h)),
+            Some((400, 200))
+        );
+        let pixels = crate::KeptPicture::new(2, 1, &[9; 6]).ok_or("pixels")?;
+        project.keep_frame_pixels(menu, index, pixels.clone());
+        assert!(project.frames_without_pixels().is_empty());
+        assert_eq!(shown(&project)?, []);
+        project.keep_converted_pixels(
+            menu,
+            &button,
+            crate::KeptPicture::new(1, 1, &[1; 3]).ok_or("one")?,
+        );
+        project.remove_asset(asset)?;
+        let kept = project
+            .menu(menu)
+            .and_then(|found| {
+                found
+                    .converted_thumbnails()
+                    .next()
+                    .map(|(_, kept)| kept.clone())
+            })
+            .ok_or("kept")?;
+        assert_eq!((kept.pixels, kept.picture), (Some(pixels), None));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

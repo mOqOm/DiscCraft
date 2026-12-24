@@ -232,6 +232,10 @@ pub fn long_groups(path: &Path) -> Arc<LongGroups> {
     if let Some(known) = known {
         return known;
     }
+    // M6.1399: not read here while its GOPs are, for an edit that is put off (that read finds this too).
+    if crate::mpeg2_groups::put_off_for(path) {
+        return Arc::default();
+    }
     if crate::mpeg2_groups::is_elementary(path)
         && let Some(groups) = crate::mpeg2_groups::groups(path)
     {

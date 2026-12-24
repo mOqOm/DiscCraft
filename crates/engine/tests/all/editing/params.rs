@@ -182,7 +182,9 @@ impl About<'_> {
             "slide" | "slides" | "before" => self.slide_count(key)?,
             "track" => {
                 let found = timeline()?;
+                // M6.1475: `subtitle.importToTrack` takes a subtitle track too.
                 let subtitles = self.command.contains("Subtitle")
+                    || self.command.starts_with("subtitle.")
                     || self.chosen.get("kind") == Some(&json!("subtitle"));
                 if subtitles {
                     found.subtitles.len()
@@ -337,6 +339,42 @@ fn indexes(count: usize, dice: &mut Dice) -> Vec<usize> {
     out
 }
 
+/// M6.1352: some of the clips of the timeline chosen, of each kind, as they are chosen together on its tracks (now and
+/// then one that is not there).
+fn timeline_clips(about: &About<'_>, dice: &mut Dice) -> Option<Value> {
+    let timeline = about.timeline()?;
+    let mut clips = Vec::new();
+    for clip in indexes(timeline.videos().len(), dice) {
+        clips.push(json!({ "kind": "video", "clip": clip }));
+    }
+    for (track, audio) in timeline.audio.iter().enumerate() {
+        if dice.below(2) == 0 {
+            continue;
+        }
+        for clip in indexes(audio.clips().len(), dice) {
+            clips.push(json!({ "kind": "audio", "track": track, "clip": clip }));
+        }
+    }
+    for (track, subtitles) in timeline.subtitles.iter().enumerate() {
+        if dice.below(2) == 0 {
+            continue;
+        }
+        let count = about
+            .project
+            .assets
+            .get(&subtitles.asset)
+            .and_then(|asset| asset.cues.as_ref())
+            .map_or(3, Vec::len);
+        for cue in indexes(count, dice) {
+            clips.push(json!({ "kind": "subtitle", "track": track, "cue": cue }));
+        }
+    }
+    if dice.below(16) == 0 {
+        clips.push(json!({ "kind": "video", "clip": timeline.videos().len() }));
+    }
+    Some(json!(clips))
+}
+
 /// A time on the timeline: on a frame mostly, now and then between two, at an edge or past the end.
 fn time(about: &About<'_>, dice: &mut Dice) -> i64 {
     const FRAME: i64 = 254_016_000_000 * 1001 / 30_000;
@@ -414,7 +452,8 @@ fn subtitle_groups(dice: &mut Dice) -> Value {
 
 fn color_set(dice: &mut Dice) -> Value {
     let group = |dice: &mut Dice| json!({ "selected": rgb(dice), "activated": rgb(dice), "selectedOpacity": dice.below(101) });
-    json!({ "groups": [group(dice), group(dice), group(dice)] })
+    // M6.1298: Encore's two highlight groups (a third is for menus made before with a button in it).
+    json!({ "groups": [group(dice), group(dice)] })
 }
 
 /// A value for the parameter `name`; `None`: left out.
@@ -446,11 +485,45 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
                 .values()
                 .flat_map(|menu| &menu.texts)
                 .collect();
-            return Some(serde_json::to_value(dice.pick(&texts)?).unwrap());
+            let mut text = serde_json::to_value(dice.pick(&texts)?).unwrap();
+            // M6.1345: its own frame scale, none (a text from before M6.1345), or one out of reason (read within it).
+            match dice.below(4) {
+                0 => {
+                    text.as_object_mut()
+                        .map(|fields| fields.remove("frameScale"));
+                }
+                1 => text["frameScale"] = json!(*dice.pick(&[0_u16, 1, 9_141, 65_535])?),
+                _ => {}
+            }
+            return Some(text);
         }
         ("menu.placeLayers", "graphics") => {
             let menu = number_of_menu(project, dice)?;
             return Some(serde_json::to_value(&project.menus[&menu].graphics).unwrap());
+        }
+        ("menu.movePsdLayers" | "menu.scalePsdLayers", "layers") => {
+            return Some(psd_layer_places(about, dice));
+        }
+        // M6.1386: a layer of a menu's PSD (now and then one it does not have, or of a menu without a PSD: refused).
+        ("button.pasteSubpicture", "psdLayer") => {
+            let menu = number_of_menu(project, dice)?;
+            let layers: Vec<u32> = project.menus[&menu]
+                .background
+                .document()
+                .and_then(|asset| project.assets.get(&asset))
+                .and_then(|asset| {
+                    disccraft_photo::psd_layer_boxes(std::path::Path::new(&asset.path), &[], &[])
+                        .ok()
+                })
+                .unwrap_or_default()
+                .iter()
+                .map(|found| found.id)
+                .collect();
+            let layer = match dice.pick(&layers) {
+                Some(layer) if dice.below(8) != 0 => u64::from(*layer),
+                _ => dice.from(1, 9_999).unsigned_abs(),
+            };
+            return Some(json!({ "menu": menu.0, "layer": layer }));
         }
         ("button.pasteSubpicture", "graphic") => {
             let all: Vec<_> = project
@@ -524,6 +597,19 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
         }
         // M6.1276: the seed of Random Pan & Zoom's picks (without it, new ones each time).
         ("slideshow.setRandomPanZoom", "seed") => return Some(json!(dice.below(1_000))),
+        // M6.1352: some of a timeline's clips, chosen together, and how far they go.
+        (
+            "timeline.clearClips"
+            | "timeline.rippleDeleteClips"
+            | "timeline.moveClips"
+            | "timeline.trimClips",
+            "clips",
+        ) => return timeline_clips(about, dice),
+        ("timeline.moveClips" | "timeline.trimClips", "by") => {
+            const FRAME: i64 = 254_016_000_000 * 1001 / 30_000;
+            let off = if dice.below(8) == 0 { FRAME / 3 } else { 0 };
+            return Some(json!(dice.from(-90, 90) * FRAME + off));
+        }
         // M6.1280: pictures dropped on a slideshow, and a copied slide's transition.
         ("slideshow.addSlides", "assets") => return Some(pictures(project, dice)),
         ("slideshow.pasteAttributes", "transition") => return Some(slide_transition(dice)),
@@ -615,6 +701,15 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
         }
         ("library.chapterIndex", "perPage") => return Some(json!(dice.from(1, 8))),
         ("menu.replaceColorSet" | "menucolorset.save", "colorSet") => return Some(color_set(dice)),
+        // M6.1377: a named set of the project (one it may not have now and then), not beside Menu Default.
+        ("menu.replaceColorSet", "colorSetName") => {
+            if about.chosen.get("menuDefault") == Some(&json!(true)) {
+                return None;
+            }
+            let mut names: Vec<&str> = project.menu_color_sets.keys().map(String::as_str).collect();
+            names.push("Cold");
+            return Some(json!(dice.pick(&names)?));
+        }
         ("colorset.save" | "colorset.apply" | "colorset.delete", "name")
         | ("menucolorset.save" | "menucolorset.delete", "name") => {
             return Some(json!(dice.pick(&["Warm", "Cold"])?));
@@ -808,6 +903,50 @@ fn without_bottom_layer(about: &About<'_>, dice: &mut Dice) -> Option<Value> {
         .get(&disccraft_project::AssetId(asset))?;
     let psd = found.path.to_ascii_lowercase().ends_with(".psd");
     (psd && dice.below(2) == 0).then_some(json!(true))
+}
+
+/// M6.1331: `menu.movePsdLayers` / `menu.scalePsdLayers`'s layers: some of the menu's PSD's layers, each moved and
+/// now and then stretched from where it is (and now and then a layer the PSD does not have, refused). A menu not
+/// made from a PSD gets a layer all the same (refused).
+fn psd_layer_places(about: &About<'_>, dice: &mut Dice) -> Value {
+    let boxes = about
+        .menu()
+        .and_then(|menu| menu.background.document())
+        .and_then(|asset| about.project.assets.get(&asset))
+        .and_then(|asset| {
+            disccraft_photo::psd_layer_boxes(std::path::Path::new(&asset.path), &[], &[]).ok()
+        })
+        .unwrap_or_default();
+    let mut places: Vec<Value> = Vec::new();
+    for found in &boxes {
+        if dice.below(2) == 0 {
+            continue;
+        }
+        let place = about
+            .menu()
+            .and_then(|menu| menu.psd_layer_place(found.id))
+            .map_or(found.own, |place| {
+                [
+                    i64::from(place.x),
+                    i64::from(place.y),
+                    i64::from(place.width),
+                    i64::from(place.height),
+                ]
+            });
+        let [x, y, w, h] = place;
+        let (w, h) = if dice.below(3) == 0 {
+            (dice.from(1, w * 2), dice.from(1, h * 2))
+        } else {
+            (w, h)
+        };
+        places.push(json!({ "layer": found.id, "x": x + dice.from(-40, 40), "y": y + dice.from(-40, 40), "width": w, "height": h }));
+    }
+    if places.is_empty() || dice.below(12) == 0 {
+        places.push(
+            json!({ "layer": dice.from(1, 9_999), "x": 0, "y": 0, "width": 10, "height": 10 }),
+        );
+    }
+    json!(places)
 }
 
 /// M6.1280: some pictures of the project, now and then with another kind of asset among them (refused).

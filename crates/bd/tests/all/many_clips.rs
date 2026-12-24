@@ -141,7 +141,7 @@ fn clips_are_encoded_several_at_a_time() {
     let (several, cache) = (dir.join("several"), dir.join("several-cache"));
     let mut told: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     build_bdmv_with(&project, &several, &cache, &mut |label, fraction| {
-        let until = Instant::now() + Duration::from_secs(60);
+        let until = Instant::now() + disccraft_test_support::LONGEST_WAIT;
         while label.starts_with("HD: ")
             && told.is_empty()
             && encoded(&cache) < 2

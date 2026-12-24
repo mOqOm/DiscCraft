@@ -250,9 +250,10 @@ mod tests {
         }
     }
 
-    /// Waits until the desktop was told `wanted`.
+    /// Waits until the desktop was told `wanted` (at most [`disccraft_test_support::LONGEST_WAIT`]).
     fn until(said: &Said, wanted: &[&str]) {
-        for _ in 0..500 {
+        let started = std::time::Instant::now();
+        while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
             if *said.lock().unwrap() == wanted {
                 return;
             }

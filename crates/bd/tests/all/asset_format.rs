@@ -41,11 +41,11 @@ fn each_title_is_made_in_its_videos_format() {
     let dir = std::env::temp_dir().join(format!("disccraft-asset-format-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let make = |name: &str| {
+    let make = |name: &str, rate: &str| {
         let video = dir.join(name);
         let made = Command::new(&ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc2=size=640x360:rate=30000/1001")
+            .arg(format!("testsrc2=size=640x360:rate={rate}"))
             .args([
                 "-t",
                 "1",
@@ -66,9 +66,11 @@ fn each_title_is_made_in_its_videos_format() {
     project.settings.kind = DiscKind::BluRay;
     project.settings.capacity = disccraft_project::Capacity::Bd25;
     project.settings.bd_video = BdVideo::Hd1080p23;
-    let plain = project.add_asset(&make("plain.mp4")).unwrap();
-    let small = project.add_asset(&make("small.mp4")).unwrap();
-    let fields = project.add_asset(&make("fields.mp4")).unwrap();
+    let plain = project.add_asset(&make("plain.mp4", "24000/1001")).unwrap();
+    let small = project.add_asset(&make("small.mp4", "30000/1001")).unwrap();
+    let fields = project
+        .add_asset(&make("fields.mp4", "30000/1001"))
+        .unwrap();
     let first = project
         .add_timeline(plain, Some("Plain".to_string()))
         .unwrap();

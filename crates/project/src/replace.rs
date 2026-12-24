@@ -24,6 +24,10 @@ pub struct MenuDesign {
     pub subpicture_colors: [Option<[u8; 3]>; 3],
     /// Group 2's colours (the next PSD button whose colours differ).
     pub second_subpicture_colors: [Option<[u8; 3]>; 3],
+    /// The opacities of the layers of group 1's colours ([`crate::Menu::subpicture_opacities`], M6.1464).
+    pub subpicture_opacities: [Option<u8>; 3],
+    /// Those of group 2's.
+    pub second_subpicture_opacities: [Option<u8>; 3],
 }
 
 /// One button of a [`MenuDesign`].
@@ -68,6 +72,8 @@ impl Project {
                 .collect(),
             subpicture_colors: [None; 3],
             second_subpicture_colors: [None; 3],
+            subpicture_opacities: [None; 3],
+            second_subpicture_opacities: [None; 3],
         }
     }
 
@@ -89,9 +95,10 @@ impl Project {
             .menu_mut(menu)
             .ok_or_else(|| invalid("menu does not exist"))?;
         target.background = design.background;
-        // The eyes were set on the old design's PSD (M6.1261), and it lay where it was fitted (M6.1285: the caller
-        // fits a new PSD).
+        // The eyes were set on the old design's PSD (M6.1261), and so were the places of its layers (M6.1331), and it
+        // lay where it was fitted (M6.1285: the caller fits a new PSD).
         target.psd_layer_eyes.clear();
+        target.psd_layer_places.clear();
         target.psd_fit = None;
         if let Some((text, highlight)) = design.colors {
             target.text_color = text;
@@ -99,6 +106,8 @@ impl Project {
         }
         target.subpicture_colors = design.subpicture_colors;
         target.second_subpicture_colors = design.second_subpicture_colors;
+        target.subpicture_opacities = design.subpicture_opacities;
+        target.second_subpicture_opacities = design.second_subpicture_opacities;
         // The old design's objects go with it.
         target.texts.clear();
         target.graphics.clear();
@@ -195,6 +204,8 @@ mod tests {
             colors: Some(([255, 255, 255], [255, 0, 0])),
             subpicture_colors: [None; 3],
             second_subpicture_colors: [None; 3],
+            subpicture_opacities: [None; 3],
+            second_subpicture_opacities: [None; 3],
             buttons: (0..buttons)
                 .map(|index| DesignButton {
                     thumbnail: None,

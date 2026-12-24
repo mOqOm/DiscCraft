@@ -1,8 +1,9 @@
 //! 再生の音（ROADMAP M6.175）。OS の既定の出力デバイス（cpal: Windows は WASAPI、macOS は Core Audio、Linux は
 //! ALSA）に、engine の [`AudioFeed`] から音を渡す。デバイスがない・開けないときは、音なしで映像だけを再生する。
 
+use crate::i18n::{tl, tlf};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
 use disccraft_engine::AudioFeed;
 
 /// 開いた出力デバイス（まだ鳴らしていない）。
@@ -25,6 +26,28 @@ pub(crate) fn choose_device(name: Option<String>) {
     *CHOSEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = name.filter(|name| !name.is_empty());
+}
+
+/// The buffer size chosen in Audio Hardware Settings (M6.1315), in samples; `None`: the device's own.
+static BUFFER: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+/// Chooses the buffer size of the output playback opens from now on, in samples (`None`: the device's own).
+pub(crate) fn choose_buffer(samples: Option<u32>) {
+    *BUFFER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        samples.filter(|samples| *samples > 0);
+}
+
+/// The buffer `samples` asks for, within what the device takes (`supported`, when it says).
+fn buffer_size(samples: Option<u32>, supported: &SupportedBufferSize) -> BufferSize {
+    match (samples, supported) {
+        (None, _) => BufferSize::Default,
+        (Some(samples), SupportedBufferSize::Range { min, max }) if min <= max => {
+            BufferSize::Fixed(samples.clamp(*min, *max))
+        }
+        (Some(samples), _) => BufferSize::Fixed(samples),
+    }
 }
 
 /// A device's name as the system shows it.
@@ -62,14 +85,20 @@ impl AudioDevice {
         });
         let device = named
             .or_else(|| host.default_output_device())
-            .ok_or_else(|| "no audio output device".to_string())?;
+            .ok_or_else(|| tl!("the system has no sound output device").to_owned())?;
         let supported = device
             .default_output_config()
             .map_err(|error| error.to_string())?;
+        let samples = *BUFFER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let buffer = buffer_size(samples, supported.buffer_size());
+        let mut config: StreamConfig = supported.config();
+        config.buffer_size = buffer;
         Ok(Self {
             device,
             format: supported.sample_format(),
-            config: supported.into(),
+            config,
         })
     }
 
@@ -78,9 +107,21 @@ impl AudioDevice {
         self.config.sample_rate
     }
 
-    /// `feed` の音を鳴らし始める。
-    pub(crate) fn play(self, feed: AudioFeed) -> Result<AudioOut, String> {
-        let stream = match self.format {
+    /// `feed` の音を鳴らし始める。A buffer size the device does not take (M6.1315) gives way to its own.
+    pub(crate) fn play(mut self, feed: AudioFeed) -> Result<AudioOut, String> {
+        let stream = match self.stream(feed.clone()) {
+            Err(_) if self.config.buffer_size != BufferSize::Default => {
+                self.config.buffer_size = BufferSize::Default;
+                self.stream(feed)
+            }
+            built => built,
+        }?;
+        stream.play().map_err(|error| error.to_string())?;
+        Ok(AudioOut { _stream: stream })
+    }
+
+    fn stream(&self, feed: AudioFeed) -> Result<cpal::Stream, String> {
+        match self.format {
             SampleFormat::F32 => self.build::<f32>(feed),
             SampleFormat::F64 => self.build::<f64>(feed),
             SampleFormat::I16 => self.build::<i16>(feed),
@@ -88,10 +129,11 @@ impl AudioDevice {
             SampleFormat::U16 => self.build::<u16>(feed),
             SampleFormat::U8 => self.build::<u8>(feed),
             SampleFormat::I8 => self.build::<i8>(feed),
-            other => Err(format!("unsupported sample format {other}")),
-        }?;
-        stream.play().map_err(|error| error.to_string())?;
-        Ok(AudioOut { _stream: stream })
+            other => Err(tlf!(
+                "the sound output device takes samples of a kind DiscCraft does not make ({format})",
+                format = other
+            )),
+        }
     }
 
     fn build<T>(&self, feed: AudioFeed) -> Result<cpal::Stream, String>

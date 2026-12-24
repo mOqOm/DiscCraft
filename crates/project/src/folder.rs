@@ -42,7 +42,7 @@ impl Project {
         let name = name
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| self.words.folder(self.folders.len().saturating_add(1)));
+            .unwrap_or_else(|| self.untitled_folder(parent));
         let _ = self.folders.insert(id, Folder { id, name, parent });
         Ok(id)
     }
@@ -251,7 +251,8 @@ mod tests {
         let inner = project.add_folder(None, Some(root))?;
         assert_eq!(
             project.folders.get(&inner).map(|f| f.name.as_str()),
-            Some("Folder 2")
+            // M6.1444: Encore's name, which counts the folders beside it (it was "Folder <count + 1>").
+            Some("Untitled Folder")
         );
 
         project.move_to_folder(menu.0, Some(inner))?;

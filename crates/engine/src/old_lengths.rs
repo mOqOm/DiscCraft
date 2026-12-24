@@ -11,10 +11,16 @@
 //! M6.1160: other files are counted otherwise too since 0.1.0-alpha.28 (recordings cut in the middle of a GOP, joined ones,
 //! film with 3:2 pull-down, H.264 coded in field pictures). What they were is not asked of the file but of the timeline: the
 //! sound of the next clip and the chapter at its head are where that clip started then.
+//!
+//! M6.1401: a menu's background video looped for 30 seconds at most before 0.1.0-alpha.31, and a longer video was cut there. Such
+//! a loop is all of the video now, as Encore's.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use disccraft_project::{Asset, AssetId, ClipTrim, Project, Timeline, TimelineId, VideoStandard};
+use disccraft_project::{
+    Asset, AssetId, ClipTrim, MenuBackground, OLD_MAX_LOOP_SECONDS, Project, Timeline, TimelineId,
+    VideoStandard,
+};
 
 use crate::Session;
 use crate::commands::ClipPlace;
@@ -65,6 +71,40 @@ pub(crate) fn keep(project: &mut Project) {
             }
         }
     }
+}
+
+/// Gives the menus of `session`'s project, when it is from before M6.1401, all of a background video that was cut at the
+/// longest loop there was. A video that is gone, or cannot be read, may have been: the project is asked again the next time it
+/// is opened.
+pub(crate) fn play_whole_videos(session: &mut Session) {
+    if session.project.plays_whole_videos {
+        return;
+    }
+    session.sync_compositions();
+    let cut: Vec<_> = session
+        .project
+        .menus
+        .iter()
+        .filter_map(|(id, menu)| match menu.background {
+            MenuBackground::Video { asset, seconds, .. } => {
+                (seconds == OLD_MAX_LOOP_SECONDS).then_some((*id, asset))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut are_known = true;
+    for (menu, asset) in cut {
+        let whole = disccraft_dvd::loop_seconds(&session.project, asset);
+        are_known &= whole.is_some();
+        let background = session
+            .project
+            .menu_mut(menu)
+            .map(|menu| &mut menu.background);
+        if let (Some(whole), Some(MenuBackground::Video { seconds, .. })) = (whole, background) {
+            *seconds = whole.max(OLD_MAX_LOOP_SECONDS);
+        }
+    }
+    session.project.plays_whole_videos = are_known;
 }
 
 /// The frames `asset`'s file was taken to play, `rate` a second, when it is one whose last pictures were not counted.

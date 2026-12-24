@@ -6,6 +6,7 @@
 
 use crate::app::{DiscCraftApp, Selection};
 use crate::i18n::{tl, tlf};
+use crate::monitor_show::OnMonitor;
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 
@@ -188,21 +189,24 @@ impl DiscCraftApp {
             self.preview.clone()
         };
         // プレビューしていないときは、Encore と同じくタイムラインの再生ヘッドの位置の映像を映す。
-        let timeline_frame = if state.open {
-            None
-        } else {
-            self.timeline_frame(ui.ctx())
+        // M6.1424: the slideshow's, where the slideshow viewer is in front.
+        let on = if state.open { None } else { self.on_monitor() };
+        let timeline_frame = match on {
+            Some(OnMonitor::Timeline(_)) => self.timeline_frame(ui.ctx()),
+            Some(OnMonitor::Show(id)) => self.show_frame(ui.ctx(), id),
+            None => None,
         };
         let timecode = timeline_frame
             .as_ref()
             .map(|(_, timecode)| timecode.clone());
         // Encore と同じく、モニターに今の字幕を重ねる（1 本目の字幕トラック）。
-        let subtitle = match (state.open, self.viewer_timeline()) {
-            (false, Some(id)) => {
+        let subtitle = match on {
+            Some(OnMonitor::Timeline(id)) => {
                 let seconds = crate::timeline_view::playhead_seconds(ui.ctx(), id);
                 self.monitor_subtitle(id, seconds)
             }
-            _ => None,
+            Some(OnMonitor::Show(id)) => self.monitor_slide_subtitle(ui.ctx(), id),
+            None => None,
         };
 
         // プレビューでタイトルを再生しているときは、その映像（と VM が出している字幕）。
@@ -214,20 +218,20 @@ impl DiscCraftApp {
 
         // タイムラインを映しているときは Encore の操作バーと小さなタイムラインの 2 段の操作部（M6.476）、
         // プレビュー中はリモコンの操作バー。
-        let timeline = match (state.open, self.viewer_timeline()) {
-            (false, Some(id)) => Some(id),
+        let timeline = match on {
+            Some(OnMonitor::Timeline(id)) => Some(id),
             _ => None,
         };
         self.drop_stale_subtitle_edit(timeline);
         egui::Panel::bottom("monitor_controls")
             .resizable(false)
-            .show(ui, |ui| match timeline {
-                Some(id) => self.timeline_controls(ui, id),
+            .show(ui, |ui| match on {
+                Some(on) => self.timeline_controls(ui, on),
                 None => self.monitor_bar(ui, &state, timecode.as_deref()),
             });
 
         // FilmCraft と同じく、映像のまわりはパネルの地、映像は黒い画面の中に。
-        let surround = if timeline.is_some() {
+        let surround = if on.is_some() {
             crate::theme::PANEL.get()
         } else {
             crate::theme::PICTURE_BLACK
@@ -298,14 +302,19 @@ impl DiscCraftApp {
                         painter.galley(top, galley, crate::theme::PICTURE_NOTE);
                     }
                     if self.subtitle_edit.is_some() {
-                        // 字幕を追加したあと / ダブルクリックしたあとは、字幕の場所で入力する（Encore と同じ）。
-                        self.subtitle_edit_box(ui, shown);
+                        // 字幕を追加したあと / ダブルクリックしたあとは、字幕の文字の枠で入力する（Encore と同じ。
+                        // M6.1306: 枠とハンドルを出す）。
+                        self.subtitle_edit_box(ui, (screen, shown));
                     } else if let (Some(subtitle), Some(id)) = (&subtitle, timeline) {
                         let painter = ui.painter().clone();
+                        // M6.1306: drawn on the whole picture (cut to what shows), as its frame lies on it.
                         let at =
-                            self.draw_shown_subtitle(ui.ctx(), &painter, (shown, shown), subtitle);
+                            self.draw_shown_subtitle(ui.ctx(), &painter, (screen, shown), subtitle);
+                        let seconds = crate::timeline_view::playhead_seconds(ui.ctx(), id);
+                        // M6.1306: the chosen subtitle clip's frame, moved and resized there (Encore's box).
+                        let framed = self.subtitle_frame_box(ui, (screen, shown), id, seconds);
                         // A picture subtitle has no text to change (as in Encore).
-                        if subtitle.editable {
+                        if subtitle.editable && !framed {
                             let response = ui
                                 .interact(
                                     at,
@@ -315,10 +324,13 @@ impl DiscCraftApp {
                                 .named(tl!("Subtitle"), (true, false))
                                 .tip(tl!("Double-click to change the subtitle's text"));
                             if response.double_clicked() {
-                                let seconds = crate::timeline_view::playhead_seconds(ui.ctx(), id);
-                                self.edit_shown_subtitle(id, seconds);
+                                self.edit_shown_subtitle(ui.ctx(), id, seconds);
                             }
                         }
+                    } else if let Some(subtitle) = &subtitle {
+                        let painter = ui.painter().clone();
+                        let _ =
+                            self.draw_shown_subtitle(ui.ctx(), &painter, (screen, shown), subtitle);
                     }
                     if self.show_monitor_safe_areas {
                         crate::menu_editor::paint_safe_areas(ui.painter(), picture);
@@ -477,16 +489,34 @@ impl DiscCraftApp {
         let (num, den) = crate::timeline_view::frame_rate(self.session.project.settings.standard);
         let fps = f64::from(num) / f64::from(den.max(1));
         let seconds = crate::timeline_view::playhead_seconds(ctx, id);
-        // `as` saturates; the frame number is only a cache key.
+        // `as` saturates; the frame number is only a cache key (on the standard's frames, as playback's).
         let frame = (seconds * fps).round() as i64;
-        let timecode = crate::timeline_view::timecode(seconds, num, den);
+        // M6.1406: the time in its title's frames, as the Timeline Viewer and the commands count them.
+        let (tc_num, tc_den) = crate::timeline_view::timecode_rate(&self.session.project, id);
+        let timecode = crate::timeline_view::timecode(seconds, tc_num, tc_den);
         // The clip under the playhead and the place in its file (Encore: several clips on the video track).
         let clips = self.timeline_clips(id);
-        // A gap between clips shows black, as it plays on the disc.
-        if crate::playback::in_gap(&clips, seconds) && !self.is_playing() {
+        // A gap between clips shows black, as it plays on the disc (M6.1344: and so does the time after the video while the
+        // sound goes on, as in Encore CS6).
+        let black = crate::playback::in_gap(&clips, seconds)
+            || self.black_until(id, &clips, seconds).is_some();
+        // M6.1387: so is a timeline without video, whose title is black on the disc (as in Encore); the Monitor said
+        // that no disc was previewed. The black has the timeline's shape (it was 4:3 on a 16:9 timeline too).
+        let empty = self
+            .session
+            .project
+            .timeline(id)
+            .is_some_and(disccraft_project::Timeline::is_empty);
+        if empty || (black && self.playback.is_none()) {
+            let (width, height) = self.monitor_frame_size(id);
+            let shape = if u64::from(width) * 3 > u64::from(height) * 4 {
+                [16, 9]
+            } else {
+                [4, 3]
+            };
             let black = ctx.load_texture(
                 "monitor_gap_black",
-                egui::ColorImage::filled([4, 3], crate::theme::PICTURE_BLACK),
+                egui::ColorImage::filled(shape, crate::theme::PICTURE_BLACK),
                 egui::TextureOptions::NEAREST,
             );
             self.monitor_note = None;
@@ -494,6 +524,52 @@ impl DiscCraftApp {
         }
         let (clip, local) = crate::playback::clip_at(&clips, seconds)?;
         let video = clip.asset;
+        // M6.1336: a still clip shows its picture, placed as its Scale says: the same at each of its frames.
+        if let Some((index, scale)) = self.still_clip_at(id, &clips, &clip) {
+            // (Below the frames: the Scale's number with the frame's shape and standard the picture is placed on.)
+            let wide = self
+                .session
+                .project
+                .timeline(id)
+                .is_some_and(|found| found.wide(&self.session.project.settings));
+            let project = &self.session.project;
+            let pal = project.timeline(id).is_some_and(|found| {
+                crate::preview_playback::title_standard(project, found)
+                    == disccraft_project::VideoStandard::Pal
+            });
+            // (M6.1353: and whether the title is made in HD, whose frame the picture is placed on.)
+            let hd = self
+                .session
+                .project
+                .timeline(id)
+                .and_then(|found| crate::preview_playback::title_hd(&self.session.project, found))
+                .is_some();
+            let key = -1
+                - (i64::from(scale)
+                    | (i64::from(wide) << 4)
+                    | (i64::from(pal) << 5)
+                    | (i64::from(hd) << 6));
+            let cached = self
+                .monitor_frame
+                .as_ref()
+                .filter(|(asset, cached, _)| *asset == video.0 && *cached == key)
+                .map(|(_, _, texture)| texture.clone());
+            if let Some(texture) = cached {
+                return Some((texture, timecode));
+            }
+            let (width, height, rgb) =
+                disccraft_engine::still_clip_frame(&self.session.project, id, index)?;
+            let picture = disccraft_engine::PlayerFrame {
+                seconds,
+                width,
+                height,
+                rgb,
+            };
+            let texture = rgb_texture(ctx, "monitor_frame", &picture)?;
+            self.monitor_note = None;
+            self.monitor_frame = Some((video.0, key, texture.clone()));
+            return Some((texture, timecode));
+        }
 
         let cached = self
             .monitor_frame
@@ -505,7 +581,7 @@ impl DiscCraftApp {
         }
 
         // While it plays, the monitor shows the player's frames.
-        if self.is_playing()
+        if self.playback.is_some()
             && let Some((_, _, texture)) = &self.monitor_frame
         {
             return Some((texture.clone(), timecode));
@@ -520,6 +596,20 @@ impl DiscCraftApp {
         // The frame of the file: the position in the clip, on the frame grid.
         let at = (local * fps).round().max(0.0) / fps;
         let key = (video.0, frame);
+        let of = disccraft_engine::FrameOf::File(path);
+        self.loaded_frame(ctx, (of, at, fps), key, size)
+            .map(|texture| (texture, timecode))
+    }
+
+    /// The picture named `key`: `of` at `at` seconds, on frames of `fps` a second, at `size`. It is made on the loader's
+    /// thread; until it comes, what the Monitor shows.
+    pub(crate) fn loaded_frame(
+        &mut self,
+        ctx: &egui::Context,
+        (of, at, fps): (disccraft_engine::FrameOf, f64, f64),
+        key: (u64, i64),
+        size: (u32, u32),
+    ) -> Option<egui::TextureHandle> {
         if let Some((asked, picture)) = self.monitor_loader.take() {
             let texture = match picture.and_then(|picture| {
                 rgb_texture(ctx, "monitor_frame", &picture).ok_or_else(String::new)
@@ -547,12 +637,12 @@ impl DiscCraftApp {
             self.monitor_frame = Some((asked.key.0, asked.key.1, texture.clone()));
             if asked.key == key && asked.size == size {
                 self.monitor_wanted = None;
-                return Some((texture, timecode));
+                return Some(texture);
             }
         }
         if self.monitor_wanted != Some((key, size)) {
             self.monitor_loader.request(disccraft_engine::FrameRequest {
-                path,
+                of,
                 seconds: at,
                 size,
                 fps,
@@ -564,22 +654,51 @@ impl DiscCraftApp {
         // Until it comes, the monitor keeps what it shows.
         self.monitor_frame
             .as_ref()
-            .map(|(_, _, texture)| (texture.clone(), timecode))
+            .map(|(_, _, texture)| texture.clone())
     }
 
-    /// The size the monitor shows timeline `id` at, in square pixels: a Blu-ray HD disc's HD frame, else the SD
-    /// frame at the timeline's aspect (16:9 or 4:3).
+    /// M6.1336: when `clip` (one of `clips` of timeline `id`) is a still clip, its index and its Scale's number.
+    pub(crate) fn still_clip_at(
+        &self,
+        id: disccraft_project::TimelineId,
+        clips: &[crate::playback::ClipSpan],
+        clip: &crate::playback::ClipSpan,
+    ) -> Option<(usize, u8)> {
+        let project = &self.session.project;
+        let asset = project.assets.get(&clip.asset)?;
+        if asset.kind != disccraft_project::AssetKind::Image {
+            return None;
+        }
+        let index = clips
+            .iter()
+            .position(|span| span.start == clip.start && span.asset == clip.asset)?;
+        let scale = project.timeline(id)?.still_scale(index);
+        let number = disccraft_project::SlideScale::ALL
+            .iter()
+            .position(|found| *found == scale)
+            .and_then(|at| u8::try_from(at).ok())
+            .unwrap_or(0);
+        Some((index, number))
+    }
+
+    /// The size the monitor shows timeline `id` at, in square pixels: a Blu-ray HD title's HD frame (M6.1321: also one
+    /// an SD Blu-ray keeps HD), else the SD frame at the timeline's aspect (16:9 or 4:3).
     pub(crate) fn monitor_frame_size(&self, id: disccraft_project::TimelineId) -> (u32, u32) {
-        let settings = &self.session.project.settings;
-        if let Some((width, height, _, _)) = crate::preview_playback::disc_hd(settings) {
+        let project = &self.session.project;
+        let settings = &project.settings;
+        let timeline = project.timeline(id);
+        let hd = match timeline {
+            Some(timeline) => crate::preview_playback::title_hd(project, timeline),
+            None => crate::preview_playback::disc_hd(settings),
+        };
+        if let Some((width, height, _, _)) = hd {
             return (width, height);
         }
-        let wide = self
-            .session
-            .project
-            .timeline(id)
-            .is_some_and(|timeline| timeline.wide(settings));
-        crate::preview_playback::sd_size(wide, settings.standard)
+        let wide = timeline.is_some_and(|timeline| timeline.wide(settings));
+        let standard = timeline.map_or(settings.standard, |timeline| {
+            crate::preview_playback::title_standard(project, timeline)
+        });
+        crate::preview_playback::sd_size(wide, standard)
     }
 
     /// プレビュー中のメニューを、プロジェクトの描画で映す。
@@ -698,7 +817,7 @@ impl DiscCraftApp {
         };
 
         let value = self.with_player_settings(json!({ "path": path }));
-        self.playback = None;
+        self.stop_playback();
         if !self.preview_player_accepts() {
             return;
         }
@@ -1116,6 +1235,7 @@ mod tests {
             seconds: 0.0,
             layer_break: None,
             left_off: Vec::new(),
+            warnings: Vec::new(),
         };
         let iso = dir.join("disc.iso");
         std::fs::write(&iso, b"x").unwrap();
@@ -1194,6 +1314,81 @@ mod tests {
             window.app.status
         );
         assert!(window.app.session.project.settings.layer_break.is_some());
+    }
+
+    /// M6.1387: an empty timeline shows black in the Monitor, as its title is black on the disc (it said "Not
+    /// previewing. Build first, then choose Open Build Output.", the Project Preview's words), and the black of a gap
+    /// or of an empty timeline has the timeline's shape: it was 4:3 on a 16:9 timeline too, so the screen changed its
+    /// shape between a clip and a gap.
+    #[test]
+    fn a_gap_and_an_empty_timeline_are_black_in_the_timelines_shape() {
+        use crate::app::Selection;
+        use crate::i18n::tl;
+        use disccraft_project::TimelineId;
+        let dir = disccraft_test_support::TempDir::new("monitor-black-shape").unwrap();
+        let png = dir.join("photo.png");
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 64, 48);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let pixels: Vec<u8> = (0..64 * 48).flat_map(|_| [230_u8, 20, 20]).collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+        std::fs::write(&png, bytes).unwrap();
+        let mut window = crate::ui_test::Window::new();
+        let ctx = window.ctx.clone();
+        let timeline = |window: &mut crate::ui_test::Window, params| {
+            TimelineId(
+                window
+                    .run("timeline.create", params)
+                    .get("timeline")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap(),
+            )
+        };
+        let empty = timeline(&mut window, json!({}));
+        for (aspect, shape) in [("16:9", [16, 9]), ("4:3", [4, 3])] {
+            let _ = window.run(
+                "timeline.setAspect",
+                json!({ "timeline": empty.0, "aspect": aspect }),
+            );
+            window.app.select(Selection::Timeline(empty));
+            let _ = window.settle();
+            let words = tl!("Not previewing. Build first, then choose Open Build Output.");
+            assert!(!window.shows(words), "{aspect}: {:?}", window.shown);
+            let (black, _) = window.app.timeline_frame(&ctx).expect("black");
+            assert_eq!(black.size(), shape, "the empty {aspect} timeline");
+        }
+        let asset = window
+            .run("asset.import", json!({ "path": png }))
+            .get("asset")
+            .cloned()
+            .unwrap();
+        let gapped = timeline(&mut window, json!({ "asset": asset }));
+        let _ = window.run(
+            "timeline.appendVideo",
+            json!({ "timeline": gapped.0, "asset": asset, "stillSeconds": 1 }),
+        );
+        let _ = window.run(
+            "timeline.moveVideo",
+            json!({ "timeline": gapped.0, "clip": 1, "timecode": "00:00:20;00" }),
+        );
+        let _ = window.run(
+            "timeline.setAspect",
+            json!({ "timeline": gapped.0, "aspect": "16:9" }),
+        );
+        window.app.select(Selection::Timeline(gapped));
+        let _ = window.settle();
+        let clips = window.app.timeline_clips(gapped);
+        let (first, second) = (clips.first().unwrap(), clips.get(1).unwrap());
+        let gap = first.start + first.duration + 1.0;
+        assert!(gap < second.start, "{clips:?}");
+        crate::timeline_view::set_playhead_seconds(&ctx, gapped, gap);
+        let (black, _) = window.app.timeline_frame(&ctx).expect("black");
+        assert_eq!(black.size(), [16, 9], "the gap of a 16:9 timeline");
     }
 
     #[test]

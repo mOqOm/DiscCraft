@@ -10,7 +10,7 @@ use disccraft_engine::{Session, commands};
 use disccraft_project::Project;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// What every client is told at `initialize`.
@@ -85,7 +85,12 @@ impl Tools for EngineTools {
     fn call(&mut self, name: &str, args: &Value) -> Value {
         match name {
             "disccraft_commands" => success(&command_list()),
-            "disccraft_inspect" => inspect_tool(&mut self.session),
+            "disccraft_inspect" => {
+                // M6.1457: it says it changes nothing, and so writes nothing to the media cache either (what it learns of
+                // media files is known until the server ends).
+                let _unwritten = disccraft_engine::NoCacheWrites::new();
+                inspect_tool(&mut self.session)
+            }
             "disccraft_execute" => execute_tool(&mut self.session, &self.guard, args),
             _ => text_result(format!("unknown tool: {name}"), true),
         }
@@ -165,9 +170,9 @@ impl OpenProject for OwnProject<'_> {
         Ok(self.0.path.clone())
     }
 
-    /// (Only the application's window takes the transcodes of an unsaved project along.)
+    /// M6.1356: the session's own first save takes the transcodes its builds kept beside their output along too.
     fn unsaved_cache(&mut self) -> Result<Option<PathBuf>, String> {
-        Ok(None)
+        Ok(self.0.unsaved_cache().map(Path::to_path_buf))
     }
 
     fn project(&mut self) -> Result<Rc<Project>, String> {

@@ -43,6 +43,12 @@ pub fn jump_ss_vmgm_pgcn(p: u16) -> Cmd {
     [0x30, 0x06, hi(p), lo(p), 0x00, 0xC0, 0x00, 0x00]
 }
 
+/// Constructs `JumpSS VTSM vts v, ttn t, menu m` (M6.1301): menu `m` (3 root … 7 PTT) of title set `v`, for its title
+/// `t` (byte 3 the title, byte 4 the set, byte 5 the VTSM domain `0x80` with the menu; as Encore writes it).
+pub fn jump_ss_vtsm(vts: u8, ttn: u8, menu: u8) -> Cmd {
+    [0x30, 0x06, 0x00, ttn, vts, 0x80 | (menu & 0x0F), 0x00, 0x00]
+}
+
 /// Constructs `CallSS VMGM pgcn p, rsm_cell r`.
 pub fn call_ss_vmgm_pgcn(p: u16, rsm_cell: u8) -> Cmd {
     [0x30, 0x08, hi(p), lo(p), rsm_cell & 0x0F, 0xC0, 0x00, 0x00]
@@ -208,6 +214,34 @@ pub fn set_stn(audio: Option<u8>, subpicture: Option<(bool, u8)>) -> Cmd {
     [0x51, 0x01, 0x00, a, s, 0x00, 0x00, 0x00]
 }
 
+/// The PGC `LinkPGCN p` (as [`link_pgcn`] makes it, without a compare) links to (M6.1301).
+pub(crate) fn link_pgcn_target(command: &Cmd) -> Option<u16> {
+    match *command {
+        [0x20, 0x04, 0x00, 0x00, 0x00, 0x00, high, low] => Some(u16::from_be_bytes([high, low])),
+        _ => None,
+    }
+}
+
+/// The title `JumpTT t` (as [`jump_tt`] makes it, without a compare) jumps to (M6.1301).
+pub(crate) fn jump_tt_target(command: &Cmd) -> Option<u8> {
+    match *command {
+        [0x30, 0x02, 0x00, 0x00, 0x00, title, 0x00, 0x00] => Some(title),
+        _ => None,
+    }
+}
+
+/// Whether `command` is a jump a title set's menu cannot run as the VMGM's menus do (M6.1301; MPUCoder's table of
+/// jumps): `JumpTT` (the VMGM's menus and the first play alone), `JumpVTS_TT` and `JumpVTS_PTT` (in the set itself),
+/// `CallSS` (a title's), or a `LinkPGCN` (to a PGC of the domain that runs it), each with a compare too.
+pub(crate) fn is_vmgm_only(command: &Cmd) -> bool {
+    let [kind, sub, ..] = *command;
+    match kind {
+        0x30 => matches!(sub & 0x0F, 2 | 3 | 5 | 8),
+        0x20 => sub & 0x0F == 4,
+        _ => false,
+    }
+}
+
 /// Constructs `if (GPRM a != GPRM b) CallSS VMGM pgcn p`.
 pub fn if_ne_regs_call_ss_vmgm_pgcn(a: u8, b: u8, p: u16) -> Cmd {
     [
@@ -265,6 +299,10 @@ mod tests {
             [0x30, 0x06, 0x01, 0x02, 0x00, 0xC0, 0x00, 0x00]
         );
         assert_eq!(
+            super::jump_ss_vtsm(2, 1, 3),
+            [0x30, 0x06, 0x00, 0x01, 0x02, 0x83, 0x00, 0x00]
+        );
+        assert_eq!(
             call_ss_vmgm_pgcn(4, 0),
             [0x30, 0x08, 0x00, 0x04, 0x00, 0xC0, 0x00, 0x00]
         );
@@ -304,6 +342,37 @@ mod tests {
             if_eq_regs_jump_tt(3, 5, 2),
             [0x30, 0x22, 0x00, 0x00, 0x00, 0x02, 0x03, 0x05]
         );
+    }
+
+    /// M6.1301: the links and jumps a title set's menu takes through the VMGM.
+    #[test]
+    fn jumps_are_told_apart() {
+        assert_eq!(super::link_pgcn_target(&link_pgcn(0x0304)), Some(0x0304));
+        assert_eq!(super::link_pgcn_target(&if_eq_link_pgcn(2, 5, 7)), None);
+        assert_eq!(super::jump_tt_target(&jump_tt(9)), Some(9));
+        assert_eq!(super::jump_tt_target(&if_eq_regs_jump_tt(3, 5, 2)), None);
+        for vmgm_only in [
+            jump_tt(1),
+            jump_vts_tt(1),
+            call_ss_vmgm_pgcn(4, 0),
+            if_eq_link_pgcn(2, 5, 7),
+            if_eq_regs_jump_tt(3, 5, 2),
+            link_pgcn(3),
+        ] {
+            assert!(super::is_vmgm_only(&vmgm_only), "{vmgm_only:02x?}");
+        }
+        for anywhere in [
+            exit(),
+            jump_ss_vmgm_pgcn(3),
+            super::jump_ss_vtsm(1, 1, 3),
+            super::rsm(),
+            link_pgn(1, 2),
+            set_gprm(2, 5),
+            set_hl_btnn(3),
+            super::set_stn(Some(1), None),
+        ] {
+            assert!(!super::is_vmgm_only(&anywhere), "{anywhere:02x?}");
+        }
     }
 
     #[test]

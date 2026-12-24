@@ -294,6 +294,10 @@ pub enum BurnStep {
     Verifying,
 }
 
+/// What a [`BurnError::System`] of code 0 says when the writing stopped without an answer of the system's: its thread
+/// ended without one (M6.1439: the window says it in its own language).
+pub const WRITING_STOPPED: &str = "the disc writing stopped unexpectedly";
+
 /// Why a disc could not be written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BurnError {
@@ -682,7 +686,7 @@ mod imp {
         thread.join().unwrap_or_else(|_| {
             Err(BurnError::System {
                 code: 0,
-                message: "the disc writing stopped unexpectedly".to_owned(),
+                message: super::WRITING_STOPPED.to_owned(),
             })
         })
     }

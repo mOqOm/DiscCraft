@@ -10,36 +10,43 @@
 //! changes the menu (a subtitle or commentary switch, another page, another menu) has nothing to link on a DVD and is
 //! left out. The buttons keep their places, scaled from the menu's picture
 //! (1920 x 1080) to the DVD frame, and their highlights are the shapes of their selected pictures (the IG objects'
-//! opaque pixels). The background is the first 30 seconds (a DVD motion menu's loop at most) of the menu playlist's
-//! video, with its sound, played as often as the disc plays it (M6.1180: of a clip that has the same play several times in
-//! a row, the one play); of a still menu it is the picture that stays
+//! opaque pixels). The background is the menu playlist's video, with its sound (M6.1401: its first 30
+//! seconds, a motion menu's longest loop then), played as often as the disc plays it (M6.1180: of a clip that has the
+//! same play several times in a row, the one play); of a still menu it is the picture that stays
 //! (M6.1025); over it, as one picture, what the disc draws of the buttons themselves (their normal pictures, M6.1025).
 //! The menu is a draft: a DVD menu of the same buttons, to be arranged further by hand or with
 //! an AI agent (MCP).
+//!
+//! M6.1447: what the disc chooses before its menu (the sound and the subtitles of its SetStream) becomes the project's
+//! Set Audio and Set Subtitle; and, when asked (`beforeMenu`), what it plays before the menu (warnings, logos) comes
+//! in as timelines that the disc plays first, one after another, and then the menu, with the user operations the disc
+//! prohibits while they play.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::bluray::{
     Disc, Layout, answer_subtitles, clip_file, disc_title, file_stem, frames_of, import_playlist,
-    job_file, layout, mark_frame, open_disc, outline_of,
+    job_file, layout, mark_frame, open_disc, outline_of, stream_name,
 };
 use super::bluray_rounds::{self, Rounds};
-use super::bluray_streams::{self, Kind};
+use super::bluray_streams::{self, Chooser, Kind};
 use super::{always_enabled, object};
 use crate::params::{opt_bool, req_str};
 use crate::{CommandResult, CommandSpec, Session};
-use disccraft_bdmv::outline::{Outline, OutlineStill};
+use disccraft_bdmv::outline::{Outline, OutlineStill, OutlineStream};
 use disccraft_pgs::ig::{IgButton, IgObject};
 use disccraft_project::{
-    AssetId, GraphicKind, Link, Menu, MenuBackground, MenuGraphic, MenuId, MenuLoops, Rect,
-    Subpicture, TimelineId,
+    AssetId, GraphicKind, Link, MAX_MENU_SECONDS, MAX_MOVING_MENU_SECONDS, Menu, MenuBackground,
+    MenuGraphic, MenuId, MenuLoops, Rect, Subpicture, SubtitleDefault, TimelineId,
 };
 use disccraft_vm::{BdDisc, BdLocation, BdMenu, BdState, BdVm, Key};
 use serde_json::Value;
 
 /// The most playlists a disc plays (warnings, logos) before its first menu is looked for.
 const MAX_BEFORE_MENU: usize = 32;
+/// M6.1447: the most of them that come in as timelines; the rest are named.
+const MAX_INTROS: usize = 16;
 /// The most playlists one press of a button plays one after another that become timelines.
 const MAX_PLAYS: usize = 64;
 /// The longest way to another menu (a button's transition) that is not a film to bring in: 3 seconds at 45 kHz.
@@ -48,8 +55,6 @@ const MAX_TRANSITION: u64 = 135_000;
 const MAX_STILL: u32 = 90_000;
 /// How many plays of a menu are followed before it counts as one that plays for ever.
 const MAX_LOOPS: u16 = 200;
-/// A DVD motion menu's longest loop, seconds.
-const MOTION_SECONDS: u32 = 30;
 /// The most lines of a standard-definition picture, which is 4:3 or 16:9.
 const SD_LINES: u16 = 576;
 /// The largest picture a Blu-ray menu is drawn on.
@@ -68,11 +73,34 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[CommandSpec {
     label: "Import Blu-ray Menu",
     menu: &["File", "Import"],
     shortcut: None,
-    params: r#"{"path": string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}"#,
+    params: r#"{"path": string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs), "beforeMenu"?: bool (true: what the disc plays before its menu comes in too, played first)} → {"menu", "buttons", "timelines": [id], "beforeMenu": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}"#,
     enabled: always_enabled,
     run: run_import_menu,
     journal: true,
 }];
+
+/// What the import says after the name of a stream of the menu's sound it leaves out (M6.1374: `jpn DTS (a menu's sound
+/// is LPCM or Dolby Digital)`): the window names those streams so, in its language.
+pub const NOT_MENU_SOUND: &str = "a menu's sound is LPCM or Dolby Digital";
+
+/// Whether a menu of the clip whose sound streams are `audio` has its sound (LPCM or Dolby Digital, of a menu that is
+/// not a still), and, M6.1374, what is left out of it: when it has none of those, each of its streams, named with
+/// [`NOT_MENU_SOUND`] (the menu was silent, and said nothing of it).
+fn menu_sound(is_still: bool, audio: &[OutlineStream]) -> (bool, Vec<String>) {
+    let has_sound = !is_still
+        && audio
+            .iter()
+            .any(|stream| matches!(stream.coding, 0x80 | 0x81));
+    let left_out = if is_still || has_sound {
+        Vec::new()
+    } else {
+        audio
+            .iter()
+            .map(|stream| format!("{} ({NOT_MENU_SOUND})", stream_name(stream)))
+            .collect()
+    };
+    (has_sound, left_out)
+}
 
 /// The DVD subpicture of a button's highlight picture `object` scaled to `width` x `height`: a pixel is the
 /// highlight (colour 1) where any opaque pixel of the picture falls in it, so thin strokes stay.
@@ -181,17 +209,104 @@ impl Pressed<'_> {
     /// M6.1026: gives the button `button` (its menu, its place there) the sound and the subtitles it chooses, of the
     /// `titles` it plays. The choice was dropped, so a film's Japanese and English buttons both played the first sound.
     fn choose(&self, session: &mut Session, button: (MenuId, usize), titles: &[TimelineId]) {
-        if let Some(stream) = self.audio {
-            bluray_streams::choose(session, button, titles, (Kind::Sound, stream));
+        let by = Chooser::Button(button.0, button.1);
+        choose_streams(session, by, titles, (self.audio, self.subtitle));
+    }
+}
+
+/// `by` (a button, or the disc as it starts) chooses the sound `audio` and the subtitles `subtitle` (as [`Pressed`]
+/// has them) of the `titles` it plays.
+fn choose_streams(
+    session: &mut Session,
+    by: Chooser,
+    titles: &[TimelineId],
+    (audio, subtitle): (Option<u16>, Option<(bool, u16)>),
+) {
+    if let Some(stream) = audio {
+        bluray_streams::choose(session, by, titles, (Kind::Sound, stream));
+    }
+    match subtitle {
+        Some((true, stream)) => {
+            bluray_streams::choose(session, by, titles, (Kind::Subtitles, stream));
         }
-        match self.subtitle {
-            Some((true, stream)) => {
-                bluray_streams::choose(session, button, titles, (Kind::Subtitles, stream));
-            }
-            Some((false, _)) => bluray_streams::hide_subtitles(session, button, titles),
-            None => {}
+        Some((false, _)) => bluray_streams::hide_subtitles(session, by, titles),
+        None => {}
+    }
+}
+
+/// M6.1447: the disc at its first menu, from its start, and what it played before (warnings, logos): each playlist with
+/// the mark it started at. A disc that goes round without a menu is followed [`MAX_BEFORE_MENU`] playlists far.
+fn to_the_menu(navigation: &BdDisc) -> Result<(BdVm<'_>, Vec<(u32, u32)>), String> {
+    let follow =
+        |error: disccraft_vm::VmError| format!("the disc's navigation cannot be followed: {error}");
+    let mut vm = BdVm::start(navigation).map_err(follow)?;
+    let mut before = Vec::new();
+    for _ in 0..MAX_BEFORE_MENU {
+        let location = vm.state().location;
+        if vm.menu().is_some() || location == BdLocation::Stopped {
+            break;
+        }
+        if let BdLocation::Playing { playlist, mark } = location {
+            before.push((playlist, mark));
+        }
+        vm.finish().map_err(follow)?;
+    }
+    Ok((vm, before))
+}
+
+/// M6.1447: of what the disc played before its menu (`before`), what comes in to play first: in its order, without the
+/// menu's playlist, up to the first that comes again (a disc that goes round a warning); and the playlists past
+/// [`MAX_INTROS`], which are left out.
+fn intros(before: &[(u32, u32)], menu_playlist: u32) -> (Vec<(u32, u32)>, Vec<u32>) {
+    let mut plays: Vec<(u32, u32)> = Vec::new();
+    let mut past: Vec<u32> = Vec::new();
+    for (playlist, mark) in before
+        .iter()
+        .filter(|(playlist, _)| *playlist != menu_playlist)
+    {
+        if plays.iter().any(|(played, _)| played == playlist) || past.contains(playlist) {
+            break;
+        }
+        if plays.len() < MAX_INTROS {
+            plays.push((*playlist, *mark));
+        } else {
+            past.push(*playlist);
         }
     }
+    (plays, past)
+}
+
+/// M6.1447: the sound and the subtitles the disc chose before its menu (by SetStream), as [`Pressed`] has them; none
+/// when it read the player's languages (they read 0 here: on another player it may choose others).
+fn chosen_before(shown: &BdState) -> (Option<u16>, Option<(bool, u16)>) {
+    if shown.asked_languages {
+        return (None, None);
+    }
+    (
+        shown.chosen.0.then_some(shown.audio),
+        shown.chosen.1.then_some(shown.subtitle),
+    )
+}
+
+/// M6.1447: the disc's choice before its menu (`chosen`) becomes the project's Set Audio and Set Subtitle, of the
+/// first of `titles` that has the stream, where the project has none of its own.
+fn choose_at_start(
+    session: &mut Session,
+    titles: &[TimelineId],
+    (audio, subtitle): (Option<u16>, Option<(bool, u16)>),
+) {
+    let settings = &session.project.settings;
+    let audio = audio.filter(|_| settings.audio_default.is_none());
+    let subtitle = subtitle.filter(|_| settings.subtitle_default == SubtitleDefault::NoChange);
+    choose_streams(session, Chooser::Disc, titles, (audio, subtitle));
+}
+
+/// M6.1447: the user operations the playlist `outline` prohibits all through: its own, and those that each of its play
+/// items prohibits.
+fn prohibited(outline: &Outline) -> Vec<disccraft_project::UserOp> {
+    let items = outline.items.iter().map(|item| item.uo_mask);
+    let every_item = items.reduce(|all, mask| all & mask).unwrap_or(0);
+    disccraft_build::prohibited_by(outline.uo_mask | every_item)
 }
 
 /// What plays from where `vm` is, without a key pressed, until a menu is up: the playlists, each with the mark it
@@ -446,9 +561,10 @@ impl Ends {
         (*end != after).then_some(after)
     }
 
-    /// The disc starts with the menu, and its titles `timelines` go back to it (or on to what the disc plays after
-    /// them), unless the project says otherwise.
-    fn apply(&self, session: &mut Session, timelines: &[TimelineId]) {
+    /// The disc starts with the menu (M6.1447: with `start` when it has what the disc plays before it, and then the
+    /// menu), and its titles `timelines` go back to it (or on to what the disc plays after them), unless the project
+    /// says otherwise. Whether the disc's start is the project's.
+    fn apply(&self, session: &mut Session, timelines: &[TimelineId], start: &Way) -> bool {
         let settings = &mut session.project.settings;
         let first_is_ours = match &settings.first_play {
             Link::NotSet => true,
@@ -456,7 +572,12 @@ impl Ends {
             _ => false,
         };
         if first_is_ours {
-            settings.first_play = self.menu.clone();
+            settings.first_play = start
+                .first()
+                .map_or_else(|| self.menu.clone(), |(_, link)| link.clone());
+            if settings.first_play_override.is_none() {
+                settings.first_play_override = self.override_of(start);
+            }
         }
         if settings.title_remote == Link::NotSet {
             settings.title_remote = self.menu.clone();
@@ -478,6 +599,7 @@ impl Ends {
                 found.end_action = next;
             }
         }
+        first_is_ours
     }
 }
 
@@ -548,7 +670,7 @@ impl LeftAlone {
     fn apply(&self, found: &mut Menu, still: OutlineStill, next: Option<Link>) {
         if matches!(found.background, MenuBackground::Image { .. }) {
             if let (OutlineStill::Seconds(held), Some(next)) = (still, next) {
-                found.duration_seconds = Some(u32::from(held.max(1)));
+                found.duration_seconds = Some(u32::from(held).clamp(1, MAX_MENU_SECONDS));
                 found.end_action = next;
             }
             return;
@@ -567,18 +689,11 @@ impl LeftAlone {
 fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
     let path = req_str(params, "path")?;
     let later = opt_bool(params, "subtitlesLater")?.unwrap_or(false);
+    let before_menu = opt_bool(params, "beforeMenu")?.unwrap_or(false);
     let disc = open_disc(&path)?;
     let navigation = disccraft_vm::load_bdmv(&disc.bdmv)
         .map_err(|error| format!("the disc's navigation cannot be read: {error}"))?;
-    let follow =
-        |error: disccraft_vm::VmError| format!("the disc's navigation cannot be followed: {error}");
-    let mut vm = BdVm::start(&navigation).map_err(follow)?;
-    for _ in 0..MAX_BEFORE_MENU {
-        if vm.menu().is_some() || vm.state().location == BdLocation::Stopped {
-            break;
-        }
-        vm.finish().map_err(follow)?;
-    }
+    let (vm, before) = to_the_menu(&navigation)?;
     let Some((menu, view)) = vm.menu() else {
         return Err("the disc shows no menu".to_string());
     };
@@ -625,10 +740,20 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
     let mut subtitle_jobs = Vec::new();
     let mut subtitles_left_out: Vec<String> = Vec::new();
     let mut tried: Vec<u32> = Vec::new();
+    // M6.1447: what the disc plays before its menu, after the rest (the main film stays the first timeline).
+    let (intro_plays, past) = if before_menu {
+        intros(&before, menu_playlist)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    left_out.extend(past.iter().map(|playlist| {
+        format!("playlist {playlist:05}: more than {MAX_INTROS} play before the menu")
+    }));
     for (playlist, _) in pressed
         .iter()
         .flat_map(|pressed| &pressed.plays)
         .chain(&alone.plays)
+        .chain(&intro_plays)
     {
         if tried.contains(playlist) {
             continue;
@@ -654,7 +779,7 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
         }
     }
 
-    // The background: the first seconds of the menu playlist's video, with its sound; M6.1025: of a still menu its
+    // The background: the menu playlist's video, with its sound; M6.1025: of a still menu its
     // picture (it was a video of one second, played again and again).
     let background_file = clip_file(&disc.bdmv, &first.clip);
     let name = disc_title(&disc.bdmv).unwrap_or_else(|| "Blu-ray".to_string());
@@ -704,13 +829,11 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
         || u64::from(first.length()),
         |(rounds, _)| pictures(rounds.intro.saturating_add(rounds.part), rounds),
     );
-    // `as` saturates; a menu's loop is minutes long at most.
-    let seconds = ((length as f64 / 45_000.0).floor() as u32).clamp(1, MOTION_SECONDS);
-    let has_sound = !is_still
-        && first
-            .audio
-            .iter()
-            .any(|stream| matches!(stream.coding, 0x80 | 0x81));
+    // `as` saturates; a menu's loop is minutes long at most. (M6.1401: 30 seconds of it were taken.)
+    let seconds = ((length as f64 / 45_000.0).floor() as u32).clamp(1, MAX_MOVING_MENU_SECONDS);
+    // M6.1374: a sound the menu cannot have (DTS, Dolby TrueHD) is named among what was left out.
+    let (has_sound, sound_left_out) = menu_sound(is_still, &first.audio);
+    left_out.extend(sound_left_out);
 
     let menu_id: MenuId = session
         .project
@@ -749,11 +872,15 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
     };
     let ways: Vec<Way> = pressed.iter().map(|one| way_of(&one.plays)).collect();
     let alone_way = way_of(&alone.plays);
+    let intro_way = way_of(&intro_plays);
     let menu_link = Link::Menu {
         id: menu_id,
         button: None,
     };
-    let ends = Ends::new(menu_link, ways.iter().chain([&alone_way]).collect());
+    let ends = Ends::new(
+        menu_link,
+        ways.iter().chain([&alone_way, &intro_way]).collect(),
+    );
 
     // The buttons that play something, at their places, with their highlights.
     let mut kept: HashMap<u16, usize> = HashMap::new();
@@ -896,7 +1023,27 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
 
     let imported_timelines: Vec<TimelineId> =
         targets.values().map(|target| target.timeline).collect();
-    ends.apply(session, &imported_timelines);
+    if ends.apply(session, &imported_timelines, &intro_way) {
+        let titles: Vec<TimelineId> = ways
+            .iter()
+            .chain([&alone_way, &intro_way])
+            .flatten()
+            .map(|(title, _)| *title)
+            .collect();
+        choose_at_start(session, &titles, chosen_before(&shown));
+    }
+    // M6.1447: what plays before the menu keeps what the disc prohibits while it plays (skipping a warning).
+    for (playlist, _) in &intro_plays {
+        let Some(target) = targets.get(playlist) else {
+            continue;
+        };
+        if let Some(found) = session.project.timeline_mut(target.timeline)
+            && found.prohibited_ops.is_empty()
+        {
+            found.prohibited_ops = prohibited(&target.outline);
+        }
+    }
+    let intro_timelines: Vec<u64> = intro_way.iter().map(|(timeline, _)| timeline.0).collect();
 
     let mut timelines: Vec<u64> = imported_timelines
         .iter()
@@ -913,6 +1060,7 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
         ("menu", Value::from(menu_id.0)),
         ("buttons", Value::from(kept.len())),
         ("timelines", Value::from(timelines)),
+        ("beforeMenu", Value::from(intro_timelines)),
         ("leftOut", Value::from(left_out)),
         ("assets", Value::from(assets)),
         ("background", Value::from(background.0)),
@@ -925,8 +1073,39 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{highlight, scaled};
+    use super::{MAX_INTROS, NOT_MENU_SOUND, chosen_before, highlight, intros, menu_sound, scaled};
+    use disccraft_bdmv::outline::OutlineStream;
     use disccraft_pgs::ig::IgObject;
+
+    /// M6.1374: a moving menu has the sound of its clip when the clip has LPCM or Dolby Digital; when it has only other
+    /// sound (DTS, Dolby TrueHD), that is named among what was left out (the menu was silent, and nothing said so). A
+    /// still menu has no sound, and a clip without sound leaves nothing out.
+    #[test]
+    fn a_menu_sound_it_cannot_have_is_named() {
+        let stream = |coding, language: &[u8; 3]| OutlineStream {
+            coding,
+            language: *language,
+            pid: Some(0x1100),
+        };
+        let dts = [stream(0x82, b"jpn"), stream(0x83, b"eng")];
+        assert_eq!(
+            menu_sound(false, &dts),
+            (
+                false,
+                vec![
+                    format!("jpn DTS ({NOT_MENU_SOUND})"),
+                    format!("eng Dolby TrueHD ({NOT_MENU_SOUND})"),
+                ]
+            )
+        );
+        assert_eq!(menu_sound(true, &dts), (false, Vec::new()));
+        for coding in [0x80, 0x81] {
+            let with = [stream(0x82, b"jpn"), stream(coding, b"jpn")];
+            assert_eq!(menu_sound(false, &with), (true, Vec::new()), "{coding:#x}");
+            assert_eq!(menu_sound(true, &with), (false, Vec::new()), "{coding:#x}");
+        }
+        assert_eq!(menu_sound(false, &[]), (false, Vec::new()));
+    }
 
     #[test]
     fn a_highlight_keeps_thin_strokes_when_it_is_made_smaller() {
@@ -950,5 +1129,37 @@ mod tests {
         assert_eq!(scaled(1920, 1920, 720), 720);
         assert_eq!(scaled(522, 1920, 720), 196);
         assert_eq!(scaled(1080, 1080, 480), 480);
+    }
+
+    /// M6.1447: what plays before the menu comes in in its order, without the menu's playlist, once: a disc that goes
+    /// round a warning brings it once, and past the most that come in the rest is named.
+    #[test]
+    fn what_plays_before_the_menu_comes_in_once() {
+        assert_eq!(
+            intros(&[(5, 0), (9, 0), (6, 1), (5, 0), (7, 0)], 9),
+            (vec![(5, 0), (6, 1)], Vec::new())
+        );
+        assert_eq!(intros(&[], 9), (Vec::new(), Vec::new()));
+        let many: Vec<(u32, u32)> = (0..40).map(|playlist| (playlist, 0)).collect();
+        let (plays, past) = intros(&many, 99);
+        assert_eq!(plays.len(), MAX_INTROS);
+        assert_eq!(past.first(), Some(&16));
+        assert_eq!(past.len(), 40 - MAX_INTROS);
+    }
+
+    /// M6.1447: what the disc chose before its menu is its SetStream; nothing when it chose by the player's languages.
+    #[test]
+    fn the_discs_choice_before_its_menu_is_its_own() {
+        let mut shown = disccraft_vm::BdState {
+            audio: 2,
+            subtitle: (false, 1),
+            chosen: (true, true),
+            ..Default::default()
+        };
+        assert_eq!(chosen_before(&shown), (Some(2), Some((false, 1))));
+        shown.chosen.1 = false;
+        assert_eq!(chosen_before(&shown), (Some(2), None));
+        shown.asked_languages = true;
+        assert_eq!(chosen_before(&shown), (None, None));
     }
 }

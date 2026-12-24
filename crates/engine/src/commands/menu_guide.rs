@@ -3,7 +3,7 @@
 
 use crate::params::{req_str, req_u64, req_usize};
 use crate::{CommandResult, CommandSpec, Session};
-use disccraft_project::{Guide, GuideOrientation, MAX_MENU_GUIDES, MenuId, frame_size};
+use disccraft_project::{Guide, GuideOrientation, MAX_GUIDE_PLACE, MAX_MENU_GUIDES, MenuId};
 use serde_json::Value;
 
 use super::{always_enabled, empty_object, object};
@@ -60,37 +60,33 @@ fn parse_orientation(text: &str) -> Result<GuideOrientation, String> {
     }
 }
 
-/// A guide position must lie on the frame: a horizontal guide within the height, a vertical one within the width.
-fn checked_position(
-    position: u64,
-    orientation: GuideOrientation,
-    frame: (u16, u16),
-) -> Result<u16, String> {
-    let limit = match orientation {
-        GuideOrientation::Horizontal => frame.1,
-        GuideOrientation::Vertical => frame.0,
-    };
-    match u16::try_from(position) {
-        Ok(position) if position <= limit => Ok(position),
-        _ => Err(format!("parameter \"position\" must be at most {limit}")),
-    }
+/// A guide's place, `position`: frame pixels from the picture's top or left edge, negative above or left of it, past
+/// the frame below or right of it, within [`MAX_GUIDE_PLACE`] either way. M6.1469 (docs/encore-behavior.md 9.117): as
+/// in Encore, a guide dropped on the viewer's ground stays there, and New Guide takes a position past the picture.
+fn req_place(params: &Value) -> Result<i32, String> {
+    params
+        .get("position")
+        .and_then(Value::as_i64)
+        .and_then(|place| i32::try_from(place).ok())
+        .filter(|place| place.unsigned_abs() <= MAX_GUIDE_PLACE.unsigned_abs())
+        .ok_or_else(|| {
+            format!(
+                "parameter \"position\" must be a whole number from -{MAX_GUIDE_PLACE} to {MAX_GUIDE_PLACE}"
+            )
+        })
 }
 
 fn run_add_guide(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
-    let frame = frame_size(&session.project.settings);
     let orientation = parse_orientation(&req_str(params, "orientation")?)?;
-    let position = checked_position(req_u64(params, "position")?, orientation, frame)?;
+    let place = req_place(params)?;
     let Some(menu) = session.project.menu_mut(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };
     if menu.guides.len() >= MAX_MENU_GUIDES {
         return Err(format!("a menu holds at most {MAX_MENU_GUIDES} guides"));
     }
-    menu.guides.push(Guide {
-        orientation,
-        position,
-    });
+    menu.guides.push(Guide::at(orientation, place));
     let index = u64::try_from(menu.guides.len().saturating_sub(1))
         .map_err(|_| "guide index is too large".to_string())?;
     Ok(object(&[("index", Value::from(index))]))
@@ -99,15 +95,14 @@ fn run_add_guide(session: &mut Session, params: &Value) -> CommandResult {
 fn run_move_guide(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     let index = req_usize(params, "index")?;
-    let position = req_u64(params, "position")?;
-    let frame = frame_size(&session.project.settings);
+    let place = req_place(params)?;
     let Some(menu) = session.project.menu_mut(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };
     let Some(guide) = menu.guides.get_mut(index) else {
         return Err(format!("guide {index} does not exist"));
     };
-    guide.position = checked_position(position, guide.orientation, frame)?;
+    *guide = Guide::at(guide.orientation, place);
     Ok(empty_object())
 }
 
@@ -252,14 +247,54 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1469 (docs/encore-behavior.md 9.117): as in Encore, a guide lies past the picture (New Guide takes 600 and
+    /// 5000 on a 480-line menu) and above or left of it (dropped on the viewer's ground there); undone, it is back.
+    #[test]
+    fn guides_lie_off_the_picture_too() -> Result<(), Box<dyn Error>> {
+        let (mut session, menu) = session_with_menu()?;
+        let places = |session: &Session| -> Vec<i32> {
+            session
+                .project
+                .menu(MenuId(menu))
+                .map(|menu| {
+                    menu.guides
+                        .iter()
+                        .map(disccraft_project::Guide::place)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for (orientation, position) in
+            [("horizontal", 600), ("horizontal", 5000), ("vertical", -37)]
+        {
+            let _ = session.execute(
+                "menu.addGuide",
+                &json!({"menu": menu, "orientation": orientation, "position": position}),
+            )?;
+        }
+        assert_eq!(places(&session), [600, 5000, -37]);
+        let _ = session.execute(
+            "menu.moveGuide",
+            &json!({"menu": menu, "index": 0, "position": -65_535}),
+        )?;
+        assert_eq!(places(&session), [-65_535, 5000, -37]);
+        let _ = session.execute("edit.undo", &json!({}))?;
+        assert_eq!(places(&session), [600, 5000, -37]);
+        Ok(())
+    }
+
     #[test]
     fn bad_guides_are_refused() -> Result<(), Box<dyn Error>> {
         let (mut session, menu) = session_with_menu()?;
         for params in [
             json!({"menu": menu, "orientation": "diagonal", "position": 10}),
-            // Beyond the 720x480 frame.
-            json!({"menu": menu, "orientation": "horizontal", "position": 481}),
-            json!({"menu": menu, "orientation": "vertical", "position": 721}),
+            // Past the farthest a guide lies, either way (M6.1469: 481 and 721, past the 720x480 frame, are taken
+            // now, as Encore takes them).
+            json!({"menu": menu, "orientation": "horizontal", "position": 65_536}),
+            json!({"menu": menu, "orientation": "vertical", "position": -65_536}),
+            json!({"menu": menu, "orientation": "vertical", "position": 1.5}),
+            json!({"menu": menu, "orientation": "vertical", "position": "10"}),
+            json!({"menu": menu, "orientation": "vertical"}),
             json!({"menu": menu + 1, "orientation": "vertical", "position": 1}),
         ] {
             assert!(

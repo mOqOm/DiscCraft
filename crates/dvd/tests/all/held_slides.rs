@@ -155,6 +155,28 @@ fn a_held_slide_ends_on_its_own_picture() {
     }
 }
 
+/// M6.1368: a transition of no length, or of less than none (a project written by hand), is a cut, as the preview shows it.
+/// The build refused it ("slide duration out of range") with nothing said in Project Check.
+#[test]
+fn a_transition_of_no_length_is_a_cut() {
+    let dir = TempDir::new("held-slides-no-length").unwrap();
+    let mut project = show(&dir, VideoStandard::Ntsc, [1.0; 4], 0.5);
+    let id = *project.slideshows.keys().next().unwrap();
+    let slides = &mut project.slideshows.get_mut(&id).unwrap().slides;
+    for (slide, duration) in slides.iter_mut().zip([0, 0, -TICKS_PER_SECOND, 0]) {
+        slide.transition_out.as_mut().unwrap().duration = Tick(duration);
+    }
+    assert_eq!(disccraft_dvd::build_stops(&project), []);
+    let title = title(&project, &dir);
+    let (cells, lumas) = (cells(&title), lumas(&title));
+    let ends = cells.iter().skip(1).copied().chain([lumas.len()]);
+    for ((start, end), level) in cells.iter().zip(ends).zip(LEVELS) {
+        for shown in &lumas[*start..end] {
+            assert!(shown.abs_diff(luma(level)) <= 2, "{level}: {shown}");
+        }
+    }
+}
+
 /// The fortieth slide starts where its cell does: each is 29.97 frames, and had been rounded to 30 by itself.
 #[test]
 fn many_slides_stay_on_their_times() {
@@ -330,5 +352,33 @@ fn the_slides_after_the_99th_are_in_its_chapter() {
     let cells = chain + usize::from(u16::from_be_bytes([ifo[chain + 0xe8], ifo[chain + 0xe9]]));
     for cell in 0..99 {
         assert_eq!(ifo[cells + cell * 24 + 2], 0xff, "{cell}");
+    }
+}
+
+/// M6.1430: a show whose sound is longer than its slides (4 of 1.5 s, 10 s of sound) goes on in black to the sound's last
+/// whole frame, as Encore's DVD does: in the last slide's cell, which starts a closed GOP there, without a chapter more.
+#[test]
+fn a_show_goes_on_in_black_to_the_end_of_its_sound() {
+    for (standard, slides, frames) in [
+        (VideoStandard::Ntsc, 180, 299),
+        (VideoStandard::Pal, 150, 250),
+    ] {
+        let dir = TempDir::new("held-slides-black").unwrap();
+        let mut project = show(&dir, standard, [1.5; 4], 0.5);
+        let id = *project.slideshows.keys().next().unwrap();
+        let sound = dir.join("music.wav");
+        silent_wav(&sound, 10);
+        let sound = project.add_asset(&sound).unwrap();
+        project.add_slideshow_audio(id, sound).unwrap();
+        let title = title(&project, &dir);
+        assert_eq!(cells(&title).len(), 4);
+        let lumas = lumas(&title);
+        assert_eq!(lumas.len(), frames, "{standard:?}");
+        assert!(lumas[slides - 1].abs_diff(luma(LEVELS[3])) <= 2);
+        assert!(
+            lumas[slides..].iter().all(|luma| luma.abs_diff(16) <= 2),
+            "{standard:?}: {:?}",
+            &lumas[slides..]
+        );
     }
 }

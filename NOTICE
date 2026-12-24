@@ -20,7 +20,7 @@ filmcraft-project
 filmcraft-format
 
 Pinned revision: c0c4393039035ed32e6958f80c0b468806ae6c95
-EffectCraft (below) pulls in FilmCraft's crates at its own revision, e7345f6e04a9bb921c2613a6aa92d162edf39b3b,
+EffectCraft (below) pulls in FilmCraft's crates at its own revision, e7c026a44cbfa7616359aa9b603728f8d13b7012,
 filmcraft-interchange and filmcraft-cfb among them.
 
 Source files ported from FilmCraft (same license; ported at da535c18433dbe046553733b0ab08ce9bd736a51, unchanged in
@@ -52,7 +52,7 @@ Pinned revision: 86c5a87da9730abcc08ec4a1f1428e8b72124aa5
 
 This product includes software from EffectCraft (https://github.com/storytold/effectcraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: effectcraft-engine, effectcraft-host (and, through them, EffectCraft's project, render, media and export crates).
-Pinned revision: 43bdbfdff5bf9e06d7d5f30ad2f66c2ee76034a7
+Pinned revision: 8e6e4bb8e6b1e9e219e7639120c6c23d1ed6cf44
 
 This product includes software from SoundCraft (https://github.com/storytold/soundcraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: soundcraft-engine, soundcraft-dsp.

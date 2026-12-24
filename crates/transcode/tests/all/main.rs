@@ -19,6 +19,7 @@
 //! pictures of open GOPs are read right (M6.1239, M9.173), and craft-video's HEVC decoder gives the same pictures of
 //! damaged input while other files are decoded at the same time (M6.1244, M6.1248, M9.175).
 
+mod asked_again;
 mod audio_oracle;
 mod av_sync_oracle;
 mod bd_truehd;
@@ -48,7 +49,10 @@ mod leading_pictures;
 mod listed_channels;
 mod lost_pictures;
 mod lpcm_gaps;
+mod moved_sound;
+mod moved_streams;
 mod open_gops;
+mod own_gops;
 mod own_video;
 mod picture_length;
 mod preview_fields;

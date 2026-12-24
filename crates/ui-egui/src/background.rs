@@ -34,10 +34,21 @@ impl DiscCraftApp {
         if self.wait_reads {
             match work() {
                 Ok(()) => then(self),
-                Err(error) => self.status = error,
+                Err(error) => self.status = crate::undecoded::error_words(&error),
             }
             return;
         }
+        self.on_a_thread(writes, work, then);
+    }
+
+    /// As [`Self::in_background`], on a thread of its own in the headless test window too: work that would keep the
+    /// window's pass waiting for long there as well (M6.1342: a disc label).
+    pub(crate) fn on_a_thread(
+        &mut self,
+        writes: Vec<PathBuf>,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+        then: impl FnOnce(&mut Self) + 'static,
+    ) {
         let (send, result) = std::sync::mpsc::channel();
         let started = std::thread::Builder::new()
             .name("background".to_owned())
@@ -54,6 +65,12 @@ impl DiscCraftApp {
             }),
             Err(error) => self.status = error.to_string(),
         }
+    }
+
+    /// Whether work of the window's runs on threads of its own ([`Self::on_a_thread`], a menu's PSD being written).
+    #[cfg(test)]
+    pub(crate) fn has_background_work(&self) -> bool {
+        !self.background.is_empty() || !self.psd_writes.is_empty()
     }
 
     /// Finishes the work [`Self::in_background`] started that is done.
@@ -76,7 +93,8 @@ impl DiscCraftApp {
         for (outcome, then) in done {
             match outcome {
                 Ok(()) => then(self),
-                Err(error) => self.status = error,
+                // (M6.1439: one of DiscCraft's own in the window's language.)
+                Err(error) => self.status = crate::undecoded::error_words(&error),
             }
         }
     }

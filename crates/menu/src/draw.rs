@@ -92,6 +92,17 @@ pub(crate) fn draw_background(
             }
             draw_layers_without_bottom(project, menu, width, height, rgb)
         }
+        // M6.1324: a picture added under all the layers of the menu's PSD, its bottom layer one with a transparency
+        // channel, as Encore's Set Background adds a Background layer there (docs/encore-behavior.md 9.79).
+        MenuBackground::Image {
+            without_bottom_layer: false,
+            bottom: Some(picture),
+            ..
+        } => {
+            fill_color(rgb, [0, 0, 0]);
+            draw_bottom_picture(project, menu, *picture, (width, height), rgb)?;
+            draw_layers_without_bottom(project, menu, width, height, rgb)
+        }
         MenuBackground::Image { asset, .. } => {
             // A PSD whose buttons are drawn one by one (M10.27 by page, M6.517 every one): the layers that are no
             // button sets, under them.
@@ -104,7 +115,7 @@ pub(crate) fn draw_background(
             let made = match &pages {
                 Some(_) => Made::Part {
                     over_video: false,
-                    look: eyes_look(&layer_eyes(menu)),
+                    look: eyes_look(menu),
                     part: Part::Shared,
                 },
                 None => Made::Background {
@@ -193,7 +204,15 @@ pub(crate) fn draw_psd_page(
             // M6.1259: a set whose button was converted to an object is a plain group of the menu now.
             if let Some(converted) = menu.converted_psd_set(set.layer_id, &set.name) {
                 let place = object_place(converted, set, &canvas);
-                draw_object(&document, (set, page, number), place, &canvas, rgb)?;
+                // M6.1324: its video frame where its button had it, the linked video in it (`draw_thumbnails`).
+                let frame = menu.converted_thumbnail(converted);
+                draw_object(
+                    &document,
+                    (set, page, number),
+                    (place, frame.as_ref()),
+                    &canvas,
+                    rgb,
+                )?;
                 continue;
             }
             // M6.1254: a set whose button was deleted went with it.
@@ -218,6 +237,8 @@ struct Document<'a> {
     over_video: bool,
     /// The menu's eyes on its layers ([`layer_eyes`], M6.1261).
     eyes: Vec<disccraft_photo::LayerEye>,
+    /// The places of its layers moved with the Direct Selection tool ([`layer_places`], M6.1331).
+    places: Vec<disccraft_photo::LayerPlace>,
     /// [`eyes_look`] of them.
     look: u64,
 }
@@ -225,12 +246,12 @@ struct Document<'a> {
 impl<'a> Document<'a> {
     fn of(project: &'a Project, menu: &Menu) -> Option<Self> {
         let asset = project.assets.get(&menu.background.document()?)?;
-        let eyes = layer_eyes(menu);
         Some(Self {
             file: Path::new(&asset.path),
             over_video: menu.background.without_bottom_layer(),
-            look: eyes_look(&eyes),
-            eyes,
+            look: eyes_look(menu),
+            eyes: layer_eyes(menu),
+            places: layer_places(menu),
         })
     }
 
@@ -310,31 +331,15 @@ fn draw_set(
         ),
     };
     let turned = button.filter(|button| !button.orientation.is_identity());
-    // The video frame under the set's other layers, where the button's video goes: turned as the video is, by
-    // the free angle about the content's centre.
-    if let (Some((_, frame)), Some(frame_place)) = (&set.frame, frame_place) {
-        match turned {
-            Some(button) => {
-                let frame = rgba_source(frame.clone())?;
-                let angle = button.orientation.angle;
-                let only_angle = Orientation::default().with_angle(i32::from(angle));
-                let moved = turned_place(frame_place, button.content_centre(), angle);
-                crate::graphic::blend_oriented_into(
-                    &frame,
-                    moved,
-                    only_angle,
-                    (width, height),
-                    rgb,
-                );
-            }
-            None => document.draw(
-                Part::Frame(page, number),
-                frame,
-                frame_place,
-                (width, height),
-                rgb,
-            )?,
-        }
+    // The video frame under the set's other layers, where the button's video goes.
+    if let Some(frame_place) = frame_place {
+        draw_frame(
+            document,
+            (set, page, number),
+            (frame_place, turned),
+            (width, height),
+            rgb,
+        )?;
     }
     match turned {
         Some(button) => crate::graphic::blend_oriented_into(
@@ -353,6 +358,38 @@ fn draw_set(
         )?,
     }
     Ok(())
+}
+
+/// Draws the video frame (its `(%)` layer) of a PSD button set (the second of `set`'s numbers on the page of the
+/// first) over `frame_place`, for a button whose content is `turned`: turned as the video is, by the free angle about
+/// the content's centre. Nothing for a set without one.
+fn draw_frame(
+    document: &Document<'_>,
+    (set, page, number): (&disccraft_photo::PsdButtonPicture, usize, usize),
+    (frame_place, turned): (Rect, Option<&Button>),
+    (width, height): (u16, u16),
+    rgb: &mut [u8],
+) -> Result<(), MenuError> {
+    let Some((_, frame)) = &set.frame else {
+        return Ok(());
+    };
+    match turned {
+        Some(button) => {
+            let frame = rgba_source(frame.clone())?;
+            let angle = button.orientation.angle;
+            let only_angle = Orientation::default().with_angle(i32::from(angle));
+            let moved = turned_place(frame_place, button.content_centre(), angle);
+            crate::graphic::blend_oriented_into(&frame, moved, only_angle, (width, height), rgb);
+            Ok(())
+        }
+        None => document.draw(
+            Part::Frame(page, number),
+            frame,
+            frame_place,
+            (width, height),
+            rgb,
+        ),
+    }
 }
 
 /// Where a PSD button set converted to an object (M6.1259) is drawn in the frame its `canvas` lies in (M6.1285), and
@@ -379,29 +416,50 @@ pub(crate) fn object_place(
 /// Draws a PSD button set whose button was converted to an object (M6.1259, the second of `set`'s numbers on the
 /// page of the first) over `place`, mirrored and turned as it says ([`object_place`]), as Encore's Convert to Object
 /// leaves it (docs/encore-behavior.md 9.43): a plain group whose `(=n)` layers are part of the picture, its video
-/// frame among its layers. Drawn as a set without a button where the PSD has it when the document cannot give it so
-/// (not read yet, M6.694: the menu is drawn again when it is).
+/// frame among its layers, or (M6.1324) under them where its button had it (`frame`, a button that has only it:
+/// [`disccraft_project::Menu::converted_thumbnail`]), as Encore's frame stays where it was moved, the video in it. Drawn
+/// as a set without a button where the PSD has it when the document cannot give it so (not read yet, M6.694: the menu
+/// is drawn again when it is).
 fn draw_object(
     document: &Document<'_>,
     (set, page, number): (&disccraft_photo::PsdButtonPicture, usize, usize),
-    (place, orientation): (Rect, Orientation),
+    ((place, orientation), frame): ((Rect, Orientation), Option<&Button>),
     canvas: &CanvasPlace,
     rgb: &mut [u8],
 ) -> Result<(), MenuError> {
     let (width, height) = canvas.frame();
-    let object = || {
-        disccraft_photo::load_set_as_object(document.file, page, set, &document.eyes)
-            .map_err(|error| MenuError::Invalid(error.to_string()))?
-            .ok_or_else(|| MenuError::Invalid(format!("{}: no such button set", set.name)))
-    };
-    let drawn = if orientation.is_identity() {
-        document.draw_made(
-            Part::Object(page, number),
-            object,
-            place,
+    let frame = frame.filter(|_| set.frame.is_some());
+    if let Some(button) = frame.filter(|button| !button.hidden)
+        && let Some(frame_place) = button.thumbnail_placed()
+    {
+        let turned = Some(button).filter(|button| !button.orientation.is_identity());
+        draw_frame(
+            document,
+            (set, page, number),
+            (frame_place, turned),
             (width, height),
             rgb,
+        )?;
+    }
+    let without_frame = frame.is_some();
+    let object = || {
+        disccraft_photo::load_set_as_object(
+            document.file,
+            page,
+            set,
+            (&document.eyes, &document.places),
+            without_frame,
         )
+        .map_err(|error| MenuError::Invalid(error.to_string()))?
+        .ok_or_else(|| MenuError::Invalid(format!("{}: no such button set", set.name)))
+    };
+    let part = if without_frame {
+        Part::ObjectWithoutFrame(page, number)
+    } else {
+        Part::Object(page, number)
+    };
+    let drawn = if orientation.is_identity() {
+        document.draw_made(part, object, place, (width, height), rgb)
     } else {
         // M6.1263: mirrored or turned as its button was (as `draw_set` draws a turned button's set).
         object().and_then(|image| {
@@ -789,7 +847,8 @@ fn lay_over_white(
 }
 
 /// Draws the layers of the menu's PSD without its bottom layer, which a motion video (M6.402) or black (M6.1278)
-/// takes the place of: by page, the layers the pages share (the page's own are [`draw_psd_page`]'s).
+/// takes the place of: by page, the layers the pages share (the page's own are [`draw_psd_page`]'s). M6.1324: with
+/// the bottom layer, over a picture added under them all ([`MenuBackground::picture_under_layers`]).
 fn draw_layers_without_bottom(
     project: &Project,
     menu: &Menu,
@@ -839,15 +898,38 @@ pub(crate) fn layer_eyes(menu: &Menu) -> Vec<disccraft_photo::LayerEye> {
     eyes
 }
 
-/// What tells the pictures of a PSD drawn with `eyes` ([`layer_eyes`]) from those of the PSD as it is (0) and with
-/// other eyes, for the pictures kept ([`crate::made_pictures`]).
-fn eyes_look(eyes: &[disccraft_photo::LayerEye]) -> u64 {
+/// Where `menu` puts the layers of its PSD it moved or scaled (M6.1331, [`Menu::psd_layer_places`]), by layer id.
+#[must_use]
+pub fn layer_places(menu: &Menu) -> Vec<disccraft_photo::LayerPlace> {
+    let mut places: Vec<disccraft_photo::LayerPlace> = menu
+        .psd_layer_places
+        .iter()
+        .filter(|place| place.in_reason())
+        .map(|place| disccraft_photo::LayerPlace {
+            id: place.layer,
+            x: place.x,
+            y: place.y,
+            width: place.width,
+            height: place.height,
+        })
+        .collect();
+    places.sort_by_key(|place| place.id);
+    places.dedup_by_key(|place| place.id);
+    places
+}
+
+/// What tells the pictures of a PSD drawn with the eyes and places `menu` sets on its layers ([`layer_eyes`],
+/// [`layer_places`]) from those of the PSD as it is (0) and with other eyes and places, for the pictures kept
+/// ([`crate::made_pictures`]).
+fn eyes_look(menu: &Menu) -> u64 {
     use std::hash::{Hash, Hasher};
-    if eyes.is_empty() {
+    let (eyes, places) = (layer_eyes(menu), layer_places(menu));
+    if eyes.is_empty() && places.is_empty() {
         return 0;
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     eyes.hash(&mut hasher);
+    places.hash(&mut hasher);
     hasher.finish().max(1)
 }
 
@@ -866,6 +948,7 @@ pub(crate) fn document_pages(
             Option<std::time::SystemTime>,
             bool,
             Vec<disccraft_photo::LayerEye>,
+            Vec<disccraft_photo::LayerPlace>,
         ),
         Arc<disccraft_photo::PsdPages>,
     )>;
@@ -888,17 +971,20 @@ pub(crate) fn document_pages(
         metadata.and_then(|metadata| metadata.modified().ok()),
         over_video,
         layer_eyes(menu),
+        layer_places(menu),
     );
     if let Ok(kept) = KEPT.lock()
         && let Some((_, pages)) = kept.iter().find(|(known, _)| *known == key)
     {
         return Ok(Some(Arc::clone(pages)));
     }
-    let loaded = disccraft_photo::load_menu_pages_seen(path, over_video, &key.4);
+    let loaded = disccraft_photo::load_menu_pages_placed(path, over_video, &key.4, &key.5);
     let pages = Arc::new(loaded.map_err(|error| MenuError::Invalid(error.to_string()))?);
     if let Ok(mut kept) = KEPT.lock() {
         // (A menu and its copy with eyes of its own are drawn in turn: each keeps its own.)
-        kept.retain(|(known, _)| known.0 != key.0 || known.3 != key.3 || known.4 != key.4);
+        kept.retain(|(known, _)| {
+            known.0 != key.0 || known.3 != key.3 || known.4 != key.4 || known.5 != key.5
+        });
         kept.push((key, Arc::clone(&pages)));
         if kept.len() > 4 {
             let _ = kept.remove(0);
@@ -975,13 +1061,15 @@ fn blend_scaled_into(src: &SourceImage, place: Rect, frame_w: u16, frame_h: u16,
 }
 
 /// Draws the menu's text objects, each in its own colour or the menu's text colour.
-/// How much text is squeezed horizontally on a 16:9 menu, so it keeps its shape when the anamorphic picture
-/// is stretched to 16:9 on the screen (16:9 pixels are 4/3 as wide as 4:3 pixels).
-const WIDE_SQUEEZE: f32 = 0.75;
+/// The horizontal scale of `text` on `menu`: its own (M6.1345, Encore's 1 / the pixel aspect ratio of the frame it was
+/// made on), or for a text made before M6.1345 as DiscCraft drew it then (squeezed to 3/4 on a 16:9 menu).
+fn text_squeeze(menu: &Menu, text: &MenuText) -> f32 {
+    disccraft_project::drawn_frame_scale(text.frame_scale, menu.widescreen)
+}
 
-/// The horizontal scale of text on `menu`.
-fn squeeze(menu: &Menu) -> f32 {
-    if menu.widescreen { WIDE_SQUEEZE } else { 1.0 }
+/// The horizontal scale of `button`'s text on `menu`, as [`text_squeeze`].
+fn label_squeeze(menu: &Menu, button: &Button) -> f32 {
+    disccraft_project::drawn_frame_scale(button.label_frame_scale, menu.widescreen)
 }
 
 /// The transform that draws `laid` with the centre of its bounds at `center`: mirrored and turned by
@@ -1021,11 +1109,15 @@ fn oriented_pen_of(
 }
 
 /// A text's coverage mask with its edge treated as `mode` asks (Encore's anti-aliasing list). DiscCraft's
-/// rasterizer gives one exact coverage; the modes reshape it: none keeps whole pixels, strong fills edge pixels
-/// more, sharp narrows the edge, smooth spreads it over one more pixel.
+/// rasterizer gives one exact coverage, which is how Encore CS6 draws Crisp; the modes reshape it as near as a
+/// reshaping comes to Encore's (M6.1339, docs/encore-behavior.md 9.87; Encore also fits some outlines to the pixels,
+/// which DiscCraft's rasterizer does not): none keeps whole pixels, strong fills each edge pixel by an eighth (a
+/// power of 0.6 before, which made no more whole pixels where Encore makes a third more), sharp steepens the edge a
+/// little (×1.8 before, half as many part-covered pixels where Encore's has a sixth fewer), and smooth is crisp
+/// (Encore draws them alike; it spread the edge over one more pixel before).
 fn antialiased(mut mask: Mask, mode: TextAntialias) -> Mask {
     match mode {
-        TextAntialias::Crisp => {}
+        TextAntialias::Crisp | TextAntialias::Smooth => {}
         TextAntialias::None => {
             for value in &mut mask.a {
                 *value = if *value >= 0.5 { 1.0 } else { 0.0 };
@@ -1033,48 +1125,33 @@ fn antialiased(mut mask: Mask, mode: TextAntialias) -> Mask {
         }
         TextAntialias::Strong => {
             for value in &mut mask.a {
-                *value = value.clamp(0.0, 1.0).powf(0.6);
+                // Only pixels the text reaches (an 8-bit value of 1 or more) are filled more.
+                *value = if *value * 255.0 >= 0.5 {
+                    (*value + STRONG_FILL).min(1.0)
+                } else {
+                    0.0
+                };
             }
         }
         TextAntialias::Sharp => {
             for value in &mut mask.a {
-                *value = ((*value - 0.5) * 1.8 + 0.5).clamp(0.0, 1.0);
-            }
-        }
-        TextAntialias::Smooth => {
-            let (w, h) = (mask.w, mask.h);
-            let source = mask.a.clone();
-            let at = |x: usize, y: usize| {
-                if x >= w || y >= h {
-                    return 0.0;
-                }
-                y.checked_mul(w)
-                    .and_then(|row| row.checked_add(x))
-                    .and_then(|i| source.get(i))
-                    .copied()
-                    .unwrap_or(0.0)
-            };
-            for y in 0..h {
-                for x in 0..w {
-                    // The pixel itself counts half; its four neighbours share the other half.
-                    let around = at(x.wrapping_sub(1), y)
-                        + at(x.saturating_add(1), y)
-                        + at(x, y.wrapping_sub(1))
-                        + at(x, y.saturating_add(1));
-                    let smoothed = at(x, y) * 0.5 + around * 0.125;
-                    if let Some(slot) = y
-                        .checked_mul(w)
-                        .and_then(|row| row.checked_add(x))
-                        .and_then(|i| mask.a.get_mut(i))
-                    {
-                        *slot = smoothed.clamp(0.0, 1.0);
-                    }
-                }
+                *value = ((*value - 0.5) * SHARP_CONTRAST + 0.5).clamp(0.0, 1.0);
             }
         }
     }
     mask
 }
+
+/// How much the Sharp anti-aliasing steepens a text's edge about half coverage: Encore CS6's Sharp 24-pixel Arial has
+/// a tenth more whole pixels and a sixth fewer part-covered ones than its Crisp, about what ×1.1 does to DiscCraft's
+/// (M6.1339).
+const SHARP_CONTRAST: f32 = 1.1;
+
+/// How much the Strong anti-aliasing adds to each pixel a text reaches: Encore CS6's Strong 24-pixel Arial has an
+/// eighth more ink, a third more whole pixels and a tenth fewer part-covered ones than its Crisp, as adding 0.12 does
+/// to DiscCraft's; its upright stems are 0.25 to 0.3 pixel wider at 24 and at 150 pixels, and 0.12 on each side makes
+/// them 0.24 wider (M6.1339).
+const STRONG_FILL: f32 = 0.12;
 
 /// How much smaller a superscript or subscript is set (InDesign's and Photoshop's usual 58.3 %).
 const SCRIPT_SIZE: f32 = 0.583;
@@ -1116,18 +1193,18 @@ fn oriented_size_of(
     }
 }
 
-/// The most texts, pictures and buttons of a menu that are drawn, each: several times what a menu can be given (64, 64
-/// and 36). M6.995: the thousands a damaged project can list took minutes.
+/// The most texts, pictures and buttons of a menu that are drawn, each: more than a menu can be given (64, 64
+/// and 254). M6.995: the thousands a damaged project can list took minutes.
 pub(crate) const MOST_ITEMS: usize = 256;
 
 pub(crate) fn draw_texts(menu: &Menu, width: u16, height: u16, rgb: &mut [u8]) {
     if menu.texts.is_empty() {
         return;
     }
-    let sx = squeeze(menu);
     let shown = menu.texts.iter().filter(|text| !text.hidden);
     for text in shown.take(MOST_ITEMS) {
         let family = family_for(text.font.as_deref());
+        let sx = text_squeeze(menu, text);
         let Some((pieces, _, _, paints)) = text_layout(text, &family, sx) else {
             continue;
         };
@@ -1201,7 +1278,7 @@ fn blend_shadow(
 pub(crate) fn text_rect(menu: &Menu, text: &MenuText) -> Rect {
     let size = text.size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE);
     let family = family_for(text.font.as_deref());
-    let sx = squeeze(menu);
+    let sx = text_squeeze(menu, text);
     let (w, h) = match (
         text_layout(text, &family, sx),
         text.box_width,
@@ -1794,7 +1871,7 @@ pub(crate) fn room_em(size: f32, format: &TextFormat) -> f32 {
 /// Whether a paragraph text has lines (columns) its box's height leaves out (Encore's overset text).
 pub(crate) fn text_overset(menu: &Menu, text: &MenuText) -> bool {
     let family = family_for(text.font.as_deref());
-    text_layout(text, &family, squeeze(menu)).is_some_and(|(_, _, overset, _)| overset)
+    text_layout(text, &family, text_squeeze(menu, text)).is_some_and(|(_, _, overset, _)| overset)
 }
 
 /// Where the lines a horizontal paragraph text leaves out of its box start (M6.766, threaded text), in characters
@@ -1807,7 +1884,7 @@ pub(crate) fn text_flow_break(menu: &Menu, text: &MenuText) -> Option<usize> {
     }
     let (width, height) = (text.box_width?, text.box_height?);
     let family = family_for(text.font.as_deref());
-    let sx = squeeze(menu);
+    let sx = text_squeeze(menu, text);
     let size = f32::from(text.size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE));
     let format = text.format;
     let face = text.font_style.as_deref();
@@ -2262,13 +2339,14 @@ pub(crate) fn draw_thumbnails(
     pictures: &[crate::ThumbnailPicture<'_>],
 ) {
     for picture in pictures {
+        // (M6.1324: past the buttons, the video frames of buttons converted to objects.)
         let Some(button) = menu
-            .buttons
-            .get(picture.button)
+            .thumbnail_holder(picture.button)
             .filter(|button| !button.hidden)
         else {
             continue;
         };
+        let button = button.as_ref();
         let Some((area, (w, h))) = thumbnail_size(button, (width, height)) else {
             continue;
         };
@@ -2287,6 +2365,27 @@ pub(crate) fn draw_thumbnails(
                 target.copy_from_slice(line);
             }
         }
+    }
+}
+
+/// M6.1330: draws the pictures the video frames of buttons converted to objects keep as their pixels
+/// ([`disccraft_project::ConvertedThumbnail::pixels`], as Encore's object keeps them), each stretched over its frame as a
+/// video thumbnail is ([`draw_thumbnails`]), numbered on from the buttons as [`Menu::thumbnail_holder`] numbers them.
+pub(crate) fn draw_kept_pictures(menu: &Menu, width: u16, height: u16, rgb: &mut [u8]) {
+    for (number, (_, kept)) in menu.converted_thumbnails().enumerate() {
+        let (Some(pixels), Some(button)) =
+            (kept.pixels.as_ref(), menu.buttons.len().checked_add(number))
+        else {
+            continue;
+        };
+        // (One at a time: they are unpacked to be drawn, and a file may have many.)
+        let picture = crate::ThumbnailPicture {
+            button,
+            rgb: &pixels.rgb(),
+            width: usize::from(pixels.width()),
+            height: usize::from(pixels.height()),
+        };
+        draw_thumbnails(menu, width, height, rgb, &[picture]);
     }
 }
 
@@ -2376,10 +2475,10 @@ fn draw_turned_thumbnail(
 pub(crate) fn draw_labels(menu: &Menu, width: u16, height: u16, rgb: &mut [u8]) {
     let family = family_for(menu.label_font.as_deref());
     let color = menu.text_color;
-    let sx = squeeze(menu);
 
     let shown = menu.buttons.iter().filter(|button| !button.hidden);
     for button in shown.take(MOST_ITEMS) {
+        let sx = label_squeeze(menu, button);
         draw_label(button, &family, sx, color, width, height, rgb);
     }
 }
@@ -2902,7 +3001,7 @@ fn label_size(button: &Button) -> f32 {
 /// `None` for an empty text.
 pub(crate) fn text_type(menu: &Menu, text: &MenuText) -> Option<PsdText> {
     let family = family_for(text.font.as_deref());
-    let ((pieces, _, _, _), framing) = framed_text_layout(text, &family, squeeze(menu))?;
+    let ((pieces, _, _, _), framing) = framed_text_layout(text, &family, text_squeeze(menu, text))?;
     let size = f32::from(text.size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE));
     let color = text.color.unwrap_or(menu.text_color);
     let face = text.font_style.as_deref();
@@ -2966,7 +3065,7 @@ pub(crate) fn text_type(menu: &Menu, text: &MenuText) -> Option<PsdText> {
 /// A button's text as a type layer of a PSD (M6.398), as [`text_type`]; `None` for no text.
 pub(crate) fn label_type(menu: &Menu, button: &Button) -> Option<PsdText> {
     let family = family_for(menu.label_font.as_deref());
-    let (laid, pen) = label_layout(button, &family, squeeze(menu))?;
+    let (laid, pen) = label_layout(button, &family, label_squeeze(menu, button))?;
     let line = laid.lines.first()?;
     let format = &button.label_format;
     Some(PsdText {
@@ -3146,7 +3245,7 @@ fn label_extent(menu: &Menu, button: &Button) -> Option<((f32, f32), (f32, f32))
     );
     let size = oriented_size(
         &laid,
-        squeeze(menu),
+        label_squeeze(menu, button),
         button.orientation,
         text_scale(&button.label_format),
     );
@@ -3310,7 +3409,7 @@ pub(crate) fn own_subpicture(menu: &Menu, button: &Button) -> Option<(Rect, Vec<
 /// A button's text as a coverage mask in frame pixels (for a text subpicture), with where its corner lands.
 pub(crate) fn label_mask(menu: &Menu, button: &Button) -> Option<(Mask, i32, i32)> {
     let family = family_for(menu.label_font.as_deref());
-    let sx = squeeze(menu);
+    let sx = label_squeeze(menu, button);
     let (laid, pen) = label_layout(button, &family, sx)?;
     let (mask, x, y) = crate::text_block::rasterize(&laid, &pen);
     let mask = antialiased(mask, button.label_format.antialias);
@@ -3321,7 +3420,7 @@ pub(crate) fn label_mask(menu: &Menu, button: &Button) -> Option<(Mask, i32, i32
 pub(crate) fn text_rgba(menu: &Menu, text: &MenuText, width: u16, height: u16) -> Vec<u8> {
     let mut rgba = vec![0u8; usize::from(width) * usize::from(height) * 4];
     let family = family_for(text.font.as_deref());
-    let sx = squeeze(menu);
+    let sx = text_squeeze(menu, text);
     if let Some((pieces, _, _, paints)) = text_layout(text, &family, sx) {
         let (mask, mask_x, mask_y) = crate::text_block::rasterize_pieces(&pieces);
         let mask = antialiased(mask, text.format.antialias);
@@ -3408,7 +3507,7 @@ pub(crate) fn characters_without_a_font(menu: &Menu) -> Vec<char> {
 pub(crate) fn label_rgba(menu: &Menu, button: &Button, width: u16, height: u16) -> Vec<u8> {
     let mut rgba = vec![0u8; usize::from(width) * usize::from(height) * 4];
     let family = family_for(menu.label_font.as_deref());
-    let sx = squeeze(menu);
+    let sx = label_squeeze(menu, button);
     if let Some((laid, pen)) = label_layout(button, &family, sx) {
         let (mask, mask_x, mask_y) = crate::text_block::rasterize(&laid, &pen);
         let mask = antialiased(mask, button.label_format.antialias);

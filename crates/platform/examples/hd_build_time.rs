@@ -59,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mode,
         interlaced,
         wide,
+        preset: Default::default(),
     };
     std::fs::create_dir_all(out)?;
     let es = Path::new(out).join("out.h264");

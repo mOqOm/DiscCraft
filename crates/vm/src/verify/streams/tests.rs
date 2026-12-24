@@ -86,6 +86,16 @@ struct Stream {
     late: Option<usize>,
     /// The picture that is not there.
     lost: Option<usize>,
+    /// M6.1384: HRD parameters in its parameter set (and a buffering period and the delays in its messages), and the frames
+    /// it says a decoder keeps (`max_dec_frame_buffering`; `None`: not said).
+    hrd: bool,
+    kept: Option<u32>,
+    /// M6.1396: the access unit delimiter's byte, the set its buffering periods say, the messages before the parameter sets,
+    /// and the clock's `fixed_frame_rate_flag`.
+    delimiter: u8,
+    period_set: u32,
+    messages_first: bool,
+    fixed: bool,
 }
 
 impl Default for Stream {
@@ -108,6 +118,12 @@ impl Default for Stream {
             large: (0, 60_000),
             late: None,
             lost: None,
+            hrd: true,
+            kept: None,
+            delimiter: 0xF0,
+            period_set: 0,
+            messages_first: false,
+            fixed: true,
         }
     }
 }
@@ -127,24 +143,43 @@ impl Stream {
             .put(1, 1)
             .put(1, 32)
             .put(50, 32)
-            .put(1, 1);
+            .put(self.fixed.into(), 1);
         for _ in 0..2 {
+            if !self.hrd {
+                w.put(0, 1);
+                continue;
+            }
             w.put(1, 1).ue(0).put(0, 8);
             w.ue(self.rate - 1)
                 .ue(self.size - 1)
                 .put(self.constant.into(), 1);
             w.put(23, 5).put(17, 5).put(17, 5).put(0, 5);
         }
-        w.put(0, 1).put(1, 1).put(0, 1);
+        // low_delay_hrd_flag, pic_struct_present_flag, and what a decoder keeps.
+        if self.hrd {
+            w.put(0, 1);
+        }
+        w.put(1, 1);
+        match self.kept {
+            Some(kept) => {
+                // bitstream_restriction_flag, motion_vectors_over_pic_boundaries_flag, the bytes and bits a picture and a
+                // macroblock may take, how far motion vectors reach, max_num_reorder_frames, max_dec_frame_buffering.
+                w.put(1, 1).put(1, 1).ue(2).ue(1);
+                w.ue(16).ue(16).ue(0).ue(kept);
+            }
+            None => {
+                w.put(0, 1);
+            }
+        }
         nal(0x67, &w.bytes())
     }
 
     fn messages(&self, number: usize) -> Vec<u8> {
         let mut out = Vec::new();
         let first = number.is_multiple_of(self.group);
-        if first && self.periods {
+        if first && self.periods && self.hrd {
             let mut w = Writer::default();
-            w.ue(0);
+            w.ue(self.period_set);
             for _ in 0..2 {
                 w.put(self.delay, 24).put(self.sum - self.delay, 24);
             }
@@ -158,7 +193,9 @@ impl Stream {
             _ => number % self.group,
         };
         let mut w = Writer::default();
-        w.put(since as u32 * 2, 18).put(self.shown.0 * 2, 18);
+        if self.hrd {
+            w.put(since as u32 * 2, 18).put(self.shown.0 * 2, 18);
+        }
         let message = w.put(self.pic_struct, 4).bytes();
         out.extend([1, message.len() as u8]);
         out.extend(message);
@@ -171,7 +208,10 @@ impl Stream {
         let mut out = Vec::new();
         let first = number.is_multiple_of(self.group);
         if self.delimiters {
-            out.extend(nal(0x09, &[0xF0]));
+            out.extend(nal(0x09, &[self.delimiter]));
+        }
+        if self.messages_first {
+            out.extend(self.messages(number));
         }
         if first && self.sets {
             out.extend(self.sequence());
@@ -188,7 +228,9 @@ impl Stream {
                 .ue(0);
             out.extend(nal(0x68, &w.put(0, 3).bytes()));
         }
-        out.extend(self.messages(number));
+        if !self.messages_first {
+            out.extend(self.messages(number));
+        }
         let bytes = if number == self.large.0 {
             self.large.1
         } else {
@@ -432,6 +474,64 @@ fn each_picture_goes_by_its_own_buffer() {
     );
 }
 
+/// The problems of 36 pictures, the first and the last 12 of `outer` and those between of `inner`, each from an IDR picture
+/// with its own parameter sets.
+fn parts(outer: &Stream, inner: &Stream) -> Vec<String> {
+    let (mut avc, mut found) = (Avc::default(), Found::default());
+    for number in 0..36 {
+        let of = if (12..24).contains(&number) {
+            inner
+        } else {
+            outer
+        };
+        let at = 90_000 + number as i64 * TICKS;
+        avc.take(
+            (at + of.shown.1 * TICKS, at),
+            &of.picture(number),
+            &mut found,
+        );
+    }
+    avc.check(&mut found);
+    let mut out = Out::default();
+    found.report("clip", &mut out);
+    let problems = out.problems.into_iter();
+    problems
+        .filter(|problem| problem.severity.name() == "error")
+        .map(|problem| format!("{}: {}", problem.object, problem.message))
+        .collect()
+}
+
+/// M6.1384: a part between two that say their buffer says none (encoded beside recordings that go on as they are).
+#[test]
+fn the_buffer_is_said_all_through_or_nowhere() {
+    let said = Stream::default();
+    assert_eq!(parts(&said, &said), NONE);
+    let silent = Stream {
+        hrd: false,
+        ..Stream::default()
+    };
+    assert_eq!(parts(&silent, &silent), NONE);
+    let told = parts(&said, &silent);
+    let wanted = "picture 13 (0.48 s): its parameter set does not say what buffer it needs, and that of the picture before does: the model of the buffer (H.264 C.1) cannot go on through the stream, as a Blu-ray's does (2 like it in all)";
+    assert_eq!(told, [wanted]);
+}
+
+/// M6.1384: the frames a decoder keeps change at an IDR picture (as said, or as the level allows: 4 frames of 1080 lines at
+/// level 4.1) while a picture before it waits to be shown; where none waits, nothing is lost.
+#[test]
+fn the_frames_a_decoder_keeps_stay_as_they_are() {
+    let said = |kept, shown| Stream {
+        kept,
+        shown: (shown, i64::from(shown)),
+        ..Stream::default()
+    };
+    assert_eq!(parts(&said(Some(4), 2), &said(None, 2)), NONE);
+    let told = parts(&said(Some(4), 2), &said(Some(2), 2));
+    let wanted = "picture 13 (0.48 s): max_dec_frame_buffering is 2 from it on, 4 before: a decoder that goes by H.264 Annex C drops the pictures it has not shown yet there (C.4.4; 1 not shown by their times) (2 like it in all)";
+    assert_eq!(told, [wanted]);
+    assert_eq!(parts(&said(Some(4), 0), &said(Some(2), 0)), NONE);
+}
+
 #[test]
 fn a_picture_is_no_larger_and_no_sooner_than_its_level_allows() {
     // 384 bytes a macroblock, and half of them: of the first picture's own, and of as many as the level takes in the time
@@ -502,6 +602,105 @@ fn the_times_of_the_messages_are_the_packets() {
         stream.late = Some(7)
     });
     finds(&["it shown -40.00 ms from"], |stream| stream.shown = (0, 1));
+}
+
+/// M6.1396 (GitHub issue #73): what the access unit delimiter says of the slices, the set of the buffering period and where
+/// it comes, the delays of a decoder that keeps no frame, and a parameter set that changes where no sequence starts.
+#[test]
+fn the_messages_and_the_delimiters_agree_with_the_pictures() {
+    finds(
+        &["primary_pic_type 0 (I), but it has P slices (27 like it in all)"],
+        |stream| stream.delimiter = 0x10,
+    );
+    // I, P and B.
+    let any = Stream {
+        delimiter: 0x50,
+        ..Stream::default()
+    };
+    assert_eq!(any.problems(), NONE);
+    finds(
+        &["its buffering period says seq_parameter_set_id 1, and its slices go by 0"],
+        |stream| stream.period_set = 1,
+    );
+    finds(
+        &["a sequence parameter set comes after the SEI with its buffering period"],
+        |stream| stream.messages_first = true,
+    );
+    finds(
+        &["max_dec_frame_buffering is 0, but its dpb_output_delay is not"],
+        |stream| (stream.kept, stream.shown) = (Some(0), (1, 1)),
+    );
+    // A P picture that brings a set of its own.
+    let stream = Stream::default();
+    let other = Stream {
+        kept: Some(4),
+        ..Stream::default()
+    };
+    let (mut avc, mut found) = (Avc::default(), Found::default());
+    for number in 0..12 {
+        let mut data = stream.picture(number);
+        if number == 5 {
+            data.splice(6..6, other.sequence());
+        }
+        let at = 90_000 + number as i64 * TICKS;
+        avc.take((at, at), &data, &mut found);
+    }
+    avc.check(&mut found);
+    let mut out = Out::default();
+    found.report("clip", &mut out);
+    let told: Vec<String> = (out.problems.iter())
+        .map(|problem| format!("{}: {}", problem.object, problem.message))
+        .collect();
+    let wanted = "picture 6 (0.20 s): its sequence parameter set is not the one of the picture before it, and it is not an IDR picture: a coded video sequence keeps its set (7.4.1.2.1)";
+    assert!(told.iter().any(|told| told == wanted), "{told:#?}");
+}
+
+/// M6.1396 (GitHub issue #73): the pictures of a sequence are all shown before those of the next one, and as far apart as a
+/// fixed rate says.
+#[test]
+fn the_pictures_are_shown_in_their_sequences_and_at_their_rate() {
+    let later = Stream {
+        shown: (2, 2),
+        kept: Some(4),
+        ..Stream::default()
+    };
+    let sooner = Stream {
+        kept: Some(4),
+        ..Stream::default()
+    };
+    let told = parts(&later, &sooner);
+    let wanted = "picture 12 (0.44 s): it is shown at 0.520 s, after a picture of the coded video sequence that follows its own (an IDR picture and those after it)";
+    assert!(
+        told.iter().any(|told| told.starts_with(wanted)),
+        "{told:#?}"
+    );
+    assert_eq!(parts(&later, &later), NONE);
+    finds(
+        &[
+            "picture 7 (0.24 s): the next picture is shown 60.00 ms after it, and fixed_frame_rate_flag says 40.00 (2 ticks)",
+        ],
+        |stream| stream.late = Some(7),
+    );
+    // Without the flag, nothing says how far apart they are.
+    let free = Stream {
+        late: Some(7),
+        fixed: false,
+        ..Stream::default()
+    };
+    let problems = free.problems();
+    assert!(
+        problems
+            .iter()
+            .all(|problem| !problem.contains("fixed_frame_rate_flag")),
+        "{problems:#?}"
+    );
+    // A frame said to be shown for three fields, though the next one is shown two later.
+    finds(
+        &[
+            "the next picture is shown 40.00 ms after it, and fixed_frame_rate_flag says 60.00 (3 ticks)",
+        ],
+        |stream| stream.pic_struct = 5,
+    );
 }
 
 #[test]

@@ -51,17 +51,27 @@ fn files() -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Where the player is, in the project's terms: the playlists are numbered as the build writes them, the timelines, the
-/// slideshows, the chapter playlists and the menus.
+/// slideshows, the chapter playlists, the timelines' parts (M6.1310) and the menus.
 fn place(project: &Project, vm: &BdVm<'_>) -> At {
     let BdLocation::Playing { playlist, mark } = vm.state().location else {
         return At::Stopped;
     };
+    let titles =
+        project.timelines.len() + project.slideshows.len() + project.chapter_playlists.len();
+    // M6.1310: as the build numbers them.
+    let parts = project.bd_chapter_parts();
     if let Some((_, view)) = vm.menu() {
-        let titles =
-            project.timelines.len() + project.slideshows.len() + project.chapter_playlists.len();
-        let index = usize::try_from(playlist).unwrap() - titles - 1;
+        let index = usize::try_from(playlist).unwrap() - titles - parts.len() - 1;
         let menu = project.menus.keys().nth(index).expect("a menu");
         return At::Menu(*menu, u8::try_from(view.button + 1).unwrap());
+    }
+    if let Some((id, _, first)) = usize::try_from(playlist)
+        .unwrap()
+        .checked_sub(titles + 1)
+        .and_then(|index| parts.get(index))
+    {
+        let chapter = *first + usize::try_from(mark).unwrap() + 1;
+        return At::Title(PlaylistItem::Timeline(*id), u16::try_from(chapter).unwrap());
     }
     let timelines = project
         .timelines

@@ -139,6 +139,9 @@ pub struct BdState {
     /// M6.543: the player's parental setting (PSR13: an age in years), when it has one; without one it reads 255
     /// (no limit).
     pub parental_age: Option<u8>,
+    /// M6.1447: whether the navigation has read the player's languages (PSR16 to PSR18: of the audio, the subtitles
+    /// and the menus), which read 0 here: what it chose by them may be another player's choice.
+    pub asked_languages: bool,
 }
 
 /// Load the navigation of a built disc: `dir` is the `BDMV` folder or the folder that holds it.
@@ -951,7 +954,7 @@ impl<'a> BdVm<'a> {
         Ok(())
     }
 
-    fn value(&self, operand: Operand) -> u32 {
+    fn value(&mut self, operand: Operand) -> u32 {
         match operand {
             Operand::Immediate(value) => value,
             Operand::Register(register) if register & PSR_FLAG != 0 => match register & 0x7F {
@@ -968,6 +971,10 @@ impl<'a> BdVm<'a> {
                 // M6.543: the player's parental setting, 255 for none.
                 13 => u32::from(self.state.parental_age.unwrap_or(u8::MAX)),
                 11 => u32::from(self.state.menu.map_or(0, |view| view.page)),
+                16..=18 => {
+                    self.state.asked_languages = true;
+                    0
+                }
                 _ => 0,
             },
             Operand::Register(register) => self.state.gpr.get(&register).copied().unwrap_or(0),
@@ -1274,6 +1281,24 @@ mod tests {
         let mut french = BdVm::start_with_languages(&disc, (Some(*b"fra"), None))?;
         french.play(1, 0)?;
         assert_eq!(french.state().audio, 0);
+        Ok(())
+    }
+
+    /// M6.1447: a disc that reads the player's audio language before its menu (to choose its sound by it) says so in
+    /// its state; one that does not, does not.
+    #[test]
+    fn reading_the_players_languages_is_kept() -> Result<(), crate::VmError> {
+        use disccraft_bdmv::mobj::PSR_OPERAND;
+        let mut disc = disc();
+        let plain = BdVm::start(&disc)?;
+        assert!(plain.menu().is_some() && !plain.state().asked_languages);
+        if let Some(first) = disc.objects.get_mut(0) {
+            first
+                .commands
+                .insert(0, NavCommand::move_reg(5, PSR_OPERAND | 16));
+        }
+        let asking = BdVm::start(&disc)?;
+        assert!(asking.menu().is_some() && asking.state().asked_languages);
         Ok(())
     }
 

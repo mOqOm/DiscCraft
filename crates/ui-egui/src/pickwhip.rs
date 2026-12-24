@@ -10,11 +10,6 @@ use crate::flowchart::{NodeId, Port, command_for_port, link_to, port_accepts};
 use crate::i18n::tl;
 use disccraft_project::{AssetId, AssetKind, Link, MenuId, TimelineId};
 
-/// The width of the pick whip's line.
-const TETHER: f32 = 2.5;
-/// The width of the dark edge under it.
-const TETHER_EDGE: f32 = 4.5;
-
 /// `response.dnd_release_payload::<T>()` that leaves a dragged item of another type for its own target. egui takes
 /// whatever is dragged and keeps it only when it is a `T`, so a drop target that checks for one type first threw away
 /// an item of another (M6.434: a pick whip dropped on the flowchart was lost to its check for a dragged node, and a
@@ -79,43 +74,105 @@ impl AssetSlot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AssetWhip(pub(crate) AssetSlot);
 
-/// The pick whip's colour (M6.524): the gold Encore's flowchart edges a drop target with. Encore draws its pick whip's
-/// line by inverting what is under it with orange (yellow-green on its grey panels, purple on a light clip); DiscCraft
-/// keeps one colour and gives the line a dark edge, so that it reads the same on any ground.
+/// The colour of a dragged pick whip's mark and of the frame round its field (M6.524; Encore: the mark turns orange and
+/// the field gets a gold frame): the gold Encore's flowchart edges a drop target with.
 const GOLD: Color32 = crate::flowchart::DROP_EDGE;
 
-/// What a dragged pick whip is over this frame (M6.518, M6.524): the line's colour and the pointer's shape say
-/// whether a drop links.
+/// What a dragged pick whip is over this frame (M6.518, M6.524): the pointer's shape says whether a drop links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Aim {
-    /// Nothing that takes a link: the gold line.
+    /// Nothing that takes a link.
     Nothing,
-    /// An item this link cannot go to: the line turns red and the pointer says no (Encore shows nothing there, so
-    /// a drop that does nothing looked like one that failed).
+    /// An item this link cannot go to.
     Refused,
-    /// An item a drop links to: the gold line, the item marked gold ([`mark_target`]) and the pointer a link.
+    /// An item a drop links to: the item is marked as its kind is in Encore.
     Links,
 }
 
 impl Aim {
-    /// The line's colour and the pointer's shape (so that the colour is not the only sign).
-    fn look(self) -> (Color32, CursorIcon) {
+    /// The pointer's shape (M6.1311, Encore's: a drag's "no" sign over everything but a place a drop links, and there
+    /// the arrow with the link mark). The line is the same over all of them, as Encore's.
+    fn cursor(self) -> CursorIcon {
         match self {
-            Self::Nothing => (GOLD, CursorIcon::Grabbing),
-            Self::Refused => (crate::theme::ERROR_TEXT.get(), CursorIcon::NoDrop),
-            Self::Links => (GOLD, CursorIcon::Alias),
+            Self::Nothing | Self::Refused => CursorIcon::NoDrop,
+            Self::Links => CursorIcon::Alias,
         }
     }
 }
 
-/// Mark `rect` as where a drop links (M6.524): a faint gold fill under a gold edge, the same on every kind of target
-/// (Encore fills a Project panel row grey-green, edges a flowchart node gold and marks a menu's button its own way).
-pub(crate) fn mark_target(painter: &Painter, rect: Rect) {
-    let _ = painter.rect_filled(rect, crate::theme::FRAME_RADIUS, GOLD.gamma_multiply(0.18));
+/// The ground of a Project panel row a drop links to (M6.1311, measured on Encore's).
+const ROW_FILL: Color32 = crate::theme::rgb(85, 110, 110);
+/// The dark rounded frame round that row.
+const ROW_EDGE: Color32 = crate::theme::gray(19);
+/// The width of that frame.
+const ROW_EDGE_WIDTH: f32 = 2.0;
+/// The rounding of that frame.
+const ROW_RADIUS: f32 = 5.0;
+/// Encore's light frame round a menu's button a drop links to: its outer 2 points (light grey 213 at half)…
+const BUTTON_OUTER: Color32 = crate::theme::rgba_premultiplied(107, 107, 107, 128);
+/// …and the point inside them (grey 186 at three quarters).
+const BUTTON_INNER: Color32 = crate::theme::rgba_premultiplied(139, 139, 139, 191);
+/// The rounding of the button's frame.
+const BUTTON_RADIUS: f32 = 4.0;
+/// The black frame round a chapter marker's flag a drop links to: its width.
+const MARKER_EDGE_WIDTH: f32 = 2.0;
+
+/// How a place a drop links to is marked, where the place's own code does not draw it (M6.1311: Encore marks each kind
+/// of place its own way; before, a faint gold fill under a gold edge everywhere).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Look {
+    /// A Project panel row: filled (85, 110, 110) behind its words (the shape kept for it before the row was drawn)
+    /// and framed with a dark rounded line, as Encore's.
+    Row(egui::layers::ShapeIdx),
+    /// A box in the flowchart's tray: its edge turns gold, as a box in the flowchart does.
+    Box,
+}
+
+/// Mark `rect` as where a drop links, as `look` says.
+pub(crate) fn mark_target(painter: &Painter, rect: Rect, look: Look) {
+    match look {
+        Look::Row(behind) => {
+            painter.set(behind, egui::Shape::rect_filled(rect, ROW_RADIUS, ROW_FILL));
+            let _ = painter.rect_stroke(
+                rect,
+                ROW_RADIUS,
+                Stroke::new(ROW_EDGE_WIDTH, ROW_EDGE),
+                egui::StrokeKind::Inside,
+            );
+        }
+        Look::Box => crate::flowchart::draw_drop_target(painter, rect),
+    }
+}
+
+/// Mark the menu's button drawn at `rect` as where a drop links (M6.1311, measured on Encore's): the button, and a
+/// point round it, half covered with the light grey of a route's target, in a light rounded frame 3 points wide.
+pub(crate) fn mark_button(painter: &Painter, rect: Rect) {
+    let _ = painter.rect_filled(
+        rect.expand(1.0),
+        BUTTON_RADIUS - 2.0,
+        crate::route_drag::TARGET_LIGHT,
+    );
     let _ = painter.rect_stroke(
-        rect,
-        crate::theme::FRAME_RADIUS,
-        Stroke::new(crate::theme::THICK_LINE, GOLD),
+        rect.expand(1.5),
+        BUTTON_RADIUS - 1.0,
+        Stroke::new(crate::theme::HAIRLINE, BUTTON_INNER),
+        egui::StrokeKind::Middle,
+    );
+    let _ = painter.rect_stroke(
+        rect.expand(3.0),
+        BUTTON_RADIUS,
+        Stroke::new(crate::theme::THICK_LINE, BUTTON_OUTER),
+        egui::StrokeKind::Middle,
+    );
+}
+
+/// Mark the chapter marker whose flag is drawn at `flag` as where a drop links (M6.1311, measured on Encore's): a black
+/// frame 2 points wide round it.
+pub(crate) fn mark_marker(painter: &Painter, flag: Rect) {
+    let _ = painter.rect_stroke(
+        flag.expand(MARKER_EDGE_WIDTH),
+        0.0,
+        Stroke::new(MARKER_EDGE_WIDTH, crate::theme::gray(0)),
         egui::StrokeKind::Inside,
     );
 }
@@ -228,9 +285,8 @@ where
 }
 
 /// Draw the line of the pick whip being dragged, straight from its handle to the pointer as in Encore, above every
-/// panel (Encore leaves it out over the flowchart; DiscCraft keeps it), coloured by what it is over, and set the
-/// pointer's shape (M6.518, M6.524). Call once a frame after every panel has drawn. Returns what the line showed, if
-/// one was drawn.
+/// panel, and set the pointer's shape by what it is over (M6.518, M6.524, M6.1311). Call once a frame after every panel
+/// has drawn. Returns what the pointer showed, if a line was drawn.
 pub(crate) fn draw_tether(ctx: &Context) -> Option<Aim> {
     let aim = ctx.data_mut(|data| {
         let aim = data.get_temp::<Aim>(aim_id());
@@ -251,19 +307,14 @@ pub(crate) fn draw_tether(ctx: &Context) -> Option<Aim> {
     Some(aim)
 }
 
-/// Draw the pick whip's line from `from` to `to` above every panel, coloured by `aim`, and set the pointer's shape
-/// (M6.524; also the flowchart's own link drag, M6.525).
+/// Draw the pick whip's line from `from` to `to` above every panel and set the pointer's shape by `aim` (M6.524; also
+/// the flowchart's own link drag, M6.525). M6.1311: as Encore's, 3 pixels wide with no end mark, its colour Encore's
+/// XOR with orange of what is under it as near as the renderer can ([`crate::xor_line`]); before, a gold line with a
+/// dark edge and an end dot, red where it could not link.
 pub(crate) fn draw_line(ctx: &Context, from: Pos2, to: Pos2, aim: Aim) {
-    let (color, cursor) = aim.look();
     let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, tether_id()));
-    // A dark edge under the line keeps it in sight on a light clip or picture as on a grey panel.
-    painter.line_segment(
-        [from, to],
-        Stroke::new(TETHER_EDGE, crate::theme::black_alpha(150)),
-    );
-    painter.line_segment([from, to], Stroke::new(TETHER, color));
-    painter.circle_filled(to, 3.0, color);
-    ctx.set_cursor_icon(cursor);
+    crate::xor_line::draw(ctx, &painter, from, to);
+    ctx.set_cursor_icon(aim.cursor());
 }
 
 /// How far a list scrolls in a sixtieth of a second when a dragged pick whip is held `inset` points from its edge,
@@ -346,13 +397,15 @@ impl DiscCraftApp {
     }
 
     /// Make `response` (a Project panel row of the asset `asset`) a target of asset fields' pick whips (M6.520): the
-    /// tether says whether the field takes this kind of asset, the row is outlined when it does, and a release puts
-    /// the asset in the field. A link field's pick whip cannot link to an asset: red. Returns whether a field took it.
+    /// pointer says whether the field takes this kind of asset, the row is marked (`behind`: the shape kept under it)
+    /// when it does, and a release puts the asset in the field. A link field's pick whip cannot link to an asset.
+    /// Returns whether a field took it.
     pub(crate) fn asset_whip_target(
         &mut self,
         ui: &Ui,
         response: &Response,
         asset: AssetId,
+        behind: egui::layers::ShapeIdx,
     ) -> bool {
         let kind = self
             .session
@@ -367,7 +420,7 @@ impl DiscCraftApp {
             let takes = kind.is_some_and(|kind| payload.0.accepts(kind));
             aim(ui.ctx(), takes);
             if takes {
-                mark_target(ui.painter(), response.rect);
+                mark_target(ui.painter(), response.rect, Look::Row(behind));
             }
         }
         if let Some(payload) = released::<AssetWhip>(response)
@@ -469,16 +522,23 @@ impl DiscCraftApp {
         }
     }
 
-    /// Make `response` (a Project panel row of `node`) a drop target: while a pick whip hovers over it, tell the
-    /// tether whether it links here and mark it when it does ([`mark_target`]), and on release
-    /// link the port to `node` (command_for_port + link_to + apply_link). Returns whether a link was made.
-    pub(crate) fn pick_whip_target(&mut self, ui: &Ui, response: &Response, node: NodeId) -> bool {
+    /// Make `response` (a Project panel row of `node`, or a box in the flowchart's tray) a drop target: while a pick
+    /// whip hovers over it, tell the tether whether it links here and mark it as `look` says when it does
+    /// ([`mark_target`]), and on release link the port to `node` (command_for_port + link_to + apply_link). Returns
+    /// whether a link was made.
+    pub(crate) fn pick_whip_target(
+        &mut self,
+        ui: &Ui,
+        response: &Response,
+        node: NodeId,
+        look: Look,
+    ) -> bool {
         refuse_asset_whip(response);
         if let Some(payload) = response.dnd_hover_payload::<PickWhip>() {
             let links = link_for_drop(payload.0, node).is_some();
             aim(ui.ctx(), links);
             if links {
-                mark_target(ui.painter(), response.rect);
+                mark_target(ui.painter(), response.rect, look);
             }
         }
 
@@ -496,17 +556,57 @@ impl DiscCraftApp {
 /// The link a pick whip dropped on a chapter marker or a menu's button creates for `port`: `link` (to a chapter of
 /// the timeline `node`, to a button of the menu `node`), with the command and base params (Encore: the pick whip can
 /// be dropped on a chapter marker in the Timeline panel and on a button in the Menu viewer). M6.1265: the Title button
-/// takes a timeline from its start only, as Encore's.
+/// takes a timeline from its start only, as Encore's; M6.1304: and not from a chapter marker, the first one neither, as
+/// Encore's takes no chapter (its timeline is the timeline's own link: [`link_for_drop`]).
 pub(crate) fn exact_link_for_drop(
     port: Port,
     node: NodeId,
     link: Link,
 ) -> Option<(&'static str, Map<String, Value>, Link)> {
-    if !port_accepts(&port, node) || (port == Port::TitleButton && !link.suits_title_button()) {
+    let title_refuses = port == Port::TitleButton
+        && (!link.suits_title_button() || matches!(link, Link::Timeline { .. }));
+    if !port_accepts(&port, node) || title_refuses {
         return None;
     }
     let (command, base) = command_for_port(&port)?;
     Some((command, base, link))
+}
+
+/// M6.1311: the link a pick whip dropped in the Timeline Viewer makes: on chapter marker `marker` that chapter; off the
+/// markers none, as Encore links nothing on a timeline's clips or its empty canvas (pure, unit-tested).
+pub(crate) fn marker_link_for_drop(
+    port: Port,
+    timeline: TimelineId,
+    marker: Option<usize>,
+) -> Option<(&'static str, Map<String, Value>, Link)> {
+    let chapter = u32::try_from(marker?).ok()?;
+    exact_link_for_drop(
+        port,
+        NodeId::Timeline(timeline),
+        Link::Timeline {
+            id: timeline,
+            chapter,
+        },
+    )
+}
+
+/// M6.1311: the link a pick whip dropped in the Menu Viewer makes: on button `button` the menu at that button; off the
+/// buttons none, as Encore (pure, unit-tested). `root` is the menu's box in the Flowchart (its first page).
+pub(crate) fn button_link_for_drop(
+    port: Port,
+    root: MenuId,
+    menu: MenuId,
+    button: Option<usize>,
+) -> Option<(&'static str, Map<String, Value>, Link)> {
+    let button = u32::try_from(button?).ok()?;
+    exact_link_for_drop(
+        port,
+        NodeId::Menu(root),
+        Link::Menu {
+            id: menu,
+            button: Some(button),
+        },
+    )
 }
 
 /// The link a pick whip dropped on `node` creates for `port`, with the command and base params (pure, unit-tested).
@@ -620,6 +720,51 @@ mod tests {
         assert!(link_for_drop(Port::TitleButton, NodeId::FirstPlay).is_none());
     }
 
+    /// M6.1310: the Main Timeline takes a timeline or a chapter playlist, as Encore's, not a menu, another title nor the
+    /// disc; a chapter's End Action takes what a timeline's does, with the chapter in its command.
+    #[test]
+    fn main_timeline_and_chapter_drops() {
+        assert_eq!(
+            link_for_drop(Port::MainTimeline, NodeId::Timeline(TimelineId(1)))
+                .map(|(command, _, link)| (command, link)),
+            Some((
+                "nav.setMainTimeline",
+                Link::Timeline {
+                    id: TimelineId(1),
+                    chapter: 0
+                }
+            ))
+        );
+        assert!(link_for_drop(Port::MainTimeline, NodeId::ChapterPlaylist(4)).is_some());
+        for node in [
+            NodeId::Menu(MenuId(3)),
+            NodeId::Slideshow(2),
+            NodeId::Playlist(3),
+            NodeId::FirstPlay,
+        ] {
+            assert!(
+                link_for_drop(Port::MainTimeline, node).is_none(),
+                "{node:?}"
+            );
+        }
+        let port = Port::ChapterEndAction {
+            timeline: TimelineId(5),
+            chapter: 2,
+        };
+        let (command, base, link) =
+            link_for_drop(port, NodeId::Menu(MenuId(6))).expect("a chapter's end action");
+        assert_eq!(command, "timeline.setChapterEndAction");
+        assert_eq!(base.get("timeline"), Some(&Value::from(5_u64)));
+        assert_eq!(base.get("chapter"), Some(&Value::from(2_u64)));
+        assert_eq!(
+            link,
+            Link::Menu {
+                id: MenuId(6),
+                button: None
+            }
+        );
+    }
+
     /// M6.434: a drop target that first checks for another kind of dragged item still gets a pick whip dropped on it
     /// (egui takes whatever is dragged, so the flowchart's check for a dragged node threw the pick whip away).
     #[test]
@@ -663,7 +808,8 @@ mod tests {
     }
 
     /// M6.435: a pick whip dropped on a chapter marker links to that chapter, on a menu's button to that button
-    /// (Encore); the Title button takes a timeline's first chapter (its start) but no later one (M6.1265, as Encore's).
+    /// (Encore); the Title button takes no chapter (M6.1265 a later one, M6.1304 the first one neither, as Encore's),
+    /// but a timeline itself from its start.
     #[test]
     fn a_pick_whip_on_a_chapter_or_a_button_links_to_it() {
         use super::exact_link_for_drop;
@@ -697,28 +843,103 @@ mod tests {
             id: TimelineId(4),
             chapter: 0,
         };
-        assert_eq!(
+        assert!(
             exact_link_for_drop(
                 Port::TitleButton,
                 NodeId::Timeline(TimelineId(4)),
                 start.clone()
             )
-            .map(|(_, _, link)| link),
+            .is_none()
+        );
+        assert_eq!(
+            super::link_for_drop(Port::TitleButton, NodeId::Timeline(TimelineId(4)))
+                .map(|(_, _, link)| link),
             Some(start)
         );
     }
 
-    /// M6.524: the line is the gold of a flowchart drop target over nothing and over a place it links to (Encore keeps
-    /// one colour too), red where it cannot link (Encore shows nothing there); the pointer's shape says the same.
+    /// M6.1311: in the Timeline and Menu viewers only a chapter marker and a button take a pick whip, as in Encore (on a
+    /// timeline's clips, its empty canvas or a menu off its buttons a drop linked the timeline's start or the menu).
     #[test]
-    fn the_line_is_gold_and_red_where_it_cannot_link() {
-        use super::{Aim, GOLD};
-        assert_eq!(GOLD, crate::flowchart::DROP_EDGE);
-        assert_eq!(Aim::Nothing.look(), (GOLD, egui::CursorIcon::Grabbing));
-        assert_eq!(Aim::Links.look(), (GOLD, egui::CursorIcon::Alias));
-        let (red, cursor) = Aim::Refused.look();
-        assert_ne!(red, GOLD);
-        assert_eq!(cursor, egui::CursorIcon::NoDrop);
+    fn the_viewers_take_a_pick_whip_on_a_marker_or_a_button_only() {
+        use super::{button_link_for_drop, marker_link_for_drop};
+        let end = Port::EndAction(NodeId::Timeline(TimelineId(9)));
+        assert!(marker_link_for_drop(end, TimelineId(4), None).is_none());
+        assert!(link_for_drop(end, NodeId::Timeline(TimelineId(4))).is_some());
+        assert_eq!(
+            marker_link_for_drop(end, TimelineId(4), Some(2))
+                .map(|(command, _, link)| (command, link)),
+            Some((
+                "timeline.setEndAction",
+                Link::Timeline {
+                    id: TimelineId(4),
+                    chapter: 2
+                }
+            ))
+        );
+        assert!(marker_link_for_drop(Port::TitleButton, TimelineId(4), Some(0)).is_none());
+        assert!(button_link_for_drop(end, MenuId(3), MenuId(5), None).is_none());
+        assert!(link_for_drop(end, NodeId::Menu(MenuId(3))).is_some());
+        assert_eq!(
+            button_link_for_drop(end, MenuId(3), MenuId(5), Some(1)).map(|(_, _, link)| link),
+            Some(Link::Menu {
+                id: MenuId(5),
+                button: Some(1)
+            })
+        );
+        assert_eq!(
+            button_link_for_drop(Port::TitleButton, MenuId(3), MenuId(3), Some(0))
+                .map(|(command, _, _)| command),
+            Some("nav.setTitleRemote")
+        );
+    }
+
+    /// M6.1311: the pointer says no everywhere but over a place a drop links, and there it is the link arrow (Encore's);
+    /// the line is the same over all of them (before, red where it could not link).
+    #[test]
+    fn the_pointer_says_where_a_drop_links() {
+        use super::Aim;
+        assert_eq!(Aim::Nothing.cursor(), egui::CursorIcon::NoDrop);
+        assert_eq!(Aim::Refused.cursor(), egui::CursorIcon::NoDrop);
+        assert_eq!(Aim::Links.cursor(), egui::CursorIcon::Alias);
+    }
+
+    /// M6.1311: without wgpu the line is one segment, 3 points wide, of the colour Encore's has on its grey 64, from the
+    /// handle to the pointer with no end mark.
+    #[test]
+    fn the_line_is_encores_without_a_renderer() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            super::draw_line(
+                ui.ctx(),
+                egui::pos2(10.0, 10.0),
+                egui::pos2(110.0, 60.0),
+                super::Aim::Links,
+            );
+        });
+        output.textures_delta.clear();
+        let lines: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { points, stroke } => Some((*points, *stroke)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            vec![(
+                [egui::pos2(10.0, 10.0), egui::pos2(110.0, 60.0)],
+                egui::Stroke::new(3.0, crate::theme::rgb(191, 217, 115))
+            )]
+        );
+        assert!(
+            !output
+                .shapes
+                .iter()
+                .any(|clipped| matches!(clipped.shape, egui::Shape::Circle(_)))
+        );
+        assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::Alias);
     }
 
     /// M6.518: a list scrolls while a pick whip is held near its edge, faster nearer the edge (content moves down to

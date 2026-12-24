@@ -158,7 +158,7 @@ fn start() -> Option<Worker> {
 pub(crate) fn prepare(project: &Project, menu: &Menu) -> Result<PreparedPopup, String> {
     let over = |shade: u8, (width, height): (usize, usize)| {
         let background = vec![shade; width.saturating_mul(height).saturating_mul(3)];
-        disccraft_menu::render_menu_with(
+        disccraft_menu::render_disc_menu(
             project,
             menu,
             disccraft_menu::MenuPictures {

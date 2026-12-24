@@ -785,10 +785,14 @@ fn sound_alone_in_a_videos_container_is_a_sound_file() {
     let track = json!({ "timeline": timeline, "asset": sound });
     let added = session.execute("timeline.addAudioTrack", &track);
     assert!(added.is_ok(), "{added:?}");
-    let error = session
+    // M6.1335: the sound alone makes a timeline of sound only, as Encore's Import ▸ Timeline… of a sound file.
+    let imported = session
         .execute("timeline.import", &json!({ "paths": [webm] }))
-        .unwrap_err();
-    assert!(error.contains("not a video file"), "{error}");
+        .unwrap();
+    let made = disccraft_project::TimelineId(imported["timelines"][0].as_u64().unwrap());
+    let made = session.project.timeline(made).unwrap();
+    assert!(made.is_sound_only());
+    assert_eq!(made.audio.len(), 1);
     // Another file of its kind takes its place, a film does not.
     let replace = |path: &str| json!({ "asset": sound, "path": path });
     let replaced = session.execute("asset.setPath", &replace(&mkv));
@@ -798,4 +802,68 @@ fn sound_alone_in_a_videos_container_is_a_sound_file() {
         .execute("asset.setPath", &replace(&film))
         .unwrap_err();
     assert!(error.contains("same kind"), "{error}");
+}
+
+/// M6.1397: a program stream of sound alone (an `.mpg` of radio from a DVD recorder or a capture card) is a sound file, as
+/// sound alone is in the other containers made for video (M6.1044): it was taken as a video, the check said that it could
+/// not be read, and it could not be a timeline's sound. Its sound is read, and a timeline made of it is of sound only.
+#[test]
+fn sound_alone_in_a_program_stream_is_a_sound_file() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("sound-alone-ps").unwrap();
+    let make = |name: &str, has_video: bool| {
+        let path = dir.join(name);
+        let mut command = Command::new(&ffmpeg);
+        command.args(["-v", "error", "-nostdin", "-y"]);
+        if has_video {
+            command.args(["-f", "lavfi", "-i"]);
+            command.args(["testsrc2=size=720x480:rate=30000/1001:duration=2"]);
+            command.args(["-c:v", "mpeg2video"]);
+        }
+        command.args(["-f", "lavfi", "-i", "sine=440:sample_rate=48000:duration=2"]);
+        command.args(["-c:a", "mp2", "-f", "mpeg"]);
+        assert!(command.arg(&path).status().unwrap().success(), "{name}");
+        path.to_string_lossy().into_owned()
+    };
+    let (radio, film) = (make("radio.mpg", false), make("film.mpg", true));
+
+    let mut session = Session::new();
+    session.path = Some(dir.join("project.dcproj"));
+    let mut import = |path: &str| {
+        let answer = session.execute("asset.import", &json!({ "path": path }));
+        answer.unwrap()["asset"].as_u64().unwrap()
+    };
+    let (sound, video) = (import(&radio), import(&film));
+    let kind = |session: &Session, asset: u64| {
+        let asset = &session.project.assets[&disccraft_project::AssetId(asset)];
+        asset.kind
+    };
+    use disccraft_project::AssetKind;
+    assert_eq!(kind(&session, sound), AssetKind::Audio);
+    assert_eq!(kind(&session, video), AssetKind::Video);
+    let probe = session
+        .execute("asset.probe", &json!({ "asset": sound }))
+        .unwrap();
+    let seconds = probe["seconds"].as_f64().unwrap();
+    assert!((1.9..2.1).contains(&seconds), "{probe}");
+    let answer = session.execute("timeline.create", &json!({ "asset": video }));
+    let timeline = answer.unwrap()["timeline"].clone();
+    let track = json!({ "timeline": timeline, "asset": sound });
+    let added = session.execute("timeline.addAudioTrack", &track);
+    assert!(added.is_ok(), "{added:?}");
+    let imported = session
+        .execute("timeline.import", &json!({ "paths": [radio] }))
+        .unwrap();
+    let made = disccraft_project::TimelineId(imported["timelines"][0].as_u64().unwrap());
+    assert!(session.project.timeline(made).unwrap().is_sound_only());
+    let check = session.execute("project.check", &json!({})).unwrap();
+    let problems = check["problems"].as_array().unwrap();
+    let unread = problems.iter().find(|problem| {
+        let code = problem["code"].as_str().unwrap_or_default();
+        ["unreadableFile", "undecodableVideo", "unsupportedMedia"].contains(&code)
+    });
+    assert!(unread.is_none(), "{check}");
 }

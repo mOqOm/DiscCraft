@@ -9,7 +9,7 @@
 
 ## 13.1 Project Preview (Preview Without Building)
 
-Choose **File ▸ Preview** (Alt+Ctrl+Space), or click the play button in the toolbar. This opens a window that plays your
+Choose **File ▸ Preview** (Alt+Ctrl+Space), or click the play button in the Tools panel. This opens a window that plays your
 current project using the built-in VM, without building it. Playback starts from First Play. If you choose **Preview
 from Here** from the right-click menu on a menu or timeline, playback starts from there. You can also test menus with
 overlapping buttons (a DVD is not built until the overlaps are fixed).
@@ -65,13 +65,17 @@ The control bar at the bottom contains the following items, from left to right.
   the loop point, just like on disc. Before rendering, or after changing the project, it displays the unrendered menu
   (the first frame of the background) and says **Motion (not rendered)**; **Render** in the control bar renders it, and then it moves. HD Blu-ray Motion Menus also play here after rendering (or after building a disc
   using the same cache).
-- A title's picture is shown at the disc's size (SD for a DVD, HD for an HD Blu-ray). A clip converted by a build or
+- A title's picture is shown at its title's size and format (SD for a DVD; on a Blu-ray, the title's own format, HD
+  also for an SD Blu-ray's HD titles, SD for an HD one's SD titles: [16](16-bluray.md#the-format-of-each-title)). A clip converted by a build or
   a transcode (**Transcode Now**) plays from the converted video in the build's cache ([14.6](14-build.md#146-about-output); or from
-  its located transcoded file), so it looks as it will on the disc (the MPEG-2 of a DVD or an SD Blu-ray, and the
-  H.264 of an HD Blu-ray; the sound is the source's). A clip not converted yet shows its source footage, and the status
+  its located transcoded file), so it looks as it will on the disc (the MPEG-2 of a DVD, and the codec of the Blu-ray
+  title; the sound is the source's). A clip not converted yet shows its source footage, and the status
   bar (and the box with the title's name and chapter, when the pointer is over it) says "Source footage (the build
-  transcodes it)" (a converted clip, or one that goes on the disc as it is, says "The disc's picture").
-- On an interlaced disc (a DVD, an SD Blu-ray, a 1080i Blu-ray), interlaced footage at the disc's frame rate (a
+  transcodes it)" (a converted clip, or one that goes on the disc as it is, says "The disc's picture"). Just after
+  H.264 is imported for a Blu-ray, while DiscCraft is still reading the file to find out whether it can go on the disc
+  as it is (up to about 20 seconds for a 2.5-hour file), its footage plays and the line says "Finding out whether the
+  build transcodes it…"; it changes to one of the two once that is known.
+- On an interlaced title (a DVD's, an SD Blu-ray's SD title, a 1080i title), interlaced footage at the disc's frame rate (a
   camcorder's DV or 1080i, for example: what a build encodes with its fields kept apart) is shown as a TV shows it, one
   field at a time, 59.94 fields a second (50 for PAL). Motion is as smooth as when the disc plays, with no comb-like
   stripes of two fields on top of each other. So is footage of another frame rate (59.94p from a phone, a 24p movie, 50i
@@ -85,5 +89,6 @@ folder from your exported directory. An ISO image or a DDP image is read in plac
 Audio / Subtitles. A Blu-ray's playlist shows its items in turn, each as its own title (a timeline, a slideshow or a
 chapter playlist). The remote's chapter keys go through a timeline's chapters and on from its last chapter to the
 next item. If you have not built the project, it displays the video and audio of the selected timeline directly
-(press Space to play with sound. Subtitles also appear in their Color Set colors). DTS tracks do not play; the status bar
+(press Space to play with sound. The subtitles of a subtitle track whose eye is on also appear, in their Color Set
+colors; as in Encore, none is on when a project is opened). DTS tracks do not play; the status bar
 says so.

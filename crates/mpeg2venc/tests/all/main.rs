@@ -15,6 +15,7 @@ mod field_pictures;
 mod field_prediction;
 mod last_resort;
 mod look_ahead;
+mod minimum_rate;
 mod open_gops;
 mod progressive;
 mod quality;

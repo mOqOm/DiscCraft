@@ -13,14 +13,15 @@ use crate::Result;
 /// What a test may leave: the program's own places in the temporary folder, which a test of the feature fills as the
 /// program does (the mixdowns and renders of Craft documents, the sound taken out of transport streams and the cut
 /// point indexes when no media cache is named, which the program prunes itself; `DiscCraft`, the subtitles and
-/// menus of a project not saved yet), and the settings folder of a test process of `disccraft-ui-egui` (one per
-/// process). A name ending with `-` is the start of names, the others are whole names.
-const KEPT: [&str; 5] = [
+/// menus of a project not saved yet). A name ending with `-` would be the start of names, the others are whole names.
+/// M6.1426: the settings folders of the tests of `disccraft-ui-egui` (`disccraft-test-settings-*`) are no longer
+/// kept: they go with their test's thread now, and as kept here, the 482 that `cargo test` had left in the user's
+/// temporary folder by 2026-12-23 (one for each test process) went unseen, as this folder is emptied after a run.
+const KEPT: [&str; 4] = [
     "disccraft-sessions",
     "disccraft-ts-audio",
     "disccraft-cut-index",
     "DiscCraft",
-    "disccraft-test-settings-",
 ];
 
 /// What a failing test leaves on purpose, to be looked at again: the histories of the windows in which the UI sweep
@@ -132,7 +133,8 @@ mod tests {
                     "DiscCraft-crash.log".to_string(),
                     "disccraft-".to_string(),
                     "disccraft-engine-1-rename".to_string(),
-                    "disccraft-sessions-old".to_string()
+                    "disccraft-sessions-old".to_string(),
+                    "disccraft-test-settings-42".to_string()
                 ],
                 1
             )

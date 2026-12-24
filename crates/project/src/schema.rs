@@ -45,7 +45,26 @@ pub(crate) struct Newer {
 /// fourteen transitions (M6.1283), where a PSD lies in its menu's frame when it does not fill it (M6.1285), and the
 /// options of a slide's or a show's transition (M6.1286). alpha.29 knows none of these fields and would drop them, or
 /// (a link's entry, a pan, a transition) refuse the file, or (the slide) give it a random pan and zoom.
-pub(crate) const NEWER: [Newer; 101] = [
+///
+/// Version 3 (past 0.1.0-alpha.30, which reads version 2): a subtitle's own text frame (M6.1306), a chapter's end
+/// action and override and the disc's main timeline (M6.1310), an asset's own GOP and Dolby Digital rate for a DVD
+/// (M6.1322), and for a Blu-ray, and its least bit rate for either (M6.1328), the order of its fields for either
+/// (M6.1332), the project's Timeline Default colour set (M6.1320), a converted button's video frame and the picture
+/// under a PSD menu's layers (M6.1324), where a PSD menu's layers moved or scaled draw (M6.1331), a timeline's
+/// still clips (M6.1336), how much wider than tall a menu's text is drawn (M6.1345), and how a PSD fitted since
+/// M6.1366 puts its places in the frame (to the nearest pixel, its buttons by its exact width). alpha.30 would drop them:
+/// set the subtitle in its old subtitle area, play the chapter on, number a DVD's titles as before, transcode with
+/// DiscCraft's GOP and the rate of the sound's channels, without a floor, in the source's field order, show
+/// DiscCraft's subtitle colours, put the frame back, show black through the PSD's clear parts, put the layers back,
+/// stop at the still clip's picture as a video it cannot read, draw the text as narrow as before and take the PSD's
+/// buttons for moved a pixel (drawing their pictures there) and its pictures a pixel off. And it would take
+/// an audio track left empty (M6.1357) for one of a missing sound file, and a menu on a named colour set (M6.1377),
+/// or a timeline or a slideshow on a named subtitle colour set (M6.1382), for one with colours of its own, which the
+/// set no longer changes. It would end a video's sound with its pictures (M6.1380), and hear a recording's sound that
+/// moved to another PID on the way apart again, its one track silent after the move (M6.1456). It would draw the
+/// highlights of a PSD menu's faint `(=n)` layers opaque (M6.1464), and put a guide that lies above or left of a
+/// menu's picture on its edge (M6.1469).
+pub(crate) const NEWER: [Newer; 157] = [
     // M6.1254: alpha.29 drops the list of a PSD menu's button sets that went with their deleted buttons: their
     // pictures are on the menu again.
     Newer {
@@ -750,7 +769,504 @@ pub(crate) const NEWER: [Newer; 101] = [
             })
         },
     },
+    // M6.1306: alpha.30 drops a subtitle's own text frame (Encore's box on the Monitor): the subtitle would be set in
+    // DiscCraft's old subtitle area, lower and wider apart than its frame.
+    Newer {
+        name: "CueLook.frame: Option<[u16; 4]>",
+        version: 3,
+        used: subtitle_frames,
+    },
+    // M6.1324: alpha.30 does not draw a picture set under all the layers of a PSD menu whose bottom layer is no
+    // Background (Encore's Set Background adds one there): the menu would show black through the PSD's clear parts.
+    Newer {
+        name: "MenuBackground::image.bottomPicture: Option<AssetId>",
+        version: 3,
+        used: |project| {
+            project
+                .menus
+                .values()
+                .any(|menu| menu.background.picture_under_layers())
+        },
+    },
+    // M6.1324: alpha.30 drops the video frame of a button converted to an object: the frame goes back to where the PSD
+    // has it, showing its own pixels in place of the picture kept in it.
+    Newer {
+        name: "ConvertedPsdSet.thumbnail: Option<ConvertedThumbnail>",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ConvertedThumbnail",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ConvertedThumbnail.area: crate::thumbnail::ThumbnailArea",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ConvertedThumbnail.offset: [i16; 2]",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ConvertedThumbnail.picture: Option<crate::thumbnail::ThumbnailSource>",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    // M6.1330: the picture as its pixels (a PNG in base64), which alpha.30 drops with the frame.
+    Newer {
+        name: "ConvertedThumbnail.pixels: Option<crate::KeptPicture>",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ThumbnailSource",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ThumbnailSource.asset: AssetId",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ThumbnailSource.start: Tick",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ThumbnailSource.end: Option<Tick>",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ThumbnailSource.onTimeline: Option<(TimelineId, Tick)>",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ThumbnailSource.poster: bool",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    Newer {
+        name: "ThumbnailSource.still: bool",
+        version: 3,
+        used: converted_thumbnails,
+    },
+    // M6.1310: alpha.30 drops a chapter's end action and override (Encore's chapter End Action and Override) and their
+    // audio and subtitle: the chapter would play on into the next.
+    Newer {
+        name: "Chapter.endAction: Link",
+        version: 3,
+        used: |project| chapter_links(project, |chapter| !chapter.end_action.is_not_set()),
+    },
+    Newer {
+        name: "Chapter.endActionStreams: LinkStreams",
+        version: 3,
+        used: |project| {
+            chapter_links(project, |chapter| {
+                !chapter.end_action_streams.is_no_change()
+            })
+        },
+    },
+    Newer {
+        name: "Chapter.overrideLink: Option<Link>",
+        version: 3,
+        used: |project| chapter_links(project, |chapter| chapter.override_link.is_some()),
+    },
+    Newer {
+        name: "Chapter.overrideStreams: LinkStreams",
+        version: 3,
+        used: |project| chapter_links(project, |chapter| !chapter.override_streams.is_no_change()),
+    },
+    // M6.1310: alpha.30 drops the disc's Main Timeline (Encore's) when it is not the first timeline: a DVD would number
+    // its titles as before.
+    Newer {
+        name: "DiscSettings.mainTimeline: Link",
+        version: 3,
+        used: |project| !project.settings.main_timeline.is_not_set(),
+    },
+    // M6.1322: alpha.30 drops an asset's own GOP (Encore's GOP Settings ▸ M Frames and N Frames) and the rate of its Dolby
+    // Digital (Audio ▸ Bitrate) for a DVD: it would be transcoded with DiscCraft's GOP and the rate of its channels.
+    Newer {
+        name: "Asset.transcodeGopM: Option<u8>",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.transcode_gop_m.is_some())
+        },
+    },
+    Newer {
+        name: "Asset.transcodeGopN: Option<u8>",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.transcode_gop_n.is_some())
+        },
+    },
+    Newer {
+        name: "Asset.transcodeAudioKbps: Option<u32>",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.transcode_audio_kbps.is_some())
+        },
+    },
+    // M6.1328: and an asset's least bit rate (Minimum Bitrate) for either disc, and its own GOP and Dolby Digital rate for a
+    // Blu-ray: it would be transcoded without a floor, with DiscCraft's GOP and the rate of its channels.
+    Newer {
+        name: "Asset.transcodeMinKbps: Option<u32>",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.transcode_min_kbps.is_some())
+        },
+    },
+    Newer {
+        name: "Asset.blurayMinKbps: Option<u32>",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.bluray_min_kbps.is_some())
+        },
+    },
+    Newer {
+        name: "Asset.blurayGopM: Option<u8>",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.bluray_gop_m.is_some())
+        },
+    },
+    Newer {
+        name: "Asset.blurayGopN: Option<u8>",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.bluray_gop_n.is_some())
+        },
+    },
+    Newer {
+        name: "Asset.blurayAudioKbps: Option<u32>",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.bluray_audio_kbps.is_some())
+        },
+    },
+    // M6.1332: and the order of the fields of an asset's transcode for either disc (Encore's Field Order of a preset): it
+    // would be made in the source's order, a DVD's of a progressive source of another rate the bottom field first.
+    Newer {
+        name: "FieldOrder",
+        version: 3,
+        used: any_field_order,
+    },
+    Newer {
+        name: "FieldOrder::progressive",
+        version: 3,
+        used: |project| field_order_used(project, crate::FieldOrder::Progressive),
+    },
+    Newer {
+        name: "FieldOrder::upper",
+        version: 3,
+        used: |project| field_order_used(project, crate::FieldOrder::Upper),
+    },
+    Newer {
+        name: "FieldOrder::lower",
+        version: 3,
+        used: |project| field_order_used(project, crate::FieldOrder::Lower),
+    },
+    Newer {
+        name: "Asset.transcodeFieldOrder: Option<FieldOrder>",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.transcode_field_order.is_some())
+        },
+    },
+    Newer {
+        name: "Asset.blurayFieldOrder: Option<FieldOrder>",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.bluray_field_order.is_some())
+        },
+    },
+    // M6.1320: alpha.30 drops the project's Timeline Default colour set (Encore's, which the timelines and slideshows
+    // without a set of their own share): their subtitles would have DiscCraft's colours.
+    Newer {
+        name: "Project.timelineDefaultColorSet: Option<SubtitleColorSet>",
+        version: 3,
+        used: |project| project.timeline_default_color_set.is_some(),
+    },
+    // M6.1377: a menu on one of the project's named colour sets shares it, as in Encore. alpha.30 drops the name and
+    // keeps the menu's colours as its own: changing the set would no longer change the menu, and deleting it would not
+    // put the menu on Menu Default.
+    Newer {
+        name: "Menu.colorSetName: Option<String>",
+        version: 3,
+        used: |project| {
+            project
+                .menus
+                .values()
+                .any(|menu| menu.named_color_set().is_some())
+        },
+    },
+    // M6.1382: a timeline or a slideshow on one of the project's named subtitle colour sets shares it, as in Encore.
+    // alpha.30 drops the name and keeps the colours as its own: changing the set would no longer change it, and
+    // deleting it would not put it on the Timeline Default.
+    Newer {
+        name: "Timeline.subtitleColorSetName: Option<String>",
+        version: 3,
+        used: |project| {
+            project
+                .timelines
+                .values()
+                .any(|timeline| timeline.named_subtitle_set().is_some())
+        },
+    },
+    Newer {
+        name: "Slideshow.subtitleColorSetName: Option<String>",
+        version: 3,
+        used: |project| {
+            project
+                .slideshows
+                .values()
+                .any(|show| show.named_subtitle_set().is_some())
+        },
+    },
+    // M6.1331: alpha.30 drops where the layers of a PSD menu moved or scaled with the Direct Selection tool draw: they
+    // go back to where the PSD has them, and the buttons over their sets keep the places they had with them.
+    Newer {
+        name: "Menu.psdLayerPlaces: Vec<PsdLayerPlace>",
+        version: 3,
+        used: psd_layer_places,
+    },
+    Newer {
+        name: "PsdLayerPlace",
+        version: 3,
+        used: psd_layer_places,
+    },
+    Newer {
+        name: "PsdLayerPlace.layer: u32",
+        version: 3,
+        used: psd_layer_places,
+    },
+    Newer {
+        name: "PsdLayerPlace.x: i32",
+        version: 3,
+        used: psd_layer_places,
+    },
+    Newer {
+        name: "PsdLayerPlace.y: i32",
+        version: 3,
+        used: psd_layer_places,
+    },
+    Newer {
+        name: "PsdLayerPlace.width: u32",
+        version: 3,
+        used: psd_layer_places,
+    },
+    Newer {
+        name: "PsdLayerPlace.height: u32",
+        version: 3,
+        used: psd_layer_places,
+    },
+    // M6.1336: alpha.30 drops how a still clip fills the frame, and takes the picture on a timeline's video track for a
+    // video it cannot read: a project with a still clip gets this version, whatever its scale.
+    Newer {
+        name: "Timeline.stillScales: Vec<SlideScale>",
+        version: 3,
+        used: |project| {
+            project.timelines.values().any(|timeline| {
+                !timeline.still_scales.is_empty()
+                    || timeline.videos().into_iter().any(|video| {
+                        project
+                            .assets
+                            .get(&video)
+                            .is_some_and(|asset| asset.kind == crate::AssetKind::Image)
+                    })
+            })
+        },
+    },
+    // M6.1357: alpha.30 takes an audio track whose every clip was taken off (Encore keeps it, empty) for a track of a
+    // sound file that is missing: its check would stop the build.
+    Newer {
+        name: "AudioTrack.asset: AssetId",
+        version: 3,
+        used: |project| {
+            project
+                .timelines
+                .values()
+                .any(|timeline| timeline.audio.iter().any(crate::AudioTrack::is_empty))
+        },
+    },
+    // M6.1345: alpha.30 drops how much wider than tall a text made on a menu is drawn (Encore's 1 / the pixel aspect
+    // ratio): it would draw the text as narrow as before, 1 on 4:3 and 3/4 on 16:9. A button without a text of its
+    // own loses nothing.
+    Newer {
+        name: "MenuText.frameScale: Option<u16>",
+        version: 3,
+        used: frame_scales,
+    },
+    Newer {
+        name: "Button.labelFrameScale: Option<u16>",
+        version: 3,
+        used: frame_scales,
+    },
+    // M6.1366: alpha.30 drops that a PSD fitted since puts each edge of its places at the nearest pixel, and its
+    // buttons across by its exact width: it would round them down, take the buttons for moved (drawing their pictures
+    // where they are, a pixel from where it would) and draw the pictures a pixel off. One drawn at its own size loses
+    // nothing.
+    Newer {
+        name: "PsdFit.nearest: bool",
+        version: 3,
+        used: nearest_psd_fits,
+    },
+    Newer {
+        name: "PsdFit.exactWidth: Option<[u64; 2]>",
+        version: 3,
+        used: |project| psd_fits(project).any(|fit| nearest_fit(&fit) && fit.exact_width.is_some()),
+    },
+    // M6.1380: alpha.30 drops that the sound of a program stream or a QuickTime movie imported since plays on after its
+    // pictures, to its own end: it would end it with them, and play the gap before a clip put after it in silence. One
+    // whose sound ends with its pictures loses nothing, but telling which takes reading the file.
+    Newer {
+        name: "Asset.soundPastPictures: bool",
+        version: 3,
+        used: |project| {
+            project
+                .assets
+                .values()
+                .any(|asset| asset.sound_past_pictures)
+        },
+    },
+    // M6.1456: alpha.30 drops that the sound of a recording imported since, which moved to another PID on the way, is heard
+    // as one: its one audio track would be silent after the move.
+    Newer {
+        name: "Asset.joinsMovedSound: bool",
+        version: 3,
+        used: |project| project.assets.values().any(|asset| asset.joins_moved_sound),
+    },
+    // M6.1464: alpha.30 drops the opacity of the `(=n)` layers a PSD menu imported since took its automatic colours
+    // from: it would draw the highlight of a layer below 100 % fully opaque (Encore draws it fainter). A menu of layers
+    // of 100 % has none.
+    Newer {
+        name: "Menu.subpictureOpacities: [Option<u8>; 3]",
+        version: 3,
+        used: |project| {
+            project
+                .menus
+                .values()
+                .any(|menu| menu.subpicture_opacities.iter().any(Option::is_some))
+        },
+    },
+    Newer {
+        name: "Menu.secondSubpictureOpacities: [Option<u8>; 3]",
+        version: 3,
+        used: |project| {
+            project
+                .menus
+                .values()
+                .any(|menu| menu.second_subpicture_opacities.iter().any(Option::is_some))
+        },
+    },
+    // M6.1469: alpha.30 drops how far above or left of the picture a guide lies (as in Encore, a guide dropped on the
+    // viewer's ground stays there): it would put the guide on the picture's top or left edge. A guide on the picture
+    // or past it has none.
+    Newer {
+        name: "Guide.before: u16",
+        version: 3,
+        used: |project| {
+            project
+                .menus
+                .values()
+                .any(|menu| menu.guides.iter().any(|guide| guide.before > 0))
+        },
+    },
 ];
+
+/// The PSD fits of `project`'s menus ([`crate::Menu::psd_fit`]).
+fn psd_fits(project: &Project) -> impl Iterator<Item = crate::PsdFit> + '_ {
+    project.menus.values().filter_map(|menu| menu.psd_fit)
+}
+
+/// Whether `fit` puts its places at the nearest pixel (M6.1366) and draws its canvas larger or smaller than it is.
+fn nearest_fit(fit: &crate::PsdFit) -> bool {
+    fit.nearest && fit.canvas != [u32::from(fit.rect.w), u32::from(fit.rect.h)]
+}
+
+/// Whether a menu of `project` has a PSD fitted since M6.1366 that is drawn larger or smaller than it is.
+fn nearest_psd_fits(project: &Project) -> bool {
+    psd_fits(project).any(|fit| nearest_fit(&fit))
+}
+
+/// Whether a text of a menu of `project`, or the text of a button, has a frame scale of its own (M6.1345).
+fn frame_scales(project: &Project) -> bool {
+    project.menus.values().any(|menu| {
+        menu.texts.iter().any(|text| text.frame_scale.is_some())
+            || menu
+                .buttons
+                .iter()
+                .any(|button| button.label_frame_scale.is_some() && !button.label.is_empty())
+    })
+}
+
+/// M6.1332: whether an asset of `project` has a transcode of its own field order.
+fn any_field_order(project: &Project) -> bool {
+    crate::FieldOrder::ALL
+        .into_iter()
+        .any(|order| field_order_used(project, order))
+}
+
+/// M6.1332: whether an asset of `project` has a transcode in field order `order`.
+fn field_order_used(project: &Project, order: crate::FieldOrder) -> bool {
+    project.assets.values().any(|asset| {
+        asset.transcode_field_order == Some(order) || asset.bluray_field_order == Some(order)
+    })
+}
+
+/// Whether a chapter of a timeline of `project` has `what` (M6.1310).
+fn chapter_links(project: &Project, what: impl Fn(&crate::Chapter) -> bool) -> bool {
+    project
+        .timelines
+        .values()
+        .any(|timeline| timeline.chapters.iter().any(&what))
+}
+
+/// Whether a subtitle kept in `project` has a text frame of its own (M6.1306).
+fn subtitle_frames(project: &Project) -> bool {
+    project.assets.values().any(|asset| {
+        asset
+            .cues
+            .iter()
+            .flatten()
+            .any(|cue| cue.look.frame.is_some())
+    })
+}
 
 /// Whether a menu of `project` lists PSD button sets that went with their deleted buttons (M6.1254).
 fn deleted_psd_sets(project: &Project) -> bool {
@@ -806,6 +1322,15 @@ fn any_link_streams(project: &Project) -> bool {
                     .iter()
                     .any(|button| set(&button.override_streams))
         })
+}
+
+/// Whether a menu of `project` has the video frame of a button converted to an object (M6.1324).
+fn converted_thumbnails(project: &Project) -> bool {
+    project.menus.values().any(|menu| {
+        menu.converted_psd_sets
+            .iter()
+            .any(|converted| converted.thumbnail.is_some())
+    })
 }
 
 /// Whether a link of `project` goes to an entry of a chapter playlist (M6.1266).
@@ -924,6 +1449,14 @@ fn psd_layer_eyes(project: &Project) -> bool {
         .any(|menu| !menu.psd_layer_eyes.is_empty())
 }
 
+/// Whether a menu of `project` has a layer of its PSD moved or scaled (M6.1331).
+fn psd_layer_places(project: &Project) -> bool {
+    project
+        .menus
+        .values()
+        .any(|menu| !menu.psd_layer_places.is_empty())
+}
+
 /// The oldest schema version a reader needs to keep everything in `project`: 1 (0.1.0-alpha.29's) unless it holds
 /// something of [`NEWER`] (2 for a PSD menu's deleted or converted button sets, M6.1254 and M6.1259, the audio and
 /// subtitle of an end action, an override or another link, M6.1256 and M6.1262, the eyes set on a PSD menu's layers,
@@ -932,7 +1465,8 @@ fn psd_layer_eyes(project: &Project) -> bool {
 /// M6.1275, Random Pan & Zoom beside a still slide, M6.1276, a PSD menu without its bottom layer over black,
 /// M6.1278, a slide's pan and zoom kept while it is off, M6.1280, a slide's own transition out of it or one of
 /// Encore's other fourteen transitions, M6.1283, a PSD fitted into part of its menu's frame, M6.1285, and a
-/// transition's options, M6.1286).
+/// transition's options, M6.1286; 3 for a subtitle's own text frame, M6.1306, a chapter's end action or override
+/// or a main timeline other than the first, M6.1310, and an asset's own GOP or Dolby Digital rate, M6.1322).
 #[must_use]
 pub fn reader_version(project: &Project) -> u32 {
     version_for(project, &NEWER)
@@ -959,8 +1493,21 @@ mod tests {
     use std::error::Error;
     use std::path::{Path, PathBuf};
 
-    /// What 0.1.0-alpha.29 does not know and drops without losing anything, and why. (Envelope keys have no type.)
-    const DROPPED_HARMLESSLY: [(&str, &str); 0] = [];
+    /// What the newest listed release (schema [`LISTED`]: 0.1.0-alpha.30) does not know and drops without losing
+    /// anything, and why. (Envelope keys have no type.)
+    const DROPPED_HARMLESSLY: [(&str, &str); 2] = [
+        (
+            "DiscSettings.wasBluRay: bool",
+            "M6.1304: that a DVD was a Blu-ray before. alpha.30 drops it and builds the same DVD; only when it makes \
+             that DVD a Blu-ray again does it give a Blu-ray of SD with the automatic codec Encore's 1080i in H.264, \
+             as it always did, where this build keeps the SD it had",
+        ),
+        (
+            "Project.playsWholeVideos: bool",
+            "M6.1401: that a menu's loop of 30 seconds is meant. alpha.30 plays the same 30 seconds; only what it saves \
+             is taken here for a loop from before, which was 30 seconds at most, and plays all of the video",
+        ),
+    ];
 
     /// The envelope's keys that alpha.29 knows.
     const ENVELOPE: [&str; 4] = ["format", "version", "menuFilesKnown", "project"];
@@ -1110,6 +1657,11 @@ mod tests {
                             ty.trim_end_matches(',')
                         )
                     })
+                }
+                // (M6.1414: a variant no file has.)
+                ("enum", 4) if skipped(&attributes) => {
+                    self.variant = None;
+                    None
                 }
                 ("enum", 4) => {
                     let word: String = text
@@ -1331,6 +1883,8 @@ pub enum Kind {
     #[serde(rename = \"1080i50\", alias = \"1080p25\")]
     Interlaced,
     Tuple(u64),
+    #[serde(skip)]
+    Unwritten,
     Shaped {
         side_count: u16,
     },
@@ -1884,6 +2438,429 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1306: a subtitle with its own text frame (one added in the Monitor) makes the project version 3 (alpha.30 would
+    /// drop the frame and set the subtitle lower) and is read back so; subtitles without one stay as they were.
+    #[test]
+    fn a_subtitle_with_its_own_frame_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        use crate::{CueLook, SubtitleCue, Tick};
+        let mut project = known_kinds()?;
+        let cue = |look: CueLook| SubtitleCue {
+            start: Tick(0),
+            end: Tick(254_016_000_000),
+            text: "Hello".to_owned(),
+            look,
+            image: None,
+        };
+        let asset = project.assets.get_mut(&AssetId(2)).ok_or("asset")?;
+        asset.cues = Some(vec![cue(CueLook::default())]);
+        assert_eq!(reader_version(&project), 1);
+        let mut framed = project.clone();
+        let asset = framed.assets.get_mut(&AssetId(2)).ok_or("asset")?;
+        asset.cues = Some(vec![cue(CueLook::added())]);
+        assert_eq!(reader_version(&framed), 3);
+        let json = to_json(&framed)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert!(json.contains("\"frame\": ["), "{json}");
+        assert_eq!(from_json(&json)?, framed);
+        Ok(())
+    }
+
+    /// M6.1310: a chapter's end action (and its override) and a main timeline other than the first make the project
+    /// version 3 (alpha.30 would drop them: play the chapter on, number a DVD's titles as before) and are read back so;
+    /// the first timeline as the main one is not written.
+    #[test]
+    fn a_chapters_end_action_and_a_main_timeline_need_schema_3() -> Result<(), Box<dyn Error>> {
+        let project = known_kinds()?;
+        assert_eq!(reader_version(&project), 1);
+        let mut ending = project.clone();
+        let chapter = ending
+            .timelines
+            .get_mut(&TimelineId(1))
+            .and_then(|timeline| timeline.chapters.first_mut())
+            .ok_or("chapter")?;
+        chapter.end_action = Link::Menu {
+            id: MenuId(3),
+            button: None,
+        };
+        chapter.override_link = Some(Link::Stop);
+        assert_eq!(reader_version(&ending), 3);
+        let json = to_json(&ending)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        let written = &value["project"]["timelines"]["1"]["chapters"][0];
+        assert!(written["endAction"].is_object(), "{json}");
+        assert!(written["overrideLink"].is_string(), "{json}");
+        assert_eq!(from_json(&json)?, ending);
+
+        let mut first = project.clone();
+        first.set_main_timeline(&Link::Timeline {
+            id: TimelineId(1),
+            chapter: 1,
+        })?;
+        assert_eq!(first.settings.main_timeline, Link::NotSet);
+        assert_eq!(reader_version(&first), 1);
+        let mut main = project;
+        let second = main.add_timeline(AssetId(1), None)?;
+        main.set_main_timeline(&Link::Timeline {
+            id: second,
+            chapter: 0,
+        })?;
+        assert_eq!(reader_version(&main), 3);
+        let json = to_json(&main)?;
+        assert!(json.contains("\"mainTimeline\""), "{json}");
+        assert_eq!(from_json(&json)?, main);
+        Ok(())
+    }
+
+    /// M6.1331: the places of a PSD menu's layers moved with the Direct Selection tool make the project version 3
+    /// (alpha.30 would put the layers back) and are read back so; a place outside reason in a file is dropped, and only
+    /// the last of one layer's kept.
+    #[test]
+    fn a_placed_psd_layer_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        use crate::PsdLayerPlace;
+        let mut project = known_kinds()?;
+        assert_eq!(reader_version(&project), 1);
+        let place = PsdLayerPlace {
+            layer: 7,
+            x: -4,
+            y: 20,
+            width: 30,
+            height: 10,
+        };
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.set_psd_layer_place(place, Some([0, 0, 30, 10]));
+        assert_eq!(menu.psd_layer_place(7), Some(place));
+        // Put back where the PSD has it: placed no longer.
+        menu.set_psd_layer_place(
+            PsdLayerPlace {
+                x: 0,
+                y: 0,
+                ..place
+            },
+            Some([0, 0, 30, 10]),
+        );
+        assert_eq!(menu.psd_layer_place(7), None);
+        menu.set_psd_layer_place(place, Some([0, 0, 30, 10]));
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert!(json.contains("\"psdLayerPlaces\""), "{json}");
+        assert_eq!(from_json(&json)?, project);
+
+        // Hostile places: too large, too far, empty; the last of a layer's twice.
+        let mut value: Value = serde_json::from_str(&json)?;
+        value["project"]["menus"]["3"]["psdLayerPlaces"] = serde_json::json!([
+            { "layer": 1, "x": 0, "y": 0, "width": 9000, "height": 10 },
+            { "layer": 2, "x": 99999, "y": 0, "width": 10, "height": 10 },
+            { "layer": 3, "x": 0, "y": 0, "width": 0, "height": 10 },
+            { "layer": 4, "x": 1, "y": 1, "width": 5, "height": 5 },
+            { "layer": 4, "x": 2, "y": 2, "width": 6, "height": 6 }
+        ]);
+        let read = from_json(&value.to_string())?;
+        let menu = read.menus.get(&MenuId(3)).ok_or("menu")?;
+        assert_eq!(
+            menu.psd_layer_places,
+            [PsdLayerPlace {
+                layer: 4,
+                x: 2,
+                y: 2,
+                width: 6,
+                height: 6
+            }]
+        );
+        Ok(())
+    }
+
+    /// M6.1345: a menu's text, or a button's text, drawn as wide as Encore draws one (a frame scale of its own) makes
+    /// the project version 3 (alpha.30 would draw it as narrow as before) and is read back so, within reason; a button
+    /// without a text of its own keeps version 1 with it.
+    #[test]
+    fn a_text_s_frame_scale_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        let button = menu.buttons.first_mut().ok_or("button")?;
+        button.label_frame_scale = Some(9_141);
+        button.label.clear();
+        assert_eq!(reader_version(&project), 1);
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        let button = menu.buttons.first_mut().ok_or("button")?;
+        button.label = "Play".to_owned();
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert_eq!(
+            value["project"]["menus"]["3"]["buttons"][0]["labelFrameScale"],
+            9_141
+        );
+        assert_eq!(from_json(&json)?, project);
+
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.buttons.first_mut().ok_or("button")?.label_frame_scale = None;
+        assert_eq!(reader_version(&project), 1);
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.texts.first_mut().ok_or("text")?.frame_scale = Some(6_855);
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert_eq!(
+            value["project"]["menus"]["3"]["texts"][0]["frameScale"],
+            6_855
+        );
+        assert_eq!(from_json(&json)?, project);
+
+        // Hostile scales are read within reason.
+        let mut value = value;
+        value["project"]["menus"]["3"]["texts"][0]["frameScale"] = serde_json::json!(0);
+        value["project"]["menus"]["3"]["buttons"][0]["labelFrameScale"] = serde_json::json!(65_535);
+        let read = from_json(&value.to_string())?;
+        let menu = read.menus.get(&MenuId(3)).ok_or("menu")?;
+        assert_eq!(
+            menu.texts.first().and_then(|text| text.frame_scale),
+            Some(crate::MIN_FRAME_SCALE)
+        );
+        assert_eq!(
+            menu.buttons
+                .first()
+                .and_then(|button| button.label_frame_scale),
+            Some(crate::MAX_FRAME_SCALE)
+        );
+        Ok(())
+    }
+
+    /// M6.1357: an audio track whose every clip was taken off (Encore keeps it, empty) makes the project version 3
+    /// (alpha.30 would take it for a track of a missing sound file) and is read back so; a track with a clip keeps version
+    /// 1.
+    #[test]
+    fn an_empty_audio_track_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        let timeline = project
+            .timelines
+            .get_mut(&TimelineId(1))
+            .ok_or("timeline")?;
+        timeline.audio.push(crate::AudioTrack::of(AssetId(1)));
+        assert_eq!(reader_version(&project), 1);
+        let track = project
+            .timelines
+            .get_mut(&TimelineId(1))
+            .and_then(|timeline| timeline.audio.first_mut())
+            .ok_or("track")?;
+        track.language = "ja".to_owned();
+        assert!(track.remove_clip(0));
+        assert!(track.is_empty() && track.clips().is_empty() && track.assets().next().is_none());
+        assert!(!track.remove_clip(0));
+        assert_eq!(reader_version(&project), 3);
+        let used: Vec<&str> = NEWER
+            .iter()
+            .filter(|newer| (newer.used)(&project))
+            .map(|newer| newer.name)
+            .collect();
+        assert_eq!(used, ["AudioTrack.asset: AssetId"]);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert_eq!(
+            value["project"]["timelines"]["1"]["audio"][0],
+            serde_json::json!({ "asset": 0, "language": "ja" })
+        );
+        let read = from_json(&json)?;
+        assert_eq!(read, project);
+        // A clip put on it is its first.
+        let mut read = read;
+        let track = read
+            .timelines
+            .get_mut(&TimelineId(1))
+            .and_then(|timeline| timeline.audio.first_mut())
+            .ok_or("track")?;
+        let clip = crate::AudioTrack::of(AssetId(1)).first_clip();
+        assert_eq!(track.add_clip(clip), 0);
+        assert_eq!(track.clips().len(), 1);
+        assert_eq!(reader_version(&read), 1);
+        Ok(())
+    }
+
+    /// M6.1320: a project's Timeline Default colour set other than DiscCraft's makes it version 3 (alpha.30 would drop
+    /// it: the timelines on it would show DiscCraft's colours) and is read back so; DiscCraft's colours are not written.
+    #[test]
+    fn a_timeline_default_color_set_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        project.set_timeline_default_colors(Some(crate::SubtitleColorSet::default()))?;
+        assert_eq!(project.timeline_default_color_set, None);
+        assert_eq!(reader_version(&project), 1);
+        let mut red = crate::SubtitleColorSet::default();
+        if let Some(group) = red.groups.first_mut() {
+            group.fill.rgb = [255, 0, 0];
+        }
+        project.set_timeline_default_colors(Some(red))?;
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert!(
+            value["project"]["timelineDefaultColorSet"].is_object(),
+            "{json}"
+        );
+        let read = from_json(&json)?;
+        assert_eq!(read, project);
+        assert_eq!(read.timeline_subtitle_colors(TimelineId(1)), red);
+        Ok(())
+    }
+
+    /// M6.1332: an asset's own field order for either disc makes the project version 3 (alpha.30 would drop it and make
+    /// the fields in the source's order) and is read back so.
+    #[test]
+    fn an_assets_own_field_order_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let base = known_kinds()?;
+        assert_eq!(reader_version(&base), 1);
+        for order in crate::FieldOrder::ALL {
+            for bluray in [false, true] {
+                let mut project = base.clone();
+                let asset = project.assets.get_mut(&AssetId(1)).ok_or("asset")?;
+                if bluray {
+                    asset.bluray_field_order = Some(order);
+                } else {
+                    asset.transcode_field_order = Some(order);
+                }
+                assert_eq!(reader_version(&project), 3, "{order:?} {bluray}");
+                let json = to_json(&project)?;
+                let value: Value = serde_json::from_str(&json)?;
+                let key = if bluray {
+                    "blurayFieldOrder"
+                } else {
+                    "transcodeFieldOrder"
+                };
+                assert_eq!(value["project"]["assets"]["1"][key], order.id(), "{json}");
+                assert_eq!(from_json(&json)?, project);
+            }
+        }
+        Ok(())
+    }
+
+    /// M6.1340: an asset's own M Frames of 2 to 8 for a DVD makes the project version 3 (alpha.30 would drop it and
+    /// transcode with DiscCraft's GOP, as its M of 2 and 3 since M6.1322) and is read back so.
+    #[test]
+    fn an_assets_own_m_frames_need_schema_3() -> Result<(), Box<dyn Error>> {
+        let base = known_kinds()?;
+        assert_eq!(reader_version(&base), 1);
+        for m in crate::GOP_M_FRAMES {
+            let mut project = base.clone();
+            let asset = project.assets.get_mut(&AssetId(1)).ok_or("asset")?;
+            asset.transcode_kbps = Some(6_000);
+            asset.transcode_gop_m = Some(m);
+            assert_eq!(reader_version(&project), 3, "{m}");
+            let json = to_json(&project)?;
+            let value: Value = serde_json::from_str(&json)?;
+            assert_eq!(
+                value["project"]["assets"]["1"]["transcodeGopM"], m,
+                "{json}"
+            );
+            assert_eq!(from_json(&json)?, project);
+        }
+        Ok(())
+    }
+
+    /// M6.1380: a program stream's or a QuickTime movie's video imported since, whose sound plays on after its pictures,
+    /// makes the project version 3 (alpha.30 would drop the mark and end the sound with the pictures) and is read back
+    /// so.
+    #[test]
+    fn a_video_whose_sound_plays_on_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        assert_eq!(reader_version(&project), 1);
+        let asset = project.assets.get_mut(&AssetId(1)).ok_or("asset")?;
+        asset.sound_past_pictures = true;
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(
+            value["project"]["assets"]["1"]["soundPastPictures"], true,
+            "{json}"
+        );
+        assert_eq!(from_json(&json)?, project);
+        Ok(())
+    }
+
+    /// M6.1456: a recording imported since whose sound that moved is heard as one makes the project version 3 (alpha.30
+    /// would drop the mark, and the one track would be silent after the move) and is read back so.
+    #[test]
+    fn a_recording_whose_moved_sound_is_one_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        assert_eq!(reader_version(&project), 1);
+        let asset = project.assets.get_mut(&AssetId(1)).ok_or("asset")?;
+        asset.joins_moved_sound = true;
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(
+            value["project"]["assets"]["1"]["joinsMovedSound"], true,
+            "{json}"
+        );
+        assert_eq!(from_json(&json)?, project);
+        Ok(())
+    }
+
+    /// M6.1469: a guide above or left of a menu's picture (Encore keeps one dropped on the viewer's ground there) needs
+    /// schema 3, as alpha.30 would put it on the edge; one past the picture does not (alpha.30 reads its position).
+    #[test]
+    fn a_menu_with_a_guide_above_its_picture_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        use crate::menu::{Guide, GuideOrientation};
+        let mut project = known_kinds()?;
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.guides = vec![Guide::at(GuideOrientation::Horizontal, 600)];
+        assert_eq!(reader_version(&project), 1);
+        let json = to_json(&project)?;
+        assert!(!json.contains("\"before\""), "{json}");
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.guides.push(Guide::at(GuideOrientation::Vertical, -20));
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(
+            value["project"]["menus"]["3"]["guides"][1],
+            serde_json::json!({"orientation": "vertical", "position": 0, "before": 20})
+        );
+        assert_eq!(from_json(&json)?, project);
+        Ok(())
+    }
+
+    /// M6.1464: a PSD menu whose automatic colours came from `(=n)` layers below 100 % keeps their opacities, version 3
+    /// (alpha.30 would drop them and draw the highlights fully opaque), and is read back with them; one of layers of
+    /// 100 % writes none.
+    #[test]
+    fn a_menu_of_faint_subpicture_layers_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.subpicture_colors = [Some([255, 255, 255]), None, None];
+        menu.second_subpicture_colors = [Some([255, 255, 255]), None, None];
+        assert_eq!(reader_version(&project), 1);
+        let json = to_json(&project)?;
+        assert!(!json.contains("ubpictureOpacities"), "{json}");
+        for (first, second) in [(Some(102), None), (None, Some(51))] {
+            let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+            menu.subpicture_opacities = [first, None, None];
+            menu.second_subpicture_opacities = [second, None, None];
+            assert_eq!(reader_version(&project), 3);
+            let json = to_json(&project)?;
+            let value: Value = serde_json::from_str(&json)?;
+            let menu = &value["project"]["menus"]["3"];
+            if first.is_some() {
+                assert_eq!(
+                    menu["subpictureOpacities"],
+                    serde_json::json!([102, null, null])
+                );
+            } else {
+                assert_eq!(
+                    menu["secondSubpictureOpacities"],
+                    serde_json::json!([51, null, null])
+                );
+            }
+            assert_eq!(from_json(&json)?, project);
+        }
+        Ok(())
+    }
+
     /// M6.1273: a slide that pans in one of Encore's other twelve ways (a diagonal, or to the middle) makes the project
     /// version 2 (alpha.29 would refuse the file) and is read back so; the first four pans stay version 1.
     #[test]
@@ -2169,13 +3146,35 @@ mod tests {
     /// M6.1285: a menu whose PSD is fitted into part of its frame (square pixels of 640 x 480: on this PAL disc the
     /// middle 702 from x 9) is written as version 2 with where it lies (alpha.29 would stretch the PSD over the frame,
     /// away from its buttons) and read back so; one fitted over the whole frame (the DVD's own pixels) stays version 1,
-    /// and a menu from before (none) is written as before.
+    /// and a menu from before (none) is written as before. M6.1366: one fitted since (to the nearest pixel, with its
+    /// exact width) is version 3; one fitted since over the whole frame stays version 1.
     #[test]
     fn a_psd_fitted_into_part_of_the_frame_needs_schema_2() -> Result<(), Box<dyn Error>> {
         let mut project = known_kinds()?;
         let frame = crate::frame_size(&project.settings);
         let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
-        menu.psd_fit = Some(crate::fit_document((640, 480), None, frame, false));
+        let anew = crate::fit_document((640, 480), None, frame, false);
+        menu.psd_fit = Some(anew);
+        assert_eq!(reader_version(&project), 3);
+        let json: Value = serde_json::from_str(&to_json(&project)?)?;
+        assert_eq!(json["version"], 3);
+        assert_eq!(
+            json["project"]["menus"]["3"]["psdFit"],
+            serde_json::json!({
+                "canvas": [640, 480],
+                "rect": { "x": 9, "y": 0, "w": 702, "h": 576 },
+                "nearest": true,
+                "exactWidth": [702, 1]
+            })
+        );
+        assert_eq!(from_json(&json.to_string())?, project);
+        // Fitted before M6.1366.
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.psd_fit = Some(crate::PsdFit {
+            nearest: false,
+            exact_width: None,
+            ..anew
+        });
         assert_eq!(reader_version(&project), 2);
         let used: Vec<&str> = NEWER
             .iter()
@@ -2280,6 +3279,99 @@ mod tests {
         let written: Value = serde_json::from_str(&to_json(&plain)?)?;
         assert_eq!(written["version"], 2);
         assert_eq!(from_json(&written.to_string())?, plain);
+        Ok(())
+    }
+
+    /// M6.1377: a menu on one of the project's named colour sets makes it version 3 (alpha.30 would keep the menu's
+    /// colours as its own, which the set no longer changes) and is read back on it. A project of schema 2 whose menu
+    /// took a copy of a named set before is read as it was: written again, it is the same file, and the menu keeps its
+    /// colours as its own.
+    #[test]
+    fn a_menu_on_a_named_colour_set_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        use crate::MenuColorSetKind;
+        let mut base = known_kinds()?;
+        let mut set = base
+            .menus
+            .get(&MenuId(3))
+            .ok_or("menu")?
+            .color_set_or_default();
+        set.groups[0].selected = [1, 2, 3];
+        base.save_menu_color_set("Warm", set)?;
+        let menu = base.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.color_set = Some(set);
+        menu.own_color_set = true;
+        assert_eq!(reader_version(&base), 2);
+        let file = to_json(&base)?;
+        let read = from_json(&file)?;
+        assert_eq!(read, base);
+        assert_eq!(to_json(&read)?, file, "written again the same");
+        let menu = read.menus.get(&MenuId(3)).ok_or("menu")?;
+        assert_eq!(
+            (menu.color_set_kind(), menu.color_set),
+            (MenuColorSetKind::Custom, Some(set))
+        );
+
+        let mut named = base.clone();
+        named.use_named_color_set(MenuId(3), "Warm", None)?;
+        assert_eq!(reader_version(&named), 3);
+        let written: Value = serde_json::from_str(&to_json(&named)?)?;
+        assert_eq!(written["version"], 3);
+        assert_eq!(written["project"]["menus"]["3"]["colorSetName"], "Warm");
+        let read = from_json(&written.to_string())?;
+        assert_eq!(read, named);
+        let menu = read.menus.get(&MenuId(3)).ok_or("menu")?;
+        assert_eq!(
+            (menu.color_set_kind(), menu.color_set),
+            (MenuColorSetKind::Named, Some(set))
+        );
+        Ok(())
+    }
+
+    /// M6.1382: a timeline or a slideshow on one of the project's named subtitle colour sets makes it version 3
+    /// (alpha.30 would keep its colours as its own, which the set no longer changes) and is read back on it. A project
+    /// of schema 2 whose timeline and slideshow took a copy of a named set before is read as it was: written again, it
+    /// is the same file, and they keep the colours as their own.
+    #[test]
+    fn a_timeline_on_a_named_subtitle_set_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        use crate::{SubtitleColorSet, SubtitleSetHolder};
+        let mut base = known_kinds()?;
+        let mut set = SubtitleColorSet::default();
+        set.groups[0].fill.rgb = [1, 2, 3];
+        base.save_subtitle_color_set("TS1", set)?;
+        base.set_timeline_subtitle_colors(TimelineId(1), Some(set))?;
+        base.set_slideshow_subtitle_colors(6, Some(set))?;
+        assert!(reader_version(&base) < 3);
+        let file = to_json(&base)?;
+        let read = from_json(&file)?;
+        assert_eq!(read, base);
+        assert_eq!(to_json(&read)?, file, "written again the same");
+        let holders = [
+            SubtitleSetHolder::Timeline(TimelineId(1)),
+            SubtitleSetHolder::Slideshow(6),
+        ];
+        for holder in holders {
+            assert_eq!(read.named_subtitle_set_of(holder), None);
+        }
+        assert_eq!(
+            read.timeline(TimelineId(1))
+                .and_then(|timeline| timeline.subtitle_colors),
+            Some(set)
+        );
+
+        for (holder, [kind, id]) in [
+            (holders[0], ["timelines", "1"]),
+            (holders[1], ["slideshows", "6"]),
+        ] {
+            let mut named = base.clone();
+            named.use_named_subtitle_set(holder, "TS1", None)?;
+            assert_eq!(reader_version(&named), 3);
+            let written: Value = serde_json::from_str(&to_json(&named)?)?;
+            assert_eq!(written["version"], 3);
+            assert_eq!(written["project"][kind][id]["subtitleColorSetName"], "TS1");
+            let read = from_json(&written.to_string())?;
+            assert_eq!(read, named);
+            assert_eq!(read.named_subtitle_set_of(holder), Some("TS1"));
+        }
         Ok(())
     }
 }

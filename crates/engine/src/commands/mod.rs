@@ -4,9 +4,14 @@ use std::sync::LazyLock;
 
 mod arrange;
 mod asset;
+pub use asset::{
+    FrameAnswer, FrameAsked, FrameMaking, FramePicture, frames_in_json, frames_made_here,
+};
+pub(crate) use asset::{frame_answer, frame_asked, settle_sound_marks, video_thumbnail};
 mod bluray;
 pub(crate) use bluray::bluray_folder;
 pub use bluray::{NO_DOLBY_DIGITAL, NOT_IN_CLIP, take_bluray_subtitle};
+pub use bluray_menu::NOT_MENU_SOUND;
 mod bluray_menu;
 mod bluray_rounds;
 mod bluray_streams;
@@ -29,13 +34,16 @@ mod menu_style;
 mod menu_text;
 mod nav;
 mod preview;
+mod psd_layer_places;
 pub(crate) use preview::Preview;
 mod project;
 mod source_subtitles;
 mod subtitle;
 pub(crate) use subtitle::image_script_cues;
+mod subtitle_gaps;
 mod timeline;
-pub(crate) use timeline::{ClipPlace, clip_places, close_up, file_frames};
+pub(crate) use timeline::{ClipPlace, clip_places, close_up, drop_past_the_end, file_frames};
+mod timeline_clips;
 
 static ALL: LazyLock<Box<[CommandSpec]>> = LazyLock::new(build_all);
 
@@ -76,6 +84,8 @@ fn build_all() -> Box<[CommandSpec]> {
     all.extend_from_slice(build::COMMANDS);
     all.extend_from_slice(edit::COMMANDS);
     all.extend_from_slice(subtitle::COMMANDS);
+    all.extend_from_slice(timeline_clips::COMMANDS);
+    all.extend_from_slice(subtitle_gaps::COMMANDS);
     all.into_boxed_slice()
 }
 
