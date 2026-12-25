@@ -1,5 +1,5 @@
-//! M6.1477: the first estimate of a disc of more program streams than their indexes are kept for (8) reads each of them
-//! through once for its index. In a process of its own, as the readings are counted.
+//! M6.1477: the first estimate of a disc of more program streams than files are kept open (8) reads each of them through once
+//! for its index (M6.1480: as many indexes are kept as their room allows; 8 were). In a process of its own, as the readings are counted.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -9,7 +9,7 @@ use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
 use disccraft_project::{DiscKind, Project};
 use disccraft_psmux::mux::{MuxInput, mux_vobs};
 
-/// More files than indexes are kept (8).
+/// More files than are kept open (8).
 const FILES: u8 = 12;
 
 /// A program stream of 30 NTSC pictures of the shade `shade`.
@@ -54,6 +54,8 @@ fn program(shade: u8) -> Result<Vec<u8>, Box<dyn Error>> {
 
 #[test]
 fn each_stream_is_indexed_once() -> Result<(), Box<dyn Error>> {
+    // (As if their pictures had been read: files only asked what they are stay open, up to 64. M6.1486)
+    disccraft_transcode::few_files_stay_open_for_tests();
     let dir = disccraft_test_support::TempDir::new("many-streams")?;
     let kinds = [
         (DiscKind::Dvd, false, "dvd"),

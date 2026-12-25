@@ -547,7 +547,18 @@ impl DiscCraftApp {
                 {
                     self.fold_folder(folder, Some(open));
                 }
+                let aimed = crate::pickwhip::aim_so_far(ui.ctx());
                 self.project_table(ui, &rows, stepped);
+                // M6.1476: as Encore does (docs/encore-behavior.md 9.121), a pick whip over the list and not over a row
+                // a drop links to frames the list (over a row it links to, the row is marked instead).
+                let shown = ui.clip_rect();
+                if crate::pickwhip::any_dragged(ui.ctx())
+                    && ui.rect_contains_pointer(shown)
+                    && aimed < crate::pickwhip::Aim::Links
+                    && crate::pickwhip::aim_so_far(ui.ctx()) < crate::pickwhip::Aim::Links
+                {
+                    crate::pickwhip::mark_list(ui.painter(), shown);
+                }
                 // 表の下の何もないところ: 押すと選択を外し、右クリックで 読み込み ▸ / 新規 ▸（Encore と同じ）。
                 let rest = ui.available_size().max(egui::vec2(1.0, 1.0));
                 let response = ui
@@ -1367,6 +1378,7 @@ impl DiscCraftApp {
 
     /// Takes the answer of `asset.transcodeStatus`.
     pub(crate) fn apply_transcode(&mut self, value: &Value) {
+        self.taken_out = (value.get("takenOutBytes").and_then(Value::as_u64)).unwrap_or(0);
         let assets = value.get("assets").and_then(Value::as_array);
         self.dvd_reasons = assets
             .into_iter()

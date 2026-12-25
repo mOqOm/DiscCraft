@@ -69,7 +69,9 @@ By default, panels are arranged as follows.
 | Bottom | Timeline Viewer / Slideshow Viewer |
 
 - **Project**: A list of all items (assets, timelines, menus, slideshows, playlists, chapter playlists, folders).
-  Columns can be sorted, shown/hidden, and resized. **Move to Folder** moves an item into a folder or to the **Project root** (no folder).
+  Columns can be sorted, shown/hidden, and resized. **Move to Folder** moves an item into a folder or to the **Project root** (no folder); its rows that would move
+  nothing are grey: where the item is already (the row with the check mark). A chapter playlist goes into a folder
+  too, as in Encore.
   A click chooses a folder; a double-click, Enter or a click on its triangle opens or closes it, and **Edit ▸ Rename**
   renames the chosen one. **File ▸ New ▸ Folder…** asks for the new folder's name first (**New Folder Name**, with
   **Untitled Folder** chosen, or **Untitled Folder 2** and so on when a folder there has that name; **Cancel** makes none). A new folder goes beside the chosen item or inside the chosen

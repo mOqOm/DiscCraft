@@ -515,3 +515,79 @@ fn small_bmp() -> Vec<u8> {
     bytes.resize(bytes.len() + size as usize, 90);
     bytes
 }
+
+/// M6.1504: a `run` whose project another program saved after the run opened it (another `run`, the window) ends with
+/// an error that says so and what to do, and writes nothing; with `--replace` it saves over it. (Before, both ended well,
+/// and the last one replaced the other's changes without a word.)
+#[test]
+fn a_run_does_not_save_over_another_programs_save() -> Result<(), Box<dyn Error>> {
+    use std::io::{BufRead, BufReader, Read};
+    let dir = disccraft_test_support::TempDir::new("cli-saved-outside")?;
+    let project = dir.join("disc.dcproj");
+    let made = run_cli(&[
+        "exec",
+        &path_arg(&project),
+        "timeline.create",
+        r#"{"name": "Base"}"#,
+    ])?;
+    assert_success(&made, "the project made")?;
+    // One edit, then more output than a pipe holds: the run waits for it to be read, and the other save comes then.
+    let script = dir.join("script.jsonl");
+    let mut lines =
+        vec![r#"{"command": "timeline.create", "params": {"name": "Mine"}}"#.to_owned()];
+    lines.extend(std::iter::repeat_n(
+        r#"{"command": "project.inspect"}"#.to_owned(),
+        400,
+    ));
+    fs::write(&script, lines.join("\n"))?;
+    let names = || -> Result<Vec<String>, Box<dyn Error>> {
+        let saved = disccraft_project::load(&project)?;
+        let mut names: Vec<String> = saved.timelines.values().map(|t| t.name.clone()).collect();
+        names.sort();
+        Ok(names)
+    };
+    let run = |extra: &[&str]| -> Result<process::Output, Box<dyn Error>> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_disccraft-cli"))
+            .env("DISCCRAFT_NO_MEDIA_CACHE", "1")
+            .args(["run", &path_arg(&project), &path_arg(&script)])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut said = BufReader::new(child.stdout.take().ok_or("no output")?);
+        let mut first = String::new();
+        let _ = said.read_line(&mut first)?;
+        let other = run_cli(&[
+            "exec",
+            &path_arg(&project),
+            "timeline.create",
+            r#"{"name": "Another's"}"#,
+        ])?;
+        assert_success(&other, "the other save")?;
+        let mut rest = String::new();
+        let _ = said.read_to_string(&mut rest)?;
+        Ok(child.wait_with_output()?)
+    };
+
+    let refused = run(&[])?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert_contains(
+        &stderr,
+        "another program saved the project's file after DiscCraft opened it here",
+        "the error",
+    )?;
+    assert_contains(&stderr, "--replace", "the error")?;
+    assert_contains(&stderr, &path_arg(&project), "the error")?;
+    assert_eq!(names()?, ["Another's", "Base"]);
+
+    let replaced = run(&["--replace"])?;
+    assert!(
+        replaced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replaced.stderr)
+    );
+    // The run's project: what it opened (Base and the first run's Another's), and Mine; not the second Another's.
+    assert_eq!(names()?, ["Another's", "Base", "Mine"]);
+    Ok(())
+}

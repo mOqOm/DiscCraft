@@ -52,6 +52,10 @@ PhotoCraft 連携と、画像のファイルの読み込み。PSD / PSB / `.pcra
 | BT.2020 と BT.709 の原色の変換 | ITU-R BT.2087（BT.709 から）、BT.2407（BT.709 へ） |
 | 原色、伝達特性、行列の番号 | ITU-T H.273 の表 2〜4 |
 | HEIF の `colr` の `nclx` | ISO/IEC 14496-12 12.1.5 |
+| M6.1513: PQ の写真の明るさ。PNG の `cLLI`（MaxCLL と MaxFALL、0.0001 cd/m²）と `mDCV`（マスタリングディスプレイ。明るさは 0.0001 cd/m²） | W3C PNG 仕様 第 3 版 11.3.2 |
+| M6.1513: HEIC と AVIF の `clli` と `mdcv` のプロパティ（中は ITU-T H.265 の SEI と同じ並び） | ISO/IEC 23008-12、ITU-T H.265（08/2021）の D.2.28 と D.2.35 |
+| M6.1513: `colr` のない AVIF の色の番号: AV1 のシーケンスヘッダー（`av1C` の OBU か、絵のデータの頭。`av1_header`）。明るい光（HLG、PQ）を言うときだけ使う | AOMedia「AV1 Bitstream & Decoding Process Specification」1.0.0 Errata 1（2019-01-08）の 4.10、5.3、5.5（`color_config` まで）、「AV1 Codec ISO Media File Format Binding」1.2.0 の 2.3、「AV1 Image File Format（AVIF）」1.1.0 の 2.1、絵のデータの場所は ISO/IEC 14496-12 8.11.3（`iloc`） |
+| M6.1517: HEIC と AVIF のグリッドのタイルの数（`iref` の `dimg` の参照の数の和。`heif_tiles`）。4,096 より多いものは読む前に断る | ISO/IEC 14496-12 8.11.12（`iref`。版 0 は 16 ビット、ほかは 32 ビットのアイテムの ID）、ISO/IEC 23008-12 6.6.2.3（グリッドの絵は `dimg` で参照するタイルでできる） |
 
 BT.2408 は HLG を SDR にするときの基準の白を決めていない（BT.2446 は 3 つのやり方を並べる）。DiscCraft は、BT.2100 の表示の式を SDR の画面の
 明るさに当てるやり方を選んだ。持ち込まれる HLG の多くはスマートフォンのもので、スマートフォンもこう見せる。

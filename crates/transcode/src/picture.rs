@@ -1390,7 +1390,7 @@ fn render_fields(
 ) -> Result<Vec<u8>, TranscodeError> {
     let geometry = target_geometry(frame.width, frame.height, frame.par, output_height, target)
         .ok_or_else(|| TranscodeError::Unsupported("invalid frame geometry".to_string()))?;
-    let rgba = crate::colour_table::rgba(frame);
+    let rgba = crate::colour_table::rgba_of_fields(frame);
     crate::hd::render_rgb_fields_at(
         &rgba,
         (frame.width, frame.height),

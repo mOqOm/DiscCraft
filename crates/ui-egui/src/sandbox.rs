@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many sandboxes are open (tests run side by side; each sweep opens its own).
 static OPEN: AtomicUsize = AtomicUsize::new(0);
-/// What was kept from happening while a sandbox was open.
-static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// What was kept from happening while a sandbox was open, and on which thread (M6.1491: a test's window is drawn on a
+/// thread of its own, and tests run side by side).
+static NOTED: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
 
 /// Whether `what` (a few words: "start PhotoCraft") may go ahead: always in the app; in a sweep it is noted and kept
 /// from happening.
@@ -18,7 +19,7 @@ pub(crate) fn allows(what: &str) -> bool {
         return true;
     }
     if let Ok(mut noted) = NOTED.lock() {
-        noted.push(what.to_owned());
+        noted.push((std::thread::current().id(), what.to_owned()));
     }
     false
 }
@@ -36,7 +37,18 @@ impl Sandbox {
 
     /// What was kept from happening so far (by any open sandbox).
     pub(crate) fn noted() -> Vec<String> {
-        NOTED.lock().map(|noted| noted.clone()).unwrap_or_default()
+        let noted = NOTED.lock();
+        let noted = noted.iter().flat_map(|noted| noted.iter());
+        noted.map(|(_, what)| what.clone()).collect()
+    }
+
+    /// M6.1491: how many of [`Self::noted`] were noted on this thread: what this test's window kept from happening,
+    /// not another test's beside it.
+    pub(crate) fn noted_here() -> usize {
+        let here = std::thread::current().id();
+        let noted = NOTED.lock();
+        let noted = noted.iter().flat_map(|noted| noted.iter());
+        noted.filter(|(on, _)| *on == here).count()
     }
 }
 

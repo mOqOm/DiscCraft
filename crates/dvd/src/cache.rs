@@ -54,6 +54,74 @@ pub fn making(path: &Path) -> std::sync::Arc<Mutex<()>> {
     )
 }
 
+/// A part file no other build has written to for this long, and that nobody has open, was left by a build that ended with
+/// its program (M6.1499).
+const PART_LEFT: Duration = Duration::from_secs(60);
+
+/// M6.1499: removes the part files that builds which ended with their program (closed, crashed, ended in the Task Manager)
+/// left half made in `cache_dir`, and says how many went. They stayed for good: the next build made its own, and the
+/// cache of a project kept the parts of the files it used (a build killed late in a long conversion, gigabytes). On Windows
+/// one is left by such a build when nobody has it open and it has not changed for [`PART_LEFT`] (another program's build
+/// that makes the same file now has its part open); elsewhere, where that cannot be told, when it has not changed for
+/// [`PART_KEPT`]. Only files of this user's, not links, in a cache folder of this user's that is no link (M6.1222: a
+/// cache shared with others, or a link to another folder, keeps what is there).
+#[must_use]
+pub fn remove_stale_parts(cache_dir: &Path) -> Pruned {
+    let mut removed = Pruned::default();
+    if !disccraft_project::is_own_folder(cache_dir) {
+        return removed;
+    }
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return removed;
+    };
+    let now = SystemTime::now();
+    for entry in entries.filter_map(Result::ok).take(MAX_ENTRIES) {
+        if !entry.file_name().to_string_lossy().ends_with(".part") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let age = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok());
+        let path = entry.path();
+        let left = metadata.is_file()
+            && age.is_some_and(|age| {
+                if cfg!(windows) {
+                    age >= PART_LEFT && nobody_has_open(&path)
+                } else {
+                    age >= PART_KEPT
+                }
+            })
+            // (Not another user's, nor a link.)
+            && disccraft_project::open_own_file(&path, std::fs::OpenOptions::new().read(true))
+                .is_some();
+        if left && std::fs::remove_file(&path).is_ok() {
+            removed.files = removed.files.saturating_add(1);
+            removed.bytes = removed.bytes.saturating_add(metadata.len());
+        }
+    }
+    removed
+}
+
+/// Whether no program has the file `path` open (it opens shared with nobody).
+#[cfg(windows)]
+fn nobody_has_open(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .is_ok()
+}
+
+#[cfg(not(windows))]
+fn nobody_has_open(_path: &Path) -> bool {
+    false
+}
+
 /// [`making`]'s `lock`, held (a job that panicked while holding it did not leave it unusable).
 pub(crate) fn alone(lock: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
     lock.lock()
@@ -215,6 +283,66 @@ mod tests {
     fn old_file(dir: &Path, name: &str, age: Duration) -> Result<(), Box<dyn Error>> {
         let file = std::fs::File::create(dir.join(name))?;
         file.set_modified(SystemTime::now() - age)?;
+        Ok(())
+    }
+
+    /// M6.1499: the part files that builds which ended with their program left go at the start of the next build: on
+    /// Windows one nobody has open that has not changed for a minute; not one another build has open now, nor one written a
+    /// moment ago, nor a whole file. Before, they stayed for good.
+    #[test]
+    fn parts_left_by_builds_that_ended_with_their_program_go() -> Result<(), Box<dyn Error>> {
+        let cache = dir("stale-parts")?;
+        let long = if cfg!(windows) {
+            Duration::from_secs(120)
+        } else {
+            PART_KEPT + Duration::from_secs(60)
+        };
+        old_file(&cache, "aaaa.m2v.5150-1.part", long)?;
+        old_file(&cache, "bbbb.wav.5150-2.part", long)?;
+        old_file(&cache, "cccc.m2v.6160-1.part", Duration::from_secs(5))?;
+        old_file(&cache, "dddd.m2v", long)?;
+        // Another build's, open now.
+        let open = std::fs::File::options()
+            .append(true)
+            .open(cache.join("bbbb.wav.5150-2.part"))?;
+        let removed = remove_stale_parts(&cache);
+        let mut left: Vec<String> = std::fs::read_dir(&cache)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let kept_open = if cfg!(windows) { 1 } else { 0 };
+        assert_eq!(removed.files, 2 - kept_open);
+        let mut expected = vec!["cccc.m2v.6160-1.part", "dddd.m2v"];
+        if cfg!(windows) {
+            expected.insert(0, "bbbb.wav.5150-2.part");
+        }
+        assert_eq!(left, expected);
+        drop(open);
+        let _ = std::fs::remove_dir_all(&cache);
+        Ok(())
+    }
+
+    /// M6.1499: through a link to a cache folder (on Windows a junction), nothing is cleared away: the folder it leads to
+    /// may be another user's, or one that is not a cache. Before, the old part files there went.
+    #[test]
+    fn no_part_goes_through_a_link() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("stale-parts-link")?;
+        let real = dir.join("real");
+        std::fs::create_dir(&real)?;
+        let long = if cfg!(windows) {
+            Duration::from_secs(120)
+        } else {
+            PART_KEPT + Duration::from_secs(60)
+        };
+        old_file(&real, "aaaa.m2v.5150-1.part", long)?;
+        let link = dir.join("link");
+        if disccraft_test_support::link_folder(&real, &link).is_ok() {
+            assert!(link.join("aaaa.m2v.5150-1.part").is_file());
+            assert_eq!(remove_stale_parts(&link).files, 0);
+            assert!(real.join("aaaa.m2v.5150-1.part").is_file());
+        }
+        assert_eq!(remove_stale_parts(&real).files, 1);
         Ok(())
     }
 

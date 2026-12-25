@@ -10,7 +10,9 @@
 
 use disccraft_build::{BuildOptions, OutputKind, build};
 use disccraft_engine::Session;
-use disccraft_project::{AudioTrack, DiscKind, Link, Project, SubtitleTrack, Tick, TimelineId};
+use disccraft_project::{
+    AudioTrack, DiscKind, Link, Project, SubtitleTrack, Tick, TimelineId, UserOp,
+};
 use disccraft_test_support::{ffmpeg, ffprobe};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -38,6 +40,16 @@ fn built_bluray(ffmpeg: &Path, dir: &Path) -> PathBuf {
 
 /// [`built_bluray`], its sound DTS (`dts`, M6.591: ffmpeg's DTS encoder makes the test material) or LPCM.
 fn built_bluray_with(ffmpeg: &Path, dir: &Path, dts: bool) -> PathBuf {
+    built_bluray_prohibiting(ffmpeg, dir, dts, &[])
+}
+
+/// [`built_bluray_with`], its timeline prohibiting `prohibited` (M6.1527).
+fn built_bluray_prohibiting(
+    ffmpeg: &Path,
+    dir: &Path,
+    dts: bool,
+    prohibited: &[UserOp],
+) -> PathBuf {
     let video = dir.join("video.m2v");
     run(
         ffmpeg,
@@ -101,6 +113,7 @@ fn built_bluray_with(ffmpeg: &Path, dir: &Path, dts: bool) -> PathBuf {
     let timeline = project
         .add_timeline(asset, Some("Main".to_owned()))
         .unwrap();
+    project.timeline_mut(timeline).unwrap().prohibited_ops = prohibited.to_vec();
     let audio = project.add_asset(&sound).unwrap();
     project
         .timeline_mut(timeline)
@@ -647,4 +660,85 @@ fn a_blu_rays_dts_sound_comes_in_as_it_is() {
     if std::env::var_os("DISCCRAFT_KEEP_OUTPUT").is_none() {
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The UO mask of the main playlist of the Blu-ray folder `disc` (its AppInfoPlayList's, field 0 in the most significant
+/// bit).
+fn main_uo_mask(disc: &Path) -> u64 {
+    let mut session = Session::new();
+    let listed = session
+        .execute(
+            "bluray.playlists",
+            &json!({ "path": disc.to_string_lossy() }),
+        )
+        .unwrap();
+    let main = listed["main"].as_u64().unwrap();
+    let file = disc
+        .join("BDMV")
+        .join("PLAYLIST")
+        .join(format!("{main:05}.mpls"));
+    disccraft_bdmv::outline::read_outline(&std::fs::read(file).unwrap())
+        .unwrap()
+        .uo_mask
+}
+
+/// M6.1527: a playlist's timeline keeps the operations the disc prohibits while it plays (fast forward and rewind in a
+/// film DiscCraft built), and the Blu-ray built of it prohibits them again; a disc that prohibits nothing gives a timeline
+/// that prohibits nothing. They were dropped (M6.1447 kept them only of what plays before a menu).
+#[test]
+fn a_timeline_keeps_what_its_disc_prohibits() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("bluray-import-uops").unwrap();
+    for folder in ["made", "free"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let prohibited = [UserOp::FastForward, UserOp::Rewind];
+    let disc = built_bluray_prohibiting(&ffmpeg, &dir.join("made"), false, &prohibited);
+    let mask = main_uo_mask(&disc);
+    assert_ne!(mask, 0, "the disc's playlist prohibits nothing");
+
+    let mut session = Session::new();
+    session
+        .execute("file.new", &json!({ "kind": "bluRay", "standard": "ntsc" }))
+        .unwrap();
+    let imported = session
+        .execute(
+            "timeline.importBluray",
+            &json!({ "path": disc.to_string_lossy() }),
+        )
+        .unwrap();
+    let timeline = TimelineId(imported["timeline"].as_u64().unwrap());
+    let found = session.project.timeline(timeline).unwrap();
+    assert_eq!(found.prohibited_ops, prohibited, "{imported}");
+
+    // Built again, the disc prohibits the same.
+    let again = dir.join("again");
+    build(
+        &session.project,
+        &BuildOptions {
+            output: OutputKind::Folder,
+            path: again.clone(),
+            cache: Some(dir.join("again-cache")),
+            audio_language: None,
+            project_cache: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(main_uo_mask(&again), mask);
+
+    // A disc that prohibits nothing.
+    let free = built_bluray(&ffmpeg, &dir.join("free"));
+    assert_eq!(main_uo_mask(&free), 0);
+    let imported = session
+        .execute(
+            "timeline.importBluray",
+            &json!({ "path": free.to_string_lossy() }),
+        )
+        .unwrap();
+    let timeline = TimelineId(imported["timeline"].as_u64().unwrap());
+    let found = session.project.timeline(timeline).unwrap();
+    assert!(found.prohibited_ops.is_empty(), "{imported}");
 }

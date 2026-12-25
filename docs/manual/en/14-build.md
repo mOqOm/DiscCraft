@@ -17,7 +17,7 @@ Choose **Window ▸ Build** (F2), or **File ▸ Build ▸ Folder…** / **Image�
 | Field | Description |
 |---|---|
 | Format / Output | DVD / Blu-ray, **Disc** (write to a recorder's disc), Folder (`VIDEO_TS` / `BDMV`), ISO Image, and for DVD also **DDP Image** (for pressing) |
-| Build | Start the build. When pressed, it first saves the project and runs checks. A project that cannot be saved is not built: a dialog says why. As in Encore, a DVD project with a menu set as a Blu-ray pop-up menu then shows **Features Not Supported on DVD**: the DVD is built without them, and **Cancel** builds nothing ([26.14](26-screen-reference.md#2614-dialogs)) |
+| Build | Start the build. When pressed, it first saves the project and runs checks. A project that cannot be saved is not built: a dialog says why. When another program saved the project's file after this window opened or saved it, the build waits on the question whether to save over it ([2.3](02-getting-started.md#23-saving)) and begins once the project is saved (**Cancel** builds nothing). As in Encore, a DVD project with a menu set as a Blu-ray pop-up menu then shows **Non-DVD Feature Warning**: the DVD is built without them, and **Cancel** builds nothing ([26.14](26-screen-reference.md#2614-dialogs)) |
 | Source | The current project, or a previously created **Disc image** / **Disc folder** (the list has those the output can be made from: [14.6](#146-about-output)). Enter its path in the field below the list or choose it via **Browse…** |
 | Destination | The location to export to. If empty, it creates files in the faint text location (next to the project) ([14.2](#142-destination)) |
 | Disc Info | Usage bar, disc name, size, DVD-ROM / BD-ROM Content ([14.3](#143-disc-info)) |
@@ -156,6 +156,18 @@ until the build finishes (including key operations and file drops).
   A project in a folder that can only be read keeps them at the destination, too. When a build goes through, what it did not use (conversions made before a
   setting changed, conversions of assets taken out of the project) is removed from there. Use the command line
   `--cache` to place them elsewhere and share them (nothing is removed from a shared cache)
+- A folder build takes away the disc made in that folder before (`VIDEO_TS`, or `BDMV` and `CERTIFICATE`) only once
+  every conversion is made and every file it reads after that is still there. A file moved, renamed or deleted while
+  the assets were converted, or one another program holds so that it cannot be read, stops the build there and that
+  disc stays. A file whose date alone changed (copied again) does not stop it. None of that disc's files goes unless all
+  of them can: when a player holds one so that it cannot be deleted, the build stops and that disc stays whole. A build
+  that fails or ends with DiscCraft while it writes the new disc leaves an unfinished folder: build again. A DVD title
+  whose pictures are found too large for a player to read in time and converted again ([5.3](05-assets.md#53-about-assets))
+  reads its assets again after `VIDEO_TS` was taken away: an asset gone by then stops the build with no disc made before
+  (the message names the file and says why the title was converted again). An image made before stays until the new one
+  is whole. One build at a time writes to a place: a second DiscCraft (the window or `disccraft-cli`) that builds to the
+  same folder or image stops at once. What a build that ended with DiscCraft left half converted in the cache is removed
+  when the next build starts
 - ISO is UDF + ISO 9660. On Windows, double-clicking in Explorer mounts it. The disc folder is built alongside
   (`<Name>.files`) and made into the image. Each of its files is removed as soon as it is in the image, and the VOB files
   of a DVD's titles and the large clips of a Blu-ray (64 MB and more) are not written into the folder but into the image
@@ -168,6 +180,12 @@ until the build finishes (including key operations and file drops).
   Layer Break of the last built DVD-9 image is also recorded in the project and saved with it (including relative paths
   from the project file for image paths). Even after reopening the project, the Layer Break appears in the Build panel's
   field, and when writing that image to a dual-layer disc, it uses this record even if the adjacent file is missing
+- With the Layer Break on **Automatic**, a DVD-9 image (and a DDP image) larger than one layer changes layers at the
+  first cell (at a chapter, for example) that starts between its middle and the end of layer 0. When none starts there,
+  the build cuts the title's video at the start of the first VOBU past the middle into a cell of its own for the break,
+  as Encore CS6 does (no chapter is added), and the `VIDEO_TS` folder of a DVD-9 build has the same cell. When no
+  title's video lies there either, the build stops and asks for the Layer Break by hand. Some players pause for a moment
+  at the break: to put it at a scene change, choose **Manual**
 - **DDP Image** (DVD only) is delivered to pressing plants instead of master discs. The folder contains `MAIN.DAT` (disc
   image), `CONTROL.DAT` (disc control data: size and structure), and `DDPID` (what the two files are and where they go
   on the disc). These are the same files written by Encore CS6 from the same image. The `VIDEO_TS` folder is created

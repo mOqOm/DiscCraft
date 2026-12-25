@@ -208,3 +208,133 @@ fn a_trimmed_clip_plays_up_to_its_out_point() {
         check(((0, 30), 30), Some(&little), &[30, 60]);
     }
 }
+
+/// M6.1490: how the Monitor goes over the joins of a timeline of many clips: `DISCCRAFT_JOIN_FILES` (separated by `;`), each
+/// trimmed to 1.5 seconds, played through twice from the start. How long after the last picture of a clip the first of the
+/// next one shows, over a picture's time, the pictures left out inside the clips, and how many files were opened.
+#[test]
+#[ignore = "a measurement"]
+fn joins_of_many_clips() {
+    let files = std::env::var("DISCCRAFT_JOIN_FILES").unwrap();
+    if let Ok(cache) = std::env::var("DISCCRAFT_JOIN_CACHE") {
+        disccraft_engine::enable_media_cache(Path::new(&cache));
+    }
+    let mut window = Window::new();
+    let kind = std::env::var("DISCCRAFT_JOIN_KIND").unwrap();
+    let _ = window.run("file.new", json!({ "kind": kind, "standard": "ntsc" }));
+    let files: Vec<&str> = files.split(';').collect();
+    // How many frames are cut away between two clips (of the same file: a recording with its commercials cut out).
+    let cut = std::env::var("DISCCRAFT_JOIN_CUT").map_or(0, |cut| cut.parse::<i64>().unwrap());
+    let place = |clip: usize| (45 + cut) * i64::try_from(clip).unwrap();
+    let made = window.run("timeline.import", json!({ "paths": [files[0]] }));
+    let id = TimelineId(made["timelines"][0].as_u64().unwrap());
+    for file in &files[1..] {
+        let asset = window.run("asset.import", json!({ "path": file }))["asset"].clone();
+        let _ = window.run(
+            "timeline.appendVideo",
+            json!({ "timeline": id.0, "asset": asset }),
+        );
+    }
+    let tick = window.app.session.project.settings.frame_rate();
+    // (From the last, so that the places of those before stay.)
+    for clip in (0..files.len()).rev() {
+        let start = window.app.timeline_clips(id)[clip].start;
+        let from = if cut > 0 { place(clip) } else { 0 };
+        let edges = [("out", from + 45), ("in", from)];
+        for (edge, at) in edges.iter().take(if from > 0 { 2 } else { 1 }) {
+            let at = tick.tick_of(frame(start) + at).0;
+            let _ = window.run(
+                "timeline.trimVideo",
+                json!({ "timeline": id.0, "clip": clip, "edge": edge, "time": at, "ripple": true }),
+            );
+        }
+    }
+    for clip in 1..files.len() {
+        let _ = window.run(
+            "timeline.moveVideo",
+            json!({ "timeline": id.0, "clip": clip, "time": tick.tick_of(45 * i64::try_from(clip).unwrap()).0 }),
+        );
+    }
+    window.app.select(Selection::Timeline(id));
+    let _ = window.settle_media();
+    println!(
+        "{} clips, {:.2} s, {} audio tracks",
+        window.app.timeline_clips(id).len(),
+        window.app.timeline_seconds(id),
+        window.app.session.project.timelines[&id].audio.len()
+    );
+    println!(
+        "from (s) {:.2?}",
+        window
+            .app
+            .timeline_clips(id)
+            .iter()
+            .map(|clip| (clip.start, clip.source, clip.duration))
+            .skip(1)
+            .take(3)
+            .collect::<Vec<_>>()
+    );
+    let ctx = window.ctx.clone();
+    // The sound on an output that writes down where it is silent, with a buffer of so many frames (0: the device's own).
+    let sound = std::env::var("DISCCRAFT_JOIN_SOUND").map(|buffer| buffer.parse().unwrap());
+    let rounds = std::env::var("DISCCRAFT_JOIN_ROUNDS").map_or(2, |rounds| rounds.parse().unwrap());
+    for round in 0..rounds {
+        let device = crate::audio_out::written::Written {
+            buffer: *sound.as_ref().unwrap_or(&0),
+            ..Default::default()
+        };
+        crate::audio_out::written::open_on(sound.is_ok().then_some(&device));
+        let opened = disccraft_transcode::files_opened();
+        window.app.start_playback_at(&ctx, id, 0.0);
+        let started = Instant::now();
+        let mut last: Option<(i64, i64, Instant)> = None;
+        let (mut joins, mut left_out, mut starts) = (Vec::new(), Vec::new(), Vec::new());
+        while let Some(playback) = window.app.playback.as_ref() {
+            let end = frame(playback.clip_end);
+            let poll = Instant::now();
+            // (A pass as the app's, which also takes the pictures from egui: they would pile up.)
+            let _ = window.pass(Vec::new());
+            starts.push(poll.elapsed().as_secs_f64() * 1000.0);
+            let now = Instant::now();
+            if window.app.playback.is_some()
+                && let Some((_, key, _)) = &window.app.monitor_frame
+                && last.is_none_or(|(before, ..)| before != *key)
+            {
+                if let Some((before, before_end, at)) = last {
+                    if before_end == end {
+                        if *key != before + 1 {
+                            left_out.push(*key - before - 1);
+                        }
+                    } else {
+                        let late = (now - at).as_secs_f64() * 1000.0 - 1000.0 / FPS;
+                        joins.push(late.round() as i64);
+                    }
+                }
+                last = Some((*key, end, now));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut sorted = joins.clone();
+        sorted.sort_unstable();
+        starts.sort_by(f64::total_cmp);
+        println!(
+            "round {round}: {:.2} s; late at the joins (ms) middle {:?}, most {:?}: {joins:?}; left out {left_out:?}; opened {}; \
+             longest polls (ms) {:.0?}",
+            started.elapsed().as_secs_f64(),
+            sorted.get(sorted.len() / 2),
+            sorted.last(),
+            disccraft_transcode::files_opened() - opened,
+            &starts[starts.len().saturating_sub(5)..],
+        );
+        let played = device.played.lock().unwrap();
+        let silences = played.silences();
+        println!(
+            "sound: {} outputs, silences (ms) {:.0?}",
+            played.opened,
+            silences
+                .iter()
+                .map(|frames| *frames as f64 / 48.0)
+                .collect::<Vec<_>>()
+        );
+    }
+}

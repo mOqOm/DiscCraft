@@ -1,8 +1,9 @@
 //! Where a menu's layered document (its PSD) lies in the menu's frame (M6.1285). Encore CS6 keeps a PSD's pixel aspect
 //! ratio and fits it into a DVD menu's frame as it fits pictures (docs/encore-behavior.md 9.62): the whole 720 x 480
-//! frame is 15:11 (20:11 at 16:9; PAL's 160:117 and 640:351), so a 640 x 480 PSD of square pixels lies 704 wide from
-//! x 8, its (40, 40) 60 x 40 button 66 wide from x 52, and a 720 x 480 one of square pixels 436 high from y 22, while
-//! one of the frame's own pixels (D1/DV NTSC 0.9091) fills the frame as it is. DiscCraft stretched every PSD over the
+//! frame is 15:11 (20:11 at 16:9; PAL's 160:117 and 640:351), so a 640 x 480 PSD of square pixels lies about 704 wide
+//! from x 8 (M6.1479: Encore's picture 703 from x 9, by Adobe's pixel aspect ratios; docs/encore-behavior.md 9.122), its
+//! (40, 40) 60 x 40 button 66 wide from x 52, and a 720 x 480 one of square pixels 436 high from y 22, while one of the
+//! frame's own pixels (D1/DV NTSC 0.9091) fills the frame as it is. DiscCraft stretched every PSD over the
 //! whole frame (M6.401), and a menu made so keeps it ([`Menu::psd_fit`] `None`): one mapping ([`CanvasPlace`]) takes
 //! the document's places into the frame for the menu's picture, its button sets and their highlights, the editor, the
 //! preview, the disc and the PSD written back for editing.
@@ -31,6 +32,14 @@ pub struct PsdFit {
     /// Used only with [`PsdFit::nearest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_width: Option<[u64; 2]>,
+    /// M6.1479: where Encore fits the canvas in the frame before it is rounded to whole pixels, as its left, top, width
+    /// and height over a denominator (the fifth), in the frame's pixels, for a DVD frame's PSD of square pixels
+    /// (`encore_place`): Encore puts the PSD's button highlights by it (a 720 x 480 PSD's over 719.39 pixels from x
+    /// 0.30, where its picture takes 719 from x 1; docs/encore-behavior.md 9.122). Written only when it puts an edge of
+    /// some place elsewhere than [`PsdFit::rect`] does; used only with [`PsdFit::nearest`], before
+    /// [`PsdFit::exact_width`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_place: Option<[u64; 5]>,
 }
 
 impl PsdFit {
@@ -265,10 +274,11 @@ pub fn refit_for_aspect(menu: &mut Menu, pixel: Option<(u32, u32)>, frame: (u16,
     let dx = f64::from(to.rect.x) - f64::from(from.x) * sx;
     let dy = f64::from(to.rect.y) - f64::from(from.y) * sy;
     crate::hd_frame::move_menu(menu, [sx, dx, sy, dy], frame);
-    // M6.1366: a menu fitted before keeps rounding its places down (without an exact width).
+    // M6.1366: a menu fitted before keeps rounding its places down (without an exact width or place).
     menu.psd_fit = Some(PsdFit {
         nearest: fit.nearest,
         exact_width: to.exact_width.filter(|_| fit.nearest),
+        exact_place: to.exact_place.filter(|_| fit.nearest),
         ..to
     });
 }
@@ -278,12 +288,16 @@ pub fn refit_for_aspect(menu: &mut Menu, pixel: Option<(u32, u32)>, frame: (u16,
 /// (docs/encore-behavior.md 9.62): on a DVD's frame, which is 4:3 (16:9) over its middle [`active_width`] pixels, at
 /// its own shape between black bars, in the middle; over the whole frame when it is the frame's size and shape (a PSD
 /// of the frame's own pixels). A document that does not say is of square pixels (M6.1296, at the frame's size too, as
-/// Encore takes it: a 720 x 480 one lies 720 x 436 from y 22 in an NTSC frame, a 720 x 576 one 658 wide from x 31 in a
-/// PAL frame; DiscCraft took one of the frame's size as one of the frame's pixels before, and states the frame's
+/// Encore takes it: a 720 x 480 one lies 436 high from y 22 in an NTSC frame, a 720 x 576 one about 658 wide from x 31
+/// in a PAL frame; DiscCraft took one of the frame's size as one of the frame's pixels before, and states the frame's
 /// pixels in the PSDs it writes, [`frame_pixel`]). M6.1289: an HD frame's pixels are square
 /// and the frame is 16:9 whatever `wide` says; a document of another shape lies there at its own shape too (Encore put
 /// a 640 x 480 PSD 1440 x 1080 from x 240 and a 2000 x 1000 one 1920 x 960 from y 60), and one of a DVD frame's size
-/// that states that frame's own pixels (Encore's menu PSDs) is that frame's 4:3 or 16:9 picture.
+/// that states that frame's own pixels (Encore's menu PSDs) is that frame's 4:3 or 16:9 picture. M6.1479: a document
+/// of square pixels on a DVD frame of 720 x 480 or 720 x 576 lies where Encore puts its picture (`encore_place`: a
+/// 640 x 480 one 703 wide from x 9, a 720 x 480 one 719 x 436 from (1, 22)), its buttons by the exact place
+/// ([`PsdFit::exact_place`]). M6.1485: on an HD frame too (a 1366 x 768 one 1280 x 719 from (0, 1) on a 1280 x 720
+/// frame, its buttons from 0.18 down).
 #[must_use]
 pub fn fit_document(
     canvas: (u32, u32),
@@ -296,6 +310,7 @@ pub fn fit_document(
         rect: whole(frame),
         nearest: true,
         exact_width: None,
+        exact_place: None,
     };
     if canvas.0 == 0 || canvas.1 == 0 || frame.0 == 0 || frame.1 == 0 {
         return fit;
@@ -305,6 +320,20 @@ pub fn fit_document(
         .filter(|(across, down)| *across > 0 && *down > 0)
         .unwrap_or((1, 1));
     let active = active_width(frame);
+    // M6.1479 (docs/encore-behavior.md 9.122): Encore's own fit for a PSD of square pixels on a DVD frame, and M6.1485
+    // (9.124) on an HD one. Other pixels were not measured and lie as M6.1366 put them.
+    if across == down
+        && let Some(place) = encore_place(canvas, frame, wide)
+    {
+        let fit = PsdFit {
+            rect: place_rect(place, frame),
+            ..fit
+        };
+        return PsdFit {
+            exact_place: place_moves_edges(&fit, place, frame).then_some(place),
+            ..fit
+        };
+    }
     // The document's shape over the frame's, as `left` to `right`.
     let (left, right) = if active >= frame.0 {
         // An HD frame of square pixels: the document's (width x across) / (height x down) against the frame's.
@@ -372,6 +401,122 @@ fn lowest_terms(numerator: u128, denominator: u128) -> Option<[u64; 2]> {
     ])
 }
 
+/// The denominator of [`adobe_pixel`]'s pixel aspect ratios.
+const ADOBE_PIXEL_UNIT: u128 = 10_000;
+
+/// M6.1479: the pixel aspect ratio Adobe gives the pixels of a DVD frame of `frame` pixels that is 16:9 when `wide`,
+/// in ten-thousandths: NTSC's 0.9091 and 1.2121, PAL's 1.0940 and 1.4587 (docs/encore-behavior.md 9.122). M6.1485
+/// (9.124): an HD frame's (1920 x 1080, 1280 x 720) are square, whatever `wide` says. `None` for another frame.
+fn adobe_pixel(frame: (u16, u16), wide: bool) -> Option<u128> {
+    match (frame, wide) {
+        ((720, 480), false) => Some(9091),
+        ((720, 480), true) => Some(12_121),
+        ((720, 576), false) => Some(10_940),
+        ((720, 576), true) => Some(14_587),
+        ((1920, 1080) | (1280, 720), _) => Some(ADOBE_PIXEL_UNIT),
+        _ => None,
+    }
+}
+
+/// The largest common divisor of `a` and `b` (`a` when `b` is 0).
+fn common_divisor(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// M6.1479: where Encore CS6 fits a document of `canvas` square pixels in a DVD frame of `frame` pixels that is 16:9
+/// when `wide` (docs/encore-behavior.md 9.115, 9.122): at its own shape in the middle of a box as wide as the frame
+/// shows, rounded down (720 x [`adobe_pixel`]: 654, 872, 787, 1050), and as high as the frame. As its left, top,
+/// width and height in the frame's pixels and their denominator, in lowest terms: a 720 x 480 one 719.39 x 436 from
+/// (0.30, 22) on a 4:3 NTSC frame, an 800 x 576 one 719.38 x 566.64 from (0.31, 4.68) on a 4:3 PAL frame. M6.1485
+/// (9.124): on an HD frame the box is the frame (a 1366 x 768 one 1280 x 719.65 from (0, 0.18) on 1280 x 720). `None`
+/// on another frame, for an empty canvas, or when they do not fit in 64 bits.
+fn encore_place(canvas: (u32, u32), frame: (u16, u16), wide: bool) -> Option<[u64; 5]> {
+    let aspect = adobe_pixel(frame, wide)?;
+    let (frame_w, frame_h) = (u128::from(frame.0), u128::from(frame.1));
+    let (canvas_w, canvas_h) = (u128::from(canvas.0), u128::from(canvas.1));
+    if canvas_w == 0 || canvas_h == 0 {
+        return None;
+    }
+    // The box's width in square pixels, its height the frame's lines.
+    let shown = frame_w * aspect / ADOBE_PIXEL_UNIT;
+    // Over `denominator`: the width (the shown width over the pixel aspect ratio) and the height in the frame.
+    let (denominator, width, height) = if canvas_w * frame_h > shown * canvas_h {
+        // Wider than the box: across the whole of it, `shown x canvas_h / canvas_w` high.
+        (
+            2 * aspect * canvas_w,
+            2 * shown * ADOBE_PIXEL_UNIT * canvas_w,
+            2 * shown * canvas_h * aspect,
+        )
+    } else {
+        // The frame's height, `frame_h x canvas_w / canvas_h` shown wide.
+        let denominator = 2 * canvas_h * aspect;
+        (
+            denominator,
+            2 * frame_h * canvas_w * ADOBE_PIXEL_UNIT,
+            frame_h * denominator,
+        )
+    };
+    // Both differences are even: every term above is twice something.
+    let left = (frame_w * denominator).checked_sub(width)? / 2;
+    let top = (frame_h * denominator).checked_sub(height)? / 2;
+    let common = [left, top, width, height]
+        .into_iter()
+        .fold(denominator, common_divisor)
+        .max(1);
+    let terms = [left, top, width, height, denominator].map(|term| u64::try_from(term / common));
+    let [Ok(left), Ok(top), Ok(width), Ok(height), Ok(denominator)] = terms else {
+        return None;
+    };
+    Some([left, top, width, height, denominator])
+}
+
+/// M6.1479: the pixels of a frame of `frame` pixels that Encore draws a document's picture in when it fits it at
+/// `place` ([`encore_place`]): those whose left (top) edge is at or past the place's and before its end, the first
+/// the place's left rounded up and the last before its end rounded up (an end of exactly 458 lines draws to line
+/// 457), at least one, inside the frame.
+fn place_rect([left, top, width, height, denominator]: [u64; 5], frame: (u16, u16)) -> Rect {
+    let denominator = u128::from(denominator.max(1));
+    let up = |numerator: u128| numerator.div_ceil(denominator);
+    let span = |start: u64, length: u64, size: u16| -> (u16, u16) {
+        let size = u128::from(size.max(1));
+        let first = up(u128::from(start)).min(size - 1);
+        let end = up(u128::from(start) + u128::from(length))
+            .max(first + 1)
+            .min(size);
+        (
+            u16::try_from(first).unwrap_or(0),
+            u16::try_from(end - first).unwrap_or(1),
+        )
+    };
+    let (x, w) = span(left, width, frame.0);
+    let (y, h) = span(top, height, frame.1);
+    Rect { x, y, w, h }
+}
+
+/// The widest canvas (or highest) whose every edge [`place_moves_edges`] compares; a larger one keeps its exact place.
+const MAX_COMPARED_EDGES: u32 = 1 << 16;
+
+/// M6.1479: whether `fit`'s canvas puts an edge of some place (a canvas pixel's left or top, or the canvas's end)
+/// elsewhere in a frame of `frame` pixels by its exact `place` than by its rect, as a button's.
+fn place_moves_edges(fit: &PsdFit, place: [u64; 5], frame: (u16, u16)) -> bool {
+    let [canvas_w, canvas_h] = fit.canvas;
+    if canvas_w > MAX_COMPARED_EDGES || canvas_h > MAX_COMPARED_EDGES {
+        return true;
+    }
+    let canvas = (canvas_w, canvas_h);
+    let by_rect = CanvasPlace::new(canvas, frame, Some(fit));
+    let exact = PsdFit {
+        exact_place: Some(place),
+        ..*fit
+    };
+    let by_place = CanvasPlace::new(canvas, frame, Some(&exact));
+    (0..=canvas_w).any(|x| by_rect.x(x, true) != by_place.x(x, true))
+        || (0..=canvas_h).any(|y| by_rect.y(y, true) != by_place.y(y, true))
+}
+
 /// M6.1289: the shape (width to height) of the picture of a document of a DVD frame's size (720 x 480 or 720 x 576)
 /// that states that frame's own pixels: 4:3 or 16:9, as it lies over the whole of a 4:3 or 16:9 DVD frame. `None` for
 /// another document.
@@ -393,7 +538,8 @@ fn dvd_picture(canvas: (u32, u32), pixel: Option<(u32, u32)>) -> Option<(u128, u
 /// [`PsdFit::rect`] when the menu has one, else over the whole frame (stretched, as before). Each place is the canvas
 /// place scaled by the rect's share of the canvas, from the rect's corner: each of its edges to the nearest pixel for a
 /// fit made since M6.1366 ([`PsdFit::nearest`]), else its corner and size rounded down, as the stretched one was. A
-/// button's place across goes by the canvas's exact width when the fit has one ([`PsdFit::exact_width`]).
+/// button's place across goes by the canvas's exact width when the fit has one ([`PsdFit::exact_width`]), and both
+/// ways by its exact place when it has that ([`PsdFit::exact_place`], M6.1479).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CanvasPlace {
     canvas: (u32, u32),
@@ -402,6 +548,8 @@ pub struct CanvasPlace {
     nearest: bool,
     /// The canvas's exact width in the frame, numerator and denominator (M6.1366).
     exact: Option<(u128, u128)>,
+    /// The canvas's exact place in the frame: left, top, width, height and their denominator (M6.1479).
+    place: Option<[u128; 5]>,
 }
 
 /// `fit`'s exact width ([`PsdFit::exact_width`]) as numerator and denominator, when it is within a pixel of the width
@@ -413,6 +561,25 @@ fn exact_width(fit: &PsdFit, frame: (u16, u16)) -> Option<(u128, u128)> {
         && numerator.abs_diff(u128::from(fit.rect.w) * denominator) <= denominator
         && numerator <= u128::from(frame.0) * denominator;
     near.then_some((numerator, denominator))
+}
+
+/// `fit`'s exact place ([`PsdFit::exact_place`]), when each of its edges is within a pixel of its rect's and it lies
+/// inside a frame of `frame` pixels (one damaged or made for another frame is not used).
+fn exact_place(fit: &PsdFit, frame: (u16, u16)) -> Option<[u128; 5]> {
+    let place = fit.exact_place?.map(u128::from);
+    let [left, top, width, height, denominator] = place;
+    let near = |start: u128, length: u128, rect_start: u16, rect_length: u16, size: u16| {
+        let end = start + length;
+        let rect_end = u128::from(rect_start) + u128::from(rect_length);
+        start.abs_diff(u128::from(rect_start) * denominator) <= denominator
+            && end.abs_diff(rect_end * denominator) <= denominator
+            && end <= u128::from(size) * denominator
+    };
+    let rect = fit.rect;
+    (denominator > 0
+        && near(left, width, rect.x, rect.w, frame.0)
+        && near(top, height, rect.y, rect.h, frame.1))
+    .then_some(place)
 }
 
 impl CanvasPlace {
@@ -431,6 +598,9 @@ impl CanvasPlace {
             exact: fit
                 .filter(|_| nearest)
                 .and_then(|fit| exact_width(fit, frame)),
+            place: fit
+                .filter(|_| nearest)
+                .and_then(|fit| exact_place(fit, frame)),
         }
     }
 
@@ -483,8 +653,27 @@ impl CanvasPlace {
         self.scaled(value, across, false)
     }
 
-    /// The frame's x of the canvas's `x`: by the canvas's exact width, when `exact` and the fit has one.
+    /// The frame's place of `value` on the canvas across it (`across`) or down, by the canvas's exact place, when the
+    /// fit has one (M6.1479): `start + value x length / canvas` over the place's denominator, halves up. The place lies
+    /// in the frame (`exact_place`), so nothing here passes 2^115.
+    fn by_place(&self, value: u32, across: bool) -> Option<u16> {
+        let [left, top, width, height, denominator] = self.place?;
+        let (start, length, canvas) = if across {
+            (left, width, self.canvas.0)
+        } else {
+            (top, height, self.canvas.1)
+        };
+        let canvas = u128::from(canvas.max(1));
+        let edge = (2 * (start * canvas + u128::from(value) * length) + canvas * denominator)
+            / (2 * canvas * denominator);
+        Some(u16::try_from(edge).unwrap_or(u16::MAX))
+    }
+
+    /// The frame's x of the canvas's `x`: by the canvas's exact place or width, when `exact` and the fit has one.
     fn x(&self, x: u32, exact: bool) -> u16 {
+        if let Some(edge) = self.by_place(x, true).filter(|_| exact) {
+            return edge;
+        }
         if let Some((numerator, denominator)) = self.exact.filter(|_| exact) {
             // (frame - numerator / denominator) / 2 + x numerator / (denominator canvas), halves up; numerator is no
             // more than frame x denominator (`exact_width`) and nothing here passes 2^113.
@@ -499,21 +688,25 @@ impl CanvasPlace {
             .saturating_add(self.scaled(x, true, self.nearest))
     }
 
-    /// The frame's y of the canvas's `y`.
-    fn y(&self, y: u32) -> u16 {
+    /// The frame's y of the canvas's `y`: by the canvas's exact place, when `exact` and the fit has one.
+    fn y(&self, y: u32, exact: bool) -> u16 {
+        if let Some(edge) = self.by_place(y, false).filter(|_| exact) {
+            return edge;
+        }
         self.rect
             .y
             .saturating_add(self.scaled(y, false, self.nearest))
     }
 
     /// The frame's width and height of a place on the canvas at (`x`, `y`) `w` by `h`: its edges' distance when they
-    /// go to the nearest pixel (across by the exact width when `exact`), else its size rounded down.
+    /// go to the nearest pixel (by the exact place or width when `exact`), else its size rounded down.
     fn size(&self, [x, y, w, h]: [u32; 4], exact: bool) -> (u16, u16) {
         if self.nearest {
             (
                 self.x(x.saturating_add(w), exact)
                     .saturating_sub(self.x(x, exact)),
-                self.y(y.saturating_add(h)).saturating_sub(self.y(y)),
+                self.y(y.saturating_add(h), exact)
+                    .saturating_sub(self.y(y, exact)),
             )
         } else {
             (self.length(w, true), self.length(h, false))
@@ -528,22 +721,22 @@ impl CanvasPlace {
         let (w, h) = self.size(place, false);
         Rect {
             x: self.x(x, false),
-            y: self.y(y),
+            y: self.y(y, false),
             w: w.max(1),
             h: h.max(1),
         }
     }
 
     /// The rectangle of a button made from a PSD button set at `bounds` on the canvas (x, y, width, height): its place
-    /// in the frame (across by the canvas's exact width, [`PsdFit::exact_width`]), at least 8 pixels a side, inside
-    /// the frame.
+    /// in the frame (by the canvas's exact place, [`PsdFit::exact_place`], or across by its exact width,
+    /// [`PsdFit::exact_width`]), at least 8 pixels a side, inside the frame.
     #[must_use]
     pub fn button_rect(&self, bounds: [u32; 4]) -> Rect {
         let [x, y, ..] = bounds;
         let (frame_w, frame_h) = self.frame;
         let (w, h) = self.size(bounds, true);
         let x = self.x(x, true).min(frame_w.saturating_sub(8));
-        let y = self.y(y).min(frame_h.saturating_sub(8));
+        let y = self.y(y, true).min(frame_h.saturating_sub(8));
         let w = w.max(8).min(frame_w.saturating_sub(x));
         let h = h.max(8).min(frame_h.saturating_sub(y));
         Rect { x, y, w, h }
@@ -564,6 +757,28 @@ impl CanvasPlace {
             -f64::from(self.rect.y) * ky,
         ]
     }
+
+    /// The map of the frame's places onto the canvas's for a button's ([`Self::button_rect`]), as
+    /// [`Self::frame_to_canvas`]: by the canvas's exact place (M6.1479) or exact width (M6.1366) when the fit has one,
+    /// so that a button moved and written back to the canvas comes back where it was moved; else by its rect.
+    #[must_use]
+    pub fn button_to_canvas(&self) -> [f64; 6] {
+        let [mut a, b, c, mut d, mut e, mut f] = self.frame_to_canvas();
+        // Numerators and denominators of 64 bits (`exact_place`, `exact_width`) as f64, for a map that is f64.
+        let real = |value: u128| value as f64;
+        if let Some([left, top, width, height, denominator]) = self.place {
+            let denominator = real(denominator);
+            a = f64::from(self.canvas.0) * denominator / real(width.max(1));
+            d = f64::from(self.canvas.1) * denominator / real(height.max(1));
+            e = -real(left) / denominator * a;
+            f = -real(top) / denominator * d;
+        } else if let Some((numerator, denominator)) = self.exact {
+            let width = real(numerator.max(1)) / real(denominator);
+            a = f64::from(self.canvas.0) / width;
+            e = -(f64::from(self.frame.0) - width) / 2.0 * a;
+        }
+        [a, b, c, d, e, f]
+    }
 }
 
 #[cfg(test)]
@@ -582,20 +797,40 @@ mod tests {
         Rect { x, y, w, h }
     }
 
-    /// M6.1285: the PSDs Encore CS6 was seen to fit (docs/encore-behavior.md 9.62) lie where it put them.
+    /// M6.1479: how far each edge of where `fit` puts the canvas (its exact place when it has one: where Encore fits
+    /// it before rounding, the rect taking the pixels it only partly covers; else its rect) lies from Encore's measured
+    /// x, y, width and height (`NaN`: not measured), the largest.
+    fn apart(fit: &PsdFit, [x, y, w, h]: [f64; 4]) -> f64 {
+        let got = if let Some([left, top, width, height, denominator]) = fit.exact_place {
+            let at = |numerator: u64| numerator as f64 / denominator as f64;
+            [at(left), at(top), at(left + width), at(top + height)]
+        } else {
+            let Rect { x, y, w, h } = fit.rect;
+            [x, y, x + w, y + h].map(f64::from)
+        };
+        got.into_iter()
+            .zip([x, y, x + w, y + h])
+            .filter(|(_, encore)| !encore.is_nan())
+            .map(|(got, encore)| (got - encore).abs())
+            .fold(0.0, f64::max)
+    }
+
+    /// M6.1285: the PSDs Encore CS6 was seen to fit (docs/encore-behavior.md 9.62) lie where it put them. M6.1479: those
+    /// of square pixels where Encore draws their pictures (9.122), a pixel from where DiscCraft put them before (the
+    /// middle 704 of a 4:3 frame from x 8, the 3:2 ones across the whole frame).
     #[test]
     fn a_psd_lies_where_encore_fits_it() {
         let cases = [
-            // Square pixels of 4:3: the middle 704.
-            ((640, 480), None, NTSC, false, rect(8, 0, 704, 480)),
-            ((720, 540), None, NTSC, false, rect(8, 0, 704, 480)),
-            // Square pixels of 3:2 (Photoshop states them): across the frame, 436 high from y 22.
-            ((720, 480), Some((1, 1)), NTSC, false, rect(0, 22, 720, 436)),
-            // M6.1296: the frame's size, not saying: square pixels, as Encore put them (720 x 436 from y 22, 658 wide
-            // from x 31 on PAL, 594 wide from x 63 on 16:9). They were taken as the frame's own pixels before.
-            ((720, 480), None, NTSC, false, rect(0, 22, 720, 436)),
-            ((720, 576), None, PAL, false, rect(31, 0, 658, 576)),
-            ((720, 480), None, NTSC, true, rect(63, 0, 594, 480)),
+            // Square pixels of 4:3: 703.99 from x 8.00, so the pixels from x 9 to 711.
+            ((640, 480), None, NTSC, false, rect(9, 0, 703, 480)),
+            ((720, 540), None, NTSC, false, rect(9, 0, 703, 480)),
+            // Square pixels of 3:2 (Photoshop states them): 719.39 wide from x 0.30, 436 high from y 22.
+            ((720, 480), Some((1, 1)), NTSC, false, rect(1, 22, 719, 436)),
+            // M6.1296: the frame's size, not saying: square pixels, as Encore put them (436 high from y 22, about 658
+            // wide from x 31 on PAL, 594 wide from x 63 on 16:9). They were taken as the frame's own pixels before.
+            ((720, 480), None, NTSC, false, rect(1, 22, 719, 436)),
+            ((720, 576), None, PAL, false, rect(31, 0, 659, 576)),
+            ((720, 480), None, NTSC, true, rect(63, 0, 595, 480)),
             // The frame's own pixels: the whole frame, as it is.
             (
                 (720, 480),
@@ -614,12 +849,12 @@ mod tests {
                 false,
                 rect(0, 60, 720, 360),
             ),
-            // A 4:3 PSD on a 16:9 menu: 528 wide, as a 4:3 slide is.
-            ((640, 480), None, NTSC, true, rect(96, 0, 528, 480)),
-            ((1920, 1080), None, NTSC, true, rect(8, 0, 704, 480)),
-            // PAL: the middle 702 from x 9, as Encore puts a 4:3 slide; its own 1.0940 pixels (128:117) fill it.
-            ((640, 480), None, PAL, false, rect(9, 0, 702, 576)),
-            ((768, 576), None, PAL, false, rect(9, 0, 702, 576)),
+            // A 4:3 PSD on a 16:9 menu: 528 wide (from x 96.00, so 529 pixels), as a 4:3 slide is.
+            ((640, 480), None, NTSC, true, rect(96, 0, 529, 480)),
+            ((1920, 1080), None, NTSC, true, rect(8, 0, 705, 480)),
+            // PAL: 702.01 from x 8.99, as Encore puts a 4:3 slide; its own 1.0940 pixels (128:117) fill it.
+            ((640, 480), None, PAL, false, rect(9, 0, 703, 576)),
+            ((768, 576), None, PAL, false, rect(9, 0, 703, 576)),
             (
                 (720, 576),
                 Some((128, 117)),
@@ -633,6 +868,314 @@ mod tests {
             assert_eq!(fit.rect, expected, "{canvas:?} {pixel:?} {frame:?} {wide}");
             assert_eq!(fit.canvas, [canvas.0, canvas.1]);
         }
+    }
+
+    /// M6.1479: a PSD of square pixels on a DVD menu lies over the pixels Encore CS6 draws its picture in
+    /// (docs/encore-behavior.md 9.115, 9.122): in a box as wide as the frame shows by Adobe's pixel aspect ratio
+    /// (0.9091, 1.2121; PAL's 1.0940, 1.4587) rounded down, from the pixel at or past its left edge to the last before
+    /// its right (and so down). As the first and last pixels across and down that Encore drew (`None`: not read).
+    #[test]
+    fn a_psd_lies_over_the_pixels_encore_draws_its_picture_in() {
+        type Pixels = (u16, u16);
+        let cases: [((u32, u32), (u16, u16), bool, Pixels, Option<Pixels>); 16] = [
+            ((640, 480), NTSC, false, (9, 711), Some((0, 479))),
+            ((720, 540), NTSC, false, (9, 711), None),
+            // Its last line ends at exactly 458.0: line 457 is the last.
+            ((720, 480), NTSC, false, (1, 719), Some((22, 457))),
+            ((722, 480), NTSC, false, (1, 719), Some((23, 457))),
+            ((742, 480), NTSC, false, (1, 719), Some((29, 451))),
+            ((760, 480), NTSC, true, (47, 673), None),
+            // Its right edge at 690.005: pixel 690 too.
+            ((800, 480), NTSC, true, (30, 690), None),
+            ((850, 480), NTSC, true, (10, 710), None),
+            ((854, 480), NTSC, true, (8, 712), None),
+            ((862, 480), NTSC, true, (5, 715), None),
+            ((960, 540), NTSC, true, (8, 712), None),
+            ((1024, 576), NTSC, true, (8, 712), None),
+            ((800, 576), PAL, false, (1, 719), Some((5, 571))),
+            ((1100, 576), PAL, true, (1, 719), Some((14, 562))),
+            ((760, 576), PAL, false, (13, 707), Some((0, 575))),
+            // Encore drew one line less of 1900 x 1000, shrunk to less than half (to 468; docs/encore-behavior.md 10).
+            ((1900, 1000), NTSC, true, (1, 719), Some((11, 469))),
+        ];
+        for (canvas, frame, wide, across, down) in cases {
+            let fit = fit_document(canvas, None, frame, wide);
+            let Rect { x, y, w, h } = fit.rect;
+            assert_eq!((x, x + w - 1), across, "{canvas:?} {frame:?} {wide}");
+            if let Some(down) = down {
+                assert_eq!((y, y + h - 1), down, "{canvas:?} {frame:?} {wide}");
+            }
+            assert!(fit.nearest && fit.exact_width.is_none());
+        }
+        // Not measured (pixels Adobe states, HD): as before.
+        assert_eq!(
+            fit_document((720, 480), Some((40, 33)), NTSC, false).rect,
+            rect(0, 60, 720, 360)
+        );
+        assert_eq!(
+            fit_document((640, 480), None, HD, false).rect,
+            rect(240, 0, 1440, 1080)
+        );
+    }
+
+    /// M6.1479: the buttons of a PSD of square pixels on a DVD menu lie where Encore CS6 put their highlights
+    /// (docs/encore-behavior.md 9.122): each edge at the place Encore fits the PSD at before rounding, to the nearest
+    /// pixel. As Encore's x1, x2, y1, y2 (the ends one past the last pixel, x stopped at 719). Of the 36 edges of the
+    /// 720 x 480 PSD, the two at exactly 76.5 Encore put at 76, where its other halves went up (DiscCraft: 77).
+    #[test]
+    fn a_square_psds_buttons_lie_where_encores_highlights_are() {
+        let ntsc = [
+            // Encore: y2 76 and y1 76 (exactly 76.5).
+            ([0, 0, 60, 60], [0, 60, 22, 77]),
+            ([100, 60, 61, 60], [100, 161, 77, 131]),
+            ([200, 120, 62, 60], [200, 262, 131, 186]),
+            ([300, 180, 63, 60], [300, 363, 186, 240]),
+            ([400, 240, 64, 60], [400, 464, 240, 295]),
+            ([500, 300, 65, 60], [500, 565, 295, 349]),
+            ([600, 360, 66, 60], [600, 666, 349, 404]),
+            ([660, 420, 60, 60], [660, 719, 404, 458]),
+            ([15, 400, 30, 20], [15, 45, 385, 404]),
+        ];
+        let pal = [
+            ([0, 0, 80, 50], [0, 72, 5, 54]),
+            ([101, 70, 77, 51], [91, 160, 74, 124]),
+            ([203, 150, 99, 52], [183, 272, 152, 203]),
+            ([305, 230, 120, 53], [275, 382, 231, 283]),
+            ([407, 310, 63, 54], [366, 423, 310, 363]),
+            ([509, 390, 88, 55], [458, 537, 388, 442]),
+            ([611, 470, 101, 56], [550, 641, 467, 522]),
+            ([720, 526, 80, 50], [648, 719, 522, 571]),
+        ];
+        let pal_wide = [
+            ([0, 0, 100, 50], [0, 66, 13, 61]),
+            ([140, 70, 77, 51], [92, 142, 80, 129]),
+            ([283, 150, 99, 52], [185, 250, 156, 206]),
+            ([425, 230, 120, 53], [278, 357, 233, 283]),
+            ([567, 310, 63, 54], [371, 412, 309, 361]),
+            ([709, 390, 88, 55], [464, 522, 385, 438]),
+            ([851, 470, 101, 56], [557, 623, 462, 515]),
+            ([1000, 526, 100, 50], [654, 719, 515, 563]),
+        ];
+        let sets: [((u32, u32), (u16, u16), bool, &[([u32; 4], [u16; 4])]); 3] = [
+            ((720, 480), NTSC, false, &ntsc),
+            ((800, 576), PAL, false, &pal),
+            ((1100, 576), PAL, true, &pal_wide),
+        ];
+        for (canvas, frame, wide, buttons) in sets {
+            let fit = fit_document(canvas, None, frame, wide);
+            assert!(fit.exact_place.is_some(), "{canvas:?}");
+            let place = CanvasPlace::new(canvas, frame, Some(&fit));
+            for &(bounds, encore) in buttons {
+                let Rect { x, y, w, h } = place.button_rect(bounds);
+                assert_eq!(
+                    [x, (x + w).min(719), y, y + h],
+                    encore,
+                    "{canvas:?} {bounds:?}"
+                );
+            }
+        }
+    }
+
+    /// M6.1485 (docs/encore-behavior.md 9.124): a PSD of square pixels on a Blu-ray menu's HD frame lies where Encore CS6
+    /// puts it, as on a DVD frame (9.122) with the frame as its box: its picture over the pixels from the place's left
+    /// rounded up to its end rounded up, its buttons (the IG's) at the place's edges to the nearest pixel. Each PSD's
+    /// eight button sets as the measured ones were made, Encore's IG buttons as x, y, width, height.
+    #[test]
+    fn an_hd_menus_square_psd_lies_where_encore_puts_it() {
+        // The sets of the measured PSDs: eight boxes down the canvas, the first at its corner, the last at the other.
+        let sets = |(cw, ch): (u32, u32)| -> Vec<[u32; 4]> {
+            (0..8_u32)
+                .map(|i| {
+                    let w = (cw / 12 + (i * 13) % 17).max(9);
+                    let h = (ch / 14 + (i * 5) % 11).max(9);
+                    let (x, y) = match i {
+                        0 => (0, 0),
+                        7 => (cw - w, ch - h),
+                        _ => (
+                            (i * (cw - cw / 10)) / 8 + (i * 7) % 5,
+                            (i * (ch - ch / 10)) / 8 + (i * 3) % 4,
+                        ),
+                    };
+                    [x, y, w, h]
+                })
+                .collect()
+        };
+        let cases: [((u32, u32), (u16, u16), Rect, [u16; 32]); 17] = [
+            // Encore's 1920 x 1080 frame.
+            (
+                (850, 720),
+                HD,
+                rect(323, 0, 1275, 1080),
+                [
+                    323, 0, 105, 77, 468, 126, 125, 84, 615, 246, 119, 92, 753, 366, 113, 83, 900,
+                    486, 107, 90, 1040, 612, 126, 81, 1185, 732, 120, 89, 1484, 1001, 114, 79,
+                ],
+            ),
+            (
+                (1100, 600),
+                HD,
+                rect(0, 17, 1920, 1047),
+                [
+                    0, 16, 159, 74, 218, 139, 182, 82, 438, 255, 175, 91, 649, 371, 168, 80, 869,
+                    488, 161, 89, 1079, 610, 183, 78, 1299, 727, 176, 87, 1751, 987, 169, 77,
+                ],
+            ),
+            (
+                (720, 500),
+                HD,
+                rect(183, 0, 1555, 1080),
+                [
+                    182, 0, 130, 76, 362, 127, 157, 87, 541, 246, 149, 97, 709, 365, 141, 84, 889,
+                    486, 131, 95, 1057, 613, 160, 83, 1236, 732, 152, 93, 1595, 1000, 143, 80,
+                ],
+            ),
+            (
+                (650, 480),
+                HD,
+                rect(229, 0, 1463, 1080),
+                [
+                    229, 0, 121, 77, 398, 128, 150, 88, 566, 248, 142, 99, 724, 367, 133, 85, 893,
+                    486, 123, 97, 1050, 614, 153, 84, 1219, 734, 144, 94, 1556, 999, 135, 81,
+                ],
+            ),
+            (
+                (1100, 480),
+                HD,
+                rect(0, 122, 1920, 837),
+                [
+                    0, 121, 159, 59, 218, 221, 182, 68, 438, 313, 175, 77, 649, 406, 168, 66, 869,
+                    498, 161, 75, 1079, 598, 183, 64, 1299, 690, 176, 73, 1751, 896, 169, 63,
+                ],
+            ),
+            (
+                (1000, 600),
+                HD,
+                rect(60, 0, 1800, 1080),
+                [
+                    60, 0, 149, 76, 265, 126, 173, 85, 472, 247, 166, 93, 668, 365, 159, 83, 875,
+                    486, 152, 92, 1072, 612, 174, 81, 1279, 733, 167, 90, 1700, 1001, 160, 79,
+                ],
+            ),
+            // Encore's 1280 x 720 frame (1366 x 768: Encore leaves the first column black, x 1 to 1279).
+            (
+                (960, 720),
+                (1280, 720),
+                rect(160, 0, 960, 720),
+                [
+                    160, 0, 80, 51, 270, 84, 93, 56, 380, 164, 89, 61, 485, 244, 85, 55, 595, 324,
+                    81, 60, 700, 408, 94, 54, 810, 488, 90, 59, 1034, 667, 86, 53,
+                ],
+            ),
+            (
+                (900, 700),
+                (1280, 720),
+                rect(178, 0, 925, 720),
+                [
+                    177, 0, 77, 51, 283, 83, 91, 57, 389, 164, 86, 61, 490, 244, 82, 55, 597, 324,
+                    78, 61, 698, 407, 91, 55, 804, 488, 87, 59, 1020, 667, 83, 53,
+                ],
+            ),
+            (
+                (1280, 950),
+                (1280, 720),
+                rect(155, 0, 971, 720),
+                [
+                    155, 0, 80, 51, 266, 83, 90, 54, 376, 163, 87, 58, 483, 243, 84, 54, 594, 324,
+                    81, 57, 701, 407, 91, 53, 811, 487, 88, 57, 1040, 668, 85, 52,
+                ],
+            ),
+            (
+                (1700, 720),
+                (1280, 720),
+                rect(0, 89, 1280, 543),
+                [
+                    0, 89, 106, 38, 145, 152, 116, 42, 291, 212, 113, 46, 432, 273, 110, 41, 578,
+                    333, 107, 45, 720, 396, 117, 41, 865, 456, 114, 45, 1169, 591, 111, 40,
+                ],
+            ),
+            (
+                (1366, 768),
+                (1280, 720),
+                rect(0, 1, 1280, 719),
+                [
+                    0, 0, 106, 51, 145, 84, 118, 55, 291, 164, 115, 60, 433, 244, 110, 54, 579,
+                    324, 107, 59, 720, 408, 119, 53, 866, 488, 115, 58, 1168, 667, 112, 53,
+                ],
+            ),
+            (
+                (1100, 800),
+                (1280, 720),
+                rect(145, 0, 990, 720),
+                [
+                    145, 0, 82, 51, 258, 84, 93, 56, 371, 164, 90, 60, 480, 244, 86, 55, 593, 324,
+                    83, 59, 701, 408, 95, 54, 815, 488, 91, 58, 1048, 667, 87, 53,
+                ],
+            ),
+            // Encore's 1440 x 1080 frame (its buttons in 1920 x 1080; DiscCraft draws the picture on 1920 x 1080).
+            (
+                (1000, 1000),
+                HD,
+                rect(420, 0, 1080, 1080),
+                [
+                    420, 0, 90, 77, 543, 124, 104, 82, 667, 245, 100, 88, 785, 365, 95, 81, 909,
+                    486, 91, 86, 1027, 610, 105, 80, 1151, 731, 101, 85, 1404, 1001, 96, 79,
+                ],
+            ),
+            (
+                (1200, 1000),
+                HD,
+                rect(312, 0, 1296, 1080),
+                [
+                    312, 0, 108, 77, 460, 124, 122, 82, 608, 245, 118, 88, 750, 365, 114, 81, 898,
+                    486, 110, 86, 1041, 610, 123, 80, 1189, 731, 119, 85, 1494, 1001, 114, 79,
+                ],
+            ),
+            (
+                (1900, 720),
+                HD,
+                rect(0, 177, 1920, 727),
+                [
+                    0, 176, 160, 52, 217, 261, 173, 57, 436, 342, 168, 62, 649, 423, 164, 55, 867,
+                    504, 161, 60, 1079, 589, 174, 54, 1298, 669, 169, 60, 1754, 850, 166, 54,
+                ],
+            ),
+            (
+                (3000, 2000),
+                HD,
+                rect(150, 0, 1620, 1080),
+                [
+                    150, 0, 135, 77, 333, 123, 142, 80, 517, 244, 140, 82, 697, 365, 138, 79, 881,
+                    486, 135, 82, 1061, 609, 143, 78, 1245, 730, 140, 81, 1632, 1002, 138, 78,
+                ],
+            ),
+            (
+                (1440, 1080),
+                HD,
+                rect(240, 0, 1440, 1080),
+                [
+                    240, 0, 120, 77, 404, 124, 133, 82, 568, 245, 129, 87, 727, 365, 125, 81, 891,
+                    486, 121, 86, 1050, 610, 134, 80, 1214, 731, 130, 85, 1554, 1001, 126, 79,
+                ],
+            ),
+        ];
+        for (canvas, frame, picture, encore) in cases {
+            for wide in [false, true] {
+                let fit = fit_document(canvas, None, frame, wide);
+                assert_eq!(fit.rect, picture, "{canvas:?} {wide}");
+                let place = CanvasPlace::new(canvas, frame, Some(&fit));
+                for (bounds, encore) in sets(canvas).into_iter().zip(encore.chunks(4)) {
+                    let Rect { x, y, w, h } = place.button_rect(bounds);
+                    assert_eq!([x, y, w, h], encore, "{canvas:?} {bounds:?}");
+                }
+            }
+        }
+        // Where the exact place moves no edge it is not written (a 640 x 480 PSD lies 1440 wide from x 240).
+        assert_eq!(fit_document((640, 480), None, HD, false).exact_place, None);
+        assert!(
+            fit_document((1366, 768), None, (1280, 720), false)
+                .exact_place
+                .is_some()
+        );
     }
 
     /// M6.1289: a Blu-ray menu's HD frame of square pixels takes a document at its own shape, as Encore's Blu-ray menus
@@ -677,22 +1220,24 @@ mod tests {
     }
 
     /// M6.1285: the button of Encore's measured PSD (square pixels, 640 x 480, at (40, 40), 60 x 40) lies from x 52,
-    /// 66 wide; without a fit the canvas is stretched over the frame as before.
+    /// 66 wide; without a fit the canvas is stretched over the frame as before. M6.1479: the picture over the pixels
+    /// from x 9 to 711, and the map back by them.
     #[test]
     fn places_on_the_canvas_map_into_the_frame() {
         let fit = fit_document((640, 480), None, NTSC, false);
         let place = CanvasPlace::new((640, 480), NTSC, Some(&fit));
         assert_eq!(place.button_rect([40, 40, 60, 40]), rect(52, 40, 66, 40));
-        assert_eq!(place.to_frame([0, 0, 640, 480]), rect(8, 0, 704, 480));
+        assert_eq!(place.to_frame([0, 0, 640, 480]), rect(9, 0, 703, 480));
         let stretched = CanvasPlace::new((640, 480), NTSC, None);
         assert_eq!(
             stretched.button_rect([40, 40, 60, 40]),
             rect(45, 40, 67, 40)
         );
         assert!(stretched.fills_frame() && !place.fills_frame());
-        // The map back: the frame's x 52 is the canvas's 40.
+        // The map back, over the pixels the picture is drawn in: the frame's x 9 is the canvas's 0, and 712 its 640.
         let [a, _, _, d, e, f] = place.frame_to_canvas();
-        assert!((a * 52.0 + e - 40.0).abs() < 1e-9);
+        assert!((a * 9.0 + e).abs() < 1e-9);
+        assert!((a * 712.0 + e - 640.0).abs() < 1e-9);
         assert!((d * 40.0 + f - 40.0).abs() < 1e-9);
         // Square pixels of 3:2: (40, 40) at y 22 + 40 x 436 / 480, to 22 + 80 x 436 / 480 (72.7, the nearest 73).
         let fit = fit_document((720, 480), Some((1, 1)), NTSC, false);
@@ -700,11 +1245,60 @@ mod tests {
         assert_eq!(place.button_rect([40, 40, 60, 40]), rect(40, 58, 60, 37));
         // A button at the canvas's edge stays inside the frame.
         assert_eq!(place.button_rect([719, 479, 60, 40]).x, 712);
+        // M6.1479: a button's place maps back onto the canvas as it came from it (by the exact place, or M6.1366's
+        // exact width), so a button moved and written back for editing comes back where it was moved; the picture's
+        // map does not (640 x 480's 60 x 40 at (60, 40) lies from x 74, the picture's 59.2).
+        let by_width = PsdFit {
+            canvas: [854, 480],
+            rect: rect(7, 0, 705, 480),
+            nearest: true,
+            exact_width: Some([3_895_879_680, 5_529_600]),
+            exact_place: None,
+        };
+        for (canvas, frame, fit) in [
+            (
+                (640, 480),
+                NTSC,
+                fit_document((640, 480), None, NTSC, false),
+            ),
+            (
+                (720, 480),
+                NTSC,
+                fit_document((720, 480), None, NTSC, false),
+            ),
+            ((800, 576), PAL, fit_document((800, 576), None, PAL, false)),
+            ((854, 480), NTSC, by_width),
+        ] {
+            let place = CanvasPlace::new(canvas, frame, Some(&fit));
+            let [a, _, _, d, e, f] = place.button_to_canvas();
+            // Within the canvas, so the cast is exact.
+            let back =
+                |at: u16, scale: f64, offset: f64| (scale * f64::from(at) + offset).round() as u32;
+            for bounds in [[60, 40, 60, 40], [0, 0, 77, 30], [401, 300, 101, 40]] {
+                let moved = place.button_rect(bounds);
+                let Rect { x, y, w, h } = moved;
+                let (left, top) = (back(x, a, e), back(y, d, f));
+                let (right, bottom) = (back(x + w, a, e), back(y + h, d, f));
+                assert_eq!(
+                    place.button_rect([left, top, right - left, bottom - top]),
+                    moved,
+                    "{canvas:?} {bounds:?}"
+                );
+            }
+        }
+        let fit = fit_document((640, 480), None, NTSC, false);
+        let place = CanvasPlace::new((640, 480), NTSC, Some(&fit));
+        let [a, _, _, _, e, _] = place.button_to_canvas();
+        assert!((a * 74.0 + e - 60.0).abs() < 0.01);
+        let [a, _, _, _, e, _] = place.frame_to_canvas();
+        assert!((a * 74.0 + e - 59.17).abs() < 0.01);
     }
 
     /// M6.1366: a fit made now takes each edge of a place to the nearest pixel (halves up), where Encore CS6 put the
     /// highlights of a scaled PSD's buttons on a DVD and its buttons on a Blu-ray (docs/encore-behavior.md 9.99); a fit
-    /// made before keeps rounding the corner and the size down, so its menus do not move.
+    /// made before keeps rounding the corner and the size down, so its menus do not move. M6.1479: a DVD menu's PSD of
+    /// square pixels by the place Encore fits it at before rounding (9.122), which gives the same highlights; the
+    /// pictures on it by its rect, from x 1.
     #[test]
     fn places_go_to_the_nearest_pixel_as_encores_buttons() {
         // A 720 x 480 PSD of square pixels on a 4:3 DVD menu (436 high from y 22): Encore's highlights, x1..x2 and
@@ -724,12 +1318,26 @@ mod tests {
         ];
         for (bounds, expected) in cases {
             assert_eq!(place.button_rect(bounds), expected, "{bounds:?}");
-            assert_eq!(place.to_frame(bounds), expected, "{bounds:?}");
+            // The pictures: down as the highlights, across over the 719 pixels from x 1.
+            let picture = place.to_frame(bounds);
+            assert_eq!(
+                (picture.y, picture.h),
+                (expected.y, expected.h),
+                "{bounds:?}"
+            );
+            assert!(
+                picture.x.abs_diff(expected.x) <= 1,
+                "{bounds:?} {picture:?}"
+            );
         }
-        // Made before M6.1366: down, as it was (Encore's 116 to 153 was 115 to 152).
+        assert_eq!(place.to_frame([0, 0, 720, 480]), rect(1, 22, 719, 436));
+        // Made before M6.1366: down, as it was (Encore's 116 to 153 was 115 to 152), over the whole width.
         let before = PsdFit {
+            canvas: [720, 480],
+            rect: rect(0, 22, 720, 436),
             nearest: false,
-            ..fit
+            exact_width: None,
+            exact_place: None,
         };
         let place = CanvasPlace::new((720, 480), NTSC, Some(&before));
         assert_eq!(
@@ -756,8 +1364,8 @@ mod tests {
             assert_eq!(place.button_rect(bounds), expected, "{bounds:?}");
         }
         // Square pixels a little narrower than 16:9 on a 16:9 DVD menu: Encore's highlights go across by the canvas's
-        // exact width (830 x 480: 684.75 from x 17.625; 854 x 480: 704.55 from x 7.73), not by the picture's 685 from
-        // x 17 and 705 from x 7. Down, the canvas is the frame's.
+        // exact place (830 x 480: 684.76 from x 17.62; 854 x 480: 704.56 from x 7.72; M6.1366 by the exact width),
+        // not by the picture's 685 from x 18 and 705 from x 8. Down, the canvas is the frame's.
         let wide = |canvas: (u32, u32)| {
             let fit = fit_document(canvas, None, NTSC, true);
             CanvasPlace::new(canvas, NTSC, Some(&fit))
@@ -782,18 +1390,34 @@ mod tests {
                 "{canvas:?} {bounds:?}"
             );
         }
-        // The pictures keep to the rect: 854 x 480's 705 from x 7.
+        // The pictures keep to the rect: 854 x 480's 705 from x 8 (M6.1479; from x 7 before).
         let place = wide((854, 480));
-        assert_eq!(place.rect(), rect(7, 0, 705, 480));
-        assert_eq!(place.to_frame([101, 51, 199, 41]), rect(90, 51, 165, 41));
-        // An exact width that does not fit the rect (damaged) is not used.
+        assert_eq!(place.rect(), rect(8, 0, 705, 480));
+        assert_eq!(place.to_frame([101, 51, 199, 41]), rect(91, 51, 165, 41));
+        // An exact width or place that does not fit the rect (damaged) is not used.
         for exact in [[1, 0], [u64::MAX, 1], [700, 1]] {
             let damaged = PsdFit {
                 exact_width: Some(exact),
+                exact_place: None,
                 ..fit_document((854, 480), None, NTSC, true)
             };
             let place = CanvasPlace::new((854, 480), NTSC, Some(&damaged));
-            assert_eq!(place.button_rect([101, 51, 199, 41]), rect(90, 51, 165, 41));
+            assert_eq!(place.button_rect([101, 51, 199, 41]), rect(91, 51, 165, 41));
+        }
+        for exact in [
+            [93_560, 0, 8_540_000, 5_818_080, 0],
+            [u64::MAX, 0, 8_540_000, 5_818_080, 12_121],
+            [93_560, 0, u64::MAX, 5_818_080, 12_121],
+            [93_560, 0, 8_540_000, 5_818_080, 1],
+            [93_560, 0, 9_000_000, 5_818_080, 12_121],
+            [93_560, 20_000, 8_540_000, 5_818_080, 12_121],
+        ] {
+            let damaged = PsdFit {
+                exact_place: Some(exact),
+                ..fit_document((854, 480), None, NTSC, true)
+            };
+            let place = CanvasPlace::new((854, 480), NTSC, Some(&damaged));
+            assert_eq!(place.button_rect([101, 51, 199, 41]), rect(91, 51, 165, 41));
         }
         // A fit that does not lie in the frame stretches the canvas, rounding down as before.
         let outside = PsdFit {
@@ -813,6 +1437,7 @@ mod tests {
             rect: rect(9, 0, 702, 576),
             nearest: true,
             exact_width: None,
+            exact_place: None,
         };
         let place = CanvasPlace::new((640, 480), NTSC, Some(&fit));
         assert_eq!(place, CanvasPlace::new((640, 480), NTSC, None));
@@ -821,6 +1446,7 @@ mod tests {
             rect: rect(u16::MAX, 0, u16::MAX, 0),
             nearest: false,
             exact_width: None,
+            exact_place: None,
         };
         assert!(CanvasPlace::new((640, 480), NTSC, Some(&huge)).fills_frame());
         assert_eq!(
@@ -1038,7 +1664,8 @@ mod tests {
             refit_for_aspect(&mut menu, pixel, NTSC, !wide);
             assert_eq!(menu.psd_fit, before, "{canvas:?} {pixel:?}");
         }
-        // Fitted anew at the new aspect ratio, within a pixel and a half of where Encore put them (x, y, width, height).
+        // Fitted anew at the new aspect ratio, within a pixel and a half of where Encore put them (x, y, width, height;
+        // M6.1479: by their edges).
         let refitted = [
             ((864, 480), SQUARE, true, [0.6, 58.44, 719.95, 363.19]),
             ((854, 480), SQUARE, true, [0.52, 56.43, 719.23, 367.26]),
@@ -1060,10 +1687,8 @@ mod tests {
             refit_for_aspect(&mut menu, pixel, NTSC, !wide);
             let anew = fit_document(canvas, pixel, NTSC, !wide);
             assert_eq!(menu.psd_fit, Some(anew), "{canvas:?}");
-            let got = [anew.rect.x, anew.rect.y, anew.rect.w, anew.rect.h].map(f64::from);
-            for (got, encore) in got.into_iter().zip(encore) {
-                assert!((got - encore).abs() <= 1.5, "{canvas:?} {got} {encore}");
-            }
+            let apart = apart(&anew, encore);
+            assert!(apart <= 1.5, "{canvas:?} {anew:?} {encore:?} {apart}");
         }
         // M6.1293: the other square PSDs Encore fitted anew, both ways.
         let moved = [
@@ -1113,7 +1738,7 @@ mod tests {
         }
         refit_for_aspect(menu, SQUARE, NTSC, false);
         let place = CanvasPlace::of(menu, (864, 480), NTSC).to_frame(quarter);
-        assert_eq!(place, rect(0, 58, 360, 182));
+        assert_eq!(place, rect(1, 59, 360, 182));
         let moved = menu.buttons.first().map(|b| b.rect).ok_or("button")?;
         for (got, want) in [
             (moved.x, place.x),
@@ -1139,13 +1764,14 @@ mod tests {
         refit_for_aspect(&mut same, SQUARE, NTSC, true);
         assert_eq!(same.psd_fit, before);
         // M6.1296: a 720 x 480 PSD that states no pixels, taken in before as one of the frame's pixels (over the whole
-        // frame), stays there; taken in now (square pixels, 720 x 436 from y 22), it is fitted anew as Encore fitted
+        // frame), stays there; taken in now (square pixels, 436 high from y 22), it is fitted anew as Encore fitted
         // it (594 wide from x 63 on 16:9).
         let whole = PsdFit {
             canvas: [720, 480],
             rect: rect(0, 0, 720, 480),
             nearest: false,
             exact_width: None,
+            exact_place: None,
         };
         let mut before = crate::Menu {
             psd_fit: Some(whole),
@@ -1154,9 +1780,9 @@ mod tests {
         refit_for_aspect(&mut before, None, NTSC, true);
         assert_eq!(before.psd_fit, Some(whole));
         let mut now = menu_of((720, 480), None, NTSC, false);
-        assert_eq!(now.psd_fit.map(|fit| fit.rect), Some(rect(0, 22, 720, 436)));
+        assert_eq!(now.psd_fit.map(|fit| fit.rect), Some(rect(1, 22, 719, 436)));
         refit_for_aspect(&mut now, None, NTSC, true);
-        assert_eq!(now.psd_fit.map(|fit| fit.rect), Some(rect(63, 0, 594, 480)));
+        assert_eq!(now.psd_fit.map(|fit| fit.rect), Some(rect(63, 0, 595, 480)));
         Ok(())
     }
 
@@ -1256,17 +1882,12 @@ mod tests {
         ];
         // Within a pixel and a half, but two for three Encore put a little apart from the others (1280 x 720 704 wide
         // where 1024 x 576 is 703; 640 x 360 on 4:3 718 wide from x 1.3, as 720 x 480 is 719 from x 1; 1100 x 740
-        // from x 67.5 where the middle is 66.8).
+        // from x 67.5 where the middle is 66.8). M6.1479: by their edges, and the exact place where the fit has one.
         let near = |fit: PsdFit, encore: Place, what: (u32, u32)| {
-            let apart = [(1280, 720), (640, 360), (1100, 740)].contains(&what);
-            let within = if apart { 2.0 } else { 1.5 };
-            let got = [fit.rect.x, fit.rect.y, fit.rect.w, fit.rect.h].map(f64::from);
-            for (got, encore) in got.into_iter().zip(encore) {
-                assert!(
-                    encore.is_nan() || (got - encore).abs() <= within,
-                    "{what:?} {got} {encore}"
-                );
-            }
+            let far = [(1280, 720), (640, 360), (1100, 740)].contains(&what);
+            let within = if far { 2.0 } else { 1.5 };
+            let apart = apart(&fit, encore);
+            assert!(apart <= within, "{what:?} {fit:?} {encore:?} {apart}");
         };
         let aspect_differs = [(780, 500), (840, 760), (856, 720), (860, 720), (800, 1000)];
         for (canvas, wide, before, after) in cases {
@@ -1363,7 +1984,7 @@ mod tests {
     }
 
     /// A fit made before M6.1366 is written as it was (and read so: rounding down); one made since says it rounds to
-    /// the nearest pixel.
+    /// the nearest pixel. M6.1479: one made now (square pixels on a DVD menu) with the place Encore fits it at.
     #[test]
     fn a_fit_is_written_with_its_canvas() -> Result<(), serde_json::Error> {
         let fit = PsdFit {
@@ -1371,6 +1992,7 @@ mod tests {
             rect: rect(8, 0, 704, 480),
             nearest: false,
             exact_width: None,
+            exact_place: None,
         };
         let json = serde_json::to_value(fit)?;
         assert_eq!(
@@ -1378,22 +2000,30 @@ mod tests {
             serde_json::json!({ "canvas": [640, 480], "rect": { "x": 8, "y": 0, "w": 704, "h": 480 } })
         );
         assert_eq!(serde_json::from_value::<PsdFit>(json)?, fit);
+        // 703.99 from x 8.00 (72 760 / 9091).
         let anew = fit_document((640, 480), None, NTSC, false);
         assert_eq!(
             anew,
             PsdFit {
+                rect: rect(9, 0, 703, 480),
                 nearest: true,
-                exact_width: Some([704, 1]),
+                exact_place: Some([72_760, 0, 6_400_000, 4_363_680, 9091]),
                 ..fit
             }
         );
         let json = serde_json::to_value(anew)?;
         assert_eq!(json.get("nearest"), Some(&serde_json::Value::Bool(true)));
-        assert_eq!(json.get("exactWidth"), Some(&serde_json::json!([704, 1])));
-        assert_eq!(serde_json::from_value::<PsdFit>(json)?, anew);
-        // Bars above and below: no exact width.
-        let json = serde_json::to_value(fit_document((720, 480), None, NTSC, false))?;
         assert_eq!(json.get("exactWidth"), None);
+        assert_eq!(
+            json.get("exactPlace"),
+            Some(&serde_json::json!([72_760, 0, 6_400_000, 4_363_680, 9091]))
+        );
+        assert_eq!(serde_json::from_value::<PsdFit>(json)?, anew);
+        // M6.1366's exact width, for a PSD of pixels it states (bars at the sides: 640 x 480 of 40:33 pixels lies 640
+        // wide on a 16:9 NTSC menu).
+        let json = serde_json::to_value(fit_document((640, 480), Some((40, 33)), NTSC, true))?;
+        assert_eq!(json.get("exactPlace"), None);
+        assert!(json.get("exactWidth").is_some(), "{json}");
         Ok(())
     }
 }

@@ -1745,8 +1745,8 @@ impl MotionPlay {
     ///
     /// Why the sound is not heard; the picture plays without it.
     fn start(&mut self, from: f64) -> Result<(), String> {
-        // The sound of the play before ends first.
-        self.out = None;
+        // The sound of the play before ends first. (M6.1521: its output plays on: each play opened one, silent for that time.)
+        let before = self.out.take().map(crate::audio_out::AudioOut::kept);
         self.player = None;
         let Some(path) = self.path.clone() else {
             return Ok(());
@@ -1762,7 +1762,7 @@ impl MotionPlay {
         };
         let player = self.player_of(path, from, device.as_ref().map(|device| device.rate()));
         let played = match (device, player.audio()) {
-            (Some(device), Some(feed)) => device.play(feed).map(Some),
+            (Some(device), Some(feed)) => device.play_on(feed, before).map(Some),
             _ => Ok(None),
         };
         self.player = Some(player);
@@ -2163,6 +2163,17 @@ mod rendered_menu_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(heard, "{:?}", feed.error());
+
+        // M6.1521: it plays again and again on one output (each play opened one).
+        let device = crate::audio_out::written::Written::default();
+        crate::audio_out::written::open_on(Some(&device));
+        let play = window.app.preview_motion.as_mut().unwrap();
+        play.out = None;
+        for _ in 0..3 {
+            play.start(0.0).unwrap();
+        }
+        crate::audio_out::written::open_on(None);
+        assert_eq!(device.played.lock().unwrap().opened, 1);
     }
 }
 

@@ -176,6 +176,18 @@ fn dialogs() -> Vec<Dialog> {
             Closes,
         ),
         dialog(
+            "Reset Warning Dialogs",
+            "reset_warnings_dialog",
+            |w, _| {
+                act(w, Action::Preferences);
+                w.app.reset_warnings = Some(crate::prefs::ResetWarnings {
+                    ticked: vec![(crate::prefs::HiddenWarning::DvdFeatures, true)],
+                });
+                let _ = w.settle();
+            },
+            Closes,
+        ),
+        dialog(
             "New Project",
             "new_project",
             |w, _| act(w, Action::NewProject),
@@ -373,7 +385,7 @@ fn dialogs() -> Vec<Dialog> {
             Closes,
         ),
         dialog(
-            "Features Not Supported on DVD",
+            "Non-DVD Feature Warning",
             "dvd_features_prompt",
             |w, _| {
                 w.app.dvd_features_prompt = Some(false);

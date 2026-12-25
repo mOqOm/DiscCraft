@@ -29,10 +29,12 @@ pub struct Image8 {
 }
 
 mod apart;
+mod av1_header;
 mod doc_cache;
 mod jpeg;
 mod places;
 mod reduced;
+mod sets;
 mod still;
 mod svg;
 pub mod taps;
@@ -41,14 +43,16 @@ mod write;
 
 pub use apart::{import_document, save_document};
 pub use places::{
-    LayerAlpha, LayerPlace, MAX_PRESS_PIXELS, PsdLayerBox, psd_layer_alpha, psd_layer_boxes,
+    LayerAlpha, LayerPicture, LayerPlace, MAX_PRESS_PIXELS, PsdLayerBox, psd_layer_alpha,
+    psd_layer_boxes, psd_layer_boxes_with_sets, psd_layer_picture,
 };
 pub use reduced::{
     LARGE_PICTURE, ReducedPicture, reduced_picture, refuse_too_large, small_picture,
 };
+pub use sets::{LayerSet, MOST_LAYER_SETS};
 pub use still::{
-    OwnStill, Turn, is_flat_picture, is_heif_of_other_light, is_turned_png, own_still,
-    pixel_aspect, stated_pixel_aspect,
+    OwnStill, Turn, is_bright_still, is_flat_picture, is_heif_of_other_light, is_turned_png,
+    own_still, pixel_aspect, stated_pixel_aspect,
 };
 pub use svg::{is_svg, linked_pictures, render_svg_fill, render_svg_fit};
 pub use wide_colours::{WideColours, brighter_light};
@@ -194,6 +198,9 @@ pub struct PsdButtonPicture {
     /// The set's video frame (its `(%)` layer as it is shown, Encore's frame the video fills) and the frame's place
     /// on the canvas; `None` for a set without a shown `(%)` layer.
     pub frame: Option<([u32; 4], Image8)>,
+    /// M6.1523: a set made of a layer ([`LayerSet`]) drawn where the document has it, as its layer was before (in
+    /// [`PsdPages::shared`] or [`PsdPages::over`], not on its own): asked for so while its button is where the set is.
+    pub in_place: bool,
 }
 
 /// One layer of a PSD's layer tree, as Encore's Layers panel lists it (M10.47).
@@ -299,22 +306,46 @@ pub fn load_menu_background(path: &Path) -> Result<Image8, PhotoError> {
 
 /// Read a menu PSD that follows the Encore-compatible layer naming.
 pub fn load_psd_menu(path: &Path) -> Result<PsdMenu, PhotoError> {
-    load_psd_menu_placed(path, &[])
+    load_psd_menu_placed(path, &[], &[])
 }
 
-/// [`load_psd_menu`] with the layers `places` names moved and stretched there (M6.1331, [`LayerPlace`]): the buttons over
-/// their sets as they are then.
+/// [`load_psd_menu`] with the layers `places` names moved and stretched there (M6.1331, [`LayerPlace`]) and those `eyes`
+/// deletes left out (M6.1505, [`LayerEye::gone`]; the eyes themselves are not taken: a hidden layer is part of its
+/// set's place as before): the buttons over their sets as they are then.
 ///
 /// # Errors
 ///
 /// As [`load_psd_menu`], and when a layer cannot be moved.
-pub fn load_psd_menu_placed(path: &Path, places: &[LayerPlace]) -> Result<PsdMenu, PhotoError> {
+pub fn load_psd_menu_placed(
+    path: &Path,
+    eyes: &[LayerEye],
+    places: &[LayerPlace],
+) -> Result<PsdMenu, PhotoError> {
+    load_psd_menu_with_sets(path, eyes, places, &[])
+}
+
+/// [`load_psd_menu_placed`] with the layers `sets` names made button sets (M6.1523, [`LayerSet`]): their buttons among
+/// the others, in the stack's order.
+///
+/// # Errors
+///
+/// As [`load_psd_menu_placed`].
+pub fn load_psd_menu_with_sets(
+    path: &Path,
+    eyes: &[LayerEye],
+    places: &[LayerPlace],
+    sets: &[LayerSet],
+) -> Result<PsdMenu, PhotoError> {
     let loaded = load_shared(path)?;
     let placed;
-    let (doc, canvas) = if places.is_empty() {
+    let (doc, canvas) = if places.is_empty() && !eyes.iter().any(|eye| eye.gone) && sets.is_empty()
+    {
         (&loaded.doc, loaded.canvas)
     } else {
         let mut doc = loaded.doc.clone();
+        let format = doc.pixel_format();
+        let _ = sets::set_layer_sets(&mut doc.layers, loaded.canvas, format, sets, true);
+        remove_gone(&mut doc.layers, eyes);
         places::set_places(&mut doc.layers, loaded.canvas, places)?;
         placed = doc;
         (&placed, loaded.canvas)
@@ -367,14 +398,32 @@ pub fn load_psd_menu_placed(path: &Path, places: &[LayerPlace]) -> Result<PsdMen
 ///
 /// As [`load_psd_menu`].
 pub fn psd_layer_tree(path: &Path) -> Result<Vec<PsdTreeNode>, PhotoError> {
+    psd_layer_tree_with_sets(path, &[])
+}
+
+/// [`psd_layer_tree`] with the layers `sets` names made button sets (M6.1523, [`LayerSet`]), numbered among the others.
+///
+/// # Errors
+///
+/// As [`load_psd_menu`].
+pub fn psd_layer_tree_with_sets(
+    path: &Path,
+    sets: &[LayerSet],
+) -> Result<Vec<PsdTreeNode>, PhotoError> {
     let loaded = load_shared(path)?;
-    let doc = &loaded.doc;
-    let paged = doc.layers.iter().any(is_page_group);
+    let mut layers = None;
+    if !sets.is_empty() {
+        let mut made = loaded.doc.layers.clone();
+        let format = loaded.doc.pixel_format();
+        let _ = sets::set_layer_sets(&mut made, loaded.canvas, format, sets, false);
+        layers = Some(made);
+    }
+    let layers = layers.as_deref().unwrap_or(&loaded.doc.layers);
+    let paged = layers.iter().any(is_page_group);
     let mut pages = 0usize;
     let mut top_buttons = 0usize;
     // Bottom to top, as the document keeps its layers and as the pages and buttons are numbered.
-    let mut nodes: Vec<PsdTreeNode> = doc
-        .layers
+    let mut nodes: Vec<PsdTreeNode> = layers
         .iter()
         .map(|layer| {
             if paged && is_page_group(layer) {
@@ -609,7 +658,7 @@ pub fn bottom_is_background(path: &Path) -> bool {
 /// As [`load_psd_menu`].
 pub fn load_menu_pages(path: &Path) -> Result<PsdPages, PhotoError> {
     let loaded = load_shared(path)?;
-    menu_pages(&loaded.doc, loaded.canvas)
+    menu_pages((&loaded.doc, &loaded.doc), loaded.canvas, &[])
 }
 
 /// The pictures of the menu PSD at `path` by page as [`load_menu_pages`] gives them, over a motion video (M6.402):
@@ -627,7 +676,7 @@ pub fn load_menu_pages_over_video(path: &Path) -> Result<PsdPages, PhotoError> {
     {
         bottom.visible = false;
     }
-    menu_pages(&doc, canvas)
+    menu_pages((&doc, &doc), canvas, &[])
 }
 
 /// A button set of page `page` of the menu document at `path` (`set`, as [`load_menu_pages`] gives it) as Encore's
@@ -645,11 +694,21 @@ pub fn load_set_as_object(
     path: &Path,
     page: usize,
     set: &PsdButtonPicture,
-    (eyes, places): (&[LayerEye], &[LayerPlace]),
+    (eyes, places, made): (&[LayerEye], &[LayerPlace], &[LayerSet]),
     without_frame: bool,
 ) -> Result<Option<Image8>, PhotoError> {
     let loaded = load_shared(path)?;
-    let (doc, canvas) = (&loaded.doc, loaded.canvas);
+    let with_sets;
+    let (doc, canvas) = if made.is_empty() {
+        (&loaded.doc, loaded.canvas)
+    } else {
+        // M6.1523: a set made of a layer, its button converted to an object since.
+        let mut doc = loaded.doc.clone();
+        let format = doc.pixel_format();
+        let _ = sets::set_layer_sets(&mut doc.layers, loaded.canvas, format, made, true);
+        with_sets = doc;
+        (&with_sets, loaded.canvas)
+    };
     let mut sets = page_set_layers(doc, page);
     places::set_places(&mut sets, canvas, places)?;
     let wanted = |layer: &&Layer| match set.layer_id {
@@ -679,7 +738,7 @@ pub fn load_set_as_object(
     let mut object = layer.clone();
     show_highlight_layers(&mut object);
     // M6.1261: the eyes the menu set on the group and its layers, over what Convert to Object shows.
-    set_eyes(std::slice::from_mut(&mut object), eyes);
+    set_eye(&mut object, eyes);
     if without_frame {
         let _ = hide_thumbnail_layer(&mut object);
     }
@@ -719,13 +778,39 @@ fn page_set_layers(doc: &Document, page: usize) -> Vec<Layer> {
 
 /// A layer of a document whose eye a menu sets otherwise than the document has it (M6.1261: Encore's Layers panel
 /// shows or hides any layer of a menu's PSD on that menu): the layer by its PSD layer id (`lyid`), and whether it is
-/// hidden.
+/// hidden; or a layer the menu deleted (M6.1505).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LayerEye {
     /// The layer's PSD layer id.
     pub id: u32,
     /// Whether the layer is hidden.
     pub hidden: bool,
+    /// Whether the menu deleted the layer (M6.1505: Encore's Clear on a layer chosen with the Direct Selection tool):
+    /// it is then left out of the document wherever the eyes are taken, drawn nowhere, no part of its button set's
+    /// place or highlight, and not written. A group is never left out so.
+    pub gone: bool,
+}
+
+impl LayerEye {
+    /// The eye of a layer shown or hidden (`hidden`).
+    #[must_use]
+    pub const fn seen(id: u32, hidden: bool) -> Self {
+        Self {
+            id,
+            hidden,
+            gone: false,
+        }
+    }
+
+    /// A layer deleted (M6.1505).
+    #[must_use]
+    pub const fn deleted(id: u32) -> Self {
+        Self {
+            id,
+            hidden: true,
+            gone: true,
+        }
+    }
 }
 
 /// [`load_menu_pages`] (`over_video`: [`load_menu_pages_over_video`]) with the layers `eyes` names shown or hidden as
@@ -753,7 +838,25 @@ pub fn load_menu_pages_placed(
     eyes: &[LayerEye],
     places: &[LayerPlace],
 ) -> Result<PsdPages, PhotoError> {
-    if eyes.is_empty() && places.is_empty() {
+    load_menu_pages_with_sets(path, over_video, (eyes, places), (&[], &[]))
+}
+
+/// [`load_menu_pages_placed`] with the layers `sets` names made button sets (M6.1523, [`LayerSet`]): each set's picture
+/// among [`PsdPages::buttons`] (and its page's), to be drawn where its button is; but those whose set ids `in_place`
+/// names are drawn where the document has them, as their layers were before ([`PsdButtonPicture::in_place`]): in
+/// [`PsdPages::shared`] or [`PsdPages::over`], as the document stacks them (a layer under another drawn over it, not
+/// the set's picture over the shared one).
+///
+/// # Errors
+///
+/// As [`load_menu_pages_placed`].
+pub fn load_menu_pages_with_sets(
+    path: &Path,
+    over_video: bool,
+    (eyes, places): (&[LayerEye], &[LayerPlace]),
+    (sets, in_place): (&[LayerSet], &[u32]),
+) -> Result<PsdPages, PhotoError> {
+    if eyes.is_empty() && places.is_empty() && sets.is_empty() {
         return if over_video {
             load_menu_pages_over_video(path)
         } else {
@@ -761,76 +864,153 @@ pub fn load_menu_pages_placed(
         };
     }
     let (mut doc, canvas) = load_document(path)?;
-    set_eyes(&mut doc.layers, eyes);
-    places::set_places(&mut doc.layers, canvas, places)?;
-    // The video takes the bottom layer's place whatever its eye says (as in load_menu_pages_over_video).
-    if over_video
-        && let Some(bottom) = doc.layers.first_mut()
-        && !matches!(bottom.content, LayerContent::Group(_))
-    {
-        bottom.visible = false;
-    }
-    menu_pages(&doc, canvas)
-}
-
-/// Shows or hides the layers among `layers` and in their groups that `eyes` names (M6.1261).
-pub(crate) fn set_eyes(layers: &mut [Layer], eyes: &[LayerEye]) {
-    for layer in layers {
-        if let Some(eye) = layer
-            .psd_id
-            .and_then(|id| eyes.iter().find(|eye| eye.id == id))
-        {
-            layer.visible = !eye.hidden;
+    let format = doc.pixel_format();
+    let bottom = doc.layers.first().and_then(|layer| layer.psd_id);
+    let mut plain = None;
+    let made = if sets.is_empty() {
+        Vec::new()
+    } else {
+        let untouched = doc.clone();
+        let made = sets::set_layer_sets(&mut doc.layers, canvas, format, sets, true);
+        let kept: Vec<u32> = made
+            .iter()
+            .copied()
+            .filter(|set| in_place.contains(set))
+            .collect();
+        if !kept.is_empty() {
+            // The document as before for what is drawn in place: only the sets drawn on their own made.
+            let apart: Vec<LayerSet> = sets
+                .iter()
+                .filter(|set| made.contains(&set.set) && !kept.contains(&set.set))
+                .copied()
+                .collect();
+            let mut layers = untouched;
+            let _ = sets::set_layer_sets(&mut layers.layers, canvas, format, &apart, true);
+            plain = Some(layers);
         }
-        if let LayerContent::Group(group) = &mut layer.content {
-            set_eyes(&mut group.children, eyes);
-        }
-    }
-}
-
-fn menu_pages(doc: &Document, canvas: Rect) -> Result<PsdPages, PhotoError> {
-    let colours = still::DocumentColours::of(doc);
-    let render = |keep: &dyn Fn(usize, &Layer) -> bool| -> Result<Image8, PhotoError> {
-        let mut doc = doc.clone();
-        for (index, layer) in doc.layers.iter_mut().enumerate() {
-            if !keep(index, layer) {
-                layer.visible = false;
-            } else if !is_page_group(layer) && !is_button_name(&layer.name) {
-                // A group outside the pages and buttons: the button sets in it are drawn on their own.
-                if let LayerContent::Group(group) = &mut layer.content {
-                    hide_button_sets(&mut group.children);
+        kept
+    };
+    let ready = |doc: &mut Document| -> Result<(), PhotoError> {
+        set_eyes(&mut doc.layers, eyes);
+        places::set_places(&mut doc.layers, canvas, places)?;
+        // The video takes the bottom layer's place whatever its eye says (as in load_menu_pages_over_video); so too
+        // where it was made a set.
+        if over_video && let Some(first) = doc.layers.first_mut() {
+            match &mut first.content {
+                LayerContent::Group(group) if first.psd_id != bottom => {
+                    if let Some(layer) = group
+                        .children
+                        .iter_mut()
+                        .find(|layer| layer.psd_id == bottom)
+                    {
+                        layer.visible = false;
+                    }
                 }
-            } else if is_page_group(layer) {
-                // A page shows its group's buttons (Encore hides the other pages' groups as it shows one), and only
-                // them: Encore's Blu-ray pages leave out what else the group draws (docs/encore-behavior.md 9.5g).
-                layer.visible = true;
-                if let LayerContent::Group(group) = &mut layer.content {
-                    hide_all_but_buttons(&mut group.children);
-                }
+                LayerContent::Group(_) => {}
+                _ => first.visible = false,
             }
         }
-        hide_set_highlights(&mut doc.layers);
-        let image = image_from_rgba8(flatten(&doc).to_rgba8())?;
-        validate_image_size(&image, canvas)?;
-        Ok(colours.shown(image))
+        Ok(())
     };
+    ready(&mut doc)?;
+    if let Some(plain) = &mut plain {
+        ready(plain)?;
+    }
+    menu_pages((&doc, plain.as_ref().unwrap_or(&doc)), canvas, &made)
+}
+
+/// Shows or hides the layers among `layers` and in their groups that `eyes` names (M6.1261), and leaves out those it
+/// deletes (M6.1505, [`remove_gone`]).
+pub(crate) fn set_eyes(layers: &mut Vec<Layer>, eyes: &[LayerEye]) {
+    remove_gone(layers, eyes);
+    for layer in layers {
+        set_eye(layer, eyes);
+    }
+}
+
+/// Shows or hides `layer` and the layers in it as `eyes` says, and leaves out of it the layers `eyes` deletes.
+pub(crate) fn set_eye(layer: &mut Layer, eyes: &[LayerEye]) {
+    if let Some(eye) = layer
+        .psd_id
+        .and_then(|id| eyes.iter().find(|eye| eye.id == id && !eye.gone))
+    {
+        layer.visible = !eye.hidden;
+    }
+    if let LayerContent::Group(group) = &mut layer.content {
+        set_eyes(&mut group.children, eyes);
+    }
+}
+
+/// Leaves the layers `eyes` deletes (M6.1505, [`LayerEye::gone`]) out of `layers` and their groups; no group.
+pub(crate) fn remove_gone(layers: &mut Vec<Layer>, eyes: &[LayerEye]) {
+    if !eyes.iter().any(|eye| eye.gone) {
+        return;
+    }
+    layers.retain(|layer| {
+        matches!(layer.content, LayerContent::Group(_))
+            || !layer
+                .psd_id
+                .is_some_and(|id| eyes.iter().any(|eye| eye.gone && eye.id == id))
+    });
+    for layer in layers {
+        if let LayerContent::Group(group) = &mut layer.content {
+            remove_gone(&mut group.children, eyes);
+        }
+    }
+}
+
+/// The pictures by page of `doc` (M10.27); its shared picture and the one over its buttons of `plain` (M6.1523: the
+/// document with the sets `in_place` names not made, which those sets' pictures are marked as drawn in), else `doc`.
+fn menu_pages(
+    (doc, plain): (&Document, &Document),
+    canvas: Rect,
+    in_place: &[u32],
+) -> Result<PsdPages, PhotoError> {
+    let colours = still::DocumentColours::of(doc);
+    let render =
+        |doc: &Document, keep: &dyn Fn(usize, &Layer) -> bool| -> Result<Image8, PhotoError> {
+            let mut doc = doc.clone();
+            for (index, layer) in doc.layers.iter_mut().enumerate() {
+                if !keep(index, layer) {
+                    layer.visible = false;
+                } else if !is_page_group(layer) && !is_button_name(&layer.name) {
+                    // A group outside the pages and buttons: the button sets in it are drawn on their own.
+                    if let LayerContent::Group(group) = &mut layer.content {
+                        hide_button_sets(&mut group.children);
+                    }
+                } else if is_page_group(layer) {
+                    // A page shows its group's buttons (Encore hides the other pages' groups as it shows one), and only
+                    // them: Encore's Blu-ray pages leave out what else the group draws (docs/encore-behavior.md 9.5g).
+                    layer.visible = true;
+                    if let LayerContent::Group(group) = &mut layer.content {
+                        hide_all_but_buttons(&mut group.children);
+                    }
+                }
+            }
+            hide_set_highlights(&mut doc.layers);
+            let image = image_from_rgba8(flatten(&doc).to_rgba8())?;
+            validate_image_size(&image, canvas)?;
+            Ok(colours.shown(image))
+        };
     // The highest layer at the top level that is a page, a button set or a group holding button sets: what lies
     // above it covers the buttons.
-    let top = doc.layers.iter().rposition(holds_buttons);
+    let top = plain.layers.iter().rposition(holds_buttons);
     let outside = |layer: &Layer| !is_page_group(layer) && !is_button_name(&layer.name);
     let below = |index: usize| top.is_none_or(|top| index <= top);
-    let shared = render(&|index, layer| outside(layer) && below(index))?;
-    let over = if doc
+    let shared = render(plain, &|index, layer| outside(layer) && below(index))?;
+    let over = if plain
         .layers
         .iter()
         .enumerate()
         .any(|(index, layer)| !below(index) && outside(layer) && layer.visible)
     {
-        Some(render(&|index, layer| !below(index) && outside(layer))?)
+        Some(render(plain, &|index, layer| {
+            !below(index) && outside(layer)
+        })?)
     } else {
         None
     };
-    let mut pages = vec![render(&|_, layer| {
+    let mut pages = vec![render(doc, &|_, layer| {
         matches!(layer.content, LayerContent::Group(_)) && is_button_name(&layer.name)
     })?];
     let groups: Vec<usize> = doc
@@ -841,7 +1021,7 @@ fn menu_pages(doc: &Document, canvas: Rect) -> Result<PsdPages, PhotoError> {
         .map(|(index, _)| index)
         .collect();
     for group in &groups {
-        pages.push(render(&|index, _| index == *group)?);
+        pages.push(render(doc, &|index, _| index == *group)?);
     }
     // The sets one by one, numbered as `load_psd_menu` numbers the buttons.
     let paged = !groups.is_empty();
@@ -850,6 +1030,9 @@ fn menu_pages(doc: &Document, canvas: Rect) -> Result<PsdPages, PhotoError> {
         canvas,
         &colours,
     )];
+    for set in buttons.iter_mut().flatten() {
+        set.in_place = set.layer_id.is_some_and(|id| in_place.contains(&id));
+    }
     for group in groups {
         let sets = match doc.layers.get(group).map(|layer| &layer.content) {
             Some(LayerContent::Group(group)) => collect_button_layers(&group.children, false),
@@ -930,6 +1113,7 @@ fn button_picture(
         bounds: rect_array(rect)?,
         picture,
         frame,
+        in_place: false,
     })
 }
 
@@ -1588,14 +1772,41 @@ fn force_visible(layer: &mut Layer) {
 /// [`load_psd_menu`] gives the buttons: the button's place on the canvas (x, y, width, height), and the shape of
 /// what its set shows without its `(=n)` highlight layers — colour 1 where the artwork is half opaque or more.
 /// `None` for a button that shows nothing of its own. Encore's Create Subpicture makes a `(=1)` layer of this. The
-/// layers `places` names moved and stretched there (M6.1331).
+/// layers `places` names moved and stretched there (M6.1331), those `eyes` deletes left out (M6.1505; the eyes
+/// themselves are not taken).
 ///
 /// # Errors
 ///
 /// When the file cannot be read as a PSD, or a layer cannot be moved.
-pub fn psd_button_artwork(path: &Path, places: &[LayerPlace]) -> Result<PsdArtwork, PhotoError> {
+pub fn psd_button_artwork(
+    path: &Path,
+    eyes: &[LayerEye],
+    places: &[LayerPlace],
+) -> Result<PsdArtwork, PhotoError> {
+    psd_button_artwork_with_sets(path, (eyes, places), &[])
+}
+
+/// [`psd_button_artwork`] with the layers `sets` names made button sets (M6.1523, [`LayerSet`]), among the others.
+///
+/// # Errors
+///
+/// As [`psd_button_artwork`].
+pub fn psd_button_artwork_with_sets(
+    path: &Path,
+    (eyes, places): (&[LayerEye], &[LayerPlace]),
+    made: &[LayerSet],
+) -> Result<PsdArtwork, PhotoError> {
     let loaded = load_shared(path)?;
-    let (doc, canvas) = (&loaded.doc, loaded.canvas);
+    let with_sets;
+    let (doc, canvas) = if made.is_empty() {
+        (&loaded.doc, loaded.canvas)
+    } else {
+        let mut doc = loaded.doc.clone();
+        let format = doc.pixel_format();
+        let _ = sets::set_layer_sets(&mut doc.layers, loaded.canvas, format, made, true);
+        with_sets = doc;
+        (&with_sets, loaded.canvas)
+    };
     let size = rect_width_u32(canvas)
         .zip(rect_height_u32(canvas))
         .ok_or_else(|| PhotoError::Invalid("invalid canvas size".to_string()))?;
@@ -1603,6 +1814,7 @@ pub fn psd_button_artwork(path: &Path, places: &[LayerPlace]) -> Result<PsdArtwo
     // As load_psd_menu numbers them: with pages, the first page's.
     let paged = doc.layers.iter().any(is_page_group);
     let mut sets = collect_button_layers(&doc.layers, paged);
+    remove_gone(&mut sets, eyes);
     // M6.1331: the layers moved with the Direct Selection tool where they were moved.
     places::set_places(&mut sets, canvas, places)?;
     for layer in sets {

@@ -599,16 +599,6 @@ fn too_long(name: &str) -> bool {
     disccraft_project::name_units(name) > disccraft_project::MOST_NAME_UNITS
 }
 
-/// Whether Windows takes a name for a device (what is written to `NUL` is gone).
-fn is_device(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || matches!(
-            name.strip_prefix("COM").or_else(|| name.strip_prefix("LPT")),
-            Some(number) if matches!(number.as_bytes(), [b'1'..=b'9'])
-        )
-}
-
 /// Whether the folder `root` takes two names that differ only in capital letters for the same one (Windows and macOS,
 /// but for folders set otherwise): asked of it with a file of its own.
 fn ignores_case(root: &Path) -> bool {
@@ -641,7 +631,7 @@ fn place_in(root: &Path, path: &str) -> Option<PathBuf> {
             || name == "."
             || name == ".."
             || too_long(name)
-            || (cfg!(windows) && is_device(name))
+            || (cfg!(windows) && disccraft_project::is_device_name(name))
             || name.ends_with('.')
             || name.ends_with(' ')
             || name.chars().any(|c| {
@@ -941,6 +931,17 @@ mod tests {
             "tab\there",
         ] {
             assert_eq!(place_in(root, bad), None, "{bad}");
+        }
+        // M6.1510: on Windows, a name it takes for a device, also with an extension (`aux.txt` is the device on Windows
+        // 10: only `AUX` itself was refused).
+        for device in [
+            "CON",
+            "Extras/aux.txt",
+            "VIDEO_TS/com1.vob",
+            "nul .txt",
+            "LPT¹",
+        ] {
+            assert_eq!(place_in(root, device).is_none(), cfg!(windows), "{device}");
         }
     }
 

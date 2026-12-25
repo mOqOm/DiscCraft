@@ -697,3 +697,231 @@ fn a_webp_too_large_to_read_whole_is_refused() {
         assert!(reduced_picture(&path, LARGE_PICTURE, |_| Some((100, 100))).is_none());
     }
 }
+
+/// An ISO base media box (ISO/IEC 14496-12 4.2), and one with a version and flags.
+fn iso_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    [&(8 + body.len() as u32).to_be_bytes()[..], kind, body].concat()
+}
+
+fn full_box(kind: &[u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
+    iso_box(kind, &[&[version, 0, 0, 0][..], body].concat())
+}
+
+/// An AVIF picture (ISO/IEC 23008-12 6.6.2.3) of a grid of `rows` x `columns` tiles, each the picture of the AVIF file
+/// `tile` (whose size is said to be `size`): item 1 that picture, item 2 the grid, which is shown.
+fn avif_grid(tile: &[u8], size: (u32, u32), grid: (u32, u32)) -> Vec<u8> {
+    avif_grid_with(tile, size, grid, &|boxes| boxes, &[])
+}
+
+/// [`avif_grid`] with the boxes of its `meta` (`hdlr`, `pitm`, `iloc`, `iinf`, `iref`, `iprp`) as `boxes` makes them.
+fn avif_grid_with(
+    tile: &[u8],
+    size: (u32, u32),
+    (rows, columns): (u32, u32),
+    boxes: &dyn Fn(Vec<Vec<u8>>) -> Vec<Vec<u8>>,
+    top: &[u8],
+) -> Vec<u8> {
+    // The tile's properties and data, as ffmpeg writes a picture: `ipco` holds `ispe`, `pixi`, `av1C` and `colr`, and
+    // `iloc` (version 0, four-byte offsets and lengths) one extent.
+    let found = |kind: &[u8]| tile.windows(4).position(|at| at == kind).unwrap() - 4;
+    let whole = |at: usize| {
+        &tile[at..at + u32::from_be_bytes(tile[at..at + 4].try_into().unwrap()) as usize]
+    };
+    let properties: Vec<u8> = [b"pixi", b"av1C", b"colr"]
+        .iter()
+        .flat_map(|kind| whole(found(*kind)).to_vec())
+        .collect();
+    let iloc = found(b"iloc");
+    let extent =
+        |at: usize| u32::from_be_bytes(tile[iloc + at..iloc + at + 4].try_into().unwrap()) as usize;
+    let (offset, length) = (extent(22), extent(26));
+    let data = &tile[offset..offset + length];
+    let ispe = |(width, height): (u32, u32)| {
+        full_box(
+            b"ispe",
+            0,
+            &[width.to_be_bytes(), height.to_be_bytes()].concat(),
+        )
+    };
+    let (width, height) = (size.0 * columns, size.1 * rows);
+    let grid = [
+        &[0, 1, (rows - 1) as u8, (columns - 1) as u8][..],
+        &width.to_be_bytes(),
+        &height.to_be_bytes(),
+    ]
+    .concat();
+    let ipco = iso_box(
+        b"ipco",
+        &[ispe(size), properties, ispe((width, height))].concat(),
+    );
+    // Item 1: the tile's size, pixi, av1C (essential) and colr; item 2: the grid's size.
+    let ipma = full_box(
+        b"ipma",
+        0,
+        &[
+            &2u32.to_be_bytes()[..],
+            &[0, 1, 4, 1, 2, 0x83, 4],
+            &[0, 2, 1, 5],
+        ]
+        .concat(),
+    );
+    let infe =
+        |id: u8, kind: &[u8; 4]| full_box(b"infe", 2, &[&[0, id, 0, 0][..], kind, &[0]].concat());
+    let iinf = full_box(
+        b"iinf",
+        0,
+        &[&[0, 2][..], &infe(1, b"av01"), &infe(2, b"grid")].concat(),
+    );
+    let count = rows * columns;
+    let references: Vec<u8> = (0..count).flat_map(|_| [0, 1]).collect();
+    let dimg = iso_box(
+        b"dimg",
+        &[&[0, 2][..], &(count as u16).to_be_bytes(), &references].concat(),
+    );
+    let iref = full_box(b"iref", 0, &dimg);
+    let meta = |base: u32| {
+        let at = |more: usize| (base + more as u32).to_be_bytes();
+        let items = [
+            &[0, 1, 0, 0, 0, 1][..],
+            &at(0),
+            &(length as u32).to_be_bytes(),
+        ]
+        .concat();
+        let grids = [
+            &[0, 2, 0, 0, 0, 1][..],
+            &at(length),
+            &(grid.len() as u32).to_be_bytes(),
+        ]
+        .concat();
+        let iloc = full_box(b"iloc", 0, &[&[0x44, 0, 0, 2][..], &items, &grids].concat());
+        let hdlr = full_box(b"hdlr", 0, &[&[0; 4][..], b"pict", &[0; 13]].concat());
+        let pitm = full_box(b"pitm", 0, &[0, 2]);
+        full_box(
+            b"meta",
+            0,
+            &boxes(vec![
+                hdlr,
+                pitm,
+                iloc,
+                iinf.clone(),
+                iref.clone(),
+                iso_box(b"iprp", &[ipco.clone(), ipma.clone()].concat()),
+            ])
+            .concat(),
+        )
+    };
+    let ftyp = iso_box(b"ftyp", b"avif\0\0\0\0avifmif1miaf");
+    let base = ftyp.len() + top.len() + meta(0).len() + 8;
+    let mdat = iso_box(b"mdat", &[data, &grid].concat());
+    [ftyp, top.to_vec(), meta(base as u32), mdat].concat()
+}
+
+/// M6.1517: a HEIF picture whose grid is made of more than 4,096 tiles is refused before it is decoded. One of 255 x 255
+/// tiles, each the same one of 64 x 48 pixels (a file of 130 KB), was read for 108 seconds and took 6.9 GB, its
+/// thumbnail in the command line 6 minutes. A grid of fewer is read.
+#[test]
+fn a_heif_picture_of_too_many_tiles_is_refused() {
+    let dir = TempDir::new("photo-many-tiles").unwrap();
+    let tile =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/four_colours.avif"))
+            .unwrap();
+    let path = file(&dir, "four.avif", &avif_grid(&tile, (640, 480), (2, 2)));
+    let picture = load_image(&path).unwrap();
+    assert_eq!((picture.width, picture.height), (1280, 960));
+    assert_eq!(picture_size(&path).unwrap(), (1280, 960));
+    let small = small_picture(&path, 64).unwrap();
+    assert_eq!((small.width, small.height), (64, 48));
+    // 17 x 241: 15,424 x 816 pixels of tiles said to be of 64 x 48 (what they hold is not read).
+    let path = file(&dir, "many.avif", &avif_grid(&tile, (64, 48), (17, 241)));
+    for error in [
+        small_picture(&path, 64).unwrap_err(),
+        load_image(&path).unwrap_err(),
+    ] {
+        let error = error.to_string();
+        assert!(error.contains("made of 4097 tiles is too large"), "{error}");
+    }
+    assert!(reduced_picture(&path, 0, |_| Some((100, 100))).is_none());
+}
+
+/// M6.1529: the tiles are counted however the headers hide them: an empty item reference box before the grid's, or 4,100
+/// empty boxes before its references (at the file's top, in its `meta` box or in the item reference box). Each hid the
+/// 4,097 tiles of [`a_heif_picture_of_too_many_tiles_is_refused`], which were read in 16 to 24 seconds (the reader looks
+/// through all of them). A picture whose headers are of more than 16,384 boxes is refused; a grid of 4 tiles laid out
+/// so is read.
+#[test]
+fn a_heif_picture_does_not_hide_its_tiles() {
+    let dir = TempDir::new("photo-hidden-tiles").unwrap();
+    let tile =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/four_colours.avif"))
+            .unwrap();
+    let empty =
+        |count: usize| -> Vec<u8> { (0..count).flat_map(|_| iso_box(b"free", &[])).collect() };
+    type Boxes = Box<dyn Fn(Vec<Vec<u8>>) -> Vec<Vec<u8>>>;
+    let free_in_meta = |count: usize| -> Boxes {
+        Box::new(move |mut boxes: Vec<Vec<u8>>| {
+            boxes.splice(4..4, (0..count).map(|_| iso_box(b"free", &[])));
+            boxes
+        })
+    };
+    let layouts: Vec<(&str, Boxes, Vec<u8>)> = vec![
+        (
+            "an empty item reference box first",
+            Box::new(|mut boxes: Vec<Vec<u8>>| {
+                boxes.insert(4, full_box(b"iref", 0, &[]));
+                boxes
+            }),
+            Vec::new(),
+        ),
+        ("4,100 empty boxes in meta", free_in_meta(4100), Vec::new()),
+        (
+            "4,100 references before the grid's",
+            Box::new(|mut boxes: Vec<Vec<u8>>| {
+                let grid = boxes[4][12..].to_vec();
+                let others = (0..4100).flat_map(|_| iso_box(b"cdsc", &[0, 1, 0, 0]));
+                boxes[4] = full_box(b"iref", 0, &[others.collect(), grid].concat());
+                boxes
+            }),
+            Vec::new(),
+        ),
+        (
+            "4,100 empty boxes before meta",
+            Box::new(|boxes| boxes),
+            empty(4100),
+        ),
+    ];
+    for (name, boxes, top) in &layouts {
+        let path = file(
+            &dir,
+            "four.avif",
+            &avif_grid_with(&tile, (640, 480), (2, 2), &**boxes, top),
+        );
+        let picture = load_image(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!((picture.width, picture.height), (1280, 960), "{name}");
+        let path = file(
+            &dir,
+            "many.avif",
+            &avif_grid_with(&tile, (64, 48), (17, 241), &**boxes, top),
+        );
+        for error in [
+            small_picture(&path, 64).map(|_| ()).unwrap_err(),
+            load_image(&path).map(|_| ()).unwrap_err(),
+        ] {
+            let error = error.to_string();
+            assert!(
+                error.contains("made of 4097 tiles is too large"),
+                "{name}: {error}"
+            );
+        }
+    }
+    let path = file(
+        &dir,
+        "boxes.avif",
+        &avif_grid_with(&tile, (640, 480), (2, 2), &*free_in_meta(16_400), &[]),
+    );
+    let error = load_image(&path).map(|_| ()).unwrap_err().to_string();
+    assert!(
+        error.contains("headers are of more than 16384 boxes"),
+        "{error}"
+    );
+    assert!(reduced_picture(&path, 0, |_| Some((100, 100))).is_none());
+}

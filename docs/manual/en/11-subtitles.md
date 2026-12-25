@@ -95,8 +95,10 @@
   >   what they are: 〓 stands for each, and the status bar says how many there are.
   >   DVB subtitles and Japanese captions are read in an MKV that a recording was put into, too.
   > - Teletext subtitles are text too, extracted as `.srt`: one track for each subtitle page, also those for the hard of
-  >   hearing. Their colors are left out. Some programs do not say which pages are subtitles: DiscCraft then looks for
-  >   pages that are sent as subtitles in parts of the recording.
+  >   hearing. The colors of their letters other than white are written into the `.srt` (`<font color="…">`, the
+  >   colors of teletext) for other programs: DiscCraft leaves them out, as it does any SRT file's. Some programs do not
+  >   say which pages are subtitles: DiscCraft then looks for pages that are sent as subtitles in parts of the
+  >   recording.
   > - A clip copied out of a Blu-ray (`.m2ts`) does not say which languages its subtitles are in. One still in its disc's
   >   folder (`BDMV/STREAM`) takes them from the disc's clip information (`BDMV/CLIPINF`); for a copy elsewhere, choose
   >   them on the tracks. **File ▸ Import ▸ Blu-ray…** with the whole disc knows them.
@@ -119,6 +121,12 @@
   >   the old ones on their track. Those you have edited stay, and the new ones are added beside them.
 - A `.sup` (Blu-ray PGS) or `.idx` + `.sub` (VobSub) file made for another frame size, such as a 1920 x 1080 disc's
   subtitles on a 720p title or a PAL disc's on an NTSC one, is scaled to the title's.
+- The pictures of a `.sup` or VobSub track go on the disc as they are, and the track shows no clips: they move, are
+  trimmed and are taken off with the video clips (see below). What needs their text, or changes one subtitle, is not
+  offered for such a track: **Timeline ▸ Export Subtitles ▸** greys it out; the Monitor's **Add Subtitle**, **Trim
+  Subtitle In Point to Here**, **Trim Subtitle Out Point to Here**, **Previous Subtitle** and **Next Subtitle** are
+  greyed out while it is the track shown; a copied subtitle clip is not pasted onto it; and **Track:** of the text
+  script import does not offer it.
 - Subtitles of one track that are shown at the same time go on the disc together: the later one is placed clear of the
   one already there (above it in the lower half of the picture, below it in the upper half). When they overlap by less
   than 0.4 seconds, the earlier one ends where the later one starts.

@@ -172,6 +172,8 @@ pub(crate) fn move_menu(menu: &mut Menu, [sx, dx, sy, dy]: [f64; 4], to: (u16, u
     // M6.1285: and the PSD fitted into the frame, its button sets with the buttons made from them.
     if let Some(fit) = menu.psd_fit.as_mut() {
         fit.rect = move_rect(fit.rect);
+        // M6.1479: the place before rounding was the old frame's (it would not fit the moved rect and go unused).
+        fit.exact_place = None;
     }
     // M6.1469: a guide off the picture (above or left of it too) moves with it.
     for guide in &mut menu.guides {
@@ -281,6 +283,7 @@ mod tests {
                 rect,
                 nearest: false,
                 exact_width: None,
+                exact_place: None,
             });
         }
         let wide = project.add_menu(None)?;

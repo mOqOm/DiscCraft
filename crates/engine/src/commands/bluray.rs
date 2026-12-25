@@ -108,6 +108,13 @@ fn find_disc(path: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
             root.display()
         ));
     }
+    if root.extension().is_some_and(|extension| {
+        ["mpl", "cpi", "bdm", "mts"]
+            .iter()
+            .any(|avchd| extension.eq_ignore_ascii_case(avchd))
+    }) {
+        return Err(format!("{}: {AVCHD}", root.display()));
+    }
     let only = root.is_file().then(|| root.clone());
     let bdmv = match &only {
         // BDMV/PLAYLIST/x.mpls
@@ -116,17 +123,41 @@ fn find_disc(path: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
             .and_then(Path::parent)
             .map(Path::to_path_buf)
             .ok_or_else(|| format!("{}: not in a BDMV folder", file.display()))?,
-        None => [root.join("BDMV"), root.clone(), root.join("..")]
-            .into_iter()
-            .find(|folder| folder.join("PLAYLIST").is_dir() && folder.join("STREAM").is_dir())
-            .ok_or_else(|| {
-                format!(
-                    "no Blu-ray (BDMV with PLAYLIST and STREAM) in {}",
-                    root.display()
-                )
-            })?,
+        // M6.1527: and an AVCHD camcorder's card (`PRIVATE/AVCHD/BDMV`), which [`open_disc`] says is not read.
+        None => [
+            root.join("BDMV"),
+            root.clone(),
+            root.join(".."),
+            root.join("PRIVATE").join("AVCHD").join("BDMV"),
+        ]
+        .into_iter()
+        .find(|folder| folder.join("PLAYLIST").is_dir() && folder.join("STREAM").is_dir())
+        .ok_or_else(|| {
+            format!(
+                "no Blu-ray (BDMV with PLAYLIST and STREAM) in {}",
+                root.display()
+            )
+        })?,
     };
     Ok((bdmv, only))
+}
+
+/// What an AVCHD camcorder's folder is said to be (M6.1527): it was "no readable playlist", or a list of none.
+const AVCHD: &str = "an AVCHD camcorder's recordings (its playlists are .MPL files, which DiscCraft does not read): import the recordings themselves, BDMV/STREAM/*.MTS (File ▸ Import ▸ Asset…)";
+
+/// Whether the folder `playlists` holds an AVCHD camcorder's playlists (`.MPL`, M6.1527).
+fn has_avchd_playlists(playlists: &Path) -> bool {
+    std::fs::read_dir(playlists)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(2 * MAX_PLAYLISTS)
+        .any(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("mpl"))
+        })
 }
 
 /// The disc at `path` ([`find_disc`]) and its playlists.
@@ -159,6 +190,9 @@ pub(crate) fn open_disc(path: &str) -> Result<Disc, String> {
             files.sort();
             files.dedup();
             files.truncate(MAX_PLAYLISTS);
+            if files.is_empty() && has_avchd_playlists(&folder) {
+                return Err(format!("{}: {AVCHD}", bdmv.display()));
+            }
             files
         }
     };
@@ -866,6 +900,9 @@ pub(crate) fn import_playlist(
             found.widescreen = wide;
         }
         found.audio.extend(tracks);
+        // M6.1527: what the disc prohibits while the playlist plays (fast forward in a film DiscCraft built, too), as
+        // M6.1447 did for what plays before the menu: it was dropped, and the disc built again let it.
+        found.prohibited_ops = super::bluray_menu::prohibited(&outline);
     }
 
     // The chapters: each entry mark at its play item's place plus its time into it.
@@ -1281,9 +1318,12 @@ fn job_stem(session: &Session, timeline: TimelineId) -> String {
     )
 }
 
-/// `name` in letters, digits and `-`, for a file's name.
+/// `name` in letters, digits and `-`, for a file's name. M6.1510: not a name Windows takes for a device (a layer or a
+/// timeline named `CON` made `CON.png` and `CON.1200.eng.sup`, the console on Windows 10: `CON_` now,
+/// [`disccraft_project::fit_file_stem`]).
 pub(crate) fn file_stem(name: &str) -> String {
-    name.chars()
+    let held: String = name
+        .chars()
         .map(|c| {
             if c.is_alphanumeric() || c == '-' {
                 c
@@ -1292,7 +1332,8 @@ pub(crate) fn file_stem(name: &str) -> String {
             }
         })
         .take(48)
-        .collect()
+        .collect();
+    disccraft_project::fit_file_stem(&held, "")
 }
 
 /// A file in `folder` named `base` and `extension` that no other file and no other job has (a project's earlier
@@ -1593,6 +1634,24 @@ mod tests {
 
     use crate::Session;
 
+    /// M6.1510: the names of the files of a timeline's jobs and of the pictures of menus are no names Windows takes for a
+    /// device (`CON.1200.eng.sup` and `nul.png` were the console and nothing on Windows 10); others are as they were.
+    #[test]
+    fn a_files_name_is_no_devices() {
+        for (name, stem) in [
+            ("CON", "CON_"),
+            ("nul", "nul_"),
+            ("Com1", "Com1_"),
+            ("COM¹", "COM¹_"),
+            ("Main", "Main"),
+            ("Main menu", "Main_menu"),
+            ("CON.v2", "CON_v2"),
+            ("", ""),
+        ] {
+            assert_eq!(super::file_stem(name), stem, "{name}");
+        }
+    }
+
     /// A Blu-ray folder at `dir` with one playlist of a minute of one clip (an empty clip file: only the playlist is
     /// read), its video stream's coding type set to `coding`.
     fn disc_of_video(dir: &Path, coding: u8) {
@@ -1660,5 +1719,49 @@ mod tests {
             .execute("timeline.importBluray", &path("hd"))
             .map_or_else(|error| error.to_string(), |_| String::new());
         assert!(!error.contains("HEVC"), "{error}");
+    }
+
+    /// M6.1527: an AVCHD camcorder's folder (its card, its `AVCHD` folder, its `BDMV`, a playlist or a recording of it) is
+    /// said to be one, with what to import instead: its card was "no Blu-ray (BDMV with PLAYLIST and STREAM)", its folders
+    /// listed no playlists, and importing them said "the disc has no readable playlist". A Blu-ray beside it is listed.
+    #[test]
+    fn an_avchd_folder_is_said_to_be_one() {
+        let dir = disccraft_test_support::TempDir::new("bluray-avchd").unwrap();
+        disc_of_video(&dir.join("hd"), 0x1B);
+        let bdmv = dir.join("card").join("PRIVATE").join("AVCHD").join("BDMV");
+        for folder in ["PLAYLIST", "CLIPINF", "STREAM"] {
+            std::fs::create_dir_all(bdmv.join(folder)).unwrap();
+        }
+        let playlist = std::fs::read(dir.join("hd/BDMV/PLAYLIST/00001.mpls")).unwrap();
+        std::fs::write(bdmv.join("PLAYLIST").join("00000.MPL"), playlist).unwrap();
+        std::fs::write(bdmv.join("STREAM").join("00001.MTS"), b"").unwrap();
+        let mut session = Session::new();
+        let path = |path: &Path| json!({ "path": path.to_string_lossy() });
+        for place in [
+            dir.join("card"),
+            dir.join("card").join("PRIVATE").join("AVCHD"),
+            bdmv.clone(),
+            bdmv.join("PLAYLIST"),
+            bdmv.join("PLAYLIST").join("00000.MPL"),
+            bdmv.join("STREAM").join("00001.MTS"),
+        ] {
+            for command in ["bluray.playlists", "timeline.importBluray"] {
+                let error = session
+                    .execute(command, &path(&place))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("an AVCHD camcorder's recordings")
+                        && error.contains("BDMV/STREAM/*.MTS"),
+                    "{command} {}: {error}",
+                    place.display()
+                );
+            }
+        }
+        assert!(session.project.timelines.is_empty());
+        let listed = session
+            .execute("bluray.playlists", &path(&dir.join("hd")))
+            .unwrap();
+        assert_eq!(listed["playlists"][0]["playlist"], 1, "{listed}");
     }
 }

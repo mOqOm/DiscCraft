@@ -48,11 +48,15 @@ mod output;
 mod parental;
 mod pgs_spu;
 mod picture_track;
-pub use picture_track::{PictureTrack, SubtitlePicture, is_picture_track, picture_subtitles_end};
+pub use picture_track::{
+    PictureTrack, SubtitlePicture, is_picture_track, picture_subtitle_times, picture_subtitles_end,
+};
 pub use vobsub::vobsub_streams;
 mod prepare;
 mod project_look;
+mod read_again;
 pub use project_look::{ProjectLook, clip_walks};
+pub use read_again::{CHANGED, FileStamp, GONE, ReadAgain, Watched};
 mod preview;
 mod sup;
 mod vobsub;
@@ -78,9 +82,10 @@ pub use prepare::{
     container_gop_starts, dvd_mismatch, encode_hd_slideshow, estimate, file_still_looked_at,
     frames_anew, hd_budget, hd_default_kbps, hd_menu_kbps, hd_slideshow_rendered, is_put_on_time,
     is_too_much_sound, long_gop_cuts, long_gops, made_fields, mux_bytes, pace_misfits,
-    plays_other_kinds, rooms_too_small, sound_only_frames, sound_only_seconds, still_looked_at,
-    timeline_rates, title_room_kbps, too_much_sound, transcode_status, transcoded_video,
-    video_fits_as_is, video_fits_bluray_as, video_fits_disc, with_black_for_sound,
+    plays_other_kinds, rooms_too_small, sound_made_bytes, sound_only_frames, sound_only_seconds,
+    still_looked_at, taken_out_bytes, timeline_rates, title_room_kbps, too_much_sound,
+    transcode_status, transcoded_video, video_fits_as_is, video_fits_bluray_as, video_fits_disc,
+    with_black_for_sound,
 };
 pub use prepare::{
     CHAPTER_TAIL_FRAMES, black_after_video, check_gap_length, check_title_length,
@@ -115,7 +120,7 @@ pub use streams::{
 mod parallel;
 pub use parallel::set_parallel_transcodes;
 mod subtitle_load;
-pub use subtitle_load::subtitle_graphics;
+pub use subtitle_load::{bd_subtitle_tracks, subtitle_graphics};
 
 /// M6.1367: a thread that does not wait for what is worked out of media files on threads of their own (the window's), and
 /// whether an MPEG-2 video's GOPs are being read. M6.1399: an edit put off while they are, and those it found unread.
@@ -239,8 +244,20 @@ pub struct TitleReport {
     /// Title duration in 90 kHz ticks.
     pub duration_90k: u32,
     /// The cell (1-based, in the title's program chain) that starts at the manual layer break, when it is in this
-    /// title.
+    /// title, or at the one the build of a dual-layer image puts there itself ([`BreakAt`]).
     pub layer_break_cell: Option<u8>,
+}
+
+/// M6.1483: where the build of a dual-layer image puts its layer break itself (自動) when no cell of the disc starts
+/// where it goes (Encore CS6 makes one there too): a cell of its own, that starts no program and that a player may
+/// pause at, at the VOBU that starts `time_90k` after the start of title set `vts`'s title (its VOBU_S_PTM after that
+/// of the title set's first VOBU). A title set that is no timeline's has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BreakAt {
+    /// The title set.
+    pub vts: u8,
+    /// From the start of its title (90 kHz).
+    pub time_90k: u64,
 }
 
 /// The frame (at the disc's rate) nearest to `ticks` from a title's start, and that frame's time in 90 kHz ticks:
@@ -454,7 +471,22 @@ pub fn build_video_ts_with(
     cache_dir: &Path,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<DvdBuildReport, DvdError> {
-    build(project, out_dir, cache_dir, progress, None)
+    build(project, out_dir, cache_dir, progress, (None, None))
+}
+
+/// [`build_video_ts_with`] with the layer break the build of a dual-layer image puts itself at `at` (M6.1483).
+///
+/// # Errors
+///
+/// As [`build_video_ts_with`].
+pub fn build_video_ts_breaking(
+    project: &Project,
+    out_dir: &Path,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(&str, f32),
+    at: Option<BreakAt>,
+) -> Result<DvdBuildReport, DvdError> {
+    build(project, out_dir, cache_dir, progress, (None, at))
 }
 
 /// [`build_video_ts_with`] for a disc image (M6.1214): the folder is whole but for the titles' VOBs (`VTS_xx_1.VOB` on),
@@ -469,22 +501,46 @@ pub fn build_video_ts_for_image(
     cache_dir: &Path,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<(DvdBuildReport, Vec<VobsForImage>), DvdError> {
+    build_video_ts_for_image_breaking(project, out_dir, cache_dir, progress, None)
+}
+
+/// [`build_video_ts_for_image`] with the layer break the build of a dual-layer image puts itself at `at` (M6.1483).
+///
+/// # Errors
+///
+/// As [`build_video_ts_with`].
+pub fn build_video_ts_for_image_breaking(
+    project: &Project,
+    out_dir: &Path,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(&str, f32),
+    at: Option<BreakAt>,
+) -> Result<(DvdBuildReport, Vec<VobsForImage>), DvdError> {
     let mut later = Vec::new();
-    let report = build(project, out_dir, cache_dir, progress, Some(&mut later))?;
+    let report = build(
+        project,
+        out_dir,
+        cache_dir,
+        progress,
+        (Some(&mut later), at),
+    )?;
     Ok((report, later))
 }
 
-/// [`build_video_ts_with`], or (with `later`, where the titles' VOBs go) [`build_video_ts_for_image`].
+/// [`build_video_ts_with`], or (with `later`, where the titles' VOBs go) [`build_video_ts_for_image`]; with the layer break
+/// the build of a dual-layer image puts itself at `at`.
 fn build(
     project: &Project,
     out_dir: &Path,
     cache_dir: &Path,
     progress: &mut dyn FnMut(&str, f32),
-    later: Option<&mut Vec<VobsForImage>>,
+    (later, at): (Option<&mut Vec<VobsForImage>>, Option<BreakAt>),
 ) -> Result<DvdBuildReport, DvdError> {
     // M6.1335: a sound-only timeline plays over black; M6.1336: a still clip plays a video of its picture.
     let sounded = prepare::as_built(project, cache_dir, &|_, _| None)?;
     let project: &Project = &sounded;
+    // M6.1499: what is read again once the disc made there before is taken away.
+    let mut again = ReadAgain::of(project, true);
     // (M6.1243: what each file's clips make of it is found once, not for each clip.)
     let _same = ProjectLook::new(project);
     // M6.867: what would stop it once its conversions have run.
@@ -498,12 +554,24 @@ fn build(
         progress,
         later,
         title_set_menus: None,
+        layer_break: at,
+        ready: Ready::default(),
+        read_again: ReadAgain::default(),
     };
     // Transcode the titles in parallel first; the titles below then come from the cache.
     prepare::prepare_all(project, prep.cache_dir, &prep.budget, prep.progress)?;
     let nav = compile(project)?;
     // M6.1301: the menus of the other aspect ratio than the first menu's go into a title set's menus.
     let placed = aside_menus::disc_menus(project, &nav)?;
+    // M6.1499: every title as it is muxed, before the disc made before goes (a file moved, renamed or deleted while it was
+    // converted stopped the build once `VIDEO_TS` was cleaned: each title asked its files for their sizes and times
+    // again); and what is read again after that is looked at last.
+    prep.ready = Ready::of(project, &mut prep)?;
+    for path in prep.ready.read_files(cache_dir) {
+        again.by_places_now(&path);
+    }
+    again.still_there()?;
+    prep.read_again = again;
 
     let video_ts = output::prepare_video_ts(out_dir)?;
     let standard = ifo_standard(project.settings.standard);
@@ -629,6 +697,94 @@ struct PrepareCtx<'a> {
     later: Option<&'a mut Vec<VobsForImage>>,
     /// M6.1301: the menus of a title set (its VTSN) that are more than its root menu, with their `VTS_xx_0.VOB`.
     title_set_menus: Option<(u8, disccraft_ifo::VtsMenus)>,
+    /// M6.1483: where the build of a dual-layer image puts its layer break itself.
+    layer_break: Option<BreakAt>,
+    /// M6.1499: the titles prepared before the disc made before goes, by their timeline's or slideshow's id.
+    ready: Ready,
+    /// M6.1514: the files the timelines play as they were when the build began, for a title converted again.
+    read_again: ReadAgain,
+}
+
+/// A timeline's title as it is prepared for its title set: its timeline extended by its parental chapters' alternatives,
+/// and the files it is muxed from.
+struct ReadyTitle {
+    extended: Option<(disccraft_project::Timeline, parental::ParentalPlan)>,
+    prepared: prepare::PreparedTitle,
+}
+
+/// M6.1499: every title of a disc prepared for its title set (its conversions in the cache), before the disc made before
+/// is taken away; what is muxed after that reads no file of the project again but those it is muxed from straight.
+#[derive(Default)]
+struct Ready {
+    timelines: std::collections::BTreeMap<u64, ReadyTitle>,
+    slideshows: std::collections::BTreeMap<u64, prepare::PreparedTitle>,
+}
+
+impl Ready {
+    /// Every title of `project`, prepared with `prep`'s cache and budget.
+    fn of(project: &Project, prep: &mut PrepareCtx<'_>) -> Result<Self, DvdError> {
+        let mut ready = Self::default();
+        for timeline in project.timelines.values() {
+            let title = ReadyTitle::of(project, timeline, prep)?;
+            let _ = ready.timelines.insert(timeline.id.0, title);
+        }
+        for id in slideshow_ids(project) {
+            let slideshow = project
+                .slideshows
+                .get(&id)
+                .ok_or_else(|| DvdError::Invalid("slideshow does not exist".to_string()))?;
+            let prepared = prepare::prepare_slideshow(
+                project,
+                slideshow,
+                prep.cache_dir,
+                &prep.budget,
+                prep.progress,
+            )?;
+            let _ = ready.slideshows.insert(id, prepared);
+        }
+        Ok(ready)
+    }
+
+    /// The files the titles are muxed from that are not in `cache_dir`: the project's own.
+    fn read_files(&self, cache_dir: &Path) -> Vec<PathBuf> {
+        let titles = self.timelines.values().map(|title| &title.prepared);
+        let all = titles
+            .chain(self.slideshows.values())
+            .flat_map(prepare::PreparedTitle::files);
+        let mut files: Vec<PathBuf> = Vec::new();
+        for path in all.filter(|path| !path.starts_with(cache_dir)) {
+            if !files.iter().any(|file| file == path) {
+                files.push(path.to_path_buf());
+            }
+        }
+        files
+    }
+}
+
+impl ReadyTitle {
+    /// `timeline`'s title, prepared with `prep`'s cache and budget.
+    fn of(
+        project: &Project,
+        timeline: &disccraft_project::Timeline,
+        prep: &mut PrepareCtx<'_>,
+    ) -> Result<Self, DvdError> {
+        // M13.17: a timeline with parental chapters is built extended by its alternatives, as a parental block.
+        let extended = parental::extended_timeline(
+            project,
+            timeline,
+            (prep.cache_dir, &prep.budget),
+            prep.progress,
+        )?;
+        let source_timeline = extended.as_ref().map_or(timeline, |(extended, _)| extended);
+        let prepared = prepare::prepare_title(
+            project,
+            source_timeline,
+            prep.cache_dir,
+            &prep.budget,
+            prep.progress,
+        )?;
+        Ok(Self { extended, prepared })
+    }
 }
 
 impl PrepareCtx<'_> {
@@ -754,7 +910,7 @@ fn build_timeline_titles(
         if let Some((_, entry)) = acc.entries.last_mut() {
             entry.parental_mask = built.parental_mask;
         }
-        // The title's report (just recorded) says where the manual layer break's cell is.
+        // The title's report (just recorded) says where its layer break's cell is.
         if let Some(report) = acc.reports.last_mut() {
             report.layer_break_cell =
                 layer_break_cell.and_then(|cell| u8::try_from(cell.saturating_add(1)).ok());
@@ -785,7 +941,7 @@ fn build_timeline_titles(
     Ok(())
 }
 
-/// Builds the title set of `timeline`; also gives its manual layer break's cell.
+/// Builds the title set of `timeline`; also gives its layer break's cell (the manual one, or the one the build puts).
 ///
 /// A conversion keeps to what the disc carries beside the sound from its own first picture on. Where clips are joined,
 /// or cut out of the middle of it, large pictures may follow large ones all the same, and the multiplexer cannot send
@@ -799,7 +955,8 @@ fn build_timeline_title(
     prep: &mut PrepareCtx<'_>,
 ) -> Result<(vts::BuiltVts, Option<usize>), DvdError> {
     let usual = prep.budget;
-    let mut built = build_timeline_title_at(project, timeline, place, nav, prep);
+    let ready = prep.ready.timelines.remove(&timeline.id.0);
+    let mut built = build_timeline_title_at(project, timeline, place, nav, (prep, ready));
     if prepare::converts_video(project, timeline) {
         let mut next = None;
         while matches!(built, Err(DvdError::Late(_))) {
@@ -807,8 +964,22 @@ fn build_timeline_title(
             let Some(budget) = next.next() else {
                 break;
             };
+            #[cfg(test)]
+            BEFORE_MADE_AGAIN.with_borrow_mut(|before| {
+                if let Some(before) = before.as_mut() {
+                    before();
+                }
+            });
+            // M6.1514: from the files it plays, which went or cannot be read: said so (the disc made before is gone).
+            if let Err(error) = prep
+                .read_again
+                .there_to_convert_again(project, timeline, place.0)
+            {
+                prep.budget = usual;
+                return Err(error);
+            }
             prep.budget = budget;
-            built = build_timeline_title_at(project, timeline, place, nav, prep);
+            built = build_timeline_title_at(project, timeline, place, nav, (prep, None));
         }
         prep.budget = usual;
     }
@@ -822,37 +993,37 @@ fn build_timeline_title(
     })
 }
 
-/// [`build_timeline_title`] with the conversions as the budget of `prep` has them.
+#[cfg(test)]
+thread_local! {
+    /// M6.1514: what a test does on this thread just before a title is converted again ([`build_timeline_title`]).
+    pub(crate) static BEFORE_MADE_AGAIN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`build_timeline_title`] with the conversions as the budget of `prep` has them: of the title `ready` prepared (M6.1499),
+/// or prepared now.
 fn build_timeline_title_at(
     project: &Project,
     timeline: &disccraft_project::Timeline,
     (video_ts, vts, standard): (&Path, u8, Standard),
     (title_nav, extras): (&TitleNav, &[&ChapterPlaylistNav]),
-    prep: &mut PrepareCtx<'_>,
+    (prep, ready): (&mut PrepareCtx<'_>, Option<ReadyTitle>),
 ) -> Result<(vts::BuiltVts, Option<usize>), DvdError> {
-    // M13.17: a timeline with parental chapters is built extended by its alternatives, as a parental block.
-    let extended = parental::extended_timeline(
-        project,
-        timeline,
-        (prep.cache_dir, &prep.budget),
-        prep.progress,
-    )?;
-    let (source_timeline, plan) = match &extended {
+    let ready = match ready {
+        Some(ready) => ready,
+        None => ReadyTitle::of(project, timeline, prep)?,
+    };
+    let (source_timeline, plan) = match &ready.extended {
         Some((extended, plan)) => (extended, Some(plan)),
         None => (timeline, None),
     };
-    let prepared = prepare::prepare_title(
-        project,
-        source_timeline,
-        prep.cache_dir,
-        &prep.budget,
-        prep.progress,
-    )?;
-    let loaded = source::load_title(
+    let prepared = &ready.prepared;
+    let at = prep.layer_break.filter(|at| at.vts == vts);
+    let loaded = source::load_title_breaking(
         project,
         source_timeline,
         project.settings.standard,
-        &prepared,
+        (prepared, at.map(|at| at.time_90k)),
     )?;
     stop_between_titles()?;
     let layer_break_cell = loaded.layer_break_cell;
@@ -876,13 +1047,16 @@ fn build_slideshow_titles(
             .get(&id)
             .ok_or_else(|| DvdError::Invalid("slideshow does not exist".to_string()))?;
 
-        let prepared = prepare::prepare_slideshow(
-            project,
-            slideshow,
-            prep.cache_dir,
-            &prep.budget,
-            prep.progress,
-        )?;
+        let prepared = match prep.ready.slideshows.remove(&id) {
+            Some(prepared) => prepared,
+            None => prepare::prepare_slideshow(
+                project,
+                slideshow,
+                prep.cache_dir,
+                &prep.budget,
+                prep.progress,
+            )?,
+        };
         let loaded =
             load_slideshow_title(project, slideshow, project.settings.standard, &prepared)?;
         let title_nav = slideshow_title_nav(nav, id)?;

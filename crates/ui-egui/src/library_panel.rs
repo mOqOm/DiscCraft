@@ -749,7 +749,9 @@ impl DiscCraftApp {
                     if response.drag_started() {
                         egui::DragAndDrop::set_payload(ui.ctx(), LibraryDrag(row.pick));
                     }
-                    if response.clicked() {
+                    // M6.1487: a right-click chooses the item too, as in Encore (its picture and the buttons under the
+                    // list are then the item's whose menu it is).
+                    if response.clicked() || crate::widgets::asks_menu(&response) {
                         clicked = Some(row.pick);
                     }
                     if response.double_clicked() {

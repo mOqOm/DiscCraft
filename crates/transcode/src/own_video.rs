@@ -5,6 +5,8 @@
 //! `Hap5`, `HapY`, `HapM`, `HapA`; decoded to RGBA in software), uncompressed 10-bit RGB (`r210`, `R10k`) and Theora
 //! (Matroska `V_THEORA`, and an Ogg file's Theora stream through [`crate::own_source`]). M6.792, with
 //! disccraft-lossless: QuickTime Animation (`rle `), HuffYUV (`HFYU`) and UT Video (`ULRG`, `ULY2` and the like).
+//! M6.1507: and Motion JPEG in an MP4 file (`mp4v` with JPEG's object type), which the media reader names `unknown`: with its
+//! own decoder of a QuickTime file's Motion JPEG (FilmCraft's `MjpegDecoder`).
 //!
 //! In a MOV / MP4 / 3GP file the media reader asks the registered decoder factories ([`register`]) for each video
 //! track's sample entry; in an AVI or a Matroska file it does not, so [`crate::own_source`] reads those frames itself
@@ -955,8 +957,40 @@ pub(crate) fn register() {
     ONCE.call_once(|| filmcraft_codecs::register_video_decoder(factory));
 }
 
-/// A decoder for a MOV / MP4 / 3GP track whose sample entry is one of these formats.
+/// The object type an MPEG-4 elementary stream descriptor gives JPEG (ISO/IEC 10918-1) by (ISO/IEC 14496-1, the
+/// objectTypeIndication values of the MP4 registration authority).
+const JPEG_OBJECT_TYPE: u8 = 0x6C;
+
+/// M6.1507: whether `entry` is Motion JPEG in an MP4 or 3GP file, as older digital cameras write it: an MPEG-4 visual sample
+/// entry (`mp4v`) whose elementary stream descriptor names JPEG. The media reader knows the QuickTime file's (`jpeg`,
+/// `mjpa`, `mjpb`), not this one: it named it `unknown`, with no decoder.
+pub(crate) fn is_jpeg_in_mp4(entry: &SampleEntry) -> bool {
+    entry.format.0 == *b"mp4v"
+        && matches!(&entry.codec, CodecConfig::Unknown { raw, .. }
+            if craft_media::isobmff::esds_object_type(raw) == Some(JPEG_OBJECT_TYPE))
+}
+
+/// M6.1507: whether the video of the MP4, 3GP or QuickTime file `path` is Motion JPEG that the media reader names `unknown`
+/// ([`is_jpeg_in_mp4`]: its first sample entry). False for any other file.
+pub(crate) fn has_jpeg_in_mp4(path: &std::path::Path) -> bool {
+    use craft_media::isobmff;
+    let Ok(source) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(file) = isobmff::open(&source) else {
+        return false;
+    };
+    let track = file.track_of_kind(isobmff::TrackKind::Video);
+    let entry = track.and_then(|track| file.tracks.get(track)?.entries.first());
+    entry.is_some_and(is_jpeg_in_mp4)
+}
+
+/// A decoder for a MOV / MP4 / 3GP track whose sample entry is one of these formats. M6.1507: or Motion JPEG in an MP4
+/// file ([`is_jpeg_in_mp4`]), decoded as the media reader decodes a QuickTime file's: each sample is a whole JPEG picture.
 fn factory(entry: &SampleEntry) -> Option<CodecResult<Box<dyn VideoDecoder>>> {
+    if is_jpeg_in_mp4(entry) {
+        return Some(Ok(Box::new(filmcraft_codecs::video::MjpegDecoder)));
+    }
     let format = if entry.format.0 == *b"rle " {
         Format::Animation
     } else {

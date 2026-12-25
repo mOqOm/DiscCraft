@@ -4,7 +4,8 @@
 //! asks to be checked now (Check Project, Refresh Usage, the check before a build) is answered once they are known,
 //! while the window goes on; the window's own questions are answered as the file's headers say until then. M6.1408: and
 //! what the titles' subtitles take of the stream (`crate::subtitle_load`: thousands of subtitles are drawn for it). M6.1420: and
-//! what the video of a menu whose picture stands still under its sound is coded in (a few seconds of it are coded).
+//! what the video of a menu whose picture stands still under its sound is coded in (a few seconds of it are coded). M6.1503:
+//! and whether a video's pictures change on the way, and its long GOPs ([`disccraft_transcode::look_at_kinds`]).
 
 use super::played_parts;
 use crate::BdVideoFormat;
@@ -26,6 +27,9 @@ pub fn still_looked_at(project: &Project) -> Vec<PathBuf> {
         }
         disccraft_transcode::read_groups_ahead(&path);
         let mut looking = disccraft_transcode::reading_groups(&path);
+        // M6.1503: and whether its pictures change on the way, and its long GOPs (every key picture of an MP4 or Matroska
+        // file is looked at: seconds for a long recording that is not in the memory).
+        looking |= disccraft_transcode::look_at_kinds(&path);
         // M6.1394: and how long the sound plays of a video marked (or to be marked) as one whose sound plays on after its
         // pictures (M6.1380).
         if asset.sound_past_pictures || asset.sound_unknown {
@@ -62,6 +66,7 @@ pub fn still_looked_at(project: &Project) -> Vec<PathBuf> {
 #[must_use]
 pub fn file_still_looked_at(path: &std::path::Path) -> bool {
     disccraft_transcode::reading_groups(path)
+        || disccraft_transcode::looking_at_kinds(path)
         || crate::kept_hrd::working_out_for(path)
         || disccraft_transcode::looking_at_sound_end(path)
         || crate::subtitle_load::working_out_for(path)
@@ -72,6 +77,7 @@ pub fn file_still_looked_at(path: &std::path::Path) -> bool {
 #[must_use]
 pub fn any_still_looked_at() -> bool {
     disccraft_transcode::reading_any_groups()
+        || disccraft_transcode::looking_at_any_kinds()
         || crate::kept_hrd::working_out()
         || disccraft_transcode::looking_at_sound_ends()
         || crate::subtitle_load::working_out()

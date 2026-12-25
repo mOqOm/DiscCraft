@@ -1424,6 +1424,7 @@ mod tests {
             first_pts: 9_000_900,
             wide: false,
             subtitles: Vec::new(),
+            files: Vec::new(),
         };
         let prepared = prepare_clip(&mut title, None, 1, &DiscSettings::default()).unwrap();
         assert!(title.audio.is_empty());
@@ -1503,6 +1504,7 @@ mod tests {
                 first_pts: 0,
                 wide: false,
                 subtitles: Vec::new(),
+                files: Vec::new(),
             };
             let (inputs, _, readers) = audio_inputs(&mut title)?;
             let times: Vec<u64> = inputs[0].units.iter().map(|unit| unit.pts).collect();

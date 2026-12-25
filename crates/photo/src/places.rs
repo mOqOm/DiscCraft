@@ -59,12 +59,20 @@ pub struct PsdLayerBox {
     pub set: Option<u32>,
     /// Whether it is the document's bottom layer (a motion menu's video takes its place).
     pub bottom: bool,
+    /// M6.1512: whether it is the document's Background: its bottom layer without a transparency channel, as Photoshop
+    /// keeps one, which Encore locks (its Direct Selection tool does not pick it, nor does Delete take it away; a bottom
+    /// layer with one, whatever its name, is picked and deleted: docs/encore-behavior.md 9.131).
+    pub background: bool,
     /// Where it is opaque enough to be pressed (its alpha half or more), over [`PsdLayerBox::on_canvas`] row by row;
     /// empty when that is larger than [`MAX_PRESS_PIXELS`] (then the whole box), or nothing.
     pub opaque: Vec<bool>,
     /// The part of [`PsdLayerBox::shown_box`] on the canvas (M6.1363: of a layer put there far larger than the canvas,
     /// only this is drawn to find its opaque pixels; all of the largest one took a gigabyte).
     pub on_canvas: [i64; 4],
+    /// M6.1523: whether it can be made a button set of its own ([`crate::LayerSet`], Encore's Convert to Button on it):
+    /// in no button set and no `(#)` group, no `(=n)`, `(%)`, `(+)` or `(#)` layer, neither clipped nor the base a layer
+    /// above is clipped to.
+    pub free: bool,
 }
 
 /// The largest box whose opaque pixels [`PsdLayerBox::opaque`] keeps.
@@ -191,15 +199,31 @@ pub fn psd_layer_boxes(
     eyes: &[LayerEye],
     places: &[LayerPlace],
 ) -> Result<Vec<PsdLayerBox>, PhotoError> {
+    psd_layer_boxes_with_sets(path, (eyes, places), &[])
+}
+
+/// [`psd_layer_boxes`] with the layers `sets` names made button sets (M6.1523, [`crate::LayerSet`]): each such layer in
+/// its set (its `(=1)` layer, hidden, among the boxes too).
+///
+/// # Errors
+///
+/// As [`crate::load_psd_menu`].
+pub fn psd_layer_boxes_with_sets(
+    path: &Path,
+    (eyes, places): (&[LayerEye], &[LayerPlace]),
+    sets: &[crate::LayerSet],
+) -> Result<Vec<PsdLayerBox>, PhotoError> {
     let loaded = crate::load_shared(path)?;
     let (doc, canvas) = (&loaded.doc, loaded.canvas);
     let mut layers = doc.layers.clone();
+    let _ = crate::sets::set_layer_sets(&mut layers, canvas, doc.pixel_format(), sets, true);
     crate::set_eyes(&mut layers, eyes);
     let paged = layers.iter().any(crate::is_page_group);
     let mut out = Vec::new();
     let mut pages = 0usize;
     let bottom = layers.first().and_then(|layer| layer.psd_id);
-    for layer in &layers {
+    let background = doc.background().is_some();
+    for (index, layer) in layers.iter().enumerate() {
         let page = if paged && crate::is_page_group(layer) {
             pages = pages.saturating_add(1);
             Some(pages)
@@ -212,11 +236,13 @@ pub fn psd_layer_boxes(
             page,
             set: None,
             shown: true,
+            free: crate::sets::is_free(&layers, index),
         };
         boxes_of(layer, &walk, &mut out);
     }
     for found in &mut out {
         found.bottom = Some(found.id) == bottom;
+        found.background = found.bottom && background;
     }
     out.reverse();
     Ok(out)
@@ -232,6 +258,8 @@ struct Walk<'a> {
     set: Option<u32>,
     /// Whether the groups it is in show.
     shown: bool,
+    /// Whether it is free ([`PsdLayerBox::free`]), for a layer that is no group.
+    free: bool,
 }
 
 /// The layers of [`psd_layer_boxes`] in `layer` (itself, or those in it), bottom to top, onto `out`.
@@ -243,14 +271,16 @@ fn boxes_of(layer: &Layer, walk: &Walk, out: &mut Vec<PsdLayerBox>) {
         } else {
             walk.set
         };
-        let inner = Walk {
-            canvas: walk.canvas,
-            places: walk.places,
-            page: walk.page,
-            set,
-            shown,
-        };
-        for child in &group.children {
+        let holds = crate::sets::holds_free(layer) && walk.page.is_none() && walk.set.is_none();
+        for (index, child) in group.children.iter().enumerate() {
+            let inner = Walk {
+                canvas: walk.canvas,
+                places: walk.places,
+                page: walk.page,
+                set,
+                shown,
+                free: holds && crate::sets::is_free(&group.children, index),
+            };
             boxes_of(child, &inner, out);
         }
         return;
@@ -294,8 +324,10 @@ fn boxes_of(layer: &Layer, walk: &Walk, out: &mut Vec<PsdLayerBox>) {
         page: walk.page.or_else(|| walk.set.map(|_| 0)),
         set: walk.set,
         bottom: false,
+        background: false,
         opaque,
         on_canvas,
+        free: walk.free,
     });
 }
 
@@ -323,39 +355,11 @@ pub fn psd_layer_alpha(
     id: u32,
 ) -> Result<Option<LayerAlpha>, PhotoError> {
     let loaded = crate::load_shared(path)?;
-    let canvas = loaded.canvas;
-    let Some(layer) = drawing_layer(&loaded.doc.layers, id) else {
+    let Some((alone, area, _)) = layer_alone(&loaded.doc.layers, loaded.canvas, places, id)? else {
         return Ok(None);
     };
-    let mut alone = layer.clone();
-    crate::force_visible(&mut alone);
-    alone.opacity = 1.0;
-    let area = match places.iter().find(|place| place.id == id) {
-        Some(place) => {
-            set_places(std::slice::from_mut(&mut alone), canvas, &[*place])?;
-            place.boxed()
-        }
-        None => match own_box(&alone, canvas) {
-            Some(own) => boxed(own, canvas),
-            None => return Ok(None),
-        },
-    };
-    let [left, top, width, height] = area;
-    let pixels = u64::try_from(width.max(0))
-        .unwrap_or(0)
-        .saturating_mul(u64::try_from(height.max(0)).unwrap_or(0));
-    if pixels > MAX_PRESS_PIXELS {
-        return Err(PhotoError::Invalid("the layer is too large".to_owned()));
-    }
-    let corner = |value: i64| {
-        i32::try_from(value).map_err(|_| PhotoError::Invalid("the layer is too far".to_owned()))
-    };
-    let drawn = Rect {
-        x0: corner(left)?,
-        y0: corner(top)?,
-        x1: corner(left.saturating_add(width))?,
-        y1: corner(top.saturating_add(height))?,
-    };
+    let [left, top, width, _] = area;
+    let (drawn, pixels) = drawn_area(area)?;
     let buffer = render_layer(&alone, drawn);
     let (Ok(columns), Ok(wanted)) = (usize::try_from(width), usize::try_from(pixels)) else {
         return Ok(None);
@@ -387,6 +391,163 @@ pub fn psd_layer_alpha(
             ],
             alpha: kept,
         }
+    }))
+}
+
+/// The layer `id` among `layers` (no group) alone: shown, at full opacity and where `places` puts it; with the box it
+/// draws in there (left, top, width, height in the document) and the opacity it had. `None` when there is no such layer,
+/// or it draws nothing.
+///
+/// # Errors
+///
+/// When it cannot be put where `places` puts it.
+fn layer_alone(
+    layers: &[Layer],
+    canvas: Rect,
+    places: &[LayerPlace],
+    id: u32,
+) -> Result<Option<(Layer, [i64; 4], f32)>, PhotoError> {
+    let Some(layer) = drawing_layer(layers, id) else {
+        return Ok(None);
+    };
+    let mut alone = layer.clone();
+    crate::force_visible(&mut alone);
+    let opacity = alone.opacity;
+    alone.opacity = 1.0;
+    let area = match places.iter().find(|place| place.id == id) {
+        Some(place) => {
+            set_places(std::slice::from_mut(&mut alone), canvas, &[*place])?;
+            place.boxed()
+        }
+        None => match own_box(&alone, canvas) {
+            Some(own) => boxed(own, canvas),
+            None => return Ok(None),
+        },
+    };
+    Ok(Some((alone, area, opacity)))
+}
+
+/// `area` (left, top, width, height) as the rectangle a layer is drawn in, and its pixels.
+///
+/// # Errors
+///
+/// When it has more than [`MAX_PRESS_PIXELS`] pixels, or lies too far.
+fn drawn_area(area: [i64; 4]) -> Result<(Rect, u64), PhotoError> {
+    let [left, top, width, height] = area;
+    let pixels = u64::try_from(width.max(0))
+        .unwrap_or(0)
+        .saturating_mul(u64::try_from(height.max(0)).unwrap_or(0));
+    if pixels > MAX_PRESS_PIXELS {
+        return Err(PhotoError::Invalid("the layer is too large".to_owned()));
+    }
+    let corner = |value: i64| {
+        i32::try_from(value).map_err(|_| PhotoError::Invalid("the layer is too far".to_owned()))
+    };
+    let drawn = Rect {
+        x0: corner(left)?,
+        y0: corner(top)?,
+        x1: corner(left.saturating_add(width))?,
+        y1: corner(top.saturating_add(height))?,
+    };
+    Ok((drawn, pixels))
+}
+
+/// A layer of a menu's document drawn alone with its colours (M6.1498): Encore pastes a copy of a layer its Direct
+/// Selection tool chose as a layer of no button set (docs/encore-behavior.md 9.126), DiscCraft as an image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerPicture {
+    /// The layer's name.
+    pub name: String,
+    /// The box of the pixels it draws on the canvas (alpha above 0: left, top, width, height in the document, where its
+    /// place puts it); none off the canvas, which the menu does not draw.
+    pub area: [i64; 4],
+    /// Those pixels (straight RGBA), at full opacity.
+    pub picture: crate::Image8,
+    /// The layer's opacity in per cent (1 to 100), which [`LayerPicture::picture`] leaves out.
+    pub opacity: u8,
+}
+
+/// The pixels the layer `id` of the menu document at `path` draws on its canvas (no group; where `places` puts it),
+/// shown or not, with their colours, as a menu draws the layer alone (M6.1498: pasted as an image). `None` when the
+/// document has no such layer, or it draws nothing on the canvas.
+///
+/// # Errors
+///
+/// As [`psd_layer_alpha`].
+pub fn psd_layer_picture(
+    path: &Path,
+    places: &[LayerPlace],
+    id: u32,
+) -> Result<Option<LayerPicture>, PhotoError> {
+    let loaded = crate::load_shared(path)?;
+    let canvas = loaded.canvas;
+    let Some((alone, area, opacity)) = layer_alone(&loaded.doc.layers, canvas, places, id)? else {
+        return Ok(None);
+    };
+    let whole = [
+        i64::from(canvas.x0),
+        i64::from(canvas.y0),
+        i64::from(canvas.x1) - i64::from(canvas.x0),
+        i64::from(canvas.y1) - i64::from(canvas.y0),
+    ];
+    let on_canvas = overlap(area, whole);
+    let [left, top, width, height] = on_canvas;
+    if width <= 0 || height <= 0 {
+        return Ok(None);
+    }
+    let (drawn, pixels) = drawn_area(on_canvas)?;
+    let image = crate::image_from_rgba8(render_layer(&alone, drawn).to_rgba8())?;
+    // M6.1507: in sRGB, as the menu shows the layer (its document's own numbers were copied: an Adobe RGB document's
+    // layer came out duller than the menu has it), a highlight layer by its numbers, as Encore and DiscCraft take its
+    // colours (M6.336).
+    let image = if crate::is_highlight_name(&alone.name) {
+        image
+    } else {
+        crate::still::DocumentColours::of(&loaded.doc).shown(image)
+    };
+    let (Ok(columns), Ok(wanted)) = (usize::try_from(width), usize::try_from(pixels)) else {
+        return Ok(None);
+    };
+    if columns == 0
+        || usize::try_from(image.width).ok() != Some(columns)
+        || image.rgba.len() != wanted.saturating_mul(4)
+    {
+        return Ok(None);
+    }
+    let alpha: Vec<u8> = image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[_, _, _, alpha]| *alpha)
+        .collect();
+    let Some((x0, y0, x1, y1)) = inked(&alpha, columns) else {
+        return Ok(None);
+    };
+    let mut rgba = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+    for row in image.rgba.chunks_exact(columns * 4).skip(y0).take(y1 - y0) {
+        rgba.extend(row.iter().skip(x0 * 4).take((x1 - x0) * 4));
+    }
+    let at = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
+    let side = |value: usize| {
+        u32::try_from(value).map_err(|_| PhotoError::Invalid("the layer is too large".to_owned()))
+    };
+    // Between 1 and 100 once clamped; `as` saturates.
+    let percent = (f64::from(opacity).clamp(0.0, 1.0) * 100.0).round() as u8;
+    Ok(Some(LayerPicture {
+        name: alone.name.clone(),
+        area: [
+            left.saturating_add(at(x0)),
+            top.saturating_add(at(y0)),
+            at(x1 - x0),
+            at(y1 - y0),
+        ],
+        picture: crate::Image8 {
+            width: side(x1 - x0)?,
+            height: side(y1 - y0)?,
+            rgba,
+        },
+        opacity: percent.max(1),
     }))
 }
 
@@ -471,7 +632,7 @@ fn opaque_pixels(
 
 #[cfg(test)]
 mod tests {
-    use super::{LayerPlace, psd_layer_alpha, psd_layer_boxes};
+    use super::{LayerPlace, psd_layer_alpha, psd_layer_boxes, psd_layer_picture};
     use crate::{PsdAdditions, PsdLayer, PsdTreeNode, write_layered_psd, write_psd_over};
     use std::error::Error;
 
@@ -576,6 +737,8 @@ mod tests {
         assert_eq!(found.own, [40, 26, 16, 2]);
         assert!(!found.shown, "a set's highlight is its subpicture");
         assert!(find(back)?.bottom);
+        // M6.1512: with a transparency channel, it is no Background.
+        assert!(!find(back)?.background);
 
         // Box moved to (30, 30) and stretched to 32 x 12; the art moved 4 to the right (whole pixels: its edges exact).
         let places = [
@@ -604,7 +767,7 @@ mod tests {
             .and_then(|sets| sets.first())
             .ok_or("no set")?;
         assert_eq!(set.bounds, [40, 8, 20, 20], "the art and the highlight");
-        let menu = crate::load_psd_menu_placed(&source, &places)?;
+        let menu = crate::load_psd_menu_placed(&source, &[], &places)?;
         let button = menu.buttons.first().ok_or("no button")?;
         assert_eq!(
             [button.x, button.y, button.width, button.height],
@@ -641,6 +804,331 @@ mod tests {
         assert_eq!(
             [button.x, button.y, button.width, button.height],
             [40, 8, 20, 20]
+        );
+        Ok(())
+    }
+
+    /// M6.1505: a layer the menu deleted (Encore's Clear on a layer chosen with the Direct Selection tool) is left out
+    /// wherever the eyes are taken: drawn nowhere, no part of its set's place or artwork, no box for the tool, not
+    /// written; a group named so stays, and the set's place is that of the layers left in it.
+    /// M6.1512 (docs/encore-behavior.md 9.131): the bottom layer of a PSD without a transparency channel, as Photoshop
+    /// keeps a Background, is its Background (Encore locks it); the layers over it are not.
+    #[test]
+    fn the_bottom_layer_without_transparency_is_the_background() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("psd-layer-background")?;
+        let source = dir.join("flat.psd");
+        write_layered_psd(
+            &source,
+            W as u32,
+            H as u32,
+            &[
+                PsdLayer::Background {
+                    rgba: [90, 90, 90, 255].repeat(W * H),
+                },
+                raster("Box", fill(8..20, 8..24, [200, 0, 0, 255]), true),
+            ],
+        )?;
+        let boxes = psd_layer_boxes(&source, &[], &[])?;
+        let flags: Vec<(bool, bool)> = boxes
+            .iter()
+            .map(|found| (found.bottom, found.background))
+            .collect();
+        assert_eq!(flags, [(false, false), (true, true)]);
+        Ok(())
+    }
+
+    /// M6.1523, Encore CS6 2026-12-25 (docs/encore-behavior.md 9.133): a layer made a button set is wrapped where it is
+    /// (in a plain group too) into a `(+)` group of its name and the set's id, a hidden `(=1)` of the set's colour and
+    /// the layer's shape (a ring's hole too) over it; numbered among the sets in the stack's order; drawn in place, the
+    /// pictures the pages share are those of the PSD as it is. A set whose ids the PSD has is not made (a PSD written
+    /// with it), nor one of a layer that is not free; written out, each set is there once with its ids.
+    #[test]
+    fn a_layer_made_a_set_is_wrapped_where_it_is() -> Result<(), Box<dyn Error>> {
+        use crate::LayerSet;
+        let dir = disccraft_test_support::TempDir::new("psd-layer-sets")?;
+        let (grey, red, blue, green) = (
+            [90, 90, 90, 255],
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+            [0, 255, 0, 255],
+        );
+        let mut ring = fill(8..24, 8..24, red);
+        for y in 12..20 {
+            for x in 12..20 {
+                if let Some(pixel) = ring.get_mut((y * W + x) * 4..(y * W + x) * 4 + 4) {
+                    pixel.copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        let source = dir.join("sets.psd");
+        write_layered_psd(
+            &source,
+            W as u32,
+            H as u32,
+            &[
+                raster("Back", fill(0..H, 0..W, grey), true),
+                raster("Ring", ring, true),
+                PsdLayer::Group {
+                    name: "G".to_owned(),
+                    id: None,
+                    children: vec![raster("Dot", fill(30..34, 30..34, blue), true)],
+                },
+                PsdLayer::Group {
+                    name: "(+) S".to_owned(),
+                    id: Some(40),
+                    children: vec![raster("art", fill(4..12, 40..60, green), true)],
+                },
+            ],
+        )?;
+        let tree = crate::psd_layer_tree(&source)?;
+        let (ring, dot, art) = (
+            id_of(&tree, "Ring").ok_or("Ring")?,
+            id_of(&tree, "Dot").ok_or("Dot")?,
+            id_of(&tree, "art").ok_or("art")?,
+        );
+        let colour = [10, 20, 30];
+        let set = |layer: u32, set: u32| LayerSet {
+            layer,
+            set,
+            highlight: set + 1,
+            color: colour,
+        };
+        let sets = [
+            set(dot, 100),
+            set(ring, 102),
+            // Not made: ids the PSD has, a layer in a set, a group.
+            set(ring, 40),
+            set(art, 104),
+            set(id_of(&tree, "G").ok_or("G")?, 106),
+        ];
+        let made = crate::psd_layer_tree_with_sets(&source, &sets)?;
+        let shape = |nodes: &[PsdTreeNode]| -> Vec<String> {
+            fn walk(nodes: &[PsdTreeNode], depth: usize, out: &mut Vec<String>) {
+                for node in nodes {
+                    out.push(format!(
+                        "{}{} {:?} {} {:?}",
+                        " ".repeat(depth),
+                        node.name,
+                        node.id,
+                        node.visible,
+                        node.button
+                    ));
+                    walk(&node.children, depth + 1, out);
+                }
+            }
+            let mut out = Vec::new();
+            walk(nodes, 0, &mut out);
+            out
+        };
+        assert_eq!(
+            shape(&made),
+            [
+                "(+) S Some(40) true Some((0, 2))".to_owned(),
+                format!(" art Some({art}) true None"),
+                format!("G {:?} true None", id_of(&tree, "G")),
+                " (+) Dot Some(100) true Some((0, 1))".to_owned(),
+                "  (=1) Some(101) false None".to_owned(),
+                format!("  Dot Some({dot}) true None"),
+                "(+) Ring Some(102) true Some((0, 0))".to_owned(),
+                " (=1) Some(103) false None".to_owned(),
+                format!(" Ring Some({ring}) true None"),
+                format!("Back {:?} true None", id_of(&tree, "Back")),
+            ]
+        );
+        let read = crate::load_psd_menu_with_sets(&source, &[], &[], &sets)?;
+        let names: Vec<&str> = read
+            .buttons
+            .iter()
+            .map(|button| button.name.as_str())
+            .collect();
+        assert_eq!(names, ["Ring", "Dot", "S"]);
+        let button = read.buttons.first().ok_or("Ring")?;
+        assert_eq!(
+            [button.x, button.y, button.width, button.height],
+            [8, 8, 16, 16]
+        );
+        assert_eq!(button.layer_id, Some(102));
+        let sub = button.subpicture.as_ref().ok_or("subpicture")?;
+        assert_eq!(sub.colors[0], Some(colour));
+        let value = |x: usize, y: usize| sub.values.get(y * 16 + x).copied();
+        assert_eq!(
+            (value(0, 0), value(8, 8), value(15, 15)),
+            (Some(1), Some(0), Some(1))
+        );
+        assert_eq!(
+            sub.values.iter().filter(|value| **value == 1).count(),
+            16 * 16 - 8 * 8
+        );
+        // Drawn in place: shared as the PSD's; on their own: Ring out of it.
+        let plain = crate::load_menu_pages(&source)?;
+        let placed =
+            crate::load_menu_pages_with_sets(&source, false, (&[], &[]), (&sets, &[100, 102]))?;
+        assert_eq!(placed.shared.rgba, plain.shared.rgba);
+        let flags: Vec<(Option<u32>, bool)> = placed.buttons[0]
+            .iter()
+            .map(|set| (set.layer_id, set.in_place))
+            .collect();
+        assert_eq!(
+            flags,
+            [(Some(102), true), (Some(100), true), (Some(40), false)]
+        );
+        let apart = crate::load_menu_pages_with_sets(&source, false, (&[], &[]), (&sets, &[100]))?;
+        assert_eq!(pixel(&apart.shared, (9, 9)), Some(grey));
+        assert_eq!(pixel(&apart.shared, (31, 31)), Some(blue));
+        // Over a video, the bottom layer is left out (here, a layer made a set at the bottom too).
+        let bottom = [set(id_of(&tree, "Back").ok_or("Back")?, 108)];
+        let video = crate::load_menu_pages_with_sets(&source, true, (&[], &[]), (&bottom, &[108]))?;
+        assert_eq!(pixel(&video.shared, (2, 2)).map(|found| found[3]), Some(0));
+        // Boxes: the made sets' layers are in their sets, not free.
+        let boxes = super::psd_layer_boxes_with_sets(&source, (&[], &[]), &sets)?;
+        let found = |id: u32| boxes.iter().find(|found| found.id == id);
+        assert_eq!(
+            found(ring).map(|found| (found.set, found.free)),
+            Some((Some(102), false))
+        );
+        let plain_boxes = psd_layer_boxes(&source, &[], &[])?;
+        let free: Vec<bool> = [ring, dot, art]
+            .iter()
+            .map(|id| {
+                plain_boxes
+                    .iter()
+                    .any(|found| found.id == *id && found.free)
+            })
+            .collect();
+        assert_eq!(free, [true, true, false]);
+        // Written out with the sets: each once, with its ids; read with the sets again, not made twice.
+        let written = dir.join("written.psd");
+        write_psd_over(
+            &source,
+            &written,
+            (W as u32, H as u32),
+            &[PsdAdditions {
+                page: 0,
+                sets: sets.to_vec(),
+                ..PsdAdditions::default()
+            }],
+        )?;
+        let tree = crate::psd_layer_tree(&written)?;
+        assert_eq!(shape(&tree), shape(&made));
+        assert_eq!(
+            shape(&crate::psd_layer_tree_with_sets(&written, &sets)?),
+            shape(&made)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_deleted_layer_is_left_out_everywhere() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("psd-layer-gone")?;
+        let (grey, red, green, blue, white) = (
+            [90, 90, 90, 255],
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+        );
+        let source = dir.join("gone.psd");
+        write_layered_psd(
+            &source,
+            64,
+            48,
+            &[
+                raster("Back", fill(0..H, 0..W, grey), true),
+                raster("Box", fill(8..20, 8..24, red), true),
+                PsdLayer::Group {
+                    name: "(+) B".to_owned(),
+                    id: Some(40),
+                    children: vec![
+                        raster("art", fill(4..24, 36..60, green), true),
+                        raster("icon", fill(10..14, 44..48, blue), true),
+                        raster("(=1) hl", fill(26..28, 40..56, white), false),
+                    ],
+                },
+            ],
+        )?;
+        let tree = crate::psd_layer_tree(&source)?;
+        let (square, art, icon, hl) = (
+            id_of(&tree, "Box").ok_or("Box")?,
+            id_of(&tree, "art").ok_or("art")?,
+            id_of(&tree, "icon").ok_or("icon")?,
+            id_of(&tree, "(=1) hl").ok_or("hl")?,
+        );
+        let whole = crate::load_psd_menu(&source)?;
+        let button = whole.buttons.first().ok_or("no button")?;
+        assert_eq!(
+            [button.x, button.y, button.width, button.height],
+            [36, 4, 24, 24]
+        );
+
+        let eyes = [
+            crate::LayerEye::deleted(art),
+            crate::LayerEye::deleted(square),
+            crate::LayerEye::deleted(40),
+        ];
+        let pages = crate::load_menu_pages_placed(&source, false, &eyes, &[])?;
+        assert_eq!(pixel(&pages.shared, (10, 10)), Some(grey), "Box gone");
+        let set = pages
+            .buttons
+            .first()
+            .and_then(|sets| sets.first())
+            .ok_or("the set went with its layer")?;
+        assert_eq!(set.bounds, [40, 10, 16, 18], "the icon and the highlight");
+        assert_eq!(pixel(&set.picture, (0, 0)), Some([0, 0, 0, 0]), "no art");
+        assert_eq!(pixel(&set.picture, (5, 1)), Some(blue));
+        let object = crate::load_set_as_object(&source, 0, set, (&eyes, &[], &[]), false)?
+            .ok_or("no object")?;
+        assert_eq!(pixel(&object, (0, 0)), Some([0, 0, 0, 0]));
+        assert_eq!(pixel(&object, (5, 1)), Some(blue));
+
+        let menu = crate::load_psd_menu_placed(&source, &eyes, &[])?;
+        let button = menu.buttons.first().ok_or("no button")?;
+        assert_eq!(
+            [button.x, button.y, button.width, button.height],
+            [40, 10, 16, 18]
+        );
+        assert!(button.subpicture.is_some(), "the highlight stays");
+        let artwork = crate::psd_button_artwork(&source, &eyes, &[])?;
+        let drawn = artwork
+            .buttons
+            .first()
+            .and_then(|button| button.artwork.as_ref())
+            .ok_or("no artwork")?;
+        assert_eq!(
+            artwork.buttons.first().map(|button| button.place),
+            Some([40, 10, 16, 18])
+        );
+        assert_eq!(
+            drawn.values.iter().filter(|value| **value == 1).count(),
+            16,
+            "the icon alone"
+        );
+
+        let ids: Vec<u32> = psd_layer_boxes(&source, &eyes, &[])?
+            .iter()
+            .map(|found| found.id)
+            .collect();
+        assert!(!ids.contains(&art) && !ids.contains(&square), "{ids:?}");
+        assert!(ids.contains(&icon) && ids.contains(&hl));
+
+        let written = dir.join("written.psd");
+        write_psd_over(
+            &source,
+            &written,
+            (64, 48),
+            &[PsdAdditions {
+                page: 0,
+                eyes: eyes.to_vec(),
+                ..PsdAdditions::default()
+            }],
+        )?;
+        let tree = crate::psd_layer_tree(&written)?;
+        assert!(id_of(&tree, "art").is_none() && id_of(&tree, "Box").is_none());
+        assert!(id_of(&tree, "icon").is_some() && id_of(&tree, "(+) B").is_some());
+        let read = crate::load_psd_menu(&written)?;
+        let button = read.buttons.first().ok_or("no button")?;
+        assert_eq!(
+            [button.x, button.y, button.width, button.height],
+            [40, 10, 16, 18]
         );
         Ok(())
     }
@@ -748,6 +1236,129 @@ mod tests {
         assert_eq!(placed.alpha, found.alpha);
         assert_eq!(psd_layer_alpha(&source, &[], 40)?, None, "a group");
         assert_eq!(psd_layer_alpha(&source, &[], 9_999)?, None);
+        Ok(())
+    }
+
+    /// M6.1498: a layer's picture as it is pasted as an image: its name, the box of what it draws on the canvas (where
+    /// its place puts it; none off the canvas) and its colours; none of a group, of a layer the document does not have,
+    /// or of one put off the canvas.
+    #[test]
+    fn a_layers_picture_is_taken_with_its_colours_on_the_canvas() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("psd-layer-picture")?;
+        let source = dir.join("picture.psd");
+        let mut art = fill(8..24, 40..56, [0, 200, 40, 255]);
+        // Its first column half transparent.
+        for y in 8..24 {
+            if let Some(pixel) = art.get_mut((y * W + 40) * 4..(y * W + 40) * 4 + 4) {
+                pixel.copy_from_slice(&[0, 200, 40, 128]);
+            }
+        }
+        write_layered_psd(
+            &source,
+            64,
+            48,
+            &[
+                raster("Back", fill(0..H, 0..W, [90, 90, 90, 255]), true),
+                PsdLayer::Group {
+                    name: "(+) B".to_owned(),
+                    id: Some(40),
+                    children: vec![raster("art", art, false)],
+                },
+            ],
+        )?;
+        let tree = crate::psd_layer_tree(&source)?;
+        let id = id_of(&tree, "art").ok_or("art")?;
+        let found = psd_layer_picture(&source, &[], id)?.ok_or("no picture")?;
+        assert_eq!(found.name, "art");
+        assert_eq!(found.area, [40, 8, 16, 16]);
+        assert_eq!((found.picture.width, found.picture.height), (16, 16));
+        assert_eq!(found.opacity, 100);
+        // The half transparent column's alpha (its colour may round on the way).
+        assert!(
+            found
+                .picture
+                .rgba
+                .get(3)
+                .is_some_and(|alpha| (127..=129).contains(alpha))
+        );
+        assert_eq!(found.picture.rgba.get(4..8), Some(&[0, 200, 40, 255][..]));
+        // Put half off the canvas's right edge: only what is on it.
+        let place = LayerPlace {
+            id,
+            x: 56,
+            y: 30,
+            width: 16,
+            height: 16,
+        };
+        let half = psd_layer_picture(&source, &[place], id)?.ok_or("no picture")?;
+        assert_eq!(half.area, [56, 30, 8, 16]);
+        assert_eq!(half.picture.rgba.len(), 8 * 16 * 4);
+        let away = LayerPlace { x: 80, ..place };
+        assert_eq!(
+            psd_layer_picture(&source, &[away], id)?,
+            None,
+            "off the canvas"
+        );
+        assert_eq!(psd_layer_picture(&source, &[], 40)?, None, "a group");
+        assert_eq!(psd_layer_picture(&source, &[], 9_999)?, None);
+        Ok(())
+    }
+
+    /// M6.1507: a layer of a document with a colour profile of its own (Adobe RGB) is taken as the menu shows it, in
+    /// sRGB (its red [200, 40, 40] is [233, 35, 35]); a highlight layer by its numbers, as its colours are taken. (Before:
+    /// the document's numbers.)
+    #[test]
+    fn a_layers_picture_is_in_srgb() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("psd-layer-picture-profile")?;
+        let plain = dir.join("plain.psd");
+        write_layered_psd(
+            &plain,
+            64,
+            48,
+            &[
+                raster("Back", fill(0..H, 0..W, [90, 90, 90, 255]), true),
+                PsdLayer::Group {
+                    name: "(+) B".to_owned(),
+                    id: Some(40),
+                    children: vec![
+                        raster("art", fill(8..24, 40..56, [200, 40, 40, 255]), true),
+                        raster("(=1) hl", fill(8..24, 40..56, [255, 0, 0, 255]), false),
+                    ],
+                },
+            ],
+        )?;
+        let (mut doc, _) = crate::load_document(&plain)?;
+        doc.icc_profile = Some(
+            craft_cms::Builtin::AdobeRgbCompat
+                .profile()
+                .to_bytes()
+                .to_vec()
+                .into(),
+        );
+        let source = dir.join("adobe.psd");
+        crate::save_document(&doc, "psd", &source)?;
+        let tree = crate::psd_layer_tree(&source)?;
+        let first = |name: &str| -> Result<Vec<u8>, Box<dyn Error>> {
+            let id = id_of(&tree, name).ok_or_else(|| name.to_owned())?;
+            let found = psd_layer_picture(&source, &[], id)?.ok_or("no picture")?;
+            Ok(found
+                .picture
+                .rgba
+                .get(..4)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default())
+        };
+        let art = first("art")?;
+        let menu = crate::load_menu_background(&source)?;
+        let shown = menu.rgba.get((12 * W + 44) * 4..(12 * W + 44) * 4 + 4);
+        assert_eq!(Some(&art[..]), shown);
+        assert!(
+            art.iter()
+                .zip([233, 35, 35, 255])
+                .all(|(got, expected)| got.abs_diff(expected) <= 2),
+            "{art:?}"
+        );
+        assert_eq!(first("(=1) hl")?, [255, 0, 0, 255]);
         Ok(())
     }
 }

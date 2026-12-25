@@ -66,11 +66,13 @@ pub(crate) fn muxed<T>(muxed: Result<T, disccraft_psmux::mux::MuxError>) -> Resu
 }
 
 /// How a title's VOBS is multiplexed: Progress panel ▸ Stop also ends it before its next VOBU (M6.340); the sound of the
-/// `left_cells` to their ends in them (M6.1379).
-pub(crate) fn mux_extra(left_cells: &[usize]) -> MuxExtra<'_> {
+/// `left_cells` to their ends in them (M6.1379); M6.1488: and where it waits for room, the chapters (`program_cells`)
+/// starting with their own.
+pub(crate) fn mux_extra<'a>(left_cells: &'a [usize], program_cells: &'a [usize]) -> MuxExtra<'a> {
     MuxExtra {
         stop: Some(crate::stop_requested),
         left_cells,
+        entered_cells: program_cells,
         ..MuxExtra::default()
     }
 }
@@ -92,7 +94,7 @@ pub(crate) fn build_title_set(
     let input = mux_input(loaded);
     let cells = (loaded.cell_starts.len(), loaded.program_cells.as_slice());
     let left = left_cells(cells, &nav.chapter_ends, (extras, parental))?;
-    let extra = mux_extra(&left);
+    let extra = mux_extra(&left, &loaded.program_cells);
     let (layout, vob_bytes, planned) = if for_image {
         let mut sink = CountingSink::default();
         let layout = muxed(mux_vobs_with(&input, &extra, &mut sink))?;

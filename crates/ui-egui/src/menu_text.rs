@@ -206,19 +206,45 @@ impl DiscCraftApp {
         self.session.project.menu(menu)?.texts.get(index).cloned()
     }
 
-    /// The text selected on `menu`, when there is one.
+    /// The text selected on `menu`, when it is the one thing chosen there (M6.1496: the direct selection tool chooses
+    /// texts with other things, whose edits wait for them all).
     pub(crate) fn selected_menu_text(&self, menu: MenuId) -> Option<usize> {
         if self.selection != Selection::Menu(menu) {
             return None;
         }
-        let index = self.selected_text?;
+        let [index] = self.selected_texts[..] else {
+            return None;
+        };
+        if !self.selected_graphics.is_empty()
+            || !self.selected_buttons.is_empty()
+            || !self.selected_psd_layers.is_empty()
+        {
+            return None;
+        }
         self.menu_text(menu, index).map(|_| index)
+    }
+
+    /// M6.1496: the texts chosen on `menu` (in the order they were chosen), one or several, with whatever else is chosen.
+    pub(crate) fn chosen_menu_texts(&self, menu: MenuId) -> Vec<usize> {
+        if self.selection != Selection::Menu(menu) {
+            return Vec::new();
+        }
+        let count = self
+            .session
+            .project
+            .menu(menu)
+            .map_or(0, |menu| menu.texts.len());
+        self.selected_texts
+            .iter()
+            .copied()
+            .filter(|index| *index < count)
+            .collect()
     }
 
     /// Selects text `index` of `menu` (the buttons are deselected) and shows its sheet.
     pub(crate) fn select_menu_text(&mut self, menu: MenuId, index: usize) {
         self.select(Selection::Menu(menu));
-        self.selected_text = Some(index);
+        self.selected_texts = vec![index];
     }
 
     /// The text tools: add "Text" at the clicked point (the vertical one writes top to bottom, with the click at
@@ -268,7 +294,14 @@ impl DiscCraftApp {
             serde_json::to_value(disccraft_project::TextFormat::default()).unwrap_or_default();
         if let Some(fields) = value.as_object_mut() {
             for (key, set) in &self.next_text {
-                if fields.contains_key(key) {
+                // M6.1487: `kerning` is `menu.addText`'s: true (metrics), false or a number (M6.344), the format's
+                // `kerning` and `manualKerning` (before, a number made the format unreadable: every field shown was
+                // the default's, the Kerning field Metrics).
+                if key == "kerning" {
+                    let manual = set.as_i64().and_then(|number| i16::try_from(number).ok());
+                    let _ = fields.insert(key.clone(), json!(set.as_bool() == Some(true)));
+                    let _ = fields.insert("manualKerning".to_owned(), json!(manual.unwrap_or(0)));
+                } else if fields.contains_key(key) {
                     let _ = fields.insert(key.clone(), set.clone());
                 }
             }
@@ -369,13 +402,17 @@ impl DiscCraftApp {
         let Some(index) = self.selected_menu_text(menu) else {
             return false;
         };
-        self.selected_text = None;
+        self.selected_texts.clear();
         let _ = self.run_command("menu.removeText", json!({"menu": menu.0, "index": index}));
         true
     }
 
     /// The frame rectangle of each text of `menu` (the dragged text where it is being dragged to).
     pub(crate) fn text_rects(&self, menu: &Menu) -> Vec<Rect> {
+        // M6.1497: the chosen ones where all that is chosen is being dragged to.
+        let along = self
+            .choice_dragged(menu.id)
+            .map(|delta| (delta, self.chosen_menu_texts(menu.id)));
         menu.texts
             .iter()
             .enumerate()
@@ -404,12 +441,22 @@ impl DiscCraftApp {
                     rect.x = shift(rect.x, drag.now.0, drag.start.0);
                     rect.y = shift(rect.y, drag.now.1, drag.start.1);
                 }
+                if let Some(((dx, dy), chosen)) = &along
+                    && chosen.contains(&index)
+                {
+                    let by = |at: u16, delta: i32| {
+                        u16::try_from((i32::from(at) + delta).max(0)).unwrap_or(at)
+                    };
+                    rect.x = by(rect.x, *dx);
+                    rect.y = by(rect.y, *dy);
+                }
                 rect
             })
             .collect()
     }
 
-    /// Outlines the selected text on the canvas (and the dragged text where it will land).
+    /// Outlines the selected text on the canvas (and the dragged text where it will land). M6.1496: each text chosen
+    /// (several with the direct selection tool), with the box's handles and the thread for one alone.
     pub(crate) fn draw_menu_texts(
         &self,
         ui: &Ui,
@@ -417,34 +464,41 @@ impl DiscCraftApp {
         frame: (u16, u16),
         canvas: egui::Rect,
     ) {
+        let rects = self.text_rects(menu);
+        let painter = ui.painter();
+        for chosen in self.chosen_menu_texts(menu.id) {
+            let Some(rect) = rects.get(chosen).copied() else {
+                continue;
+            };
+            let outline = to_canvas(rect, frame, canvas).expand(2.0);
+            painter.rect_stroke(
+                outline,
+                0.0,
+                egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::GUIDE_ACCENT.get()),
+                egui::StrokeKind::Outside,
+            );
+            // Small squares at the corners, like a selected object.
+            for corner in [
+                outline.left_top(),
+                outline.right_top(),
+                outline.left_bottom(),
+                outline.right_bottom(),
+            ] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(corner, CORNER_HANDLE),
+                    0.0,
+                    crate::theme::GUIDE_ACCENT.get(),
+                );
+            }
+        }
         let Some(selected) = self.selected_menu_text(menu.id) else {
             return;
         };
-        let Some(rect) = self.text_rects(menu).get(selected).copied() else {
+        let Some(rect) = rects.get(selected).copied() else {
             return;
         };
         let outline = to_canvas(rect, frame, canvas).expand(2.0);
-        let painter = ui.painter();
-        painter.rect_stroke(
-            outline,
-            0.0,
-            egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::GUIDE_ACCENT.get()),
-            egui::StrokeKind::Outside,
-        );
         self.draw_text_thread(painter, menu, selected, frame, canvas);
-        // Small squares at the corners, like a selected object.
-        for corner in [
-            outline.left_top(),
-            outline.right_top(),
-            outline.left_bottom(),
-            outline.right_bottom(),
-        ] {
-            painter.rect_filled(
-                egui::Rect::from_center_size(corner, CORNER_HANDLE),
-                0.0,
-                crate::theme::GUIDE_ACCENT.get(),
-            );
-        }
         // A paragraph text's box: a handle to drag its width (its height for vertical text).
         if let Some(text) = menu
             .texts
@@ -1632,6 +1686,46 @@ mod tests {
         select(0, 0, 5);
         super::clear_selected_chars(&ctx, menu, 0);
         assert_eq!(super::selected_chars(&ctx, menu, 0, &text), None);
+    }
+
+    /// M6.1487: a kerning number chosen in the Character panel with nothing selected is the next text's, shown in its
+    /// Kerning field, with the other characters set for it (before, the number made every field show the default:
+    /// Kerning Metrics). Metrics again: kerning from the font.
+    #[test]
+    fn a_kerning_number_for_the_next_text_is_shown() {
+        use crate::ui_test::Window;
+        let mut window = Window::new();
+        window.app.show_panel(crate::workspace::Panel::Character);
+        let _ = window.settle();
+        let _ = window
+            .app
+            .next_text
+            .insert("bold".to_owned(), serde_json::json!(true));
+        let _ = window
+            .app
+            .next_text
+            .insert("kerning".to_owned(), serde_json::json!(25));
+        let _ = window.settle();
+        let format = window.app.next_text_format();
+        assert!(!format.kerning, "{format:?}");
+        assert_eq!(format.manual_kerning, 25);
+        assert!(format.bold, "{format:?}");
+        assert!(window.shows("25"), "{:?}", window.shown);
+        let _ = window
+            .app
+            .next_text
+            .insert("kerning".to_owned(), serde_json::json!(true));
+        let format = window.app.next_text_format();
+        assert!(
+            format.kerning && format.manual_kerning == 0 && format.bold,
+            "{format:?}"
+        );
+        let _ = window
+            .app
+            .next_text
+            .insert("kerning".to_owned(), serde_json::json!(false));
+        let format = window.app.next_text_format();
+        assert!(!format.kerning && format.manual_kerning == 0, "{format:?}");
     }
 
     /// A text "Hello world" of 32 px.

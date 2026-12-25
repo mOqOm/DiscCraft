@@ -296,7 +296,7 @@ impl DiscCraftApp {
                 let file = if name.trim().is_empty() {
                     "colors.cs".to_owned()
                 } else {
-                    format!("{}.cs", file_safe(&name))
+                    format!("{}.cs", disccraft_project::file_stem_for(&name, "colors"))
                 };
                 crate::file_dialogs::ask(
                     craft_dialogs::FileDialog::save()
@@ -375,20 +375,6 @@ impl DiscCraftApp {
             self.status = tlf!("Exported: {path}", path = path.display());
         }
     }
-}
-
-/// `name` with the characters a file name cannot have replaced (for the name Export suggests).
-pub(crate) fn file_safe(name: &str) -> String {
-    name.trim()
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
 }
 
 /// `set` as the commands take it, with its first `groups` highlight groups (M6.1298: Encore's two; the menu keeps its

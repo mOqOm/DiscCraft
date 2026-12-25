@@ -982,3 +982,60 @@ fn what_the_disc_plays_before_its_menu_comes_in_first() {
         .unwrap_err();
     assert!(error.contains("no menu"), "{error}");
 }
+
+/// M6.1527: the pop-up menu of a title the disc's menu plays is named among what the import leaves out (only the first
+/// menu is made, M6.430, and the title's timeline has no pop-up menu: nothing said so); a title without one leaves nothing
+/// of the sort out.
+#[test]
+fn a_titles_pop_up_menu_is_named_as_left_out() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("bluray-menu-popup").unwrap();
+    let dir = dir.path();
+    let (mut p, film, menu) = film(&ffmpeg, dir);
+    let to_film = Link::Timeline {
+        id: film,
+        chapter: 0,
+    };
+    p.add_button(menu, "Play".to_string(), None, to_film)
+        .unwrap();
+    let popups = |made: &serde_json::Value| -> Vec<String> {
+        let left_out = made["leftOut"].as_array().unwrap().iter();
+        let named = left_out.filter_map(serde_json::Value::as_str);
+        let said = format!(" ({})", disccraft_engine::POPUP_NOT_MADE);
+        named
+            .filter(|text| text.ends_with(said.as_str()))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (made, _, _) = imported(&p, dir);
+    assert_eq!(popups(&made), Vec::<String>::new(), "{made}");
+
+    let popup = p.add_menu(Some("Pop-up".to_string())).unwrap();
+    p.menu_mut(popup).unwrap().buttons.clear();
+    p.menu_mut(popup).unwrap().popup = true;
+    let to_menu = Link::Menu {
+        id: menu,
+        button: None,
+    };
+    p.add_button(popup, "Top".to_string(), None, to_menu)
+        .unwrap();
+    p.timeline_mut(film).unwrap().popup_menu = Link::Menu {
+        id: popup,
+        button: None,
+    };
+    let (made, session, _) = imported(&p, dir);
+    let said = popups(&made);
+    assert_eq!(said.len(), 1, "{made}");
+    assert!(said[0].starts_with("playlist 0000"), "{made}");
+    // The film came in, without a pop-up menu.
+    let films: Vec<_> = made["timelines"].as_array().unwrap().iter().collect();
+    assert_eq!(films.len(), 1, "{made}");
+    let found = session
+        .project
+        .timeline(TimelineId(films[0].as_u64().unwrap()))
+        .unwrap();
+    assert_eq!(found.popup_menu, Link::NotSet);
+}

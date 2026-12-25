@@ -83,6 +83,30 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[CommandSpec {
 /// is LPCM or Dolby Digital)`): the window names those streams so, in its language.
 pub const NOT_MENU_SOUND: &str = "a menu's sound is LPCM or Dolby Digital";
 
+/// What the import says after a playlist whose pop-up menu it does not make (M6.1527: `playlist 00001 (its pop-up menu
+/// is not made)`): the window names those playlists so, in its language. The title's timeline has no pop-up menu, and
+/// nothing said so.
+pub const POPUP_NOT_MADE: &str = "its pop-up menu is not made";
+
+/// The playlists of `played` that have a pop-up menu on `navigation`, in order, each named with [`POPUP_NOT_MADE`]
+/// (M6.1527).
+fn popups_left_out(navigation: &BdDisc, played: impl IntoIterator<Item = u32>) -> Vec<String> {
+    let mut playlists: Vec<u32> = played
+        .into_iter()
+        .filter(|playlist| {
+            (navigation.playlists.get(playlist))
+                .and_then(|found| found.menu.as_ref())
+                .is_some_and(|menu| menu.popup)
+        })
+        .collect();
+    playlists.sort_unstable();
+    playlists.dedup();
+    playlists
+        .into_iter()
+        .map(|playlist| format!("playlist {playlist:05} ({POPUP_NOT_MADE})"))
+        .collect()
+}
+
 /// Whether a menu of the clip whose sound streams are `audio` has its sound (LPCM or Dolby Digital, of a menu that is
 /// not a still), and, M6.1374, what is left out of it: when it has none of those, each of its streams, named with
 /// [`NOT_MENU_SOUND`] (the menu was silent, and said nothing of it).
@@ -303,7 +327,7 @@ fn choose_at_start(
 
 /// M6.1447: the user operations the playlist `outline` prohibits all through: its own, and those that each of its play
 /// items prohibits.
-fn prohibited(outline: &Outline) -> Vec<disccraft_project::UserOp> {
+pub(crate) fn prohibited(outline: &Outline) -> Vec<disccraft_project::UserOp> {
     let items = outline.items.iter().map(|item| item.uo_mask);
     let every_item = items.reduce(|all, mask| all & mask).unwrap_or(0);
     disccraft_build::prohibited_by(outline.uo_mask | every_item)
@@ -1056,6 +1080,8 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
         answer_subtitles(session, later, &subtitle_jobs, subtitles_left_out);
     // M6.591: DTS sound that could not be taken out (M6.736: and Dolby TrueHD sound without Dolby Digital).
     left_out.extend(taken.audio_failed);
+    // M6.1527: the pop-up menus of what it plays (only the first menu is made: M6.430).
+    left_out.extend(popups_left_out(&navigation, targets.keys().copied()));
     Ok(object(&[
         ("menu", Value::from(menu_id.0)),
         ("buttons", Value::from(kept.len())),

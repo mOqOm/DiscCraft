@@ -555,6 +555,39 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1514: a title converted again for the room its sound leaves (M6.1037), whose video went once `VIDEO_TS` was
+    /// emptied for the disc, stops with that file, what to do and why (the conversion said only that it found no file),
+    /// and is built once the file is back.
+    #[test]
+    fn a_video_gone_before_it_is_made_again_is_told() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("packs-room-gone")?;
+        let coded = noise(u8::MAX, 150, 9_000_000)?;
+        let (mut project, asset) = beside_pcm(dir.path(), &coded, 150, 6)?;
+        let found = project.assets.get_mut(&asset).ok_or("no asset")?;
+        found.transcode_kbps = Some(8_000);
+        let (cache, out) = (dir.path().join("cache"), dir.path().join("disc"));
+        let (video, moved) = (dir.path().join("a.m2v"), dir.path().join("moved.m2v"));
+        let (from, to) = (video.clone(), moved.clone());
+        crate::BEFORE_MADE_AGAIN.with_borrow_mut(|before| {
+            *before = Some(Box::new(move || {
+                let _ = std::fs::rename(&from, &to);
+            }));
+        });
+        let built = crate::build_video_ts_with(&project, &out, &cache, &mut |_, _| {});
+        crate::BEFORE_MADE_AGAIN.with_borrow_mut(|before| *before = None);
+        let error = built.err().ok_or("built without its video")?.to_string();
+        assert!(
+            error.contains(crate::GONE)
+                && error.contains("a.m2v")
+                && error.contains("converted again"),
+            "{error}"
+        );
+        std::fs::rename(&moved, &video)?;
+        let _ = crate::build_video_ts_with(&project, &out, &cache, &mut |_, _| {})?;
+        assert!(out.join("VIDEO_TS").join("VIDEO_TS.IFO").is_file());
+        Ok(())
+    }
+
     /// M6.868: converted clips whose large pictures come one after another where they are cut and joined, more than the
     /// disc is read in time for, are converted again with lower peaks: the build ended at them, after all the conversions.
     #[test]

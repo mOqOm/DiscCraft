@@ -21,6 +21,7 @@ use disccraft_project::{
 use serde_json::{Value, json};
 
 use super::always_enabled;
+use super::subtitle_pictures::{ONE_BY_ONE, picture_times, pictures_of, refuse_pictures};
 
 /// Ticks per second (`filmcraft-time`).
 const TICKS_PER_SECOND: f64 = 254_016_000_000.0;
@@ -32,7 +33,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "List Subtitles",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)}"#,
+        params: r#"{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)} → {"cues": [{"cue", "start", "end", "text", …}], "edited", "pictures"?: true (a disc's subtitle pictures, a .sup or a VobSub's .idx: each picture's number and times, with no text)}"#,
         enabled: always_enabled,
         run: run_cues,
         journal: false,
@@ -231,6 +232,8 @@ pub(super) fn file_cues(
     asset: &Asset,
     settings: &DiscSettings,
 ) -> Result<Vec<SubtitleCue>, String> {
+    // M6.1522: (they were read as text, and stopped at "expected a start and an end timecode").
+    refuse_pictures(asset, ONE_BY_ONE)?;
     Ok(read_subtitles(Path::new(&asset.path), settings)
         .map_err(|error| error.to_string())?
         .into_iter()
@@ -896,6 +899,10 @@ fn run_import_to_track(session: &mut Session, params: &Value) -> CommandResult {
     let track = req_usize(params, "track")?;
     let look = import_look(params)?;
     let file = subtitle_asset(session, params)?;
+    refuse_pictures(
+        file,
+        "they have no text to import into a track: the file goes on a subtitle track of its own (timeline.addSubtitleTrack)",
+    )?;
     let mut imported = match &file.cues {
         Some(cues) => cues.clone(),
         None => file_cues(file, &session.project.settings)?,
@@ -910,6 +917,12 @@ fn run_import_to_track(session: &mut Session, params: &Value) -> CommandResult {
         .get(track)
         .map(|found| found.asset)
         .ok_or_else(|| format!("timeline {} has no subtitle track {track}", timeline.0))?;
+    if let Some(asset) = session.project.assets.get(&shown) {
+        refuse_pictures(
+            asset,
+            "subtitles of text are not imported into its track: they go on a track of their own",
+        )?;
+    }
     let on_track = own_subtitles(
         session,
         &json!({ "asset": shown.0, "timeline": timeline.0, "track": track }),
@@ -956,11 +969,26 @@ fn run_import_to_track(session: &mut Session, params: &Value) -> CommandResult {
 
 /// `{"cues": [{"cue": index, "start": seconds, "end": seconds, "text": string}], "edited": bool}`, sorted by start;
 /// `edited` when the cues are the project's (edited in the Monitor) rather than the file's. On a timeline's track the
-/// subtitles it shows, at their times there; `cue` is the number the other commands take.
+/// subtitles it shows, at their times there; `cue` is the number the other commands take. M6.1522: of a disc's subtitle
+/// pictures, each picture's number among the file's and its times, with no text, and `"pictures": true`.
 fn run_cues(session: &mut Session, params: &Value) -> CommandResult {
     let asset = subtitle_asset(session, params)?;
     let edited = asset.cues.is_some();
     let track = track_param(session, params)?;
+    if pictures_of(asset).is_some() {
+        let cues: Vec<Value> = picture_times(asset, &track)?
+            .iter()
+            .map(|(number, start, end)| {
+                json!({
+                    "cue": number,
+                    "start": start.0 as f64 / TICKS_PER_SECOND,
+                    "end": end.0 as f64 / TICKS_PER_SECOND,
+                    "text": "",
+                })
+            })
+            .collect();
+        return Ok(json!({ "cues": cues, "edited": false, "pictures": true }));
+    }
     let cues =
         track_cues(&track, asset, &session.project.settings).map_err(|error| error.to_string())?;
     let cues: Vec<Value> = cues
@@ -1161,6 +1189,7 @@ fn run_import_image_script(session: &mut Session, params: &Value) -> CommandResu
 /// to `path` as SRT in UTF-8.
 fn run_export(session: &mut Session, params: &Value) -> CommandResult {
     let asset = subtitle_asset(session, params)?;
+    refuse_pictures(asset, "they have no text to export")?;
     let target = req_str(params, "path")?;
     let track = track_param(session, params)?;
     let cues: Vec<disccraft_menu::subtitle::Cue> =

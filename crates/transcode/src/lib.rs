@@ -50,6 +50,7 @@ mod bright_film;
 mod caf_packets;
 pub use caf_packets::priming_was_heard;
 mod changing_sound;
+mod chroma_between;
 mod container_fields;
 mod decoded_room;
 mod decoders;
@@ -151,15 +152,17 @@ mod pack_ends;
 mod parted_aac;
 pub mod temp_cache;
 pub use media_cache::{
-    CarriedLook, NoCacheWrites, OneLook, cached_blob, clear_probe_cache, close_media,
-    enable_probe_cache, file_stats, media_open, open_again, probe_cache_dir, probe_ready,
-    slow_opens_for_tests, store_blob, warm, warm_to_show, warming,
+    CarriedLook, Cleaned, NoCacheWrites, OneLook, cached_blob, clear_probe_cache, close_media,
+    enable_probe_cache, few_files_stay_open_for_tests, file_stats, media_open, open_again,
+    probe_cache_dir, probe_ready, slow_opens_for_tests, store_blob, warm, warm_to_show, warming,
 };
 mod picture;
 mod picture_end;
 mod picture_kinds;
 pub use picture::TakePicture;
-pub use picture_kinds::{Mpeg2Kind, other_kinds};
+pub use picture_kinds::{
+    Mpeg2Kind, look_at_kinds, looking_at_any_kinds, looking_at_kinds, other_kinds,
+};
 mod pixel_aspect;
 mod placed_sound;
 mod plane_colour;
@@ -208,11 +211,12 @@ pub use source::{
 };
 mod steady;
 mod still;
-pub use disccraft_photo::is_turned_png;
+pub use disccraft_photo::{is_bright_still, is_turned_png};
 pub use still::has_own_colours;
 #[cfg(test)]
 mod pool_tests;
 mod stream_fields;
+mod stream_light;
 mod taken_frames;
 mod teletext;
 pub use taken_frames::{SoundClip, SoundMoved};
@@ -233,12 +237,13 @@ pub use turned::{card_left_it_unturned, is_mirrored, is_turned};
 mod undecoded;
 mod unusable_subtitles;
 mod wide_film;
+pub use chroma_between::has_chroma_between;
 pub use undecoded::{
     is_dts_alone, is_dts_file, nothing_decodes, undecoded_alone, undecoded_file, undecoded_sound,
     undecoded_streams, unlisted_sound,
 };
 pub use unusable_subtitles::{UnusableSubtitle, unusable_subtitles};
-pub use wide_film::{colours_known, has_wide_colours, is_bright_film};
+pub use wide_film::{colours_known, has_wide_colours, has_wide_fields, is_bright_film};
 mod wav;
 #[cfg(target_arch = "x86_64")]
 mod wide_sums;
@@ -1382,8 +1387,17 @@ impl FrameReader {
     /// Opens a video file to play it or to show one picture of it after another: with the decoder everything in the window
     /// shares, but not together with a conversion of the file (M6.1054).
     pub fn open_to_show(input: &Path) -> Result<Self, TranscodeError> {
-        let (source, reading) = readers::to_show(input)?;
-        Ok(Self {
+        Ok(Self::shown(readers::to_show(input)?))
+    }
+
+    /// M6.1501: [`Self::open_to_show`] for what plays after what plays now, made ready meanwhile: when that is of the same file,
+    /// with a decoder of its own.
+    pub fn open_to_show_next(input: &Path) -> Result<Self, TranscodeError> {
+        Ok(Self::shown(readers::to_show_next(input)?))
+    }
+
+    fn shown((source, reading): (source::Source, readers::Reading)) -> Self {
+        Self {
             source,
             last_frame: std::sync::Mutex::new(None),
             woven: std::sync::Mutex::new(None),
@@ -1391,7 +1405,7 @@ impl FrameReader {
             fields: std::sync::OnceLock::new(),
             dvd_title: None,
             _reading: Some(reading),
-        })
+        }
     }
 
     /// Opens a video file with a decoder of its own, not the one shared with every other reader of the file

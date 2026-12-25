@@ -279,6 +279,17 @@ pub(crate) fn load_title(
     standard: VideoStandard,
     prepared: &PreparedTitle,
 ) -> Result<LoadedTitle, DvdError> {
+    load_title_breaking(project, timeline, standard, (prepared, None))
+}
+
+/// [`load_title`], with the layer break the build of a dual-layer image puts itself `at` (90 kHz from the title's start,
+/// a VOBU's: M6.1483) when the project sets none by hand.
+pub(crate) fn load_title_breaking(
+    project: &Project,
+    timeline: &Timeline,
+    standard: VideoStandard,
+    (prepared, at): (&PreparedTitle, Option<u64>),
+) -> Result<LoadedTitle, DvdError> {
     let (video, video_data) = load_video(&prepared.video_path)?;
 
     validate_video(&video, standard)?;
@@ -314,7 +325,11 @@ pub(crate) fn load_title(
                 frame_time_27m(frame, standard),
             ))
         }
-        None => None,
+        // (The GOP its VOBU starts, or a chapter's at it.)
+        None => at.map(|time_90k| {
+            let time = i64::try_from(time_90k.saturating_mul(300)).unwrap_or(i64::MAX);
+            at_chapters_gop(&gops, &chapter_starts, time)
+        }),
     };
     let (cell_starts, program_cells, layer_break_cell) =
         with_layer_break(&chapter_starts, layer_break, standard)?;
@@ -1741,6 +1756,115 @@ mod subtitle_tests {
         assert!(entry(corner) <= 20, "{:06x?}", loaded.palette);
         assert_eq!(loaded.languages, vec![Some(*b"ja")]);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// M6.1522: the colours of an SRT file (`<font color>`, as the teletext of a recording is taken out in since M6.1522:
+    /// a colour for each stretch of letters, the spaces between them outside the tags) change nothing of the disc: its
+    /// subtitles, on a DVD and on a Blu-ray, are those of the same file without them, every one in the track's colour
+    /// group. (The colours of a file that has more than one choosing the subtitles' groups was taken out again: a project
+    /// of an earlier version would have built another disc.)
+    #[test]
+    fn an_srts_colours_leave_the_disc_as_it_was() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = disccraft_test_support::TempDir::new("dvd-srt-colours")?;
+        let cues = [
+            "<font color=\"#ffff00\">Who is it?</font>",
+            "It's me, <font color=\"#00ffff\">Anna</font>",
+            "<font color=\"#00ff00\">AB</font> <font color=\"#ff0000\">c</font> white <font color=\"#000000\">dark</font>",
+            "<font color=\"#ffff00\">Gr\u{fc}\u{df}e aus K\u{f6}ln,</font>\n<font color=\"#ffff00\">\u{dc}ber den Caf\u{e9}</font>",
+            "<font color=\"#00ffff\">Over here</font>",
+            "<font color=yellow>- Who?</font>\n- Me",
+            "Plain",
+        ];
+        let without_colours = |text: &str| {
+            let mut plain = String::new();
+            let mut rest = text;
+            // (The first tag that opens or closes a colour, and what is before it.)
+            while let Some(at) = rest
+                .find("<font")
+                .into_iter()
+                .chain(rest.find("</font"))
+                .min()
+            {
+                plain.push_str(rest.get(..at).unwrap_or_default());
+                rest = rest
+                    .get(at..)
+                    .and_then(|tag| tag.split_once('>'))
+                    .map_or("", |(_, after)| after);
+            }
+            plain.push_str(rest);
+            plain
+        };
+        let file = |texts: &mut dyn Iterator<Item = String>| {
+            texts
+                .enumerate()
+                .map(|(index, text)| {
+                    let second = index * 3 + 1;
+                    format!(
+                        "{}\n00:00:{second:02},000 --> 00:00:{:02},500\n{text}\n\n",
+                        index + 1,
+                        second + 1
+                    )
+                })
+                .collect::<String>()
+        };
+        let coloured = temp.path().join("coloured.srt");
+        std::fs::write(
+            &coloured,
+            file(&mut cues.iter().map(|text| (*text).to_owned())),
+        )?;
+        let plain = temp.path().join("plain.srt");
+        std::fs::write(
+            &plain,
+            file(&mut cues.iter().map(|text| without_colours(text))),
+        )?;
+        assert!(!std::fs::read_to_string(&plain)?.contains("font"));
+        let built = |path: &Path| -> Result<_, Box<dyn std::error::Error>> {
+            let mut project = Project::default();
+            let video = project.add_asset(Path::new("movie.mp4"))?;
+            let subs = project.add_asset(path)?;
+            let timeline = project.add_timeline(video, None)?;
+            let timeline = project.timeline_mut(timeline).ok_or("timeline")?;
+            timeline.subtitles.push(SubtitleTrack {
+                stream: 0,
+                asset: subs,
+                language: "en".to_owned(),
+                group: 1,
+                spans: Vec::new(),
+            });
+            let timeline = timeline.clone();
+            let track = timeline.subtitles.first().ok_or("track")?;
+            let asset = project.assets.get(&subs).ok_or("asset")?;
+            let read = disccraft_menu::subtitle_file::track_cues(track, asset, &project.settings)?;
+            let read: Vec<_> = read
+                .into_iter()
+                .map(|(number, cue)| (number, cue.start, cue.end, cue.text, cue.look))
+                .collect();
+            let dvd = load_subtitles(&project, &timeline, 0, i64::MAX, VideoStandard::Ntsc)?;
+            let bluray =
+                crate::streams::subtitle_tracks_sized(&project, &timeline, 0, (1920, 1080))?;
+            Ok((read, dvd, bluray))
+        };
+        let (read, dvd, bluray) = built(&coloured)?;
+        let (plain_read, plain_dvd, plain_bluray) = built(&plain)?;
+        // The disc's subtitles (the DVD's units and palette, the Blu-ray's pictures and their colours).
+        assert!(dvd == plain_dvd, "the DVD's subtitles");
+        assert_eq!(dvd.streams.first().map(Vec::len), Some(cues.len()));
+        assert!(bluray == plain_bluray, "the Blu-ray's subtitles");
+        assert_eq!(
+            bluray.first().map(|track| track.cues.len()),
+            Some(cues.len())
+        );
+        // What the Monitor and the preview draw: the same subtitles, in the track's group, without the tags.
+        assert_eq!(read, plain_read);
+        assert!(
+            read.iter().all(|(.., look)| look.group.is_none()),
+            "{read:?}"
+        );
+        assert_eq!(
+            read.first().map(|(_, _, _, text, _)| text.as_str()),
+            Some("Who is it?")
+        );
         Ok(())
     }
 }

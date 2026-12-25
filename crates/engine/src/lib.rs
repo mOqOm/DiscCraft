@@ -52,10 +52,14 @@ pub fn media_cache_dir() -> Option<std::path::PathBuf> {
 pub use disccraft_transcode::NoCacheWrites;
 
 /// Empties the media cache (Encore's Preferences ▸ Media ▸ Media Cache Database ▸ Clean): what was remembered of
-/// media files is forgotten and read again when next needed. Returns how many files went.
-pub fn clear_media_cache() -> usize {
+/// media files is forgotten and read again when next needed. Says how many files went, and (M6.1502) how many could not be
+/// removed and why.
+pub fn clear_media_cache() -> MediaCacheCleaned {
     disccraft_transcode::clear_probe_cache()
 }
+
+/// What [`clear_media_cache`] did (M6.1502).
+pub use disccraft_transcode::Cleaned as MediaCacheCleaned;
 
 /// M6.1393: how long a video whose last picture is held after its pictures is shown (a QuickTime movie whose sound plays
 /// on after them).
@@ -69,12 +73,12 @@ pub use disccraft_transcode::OneLook;
 pub use disccraft_transcode::open_again as open_media_again;
 pub use disccraft_transcode::slideshow::{SlidePlace, ViewedShow};
 pub use player::{
-    AudioFeed, FrameLoader, FrameOf, FrameRequest, FrameSource, MAX_HEARD_SPEED, Player,
-    PlayerAudio, PlayerAudioPart, PlayerFrame, PlayerStatus, audio_stream_count, audio_track_parts,
-    audio_track_until, kept_fields, remember_timeline_picture, remembered_timeline_picture,
-    show_sound_parts, still_clip_frame,
+    AudioFeed, AudioOutlet, FrameLoader, FrameOf, FrameRequest, FrameSource, MAX_HEARD_SPEED,
+    OutputTime, Player, PlayerAudio, PlayerAudioPart, PlayerFrame, PlayerStatus,
+    audio_stream_count, audio_track_parts, audio_track_until, kept_fields,
+    remember_timeline_picture, remembered_timeline_picture, show_sound_parts, still_clip_frame,
 };
-pub use session::{Session, UNDO_LIMIT};
+pub use session::{OutsideChange, SAVED_OUTSIDE, Session, UNDO_LIMIT};
 pub use undecoded::{UndecodedMessage, is_dts_track, undecoded_file_message, undecoded_message};
 
 /// Result type returned by engine commands.
@@ -108,6 +112,7 @@ pub const STILL_READING: &str = "still reading what the edit needs of a video";
 
 pub use commands::{
     FrameAnswer, FrameAsked, FrameMaking, FramePicture, NO_DOLBY_DIGITAL, NOT_IN_CLIP,
-    NOT_MENU_SOUND, commands, find_command, frames_in_json, frames_made_here, take_bluray_subtitle,
+    NOT_MENU_SOUND, POPUP_NOT_MADE, commands, find_command, frames_in_json, frames_made_here,
+    take_bluray_subtitle,
 };
 pub use own_files::{clean_up as clean_up_left_files, subtitle_folder_of};

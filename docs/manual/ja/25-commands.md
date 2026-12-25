@@ -25,9 +25,9 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `file.open` — プロジェクトを開く（ファイル）。Ctrl+O（Mac は ⌘O）。取り消せない  
   `{"path": string, "discardChanges"?: bool (in the open window: lose its unsaved changes)}`
 - `file.save` — 保存（ファイル）。Ctrl+S（Mac は ⌘S）。取り消せない  
-  `{"path"?: string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
+  `{"path"?: string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there), "replace"?: bool (true: save over the project's file also when another program saved it after it was opened here)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
 - `file.saveAs` — 名前を付けて保存（ファイル）。Ctrl+Shift+S（Mac は ⇧⌘S）。取り消せない  
-  `{"path": string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
+  `{"path": string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there), "replace"?: bool (true: save over the project's file also when another program saved it after it was opened here)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
 
 ## 25.2 プロジェクトパネルとチェック (`project`)
 
@@ -102,7 +102,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `asset.frame` — アセットのフレームを取り出す（アセット）。取り消せない  
   `{"asset": id (a video, or a picture: placed on the disc's frame as a still clip shows it), "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "title"?: "4:3" | "16:9" (on a DVD: the whole frame of a title of that shape, as a video thumbnail shows it), "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}`
 - `asset.transcodeStatus` — アセットのトランスコードの状態（アセット）。取り消せない  
-  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)}`
+  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "fits", "fitsDvd", "fitsBluray", "dvdReason"}], "takenOutBytes": n (what that build takes out into its cache of the videos that go on a DVD as they are and makes there of the sound it converts or joins, and is not there yet; 0 without "path")}`
 
 ## 25.5 タイムライン (`timeline`)
 
@@ -206,7 +206,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.6 字幕 (`subtitle`)
 
 - `subtitle.cues` — 字幕の一覧（タイムライン）。取り消せない  
-  `{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)}`
+  `{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)} → {"cues": [{"cue", "start", "end", "text", …}], "edited", "pictures"?: true (a disc's subtitle pictures, a .sup or a VobSub's .idx: each picture's number and times, with no text)}`
 - `subtitle.addCue` — 字幕を追加（タイムライン）  
   `{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "group"?: 1-3, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick", "align"?: 0-100, "justify"?: "left" | "center" | "right" | null (left out: left, as Encore adds one; null: center), "frame"?: [left, top, right, bottom] (the text frame in hundredths of a percent of the picture, 0-10000, at least 200 wide and high) | null (left out: the title-safe area [1000, 1000, 9000, 9000], as Encore adds one; null: the subtitle area of subtitle files), "image"?: {"path", "area", "colors"} (a picture subtitle's, as subtitle.cues lists it), "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own; a track whose file another track shows too gets a copy of its own first, the answer's "asset")}`
 - `subtitle.setCue` — 字幕を変更（タイムライン）  
@@ -264,7 +264,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `slideshow.setSlideEffect` — スライドのパンとズームを設定（スライドショー）  
   `{"slideshow": id, "slide": index, "on"?: bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}`
 - `slideshow.pasteAttributes` — スライドの設定を貼り付け（スライドショー）  
-  `{"slideshow": id, "slides": [index], "transition": {"kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "time"?: ticks} | null (null: the slideshow's), "transitionOptions"?: {"direction"?, "reverse"?, "borderWidth"?, "borderColor"?, "antiAliasing"?, "position"?} (as setSlideTransition's; left out, or each one left out: the first), "panZoom": bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}`
+  `{"slideshow": id, "slides": [index], "transition": {"kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "timecode"?: string, "time"?: ticks} | null (null: the slideshow's), "transitionOptions"?: {"direction"?, "reverse"?, "borderWidth"?, "borderColor"?, "antiAliasing"?, "position"?} (as setSlideTransition's; left out, or each one left out: the first), "panZoom": bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}`
 - `slideshow.setRandomPanZoom` — スライドショーのランダムなパンとズームを設定（スライドショー）  
   `{"slideshow": id, "on": bool, "seed"?: number (the same seed, the same picks; without it, new ones each time)}`
 - `slideshow.setManualAdvance` — スライドショーの手動で進めるを設定（スライドショー）  
@@ -442,6 +442,10 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}`
 - `menu.scalePsdLayers` — 拡大・縮小（メニュー）  
   `{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}`
+- `menu.deletePsdLayers` — オブジェクトをクリア（メニュー）  
+  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: no group, drawing something, not its bottom layer, not all that a button set draws)} → {"layers": [id], "buttons": [index] (the buttons fitted to the layers left in their sets)}`
+- `menu.convertPsdLayersToButtons` — ボタンに変換 (複数)（メニュー）  
+  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: shown, in no button set nor (#) group, no group, (=n), (%) or clipped layer, not the locked bottom layer)} → {"buttons": [index] (the new buttons, the lowest layer's first)}`
 - `menu.addImage` — 画像を配置（メニュー）  
   `{"menu": id, "asset": id, "x"?: n, "y"?: n, "w"?: n, "h"?: n, "opacity"?: 1..100}`
 - `menu.placePsdButton` — PSD のボタンを配置 (ライブラリのボタン)（メニュー）  
@@ -462,6 +466,8 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"menu": id, "button": n}`
 - `menu.removeGraphic` — グラフィックを削除（メニュー）  
   `{"menu": id, "index": n}`
+- `menu.pasteObjects` — 貼り付け（編集）  
+  `{"menu": id, "texts"?: [a text object (as the project file holds it)], "graphics"?: [a menu graphic (as the project file holds it)], "psdLayers"?: [{"menu": id, "layer": PSD layer id} (a layer of that menu's PSD, as the menu draws it on its canvas: a PNG of it is written into the folder of the project's menu files and placed as an image)], "dx"?: n, "dy"?: n (how far right and down of where they were, in frame pixels; all kept in the frame together), "from"?: id (the menu the texts, graphics and layers were copied from: on a DVD's menu of the other shape they are as wide on the screen, their places across from the left edge of the top one and their widths 3/4 onto 16:9, 4/3 onto 4:3), "fromWidescreen"?: bool (whether the menu they were copied on was 16:9 when they were copied, for the same: else 'from''s shape now; M6.1512: also for a menu gone since), "left"?: n (that left edge, in frame pixels: of a button pasted with them, which is over them; else the last text's, else the last graphic's, else that of the top layer in its PSD)} → {"texts": [index], "graphics": [index] (the graphics', then the layers' images), "left": n | null (the left edge they were widened about, on a menu of the other shape)}`
 - `menu.pasteButtons` — ボタンを貼り付け（編集）  
   `{"menu": id, "buttons": [{"label": string, "rect": {"x": int, "y": int, "w": int, "h": int}, "target"?: Link, "autoActivate"?: bool, "button"?: Button (the whole button copied, as a project saves it; placed at rect)}]}`
 - `menu.removeButtons` — ボタンを削除 (複数)（編集）  

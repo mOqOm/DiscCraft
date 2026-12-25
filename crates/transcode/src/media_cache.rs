@@ -19,8 +19,13 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::source::Source;
 
-/// How many opened sources are kept.
+/// How many opened sources that hold pictures are kept ([`Source::has_shown`]), and how many are kept however much they hold.
 pub(crate) const MAX_OPEN: usize = 8;
+/// M6.1486: the most opened sources kept, of files that were only asked what they are: each is a file the system has open (a
+/// program on macOS may have 256).
+const MOST_OPEN: usize = 64;
+/// M6.1486: the memory that the tables of the opened sources kept may take, bytes ([`table_of`]).
+const ROOM: u64 = 256 << 20;
 /// The most files kept open for one that asks about them again ([`WANTED`]).
 const MOST_WANTED: usize = 4;
 /// The most remembered facts; the oldest are dropped when the file is next loaded.
@@ -208,6 +213,53 @@ pub(crate) type Slot = Arc<Mutex<Option<Source>>>;
 
 static OPEN: Mutex<Vec<(FileKey, Slot)>> = Mutex::new(Vec::new());
 
+/// The most opened sources kept: [`MOST_OPEN`], unless a test says fewer.
+static MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MOST_OPEN);
+
+/// M6.1486, for tests of what is remembered of files that are no longer open: only [`MAX_OPEN`] stay open in this process, as
+/// of files whose pictures were read.
+#[doc(hidden)]
+pub fn few_files_stay_open_for_tests() {
+    MOST.store(MAX_OPEN, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// M6.1486: about how much memory the table of the pictures and sound of `source` takes, bytes: 20 MB for an hour of a
+/// transport or program stream or a Matroska file (measured), 12 for an MP4 file; taken as 24, and 4 at the least.
+fn table_of(source: &Source) -> u64 {
+    let ticks = u64::try_from(source.info().duration.0).unwrap_or(0);
+    let hour = u64::try_from(crate::TICKS_PER_SECOND)
+        .unwrap_or(1)
+        .saturating_mul(3600)
+        .max(1);
+    let mb = (ticks / (hour / 1024)).saturating_mul(24) / 1024;
+    mb.max(4) << 20
+}
+
+/// M6.1486: which of the opened sources to let go of next, if any: of `open`, the least recently used first, each whether it
+/// holds pictures and how much its table takes (`None`: it is being opened, and stays), and whether it is [`WANTED`]. The last
+/// [`MAX_OPEN`] stay. Of the others, one that holds pictures goes while more than [`MAX_OPEN`] do; any while there are more than
+/// `most`, or their tables take more than [`ROOM`]. One wanted goes when no other can.
+fn to_let_go(open: &[(Option<(bool, u64)>, bool)], most: usize) -> Option<usize> {
+    if open.len() <= MAX_OPEN {
+        return None;
+    }
+    let holds_pictures = |one: &Option<(bool, u64)>| one.is_some_and(|(shown, _)| shown);
+    let shown = open.iter().filter(|(one, _)| holds_pictures(one)).count();
+    let tables = open.iter().filter_map(|(one, _)| Some(one.as_ref()?.1));
+    let is_full = open.len() > most || tables.fold(0, u64::saturating_add) > ROOM;
+    if !is_full && shown <= MAX_OPEN {
+        return None;
+    }
+    // (The last is the one asked for now.)
+    let others = open.get(..open.len().saturating_sub(1))?;
+    let first = |wanted: bool| {
+        others.iter().position(|(one, is_wanted)| {
+            (is_full && one.is_some() || holds_pictures(one)) && (wanted || !*is_wanted)
+        })
+    };
+    first(false).or_else(|| first(true))
+}
+
 /// M6.1419: the last files opened ahead for their pictures ([`warm_to_show`]), the last last, at most [`MOST_WANTED`]: the
 /// window asks for them again without waiting, and its pictures are made only of a file that is open. While other files
 /// are opened, these are let go last: once a project's files were read, the window's check and transcode status opened all
@@ -226,31 +278,49 @@ fn want(key: &FileKey) {
     }
 }
 
-/// The slot of the file `key`, the most recently used last; the least recently used is dropped past
-/// [`MAX_OPEN`] (whoever still holds its source keeps it), M6.1419: one opened ahead for its pictures ([`WANTED`]) after
-/// the others.
+/// The slot of the file `key`, the most recently used last; the least recently used are dropped as [`to_let_go`] says (whoever
+/// still holds the source of one keeps it), M6.1419: one opened ahead for its pictures ([`WANTED`]) after the others. M6.1486:
+/// the last 8 were kept, whatever was asked of them, and the build of a Blu-ray Disc of 12 opened each 3 to 5 times.
 pub(crate) fn slot(key: &FileKey) -> Slot {
     let Ok(mut open) = OPEN.lock() else {
         return Arc::new(Mutex::new(None));
     };
-    if let Some(at) = open.iter().position(|(other, _)| other == key) {
+    // M6.1490: one open already lets others go too: a timeline of 30 clips, all open since they were read, was played, and each
+    // kept its decoder and pictures.
+    let slot = if let Some(at) = open.iter().position(|(other, _)| other == key) {
         let entry = open.remove(at);
         let slot = Arc::clone(&entry.1);
         open.push(entry);
-        return slot;
-    }
-    let slot: Slot = Arc::new(Mutex::new(None));
-    open.push((key.clone(), Arc::clone(&slot)));
+        slot
+    } else {
+        let slot: Slot = Arc::new(Mutex::new(None));
+        open.push((key.clone(), Arc::clone(&slot)));
+        slot
+    };
     if open.len() > MAX_OPEN {
         let wanted = WANTED
             .lock()
             .map(|wanted| wanted.clone())
             .unwrap_or_default();
-        let at = open
-            .iter()
-            .position(|(other, _)| !wanted.contains(other))
-            .unwrap_or(0);
-        let _ = open.remove(at);
+        let most = MOST.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let held: Vec<(Option<(bool, u64)>, bool)> = open
+                .iter()
+                .map(|(other, slot)| {
+                    // (Locked while it is opened. An empty one could not be opened, or is about to be: several are asked for at
+                    // once by a disc's estimate, and one let go of before it is opened would be opened again.)
+                    let held = slot.try_lock().ok().map(|source| {
+                        let source = source.as_ref();
+                        source.map_or((false, 0), |source| (source.has_shown(), table_of(source)))
+                    });
+                    (held, wanted.contains(other))
+                })
+                .collect();
+            let Some(at) = to_let_go(&held, most).filter(|at| *at < open.len()) else {
+                break;
+            };
+            let _ = open.remove(at);
+        }
     }
     slot
 }
@@ -314,6 +384,10 @@ pub fn enable_probe_cache(dir: &Path) {
     if std::fs::create_dir_all(dir).is_err() || !can_write(dir) {
         return;
     }
+    // M6.1502: what programs that ended while they wrote in it left.
+    if may_write() {
+        remove_left_parts(dir, &mut Cleaned::default());
+    }
     let file = dir.join("media-facts.tsv");
     // M6.997: one damaged byte costs its own line, not every file's facts.
     let mut lines: Vec<(String, String)> =
@@ -353,9 +427,12 @@ pub fn enable_probe_cache(dir: &Path) {
     })));
 }
 
+/// The name of the file [`can_write`] makes (as a part).
+const WRITTEN: &str = "written";
+
 /// Whether a file can be made in the folder `dir` (one is made and taken away again).
 fn can_write(dir: &Path) -> bool {
-    let probe = disccraft_project::part_of(&dir.join("written"));
+    let probe = disccraft_project::part_of(&dir.join(WRITTEN));
     let written = std::fs::write(&probe, b"").is_ok();
     let _ = std::fs::remove_file(&probe);
     written
@@ -517,46 +594,119 @@ pub fn probe_cache_dir() -> Option<PathBuf> {
     cache_dir()
 }
 
+/// What [`clear_probe_cache`] did (M6.1502).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cleaned {
+    /// How many files went.
+    pub removed: usize,
+    /// How many of the cache's files could not be removed (another program had one open without letting it be deleted,
+    /// or the folder may not be changed): what is remembered in them comes back at the next start.
+    pub kept: usize,
+    /// The system's word for the first of those.
+    pub why: Option<String>,
+}
+
+impl Cleaned {
+    /// Takes away the file `path`, counted.
+    fn remove(&mut self, path: &Path) {
+        match std::fs::remove_file(path) {
+            Ok(()) => self.removed = self.removed.saturating_add(1),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                self.kept = self.kept.saturating_add(1);
+                let _ = self.why.get_or_insert_with(|| error.to_string());
+            }
+        }
+    }
+}
+
+/// Whether `name` is one of a file this cache writes in its folder: the facts, the sound taken out of a transport stream
+/// (M6.366: `ts-audio-<16 hex digits>.<ext>`) and the blobs (`<kind>-<16 hex digits>.bin`).
+fn is_ours(name: &str) -> bool {
+    let hex = |key: &str| key.len() == 16 && key.chars().all(|c| c.is_ascii_hexdigit());
+    name == "media-facts.tsv"
+        || name
+            .strip_prefix("ts-audio-")
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(key, _)| hex(key))
+        || name.strip_suffix(".bin").is_some_and(|stem| {
+            stem.rsplit_once('-').is_some_and(|(kind, key)| {
+                !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric()) && hex(key)
+            })
+        })
+}
+
+/// Whether `name` is an index's (M12.27, M12.31) in its folder.
+fn is_an_index(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|ext| ext == "idx")
+}
+
+/// M6.1502: the file whose part `name` is (`<its name>.<process>-<number>.part`, [`disccraft_project::part_of`]).
+fn part_for(name: &str) -> Option<&str> {
+    let (whole, tag) = name.strip_suffix(".part")?.rsplit_once('.')?;
+    let (process, number) = tag.split_once('-')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    (digits(process) && digits(number)).then_some(whole)
+}
+
+/// M6.1502: how long a part file of the cache has not changed before it is taken for one that a writer which ended with
+/// its program left, when nobody has it open ([`disccraft_project::left_by_its_writer`]).
+const PART_LEFT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The most entries of a folder of the cache looked at for its parts.
+const MOST_LOOKED_AT: usize = 1_000_000;
+
+/// M6.1502: takes away, in the cache's folder `dir` and its index folders, the parts of its files (written under another
+/// name first, then put in place: M6.1457) that programs which ended while they wrote them (killed, a power cut) left
+/// there: they stayed for good, and Clean took away only those of the sound taken out of a transport stream (as large as
+/// that sound), also one that another DiscCraft was writing then. Not one that a program writes now.
+fn remove_left_parts(dir: &Path, cleaned: &mut Cleaned) {
+    let folders: [(PathBuf, fn(&str) -> bool); 3] = [
+        // (And the file that tells whether the folder can be written, `can_write`.)
+        (dir.to_path_buf(), |name| is_ours(name) || name == WRITTEN),
+        (dir.join(MKV_INDEX_DIR), is_an_index),
+        (dir.join(TS_INDEX_DIR), is_an_index),
+    ];
+    for (folder, whose) in folders {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok).take(MOST_LOOKED_AT) {
+            let path = entry.path();
+            let name = entry.file_name();
+            let left = name.to_str().and_then(part_for).is_some_and(whose)
+                && disccraft_project::left_by_its_writer(&path, PART_LEFT);
+            if left {
+                cleaned.remove(&path);
+            }
+        }
+    }
+}
+
 /// Forgets what was remembered of media files (Encore's Media Cache Database ▸ Clean): the facts and the
-/// thumbnails in the cache folder. Files are read again when they are next asked about. Returns how many files
-/// went.
-pub fn clear_probe_cache() -> usize {
+/// thumbnails in the cache folder, and (M6.1502) the parts of them that programs which ended while they wrote them left.
+/// Files are read again when they are next asked about. Says how many files went, and how many stayed.
+pub fn clear_probe_cache() -> Cleaned {
     if let Ok(mut facts) = FACTS.lock() {
         facts.values.clear();
     }
+    let mut cleaned = Cleaned::default();
     let Some(dir) = cache_dir() else {
-        return 0;
+        return cleaned;
     };
-    let mut removed = 0usize;
     let Ok(entries) = std::fs::read_dir(&dir) else {
-        return 0;
+        return cleaned;
     };
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        // Only what this cache wrote: the facts, and the blobs (`<kind>-<16 hex digits>.bin`).
+        // Only what this cache wrote; not a part another program writes now (M6.1502: one of the sound taken out of a
+        // transport stream was taken away, and that program had none).
         let ours = path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name == "media-facts.tsv"
-                    // The sound taken out of a transport stream (M6.366): `ts-audio-<16 hex digits>.<ext>`.
-                    || name
-                        .strip_prefix("ts-audio-")
-                        .and_then(|rest| rest.split_once('.'))
-                        .is_some_and(|(key, _)| {
-                            key.len() == 16 && key.chars().all(|c| c.is_ascii_hexdigit())
-                        })
-                    || name.strip_suffix(".bin").is_some_and(|stem| {
-                        stem.rsplit_once('-').is_some_and(|(kind, key)| {
-                            !kind.is_empty()
-                                && kind.chars().all(|c| c.is_ascii_alphanumeric())
-                                && key.len() == 16
-                                && key.chars().all(|c| c.is_ascii_hexdigit())
-                        })
-                    })
-            });
-        if ours && path.is_file() && std::fs::remove_file(&path).is_ok() {
-            removed += 1;
+            .is_some_and(|name| is_ours(name) && part_for(name).is_none());
+        if ours && path.is_file() {
+            cleaned.remove(&path);
         }
     }
     // The Matroska indexes (M12.27) and the transport and program stream indexes (M12.31).
@@ -566,15 +716,13 @@ pub fn clear_probe_cache() -> usize {
         };
         for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "idx")
-                && path.is_file()
-                && std::fs::remove_file(&path).is_ok()
-            {
-                removed += 1;
+            if path.extension().is_some_and(|ext| ext == "idx") && path.is_file() {
+                cleaned.remove(&path);
             }
         }
     }
-    removed
+    remove_left_parts(&dir, &mut cleaned);
+    cleaned
 }
 
 /// The folder of the remembered facts, when [`enable_probe_cache`] named one.
@@ -937,6 +1085,27 @@ pub(crate) fn find_fact(path: &Path, kind: &'static str, find: fn(&Path)) -> boo
     true
 }
 
+/// M6.1503: whether the fact `kind` of `path` is being found ([`find_fact`]).
+pub(crate) fn finding(path: &Path, kind: &'static str) -> bool {
+    let Some(key) = FileKey::of(path) else {
+        return false;
+    };
+    FINDING.lock().ok().is_some_and(|finding| {
+        finding
+            .as_ref()
+            .is_some_and(|finding| finding.contains(&(key, kind)))
+    })
+}
+
+/// M6.1503: whether the fact `kind` of any file is being found ([`find_fact`]).
+pub(crate) fn finding_any(kind: &str) -> bool {
+    FINDING.lock().ok().is_some_and(|finding| {
+        finding
+            .as_ref()
+            .is_some_and(|finding| finding.iter().any(|(_, found)| *found == kind))
+    })
+}
+
 /// A fact of [`find_fact`] is not being found any more.
 fn fact_found(found: &(FileKey, &'static str)) {
     if let Ok(mut finding) = FINDING.lock()
@@ -954,6 +1123,32 @@ mod tests {
         slot, warming,
     };
     use std::collections::HashSet;
+
+    /// M6.1486: the files only asked what they are stay open, up to 64 and to the memory their tables may take; those whose
+    /// pictures were read, up to 8. The least recently used go first, one wanted after the others, the last 8 and those being
+    /// opened not at all.
+    #[test]
+    fn files_that_hold_pictures_are_let_go_first() {
+        use super::{MOST_OPEN, to_let_go};
+        const MB: u64 = 1 << 20;
+        let known = (Some((false, 4 * MB)), false);
+        let shown = (Some((true, 4 * MB)), false);
+        let opening = (None, false);
+        assert_eq!(to_let_go(&[known; MOST_OPEN], MOST_OPEN), None);
+        assert_eq!(to_let_go(&[known; MOST_OPEN + 1], MOST_OPEN), Some(0));
+        assert_eq!(to_let_go(&[shown; 8], MOST_OPEN), None);
+        assert_eq!(to_let_go(&[shown; 9], MOST_OPEN), Some(0));
+        let mut open = vec![known; 5];
+        open.extend([shown; 9]);
+        assert_eq!(to_let_go(&open, MOST_OPEN), Some(5));
+        open.get_mut(5).unwrap().1 = true;
+        assert_eq!(to_let_go(&open, MOST_OPEN), Some(6), "one wanted stays");
+        // Long files: their tables take too much, but the last 8 stay.
+        let long = (Some((false, 100 * MB)), false);
+        assert_eq!(to_let_go(&[long; 9], MOST_OPEN), Some(0));
+        assert_eq!(to_let_go(&[long; 8], MOST_OPEN), None);
+        assert_eq!(to_let_go(&[opening; 40], 8), None);
+    }
 
     /// M6.1427: a file closed goes from those kept open by its path, also when it has changed since it was opened, and
     /// without a look at it (a project closed may have hundreds, on a drive that takes seconds to answer).

@@ -57,6 +57,29 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         run: super::psd_layer_places::run_place_psd_layers,
         journal: true,
     },
+    // M6.1505: Encore's Clear on layers of the menu's PSD chosen with the Direct Selection tool (its "Clear Objects").
+    CommandSpec {
+        id: "menu.deletePsdLayers",
+        label: "Clear Objects",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: no group, drawing something, not its bottom layer, not all that a button set draws)} → {"layers": [id], "buttons": [index] (the buttons fitted to the layers left in their sets)}"#,
+        enabled: always_enabled,
+        run: super::psd_layer_places::run_delete_psd_layers,
+        journal: true,
+    },
+    // M6.1523: Encore's Convert to Button on layers of the menu's PSD chosen with the Direct Selection tool (its "Convert to
+    // Buttons").
+    CommandSpec {
+        id: "menu.convertPsdLayersToButtons",
+        label: "Convert to Buttons",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: shown, in no button set nor (#) group, no group, (=n), (%) or clipped layer, not the locked bottom layer)} → {"buttons": [index] (the new buttons, the lowest layer's first)}"#,
+        enabled: always_enabled,
+        run: super::psd_layer_places::run_convert_psd_layers,
+        journal: true,
+    },
     CommandSpec {
         id: "menu.addImage",
         label: "Place Image",
@@ -235,7 +258,9 @@ fn run_set_psd_layer_hidden(session: &mut Session, params: &Value) -> CommandRes
         .map(|asset| std::path::PathBuf::from(&asset.path))
         .filter(|path| disccraft_photo::is_document(path))
         .ok_or_else(|| format!("menu {} is not made from a PSD", menu_id.0))?;
-    let tree = disccraft_photo::psd_layer_tree(&path).map_err(|error| error.to_string())?;
+    // M6.1523: a layer made a button is in its set.
+    let tree = disccraft_photo::psd_layer_tree_with_sets(&path, &disccraft_menu::layer_sets(menu))
+        .map_err(|error| error.to_string())?;
     let tree = seen_tree(session, menu_id, &tree);
     let (node, in_set) = match wanted {
         (Some(id), _) => psd_layer(&tree, false, &|node, _| node.id.map(u64::from) == Some(id)),

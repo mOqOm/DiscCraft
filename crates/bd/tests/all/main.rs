@@ -28,6 +28,7 @@ mod hd_on_sd;
 mod hd_project_formats;
 mod joined_recordings;
 mod kept_frames;
+mod kept_size;
 mod kept_source;
 mod late_pictures;
 mod long_mpeg2_gops;

@@ -98,6 +98,30 @@ pub fn picture_subtitles_end(path: &Path, track: &SubtitleTrack) -> Option<Tick>
         .max()
 }
 
+/// M6.1522: when the pictures that `track` shows of the subtitle file `path` (a `.sup`, or the `.idx` of a VobSub) are on
+/// the timeline: each one's number among the file's (of its stream) and its start and end there, in the file's order.
+/// Those the timeline shows no part of are left out. `None` when the file cannot be read or holds no pictures. The file
+/// is read once as it is (its times only, as [`picture_subtitles_end`] reads it).
+#[must_use]
+pub fn picture_subtitle_times(
+    path: &Path,
+    track: &SubtitleTrack,
+) -> Option<Vec<(usize, Tick, Tick)>> {
+    Some(
+        file_times(path, track.stream)?
+            .iter()
+            .enumerate()
+            .filter_map(|(number, (start, end))| {
+                let (start, end) = track.on_timeline(
+                    Tick(start.saturating_mul(TICKS)),
+                    Tick(end.saturating_mul(TICKS)),
+                )?;
+                Some((number, start, end))
+            })
+            .collect(),
+    )
+}
+
 /// When each picture of stream `stream` of the file `path` shows (90 kHz, in the file), remembered for the file as it is.
 fn file_times(path: &Path, stream: u8) -> Option<Arc<[(i64, i64)]>> {
     static KNOWN: OnceLock<Known> = OnceLock::new();

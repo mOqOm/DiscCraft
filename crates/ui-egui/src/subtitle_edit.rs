@@ -318,7 +318,11 @@ impl DiscCraftApp {
         now: f64,
         (num, den): (u32, u32),
     ) {
-        let target = self.subtitle_target(id);
+        // M6.1522: a disc's subtitle pictures go on the disc as they are: none is added or trimmed there (the engine
+        // refuses it), and they have no clips to go to.
+        let target = self
+            .subtitle_target(id)
+            .filter(|track| self.picture_track_path(id, *track).is_none());
         let cues = target
             .map(|track| self.subtitle_spans(id, track))
             .unwrap_or_default();

@@ -12,6 +12,7 @@ use disccraft_project::{AudioClip, Tick, TimelineId};
 use serde_json::{Value, json};
 
 use super::subtitle::{CueTimes, set_times, take_cues};
+use super::subtitle_pictures::{ONE_BY_ONE, refuse_pictures};
 use super::timeline::{
     audio_clip_span, clip_places, clip_spans, is_linked, run_move_audio, run_move_chapter,
     run_move_video, run_remove_audio_clip, run_remove_video, run_trim_audio, run_trim_video,
@@ -235,6 +236,8 @@ fn shown_cues(
         .assets
         .get(&subtitle.asset)
         .ok_or_else(|| "the subtitle track's file is not in the project".to_string())?;
+    // M6.1522: (read as text, they stopped at "expected a start and an end timecode").
+    refuse_pictures(asset, ONE_BY_ONE)?;
     let cues =
         disccraft_menu::subtitle_file::track_cues(subtitle, asset, &session.project.settings)
             .map_err(|error| error.to_string())?;

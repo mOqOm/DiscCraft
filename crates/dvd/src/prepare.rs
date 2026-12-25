@@ -249,6 +249,39 @@ pub(crate) struct PreparedTitle {
     pub(crate) audio_tracks: Vec<PreparedAudio>,
 }
 
+impl PreparedTitle {
+    /// The files it is muxed from (M6.1499).
+    pub(crate) fn files(&self) -> Vec<&Path> {
+        std::iter::once(self.video_path.as_path())
+            .chain(self.sound_files())
+            .collect()
+    }
+
+    /// M6.1514: the files its sound is muxed from (a Blu-ray's HD title has no video of its).
+    pub(crate) fn sound_files(&self) -> Vec<&Path> {
+        let audio = self.audio_tracks.iter().map(PreparedAudio::path);
+        self.transcoded_audio
+            .as_deref()
+            .into_iter()
+            .chain(audio)
+            .collect()
+    }
+}
+
+impl PreparedAudio {
+    /// Its file.
+    fn path(&self) -> &Path {
+        match self {
+            Self::Ac3(path)
+            | Self::Dts(path)
+            | Self::Mp2(path)
+            | Self::Wav(path)
+            | Self::DelayedDts { path, .. }
+            | Self::DelayedAc3 { path, .. } => path,
+        }
+    }
+}
+
 /// Internal scan result used to allocate bitrate.
 #[derive(Default)]
 struct Scan {
@@ -329,10 +362,9 @@ fn program_stream_fits(path: &Path, standard: VideoStandard) -> bool {
         && !crate::demux::is_evened(path)
 }
 
-/// The video elementary stream and the AC-3 sound (when it has any) of the program stream at `path`, taken out
-/// once into the cache: the video goes on the disc as it is (repackaged, not encoded again), and so does the
-/// sound. `None` for the sound when the stream has no AC-3.
-fn demuxed_streams(path: &Path, cache_dir: &Path) -> Result<(PathBuf, Option<PathBuf>), DvdError> {
+/// The key of what [`demuxed_streams`] takes out of `path` into `cache_dir`, and its files there: the video, the sound
+/// and the one that tells they are whole.
+fn demuxed_names(path: &Path, cache_dir: &Path) -> Result<(u64, [PathBuf; 3]), DvdError> {
     let metadata =
         disccraft_transcode::document_metadata(path).map_err(|err| crate::io_error(path, err))?;
     let (secs, nanos) = modified_time(&metadata)?;
@@ -346,9 +378,16 @@ fn demuxed_streams(path: &Path, cache_dir: &Path) -> Result<(PathBuf, Option<Pat
         seed = fnv1a64(b"closed", seed);
     }
     seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
-    let video = crate::cache::file(cache_dir, &format!("{seed:016x}.demux.m2v"));
-    let sound = crate::cache::file(cache_dir, &format!("{seed:016x}.demux.ac3"));
-    let marker = crate::cache::file(cache_dir, &format!("{seed:016x}.demux.ok"));
+    let name =
+        |extension: &str| crate::cache::file(cache_dir, &format!("{seed:016x}.demux.{extension}"));
+    Ok((seed, [name("m2v"), name("ac3"), name("ok")]))
+}
+
+/// The video elementary stream and the AC-3 sound (when it has any) of the program stream at `path`, taken out
+/// once into the cache: the video goes on the disc as it is (repackaged, not encoded again), and so does the
+/// sound. `None` for the sound when the stream has no AC-3.
+fn demuxed_streams(path: &Path, cache_dir: &Path) -> Result<(PathBuf, Option<PathBuf>), DvdError> {
+    let (seed, [video, sound, marker]) = demuxed_names(path, cache_dir)?;
     if !(marker.is_file() && video.is_file()) {
         fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
         let number = part_tag();
@@ -1303,24 +1342,14 @@ pub(crate) fn wants_pcm(project: &Project, asset: disccraft_project::AssetId) ->
             .is_some_and(|asset| asset.transcode_audio == disccraft_project::TranscodeAudio::Pcm)
 }
 
-/// The clips of `track` joined as Dolby Digital without decoding them, when they are all AC-3 files of one form
-/// (48 kHz, one bit rate and channel layout): each clip's part of its file cut at its frames (as a trimmed clip is),
-/// placed where the clip starts by silent frames of the same form in between (to the nearest frame, 32 ms). M6.844: a
-/// clip's last frame sounds on behind its end, so a clip ends at the frame nearest to where the next one starts: every
-/// clip was up to a frame later than the one before it, 16 ms on average, and half a second behind its picture after
-/// thirty. `None` when they are not all of one form (they are
-/// decoded and joined then). Kept in `cache_dir`, named by the clips.
-///
-/// # Errors
-///
-/// [`DvdError::Unsupported`] when a file cannot be read as AC-3, and I/O errors.
-fn ac3_clip_sequence(
+/// What [`ac3_clip_sequence`] joins of `track` (M6.1483: also asked for the room a build needs, [`sound_made_bytes`]):
+/// `None` when its clips are not all AC-3 files of one form.
+fn ac3_sequence(
     project: &Project,
     track: &disccraft_project::AudioTrack,
     cache_dir: &Path,
-) -> Result<Option<PathBuf>, DvdError> {
+) -> Result<Option<Ac3Sequence>, DvdError> {
     use std::hash::{Hash, Hasher};
-    use std::io::Write;
     let clips = track.clips();
     let mut files = Vec::with_capacity(clips.len());
     let mut form = None;
@@ -1351,7 +1380,6 @@ fn ac3_clip_sequence(
     } else {
         1.0 / 25.0
     };
-    fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (clip, path) in &files {
         (
@@ -1383,6 +1411,80 @@ fn ac3_clip_sequence(
         "each ends at the next".hash(&mut hasher);
     }
     let out = crate::cache::file(cache_dir, &format!("ac3seq{:016x}.ac3", hasher.finish()));
+    Ok(Some(Ac3Sequence {
+        files,
+        pieces,
+        form: (kbps, acmod, lfe),
+        frame,
+        out,
+    }))
+}
+
+/// The clips of a track joined as Dolby Digital by their frames ([`ac3_sequence`]).
+struct Ac3Sequence {
+    /// Each clip with its file.
+    files: Vec<(disccraft_project::AudioClip, PathBuf)>,
+    /// Where each clip's first frame sounds (samples), and its frames.
+    pieces: Vec<(u64, u64)>,
+    /// Their bit rate (kbit/s), channel layout and low-frequency channel.
+    form: (u32, u8, bool),
+    /// A frame of the disc, in seconds.
+    frame: f64,
+    /// Where it is kept.
+    out: PathBuf,
+}
+
+impl Ac3Sequence {
+    /// Its bytes: its silent frames and the clips' frames heard, all of one size (48 kHz).
+    fn bytes(&self) -> u64 {
+        let next_of = |index: usize| {
+            self.pieces
+                .get(index.saturating_add(1))
+                .map(|(start, _)| *start)
+        };
+        let mut at = 0u64;
+        let frames = self
+            .pieces
+            .iter()
+            .enumerate()
+            .fold(0u64, |sum, (index, (start, count))| {
+                let (silence, heard) = next_ac3_piece(&mut at, *start, *count, next_of(index));
+                sum.saturating_add(silence).saturating_add(heard)
+            });
+        let (kbps, _, _) = self.form;
+        frames.saturating_mul(u64::from(kbps).saturating_mul(4))
+    }
+}
+
+/// The clips of `track` joined as Dolby Digital without decoding them, when they are all AC-3 files of one form
+/// (48 kHz, one bit rate and channel layout): each clip's part of its file cut at its frames (as a trimmed clip is),
+/// placed where the clip starts by silent frames of the same form in between (to the nearest frame, 32 ms). M6.844: a
+/// clip's last frame sounds on behind its end, so a clip ends at the frame nearest to where the next one starts: every
+/// clip was up to a frame later than the one before it, 16 ms on average, and half a second behind its picture after
+/// thirty. `None` when they are not all of one form (they are
+/// decoded and joined then). Kept in `cache_dir`, named by the clips.
+///
+/// # Errors
+///
+/// [`DvdError::Unsupported`] when a file cannot be read as AC-3, and I/O errors.
+fn ac3_clip_sequence(
+    project: &Project,
+    track: &disccraft_project::AudioTrack,
+    cache_dir: &Path,
+) -> Result<Option<PathBuf>, DvdError> {
+    use std::io::Write;
+    let Some(Ac3Sequence {
+        files,
+        pieces,
+        form: (kbps, acmod, lfe),
+        frame,
+        out,
+    }) = ac3_sequence(project, track, cache_dir)?
+    else {
+        return Ok(None);
+    };
+    fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
+    let next_of = |index: usize| pieces.get(index.saturating_add(1)).map(|(start, _)| *start);
     // M6.1188: made once, however many titles want it at the same time.
     let lock = crate::cache::making(&out);
     let _alone = crate::cache::alone(&lock);
@@ -6192,7 +6294,8 @@ fn leading_seed(input: &Path, seed: u64) -> u64 {
 }
 
 /// A video whose pictures are shown otherwise than by their numbers alone, which were converted as they are coded:
-/// mirrored (M6.959), in HDR or wide colours (M6.1096), or in HDR of more light than most (M6.1123).
+/// mirrored (M6.959), in HDR or wide colours (M6.1096), in HDR of more light than most (M6.1123), or MPEG-1 with its
+/// chroma between two pixels (M6.1500).
 fn shown_otherwise_seed(input: &Path, seed: u64) -> u64 {
     let mut seed = seed;
     if disccraft_transcode::is_mirrored(input) {
@@ -6203,6 +6306,13 @@ fn shown_otherwise_seed(input: &Path, seed: u64) -> u64 {
     }
     if disccraft_transcode::is_bright_film(input) {
         seed = fnv1a64(b"bright film", seed);
+    }
+    // M6.1513: the fields of an interlaced film of HDR or wide colours had their colours mixed.
+    if disccraft_transcode::has_wide_fields(input) {
+        seed = fnv1a64(b"wide fields", seed);
+    }
+    if disccraft_transcode::has_chroma_between(input) {
+        seed = fnv1a64(b"chroma between", seed);
     }
     seed
 }
@@ -6631,6 +6741,10 @@ fn slideshow_seed(project: &Project, slideshow: &Slideshow, seed: u64) -> Result
         // M6.797: a photo whose colours are not sRGB's was shown in the wrong colours.
         if disccraft_transcode::has_own_colours(path) {
             seed = fnv1a64(b"in srgb", seed);
+            // M6.1513: a photo of PQ that says it is brighter than 1,000 cd/m² had its highlights white.
+            if disccraft_transcode::is_bright_still(path) {
+                seed = fnv1a64(b"bright", seed);
+            }
         }
         // Interpret Footage: pixels of another shape make another picture (as a video's transcode key has it; the
         // keys of the others stay as they were).
@@ -9680,9 +9794,10 @@ pub fn estimate(project: &Project) -> Result<Estimate, DvdError> {
 }
 
 /// M6.1477: asks of the video `asset`, whose file is `path`, all that the estimate asks of its index and of its opening, one
-/// after the other (also of a file opened before, whose index may be gone); the answers are remembered. Only a few indexes
-/// and open files are kept (`ts_index`, `media_cache`): of a project with more files than that, each was gone by the time it
-/// was asked about, and was read through again for the estimate's sounds and once more for its sizes.
+/// after the other (also of a file opened before, whose index may be gone); the answers are remembered. Only a few open files
+/// and some of the indexes (M6.1480: as many as their room allows) are kept (`media_cache`, `ts_index`): of a project with
+/// more files than that, each was gone by the time it was asked about, and was read through again for the estimate's sounds
+/// and once more for its sizes.
 fn ask_ahead(project: &Project, asset: AssetId, path: &Path) {
     let goes_as_is = asset_goes_as_is(project, asset);
     let _ = plays_its_dts(project, asset);
@@ -10019,6 +10134,116 @@ pub fn transcode_status(
             (asset.id, status)
         })
         .collect()
+}
+
+/// M6.1478: what a DVD's build of `project` takes out into `cache_dir` of the videos that go on the disc as they are, bytes:
+/// a program or transport stream's video and its sound, and an elementary stream whose first GOP is closed in a copy
+/// ([`passthrough_video`]), each counted as large as its file (they come out a little smaller), but for those that are in
+/// the cache already. Nothing for a Blu-ray. The room a build needs counted only the videos it converts: a DVD-9 of six
+/// titles of program streams (8.2 GB) took 8.0 GB in the cache besides the disc's 8.5, and was told it needed 8.5.
+#[must_use]
+pub fn taken_out_bytes(project: &Project, cache_dir: &Path) -> u64 {
+    if project.settings.kind != DiscKind::Dvd {
+        return 0;
+    }
+    let _look = OneLook::new();
+    let mut files = std::collections::BTreeSet::new();
+    for timeline in project.timelines.values() {
+        for asset in std::iter::once(&timeline.video).chain(&timeline.more_video) {
+            let found = project.assets.get(asset);
+            if let Some(asset) = found.filter(|asset| asset.kind == AssetKind::Video) {
+                let media = asset.media_file();
+                let path: &Path = &media;
+                let _ = files.insert(path.to_path_buf());
+            }
+        }
+    }
+    let standard = project.settings.standard;
+    files
+        .iter()
+        .filter(|path| passes_through(project, path) && !taken_out(path, standard, cache_dir))
+        .map(|path| fs::metadata(path).map_or(0, |metadata| metadata.len()))
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// M6.1483: what the build of `project` writes into `cache_dir` for its sound and is not there yet, about (asked for the
+/// room a build needs before it begins: it counted no sound, and a Blu-ray of three hours joined 605 MB of Dolby Digital
+/// there): the Dolby Digital it joins by its frames ([`ac3_clip_sequence`]), and the sound it converts, each clip's file
+/// decoded (a WAV of its length) and what is made of them (Dolby Digital or LPCM, at the rate the estimate counts). What it
+/// cuts or moves of sound that goes on the disc as it is, DTS, and the sound taken out with a DVD's video
+/// ([`taken_out_bytes`]) are not counted.
+#[must_use]
+pub fn sound_made_bytes(project: &Project, cache_dir: &Path) -> u64 {
+    let _look = OneLook::new();
+    let counted = with_clip_sounds(project);
+    counted
+        .timelines
+        .values()
+        .flat_map(|timeline| &timeline.audio)
+        .map(|track| track_made_bytes(&counted, track, cache_dir))
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// [`sound_made_bytes`] of one audio track.
+fn track_made_bytes(
+    project: &Project,
+    track: &disccraft_project::AudioTrack,
+    cache_dir: &Path,
+) -> u64 {
+    let as_it_is = !matches!(crate::dts_track::of_track(project, track), DtsTrack::None)
+        || crate::ac3_track::of_track(project, track).is_some();
+    if track.is_empty() || as_it_is {
+        return 0;
+    }
+    if !track.more.is_empty() && track.stream == 0 {
+        match ac3_sequence(project, track, cache_dir) {
+            Ok(Some(joined)) if joined.out.is_file() => return 0,
+            Ok(Some(joined)) => return joined.bytes(),
+            Ok(None) => {}
+            Err(_) => return 0,
+        }
+    }
+    // The clips' files that are decoded, when that is not in the cache yet, and as long as they play.
+    let seconds: f64 = track
+        .clips()
+        .iter()
+        .filter(|(_, clip)| {
+            asset_path(project, clip.asset).is_ok_and(|path| {
+                audio_status(project, &path, Some(cache_dir)) == TranscodeStatus::Untranscoded
+            })
+        })
+        .filter_map(|(_, clip)| clip_sound_seconds(project, clip.asset))
+        .sum();
+    let channels = track_converted_channels(project, track);
+    let decoded = converted_lpcm_bitrate(channels);
+    let made = if wants_pcm(project, track.asset) {
+        decoded
+    } else {
+        converted_ac3_rate(project, track.asset, channels)
+    };
+    let bits = seconds * (f64::from(decoded) + f64::from(made));
+    // `as` saturates (and makes 0 of what is not a number); sound is far inside the range.
+    (bits / 8.0).round() as u64
+}
+
+/// Whether what a DVD's build takes out of `path` into `cache_dir` is there, or it takes nothing out: the one video of a
+/// title is taken out by its index when it can be ([`prepare_title_video`]), a clip of several as [`passthrough_video`]
+/// takes it out (a program stream that fits a DVD by its packs, an elementary stream whose first GOP is closed in a copy).
+/// Either one will do.
+fn taken_out(path: &Path, standard: VideoStandard, cache_dir: &Path) -> bool {
+    let by_index = container_video(path, standard).is_some();
+    let program = is_program_stream_file(path);
+    let closed = !program && crate::open_start::is_closed_for_disc(path);
+    if !(by_index || program || closed) {
+        return true;
+    }
+    let demuxed = || {
+        demuxed_names(path, cache_dir)
+            .is_ok_and(|(_, [video, _, marker])| marker.is_file() && video.is_file())
+    };
+    (by_index && crate::demux::video_in_cache(path, cache_dir))
+        || (program && demuxed())
+        || (closed && crate::open_start::closed_copy_in_cache(path, cache_dir))
 }
 
 /// Status of a video asset: passthrough, or the cached `<key>.m2v` with its `.ok` marker.

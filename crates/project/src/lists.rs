@@ -21,9 +21,9 @@ fn default_slide_duration() -> Tick {
 /// Default transition length (Encore's 2 seconds).
 pub const DEFAULT_TRANSITION_DURATION: Tick = Tick(2 * 254_016_000_000);
 /// Shortest transition (0.1 s).
-pub(crate) const MIN_TRANSITION_DURATION: Tick = Tick(25_401_600_000);
+pub const MIN_TRANSITION_DURATION: Tick = Tick(25_401_600_000);
 /// Longest transition (10 s).
-pub(crate) const MAX_TRANSITION_DURATION: Tick = Tick(2_540_160_000_000);
+pub const MAX_TRANSITION_DURATION: Tick = Tick(2_540_160_000_000);
 
 fn default_transition_duration() -> Tick {
     DEFAULT_TRANSITION_DURATION
@@ -300,11 +300,11 @@ fn is_origin(position: &[u32; 2]) -> bool {
     *position == [0, 0]
 }
 
-/// Minimum slide duration.
-pub(crate) const MIN_SLIDE_DURATION: Tick = Tick(127_008_000_000); // 0.5 s
+/// Minimum slide duration (0.5 s).
+pub const MIN_SLIDE_DURATION: Tick = Tick(127_008_000_000);
 
-/// Maximum slide duration.
-pub(crate) const MAX_SLIDE_DURATION: Tick = Tick(914_457_600_000_000); // 1 h
+/// Maximum slide duration (1 h).
+pub const MAX_SLIDE_DURATION: Tick = Tick(914_457_600_000_000);
 
 /// The shortest a slide of a show fitted to its sounds is shown (M6.1048: three pictures. One shown for less than a picture
 /// left two chapters in one group of pictures, and the build stopped).

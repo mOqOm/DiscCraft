@@ -14,8 +14,8 @@ AppImage runs it with `disccraft-cli` as its first argument.
 
 ```
 disccraft-cli commands [--json]
-disccraft-cli exec <project.dcproj> <command> [params-json]
-disccraft-cli run <project.dcproj> <script.jsonl>
+disccraft-cli exec <project.dcproj> <command> [params-json] [--replace]
+disccraft-cli run <project.dcproj> <script.jsonl> [--replace]
 disccraft-cli inspect <project.dcproj> [--json]
 disccraft-cli build <project.dcproj> --out <dir>
 disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
@@ -35,6 +35,12 @@ disccraft-cli --version
   Lines starting with `#` or `//` are ignored. A script may be up to 16 MB. What has changed at the end is saved to the file of the
   project the script is in then: after `file.open` or `file.saveAs` that one, not the one named on the command line.
   `file.open` and `file.new` in a script drop unsaved changes, so put a `file.save` before them.
+- When another program (another `run`, the window) saved the project's file after `exec` or `run` opened it, nothing is
+  written: it ends with an error that says so and what to do (`‹path›: another program saved the project's file after
+  DiscCraft opened it here (‹n› bytes then, ‹n› now), so the changes were not written: run again …`). Run it again to
+  work on the file as it is now, or give `--replace` to save over the other program's changes. In a script, `file.save`
+  and `file.saveAs` to the project's own file are refused the same way, and saved over with `"replace": true`
+  ([25.1](25-commands.md#251-projects-file)). A file whose time alone moved is saved without an error.
 - `inspect` provides a project summary (use `--json` for the JSON of `project.inspect`).
 - `build` creates a folder with `--out`, an image with `--iso`, or a DVD DDP Image in that folder with `--ddp`. Use
   `--cache` to specify the location for converted assets, and `--audio-language` to specify the language (ISO 639-1) for

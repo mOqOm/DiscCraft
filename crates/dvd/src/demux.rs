@@ -744,12 +744,7 @@ pub(crate) fn demux_to_cache(
         }
     };
     let (name, extension) = match &sound {
-        // "4": M6.1190, and in the middle of a group of pictures where packets were lost.
-        None if is_held_within(path) => ("demux-video-4".to_owned(), "m2v"),
-        // "3": each at its time, where a recording was paused (M6.1082).
-        None if is_evened(path) => ("demux-video-3".to_owned(), "m2v"),
-        // "2": without the picture a recording is cut in (M6.783).
-        None => ("demux-video-2".to_owned(), "m2v"),
+        None => (video_part_name(path).to_owned(), "m2v"),
         Some((.., Some(mark))) => (format!("{MOVED}{mark}"), "ac3"),
         // M6.826: files whose times waver only, so that the others' sound is not taken out again.
         Some((_, kept, _)) if kept.was_broken => (MENDED.to_owned(), "ac3"),
@@ -1063,6 +1058,66 @@ fn coded_as_a_blu_rays(path: &Path, format: BdVideoFormat) -> bool {
     file.find(Kind::Video, |codec| *codec == Codec::H264)
         .is_some_and(|index| h264_fits(path, &source, &file, index, format))
         && video_start_90k(&file).is_some()
+}
+
+/// M6.1478: the bytes of the video of a file that goes on a Blu-ray as it is: its pictures alone, those of a transport or
+/// program stream as its index has them (ISO/IEC 13818-1 2.4.3: without the packets that carry them) and those of an MP4
+/// or QuickTime file as its video track's samples (ISO/IEC 14496-12 8.7.3), M6.1483: those of a Matroska file as its video
+/// track's frames (it was the file's size, its sound and the blocks' headers counted too); the file's size for others. The
+/// estimate took the file's size, which counts the packets' headers (each 192-byte packet of a Blu-ray clip carries 184
+/// bytes of the stream) and the file's other streams (its sound, which is counted as the title's sound as well): a
+/// Blu-ray of three hours of an H.264 .m2ts that filled 98.8 % of a BD-25 was estimated 4.5 % larger than it came out,
+/// past the disc (7.2 % with its sound in the file). `None` when the file cannot be read.
+#[must_use]
+pub(crate) fn kept_video_bytes(path: &Path) -> Option<u64> {
+    // Asked each time the disc is estimated: answered once per file (its size and time).
+    static KNOWN: Answers<(), u64> = Answers::new();
+    let count = || {
+        container_video_bytes(path)
+            .or_else(|| crate::demux_mp4::video_bytes(path))
+            .or_else(|| crate::demux_mkv::video_bytes(path))
+            .or_else(|| fs::metadata(path).ok().map(|metadata| metadata.len()))
+    };
+    KNOWN.of(path, (), count)
+}
+
+/// The bytes of the units of the video (H.264 or MPEG-2) of the transport or program stream `path` ([`kept_video_bytes`]).
+fn container_video_bytes(path: &Path) -> Option<u64> {
+    if !is_container(path) {
+        return None;
+    }
+    let (_, file) = open(path)?;
+    let index = file.find(Kind::Video, |codec| {
+        matches!(codec, Codec::H264 | Codec::Mpeg2Video)
+    })?;
+    let stream = file.streams.get(index)?;
+    Some(stream.units.iter().map(|unit| u64::from(unit.size)).sum())
+}
+
+/// The name in the cache of the video that [`demux_to_cache`] takes out of `path`.
+fn video_part_name(path: &Path) -> &'static str {
+    if is_held_within(path) {
+        // "4": M6.1190, and in the middle of a group of pictures where packets were lost.
+        "demux-video-4"
+    } else if is_evened(path) {
+        // "3": each at its time, where a recording was paused (M6.1082).
+        "demux-video-3"
+    } else {
+        // "2": without the picture a recording is cut in (M6.783).
+        "demux-video-2"
+    }
+}
+
+/// M6.1478: whether the video of `path` is in `cache_dir`, taken out of it ([`demux_to_cache`]) by a build before.
+pub(crate) fn video_in_cache(path: &Path, cache_dir: &Path) -> bool {
+    let Ok(key) = audio_cache_key(path) else {
+        return false;
+    };
+    let name = video_part_name(path);
+    let in_cache = |extension: &str| {
+        crate::cache::file(cache_dir, &format!("{key}.{name}.{extension}")).is_file()
+    };
+    in_cache("ok") && in_cache("m2v")
 }
 
 /// The H.264 pictures of the transport stream `path` as its index tells them (times in 90 kHz; offsets and

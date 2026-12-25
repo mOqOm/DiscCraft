@@ -96,6 +96,8 @@ fn empty_it(file: &Path) -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn a_file_is_not_read_again_for_the_same_question() -> Result<(), Box<dyn Error>> {
+    // (As if their pictures had been read: files only asked what they are stay open, up to 64. M6.1486)
+    disccraft_transcode::few_files_stay_open_for_tests();
     let dir = disccraft_test_support::TempDir::new("asked-once")?;
     let stream = video(60)?;
     let mut project = Project::default();

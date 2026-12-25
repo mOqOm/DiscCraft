@@ -407,6 +407,11 @@ pub(crate) enum HdSource {
 }
 
 impl HdSource {
+    /// M6.1499: the file of the project its pictures are read from as the clip is written, where they are left in it.
+    pub(crate) fn left_in_its_file(&self) -> Option<&Path> {
+        matches!(self, Self::Samples(_) | Self::Transport(_)).then(|| self.path())
+    }
+
     fn path(&self) -> &Path {
         match self {
             Self::Encoded(path) | Self::File(path) => path,
@@ -1263,7 +1268,8 @@ pub(crate) fn hd_title(
         parts
     };
     let (streams, units, moved) = join_hd_clips_moved(parts, (fps_num, fps_den))?;
-    let mut subtitles = disccraft_dvd::subtitle_tracks_sized(
+    // M6.1488: as they were drawn for the build's check of the project.
+    let mut subtitles = disccraft_dvd::bd_subtitle_tracks(
         project,
         timeline,
         title.first_pts,
@@ -2576,7 +2582,7 @@ fn hash_misread_streams(source: &Path, hasher: &mut std::collections::hash_map::
 }
 
 /// Adds to an encode's name that the pictures of `source` were encoded another way round, at other times (M6.1019), or in
-/// other colours (M6.1096), than its file says they are shown.
+/// other colours (M6.1096; M6.1500: MPEG-1's half a pixel aside), than its file says they are shown.
 fn hash_shown_otherwise(source: &Path, hasher: &mut std::collections::hash_map::DefaultHasher) {
     use std::hash::Hash;
     // M6.847: the graphics card did not turn a Matroska file's pictures, when they are coded in the size they are shown in.
@@ -2594,6 +2600,14 @@ fn hash_shown_otherwise(source: &Path, hasher: &mut std::collections::hash_map::
     // M6.1123: the brightest parts of an HDR film of more light than most were white.
     if disccraft_transcode::is_bright_film(source) {
         "bright film".hash(hasher);
+    }
+    // M6.1513: and the fields of an interlaced one had their colours mixed.
+    if disccraft_transcode::has_wide_fields(source) {
+        "wide fields".hash(hasher);
+    }
+    // M6.1500: MPEG-1's chroma, between two pixels, was taken for chroma on the first: its colours half a pixel aside.
+    if disccraft_transcode::has_chroma_between(source) {
+        "chroma between".hash(hasher);
     }
     // M6.1019: clips joined by copying were encoded with their pictures evenly spread over the file.
     if disccraft_transcode::is_joined_apart(source) {

@@ -103,7 +103,10 @@ impl DiscCraftApp {
             .map(|(_, track, _)| track);
         let from = (clip.from.0 == id && clip.from.1 < tracks).then_some(clip.from.1);
         let track = chosen.or(from).or_else(|| self.subtitle_target(id))?;
-        Some((id, track))
+        // M6.1522: not onto a disc's subtitle pictures (Edit ▸ Paste is grey).
+        self.picture_track_path(id, track)
+            .is_none()
+            .then_some((id, track))
     }
 
     /// The subtitle clip `cue` of `track` as a [`CueClip`].
@@ -135,9 +138,10 @@ impl DiscCraftApp {
             ctx.copy_text(clip.text.clone());
         }
         self.cue_clipboard = Some(clip);
-        // What was copied last is what Paste makes.
+        // What was copied last is what Paste makes (M6.1506: not the things a menu's direct selection tool chose).
         self.project_clipboard = Selection::None;
         self.button_clipboard.buttons.clear();
+        self.choice_clipboard = None;
         true
     }
 
@@ -248,7 +252,8 @@ impl DiscCraftApp {
     }
 
     /// Whether a clip `length` ticks long fits on `track` from `at`: it starts inside no clip and runs into none.
-    fn subtitle_clip_fits(
+    /// M6.1522: none goes on a track of a disc's subtitle pictures.
+    pub(crate) fn subtitle_clip_fits(
         &mut self,
         (id, track): (TimelineId, usize),
         at: i64,
@@ -256,6 +261,7 @@ impl DiscCraftApp {
     ) -> bool {
         let end = at.saturating_add(length);
         at >= 0
+            && self.picture_track_path(id, track).is_none()
             && self
                 .track_cues(id, track)
                 .iter()

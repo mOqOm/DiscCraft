@@ -1251,6 +1251,7 @@ impl DiscCraftApp {
         };
         let Some(at) = wanted else {
             self.preview_playback = None;
+            self.preview_out = None;
             return;
         };
         let streams = (self.preview.audio, self.preview.subtitle);
@@ -1271,6 +1272,8 @@ impl DiscCraftApp {
             self.preview_playback = None;
             let resume = self.preview_resume.take();
             self.preview_playback = Some(self.start_preview_title(at, resume));
+            // (Taken by a playback with sound.)
+            self.preview_out = None;
         }
         self.follow_disc_picture();
 
@@ -1450,7 +1453,11 @@ impl DiscCraftApp {
             let total = id.map_or(0.0, |id| self.timeline_seconds(id));
             match next {
                 Some(next) if next < total - 2.0 * half_frame => {
-                    self.preview_playback = None;
+                    // M6.1521: the sound goes on on the output that is open (each clip opened one).
+                    let ended = self.preview_playback.take();
+                    self.preview_out = ended
+                        .and_then(|playback| playback._audio)
+                        .map(crate::audio_out::AudioOut::kept);
                     // A little past the join, so the clip found there is the next one.
                     self.preview_resume = Some(next + 0.1 * half_frame);
                 }
@@ -1818,7 +1825,7 @@ impl DiscCraftApp {
             self.status = left_off.unwrap_or_else(|| note.to_owned());
         }
         playback._audio = match (device, player.audio()) {
-            (Some(device), Some(feed)) => match device.play(feed) {
+            (Some(device), Some(feed)) => match device.play_on(feed, self.preview_out.take()) {
                 Ok(out) => Some(out),
                 Err(message) => {
                     self.status = tlf!("Playing without sound: {message}", message = message);
@@ -2141,11 +2148,13 @@ impl DiscCraftApp {
         }
     }
 
-    /// One audio clip of a slideshow, playing from `from` seconds into it.
+    /// One audio clip of a slideshow, playing from `from` seconds into it, on the output of the one `before` it when that is
+    /// the same (M6.1521).
     fn start_slide_sound(
         &mut self,
         path: PathBuf,
         from: f64,
+        before: Option<crate::audio_out::AudioOut>,
     ) -> Option<(Player, Option<crate::audio_out::AudioOut>)> {
         let device = match crate::audio_out::AudioDevice::open_default() {
             Ok(device) => device,
@@ -2164,13 +2173,15 @@ impl DiscCraftApp {
         };
         // An audio file has no picture: the player plays its sound alone, to its end.
         let player = Player::start_sized(path, Some(audio), from, self.preview_fps(), None);
-        let out = player.audio().and_then(|feed| match device.play(feed) {
-            Ok(out) => Some(out),
-            Err(message) => {
-                self.status = tlf!("Playing without sound: {message}", message = message);
-                None
-            }
-        });
+        let out = player
+            .audio()
+            .and_then(|feed| match device.play_on(feed, before) {
+                Ok(out) => Some(out),
+                Err(message) => {
+                    self.status = tlf!("Playing without sound: {message}", message = message);
+                    None
+                }
+            });
         Some((player, out))
     }
 
@@ -2327,8 +2338,11 @@ impl DiscCraftApp {
             .as_ref()
             .is_some_and(|(_, player, _)| !matches!(player.status(), PlayerStatus::Playing));
         if !play.silent && !finished && !place.waiting && (play.sound.is_none() || ended) {
+            // (M6.1521: the next plays on the output of the one before.)
+            let mut before = None;
             let next = match play.sound.take() {
-                Some((clip, ..)) => {
+                Some((clip, _, out)) => {
+                    before = out.map(crate::audio_out::AudioOut::kept);
                     let next = clip.saturating_add(1);
                     if next < play.clips.len() {
                         Some((next, 0.0))
@@ -2347,7 +2361,7 @@ impl DiscCraftApp {
             play.sound = next
                 .and_then(|(clip, from)| Some((clip, play.clips.get(clip)?.0.clone(), from)))
                 .and_then(|(clip, path, from)| {
-                    let (player, out) = self.start_slide_sound(path, from)?;
+                    let (player, out) = self.start_slide_sound(path, from, before)?;
                     Some((clip, player, out))
                 });
             play.silent = play.sound.is_none();

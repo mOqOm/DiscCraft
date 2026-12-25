@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use craft_cms::Builtin;
 use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
 use disccraft_photo::{
-    Image8, OwnStill, WideColours, is_heif_of_other_light, load_image, load_menu_background,
-    own_still, picture_size, small_picture,
+    Image8, OwnStill, WideColours, is_bright_still, is_heif_of_other_light, load_image,
+    load_menu_background, own_still, picture_size, small_picture,
 };
 use disccraft_test_support::TempDir;
 
@@ -734,4 +734,211 @@ fn a_still_has_the_colours_of_a_film() {
         "cut.avif",
         &avif[..codes]
     )));
+}
+
+/// The mastering display of BT.2020's primaries and D65 at `nits` and 0.005 cd/m², as ITU-T H.265 D.2.28 and `mdcv` have
+/// it (a PNG's `mDCV` lists the primaries in another order, and the light in the same place).
+fn display(nits: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    for value in [
+        13_250_u16, 34_500, 7_500, 3_000, 34_000, 16_000, 15_635, 16_450,
+    ] {
+        data.extend(value.to_be_bytes());
+    }
+    data.extend((nits * 10_000).to_be_bytes());
+    data.extend(50_u32.to_be_bytes());
+    data
+}
+
+/// M6.1513: a still of PQ that says how bright it goes (a PNG's `cLLI` or `mDCV`, a HEIF picture's `clli` or `mdcv`) has
+/// the colours of a film that says the same (M6.1123: its brightest pixel, no brighter than the display it was made on,
+/// else the display): what is above 1,000 cd/m² keeps its shades. It had been taken for 1,000, all of that white. One that
+/// says 1,000 or nothing comes out as before, to the byte.
+#[test]
+fn a_still_that_says_its_light_keeps_its_highlights() {
+    use filmcraft_color::{ColorInfo, Primaries, Transfer};
+    let dir = TempDir::new("still-light").unwrap();
+    let pq = ColorInfo {
+        primaries: Primaries::Bt2020,
+        transfer: Transfer::Pq,
+        ..ColorInfo::SRGB_FULL
+    };
+    let shown = |nits: f32, numbers: [f32; 3]| {
+        WideColours::up_to(pq, Some(nits))
+            .unwrap()
+            .shown(numbers)
+            .map(|n| n * 255.0)
+    };
+    let greys = (0..12_u8).map(|grey| [f32::from(grey) / 11.0; 3]);
+    let numbers: Vec<[f32; 3]> = greys.chain(MANY).collect();
+    let eight = |numbers: &[f32; 3]| numbers.map(|number| (number * 255.0).round() as u8);
+    let stored: Vec<[u8; 3]> = numbers.iter().map(eight).collect();
+    let codes = (b"cICP", vec![9, 16, 0, 1]);
+    // MaxCLL and MaxFALL in 0.0001 cd/m² (W3C PNG, third edition, 11.3.2).
+    let light = |nits: u32| {
+        (
+            b"cLLI",
+            [nits * 10_000, 4_000_000].map(u32::to_be_bytes).concat(),
+        )
+    };
+    let png = |name: &str, chunks: &[(&[u8; 4], Vec<u8>)]| {
+        let path = file(&dir, name, &png_with(&stored, chunks));
+        (load_image(&path).unwrap(), is_bright_still(&path))
+    };
+    let (plain, bright) = png("plain.png", std::slice::from_ref(&codes));
+    assert!(!bright);
+    let near = |what: &str, image: &Image8, nits: f32| {
+        for (at, (stored, pixel)) in stored.iter().zip(image.rgba.as_chunks::<4>().0).enumerate() {
+            let own = shown(nits, stored.map(|number| f32::from(number) / 255.0));
+            let near = own
+                .iter()
+                .zip(pixel)
+                .all(|(own, got)| (own - f32::from(*got)).abs() < 1.5);
+            assert!(near, "{what}: {pixel:?} for {own:?}, colour {at}");
+        }
+    };
+    near("plain", &plain, 1000.0);
+    // The greys of 9 and 10 elevenths (1,840 and 4,250 cd/m²): white at 1,000.
+    let grey = |image: &Image8, at: usize| image.rgba[at * 4 + 1];
+    assert_eq!((grey(&plain, 9), grey(&plain, 10)), (255, 255));
+    for (name, chunks, nits) in [
+        ("light.png", vec![codes.clone(), light(4000)], 4000.0),
+        (
+            "display.png",
+            vec![codes.clone(), (b"mDCV", display(4000))],
+            4000.0,
+        ),
+        (
+            "both.png",
+            vec![codes.clone(), light(4000), (b"mDCV", display(2000))],
+            2000.0,
+        ),
+    ] {
+        let (image, bright) = png(name, &chunks);
+        assert!(bright, "{name}");
+        near(name, &image, nits);
+        assert!(image.rgba != plain.rgba, "{name}");
+    }
+    for (name, chunks) in [
+        ("usual.png", vec![codes.clone(), light(1000)]),
+        (
+            "usual-display.png",
+            vec![codes.clone(), (b"mDCV", display(1000))],
+        ),
+        (
+            "dark.png",
+            vec![codes.clone(), light(600), (b"mDCV", display(4000))],
+        ),
+    ] {
+        let (image, bright) = png(name, &chunks);
+        assert!(!bright, "{name}");
+        assert!(image.rgba == plain.rgba, "{name}");
+    }
+    // An sRGB picture that says so is not one of PQ.
+    let (_, bright) = png("srgb.png", &[(b"cICP", vec![1, 13, 0, 1]), light(4000)]);
+    assert!(!bright);
+
+    // A HEIF picture's properties (ISO/IEC 23008-12, laid out as ITU-T H.265's SEI messages: MaxCLL in cd/m²).
+    let avif = std::fs::read(data("many_colours.avif")).unwrap();
+    let at = avif.windows(4).position(|kind| kind == b"nclx").unwrap() + 4;
+    let mut noted = avif.clone();
+    noted[at..at + 4].copy_from_slice(&[0, 9, 0, 16]);
+    let heif = |name: &str, bytes: &[u8]| {
+        let path = file(&dir, name, bytes);
+        (load_image(&path).unwrap(), is_bright_still(&path))
+    };
+    let (plain, bright) = heif("plain.avif", &noted);
+    assert!(!bright);
+    let squares = |image: &Image8| -> Vec<[u8; 4]> {
+        (0..24)
+            .map(|at| {
+                let (x, y) = (at % 6 * 32 + 16, at / 6 * 32 + 16);
+                *image.rgba[(y * 192 + x) * 4..].first_chunk::<4>().unwrap()
+            })
+            .collect()
+    };
+    let light = [4000_u16, 400].map(u16::to_be_bytes).concat();
+    for (name, bytes) in [
+        ("light.avif", with_property(&noted, b"clli", &light)),
+        (
+            "display.avif",
+            with_property(&noted, b"mdcv", &display(4000)),
+        ),
+    ] {
+        let (image, bright) = heif(name, &bytes);
+        assert!(bright, "{name}");
+        for (at, (pixel, numbers)) in squares(&image).iter().zip(&numbers).enumerate() {
+            let own = shown(4000.0, *numbers);
+            let near = own
+                .iter()
+                .zip(pixel)
+                .all(|(own, got)| (own - f32::from(*got)).abs() < 3.0);
+            assert!(near, "{name}: {pixel:?} for {own:?}, colour {at}");
+        }
+        assert!(image.rgba != plain.rgba, "{name}");
+    }
+    let usual = [1000_u16, 400].map(u16::to_be_bytes).concat();
+    let (image, bright) = heif("usual.avif", &with_property(&noted, b"clli", &usual));
+    assert!(!bright && image.rgba == plain.rgba);
+}
+
+/// M6.1513: an AVIF picture without a `colr` box is of the bright light its AV1 sequence header says (the item's data has
+/// one: AV1 Image File Format 1.1.0 2.1), as its decoder takes its light: one of HLG had been taken back to its numbers as
+/// PQ (21.7 dB from itself with the box). One of ordinary light, or whose header says nothing, stays as it was. ffmpeg's
+/// libaom makes them (skipped without it, AGENTS.md rule 9); its `av1C` box leaves the sequence header to the picture's data.
+#[test]
+fn an_avif_picture_without_colr_has_its_sequence_headers_colours() {
+    // The test picture by ffmpeg's libaom, whose sequence header says BT.709 and sRGB's curve: as before (none of bright light).
+    let dir = TempDir::new("avif-sequence").unwrap();
+    let avif = std::fs::read(data("many_colours.avif")).unwrap();
+    let unboxed = |bytes: &[u8]| {
+        let at = bytes.windows(4).position(|kind| kind == b"colr").unwrap();
+        let mut bytes = bytes.to_vec();
+        bytes[at..at + 4].copy_from_slice(b"free");
+        bytes
+    };
+    let path = file(&dir, "ordinary.avif", &unboxed(&avif));
+    assert!(!is_heif_of_other_light(&path));
+    let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return;
+    };
+    for (name, primaries, transfer, matrix, bright) in [
+        ("hlg", "bt2020", "arib-std-b67", "bt2020nc", true),
+        ("pq", "bt2020", "smpte2084", "bt2020nc", true),
+        ("bt709", "bt709", "bt709", "bt709", false),
+    ] {
+        let boxed = dir.join(format!("{name}.avif"));
+        let tags = format!(
+            "format=yuv420p10le,setparams=color_primaries={primaries}:color_trc={transfer}:\
+             colorspace={matrix}:range=tv"
+        );
+        let ok = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=s=128x96")
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &tags,
+                "-c:v",
+                "libaom-av1",
+                "-still-picture",
+                "1",
+            ])
+            .arg(&boxed)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{name}");
+        let bytes = std::fs::read(&boxed).unwrap();
+        let path = file(&dir, &format!("{name}-unboxed.avif"), &unboxed(&bytes));
+        assert!(is_heif_of_other_light(&boxed), "{name}");
+        assert_eq!(is_heif_of_other_light(&path), bright, "{name}");
+        // HDR as with the box. (One of BT.709's curve is left as it was: by its numbers.)
+        if bright {
+            let (with, without) = (load_image(&boxed).unwrap(), load_image(&path).unwrap());
+            assert!(with.rgba == without.rgba, "{name}");
+        }
+    }
 }

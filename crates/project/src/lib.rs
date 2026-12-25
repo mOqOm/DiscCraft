@@ -30,9 +30,14 @@ mod color_set_file;
 pub use check_menu::{has_overlapping_buttons, overlapping_buttons};
 mod document_fit;
 mod faults;
+mod file_names;
 pub use document_fit::{
     CanvasPlace, PsdFit, bottom_picture_place, document_menu_wide, document_rect, fit_document,
     frame_pixel, refit_for_aspect,
+};
+pub use file_names::{
+    MOST_STEM_UNITS, clear_of_devices, file_characters, file_stem_for, fit_file_stem,
+    is_device_name,
 };
 mod duplicate;
 mod effects;
@@ -42,7 +47,9 @@ mod graphic;
 mod hd_frame;
 mod ids;
 mod in_place;
-pub use in_place::{finish_cached, finish_file, part_of, part_tag, rename, retried};
+pub use in_place::{
+    finish_cached, finish_file, left_by_its_writer, part_of, part_tag, removable, rename, retried,
+};
 mod io;
 mod kept_picture;
 pub use kept_picture::{KeptPicture, MAX_KEPT_HEIGHT, MAX_KEPT_WIDTH};
@@ -72,6 +79,8 @@ mod relink;
 mod remove;
 mod replace;
 mod rom;
+mod stamp;
+pub use stamp::{ProjectStamp, SinceStamp};
 mod standard;
 mod subpicture;
 mod subtitle_span;
@@ -110,7 +119,8 @@ pub use hd_frame::{design_rect, hd_frame};
 pub use ids::{AssetId, MenuId, TimelineId};
 pub use io::{
     FORMAT, MAX_FILE_BYTES, MOST_NAME_UNITS, ProjectError, SCHEMA_VERSION, fitted_name, from_json,
-    load, name_units, save, to_json,
+    from_recovery_json, load, load_stamped, name_units, save, save_stamped, to_json,
+    to_recovery_json,
 };
 pub use library::{
     ButtonSpec, LIBRARY, LibraryItem, LibraryKind, MenuSpec, PresetButton, library_item,
@@ -119,10 +129,11 @@ pub use library::{
 pub use library_layers::{LAYER_PRESETS, LayerPreset, PresetLayer, layer_preset};
 pub use link::{Link, LinkStreams};
 pub use lists::{
-    DEFAULT_SLIDE_DURATION, DEFAULT_SLIDE_SECONDS, DEFAULT_TRANSITION_DURATION, Playlist,
-    PlaylistItem, SHORTEST_FITTED, Slide, SlideAttributes, SlideEffect, SlidePan, SlideScale,
-    SlideStroke, SlideTransition, SlideZoom, Slideshow, TransitionAntiAliasing,
-    TransitionDirection, TransitionKind, TransitionOptions,
+    DEFAULT_SLIDE_DURATION, DEFAULT_SLIDE_SECONDS, DEFAULT_TRANSITION_DURATION, MAX_SLIDE_DURATION,
+    MAX_TRANSITION_DURATION, MIN_SLIDE_DURATION, MIN_TRANSITION_DURATION, Playlist, PlaylistItem,
+    SHORTEST_FITTED, Slide, SlideAttributes, SlideEffect, SlidePan, SlideScale, SlideStroke,
+    SlideTransition, SlideZoom, Slideshow, TransitionAntiAliasing, TransitionDirection,
+    TransitionKind, TransitionOptions,
 };
 pub use menu::{ACTIVE_WIDTH, PAL_ACTIVE_WIDTH, active_width};
 pub use menu::{AUTO_LEADING, LINE_PITCHES, MAX_LINE_PITCH, MIN_LINE_PITCH};
@@ -135,8 +146,8 @@ pub use menu::{
 };
 pub use menu::{
     ButtonDefaults, ButtonKind, ConvertedPsdSet, ConvertedThumbnail, DeletedPsdSet,
-    MAX_LAYER_PLACE_OFF, MAX_LAYER_PLACE_SIDE, NO_PSD_PAGE, PopupBackground, PsdLayerEye,
-    PsdLayerPlace, RouteOptions, WrapMode,
+    MAX_LAYER_PLACE_OFF, MAX_LAYER_PLACE_SIDE, MAX_PSD_LAYER_SETS, NO_PSD_PAGE, PopupBackground,
+    PsdLayerEye, PsdLayerPlace, PsdLayerSet, RouteOptions, WrapMode,
 };
 pub use menu::{
     ColorSet, DEFAULT_ACTIVATED_COLOR, Guide, GuideOrientation, HighlightGroup, MAX_BUTTON_OFFSET,
@@ -152,6 +163,7 @@ pub use menu::{
 };
 pub use menu::{
     FRAME_SCALE_UNIT, MAX_FRAME_SCALE, MIN_FRAME_SCALE, drawn_frame_scale, new_frame_scale,
+    pasted_width_scale, widened_frame_scale, widened_side, widened_x,
 };
 pub use menu::{MAX_MENU_LOOPS, MOTION_BUTTONS_SECONDS, MenuLoops};
 pub use menu::{

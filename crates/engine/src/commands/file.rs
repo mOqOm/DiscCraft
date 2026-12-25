@@ -32,7 +32,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Save",
         menu: &["File"],
         shortcut: Some("Ctrl+S"),
-        params: r#"{"path"?: string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
+        params: r#"{"path"?: string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there), "replace"?: bool (true: save over the project's file also when another program saved it after it was opened here)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
         enabled: always_enabled,
         run: run_save,
         journal: false,
@@ -42,7 +42,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Save As",
         menu: &["File"],
         shortcut: Some("Ctrl+Shift+S"),
-        params: r#"{"path": string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
+        params: r#"{"path": string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there), "replace"?: bool (true: save over the project's file also when another program saved it after it was opened here)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
         enabled: always_enabled,
         run: run_save_as,
         journal: false,
@@ -88,6 +88,8 @@ fn run_open(session: &mut Session, params: &Value) -> CommandResult {
     session.reset(opened.project);
     session.path = Some(PathBuf::from(&path));
     session.dirty = opened.dirty;
+    // M6.1504: and the file as it was read, so that a save over another program's is told.
+    session.stamp = opened.stamp;
 
     Ok(object(&[("path", Value::String(path))]))
 }
@@ -106,7 +108,8 @@ fn run_save(session: &mut Session, params: &Value) -> CommandResult {
 }
 
 /// Saves the project to `target`; with `"moveCache": false` its transcodes stay where they are (M6.1132: an agent may
-/// read that folder only).
+/// read that folder only). M6.1504: over the project's own file, when another program saved it after it was opened here,
+/// only with `"replace": true` (the error says so).
 ///
 /// M6.1356: a project saved for the first time takes the transcodes its builds kept beside their output into its own
 /// cache, as the window's first save does (M6.636: [`disccraft_build::adopt_output_cache`]; while a build or a
@@ -117,6 +120,10 @@ fn save(session: &mut Session, command: &str, (target, params): (&Path, &Value))
         .clone()
         .filter(|_| session.path.is_none());
     let moves = opt_bool(params, "moveCache")? != Some(false);
+    // M6.1504: over another program's save of the project's file only when told to.
+    if opt_bool(params, "replace")? == Some(true) {
+        session.take_file_as_it_is();
+    }
     let saved = if moves {
         session.save(Some(target))
     } else {

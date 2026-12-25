@@ -296,6 +296,10 @@ impl DiscCraftApp {
             .project
             .timeline(timeline)
             .map_or(0, |found| found.subtitles.len());
+        // M6.1522: the last that takes text (a track of a disc's subtitle pictures does not).
+        let last = (0..tracks)
+            .rev()
+            .find(|track| self.picture_track_path(timeline, *track).is_none());
         let look = self.subtitle_import_look;
         self.track_dialog = Some(TrackDialog {
             timeline,
@@ -303,7 +307,7 @@ impl DiscCraftApp {
             asset: Some(asset),
             language,
             import: Some(ImportPlace {
-                track: tracks.checked_sub(1),
+                track: last,
                 size: self.import_frame_size(timeline),
                 frame: CueLook::TITLE_SAFE,
                 justify: look.justify,
@@ -388,6 +392,27 @@ impl DiscCraftApp {
             .project
             .timeline(state.timeline)
             .map_or(0, |found| found.subtitles.len());
+        // M6.1522: which tracks take subtitles of text: not those of a disc's subtitle pictures, and none when the file
+        // chosen is such pictures (it goes on a new track).
+        let pictures = state.asset.is_some_and(|asset| {
+            self.session
+                .project
+                .assets
+                .get(&asset)
+                .is_some_and(|asset| {
+                    disccraft_build::is_picture_track(std::path::Path::new(&asset.path))
+                })
+        });
+        let takes_text: Vec<bool> = (0..tracks)
+            .map(|track| !pictures && self.picture_track_path(state.timeline, track).is_none())
+            .collect();
+        if let Some(place) = state.import.as_mut()
+            && place
+                .track
+                .is_some_and(|track| takes_text.get(track) != Some(&true))
+        {
+            place.track = None;
+        }
 
         let frame_ok = state
             .import
@@ -437,7 +462,7 @@ impl DiscCraftApp {
                         ui.end_row();
 
                         if let Some(place) = state.import.as_mut() {
-                            import_track_row(ui, place, tracks);
+                            import_track_row(ui, place, &takes_text);
                         }
 
                         ui.label(tl!("Language:"));
@@ -566,19 +591,22 @@ fn replaced(
         .count()
 }
 
-/// The import dialog's Track: a new one, or one of the timeline's `tracks` subtitle tracks (by its number, as Encore
-/// lists them).
-fn import_track_row(ui: &mut egui::Ui, place: &mut ImportPlace, tracks: usize) {
+/// The import dialog's Track: a new one, or one of the timeline's subtitle tracks (by its number, as Encore lists them)
+/// that takes text (`takes_text`, M6.1522: not one of a disc's subtitle pictures).
+fn import_track_row(ui: &mut egui::Ui, place: &mut ImportPlace, takes_text: &[bool]) {
     ui.label(tl!("Track:"));
-    let options = std::iter::once((None, tl!("New").to_owned()))
-        .chain((0..tracks).map(|track| (Some(track), track.saturating_add(1).to_string())));
+    let options = std::iter::once((None, tl!("New").to_owned())).chain(
+        (0..takes_text.len())
+            .filter(|track| takes_text.get(*track) == Some(&true))
+            .map(|track| (Some(track), track.saturating_add(1).to_string())),
+    );
     if let Some(track) = crate::select::Choice::new(tl!("Track:"), place.track)
         .options(options)
         .width(IMPORT_CHOICE_WIDTH)
         .show(ui)
         .picked
     {
-        place.track = track.filter(|track| *track < tracks);
+        place.track = track.filter(|track| takes_text.get(*track) == Some(&true));
     }
     ui.end_row();
 }
@@ -646,6 +674,56 @@ mod tests {
     use crate::i18n::{tl, tlf};
     use disccraft_project::{AssetId, TimelineId};
     use serde_json::json;
+
+    /// M6.1522: Timeline ▸ Import Subtitles ▸ Text Script… does not offer a track of a disc's subtitle pictures (a `.sup`,
+    /// a VobSub), which takes no text: it opens on the last track that does (a new one when none does), and a file of such
+    /// pictures goes on a new track. Before, it opened on the last track, and OK on a `.sup` track stopped at "expected a
+    /// start and an end timecode".
+    #[test]
+    fn subtitles_of_text_are_not_imported_into_a_tracks_pictures() {
+        let dir = disccraft_test_support::TempDir::new("import-past-pictures").unwrap();
+        let srt = dir.join("en.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nOne\n").unwrap();
+        // (Its name says that it is pictures: what is in it is not read here.)
+        let sup = dir.join("film.sup");
+        std::fs::write(&sup, b"PG").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        let project = &mut window.app.session.project;
+        let text = project.add_asset(&srt).unwrap();
+        let pictures = project.add_asset(&sup).unwrap();
+        let timeline = project.add_empty_timeline(None).unwrap();
+        let track = |asset| disccraft_project::SubtitleTrack {
+            stream: 0,
+            asset,
+            language: "en".to_owned(),
+            group: 0,
+            spans: Vec::new(),
+        };
+        let opened_on = |window: &mut crate::ui_test::Window, asset, tracks: &[AssetId]| {
+            window
+                .app
+                .session
+                .project
+                .timeline_mut(timeline)
+                .unwrap()
+                .subtitles = tracks.iter().map(|asset| track(*asset)).collect();
+            window
+                .app
+                .open_subtitle_import(timeline, asset, "en".to_owned());
+            let _ = window.settle();
+            let place = window
+                .app
+                .track_dialog
+                .take()
+                .and_then(|dialog| dialog.import)
+                .unwrap();
+            place.track
+        };
+        assert_eq!(opened_on(&mut window, text, &[text, text]), Some(1));
+        assert_eq!(opened_on(&mut window, text, &[text, pictures]), Some(0));
+        assert_eq!(opened_on(&mut window, text, &[pictures]), None);
+        assert_eq!(opened_on(&mut window, pictures, &[text]), None);
+    }
 
     /// M6.623: Project panel rows dropped on the Timeline Viewer (Encore): a sound becomes an audio track, subtitles
     /// a subtitle track, a picture (M6.1336) a still clip once its length is asked; the Add Track dialog's OK adds the

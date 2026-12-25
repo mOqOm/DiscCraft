@@ -75,7 +75,7 @@ impl VobsForImage {
         self.loaded.wake()?;
         let input = mux_input(&self.loaded);
         let mut sink = SeekSink::new(out);
-        let extra = mux_extra(&self.left_cells);
+        let extra = mux_extra(&self.left_cells, &self.loaded.program_cells);
         let layout = muxed(mux_vobs_with(&input, &extra, &mut sink))?;
         sink.finish()
             .map_err(|error| DvdError::Mux(error.to_string()))?;

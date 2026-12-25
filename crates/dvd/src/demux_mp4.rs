@@ -157,6 +157,23 @@ pub(crate) fn fits(path: &Path, format: BdVideoFormat) -> bool {
     is_mp4(path) && fit(path, format).is_some()
 }
 
+/// M6.1478: the bytes of the samples of the video track of the MP4 or QuickTime file `path` (`None`: not such a file, or
+/// one without video), as its sample table gives them ([`crate::demux::kept_video_bytes`]).
+pub(crate) fn video_bytes(path: &Path) -> Option<u64> {
+    if !is_mp4(path) {
+        return None;
+    }
+    let source = fs::File::open(path).ok()?;
+    let file = isobmff::open(&source).ok()?;
+    let info = file.tracks.get(file.track_of_kind(TrackKind::Video)?)?;
+    Some(
+        info.samples
+            .iter()
+            .map(|sample| u64::from(sample.size))
+            .sum(),
+    )
+}
+
 /// Whether the file starts with one of the boxes an MP4 or QuickTime file starts with.
 pub(crate) fn is_mp4(path: &Path) -> bool {
     let mut head = [0u8; 8];

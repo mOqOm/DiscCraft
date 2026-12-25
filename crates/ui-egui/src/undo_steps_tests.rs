@@ -486,3 +486,115 @@ fn a_slides_check_boxes_are_done_in_their_gesture() {
         );
     }
 }
+
+/// M6.1473: the deep sweep's round trip saw Edit ▸ Undo after a double click on **ファーストプレイに設定** (a row's
+/// context menu in the Project panel) leave the first play changed. The window was right: the sweep's double click (both
+/// clicks in one pass) is two steps, the menu still drawn for a pass after the first click and its row then
+/// **ファーストプレイをクリア** (a person's second click comes after the passes that close it), and two undos bring the
+/// first play back. But one short of a full history the two steps leave it full, its oldest step dropped, and the sweep
+/// took the difference of the depths (one) for the steps added: those the session counts as made tell two.
+#[test]
+fn a_double_click_on_set_as_first_play_is_two_steps_at_a_full_history() {
+    use crate::app::Selection;
+    use disccraft_project::{Link, MenuId};
+    let mut window = Window::new();
+    window.ctx.enable_accesskit();
+    window.resize(egui::vec2(1600.0, 1000.0));
+    let timeline = window.timeline_with_video();
+    let menu = window.run("menu.create", serde_json::json!({ "name": "Start" }))["menu"]
+        .as_u64()
+        .unwrap();
+    let playlist = window.run(
+        "playlist.create",
+        serde_json::json!({ "name": "All", "items": [timeline] }),
+    )["playlist"]
+        .as_u64()
+        .unwrap();
+    let _ = window.run(
+        "nav.setFirstPlay",
+        serde_json::json!({ "target": { "menu": menu } }),
+    );
+    // One short of a full history.
+    let mut n = 0;
+    while window.app.session.undo_depth() + 1 < disccraft_engine::UNDO_LIMIT {
+        n += 1;
+        let _ = window.run(
+            "project.rename",
+            serde_json::json!({ "kind": "menu", "id": menu, "name": format!("Start {n}") }),
+        );
+    }
+    window.app.select(Selection::Playlist(playlist));
+    let _ = window.settle();
+    let before = saved(&window);
+    let made = window.app.session.steps_made();
+    let row = window
+        .told()
+        .iter()
+        .filter(|(_, node)| {
+            node.label() == Some("All, プレイリスト")
+                && node.role() == egui::accesskit::Role::TreeItem
+        })
+        .find_map(|(_, node)| node.bounds())
+        .expect("the playlist's row");
+    let _ = window.click_at(
+        egui::pos2((row.x0 + 30.0) as f32, ((row.y0 + row.y1) / 2.0) as f32),
+        egui::PointerButton::Secondary,
+    );
+    let item = window
+        .told()
+        .iter()
+        .filter(|(_, node)| node.label() == Some("ファーストプレイに設定"))
+        .filter_map(|(_, node)| node.bounds())
+        .find(|bounds| bounds.y1 - bounds.y0 >= 1.0)
+        .expect("ファーストプレイに設定 in the row's menu");
+    let at = egui::pos2(
+        ((item.x0 + item.x1) / 2.0) as f32,
+        ((item.y0 + item.y1) / 2.0) as f32,
+    );
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // As the sweep double-clicks: both clicks in one pass, then passes with nothing.
+    let _ = window.pass(vec![
+        egui::Event::PointerMoved(at),
+        button(true),
+        button(false),
+        button(true),
+        button(false),
+    ]);
+    for _ in 0..4 {
+        let _ = window.pass(Vec::new());
+    }
+    let first_play = |window: &Window| window.app.session.project.settings.first_play.clone();
+    assert_eq!(
+        first_play(&window),
+        Link::NotSet,
+        "the second click cleared it"
+    );
+    assert_eq!(
+        window.app.session.undo_depth(),
+        disccraft_engine::UNDO_LIMIT
+    );
+    assert_eq!(
+        crate::sweep_tests::steps_added(&window.app.session, made),
+        ["Set First Play", "Set First Play"]
+    );
+    window.app.undo();
+    assert_eq!(first_play(&window), Link::Playlist { id: playlist });
+    window.app.undo();
+    assert_eq!(
+        first_play(&window),
+        Link::Menu {
+            id: MenuId(menu),
+            button: None
+        }
+    );
+    let _ = window.settle();
+    assert_eq!(saved(&window), before, "two undos take it all back");
+    window.app.redo();
+    window.app.redo();
+    assert_eq!(first_play(&window), Link::NotSet);
+}

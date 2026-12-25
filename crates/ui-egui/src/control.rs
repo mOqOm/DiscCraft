@@ -248,6 +248,9 @@ impl crate::app::DiscCraftApp {
         if !self.put_off.is_empty() {
             self.make_put_off(true);
         }
+        // M6.1520: and what is typed in the Properties panel's Name or Button text field, as the window's Ctrl+S takes
+        // it (M6.1511): a `file.save` saved the name as it was, and left the project as saved.
+        self.commit_typing();
         match (id.as_str(), command_params.get("path")) {
             ("file.open", Some(Value::String(path))) => {
                 // As File ▸ Open opens it: the files not found are told, and it is the latest of the recent projects.

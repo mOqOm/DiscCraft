@@ -14,8 +14,8 @@ GUI と同じ操作は `disccraft-cli` からでもできる（ビルド、プ�
 
 ```
 disccraft-cli commands [--json]
-disccraft-cli exec <project.dcproj> <command> [params-json]
-disccraft-cli run <project.dcproj> <script.jsonl>
+disccraft-cli exec <project.dcproj> <command> [params-json] [--replace]
+disccraft-cli run <project.dcproj> <script.jsonl> [--replace]
 disccraft-cli inspect <project.dcproj> [--json]
 disccraft-cli build <project.dcproj> --out <dir>
 disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
@@ -35,6 +35,12 @@ disccraft-cli --version
   `#` と `//` で始まる行は無視。スクリプトは 16 MB まで。最後に残った変更は、そのときスクリプトがいるプロジェクトのファイルに保存する:
   `file.open` か `file.saveAs` のあとはそのファイルで、コマンドラインで指定したものではない。スクリプトの中の `file.open` と
   `file.new` は保存していない変更を捨てるので、その前に `file.save` を置く
+- `exec` か `run` が開いたあとに、ほかのプログラム（ほかの `run`、窓）がプロジェクトのファイルを保存していたら、何も書かず、
+  そのことと次にすることを言うエラーで終わる（`‹パス›: another program saved the project's file after DiscCraft opened it
+  here (‹n› bytes then, ‹n› now), so the changes were not written: run again …`）。今のファイルに対してもう一度実行するか、
+  `--replace` を付けて、ほかのプログラムの変更の上に保存する。スクリプトの中の、そのプロジェクトのファイルへの `file.save` と
+  `file.saveAs` も同じように断り、`"replace": true` で上に保存する（[25.1](25-commands.md#251-プロジェクト-file)）。時刻だけが
+  動いたファイルには、エラーにせず保存する
 - `inspect` はプロジェクトの要約（`--json` で `project.inspect` の JSON）
 - `build` は `--out` でフォルダー、`--iso` でイメージ、`--ddp` で DVD の DDP イメージ（そのフォルダーに）を作る。
   `--cache` で変換した素材の置き場所を、

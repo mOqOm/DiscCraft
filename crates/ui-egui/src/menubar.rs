@@ -434,19 +434,24 @@ impl DiscCraftApp {
             Action::UpdateMarkersFromSource,
             open && self.viewer_timeline().is_some(),
         );
-        // Encore: リップル削除（タイムラインビューアの再生ヘッドの下のクリップを消して詰める）。M6.1230: 選んだ字幕クリップも。
-        // M6.1352: and several clips chosen together.
+        // Encore: リップル削除（選んだクリップを消して詰める）。M6.1230: 選んだ字幕クリップも。M6.1352: and several clips
+        // chosen together. M6.1516: only what is chosen, as in Encore CS6 (docs/encore-behavior.md 9.130); before, the
+        // video clip under the playhead with nothing chosen, when the timeline had more than one.
         m.action(
             Action::RippleDelete,
-            open && (self
-                .viewer_timeline()
-                .and_then(|id| self.session.project.timeline(id))
-                .is_some_and(|timeline| !timeline.more_video.is_empty())
+            open && (self.clip_chosen_alone().is_some()
                 || self.chosen_subtitle_clip().is_some()
                 || self.several_chosen().is_some()),
         );
         m.separator();
-        m.action(Action::Rename, open && self.selection != Selection::None);
+        // M6.1487: not for a Mixed Selection on a menu, as its right-click's Rename… (Properties has no name for it).
+        // M6.1516: nor in the Timeline Viewer in use (Encore CS6: grey there, a clip chosen or not).
+        m.action(
+            Action::Rename,
+            open && self.selection != Selection::None
+                && !self.greyed_for_a_mixed_choice(Action::Rename)
+                && !self.in_timeline_viewer(),
+        );
         m.separator();
         m.action(Action::Clear, open && self.can_clear());
         // M6.1354: also the picture of a still clip chosen in the Timeline Viewer, as in Encore CS6.
@@ -512,8 +517,10 @@ impl DiscCraftApp {
     pub(crate) fn clipboard_items(&self, m: &mut dyn MenuSink) {
         let menu = self.edit_menu_target().is_some();
         let selected = menu && !self.selected_buttons.is_empty();
-        // With no menu buttons chosen, Copy / Paste / Duplicate act on the item chosen in the Project panel.
-        let item = !selected && self.copyable_item(self.selection).is_some();
+        // With no menu buttons chosen, Copy / Paste / Duplicate act on the item chosen in the Project panel. M6.1516: not
+        // on the timeline in the Timeline Viewer in use (Encore CS6 greys them there with nothing chosen).
+        let item =
+            !selected && !self.in_timeline_viewer() && self.copyable_item(self.selection).is_some();
         let paste_buttons = menu && !self.button_clipboard.buttons.is_empty();
         let paste_item = self.copyable_item(self.project_clipboard).is_some();
         // A graphic layer chosen in the menu is cut or copied for Paste as Subpicture (Encore); M6.1386: a layer of
@@ -524,30 +531,50 @@ impl DiscCraftApp {
         let psd_layer = self
             .edit_menu_target()
             .is_some_and(|menu| !self.chosen_psd_layers(menu).is_empty());
+        // M6.1498: what the direct selection tool chose together (a text or an image alone too), copied and pasted as
+        // Encore copies its layers.
+        let objects = self.can_copy_menu_choice();
+        let paste_objects = menu && self.choice_clipboard.is_some();
         // M6.1230: the subtitle clip chosen in the Timeline Viewer, and one copied for Paste there; M6.1268: Duplicate
         // there copies the subtitle track the Monitor shows (Encore's Duplicate Track).
         // M6.1352: one subtitle clip alone; several clips chosen together (Encore: Cut takes them away; Copy keeps
         // nothing to paste; both grey for subtitle clips alone).
         let cue = self.chosen_subtitle_clip().is_some() && self.several_chosen().is_none();
         let several = self.several_cut();
+        // M6.1516: a video or sound clip chosen alone (Encore CS6 cuts and copies it; Copy keeps nothing to paste, as for
+        // several clips).
+        let alone = self.clip_chosen_alone().is_some();
         let paste_cue = self.subtitle_paste_track().is_some();
         let track_copy = self.subtitle_track_to_duplicate().is_some();
         // M6.1272: grey while the Properties panel is the one in use (Encore).
         let open = !self.in_properties();
-        m.action(Action::Cut, open && (selected || graphic || cue || several));
+        m.action(
+            Action::Cut,
+            open && (selected || graphic || psd_layer || objects || cue || several || alone),
+        );
         m.action(
             Action::Copy,
-            open && (selected || item || graphic || psd_layer || cue || several),
+            open && (selected
+                || item
+                || graphic
+                || psd_layer
+                || objects
+                || cue
+                || several
+                || alone),
         );
         m.action(
             Action::Paste,
-            open && (paste_buttons || paste_item || paste_cue),
+            open && (paste_buttons || paste_objects || paste_item || paste_cue),
         );
         m.action(
             Action::PasteAsSubpicture,
             open && menu && self.layer_clipboard.is_some() && self.selected_buttons.len() == 1,
         );
-        m.action(Action::Duplicate, open && (selected || item || track_copy));
+        m.action(
+            Action::Duplicate,
+            open && (selected || objects || item || track_copy),
+        );
     }
 
     /// M6.1305: whether View ▸ Show Menu Image and the three Show … Subpicture rows (Ctrl+2 to Ctrl+5) can be chosen:
@@ -563,6 +590,23 @@ impl DiscCraftApp {
         self.active_panel == Some(Panel::Properties)
     }
 
+    /// Whether `action`'s row is grey for a Mixed Selection (buttons chosen with a text, an image or a layer in no set):
+    /// M6.1487 (docs/encore-behavior.md 9.130), Edit ▸ Rename… (Properties has no name for it), Object ▸ Convert to
+    /// Object and Specify Link…, as Encore's (its Convert to Button and Convert to Replacement Layer work then:
+    /// M6.1518). M6.1520: the menu bar's rows and the Object rows of the Menu Viewer's right-click ask it, and so does
+    /// [`Self::run_action`], so that their keys and the control channel's `ui.action` do nothing then too.
+    fn greyed_for_a_mixed_choice(&self, action: Action) -> bool {
+        match action {
+            Action::Rename => {
+                matches!(self.selection, Selection::Menu(menu) if self.menu_choice_mixed(menu))
+            }
+            Action::ConvertToObject | Action::SpecifyLink => self
+                .edit_menu_target()
+                .is_some_and(|menu| self.menu_choice_mixed(menu)),
+            _ => false,
+        }
+    }
+
     /// The menu bar's Object menu.
     fn object_menu(&self, m: &mut dyn MenuSink) {
         self.object_items(m, Action::SpecifyLink.label());
@@ -573,11 +617,17 @@ impl DiscCraftApp {
     pub(crate) fn object_items(&self, m: &mut dyn MenuSink, link: &str) {
         // Encore の並び: ボタンに変換 / オブジェクトに変換、それからアレンジ / 整列 / 均等配置。
         let target = self.edit_menu_target();
-        let object_selected = target.is_some_and(|menu| {
-            self.selected_menu_text(menu).is_some() || self.selected_menu_graphic(menu).is_some()
+        // M6.1518 (docs/encore-behavior.md 9.132): every text and image chosen, also with buttons (Encore's Mixed
+        // Selection) or with one another, as Encore's Convert to Button. It was grey but for one chosen alone.
+        // M6.1523 (9.133): and every layer of the menu's PSD chosen that is in no button set.
+        let objects_chosen = target.is_some_and(|menu| {
+            !self.chosen_menu_texts(menu).is_empty()
+                || !self.chosen_menu_graphics(menu).is_empty()
+                || !self.psd_layers_to_convert(menu).is_empty()
         });
-        m.action(Action::ConvertToButton, object_selected);
+        m.action(Action::ConvertToButton, objects_chosen);
         // Encore: 置換レイヤーに変換（Ctrl+J）は選んだグラフィックに。置換レイヤーはオブジェクトに変換 で戻す。
+        // M6.1518: every image chosen that is not one yet, also with other things (Encore's Mixed Selection).
         let replacement = target
             .and_then(|menu| {
                 let index = self.selected_menu_graphic(menu)?;
@@ -586,11 +636,13 @@ impl DiscCraftApp {
             .map(|graphic| graphic.replacement);
         m.action(
             Action::ConvertToReplacementLayer,
-            replacement == Some(false),
+            target.is_some_and(|menu| !self.graphics_to_replace(menu).is_empty()),
         );
         m.action(
             Action::ConvertToObject,
-            target.is_some() && (!self.selected_buttons.is_empty() || replacement == Some(true)),
+            target.is_some()
+                && !self.greyed_for_a_mixed_choice(Action::ConvertToObject)
+                && (!self.selected_buttons.is_empty() || replacement == Some(true)),
         );
         m.action(
             Action::CreateSubpicture,
@@ -616,7 +668,8 @@ impl DiscCraftApp {
         m.action_as(
             link,
             Action::SpecifyLink,
-            self.link_dialog_target().is_some(),
+            self.link_dialog_target().is_some()
+                && !self.greyed_for_a_mixed_choice(Action::SpecifyLink),
         );
         m.separator();
         m.action(Action::DropShadow, self.shadow_dialog_target().is_some());
@@ -810,9 +863,10 @@ impl DiscCraftApp {
         m.action(Action::StopPlayback, self.is_playing());
     }
 
-    /// タイムライン ▸ 字幕を書き出し ▸ 字幕トラックの一覧。選ぶとメニューを閉じてから保存先を聞く。
+    /// タイムライン ▸ 字幕を書き出し ▸ 字幕トラックの一覧。選ぶとメニューを閉じてから保存先を聞く。M6.1522: ディスクの
+    /// 字幕の絵のトラック（`.sup`、VobSub）は、書き出す文字がないので灰。
     fn export_subtitles_menu(&self, m: &mut dyn MenuSink) {
-        let tracks: Vec<(String, disccraft_project::TimelineId, usize)> = self
+        let tracks: Vec<(String, disccraft_project::TimelineId, usize, bool)> = self
             .selected_timeline()
             .and_then(|id| self.session.project.timeline(id))
             .map(|timeline| {
@@ -826,7 +880,8 @@ impl DiscCraftApp {
                             n = index.saturating_add(1),
                             language = track.language
                         );
-                        (label, timeline.id, index)
+                        let text = self.picture_track_path(timeline.id, index).is_none();
+                        (label, timeline.id, index, text)
                     })
                     .collect()
             })
@@ -835,11 +890,11 @@ impl DiscCraftApp {
             if tracks.is_empty() {
                 m.note(tl!("(none)"));
             }
-            for (label, timeline, track) in &tracks {
+            for (label, timeline, track, text) in &tracks {
                 m.command(
                     label.clone(),
                     MenuCommand::ExportSubtitles(*timeline, *track),
-                    true,
+                    *text,
                     None,
                 );
             }
@@ -940,7 +995,7 @@ impl DiscCraftApp {
 
     /// 消去できるもの（最後に押したプロジェクト / メニュー / タイムラインのパネルで選んでいる項目、メニューの選択中の
     /// ボタン、タイムラインの選択中のチャプターポイント）があるか。
-    fn can_clear(&self) -> bool {
+    pub(crate) fn can_clear(&self) -> bool {
         let in_list = match self.active_panel {
             Some(Panel::Project) => self.selection != Selection::None,
             Some(Panel::Menus) => matches!(self.selection, Selection::Menu(_)),
@@ -952,12 +1007,23 @@ impl DiscCraftApp {
             return true;
         }
         match self.selection {
-            Selection::Menu(_) => {
-                self.panel_front(Panel::MenuViewer) && !self.selected_buttons.is_empty()
+            // M6.1505: a layer of the menu's PSD chosen with the direct selection tool too (one in no set alone).
+            Selection::Menu(id) => {
+                self.panel_front(Panel::MenuViewer) && self.has_menu_object_chosen(id)
             }
-            Selection::Timeline(_) => self.timeline_viewer_shown(),
+            Selection::Timeline(id) => self.timeline_viewer_shown() && self.clearable_in(id),
             _ => false,
         }
+    }
+
+    /// M6.1487: whether timeline `id`'s viewer has something chosen that Edit ▸ Clear takes away there (as the viewer
+    /// clears it): clips, a subtitle clip, chapter points chosen together, or a chapter point but the first. Encore CS6
+    /// greys Clear with nothing chosen in the Timeline panel; before, it could be chosen and did nothing.
+    fn clearable_in(&self, id: disccraft_project::TimelineId) -> bool {
+        let picks = self.chosen_clips(id);
+        !picks.is_empty()
+            || self.several_in(id, &picks)
+            || (self.viewer_chapter).is_some_and(|(timeline, index)| timeline == id && index > 0)
     }
 
     /// 1 つのコマンドを実行する（メニューのクリックとショートカットで共通）。
@@ -971,6 +1037,16 @@ impl DiscCraftApp {
         if highlight_view(action) && !self.highlight_views_usable() {
             return;
         }
+        // M6.1520: what Encore greys for a Mixed Selection (M6.1487, docs/encore-behavior.md 9.130), its keys and the
+        // control channel's `ui.action` too (before, Ctrl+L opened the link dialog of the buttons chosen with the
+        // text, and Ctrl+Alt+R asked the Properties panel for a Name field it does not show).
+        if self.greyed_for_a_mixed_choice(action) {
+            return;
+        }
+        // M6.1520: with what is typed in the Properties panel's Name or Button text field, as a click on the menu bar
+        // commits it: the keys that work while a field has the keyboard (Preview, F10's Progress panel…) and the
+        // control channel's `ui.action` ran with the name as it was. (Its own step, before the action's.)
+        self.commit_typing();
         self.session.begin_undo_group();
         self.run_action_once(ui, action);
         self.session.end_undo_group();
@@ -1020,8 +1096,23 @@ impl DiscCraftApp {
     fn run_clipboard_action(&mut self, ui: &Ui, action: Action) {
         match action {
             Action::Cut => {
-                if self.copy_selected_graphic() {
+                // M6.1498: what the direct selection tool chose together is kept for Paste and goes, as Clear takes
+                // it (a graphic alone is kept for Paste as Subpicture too, as before); else what Paste made goes.
+                let objects = self.copy_menu_choice(ui.ctx());
+                if !objects {
+                    self.choice_clipboard = None;
+                }
+                if objects {
+                    let _ = self.copy_selected_graphic() || self.copy_chosen_psd_layer();
+                    if !self.remove_menu_choice() {
+                        self.remove_selected_buttons();
+                    }
+                } else if self.copy_selected_graphic() {
                     let _ = self.remove_selected_graphic();
+                } else if self.copy_chosen_psd_layer() {
+                    // M6.1505: layers of the menu's PSD chosen alone (kept for Paste as Subpicture, as Copy keeps
+                    // them) go as Clear takes them: their sets' buttons stay over the layers left.
+                    let _ = self.remove_menu_choice();
                 } else if let Some((id, picks)) = self.several_chosen() {
                     // M6.1352: several clips chosen together go, as Clear takes them (Encore; not subtitle clips alone,
                     // for which Cut is grey).
@@ -1030,6 +1121,9 @@ impl DiscCraftApp {
                     }
                 } else if let Some(chosen) = self.chosen_subtitle_clip() {
                     self.cut_subtitle_clip(ui.ctx(), chosen);
+                } else if self.clip_chosen_alone().is_some() {
+                    // M6.1516: a video or sound clip chosen alone goes as Clear takes it (Encore CS6).
+                    self.view_request = Some(ViewRequest::Clear);
                 } else {
                     self.cut_buttons(ui.ctx());
                 }
@@ -1038,17 +1132,25 @@ impl DiscCraftApp {
                 // A graphic layer chosen in the menu, or a layer of its PSD chosen with the Direct Selection tool
                 // (M6.1386), for Paste as Subpicture; else menu buttons when some are chosen; else the item chosen in
                 // the Project panel. What was copied last is what Paste makes.
+                // M6.1498: what the direct selection tool chose together is kept for Paste too; else what Paste made
+                // goes.
+                let objects = self.copy_menu_choice(ui.ctx());
+                if !objects {
+                    self.choice_clipboard = None;
+                }
                 let graphic = self.copy_selected_graphic() || self.copy_chosen_psd_layer();
-                if graphic {
+                if objects || graphic {
                     // Kept for Paste as Subpicture.
                 } else if self.copy_buttons(ui.ctx()) {
                     self.project_clipboard = Selection::None;
-                } else if self.several_chosen().is_some() {
-                    // M6.1352: nothing of several clips is kept for Paste (Encore's stays greyed out).
+                } else if self.several_chosen().is_some() || self.clip_chosen_alone().is_some() {
+                    // M6.1352: nothing of several clips is kept for Paste (Encore's stays greyed out). M6.1516: nor of a
+                    // video or sound clip alone (before, the timeline was copied).
                 } else if let Some(chosen) = self.chosen_subtitle_clip() {
                     // M6.1230: the subtitle clip chosen in the Timeline Viewer.
                     let _ = self.copy_subtitle_clip(ui.ctx(), chosen);
-                } else if self.copyable_item(self.selection).is_some() {
+                } else if !self.in_timeline_viewer() && self.copyable_item(self.selection).is_some()
+                {
                     self.copy_item(ui.ctx(), self.selection);
                 }
             }
@@ -1061,7 +1163,14 @@ impl DiscCraftApp {
                 let item = self.copyable_item(self.project_clipboard).is_some();
                 let buttons = self.edit_menu_target().is_some()
                     && (!self.button_clipboard.buttons.is_empty() || (from_system && !item));
-                if buttons {
+                // M6.1498: what was chosen together and copied last (buttons copied in another DiscCraft after it
+                // are on the system's clipboard, and pasted).
+                let objects = self.edit_menu_target().is_some()
+                    && self.choice_clipboard.is_some()
+                    && !from_system;
+                if objects {
+                    let _ = self.paste_menu_choice();
+                } else if buttons {
                     self.paste_buttons();
                 } else if self.subtitle_paste_track().is_some() {
                     // M6.1230: a copied subtitle clip, at the playhead of the timeline in the viewer.
@@ -1073,11 +1182,16 @@ impl DiscCraftApp {
             Action::Duplicate => {
                 let buttons =
                     self.edit_menu_target().is_some() && !self.selected_buttons.is_empty();
-                if buttons {
+                // M6.1505: what the direct selection tool chose together (a text or an image alone too), as Encore
+                // duplicates its layers.
+                if self.duplicate_menu_choice() {
+                    // Duplicated, chosen.
+                } else if buttons {
                     self.duplicate_buttons();
                 } else if let Some(track) = self.subtitle_track_to_duplicate() {
                     self.duplicate_subtitle_track(track);
-                } else {
+                } else if !self.in_timeline_viewer() {
+                    // M6.1516: not the timeline in the Timeline Viewer in use (its key did as the grey row does not).
                     self.duplicate_item(self.selection);
                 }
             }
@@ -1166,6 +1280,8 @@ impl DiscCraftApp {
             }
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
+            // M6.1516: its key does nothing in the Timeline Viewer in use, as its grey row.
+            Action::Rename if self.in_timeline_viewer() => {}
             Action::Rename => self.start_rename(),
             Action::Preferences => self.prefs.open = true,
             Action::Clear => self.clear_selection(),
@@ -1240,7 +1356,7 @@ impl DiscCraftApp {
             Action::EditTimelineColorSet => {
                 self.timeline_color_set_dialog = self.viewer_timeline();
             }
-            Action::RippleDelete => self.ripple_delete_at_playhead(ui.ctx()),
+            Action::RippleDelete => self.ripple_delete_chosen(),
             Action::SetPosterFrame => self.set_poster_frame_at_playhead(ui.ctx()),
             Action::SetTimelineUserOps => self.open_timeline_user_ops(),
             Action::BringTracksIntoView => self.bring_tracks_into_view(ui.ctx()),
@@ -1531,27 +1647,61 @@ impl DiscCraftApp {
     }
 
     /// オブジェクト ▸ ボタンに変換: 選んでいるテキスト、または画像 / シェイプをボタンにして、そのボタンを選ぶ。
+    /// M6.1518 (docs/encore-behavior.md 9.132): every text and image chosen, each a button of its own, also when they
+    /// are chosen with buttons (Encore's Mixed Selection) or with one another, as Encore's Convert to Button: the
+    /// buttons and the layers of the PSD chosen with them stay as they are, and the new buttons are what is chosen (one
+    /// step of the history, as the pass's commands are). It was grey but for a text or an image chosen alone.
     fn convert_selected_to_button(&mut self) {
         let Some(menu) = self.edit_menu_target() else {
             return;
         };
-        let params = if let Some(index) = self.selected_menu_text(menu) {
-            serde_json::json!({ "menu": menu.0, "text": index })
-        } else if let Some(index) = self.selected_menu_graphic(menu) {
-            serde_json::json!({ "menu": menu.0, "graphic": index })
-        } else {
-            return;
-        };
-        if let Some(index) = self
-            .run_command("menu.convertToButton", params)
-            .and_then(|value| value.get("button").and_then(serde_json::Value::as_u64))
-            .and_then(|index| usize::try_from(index).ok())
-        {
-            // The object is a button now (a text is gone, a graphic stays as the button's picture).
-            self.selected_text = None;
-            self.selected_graphic = None;
-            self.select_only_button(menu, index);
+        let mut texts = self.chosen_menu_texts(menu);
+        texts.sort_unstable();
+        texts.dedup();
+        let mut graphics = self.chosen_menu_graphics(menu);
+        graphics.sort_unstable();
+        graphics.dedup();
+        let mut made = Vec::new();
+        // M6.1523 (docs/encore-behavior.md 9.133): the layers of the menu's PSD in no set, each a set and a button of its
+        // own (the lowest first), under what DiscCraft added to the menu.
+        let layers = self.psd_layers_to_convert(menu);
+        if !layers.is_empty() {
+            let params = serde_json::json!({ "menu": menu.0, "layers": layers });
+            let buttons = self
+                .run_command("menu.convertPsdLayersToButtons", params)
+                .and_then(|value| value.get("buttons")?.as_array().cloned())
+                .unwrap_or_default();
+            made.extend(
+                (buttons.iter())
+                    .filter_map(serde_json::Value::as_u64)
+                    .filter_map(|index| usize::try_from(index).ok()),
+            );
         }
+        // A graphic stays (as the button's picture) and a text goes: the texts from the last, so that the indexes of
+        // those left do not move.
+        let params = (graphics.iter())
+            .map(|index| serde_json::json!({ "menu": menu.0, "graphic": index }))
+            .chain(
+                (texts.iter().rev())
+                    .map(|index| serde_json::json!({ "menu": menu.0, "text": index })),
+            );
+        for params in params.collect::<Vec<_>>() {
+            if let Some(index) = self
+                .run_command("menu.convertToButton", params)
+                .and_then(|value| value.get("button").and_then(serde_json::Value::as_u64))
+                .and_then(|index| usize::try_from(index).ok())
+            {
+                made.push(index);
+            }
+        }
+        if made.is_empty() {
+            return;
+        }
+        // The objects are buttons now (a text is gone, a graphic stays as the button's picture).
+        self.selected_texts.clear();
+        self.selected_graphics.clear();
+        self.selected_psd_layers.clear();
+        self.set_button_selection(menu, made);
     }
 
     /// Object ▸ Thread Text into New Frame (M6.766): the selected text's left-out lines go on in a new frame of the
@@ -1599,8 +1749,11 @@ impl DiscCraftApp {
                 })
             })
             .unwrap_or_default();
-        self.selected_text = (!removed.contains(&index))
-            .then(|| index.saturating_sub(removed.iter().filter(|gone| **gone < index).count()));
+        self.selected_texts = if removed.contains(&index) {
+            Vec::new()
+        } else {
+            vec![index.saturating_sub(removed.iter().filter(|gone| **gone < index).count())]
+        };
     }
 
     /// オブジェクト ▸ オブジェクトに変換: 選んでいるボタンをテキストに戻す（後ろの番号から）。
@@ -1661,7 +1814,11 @@ impl DiscCraftApp {
         }
         match self.selection {
             Selection::Menu(_) if self.panel_front(Panel::MenuViewer) => {
-                if !self.remove_selected_text() && !self.remove_selected_graphic() {
+                // M6.1497: texts and images chosen with other things go with them.
+                if !self.remove_menu_choice()
+                    && !self.remove_selected_text()
+                    && !self.remove_selected_graphic()
+                {
                     self.remove_selected_buttons();
                 }
             }
@@ -1735,7 +1892,7 @@ impl DiscCraftApp {
     }
 
     /// ビルドのタブを前面に出す。
-    fn show_build_tab(&mut self) {
+    pub(crate) fn show_build_tab(&mut self) {
         self.show_panel(Panel::Build);
     }
 
@@ -2120,7 +2277,7 @@ mod tests {
         app.show_panel(crate::workspace::Panel::MenuViewer);
         app.select_menu_text(menu, 0);
         app.run_object_action(Action::ThreadText);
-        assert_eq!(app.selected_text, Some(1));
+        assert_eq!(app.selected_texts, [1]);
         let texts = |app: &crate::DiscCraftApp| {
             app.session
                 .project
@@ -2135,7 +2292,7 @@ mod tests {
                 .is_some_and(|text| story.ends_with(&text.text))
         );
         app.run_object_action(Action::UnthreadText);
-        assert_eq!(app.selected_text, Some(1));
+        assert_eq!(app.selected_texts, [1]);
         let texts = texts(&app);
         assert_eq!(texts.len(), 2);
         assert!(

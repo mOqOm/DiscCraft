@@ -101,8 +101,7 @@ pub(crate) fn close_in_place(es: &Path) -> Result<(), DvdError> {
 /// `cache_dir` with it closed (once: a finished copy is used again).
 pub(crate) fn closed_copy(path: &Path, cache_dir: &Path) -> Result<PathBuf, DvdError> {
     let key = crate::prepare::audio_cache_key(path)?;
-    let out = crate::cache::file(cache_dir, &format!("{key}.closed.m2v"));
-    let marker = crate::cache::file(cache_dir, &format!("{key}.closed.ok"));
+    let (out, marker) = closed_names(&key, cache_dir);
     if marker.is_file() && out.is_file() {
         return Ok(out);
     }
@@ -119,6 +118,21 @@ pub(crate) fn closed_copy(path: &Path, cache_dir: &Path) -> Result<PathBuf, DvdE
     disccraft_project::finish_file(&part, &out).map_err(|error| crate::io_error(&out, error))?;
     fs::write(&marker, b"ok").map_err(|error| crate::io_error(&marker, error))?;
     Ok(out)
+}
+
+/// The copy [`closed_copy`] makes in `cache_dir` of the file whose key is `key`, and the file that tells it is whole.
+fn closed_names(key: &str, cache_dir: &Path) -> (PathBuf, PathBuf) {
+    let name =
+        |extension: &str| crate::cache::file(cache_dir, &format!("{key}.closed.{extension}"));
+    (name("m2v"), name("ok"))
+}
+
+/// M6.1478: whether [`closed_copy`] of `path` is in `cache_dir`, made by a build before.
+pub(crate) fn closed_copy_in_cache(path: &Path, cache_dir: &Path) -> bool {
+    crate::prepare::audio_cache_key(path).is_ok_and(|key| {
+        let (out, marker) = closed_names(&key, cache_dir);
+        marker.is_file() && out.is_file()
+    })
 }
 
 /// A picture made anew for the start of a stream, in decoding order.

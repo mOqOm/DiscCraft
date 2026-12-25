@@ -357,6 +357,10 @@ pub struct PsdAdditions {
     /// whose moves Encore writes into the menu's PSD), by their layer ids, anywhere in the document. Every page of a
     /// menu has the same; the first page's that has any are taken.
     pub places: Vec<crate::LayerPlace>,
+    /// The document's layers made button sets (M6.1523: Encore's Convert to Button on a layer writes the set into the
+    /// menu's PSD), by their layer ids, anywhere in the document. Every page of a menu has the same; the first page's
+    /// that has any are taken.
+    pub sets: Vec<crate::LayerSet>,
 }
 
 /// A button set of the document named when it is written again ([`PsdAdditions::removed`],
@@ -740,6 +744,12 @@ pub fn write_psd_over_at(
     let size = crate::rect_width_u32(canvas)
         .zip(crate::rect_height_u32(canvas))
         .ok_or_else(|| PhotoError::Invalid("invalid canvas size".to_string()))?;
+    // M6.1523: the layers the menu made buttons, in their sets (with the ids the menu gave them), once: every page has
+    // the same; the buttons are matched with them so.
+    if let Some(page) = additions.iter().find(|page| !page.sets.is_empty()) {
+        let format = doc.pixel_format();
+        let _ = crate::sets::set_layer_sets(&mut doc.layers, canvas, format, &page.sets, true);
+    }
     // The eyes set on the menu (M6.1261), before anything is added (an added layer has no id of the document's).
     for page in additions {
         crate::set_eyes(&mut doc.layers, &page.eyes);
@@ -751,8 +761,17 @@ pub fn write_psd_over_at(
     let format = doc.pixel_format();
     let expected = canvas_bytes(width, height)?;
     let target_bytes = canvas_bytes(size.0, size.1)?;
+    // M6.1507: in the document's own colours, where it has a profile of its own.
+    let into = crate::still::IntoDocument::of(&doc);
     // The additions in the document's own size.
     let fit = |layer: &PsdLayer| -> Result<Layer, PhotoError> {
+        let converted;
+        let layer = if into.converts() {
+            converted = in_document(layer, &into);
+            &converted
+        } else {
+            layer
+        };
         if size == (width, height) && place == [0, 0, width, height] {
             build_layer(layer, format, canvas, expected)
         } else {
@@ -825,6 +844,41 @@ pub fn write_psd_over_at(
         }
     }
     save(&doc, path)
+}
+
+/// M6.1507: `layer`, which DiscCraft drew in sRGB, in the colours of the document it goes into (`into`): its pixels, and a
+/// type layer's colours (its text's, its runs' and its drop shadow's), so that it looks as it does in DiscCraft (the colour
+/// chosen for a text was written as the document's own numbers: an Adobe RGB document showed it more vivid, and so did the
+/// menu read back). A button's highlight layers (`(=1)` to `(=3)`) stay as they are: Encore takes their colours by their
+/// numbers (M6.336), and so does DiscCraft reading them back.
+fn in_document(layer: &PsdLayer, into: &crate::still::IntoDocument) -> PsdLayer {
+    fn convert(layer: &mut PsdLayer, into: &crate::still::IntoDocument) {
+        match layer {
+            PsdLayer::Raster { name, .. } | PsdLayer::Text { name, .. }
+                if crate::is_highlight_name(name) => {}
+            PsdLayer::Raster { rgba, .. } | PsdLayer::Background { rgba } => into.pixels(rgba),
+            PsdLayer::Text { rgba, text, .. } => {
+                into.pixels(rgba);
+                text.style.color = into.colour(text.style.color);
+                for (_, style) in &mut text.runs {
+                    style.color = into.colour(style.color);
+                }
+                if let Some(shadow) = &mut text.shadow {
+                    shadow.color = into.colour(shadow.color);
+                }
+            }
+            PsdLayer::Group { name, children, .. } => {
+                if !crate::is_highlight_name(name) {
+                    for child in children {
+                        convert(child, into);
+                    }
+                }
+            }
+        }
+    }
+    let mut layer = layer.clone();
+    convert(&mut layer, into);
+    layer
 }
 
 /// The bytes of a `width` x `height` RGBA canvas.
@@ -2408,7 +2462,7 @@ mod tests {
         // One by its id, Named by its name: the (=1) layer's row is the seventh of each set's place.
         for set in [&sets[0], &sets[2]] {
             let object =
-                load_set_as_object(&source, 0, set, (&[], &[]), false)?.ok_or("no object")?;
+                load_set_as_object(&source, 0, set, (&[], &[], &[]), false)?.ok_or("no object")?;
             assert_eq!(
                 (object.width, object.height),
                 (set.bounds[2], set.bounds[3])
@@ -2422,7 +2476,7 @@ mod tests {
             ..sets[1].clone()
         };
         assert_eq!(
-            load_set_as_object(&source, 0, &gone, (&[], &[]), false)?,
+            load_set_as_object(&source, 0, &gone, (&[], &[], &[]), false)?,
             None
         );
 
@@ -2617,6 +2671,7 @@ mod tests {
             objects: Vec::new(),
             eyes: Vec::new(),
             places: Vec::new(),
+            sets: Vec::new(),
             name: "ページ 2".to_owned(),
             layers: vec![raster("added text")],
             buttons: vec![
@@ -2658,6 +2713,7 @@ mod tests {
             objects: Vec::new(),
             eyes: Vec::new(),
             places: Vec::new(),
+            sets: Vec::new(),
             name: "ページ 3".to_owned(),
             layers: Vec::new(),
             buttons: vec![PsdButtonAddition {
@@ -2688,6 +2744,7 @@ mod tests {
             objects: Vec::new(),
             eyes: Vec::new(),
             places: Vec::new(),
+            sets: Vec::new(),
             name: String::new(),
             layers: vec![PsdLayer::Raster {
                 name: "added".to_owned(),
@@ -2762,6 +2819,7 @@ mod tests {
             objects: Vec::new(),
             eyes: Vec::new(),
             places: Vec::new(),
+            sets: Vec::new(),
             name: String::new(),
             layers: vec![PsdLayer::Raster {
                 name: "added".to_owned(),
@@ -2975,6 +3033,7 @@ mod tests {
                 objects: Vec::new(),
                 eyes: Vec::new(),
                 places: Vec::new(),
+                sets: Vec::new(),
                 name: String::new(),
                 layers: Vec::new(),
                 buttons: vec![
@@ -3073,6 +3132,241 @@ mod tests {
             block.transform
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// `path`'s document written again at `to` with the colour profile `profile`.
+    fn with_profile(
+        path: &std::path::Path,
+        to: &std::path::Path,
+        profile: &[u8],
+    ) -> Result<(), Box<dyn Error>> {
+        let (mut doc, _) = crate::load_document(path)?;
+        doc.icc_profile = Some(profile.to_vec().into());
+        super::save(&doc, to)?;
+        Ok(())
+    }
+
+    /// M6.1507: what DiscCraft writes over a PSD with a colour profile of its own (Adobe RGB) is written in the
+    /// document's colours, so that it looks as chosen there and read back: a picture's pixels, and a type layer's pixels
+    /// and colours (its text's, a run's, its drop shadow's). A button's highlight layer keeps its numbers (Encore takes
+    /// its colours by them), and a document in sRGB, or without a profile, takes the numbers as they are. The document
+    /// keeps its profile. (Before: the numbers as they are in each, the Adobe RGB document's red read back as
+    /// [233, 35, 35].)
+    #[test]
+    fn additions_over_a_psd_of_other_colours_look_as_chosen() -> Result<(), Box<dyn Error>> {
+        use super::{
+            PsdAdditions, PsdButtonAddition, PsdCharStyle, PsdShadow, PsdText, write_psd_over,
+        };
+        use photocraft_doc::{Effect, LayerContent};
+        const RED: [u8; 3] = [200, 40, 40];
+        const GREEN: [u8; 3] = [40, 180, 60];
+        const BLUE: [u8; 3] = [40, 60, 200];
+        const SET: [u8; 3] = [230, 160, 40];
+        const SHADOW: [u8; 3] = [90, 90, 90];
+        let dir = disccraft_test_support::TempDir::new("photo-psd-over-profile")?;
+        let (w, h) = (32_usize, 24_usize);
+        let fill =
+            |rows: std::ops::Range<usize>, columns: std::ops::Range<usize>, [r, g, b]: [u8; 3]| {
+                let mut rgba = vec![0_u8; w * h * 4];
+                for y in rows {
+                    for x in columns.clone() {
+                        if let Some(pixel) = rgba.get_mut((y * w + x) * 4..(y * w + x) * 4 + 4) {
+                            pixel.copy_from_slice(&[r, g, b, 255]);
+                        }
+                    }
+                }
+                rgba
+            };
+        let style = PsdCharStyle {
+            family: "Arial".to_owned(),
+            style: None,
+            postscript: None,
+            size: 12.0,
+            color: GREEN,
+            faux_bold: false,
+            faux_italic: false,
+            underline: false,
+            strikethrough: false,
+            caps: Default::default(),
+            script: Default::default(),
+            tracking: 0.0,
+            baseline_shift: 0.0,
+        };
+        let blue = PsdCharStyle {
+            color: BLUE,
+            ..style.clone()
+        };
+        let text = PsdText {
+            text: "Go".to_owned(),
+            style,
+            runs: vec![(1..2, blue)],
+            align: Default::default(),
+            vertical: false,
+            area: None,
+            transform: [1.0, 0.0, 0.0, 1.0, 18.0, 8.0],
+            antialias: Default::default(),
+            shadow: Some(PsdShadow {
+                color: SHADOW,
+                opacity: 0.5,
+                angle: 120.0,
+                distance: 1.0,
+                size: 0.0,
+                spread: 0.0,
+            }),
+        };
+        let additions = PsdAdditions {
+            page: 0,
+            removed: Vec::new(),
+            objects: Vec::new(),
+            eyes: Vec::new(),
+            places: Vec::new(),
+            sets: Vec::new(),
+            name: String::new(),
+            layers: vec![
+                PsdLayer::Raster {
+                    name: "art".to_owned(),
+                    rgba: fill(2..10, 2..14, RED),
+                    visible: true,
+                },
+                PsdLayer::Text {
+                    name: "Go".to_owned(),
+                    rgba: fill(2..10, 18..30, GREEN),
+                    visible: true,
+                    text: Box::new(text),
+                },
+            ],
+            buttons: vec![PsdButtonAddition {
+                id: None,
+                name: "Play".to_owned(),
+                into: Vec::new(),
+                set: PsdLayer::Group {
+                    name: "(+) Play".to_owned(),
+                    id: None,
+                    children: vec![
+                        PsdLayer::Raster {
+                            name: "Play".to_owned(),
+                            rgba: fill(14..22, 18..30, SET),
+                            visible: true,
+                        },
+                        PsdLayer::Raster {
+                            name: "(=1) hl".to_owned(),
+                            rgba: fill(14..22, 18..30, [255, 0, 0]),
+                            visible: false,
+                        },
+                    ],
+                },
+                place: None,
+            }],
+        };
+        let plain = dir.path().join("plain.psd");
+        write_layered_psd(
+            &plain,
+            32,
+            24,
+            &[PsdLayer::Raster {
+                name: "背景".to_owned(),
+                rgba: solid(w, h, [255, 255, 255, 255]),
+                visible: true,
+            }],
+        )?;
+        let adobe = craft_cms::Builtin::AdobeRgbCompat
+            .profile()
+            .to_bytes()
+            .to_vec();
+        let srgb = craft_cms::Builtin::Srgb.profile().to_bytes().to_vec();
+        for (name, profile) in [
+            ("adobe", Some(&adobe)),
+            ("srgb", Some(&srgb)),
+            ("none", None),
+        ] {
+            let source = dir.path().join(format!("{name}.psd"));
+            match profile {
+                Some(profile) => with_profile(&plain, &source, profile)?,
+                None => {
+                    std::fs::copy(&plain, &source)?;
+                }
+            }
+            let out = dir.path().join(format!("{name} written.psd"));
+            write_psd_over(&source, &out, (32, 24), std::slice::from_ref(&additions))?;
+            let (doc, _) = crate::load_document(&out)?;
+            assert_eq!(
+                doc.icc_profile.as_ref().map(|kept| kept.as_slice()),
+                profile.map(Vec::as_slice),
+                "{name}: the profile"
+            );
+            let into = crate::still::IntoDocument::of(&doc);
+            let numbers = |[r, g, b]: [u8; 3]| -> Vec<u8> {
+                let [r, g, b] = into.colour([r, g, b]);
+                vec![r, g, b]
+            };
+            if name == "adobe" {
+                // Adobe RGB's numbers of the colours chosen.
+                assert!(
+                    numbers(RED)
+                        .iter()
+                        .zip(RED)
+                        .any(|(own, red)| own.abs_diff(red) >= 10),
+                    "{name}: {:?}",
+                    numbers(RED)
+                );
+            } else {
+                assert_eq!(numbers(RED), RED, "{name}");
+            }
+            let at = |image: &crate::Image8, x: usize, y: usize| {
+                image
+                    .rgba
+                    .get((y * w + x) * 4..(y * w + x) * 4 + 3)
+                    .map(<[u8]>::to_vec)
+            };
+            // The document's numbers.
+            let own = crate::image_from_rgba8(crate::flatten(&doc).to_rgba8())?;
+            assert_eq!(at(&own, 6, 5), Some(numbers(RED)), "{name}: the picture");
+            assert_eq!(at(&own, 24, 5), Some(numbers(GREEN)), "{name}: the text");
+            assert_eq!(at(&own, 24, 18), Some(numbers(SET)), "{name}: the button");
+            let layer = doc
+                .layers
+                .iter()
+                .find(|layer| layer.name == "Go")
+                .ok_or("the type layer")?;
+            let LayerContent::Text(typed) = &layer.content else {
+                return Err("not a type layer".into());
+            };
+            let colours: Vec<Vec<u8>> = typed
+                .char_runs()
+                .iter()
+                .map(|run| run.style.color.to_rgba8()[..3].to_vec())
+                .collect();
+            assert_eq!(colours, [numbers(GREEN), numbers(BLUE)], "{name}: the runs");
+            assert!(
+                matches!(
+                    layer.effects.items.first(),
+                    Some(Effect::DropShadow(shadow)) if shadow.color.to_rgba8()[..3] == numbers(SHADOW)
+                ),
+                "{name}: the shadow"
+            );
+            // Read back, as chosen; the highlight by its numbers.
+            let menu = load_psd_menu(&out)?;
+            for (x, y, chosen) in [(6, 5, RED), (24, 5, GREEN), (24, 18, SET)] {
+                let shown = at(&menu.background, x, y);
+                assert!(
+                    shown.as_ref().is_some_and(|shown| shown
+                        .iter()
+                        .zip(chosen)
+                        .all(|(shown, chosen)| shown.abs_diff(chosen) <= 2)),
+                    "{name}: {shown:?} for {chosen:?}"
+                );
+            }
+            let button = menu.buttons.first().ok_or("the button")?;
+            assert_eq!(
+                button
+                    .subpicture
+                    .as_ref()
+                    .and_then(|subpicture| subpicture.colors[0]),
+                Some([255, 0, 0]),
+                "{name}: the highlight"
+            );
+        }
         Ok(())
     }
 }

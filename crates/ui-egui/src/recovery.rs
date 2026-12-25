@@ -22,6 +22,42 @@ use std::time::{Duration, Instant, SystemTime};
 /// The extension of a recovery copy: a DiscCraft project.
 const EXTENSION: &str = "dcproj";
 
+/// M6.1510: the folder of the recovery folder that the copies DiscCraft could not open are put in (a copy cut short, one
+/// of a newer DiscCraft), which no start asks about: they were asked about at every start, and Recover failed each time.
+const UNOPENED: &str = "Unopened";
+
+/// M6.1510: why a recovery copy did not open.
+enum Unread {
+    /// Its file could not be read (it may be read the next time).
+    File(String),
+    /// It is no project this DiscCraft reads.
+    Project(String),
+}
+
+/// M6.1510: the project in the recovery copy at `path`, with the stamp of the project's file it kept
+/// ([`disccraft_project::from_recovery_json`]); one larger than a project file can be is no project.
+fn read_copy(
+    path: &std::path::Path,
+) -> Result<
+    (
+        disccraft_project::Project,
+        Option<disccraft_project::ProjectStamp>,
+    ),
+    Unread,
+> {
+    let size = std::fs::metadata(path)
+        .map_err(|error| Unread::File(error.to_string()))?
+        .len();
+    if size > disccraft_project::MAX_FILE_BYTES {
+        return Err(Unread::Project(
+            disccraft_project::ProjectError::TooLarge(size).to_string(),
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|error| Unread::File(error.to_string()))?;
+    let json = String::from_utf8(bytes).map_err(|error| Unread::Project(error.to_string()))?;
+    disccraft_project::from_recovery_json(&json).map_err(|error| Unread::Project(error.to_string()))
+}
+
 /// The autosave interval for the stored choice: `None` is the default (10 minutes), 0 is off, else one of the
 /// minutes craft-platform offers (another number is the default).
 pub(crate) fn interval(minutes: Option<u32>) -> Option<Duration> {
@@ -60,6 +96,9 @@ fn recovery_dir() -> Option<PathBuf> {
 pub(crate) struct Recovery {
     /// The recovery folder of this run; `None` when it cannot be opened (no autosave then).
     store: Option<RecoveryStore>,
+    /// M6.1502: why there is no recovery folder, when there is none (the system's word for it, or that there is no
+    /// folder for settings): the autosave says it. It said "no recovery folder", in English.
+    unopened: String,
     timer: Autosave,
     /// The document the timer last saw ([`disccraft_engine::Session::document`]).
     document: Option<u64>,
@@ -82,7 +121,13 @@ impl Recovery {
 
     /// [`Self::new`] with the copies in `dir`.
     fn in_dir(dir: Option<PathBuf>, interval: Option<Duration>, ask: bool) -> Self {
-        let store = dir.and_then(|dir| RecoveryStore::open(dir).ok());
+        let opened = dir
+            .ok_or_else(|| tl!("the system has no folder for settings").to_owned())
+            .and_then(|dir| RecoveryStore::open(dir).map_err(|error| error.to_string()));
+        let (store, unopened) = match opened {
+            Ok(store) => (Some(store), String::new()),
+            Err(error) => (None, error),
+        };
         let mut waiting = if ask {
             store
                 .as_ref()
@@ -95,6 +140,7 @@ impl Recovery {
         waiting.sort_by_key(|entry| std::cmp::Reverse(entry.saved));
         let mut recovery = Self {
             store,
+            unopened,
             timer: Autosave::new(interval),
             document: None,
             dialogs: DialogHost::new(),
@@ -121,6 +167,36 @@ impl Recovery {
         let document = RecoveredDocument::new(entry.key.clone(), entry.meta.name.clone(), age);
         let dialog = RecoveryDialog::new(document).remaining(self.waiting.len().saturating_sub(1));
         self.dialogs.enqueue(StartupStage::Recovery, dialog);
+    }
+
+    /// M6.1510: puts the copy `entry` (and what the folder says of it) into [`UNOPENED`], under a name no file there has;
+    /// gives where the copy is now. Nothing of it is deleted.
+    fn put_aside(&self, entry: &RecoveryEntry) -> Option<PathBuf> {
+        let store = self.store.as_ref()?;
+        if craft_platform::autosave::sanitize_key(&entry.key) != entry.key {
+            return None;
+        }
+        let folder = store.dir().join(UNOPENED);
+        std::fs::create_dir_all(&folder).ok()?;
+        let extension = entry.path.extension().map_or_else(
+            || EXTENSION.to_owned(),
+            |extension| extension.to_string_lossy().into_owned(),
+        );
+        let sidecar = entry.path.with_file_name(format!("{}.json", entry.key));
+        let (copy, kept) = (1..MOST_PUT_ASIDE).find_map(|number| {
+            let stem = if number == 1 {
+                entry.key.clone()
+            } else {
+                format!("{}-{number}", entry.key)
+            };
+            let copy = folder.join(format!("{stem}.{extension}"));
+            let kept = folder.join(format!("{stem}.json"));
+            (!copy.exists() && !kept.exists()).then_some((copy, kept))
+        })?;
+        std::fs::rename(&entry.path, &copy).ok()?;
+        // (Without its copy, what the folder says of it is no copy to ask about: left when it cannot be moved.)
+        let _ = std::fs::rename(&sidecar, &kept);
+        Some(copy)
     }
 
     /// The copy of `document`, if any, is no longer needed (saved, closed, replaced, or DiscCraft quits).
@@ -173,7 +249,11 @@ impl DiscCraftApp {
                 .is_some()
                 && let Some(error) = error
             {
-                self.status = tlf!("Autosave failed: {error}", error = error);
+                // M6.1502: with what to do: the changes are not kept for a crash until then.
+                self.status = tlf!(
+                    "Autosave failed: {error}. Save the project to keep the changes.",
+                    error = error
+                );
             }
         }
         if let Some(deadline) = self.recovery.timer.deadline() {
@@ -193,9 +273,12 @@ impl DiscCraftApp {
     /// Writes the copy of the project as document `id`.
     fn write_recovery_copy(&self, id: u64) -> Result<(), String> {
         let Some(store) = &self.recovery.store else {
-            return Err("no recovery folder".to_owned());
+            return Err(self.recovery.unopened.clone());
         };
-        let json = disccraft_project::to_json(&self.session.project).map_err(|e| e.to_string())?;
+        // M6.1510: with the project's file as the session last read or wrote it.
+        let json =
+            disccraft_project::to_recovery_json(&self.session.project, self.session.file_stamp())
+                .map_err(|e| e.to_string())?;
         let name = self
             .session
             .path
@@ -257,11 +340,12 @@ impl DiscCraftApp {
                 }
             }
             RecoveryAnswer::Recover => {
-                // DiscCraft holds one project: the first copy opens, any other stays for the next start.
-                if let Some(entry) = asked.first() {
-                    self.recover(entry);
+                // DiscCraft holds one project: the first copy that opens does, any other stays for the next start.
+                // (M6.1510: one that does not open is put aside, and the next is asked about or, for all, opened.)
+                let opened = asked.iter().any(|entry| self.recover(entry));
+                if opened {
+                    self.recovery.waiting.clear();
                 }
-                self.recovery.waiting.clear();
             }
             _ => {}
         }
@@ -271,15 +355,16 @@ impl DiscCraftApp {
     }
 
     /// Opens the copy `entry` as an unsaved project that saves to the file it came from; its autosaves replace that
-    /// copy, which stays until the project is saved (a second crash before then loses nothing).
-    fn recover(&mut self, entry: &RecoveryEntry) {
-        let project = std::fs::read_to_string(&entry.path)
-            .map_err(|error| error.to_string())
-            .and_then(|json| disccraft_project::from_json(&json).map_err(|e| e.to_string()));
-        match project {
-            Ok(project) => {
+    /// copy, which stays until the project is saved (a second crash before then loses nothing). Whether it opened.
+    /// M6.1510: a copy that is no project this DiscCraft reads is put aside ([`UNOPENED`]), and no start asks about it.
+    fn recover(&mut self, entry: &RecoveryEntry) -> bool {
+        match read_copy(&entry.path) {
+            Ok((project, original)) => {
                 let mut session =
                     disccraft_engine::Session::of(project, entry.meta.original.clone());
+                // M6.1504: a save over the file it came from asks once another program saves it. M6.1510: since the
+                // copy's session read or wrote it, which the copy keeps (a copy of a DiscCraft before: from now on).
+                session.recovered_from(original);
                 session.changed();
                 // M6.968: what was made for it in the temporary folder is this window's now.
                 session.adopt_files();
@@ -296,12 +381,28 @@ impl DiscCraftApp {
                 self.preload_viewers();
                 self.welcome = crate::welcome::Welcome::default();
                 self.status = tlf!("Recovered: {name}", name = entry.meta.name);
+                true
             }
-            Err(error) => {
+            Err(Unread::Project(error)) => {
+                self.status = match self.recovery.put_aside(entry) {
+                    Some(kept) => tlf!(
+                        "The autosaved copy could not be opened: {error}. It is kept as {path} and not offered again.",
+                        error = error,
+                        path = kept.display()
+                    ),
+                    None => tlf!(
+                        "The autosaved copy could not be opened: {error}",
+                        error = error
+                    ),
+                };
+                false
+            }
+            Err(Unread::File(error)) => {
                 self.status = tlf!(
                     "The autosaved copy could not be opened: {error}",
                     error = error
                 );
+                false
             }
         }
     }
@@ -331,6 +432,9 @@ impl DiscCraftApp {
     }
 }
 
+/// M6.1510: the most copies of one name [`Recovery::put_aside`] looks for a free name among.
+const MOST_PUT_ASIDE: u32 = 1_000;
+
 /// How many folders deep the copies in the recovery folder are looked for.
 const COPIES_DEEP: u32 = 4;
 
@@ -357,6 +461,7 @@ mod tests {
 
     use super::{COPIES_DEEP, Recovery, interval, interval_choices, names};
     use crate::app::DiscCraftApp;
+    use crate::i18n::{tl, tlf};
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -555,6 +660,173 @@ mod tests {
         frame(&mut app, &ctx);
         assert!(copies(&recovery).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M6.1502: an autosave that cannot write its copy says why in the window's language and what to do (save the
+    /// project: the changes are not kept for a crash until then). Without a recovery folder it said "no recovery folder",
+    /// in English, and nothing to do.
+    #[test]
+    fn an_autosave_that_fails_says_why_and_what_to_do() {
+        let dir = disccraft_test_support::TempDir::new("recovery-fails").unwrap();
+        // A file where the folder would be.
+        let blocked = dir.join("Recovery");
+        std::fs::write(&blocked, b"in the way").unwrap();
+        let ctx = egui::Context::default();
+        let unwritable = craft_platform::autosave::RecoveryStore::open(blocked.clone())
+            .err()
+            .map(|error| error.to_string())
+            .unwrap();
+        for (folder, why) in [
+            (Some(blocked), unwritable.as_str()),
+            (None, tl!("the system has no folder for settings")),
+        ] {
+            let mut app = DiscCraftApp::new(&ctx);
+            app.recovery = Recovery::in_dir(folder, Some(Duration::from_secs(600)), true);
+            frame(&mut app, &ctx);
+            let _ = app
+                .session
+                .execute("disc.setBlurayCodec", &json!({"codec": "h264"}))
+                .unwrap();
+            app.recovery.timer.autosave_now();
+            frame(&mut app, &ctx);
+            assert_eq!(
+                app.status,
+                tlf!(
+                    "Autosave failed: {error}. Save the project to keep the changes.",
+                    error = why
+                )
+            );
+            assert!(app.recovery.copies.is_empty());
+        }
+    }
+
+    /// What the status bar says of a recovered copy before its name.
+    fn recovered_words() -> &'static str {
+        tl!("Recovered: {name}").trim_end_matches("{name}")
+    }
+
+    /// A crash of a run whose project has unsaved changes, with the copy it leaves in `recovery` (its path).
+    fn crash(recovery: &Path, saved: Option<&Path>, codec: &str) -> PathBuf {
+        let before = copies(recovery);
+        let ctx = egui::Context::default();
+        let mut app = app_in(recovery, &ctx);
+        if let Some(saved) = saved {
+            let _ = app.session.save(Some(saved)).unwrap();
+        }
+        let _ = app
+            .session
+            .execute("disc.setBlurayCodec", &json!({ "codec": codec }))
+            .unwrap();
+        app.recovery.timer.autosave_now();
+        frame(&mut app, &ctx);
+        // Dropped without quitting.
+        let mut made: Vec<PathBuf> = copies(recovery)
+            .into_iter()
+            .filter(|copy| !before.contains(copy))
+            .collect();
+        assert_eq!(made.len(), 1, "{}", app.status);
+        made.pop().unwrap()
+    }
+
+    /// M6.1510: a copy that is no project DiscCraft reads (cut short) is asked about once: Recover puts it aside, whole
+    /// and with what the folder says of it, in the recovery folder's `Unopened`, says so and where, and the copy before
+    /// it is asked about next; no start asks about it again. (It was asked about at every start, and Recover failed
+    /// each time.)
+    #[test]
+    fn a_copy_that_does_not_open_is_put_aside_and_not_asked_about_again() {
+        let dir = disccraft_test_support::TempDir::new("recovery-unopened").unwrap();
+        let recovery = dir.join("Recovery");
+        let older = crash(&recovery, None, "mpeg2");
+        std::thread::sleep(Duration::from_millis(50));
+        let newer = crash(&recovery, None, "h264");
+        let bytes = std::fs::read(&newer).unwrap();
+        let cut = bytes.get(..bytes.len() / 2).unwrap().to_vec();
+        std::fs::write(&newer, &cut).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = app_in(&recovery, &ctx);
+        assert_eq!(app.recovery.waiting.len(), 2);
+        assert_eq!(
+            app.recovery.waiting.first().map(|entry| &entry.path),
+            Some(&newer)
+        );
+        app.recovery_answered(Some((craft_ui::dialog::RecoveryAnswer::Recover, false)));
+        let kept = recovery.join("Unopened").join(newer.file_name().unwrap());
+        assert_eq!(std::fs::read(&kept).unwrap(), cut, "kept whole");
+        assert!(kept.with_extension("json").is_file());
+        assert!(!newer.exists() && !newer.with_extension("json").exists());
+        let told = tl!(
+            "The autosaved copy could not be opened: {error}. It is kept as {path} and not offered again."
+        );
+        assert!(
+            app.status.ends_with(told.rsplit("{path}").next().unwrap())
+                && app.status.contains(&kept.display().to_string()),
+            "{}",
+            app.status
+        );
+        // The copy before it is asked about, and opens.
+        assert_eq!(app.recovery.waiting.len(), 1);
+        assert_eq!(
+            app.recovery.waiting.first().map(|entry| &entry.path),
+            Some(&older)
+        );
+        app.recovery_answered(Some((craft_ui::dialog::RecoveryAnswer::Recover, false)));
+        assert!(app.status.starts_with(recovered_words()), "{}", app.status);
+        app.recovery_exiting();
+        drop(app);
+
+        let app = app_in(&recovery, &ctx);
+        assert!(
+            app.recovery.waiting.is_empty(),
+            "{:?}",
+            app.recovery.waiting
+        );
+    }
+
+    /// M6.1510: a project recovered after a crash asks before a save over its file that another program saved after
+    /// the crashed run last read or wrote it, also before the recovery: the copy keeps the file's stamp. (It took the
+    /// file as it was at the recovery, and replaced that save without a word.) A copy of a DiscCraft before, which
+    /// kept none, opens as before: a save asks of the other program's saves after the recovery.
+    #[test]
+    fn a_recovered_project_tells_another_programs_save_before_the_recovery() {
+        let dir = disccraft_test_support::TempDir::new("recovery-stamp").unwrap();
+        let recovery = dir.join("Recovery");
+        let original = dir.join("disc.dcproj");
+        let another = |name: &str| {
+            let mut project = disccraft_project::Project::default();
+            name.clone_into(&mut project.settings.name);
+            disccraft_project::save(&project, &original).unwrap();
+        };
+        let recovered = || {
+            let ctx = egui::Context::default();
+            let mut app = app_in(&recovery, &ctx);
+            app.recovery_answered(Some((craft_ui::dialog::RecoveryAnswer::Recover, false)));
+            assert!(app.status.starts_with(recovered_words()), "{}", app.status);
+            app
+        };
+
+        // A copy of a DiscCraft before.
+        let copy = crash(&recovery, Some(&original), "h264");
+        let mut envelope: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&copy).unwrap()).unwrap();
+        assert!(envelope.get("originalFile").is_some());
+        let _ = envelope.as_object_mut().unwrap().remove("originalFile");
+        std::fs::write(&copy, envelope.to_string()).unwrap();
+        another("Another's, before");
+        let mut app = recovered();
+        assert!(app.session.outside_change(&original).is_none());
+        another("Another's, after");
+        assert!(app.session.outside_change(&original).is_some());
+        app.recovery_exiting();
+        drop(app);
+
+        // This DiscCraft's copy.
+        let _ = crash(&recovery, Some(&original), "mpeg2");
+        another("Another's, before");
+        let mut app = recovered();
+        let change = app.session.outside_change(&original);
+        assert!(change.is_some(), "a save before the recovery is told");
+        app.recovery_exiting();
     }
 
     /// Discard removes the copy; closing the dialog keeps it for the next start.

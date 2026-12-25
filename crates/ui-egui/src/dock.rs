@@ -245,18 +245,21 @@ impl DiscCraftApp {
             .collect();
         self.tab_chrome(ui, &tabs);
         self.focus_outline(ui, &tabs);
-        // Every tab of every window, floating ones too: a right click on one opens DiscCraft's menu of its panel.
-        crate::framework::set_tabs(
-            ui.ctx(),
-            output
-                .sources
-                .iter()
-                .filter_map(|source| match source.kind {
-                    SourceKind::Tab(panel) => Some((source.viewport, panel, source.rect)),
-                    _ => None,
-                })
-                .collect(),
-        );
+        // Every tab of every window, floating ones too: a right click on one opens DiscCraft's menu of its panel (and
+        // the menu key with the keyboard on it or on its group's strip, that of the tab in front: M6.1487).
+        let drawn: Vec<_> = output
+            .sources
+            .iter()
+            .filter_map(|source| match source.kind {
+                SourceKind::Tab(panel) => Some((source.viewport, panel, source.rect)),
+                _ => None,
+            })
+            .collect();
+        let fronts = (drawn.iter())
+            .filter(|(_, panel, _)| self.panel_front(*panel))
+            .map(|(_, panel, _)| *panel)
+            .collect();
+        crate::framework::set_tabs(ui.ctx(), drawn, fronts);
         // Not over a modal dialog: the tabs under it take nothing.
         if let Some((panel, at)) = crate::framework::take_tab_menu(ui.ctx(), egui::ViewportId::ROOT)
             && !self.modal_open
@@ -534,7 +537,7 @@ impl DiscCraftApp {
     }
 
     /// ビューアに出ている項目（▼ のリストで印を付ける）。
-    fn viewer_selection(&self, panel: Panel) -> Option<Selection> {
+    pub(crate) fn viewer_selection(&self, panel: Panel) -> Option<Selection> {
         match panel {
             Panel::TimelineViewer => self.viewer_timeline().map(Selection::Timeline),
             Panel::MenuViewer => self.viewer_menu().map(Selection::Menu),
@@ -718,13 +721,20 @@ impl DiscCraftApp {
     /// パネルの中身。押されたパネルを覚える（Delete キーなどの対象）。
     fn panel_body(&mut self, ui: &mut Ui, panel: Panel) {
         let area = ui.max_rect();
-        // Not a press on a modal dialog over it (M9.90).
-        if !self.modal_open
-            && ui.input(|i| {
-                i.pointer.any_pressed()
-                    && i.pointer.interact_pos().is_some_and(|at| area.contains(at))
-            })
-        {
+        let layer = ui.layer_id();
+        // Not a press on a modal dialog over it (M9.90), nor on what lies over the panel there, as a menu of the menu
+        // bar or a context menu does (M6.1482: a row of the menu bar over another panel made that panel the one in use
+        // before the row was chosen: a row for the panel in use, such as File ▸ Close or View ▸ Show Normal
+        // Subpicture, went grey under the pointer and did nothing, and Edit ▸ Clear took away what the Project panel
+        // had chosen).
+        let pressed = ui.input(|i| {
+            i.pointer
+                .interact_pos()
+                .filter(|at| i.pointer.any_pressed() && area.contains(*at))
+        });
+        let ctx = ui.ctx().clone();
+        let uncovered = |at: egui::Pos2| crate::widgets::uncovered(&ctx, layer, at);
+        if !self.modal_open && pressed.is_some_and(uncovered) {
             self.active_panel = Some(panel);
         }
         if self.keyboard_to == Some(panel) {
@@ -751,10 +761,13 @@ impl DiscCraftApp {
         // M6.1181: what has the keyboard came into the panel (by Tab, from assistive technology): the panel is the one
         // being worked in, as after a press (Delete, the arrows of the Project panel). The keys went elsewhere. (The
         // part of it that is seen is in the panel: a row of a table can be wider than its panel, the docking's own
-        // group of the panels spans them all.)
+        // group of the panels spans them all. And it is the panel's own, not a row of a menu over it: M6.1482, the
+        // arrow keys down a menu of the menu bar made each panel under its rows the one in use, and the rows for the
+        // panel in use went grey and were passed over.)
         let focused = ui.memory(|memory| memory.focused());
         if let Some(widget) = focused.and_then(|id| ui.ctx().read_response(id))
             && widget.gained_focus()
+            && widget.layer_id == layer
             && ui.clip_rect().contains_rect(widget.interact_rect)
         {
             self.active_panel = Some(panel);
@@ -1361,7 +1374,7 @@ fn viewer_tab_box(
             .filter(|at| rect.contains(*at));
         (at, input.pointer.primary_clicked())
     });
-    let over = over.is_some_and(|at| ctx.layer_id_at(at).is_none_or(|top| top == layer))
+    let over = over.is_some_and(|at| crate::widgets::uncovered(&ctx, layer, at))
         && ctx.dragged_id().is_none();
     let opening = over && clicked && !was_open;
     let hovered = over || was_open;

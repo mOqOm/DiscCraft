@@ -542,10 +542,12 @@ const MAX_NOTCHES: f32 = 1_000.0;
 /// [`wheel_scroll`]), taken out of the input so that neither [`wheel_scroll`] nor anything under the pointer sees it:
 /// how far it turned, in notches, positive toward the user (rolled down). A smooth wheel's or a trackpad's points count
 /// as [`wheel_input`] counts them, a line a notch; the system's momentum after the fingers leave a trackpad is taken
-/// and counts for nothing. `None`: the pointer is elsewhere, or no such wheel turned.
+/// and counts for nothing. `None`: the pointer is elsewhere (M6.1487: also over what lies over `content`, a menu, a
+/// floating panel or a dialog), or no such wheel turned.
 pub(crate) fn take_command_wheel(ui: &Ui, content: Rect) -> Option<f32> {
     let ctx = ui.ctx();
-    ctx.pointer_hover_pos().filter(|p| content.contains(*p))?;
+    ctx.pointer_hover_pos()
+        .filter(|p| content.contains(*p) && crate::widgets::uncovered(ctx, ui.layer_id(), *p))?;
     ctx.input_mut(|input| {
         let mut taken = false;
         let mut notches = 0.0_f32;
@@ -613,7 +615,8 @@ pub(crate) fn wheel_input(ctx: &egui::Context) -> WheelInput {
 /// forward: Scroll wheel roll down", "Scroll timeline backward: Scroll wheel roll up"), a trackpad's fingers up and
 /// down too, and a sideways gesture sideways. Shift + wheel is left to the tracks (up and down; Encore gives no wheel
 /// for that), and DiscCraft's Timeline Viewer takes Cmd / Ctrl + wheel before it, for its playhead
-/// ([`take_command_wheel`], M6.1205). Returns whether the wheel was the Timeline's.
+/// ([`take_command_wheel`], M6.1205). Returns whether the wheel was the Timeline's: not over what lies over `content`
+/// (M6.1487: a menu, a floating panel, a dialog or an open list there takes the wheel).
 pub(crate) fn wheel_scroll(
     ui: &Ui,
     content: Rect,
@@ -622,7 +625,10 @@ pub(crate) fn wheel_scroll(
     time_at: impl Fn(f32) -> f64,
 ) -> bool {
     let ctx = ui.ctx().clone();
-    let Some(p) = ctx.pointer_hover_pos().filter(|p| content.contains(*p)) else {
+    let Some(p) = ctx
+        .pointer_hover_pos()
+        .filter(|p| content.contains(*p) && crate::widgets::uncovered(&ctx, ui.layer_id(), *p))
+    else {
         return false;
     };
     let w = wheel_input(&ctx);

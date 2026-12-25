@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use disccraft_engine::{CommandSpec, Session, commands};
-use disccraft_project::{AssetId, AssetKind, Button, ButtonKind, Link, Project};
+use disccraft_project::{
+    AssetId, AssetKind, Button, ButtonKind, GraphicKind, Link, MenuGraphic, Project,
+};
 use disccraft_test_support::TempDir;
 use serde_json::{Value, json};
 
@@ -351,6 +353,17 @@ fn saved_and_opened(session: &mut Session, dir: &Path) -> Result<(), String> {
     };
     let text = std::fs::read_to_string(&path).unwrap();
     let away = dir.with_file_name("away");
+    // The files the project keeps beside it (M6.886: a pasted layer's picture, M6.1498) go with its folder.
+    for kind in ["menus", "subtitles"] {
+        let Ok(entries) = std::fs::read_dir(dir.join(format!("project.{kind}"))) else {
+            continue;
+        };
+        let there = away.join(format!("project.{kind}"));
+        std::fs::create_dir_all(&there).unwrap();
+        for entry in entries.flatten().filter(|entry| entry.path().is_file()) {
+            let _ = std::fs::copy(entry.path(), there.join(entry.file_name())).unwrap();
+        }
+    }
     let path = away.join("project.dcproj");
     let gone = there(&dir.with_file_name("gone"));
     std::fs::write(&path, text.replace(&there(dir), &gone)).unwrap();
@@ -543,6 +556,64 @@ fn own_parameters(id: &str, project: &Project, home: &Path) -> Option<Value> {
                 (w, h)
             };
             json!({ "menu": menu, "layers": [{ "layer": layer.id, "x": x + 12, "y": y + 8, "width": w, "height": h }] })
+        }
+        // M6.1498: Edit ▸ Paste of what the Direct Selection tool chose together on a menu made from a PSD with
+        // buttons: a text and a graphic of each kind ([`prepare`] adds texts and shapes; the random steps images) and a
+        // layer of the PSD in a button set and one in none, each pasted as a PNG among the menu files.
+        "menu.pasteObjects" => {
+            let (menu, boxes) = project.menus.values().find_map(|menu| {
+                let asset = project.assets.get(&menu.background.document()?)?;
+                let boxes =
+                    disccraft_photo::psd_layer_boxes(Path::new(&asset.path), &[], &[]).ok()?;
+                (!menu.buttons.is_empty()).then_some((menu.id.0, boxes))
+            })?;
+            let in_set = boxes.iter().find(|found| found.set.is_some())?;
+            let alone = boxes.iter().find(|found| found.set.is_none())?;
+            let all = || project.menus.values();
+            let texts: Vec<_> = all().flat_map(|menu| &menu.texts).take(1).collect();
+            let kinds: [fn(&&MenuGraphic) -> bool; 2] = [
+                |graphic| matches!(graphic.kind, GraphicKind::Image { .. }),
+                |graphic| !matches!(graphic.kind, GraphicKind::Image { .. }),
+            ];
+            let graphics: Vec<&MenuGraphic> = kinds
+                .iter()
+                .filter_map(|kind| all().flat_map(|menu| &menu.graphics).find(kind))
+                .collect();
+            let layers = [in_set.id, alone.id].map(|layer| json!({ "menu": menu, "layer": layer }));
+            json!({ "menu": menu, "texts": texts, "graphics": graphics, "psdLayers": layers, "dx": 20, "dy": 20 })
+        }
+        // M6.1505: a layer of a button set of a PSD menu's document that has another layer (a set is not emptied).
+        "menu.deletePsdLayers" => {
+            let (menu, layer) = project.menus.values().find_map(|menu| {
+                let asset = project.assets.get(&menu.background.document()?)?;
+                let boxes =
+                    disccraft_photo::psd_layer_boxes(Path::new(&asset.path), &[], &[]).ok()?;
+                let layer = boxes.iter().find(|found| {
+                    found.set.is_some()
+                        && boxes
+                            .iter()
+                            .any(|other| other.set == found.set && other.id != found.id)
+                })?;
+                Some((menu.id.0, layer.id))
+            })?;
+            json!({ "menu": menu, "layers": [layer] })
+        }
+        // M6.1523: a free layer of a PSD menu's document (in no set) that it shows, made a button.
+        "menu.convertPsdLayersToButtons" => {
+            let (menu, layer) = project.menus.values().find_map(|menu| {
+                let asset = project.assets.get(&menu.background.document()?)?;
+                let boxes = disccraft_photo::psd_layer_boxes_with_sets(
+                    Path::new(&asset.path),
+                    (&disccraft_menu::layer_eyes(menu), &[]),
+                    &disccraft_menu::layer_sets(menu),
+                )
+                .ok()?;
+                let layer = boxes
+                    .iter()
+                    .find(|found| found.free && found.shown && !found.bottom)?;
+                (menu.psd_page.unwrap_or(0) == 0).then_some((menu.id.0, layer.id))
+            })?;
+            json!({ "menu": menu, "layers": [layer] })
         }
         // A still clip ([`prepare`] puts one on its timeline): the random timelines seldom have one (M6.1336).
         "timeline.setStillScale" => {

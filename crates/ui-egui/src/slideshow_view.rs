@@ -50,6 +50,15 @@ struct DragSlides {
     slides: Vec<usize>,
 }
 
+/// M6.1526: what a slideshow's time field holds: the length of a slide, or of a transition.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ShowTime {
+    /// Slide duration (the slideshow's, and a slide's own Duration): 0.5 seconds to 1 hour.
+    Slide,
+    /// Transition duration (the slideshow's, and a slide's own): 0.1 to 10 seconds.
+    Transition,
+}
+
 /// 右のオプションの幅。
 const OPTIONS_WIDTH: f32 = 290.0;
 /// The room of an audio file's name in the options, beside its number, its length and the ×.
@@ -451,7 +460,7 @@ impl DiscCraftApp {
     ) -> Option<Vec<usize>> {
         let dragged = egui::DragAndDrop::payload::<crate::project_panel::DragRow>(ui.ctx())?;
         let pointer = ui.ctx().pointer_latest_pos()?;
-        if !area.contains(pointer) {
+        if !area.contains(pointer) || !crate::widgets::uncovered(ui.ctx(), ui.layer_id(), pointer) {
             return None;
         }
         let pictures = self.dragged_pictures(dragged.0);
@@ -605,7 +614,7 @@ impl DiscCraftApp {
             return None;
         }
         let pointer = ui.ctx().pointer_latest_pos()?;
-        if !area.contains(pointer) {
+        if !area.contains(pointer) || !crate::widgets::uncovered(ui.ctx(), ui.layer_id(), pointer) {
             return None;
         }
         let (gap, mark) = slide_gap(places, pointer, ui.spacing().item_spacing.x)?;
@@ -766,10 +775,11 @@ impl DiscCraftApp {
             false,
         )
         .1;
-        if let Some(text) = typed {
+        if let Some(text) = typed.and_then(|text| self.show_time_typed(&text, ShowTime::Transition))
+        {
             let _ = self.run_command(
                 "slideshow.setTransition",
-                serde_json::json!({ "slideshow": id, "timecode": text.trim() }),
+                serde_json::json!({ "slideshow": id, "timecode": text }),
             );
         }
     }
@@ -805,10 +815,10 @@ impl DiscCraftApp {
             )
             .1;
         });
-        if let Some(text) = typed {
+        if let Some(text) = typed.and_then(|text| self.show_time_typed(&text, ShowTime::Slide)) {
             let _ = self.run_command(
                 "slideshow.setDefaultDuration",
-                serde_json::json!({ "slideshow": id, "timecode": text.trim() }),
+                serde_json::json!({ "slideshow": id, "timecode": text }),
             );
         }
     }
@@ -990,6 +1000,36 @@ impl DiscCraftApp {
             .filter(|(_, asset)| asset.kind == kind)
             .map(|(id, asset)| (*id, asset.name.clone()))
             .collect()
+    }
+
+    /// M6.1526: `text` typed in one of a slideshow's time fields (the viewer's and the sheet's **Slide duration** and
+    /// **Transition duration**, a slide's **Duration** and its own **Transition duration**), trimmed, when it is a time
+    /// that field takes, read as the commands read it (the disc's frames). Otherwise none, and the status bar says why
+    /// in the window's language: before, the command's English ("invalid project: slide duration must be between 0.5
+    /// seconds and 1 hour", "parameter \"timecode\" is invalid: …") was all it said.
+    pub(crate) fn show_time_typed(&mut self, text: &str, of: ShowTime) -> Option<String> {
+        let rate = self.session.project.settings.frame_rate();
+        let Ok(time) = disccraft_project::parse_time_at(text, rate) else {
+            self.status = crate::timeline_view::not_a_time(text);
+            return None;
+        };
+        let (shortest, longest, words) = match of {
+            ShowTime::Slide => (
+                disccraft_project::MIN_SLIDE_DURATION,
+                disccraft_project::MAX_SLIDE_DURATION,
+                tl!("A slide is 0.5 seconds to 1 hour long"),
+            ),
+            ShowTime::Transition => (
+                disccraft_project::MIN_TRANSITION_DURATION,
+                disccraft_project::MAX_TRANSITION_DURATION,
+                tl!("A transition is 0.1 to 10 seconds long"),
+            ),
+        };
+        if time < shortest || time > longest {
+            self.status = words.to_owned();
+            return None;
+        }
+        Some(text.trim().to_owned())
     }
 }
 
@@ -1407,6 +1447,150 @@ fn a_fitted_show_is_as_long_as_its_sound() {
     project.slideshow_mut(show).unwrap().fit_to_audio = true;
     assert_eq!(window.app.slide_ticks(show), [30 * SECOND, 30 * SECOND]);
     assert_eq!(window.app.slideshow_ticks(show), 60 * SECOND);
+}
+
+/// M6.1526: a time typed in a slideshow's time fields (the viewer's and the sheet's Slide duration, the sheet's
+/// Transition duration, a slide's Duration and its own Transition duration) that is not a time, or that the field does
+/// not take, is told in the window's words and changes nothing; one it takes is set, in one step of Undo.
+#[cfg(test)]
+#[test]
+fn a_slideshow_time_it_does_not_take_is_told() {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use crate::app::Selection;
+    use crate::ui_test::Window;
+    use crate::workspace::Panel::{self, Properties, SlideshowViewer as Viewer};
+    use serde_json::json;
+    use std::path::Path;
+    const SECOND: i64 = 254_016_000_000;
+    let mut window = Window::new();
+    // Tall enough for the whole of the slideshow's and the slide's sheets in Properties (on the right).
+    window.resize(egui::vec2(1600.0, 2400.0));
+    let show = window.run("slideshow.create", json!({}))["slideshow"]
+        .as_u64()
+        .unwrap();
+    let project = &mut window.app.session.project;
+    for name in ["a.png", "b.png"] {
+        let asset = project.add_asset(Path::new(name)).unwrap();
+        let length = disccraft_project::Tick(5 * SECOND);
+        project.add_slide(show, asset, length).unwrap();
+    }
+    let wipe = json!({"slideshow": show, "slide": 0, "kind": "wipe", "seconds": 1});
+    let _ = window.run("slideshow.setSlideTransition", wipe);
+    window.app.select(Selection::Slideshow(show));
+    window.app.show_panel(Viewer);
+    window.app.show_panel(Properties);
+    let _ = window.settle();
+    // Types `typed` over what the field showing `shown` in `panel` holds, and presses Enter.
+    let type_in = |window: &mut Window, panel: Panel, shown: &str, typed: &str| {
+        let body = window
+            .app
+            .panel_bodies
+            .iter()
+            .find(|(drawn, _)| *drawn == panel)
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("no {panel:?}"));
+        let at = window
+            .shown
+            .iter()
+            .find(|(painted, rect)| painted == shown && body.contains(rect.center()))
+            .map(|(_, rect)| rect.center())
+            .unwrap_or_else(|| panic!("no field showing {shown} in {panel:?}: {:?}", window.shown));
+        let _ = window.click_at(at, egui::PointerButton::Primary);
+        let _ = window.press(egui::Key::A, egui::Modifiers::COMMAND);
+        let _ = window.pass(vec![egui::Event::Text(typed.to_owned())]);
+        let _ = window.press(egui::Key::Enter, egui::Modifiers::NONE);
+        let _ = window.settle();
+    };
+    let slide_words = tl!("A slide is 0.5 seconds to 1 hour long");
+    let transition_words = tl!("A transition is 0.1 to 10 seconds long");
+    let not_a_time = |text: &str| crate::timeline_view::not_a_time(text);
+    let lengths = |window: &Window| {
+        let found = window.app.session.project.slideshow(show).unwrap();
+        let own = found.slides[0]
+            .transition_out
+            .map(|transition| transition.duration.0);
+        (
+            found.slide_duration.0,
+            found.transition_duration.0,
+            found.slides[0].duration.0,
+            own,
+        )
+    };
+    let was = lengths(&window);
+    let depth = window.app.session.undo_depth();
+    // The slideshow's Slide duration, in the sheet and in the viewer; its Transition duration in the sheet.
+    let six = format_time(
+        disccraft_project::DEFAULT_SLIDE_DURATION,
+        &window.app.session.project.settings,
+    );
+    let two = format_time(
+        disccraft_project::DEFAULT_TRANSITION_DURATION,
+        &window.app.session.project.settings,
+    );
+    let refused = [
+        (Properties, six.as_str(), "abc", not_a_time("abc")),
+        (
+            Properties,
+            six.as_str(),
+            "00;00;00;10",
+            slide_words.to_owned(),
+        ),
+        (Viewer, six.as_str(), "02;00;00;00", slide_words.to_owned()),
+        (Viewer, six.as_str(), "seven", not_a_time("seven")),
+        (
+            Properties,
+            two.as_str(),
+            "00;00;00;01",
+            transition_words.to_owned(),
+        ),
+        (
+            Properties,
+            two.as_str(),
+            "00;00;11;00",
+            transition_words.to_owned(),
+        ),
+        (Properties, two.as_str(), "x", not_a_time("x")),
+    ];
+    for (panel, shown, typed, words) in &refused {
+        type_in(&mut window, *panel, shown, typed);
+        assert_eq!(window.app.status, *words, "{typed} in {shown}");
+        assert_eq!(lengths(&window), was, "{typed} in {shown}");
+        assert_eq!(window.app.session.undo_depth(), depth, "{typed} in {shown}");
+    }
+    type_in(&mut window, Viewer, &six, "00;00;03;00");
+    type_in(&mut window, Properties, &two, "00;00;01;00");
+    let now = lengths(&window);
+    assert!(now.0 < was.0 && now.1 < was.1, "{now:?}");
+    assert_eq!(window.app.session.undo_depth(), depth + 2);
+
+    // A slide's own Duration and Transition duration.
+    window.app.choose_slides(show, 0, &[0]);
+    let _ = window.settle();
+    let settings = window.app.session.project.settings.clone();
+    let five = format_time(disccraft_project::Tick(5 * SECOND), &settings);
+    let one = format_time(disccraft_project::Tick(SECOND), &settings);
+    let was = lengths(&window);
+    let depth = window.app.session.undo_depth();
+    let refused = [
+        (five.as_str(), "00;00;00;14", slide_words.to_owned()),
+        (five.as_str(), "five", not_a_time("five")),
+        (one.as_str(), "00;00;00;02", transition_words.to_owned()),
+    ];
+    for (shown, typed, words) in &refused {
+        type_in(&mut window, Properties, shown, typed);
+        assert_eq!(window.app.status, *words, "{typed:?} in {shown}");
+        assert_eq!(lengths(&window), was, "{typed:?} in {shown}");
+        assert_eq!(
+            window.app.session.undo_depth(),
+            depth,
+            "{typed:?} in {shown}"
+        );
+    }
+    type_in(&mut window, Properties, &five, "00;00;04;00");
+    type_in(&mut window, Properties, &one, "00;00;00;15");
+    let now = lengths(&window);
+    assert!(now.2 < was.2 && now.3 < was.3, "{now:?}");
+    assert_eq!(window.app.session.undo_depth(), depth + 2);
 }
 
 /// M6.1273: a slide dragged over another goes into the gap on the side of it the pointer is on, one let go below the

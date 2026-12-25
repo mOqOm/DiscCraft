@@ -1,9 +1,9 @@
 //! The layer break of a dual-layer DVD image (DVD-9): chosen by the build (自動) or set in the project (手動),
 //! checked against the image, and read back from it (the title, cell and time of the video at the break).
 
-use crate::{LAYER0_MAX_SECTORS, SINGLE_LAYER_SECTORS, choose_layer_break};
-use disccraft_dvd::{DvdBuildReport, VobsForImage};
-use disccraft_project::{Capacity, DiscKind, Project, VideoStandard};
+use crate::{LAYER0_MAX_SECTORS, choose_layer_break, single_layer_sectors};
+use disccraft_dvd::{BreakAt, DvdBuildReport, VobsForImage};
+use disccraft_project::{Capacity, DiscKind, Project, TimelineId, VideoStandard};
 use disccraft_udf::image::{DvdLayout, ImageFile, dvd_iso_layout_making};
 use disccraft_udf::tree::TreeContent;
 use std::io::{Read, Seek, SeekFrom};
@@ -101,7 +101,8 @@ impl<'a> Placed<'a> {
 
 /// Where the image breaks: the project's manual break when it sets one for a dual-layer disc (checked: layer 0
 /// at least as large as layer 1 and no larger than a layer holds), else the build's choice when the image needs two
-/// layers, else none.
+/// layers (the first cell from the middle on; M6.1483: when there was none, the cell it made for it, [`auto_break`]),
+/// else none.
 pub(crate) fn layer_break(
     project: &Project,
     dvd: &DvdBuildReport,
@@ -116,11 +117,25 @@ pub(crate) fn layer_break(
             check_manual(project, sector, total_sectors, requested)?;
             sector
         }
-        None if total_sectors > SINGLE_LAYER_SECTORS => {
-            let starts = image_cell_starts(image, video_ts)?;
-            choose_layer_break(total_sectors, &starts).ok_or_else(|| {
-                "the image needs a dual-layer disc but no cell boundary fits the layer break (add chapters near the middle)".to_string()
-            })?
+        None if total_sectors > single_layer_sectors() => {
+            let made = dvd
+                .titles
+                .iter()
+                .find_map(|title| Some((title.vts, title.layer_break_cell?)));
+            let own = match made {
+                Some((vts, cell)) => Some(cell_sector(image, video_ts, vts, cell)?),
+                None => None,
+            };
+            let reach = total_sectors.div_ceil(2)..=LAYER0_MAX_SECTORS;
+            match own.filter(|sector| reach.contains(sector)) {
+                Some(sector) => sector,
+                None => {
+                    let starts = image_cell_starts(image, video_ts)?;
+                    choose_layer_break(total_sectors, &starts).ok_or_else(|| {
+                        "the image needs a dual-layer disc but no title's video is between its middle and the end of layer 0, where the layer break goes: set the layer break by hand".to_string()
+                    })?
+                }
+            }
         }
         None => return Ok(None),
     };
@@ -131,6 +146,72 @@ pub(crate) fn layer_break(
         place: describe(image, video_ts, sector, dvd)?,
         requested_90k: manual.map(|(_, _, requested)| requested),
     }))
+}
+
+/// M6.1483: where the build of `project` puts the automatic layer break of its dual-layer image `image` (`dvd` built for
+/// it) itself, when no cell starts between the image's middle and the end of layer 0 (the build stopped there before):
+/// at a cell of its own at the first VOBU of a timeline's title from the middle on, which starts no program and which a
+/// player may pause at, as Encore CS6 makes cells near the middle and breaks at one of them past it that starts an ECC
+/// block (the build moves the title set later for that, [`crate::ECC_BLOCK_SECTORS`]). Encore makes them also where a
+/// chapter or another cell starts there; DiscCraft breaks at that cell as before (the lead's decision, 2026-12-24: the
+/// discs whose break was chosen so are not changed). `None` when the project sets the break by hand, the image fits one
+/// layer, a cell starts in that reach, or no timeline's VOBU is there.
+pub(crate) fn auto_break(
+    project: &Project,
+    dvd: &DvdBuildReport,
+    image: &Placed<'_>,
+) -> Result<Option<BreakAt>, String> {
+    if manual_target(project, dvd)?.is_some() {
+        return Ok(None);
+    }
+    let total = image.sectors();
+    if total <= single_layer_sectors() {
+        return Ok(None);
+    }
+    if choose_layer_break(total, &image_cell_starts(image, &dvd.video_ts)?).is_some() {
+        return Ok(None);
+    }
+    let mut sets: Vec<u8> = dvd
+        .titles
+        .iter()
+        .filter(|title| project.timelines.contains_key(&TimelineId(title.timeline)))
+        .map(|title| title.vts)
+        .collect();
+    sets.sort_unstable();
+    sets.dedup();
+    Ok(vobu_from(image, &dvd.video_ts, total.div_ceil(2), &sets)?
+        .filter(|(sector, _)| *sector <= LAYER0_MAX_SECTORS)
+        .map(|(_, at)| at))
+}
+
+/// M6.1483: the first VOBU of the title sets `sets` that starts at or after image sector `from`, as their VOBU maps in
+/// `video_ts` have them (VTS_VOBU_ADMAP: from the start of the title set's VOBs): its image sector, and the break the
+/// build puts there, its start after the title set's first VOBU's by their navigation packs (VOBU_S_PTM). Of VOBs that
+/// are in the folder (a disc folder's build) and of those made as the image is written alike.
+fn vobu_from(
+    image: &Placed<'_>,
+    video_ts: &Path,
+    from: u32,
+    sets: &[u8],
+) -> Result<Option<(u32, BreakAt)>, String> {
+    let mut found: Option<(u32, BreakAt)> = None;
+    for &vts in sets {
+        let vob = image.vob_sector(vts)?;
+        let starts = read_vtsi(video_ts, vts)?.vobu_starts;
+        let at = starts.partition_point(|start| vob.saturating_add(*start) < from);
+        let (Some(first), Some(start)) = (starts.first(), starts.get(at)) else {
+            continue;
+        };
+        let sector = vob.saturating_add(*start);
+        if found.is_some_and(|(before, _)| before <= sector) {
+            continue;
+        }
+        let time = nav_start_ptm(image, sector)?
+            .wrapping_sub(nav_start_ptm(image, vob.saturating_add(*first))?);
+        let time_90k = u64::from(time);
+        found = Some((sector, BreakAt { vts, time_90k }));
+    }
+    Ok(found)
 }
 
 /// Writes `note` (`<name>.layerbreak.txt` next to the image) for the break `found` of an image written.

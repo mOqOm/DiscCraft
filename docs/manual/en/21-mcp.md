@@ -108,7 +108,10 @@ the window's picture, `disccraft_screenshot`, is added.
 >   written nothing in the project can be changed; while **Transcode Now** runs, no other project can be opened and no
 >   build started: wait until `status` says `job` is null. `file.new` and `file.open` are refused while the window's
 >   project has unsaved changes: save them first (`file.save`, `file.saveAs`), or give `"discardChanges": true` to lose
->   them.
+>   them. `file.save`, and `file.saveAs` to the project's own file, are refused when another program saved that file
+>   after the window opened it or last saved it (the window asks the same of a person, [2.3](02-getting-started.md#23-saving)):
+>   the error says so; open the project again, or give `"replace": true` to save over it. The same goes for the MCP
+>   server's own project.
 > - Input as a person gives it (as in the other Craft apps): `ui.click` (`{"x", "y"}`, with `button`, `count` and
 >   modifier keys), `ui.move`, `ui.drag`, `ui.wheel`, `ui.key` (`{"key": "Z", "command": true}` is Ctrl+Z, ⌘Z on a
 >   Mac), `ui.release`, `ui.type` (`{"text"}`), `ui.focus`, `ui.drop` (`{"paths"}`, files dropped). Positions are in

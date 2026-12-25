@@ -100,7 +100,10 @@
 > - 窓そのものが今はしないコマンドは、理由を付けて断る。ビルド中とディスクの書き込み中は、プロジェクトを何も変えられない。
 >   **今すぐトランスコード** のあいだは、別のプロジェクトを開くこととビルドができない（`status` の `job` が null になるまで待つ）。
 >   `file.new` と `file.open` は、窓のプロジェクトに保存していない変更があると断る。先に保存するか（`file.save`、
->   `file.saveAs`）、変更を捨ててよければ `"discardChanges": true` を付ける
+>   `file.saveAs`）、変更を捨ててよければ `"discardChanges": true` を付ける。`file.save` と、プロジェクトのファイルへの
+>   `file.saveAs` は、窓が開いたか最後に保存したあとにほかのプログラムがそのファイルを保存していたら断り、エラーがそう言う
+>   （人には窓が同じことを聞く: [2.3](02-getting-started.md#23-保存)）。プロジェクトを開き直すか、`"replace": true` を付けて
+>   上に保存する。MCP サーバーが自分で開いたプロジェクトも同じ
 > - 人の操作と同じ入力（ほかの Craft のアプリと同じ）: `ui.click`（`{"x", "y"}`。`button`、`count`、修飾キー）、`ui.move`、
 >   `ui.drag`、`ui.wheel`、`ui.key`（`{"key": "Z", "command": true}` で Ctrl+Z。Mac では ⌘Z）、`ui.release`、`ui.type`
 >   （`{"text"}`）、`ui.focus`、`ui.drop`（`{"paths"}`。ファイルのドロップ）。座標は窓の左上からのポイント。答えは窓がその入力を

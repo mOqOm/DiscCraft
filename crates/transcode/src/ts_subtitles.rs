@@ -16,8 +16,8 @@
 //!   data that is sent all the time.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use craft_media::mpegts::{File, Kind as Media, StreamId, Unit};
 use craft_media::source::ByteSource;
@@ -26,6 +26,7 @@ use crate::arib_captions::{self, Group, Language};
 use crate::captions::{Screen, captions};
 use crate::dvb_subtitles::{self, Service};
 use crate::embedded_subtitles::{EmbeddedFormat, EmbeddedSubtitle, srt};
+use crate::media_cache::FileKey;
 use crate::near_units::{Blocks, NearUnits, place_of};
 use crate::teletext;
 use crate::ts_streams;
@@ -84,6 +85,8 @@ enum Named {
 
 /// A recording with subtitles that can be taken out.
 pub(crate) struct Recording {
+    /// M6.1522: where it is.
+    path: PathBuf,
     source: Blocks<std::fs::File>,
     file: Arc<File>,
     /// How its transport packets are laid out, and the PID of those with its programme's clock.
@@ -228,6 +231,17 @@ fn pages_sent(
         .collect()
 }
 
+/// M6.1522: the teletext pages that were read with another and are not taken out yet: the file, the stream's number, each
+/// page with its language, and what it shows (`Recording::teletext_screens`). Those of the last [`MOST_KEPT`] streams.
+type Kept = (
+    FileKey,
+    usize,
+    Vec<((teletext::Page, teletext::Language), Vec<Screen>)>,
+);
+static READ_WITH_OTHERS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+/// See [`READ_WITH_OTHERS`].
+const MOST_KEPT: usize = 4;
+
 /// What a programme map table says of the subtitles in a stream of the type `kind` with the descriptors `info`.
 fn named_in(kind: u8, info: &[u8]) -> Vec<Named> {
     match kind {
@@ -319,6 +333,7 @@ impl Recording {
             }
         }
         (!tracks.is_empty()).then_some(Self {
+            path: path.to_path_buf(),
             source,
             file,
             layout,
@@ -362,7 +377,6 @@ impl Recording {
             .tracks
             .get(stream)
             .ok_or_else(|| format!("no subtitle stream {}", stream + 1))?;
-        let packets = self.packets(*number);
         let language = track.language.clone();
         match track.kind {
             Kind::Pgs => {
@@ -379,18 +393,68 @@ impl Recording {
             Kind::Dvb(service) => Ok(TakenOut {
                 language,
                 extension: "sup",
-                content: dvb_subtitles::sup(service, packets).map_err(|error| error.to_string())?,
+                content: dvb_subtitles::sup(service, self.packets(*number))
+                    .map_err(|error| error.to_string())?,
                 unknown: 0,
             }),
-            Kind::Captions(number) => {
-                let shown = arib_captions::screens(number, packets);
+            Kind::Captions(language_number) => {
+                let shown = arib_captions::screens(language_number, self.packets(*number));
                 Ok(TakenOut::text(language, shown, self.length()))
             }
             Kind::Teletext(page, letters) => {
-                let shown = teletext::screens(page, letters, packets);
+                let shown = self.teletext_screens(*number, (page, letters));
                 Ok(TakenOut::text(language, shown, self.length()))
             }
         }
+    }
+
+    /// M6.1522: what the teletext page `page` (with its language) of stream `number` shows from each time on. Its stream
+    /// is read once for all of its pages that are tracks: the others are kept for when they are taken out, as a
+    /// recording's are one after another (those of one recording at a time). Each page was a reading of all of the
+    /// stream.
+    fn teletext_screens(
+        &self,
+        number: usize,
+        page: (teletext::Page, teletext::Language),
+    ) -> Vec<Screen> {
+        let key = FileKey::of(&self.path);
+        if let (Some(key), Ok(mut kept)) = (&key, READ_WITH_OTHERS.lock())
+            && let Some(of_stream) = kept
+                .iter()
+                .position(|(file, stream, _)| file == key && *stream == number)
+            && let Some((_, _, pages)) = kept.get_mut(of_stream)
+            && let Some(at) = pages.iter().position(|(read, _)| *read == page)
+        {
+            let (_, shown) = pages.swap_remove(at);
+            if pages.is_empty() {
+                kept.remove(of_stream);
+            }
+            return shown;
+        }
+        let mut pages = vec![page];
+        for (track, at) in &self.tracks {
+            if let Kind::Teletext(other, letters) = track.kind
+                && *at == number
+                && !pages.contains(&(other, letters))
+            {
+                pages.push((other, letters));
+            }
+        }
+        #[cfg(test)]
+        tests::READINGS.with(|readings| readings.set(readings.get() + 1));
+        let mut read = teletext::screens_of(&pages, self.packets(number)).into_iter();
+        let shown = read.next().unwrap_or_default();
+        let others: Vec<_> = pages.into_iter().skip(1).zip(read).collect();
+        if let (Some(key), Ok(mut kept)) = (key, READ_WITH_OTHERS.lock())
+            && !others.is_empty()
+        {
+            kept.retain(|(file, stream, _)| *file != key || *stream != number);
+            if kept.len() >= MOST_KEPT {
+                kept.remove(0);
+            }
+            kept.push((key, number, others));
+        }
+        shown
     }
 
     /// When the video ends (90 kHz from its start); `i64::MAX` without one.
@@ -548,5 +612,75 @@ impl TakenOut {
             content: (!frames.is_empty()).then(|| srt(&frames).into_bytes()),
             unknown,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::cell::Cell;
+
+    use disccraft_test_support::broadcast::{Stream, empty, teletext, with_streams};
+
+    use super::{READ_WITH_OTHERS, Recording};
+
+    thread_local! {
+        /// How many times a teletext stream was read for its pages.
+        pub(super) static READINGS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The `.srt` that track `track` of `recording` is taken out as.
+    fn taken(recording: &Recording, track: usize) -> String {
+        let taken = recording.take_out(track).unwrap();
+        let text = String::from_utf8(taken.content.unwrap()).unwrap();
+        text.replace("\r\n", "\n")
+    }
+
+    /// M6.1522: the subtitle pages of a teletext stream are read together: taking out the second page after the first
+    /// reads the stream no more, and each page is what it is read alone. Before, each page was a reading of all of the
+    /// stream (of a recording of hours, the whole file).
+    #[test]
+    fn the_pages_of_a_stream_are_read_once() {
+        let dir = disccraft_test_support::TempDir::new("teletext-read-once").unwrap();
+        let page = |number: u8, rows: &[(u8, &[u8])]| {
+            teletext::packet(&[teletext::Page {
+                magazine: 1,
+                number,
+                control: teletext::subtitle(0),
+                rows,
+                additions: &[],
+            }])
+        };
+        let one: [(u8, &[u8]); 1] = [(20, b"\x0B\x0BOne\x0A\x0A")];
+        let two: [(u8, &[u8]); 1] = [(20, b"\x0B\x0B\x03Two\x0A\x0A")];
+        let stream = Stream {
+            pid: 0x150,
+            descriptors: teletext::descriptor(&[(b"eng", 2, 1, 0x50), (b"eng", 5, 1, 0x51)]),
+            packets: vec![
+                (90_000, page(0x50, &one)),
+                (180_000, page(0x51, &two)),
+                (270_000, page(0x50, &[])),
+                (360_000, page(0x51, &[])),
+            ],
+        };
+        let path = dir.path().join("r.ts");
+        std::fs::write(&path, with_streams(&empty(), &[stream])).unwrap();
+        let recording = Recording::open(&path).unwrap();
+        READINGS.with(|readings| readings.set(0));
+        let together = [taken(&recording, 0), taken(&recording, 1)];
+        assert_eq!(READINGS.with(Cell::get), 1);
+        assert!(together[0].contains("\nOne\n"), "{together:?}");
+        assert!(
+            together[1].contains("\n<font color=\"#ffff00\">Two</font>\n"),
+            "{together:?}"
+        );
+        for (track, together) in together.iter().enumerate() {
+            READ_WITH_OTHERS
+                .lock()
+                .unwrap()
+                .retain(|(file, _, _)| *file != crate::media_cache::FileKey::of(&path).unwrap());
+            assert_eq!(&taken(&recording, track), together);
+        }
+        assert_eq!(READINGS.with(Cell::get), 3);
     }
 }

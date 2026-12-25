@@ -48,10 +48,30 @@ pub struct Sizes<'a> {
     pub timeline: &'a dyn Fn(TimelineId) -> u64,
     /// Whether a video is converted by the build (its conversion is not in the cache yet).
     pub made_anew: &'a dyn Fn(AssetId) -> bool,
+    /// M6.1478: what the build takes out into the cache of the videos that go on the disc as they are, and that is not
+    /// there yet ([`taken_out`]); M6.1483: and the sound it converts or joins there.
+    pub taken_out: u64,
+}
+
+/// M6.1478: what the build of `project` with `options` takes out into its cache of the videos that go on the disc as they
+/// are, and that is not there yet (`disccraft_dvd::taken_out_bytes`; not of what it leaves off the disc); M6.1483: and
+/// the sound it converts or joins there (`disccraft_dvd::sound_made_bytes`: a Blu-ray's too). It reads the files' first
+/// bytes and indexes: the window has it worked out off its own thread, with the transcode status.
+#[must_use]
+pub fn taken_out(project: &Project, options: &BuildOptions) -> u64 {
+    let project = disccraft_dvd::without(project, &disccraft_dvd::left_off(project));
+    made_in(&project, &crate::cache_dir(options))
+}
+
+/// [`taken_out`] into `cache`, of `project` without what it leaves off the disc.
+fn made_in(project: &Project, cache: &Path) -> u64 {
+    disccraft_dvd::taken_out_bytes(project, cache)
+        .saturating_add(disccraft_dvd::sound_made_bytes(project, cache))
 }
 
 /// What a build with `options` writes, with the places: the disc ([`room_needed`]), and the conversions it has yet to make
-/// to `cache`.
+/// to `cache` (M6.1478: and what it takes out there of the files that go on the disc as they are; M6.1483: and the sound
+/// it converts or joins there).
 #[must_use]
 pub fn writes_of(
     project: &Project,
@@ -75,7 +95,10 @@ pub fn writes_of(
             options.path.clone(),
             room_needed(project.settings.kind, options, (sizes.disc, sizes.menus)),
         ),
-        (cache.to_path_buf(), transcodes),
+        (
+            cache.to_path_buf(),
+            transcodes.saturating_add(sizes.taken_out),
+        ),
     ]
 }
 
@@ -98,6 +121,7 @@ pub fn build_writes(project: &Project, options: &BuildOptions) -> Vec<(PathBuf, 
             found.next().map_or(0, |(_, bytes)| *bytes)
         },
         made_anew: &|asset| status.get(&asset) == Some(&TranscodeStatus::Untranscoded),
+        taken_out: made_in(project, &cache),
     };
     writes_of(project, options, &cache, &sizes)
 }

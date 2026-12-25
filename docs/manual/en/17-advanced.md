@@ -325,7 +325,8 @@ chapter marker or a menu button the destination is marked (a row shaded and fram
 flag framed in black, a button lit and framed); let go there to link
 ([6.5](06-timelines.md#65-end-action-override-remote-menu)). Over something that cannot be a destination (an audio
 asset, the disc, a timeline's clips, a menu off its buttons and the like) the pointer shows a no-entry sign; letting go
-there changes nothing.
+there changes nothing. Over the Project panel's list anywhere but a row it links to (a row that cannot be the
+destination, or the list's empty part), the list is framed inside its edges, as in Encore.
 
 ![A menu's End Action pick whip held over the disc in the Flowchart (it cannot link there, so the pointer shows a no-entry sign)](../images/en/advanced/drag-refused.png)
 

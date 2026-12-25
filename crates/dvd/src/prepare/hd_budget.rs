@@ -238,13 +238,16 @@ fn title_wrap(seconds: f64, pictures: f64, sounds: &[SoundRate]) -> f64 {
 
 /// M6.1423: what the transport stream adds for `sound` in a title of `seconds`, bytes, beside its bits' packets: each frame
 /// goes in a PES packet of its own and so in whole packets (a Dolby Digital stereo frame of 192 kbit/s, 768 bytes, takes
-/// five: 960). For as much of the title as it plays.
+/// five: 960). For as much of the title as it plays. M6.1478: Dolby Digital by the rate of its frames (`packed`): a file of
+/// 640 kbit/s a frame longer than its title plays at a little more (645,548 for six seconds), and was counted as LPCM, 31
+/// kB a second more than it takes (38 % more than its own bits), 4 % of a title of six seconds with its video.
 fn sound_wrap(sound: SoundRate, seconds: f64) -> f64 {
     if sound.playing == 0 {
         return 0.0;
     }
-    let rate = f64::from(sound.playing);
-    let (frames, frame) = if sound.playing <= AC3_MOST_BITRATE {
+    let dolby = (1..=AC3_MOST_BITRATE).contains(&sound.packed);
+    let rate = f64::from(if dolby { sound.packed } else { sound.playing });
+    let (frames, frame) = if dolby {
         (31.25, rate / 250.0)
     } else {
         (200.0, rate / 1600.0 + 4.0)
@@ -348,12 +351,13 @@ pub(crate) fn hd_budget_with_probe(
     hd_budget_with(project, probe, &kept)
 }
 
-/// The size of a file whose video goes on the disc as it is (in its title's format, [`goes_as_it_is`]); `None` for one
-/// that is encoded (one a Blu-ray preset of its own transcodes is).
+/// The bytes of the video of a file that goes on the disc as it is (in its title's format, [`goes_as_it_is`]): M6.1478: its
+/// pictures alone ([`crate::demux::kept_video_bytes`]; it was the file's size); `None` for one that is encoded (one a
+/// Blu-ray preset of its own transcodes is).
 fn kept_bytes(project: &Project, path: &Path) -> Option<u64> {
     let format = crate::BdVideoFormat::of_file(project, path)?;
     goes_as_it_is(project, format, path)
-        .then(|| std::fs::metadata(path).ok().map(|metadata| metadata.len()))
+        .then(|| crate::demux::kept_video_bytes(path))
         .flatten()
 }
 
@@ -1339,6 +1343,29 @@ pub(super) mod tests {
                 "{seconds} {kbps} {over}: {counted} > {real}"
             );
         }
+    }
+
+    /// M6.1478: Dolby Digital whose file is a frame longer than its title (as `SoundRate::of_file` counts six seconds of 640
+    /// kbit/s) is wrapped as Dolby Digital: it was counted as LPCM, 31 kB a second (184,873 bytes in all) where its frames
+    /// take 522 bytes a second. LPCM stays LPCM.
+    #[test]
+    fn dolby_digital_a_little_longer_than_its_title_is_wrapped_as_dolby_digital() {
+        let seconds = 5.964;
+        let steady = super::sound_wrap(super::SoundRate::steady(640_000), seconds);
+        assert!((3_000.0..3_200.0).contains(&steady), "{steady}");
+        let longer = super::SoundRate {
+            playing: 645_548,
+            average: 645_548,
+            packed: 640_000,
+            empty: 0,
+        };
+        let wrap = super::sound_wrap(longer, seconds);
+        assert!(
+            wrap >= steady && wrap < steady * 1.01,
+            "{wrap} against {steady}"
+        );
+        let lpcm = super::sound_wrap(super::SoundRate::steady(768_000), seconds);
+        assert!(lpcm > 50_000.0, "{lpcm}");
     }
 
     /// M6.1423: a full disc keeps the rate it was fitted with where its titles fit it as their transport streams come out:

@@ -189,6 +189,20 @@ fn read_subtitles_now(
 ) -> Result<Vec<Cue>, MenuError> {
     FILE_READS.set(FILE_READS.get().saturating_add(1));
     let display = path.display();
+    // M6.1522: a disc's own subtitle pictures (as the build tells them, by the name) are no text: they were read as one,
+    // and stopped at "expected a start and an end timecode".
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if let Some(kind) =
+        extension.and_then(|extension| match extension.to_ascii_lowercase().as_str() {
+            "idx" => Some("a DVD's VobSub"),
+            "sup" => Some("a Blu-ray's PGS"),
+            _ => None,
+        })
+    {
+        return Err(MenuError::Invalid(format!(
+            "{display}: a disc's subtitle pictures ({kind}), not text"
+        )));
+    }
     let limit = u64::try_from(MAX_SRT_BYTES).unwrap_or(u64::MAX);
     if length > limit {
         return Err(MenuError::Invalid(format!(

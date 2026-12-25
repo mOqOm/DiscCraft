@@ -2,7 +2,8 @@
 //! Several processes, this test binary started again as workers, learn the same files, keep large blobs of their own of
 //! them and read the others', while one makes the facts file long enough to be written again at each start and another
 //! cleans the cache as Preferences ▸ Media ▸ Clean does. No line of the facts file is torn, no blob is read half written,
-//! and nothing is left half written. Besides, nothing is written while writes are held (`NoCacheWrites`).
+//! and nothing is left half written. Besides, nothing is written while writes are held (`NoCacheWrites`), and (M6.1502)
+//! the parts that programs which ended while they wrote them left go at the next start and at Clean.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -174,6 +175,7 @@ fn cache_worker() {
                 read_blobs(&files);
             }
         }
+        "leftovers" => leftovers(cache),
         // Cleans the cache over and over.
         "cleaner" => {
             while go_on() {
@@ -184,6 +186,106 @@ fn cache_worker() {
         }
         other => panic!("{other}"),
     }
+}
+
+/// M6.1502: the worker of [`parts_that_ended_programs_left_go`], in the cache folder `cache` (a process of its own: the
+/// cache's folder is the process's).
+fn leftovers(cache: &Path) {
+    std::fs::create_dir_all(cache.join("ts-index")).unwrap();
+    let an_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3_600);
+    let made = |name: &str, old: bool| {
+        let path = cache.join(name);
+        std::fs::write(&path, b"part").unwrap();
+        if old {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(an_hour_ago).unwrap();
+        }
+        path
+    };
+    // Left by programs that were killed while they wrote them: the sound taken out of a transport stream, an index, the
+    // facts written again, a thumbnail, the look at whether the folder can be written.
+    let left = [
+        made("ts-audio-0123456789abcdef.ac3.4242-0.part", true),
+        made("ts-index/mpegts2-1-2.idx.4242-1.part", true),
+        made("media-facts.tsv.4242-2.part", true),
+        made("thumb-0123456789abcdef.bin.4242-3.part", true),
+        made("written.4242-4.part", true),
+    ];
+    // Written now (by another DiscCraft keeping the cache), one that is new, and what is not the cache's.
+    let open = made("ts-audio-0123456789abcded.ac3.4444-0.part", true);
+    let writing = std::fs::File::options().append(true).open(&open).unwrap();
+    let kept = [
+        open.clone(),
+        made("ts-audio-0123456789abcdee.ac3.4343-0.part", false),
+        made("notes.txt.4242-5.part", true),
+        made("thumb-0123456789abcdef.bin.x-1.part", true),
+    ];
+    enable_probe_cache(cache);
+    for path in &left {
+        // (Elsewhere, where whether one is open cannot be told, a day.)
+        assert_eq!(path.exists(), !cfg!(windows), "{}", path.display());
+    }
+    for path in &kept {
+        assert!(path.exists(), "{}", path.display());
+    }
+    drop(writing);
+    let again = made("ts-audio-0123456789abcdef.ac3.4242-6.part", true);
+    // The sound another DiscCraft takes out now (Clean took it away, and that DiscCraft went without it).
+    let taking_out = made("ts-audio-0123456789abcdec.ac3.4545-0.part", false);
+    let still_writing = std::fs::File::options()
+        .append(true)
+        .open(&taking_out)
+        .unwrap();
+    let thumbnail = made("thumb-0123456789abcdef.bin", false);
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let held = made("tiny-0123456789abcdef.bin", false);
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(held)
+            .unwrap()
+    };
+    let cleaned = clear_probe_cache();
+    assert!(!thumbnail.exists());
+    assert!(taking_out.exists());
+    drop(still_writing);
+    assert_eq!(again.exists(), !cfg!(windows));
+    if cfg!(windows) {
+        // The thumbnail, the part left and the one let go now; the one held stays, and is told.
+        assert_eq!((cleaned.removed, cleaned.kept), (3, 1), "{cleaned:?}");
+        assert!(
+            cleaned
+                .why
+                .as_deref()
+                .is_some_and(|why| why.contains("(os error 32)")),
+            "{cleaned:?}"
+        );
+    } else {
+        assert_eq!((cleaned.removed, cleaned.kept, cleaned.why), (1, 0, None));
+    }
+    #[cfg(windows)]
+    drop(held);
+}
+
+/// M6.1502: the parts of the cache's files that programs which ended while they wrote them (killed while they waited for
+/// another program to let go of the file they replace) left stayed for good, also after Clean. They go at the next start
+/// and at Clean when they have not changed for a minute and nobody has them open (elsewhere for a day); one written now,
+/// a new one and what is not the cache's stay. Clean tells the files it could not remove.
+#[test]
+fn parts_that_ended_programs_left_go() {
+    if std::env::var_os(WORKER).is_some() {
+        return;
+    }
+    let dir = TempDir::new("left-parts").unwrap();
+    let (cache, files) = (dir.join("cache"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    let mut worker = start("leftovers", 0, &cache, &files);
+    assert!(
+        worker.wait().unwrap().success(),
+        "the leftovers worker failed"
+    );
 }
 
 /// Starts this binary again as the worker `role`.

@@ -219,6 +219,13 @@ impl DiscCraftApp {
         point: egui::Pos2,
         released: bool,
     ) {
+        // M6.1497: several things chosen together with the direct selection tool go together.
+        if self.start_choice_drag(menu, (frame, canvas), point, true) {
+            if released {
+                self.choice_drag = None;
+            }
+            return;
+        }
         let under = self.object_under(menu, frame, canvas, point);
         match move_tool_pick(under, &self.selected_menu_objects(menu)) {
             Some(MenuObject::Button(index)) => self.select_only_button(menu.id, index),

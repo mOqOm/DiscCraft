@@ -103,11 +103,11 @@ fn media_is_opened_once_remembered_and_warmed() {
     assert_eq!(disccraft_transcode::probe_cache_dir(), Some(cache.clone()));
     let foreign = cache.join("notes.txt");
     std::fs::write(&foreign, b"kept").unwrap();
-    assert!(disccraft_transcode::clear_probe_cache() >= 2);
+    assert!(disccraft_transcode::clear_probe_cache().removed >= 2);
     assert!(!cache.join("media-facts.tsv").exists());
     assert_eq!(cached_blob("thumb", &video), None);
     assert!(foreign.is_file());
-    assert_eq!(disccraft_transcode::clear_probe_cache(), 0);
+    assert_eq!(disccraft_transcode::clear_probe_cache().removed, 0);
     store_blob("thumb", &video, &[4]);
     assert_eq!(cached_blob("thumb", &video), Some(vec![4]));
 

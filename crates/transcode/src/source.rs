@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use filmcraft_codecs::MpegSource;
 use filmcraft_codecs::{openers, reader_openers};
@@ -42,6 +43,8 @@ pub(crate) struct Source {
     bright: Option<(f32, Arc<dyn MediaSource>)>,
     /// M6.1449: its sound that moved to another PID on the way, and how it is heard ([`crate::moved_sound`]).
     moved: Arc<Moved>,
+    /// M6.1486: whether pictures were read of it, or may be ([`Source::has_shown`]).
+    has_shown: Arc<AtomicBool>,
 }
 
 /// How an MPEG source's video is really timed where FilmCraft times it otherwise.
@@ -251,6 +254,7 @@ impl Source {
                     same_times: None,
                     bright: None,
                     moved: Arc::default(),
+                    has_shown: Arc::default(),
                 }),
                 None => Err(error),
             },
@@ -473,11 +477,13 @@ impl Source {
         let frame = media
             .video_frame(FrameRequest::full(time))
             .map_err(|error| TranscodeError::Decode(error.to_string()))?;
+        self.shows();
         Ok(Some((*nits, frame)))
     }
 
     /// Request one decoded video frame at `time`.
     pub(crate) fn video_frame(&self, time: Tick) -> Result<Arc<VideoFrame>, TranscodeError> {
+        self.shows();
         let time = self.shown.as_ref().map_or(time, |shown| shown.asked(time));
         let time = self.cut.map_or(time, |cut| cut.asked(time));
         // With a timeline: the frame showing at `time`, asked for where FilmCraft's even spacing puts it. M6.769: with
@@ -538,6 +544,7 @@ impl Source {
     /// M6.836: the size and the pixel aspect ratio of the video's pictures, by its first one, whatever the project
     /// chose for the file.
     pub(crate) fn own_shape(&self) -> Option<((u32, u32), (u32, u32))> {
+        self.shows();
         let frame = self.media.video_frame(FrameRequest::full(Tick(0))).ok()?;
         Some(((frame.width, frame.height), self.own_aspect(&frame)))
     }
@@ -597,9 +604,21 @@ impl Source {
         self.audio(start, frames.min(left), sample_rate)
     }
 
-    /// The media it reads.
+    /// The media it reads, to read its sound (its pictures by [`Source::video_frame`]: [`Source::has_shown`]).
     pub(crate) fn media(&self) -> Arc<dyn MediaSource> {
         self.media.clone()
+    }
+
+    /// Pictures are read of it from now on ([`Source::has_shown`]).
+    fn shows(&self) {
+        self.has_shown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// M6.1486: whether its reader holds pictures, or may: it was asked for some (a decoder and the pictures it keeps, 100
+    /// to 200 MB for HD), or is a photo. One only asked what its file is has the table of the file's pictures and sound alone.
+    pub(crate) fn has_shown(&self) -> bool {
+        self.has_shown.load(std::sync::atomic::Ordering::Relaxed) || self.is_photo()
     }
 
     /// [`Source::audio`] counted from FilmCraft's start.
@@ -734,8 +753,11 @@ impl Source {
         std::panic::catch_unwind(|| {
             let mut source = Self::open_as_read(path)?;
             source.media = crate::mirrored::as_shown(path, to_the_last_picture(path, source.media));
-            if let Some(nits) = crate::bright_film::brightest(&*source.media) {
-                let shown = crate::bright_film::as_shown(Arc::clone(&source.media), nits);
+            source.media = crate::chroma_between::sited(path, source.media);
+            if let Some(nits) = crate::bright_film::brightest(path, &*source.media) {
+                // (M6.1520: as its headers say, not as its pictures do: those are read through this.)
+                let fields = crate::field_type::has_two_fields(path);
+                let shown = crate::bright_film::as_shown(Arc::clone(&source.media), nits, fields);
                 source.bright = Some((nits, std::mem::replace(&mut source.media, shown)));
             }
             source.media = crate::listed::listed(path, source.media);
@@ -860,7 +882,7 @@ impl Source {
                 // M6.778: H.264 with a field in each sample is counted in frames.
                 crate::sample_fields::read_as_frames(name, path, media)
             };
-            let media = picture_length(path, dv_pixel_aspect(path, media));
+            let media = picture_length(path, jpeg_named(path, dv_pixel_aspect(path, media)));
             let whole = media.info().duration;
             let media = to_its_picture_end(path, media);
             with_the_sound = (media.info().duration < whole).then_some(whole);
@@ -878,6 +900,7 @@ impl Source {
             same_times: None,
             bright: None,
             moved: Arc::new(moved),
+            has_shown: Arc::default(),
         };
         validate_duration(source.info().duration)?;
         let bytes = std::fs::metadata(path).map_or(0, |file| file.len());
@@ -1200,8 +1223,27 @@ fn dv_pixel_aspect(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSou
     Arc::new(PictureLength { media, info })
 }
 
+/// M6.1507: Motion JPEG in an MP4 file, which the media reader names `unknown` ([`crate::own_video::has_jpeg_in_mp4`]),
+/// named as an AVI's or a Matroska file's is. Anything else is left as it is.
+fn jpeg_named(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSource> {
+    let unknown = media
+        .info()
+        .video
+        .as_ref()
+        .is_some_and(|video| video.codec == "unknown");
+    if !unknown || !crate::own_video::has_jpeg_in_mp4(path) {
+        return media;
+    }
+    let mut info = media.info().clone();
+    if let Some(video) = info.video.as_mut() {
+        "Motion JPEG".clone_into(&mut video.codec);
+    }
+    Arc::new(PictureLength { media, info })
+}
+
 /// A media source with its media info changed: its length cut to its picture's ([`picture_length`],
-/// [`to_its_picture_end`]), or DV's pixel aspect ratio ([`dv_pixel_aspect`]); everything else is the source's own.
+/// [`to_its_picture_end`]), DV's pixel aspect ratio ([`dv_pixel_aspect`]) or Motion JPEG's name ([`jpeg_named`]);
+/// everything else is the source's own.
 struct PictureLength {
     media: Arc<dyn MediaSource>,
     info: MediaInfo,

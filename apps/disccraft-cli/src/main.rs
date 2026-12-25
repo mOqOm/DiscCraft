@@ -67,10 +67,18 @@ enum Sub {
         project: PathBuf,
         command: String,
         params: Option<String>,
+        /// Save over the project's file also when another program saved it after this command opened it (M6.1504:
+        /// else it ends with an error and writes nothing)
+        #[arg(long)]
+        replace: bool,
     },
     Run {
         project: PathBuf,
         script: PathBuf,
+        /// Save over the project's file also when another program saved it after the script opened it (M6.1504: else
+        /// the script ends with an error and writes nothing)
+        #[arg(long)]
+        replace: bool,
     },
     Inspect {
         project: PathBuf,
@@ -319,8 +327,13 @@ fn run(cli: Cli) -> Result<(), String> {
             project,
             command,
             params,
-        } => exec_command(&project, &command, params.as_deref()),
-        Sub::Run { project, script } => run_script(&project, &script),
+            replace,
+        } => exec_command(&project, &command, params.as_deref(), replace),
+        Sub::Run {
+            project,
+            script,
+            replace,
+        } => run_script(&project, &script, replace),
         Sub::Inspect { project, json } => inspect_project(&project, json),
         Sub::Mcp {
             bridge,
@@ -860,18 +873,23 @@ fn list_commands(json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn exec_command(project: &Path, command: &str, params: Option<&str>) -> Result<(), String> {
+fn exec_command(
+    project: &Path,
+    command: &str,
+    params: Option<&str>,
+    replace: bool,
+) -> Result<(), String> {
     let params = parse_params(params)?;
     let mut session = open_session(project)?;
 
     let result = session.execute(command, &params)?;
     print_json_pretty(&result)?;
-    save_if_dirty(&mut session, project)?;
+    save_if_dirty(&mut session, project, replace)?;
 
     Ok(())
 }
 
-fn run_script(project: &Path, script: &Path) -> Result<(), String> {
+fn run_script(project: &Path, script: &Path, replace: bool) -> Result<(), String> {
     let metadata = fs::metadata(script).map_err(|error| format!("cannot read script: {error}"))?;
     if metadata.len() > MAX_SCRIPT_BYTES {
         return Err("script larger than 16 MiB".to_string());
@@ -910,7 +928,7 @@ fn run_script(project: &Path, script: &Path) -> Result<(), String> {
         say(&text)?;
     }
 
-    save_if_dirty(&mut session, project)?;
+    save_if_dirty(&mut session, project, replace)?;
     Ok(())
 }
 
@@ -1090,12 +1108,29 @@ fn open_session(project: &Path) -> Result<Session, String> {
 /// Saves what the commands changed: in the project's own file (the one the last `file.open` or `file.saveAs` went to,
 /// M6.965: it was written over the first one), or for a project without one (`file.new`) in `project`, the file on the
 /// command line.
-fn save_if_dirty(session: &mut Session, project: &Path) -> Result<(), String> {
+///
+/// M6.1504: not over another program's save of the project's file after it was opened here (another `run`, the window),
+/// unless `replace`: the error says what to do (two runs on one project both ended well, and the last one's changes
+/// replaced the other's without a word).
+fn save_if_dirty(session: &mut Session, project: &Path, replace: bool) -> Result<(), String> {
     if session.dirty {
         let target = session
             .path
             .clone()
             .unwrap_or_else(|| project.to_path_buf());
+        if replace {
+            session.take_file_as_it_is();
+        }
+        if let Some(change) = session.outside_change(&target) {
+            return Err(format!(
+                "{}: {} ({} bytes then, {} now), so the changes were not written: run again (it opens the file as it \
+                 is now), or give --replace to put them over the other program's",
+                change.path.display(),
+                disccraft_engine::SAVED_OUTSIDE,
+                change.was,
+                change.now
+            ));
+        }
         session
             .save(Some(&target))
             .map_err(|error| error.to_string())?;

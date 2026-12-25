@@ -634,10 +634,10 @@ impl DiscCraftApp {
         else {
             return;
         };
-        if !ui
-            .input(|i| i.pointer.interact_pos())
-            .is_some_and(|at| area.contains(at))
-        {
+        // (M6.1487: not where a floating panel lies over the viewer: the row is dropped on that panel.)
+        if !ui.input(|i| i.pointer.interact_pos()).is_some_and(|at| {
+            area.contains(at) && crate::widgets::uncovered(ui.ctx(), ui.layer_id(), at)
+        }) {
             return;
         }
         let _ = ui.painter().rect_stroke(
@@ -803,6 +803,7 @@ impl DiscCraftApp {
         }
         ui.data_mut(|data| data.insert_temp(view_key, view));
         timeline_store_state(ui, id, &interaction);
+        self.viewer_chapter = interaction.selected.map(|index| (id, index));
         // M6.1323: Encore greys Set Poster Frame and Save Frame as File… with the playhead in a gap (M6.1335: and on a
         // timeline with no video, which plays black; M6.1344: and after the video, while the sound goes on).
         let gap = snapshot.video == disccraft_project::NO_VIDEO.0
@@ -871,7 +872,7 @@ impl DiscCraftApp {
         view.left = canvas.min.x;
         // M6.525: a pick whip held near the left or right edge scrolls the timeline, to reach a chapter marker out of
         // sight.
-        let edge = crate::pickwhip::edge_delta(ui.ctx(), canvas, false);
+        let edge = crate::pickwhip::edge_delta(ui, canvas, false);
         if edge.x != 0.0 && view.pps > 0.0 {
             view.scroll = (view.scroll - f64::from(edge.x) / view.pps).max(0.0);
             view.target_scroll = view.scroll;
@@ -1400,7 +1401,12 @@ impl DiscCraftApp {
             egui::DragAndDrop::has_payload_of_type::<crate::project_panel::DragRow>(ui.ctx());
         let target = ui
             .input(|i| i.pointer.interact_pos())
-            .filter(|point| dragging && point.x >= frame.origin_x && frame.canvas.contains(*point))
+            .filter(|point| {
+                dragging
+                    && point.x >= frame.origin_x
+                    && frame.canvas.contains(*point)
+                    && crate::widgets::uncovered(ui.ctx(), ui.layer_id(), *point)
+            })
             .and_then(|point| {
                 let row = audio_row_at(frame, point)?;
                 let track = frame
@@ -2244,11 +2250,8 @@ impl DiscCraftApp {
                 "settings",
                 tl!("Timeline Display Settings"),
             ),
-            (
-                crate::icons::Icon::Marker,
-                "marker",
-                tl!("Add Chapter at Playhead"),
-            ),
+            // M6.1489 (docs/encore-behavior.md 9.125): Encore's tip.
+            (crate::icons::Icon::Marker, "marker", tl!("Add Chapter")),
         ];
         let mut x = HEADER_WIDTH - 2.0 * HEADER_TOOL - 6.0;
         for (icon, key, tip) in tools {
@@ -2527,12 +2530,23 @@ impl DiscCraftApp {
                 self.choose_clips(id, vec![pick]);
             }
             ui.data_mut(|data| data.insert_temp(group_context_key(id.0), group));
+            ui.data_mut(|data| data.insert_temp(video_context_key(id.0), VideoRows::AtItsTime));
         } else if crate::widgets::menu_key(response) {
             // M6.1181: from the keyboard, the menu at the playhead, of the chosen chapter point (and subtitle clip).
+            // M6.1487: and of the clip chosen alone: a sound clip's menu is its track's, and Clear Video Clip and Ripple
+            // Delete take the video clip chosen (before, the keys had no sound clip's rows, and those two took the clip
+            // under the playhead). M6.1520: with a sound clip chosen alone, those two are grey (they took the video
+            // clip under the playhead, which may be far from the sound clip: the mouse's take the one under it).
             let time = frame.playhead.clamp(0.0, frame.duration);
             ui.data_mut(|data| data.insert_temp(key, (time, frame.selected)));
-            let none: (Option<usize>, Option<usize>) = (None, None);
-            ui.data_mut(|data| data.insert_temp(audio_context_key(id.0), none));
+            let chosen = self.chosen_clips(id);
+            let (audio, video) = match chosen.as_slice() {
+                [ClipPick::Audio(track, clip)] => ((Some(*track), Some(*clip)), VideoRows::Grey),
+                [ClipPick::Video(clip)] => ((None, None), VideoRows::Chosen(*clip)),
+                _ => ((None, None), VideoRows::AtItsTime),
+            };
+            ui.data_mut(|data| data.insert_temp(audio_context_key(id.0), audio));
+            ui.data_mut(|data| data.insert_temp(video_context_key(id.0), video));
             ui.data_mut(|data| data.insert_temp(cue_context_key(id.0), frame.chosen_cue));
             let no_row: Option<usize> = None;
             ui.data_mut(|data| data.insert_temp(subtitle_row_key(id.0), no_row));
@@ -2544,13 +2558,23 @@ impl DiscCraftApp {
             return;
         };
         let duration = frame.duration;
-        // The clip under the pointer (Encore: Clear on a clip).
-        let clip = frame
-            .snapshot
-            .joins
-            .iter()
-            .filter(|join| **join <= time)
-            .count();
+        // The clip under the pointer (Encore: Clear on a clip); from the keyboard the one chosen (M6.1520: none with a
+        // sound clip chosen alone).
+        let video_rows = ui
+            .data(|data| data.get_temp::<VideoRows>(video_context_key(id.0)))
+            .unwrap_or(VideoRows::AtItsTime);
+        let video_clip = match video_rows {
+            VideoRows::Chosen(clip) => Some(clip),
+            VideoRows::AtItsTime => Some(
+                frame
+                    .snapshot
+                    .joins
+                    .iter()
+                    .filter(|join| **join <= time)
+                    .count(),
+            ),
+            VideoRows::Grey => None,
+        };
         let (audio_row, audio_clip) = ui
             .data(|data| data.get_temp::<(Option<usize>, Option<usize>)>(audio_context_key(id.0)))
             .unwrap_or((None, None));
@@ -2651,18 +2675,23 @@ impl DiscCraftApp {
                 .is_some_and(|found| !found.is_empty());
             if has_video {
                 // Encore: Clear leaves the clip's place empty; Ripple Delete closes it up.
-                if ui.menu_item(tl!("Clear Video Clip")).clicked() {
+                if ui
+                    .menu_item_enabled(video_clip.is_some(), tl!("Clear Video Clip"))
+                    .clicked()
+                    && let Some(clip) = video_clip
+                {
                     let _ = self.run_command(
                         "timeline.removeVideo",
                         json!({"timeline": id.0, "clip": clip, "ripple": false}),
                     );
                 }
                 if ui
-                    .menu_item(tl!("Ripple Delete"))
+                    .menu_item_enabled(video_clip.is_some(), tl!("Ripple Delete"))
                     .tip(tl!(
                         "Removes the clip and moves the clips after it up into its place"
                     ))
                     .clicked()
+                    && let Some(clip) = video_clip
                 {
                     let _ = self.run_command(
                         "timeline.removeVideo",
@@ -2671,8 +2700,15 @@ impl DiscCraftApp {
                 }
                 let _ = ui.divider();
             }
-            // M6.1348: not in the black after a chapter left past the end, as in Encore CS6.
-            let fits = self.chapter_fits(id, time);
+            // M6.1348: not in the black after a chapter left past the end, as in Encore CS6. M6.1487: nor on a chapter
+            // point (a marker right-clicked, from the keys the point chosen or one at the playhead: the first is at
+            // the start), as in Encore CS6 (docs/encore-behavior.md 6.3): before, it added another point a little way
+            // off the marker, and at the start told "invalid project: chapter time must be positive".
+            let snapshot = &frame.snapshot;
+            let half = 0.5 / frames_per_second(snapshot.tc_num, snapshot.tc_den).max(1.0);
+            let on_point = hit.is_some()
+                || (snapshot.chapters.iter()).any(|chapter| (chapter.time - time).abs() < half);
+            let fits = !on_point && self.chapter_fits(id, time);
             if ui
                 .menu_item_enabled(fits, tl!("Add Chapter Point Here"))
                 .clicked()
@@ -2782,7 +2818,9 @@ impl DiscCraftApp {
     /// Track, Delete Subtitle Track, Import Subtitles ▸, Export Subtitles ▸ and Fix Gaps.
     fn empty_subtitles_menu(&mut self, ui: &mut Ui, (id, track): (TimelineId, usize)) {
         use crate::actions::{Action, menu_item};
-        if menu_item(ui, Action::Paste, self.cue_clipboard.is_some()) {
+        // M6.1522: grey on a track of a disc's subtitle pictures, which takes no clip.
+        let paste = self.cue_clipboard.is_some() && self.picture_track_path(id, track).is_none();
+        if menu_item(ui, Action::Paste, paste) {
             self.paste_subtitle_clip_on(ui.ctx(), (id, track));
         }
         self.subtitle_track_items(ui, (id, track));
@@ -2918,6 +2956,10 @@ impl DiscCraftApp {
                 tracks.map(|track| track.language.clone()).collect()
             })
             .unwrap_or_default();
+        // M6.1522: a track of a disc's subtitle pictures has no text to export.
+        let texts: Vec<bool> = (0..languages.len())
+            .map(|index| self.picture_track_path(id, index).is_none())
+            .collect();
         crate::widgets::submenu(ui, tl!("Export Subtitles"), |ui| {
             for (index, language) in languages.iter().enumerate() {
                 let label = tlf!(
@@ -2925,7 +2967,8 @@ impl DiscCraftApp {
                     n = index.saturating_add(1),
                     language = language
                 );
-                if ui.menu_item(label).clicked() {
+                let text = texts.get(index).copied().unwrap_or(true);
+                if ui.menu_item_enabled(text, label).clicked() {
                     self.subtitle_export = Some((id, index));
                 }
             }
@@ -4453,6 +4496,23 @@ fn drop_target_key(timeline: u64) -> egui::Id {
 
 fn audio_context_key(timeline: u64) -> egui::Id {
     timeline_key("timeline_context_audio", timeline)
+}
+
+/// M6.1487: where the timeline's right-click menu keeps the video clip its Clear Video Clip and Ripple Delete take
+/// ([`VideoRows`]).
+fn video_context_key(timeline: u64) -> egui::Id {
+    timeline_key("timeline_context_video", timeline)
+}
+
+/// M6.1520: which video clip the timeline's right-click menu's Clear Video Clip and Ripple Delete take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoRows {
+    /// The one at the menu's time: where the mouse right-clicked, or from the keys with nothing chosen, the playhead's.
+    AtItsTime,
+    /// From the keys, the one chosen alone (M6.1487).
+    Chosen(usize),
+    /// None: from the keys with a sound clip chosen alone.
+    Grey,
 }
 
 /// M6.1352: whether the timeline's right-click menu is that of several clips chosen together.
@@ -6437,5 +6497,38 @@ mod tests {
             let _ = window.press(egui::Key::Enter, egui::Modifiers::NONE);
             assert_eq!(window.app.status, words, "at {at:?}");
         }
+    }
+
+    /// M6.1489 (docs/encore-behavior.md 9.125): the Timeline Viewer's button that adds a chapter at the playhead (beside
+    /// Timeline Display Settings) is Add Chapter, as Encore's tip (and the Monitor's); it was Add Chapter at Playhead.
+    #[test]
+    fn the_viewers_chapter_button_is_add_chapter() {
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        let id = disccraft_project::TimelineId(window.timeline_with_video());
+        window.app.select(crate::app::Selection::Timeline(id));
+        window
+            .app
+            .show_panel(crate::workspace::Panel::TimelineViewer);
+        let _ = window.settle();
+        let rows = |name: &str| -> Vec<f64> {
+            window
+                .told()
+                .iter()
+                .filter(|(_, node)| node.label() == Some(name))
+                .filter_map(|(_, node)| node.bounds())
+                .map(|b| b.y0)
+                .collect()
+        };
+        let settings = rows("Timeline Display Settings");
+        assert_eq!(settings.len(), 1, "the viewer's header tools");
+        let row = settings.first().copied().unwrap();
+        let beside: Vec<f64> = rows("Add Chapter")
+            .into_iter()
+            .filter(|y| (y - row).abs() < 1.0)
+            .collect();
+        assert_eq!(beside.len(), 1, "{:?}", rows("Add Chapter"));
+        assert!(rows("Add Chapter at Playhead").is_empty());
     }
 }

@@ -385,6 +385,8 @@ fn build(
         .with_parental_clips()
         .map_err(|error| invalid(&error.to_string()))?;
     let project = &expanded;
+    // M6.1499: what is read again once the disc made there before is taken away.
+    let mut again = disccraft_dvd::ReadAgain::of(project, false);
     // (M6.1243: what each file's clips make of it is found once, not for each clip.)
     let _same = disccraft_dvd::ProjectLook::new(project);
     // M6.867: what would stop it once its conversions have run. (Also a source larger than HD with Keep Source Video,
@@ -442,7 +444,23 @@ fn build(
 
     // M6.743: the disc folder an earlier build made goes only now, once every clip is transcoded (into the cache), as
     // a DVD's VIDEO_TS does: a build stopped or failed while transcoding (a source that cannot be read, Keep Source
-    // Video refusing a clip) keeps it. It went before the transcodes began.
+    // Video refusing a clip) keeps it. It went before the transcodes began. M6.1499: and one whose files are not there to be
+    // read again then: the menus', and those whose pictures go on the disc as they are, read at the places found in them
+    // (a file moved or cut while the build converted the other titles stopped it as it wrote that clip).
+    let left_in_files = hd_titles.iter().flatten().flat_map(|title| &title.streams);
+    for path in left_in_files.filter_map(|(_, _, source)| source.left_in_its_file()) {
+        again.by_places(path);
+    }
+    // M6.1514: and those the titles' streams are read from straight, at the places found in them: an SD title's MPEG-2
+    // and the sound that go on the disc as they are (Dolby Digital, DTS, a WAV). One cut short while the build converted
+    // the other titles stopped it as it wrote that clip, the disc made before gone.
+    let read_straight = titles.iter().flat_map(|title| &title.files);
+    for path in read_straight.filter(|path| !path.starts_with(cache_dir)) {
+        again.by_places(path);
+    }
+    again
+        .still_there()
+        .map_err(|error| BdError::Prepare(error.to_string()))?;
     let dirs = prepare_directories(out_dir)?;
     let mut output = BuildOutput {
         later: least.map(|least| (least, Vec::new())),
@@ -571,7 +589,25 @@ struct BuildOutput {
 
 fn prepare_directories(out_dir: &Path) -> Result<Directories, BdError> {
     let bdmv = out_dir.join("BDMV");
+    // M6.1499: the certificate's files are taken away with BDMV, and none of the disc made before goes unless all can: one
+    // held by another program (a player that opened it without letting it be deleted) left half that disc, and so did a
+    // certificate file that could only be read (written over, after BDMV went).
+    let certificates = [
+        out_dir.join("CERTIFICATE").join("id.bdmv"),
+        out_dir.join("CERTIFICATE").join("BACKUP").join("id.bdmv"),
+    ];
+    for file in disc_files(&bdmv).iter().chain(&certificates) {
+        disccraft_project::removable(file).map_err(|error| io_error(file, error))?;
+    }
     remove_existing(&bdmv)?;
+    for file in &certificates {
+        match disccraft_project::retried(file, || std::fs::remove_file(file)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(io_error(file, error));
+            }
+            _ => {}
+        }
+    }
 
     let playlist = bdmv.join("PLAYLIST");
     let clipinf = bdmv.join("CLIPINF");
@@ -617,6 +653,30 @@ fn prepare_directories(out_dir: &Path) -> Result<Directories, BdError> {
         backup,
         certificate,
     })
+}
+
+/// The files in the folder `dir` and in its folders (at most some thousands; none when it is not there).
+fn disc_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut waiting = vec![dir.to_path_buf()];
+    let mut left = 10_000_u32;
+    while let Some(folder) = waiting.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            left = left.saturating_sub(1);
+            if left == 0 {
+                return files;
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => waiting.push(entry.path()),
+                Ok(_) => files.push(entry.path()),
+                Err(_) => {}
+            }
+        }
+    }
+    files
 }
 
 /// M6.1189: again while another program reads a file of the last build for a moment ([`disccraft_project::retried`]).
@@ -2303,6 +2363,63 @@ mod tests {
         assert_eq!(super::write_bytes(&id, b"this build")?, 10);
         assert_eq!(std::fs::read(&id)?, b"this build");
         held.release();
+        Ok(())
+    }
+
+    /// M6.1499: when one of the last build's files is held by another program that does not let it be deleted (a player),
+    /// none of them goes and the build says which and that it is used by another process; once it is let go, the folder is
+    /// made again, and a certificate file that could only be read goes with the rest. Before, the files before the held one
+    /// were deleted and the rest stayed, and the certificate file read only stopped the build after BDMV had gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_disc_whose_file_is_held_is_left_whole() -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_test_support::held::{hold, share};
+        use std::time::Duration;
+        let dir = disccraft_test_support::TempDir::new("bdmv-held-long")?;
+        let names = [
+            ["BDMV", "index.bdmv"].as_slice(),
+            &["BDMV", "MovieObject.bdmv"],
+            &["BDMV", "PLAYLIST", "00000.mpls"],
+            &["BDMV", "CLIPINF", "00001.clpi"],
+            &["BDMV", "STREAM", "00001.m2ts"],
+            &["BDMV", "STREAM", "00002.m2ts"],
+            &["CERTIFICATE", "id.bdmv"],
+            &["CERTIFICATE", "BACKUP", "id.bdmv"],
+        ];
+        let files: Vec<std::path::PathBuf> = names
+            .iter()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .fold(dir.to_path_buf(), |path, part| path.join(part))
+            })
+            .collect();
+        for file in &files {
+            std::fs::create_dir_all(file.parent().ok_or("no folder")?)?;
+            std::fs::write(file, b"last build")?;
+        }
+        let clip = dir.join("BDMV").join("STREAM").join("00001.m2ts");
+        let held = hold(&clip, share::READ, Duration::from_secs(30))?;
+        let error = super::prepare_directories(&dir)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        held.release();
+        assert!(
+            error.contains("00001.m2ts") && error.contains("(os error 32)"),
+            "{error}"
+        );
+        for file in &files {
+            assert_eq!(std::fs::read(file)?, b"last build", "{}", file.display());
+        }
+        let id = dir.join("CERTIFICATE").join("id.bdmv");
+        let mut read_only = std::fs::metadata(&id)?.permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&id, read_only)?;
+        let _ = super::prepare_directories(&dir)?;
+        assert!(!clip.exists() && clip.parent().is_some_and(std::path::Path::is_dir));
+        assert_eq!(super::write_bytes(&id, b"this build")?, 10);
+        assert_eq!(std::fs::read(&id)?, b"this build");
         Ok(())
     }
 

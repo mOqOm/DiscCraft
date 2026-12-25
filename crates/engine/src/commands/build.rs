@@ -44,7 +44,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Asset Transcode Status",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)}"#,
+        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "fits", "fitsDvd", "fitsBluray", "dvdReason"}], "takenOutBytes": n (what that build takes out into its cache of the videos that go on a DVD as they are and makes there of the sound it converts or joins, and is not there yet; 0 without "path")}"#,
         enabled: always_enabled,
         run: run_transcode_status,
         journal: false,
@@ -108,10 +108,15 @@ fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult 
     // for the three questions of each asset.
     let _look = disccraft_transcode::OneLook::new();
     let _same = disccraft_dvd::ProjectLook::new(&session.project);
+    let options = status_options(session, params)?;
     // Only an existing cache counts: checking it means probing every timeline for the bitrate budget.
-    let cache = status_options(session, params)?
-        .map(|options| disccraft_build::cache_dir(&options))
+    let cache = (options.as_ref())
+        .map(disccraft_build::cache_dir)
         .filter(|dir| dir.is_dir());
+    // M6.1478: for the window's check of the room before a build, worked out here off its thread (it reads the files).
+    let taken_out = (options.as_ref()).map_or(0, |options| {
+        disccraft_build::room::taken_out(&session.project, options)
+    });
     let assets = disccraft_build::transcode_status(&session.project, cache.as_deref())
         .into_iter()
         .map(|(asset, status)| {
@@ -145,7 +150,10 @@ fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult 
             ])
         })
         .collect();
-    Ok(object(&[("assets", Value::Array(assets))]))
+    Ok(object(&[
+        ("assets", Value::Array(assets)),
+        ("takenOutBytes", Value::from(taken_out)),
+    ]))
 }
 
 /// `{"code", "message"}` of what keeps a video that is otherwise a DVD's from going on one as it is, for `"longGop"` with

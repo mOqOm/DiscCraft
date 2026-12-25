@@ -424,6 +424,92 @@ pub(crate) fn rgba(frame: &VideoFrame) -> Vec<u8> {
     wide_rgba(frame, None).unwrap_or_else(|| frame.to_rgba8())
 }
 
+/// M6.1513: [`rgba`] of an interlaced picture whose fields stay apart. One of wide or bright colours is made a field at a
+/// time, so that each pixel takes its chroma from its own field's samples (ITU-T H.262 6.1.1.8: a 4:2:0 chroma line of
+/// an interlaced frame belongs to one field): the whole frame's took the other field's lines between, mixing the colours of
+/// two moments (a bottom field's blue under a top field's red came out half red, as no field of an ordinary film does).
+/// Every other picture as [`rgba`].
+pub(crate) fn rgba_of_fields(frame: &VideoFrame) -> Vec<u8> {
+    fields_rgba_up_to(frame, None).unwrap_or_else(|| rgba(frame))
+}
+
+/// [`rgba_of_fields`] of a picture of wide or bright colours in planes whose fields have whole chroma lines, of a film
+/// whose brightest light is `nits` cd/m² where it says so (M6.1520: [`crate::bright_film`]'s of an interlaced film);
+/// `None` for any other.
+pub(crate) fn fields_rgba_up_to(frame: &VideoFrame, nits: Option<f32>) -> Option<Vec<u8>> {
+    let _ = WideColours::of(frame.color)?;
+    let width = usize::try_from(frame.width).ok()?.checked_mul(4)?;
+    let [top, bottom] =
+        [0, 1].map(|field| field_of(frame, field).and_then(|field| wide_rgba(&field, nits)));
+    let (top, bottom) = (top?, bottom?);
+    let mut out = Vec::new();
+    out.try_reserve_exact(top.len().checked_add(bottom.len())?)
+        .ok()?;
+    for (top, bottom) in top.chunks(width).zip(bottom.chunks(width)) {
+        out.extend_from_slice(top);
+        out.extend_from_slice(bottom);
+    }
+    Some(out)
+}
+
+/// The lines of `field` (0: the top one, the frame's first line) of the interlaced picture `frame`, as a picture half as
+/// high, with its own chroma lines: every second of 4:2:0 (whose height is then a multiple of 4), 4:2:2 and 4:4:4.
+fn field_of(frame: &VideoFrame, field: usize) -> Option<VideoFrame> {
+    fn lines<T: Copy>(plane: &[T], width: usize, field: usize) -> Arc<Vec<T>> {
+        let rows = plane.chunks(width.max(1)).skip(field).step_by(2);
+        Arc::new(rows.flatten().copied().collect())
+    }
+    let width = usize::try_from(frame.width).ok()?;
+    let chroma = match &frame.data {
+        PixelData::Yuv8 { chroma, .. } | PixelData::Yuv16 { chroma, .. } => *chroma,
+        _ => return None,
+    };
+    let (chroma_width, whole) = match chroma {
+        Chroma::C420 => (width.div_ceil(2), 4),
+        Chroma::C422 => (width.div_ceil(2), 2),
+        Chroma::C444 => (width, 2),
+    };
+    if frame.height == 0 || !frame.height.is_multiple_of(whole) {
+        return None;
+    }
+    let data = match &frame.data {
+        PixelData::Yuv8 {
+            planes: [y, u, v],
+            chroma,
+            alpha,
+        } => PixelData::Yuv8 {
+            planes: [
+                lines(y, width, field),
+                lines(u, chroma_width, field),
+                lines(v, chroma_width, field),
+            ],
+            chroma: *chroma,
+            alpha: alpha.as_ref().map(|alpha| lines(alpha, width, field)),
+        },
+        PixelData::Yuv16 {
+            planes: [y, u, v],
+            chroma,
+            bits,
+            alpha,
+        } => PixelData::Yuv16 {
+            planes: [
+                lines(y, width, field),
+                lines(u, chroma_width, field),
+                lines(v, chroma_width, field),
+            ],
+            chroma: *chroma,
+            bits: *bits,
+            alpha: alpha.as_ref().map(|alpha| lines(alpha, width, field)),
+        },
+        _ => return None,
+    };
+    Some(VideoFrame {
+        height: frame.height / 2,
+        data,
+        ..frame.clone()
+    })
+}
+
 /// [`rgba`] of a picture of wide or bright colours in planes, of a film whose brightest light is `nits` cd/m² where it says
 /// so ([`crate::bright_film`]); `None` for any other.
 pub(crate) fn wide_rgba(frame: &VideoFrame, nits: Option<f32>) -> Option<Vec<u8>> {

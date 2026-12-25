@@ -160,14 +160,16 @@ macro_rules! oracle {
 // 4:2:0 pictures read as ffmpeg reads them come within about 48 dB; 40 leaves room. The chroma of 4:2:2 and 4:1:1 is
 // filled in between its samples, where ffmpeg repeats them, which costs the sharp colour edges of the pattern about
 // 30 dB; DNxHD is coded at 1280x720 and scaled by each (into the middle 704 of the 720 since M6.1279). H.264's 4:2:2
-// repeats them as ffmpeg does (46 to 49 dB). A letterboxed or a stretched picture is about 11 dB.
+// repeats them as ffmpeg does (46 to 49 dB). MPEG-1's chroma, between two pixels, is moved a quarter of a sample onto
+// the first since M6.1500, where ffmpeg repeats each sample as it lies (32.7 dB). A letterboxed or a stretched
+// picture is about 11 dB.
 oracle! {
     mpeg2_program_stream: "mpeg2.mpg", ["-c:v", "mpeg2video", "-b:v", "8M", "-bf", "2", "-g", "15", "-f", "vob"], 40.0;
     mpeg2_transport_stream: "mpeg2.ts", ["-c:v", "mpeg2video", "-b:v", "8M", "-bf", "2", "-g", "15", "-f", "mpegts"], 40.0;
     mpeg2_elementary: "mpeg2.m2v", ["-c:v", "mpeg2video", "-b:v", "8M", "-bf", "2", "-g", "15", "-f", "mpeg2video"], 40.0;
     mpeg2_mkv: "mpeg2.mkv", ["-c:v", "mpeg2video", "-b:v", "8M", "-bf", "2", "-g", "15"], 40.0;
     mpeg2_mxf: "mpeg2.mxf", ["-c:v", "mpeg2video", "-b:v", "8M", "-bf", "2", "-g", "15"], 40.0;
-    mpeg1: "mpeg1.mpg", ["-c:v", "mpeg1video", "-b:v", "8M", "-bf", "2", "-g", "15", "-f", "mpeg"], 40.0;
+    mpeg1: "mpeg1.mpg", ["-c:v", "mpeg1video", "-b:v", "8M", "-bf", "2", "-g", "15", "-f", "mpeg"], 30.0;
     h264_mp4: "h264.mp4", ["-c:v", "libx264", "-crf", "16", "-bf", "3", "-g", "30", "-pix_fmt", "yuv420p"], 40.0;
     h264_mov: "h264.mov", ["-c:v", "libx264", "-crf", "16", "-bf", "3", "-g", "30", "-pix_fmt", "yuv420p"], 40.0;
     h264_mkv: "h264.mkv", ["-c:v", "libx264", "-crf", "16", "-bf", "3", "-g", "30", "-pix_fmt", "yuv420p"], 40.0;

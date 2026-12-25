@@ -4827,7 +4827,7 @@ pub(crate) fn render_rgb_fields_frame(
     )
     .ok_or_else(|| TranscodeError::Unsupported("invalid frame geometry".to_string()))?;
     render_rgb_rows(
-        &crate::colour_table::rgba(frame),
+        &crate::colour_table::rgba_of_fields(frame),
         (frame.width, frame.height),
         geometry,
         (options.width, options.height),

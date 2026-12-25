@@ -90,15 +90,16 @@ fn mux(
     subpictures: Vec<Vec<SubpictureUnit>>,
     cell_starts: Vec<i64>,
 ) -> Result<(VobsLayout, MemorySink), MuxError> {
-    mux_left(video, (audio, subpictures), cell_starts, &[])
+    mux_left(video, (audio, subpictures), cell_starts, (&[], &[]))
 }
 
-/// [`mux`] with cells a player may leave for another place ([`MuxExtra::left_cells`]).
+/// [`mux`] with cells a player may leave for another place ([`MuxExtra::left_cells`]) and cells it may start at
+/// ([`MuxExtra::entered_cells`], M6.1488).
 fn mux_left(
     video: &VideoStream,
     (audio, subpictures): (Vec<AudioSource<'_>>, Vec<Vec<SubpictureUnit>>),
     cell_starts: Vec<i64>,
-    left_cells: &[usize],
+    (left_cells, entered_cells): (&[usize], &[usize]),
 ) -> Result<(VobsLayout, MemorySink), MuxError> {
     let bytes = vec![0_u8; video.pictures.iter().map(|picture| picture.len).sum()];
     let mut sink = MemorySink::default();
@@ -115,6 +116,7 @@ fn mux_left(
         },
         &MuxExtra {
             left_cells,
+            entered_cells,
             ..MuxExtra::default()
         },
         &mut sink,
@@ -567,10 +569,10 @@ fn sent_before(sink: &MemorySink, (stream, head): (u8, usize), sector: u32) -> u
 }
 
 /// Six seconds of video in GOPs of half a second, the I pictures of `large` bytes and the others of `small`; three cells
-/// of four GOPs; 96 kHz 24-bit LPCM and 384 kbit/s MPEG audio.
+/// of four GOPs; 96 kHz 24-bit LPCM and 384 kbit/s MPEG audio. `cells`: those a player may leave, and start at.
 fn sound_at_cell_ends(
     (large, small): (usize, usize),
-    left_cells: &[usize],
+    cells: (&[usize], &[usize]),
 ) -> Result<(VobsLayout, MemorySink), MuxError> {
     let mut video = video(&[15; 12], 1);
     let mut at = 0;
@@ -608,7 +610,7 @@ fn sound_at_cell_ends(
         },
     ];
     let starts = vec![0, 60 * FRAME, 120 * FRAME];
-    mux_left(&video, (audio, Vec::new()), starts, left_cells)
+    mux_left(&video, (audio, Vec::new()), starts, cells)
 }
 
 /// The LPCM and the MPEG audio: stream, header bytes, frame bytes, how long a frame lasts, the decoder's buffer.
@@ -622,7 +624,7 @@ const SOUNDS: [(u8, usize, usize, i64, usize); 2] = [
 /// the next cell's first VOBU, as before.
 #[test]
 fn a_cells_sound_is_in_it_where_a_player_may_go_elsewhere() -> Result<(), MuxError> {
-    let (layout, sink) = sound_at_cell_ends((20_000, 6_000), &[0])?;
+    let (layout, sink) = sound_at_cell_ends((20_000, 6_000), (&[0], &[]))?;
     let packets = packets(&sink);
     for (stream, head, frame, lasts, size) in SOUNDS {
         assert!(
@@ -656,8 +658,8 @@ fn a_cells_sound_is_in_it_where_a_player_may_go_elsewhere() -> Result<(), MuxErr
 /// was.
 #[test]
 fn a_cells_sound_goes_on_as_before_where_the_next_pictures_leave_no_time() -> Result<(), MuxError> {
-    let (layout, sink) = sound_at_cell_ends((100_000, 8_000), &[0, 1])?;
-    let (_, before) = sound_at_cell_ends((100_000, 8_000), &[])?;
+    let (layout, sink) = sound_at_cell_ends((100_000, 8_000), (&[0, 1], &[]))?;
+    let (_, before) = sound_at_cell_ends((100_000, 8_000), (&[], &[]))?;
     assert!(sink.sectors == before.sectors);
     let (stream, head, frame, lasts, _) = SOUNDS[0];
     let end = i64::from(layout.cells[1].start_ptm) * 300 - FIRST_PTS;
@@ -670,7 +672,7 @@ fn a_cells_sound_goes_on_as_before_where_the_next_pictures_leave_no_time() -> Re
 /// room for 0.2 s of it, M6.919): 448 kbit/s Dolby Digital, 16-bit 48 kHz LPCM and 768 kbit/s DTS.
 fn sound_sent_ahead(
     (large, small): (usize, usize),
-    left_cells: &[usize],
+    cells: (&[usize], &[usize]),
 ) -> Result<(VobsLayout, MemorySink), MuxError> {
     let mut video = video(&[15; 12], 1);
     let mut at = 0;
@@ -709,7 +711,7 @@ fn sound_sent_ahead(
         },
     ];
     let starts = vec![0, 60 * FRAME, 120 * FRAME];
-    mux_left(&video, (audio, Vec::new()), starts, left_cells)
+    mux_left(&video, (audio, Vec::new()), starts, cells)
 }
 
 /// The Dolby Digital, the LPCM and the DTS of [`sound_sent_ahead`]: stream, header bytes, frame bytes, how long a frame
@@ -732,7 +734,7 @@ fn heard_before(layout: &VobsLayout, cell: usize, (frame, lasts): (usize, i64)) 
 /// (of the LPCM and the DTS: Dolby Digital's frames run on from one packet into the next anyway).
 #[test]
 fn sound_sent_ahead_is_in_a_cell_a_player_may_leave() -> Result<(), MuxError> {
-    let (layout, sink) = sound_sent_ahead((20_000, 6_000), &[0])?;
+    let (layout, sink) = sound_sent_ahead((20_000, 6_000), (&[0], &[]))?;
     for (stream, head, frame, lasts) in SENT_AHEAD {
         let sent =
             |cell: usize| sent_before(&sink, (stream, head), layout.cells[cell].first_sector);
@@ -763,20 +765,58 @@ fn sound_sent_ahead_is_in_a_cell_a_player_may_leave() -> Result<(), MuxError> {
 #[test]
 fn sound_sent_ahead_goes_on_as_before_where_the_next_pictures_leave_no_time() -> Result<(), MuxError>
 {
-    let (layout, sink) = sound_sent_ahead((215_000, 8_000), &[0, 1])?;
-    let (_, before) = sound_sent_ahead((215_000, 8_000), &[])?;
+    let (layout, sink) = sound_sent_ahead((215_000, 8_000), (&[0, 1], &[]))?;
+    let (_, before) = sound_sent_ahead((215_000, 8_000), (&[], &[]))?;
     assert!(sink.sectors == before.sectors);
     let (stream, head, frame, lasts) = SENT_AHEAD[1];
     let sent = sent_before(&sink, (stream, head), layout.cells[1].first_sector);
     assert!(sent < heard_before(&layout, 1, (frame, lasts)));
     for (large, small) in [(200_000, 16_000), (230_000, 12_000), (240_000, 4_000)] {
         assert!(matches!(
-            sound_sent_ahead((large, small), &[]),
+            sound_sent_ahead((large, small), (&[], &[])),
             Err(MuxError::Late(_))
         ));
-        let late = sound_sent_ahead((large, small), &[0, 1]);
+        let late = sound_sent_ahead((large, small), (&[0, 1], &[]));
         assert!(matches!(late, Err(MuxError::Late(_))), "{large} {small}");
     }
+    Ok(())
+}
+
+/// M6.1488: a chapter a player may start at (a chapter menu's button goes to it) starts with its own sound where the sound
+/// waits for room in its decoder's buffer: what is heard before it is in the cell before, as at the end of a cell a player
+/// may leave, still within the buffer and in time. Before, the chapter's first VOBU had some of the chapter before's, which
+/// a player that starts there plays. Where the next pictures leave no time, and of the sound that goes ahead of its room,
+/// the cells are as they were.
+#[test]
+fn a_chapter_a_player_may_start_at_starts_with_its_own_sound() -> Result<(), MuxError> {
+    let (layout, sink) = sound_at_cell_ends((20_000, 6_000), (&[], &[0, 1, 2]))?;
+    let (layout_before, before) = sound_at_cell_ends((20_000, 6_000), (&[], &[]))?;
+    let (_, left) = sound_at_cell_ends((20_000, 6_000), (&[0, 1], &[]))?;
+    assert!(sink.sectors == left.sectors);
+    let (packets, earlier) = (packets(&sink), packets(&before));
+    for (stream, head, frame, lasts, size) in SOUNDS {
+        assert!(
+            most_held(&packets, (stream, head), (frame, lasts)) <= size,
+            "{stream:X}"
+        );
+        for cell in [1, 2] {
+            let end = i64::from(layout.cells[cell].start_ptm) * 300 - FIRST_PTS;
+            let heard = usize::try_from((end + lasts - 1) / lasts).unwrap_or(0) * frame;
+            let sent = |(layout, muxed): (&VobsLayout, &MemorySink)| {
+                sent_before(muxed, (stream, head), layout.cells[cell].first_sector)
+            };
+            let (now, then) = (sent((&layout, &sink)), sent((&layout_before, &before)));
+            assert!(now >= heard, "{stream:X}: {now} of {heard}");
+            assert!(then < heard, "{stream:X}: {then} of {heard}");
+        }
+        assert!(most_held(&earlier, (stream, head), (frame, lasts)) <= size);
+    }
+    let (_, tight) = sound_at_cell_ends((100_000, 8_000), (&[], &[0, 1, 2]))?;
+    let (_, tight_before) = sound_at_cell_ends((100_000, 8_000), (&[], &[]))?;
+    assert!(tight.sectors == tight_before.sectors);
+    let (_, ahead) = sound_sent_ahead((20_000, 6_000), (&[], &[0, 1, 2]))?;
+    let (_, ahead_before) = sound_sent_ahead((20_000, 6_000), (&[], &[]))?;
+    assert!(ahead.sectors == ahead_before.sectors);
     Ok(())
 }
 

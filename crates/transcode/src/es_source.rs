@@ -140,7 +140,14 @@ fn open_mpeg2(
     let stream = disccraft_psmux::es::parse_cut_video_reader(std::io::BufReader::new(file), 0)
         .map_err(|error| TranscodeError::Decode(format!("{name}: {error}")))?;
     let units = mpeg2_units(&stream)?;
-    let source = EsSource::indexed(name, reader.clone(), units, CodecId::Mpeg2Video)?;
+    let mut source = EsSource::indexed(name, reader.clone(), units, CodecId::Mpeg2Video)?;
+    // M6.1500: an MPEG-1 stream named as the program stream's reader names it, for its chroma
+    // ([`crate::chroma_between`]).
+    if stream.sequence.is_mpeg1()
+        && let Some(video) = source.info.video.as_mut()
+    {
+        "MPEG-1 Video".clone_into(&mut video.codec);
+    }
     Ok(Arc::new(source))
 }
 

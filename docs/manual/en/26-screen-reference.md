@@ -110,6 +110,7 @@ the rest is grey, and their keys (Delete, Ctrl+A, Ctrl+C and the others) do noth
 | A button's **Transition:** | **Played after the button is activated, before its link.** |
 | **Create Text Subpicture** of a button | The highlight takes the shape of the button's text (off: a frame) |
 | Several buttons selected | **‹n› buttons selected**: a change goes to all of them |
+| Buttons with texts, images or a PSD's layers in no set (the Direct Select Tool) | **Mixed Selection**: **Objects of different types are selected**, as in Encore |
 | A subtitle's highlight group | **Track Setting (Group ‹n›)** uses its track's group; or a group of its own |
 | A choice that cannot be used | Its tip: **Not available here.** |
 
@@ -183,6 +184,8 @@ the rest is grey, and their keys (Delete, Ctrl+A, Ctrl+C and the others) do noth
 | The tip of the eight icons | **Click: this kind only. Ctrl+click: add or remove it.** |
 | The shapes of **General** | **Rectangle**, **Rounded Rectangle**, **Ellipse**; in the Layers panel a shape placed in a menu is named **Shape: ‹name›** (a picture **Image: ‹name›**) |
 
+Right-clicking an item selects it, as clicking it does (as in Encore).
+
 The **General** set holds these menus: **Blank Menu** (no buttons), **Plain Dark**, **Plain Light** (buttons Play, **Setup** and Quit), **Bottom
 Bar**, **Chapter Grid**, **Thumbnail Grid**, **Chapter Pages**, **Scene Pages** (with previous and next buttons),
 **Left List**, **Marquee** (Play Movie, **Chapters**, **Extras** and **Setup**), **Chapter Strip** (four chapter
@@ -206,12 +209,12 @@ index templates ([8.3](08-playlists.md#83-chapter-index)).
 | Item | What it does |
 |---|---|
 | The settings button above the tracks | **Timeline Display Settings** (what the tracks show) |
-| The marker button | **Add Chapter at Playhead** |
+| The marker button | **Add Chapter** (at the playhead) |
 | A track heading | Chooses the track (one audio and one subtitle track; the chosen heading is lighter) |
 | A track heading's speaker | **Hear This Track in Monitor** (and chooses the track) |
 | A subtitle track heading's eye | **Show Subtitles in Monitor** (and chooses the track) |
 | A track heading's language list | The track's language, chosen in the open list. Closed, the list is not changed by the arrow keys, Home, End or the wheel (it keeps the keyboard after it was opened, until you click elsewhere); the wheel over it scrolls the tracks up and down |
-| Right-click the ruler or a track | **Add Chapter Point Here**; on a chapter marker **Delete Chapter Point** |
+| Right-click the ruler or a track | **Add Chapter Point Here** (grey on a chapter point, as in Encore); on a chapter marker **Delete Chapter Point** |
 | The wheel over the ruler or the tracks | Scrolls the timeline sideways: forward in time (rolled down) or back (rolled up), as in Encore, and so do two fingers on a trackpad; Shift+wheel scrolls the tracks up and down (Encore has no wheel for that), as the plain wheel does over the track headings; Alt+wheel zooms about the pointer |
 | Ctrl+wheel over the ruler or the tracks | The playhead a frame back (rolled up) or on (rolled down) a notch, and the Monitor with it |
 | **Add Audio Clip Here** | The project's audio, or **(no audio assets)** when there is none |
@@ -289,6 +292,7 @@ moves the panel (**Drag the tab to move the panel**).
 | With the menu gone | **Menu not found** |
 | The marks between the page arrows | Their tip: **Current page number: ‹n›** |
 | **Magnification** | **Fit** or a percentage |
+| The canvas | The menu, in the middle of the viewer while it is smaller than the viewer (at **Fit**, along the way it does not fill), as in Encore; the rest of the viewer, to its edges, is the ground around it (where a guide is grabbed, a marquee starts and a click chooses nothing) |
 
 ## 26.12 Build Panel
 
@@ -379,13 +383,14 @@ moves the panel (**Drag the tab to move the panel**).
 | **Add Chapter Points at Interval** | **Chapter points are added at every interval from the start.** **‹n› chapter points will be added.** |
 | Ctrl+Shift held as DiscCraft starts | **Ctrl and Shift were held down as DiscCraft started.** **Reset the preferences to their defaults?** **Don't Reset** (the default, and Enter, Esc or closing it) starts with the preferences as they were; **Reset** puts them back ([18. Preferences](18-preferences.md#18-preferences)) |
 | Closing or opening with unsaved changes | **Save changes to ‹name›?**: **Yes** saves, **No** does not, **Cancel** stays |
+| Saving over another program's save | **Another program saved ‹name› after DiscCraft opened it.** **Replace File puts the project in this window over that save, and its changes are lost. Save As… keeps both.** **Save As…** (the default, and Enter) saves where the Save dialog says; **Replace File** saves over it; **Cancel** (and Esc) saves nothing, and a close, an exit, another project or a build that waited for the save does not happen (after **Save As…** or **Replace File** they go on) ([2.3](02-getting-started.md#23-saving)) |
 | **Build Progress** at the end of a build | **The build is done.**, the place, **Titles ‹n› / chapters ‹n› / ‹size›**, **Elapsed: ‹time›**, what was left off and, under **The disc was made, but a player may not play it right here:**, what the build found that a player may not have in time ([12.1](12-check.md#121-problems-and-what-to-do)); **Open Folder** shows the disc in the file manager, **OK** closes. After writing a disc, what the status bar says |
 | **Build Failed** | **The build stopped with this error. What was already transcoded stays for the next build.** and the error; **Copy** copies it, **OK** closes. For the usual causes it also says what to do: [23.5](23-troubleshooting.md#235-messages) |
-| **Features Not Supported on DVD** | A DVD build of a project with a menu set as a Blu-ray pop-up menu, after the check before the build, as in Encore: **Some features of this project are not supported on DVD, so the DVD is built without them: a menu set as a Blu-ray pop-up menu becomes an ordinary menu, and no title opens it over itself.** **OK** builds, **Cancel** starts no build. With **Don't show again** ticked, **OK** builds and the dialog no longer shows (**Reset Warning Dialogs** in **Preferences ▸ General** shows it again) |
-| **Too Many Buttons** | A PSD with more than 36 buttons on a page imported into a DVD project, or put in the place of a menu, as in Encore: **“‹name›” has ‹n› buttons.** for each menu (after the sixth, **and ‹n› more**) and **A menu on a DVD has at most ‹most›. The others stay in its picture, but cannot be chosen on the disc.** The menu is made with all of them. With **Don't show again** ticked, **OK** closes it for good (until **Reset Warning Dialogs** in **Preferences ▸ General**) |
+| **Non-DVD Feature Warning** | A DVD build of a project with a menu set as a Blu-ray pop-up menu, after the check before the build, as in Encore: **Some features of this project are not supported on DVD, so the DVD is built without them: a menu set as a Blu-ray pop-up menu becomes an ordinary menu, and no title opens it over itself.** **OK** builds, **Cancel** starts no build. With **Don't show again** ticked, the dialog no longer shows, however it is closed (**OK**, **Cancel** or Esc), as in Encore (**Reset Warning Dialogs…** in **Preferences ▸ General** shows it again) |
+| **Too Many Buttons** | A PSD with more than 36 buttons on a page imported into a DVD project, or put in the place of a menu, as in Encore: **“‹name›” has ‹n› buttons.** for each menu (after the sixth, **and ‹n› more**) and **A menu on a DVD has at most ‹most›. The others stay in its picture, but cannot be chosen on the disc.** The menu is made with all of them. With **Don't show again** ticked, **OK** closes it for good (until **Reset Warning Dialogs…** in **Preferences ▸ General**) |
 | **Not Enough Free Space** | **The build needs about ‹size›, and there is ‹size› free where it writes (‹folder›). It would stop when the drive is full.** **Cancel** starts no build; **Ignore and Continue** builds all the same (the need is an estimate) |
 | **Project Not Opened** | Why a project could not be opened (from **File ▸ Open Project…**, the recent projects, a dropped file or the command line): [23.5](23-troubleshooting.md#235-messages). The project that was open stays; **OK** closes |
-| **Project Not Saved** | Why the project could not be saved: a full or missing drive, a write-protected folder. **The changes are still in the window. File ▸ Save As… saves them under another name or in another folder.** |
+| **Project Not Saved** | Why the project could not be saved, and what to do: a read-only file, a folder that is gone, a file another program holds, a write-protected folder, a full drive ([23.5](23-troubleshooting.md#235-messages)). **The changes are still in the window. File ▸ Save As… saves them under another name or in another folder.** |
 | **Files Not Beside the Project** | **The project is saved, but files made for it could not be put beside it. They are still in the temporary folder, which the system may empty: ‹names›**: subtitles or sound taken out of a disc or video, or pictures and PSDs, from before the first save. **Make room on the drive, or allow writing in the project's folder, and save again.** |
 | **File ▸ Import ▸ Menu…** and the others | The file dialogs **Import as Menu**, **Import as Pop-up Menu**, **Import as Menu Page** |
 | **Add Audio Track** / **Add Subtitle Track** with nothing to add | **Import an audio file or a video with sound first.** / **Import a subtitle file (.srt) first.** |
@@ -417,7 +422,8 @@ The tips and notes of Preferences ([18](18-preferences.md#18-preferences)).
 |---|---|
 | **Default TV standard:** | **Used as the TV standard of new projects.** |
 | **Playback quality:** | **How large the Monitor plays a title's pictures: High at full size, Draft at half, Automatic at half only for HD larger than 1280 × 720.** |
-| **Reset Warning Dialogs** | **Shows again the warnings turned off with Don't show again.** Grey while none is turned off |
+| **Reset Warning Dialogs…** | **Shows again the warnings turned off with Don't show again.** Grey while none is turned off |
+| **Reset Warning Dialogs** (**Reset Warning Dialogs…**) | **The warnings ticked below, turned off with Don't show again, are shown again the next time they apply.** Below it, each warning turned off, ticked, by the title of its dialog (**Non-DVD Feature Warning**, **Too Many Buttons**, **Edit Still Duration**), as in Encore. **OK** shows again those left ticked, **Cancel** none |
 | **Autosave:** | **Keeps a copy of a project with unsaved changes. If DiscCraft ends unexpectedly, the next start offers to recover it.** |
 | **Check for updates at startup** | **Asks GitHub for a newer release each time DiscCraft starts. Off: DiscCraft asks only when you choose Help ▸ Check for Updates….** |
 | **Still duration:** | **The slide duration of new slideshows, and the length of a picture put on a timeline.** |
@@ -425,7 +431,7 @@ The tips and notes of Preferences ([18](18-preferences.md#18-preferences)).
 | **Audio language:** / **Subtitle language:** (Timelines) | **The language of new tracks (a code such as ja or en). Empty uses the disc's audio language.** |
 | **Snap subtitle clips:** | **Disabled** or **Enabled**. **A subtitle clip moved in a timeline snaps to the clips before and after it on its track: its start to the end of the one before, its end to the start of the one after.** |
 | **Audio Device:** (Video Out) | **Where playback in the Monitor and the previews sounds, from the next time it starts. A device that is no longer there gives way to the system's default.** |
-| **Audio Hardware Settings** (**Audio Output Device…**) | **Where playback in the Monitor and the previews sounds, from the next time it starts. A larger buffer plays more smoothly on a busy computer and starts the sound later.** While the buffer is the device's: **The device's own** |
+| **Audio Hardware Settings** (**Audio Output Device…**) | **Where playback in the Monitor and the previews sounds, from the next time it starts. A larger buffer plays more smoothly on a busy computer and starts the playback later: the picture waits for the sound.** While the buffer is the device's: **The device's own** |
 | **Video Device:** | **The picture of the title the Monitor or a preview plays, shown full screen on another display or in a window of its own. Esc in that window turns it off.** The displays: **Display ‹n›: ‹width› x ‹height›**, or **Display ‹n› (not connected)** |
 | **Media Cache Database ▸ Clean** | **Forgets the lengths, sizes and thumbnails remembered of media files; they are read again when needed**; afterwards **Media cache cleaned: ‹n› files** |
 | **Transcodes at a time:** | **A build and Transcode Now convert several titles at once, as many as the processor and the free memory take. Each takes memory of its own: choose fewer to leave more for other applications.** |

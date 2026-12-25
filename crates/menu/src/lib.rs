@@ -36,7 +36,7 @@ use thiserror::Error;
 
 pub use disccraft_photo::{PsdTreeNode, psd_layer_tree};
 pub use disccraft_project::{Menu, Project, Rect};
-pub use draw::{layer_places, subpicture_from_png};
+pub use draw::{layer_eyes, layer_places, layer_sets, psd_layer_locked, subpicture_from_png};
 pub use graphic::{SUBPICTURE_ALPHA, graphic_alpha};
 pub use highlight::HighlightLayer;
 pub use palette::{NORMAL_ENTRY as NORMAL_PALETTE_ENTRY, ycrcb_entry};
@@ -917,6 +917,7 @@ fn menu_psd_additions(
         objects: converted_sets(project, menu, page, (width, height)),
         eyes: draw::layer_eyes(menu),
         places: draw::layer_places(menu),
+        sets: draw::layer_sets(menu),
     }
 }
 
@@ -1089,7 +1090,7 @@ fn frame_picture(
 /// opened for editing as it is (else it is written out with [`export_menu_psd`]): no button has text of its own, no
 /// button set was moved or resized since (M6.589), no button set went with its deleted button (M6.1254: taken in
 /// again, it was a button again) or is an object now (M6.1259: so too), no layer's eye was set otherwise (M6.1261),
-/// and a menu of one page has no texts or graphics added (they are written into its PSD, and taking the PSD in again
+/// no layer was moved (M6.1331), deleted (M6.1505) or made a button (M6.1523), and a menu of one page has no texts or graphics added (they are written into its PSD, and taking the PSD in again
 /// lets it show them: M6.589, the graphics of a menu opened as its PSD were lost); every page of a menu of pages shows
 /// a page of the PSD (its texts and graphics stay in DiscCraft).
 pub fn document_shows_menu(project: &Project, menu: &Menu) -> bool {
@@ -1114,6 +1115,8 @@ pub fn document_shows_menu(project: &Project, menu: &Menu) -> bool {
             || !converted_sets(project, page, number, frame).is_empty()
             || !page.psd_layer_eyes.is_empty()
             || !page.psd_layer_places.is_empty()
+            || !page.deleted_psd_layers.is_empty()
+            || !page.psd_layer_sets.is_empty()
     });
     let added = if pages.len() > 1 {
         !pages.iter().all(|page| {
@@ -1189,12 +1192,23 @@ fn place_at(
     (frame_moved, video): (bool, Option<Rect>),
     canvas: &CanvasPlace,
 ) -> Option<disccraft_photo::SetPlace> {
-    let moved = content != canvas.button_rect(set.bounds);
+    let shown = canvas.button_rect(set.bounds);
+    let moved = content != shown;
     if !moved && !frame_moved && orientation.is_identity() {
         return None;
     }
-    // Frame pixels back to canvas pixels.
-    let to_canvas = canvas.frame_to_canvas();
+    // Frame pixels back to canvas pixels at the scale the button's place came from them (M6.1479), the set's place in
+    // the frame going back to its own on the canvas: a set moved whole pixels in the frame moves over the canvas by
+    // just that, not also by the part of a pixel its place in the frame was rounded by.
+    let [kx, _, _, ky, _, _] = canvas.button_to_canvas();
+    let to_canvas = [
+        kx,
+        0.0,
+        0.0,
+        ky,
+        f64::from(set.bounds[0]) - kx * f64::from(shown.x),
+        f64::from(set.bounds[1]) - ky * f64::from(shown.y),
+    ];
     let from = set.bounds.map(f64::from);
     let (w, h) = (f64::from(content.w), f64::from(content.h));
     let (cx, cy) = (

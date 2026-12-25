@@ -98,7 +98,7 @@ fn picture(path: &Path, (width, height): (u32, u32), shift: u32) {
     writer.write_image_data(&pixels).unwrap();
 }
 
-/// A 720 x 480 menu of two buttons, each a bar.
+/// A 720 x 480 menu of two buttons, each a bar, and a badge in no button set.
 fn menu(path: &Path) {
     let (w, h) = (720_usize, 480_usize);
     let bar = |top: usize| {
@@ -120,6 +120,30 @@ fn menu(path: &Path) {
             visible: true,
         }],
     };
+    // M6.1505: Play's set has an icon on its bar too (a layer that may be deleted, the set keeping its bar).
+    let mut play = button("Play", 200);
+    if let PsdLayer::Group { children, .. } = &mut play {
+        let mut icon = vec![0_u8; w * h * 4];
+        for y in 205..235 {
+            for x in 110..140 {
+                let at = (y * w + x) * 4;
+                icon[at..at + 4].copy_from_slice(&[40, 40, 200, 255]);
+            }
+        }
+        children.push(PsdLayer::Raster {
+            name: "icon".to_owned(),
+            rgba: icon,
+            visible: true,
+        });
+    }
+    // M6.1523: a badge in no set (a layer that may be made a button).
+    let mut badge = vec![0_u8; w * h * 4];
+    for y in 50..90 {
+        for x in 500..560 {
+            let at = (y * w + x) * 4;
+            badge[at..at + 4].copy_from_slice(&[200, 60, 60, 255]);
+        }
+    }
     write_layered_psd(
         path,
         720,
@@ -130,7 +154,12 @@ fn menu(path: &Path) {
                 rgba: [0, 0, 80, 255].repeat(w * h),
                 visible: true,
             },
-            button("Play", 200),
+            PsdLayer::Raster {
+                name: "badge".to_owned(),
+                rgba: badge,
+                visible: true,
+            },
+            play,
             button("Next", 300),
         ],
     )

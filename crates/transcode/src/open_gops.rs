@@ -404,11 +404,19 @@ pub(crate) fn with_open_gops(name: &str, media: &Arc<MpegSource>, path: &Path) -
 pub(crate) fn open(name: &str, path: &Path) -> Option<(Read, Arc<File>)> {
     let (source, file) = crate::ts_index::open(path)?;
     let frames = TsFrames::new(source, Index::Own(file.clone()))?;
+    let mpeg1 = file
+        .streams
+        .get(frames.stream)
+        .is_some_and(|stream| matches!(stream.codec, Codec::Mpeg1Video));
     let length = fs::metadata(path).ok()?.len();
     let joints = crate::ts_index::joints(path);
     let starts: Vec<usize> = std::iter::once(0).chain(joints.iter().copied()).collect();
     let (pictures, times) = pictures(name, length, frames, &starts).ok()?;
     let mut info = pictures.info().clone();
+    // M6.1500: MPEG-1 named as the media reader names it, for its chroma ([`crate::chroma_between`]).
+    if mpeg1 && let Some(video) = info.video.as_mut() {
+        "MPEG-1 Video".clone_into(&mut video.codec);
+    }
     let sound = taken_out(path, &times, &mut info);
     Some((read(pictures, info, sound, times), file))
 }

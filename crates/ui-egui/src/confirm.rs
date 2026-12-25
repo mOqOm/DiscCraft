@@ -27,6 +27,9 @@ pub(crate) enum PendingAction {
     OpenRecent(PathBuf),
     /// 新規プロジェクトダイアログの結果で作り直す。
     NewProject(Box<NewProjectForm>),
+    /// M6.1506: the build that began with a save of the project (and the disc written from it), once it is saved: when
+    /// the save asked first, as another program saved the project's file ([`crate::saved_outside`]).
+    Build,
 }
 
 /// M6.1307: a Delete that takes timelines with it, waiting on the question Encore asks once before it deletes them
@@ -62,6 +65,9 @@ impl DiscCraftApp {
     /// (M6.684). M6.1413: with edits put off (made once the GOPs of a video just imported are read), once they are made:
     /// the user takes them as made.
     pub(crate) fn confirm_or_run(&mut self, ctx: &Context, action: PendingAction) {
+        // M6.1511: what is typed in a field is a change to keep, also while the field has the keyboard (Ctrl+Q after
+        // Ctrl+S closed without asking, and what was typed was lost).
+        self.commit_typing();
         if self.disc.is_writing() {
             self.status =
                 tl!("A disc is being written. Stop it or wait for it to finish first.").to_owned();
@@ -129,13 +135,17 @@ impl DiscCraftApp {
                 self.save_project_then(false, after);
             }
             Choice::Save => {
+                let after = self.pending_action.take();
                 self.save_project(false);
-                if self.session.dirty {
-                    // 保存できなかった（名前を付けて保存をやめた など）。操作も中止する。
-                    self.pending_action = None;
-                } else if let Some(action) = self.pending_action.take() {
+                if let Some(prompt) = self.outside_prompt.as_mut() {
+                    // M6.1504: another program saved the file: the close or exit waits on whether to replace it.
+                    prompt.after = after;
+                } else if !self.session.dirty
+                    && let Some(action) = after
+                {
                     self.run_pending(ctx, action);
                 }
+                // (保存できなかった（名前を付けて保存をやめた など）ときは、操作も中止する。)
             }
         }
     }
@@ -321,6 +331,7 @@ impl DiscCraftApp {
             PendingAction::OpenProject => self.open_project(),
             PendingAction::OpenRecent(path) => self.open_or_tell(&path),
             PendingAction::NewProject(form) => self.apply_new_project(&form),
+            PendingAction::Build => self.start_build(),
         }
     }
 

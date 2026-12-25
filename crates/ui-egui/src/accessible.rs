@@ -804,7 +804,7 @@ mod tests {
         choose(&mut window, menu, "Photos, Button");
         assert_eq!(window.app.selected_buttons.len(), 1);
         choose(&mut window, menu, "Welcome, Text");
-        assert!(window.app.selected_text.is_some());
+        assert_eq!(window.app.selected_texts.len(), 1);
         let Selection::Menu(id) = window.app.selection else {
             panic!("{:?}", window.app.selection);
         };
@@ -4186,6 +4186,164 @@ mod tests {
     const HELLO: &str = "Hello, Subtitle 1";
     const AGAIN: &str = "Again, Subtitle 1";
     const THIRD: &str = "Third, Subtitle 1";
+    /// M6.1487: the keyboard's menu of the Timeline Viewer is of the clip chosen alone: a sound clip's has its rows,
+    /// and its Clear Audio Clip takes that clip; Clear Video Clip takes the video clip chosen, not the one under the
+    /// playhead. (Before, the keys' menu had no sound clip's rows, and took the video clip under the playhead.)
+    #[test]
+    fn the_keyboard_menu_of_the_timeline_is_of_the_clip_chosen() {
+        use crate::timeline_view::ClipPick;
+        let (dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let mut stills = Vec::new();
+        for (name, shade) in [("first.png", 60_u8), ("second.png", 200)] {
+            let path = dir.join(name);
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 64, 48);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let pixels = vec![shade; 64 * 48 * 3];
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let asset = window.run("asset.import", json!({ "path": path }))["asset"]
+                .as_u64()
+                .unwrap();
+            let _ = window.run(
+                "timeline.appendVideo",
+                json!({ "timeline": id.0, "asset": asset, "stillSeconds": 3 }),
+            );
+            stills.push(disccraft_project::AssetId(asset));
+        }
+        let _ = window.settle();
+        let menu_on_the_canvas = |window: &mut Window| {
+            window.ask_of(canvas(window, "Main, Timeline"), Action::Focus);
+            let _ = window.press(Key::Menu, Modifiers::NONE);
+        };
+        let greyed = |window: &Window, row: &str| window.told_as(row).map(Node::is_disabled);
+        let video_rows = [tl!("Clear Video Clip"), tl!("Ripple Delete")];
+        // The sound clip at 10 s chosen, the playhead at 1 s.
+        let second = nth_clip_rect(&window, FIRST_SOUND, 1).center();
+        let _ = window.click_with_keys(second, Modifiers::NONE);
+        crate::timeline_view::set_playhead_seconds(&window.ctx, id, 1.0);
+        let _ = window.settle();
+        menu_on_the_canvas(&mut window);
+        assert!(
+            shows(&window, tl!("Clear Audio Clip")),
+            "{:?}",
+            window.shown
+        );
+        // M6.1520: the video clip under the playhead is not the one chosen: its rows are grey (before, they took it).
+        for row in video_rows {
+            assert_eq!(greyed(&window, row), Some(true), "{row} from the keys");
+        }
+        let _ = window.press(Key::Escape, Modifiers::NONE);
+        menu_on_the_canvas(&mut window);
+        window.ask(tl!("Clear Audio Clip"), Action::Click);
+        let _ = window.settle();
+        let clips = |window: &Window| {
+            let timeline = window.app.session.project.timeline(id).unwrap();
+            let track = &timeline.audio[0];
+            1 + track.more.len()
+        };
+        assert_eq!(clips(&window), 1);
+        // The second still chosen, the playhead in the first.
+        window.app.choose_clips(id, vec![ClipPick::Video(1)]);
+        crate::timeline_view::set_playhead_seconds(&window.ctx, id, 1.0);
+        let _ = window.settle();
+        menu_on_the_canvas(&mut window);
+        window.ask(tl!("Clear Video Clip"), Action::Click);
+        let _ = window.settle();
+        let timeline = window.app.session.project.timeline(id).unwrap();
+        let shown: Vec<_> = std::iter::once(timeline.video)
+            .chain(timeline.more_video.iter().copied())
+            .collect();
+        assert!(shown.contains(&stills[0]), "{shown:?}");
+        assert!(!shown.contains(&stills[1]), "{shown:?}");
+        // Nothing chosen: the rows are of the clip under the playhead, as before.
+        window.app.choose_clips(id, Vec::new());
+        let _ = window.settle();
+        menu_on_the_canvas(&mut window);
+        for row in video_rows {
+            assert_eq!(
+                greyed(&window, row),
+                Some(false),
+                "{row} with nothing chosen"
+            );
+        }
+    }
+
+    /// M6.1487: Add Chapter Point Here is grey on a chapter point, as in Encore CS6 (docs/encore-behavior.md 6.3): on a
+    /// marker right-clicked, and from the keys on one at the playhead (the first is at the start) or on the one chosen.
+    /// (Before, it added another point a little way off the marker, and at the start told "invalid project: chapter time
+    /// must be positive".)
+    #[test]
+    fn add_chapter_point_here_is_grey_on_a_chapter_point() {
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let four = 4 * 254_016_000_000_i64;
+        let _ = window.run(
+            "timeline.addChapter",
+            json!({ "timeline": id.0, "time": four }),
+        );
+        let _ = window.settle();
+        let greyed = |window: &Window| {
+            window
+                .told_as(tl!("Add Chapter Point Here"))
+                .map(Node::is_disabled)
+        };
+        let mut seen = Vec::new();
+        for seconds in [0.0, 4.0, 2.0] {
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, seconds);
+            let _ = window.settle();
+            window.ask_of(canvas(&window, "Main, Timeline"), Action::Focus);
+            let _ = window.press(Key::Menu, Modifiers::NONE);
+            seen.push((seconds, greyed(&window)));
+            let _ = window.press(Key::Escape, Modifiers::NONE);
+        }
+        assert_eq!(
+            seen,
+            [(0.0, Some(true)), (4.0, Some(true)), (2.0, Some(false))]
+        );
+        // The second marker, right-clicked with the playhead away from it; then chosen, from the keys.
+        let marker = window.told().iter().find_map(|(id, node)| {
+            (node.role() == Role::ListItem
+                && node.label().is_some_and(|l| l.starts_with("Chapter 2")))
+            .then_some(*id)
+        });
+        let marker = marker.unwrap();
+        let bounds = window
+            .told()
+            .iter()
+            .find(|(id, _)| *id == marker)
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let _ = window.click_at(at, egui::PointerButton::Secondary);
+        assert_eq!(greyed(&window), Some(true));
+        let _ = window.press(Key::Escape, Modifiers::NONE);
+        let _ = window.click_at(at, egui::PointerButton::Primary);
+        window.ask_of(canvas(&window, "Main, Timeline"), Action::Focus);
+        let _ = window.press(Key::Menu, Modifiers::NONE);
+        assert_eq!(greyed(&window), Some(true));
+        let chapters = window
+            .app
+            .session
+            .project
+            .timeline(id)
+            .unwrap()
+            .chapters
+            .len();
+        assert_eq!(chapters, 2);
+    }
+
     const FIRST_SOUND: &str = "sound.wav, Audio 1";
 
     /// The timeline and the subtitles of [`several_clips`].

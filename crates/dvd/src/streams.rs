@@ -1,6 +1,6 @@
 //! Prepared elementary streams of every title, for multiplexers other than the DVD one (Blu-ray).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use disccraft_menu::subtitle::CueBitmap;
@@ -129,6 +129,10 @@ pub struct TitleStreams {
     pub wide: bool,
     /// Subtitle tracks (rendered SRT cues) in timeline order.
     pub subtitles: Vec<SubtitleTrack>,
+    /// M6.1514: the files its video (an SD title's) and its sound are read from as they are written, in the build's cache
+    /// and not: those that are not are read straight from the project's (an MPEG-2 video, Dolby Digital, DTS or a WAV
+    /// that goes on the disc as it is), which a Blu-ray's build looks at before it takes away the disc made before.
+    pub files: Vec<PathBuf>,
 }
 
 /// Prepare (transcode when needed, using the cache) and load the streams of every title: timelines first, then slideshows.
@@ -175,7 +179,7 @@ fn load_titles(
         let title = if timeline_video && !crate::hd_on_sd(project, timeline) {
             let prepared = prepare::prepare_title(project, timeline, cache_dir, &budget, progress)?;
             let loaded = source::load_title(project, timeline, standard, &prepared)?;
-            let mut title = convert(source, loaded);
+            let mut title = convert(source, loaded, prepared.files());
             title.subtitles = subtitle_tracks(project, timeline, title.first_pts)?;
             title
         } else {
@@ -195,7 +199,12 @@ fn load_titles(
         };
         let loaded =
             load_slideshow_title(project, slideshow, project.settings.standard, &prepared)?;
-        let mut title = convert(TitleSource::Slideshow(id), loaded);
+        let files = if timeline_video {
+            prepared.files()
+        } else {
+            prepared.sound_files()
+        };
+        let mut title = convert(TitleSource::Slideshow(id), loaded, files);
         title.subtitles = slide_subtitles_sized(project, slideshow, &title, None)?;
         titles.push(title);
     }
@@ -217,11 +226,12 @@ pub fn load_timeline_for_hd(
     Ok(convert(
         TitleSource::Timeline(timeline.id.0),
         source::load_title_without_video(project, timeline, project.settings.standard, &prepared)?,
+        prepared.sound_files(),
     ))
 }
 
-/// A loaded title as the Blu-ray build takes it.
-fn convert(source: TitleSource, loaded: LoadedTitle) -> TitleStreams {
+/// A loaded title as the Blu-ray build takes it, read from `files`.
+fn convert(source: TitleSource, loaded: LoadedTitle, files: Vec<&Path>) -> TitleStreams {
     TitleStreams {
         source,
         video: loaded.video,
@@ -231,6 +241,7 @@ fn convert(source: TitleSource, loaded: LoadedTitle) -> TitleStreams {
         first_pts: loaded.first_pts,
         wide: loaded.wide,
         subtitles: Vec::new(),
+        files: files.into_iter().map(Path::to_path_buf).collect(),
     }
 }
 
@@ -245,7 +256,8 @@ fn subtitle_tracks(
     } else {
         576
     };
-    subtitle_tracks_sized(project, timeline, first_pts, (720, height))
+    // M6.1488: a Blu-ray's as they were drawn for its check.
+    crate::subtitle_load::bd_subtitle_tracks(project, timeline, first_pts, (720, height))
 }
 
 /// A subtitle whose text does not fit the subtitle area of the disc's frame.
@@ -508,6 +520,12 @@ pub fn close_subtitles(project: &Project) -> Vec<SubtitleGap> {
     found
 }
 
+#[cfg(test)]
+thread_local! {
+    /// M6.1488: how many times this thread has drawn a title's subtitles for a Blu-ray ([`subtitle_tracks_sized`]).
+    pub(crate) static SUBTITLE_DRAWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// [`subtitle_tracks`] drawn for a frame of `width` x `height` (a Blu-ray disc's HD titles).
 ///
 /// # Errors
@@ -519,6 +537,8 @@ pub fn subtitle_tracks_sized(
     first_pts: i64,
     (width, height): (u16, u16),
 ) -> Result<Vec<SubtitleTrack>, DvdError> {
+    #[cfg(test)]
+    SUBTITLE_DRAWS.set(SUBTITLE_DRAWS.get().saturating_add(1));
     let mut tracks = Vec::with_capacity(timeline.subtitles.len());
     for track in &timeline.subtitles {
         let asset = project

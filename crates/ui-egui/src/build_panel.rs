@@ -719,7 +719,10 @@ impl DiscCraftApp {
             .map(str::to_owned)
             .or_else(|| Some(self.session.project.settings.name.trim().to_owned()))
             .filter(|stem| !stem.trim().is_empty())
-            .map_or_else(|| "DiscCraft".to_owned(), |stem| file_safe(&stem));
+            .map_or_else(
+                || "DiscCraft".to_owned(),
+                |stem| disccraft_project::file_characters(&stem),
+            );
         let folder = saved
             .and_then(Path::parent)
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -730,12 +733,16 @@ impl DiscCraftApp {
             disccraft_project::DiscKind::Dvd => "DVD",
             disccraft_project::DiscKind::BluRay => "BD",
         };
-        let path = match output {
-            OutputKind::Folder => folder.join(format!("{stem}_{kind}")),
-            OutputKind::Iso => folder.join(format!("{stem}.iso")),
-            OutputKind::Ddp => folder.join(format!("{stem}_DDP")),
+        let after = match output {
+            OutputKind::Folder => format!("_{kind}"),
+            OutputKind::Iso => ".iso".to_owned(),
+            OutputKind::Ddp => "_DDP".to_owned(),
         };
-        os_separators(&path)
+        // M6.1510: a whole name Windows takes for no device (`CON_.iso` for a disc named `CON`, `CON_DVD` as it was), with
+        // the name cut so that it fits in a folder.
+        let name =
+            disccraft_project::clear_of_devices(&disccraft_project::fitted_name(&stem, &after));
+        os_separators(&folder.join(name))
     }
 
     /// What the running build is doing, for the Build panel and the status bar: the step and how far (0 to 1).
@@ -918,6 +925,14 @@ impl DiscCraftApp {
         if self.session.path.is_some() && self.session.dirty {
             self.save_project(false);
             if self.session.dirty {
+                // M6.1506: the save asks first, as another program saved the project's file: the build waits on the
+                // answer and begins once the project is saved (over that file or elsewhere). It did not begin, and
+                // Build had to be chosen again. A Cancel builds nothing.
+                if let Some(prompt) = self.outside_prompt.as_mut()
+                    && prompt.after.is_none()
+                {
+                    prompt.after = Some(crate::confirm::PendingAction::Build);
+                }
                 // M6.1000: it could not be saved, which a dialog says: no build begins (it went on, and when it failed
                 // too, its dialog and that one lay over each other). No disc waits for an image then.
                 self.disc.building = false;
@@ -1278,7 +1293,9 @@ pub(crate) fn build_target(
     match output {
         OutputKind::Iso => (!location.is_dir()).then(|| location.to_path_buf()),
         OutputKind::Folder | OutputKind::Ddp => {
-            let name = file_safe(disc_name.trim());
+            // M6.1510: as every name DiscCraft makes a file's after (a disc named `Movie.` went to `Movie.`, which Windows
+            // names `Movie`).
+            let name = disccraft_project::file_stem_for(disc_name, "");
             let built = match output {
                 OutputKind::Ddp => location.join("DDPID").is_file(),
                 _ => ["VIDEO_TS", "BDMV", "disccraft-cache"]
@@ -1313,18 +1330,6 @@ fn home_dir() -> Option<PathBuf> {
 /// `S:/films/a.dcproj` made its default Location `S:/films\a_DVD`). Elsewhere it is as it was.
 fn os_separators(path: &Path) -> PathBuf {
     path.components().collect()
-}
-
-/// `name` with the characters a file name cannot hold replaced by "_".
-fn file_safe(name: &str) -> String {
-    name.trim()
-        .chars()
-        .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect()
 }
 
 /// `seconds` as "m:ss" (or "h:mm:ss").
@@ -1369,13 +1374,14 @@ mod step_tests {
 
 #[cfg(test)]
 mod progress_tests {
-    use super::{elapsed_text, file_safe};
+    use super::elapsed_text;
 
     #[test]
     fn elapsed_time_and_file_names() {
         assert_eq!(elapsed_text(0), "0:00");
         assert_eq!(elapsed_text(75), "1:15");
         assert_eq!(elapsed_text(3_725), "1:02:05");
+        let file_safe = |name: &str| disccraft_project::file_stem_for(name, "");
         assert_eq!(file_safe(" a/b:c? "), "a_b_c_");
         assert_eq!(file_safe("映画"), "映画");
     }
@@ -1416,6 +1422,15 @@ mod build_target_tests {
         assert_eq!(
             build_target(OutputKind::Ddp, &dir, "Untitled Project"),
             Some(dir.join("Untitled Project"))
+        );
+        // M6.1510: not after a name Windows takes for a device, nor with the dots and spaces at its end it drops.
+        assert_eq!(
+            build_target(OutputKind::Folder, &dir, "CON"),
+            Some(dir.join("CON_"))
+        );
+        assert_eq!(
+            build_target(OutputKind::Folder, &dir, "Movie. "),
+            Some(dir.join("Movie"))
         );
         let ddp = dir.join("Movie");
         std::fs::create_dir_all(&ddp)?;
@@ -1466,6 +1481,41 @@ mod location_tests {
         let whole = std::env::temp_dir().join("elsewhere");
         app.build_path = whole.display().to_string();
         assert_eq!(app.build_location(), whole);
+    }
+
+    /// M6.1510: an unsaved project's default Location is named after the disc as every file DiscCraft makes is: not
+    /// after a name Windows takes for a device (`nul.iso` was nothing on Windows 10).
+    #[test]
+    fn the_default_location_is_no_devices_name() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::DiscCraftApp::new(&ctx);
+        let name_of = |app: &crate::DiscCraftApp, output| {
+            app.default_build_path_for(output)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        "nul".clone_into(&mut app.session.project.settings.name);
+        assert_eq!(name_of(&app, disccraft_build::OutputKind::Iso), "nul_.iso");
+        // A name that is no device's as a whole is as it was.
+        assert_eq!(name_of(&app, disccraft_build::OutputKind::Ddp), "nul_DDP");
+        "Movie.".clone_into(&mut app.session.project.settings.name);
+        assert_eq!(
+            name_of(&app, disccraft_build::OutputKind::Ddp),
+            "Movie._DDP"
+        );
+        // One too long for a folder is cut before what comes after it.
+        "長"
+            .repeat(300)
+            .clone_into(&mut app.session.project.settings.name);
+        let long = name_of(&app, disccraft_build::OutputKind::Iso);
+        assert!(
+            long.ends_with("長.iso")
+                && disccraft_project::name_units(&long) <= disccraft_project::MOST_NAME_UNITS,
+            "{long}"
+        );
     }
 
     /// M6.1403: the default Location (the box's grey text, and what a build fills it with) is written with the system's

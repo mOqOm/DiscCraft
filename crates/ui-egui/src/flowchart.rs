@@ -2434,7 +2434,9 @@ fn finish_flow_drag(
         let pointer = response
             .interact_pointer_pos()
             .or_else(|| ui.ctx().pointer_hover_pos());
+        // (M6.1487: not where a floating panel lies over the flowchart: the link is dropped on that panel.)
         if let Some(point) = pointer
+            && crate::widgets::uncovered(ui.ctx(), ui.layer_id(), point)
             && let Some((_, link)) = link_target(targets, ui.clip_rect(), &state.port, point)
             && let Some((command, base)) = command_for_port(&state.port)
         {
@@ -2783,40 +2785,61 @@ fn pick(app: &mut DiscCraftApp, selection: Selection, open: bool) {
     }
 }
 
-/// Right-click menu of the flowchart: of the node under the pointer when the right button was clicked, or of the
-/// background (Encore: すべてのサムネールを表示 / 新規 ▸ / 読み込み ▸ / プレビュー).
+/// Right-click menu of the flowchart: of the button's row or the node under the pointer when the right button was
+/// clicked (`grips`: the buttons' rows), or of the background (Encore: すべてのサムネールを表示 / 新規 ▸ / 読み込み ▸ /
+/// プレビュー).
 fn node_context_menu(
     app: &mut DiscCraftApp,
     ui: &mut Ui,
     response: &Response,
-    placement: &Placement,
+    (placement, grips): (&Placement, &[(Port, Rect)]),
 ) {
     let key = Id::unique("flowchart_context_node");
     if response.secondary_clicked() {
-        let node = response
-            .interact_pointer_pos()
+        let point = response.interact_pointer_pos();
+        let row = point.and_then(|point| {
+            grips
+                .iter()
+                .find(|(port, grip)| matches!(port, Port::Button { .. }) && grip.contains(point))
+                .map(|(port, _)| *port)
+        });
+        let node = point
             .and_then(|point| placement.hit(point))
             .map(|(id, _)| id);
-        ui.data_mut(|data| data.insert_temp(key, node));
-        // Encore と同じく、右クリックでもそのノードを選ぶ（ビューアは前に出さない）。
-        if let Some(node) = node {
-            let selection = crate::context_menus::node_selection(node);
-            if selection != Selection::None {
-                app.select_showing(selection, false);
-            }
+        ui.data_mut(|data| data.insert_temp(key, (node, row)));
+        // Encore と同じく、右クリックでもそのノードを選ぶ（ビューアは前に出さない）。M6.1487: ディスクも（プロパティは
+        // ディスクになる）、ボタンの行はそのボタンも（Encore: プロパティはボタン。メニューはボタンのもの）。
+        if let Some(Port::Button { menu, index }) = row {
+            app.select_showing(Selection::Menu(menu), false);
+            app.selected_buttons = vec![index];
+        } else if let Some(node) = node {
+            app.select_showing(crate::context_menus::node_selection(node), false);
         }
     } else if crate::widgets::menu_key(response) {
-        // M6.1181: from the keyboard, the menu of the chosen box.
-        let node = crate::context_menus::selection_node(app.selection);
-        ui.data_mut(|data| data.insert_temp(key, node));
+        // M6.1181: from the keyboard, the menu of the chosen box. M6.1487: of what glows, as the right-click's: the
+        // disc's with nothing chosen (the disc is chosen then: it glows and the Properties panel shows it), the button's
+        // row with one button chosen (before, the background's, and the menu's box's).
+        let (node, buttons) = app.flow_selection();
+        let row = match (app.selection, buttons.as_slice()) {
+            (Selection::Menu(_), [port @ Port::Button { .. }])
+                if app.selected_buttons.len() == 1 =>
+            {
+                Some(*port)
+            }
+            _ => None,
+        };
+        ui.data_mut(|data| data.insert_temp(key, (node, row)));
     }
 
-    let node = ui
-        .data(|data| data.get_temp::<Option<NodeId>>(key))
-        .flatten();
-    crate::widgets::context_menu(ui, response, tl!("Flowchart"), |ui| match node {
-        Some(node) => app.flow_node_menu(ui, node),
-        None => app.flow_background_menu(ui),
+    let (node, row) = ui
+        .data(|data| data.get_temp::<(Option<NodeId>, Option<Port>)>(key))
+        .unwrap_or_default();
+    crate::widgets::context_menu(ui, response, tl!("Flowchart"), |ui| match (row, node) {
+        (Some(port), _) => app.flow_button_menu(ui, port),
+        // M6.1516: from the keys, a tray item that glows has the tray's menu.
+        (None, Some(node)) if placement.tray.contains(&node) => app.flow_tray_menu(ui, node),
+        (None, Some(node)) => app.flow_node_menu(ui, node),
+        (None, None) => app.flow_background_menu(ui),
     });
 }
 
@@ -3418,7 +3441,7 @@ impl DiscCraftApp {
             nodes,
             (&placement, &grips, edges, origin),
         );
-        node_context_menu(self, ui, &response, &placement);
+        node_context_menu(self, ui, &response, (&placement, &grips));
         if drag.is_none()
             && moving.is_none()
             // A node being dragged names itself beside the pointer (M6.540), not what it is over.
@@ -3444,8 +3467,11 @@ impl DiscCraftApp {
     ) {
         // A node scrolled out of sight lies under the tray or other panels: only the visible part takes drops.
         let visible = painter.clip_rect();
-        let point =
-            pointer.filter(|point| response.rect.contains(*point) && visible.contains(*point));
+        let point = pointer.filter(|point| {
+            response.rect.contains(*point)
+                && visible.contains(*point)
+                && crate::widgets::uncovered(&response.ctx, response.layer_id, *point)
+        });
         if let Some(state) = drag
             && let Some((id, rect)) = point.and_then(|point| placement.hit(point))
             && port_accepts(&state.port, id)
@@ -3607,7 +3633,9 @@ impl DiscCraftApp {
                         entry: None,
                     });
                 }
-                if response.clicked() || response.double_clicked() {
+                // M6.1487: a right-click chooses it too, as in Encore.
+                let asked = crate::widgets::asks_menu(&response);
+                if response.clicked() || response.double_clicked() || asked {
                     let selection = crate::context_menus::node_selection(*id);
                     pick(self, selection, response.double_clicked());
                 }
@@ -3615,8 +3643,9 @@ impl DiscCraftApp {
                     .item(|| Told::entry(&node.title, kind_name(*id), selected == Some(*id)))
                     .tip(node.title.clone());
                 crate::accessible::keys_elsewhere(&response);
+                // M6.1516: Encore's menu of a tray item (before, the box's).
                 crate::widgets::context_menu(ui, &response, tl!("Flowchart"), |ui| {
-                    self.flow_node_menu(ui, *id)
+                    self.flow_tray_menu(ui, *id)
                 });
                 ui.add_space(TRAY_GAP);
             }

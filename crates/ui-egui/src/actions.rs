@@ -299,7 +299,8 @@ pub(crate) enum Action {
     UpdateMarkersFromSource,
     /// Timeline ▸ Edit Timeline Color Set… (Encore: the same; here the timeline's Properties, where it is).
     EditTimelineColorSet,
-    /// Edit ▸ Ripple Delete (Encore: Shift+Delete; the clip under the playhead goes and the rest closes up).
+    /// Edit ▸ Ripple Delete (Encore: Shift+Delete; the clips chosen go and the rest closes up. M6.1516: not the clip
+    /// under the playhead with nothing chosen).
     RippleDelete,
     /// Timeline ▸ Set Poster Frame (Encore: Shift+*; the current chapter's poster frame at the playhead).
     SetPosterFrame,

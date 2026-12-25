@@ -214,26 +214,10 @@ pub(crate) struct FilmExport {
 
 /// A file name made of a sequence's name: the characters a file name cannot hold become `_`.
 pub(crate) fn file_stem_of(name: &str) -> String {
-    let cleaned: String = name
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .take(80)
-        .collect();
-    let cleaned = cleaned
-        .trim_matches(|c: char| c == '.' || c == ' ')
-        .to_owned();
-    if cleaned.is_empty() {
-        "Sequence".to_owned()
-    } else {
-        cleaned
-    }
+    // M6.1510: as every name DiscCraft makes a file's after (`NUL_` for a sequence named `NUL`), at most 80 letters,
+    // without the dots and spaces at its start too.
+    let cut: String = name.trim().chars().take(80).collect();
+    disccraft_project::file_stem_for(cut.trim_start_matches(['.', ' ']), "Sequence")
 }
 
 /// The arguments of `filmcraft-cli` that export sequence `sequence` of `project` to `output` as H.264 and wait
@@ -511,6 +495,9 @@ mod tests {
         assert_eq!(file_stem_of("本編"), "本編");
         assert_eq!(file_stem_of(" .. "), "Sequence");
         assert_eq!(file_stem_of(&"a".repeat(200)).chars().count(), 80);
+        // M6.1510: not a device's name.
+        assert_eq!(file_stem_of("nul"), "nul_");
+        assert_eq!(file_stem_of("LPT1 ."), "LPT1_");
     }
 
     /// What `filmcraft-cli` is asked: the project, then one `file.exportMedia` of the sequence that waits.

@@ -33,14 +33,19 @@ the other Craft apps share. The settings file's previous contents stay as its ba
 - **Playback Quality** (High / Draft / Automatic): The image size when playing titles in the Monitor. High uses the
   disc's frame size, Draft uses half that size, and Automatic (default) halves only HD larger than 1280 × 720 (so
   1080-line titles play smoothly).
-- **Reset Warning Dialogs**: Shows again the warnings turned off with **Don't show again** (the DVD build's **Features
-  Not Supported on DVD**, [14.1](14-build.md#141-build-panel); **Too Many Buttons** for a menu imported into a DVD project,
+- **Reset Warning Dialogs…**: Shows again the warnings turned off with **Don't show again** (the DVD build's **Non-DVD
+  Feature Warning**, [14.1](14-build.md#141-build-panel); **Too Many Buttons** for a menu imported into a DVD project,
   [9.2](09-menus.md#92-buttons); **Edit Still Duration** for a picture put on a timeline,
-  [6.1](06-timelines.md#61-creation)). Grey while none is turned off.
+  [6.1](06-timelines.md#61-creation)). As in Encore, it first opens **Reset Warning Dialogs**, which lists the warnings
+  turned off, each ticked: **OK** shows again those left ticked, **Cancel** none. Grey while none is turned off.
 - **Autosave** (Off / every 5, 10, 15, 30 or 60 minutes; every 10 minutes at first): Keeps a copy of a project with
   unsaved changes at this interval. If DiscCraft ends unexpectedly, the next start shows **Recover Unsaved Work**:
   **Recover** opens what was in it (unsaved, saving to the original file), **Discard** deletes the copy, and closing the
-  dialog asks again at the next start.
+  dialog asks again at the next start. A copy that cannot be opened (cut short, or saved by a newer DiscCraft) is moved,
+  whole, into `Unopened` in the folder of the copies and is not offered again; the status bar says where it is
+  ([23.5](23-troubleshooting.md#235-messages)), and the copy left before it, if any, is offered next. A save of the
+  recovered project asks first when another program saved the original file after the run that ended last opened or
+  saved it ([2.3](02-getting-started.md#23-saving)).
 - **Play a sound when a build or a disc is done** (on at first): The system's sound when a build or a disc writing has ended
   or failed ([14.5](14-build.md#145-build-progress)). On Linux it needs `canberra-gtk-play`.
 - **Check for Updates at Startup** (default off): Asks GitHub for a newer release each time DiscCraft starts. When off,
@@ -56,7 +61,8 @@ As in Encore, the page has two groups.
     A device that is no longer there falls back to the system's default.
   - **Buffer Size**: **Samples:** sets how much sound the device holds ahead; **Default** gives it back to the device's
     own size (**The device's own**, at first). A larger buffer plays more smoothly on a busy computer and starts the
-    sound later.
+    playback later: the picture waits for the sound, so that the two stay together. A device that does not take the size
+    chosen plays with its own.
 
   **OK** keeps the choice, **Cancel** leaves things as they were. Both take effect when playback starts next.
 - **Video Out**:

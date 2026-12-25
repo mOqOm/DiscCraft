@@ -576,7 +576,11 @@ impl DiscCraftApp {
                 .filter("SRT", &["srt"])
                 // Encore の「字幕の書き出し ▸ テキストスクリプト」と同じ形式（Encore に読み込める）。
                 .filter(tl!("Text Script"), &["txt"])
-                .file_name(format!("{name}.srt")),
+                // M6.1510: a name a file can have.
+                .file_name(format!(
+                    "{}.srt",
+                    disccraft_project::file_stem_for(&name, "subtitles")
+                )),
             Then::ExportSubtitles(timeline, track),
         );
     }

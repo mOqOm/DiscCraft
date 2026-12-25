@@ -720,6 +720,13 @@ pub(crate) fn typing_in_a_field(ctx: &egui::Context) -> bool {
     craft_ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| rec.stop.text)
 }
 
+/// M6.1487: whether nothing lies over `layer` at `at`: no menu, floating panel, dialog or open list on a layer above it
+/// there (a tooltip takes no input, as the system's tooltips do, and covers nothing). The wheel, a press or a drop read
+/// from the input where something covers a panel belong to that thing, not to the panel under it (M6.1482: a press).
+pub(crate) fn uncovered(ctx: &egui::Context, layer: egui::LayerId, at: egui::Pos2) -> bool {
+    ctx.layer_id_at(at).is_none_or(|top| top == layer)
+}
+
 /// `value` kept to `range`.
 fn clamp<N: egui::emath::Numeric>(value: N, range: &std::ops::RangeInclusive<N>) -> N {
     if value < *range.start() {
@@ -758,6 +765,7 @@ pub(crate) struct TextOut {
     lost_focus: bool,
     escaped: bool,
     has_focus: bool,
+    lent: bool,
     committed: bool,
 }
 
@@ -765,6 +773,13 @@ impl TextOut {
     /// The field (its text) has the keyboard after this pass: a focus asked for has been given.
     pub(crate) fn has_focus(&self) -> bool {
         self.has_focus
+    }
+
+    /// M6.1511: the field is being typed in: it has the keyboard, or it lent it to what opened over it (its own menu
+    /// of Undo, Cut, Paste…, which gives it back as it closes). What is typed stays then: craft-ui's field keeps it,
+    /// and a field that keeps what is typed until it is committed (a name, a button's text) keeps it too.
+    pub(crate) fn typing(&self) -> bool {
+        self.has_focus || self.lent
     }
 
     /// Enter was pressed in the field this pass.
@@ -970,6 +985,7 @@ impl<'a> Text<'a> {
                 ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         }
         let has_focus = craft_ui::runtime::focus::has(ui.ctx(), response.id);
+        let lent = lent_the_keyboard(ui.ctx(), &response, has_focus);
         let shown = edit
             .shown
             .as_ref()
@@ -988,9 +1004,37 @@ impl<'a> Text<'a> {
             lost_focus: edit.text_lost_focus,
             escaped: edit.escaped,
             has_focus,
+            lent,
             committed: edit.events.committed().is_some(),
         }
     }
+}
+
+/// M6.1511: whether `field` lent the keyboard to what opened over it: it was the last field to have the keyboard, and
+/// what has the keyboard now lies on a layer above the field's (the field's own menu, which a right-click or the
+/// context-menu key opens and which gives the keyboard back as it closes, or a dialog opened over it). Where the
+/// keyboard went anywhere else (a click elsewhere, Tab, Escape), the field is left.
+fn lent_the_keyboard(ctx: &egui::Context, field: &egui::Response, has_focus: bool) -> bool {
+    let key = egui::Id::unique("disccraft field with the keyboard");
+    if has_focus {
+        ctx.data_mut(|data| data.insert_temp(key, field.id));
+        return false;
+    }
+    if ctx.data(|data| data.get_temp::<egui::Id>(key)) != Some(field.id) {
+        return false;
+    }
+    let over = ctx.memory(|memory| memory.focused()).is_some_and(|keys| {
+        ctx.viewport(|viewport| {
+            [&viewport.this_pass.widgets, &viewport.prev_pass.widgets]
+                .into_iter()
+                .find_map(|widgets| widgets.get(keys).map(|widget| widget.layer_id))
+        })
+        .is_some_and(|layer| layer.order > field.layer_id.order)
+    });
+    if !over {
+        ctx.data_mut(|data| data.remove::<egui::Id>(key));
+    }
+    over
 }
 
 impl egui::Widget for Text<'_> {

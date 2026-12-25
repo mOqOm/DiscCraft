@@ -166,23 +166,10 @@ pub(crate) fn full_path(path: &Path) -> PathBuf {
 
 /// A file name made from a menu name (characters a file name cannot hold become "_").
 pub(crate) fn file_name_for(name: &str) -> String {
-    let cleaned: String = name
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    if cleaned.is_empty() {
-        "menu".to_owned()
-    } else {
-        cleaned.to_owned()
-    }
+    // M6.1510: as every name DiscCraft makes a file's after (`CON_` for a menu named `CON`, a name cut to what a
+    // folder keeps), without the dots and spaces at its start too.
+    let name = name.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    disccraft_project::file_stem_for(name, "menu")
 }
 
 /// Whether `path` names a layered document PhotoCraft edits and DiscCraft reads back as a menu: a PSD / PSB file
@@ -1035,7 +1022,7 @@ mod tests {
         let _ = window.app.first_frames.insert((1, true), None);
         let _ = window.app.timed_frames.insert((1, 0, None), None);
         let _ = window.app.menu_thumbnails.insert(1, (0, None));
-        window.app.selected_graphic = Some(0);
+        window.app.selected_graphics = vec![0];
         window.app.timeline_color_set_dialog = Some(disccraft_project::TimelineId(1));
         let _ = window
             .app
@@ -1055,7 +1042,7 @@ mod tests {
         assert_eq!(window.app.session.project, before, "{}", window.app.status);
         assert!(window.app.first_frames.is_empty() && window.app.timed_frames.is_empty());
         assert!(window.app.heard_audio.is_empty());
-        assert_eq!(window.app.selected_graphic, None);
+        assert!(window.app.selected_graphics.is_empty());
         assert_eq!(window.app.timeline_color_set_dialog, None);
     }
 
@@ -1197,6 +1184,13 @@ mod tests {
         assert_eq!(file_name_for("a/b:c*?"), "a_b_c__");
         assert_eq!(file_name_for("  ..  "), "menu");
         assert_eq!(file_name_for(""), "menu");
+        // M6.1510: not a device's name, nor one Windows names otherwise.
+        assert_eq!(file_name_for("Con"), "Con_");
+        assert_eq!(file_name_for(" ..Scenes.. "), "Scenes");
+        assert!(
+            disccraft_project::name_units(&file_name_for(&"長".repeat(300)))
+                <= disccraft_project::MOST_STEM_UNITS
+        );
     }
 
     #[test]

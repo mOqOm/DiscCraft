@@ -45,6 +45,7 @@ pub(crate) fn file_size(path: &Path) -> Result<u64, DvdError> {
 fn clean_video_ts(dir: &Path) -> Result<(), DvdError> {
     let entries = fs::read_dir(dir).map_err(|err| crate::io_error(dir, err))?;
 
+    let mut targets = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|err| crate::io_error(dir, err))?;
         let file_type = entry.file_type().map_err(|err| crate::io_error(dir, err))?;
@@ -53,15 +54,20 @@ fn clean_video_ts(dir: &Path) -> Result<(), DvdError> {
         }
 
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_cleanup_target(&name) {
-            continue;
+        if is_cleanup_target(&name) {
+            targets.push(entry.path());
         }
-
-        let path = entry.path();
+    }
+    // M6.1499: none goes unless all can: one held by another program (a player that opened it without letting it be
+    // deleted) left half the disc made before.
+    for path in &targets {
+        disccraft_project::removable(path).map_err(|err| crate::io_error(path, err))?;
+    }
+    for path in &targets {
         // M6.1189: the last build's files, which a virus scanner, the search indexer or a player may be reading for a
         // moment.
-        disccraft_project::retried(&path, || fs::remove_file(&path))
-            .map_err(|err| crate::io_error(&path, err))?;
+        disccraft_project::retried(path, || fs::remove_file(path))
+            .map_err(|err| crate::io_error(path, err))?;
     }
 
     Ok(())
@@ -123,6 +129,46 @@ mod tests {
         assert_eq!(write_file(&ifo, b"this build")?, 10);
         assert_eq!(fs::read(&ifo)?, b"this build");
         held.release();
+        Ok(())
+    }
+
+    /// M6.1499: when one of the last build's files is held by another program that does not let it be deleted (a player),
+    /// none of them goes: the disc made before stays whole, and the build says the file is used by another process. Before,
+    /// the files before it were deleted and the rest stayed.
+    #[test]
+    fn a_disc_whose_file_is_held_is_left_whole() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("video-ts-held-long")?;
+        let video_ts = dir.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts)?;
+        let names = [
+            "VIDEO_TS.BUP",
+            "VIDEO_TS.IFO",
+            "VTS_01_0.BUP",
+            "VTS_01_0.IFO",
+            "VTS_01_1.VOB",
+        ];
+        for name in names {
+            fs::write(video_ts.join(name), b"last build")?;
+        }
+        let held = hold(
+            &video_ts.join("VTS_01_1.VOB"),
+            share::READ,
+            Duration::from_secs(30),
+        )?;
+        let error = prepare_video_ts(&dir)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        held.release();
+        assert!(
+            error.contains("VTS_01_1.VOB") && error.contains("(os error 32)"),
+            "{error}"
+        );
+        for name in names {
+            assert_eq!(fs::read(video_ts.join(name))?, b"last build", "{name}");
+        }
+        prepare_video_ts(&dir)?;
+        assert_eq!(fs::read_dir(&video_ts)?.count(), 0);
         Ok(())
     }
 }

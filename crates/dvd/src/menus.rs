@@ -1025,10 +1025,8 @@ fn motion_cache_key(
                 .hash(&mut hasher);
         }
         // M6.797: a picture whose colours are not sRGB's was drawn in the wrong colours.
-        if asset.kind == disccraft_project::AssetKind::Image
-            && disccraft_transcode::has_own_colours(&file)
-        {
-            "in srgb".hash(&mut hasher);
+        if asset.kind == disccraft_project::AssetKind::Image {
+            hash_own_colours(&file, &mut hasher);
         }
         // M6.1049: a PNG stored turned or mirrored was drawn as it is stored.
         if asset.kind == disccraft_project::AssetKind::Image
@@ -1090,16 +1088,17 @@ fn motion_cache_key(
     if hd.is_none() {
         hash_sd_shape(context, menu, &mut hasher);
     }
-    // M6.1096: a background of HDR or wide colours was drawn as an ordinary film's.
     if let MenuBackground::Video { asset, .. } = &menu.background
         && let Some(asset) = context.project.assets.get(asset)
-        && disccraft_transcode::has_wide_colours(&asset.media_file())
     {
-        "wide colours".hash(&mut hasher);
-        // M6.1123: the brightest parts of an HDR film of more light than most were white.
-        if disccraft_transcode::is_bright_film(&asset.media_file()) {
-            "bright film".hash(&mut hasher);
-        }
+        hash_background_colours(&asset.media_file(), &mut hasher);
+    }
+    // M6.1500: a background of MPEG-1 had its colours half a pixel to one side.
+    if let MenuBackground::Video { asset, .. } = &menu.background
+        && let Some(asset) = context.project.assets.get(asset)
+        && disccraft_transcode::has_chroma_between(&asset.media_file())
+    {
+        "chroma between".hash(&mut hasher);
     }
     // M6.838: a background's first picture was the one before its file's cut.
     if let MenuBackground::Video { asset, .. } = &menu.background
@@ -1117,6 +1116,36 @@ fn motion_cache_key(
     hash_place_on_disc(context, menu, &mut hasher);
     MOTION_CACHE_VERSION.hash(&mut hasher);
     Some(hasher.finish())
+}
+
+/// What the colours of a menu's background video add to the name of what is made of the menu: nothing for those of an
+/// ordinary film (M6.1096: one of HDR or wide colours was drawn as an ordinary film's; M6.1123: the brightest parts of an HDR
+/// film of more light than most were white; M6.1513: the fields of an interlaced one had their colours mixed).
+fn hash_background_colours(file: &Path, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    if !disccraft_transcode::has_wide_colours(file) {
+        return;
+    }
+    "wide colours".hash(hasher);
+    if disccraft_transcode::is_bright_film(file) {
+        "bright film".hash(hasher);
+    }
+    if disccraft_transcode::has_wide_fields(file) {
+        "wide fields".hash(hasher);
+    }
+}
+
+/// What a picture's colours add to the name of what is made of a menu: nothing for one in sRGB (M6.797: one whose colours
+/// are not sRGB's was drawn in the wrong colours; M6.1513: one of PQ that says it is brighter than 1,000 cd/m² had its
+/// highlights white).
+fn hash_own_colours(file: &Path, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    if disccraft_transcode::has_own_colours(file) {
+        "in srgb".hash(hasher);
+        if disccraft_transcode::is_bright_still(file) {
+            "bright".hash(hasher);
+        }
+    }
 }
 
 /// What of an SD menu's shape its motion menu's cache key holds (`hasher`).
@@ -1259,6 +1288,13 @@ fn hash_button_videos(
         };
         if project.assets.get(&source.asset).is_some_and(bright) {
             (thumbnail.button, "bright film").hash(hasher);
+        }
+        // M6.1500: one of MPEG-1 had its colours half a pixel to one side.
+        let between = |asset: &disccraft_project::Asset| {
+            disccraft_transcode::has_chroma_between(&asset.media_file())
+        };
+        if project.assets.get(&source.asset).is_some_and(between) {
+            (thumbnail.button, "chroma between").hash(hasher);
         }
         // M6.1282: on a DVD it is the title's whole frame, the bars beside the picture too.
         if !source.still && crate::thumbnails::dvd_title(project, source).is_some() {

@@ -244,6 +244,70 @@ fn the_mark_follows_the_file_in_the_assets_place() {
     assert!(has_tone(&sound, 0.5, Some(400)) && has_tone(&sound, 2.5, Some(400)));
 }
 
+/// M6.1480: a file is heard one way for all the videos that show it, so a video of a file that the project shows already says
+/// what that one says. The recording of a project from before (a track of each stream) imported again has a track of each
+/// too, and they stay as they were when the video from before goes (the first track was then heard all along, and the second
+/// one beside it was its later part again). Put in the place of a file whose timeline plays the second stream, a recording
+/// that is heard as one stays so (its one track fell silent where the sound moved).
+#[test]
+fn a_file_shown_twice_is_heard_one_way() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("moved-sound-twice").unwrap();
+    let path = recording(&ffmpeg, &dir, "moved.ts", 400, Some(700));
+    let mut project = disccraft_project::Project::default();
+    project.settings.standard = disccraft_project::VideoStandard::Pal;
+    let old = project.add_asset(&path).unwrap();
+    let before = project.add_timeline(old, None).unwrap();
+    let both = [0, 1].map(|stream| AudioTrack {
+        stream,
+        ..AudioTrack::of(old)
+    });
+    project.timeline_mut(before).unwrap().audio = both.to_vec();
+    let mut session = Session::of(project, None);
+    let (timeline, asset) = imported(&mut session, &path);
+    assert_ne!(asset, old);
+    assert_eq!(streams(&session, timeline), [0, 1]);
+    assert!(has_tone(&heard(&path), 2.5, None));
+    let _ = run(
+        &mut session,
+        "project.remove",
+        json!({"kind": "timeline", "id": before.0}),
+    );
+    let _ = run(
+        &mut session,
+        "project.remove",
+        json!({"kind": "asset", "id": old.0}),
+    );
+    assert!(!session.project.assets.contains_key(&old));
+    assert_eq!(streams(&session, timeline), [0, 1]);
+    // (The media reader is told how the files are heard before each command.)
+    let _ = run(&mut session, "asset.list", json!({}));
+    assert!(has_tone(&heard(&path), 2.5, None), "as it was");
+    drop(session);
+
+    let other = recording(&ffmpeg, &dir, "other.ts", 400, Some(700));
+    let mut session = pal_dvd();
+    let (one, _) = imported(&mut session, &path);
+    assert_eq!(streams(&session, one), [0]);
+    let (timeline, second) = imported(&mut session, &other);
+    let _ = run(
+        &mut session,
+        "timeline.addAudioTrack",
+        json!({"timeline": timeline.0, "asset": second.0, "stream": 1}),
+    );
+    let _ = run(
+        &mut session,
+        "asset.setPath",
+        json!({"asset": second.0, "path": path.to_string_lossy()}),
+    );
+    assert_eq!(streams(&session, one), [0]);
+    let _ = run(&mut session, "asset.list", json!({}));
+    assert!(has_tone(&heard(&path), 2.5, Some(700)), "as it was");
+}
+
 #[test]
 fn the_window_waits_for_whether_the_sound_moved() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -292,7 +356,7 @@ fn the_window_waits_for_whether_the_sound_moved() {
     assert_eq!(streams(&session, timeline), [0]);
 }
 
-/// M6.1477: more recordings than indexes are kept of (8) come in at one time in the window too: the import, made again
+/// M6.1477: more recordings than indexes were kept of (8) come in at one time in the window too: the import, made again
 /// each time their files are read, was put off for good, as some index it asked for was always gone.
 #[test]
 fn the_window_takes_many_recordings_whose_sound_moved() {

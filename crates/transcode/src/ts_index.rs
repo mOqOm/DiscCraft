@@ -17,9 +17,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use craft_media::mpegts::File;
 
-/// The most indexes kept: the files of a few titles (an index is a table of a file's access units, some tens of
-/// megabytes for a file of many hours).
-const KEPT: usize = 8;
+/// M6.1480: the most memory the indexes kept take, bytes: an index is a table of a file's access units, 64 bytes for each
+/// picture and each frame of sound, which comes to some 14 MB for an hour of recording. So those of 18 hours are kept, in
+/// however many files. (The last 8 indexes were kept, however large: a disc of more files than that was read through again
+/// for nearly each question its build asked, 11 times a file for a Blu-ray Disc of 12.)
+const ROOM: usize = 256 << 20;
+/// The indexes kept however large they are, the most lately used: a build may go back and forth between two long files.
+const ALWAYS_KEPT: usize = 2;
+/// The most indexes kept, however small.
+const MOST: usize = 4096;
 
 /// A file as it was when its index was made: its path, size and modification time.
 type Key = (PathBuf, u64, u128);
@@ -43,11 +49,79 @@ struct Made {
 /// An index being made or made (`None`: not such a stream, or unreadable).
 type Slot = Arc<OnceLock<Option<Made>>>;
 
+/// An index kept.
+#[derive(Default)]
+struct Entry {
+    slot: Slot,
+    /// When it was last asked for ([`Kept::asked`]).
+    used: u64,
+    /// The memory it takes, bytes; 0 until it is made.
+    bytes: usize,
+}
+
 #[derive(Default)]
 struct Kept {
-    slots: HashMap<Key, Slot>,
-    /// The keys, least lately used first.
-    order: Vec<Key>,
+    entries: HashMap<Key, Entry>,
+    /// How many times an index was asked for.
+    asked: u64,
+}
+
+impl Kept {
+    /// The slot of `key`, marked as the most lately used.
+    fn slot(&mut self, key: &Key) -> Slot {
+        self.asked = self.asked.saturating_add(1);
+        let entry = self.entries.entry(key.clone()).or_default();
+        entry.used = self.asked;
+        Arc::clone(&entry.slot)
+    }
+
+    /// The index of `key` is made, and takes `bytes`: the least lately used ones go while all of them take more than `room`,
+    /// or are more than [`MOST`]. Not one still being made (who asks for it meanwhile waits for it), nor the last
+    /// [`ALWAYS_KEPT`]. (Who still reads by one that goes keeps it until it is done.)
+    fn make_room(&mut self, (key, bytes): (&Key, usize), room: usize) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.bytes = bytes;
+        }
+        let all = self.entries.values();
+        let mut taken = all.fold(0_usize, |sum, entry| sum.saturating_add(entry.bytes));
+        while taken > room || self.entries.len() > MOST {
+            let made = self.entries.iter();
+            let made = made.filter(|(_, entry)| entry.slot.get().is_some());
+            let mut made: Vec<(u64, &Key, usize)> = made
+                .map(|(key, entry)| (entry.used, key, entry.bytes))
+                .collect();
+            made.sort_unstable_by_key(|(used, _, _)| *used);
+            let Some((_, oldest, bytes)) = made
+                .get(..made.len().saturating_sub(ALWAYS_KEPT))
+                .and_then(<[_]>::first)
+            else {
+                break;
+            };
+            taken = taken.saturating_sub(*bytes);
+            let oldest = (*oldest).clone();
+            let _ = self.entries.remove(&oldest);
+        }
+    }
+}
+
+/// The memory an index takes, bytes.
+fn bytes_of(made: Option<&Made>) -> usize {
+    let one = |file: &File| {
+        let units = file.streams.iter().map(|stream| {
+            stream
+                .units
+                .capacity()
+                .saturating_mul(std::mem::size_of::<craft_media::mpegts::Unit>())
+        });
+        units.fold(0, usize::saturating_add)
+    };
+    made.map_or(0, |made| {
+        let clocked = match Arc::ptr_eq(&made.as_clocked, &made.file) {
+            true => 0,
+            false => one(&made.as_clocked),
+        };
+        one(&made.file).saturating_add(clocked)
+    })
 }
 
 fn kept() -> &'static Mutex<Kept> {
@@ -71,8 +145,11 @@ pub fn is_made(path: &Path) -> bool {
         return false;
     };
     let kept = kept().lock().ok();
-    kept.and_then(|kept| kept.slots.get(&key).map(|slot| slot.get().is_some()))
-        .unwrap_or(false)
+    kept.and_then(|kept| {
+        let entry = kept.entries.get(&key);
+        entry.map(|entry| entry.slot.get().is_some())
+    })
+    .unwrap_or(false)
 }
 
 fn key_of(path: &Path) -> Option<Key> {
@@ -85,18 +162,6 @@ fn key_of(path: &Path) -> Option<Key> {
     // One file, however its path is written (relative, with `..`, through a link).
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Some((path, metadata.len(), modified))
-}
-
-/// The slot of `key`, marked as the most lately used; the least lately used ones go when there are too many.
-fn slot_of(key: &Key) -> Option<Slot> {
-    let mut kept = kept().lock().ok()?;
-    kept.order.retain(|known| known != key);
-    kept.order.push(key.clone());
-    while kept.order.len() > KEPT {
-        let oldest = kept.order.remove(0);
-        let _ = kept.slots.remove(&oldest);
-    }
-    Some(Arc::clone(kept.slots.entry(key.clone()).or_default()))
 }
 
 /// Opens the program or transport stream `path`: the file to read its units from, and its index. `None` when the
@@ -203,7 +268,7 @@ const MAKING: &str = "index";
 fn made(path: &Path) -> Option<(fs::File, Made)> {
     let key = key_of(path)?;
     let source = fs::File::open(path).ok()?;
-    let slot = slot_of(&key)?;
+    let slot = kept().lock().ok()?.slot(&key);
     // M6.1428: an edit the window puts off (`crate::PutOff`) does not wait for the index of a program or transport stream to
     // be made, a reading of all of it (1.1 to 1.5 seconds for a 30-minute MPEG-2 transport stream, at the first chapter on
     // its DVD timeline): it is made on a thread of its own (`crate::warming` is true of the file meanwhile), and the edit
@@ -216,8 +281,10 @@ fn made(path: &Path) -> Option<(fs::File, Made)> {
         crate::note_unread(path);
         return None;
     }
+    let mut is_new = false;
     let made = slot
         .get_or_init(|| {
+            is_new = true;
             let _ = SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             slower::read(path);
             let (mut file, seen) = crate::programmes::index_of(path, &source)?;
@@ -227,6 +294,10 @@ fn made(path: &Path) -> Option<(fs::File, Made)> {
             let is_joined = !joints.is_empty();
             let says_all = !crate::ts_clock::fill_in(&mut file, &joints);
             let is_cut = crate::cut_ends::take_out(path, &source, &mut file, &mut joints);
+            // (Grown while the file was read, they may have twice the room they need.)
+            for stream in &mut file.streams {
+                stream.units.shrink_to_fit();
+            }
             let as_clocked = Arc::new(file);
             let (file, joints) = match crate::ts_clock::run_on(&source, &as_clocked, &joints) {
                 Some(file) => (Arc::new(file), joints),
@@ -249,8 +320,11 @@ fn made(path: &Path) -> Option<(fs::File, Made)> {
                 seen,
             })
         })
-        .clone()?;
-    Some((source, made))
+        .clone();
+    if is_new && let Ok(mut kept) = kept().lock() {
+        kept.make_room((&key, bytes_of(made.as_ref())), ROOM);
+    }
+    Some((source, made?))
 }
 
 pub use slower::slow_indexes_for_tests;
@@ -313,8 +387,8 @@ pub fn read_ahead(path: &Path) {
 
 /// M6.1428: makes the index of `path` on the thread of [`crate::media_cache::find_fact`], for an edit put off ([`made`]).
 ///
-/// M6.1477: and what an edit that brings files in asks of it, remembered of the file: only a few indexes are kept
-/// ([`KEPT`]), and one edit asks about all of its files. With more recordings than that whose sound streams change on the
+/// M6.1477: and what an edit that brings files in asks of it, remembered of the file: only so many indexes are
+/// kept ([`ROOM`]), and one edit asks about all of its files. With more recordings than that whose sound streams change on the
 /// way, some index was gone each time the edit was made again: it was put off for good.
 fn make_ahead(path: &Path) {
     if made(path).is_some() && crate::ts_probe::looks_like_ts(path) {
@@ -326,8 +400,50 @@ fn make_ahead(path: &Path) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::{ALWAYS_KEPT, Kept, Key, MOST};
     use disccraft_test_support::{LONGEST_WAIT, TempDir};
     use std::time::{Duration, Instant};
+
+    /// M6.1480: the indexes kept are bounded by the memory they take, not by their number: many small ones stay, the least
+    /// lately used go when they take too much, the last two stay however large, and one being made is not taken away.
+    #[test]
+    fn indexes_are_kept_by_the_memory_they_take() {
+        let key = |number: usize| -> Key { (format!("{number}.ts").into(), 1, 1) };
+        let mut kept = Kept::default();
+        let make = |kept: &mut Kept, number: usize, bytes: usize| {
+            let slot = kept.slot(&key(number));
+            let _ = slot.get_or_init(|| None);
+            kept.make_room((&key(number), bytes), 1000);
+        };
+        let numbers = |kept: &Kept| {
+            let mut numbers: Vec<usize> = (0..10_000)
+                .filter(|number| kept.entries.contains_key(&key(*number)))
+                .collect();
+            numbers.sort_unstable();
+            numbers
+        };
+        for number in 0..100 {
+            make(&mut kept, number, 10);
+        }
+        assert_eq!(numbers(&kept).len(), 100);
+        // Asked for again, the first is the last to go.
+        let _ = kept.slot(&key(0));
+        let being_made = kept.slot(&key(200));
+        make(&mut kept, 100, 25);
+        let left = numbers(&kept);
+        assert_eq!(left.len(), 99, "{left:?}");
+        assert!(left.contains(&0) && !left.contains(&1) && !left.contains(&3) && left.contains(&4));
+        make(&mut kept, 101, 5000);
+        make(&mut kept, 102, 5000);
+        make(&mut kept, 103, 5000);
+        assert_eq!(numbers(&kept), [102, 103, 200], "{ALWAYS_KEPT}");
+        assert!(being_made.get().is_none());
+        let mut kept = Kept::default();
+        for number in 0..MOST + 5 {
+            make(&mut kept, number, 0);
+        }
+        assert_eq!(kept.entries.len(), MOST);
+    }
 
     /// M6.1428: an edit the window puts off does not wait for the index of a transport stream to be made (the first
     /// chapter on the DVD timeline of a 30-minute MPEG-2 one held the window for 1.1 to 1.5 seconds in a release build, as
