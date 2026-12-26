@@ -25,7 +25,7 @@ pub use lpcm::{
     BdLpcmFormat, LpcmSource, LpcmUnits, bd_lpcm_layout, bd_lpcm_stored, bd_lpcm_units,
     bd_lpcm_units_of, read_bd_lpcm_header,
 };
-pub use mux::{STOPPED, mux_m2ts, mux_m2ts_stoppable, mux_m2ts_with, plan_m2ts};
+pub use mux::{STOPPED, WITH_THE_PICTURE, mux_m2ts, mux_m2ts_stoppable, mux_m2ts_with, plan_m2ts};
 pub use psi::crc32_mpeg;
 pub use read::{PesPlace, pes_payloads, pes_places};
 pub use room::{Buffer, Graphic, Picture, Room, Sound, unit_packets};
@@ -127,7 +127,10 @@ pub struct EsUnit {
     pub dts: u64,
     /// PES payload.
     pub data: Vec<u8>,
-    /// Whether decoding can start here (an I picture with its sequence header).
+    /// Whether decoding can start here (an I picture with its sequence header). M6.1549: of interactive graphics, whether a player that
+    /// starts at the entry point of the picture of this time is to have it (and what follows it): it is sent after the first
+    /// packet of the last such picture presented no later than it. M6.1552: of subtitles, whether a display set starts here that
+    /// needs none before it (see [`MuxConfig::starts`]).
     pub random_access: bool,
 }
 
@@ -166,16 +169,21 @@ pub struct EsInput {
 }
 
 /// Multiplexer settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MuxConfig {
     /// Transport rate in bits per second (BD-ROM maximum 48 Mbps).
     pub mux_rate: u32,
+    /// M6.1552: the entry points (their pictures' presentation times, 90 kHz) that a player is sent to, a title's chapters.
+    /// The subtitles that start there or after ([`EsUnit::random_access`]) are sent after that picture's first packet, as far
+    /// as they are in time for it.
+    pub starts: Vec<u64>,
 }
 
 impl Default for MuxConfig {
     fn default() -> Self {
         Self {
             mux_rate: 48_000_000,
+            starts: Vec::new(),
         }
     }
 }

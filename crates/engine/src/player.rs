@@ -339,6 +339,8 @@ struct AudioQueue {
     /// When the output plays the frame after the last it was handed, on its own clock in seconds, as it said then
     /// (M6.1481).
     next: Option<f64>,
+    /// Not all of it was heard in time (M6.1528): it was not decoded yet, or was skipped to catch up with the clock.
+    short: bool,
 }
 
 impl AudioQueue {
@@ -393,6 +395,9 @@ struct Clock {
     kept_back: AtomicBool,
     /// M6.1515: the first picture is there: the playback may start at any moment.
     ready: AtomicBool,
+    /// M6.1540: up to when the pictures of the file handed over last, in seconds since the zero (the bits of an `f64`): 0 before
+    /// the first one, and infinite once there are no more to come.
+    handed: AtomicU64,
 }
 
 /// How long a playback that is kept back sleeps between two looks at whether it may start or is stopped, at most (M6.1495:
@@ -461,6 +466,27 @@ impl Clock {
         let zero = self.get()?;
         let to_come = zero.saturating_duration_since(Instant::now());
         Some(zero.elapsed().as_secs_f64() - to_come.as_secs_f64())
+    }
+
+    /// M6.1540: a picture was handed over that is shown up to `until` seconds after the zero (infinite: it was the last).
+    fn hands(&self, until: f64) {
+        // (The bits of times of 0 or more are in their order.)
+        let until = until.max(f64::MIN_POSITIVE);
+        let _ = self.handed.fetch_max(until.to_bits(), Ordering::Relaxed);
+    }
+
+    /// M6.1540: how many seconds ago the next picture of the file was to be there, which is still being decoded, on a playback of
+    /// `length` seconds: 0 when it is not late, and for a playback without a file's pictures.
+    fn late(&self, length: Option<f64>) -> f64 {
+        let handed = f64::from_bits(self.handed.load(Ordering::Relaxed));
+        let delay = f64::from_bits(self.delay.load(Ordering::Relaxed));
+        let now = self.seconds().map_or(0.0, |now| now - delay);
+        let now = length.map_or(now, |length| now.min(length));
+        if handed > 0.0 {
+            (now - handed).max(0.0)
+        } else {
+            0.0
+        }
     }
 
     /// The zero, once the clock has started.
@@ -596,6 +622,7 @@ impl AudioFeed {
         };
         let skipped = end.map_or(skipped, |end| skipped.min(end.saturating_sub(queue.taken)));
         if skipped > 0 {
+            queue.short = true;
             let queued = u64::try_from(queue.samples.len() / 2).unwrap_or(u64::MAX);
             let dropped = skipped.min(queued);
             let drop_samples = usize::try_from(dropped.saturating_mul(2)).unwrap_or(usize::MAX);
@@ -627,6 +654,7 @@ impl AudioFeed {
         let before =
             before.and_then(|left| usize::try_from(left).ok().filter(|left| *left <= frames));
         let mut taken = queue.take(out, channels, before.unwrap_or(frames));
+        queue.short |= taken < before.unwrap_or(frames) && !queue.done;
         if end.is_some() && queue.done {
             taken = before.unwrap_or(frames);
         }
@@ -828,8 +856,14 @@ fn timeline_picture_kind(
     } else {
         ""
     };
+    // M9.182: of a video whose colours the media readers read otherwise now.
+    let read = if disccraft_transcode::colours_read_otherwise(path) {
+        "o"
+    } else {
+        ""
+    };
     format!(
-        "tlpic{width}x{height}a{}b{}{mirrored}{wide}{stream}",
+        "tlpic{width}x{height}a{}b{}{mirrored}{wide}{stream}{read}",
         ms(seconds),
         ms(until)
     )
@@ -1196,11 +1230,11 @@ impl Player {
     /// file's end without one). For the clip after the one that plays: the next does not wait for its file at the join.
     ///
     /// Dropped before it is let go, it does not wait for its workers. M6.1515: without a `path` it is black
-    /// ([`Player::start_black`], up to `until`).
+    /// ([`Player::start_black`], up to `until`). M6.1528: with `fields`, as [`Player::start_fields`].
     pub fn start_ready(
         (path, audio): (Option<PathBuf>, Option<PlayerAudio>),
         (from_seconds, until, held): (f64, Option<f64>, bool),
-        fps: f64,
+        (fps, fields): (f64, Option<bool>),
         size: Option<(u32, u32)>,
         speed: f64,
     ) -> Self {
@@ -1213,7 +1247,7 @@ impl Player {
             Clock::kept_back(),
             (picture, audio),
             from_seconds,
-            (fps, None),
+            (fps, fields),
             size,
             speed,
         )
@@ -1241,7 +1275,8 @@ impl Player {
             .map_or(0.0, |now| (now - delay - length).max(0.0))
     }
 
-    /// Ends the playback without waiting for its workers, which are behind (M6.1521): they end on their own.
+    /// Ends the playback without waiting for its workers, which are behind (M6.1521), or which what comes next does not need to
+    /// have ended (M6.1538): they end on their own.
     pub fn leave(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.worker = None;
@@ -1445,6 +1480,7 @@ impl Player {
                         (&worker_stop, &worker_clock),
                     )),
                 }));
+                worker_clock.hands(f64::INFINITY);
                 let status = match result {
                     Ok(Ok(status)) => status,
                     Ok(Err(message)) => PlayerStatus::Failed(message),
@@ -2116,6 +2152,9 @@ fn play(
         });
         shown = Some(first);
     }
+    // (A picture is shown up to the next one's time.)
+    let hands = |index: i64| clock.hands((index.saturating_add(1) as f64 / rate - from) / speed);
+    hands(first);
     // `as` saturates.
     let last = last_frame_number(end, rate) as i64;
 
@@ -2162,6 +2201,7 @@ fn play(
             });
         }
         shown = Some(index);
+        hands(index);
     }
     Ok(PlayerStatus::Playing)
 }
@@ -2314,6 +2354,8 @@ mod tests {
         let ended = super::play(&video, how, &played, &stop, &clock).unwrap();
         assert_eq!(ended, PlayerStatus::Ended);
         near(last(&played), 1.96);
+        // (All of its pictures were handed over: none is late any more.)
+        assert!(clock.late(Some(2.0)) < 1e-9);
     }
 
     /// M6.1495: a playback made ready ahead opens its file and decodes its first picture and its sound, and neither shows,
@@ -2347,7 +2389,13 @@ mod tests {
             };
             let place = (1.0, Some(1.4), false);
             let size = Some((64, 48));
-            Player::start_ready((Some(video.clone()), Some(audio)), place, 25.0, size, 1.0)
+            Player::start_ready(
+                (Some(video.clone()), Some(audio)),
+                place,
+                (25.0, None),
+                size,
+                1.0,
+            )
         };
         let until = |what: &str, done: &dyn Fn() -> bool| {
             let began = Instant::now();

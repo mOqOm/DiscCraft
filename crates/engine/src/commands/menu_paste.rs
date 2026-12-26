@@ -392,7 +392,7 @@ fn write_picture(
     } else {
         name
     });
-    let file = free_file(session, &folder, &stem)
+    let file = free_file(session, &folder, &stem, "png")
         .ok_or_else(|| format!("{}: no free name for {stem}.png", folder.display()))?;
     let failed = |error: String| format!("{}: {error}", file.display());
     let target = std::fs::File::create(&file).map_err(|error| failed(error.to_string()))?;
@@ -414,14 +414,20 @@ fn write_picture(
     Ok(file)
 }
 
-/// A PNG in `folder` named `stem` (then `stem-2` and on) that no file has and DiscCraft makes no other file as.
-fn free_file(session: &Session, folder: &Path, stem: &str) -> Option<PathBuf> {
+/// A file of `extension` (a PNG, M6.1525: a PSD) in `folder` named `stem` (then `stem-2` and on) that no file has and
+/// DiscCraft makes no other file as.
+pub(super) fn free_file(
+    session: &Session,
+    folder: &Path,
+    stem: &str,
+    extension: &str,
+) -> Option<PathBuf> {
     (1..=MOST_SAME_NAMES)
         .map(|n| {
             folder.join(if n == 1 {
-                format!("{stem}.png")
+                format!("{stem}.{extension}")
             } else {
-                format!("{stem}-{n}.png")
+                format!("{stem}-{n}.{extension}")
             })
         })
         .find(|file| !file.exists() && !session.has_file(file))

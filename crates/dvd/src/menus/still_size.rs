@@ -11,6 +11,13 @@
 //! it is worked out on a thread of its own, and counts the menu at its video's peak rate meanwhile, which is more; what the
 //! user asks to be checked waits for it ([`crate::still_looked_at`]). The build, Transcode Now, the estimate and the window's
 //! transcode status (all of which wait) count the same.
+//!
+//! M6.1556: what a picture is coded in is remembered between runs of the program too, in the media cache's facts (the command
+//! line coded every such menu again for each check and build): by the picture drawn, how it is coded, and the version of the
+//! encoders ([`SAMPLE_VERSION`], pinned by a test) and of DiscCraft. What is read from there is taken as what may be damaged:
+//! anything a start cannot be coded in is coded again. The build codes each menu as large as it is whatever the answer; the
+//! answer sets what the disc is estimated at, and the titles' rate where it is fitted to the disc
+//! ([`crate::prepare`]'s `capacity_bits`), so it has to be the one this program codes.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,8 +48,22 @@ const NEAR_THE_RATE: f64 = 0.7;
 /// How much more than its average rate a menu's video coded near it is counted: an HD menu's H.264 of a detailed picture
 /// came to 14.97 and 14.98 Mbit/s of its 15 in two and a half minutes (a photo of a crowd, and a picture of noise).
 const AT_THE_RATE: f64 = 1.02;
-/// How many menus' and pictures' sizes are remembered, at the most.
+/// How many menus' and pictures' sizes are remembered, at the least ([`room_for`]).
 const KNOWN_MENUS: usize = 64;
+/// And at the most.
+const MOST_KNOWN_MENUS: usize = 1_000;
+/// M6.1556: the version of what the pictures of menus are coded in ([`Sample`]) as it is remembered between runs of the
+/// program ([`sample_about`]): raised whenever the encoders, [`coded`] or [`Sample::of`] make another of a picture, so that
+/// what an older program found is not taken. The test `what_the_encoders_make_is_pinned_beside_the_version` pins what they
+/// make of a few pictures beside it.
+const SAMPLE_VERSION: u32 = 1;
+/// The kind of answer they are remembered as ([`disccraft_transcode::remember_answer`]).
+const SAMPLE_KIND: &str = "stillmenu";
+/// The most bytes a GOP of the start of a menu's video that is remembered may have (what is read from a file may be damaged
+/// or written by another program): one of 4.5 seconds at a Blu-ray's 40 Mbit/s is 22.5 MB.
+const MOST_GOP_BYTES: u64 = 64 << 20;
+/// And the most pictures: 4.5 seconds of 60 a second are 270.
+const MOST_GOP_PICTURES: u64 = 1_000;
 
 /// How a menu's video is coded.
 #[derive(Clone, Debug, PartialEq)]
@@ -122,6 +143,47 @@ impl Sample {
         })
     }
 
+    /// M6.1556: as it is remembered between runs of the program: its numbers.
+    fn text(self) -> String {
+        let Self {
+            first,
+            second,
+            later,
+            first_pictures,
+            pictures,
+        } = self;
+        format!("{first} {second} {later} {first_pictures} {pictures}")
+    }
+
+    /// What [`Sample::text`] wrote, when it is what the start of a menu's video can be coded in; `None` for anything else
+    /// (a damaged or hostile file: other than five numbers, or GOPs of no bytes or pictures, or of more than any of a start
+    /// has: [`MOST_GOP_BYTES`], [`MOST_GOP_PICTURES`]).
+    fn of_text(text: &str) -> Option<Self> {
+        let numbers: Vec<u64> = text
+            .split(' ')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let [first, second, later, first_pictures, pictures] = numbers.as_slice() else {
+            return None;
+        };
+        let bytes = [*first, *second, *later];
+        let counted = [*first_pictures, *pictures];
+        let fits = bytes
+            .iter()
+            .all(|bytes| (1..=MOST_GOP_BYTES).contains(bytes))
+            && counted
+                .iter()
+                .all(|count| (1..=MOST_GOP_PICTURES).contains(count));
+        fits.then_some(Self {
+            first: *first,
+            second: *second,
+            later: *later,
+            first_pictures: *first_pictures,
+            pictures: *pictures,
+        })
+    }
+
     /// The bits a second of its GOPs after the first two, at `per_second` pictures a second.
     fn rate(self, per_second: f64) -> f64 {
         self.later as f64 * 8.0 * per_second / self.pictures as f64
@@ -158,11 +220,17 @@ struct Key {
     coding: Coding,
     menu: Menu,
     settings: DiscSettings,
-    /// The pictures and documents it may be drawn from, the videos its buttons' pictures are of: each with the size and the
-    /// time of its file.
-    assets: Vec<(Asset, Option<(u64, u64)>)>,
+    /// The pictures and documents of the project it may be drawn from, each with the size and the time of its file.
+    /// M6.1539: one list for the keys of all the menus of the project as it is ([`slot_in`]): a project of 1,000 pictures
+    /// had them in each of its menus' keys.
+    pictures: Arc<[Stamped]>,
+    /// The others it may be drawn from: its background, and the videos its buttons' pictures are of.
+    own: Vec<Stamped>,
     thumbnails: Vec<MenuThumbnail>,
 }
+
+/// An asset a menu may be drawn from, with the size and the time of its file.
+type Stamped = (Asset, Option<(u64, u64)>);
 
 impl Key {
     fn of(project: &Project, menu: &Menu, coding: Coding) -> Self {
@@ -171,25 +239,28 @@ impl Key {
             MenuBackground::Image { asset, .. } => Some(*asset),
             _ => None,
         };
+        let is_picture = |asset: &&Asset| matches!(asset.kind, AssetKind::Image | AssetKind::Other);
         let drawn = |asset: &&Asset| {
-            matches!(asset.kind, AssetKind::Image | AssetKind::Other)
-                || Some(asset.id) == background
-                || thumbnails
-                    .iter()
-                    .any(|thumbnail| thumbnail.source.asset == asset.id)
+            !is_picture(asset)
+                && (Some(asset.id) == background
+                    || thumbnails
+                        .iter()
+                        .any(|thumbnail| thumbnail.source.asset == asset.id))
         };
-        let assets = project.assets.values().filter(drawn);
-        let assets = assets.map(|asset| {
+        let stamped = |asset: &Asset| {
             (
                 asset.clone(),
                 crate::subtitle_load::stamp(&asset.media_file()),
             )
-        });
+        };
+        let pictures = project.assets.values().filter(is_picture).map(stamped);
+        let own = project.assets.values().filter(drawn).map(stamped);
         Self {
             coding,
             menu: menu.clone(),
             settings: project.settings.clone(),
-            assets: assets.collect(),
+            pictures: pictures.collect(),
+            own: own.collect(),
             thumbnails,
         }
     }
@@ -213,13 +284,30 @@ static AHEAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// Held while a menu is coded: one at a time (the encoders take all the processors).
 static CODING: Mutex<()> = Mutex::new(());
 
-/// Where what is known of `key` is kept; `None` when it cannot be (it is worked out each time).
-fn slot(key: &Key) -> Option<Arc<Slot>> {
+/// How many menus' (and pictures') sizes are remembered while `project` is asked about: [`KNOWN_MENUS`], or as many as it has
+/// menus whose pictures stand still ([`MOST_KNOWN_MENUS`] at the most). M6.1539: always the 64 at the most, as
+/// [`crate::subtitle_load`]'s titles were (M6.1519), and the check and the estimate ask of all of a project's menus in turn:
+/// with more of them, each was forgotten before it was asked about again, and each check drew and coded all of their
+/// pictures again. What is kept of a menu is what it is drawn from (the key) and a few numbers.
+fn room_for(project: &Project) -> usize {
+    let menus = project.menus.values();
+    let still = menus.filter(|menu| stands_still(menu)).count();
+    still.clamp(KNOWN_MENUS, MOST_KNOWN_MENUS)
+}
+
+/// Where what is known of `key` is kept, `room` of them at the most ([`room_for`]); `None` when it cannot be (it is worked
+/// out each time).
+fn slot(key: &Key, room: usize) -> Option<Arc<Slot>> {
     let mut known = KNOWN.lock().ok()?;
+    Some(slot_in(&mut known, key, room))
+}
+
+/// [`slot`] in `known`.
+fn slot_in(known: &mut Vec<(Key, Arc<Slot>)>, key: &Key, room: usize) -> Arc<Slot> {
     if let Some((_, slot)) = known.iter().find(|(other, _)| other == key) {
-        return Some(Arc::clone(slot));
+        return Arc::clone(slot);
     }
-    if known.len() >= KNOWN_MENUS {
+    if known.len() >= room {
         // (The oldest that is known goes; what is worked out stays.)
         if let Some(old) = known
             .iter()
@@ -229,8 +317,15 @@ fn slot(key: &Key) -> Option<Arc<Slot>> {
         }
     }
     let slot = Arc::new(Slot::default());
-    known.push((key.clone(), Arc::clone(&slot)));
-    Some(slot)
+    let mut key = key.clone();
+    // (M6.1539: the pictures of the project as it is, kept once for the keys of all its menus, asked about in turn.)
+    if let Some((last, _)) = known.last()
+        && last.pictures == key.pictures
+    {
+        key.pictures = Arc::clone(&last.pictures);
+    }
+    known.push((key, Arc::clone(&slot)));
+    slot
 }
 
 /// What the video of `menu` takes of the disc as it plays there (`play`), bits, when its picture stands still under its
@@ -260,12 +355,13 @@ pub(crate) fn still_video(project: &Project, menu: &Menu, play: &PlayOnDisc) -> 
         return StillVideo::Moves;
     };
     let key = Key::of(project, menu, coding);
-    let answer = match slot(&key) {
-        None => sampled(project, menu, &key.coding),
+    let room = room_for(project);
+    let answer = match slot(&key, room) {
+        None => sampled(project, menu, &key.coding, room),
         Some(slot) => match slot.answer.get() {
             Some(known) => *known,
             None if !disccraft_transcode::waits_for_answers() => {
-                if ahead(project, menu, &key, &slot) {
+                if ahead((project, &mut None), menu, (&key, room), &slot) {
                     disccraft_transcode::note_not_waited();
                     return StillVideo::NotYet;
                 }
@@ -275,7 +371,7 @@ pub(crate) fn still_video(project: &Project, menu: &Menu, play: &PlayOnDisc) -> 
                 slot.started.store(true, Ordering::Release);
                 *slot
                     .answer
-                    .get_or_init(|| sampled(project, menu, &key.coding))
+                    .get_or_init(|| sampled(project, menu, &key.coding, room))
             }
         },
     };
@@ -293,9 +389,15 @@ pub(crate) fn still_video(project: &Project, menu: &Menu, play: &PlayOnDisc) -> 
     StillVideo::Bits(bits.max(average * AT_THE_RATE * run.frames() as f64 / per_second))
 }
 
-/// Starts working out on a thread of its own what the video of `menu` (`key`) is coded in, unless a thread works it out
-/// already. Whether it is not known yet.
-fn ahead(project: &Project, menu: &Menu, key: &Key, slot: &Arc<Slot>) -> bool {
+/// Starts working out on a thread of its own what the video of `menu` (`key`, with `room` for so many: [`room_for`]) is coded
+/// in, unless a thread works it out already. Whether it is not known yet. The thread has a copy of `project` (`copy`: one for
+/// all the threads started with it).
+fn ahead(
+    (project, copy): (&Project, &mut Option<Arc<Project>>),
+    menu: &Menu,
+    (key, room): (&Key, usize),
+    slot: &Arc<Slot>,
+) -> bool {
     if slot.started.swap(true, Ordering::AcqRel) {
         return slot.answer.get().is_none();
     }
@@ -303,7 +405,8 @@ fn ahead(project: &Project, menu: &Menu, key: &Key, slot: &Arc<Slot>) -> bool {
     if let (Ok(mut ahead), Some(sound)) = (AHEAD.lock(), &sound) {
         ahead.push(sound.clone());
     }
-    let (project, menu, coding) = (project.clone(), menu.clone(), key.coding.clone());
+    let project = Arc::clone(copy.get_or_insert_with(|| Arc::new(project.clone())));
+    let (menu, coding) = (menu.clone(), key.coding.clone());
     let worked_out = Arc::clone(slot);
     let done = sound.clone();
     let spawned = std::thread::Builder::new()
@@ -311,7 +414,7 @@ fn ahead(project: &Project, menu: &Menu, key: &Key, slot: &Arc<Slot>) -> bool {
         .spawn(move || {
             let _ = worked_out
                 .answer
-                .get_or_init(|| sampled(&project, &menu, &coding));
+                .get_or_init(|| sampled(&project, &menu, &coding, room));
             forget(done.as_deref());
         });
     if spawned.is_err() {
@@ -361,6 +464,7 @@ pub(crate) fn still_worked_out(project: &Project) -> Vec<PathBuf> {
         return Vec::new();
     }
     let plays = super::plays(project, &super::room::sound_seconds);
+    let (room, mut copy) = (room_for(project), None);
     let mut paths = Vec::new();
     for menu in menus {
         let Some(play) = plays.get(&menu.id) else {
@@ -370,11 +474,11 @@ pub(crate) fn still_worked_out(project: &Project) -> Vec<PathBuf> {
             continue;
         };
         let key = Key::of(project, menu, coding);
-        let Some(slot) = slot(&key) else {
+        let Some(slot) = slot(&key, room) else {
             continue;
         };
         if slot.answer.get().is_none()
-            && ahead(project, menu, &key, &slot)
+            && ahead((project, &mut copy), menu, (&key, room), &slot)
             && let Some(path) = sound_path(project, menu)
         {
             paths.push(path);
@@ -384,30 +488,34 @@ pub(crate) fn still_worked_out(project: &Project) -> Vec<PathBuf> {
 }
 
 /// What the start of the video of `menu` is coded in as `coding` says: its picture drawn and coded (as one drawn before
-/// was, when it is the same). `None` when it cannot be drawn or coded (the build says why).
-fn sampled(project: &Project, menu: &Menu, coding: &Coding) -> Option<Sample> {
+/// was, when it is the same: `room` of them are remembered; M6.1556: and as one was in another run of the program). `None`
+/// when it cannot be drawn or coded (the build says why).
+fn sampled(project: &Project, menu: &Menu, coding: &Coding, room: usize) -> Option<Sample> {
     let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let play = Play::open(project, menu, MotionSource::Still, coding.format());
         let picture = play.first().ok()?;
-        let drawn = (
-            coding.clone(),
-            picture_hash(&picture.rgb, (picture.width, picture.height)),
-        );
-        let known = DRAWN.lock().ok().and_then(|known| {
-            known
-                .iter()
-                .find(|(other, _)| *other == drawn)
-                .map(|(_, sample)| *sample)
-        });
-        if known.is_some() {
-            return known;
-        }
-        let sample = {
-            let _one = CODING.lock();
-            Sample::of(&coded(&play, &picture.rgb, coding).ok()?)?
+        let size = (picture.width, picture.height);
+        let drawn = (coding.clone(), picture_hash(&picture.rgb, size));
+        let about = sample_about(&drawn, size);
+        let sample = match known_sample(&drawn, &about) {
+            Some(sample) => sample,
+            None => {
+                let _one = CODING.lock();
+                // (Another thread may have coded the same picture while this one waited.)
+                match known_sample(&drawn, &about) {
+                    Some(sample) => sample,
+                    None => {
+                        let sample = Sample::of(&coded(&play, &picture.rgb, coding).ok()?.0)?;
+                        disccraft_transcode::remember_answer(SAMPLE_KIND, &about, &sample.text());
+                        sample
+                    }
+                }
+            }
         };
-        if let Ok(mut known) = DRAWN.lock() {
-            if known.len() >= KNOWN_MENUS {
+        if let Ok(mut known) = DRAWN.lock()
+            && !known.iter().any(|(other, _)| *other == drawn)
+        {
+            if known.len() >= room {
                 let _ = known.remove(0);
             }
             known.push((drawn, sample));
@@ -415,6 +523,26 @@ fn sampled(project: &Project, menu: &Menu, coding: &Coding) -> Option<Sample> {
         Some(sample)
     }));
     found.ok().flatten()
+}
+
+/// M6.1556: what the [`Sample`] of a picture `drawn` (how it is coded and a hash of it) of `size` is remembered about between
+/// runs of the program: with [`SAMPLE_VERSION`] and the release (a new one codes each once again).
+fn sample_about((coding, hash): &(Coding, u64), (width, height): (u16, u16)) -> String {
+    let release = disccraft_project::version::number();
+    format!("{SAMPLE_VERSION} {release} {coding:?} {width}x{height} {hash:016x}")
+}
+
+/// What the picture `drawn` is coded in, when it is known: drawn before in this run, or remembered from another under `about`
+/// ([`sample_about`]). M6.1556: the check and the estimate of a project of 100 menus whose pictures stand still coded all of
+/// them again in each run (half a minute on a busy PC), and the command line runs once for each build.
+fn known_sample(drawn: &(Coding, u64), about: &str) -> Option<Sample> {
+    let before = DRAWN.lock().ok().and_then(|known| {
+        known
+            .iter()
+            .find(|(other, _)| other == drawn)
+            .map(|(_, sample)| *sample)
+    });
+    before.or_else(|| Sample::of_text(&disccraft_transcode::remembered_answer(SAMPLE_KIND, about)?))
 }
 
 /// A hash of the picture `rgb` of `size`.
@@ -427,14 +555,18 @@ fn picture_hash(rgb: &[u8], size: (u16, u16)) -> u64 {
 }
 
 /// The GOPs of the first [`SAMPLE_SECONDS`] of `play`'s video, its picture `rgb`, coded as `coding` says: each its bytes and
-/// its pictures.
-fn coded(play: &Play<'_>, rgb: &[u8], coding: &Coding) -> Result<Vec<(u64, u64)>, TranscodeError> {
+/// its pictures; and the video.
+fn coded(
+    play: &Play<'_>,
+    rgb: &[u8],
+    coding: &Coding,
+) -> Result<(Vec<(u64, u64)>, Vec<u8>), TranscodeError> {
     let (num, den) = coding.format().rate();
     let per_second = f64::from(num) / f64::from(den.max(1));
     // `as`: a few hundred.
     let frames = (SAMPLE_SECONDS * per_second).ceil() as u64;
     let mut groups: Vec<(u64, u64)> = Vec::new();
-    match coding {
+    let data = match coding {
         Coding::Dvd {
             standard, rates, ..
         } => {
@@ -451,6 +583,7 @@ fn coded(play: &Play<'_>, rgb: &[u8], coding: &Coding) -> Result<Vec<(u64, u64)>
                 let bytes = u64::try_from(picture.len).unwrap_or(u64::MAX);
                 add_to(&mut groups, picture.gop_start, bytes);
             }
+            data
         }
         Coding::Hd(options) => {
             // H.264 of a detailed picture takes a second or more to code a second of it, and is coded at its rate: when its
@@ -459,16 +592,18 @@ fn coded(play: &Play<'_>, rgb: &[u8], coding: &Coding) -> Result<Vec<(u64, u64)>
                 // `as`: a few dozen.
                 let first = hd_groups(options, rgb, per_second.ceil() as u64 + 1)?;
                 let average = f64::from(options.target_kbps) * 1000.0;
-                let near = Sample::of(&first)
+                let near = Sample::of(&first.0)
                     .is_some_and(|sample| sample.rate(per_second) >= NEAR_THE_RATE * average);
                 if near {
                     return Ok(first);
                 }
             }
-            groups = hd_groups(options, rgb, frames)?;
+            let (found, data) = hd_groups(options, rgb, frames)?;
+            groups = found;
+            data
         }
-    }
-    Ok(groups)
+    };
+    Ok((groups, data))
 }
 
 /// Adds a picture of `bytes` to the GOPs `groups` (each its bytes and its pictures): to the last one, unless it `starts` one.
@@ -483,24 +618,24 @@ fn add_to(groups: &mut Vec<(u64, u64)>, starts: bool, bytes: u64) {
 }
 
 /// The GOPs of `frames` of the picture `rgb` coded with `options` as the build codes a menu's (`Play::hd_video`: a picture
-/// that does not move has its two fields of one moment): each its bytes and its pictures.
+/// that does not move has its two fields of one moment): each its bytes and its pictures; and the video.
 fn hd_groups(
     options: &HdOptions,
     rgb: &[u8],
     frames: u64,
-) -> Result<Vec<(u64, u64)>, TranscodeError> {
+) -> Result<(Vec<(u64, u64)>, Vec<u8>), TranscodeError> {
     let mut encoder = H264Frames::of_fields(options, None)?;
     for _ in 0..frames {
         encoder.push_rgb(rgb)?;
     }
-    let (_, units) = encoder.finish_in_time(&mut |again, encoder| {
+    let (data, units) = encoder.finish_in_time(&mut |again, encoder| {
         again.into_iter().try_for_each(|_| encoder.push_rgb(rgb))
     })?;
     let mut groups = Vec::new();
     for unit in &units {
         add_to(&mut groups, unit.keyframe, u64::from(unit.len));
     }
-    Ok(groups)
+    Ok((groups, data))
 }
 
 #[cfg(test)]
@@ -509,9 +644,9 @@ mod tests {
     use std::error::Error;
     use std::path::Path;
 
-    use disccraft_project::{BdVideo, DiscKind, MenuBackground, MenuId, Project};
+    use disccraft_project::{BdCodec, BdVideo, DiscKind, MenuBackground, MenuId, Project};
 
-    use super::{Sample, StillVideo, still_video};
+    use super::{Coding, MotionSource, Play, Sample, StillVideo, still_video};
 
     /// A picture of `size` at `path`: one colour, or (`noise`) every pixel another.
     fn picture(path: &Path, size: (u32, u32), noise: bool) -> Result<(), Box<dyn Error>> {
@@ -619,6 +754,283 @@ mod tests {
                 "{disc:?} {noise}: {counted} {coded}"
             );
         }
+        Ok(())
+    }
+
+    /// M6.1539: the menus of a project of more menus whose pictures stand still than [`super::KNOWN_MENUS`], asked about in
+    /// turn twice, are all known the second time (they were forgotten before they were asked about again: each check drew
+    /// and coded every picture again); another menu takes the place of the oldest one worked out, and the pictures coded
+    /// are remembered as many.
+    #[test]
+    fn every_menu_of_a_large_project_is_remembered() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let sound = project.add_asset(Path::new("sound.wav"))?;
+        for at in 0..150 {
+            let picture = project.add_asset(Path::new(&format!("picture-{at}.png")))?;
+            let menu = project.add_menu(None)?;
+            let found = project.menu_mut(menu).ok_or("menu")?;
+            found.background = MenuBackground::image(picture);
+            found.audio = Some(sound);
+        }
+        // (A menu whose picture does not stand still takes no room.)
+        let _ = project.add_menu(None)?;
+        let coding = super::Coding::Dvd {
+            standard: disccraft_transcode::Standard::Ntsc,
+            rates: (6_000_000, 8_000_000),
+            wide: false,
+        };
+        let keys: Vec<super::Key> = project
+            .menus
+            .values()
+            .filter(|menu| super::stands_still(menu))
+            .map(|menu| super::Key::of(&project, menu, coding.clone()))
+            .collect();
+        let room = super::room_for(&project);
+        assert_eq!(room, 150);
+        assert_eq!(super::room_for(&Project::default()), super::KNOWN_MENUS);
+        let mut known = Vec::new();
+        let first: Vec<_> = keys
+            .iter()
+            .map(|key| {
+                let slot = super::slot_in(&mut known, key, room);
+                let _ = slot.answer.set(None);
+                slot
+            })
+            .collect();
+        for (key, before) in keys.iter().zip(&first) {
+            let again = super::slot_in(&mut known, key, room);
+            assert!(
+                std::sync::Arc::ptr_eq(&again, before),
+                "a menu was forgotten"
+            );
+        }
+        assert_eq!(known.len(), 150);
+        // (The project's 150 pictures are kept once for all of them.)
+        let pictures = known.first().map(|(key, _)| &key.pictures).ok_or("key")?;
+        assert_eq!(pictures.len(), 150);
+        assert!(
+            known
+                .iter()
+                .all(|(key, _)| std::sync::Arc::ptr_eq(&key.pictures, pictures))
+        );
+        // Another menu's, when as many are known as there is room for, takes the place of the oldest one worked out.
+        let mut other = project.clone();
+        let menu = other.menus.values_mut().next().ok_or("menu")?;
+        menu.name = "Another".to_owned();
+        let menu = other.menus.values().next().ok_or("menu")?;
+        let other = super::Key::of(&other, menu, coding);
+        let _ = super::slot_in(&mut known, &other, room);
+        assert_eq!(known.len(), 150);
+        let oldest = known.first().map(|(key, _)| key);
+        assert!(oldest.is_some_and(|key| Some(key) == keys.get(1)));
+        Ok(())
+    }
+
+    /// A picture of `size` at `path` for [`what_the_encoders_make_is_pinned_beside_the_version`]: a gradient, and in its
+    /// middle a square whose every pixel is another.
+    fn pinned_picture(path: &Path, (width, height): (u32, u32)) -> Result<(), Box<dyn Error>> {
+        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut encoder = png::Encoder::new(file, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut seed = 0x1556_u32;
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let square = (width / 3..width * 2 / 3).contains(&x)
+                    && (height / 3..height * 2 / 3).contains(&y);
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 24) as u8;
+                let across = (x * 255 / width.max(1)) as u8;
+                let down = (y * 255 / height.max(1)) as u8;
+                pixels.extend(if square {
+                    [noise, noise / 2, 255 - noise]
+                } else {
+                    [across, down, 128]
+                });
+            }
+        }
+        encoder.write_header()?.write_image_data(&pixels)?;
+        Ok(())
+    }
+
+    /// FNV-1a of `bytes`: the same in every build (the standard library's hash may change).
+    fn fnv(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// M6.1556: what the encoders make of the start of a still menu's video, pinned beside [`super::SAMPLE_VERSION`]: what
+    /// the menus' pictures are coded in is remembered between runs of the program under that version, and is taken while
+    /// the program codes them so (an older one's otherwise). The menu's picture drawn, the video coded of it and the
+    /// [`Sample`] counted of that, on a DVD and on a Blu-ray in H.264 (1080p and 1080i) and in MPEG-2.
+    ///
+    /// When the video or the sample is another, the encoders or the counting changed: raise the version and pin the new
+    /// numbers. When only the picture drawn is another (the menus are drawn otherwise), pin the new numbers alone: the
+    /// samples are remembered by the pictures' hashes.
+    #[test]
+    fn what_the_encoders_make_is_pinned_beside_the_version() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("disccraft-still-menu-pinned")?;
+        let sound = dir.path().join("sound.wav");
+        silence(&sound, 10)?;
+        let discs = [
+            (DiscKind::Dvd, BdVideo::Sd, BdCodec::Auto, (720, 480)),
+            (
+                DiscKind::BluRay,
+                BdVideo::Hd1080p23,
+                BdCodec::H264,
+                (1920, 1080),
+            ),
+            (
+                DiscKind::BluRay,
+                BdVideo::Hd1080i59,
+                BdCodec::H264,
+                (1920, 1080),
+            ),
+            (
+                DiscKind::BluRay,
+                BdVideo::Hd1080p23,
+                BdCodec::Mpeg2,
+                (1920, 1080),
+            ),
+        ];
+        let mut found = Vec::new();
+        for (at, (kind, video, codec, size)) in discs.into_iter().enumerate() {
+            let background = dir.path().join(format!("picture-{at}.png"));
+            pinned_picture(&background, size)?;
+            let (mut project, id) = still_menu((kind, video), &background, &sound)?;
+            project.settings.bd_codec = codec;
+            let menu = project.menu(id).ok_or("menu")?;
+            let plays = super::super::plays(&project, &super::super::room::sound_seconds);
+            let play = plays.get(&id).ok_or("play")?;
+            let coding = Coding::of(&project, menu, play).ok_or("coding")?;
+            let play = Play::open(&project, menu, MotionSource::Still, coding.format());
+            let picture = play.first()?;
+            let (groups, video) = super::coded(&play, &picture.rgb, &coding)?;
+            let sample = Sample::of(&groups).ok_or("sample")?;
+            found.push((fnv(&picture.rgb), fnv(&video), sample.text()));
+        }
+        let pinned: [(u64, u64, &str); 4] = [
+            (
+                0x6aaa_169b_2b6e_89d6,
+                0xfaf3_c9ed_6503_2a5d,
+                "82135 149383 133827 16 18",
+            ),
+            (
+                0x9e83_608c_88e6_6581,
+                0x6a64_04c8_4bfc_5b25,
+                "625613 560910 560910 24 24",
+            ),
+            (
+                0x9e83_608c_88e6_6581,
+                0xfe44_c5c3_25e2_2e67,
+                "639243 569927 569927 30 30",
+            ),
+            (
+                0x9e83_608c_88e6_6581,
+                0xfd05_de35_0a34_7099,
+                "589349 439127 786776 22 22",
+            ),
+        ];
+        let pinned: Vec<_> = pinned
+            .into_iter()
+            .map(|(drawn, video, sample)| (drawn, video, sample.to_owned()))
+            .collect();
+        let shown: Vec<String> = found
+            .iter()
+            .map(|(drawn, video, sample)| format!("({drawn:#018x}, {video:#018x}, \"{sample}\"),"))
+            .collect();
+        assert_eq!(
+            (super::SAMPLE_VERSION, &found),
+            (1, &pinned),
+            "raise SAMPLE_VERSION when the video or the sample is another, and pin these:\n{}",
+            shown.join("\n")
+        );
+        Ok(())
+    }
+
+    /// M6.1556: what a menu's picture is coded in is remembered under what it is about ([`super::sample_about`]: the
+    /// version, how it is coded and the picture's hash) and taken from there when the program has forgotten it, as another
+    /// run of it does. What is remembered there is read as what may be damaged or hostile: anything but five numbers that
+    /// a start can have is coded again (and the true answer remembered), without a panic. One that can be is taken as it
+    /// is: the menu is counted otherwise (and the build codes it as large as it is: `still_menus_kept`). One remembered by
+    /// another version is not taken.
+    #[test]
+    fn a_still_menus_size_is_taken_as_remembered_and_coded_again_when_damaged()
+    -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("disccraft-still-menu-remembered")?;
+        let sound = dir.path().join("sound.wav");
+        silence(&sound, 10)?;
+        let background = dir.path().join("picture.png");
+        // (A picture of its own: what is remembered is the process's.)
+        pinned_picture(&background, (720, 476))?;
+        let (project, id) = still_menu((DiscKind::Dvd, BdVideo::Sd), &background, &sound)?;
+        let menu = project.menu(id).ok_or("menu")?;
+        let plays = super::super::plays(&project, &super::super::room::sound_seconds);
+        let play = plays.get(&id).ok_or("play")?;
+        let coding = Coding::of(&project, menu, play).ok_or("coding")?;
+        let drawn_play = Play::open(&project, menu, MotionSource::Still, coding.format());
+        let picture = drawn_play.first()?;
+        let size = (picture.width, picture.height);
+        let drawn = (coding.clone(), super::picture_hash(&picture.rgb, size));
+        let about = super::sample_about(&drawn, size);
+        let forget = || {
+            if let Ok(mut known) = super::DRAWN.lock() {
+                known.retain(|(other, _)| *other != drawn);
+            }
+        };
+        let remembered = || disccraft_transcode::remembered_answer(super::SAMPLE_KIND, &about);
+        let sampled = || super::sampled(&project, menu, &coding, super::KNOWN_MENUS);
+        assert_eq!(remembered(), None);
+        let coded = sampled().ok_or("coded")?;
+        assert_eq!(remembered(), Some(coded.text()));
+        // Another run of the program: taken as remembered.
+        forget();
+        assert_eq!(sampled(), Some(coded));
+        // Damaged or hostile: coded again, and what it is remembered.
+        let largest = format!("{} 1 1 1 1", super::MOST_GOP_BYTES + 1);
+        let many = format!("1 1 1 1 {}", super::MOST_GOP_PICTURES + 1);
+        let hostile = [
+            "",
+            "-1 2 3 4 5",
+            "NaN NaN NaN NaN NaN",
+            "inf 1 1 1 1",
+            "1e400 1 1 1 1",
+            "1.5 1 1 1 1",
+            "18446744073709551615 1 1 1 1",
+            "18446744073709551616 1 1 1 1",
+            "0 0 0 0 0",
+            "1 1 1 0 1",
+            "1 2 3",
+            "1 2 3 4 5 6",
+            " 1 2 3 4 5",
+            "1  2 3 4 5",
+            "a b c d e",
+            largest.as_str(),
+            many.as_str(),
+        ];
+        for text in hostile {
+            disccraft_transcode::remember_answer(super::SAMPLE_KIND, &about, text);
+            forget();
+            assert_eq!(sampled(), Some(coded), "{text:?}");
+            assert_eq!(remembered(), Some(coded.text()), "{text:?}");
+        }
+        // One that can be is taken (it is not coded again), and counted.
+        let other = Sample {
+            later: coded.later * 2,
+            ..coded
+        };
+        disccraft_transcode::remember_answer(super::SAMPLE_KIND, &about, &other.text());
+        forget();
+        assert_eq!(sampled(), Some(other));
+        // Of another version: not taken.
+        forget();
+        disccraft_transcode::remember_answer(super::SAMPLE_KIND, &about, &coded.text());
+        let older = about.replacen(&format!("{} ", super::SAMPLE_VERSION), "0 ", 1);
+        assert_ne!(older, about);
+        disccraft_transcode::remember_answer(super::SAMPLE_KIND, &older, &other.text());
+        assert_eq!(sampled(), Some(coded));
         Ok(())
     }
 

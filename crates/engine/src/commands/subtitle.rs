@@ -119,6 +119,58 @@ const MAX_CUE_TEXT: usize = 2_000;
 /// The longest path of a picture subtitle's picture (bytes).
 const MAX_IMAGE_PATH: usize = 4_096;
 
+/// 字幕ファイルの名前の最後の部分が言語コードなら取り出す（`movie.en.srt` → `en`）。M6.1533: ui-egui から移した（CLI と MCP の
+/// `timeline.addSubtitleTrack` が言語のないときに使う。前は言語なしのトラックになった）。M6.1000: 地域の付いたもの
+/// （`movie.pt-BR.srt`）と、種類の言葉が続くもの（`movie.en.forced.srt`）も。M6.1258: ISO 639-2 の 3 文字のコードも、
+/// トラックの持つ ISO 639-1 のコードにして（`movie.jpn.sup` → `ja`、`ger` も `deu` も `de`）。
+pub fn subtitle_language_from_name(path: &std::path::Path) -> Option<String> {
+    let mut parts = path.file_stem()?.to_str()?.split('.');
+    // The first part is the film's name.
+    let _ = parts.next()?;
+    let last = parts.rfind(|part| {
+        !["forced", "sdh", "cc", "hi"].contains(&part.to_ascii_lowercase().as_str())
+    })?;
+    let code = last.split(['-', '_']).next()?;
+    if !code.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    match code.len() {
+        2 => Some(code.to_ascii_lowercase()),
+        // M6.1258: the names DiscCraft gives the subtitles it takes out of a Blu-ray (`….1200.jpn.sup`), and those of
+        // other tools (`movie.eng.srt`), took the default language. Only a code of the table (bdmv's, as a Blu-ray's
+        // streams are read), and in one case: a word of three letters in a name (`The.Big.Cat`) is no language.
+        3 if code == code.to_ascii_lowercase() || code == code.to_ascii_uppercase() => {
+            disccraft_bdmv::iso639_1(code).map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+/// M6.1542: how many subtitles the subtitle file at `path` holds, read as `subtitle.cues` reads a subtitle asset's (a
+/// disc's subtitle pictures as pictures), before it is made an asset: the window imports a subtitle file only once it
+/// is read (a file that could not be read stayed in the project as an asset, with a step to undo).
+///
+/// # Errors
+///
+/// When the file cannot be read: why, after its path (`"{path}: …"`), as `subtitle.cues` says it.
+pub fn subtitles_in_file(path: &Path, settings: &DiscSettings) -> Result<usize, String> {
+    if disccraft_build::is_picture_track(path) {
+        let track = SubtitleTrack {
+            stream: 0,
+            asset: AssetId(0),
+            language: String::new(),
+            group: 0,
+            spans: Vec::new(),
+        };
+        return disccraft_build::picture_subtitle_times(path, &track)
+            .map(|pictures| pictures.len())
+            .ok_or_else(|| format!("{}: its subtitle pictures cannot be read", path.display()));
+    }
+    read_subtitles(path, settings)
+        .map(|cues| cues.len())
+        .map_err(|error| error.to_string())
+}
+
 /// A subtitle asset.
 fn subtitle_asset<'a>(session: &'a Session, params: &Value) -> Result<&'a Asset, String> {
     let id = req_u64(params, "asset")?;
@@ -2584,6 +2636,54 @@ Hello
             .map(|found| found.spans.clone());
         assert_eq!(spans, Some(Vec::new()));
         assert_eq!(listed(&mut three_on.session, &on_other)?, three());
+        Ok(())
+    }
+
+    /// M6.1542: a subtitle file's subtitles are counted before it is an asset, as `subtitle.cues` reads them, and a file
+    /// that cannot be read says why after its path (a disc's pictures as pictures).
+    #[test]
+    fn a_subtitle_file_is_read_before_it_is_an_asset() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitles-in-file")?;
+        let settings = disccraft_project::DiscSettings::default();
+        let srt = dir.join("two.srt");
+        std::fs::write(
+            &srt,
+            "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\nTwo\n",
+        )?;
+        assert_eq!(super::subtitles_in_file(&srt, &settings), Ok(2));
+        let mut session = Session::default();
+        let asset = session.project.add_asset(&srt)?;
+        let cues = session.execute("subtitle.cues", &json!({ "asset": asset.0 }))?;
+        assert_eq!(cues["cues"].as_array().map(Vec::len), Some(2));
+        let empty = dir.join("empty.srt");
+        std::fs::write(&empty, "")?;
+        assert_eq!(super::subtitles_in_file(&empty, &settings), Ok(0));
+        let broken = dir.join("broken.srt");
+        std::fs::write(&broken, "no timing\nhere\n")?;
+        assert_eq!(
+            super::subtitles_in_file(&broken, &settings),
+            Err(format!(
+                "{}: block 1: missing timing line",
+                broken.display()
+            ))
+        );
+        let pictures = dir.join("bad.sup");
+        std::fs::write(&pictures, b"not a PGS stream")?;
+        assert_eq!(
+            super::subtitles_in_file(&pictures, &settings),
+            Err(format!(
+                "{}: its subtitle pictures cannot be read",
+                pictures.display()
+            ))
+        );
+        let missing = dir.join("gone.srt");
+        let error = super::subtitles_in_file(&missing, &settings)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            error.starts_with(&format!("{}: ", missing.display())),
+            "{error}"
+        );
         Ok(())
     }
 }

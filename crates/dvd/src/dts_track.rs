@@ -113,10 +113,64 @@ pub(crate) fn prepared(
 pub(crate) type Named = (&'static str, &'static str, &'static str);
 
 /// The DTS.
-const DTS: Named = ("dts 3", "dtsseq", "dts");
+pub(crate) const DTS: Named = ("dts 3", "dtsseq", "dts");
 
 /// Writes parts of sound ([`taken_out`]) to a file, and tells how long after the start the first frame is heard (90 kHz).
 pub(crate) type WriteClips<'a> = &'a dyn Fn(&[SoundClip<'_>], &Path) -> Result<i64, DvdError>;
+
+/// A frame of the disc of `project` in ticks of 90 kHz.
+fn frame_ticks(project: &Project) -> i64 {
+    match project.settings.standard {
+        VideoStandard::Ntsc => 3003,
+        VideoStandard::Pal => 3600,
+    }
+}
+
+/// The name that [`taken_out`] gives what it takes out of `track`, whose clips are of `files`, and its files in `cache_dir`:
+/// the frames, and the one that tells how long after the title's start the first is heard (90 kHz). M6.1530: also asked for
+/// the room a build needs.
+///
+/// # Errors
+///
+/// When a file cannot be read.
+pub(crate) fn taken_out_names(
+    project: &Project,
+    track: &AudioTrack,
+    files: &[PathBuf],
+    cache_dir: &Path,
+    (mark, name, extension): Named,
+) -> Result<(String, [PathBuf; 2]), DvdError> {
+    let time = |frames: u32| i64::from(frames) * frame_ticks(project);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    mark.hash(&mut hasher);
+    for path in files {
+        if let Some(closed_up) = crate::prepare::closed_up(project, path) {
+            closed_up.mark().hash(&mut hasher);
+        }
+    }
+    for ((_, clip), path) in track.clips().iter().zip(files) {
+        let key = audio_cache_key(path)?;
+        let stream = clip_stream(path, track.stream);
+        let at = (
+            time(clip.start),
+            time(clip.trim_start),
+            clip.trim_end.map(time),
+        );
+        (key, stream, at.0, at.1, at.2).hash(&mut hasher);
+    }
+    let key = format!("{name}{:016x}", hasher.finish());
+    let out = crate::cache::file(cache_dir, &format!("{key}.{extension}"));
+    let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
+    Ok((key, [out, marker]))
+}
+
+/// How long after the title's start the first frame of what [`taken_out`] took out into `out` is heard (90 kHz), as its
+/// `marker` tells: `None` when it is not there.
+pub(crate) fn taken_out_delay([out, marker]: [&Path; 2]) -> Option<i64> {
+    let known = fs::read_to_string(marker).ok();
+    let known = known.and_then(|delay| delay.trim().parse::<i64>().ok());
+    known.filter(|_| out.is_file())
+}
 
 /// The frames of `track`, whose clips are of `files`, written by `write` into a file of `cache_dir` that its clips name (once:
 /// a finished one is reused), and how long after the title's start the first is heard (27 MHz).
@@ -129,51 +183,32 @@ pub(crate) fn taken_out(
     track: &AudioTrack,
     files: &[PathBuf],
     cache_dir: &Path,
-    ((mark, name, extension), write): (Named, WriteClips<'_>),
+    (named, write): (Named, WriteClips<'_>),
 ) -> Result<(PathBuf, i64), DvdError> {
-    // A frame of the disc in ticks of 90 kHz.
-    let frame = match project.settings.standard {
-        VideoStandard::Ntsc => 3003,
-        VideoStandard::Pal => 3600,
-    };
-    let time = |frames: u32| i64::from(frames) * frame;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    mark.hash(&mut hasher);
+    let time = |frames: u32| i64::from(frames) * frame_ticks(project);
     // M6.1070: beside pictures that close up on the disc, it is moved with them.
     let moved: Vec<_> = files
         .iter()
         .map(|path| crate::prepare::closed_up(project, path))
-        .map(|closed_up| {
-            closed_up.map(|closed_up| {
-                closed_up.mark().hash(&mut hasher);
-                move |time| closed_up.since_the_start(time)
-            })
-        })
+        .map(|closed_up| closed_up.map(|closed_up| move |time| closed_up.since_the_start(time)))
         .collect();
     let mut clips = Vec::with_capacity(files.len());
     for (((_, clip), path), moved) in track.clips().iter().zip(files).zip(&moved) {
-        let part = SoundClip {
+        clips.push(SoundClip {
             path,
             stream: clip_stream(path, track.stream),
             at: time(clip.start),
             from: time(clip.trim_start),
             to: clip.trim_end.map(time),
             moved: moved.as_ref().map(|moved| moved as SoundMoved<'_>),
-        };
-        let key = audio_cache_key(path)?;
-        (key, part.stream, part.at, part.from, part.to).hash(&mut hasher);
-        clips.push(part);
+        });
     }
-    let key = format!("{name}{:016x}", hasher.finish());
-    let out = crate::cache::file(cache_dir, &format!("{key}.{extension}"));
-    // How long after the title's start its first frame is heard (90 kHz).
-    let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
+    let (key, [out, marker]) = taken_out_names(project, track, files, cache_dir, named)?;
+    let extension = named.2;
     // M6.1188: made once, however many titles want it at the same time.
     let lock = crate::cache::making(&out);
     let _alone = crate::cache::alone(&lock);
-    let known = fs::read_to_string(&marker).ok();
-    let known = known.and_then(|delay| delay.trim().parse::<i64>().ok());
-    let delay = match known.filter(|_| out.is_file()) {
+    let delay = match taken_out_delay([&out, &marker]) {
         Some(delay) => delay,
         None => {
             fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;

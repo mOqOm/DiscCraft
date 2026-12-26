@@ -58,11 +58,19 @@ impl AudioOut {
         self
     }
 
+    /// M6.1528: nothing comes after the sound that plays now ([`AudioOutlet::alone`]).
+    pub(crate) fn alone(&self) {
+        self.outlet.alone();
+    }
+
+    /// Whether the device is gone, or has to be opened again: nothing is heard.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
     /// Whether `device`, opened now, is the one that plays, as it was opened.
     fn is_on(&self, device: &AudioDevice) -> bool {
-        self.opened.0.is_some()
-            && self.opened == device.opened()
-            && !self.lost.load(Ordering::Relaxed)
+        self.opened.0.is_some() && self.opened == device.opened() && !self.is_lost()
     }
 }
 
@@ -379,6 +387,8 @@ pub(crate) mod written {
         pub(crate) rate: u32,
         /// The left samples, from the first that was not silent.
         pub(crate) samples: Vec<f32>,
+        /// It was not all in time ([`AudioOutlet::fell_behind`]): what is silent may be so because the computer is busy.
+        pub(crate) behind: bool,
         until: Option<Instant>,
     }
 
@@ -503,6 +513,7 @@ pub(crate) mod written {
                     {
                         let mut played = played.lock().unwrap();
                         let samples = out.iter().copied().step_by(2);
+                        played.behind |= outlet.fell_behind();
                         let begun = !played.samples.is_empty();
                         played
                             .samples

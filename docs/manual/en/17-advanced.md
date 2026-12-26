@@ -164,8 +164,8 @@ Advisory:
 
 - Hidden buttons are still buttons. They take up space, their highlights had better not overlap with others, and they count
   toward the 36 buttons that a menu of a DVD has.
-- Keep them within bounds. Buttons outside the bounds appear in the project check and cannot be reached via remote
-  control.
+- Keep them within bounds. DiscCraft does not put a button out of the frame (the edit is not made, and the status bar
+  says why); one in a project made elsewhere appears in the project check and cannot be reached via remote control.
 - A transparent button without a link is an error that never appears on screen. Run **Check Project…** (Shift+Ctrl+L)
   before building.
 - To return viewers to the original menu after the easter egg, set the destination to a timeline with **End Action** as

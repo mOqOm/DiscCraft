@@ -65,7 +65,7 @@ pub(crate) struct Newer {
 /// moved to another PID on the way apart again, its one track silent after the move (M6.1456). It would draw the
 /// highlights of a PSD menu's faint `(=n)` layers opaque (M6.1464), put a guide that lies above or left of a
 /// menu's picture on its edge (M6.1469), and draw the layers deleted from a PSD menu again (M6.1505).
-pub(crate) const NEWER: [Newer; 165] = [
+pub(crate) const NEWER: [Newer; 166] = [
     // M6.1254: alpha.29 drops the list of a PSD menu's button sets that went with their deleted buttons: their
     // pictures are on the menu again.
     Newer {
@@ -1260,6 +1260,13 @@ pub(crate) const NEWER: [Newer; 165] = [
         version: 3,
         used: psd_layer_sets,
     },
+    // M6.1524: alpha.30 drops the replacement layers a PSD menu made of its layers: they would be listed and written
+    // without their `(!)`, and a still dropped on one would not replace it. A menu without one has none.
+    Newer {
+        name: "Menu.psdReplacementLayers: Vec<u32>",
+        version: 3,
+        used: psd_replacement_layers,
+    },
 ];
 
 /// Whether `project` has a menu with layers of its PSD made buttons ([`crate::Menu::psd_layer_sets`], M6.1523).
@@ -1268,6 +1275,15 @@ fn psd_layer_sets(project: &Project) -> bool {
         .menus
         .values()
         .any(|menu| !menu.psd_layer_sets.is_empty())
+}
+
+/// Whether `project` has a menu with layers of its PSD made replacement layers ([`crate::Menu::psd_replacement_layers`],
+/// M6.1524).
+fn psd_replacement_layers(project: &Project) -> bool {
+    project
+        .menus
+        .values()
+        .any(|menu| !menu.psd_replacement_layers.is_empty())
 }
 
 /// The PSD fits of `project`'s menus ([`crate::Menu::psd_fit`]).
@@ -2649,6 +2665,50 @@ mod tests {
         assert_eq!(layers, [2, 7, 1000]);
         // A damaged entry is the file's error, as one of any other field (nothing panics).
         value["project"]["menus"]["3"]["psdLayerSets"] = serde_json::json!([{ "layer": -1 }]);
+        assert!(from_json(&serde_json::to_string(&value)?).is_err());
+        Ok(())
+    }
+
+    /// M6.1524: the layers of a PSD menu made replacement layers make the project version 3 (alpha.30 would list and
+    /// write them without their `(!)`) and are read back so; of a file, each layer once and at most
+    /// [`crate::MAX_PSD_REPLACEMENT_LAYERS`]. A menu without one keeps version 1.
+    #[test]
+    fn a_psd_layer_made_a_replacement_layer_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        assert_eq!(reader_version(&project), 1);
+        assert!(!to_json(&project)?.contains("psdReplacementLayers"));
+        project
+            .menus
+            .get_mut(&MenuId(3))
+            .ok_or("menu")?
+            .psd_replacement_layers = vec![9, 4];
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let mut value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert_eq!(
+            value["project"]["menus"]["3"]["psdReplacementLayers"],
+            serde_json::json!([9, 4])
+        );
+        assert_eq!(from_json(&json)?, project);
+
+        // Of a file: each layer once, at most 4,096.
+        let mut layers = vec![Value::from(9), Value::from(4), Value::from(9)];
+        layers.extend((0..5000_u32).map(|n| Value::from(100 + n)));
+        value["project"]["menus"]["3"]["psdReplacementLayers"] = Value::Array(layers);
+        let read = from_json(&serde_json::to_string(&value)?)?;
+        let kept = &read
+            .menus
+            .get(&MenuId(3))
+            .ok_or("menu")?
+            .psd_replacement_layers;
+        assert_eq!(kept.len(), crate::MAX_PSD_REPLACEMENT_LAYERS);
+        assert_eq!(kept[..3], [9, 4, 100]);
+        // A damaged entry is the file's error, as one of any other field (nothing panics).
+        value["project"]["menus"]["3"]["psdReplacementLayers"] = serde_json::json!([-1]);
+        assert!(from_json(&serde_json::to_string(&value)?).is_err());
+        value["project"]["menus"]["3"]["psdReplacementLayers"] =
+            serde_json::json!([4294967296_u64]);
         assert!(from_json(&serde_json::to_string(&value)?).is_err());
         Ok(())
     }

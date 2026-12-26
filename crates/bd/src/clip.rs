@@ -1,16 +1,18 @@
 use std::convert::TryInto;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use disccraft_bdmv::clpi::{self, ClipInfo};
 use disccraft_bdmv::mpls::{PlayItem, StnTable};
 use disccraft_bdmv::{Stream, StreamCoding};
-use disccraft_dvd::{PgSegment, SubtitleTrack, TitleAudio, TitleStreams};
+use disccraft_dvd::{PgSegment, SubtitleTrack, SubtitleTracks, TitleAudio, TitleStreams};
 use disccraft_m2tsmux::{
     AUDIO_PID, EsInput, EsUnit, M2tsLayout, MuxConfig, PCR_PID, PG_PID, PMT_PID, StreamKind,
     VIDEO_PID,
 };
+use disccraft_pgs::TimedSegment;
 use disccraft_project::DiscSettings;
 use disccraft_psmux::es::{Ac3Frame, Ac3Stream, LpcmStream, PictureType, VideoStream};
 use disccraft_psmux::mux::VideoBytes;
@@ -49,6 +51,11 @@ pub(crate) struct PreparedClip {
     presentation_start: u32,
     presentation_end: u32,
     marks: Vec<u32>,
+    /// The entry points a player starts at for `marks` (90 kHz; [`MuxConfig::starts`]).
+    starts: Vec<u64>,
+    /// M6.1555: the units of `inputs` that show again the subtitles on the screen at one of `starts`: the input and its
+    /// units, in order ([`repeat_subtitles`]).
+    repeated: Vec<(usize, Range<usize>)>,
 }
 
 /// M6.1052: the stream of a clip that is not in the disc folder that was built: it is written where a disc image has it
@@ -58,6 +65,7 @@ pub struct ClipForImage {
     bytes: u64,
     inputs: Vec<EsInput>,
     readers: Vec<Reader>,
+    config: MuxConfig,
     layout: M2tsLayout,
 }
 
@@ -84,7 +92,7 @@ impl ClipForImage {
         let layout = muxed(disccraft_m2tsmux::mux_m2ts_stoppable(
             &self.inputs,
             &units_of(&self.readers),
-            &MuxConfig::default(),
+            &self.config,
             disccraft_transcode::stop_requested,
             out,
         ))?;
@@ -129,6 +137,26 @@ impl PreparedClip {
     fn entry_points(&self) -> Vec<u32> {
         let entries = self.entries().into_iter();
         entries.map(|(_, point)| point).collect()
+    }
+
+    /// The entry points that a player reads from to play from each of the marks: the last one no later than it.
+    fn starts_of_marks(&self) -> Vec<u64> {
+        let video = self.inputs.iter().find(|input| input.kind.is_video());
+        let units = video.map_or(&[][..], |input| &input.units);
+        let mut entries: Vec<u64> = units
+            .iter()
+            .filter(|unit| unit.random_access)
+            .map(|unit| unit.pts)
+            .collect();
+        entries.sort_unstable();
+        let marks = self.marks.iter();
+        marks
+            .filter_map(|mark| {
+                let after = entries.partition_point(|at| at / 2 <= u64::from(*mark));
+                after.checked_sub(1).and_then(|last| entries.get(last))
+            })
+            .copied()
+            .collect()
     }
 
     /// The groups of pictures of the video ([`entries`]).
@@ -256,9 +284,13 @@ pub(crate) fn prepare_clip(
         presentation_start,
         presentation_end,
         marks,
+        starts: Vec::new(),
+        repeated: Vec::new(),
     };
     prepared.marks = on_entry_points(&prepared.marks, &prepared.entries());
     prepared.start_at_600()?;
+    prepared.starts = prepared.starts_of_marks();
+    prepared.repeated = repeat_subtitles(&mut prepared.inputs, &prepared.starts);
     Ok(prepared)
 }
 
@@ -272,11 +304,7 @@ fn time_subtitles(inputs: &mut [EsInput], rate: u8, start: u64) {
         }
         let segments = std::mem::take(&mut input.units)
             .into_iter()
-            .map(|unit| disccraft_pgs::TimedSegment {
-                pts: unit.pts,
-                dts: unit.dts,
-                data: unit.data,
-            })
+            .map(segment)
             .collect();
         let mut segments = disccraft_pgs::time_display_sets(segments, start);
         disccraft_pgs::number_compositions(segments.iter_mut().map(|segment| &mut segment.data));
@@ -284,14 +312,66 @@ fn time_subtitles(inputs: &mut [EsInput], rate: u8, start: u64) {
             .into_iter()
             .map(|mut segment| {
                 disccraft_pgs::name_frame_rate(&mut segment.data, rate);
-                EsUnit {
-                    pts: segment.pts,
-                    dts: segment.dts,
-                    data: segment.data,
-                    random_access: false,
-                }
+                graphics_unit(segment)
             })
             .collect();
+    }
+}
+
+/// M6.1555: has the subtitles in `inputs` that are on the screen where a player starts (`starts`) sent again there
+/// ([`disccraft_pgs::repeat_on_screen`]): one that went to a chapter did not show a subtitle that had come before it. Gives
+/// each input that has some with the units they are, in order.
+fn repeat_subtitles(inputs: &mut [EsInput], starts: &[u64]) -> Vec<(usize, Range<usize>)> {
+    let mut repeated = Vec::new();
+    let subtitles = inputs.iter_mut().enumerate();
+    for (number, input) in subtitles.filter(|(_, input)| input.kind == StreamKind::Pgs) {
+        let units = std::mem::take(&mut input.units).into_iter();
+        let segments: Vec<TimedSegment> = units.map(segment).collect();
+        let with = disccraft_m2tsmux::WITH_THE_PICTURE;
+        let mut again = disccraft_pgs::repeat_on_screen(&segments, starts, with)
+            .into_iter()
+            .peekable();
+        let mut before = segments.into_iter().enumerate().peekable();
+        while before.peek().is_some() || again.peek().is_some() {
+            let next = before.peek().map_or(usize::MAX, |(at, _)| *at);
+            if let Some((_, set)) = again.next_if(|(at, _)| *at <= next) {
+                let from = input.units.len();
+                input.units.extend(set.into_iter().map(graphics_unit));
+                repeated.push((number, from..input.units.len()));
+            } else {
+                let own = before.next().map(|(_, segment)| graphics_unit(segment));
+                input.units.extend(own);
+            }
+        }
+    }
+    repeated
+}
+
+/// Takes the units `repeated` ([`repeat_subtitles`]) out of `inputs`.
+fn send_once(inputs: &mut [EsInput], repeated: Vec<(usize, Range<usize>)>) {
+    for (input, units) in repeated.into_iter().rev() {
+        if let Some(input) = inputs.get_mut(input) {
+            let _ = input.units.drain(units);
+        }
+    }
+}
+
+/// The subtitles' unit `unit` as a segment.
+fn segment(unit: EsUnit) -> TimedSegment {
+    TimedSegment {
+        pts: unit.pts,
+        dts: unit.dts,
+        data: unit.data,
+    }
+}
+
+/// The unit of the subtitles' `segment`, where a player can start when its display set can be shown by itself.
+fn graphics_unit(segment: TimedSegment) -> EsUnit {
+    EsUnit {
+        pts: segment.pts,
+        dts: segment.dts,
+        random_access: disccraft_pgs::starts_anew(&segment.data),
+        data: segment.data,
     }
 }
 
@@ -342,28 +422,33 @@ pub(crate) fn units_of(readers: &[Reader]) -> Vec<Option<&dyn disccraft_m2tsmux:
 
 /// Multiplexes a prepared clip and writes its M2TS and CLPI files; with `later`, its M2TS is only planned, and put there.
 pub(crate) fn write_prepared(
-    prepared: PreparedClip,
+    mut prepared: PreparedClip,
     (stream_dir, clipinf_dir): (&Path, &Path),
     later: Option<&mut Vec<ClipForImage>>,
 ) -> Result<BuiltClip, BdError> {
     let number = prepared.number;
     let name = format!("{number:05}.m2ts");
     let readers = units_of(&prepared.readers);
-    let (layout, m2ts_size) = if later.is_some() {
-        let layout = muxed(disccraft_m2tsmux::plan_m2ts(
-            &prepared.inputs,
-            &readers,
-            &MuxConfig::default(),
-            disccraft_transcode::stop_requested,
-        ))?;
-        let packets = u64::from(layout.source_packets);
-        (
-            layout,
-            packets * disccraft_m2tsmux::SOURCE_PACKET_SIZE as u64,
-        )
-    } else {
-        write_m2ts_with(&stream_dir.join(&name), &prepared.inputs, &readers)?
-    };
+    let starts = std::mem::take(&mut prepared.starts);
+    let mut repeated = std::mem::take(&mut prepared.repeated);
+    let path = stream_dir.join(&name);
+    let (config, layout) = with_starts(starts, !repeated.is_empty(), |config, again| {
+        if !again {
+            send_once(&mut prepared.inputs, std::mem::take(&mut repeated));
+        }
+        if later.is_some() {
+            Ok(disccraft_m2tsmux::plan_m2ts(
+                &prepared.inputs,
+                &readers,
+                config,
+                disccraft_transcode::stop_requested,
+            ))
+        } else {
+            write_m2ts_from(&path, &prepared.inputs, &readers, config)
+        }
+    })?;
+    let packets = u64::from(layout.source_packets);
+    let m2ts_size = packets * disccraft_m2tsmux::SOURCE_PACKET_SIZE as u64;
 
     let clip_info = build_clip_info(
         &layout,
@@ -386,6 +471,7 @@ pub(crate) fn write_prepared(
             bytes: m2ts_size,
             inputs: prepared.inputs,
             readers: prepared.readers,
+            config,
             layout,
         });
     }
@@ -464,15 +550,15 @@ fn finish_hd_audio(
 }
 
 /// Encode every subtitle track as a presentation graphics stream (PID `PG_PID + i`) for a `width` x `height`
-/// video that ends at `end` (90 kHz).
+/// video that ends at `end` (90 kHz). M6.1545: each track as it was drawn as it is encoded (it may have been packed).
 fn pg_inputs(
-    subtitles: &[SubtitleTrack],
+    subtitles: &SubtitleTracks,
     (width, height): (u16, u16),
     end: u64,
 ) -> Result<(Vec<EsInput>, Vec<Stream>), BdError> {
     let mut inputs = Vec::new();
     let mut streams = Vec::new();
-    for (index, track) in subtitles.iter().enumerate() {
+    for index in 0..subtitles.len() {
         let offset = u16::try_from(index)
             .ok()
             .filter(|i| *i < 32)
@@ -480,10 +566,13 @@ fn pg_inputs(
         let pid = PG_PID
             .checked_add(offset)
             .ok_or_else(|| invalid("PG PID overflow"))?;
+        let track = subtitles.track(index);
+        let track = track.map_err(|error| BdError::Prepare(error.to_string()))?;
+        let track = track.ok_or_else(|| invalid("subtitle track missing"))?;
         inputs.push(EsInput {
             pid,
             kind: StreamKind::Pgs,
-            units: pg_units(track, width, height, end)?,
+            units: pg_units(&track, width, height, end)?,
         });
         streams.push(Stream {
             pid,
@@ -1091,23 +1180,79 @@ pub(crate) fn write_m2ts_with(
     inputs: &[EsInput],
     readers: &[Option<&dyn disccraft_m2tsmux::UnitData>],
 ) -> Result<(M2tsLayout, u64), BdError> {
-    let file = std::fs::File::create(path).map_err(|error| io_error(path, error))?;
-    // (M6.1010: a megabyte at a time. By 8 KiB, the buffer's own size, a full disc's clips took three million writes.)
-    let mut writer = BufWriter::with_capacity(1 << 20, file);
-    let layout = muxed(disccraft_m2tsmux::mux_m2ts_stoppable(
+    let layout = muxed(write_m2ts_from(
+        path,
         inputs,
         readers,
         &MuxConfig::default(),
-        disccraft_transcode::stop_requested,
-        &mut writer,
-    ))?;
-    writer.flush().map_err(|error| io_error(path, error))?;
-
-    drop(writer);
+    )?)?;
     let size = std::fs::metadata(path)
         .map_err(|error| io_error(path, error))?
         .len();
     Ok((layout, size))
+}
+
+/// [`write_m2ts_with`] as `config` has it, and what came of it ([`muxed`]).
+fn write_m2ts_from(
+    path: &Path,
+    inputs: &[EsInput],
+    readers: &[Option<&dyn disccraft_m2tsmux::UnitData>],
+    config: &MuxConfig,
+) -> Result<Result<M2tsLayout, disccraft_m2tsmux::M2tsError>, BdError> {
+    let file = std::fs::File::create(path).map_err(|error| io_error(path, error))?;
+    // (M6.1010: a megabyte at a time. By 8 KiB, the buffer's own size, a full disc's clips took three million writes.)
+    let mut writer = BufWriter::with_capacity(1 << 20, file);
+    let layout = disccraft_m2tsmux::mux_m2ts_stoppable(
+        inputs,
+        readers,
+        config,
+        disccraft_transcode::stop_requested,
+        &mut writer,
+    );
+    writer.flush().map_err(|error| io_error(path, error))?;
+    Ok(layout)
+}
+
+/// What came of multiplexing a clip ([`muxed`]) that a player starts to read at `starts`, and with what. M6.1552: when the
+/// subtitles that wait for a chapter's picture leave too little time, it is multiplexed again as it was before, without.
+/// M6.1555: and first, when it has some that are sent `again` at a chapter, without those (`multiplex` is told whether they
+/// are in it).
+fn with_starts(
+    starts: Vec<u64>,
+    again: bool,
+    mut multiplex: impl FnMut(
+        &MuxConfig,
+        bool,
+    ) -> Result<Result<M2tsLayout, disccraft_m2tsmux::M2tsError>, BdError>,
+) -> Result<(MuxConfig, M2tsLayout), BdError> {
+    let mut config = MuxConfig {
+        starts,
+        ..MuxConfig::default()
+    };
+    let late = |layout: &Result<M2tsLayout, _>| {
+        let layout = layout.as_ref();
+        layout.is_ok_and(|layout: &M2tsLayout| layout.late_packets > 0)
+    };
+    let mut layout = multiplex(&config, again)?;
+    if again && late(&layout) {
+        layout = multiplex(&config, false)?;
+    }
+    if !config.starts.is_empty() && late(&layout) {
+        config.starts = Vec::new();
+        layout = multiplex(&config, false)?;
+    }
+    Ok((config, muxed(layout)?))
+}
+
+/// Whether everything in a clip of `inputs` ([`write_m2ts_with`]) can be sent in time.
+pub(crate) fn sent_in_time(
+    inputs: &[EsInput],
+    readers: &[Option<&dyn disccraft_m2tsmux::UnitData>],
+) -> bool {
+    let config = MuxConfig::default();
+    let stop = disccraft_transcode::stop_requested;
+    disccraft_m2tsmux::plan_m2ts(inputs, readers, &config, stop)
+        .is_ok_and(|layout| layout.late_packets == 0)
 }
 
 /// What came of multiplexing a clip: its layout, unless it failed, was stopped (Progress panel ▸ Stop also ends it before
@@ -1423,7 +1568,7 @@ mod tests {
             chapter_starts: vec![0],
             first_pts: 9_000_900,
             wide: false,
-            subtitles: Vec::new(),
+            subtitles: SubtitleTracks::default(),
             files: Vec::new(),
         };
         let prepared = prepare_clip(&mut title, None, 1, &DiscSettings::default()).unwrap();
@@ -1503,7 +1648,7 @@ mod tests {
                 chapter_starts: vec![0],
                 first_pts: 0,
                 wide: false,
-                subtitles: Vec::new(),
+                subtitles: SubtitleTracks::default(),
                 files: Vec::new(),
             };
             let (inputs, _, readers) = audio_inputs(&mut title)?;
@@ -1582,6 +1727,45 @@ mod tests {
             "{problem}"
         );
         Ok(())
+    }
+
+    /// M6.1552: a clip whose subtitles cannot be in time when they wait for the chapters' pictures is multiplexed as it was
+    /// before; one that is too much either way says so.
+    #[test]
+    fn a_clip_too_full_to_wait_for_its_chapters_is_made_without() {
+        let layout = |late_packets: u32| M2tsLayout {
+            source_packets: 32,
+            ep_map: Vec::new(),
+            ep_pid: VIDEO_PID,
+            late_packets,
+            late_at: None,
+        };
+        let run = |starts: Vec<u64>, late: [u32; 2]| {
+            let mut runs = Vec::new();
+            let made = super::with_starts(starts, false, |config, _| {
+                runs.push(config.starts.len());
+                Ok(Ok(layout(late[runs.len() - 1])))
+            });
+            (runs, made.map(|(config, _)| config.starts).ok())
+        };
+        assert_eq!(run(vec![5], [0, 0]), (vec![1], Some(vec![5])));
+        assert_eq!(run(vec![5], [9, 0]), (vec![1, 0], Some(Vec::new())));
+        assert_eq!(run(vec![5], [9, 9]), (vec![1, 0], None));
+        assert_eq!(run(Vec::new(), [9, 0]), (vec![0], None));
+        // M6.1555: and first without the subtitles that are sent again at a chapter.
+        let run = |late: [u32; 3]| {
+            let mut runs = Vec::new();
+            let made = super::with_starts(vec![5], true, |config, again| {
+                runs.push((config.starts.len(), again));
+                Ok(Ok(layout(late[runs.len() - 1])))
+            });
+            (runs, made.map(|(config, _)| config.starts).ok())
+        };
+        assert_eq!(run([0; 3]), (vec![(1, true)], Some(vec![5])));
+        let without = vec![(1, true), (1, false)];
+        assert_eq!(run([9, 0, 0]), (without, Some(vec![5])));
+        let before = vec![(1, true), (1, false), (0, false)];
+        assert_eq!(run([9, 9, 0]), (before, Some(Vec::new())));
     }
 
     /// M6.806: subtitles end with the video, drawn ones and a PGS file's own display sets.
@@ -1693,6 +1877,66 @@ mod tests {
             ]
         );
         assert!(input.units.iter().all(|unit| unit.dts <= unit.pts));
+        Ok(())
+    }
+
+    /// M6.1555: the subtitles on the screen at a chapter are sent again there, those of each track in their place, and the
+    /// clip is what it was without them.
+    #[test]
+    fn subtitles_over_a_chapter_are_sent_again_and_taken_out() -> Result<(), BdError> {
+        let second = 27_000_000;
+        let track = |cues: &[(i64, i64)]| {
+            let cues = cues.iter().map(|(start, end)| disccraft_dvd::SubtitleCue {
+                start: start * second,
+                end: end * second,
+                bitmap: disccraft_menu::subtitle::CueBitmap {
+                    x: 10,
+                    y: 20,
+                    width: 4,
+                    height: 2,
+                    pixels: vec![1; 8],
+                },
+                colors: [[255; 4]; 3],
+            });
+            let track = SubtitleTrack {
+                language: None,
+                cues: cues.collect(),
+                segments: Vec::new(),
+            };
+            pg_units(&track, 720, 480, u64::MAX).map(|units| super::EsInput {
+                pid: super::PG_PID,
+                kind: super::StreamKind::Pgs,
+                units,
+            })
+        };
+        let mut inputs = [
+            track(&[(1, 5), (6, 9)])?,
+            track(&[(5, 6)])?,
+            track(&[(1, 9)])?,
+        ];
+        super::time_subtitles(&mut inputs, 4, 0);
+        let before = inputs.clone();
+        let repeated = super::repeat_subtitles(&mut inputs, &[90_000, 270_000, 630_000]);
+        // Five segments shown and three taken off, each.
+        assert_eq!(repeated, [(0, 5..10), (0, 18..23), (2, 5..10), (2, 10..15)]);
+        for (input, units) in &repeated {
+            let units = &inputs[*input].units[units.clone()];
+            assert_eq!((units[0].data[0], units[0].data[10]), (0x16, 0x40));
+            assert!(units[0].random_access && !units[1].random_access);
+        }
+        for input in &inputs {
+            assert!(input.units.is_sorted_by_key(|unit| unit.dts));
+        }
+        super::send_once(&mut inputs, repeated);
+        for (now, before) in inputs.iter().zip(&before) {
+            assert!(
+                now.units
+                    .iter()
+                    .zip(&before.units)
+                    .all(|(a, b)| a.data == b.data)
+            );
+            assert_eq!(now.units.len(), before.units.len());
+        }
         Ok(())
     }
 

@@ -792,6 +792,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// M6.1533: a file that Timeline ▸ Import Subtitles cannot read is named with why, without its path and "invalid
+    /// menu" twice; one with no subtitles is said to have none (the status bar said nothing, and no dialog opened). No
+    /// dialog opens either way.
+    #[test]
+    fn a_subtitle_file_not_read_is_told() {
+        let dir = disccraft_test_support::TempDir::new("import-subtitle-unread").unwrap();
+        let broken = dir.join("broken.srt");
+        std::fs::write(&broken, "no timing\nhere\n").unwrap();
+        let empty = dir.join("empty.srt");
+        std::fs::write(&empty, "").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        let _ = window.settle();
+        let timeline = window.app.session.project.add_empty_timeline(None).unwrap();
+        window.app.import_subtitles_from(timeline, &broken);
+        let _ = window.settle();
+        assert!(window.app.track_dialog.is_none());
+        assert_eq!(
+            window.app.status,
+            "“broken.srt” cannot be read as subtitles: block 1: missing timing line"
+        );
+        window.app.import_subtitles_from(timeline, &empty);
+        let _ = window.settle();
+        assert!(window.app.track_dialog.is_none());
+        assert_eq!(window.app.status, "“empty.srt” has no subtitles.");
+        window.app.language = crate::i18n::Language::Ja;
+        let _ = window.settle();
+        window.app.import_subtitles_from(timeline, &broken);
+        let status = window.app.status.clone();
+        assert!(
+            status.contains("broken.srt") && !status.contains("invalid menu") && !status.is_ascii(),
+            "{status}"
+        );
+        assert!(
+            window
+                .app
+                .session
+                .project
+                .timeline(timeline)
+                .unwrap()
+                .subtitles
+                .is_empty()
+        );
+    }
+
+    /// M6.1542: a file that Timeline ▸ Import Subtitles cannot read, one with no subtitles and one that is no subtitle
+    /// file leave no asset in the project and no step to undo (each stayed as an asset, with Undo Import Asset); the
+    /// asset the project had of the same file is left as it is. A file that is read comes in as before.
+    #[test]
+    fn a_subtitle_file_not_read_is_not_imported() {
+        let dir = disccraft_test_support::TempDir::new("import-subtitle-no-asset").unwrap();
+        let broken = dir.join("broken.srt");
+        std::fs::write(&broken, "no timing\nhere\n").unwrap();
+        let empty = dir.join("empty.srt");
+        std::fs::write(&empty, "").unwrap();
+        let pictures = dir.join("bad.sup");
+        std::fs::write(&pictures, b"not a PGS stream").unwrap();
+        let video = dir.join("clip.mp4");
+        std::fs::write(&video, b"not a movie").unwrap();
+        let good = dir.join("good.srt");
+        std::fs::write(&good, "1\n00:00:01,000 --> 00:00:02,000\nOne\n").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        let _ = window.settle();
+        let timeline = window.app.session.project.add_empty_timeline(None).unwrap();
+        // The project's own asset of the broken file, imported before.
+        let before = window
+            .app
+            .run_command("asset.import", crate::gui_params::import_asset(&broken))
+            .and_then(|value| value.get("asset").and_then(serde_json::Value::as_u64))
+            .unwrap();
+        let assets = |window: &crate::ui_test::Window| -> Vec<(u64, String)> {
+            let assets = &window.app.session.project.assets;
+            assets
+                .values()
+                .map(|asset| (asset.id.0, asset.path.clone()))
+                .collect()
+        };
+        let had = assets(&window);
+        let depth = window.app.session.undo_depth();
+        for (file, said) in [
+            (
+                &broken,
+                "“broken.srt” cannot be read as subtitles: block 1: missing timing line",
+            ),
+            (&empty, "“empty.srt” has no subtitles."),
+            (
+                &pictures,
+                "“bad.sup” cannot be read as subtitles: its subtitle pictures cannot be read",
+            ),
+            (&video, "“clip.mp4” is not a subtitle file."),
+        ] {
+            window.app.import_subtitles_from(timeline, file);
+            let _ = window.settle();
+            assert_eq!(window.app.status, said);
+            assert!(window.app.track_dialog.is_none());
+            assert_eq!(assets(&window), had, "{said}");
+            assert_eq!(window.app.session.undo_depth(), depth, "{said}");
+        }
+        assert!(
+            window
+                .app
+                .session
+                .project
+                .assets
+                .contains_key(&AssetId(before))
+        );
+        window.app.import_subtitles_from(timeline, &good);
+        let _ = window.settle();
+        assert_eq!(window.app.status, "Read 1 subtitles");
+        assert!(window.app.track_dialog.is_some());
+        assert_eq!(assets(&window).len(), had.len() + 1);
+        assert_eq!(window.app.session.undo_depth(), depth + 1);
+    }
+
     /// M6.1333: subtitles read through Timeline ▸ Import Subtitles come as Encore's import dialog first places them, left
     /// aligned in the title-safe frame, kept so in the project; a tag's place of its own (the top) stays.
     #[test]

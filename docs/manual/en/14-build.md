@@ -135,8 +135,9 @@ until the build finishes (including key operations and file drops).
 >   long it took, and what was left off it ([Chapter 12](12-check.md#12-checking-the-project)). Under **The disc was made,
 >   but a player may not play it right here:** it names what the build found as it made the titles' video: a clip that
 >   DiscCraft converted at a bit rate it worked out itself and that a Blu-ray player may not have in time beside the sound
->   ([12.1](12-check.md#121-problems-and-what-to-do)). **Open Folder** shows the disc in the file manager, **OK** closes
->   the dialog. Writing a disc ends the same way
+>   ([12.1](12-check.md#121-problems-and-what-to-do)). Under it, a disc of the other kind made before that the folder
+>   still holds (see below). **Open Folder** shows the disc in the file manager, **OK** closes the dialog. Writing a disc
+>   ends the same way
 > - A sound tells that the build or the disc is done, or has failed, also while the window is minimized: the one Windows
 >   and macOS use for their own messages. On Linux the desktop's sound theme is played by `canberra-gtk-play`; a desktop
 >   without that program stays silent. It can be turned off ([18.1](18-preferences.md#181-general))
@@ -168,6 +169,15 @@ until the build finishes (including key operations and file drops).
   is whole. One build at a time writes to a place: a second DiscCraft (the window or `disccraft-cli`) that builds to the
   same folder or image stops at once. What a build that ended with DiscCraft left half converted in the cache is removed
   when the next build starts
+- A folder build takes away only the disc of its own kind. A Blu-ray built in a folder that holds a DVD made before
+  (`VIDEO_TS`, `AUDIO_TS`), or a DVD built in one that holds a Blu-ray (`BDMV`, `CERTIFICATE`), leaves that disc as it
+  is, as it may be the only copy of it (folders with no file in them, an empty `AUDIO_TS`, are no disc). The status bar says so as the build begins (**Build started / ‹folder› also
+  holds a Blu-ray made before (BDMV, CERTIFICATE): it is left as it is, and a player may play that one. Build into
+  another folder, or delete it yourself.**), and so does the dialog at its end; `disccraft-cli build` prints a warning
+  before it starts ([20](20-command-line.md#20-command-line-and-scripts)). A player, or a check of the folder, may take
+  the other disc: the structure check (**Simulate**, the preview of the built disc) checks the disc of the project's
+  kind, and says that the folder holds both; the preview of the folder opens that disc too. An image, a disc written and a DDP image hold the disc of the project's kind only, also when they are made
+  from a folder that holds both (**Source**: **Disc folder**)
 - ISO is UDF + ISO 9660. On Windows, double-clicking in Explorer mounts it. The disc folder is built alongside
   (`<Name>.files`) and made into the image. Each of its files is removed as soon as it is in the image, and the VOB files
   of a DVD's titles and the large clips of a Blu-ray (64 MB and more) are not written into the folder but into the image
@@ -201,7 +211,8 @@ until the build finishes (including key operations and file drops).
   - Under **Result**, **Checking the disc's structure…** while it runs, then **Structure check: no problems** or
     **Structure check: ‹n› errors, ‹n› warnings**, with a line for each problem giving its file and kind (**Missing
     file**, **Cannot be read**, **Not as the format lays it out**, **Cut short**, **Wrong size**, **Backup differs**,
-    **Broken reference**, **Out of range**, **Wrong place on the disc**, **Not a disc**, **Other problem**)
+    **Broken reference**, **Out of range**, **Wrong place on the disc**, **Not a disc**, **Two discs in one folder**,
+    **Other problem**)
   - **Copy Report** puts the report `check-disc` prints on the clipboard (in English, with each problem's object and
     numbers), to paste into a problem report
   - When the preview opens a disc and the check finds an error, the status bar says

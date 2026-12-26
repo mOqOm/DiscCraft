@@ -28,8 +28,10 @@ const MOST_OPEN: usize = 64;
 const ROOM: u64 = 256 << 20;
 /// The most files kept open for one that asks about them again ([`WANTED`]).
 const MOST_WANTED: usize = 4;
-/// The most remembered facts; the oldest are dropped when the file is next loaded.
-const MAX_FACTS: usize = 4000;
+/// The most remembered facts; the oldest are dropped when the file is next loaded. M6.1519: 20,000 (it was 4,000): a file
+/// has five of them or more, and of a project of 1,000 files the facts of 600 were dropped at each start, which opened
+/// them again.
+const MAX_FACTS: usize = 20_000;
 
 /// A file as it is now: its path, size and modification time.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -49,6 +51,8 @@ thread_local! {
     static STATS: Cell<u64> = const { Cell::new(0) };
     /// M6.1431: the number of the [`OneLook`] this thread holds ([`OneLook::current`]).
     static LOOK: Cell<Option<u64>> = const { Cell::new(None) };
+    /// M6.1539: whether each path asked about while a [`OneLook`] is held is a file ([`is_a_file`]).
+    static FILES: RefCell<HashMap<PathBuf, bool>> = RefCell::new(HashMap::new());
 }
 
 /// M6.1431: how many [`OneLook`]s have begun in this process (each is numbered by it).
@@ -149,11 +153,115 @@ impl Default for OneLook {
     }
 }
 
+/// How many files not seen yet [`look_at_files`] looks at on threads of their own, at the least.
+const MANY_FILES: usize = 64;
+/// And on how many threads at the most (on this PC the system said what 1,000 files are in 22 to 35 ms on one thread, 7 to
+/// 10 on 4, as long on 8).
+const LOOKERS: usize = 4;
+
+/// M6.1519: has the look this thread holds ([`OneLook`]) see the files `paths`, those it has not seen yet looked at a few at a
+/// time on threads of their own when there are [`MANY_FILES`] of them; nothing without a look (each is looked at when it is
+/// asked about, as it is then). The system takes some 25 µs to say what a file is on this PC, and `asset.pending`, which the
+/// window asks in its passes while a project's files are read and once after each edit, looked at each of them one after
+/// another: 25 ms of each such pass for 1,000 files (50 ms with their GOPs').
+pub fn look_at_files<'a>(paths: impl IntoIterator<Item = &'a Path>) {
+    let unseen: Vec<&Path> = LOOKED_AT.with_borrow(|looked| {
+        let Some(looked) = looked.as_ref() else {
+            return Vec::new();
+        };
+        let mut unseen: Vec<&Path> = paths
+            .into_iter()
+            .filter(|path| !looked.contains_key(*path))
+            .collect();
+        unseen.sort_unstable();
+        unseen.dedup();
+        unseen
+    });
+    if unseen.len() < MANY_FILES {
+        return;
+    }
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let part = unseen.len().div_ceil(threads.clamp(1, LOOKERS));
+    let look = |paths: &[&Path]| -> Vec<(PathBuf, Option<FileKey>)> {
+        paths
+            .iter()
+            .map(|path| (path.to_path_buf(), FileKey::now(path)))
+            .collect()
+    };
+    let before = STATS.get();
+    let seen: Vec<(PathBuf, Option<FileKey>)> = std::thread::scope(|scope| {
+        let parts: Vec<_> = unseen
+            .chunks(part.max(1))
+            .map(|paths| {
+                let looker = std::thread::Builder::new().name("disccraft-look".to_string());
+                (paths, looker.spawn_scoped(scope, move || look(paths)))
+            })
+            .collect();
+        // (A part whose thread could not be started, or ended without its answer, is looked at here.)
+        parts
+            .into_iter()
+            .flat_map(|(paths, looker)| match looker.map(|looker| looker.join()) {
+                Ok(Ok(seen)) => seen,
+                _ => look(paths),
+            })
+            .collect()
+    });
+    // (All asked by this thread, [`file_stats`]: those looked at here are counted already.)
+    let asked = u64::try_from(seen.len()).unwrap_or(u64::MAX);
+    STATS.set(before.saturating_add(asked));
+    LOOKED_AT.with_borrow_mut(|looked| {
+        if let Some(looked) = looked {
+            for (path, key) in seen {
+                let _ = looked.entry(path).or_insert(key);
+            }
+        }
+    });
+}
+
+/// M6.1539: the size and the time (nanoseconds since 1970: 0 when the system does not say, `u64::MAX` past 2554) of the
+/// file at `path`, `None` when it cannot be read: during a [`OneLook`] as the look first saw it (the system is asked once
+/// in the look), else as it is now. What is remembered of a file by its size and time is asked by them again and again
+/// in a project's check: of 1,000 H.264 files on a Blu-ray, half of a check asked again was the system saying them.
+#[must_use]
+pub fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let held = LOOKED_AT.with_borrow(Option::is_some);
+    let (len, nanos) = if held {
+        FileKey::of(path)?.stamp()
+    } else {
+        // (Not counted in [`file_stats`], as what asked it before was not.)
+        let metadata = std::fs::metadata(path).ok()?;
+        let modified = metadata.modified().ok();
+        let since = modified.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+        (metadata.len(), since.map_or(0, |since| since.as_nanos()))
+    };
+    Some((len, u64::try_from(nanos).unwrap_or(u64::MAX)))
+}
+
+/// M6.1539: whether `path` is a file (as [`Path::is_file`]): during a [`OneLook`] as the system first said it in the look
+/// on this thread, else as it is now. A project's check asks it of each asset for each part of the project it checks
+/// alone (what nothing leads to): a quarter of a check asked again of 1,000 files was the system saying them.
+/// (Not counted in [`file_stats`], as `Path::is_file` was not.)
+#[must_use]
+pub fn is_a_file(path: &Path) -> bool {
+    if LOOK.get().is_none() {
+        return path.is_file();
+    }
+    if let Some(known) = FILES.with_borrow(|files| files.get(path).copied()) {
+        return known;
+    }
+    let is = path.is_file();
+    FILES.with_borrow_mut(|files| {
+        let _ = files.insert(path.to_path_buf(), is);
+    });
+    is
+}
+
 impl Drop for OneLook {
     fn drop(&mut self) {
         if self.began {
             LOOKED_AT.set(None);
             LOOK.set(None);
+            FILES.with_borrow_mut(HashMap::clear);
         }
     }
 }
@@ -189,6 +297,11 @@ impl FileKey {
         })
     }
 
+    /// M6.1519: the file's size and time (nanoseconds since 1970; 0 when the system does not say).
+    pub(crate) fn stamp(&self) -> (u64, u128) {
+        (self.len, self.modified_nanos)
+    }
+
     /// M6.1477: the file whether or not its sound that moved is heard as one, for what is the same either way.
     pub(crate) fn apart(self) -> Self {
         Self {
@@ -198,7 +311,7 @@ impl FileKey {
     }
 
     /// One line of text for the key (`None` when the path has a tab or a line break).
-    fn text(&self) -> Option<String> {
+    pub(crate) fn text(&self) -> Option<String> {
         let path = self.path.to_str()?;
         if path.contains(['\t', '\n', '\r']) {
             return None;
@@ -368,11 +481,19 @@ fn is_open_file(key: &FileKey) -> bool {
 struct Facts {
     file: Option<PathBuf>,
     values: HashMap<String, String>,
+    /// M6.1519: the lines of the facts kept since they were last written to `file` ([`write_kept`]).
+    unwritten: Vec<String>,
 }
 
 /// M6.1011: kept without a folder too (the command line, the MCP server): only [`MAX_OPEN`] files stay open, and a
 /// project of more had each of them read again for every question, hundreds of times for one check.
 static FACTS: LazyLock<Mutex<Facts>> = LazyLock::new(Mutex::default);
+
+/// M6.1519: held by the thread that writes the facts kept to their file ([`write_kept`]), one thread at a time, in the order
+/// they were kept, without [`FACTS`] held meanwhile. The file was opened and written with them held, and the window's thread
+/// waited for that to ask what was known (`asset.pending` in its passes): a third of the 4.4 s that it stood still while it
+/// opened a project of 1,000 files on this PC, the threads that opened them keeping what they found.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// Remembers what media files were found to be (length, picture size, thumbnails) in `dir` from now on, between
 /// runs of the program. Without this call nothing is written (tests and one-off tools), and what is found is known
@@ -413,6 +534,7 @@ pub fn enable_probe_cache(dir: &Path) {
         *facts = Facts {
             file: Some(file),
             values: lines.into_iter().collect(),
+            unwritten: Vec::new(),
         };
     }
     // M12.27: the sample tables of Matroska files are kept here too, so a large MKV is not scanned again each
@@ -689,6 +811,7 @@ fn remove_left_parts(dir: &Path, cleaned: &mut Cleaned) {
 pub fn clear_probe_cache() -> Cleaned {
     if let Ok(mut facts) = FACTS.lock() {
         facts.values.clear();
+        facts.unwritten.clear();
     }
     let mut cleaned = Cleaned::default();
     let Some(dir) = cache_dir() else {
@@ -738,7 +861,9 @@ fn fact_key(kind: &str, path: &Path) -> Option<String> {
         true => "largest picture: ",
         false => "",
     };
-    Some(format!("{which}{kind}\t{}", file.text()?))
+    // M9.182: nor what was of a file whose colours or channels the media readers read otherwise now.
+    let read = crate::read_otherwise::remembered_as(&file, path);
+    Some(format!("{which}{read}{kind}\t{}", file.text()?))
 }
 
 fn key_of_the_file(kind: &str, path: &Path) -> Option<String> {
@@ -774,33 +899,97 @@ pub(crate) fn remember_of_the_file(kind: &str, path: &Path, value: &str) {
     }
 }
 
+/// M9.182: [`fact_of_the_file`] of the file that is `file` now (it is not asked about again).
+pub(crate) fn fact_of(kind: &str, file: &FileKey) -> Option<String> {
+    known(&format!("{kind}\t{}", file.text()?))
+}
+
+/// [`remember_of_the_file`] for [`fact_of`].
+pub(crate) fn remember_of(kind: &str, file: &FileKey, value: &str) {
+    if let Some(text) = file.text() {
+        keep(format!("{kind}\t{text}"), value);
+    }
+}
+
+/// M6.1556: the answer of `kind` remembered about `about`, which is no file (what a menu's picture is coded in: `about` says
+/// what the answer is made of, and its version). As the facts of files, it is kept between runs of the program once
+/// [`enable_probe_cache`] names a folder, and until the program ends without one; [`clear_probe_cache`] forgets it. It is
+/// read from a file as they are: whoever asks for it takes it as what may be damaged, or written by another program.
+#[must_use]
+pub fn remembered_answer(kind: &str, about: &str) -> Option<String> {
+    known(&answer_key(kind, about)?)
+}
+
+/// Remembers `value` (without tabs or line breaks) as the answer of `kind` about `about` ([`remembered_answer`]).
+pub fn remember_answer(kind: &str, about: &str, value: &str) {
+    if let Some(key) = answer_key(kind, about) {
+        keep(key, value);
+    }
+}
+
+/// The key of an answer of `kind` (letters and digits) about `about` (without tabs or line breaks); `None` for others. (The
+/// facts of files have their kind and the file's path, size and time.)
+fn answer_key(kind: &str, about: &str) -> Option<String> {
+    let kind_fits = !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric());
+    (kind_fits && !about.contains(['\t', '\n', '\r'])).then(|| format!("answer {kind}\t{about}"))
+}
+
 fn keep(key: String, value: &str) {
     if value.contains(['\t', '\n', '\r']) {
         return;
     }
-    let Ok(mut facts) = FACTS.lock() else {
-        return;
-    };
-    if facts
-        .values
-        .insert(key.clone(), value.to_string())
-        .as_deref()
-        == Some(value)
     {
-        return;
+        let Ok(mut facts) = FACTS.lock() else {
+            return;
+        };
+        let line = format!("{key}\t{value}\n");
+        if facts.values.insert(key, value.to_string()).as_deref() == Some(value) {
+            return;
+        }
+        if facts.file.is_none() || !may_write() {
+            return;
+        }
+        facts.unwritten.push(line);
     }
+    write_kept();
+}
+
+/// Writes the lines of the facts kept ([`Facts::unwritten`]) to their file, unless another thread does ([`WRITING`]): that
+/// one writes them too, those kept while it writes included.
+fn write_kept() {
     use std::io::Write;
-    let Some(file) = facts.file.as_ref().filter(|_| may_write()) else {
-        return;
-    };
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file)
-    {
-        // M6.1457: the line in one write, which the system puts at the end whole: written a part at a time, the lines of
-        // two programs keeping one cache (the application and the command line) could go into one another.
-        let _ = file.write_all(format!("{key}\t{value}\n").as_bytes());
+    loop {
+        let writing = match WRITING.try_lock() {
+            Ok(writing) => writing,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        loop {
+            let (file, lines) = match FACTS.lock() {
+                Ok(mut facts) => (facts.file.clone(), std::mem::take(&mut facts.unwritten)),
+                Err(_) => return,
+            };
+            let Some(file) = file.filter(|_| !lines.is_empty()) else {
+                break;
+            };
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+            {
+                // M6.1457: the lines in one write, which the system puts at the end whole: written a part at a time, the
+                // lines of two programs keeping one cache (the application and the command line) could go into one another.
+                let _ = file.write_all(lines.concat().as_bytes());
+            }
+        }
+        drop(writing);
+        // (A line kept by a thread that found this one writing, after this one last looked.)
+        if FACTS
+            .lock()
+            .map_or(true, |facts| facts.unwritten.is_empty())
+        {
+            return;
+        }
     }
 }
 
@@ -1312,5 +1501,92 @@ mod tests {
         });
         drop(look);
         assert!(super::OneLook::carried().is_none());
+    }
+
+    /// M6.1539: a file's size and time are asked of the system once while a look is held, and are as the look first saw
+    /// them; without a look, as the file is then.
+    #[test]
+    fn a_files_stamp_is_asked_once_in_a_look() {
+        let dir = disccraft_test_support::TempDir::new("stamp-in-a-look").unwrap();
+        let file = dir.path().join("clip.m2v");
+        std::fs::write(&file, b"one").unwrap();
+        let look = super::OneLook::new();
+        let stats = file_stats();
+        let first = super::file_stamp(&file).unwrap();
+        std::fs::write(&file, b"longer").unwrap();
+        for _ in 0..10 {
+            assert_eq!(super::file_stamp(&file), Some(first));
+        }
+        assert_eq!(first.0, 3);
+        assert_eq!(file_stats() - stats, 1);
+        drop(look);
+        assert_eq!(super::file_stamp(&file).map(|(len, _)| len), Some(6));
+        std::fs::write(&file, b"longer still").unwrap();
+        assert_eq!(super::file_stamp(&file).map(|(len, _)| len), Some(12));
+        assert_eq!(super::file_stamp(&dir.path().join("gone.m2v")), None);
+        // (The next look, as the next check of the same run, sees the file as it is then.)
+        std::fs::write(&file, b"and longer still").unwrap();
+        let _look = super::OneLook::new();
+        assert_eq!(super::file_stamp(&file).map(|(len, _)| len), Some(16));
+    }
+
+    /// M6.1556: an answer about what is no file is remembered under its kind and what it is about, and a kind of other than
+    /// letters and digits, or what it is about or a value with a tab or a line break, is not.
+    #[test]
+    fn an_answer_is_remembered_by_what_it_is_about() {
+        let about = "3 Dvd { standard: Ntsc } 720x480 00ff";
+        assert_eq!(super::remembered_answer("m1556test", about), None);
+        super::remember_answer("m1556test", about, "1 2 3 4 5");
+        assert_eq!(
+            super::remembered_answer("m1556test", about).as_deref(),
+            Some("1 2 3 4 5")
+        );
+        assert_eq!(super::remembered_answer("m1556other", about), None);
+        assert_eq!(super::remembered_answer("m1556test", "3"), None);
+        super::remember_answer("m1556test", about, "6 7 8 9 10");
+        assert_eq!(
+            super::remembered_answer("m1556test", about).as_deref(),
+            Some("6 7 8 9 10")
+        );
+        super::remember_answer("m1556test", about, "a\tb");
+        super::remember_answer("m1556test", "a\tb", "1");
+        super::remember_answer("m1556 test", "c", "1");
+        super::remember_answer("", "d", "1");
+        assert_eq!(
+            super::remembered_answer("m1556test", about).as_deref(),
+            Some("6 7 8 9 10")
+        );
+        for (kind, about) in [("m1556test", "a\tb"), ("m1556 test", "c"), ("", "d")] {
+            assert_eq!(
+                super::remembered_answer(kind, about),
+                None,
+                "{kind} {about}"
+            );
+        }
+    }
+
+    /// M6.1539: whether a path is a file is as a look held first saw it; without a look, as it is then. A folder is no
+    /// file.
+    #[test]
+    fn whether_a_path_is_a_file_is_asked_once_in_a_look() {
+        let dir = disccraft_test_support::TempDir::new("file-in-a-look").unwrap();
+        let file = dir.path().join("clip.m2v");
+        std::fs::write(&file, b"one").unwrap();
+        let look = super::OneLook::new();
+        for _ in 0..10 {
+            assert!(super::is_a_file(&file));
+            assert!(!super::is_a_file(dir.path()));
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(super::is_a_file(&file));
+        drop(look);
+        assert!(!super::is_a_file(&file));
+        // (A look after it asks again.)
+        let look = super::OneLook::new();
+        assert!(!super::is_a_file(&file));
+        std::fs::write(&file, b"two").unwrap();
+        assert!(!super::is_a_file(&file));
+        drop(look);
+        assert!(super::is_a_file(&file));
     }
 }

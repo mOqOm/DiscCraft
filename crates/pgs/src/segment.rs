@@ -4,11 +4,14 @@ use std::cmp::min;
 
 use crate::PgsError;
 
-const PDS_TYPE: u8 = 0x14;
+pub(crate) const PDS_TYPE: u8 = 0x14;
 pub(crate) const ODS_TYPE: u8 = 0x15;
 pub(crate) const PCS_TYPE: u8 = 0x16;
 pub(crate) const WDS_TYPE: u8 = 0x17;
 pub(crate) const END_TYPE: u8 = 0x80;
+
+/// The state of a composition that brings again what is shown, for a player that starts there.
+pub(crate) const ACQUISITION_POINT: u8 = 0x40;
 
 /// The longest segment body made: a segment goes in a PES packet of its own with PTS and DTS, so its body is at most
 /// 65535 (PES_packet_length) - 3 (PES header flags) - 10 (PTS and DTS) - 3 (segment header) bytes. Encore CS6 splits
@@ -330,8 +333,6 @@ pub fn name_frame_rate(data: &mut [u8], code: u8) {
 /// before it for the same and may leave it out, and the sets of a disc's own subtitles come with the numbers they had there
 /// (two files joined on a timeline each count from 0). An acquisition point that repeats what is shown keeps its number.
 pub fn number_compositions<'a>(segments: impl IntoIterator<Item = &'a mut Vec<u8>>) {
-    /// The state of a set that brings again what is shown, for a player that starts there.
-    const ACQUISITION_POINT: u8 = 0x40;
     let mut last: Option<([u8; 2], u16)> = None;
     for data in segments {
         if data.first() != Some(&PCS_TYPE) {
@@ -350,6 +351,13 @@ pub fn number_compositions<'a>(segments: impl IntoIterator<Item = &'a mut Vec<u8
         *number = counted.to_be_bytes();
         last = Some((own, counted));
     }
+}
+
+/// M6.1552: whether the segment `data` starts a display set that a player can show without those before it: the composition
+/// of an epoch start or an acquisition point.
+#[must_use]
+pub fn starts_anew(data: &[u8]) -> bool {
+    data.first() == Some(&PCS_TYPE) && data.get(10).is_some_and(|state| state & 0xC0 != 0)
 }
 
 /// Build a presentation composition segment (PCS).

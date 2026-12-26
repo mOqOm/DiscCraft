@@ -185,10 +185,13 @@ mod tests {
                     bitrate: None,
                     hdr,
                     color_assumed: None,
+                    dolby_vision: None,
+                    dolby_vision_switches: false,
                 }),
                 audio_streams: Vec::new(),
                 container: "MP4".to_owned(),
                 start_timecode: None,
+                drop_frame_timecode: false,
                 file_size: None,
             };
             Arc::new(Self(info, Arc::new(picture)))

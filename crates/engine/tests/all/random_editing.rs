@@ -615,6 +615,48 @@ fn own_parameters(id: &str, project: &Project, home: &Path) -> Option<Value> {
             })?;
             json!({ "menu": menu, "layers": [layer] })
         }
+        // M6.1524: a layer of a PSD menu's document (in a set or not) that is not the bottom one, made a replacement
+        // layer.
+        "menu.convertPsdLayersToReplacementLayers" => {
+            let (menu, layer) = project.menus.values().find_map(|menu| {
+                let asset = project.assets.get(&menu.background.document()?)?;
+                let boxes = disccraft_photo::psd_layer_boxes_with_sets(
+                    Path::new(&asset.path),
+                    (&disccraft_menu::layer_eyes(menu), &[]),
+                    &disccraft_menu::layer_sets(menu),
+                )
+                .ok()?;
+                let layer = boxes.iter().find(|found| {
+                    found.shown && !found.bottom && !menu.psd_replacement_layers.contains(&found.id)
+                })?;
+                Some((menu.id.0, layer.id))
+            })?;
+            json!({ "menu": menu, "layers": [layer] })
+        }
+        // M6.1525: a still (no PSD) dropped on a replacement layer of a PSD menu's document (one made so, or its
+        // "(!) photo").
+        "menu.replacePsdLayer" => {
+            let still = project.assets.values().find(|asset| {
+                asset.kind == AssetKind::Image
+                    && !asset.menu_file
+                    && !disccraft_photo::is_document(Path::new(&asset.path))
+            })?;
+            let (menu, layer) = project.menus.values().find_map(|menu| {
+                let asset = project.assets.get(&menu.background.document()?)?;
+                let tree = disccraft_photo::psd_layer_tree_with_sets(
+                    Path::new(&asset.path),
+                    &disccraft_menu::layer_sets(menu),
+                )
+                .ok()?;
+                let layer = menu
+                    .psd_replacement_layers
+                    .first()
+                    .copied()
+                    .or_else(|| replacement_layer(&tree))?;
+                Some((menu.id.0, layer))
+            })?;
+            json!({ "menu": menu, "layer": layer, "asset": still.id.0 })
+        }
         // A still clip ([`prepare`] puts one on its timeline): the random timelines seldom have one (M6.1336).
         "timeline.setStillScale" => {
             let still = |asset: &AssetId| {
@@ -668,6 +710,15 @@ fn own_parameters(id: &str, project: &Project, home: &Path) -> Option<Value> {
             })
         }
         _ => return None,
+    })
+}
+
+/// The id of the first layer of `tree` (and of its groups) whose name makes it a replacement layer (M6.1525).
+fn replacement_layer(tree: &[disccraft_photo::PsdTreeNode]) -> Option<u32> {
+    tree.iter().find_map(|node| {
+        node.id
+            .filter(|_| disccraft_photo::is_replacement_name(&node.name))
+            .or_else(|| replacement_layer(&node.children))
     })
 }
 

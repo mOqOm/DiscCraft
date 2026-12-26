@@ -168,14 +168,21 @@ fn a_colour_sets_controls_are_a_step_at_once() {
     let timeline = disccraft_project::TimelineId(window.timeline_with_video());
     window.app.select(crate::app::Selection::Timeline(timeline));
     let _ = window.settle();
-    // The middle of the first control in sight named `name` (or starting so).
+    // The middle of the first control in sight named `name` (or starting so): the top one, then the left one. (M9.182:
+    // with FilmCraft f34bf135 the window tells the same controls at the same places in another order, and the first it
+    // told was a colour row cut off at the panel's foot, 2.5 pixels of it in sight.)
     let centre = |window: &Window, name: &str| {
         let bounds = window
             .told()
             .iter()
             .filter(|(_, node)| node.label().is_some_and(|label| label.starts_with(name)))
             .filter_map(|(_, node)| node.bounds())
-            .find(|bounds| bounds.x1 - bounds.x0 > 2.0 && bounds.y1 - bounds.y0 > 2.0)
+            .filter(|bounds| bounds.x1 - bounds.x0 > 2.0 && bounds.y1 - bounds.y0 > 2.0)
+            .min_by(|one, other| {
+                (one.y0, one.x0)
+                    .partial_cmp(&(other.y0, other.x0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .unwrap_or_else(|| panic!("no {name:?} in sight"));
         egui::pos2(
             ((bounds.x0 + bounds.x1) / 2.0) as f32,

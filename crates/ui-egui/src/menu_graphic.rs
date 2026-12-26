@@ -422,17 +422,26 @@ impl DiscCraftApp {
 
     /// Object ▸ Convert to Replacement Layer (`true`) / Convert to Object (`false`) for the selected graphic, when
     /// it is not that already. Returns whether a graphic was changed. M6.1518: Convert to Replacement Layer makes every
-    /// graphic chosen one ([`Self::graphics_to_replace`]), and what is chosen stays.
+    /// graphic chosen one ([`Self::graphics_to_replace`]), and what is chosen stays. M6.1524 (docs/encore-behavior.md
+    /// 9.133): and every layer of the menu's PSD chosen ([`Self::psd_layers_to_replace`]), in one step with them.
     pub(crate) fn set_selected_replacement(&mut self, replacement: bool) -> bool {
         let Some(menu) = self.edit_menu_target() else {
             return false;
         };
         if replacement {
+            let layers = self.psd_layers_to_replace(menu);
+            let made = !layers.is_empty()
+                && self
+                    .run_command(
+                        "menu.convertPsdLayersToReplacementLayers",
+                        json!({ "menu": menu.0, "layers": layers }),
+                    )
+                    .is_some();
             let indexes = self.graphics_to_replace(menu);
             for index in &indexes {
                 self.set_graphic_field(menu, *index, json!({ "replacement": true }));
             }
-            return !indexes.is_empty();
+            return made || !indexes.is_empty();
         }
         let Some(index) = self.selected_menu_graphic(menu) else {
             return false;
@@ -455,6 +464,25 @@ impl DiscCraftApp {
     pub(crate) fn replace_layer_image(&mut self, menu: MenuId, index: usize, asset: AssetId) {
         self.after_reading(self.still_file(asset), move |app| {
             app.replace_layer_image_read(menu, index, asset);
+        });
+    }
+
+    /// M6.1525: the still `asset` dropped on the replacement layer `layer` of `menu`'s PSD becomes its picture, fitted
+    /// in its box as Encore fits it (docs/encore-behavior.md 9.133), in one step (Encore's "Replace"). M6.1537: once
+    /// the still and the PSD are read, on threads of their own, as a still dropped on DiscCraft's replacement layer is
+    /// (they were read in the window's pass).
+    pub(crate) fn replace_psd_layer(&mut self, menu: MenuId, layer: u32, asset: AssetId) {
+        let mut files = self.still_file(asset);
+        let project = &self.session.project;
+        let document = (project.menu(menu))
+            .and_then(|found| found.background.document())
+            .and_then(|document| project.assets.get(&document));
+        files.extend(document.map(|found| std::path::PathBuf::from(&found.path)));
+        self.after_reading(files, move |app| {
+            let _ = app.run_command(
+                "menu.replacePsdLayer",
+                json!({ "menu": menu.0, "layer": layer, "asset": asset.0 }),
+            );
         });
     }
 
@@ -637,10 +665,14 @@ impl DiscCraftApp {
 
         if let Some(asset) = project.assets.get(&AssetId(id)) {
             if asset.kind == AssetKind::Image {
-                // On a replacement layer the still takes the layer's place (Encore); elsewhere it is a new layer.
+                // On a replacement layer the still takes the layer's place (Encore): DiscCraft's own, then the PSD's
+                // (M6.1525); elsewhere it is a new layer.
                 match replacement_layer_at(menu, (x, y)) {
                     Some(index) => self.replace_layer_image(menu.id, index, AssetId(id)),
-                    None => self.place_image_at(menu.id, AssetId(id), Some((x, y))),
+                    None => match self.psd_replacement_layer_at(menu, frame, (x, y)) {
+                        Some(layer) => self.replace_psd_layer(menu.id, layer, AssetId(id)),
+                        None => self.place_image_at(menu.id, AssetId(id), Some((x, y))),
+                    },
                 }
             } else if asset.kind == AssetKind::Video {
                 // M6.1467: a timeline is made of a video, and a button that plays it (Encore).
@@ -1157,7 +1189,11 @@ mod drop_tests {
         };
         assert_eq!(to_menu, extras, "{}", window.app.status);
 
-        let _ = window.run("asset.import", json!({ "path": dir.join("video.mp4") }));
+        // M6.1558: the video is opened a second late, as on a busy computer.
+        let video = dir.join("video.mp4");
+        let late = video.to_string_lossy().into_owned();
+        disccraft_transcode::slow_opens_for_tests(&late, std::time::Duration::from_secs(1));
+        let _ = window.run("asset.import", json!({ "path": video }));
         let _ = window.settle();
         let known: Vec<_> = window
             .app
@@ -1169,6 +1205,9 @@ mod drop_tests {
             .collect();
         let from = window.text_at("video.mp4");
         let _ = window.drag(from, canvas(&window));
+        // (What the window says of the video once it is read, that it cannot be, before the sound is dropped: it came
+        // after the sound's words, in place of them.)
+        let _ = window.settle_media();
         let link = menu_now(&window).buttons.last().unwrap().link.clone();
         let made = window.app.session.project.timelines.keys();
         let made: Vec<_> = made.filter(|id| !known.contains(id)).collect();
@@ -1184,6 +1223,8 @@ mod drop_tests {
 
         let from = window.text_at("sound.wav");
         let _ = window.drag(from, canvas(&window));
+        let _ = window.settle_media();
+        disccraft_transcode::slow_opens_for_tests(&late, std::time::Duration::ZERO);
         assert_eq!(window.app.status, drop_words());
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -262,9 +262,11 @@ impl About<'_> {
             "slideshow.setAudio" | "slideshow.addAudioClip" | "menu.setAudio" => {
                 &[AssetKind::Audio]
             }
-            "slideshow.addSlide" | "menu.addImage" | "menu.setGraphic" | "menu.setBackground" => {
-                &[AssetKind::Image]
-            }
+            "slideshow.addSlide"
+            | "menu.addImage"
+            | "menu.setGraphic"
+            | "menu.setBackground"
+            | "menu.replacePsdLayer" => &[AssetKind::Image],
             "timeline.addSubtitleTrack" => &[AssetKind::Subtitle],
             command if command.starts_with("subtitle.") => &[AssetKind::Subtitle],
             "asset.setTranscode" | "asset.setBlurayTranscode" | "disc.matchSourceFrameRate" => {
@@ -548,6 +550,58 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
                 ids.push(u32::try_from(dice.from(1, 9_999)).unwrap_or(1));
             }
             return Some(json!(ids));
+        }
+        // M6.1524: some of the menu's PSD's layers made replacement layers (now and then one it does not have; a
+        // highlight, one made already and a locked bottom one are refused).
+        ("menu.convertPsdLayersToReplacementLayers", "layers") => {
+            let mut ids: Vec<u32> = about
+                .menu()
+                .and_then(|menu| {
+                    let asset = about.project.assets.get(&menu.background.document()?)?;
+                    disccraft_photo::psd_layer_boxes_with_sets(
+                        std::path::Path::new(&asset.path),
+                        (&disccraft_menu::layer_eyes(menu), &[]),
+                        &disccraft_menu::layer_sets(menu),
+                    )
+                    .ok()
+                })
+                .unwrap_or_default()
+                .iter()
+                .filter(|found| dice.below(if found.shown { 2 } else { 6 }) == 0)
+                .map(|found| found.id)
+                .collect();
+            if ids.is_empty() || dice.below(12) == 0 {
+                ids.push(u32::try_from(dice.from(1, 9_999)).unwrap_or(1));
+            }
+            return Some(json!(ids));
+        }
+        // M6.1525: a replacement layer of the menu's PSD (`(!)` in its name or made one; now and then another layer or
+        // one it does not have: refused).
+        ("menu.replacePsdLayer", "layer") => {
+            let menu = about.menu()?;
+            let mut layers: Vec<u32> = menu.psd_replacement_layers.clone();
+            if let Some(tree) = menu
+                .background
+                .document()
+                .and_then(|asset| about.project.assets.get(&asset))
+                .and_then(|asset| {
+                    disccraft_photo::psd_layer_tree_with_sets(
+                        std::path::Path::new(&asset.path),
+                        &disccraft_menu::layer_sets(menu),
+                    )
+                    .ok()
+                })
+            {
+                replacement_layers(&tree, &mut layers);
+            }
+            let layer = match dice.pick(&layers) {
+                Some(layer) if dice.below(6) != 0 => *layer,
+                _ => match dice.pick(&psd_layers(project, menu.id)) {
+                    Some(layer) if dice.below(2) == 0 => *layer,
+                    _ => u32::try_from(dice.from(1, 9_999)).unwrap_or(1),
+                },
+            };
+            return Some(json!(layer));
         }
         // M6.1386: a layer of a menu's PSD (now and then one it does not have, or of a menu without a PSD: refused).
         ("button.pasteSubpicture", "psdLayer") => {
@@ -1079,6 +1133,19 @@ fn psd_layers(project: &Project, menu: MenuId) -> Vec<u32> {
         .iter()
         .map(|found| found.id)
         .collect()
+}
+
+/// The ids of the layers of `tree` (and of its groups) whose names make them replacement layers (M6.1525).
+fn replacement_layers(tree: &[disccraft_photo::PsdTreeNode], into: &mut Vec<u32>) {
+    for node in tree {
+        if let Some(id) = node
+            .id
+            .filter(|_| disccraft_photo::is_replacement_name(&node.name))
+        {
+            into.push(id);
+        }
+        replacement_layers(&node.children, into);
+    }
 }
 
 fn number_of_menu(project: &Project, dice: &mut Dice) -> Option<MenuId> {

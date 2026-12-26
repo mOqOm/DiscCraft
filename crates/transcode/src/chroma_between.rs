@@ -179,7 +179,8 @@ impl MediaSource for Sited {
 fn is_halved_across(frame: &VideoFrame) -> bool {
     let chroma = match &frame.data {
         PixelData::Yuv8 { chroma, .. } | PixelData::Yuv16 { chroma, .. } => *chroma,
-        PixelData::Rgba8(_) | PixelData::RgbaF32(_) => return false,
+        // (M9.182: a decoder's NV12 textures are given only to FilmCraft's GPU layer planner that asks for them, never here.)
+        PixelData::Rgba8(_) | PixelData::RgbaF32(_) | PixelData::Nv12(_) => return false,
     };
     chroma.shifts().0 == 1
 }
@@ -224,7 +225,7 @@ fn on_the_first(frame: &VideoFrame) -> VideoFrame {
                 alpha: alpha.clone(),
             }
         }
-        PixelData::Rgba8(_) | PixelData::RgbaF32(_) => return frame.clone(),
+        PixelData::Rgba8(_) | PixelData::RgbaF32(_) | PixelData::Nv12(_) => return frame.clone(),
     };
     VideoFrame {
         data,
@@ -420,10 +421,13 @@ mod tests {
                     bitrate: None,
                     hdr: None,
                     color_assumed: None,
+                    dolby_vision: None,
+                    dolby_vision_switches: false,
                 }),
                 audio_streams: Vec::new(),
                 container: "AVI".to_owned(),
                 start_timecode: None,
+                drop_frame_timecode: false,
                 file_size: None,
             };
             Arc::new(Self(info, Arc::new(frame)))

@@ -18,7 +18,10 @@
 - The track's language is the one at the end of the file's name (`movie.en.srt`, `movie.pt-BR.srt`,
   `movie.en.forced.srt`, or a three-letter code: `movie.jpn.sup`, `movie.ger.srt`), else the subtitle language of the
   preferences ([18.3](18-preferences.md#183-timeline)), the disc's or the interface's. It can be chosen before the track
-  is added.
+  is added. The command line's and MCP's `timeline.addSubtitleTrack` takes the language at the end of the name too, when
+  it is given none ([25](25-commands.md#25-command-reference)).
+- A file that cannot be read as subtitles (the status bar says why), that holds none, or that is no subtitle file adds no
+  track and is not imported: the Project panel and Undo stay as they were ([23.5](23-troubleshooting.md#235-messages)).
 - Formatting inside the file is left out (italics, colors, the tags of WebVTT), except for a subtitle's place: `{\an1}`
   to `{\an9}` in an SRT file (`{\an8}` puts it at the top of the picture), the alignment of ASS / SSA, and `line:`,
   `position:` and `align:` in WebVTT. It becomes the nearest place that a DiscCraft subtitle can have.

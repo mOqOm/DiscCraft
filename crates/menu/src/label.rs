@@ -219,7 +219,7 @@ fn picture_png(
 ) -> Result<Vec<u8>, MenuError> {
     let (width, height) = (*width, *height);
     if width == 0 || height == 0 || rgb.len() < width * height * 3 {
-        return Err(MenuError::Invalid("the picture is empty".to_owned()));
+        return Err(MenuError::Label("the picture is empty".to_owned()));
     }
     let shown = if aspect.is_finite() && *aspect > 0.0 {
         // `as` saturates; kept within the size a picture may be.
@@ -255,7 +255,7 @@ fn picture_png(
         encoder
             .write_header()
             .and_then(|mut writer| writer.write_image_data(&out))
-            .map_err(|error| MenuError::Invalid(format!("the picture: {error}")))?;
+            .map_err(|error| MenuError::Label(format!("the picture: {error}")))?;
     }
     Ok(png)
 }
@@ -482,7 +482,7 @@ pub fn export_disc_label_psd(label: &DiscLabel, path: &std::path::Path) -> Resul
         },
         std::slice::from_ref(&guides),
     )
-    .map_err(|error| MenuError::Invalid(error.to_string()))
+    .map_err(|error| MenuError::Label(error.to_string()))
 }
 
 #[cfg(test)]
@@ -509,6 +509,15 @@ mod tests {
                 lines: "Chapters".to_owned(),
             },
         }
+    }
+
+    /// M6.1533: a label that cannot be made says why, without "invalid menu" before it.
+    #[test]
+    fn a_label_that_cannot_be_made_says_why() {
+        let said = super::picture_png(&(Vec::new(), 0, 0, 1.0))
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(said.as_deref(), Some("the picture is empty"));
     }
 
     /// M6.506: 120 mm at 300 dpi is 1,417 pixels, and the resolution written makes that exactly 120 mm.

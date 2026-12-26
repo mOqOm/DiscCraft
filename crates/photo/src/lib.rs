@@ -60,7 +60,7 @@ pub use write::{
     MaskedGroup, PsdAdditions, PsdAntialias, PsdButtonAddition, PsdCaps, PsdCharStyle,
     PsdFramePicture, PsdLayer, PsdObjectSet, PsdRemovedSet, PsdScript, PsdShadow, PsdText,
     PsdTextAlign, SetPlace, page_group_name, state_pixel_aspect, write_flat_psd, write_layered_psd,
-    write_masked_psd, write_psd_over, write_psd_over_at,
+    write_masked_psd, write_psd_over, write_psd_over_at, write_psd_with_layer_picture,
 };
 
 /// Errors returned by this crate.
@@ -2557,6 +2557,84 @@ fn button_kind(name: &str) -> PsdButtonKind {
         PsdButtonKind::Previous
     } else {
         PsdButtonKind::Normal
+    }
+}
+
+/// M6.1524: whether `name` is a replacement layer's, as Encore names one (`(!) <name>`).
+#[must_use]
+pub fn is_replacement_name(name: &str) -> bool {
+    name.trim_start().starts_with(REPLACEMENT_PREFIX)
+}
+
+/// M6.1524: whether a layer's `name` says nothing of what Encore makes of it: no `(=n)` highlight, `(%)` video frame,
+/// `(+)` button set, `(#)` page or `(!)` replacement layer.
+#[must_use]
+pub fn is_plain_layer_name(name: &str) -> bool {
+    !is_highlight_name(name)
+        && !is_thumbnail_name(name)
+        && !is_button_name(name)
+        && !is_page_name(name)
+        && !is_replacement_name(name)
+}
+
+/// M6.1535: whether Encore's Convert to Replacement Layer takes a layer named `name`, in a button set (`in_set`) or not:
+/// a plain one ([`is_plain_layer_name`]), and out of a set a `(=n)` or `(%)` one too, whose mark the `(!)` takes the
+/// place of ([`replacement_layer_name`]; docs/encore-behavior.md 9.134). A set's highlight and video frame were not
+/// tried.
+#[must_use]
+pub fn takes_replacement_name(name: &str, in_set: bool) -> bool {
+    is_plain_layer_name(name) || (!in_set && (is_highlight_name(name) || is_thumbnail_name(name)))
+}
+
+/// M6.1535: the name Encore's Convert to Replacement Layer gives a layer named `name`: `(!)` in front, in the place of
+/// a `(=n)` or `(%)` mark (docs/encore-behavior.md 9.134: "(=1) fh" is "(!) fh"); `name` as it is when it has one.
+#[must_use]
+pub fn replacement_layer_name(name: &str) -> String {
+    if is_replacement_name(name) {
+        name.to_owned()
+    } else {
+        format!("{REPLACEMENT_PREFIX} {}", unmarked_name(name))
+    }
+}
+
+/// `name` without the `(=n)`, `(%)` or `(!)` mark in front of it, if any (and the spaces after it): as Encore names a
+/// layer's button set (docs/encore-behavior.md 9.134: "(=1) fh", "(%) fh" and "(!) fh" make "(+) fh").
+pub(crate) fn unmarked_name(name: &str) -> &str {
+    let rest = if highlight_value(name).is_some() {
+        // "(=n)" is four ASCII bytes.
+        name.get(4..)
+    } else {
+        let name = name.trim_start();
+        name.strip_prefix("(%)")
+            .or_else(|| name.strip_prefix(REPLACEMENT_PREFIX))
+    };
+    rest.map_or(name, str::trim_start)
+}
+
+/// Encore's mark in front of a replacement layer's name.
+const REPLACEMENT_PREFIX: &str = "(!)";
+
+/// M6.1524: puts `(!)` in front of the name of each layer among `layers` and in their groups whose PSD layer id `ids`
+/// has, that is no group and whose name has none yet ([`is_replacement_name`]), as Encore's Convert to Replacement
+/// Layer names it. M6.1537: nor one whose name says it is something else (a project file may list a highlight or a
+/// video frame, which was written `(!) (=1) …` and taken in again no highlight); M6.1535: but for a `(=n)` or `(%)`
+/// one in no button set, which Encore takes, the `(!)` in the place of its mark ([`takes_replacement_name`],
+/// [`replacement_layer_name`]).
+pub(crate) fn name_replacement_layers(layers: &mut [Layer], ids: &[u32]) {
+    name_replacement_layers_in(layers, ids, false);
+}
+
+/// [`name_replacement_layers`] for `layers` in a button set (`in_set`) or not.
+fn name_replacement_layers_in(layers: &mut [Layer], ids: &[u32], in_set: bool) {
+    for layer in layers {
+        if let LayerContent::Group(group) = &mut layer.content {
+            let in_set = in_set || is_button_name(&layer.name);
+            name_replacement_layers_in(&mut group.children, ids, in_set);
+        } else if layer.psd_id.is_some_and(|id| ids.contains(&id))
+            && takes_replacement_name(&layer.name, in_set)
+        {
+            layer.name = replacement_layer_name(&layer.name);
+        }
     }
 }
 

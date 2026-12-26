@@ -65,6 +65,17 @@ The control bar at the bottom contains the following items, from left to right.
   the loop point, just like on disc. Before rendering, or after changing the project, it displays the unrendered menu
   (the first frame of the background) and says **Motion (not rendered)**; **Render** in the control bar renders it, and then it moves. HD Blu-ray Motion Menus also play here after rendering (or after building a disc
   using the same cache).
+- A menu's **Duration**, **Loop Count**, **Loop Point**, **End Action** and **Override** run as they do on the disc: once
+  its time is up, or it has played as often as it should, the menu goes where its End Action leads.
+
+  > **Details**
+  >
+  > - A still menu without an End Action stays until a button is pressed. A motion menu without one stops on its last
+  >   picture when its **Loop Count** is 1, and otherwise plays again from its loop point.
+  > - Moving to another button does not start the time again. Pressing a button without a link does what it does on the
+  >   disc: on a DVD the menu starts over (its time and its count), on a Blu-ray it goes on.
+  > - The time of a motion menu that is not rendered goes by just the same, while its picture stands still. It does not
+  >   while you wait for **Render**.
 - A title's picture is shown at its title's size and format (SD for a DVD; on a Blu-ray, the title's own format, HD
   also for an SD Blu-ray's HD titles, SD for an HD one's SD titles: [16](16-bluray.md#the-format-of-each-title)). A clip converted by a build or
   a transcode (**Transcode Now**) plays from the converted video in the build's cache ([14.6](14-build.md#146-about-output); or from

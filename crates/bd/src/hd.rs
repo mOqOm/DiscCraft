@@ -6,8 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use disccraft_bdmv::StreamCoding;
-use disccraft_dvd::{SubtitleTrack, TitleSource, TitleStreams};
-use disccraft_m2tsmux::StreamKind;
+use disccraft_dvd::{SubtitleTracks, TitleSource, TitleStreams};
+use disccraft_m2tsmux::{Graphic, StreamKind};
 use disccraft_project::Tick;
 use disccraft_project::{BdCodec, BdVideo};
 use disccraft_project::{Project, TimelineId};
@@ -450,8 +450,12 @@ pub(crate) struct HdTitle {
     pub(crate) height: u16,
     /// Frame rate (numerator, denominator).
     pub(crate) rate: (u32, u32),
-    /// Subtitle tracks drawn at the HD size.
-    pub(crate) subtitles: Vec<SubtitleTrack>,
+    /// Subtitle tracks drawn at the HD size (and moved by `places`). M6.1545: kept until its clip is written, packed past
+    /// what may be kept as drawn ([`SubtitleTracks`]).
+    pub(crate) subtitles: SubtitleTracks,
+    /// M6.1545: the units of the presentation graphics of `subtitles` from its video's start on, for
+    /// [`over_room::check`]: worked out as they are drawn, as they are not kept so.
+    pub(crate) graphics: Vec<Graphic>,
     /// M6.829: where its clips start, when that is not where the timeline has them.
     pub(crate) places: Option<Places>,
     /// When the first picture of each of its clips is shown (90 kHz from 0); none of a slideshow.
@@ -980,7 +984,8 @@ pub(crate) fn hd_title(
                 width: size(width)?,
                 height: size(height)?,
                 rate: (fps_num, fps_den),
-                subtitles,
+                subtitles: SubtitleTracks::of(subtitles),
+                graphics: Vec::new(),
                 places: None,
                 clips: Vec::new(),
                 moved: Vec::new(),
@@ -1268,19 +1273,25 @@ pub(crate) fn hd_title(
         parts
     };
     let (streams, units, moved) = join_hd_clips_moved(parts, (fps_num, fps_den))?;
-    // M6.1488: as they were drawn for the build's check of the project.
-    let mut subtitles = disccraft_dvd::bd_subtitle_tracks(
-        project,
-        timeline,
-        title.first_pts,
-        (size(width)?, size(height)?),
-    )
-    .map_err(|error| BdError::Prepare(error.to_string()))?;
-    if let Some(places) = &places {
-        for track in &mut subtitles {
-            places.move_subtitles(track, title.first_pts);
-        }
-    }
+    // M6.1488: as they were drawn for the build's check of the project. M6.1545: one track at a time, its graphics worked
+    // out as it is moved where its pictures are.
+    let frame = (size(width)?, size(height)?);
+    let start = crate::clip::to_90k(title.first_pts)?;
+    let mut graphics = Vec::new();
+    let subtitles =
+        disccraft_dvd::bd_subtitles(project, timeline, title.first_pts, frame, &mut |track| {
+            if let Some(places) = &places {
+                places.move_subtitles(track, title.first_pts);
+            }
+            graphics.extend(disccraft_dvd::subtitle_graphics(
+                std::slice::from_ref(track),
+                frame,
+                start,
+            ));
+        })
+        .map_err(|error| BdError::Prepare(error.to_string()))?;
+    // (As `subtitle_graphics` has those of all the tracks.)
+    graphics.sort_by_key(|unit| unit.decoded);
     Ok(Some(HdTitle {
         video: video_format,
         codec: title_codec,
@@ -1290,6 +1301,7 @@ pub(crate) fn hd_title(
         height: size(height)?,
         rate: (fps_num, fps_den),
         subtitles,
+        graphics,
         places,
         clips,
         moved,
@@ -2609,6 +2621,10 @@ fn hash_shown_otherwise(source: &Path, hasher: &mut std::collections::hash_map::
     if disccraft_transcode::has_chroma_between(source) {
         "chroma between".hash(hasher);
     }
+    // M9.182: a stream's full range was taken for its box's studio range, and ProRes's own primaries for BT.709's.
+    if disccraft_transcode::colours_read_otherwise(source) {
+        "colours read otherwise".hash(hasher);
+    }
     // M6.1019: clips joined by copying were encoded with their pictures evenly spread over the file.
     if disccraft_transcode::is_joined_apart(source) {
         "joined apart".hash(hasher);
@@ -2947,7 +2963,8 @@ mod tests {
             width: 1920,
             height,
             rate,
-            subtitles: Vec::new(),
+            subtitles: disccraft_dvd::SubtitleTracks::default(),
+            graphics: Vec::new(),
             places: None,
             clips: Vec::new(),
             moved: Vec::new(),

@@ -246,6 +246,17 @@ fn prores(frame: &[u8]) -> Option<(Says, u32)> {
     Some((says, height))
 }
 
+/// M9.182: the colour primaries that the header of the ProRes frame `frame` names (SMPTE RDD 36: `color_primaries`, the byte
+/// after the aspect ratio and the frame rate code), as [`prores`] reads the header; `None` when it is no such header.
+pub(crate) fn prores_primaries(frame: &[u8]) -> Option<u8> {
+    prores(frame)?;
+    let header = match frame.get(4..8) {
+        Some(b"icpf") => frame.get(8..)?,
+        _ => frame,
+    };
+    header.get(14).copied()
+}
+
 /// What the first slice of the FFV1 frame `frame` says of its fields (RFC 9043, `picture_structure`).
 fn ffv1(frame: &[u8], (width, height): (u32, u32), record: &[u8]) -> Says {
     let picture =

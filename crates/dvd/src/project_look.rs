@@ -11,8 +11,28 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use disccraft_project::{AssetId, ClipTrim, Project, TimelineId};
+use disccraft_project::{AssetId, AssetKind, ClipTrim, Project, TimelineId};
+
+/// M6.1539: the most videos of a project looked at as a whole ([`ProjectLook`]) while the program runs: how many files what
+/// is remembered of each video file has room for ([`video_files`]).
+static VIDEO_FILES: AtomicUsize = AtomicUsize::new(0);
+
+/// M6.1539: [`VIDEO_FILES`]. It stays as large while the program runs: a smaller project looked at between (a part of it
+/// that is checked) would have what is known of the large one's files forgotten.
+pub(crate) fn video_files() -> usize {
+    VIDEO_FILES.load(Ordering::Acquire)
+}
+
+/// M6.1557: the most video clips of the timelines of a project looked at as a whole ([`ProjectLook`]) while the program
+/// runs: how many clips what is found of each clip has room for ([`video_clips`]).
+static VIDEO_CLIPS: AtomicUsize = AtomicUsize::new(0);
+
+/// M6.1557: [`VIDEO_CLIPS`], which stays as large while the program runs ([`video_files`]).
+pub(crate) fn video_clips() -> usize {
+    VIDEO_CLIPS.load(Ordering::Acquire)
+}
 
 /// The answers found of the files of one project.
 struct Looked {
@@ -109,6 +129,17 @@ impl<'a> ProjectLook<'a> {
     /// Starts the look at `project`; it ends when this is dropped.
     #[must_use]
     pub fn new(project: &'a Project) -> Self {
+        let videos = project.assets.values();
+        let videos = videos
+            .filter(|asset| asset.kind == AssetKind::Video)
+            .count();
+        let _ = VIDEO_FILES.fetch_max(videos, Ordering::AcqRel);
+        let clips = project.timelines.values().map(|timeline| {
+            let first = usize::from(timeline.video != disccraft_project::NO_VIDEO);
+            first.saturating_add(timeline.more_video.len())
+        });
+        let clips = clips.fold(0, usize::saturating_add);
+        let _ = VIDEO_CLIPS.fetch_max(clips, Ordering::AcqRel);
         let at = where_it_is(project);
         let began = LOOKED.with_borrow_mut(|looked| {
             let held = looked.iter().any(|looked| looked.at == at);

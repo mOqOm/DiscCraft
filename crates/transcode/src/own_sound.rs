@@ -885,6 +885,7 @@ pub(crate) fn alone(
         audio_streams: vec![sound.info()],
         container: container.to_owned(),
         start_timecode: None,
+        drop_frame_timecode: false,
         file_size: Some(reader.len()),
     };
     Some(Arc::new(WithOwnSound {

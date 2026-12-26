@@ -406,11 +406,12 @@ Dolby Digital, turn on **Require LPCM for FLAC** in the Disc panel ([16](16-blur
 not cover the sound of slideshows and menus.
 
 When a video file contains multiple audio streams (such as a bilingual MKV), the timeline created from that file gets an
-audio track for each stream (up to 8). See [6.4](06-timelines.md#64-tracks) for how to choose which stream each track
-uses. If the file specifies stream languages (MKV Language, MP4 / MOV per-track language, TS / M2TS language
-descriptors), the tracks adopt those languages and are included on the disc with them. For files where all streams are
-English or no language is specified, they are treated as default values and no language tag is applied (tracks use the
-disc's language).
+audio track for each stream (up to 8: the streams past the eighth get no track, and the status bar names them, as
+`soundStreamsLeftOut` of the command's answer does). See [6.4](06-timelines.md#64-tracks) for how to choose which
+stream each track uses. If the file specifies stream languages (MKV Language, MP4 / MOV per-track language, TS / M2TS
+language descriptors), the tracks adopt those languages and are included on the disc with them. For files where all
+streams are English or no language is specified, they are treated as default values and no language tag is applied
+(tracks use the disc's language).
 
 ### Camcorder DV
 
@@ -461,9 +462,8 @@ in slideshows and in menus.
   audio and converted for the disc.
 - Video stored without loss in an older format is read too: QuickTime Animation in a `.mov`, HuffYUV, UT Video (8-bit)
   and FFV1 in an `.avi`, `.mkv` or `.mov`.
-- Motion JPEG, as older digital cameras record it, is read in a `.mov`, `.avi`, `.mkv` or `.mp4`. Its pictures are slow
-  to decode at 1080p: such video plays in the monitor with pictures left out, and takes about five times its length to
-  convert.
+- Motion JPEG, as older digital cameras record it, is read in a `.mov`, `.avi`, `.mkv` or `.mp4`. At 1080p
+  the monitor may leave pictures out while the computer is busy.
 - Flash Video (`.flv`) is read when its video is H.264, HEVC, AV1 or VP9 and its sound is AAC, MP3, Opus, Dolby Digital
   (AC-3), Dolby Digital Plus (E-AC-3) or FLAC, as OBS and other recorders write it (HEVC, AV1 and the other newer ones in
   the "Enhanced RTMP" form of the recorders since 2023). Of a recording with several video or sound tracks, the first
@@ -540,7 +540,9 @@ in slideshows and in menus.
 - Right-click in the Project panel and choose **Replace Asset…**: Specify the location for offline assets. If you moved
   or renamed a whole folder, show it one file: it also finds the others that stood beside it in the same arrangement
   (other assets, subtitle pictures, located transcoded files, the ROM content folder, the disc label). Files still in
-  their old place are left alone. **Show in Explorer** is also available.
+  their old place are left alone. The file shown must be of the asset's kind (a video for a video, a sound for a sound,
+  a picture for a picture); another kind is refused and the asset stays as it was. **Show in Explorer** is also
+  available.
 - Files that go while the project is open (a USB stick pulled out, a network drive gone, a folder moved) turn offline by
   themselves, and back once they are there again. DiscCraft looks when its window comes to the front, and every five
   seconds while one is missing or another program has it open.

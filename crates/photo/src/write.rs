@@ -361,6 +361,10 @@ pub struct PsdAdditions {
     /// menu's PSD), by their layer ids, anywhere in the document. Every page of a menu has the same; the first page's
     /// that has any are taken.
     pub sets: Vec<crate::LayerSet>,
+    /// The document's layers made replacement layers (M6.1524: Encore's Convert to Replacement Layer on a layer puts
+    /// `(!)` in front of its name in the menu's PSD), by their layer ids, anywhere in the document: each that is no
+    /// group and whose name has none yet. Every page of a menu has the same; the first page's that has any are taken.
+    pub replacements: Vec<u32>,
 }
 
 /// A button set of the document named when it is written again ([`PsdAdditions::removed`],
@@ -749,6 +753,11 @@ pub fn write_psd_over_at(
     if let Some(page) = additions.iter().find(|page| !page.sets.is_empty()) {
         let format = doc.pixel_format();
         let _ = crate::sets::set_layer_sets(&mut doc.layers, canvas, format, &page.sets, true);
+    }
+    // M6.1524: the layers the menu made replacement layers with their `(!)`, once (after the sets, which are named as
+    // their layers were).
+    if let Some(page) = additions.iter().find(|page| !page.replacements.is_empty()) {
+        crate::name_replacement_layers(&mut doc.layers, &page.replacements);
     }
     // The eyes set on the menu (M6.1261), before anything is added (an added layer has no id of the document's).
     for page in additions {
@@ -1180,6 +1189,105 @@ fn make_objects(
         }
     }
     Ok(())
+}
+
+/// M6.1525 (docs/encore-behavior.md 9.133): writes the layered document at `source` again at `path`, the pixels of its
+/// layer of PSD layer id `layer` (no group) those of `picture` stretched over `place` (left, top, width and height on
+/// the canvas) and no others, as Encore's drop of a still on a replacement layer makes the still the layer's picture:
+/// the layer keeps its name, id, eye, opacity, blending, mask and style, and the other layers stay as they are. In the
+/// document's own colours (M6.1507).
+///
+/// # Errors
+///
+/// When the document cannot be read or written, has no such layer (or it is a group), or `place` or `picture` is empty
+/// or more than [`MAX_DIMENSION`] pixels a side.
+pub fn write_psd_with_layer_picture(
+    source: &Path,
+    path: &Path,
+    layer: u32,
+    picture: &Image8,
+    place: [i64; 4],
+) -> Result<(), PhotoError> {
+    let [x, y, width, height] = place;
+    let side = 1..=MAX_DIMENSION;
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Err(PhotoError::Invalid("the place is empty".to_owned()));
+    };
+    if !side.contains(&w) || !side.contains(&h) {
+        return Err(PhotoError::Invalid(
+            "the place is empty or too large".to_owned(),
+        ));
+    }
+    if !side.contains(&picture.width)
+        || !side.contains(&picture.height)
+        || picture.rgba.len() != canvas_bytes(picture.width, picture.height)?
+    {
+        return Err(PhotoError::Invalid(
+            "the picture is empty or too large".to_owned(),
+        ));
+    }
+    let edges = |from: i64, length: i64| -> Result<(i32, i32), PhotoError> {
+        let to = from
+            .checked_add(length)
+            .and_then(|to| i32::try_from(to).ok());
+        match (i32::try_from(from), to) {
+            (Ok(from), Some(to)) => Ok((from, to)),
+            _ => Err(PhotoError::Invalid("the place is too far".to_owned())),
+        }
+    };
+    let ((x0, x1), (y0, y1)) = (edges(x, width)?, edges(y, height)?);
+    let (mut doc, _) = crate::load_document(source)?;
+    let mut rgba = resample_region(
+        &picture.rgba,
+        (picture.width, picture.height),
+        [0, 0, picture.width, picture.height],
+        (w, h),
+    );
+    let into = crate::still::IntoDocument::of(&doc);
+    if into.converts() {
+        into.pixels(&mut rgba);
+    }
+    let format = doc.pixel_format();
+    let found = layer_of_id(&mut doc.layers, layer)
+        .ok_or_else(|| PhotoError::Invalid(format!("the document has no layer {layer}")))?;
+    let mut fresh = Layer::raster(found.name.clone(), format);
+    if let Some(surface) = fresh.surface_mut() {
+        surface
+            .try_write_interleaved(Rect { x0, y0, x1, y1 }, &rgba)
+            .map_err(|error| PhotoError::Invalid(format!("layer picture: {error:?}")))?;
+    }
+    found.content = fresh.content;
+    found.fill_cache = None;
+    save(&doc, path)
+}
+
+/// The layer among `layers` and in their groups whose PSD layer id is `id`, when it is no group.
+fn layer_of_id(layers: &mut [Layer], id: u32) -> Option<&mut Layer> {
+    let path = id_path(layers, id)?;
+    let (last, groups) = path.split_last()?;
+    let mut at: &mut [Layer] = layers;
+    for index in groups {
+        let current = std::mem::take(&mut at);
+        let LayerContent::Group(group) = &mut current.get_mut(*index)?.content else {
+            return None;
+        };
+        at = &mut group.children;
+    }
+    at.get_mut(*last)
+}
+
+/// Where the layer of PSD layer id `id` (no group) is among `layers`: its index in each group down to it.
+fn id_path(layers: &[Layer], id: u32) -> Option<Vec<usize>> {
+    layers.iter().enumerate().find_map(|(index, layer)| {
+        if let LayerContent::Group(group) = &layer.content {
+            id_path(&group.children, id).map(|mut path| {
+                path.insert(0, index);
+                path
+            })
+        } else {
+            (layer.psd_id == Some(id)).then(|| vec![index])
+        }
+    })
 }
 
 /// M6.1330: paints `picture` into the first video frame (`(%)` layer) among `layers` (down the groups), as a pixel layer
@@ -2672,6 +2780,7 @@ mod tests {
             eyes: Vec::new(),
             places: Vec::new(),
             sets: Vec::new(),
+            replacements: Vec::new(),
             name: "ページ 2".to_owned(),
             layers: vec![raster("added text")],
             buttons: vec![
@@ -2714,6 +2823,7 @@ mod tests {
             eyes: Vec::new(),
             places: Vec::new(),
             sets: Vec::new(),
+            replacements: Vec::new(),
             name: "ページ 3".to_owned(),
             layers: Vec::new(),
             buttons: vec![PsdButtonAddition {
@@ -2745,6 +2855,7 @@ mod tests {
             eyes: Vec::new(),
             places: Vec::new(),
             sets: Vec::new(),
+            replacements: Vec::new(),
             name: String::new(),
             layers: vec![PsdLayer::Raster {
                 name: "added".to_owned(),
@@ -2820,6 +2931,7 @@ mod tests {
             eyes: Vec::new(),
             places: Vec::new(),
             sets: Vec::new(),
+            replacements: Vec::new(),
             name: String::new(),
             layers: vec![PsdLayer::Raster {
                 name: "added".to_owned(),
@@ -3034,6 +3146,7 @@ mod tests {
                 eyes: Vec::new(),
                 places: Vec::new(),
                 sets: Vec::new(),
+                replacements: Vec::new(),
                 name: String::new(),
                 layers: Vec::new(),
                 buttons: vec![
@@ -3222,6 +3335,7 @@ mod tests {
             eyes: Vec::new(),
             places: Vec::new(),
             sets: Vec::new(),
+            replacements: Vec::new(),
             name: String::new(),
             layers: vec![
                 PsdLayer::Raster {
@@ -3366,6 +3480,120 @@ mod tests {
                 Some([255, 0, 0]),
                 "{name}: the highlight"
             );
+        }
+        Ok(())
+    }
+
+    /// M6.1525 (docs/encore-behavior.md 9.133): a layer's pixels made a picture over a box, the rest of the document as it
+    /// was: the layer keeps its name, id, eye and place among the layers, its old pixels are gone, the other layers and
+    /// what the document states of its pixels stay. An empty or too large box or picture, a box too far and a layer the
+    /// document does not have (or a group) are refused, nothing written.
+    #[test]
+    fn a_layers_pixels_are_made_a_picture() -> Result<(), Box<dyn Error>> {
+        use super::write_psd_with_layer_picture;
+        use crate::{Image8, psd_layer_tree};
+        let dir = disccraft_test_support::TempDir::new("photo-layer-picture")?;
+        let path = dir.path().join("menu.psd");
+        let mut photo = solid(72, 48, [0, 0, 0, 0]);
+        let mut art = solid(72, 48, [0, 0, 0, 0]);
+        for (index, pixel) in photo.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if (40..60).contains(&(index % 72)) && (4..16).contains(&(index / 72)) {
+                *pixel = [220, 40, 40, 255];
+            }
+        }
+        for (index, pixel) in art.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if (4..20).contains(&(index % 72)) && (30..40).contains(&(index / 72)) {
+                *pixel = [255, 255, 255, 255];
+            }
+        }
+        write_layered_psd(
+            &path,
+            72,
+            48,
+            &[
+                PsdLayer::Raster {
+                    name: "Background".to_owned(),
+                    rgba: solid(72, 48, [0, 60, 120, 255]),
+                    visible: true,
+                },
+                PsdLayer::Raster {
+                    name: "(!) photo".to_owned(),
+                    rgba: photo,
+                    visible: true,
+                },
+                PsdLayer::Group {
+                    name: "(+) Play".to_owned(),
+                    id: None,
+                    children: vec![PsdLayer::Raster {
+                        name: "art".to_owned(),
+                        rgba: art,
+                        visible: true,
+                    }],
+                },
+            ],
+        )?;
+        super::state_pixel_aspect(&path, (10, 11))?;
+        let tree = psd_layer_tree(&path)?;
+        let id = |name: &str| {
+            (tree.iter())
+                .find(|node| node.name == name)
+                .and_then(|node| node.id)
+                .ok_or("layer")
+        };
+        let photo = id("(!) photo")?;
+        let play = id("(+) Play").ok();
+        let still = Image8 {
+            width: 2,
+            height: 2,
+            rgba: [250, 250, 0, 255].repeat(4),
+        };
+        let written = dir.path().join("written.psd");
+        write_psd_with_layer_picture(&path, &written, photo, &still, [44, 6, 10, 8])?;
+        let names = |tree: &[crate::PsdTreeNode]| {
+            (tree.iter())
+                .map(|node| (node.name.clone(), node.id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&psd_layer_tree(&written)?), names(&tree));
+        let shown = load_image(&written)?;
+        let at = |x: usize, y: usize| {
+            let i = (y * 72 + x) * 4;
+            shown.rgba.get(i..i + 3).map(<[u8]>::to_vec)
+        };
+        assert_eq!(at(48, 10), Some(vec![250, 250, 0]), "the picture");
+        assert_eq!(at(42, 10), Some(vec![0, 60, 120]), "the old pixels gone");
+        assert_eq!(
+            at(10, 35),
+            Some(vec![255, 255, 255]),
+            "the other layers kept"
+        );
+        assert_eq!(crate::stated_pixel_aspect(&written), Some((10, 11)));
+        assert_eq!(
+            load_psd_menu(&written)?.buttons,
+            load_psd_menu(&path)?.buttons
+        );
+
+        let refused = dir.path().join("refused.psd");
+        let empty = Image8 {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+        let mut cases = vec![
+            (photo, &still, [44, 6, 0, 8]),
+            (photo, &still, [44, 6, 9_000, 8]),
+            (photo, &still, [i64::MAX, 6, 10, 8]),
+            (photo, &empty, [44, 6, 10, 8]),
+            (9_999, &still, [44, 6, 10, 8]),
+        ];
+        // A group (when the PSD gives it an id).
+        cases.extend(play.map(|play| (play, &still, [44, 6, 10, 8])));
+        for (layer, picture, place) in cases {
+            assert!(
+                write_psd_with_layer_picture(&path, &refused, layer, picture, place).is_err(),
+                "{layer} {place:?}"
+            );
+            assert!(!refused.exists());
         }
         Ok(())
     }

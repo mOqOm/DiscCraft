@@ -6,7 +6,8 @@
 //! to its clip information and stream file, its IN and OUT inside the clip's presentation; each mark to a play item
 //! and inside that item's IN and OUT; each clip's stream file as long as its source packets; each playlist's
 //! interactive graphics (the menu the preview shows): its pages' default buttons, each button's neighbours,
-//! pictures and commands.
+//! pictures and commands; and, of a menu that plays again from a mark in its clip, that a player which starts to read there
+//! has its interactive graphics (M6.1549).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,7 +18,7 @@ use disccraft_bdmv::mobj::{MovieObject, NavCommand, read_movie_objects};
 use disccraft_bdmv::outline::{Outline, clip_presentation, read_outline};
 
 use super::{Out, blocks_past_end};
-use crate::bd::{BdMenu, clip_menu};
+use crate::bd::{BdMenu, clip_menu, clip_menu_from};
 use crate::files::DiscFiles;
 
 /// The largest navigation file read (index, movie objects, a playlist, clip information).
@@ -97,6 +98,7 @@ pub(super) fn check(files: &DiscFiles, out: &mut Out) {
         check_objects(out, objects, &targets);
     }
     check_menus(files, out, &playlists, &targets);
+    check_later_plays(files, out, objects.as_deref().unwrap_or(&[]), &playlists);
 }
 
 /// The file `name` when it is there and can be read; an unreadable one is reported.
@@ -680,6 +682,106 @@ fn check_menus(
     }
 }
 
+/// M6.1549: the menus that a movie object plays from a mark after their start (a loop point). A player reads the clip from
+/// the entry point of that mark on, so interactive graphics that are only before it do not reach it: the menu has no buttons.
+fn check_later_plays(
+    files: &DiscFiles,
+    out: &mut Out,
+    objects: &[MovieObject],
+    playlists: &BTreeMap<u32, Playlist>,
+) {
+    /// How far (45 kHz) an entry point's time, which its table rounds, may be after the mark on it.
+    const ROUNDED: u64 = 300;
+    let plays: BTreeSet<(u32, u32)> = objects
+        .iter()
+        .flat_map(|object| object.commands.iter().flat_map(targets))
+        .filter_map(|target| match target {
+            Target::Mark(playlist, mark) if mark > 0 => Some((playlist, mark)),
+            _ => None,
+        })
+        .collect();
+    // M6.1553: each clip is read once for its interactive graphics and its entry points, and once after each entry point
+    // (whether it has none after it). A title's clip was read (16 MB of it) for each of its chapters a button plays.
+    let mut clips: BTreeMap<String, Option<Vec<(u64, u32)>>> = BTreeMap::new();
+    let mut after: BTreeMap<(String, u32), bool> = BTreeMap::new();
+    for (playlist, number) in plays {
+        let Some(found) = playlists.get(&playlist) else {
+            continue;
+        };
+        let mark = usize::try_from(number)
+            .ok()
+            .and_then(|number| found.outline.marks.get(number));
+        let (Some(mark), Some(item)) = (mark, found.outline.items.first()) else {
+            continue;
+        };
+        if mark.play_item != 0 || mark.time <= item.in_time {
+            continue;
+        }
+        let stream = format!("STREAM/{}.m2ts", item.clip);
+        let info = format!("CLIPINF/{}.clpi", item.clip);
+        if !files.has(&stream) || files.size(&info).is_none_or(|size| size > NAV_LIMIT) {
+            continue;
+        }
+        let entries = clips
+            .entry(item.clip.clone())
+            .or_insert_with(|| menu_entries(files, &stream, &info));
+        let Some(entry) = entries
+            .iter()
+            .flatten()
+            .filter_map(|(pts, spn)| {
+                (pts / 2 <= u64::from(mark.time).saturating_add(ROUNDED)).then_some(*spn)
+            })
+            .max()
+        else {
+            continue;
+        };
+        let none = match after.get(&(item.clip.clone(), entry)) {
+            Some(none) => *none,
+            None if after.len() < MOST_LATER_ENTRIES => {
+                let from = u64::from(entry).saturating_mul(SOURCE_PACKET);
+                let none = matches!(clip_menu_from(files, &stream, from), Ok(None));
+                let _ = after.insert((item.clip.clone(), entry), none);
+                none
+            }
+            None => continue,
+        };
+        if none {
+            out.warning(
+                "layout",
+                &shown(&stream),
+                "interactive graphics",
+                format!(
+                    "none after source packet {entry}, where a player reads from as the menu plays again ({} mark {}): \
+                     the menu may have no buttons then",
+                    found.name,
+                    number.saturating_add(1)
+                ),
+            );
+        }
+    }
+}
+
+/// M6.1553: the entry points after which [`check_later_plays`] reads a clip, at the most (up to 16 MB each). A disc has one
+/// for each menu with a loop point; a damaged one may name a mark of thousands.
+const MOST_LATER_ENTRIES: usize = 256;
+
+/// The entry points (90 kHz PTS, source packet) of the clip `stream`, whose information is `info`, when it holds a menu
+/// that is not a pop-up; `None` for one that holds none (or cannot be read: that has been told).
+fn menu_entries(files: &DiscFiles, stream: &str, info: &str) -> Option<Vec<(u64, u32)>> {
+    let menu = clip_menu(files, stream).ok().flatten()?;
+    if menu.popup {
+        return None;
+    }
+    let data = files.read(info, NAV_LIMIT).ok()?;
+    let info = read_clpi(&data).ok()?;
+    Some(
+        info.ep_map
+            .iter()
+            .map(|entry| (entry.pts, entry.spn))
+            .collect(),
+    )
+}
+
 fn check_menu(out: &mut Out, file: &str, menu: &BdMenu, on: &Targets<'_>) {
     out.count("menus", 1);
     let objects: BTreeSet<u16> = menu.objects.iter().map(|object| object.id).collect();
@@ -751,8 +853,67 @@ fn check_menu(out: &mut Out, file: &str, menu: &BdMenu, on: &Targets<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, numbered, targets};
-    use disccraft_bdmv::mobj::NavCommand;
+    use super::{Playlist, Target, check_later_plays, numbered, targets};
+    use crate::files::DiscFiles;
+    use crate::verify::Out;
+    use disccraft_bdmv::mobj::{MovieObject, NavCommand};
+    use disccraft_bdmv::outline::{Outline, OutlineItem, OutlineMark, OutlineStill};
+    use std::collections::BTreeMap;
+    use std::error::Error;
+
+    /// M6.1553: the chapters of a title that buttons play (a chapter menu's) read the title's clip once for its interactive
+    /// graphics, which it does not have, and nothing more of it. Each read the first 16 MB of the clip again: 7 to 10 s in
+    /// place of 0.3 s for `check-disc` of a disc of 8 titles and their 312 chapters' buttons (debug build).
+    #[test]
+    fn a_titles_chapters_read_its_clip_once() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("vm-later-plays")?;
+        for folder in ["STREAM", "CLIPINF"] {
+            std::fs::create_dir_all(dir.join(folder))?;
+        }
+        // Null packets: no interactive graphics.
+        let mut packet = [0u8; 192];
+        packet[4..8].copy_from_slice(&[0x47, 0x1F, 0xFF, 0x10]);
+        std::fs::write(dir.join("STREAM/00001.m2ts"), packet.repeat(1000))?;
+        std::fs::write(dir.join("CLIPINF/00001.clpi"), [0u8; 16])?;
+        let second = 45_000;
+        let item = OutlineItem {
+            clip: "00001".to_owned(),
+            in_time: 0,
+            out_time: 40 * second,
+            multi_angle: false,
+            still: OutlineStill::None,
+            video: None,
+            audio: Vec::new(),
+            subtitles: Vec::new(),
+            uo_mask: 0,
+        };
+        let marks = (0..40).map(|n| OutlineMark {
+            kind: 1,
+            play_item: 0,
+            time: n * second,
+        });
+        let outline = Outline {
+            items: vec![item],
+            marks: marks.collect(),
+            ..Outline::default()
+        };
+        let name = "PLAYLIST/00001.mpls".to_owned();
+        let playlists = BTreeMap::from([(1, Playlist { name, outline })]);
+        let objects: Vec<MovieObject> = (1..40)
+            .map(|mark| MovieObject {
+                resume_intention: false,
+                menu_call_mask: false,
+                title_search_mask: false,
+                commands: vec![NavCommand::play_pl_mark(1, mark)],
+            })
+            .collect();
+        let mut out = Out::default();
+        crate::bd::IG_READS.set(0);
+        check_later_plays(&DiscFiles::folder(&dir), &mut out, &objects, &playlists);
+        assert_eq!(crate::bd::IG_READS.get(), 1);
+        assert!(out.problems.is_empty(), "{out:?}");
+        Ok(())
+    }
 
     /// The commands DiscCraft writes name their targets where `disccraft_bdmv::mobj` puts them.
     #[test]

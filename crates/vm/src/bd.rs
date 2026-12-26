@@ -237,11 +237,28 @@ pub fn load_bdmv_from(files: &DiscFiles) -> Result<BdDisc, VmError> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// M6.1553: how many times this thread has read a clip for its interactive graphics ([`clip_menu_from`]).
+    pub(crate) static IG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The first interactive composition of a clip's IG stream, read from its start.
 /// The interactive graphics of the clip at `path`: its first composition, with the objects and palettes of the
 /// stream. The IG streams of a clip are on PIDs 0x1400 to 0x141F (DiscCraft writes the first).
 pub(crate) fn clip_menu(files: &DiscFiles, name: &str) -> Result<Option<BdMenu>, VmError> {
-    let head = files.read_at(name, 0, IG_SCAN_BYTES)?;
+    clip_menu_from(files, name, 0)
+}
+
+/// [`clip_menu`] for a player that reads the clip from byte `from` (of a source packet) on.
+pub(crate) fn clip_menu_from(
+    files: &DiscFiles,
+    name: &str,
+    from: u64,
+) -> Result<Option<BdMenu>, VmError> {
+    #[cfg(test)]
+    IG_READS.set(IG_READS.get().saturating_add(1));
+    let head = files.read_at(name, from, IG_SCAN_BYTES)?;
     let path = files.describe(name);
     for pid in disccraft_m2tsmux::IG_PID..disccraft_m2tsmux::IG_PID + 0x20 {
         let payloads = disccraft_m2tsmux::pes_payloads(&head, pid)
@@ -862,7 +879,7 @@ impl<'a> BdVm<'a> {
     }
 
     /// The menu on screen turns to `page` (when it has it; else stays on its page) with `button` selected (when the
-    /// page has it; else the page's default, else its first).
+    /// page has it; else the page's default, or the one selected when it names none, else its first).
     fn turn_page(&mut self, button: Option<u16>, page: Option<u16>) {
         let Some((menu, view)) = self.menu() else {
             return;
@@ -878,6 +895,7 @@ impl<'a> BdVm<'a> {
         let selected = button
             .filter(|id| has(*id))
             .or(Some(shown.default_selected).filter(|id| has(*id)))
+            .or(Some(view.button).filter(|id| shown.default_selected == NO_BUTTON && has(*id)))
             .or_else(|| shown.buttons.first().map(|found| found.id));
         if let Some(selected) = selected
             && let Some(view) = self.state.menu.as_mut()
@@ -902,7 +920,8 @@ impl<'a> BdVm<'a> {
     }
 
     /// Play `playlist` from `mark`: its menu comes up with the button (and page) Set_ButtonPage asked for, or the
-    /// page's default button, or its first.
+    /// page's default button, or, when the page names none, the one that was selected (M6.1547: PSR 10, which stays as the
+    /// menu's playlist plays again), or its first.
     fn play(&mut self, playlist: u32, mark: u32) -> Result<(), VmError> {
         let found = self
             .disc
@@ -933,6 +952,7 @@ impl<'a> BdVm<'a> {
             self.state.chosen.1 = true;
         }
         let (button, page) = std::mem::take(&mut self.state.button_page);
+        let selected = self.state.menu.map(|view| view.button);
         self.state.menu = found.menu.as_ref().and_then(|menu| {
             let index = page
                 .filter(|page| usize::from(*page) < menu.pages.len())
@@ -942,6 +962,7 @@ impl<'a> BdVm<'a> {
             let button = button
                 .filter(|id| has(*id))
                 .or(Some(shown.default_selected).filter(|id| has(*id)))
+                .or(selected.filter(|id| shown.default_selected == NO_BUTTON && has(*id)))
                 .or_else(|| shown.buttons.first().map(|button| button.id))?;
             Some(BdMenuView {
                 page: u8::try_from(index).unwrap_or(0),

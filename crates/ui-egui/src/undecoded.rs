@@ -25,6 +25,15 @@ pub(crate) fn error_words(message: &str) -> String {
     if let Some(message) = disccraft_engine::undecoded_message(message) {
         return words(&message);
     }
+    // M6.1533: an edit the engine refused as it would make an error of the project check (the 100th chapter, a link to
+    // a chapter that is not there): the check's own words. The status bar said the engine's English ("timeline.addChapter:
+    // validation failed: tooManyChapters: timeline 2 has more than 99 chapters").
+    if let Some((_, problems)) = message.split_once(": validation failed: ") {
+        return tlf!(
+            "Not done, as it would make an error: {problems}",
+            problems = crate::check_window::refusal_words(problems)
+        );
+    }
     // M6.1062: a file the media reader could not open, which its error names by its whole path, twice.
     if let Some((path, _)) = message.split_once(": cannot be read as media") {
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -48,11 +57,44 @@ pub(crate) fn error_words(message: &str) -> String {
     if message.starts_with("internal error") || message.ends_with(" stopped unexpectedly") {
         return internal_words().to_owned();
     }
+    if let Some(words) = limit_words(message) {
+        return words;
+    }
     match message {
         "nothing to undo" => tl!("Nothing to undo").to_owned(),
         "nothing to redo" => tl!("Nothing to redo").to_owned(),
         _ => message.to_owned(),
     }
+}
+
+/// M6.1543: a timeline's limits (a ninth audio track, a 33rd subtitle track, a 100th video clip) and **Replace Asset…** of
+/// a file of another kind, in the window's language: the status bar said the engine's English, after "invalid project: "
+/// for some of them, as if the project were damaged ("invalid project: a timeline holds at most 99 video clips").
+fn limit_words(message: &str) -> Option<String> {
+    use disccraft_project::{MAX_AUDIO_TRACKS, MAX_SUBTITLE_TRACKS, MAX_TIMELINE_CLIPS};
+    let message = message.strip_prefix("invalid project: ").unwrap_or(message);
+    if message == format!("a timeline holds at most {MAX_AUDIO_TRACKS} audio tracks") {
+        return Some(tlf!(
+            "A timeline holds at most {n} audio tracks.",
+            n = MAX_AUDIO_TRACKS
+        ));
+    }
+    if message == format!("a timeline holds at most {MAX_SUBTITLE_TRACKS} subtitle tracks") {
+        return Some(tlf!(
+            "A timeline holds at most {n} subtitle tracks.",
+            n = MAX_SUBTITLE_TRACKS
+        ));
+    }
+    if message == format!("a timeline holds at most {MAX_TIMELINE_CLIPS} video clips") {
+        return Some(tlf!(
+            "A timeline holds at most {n} video clips.",
+            n = MAX_TIMELINE_CLIPS
+        ));
+    }
+    (message == "the new file must be the same kind of media").then(|| {
+        tl!("The new file must be of the asset's kind: a video for a video, a sound for a sound, a picture for a picture.")
+            .to_owned()
+    })
 }
 
 /// M6.1439: what is said of an error of DiscCraft's own (a panic caught, a thread that ended without an answer).
@@ -62,9 +104,9 @@ pub(crate) fn internal_words() -> &'static str {
     )
 }
 
-/// What to say of a command's `answer` about the sound of a video it put on a timeline: what was left out (M6.962), and
-/// what goes on the disc as it is (M6.1040); about its subtitles that were left out (M6.1041); and of a file that holds
-/// several programmes, that it does (M6.1151).
+/// What to say of a command's `answer` about the sound of a video it put on a timeline: what was left out (M6.962;
+/// M6.1531: the streams past a timeline's 8 audio tracks), and what goes on the disc as it is (M6.1040); about its
+/// subtitles that were left out (M6.1041); and of a file that holds several programmes, that it does (M6.1151).
 pub(crate) fn source_words(answer: &Value) -> Option<String> {
     let kinds = |name: &str| {
         let kinds = answer.get(name)?.as_array()?.iter();
@@ -100,6 +142,20 @@ pub(crate) fn source_words(answer: &Value) -> Option<String> {
             tl!("The clip's sound was left out: DTS and other sound cannot be on one track")
                 .to_string(),
         );
+    }
+    // (Numbered as an audio track's Sound Stream menu numbers them: Stream 1 is the file's first.)
+    let past = answer.get("soundStreamsLeftOut").and_then(Value::as_array);
+    let past: Vec<String> = past
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .map(|stream| stream.saturating_add(1).to_string())
+        .collect();
+    if !past.is_empty() {
+        words.push(tlf!(
+            "Sound streams {streams} of the video left out: a timeline has at most 8 audio tracks",
+            streams = past.join(", ")
+        ));
     }
     words.extend(subtitle_words(answer));
     (!words.is_empty()).then(|| words.join(" / "))
@@ -194,6 +250,7 @@ mod tests {
             track("WebVTT", "format"), track("text", "nothing"), track("PGS", "full"), track("PGS", "full"),
         ] });
         let unread = serde_json::json!({ "unreadCharacters": 12 });
+        let past_room = serde_json::json!({ "soundStreamsLeftOut": [8, 9] });
         let of_a_blu_ray = serde_json::json!({ "subtitlesLeftOut": ["PID 0x1200 (jpn)"] });
         assert_eq!(source_words(&of_a_blu_ray), None);
         for (language, is_ascii) in [(Language::Ja, false), (Language::En, true)] {
@@ -221,6 +278,9 @@ mod tests {
                     source_words(&unread).unwrap_or_default().replace('〓', ""),
                     "12",
                 ),
+                // M6.1531: the sound streams past a timeline's 8 audio tracks, as the Sound Stream menu numbers them.
+                (source_words(&past_room).unwrap_or_default(), " 9, 10"),
+                (source_words(&past_room).unwrap_or_default(), " 8 "),
             ] {
                 assert!(
                     text.contains(named) && text.is_ascii() == is_ascii,
@@ -250,5 +310,126 @@ mod tests {
         assert!(!error_words("nothing to undo").is_ascii());
         set_current(Language::En);
         assert_eq!(source_words(&serde_json::json!({ "timeline": 3 })), None);
+    }
+
+    /// M6.1543: a timeline's limits and Replace Asset… of a file of another kind are said in the window's language, as the
+    /// engine refuses them (the status bar said its English, some after "invalid project: ").
+    #[test]
+    fn a_timelines_limits_are_told_in_the_windows_words() {
+        let dir = disccraft_test_support::TempDir::new("limit-words").unwrap();
+        let sound = dir.join("sound.wav");
+        let samples: u32 = 4_800;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + samples * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend([1, 0, 1, 0]);
+        bytes.extend(48_000_u32.to_le_bytes());
+        bytes.extend(96_000_u32.to_le_bytes());
+        bytes.extend([2, 0, 16, 0]);
+        bytes.extend(b"data");
+        bytes.extend((samples * 2).to_le_bytes());
+        bytes.resize(bytes.len() + (samples * 2) as usize, 0);
+        std::fs::write(&sound, bytes).unwrap();
+        let srt = dir.join("words.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nOne\n").unwrap();
+        let mut session = disccraft_engine::Session::new();
+        let id = |made: Result<Value, String>, key: &str| {
+            made.ok()
+                .and_then(|made| made.get(key).and_then(Value::as_u64))
+                .unwrap()
+        };
+        let timeline = id(
+            session.execute("timeline.create", &serde_json::json!({})),
+            "timeline",
+        );
+        let path = |path: &std::path::Path| serde_json::json!({ "path": path });
+        let audio = id(session.execute("asset.import", &path(&sound)), "asset");
+        let subtitles = id(session.execute("asset.import", &path(&srt)), "asset");
+        let add = |session: &mut disccraft_engine::Session, command: &str, asset: u64| {
+            let params = serde_json::json!({ "timeline": timeline, "asset": asset });
+            session.execute(command, &params)
+        };
+        let mut refused = Vec::new();
+        for (command, asset) in [
+            ("timeline.addAudioTrack", audio),
+            ("timeline.addSubtitleTrack", subtitles),
+        ] {
+            let error = (0..40)
+                .find_map(|_| add(&mut session, command, asset).err())
+                .unwrap();
+            refused.push(error);
+        }
+        let replaced = serde_json::json!({ "asset": audio, "path": srt });
+        refused.push(session.execute("asset.setPath", &replaced).unwrap_err());
+        // (A 100th video clip, as the project refuses it.)
+        refused.push("invalid project: a timeline holds at most 99 video clips".to_owned());
+        set_current(Language::En);
+        let said: Vec<String> = refused.iter().map(|error| error_words(error)).collect();
+        assert_eq!(
+            said,
+            [
+                "A timeline holds at most 8 audio tracks.",
+                "A timeline holds at most 32 subtitle tracks.",
+                "The new file must be of the asset's kind: a video for a video, a sound for a sound, a picture for a picture.",
+                "A timeline holds at most 99 video clips.",
+            ],
+            "{refused:?}"
+        );
+        set_current(Language::Ja);
+        for (error, text) in refused.iter().map(|error| (error, error_words(error))) {
+            assert!(
+                !text.is_ascii() && !text.contains("invalid project"),
+                "{error}: {text}"
+            );
+        }
+        set_current(Language::En);
+    }
+
+    /// M6.1533: an edit the engine refuses as it would make an error of the project check (a link to a chapter the
+    /// timeline does not have, the 100th chapter) is said in the Check Project window's words, in the window's
+    /// language: the status bar said the engine's English ("timeline.addChapter: validation failed: tooManyChapters:
+    /// timeline 2 has more than 99 chapters").
+    #[test]
+    fn an_edit_refused_is_told_in_the_checks_words() {
+        let mut session = disccraft_engine::Session::new();
+        let timeline = session
+            .execute("timeline.create", &serde_json::json!({}))
+            .ok()
+            .and_then(|made| made.get("timeline").and_then(Value::as_u64))
+            .unwrap();
+        let target = serde_json::json!({ "timeline": timeline, "chapter": 5 });
+        let refused = session
+            .execute(
+                "timeline.setEndAction",
+                &serde_json::json!({ "timeline": timeline, "target": target }),
+            )
+            .unwrap_err();
+        assert!(
+            refused.contains(": validation failed: missingTarget: "),
+            "{refused}"
+        );
+        let two = "timeline.addChapter: validation failed: tooManyChapters: timeline 2 has more than 99 \
+                   chapters; someOtherCode: its words; and more";
+        set_current(Language::En);
+        assert_eq!(
+            error_words(&refused),
+            "Not done, as it would make an error: A link goes to an item that no longer exists."
+        );
+        assert_eq!(
+            error_words(two),
+            "Not done, as it would make an error: There are more than 99 chapters. its words; and more"
+        );
+        set_current(Language::Ja);
+        for text in [error_words(&refused), error_words(two)] {
+            assert!(
+                !text.contains("validation failed")
+                    && !text.contains("missingTarget")
+                    && !text.contains("99 chapters")
+                    && !text.is_ascii(),
+                "{text}"
+            );
+        }
+        set_current(Language::En);
     }
 }

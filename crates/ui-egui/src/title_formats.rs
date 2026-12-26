@@ -121,7 +121,12 @@ fn kept<T: Copy>(
         {
             return one.found;
         }
-        let found = find();
+        // M6.1519: the file looked at once for it (it was three times: while the media files of a project are read, each
+        // pass that draws the Flowchart's titles finds those not known yet again).
+        let found = {
+            let _look = disccraft_engine::OneLook::new();
+            find()
+        };
         kept.began |= found.is_none();
         let answers = answers(kept);
         if answers.len() >= MOST_KEPT {
@@ -473,14 +478,14 @@ pub(crate) mod tests {
             super::asset_format(&project, asset),
             (BdVideo::Hd720p59, true)
         );
-        // Its file changed: found again.
+        // Its file changed: found again (M6.1519: the file looked at once for it).
         let stats = disccraft_transcode::file_stats();
         super::forget(asset);
         assert_eq!(
             super::asset_format(&project, asset),
             (BdVideo::Hd720p59, true)
         );
-        assert!(disccraft_transcode::file_stats() > stats);
+        assert_eq!(disccraft_transcode::file_stats() - stats, 1, "looked at");
         // A DVD reads nothing for it.
         project.settings.kind = DiscKind::Dvd;
         let stats = disccraft_transcode::file_stats();

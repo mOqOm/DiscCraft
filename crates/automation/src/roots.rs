@@ -279,6 +279,7 @@ const NO_FILES: &[&str] = &[
     "menu.arrangeButtons",
     "menu.clearGuides",
     "menu.convertPsdLayersToButtons",
+    "menu.convertPsdLayersToReplacementLayers",
     "menu.convertToButton",
     "menu.convertToObject",
     "menu.create",
@@ -623,7 +624,11 @@ impl PathGuard {
     /// A string path checked and replaced by its resolved form; anything else is left for the command to refuse.
     fn replace(&self, value: &mut Value, access: Access, what: &str) -> Result<(), String> {
         if let Value::String(text) = value {
-            let resolved = self.check_path(Path::new(text.as_str()), access, what)?;
+            // M6.1543: and what to do, as for the files a command uses without naming them (the refusal named the file and
+            // the roots only).
+            let resolved = self
+                .check_path(Path::new(text.as_str()), access, what)
+                .map_err(|error| format!("{error}. {}", root_hint(access)))?;
             if access == Access::Read {
                 let along = format!("{what}: a file read with {}", resolved.display());
                 for file in files::read_along(&resolved)? {
@@ -643,6 +648,17 @@ impl PathGuard {
             .check(path, access)
             .map(|resolved| display_path(&resolved))
             .map_err(|error| format!("{what}: {error}{}", leads_to(path)))
+    }
+}
+
+/// What to do about a file a command names that lies outside the roots of `access` (M6.1543).
+fn root_hint(access: Access) -> String {
+    if access == Access::Read {
+        format!("Give its folder as a read root too ({READ_ROOT_OPTION} when the server starts)")
+    } else {
+        format!(
+            "Give its folder, or one that holds it, as a write root too ({WRITE_ROOT_OPTION} when the server starts)"
+        )
     }
 }
 
@@ -943,6 +959,28 @@ mod tests {
                 "{command} {params}"
             );
         }
+        // M6.1543: a refusal of a file named says what to do too.
+        let refused = |command: &str, params: Value| {
+            guard
+                .check(command, &params, &mut Open::default())
+                .unwrap_err()
+        };
+        let read = refused(
+            "asset.import",
+            json!({ "path": folders.outside.join("a.mpg") }),
+        );
+        assert!(
+            read.contains("Give its folder as a read root too") && read.contains(READ_ROOT_OPTION),
+            "{read}"
+        );
+        let write = refused(
+            "file.saveAs",
+            json!({ "path": folders.read.join("p.dcproj") }),
+        );
+        assert!(
+            write.contains("as a write root too") && write.contains(WRITE_ROOT_OPTION),
+            "{write}"
+        );
         for (command, params) in [
             (
                 "file.saveAs",

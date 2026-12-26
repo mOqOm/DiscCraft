@@ -169,16 +169,10 @@ fn write_motion_menu_clip(
         loop_picture(&parsed, start, target)
     });
 
-    let mut ig_units = build_ig_units(project, &motion.first, menu_clip, start_90k)?;
-    if let Some(pts) = loop_pts {
-        ig_units.extend(build_ig_units_as(
-            project,
-            &motion.first,
-            menu_clip,
-            clip::to_90k(pts)?,
-            CompositionState::AcquisitionPoint,
-        )?);
-    }
+    let ig_units = build_ig_units(project, &motion.first, menu_clip, start_90k)?;
+    let again = loop_pts
+        .map(|pts| again_units(project, &motion.first, menu_clip, clip::to_90k(pts)?))
+        .transpose()?;
 
     let mut streams = menu_streams(project);
     let mut inputs = vec![EsInput {
@@ -199,10 +193,13 @@ fn write_motion_menu_clip(
     });
 
     let m2ts_path = stream_path(dirs, menu_clip.number);
-    let (layout, m2ts_bytes) =
-        clip::write_m2ts_with(&m2ts_path, &inputs, &clip::units_of(&readers))?;
     let in_time = clip::to_45k(start)?;
     let out_time = clip::to_45k(end)?;
+    if let Some(again) = again {
+        add_again(&mut inputs, &readers, again, clip::to_90k(end)?);
+    }
+    let (layout, m2ts_bytes) =
+        clip::write_m2ts_with(&m2ts_path, &inputs, &clip::units_of(&readers))?;
     let clpi_bytes = write_menu_clpi(dirs, menu_clip.number, &layout, &streams, in_time, out_time)?;
     // Played once without an end action, the last picture stays (as on DVD).
     let hold = menu.effective_loops() == MenuLoops::Once && menu.end_action == Link::NotSet;
@@ -285,16 +282,10 @@ fn write_hd_motion_menu_clip(
         .map(at)
         .transpose()?;
 
-    let mut ig_units = build_ig_units(project, &motion.first, menu_clip, start_90k)?;
-    if let Some(pts) = loop_90k {
-        ig_units.extend(build_ig_units_as(
-            project,
-            &motion.first,
-            menu_clip,
-            pts,
-            CompositionState::AcquisitionPoint,
-        )?);
-    }
+    let ig_units = build_ig_units(project, &motion.first, menu_clip, start_90k)?;
+    let again = loop_90k
+        .map(|pts| again_units(project, &motion.first, menu_clip, pts))
+        .transpose()?;
     let mut streams = menu_streams(project);
     let mut inputs = vec![EsInput {
         pid: VIDEO_PID,
@@ -312,6 +303,9 @@ fn write_hd_motion_menu_clip(
     });
 
     let m2ts_path = stream_path(dirs, menu_clip.number);
+    if let Some(again) = again {
+        add_again(&mut inputs, &readers, again, end_90k);
+    }
     let (layout, m2ts_bytes) =
         clip::write_m2ts_with(&m2ts_path, &inputs, &clip::units_of(&readers))?;
     let to_45k = |time: u64| u32::try_from(time / 2).map_err(|_| invalid("time too large"));
@@ -340,6 +334,55 @@ fn write_hd_motion_menu_clip(
     let playlist_bytes = write_menu_playlist(dirs, menu_clip.number, streams, &play)?;
 
     add_bytes(add_bytes(m2ts_bytes, clpi_bytes)?, playlist_bytes)
+}
+
+/// The IG display set for a player that starts playing at the menu's loop point, the picture at `pts`. M6.1549: it is sent
+/// after that picture's first packet, where such a player starts to read; it was sent up to a second before, so after the
+/// first play the menu had no buttons, and no key did anything.
+fn again_units(
+    project: &Project,
+    rendered: &RenderedMenu,
+    menu_clip: &MenuClip<'_>,
+    pts: u64,
+) -> Result<Vec<EsUnit>, BdError> {
+    let state = CompositionState::AcquisitionPoint;
+    let mut units = build_ig_units_as(project, rendered, menu_clip, pts, state)?;
+    if let Some(first) = units.first_mut() {
+        first.random_access = true;
+    }
+    Ok(units)
+}
+
+/// Adds a motion menu's display set at its loop point ([`again_units`]) to its IG stream, the last of `inputs`. Where the
+/// pictures around leave too little time to send it before it is decoded, it comes later, up to about two seconds; and as
+/// it was before M6.1549, wherever it fits, when even that is not enough (the menu is built all the same).
+fn add_again(inputs: &mut [EsInput], readers: &[clip::Reader], again: Vec<EsUnit>, end: u64) {
+    /// A quarter of a second (90 kHz).
+    const STEP: u64 = 22_500;
+    let Some(own) = inputs.last().map(|graphics| graphics.units.len()) else {
+        return;
+    };
+    let readers = clip::units_of(readers);
+    let last = again.iter().map(|unit| unit.pts).max().unwrap_or(0);
+    let later = [0, 1, 2, 4, 8].map(|steps: u64| steps.saturating_mul(STEP));
+    let held = later
+        .into_iter()
+        .filter(|later| *later == 0 || last.saturating_add(*later) < end)
+        .map(|later| (later, true));
+    for (later, held) in held.chain([(0, false)]) {
+        if let Some(graphics) = inputs.last_mut() {
+            graphics.units.truncate(own);
+            graphics.units.extend(again.iter().map(|unit| EsUnit {
+                pts: unit.pts.saturating_add(later),
+                dts: unit.dts.saturating_add(later),
+                data: unit.data.clone(),
+                random_access: unit.random_access && held,
+            }));
+        }
+        if held && clip::sent_in_time(inputs, &readers) {
+            return;
+        }
+    }
 }
 
 /// Adds a motion menu's sound, which starts at `start_90k`, to the `inputs` and `readers` of its clip.
@@ -2216,6 +2259,80 @@ mod tests {
     use super::{IgColours, State, build_objects, normal_shown};
     use disccraft_menu::HighlightLayer;
     use disccraft_project::{ColorSet, GroupColor, HighlightGroup, Link, NormalColor, Project};
+
+    /// M6.1553 (the ways out of M6.1549, which no disc built had taken): the display set at a loop point waits for the
+    /// entry point before it (`random_access`) where the clip has the time to send it so, a quarter of a second, half a
+    /// second (up to two) later when it needs to, and where it has not even then, it is placed as before M6.1549, without
+    /// waiting, as it fits so.
+    #[test]
+    fn a_loop_points_graphics_come_later_or_as_before() -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_m2tsmux::{EsInput, EsUnit, IG_PID, StreamKind, VIDEO_PID};
+        let (start, frame) = (54_000_000_u64, 3003_u64);
+        // 20 s of 25 Mbps video, an I picture (four P pictures' worth) every 15; graphics of `segments` segments of
+        // 60,000 bytes, presented 0.15 s after they are decoded, at the start and at the I picture at 5 s.
+        let picture = 25_000_000 / 8 * 1001 / 30_000;
+        let units = (0..600_u64).map(|n| EsUnit {
+            pts: start + n * frame,
+            dts: start + n * frame,
+            data: vec![
+                0;
+                if n % 15 == 0 {
+                    picture * 4
+                } else {
+                    picture * 11 / 14
+                }
+            ],
+            random_access: n % 15 == 0,
+        });
+        let video: Vec<EsUnit> = units.collect();
+        let graphics = |pts: u64, segments: usize, held: bool| -> Vec<EsUnit> {
+            (0..segments)
+                .map(|n| EsUnit {
+                    pts,
+                    dts: pts - 13_500,
+                    data: vec![0; 60_000],
+                    random_access: held && n == 0,
+                })
+                .collect()
+        };
+        let end = start + 600 * frame;
+        for (segments, later, held) in [(2, 22_500, true), (14, 45_000, true), (25, 0, false)] {
+            let mut inputs = vec![
+                EsInput {
+                    pid: VIDEO_PID,
+                    kind: StreamKind::Mpeg2Video,
+                    units: video.clone(),
+                },
+                EsInput {
+                    pid: IG_PID,
+                    kind: StreamKind::Igs,
+                    units: graphics(start, segments, false),
+                },
+            ];
+            let again = graphics(start + 150 * frame, segments, true);
+            super::add_again(&mut inputs, &[], again.clone(), end);
+            let placed =
+                (inputs.last().and_then(|ig| ig.units.get(segments..))).ok_or("graphics")?;
+            let wanted: Vec<(u64, u64, bool)> = (again.iter())
+                .map(|unit| {
+                    (
+                        unit.pts + later,
+                        unit.dts + later,
+                        unit.random_access && held,
+                    )
+                })
+                .collect();
+            let found: Vec<(u64, u64, bool)> = (placed.iter())
+                .map(|unit| (unit.pts, unit.dts, unit.random_access))
+                .collect();
+            assert_eq!(found, wanted, "{segments} segments");
+            assert!(
+                super::clip::sent_in_time(&inputs, &[]),
+                "{segments} segments"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_rich_highlight_keeps_the_smooth_edges_of_its_text()

@@ -555,7 +555,7 @@ impl SlideEffect {
 }
 
 /// The outline of a slide's subtitle (Encore's Stroke).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SlideStroke {
     /// No outline.

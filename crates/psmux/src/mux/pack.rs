@@ -379,9 +379,10 @@ fn write_bits_vec(bits: u128, nbits: u32, out: &mut Vec<u8>) -> Result<(), MuxEr
 /// The error of a pack of `what` that cannot be sent by its `deadline` at the mux rate: when (27 MHz), and how late.
 fn rate_exceeded(what: &str, deadline: i128, scr: i128) -> MuxError {
     let seconds = |ticks: i128| ticks as f64 / 27_000_000.0;
-    MuxError::Late(format!(
+    let message = format!(
         "mux rate exceeded at {:.3} s: the {what} data due then could only be sent {:.3} s late",
         seconds(deadline),
         seconds(scr - deadline)
-    ))
+    );
+    MuxError::Late(message, i64::try_from(deadline).unwrap_or(i64::MAX))
 }

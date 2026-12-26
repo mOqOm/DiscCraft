@@ -1375,6 +1375,319 @@ mod tests {
         assert_eq!(bar_row(&window, "Object", "Convert to Button"), Some(false));
     }
 
+    /// M6.1535, Encore CS6 2026-12-25 (docs/encore-behavior.md 9.134): **Convert to Button** can be chosen for a layer of
+    /// a set chosen with one in no set (Encore's Mixed Selection) and makes the one in no set a button alone, the set's
+    /// layer staying in its set, in one step; and for a hidden layer in no set (chosen in the Layers panel). Before, it
+    /// was grey for both.
+    #[test]
+    fn psd_layers_chosen_with_a_sets_or_hidden_are_converted_to_buttons() {
+        #![allow(clippy::unwrap_used)]
+        let dir = disccraft_test_support::TempDir::new("menu-choice-layer-mixed").unwrap();
+        let (mut window, menu, [art, _, hidden, _]) = psd_menu(&dir);
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        let _ = window.settle();
+        let star = on_frame(&window, 60, 60);
+        let _ = window.click_at(on_frame(&window, 100, 330), PointerButton::Primary);
+        let _ = window.click_with_keys(star, Modifiers::SHIFT);
+        let _ = window.settle();
+        assert_eq!(
+            window.app.selected_psd_layers.len(),
+            2,
+            "Play's art and the Star"
+        );
+        assert!(window.app.selected_psd_layers.contains(&art));
+        assert_eq!(bar_row(&window, "Object", "Convert to Button"), Some(true));
+        let start = window.app.session.project.menu(menu).unwrap().clone();
+        let depth = window.app.session.undo_depth();
+        let _ = window.click_at(star, PointerButton::Secondary);
+        let _ = window.click("Convert to Button");
+        let _ = window.settle();
+        let shown = window.app.session.project.menu(menu).unwrap().clone();
+        assert_eq!(shown.buttons.len(), start.buttons.len() + 1);
+        assert_eq!(
+            shown.buttons.last().map(|button| button.name.as_str()),
+            Some("Star")
+        );
+        assert_eq!(shown.psd_layer_sets.len(), 1, "the Star's set alone");
+        assert!(shown.psd_layer_sets.iter().all(|set| set.layer != art));
+        assert_eq!(window.app.session.undo_depth(), depth + 1, "one step");
+
+        // A hidden layer in no set, as the Layers panel chooses it.
+        window.app.selected_buttons.clear();
+        window.app.selected_psd_layers = vec![hidden];
+        let _ = window.settle();
+        assert_eq!(window.app.psd_layers_to_convert(menu), [hidden]);
+        assert_eq!(bar_row(&window, "Object", "Convert to Button"), Some(true));
+    }
+
+    /// M6.1524, Encore CS6 2026-12-25 (docs/encore-behavior.md 9.132, 9.133): with a layer of the menu's PSD chosen with
+    /// the Direct Selection tool, in a button set or not, **Object ▸ Convert to Replacement Layer** (the menu bar's and
+    /// the right-click's) can be chosen: it puts `(!)` in front of the layer's name in the Layers panel, in one step, what
+    /// is chosen staying; then it is grey for that layer. Before, it was grey for a layer of the PSD.
+    #[test]
+    fn a_psd_layer_chosen_is_converted_to_a_replacement_layer() {
+        #![allow(clippy::unwrap_used)]
+        let dir = disccraft_test_support::TempDir::new("menu-choice-layer-replacement").unwrap();
+        let (mut window, menu, [art, ..]) = psd_menu(&dir);
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        let _ = window.settle();
+        let star = on_frame(&window, 60, 60);
+        let _ = window.click_at(star, PointerButton::Primary);
+        let _ = window.settle();
+        let [chosen] = window.app.selected_psd_layers[..] else {
+            panic!("Star chosen: {:?}", window.app.selected_psd_layers);
+        };
+        assert_eq!(
+            bar_row(&window, "Object", "Convert to Replacement Layer"),
+            Some(true)
+        );
+        let depth = window.app.session.undo_depth();
+        let _ = window.click_at(star, PointerButton::Secondary);
+        assert_eq!(
+            window
+                .told_as("Convert to Replacement Layer")
+                .map(|node| node.is_disabled()),
+            Some(false)
+        );
+        let _ = window.click("Convert to Replacement Layer");
+        let _ = window.settle();
+        let shown = window.app.session.project.menu(menu).unwrap().clone();
+        assert_eq!(shown.psd_replacement_layers, [chosen]);
+        assert_eq!(
+            window.app.selected_psd_layers,
+            [chosen],
+            "what is chosen stays"
+        );
+        assert_eq!(window.app.session.undo_depth(), depth + 1, "one step");
+        let names = |window: &mut Window| {
+            let (_, tree) = window.app.psd_tree_of(menu).unwrap();
+            let decor = tree.iter().find(|node| node.name == "Decor").unwrap();
+            (decor.children.iter())
+                .map(|node| node.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&mut window), ["(!) Star"]);
+        assert_eq!(
+            bar_row(&window, "Object", "Convert to Replacement Layer"),
+            Some(false),
+            "made already"
+        );
+        // A layer of a set (its button chosen with it): so too.
+        let at = on_frame(&window, 100, 330);
+        let _ = window.click_at(at, PointerButton::Primary);
+        let _ = window.settle();
+        assert_eq!(window.app.selected_psd_layers, [art]);
+        assert_eq!(
+            bar_row(&window, "Object", "Convert to Replacement Layer"),
+            Some(true)
+        );
+        let _ = window.click_at(at, PointerButton::Secondary);
+        let _ = window.click("Convert to Replacement Layer");
+        let _ = window.settle();
+        let shown = window.app.session.project.menu(menu).unwrap().clone();
+        assert_eq!(shown.psd_replacement_layers, [chosen, art]);
+        window.app.session.undo().unwrap();
+        assert_eq!(names(&mut window), ["(!) Star"]);
+        window.app.session.undo().unwrap();
+        assert_eq!(names(&mut window), ["Star"]);
+    }
+
+    /// M6.1525, Encore CS6 2026-12-25 (docs/encore-behavior.md 9.133): a still dropped from the Project panel on the menu
+    /// goes into the replacement layer of the menu's PSD there (the top layer the Direct Selection tool picks, made one
+    /// with Object ▸ Convert to Replacement Layer), fitted in its box, in one step ("Replace"); on a layer that is none,
+    /// or one hidden, there is none and the still is placed as a new image. Before, a still dropped on a PSD's layer was
+    /// always placed as a new image.
+    #[test]
+    fn a_still_dropped_on_a_psds_replacement_layer_goes_into_it() {
+        #![allow(clippy::unwrap_used)]
+        let dir = disccraft_test_support::TempDir::new("menu-choice-layer-replace").unwrap();
+        let (mut window, menu, [_, _, hidden, _]) = psd_menu(&dir);
+        let frame = disccraft_project::frame_size(&window.app.session.project.settings);
+        let shown = window.app.session.project.menu(menu).unwrap().clone();
+        let boxes =
+            crate::psd_layer_tool::layer_boxes(&window.app.session.project, &shown).unwrap();
+        let star = (boxes.layers.iter())
+            .find(|layer| layer.own == [40, 40, 50, 50])
+            .unwrap()
+            .id;
+        let found = |window: &Window, (x, y): (u16, u16)| {
+            let shown = window.app.session.project.menu(menu).unwrap();
+            window.app.psd_replacement_layer_at(shown, frame, (x, y))
+        };
+        assert_eq!(found(&window, (60, 60)), None, "no replacement layer yet");
+        let _ = window.run(
+            "menu.convertPsdLayersToReplacementLayers",
+            json!({ "menu": menu.0, "layers": [star, hidden] }),
+        );
+        assert_eq!(found(&window, (60, 60)), Some(star));
+        assert_eq!(found(&window, (40, 40)), Some(star), "its corner");
+        assert_eq!(found(&window, (95, 60)), None, "beside it");
+        assert_eq!(found(&window, (650, 50)), None, "hidden");
+        assert_eq!(found(&window, (150, 335)), None, "a layer of a set");
+
+        let still = dir.join("square.png");
+        let mut encoder = png::Encoder::new(std::fs::File::create(&still).unwrap(), 100, 100);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[250, 250, 0].repeat(100 * 100))
+            .unwrap();
+        let imported = window.run("asset.import", json!({ "path": still }));
+        let asset =
+            disccraft_project::AssetId(imported.get("asset").and_then(Value::as_u64).unwrap());
+        let depth = window.app.session.undo_depth();
+        window.app.replace_psd_layer(menu, star, asset);
+        assert_eq!(window.app.session.undo_depth(), depth + 1, "one step");
+        assert_eq!(window.app.session.undo_label(), Some("Replace"));
+        let after = window.app.session.project.menu(menu).unwrap().clone();
+        assert_ne!(after.background.document(), shown.background.document());
+        assert_eq!(after.graphics, shown.graphics, "no image placed");
+        let boxes =
+            crate::psd_layer_tool::layer_boxes(&window.app.session.project, &after).unwrap();
+        let replaced = boxes.layers.iter().find(|layer| layer.id == star).unwrap();
+        // M6.1535 (9.134): as high as the box, as Encore fits it.
+        assert_eq!(replaced.own, [37, 40, 55, 50], "fitted in its box");
+        assert_eq!(found(&window, (60, 60)), Some(star), "still one");
+        let _ = window.settle();
+    }
+
+    /// M6.1535, Encore CS6 2026-12-25 (docs/encore-behavior.md 9.134): a still dropped goes into the top replacement layer
+    /// whose box is there, as Encore finds it: under a layer that is none (Encore's placed image over it), and in a
+    /// transparent part of its box. Before, the top layer pressed there was taken, and none was found.
+    #[test]
+    fn a_still_dropped_goes_into_a_replacement_layers_box() {
+        #![allow(clippy::unwrap_used)]
+        let dir = disccraft_test_support::TempDir::new("menu-choice-layer-box").unwrap();
+        let (mut window, menu, [art, _, _, _]) = psd_menu(&dir);
+        let frame = disccraft_project::frame_size(&window.app.session.project.settings);
+        let shown = window.app.session.project.menu(menu).unwrap().clone();
+        let boxes =
+            crate::psd_layer_tool::layer_boxes(&window.app.session.project, &shown).unwrap();
+        let star = (boxes.layers.iter())
+            .find(|layer| layer.own == [40, 40, 50, 50])
+            .unwrap()
+            .id;
+        let found = |window: &Window, (x, y): (u16, u16)| {
+            let shown = window.app.session.project.menu(menu).unwrap();
+            window.app.psd_replacement_layer_at(shown, frame, (x, y))
+        };
+        // Play's art (80, 320 to 240, 360) a replacement layer, the Star (in no set, over it) moved onto it.
+        let _ = window.run(
+            "menu.convertPsdLayersToReplacementLayers",
+            json!({ "menu": menu.0, "layers": [art] }),
+        );
+        let moved = json!({"layer": star, "x": 100, "y": 315, "width": 50, "height": 50});
+        let _ = window.run(
+            "menu.movePsdLayers",
+            json!({ "menu": menu.0, "layers": [moved] }),
+        );
+        assert_eq!(found(&window, (120, 340)), Some(art), "under the Star");
+        assert_eq!(found(&window, (120, 362)), None, "the Star alone");
+
+        // A ring put in it: as wide as the box (160 x 145 from 80, 267), its hole (112 to 208, 296 to 383) its own.
+        let ring = dir.join("ring.png");
+        let mut encoder = png::Encoder::new(std::fs::File::create(&ring).unwrap(), 100, 100);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let pixels: Vec<u8> = (0..100 * 100)
+            .flat_map(|at| {
+                let (x, y) = (at % 100, at / 100);
+                let hole = (20..80).contains(&x) && (20..80).contains(&y);
+                if hole {
+                    [0, 0, 0, 0]
+                } else {
+                    [250, 250, 0, 255]
+                }
+            })
+            .collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+        let imported = window.run("asset.import", json!({ "path": ring }));
+        let asset =
+            disccraft_project::AssetId(imported.get("asset").and_then(Value::as_u64).unwrap());
+        window.app.replace_psd_layer(menu, art, asset);
+        assert_eq!(window.app.session.undo_label(), Some("Replace"));
+        let after = window.app.session.project.menu(menu).unwrap().clone();
+        let boxes =
+            crate::psd_layer_tool::layer_boxes(&window.app.session.project, &after).unwrap();
+        let replaced = boxes.layers.iter().find(|layer| layer.id == art).unwrap();
+        assert_eq!(replaced.own, [80, 267, 160, 145]);
+        assert!(!replaced.pressed_at(180, 340), "a hole");
+        assert_eq!(found(&window, (180, 340)), Some(art), "in its hole");
+        assert_eq!(found(&window, (250, 340)), None, "beside it");
+        let _ = window.settle();
+    }
+
+    /// M6.1537: a still dropped on a replacement layer of a menu's PSD is read on a thread of its own before it goes in,
+    /// as one dropped on DiscCraft's replacement layer is: with a still that takes 6 s to read, the drop is answered at
+    /// once, the status bar says it is reading the still, the window goes on, and the layer takes the still once it is
+    /// read, once, in one step. Before, the window's pass read it.
+    #[test]
+    fn a_still_dropped_on_a_psds_replacement_layer_is_read_first() {
+        #![allow(clippy::unwrap_used)]
+        use std::time::{Duration, Instant};
+        const MARK: &str = "Slow replacing still";
+        const READ: Duration = Duration::from_secs(6);
+        let dir = disccraft_test_support::TempDir::new("menu-choice-slow-replace").unwrap();
+        let (mut window, menu, _) = psd_menu(&dir);
+        let shown = window.app.session.project.menu(menu).unwrap().clone();
+        let boxes =
+            crate::psd_layer_tool::layer_boxes(&window.app.session.project, &shown).unwrap();
+        let star = (boxes.layers.iter())
+            .find(|layer| layer.own == [40, 40, 50, 50])
+            .unwrap()
+            .id;
+        let _ = window.run(
+            "menu.convertPsdLayersToReplacementLayers",
+            json!({ "menu": menu.0, "layers": [star] }),
+        );
+        let still = dir.join(format!("{MARK}.png"));
+        let mut encoder = png::Encoder::new(std::fs::File::create(&still).unwrap(), 100, 100);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[250, 250, 0].repeat(100 * 100))
+            .unwrap();
+        let asset = window.app.session.project.add_asset(&still).unwrap();
+        disccraft_photo::let_go_for_tests(MARK);
+        window.app.wait_reads = false;
+        disccraft_photo::slow_reads_for_tests(MARK, READ);
+        let depth = window.app.session.undo_depth();
+        let asked = Instant::now();
+        window.app.replace_psd_layer(menu, star, asset);
+        let asking = asked.elapsed();
+        let told = window.app.status.clone();
+        let waited = window.app.session.undo_depth() == depth;
+        let started = Instant::now();
+        while window.app.session.undo_depth() == depth
+            && started.elapsed() < disccraft_test_support::LONGEST_WAIT
+        {
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        disccraft_photo::slow_reads_for_tests(MARK, Duration::ZERO);
+        assert!(
+            asking < READ,
+            "the drop did not wait for the read: {asking:?}"
+        );
+        assert!(waited && told.contains(MARK), "{told}");
+        assert_eq!(window.app.session.undo_depth(), depth + 1, "one step");
+        assert_eq!(window.app.session.undo_label(), Some("Replace"));
+        for _ in 0..3 {
+            let _ = window.pass(Vec::new());
+        }
+        assert_eq!(window.app.session.undo_depth(), depth + 1, "once");
+    }
+
     /// M6.1518 (docs/encore-behavior.md 9.132): with nothing chosen, the Menu Viewer's right-click **Rename…** is the
     /// menu's, as Encore's (its Rename Menu dialog): the Properties panel's Name field of the menu has the keyboard, as
     /// after Edit ▸ Rename…. It was grey.

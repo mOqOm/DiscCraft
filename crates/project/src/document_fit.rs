@@ -401,6 +401,19 @@ fn lowest_terms(numerator: u128, denominator: u128) -> Option<[u64; 2]> {
     ])
 }
 
+/// M6.1525: the shape of a pixel (width to height) of a menu's frame of `frame` pixels that is 16:9 when `wide`, as
+/// Encore CS6 takes it, in ten-thousandths ([`adobe_pixel`]: NTSC's 0.9091 and 1.2121, PAL's 1.0940 and 1.4587, square
+/// on an HD frame; docs/encore-behavior.md 9.122); [`frame_pixel`]'s on another frame. Encore fits a still dropped on a
+/// replacement layer so (a 100 x 100 one 65 wide in a box 60 high: 9.133).
+#[must_use]
+pub fn encore_frame_pixel(frame: (u16, u16), wide: bool) -> (u32, u32) {
+    let unit = u32::try_from(ADOBE_PIXEL_UNIT).unwrap_or(10_000);
+    match adobe_pixel(frame, wide).and_then(|pixel| u32::try_from(pixel).ok()) {
+        Some(pixel) => (pixel, unit),
+        None => frame_pixel(frame, wide),
+    }
+}
+
 /// The denominator of [`adobe_pixel`]'s pixel aspect ratios.
 const ADOBE_PIXEL_UNIT: u128 = 10_000;
 

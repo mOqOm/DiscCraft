@@ -10,7 +10,10 @@ Choose **File ▸ Check Project…** (Shift+Ctrl+L), click the **Check Project**
 panel, or press F4. In the check window, mark items under **Check for** and press **Start** to run the checks. The
 checks run beside the window, so you can go on working while they look; when they are done, the status bar says
 **Check updated**. Results are listed per item in two columns: **Name** and **Problem**. If an item has multiple problems, they are collapsed into
-"{n} errors". A circle with an × appears before errors, and a triangle with an ! appears before advisories, so you can
+"{n} errors". As in Encore, clicking a line selects its item, and the Properties panel shows it (the viewers stay as they
+are): a button's line selects its menu and the button, the **Disc** line the disc. Double-click a line to open its item
+in its viewer too (a button's menu in the Menu Viewer, with the button selected).
+A circle with an × appears before errors, and a triangle with an ! appears before advisories, so you can
 distinguish them by shape even if colors are hard to see. The colors themselves are chosen to be distinct for all types
 of color vision. The check list and results in the Build panel, as well as layer break verification (a circle with a ✓
 indicates a good location), use the same icons.
@@ -26,7 +29,7 @@ indicates a good location), use the same icons.
 | **Title Button** | Nothing of its own: the Title Button offers only the destinations it can go to ([10.1](10-navigation.md#101-first-play-and-title-button)), and one that is gone appears under **Button Links** |
 | **Playlists** | Empty playlists and slideshows, Chapter Playlists with no entries, slides with invalid Duration |
 | **Overrides** | Override settings |
-| **Remote Menus** | Whether the Remote Menu is a menu. On a Blu-ray, a pop-up menu that no timeline chooses as its **Pop-up Menu**, and no slideshow as its **Remote Menu** (it does not appear on the disc) |
+| **Remote Menus** | Whether the Remote Menu is a menu. On a Blu-ray, a pop-up menu that no timeline chooses as its **Pop-up Menu**, and no slideshow as its **Remote Menu** (it does not appear on the disc), and one without buttons that a timeline or slideshow chooses (it does not pop up either) |
 | **Overlapping Buttons** | Buttons with overlapping Highlights, menus with too many buttons |
 | **Menu Total Size** | Menus without buttons, Duration, mixed 4:3 and 16:9 aspect ratios (SD Blu-ray) |
 | **Disc capacity** | Whether capacity is exceeded, whether bitrate is too low |
@@ -92,6 +95,7 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 | **Orphaned, and it would stop the build: it is left off the disc.** | The disc is built without it. If it belongs on the disc, put right the item's other problem and lead to it; if not, delete it |
 | **The end action is not set.** | Set its end action in the Properties panel |
 | **The end action is Resume, which only a menu can do: playback stops here.** | Choose another end action |
+| **It goes to the last menu, and the project has no menu: playback stops here.** | An end action or override is **Last menu** in a project without menus (after its only menu is deleted, say). Choose another one, or add a menu |
 | **The slideshow has no slides.** | Add pictures to it, or delete it |
 | **The playlist has no items.** | Add items with its `▶` button, or delete it |
 | **The chapter playlist has no entries.** | Add chapters with **Add →**, or delete it |
@@ -99,6 +103,7 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 | **There are more than 99 entries.** | A chapter playlist holds 99 entries: remove some |
 | **A slide's duration must be from 0.5 seconds to 1 hour.** | Change the slide's duration |
 | **No timeline opens this pop-up menu: choose it as the Pop-up Menu in a timeline's properties.** | As it says (a Blu-ray; [16.1](16-bluray.md#161-pop-up-menus)) |
+| **This pop-up menu has no buttons: it does not pop up over the timelines that choose it.** | Add buttons to it, or choose no pop-up menu for those timelines (a Blu-ray; [16.1](16-bluray.md#161-pop-up-menus)) |
 | **Buttons overlap.** | Move or resize the buttons so that their highlights do not overlap (the disc can be built all the same, but some DVD players may not select them well; on a Blu-ray this is a warning) |
 | **There are too many buttons.** | Remove buttons, or spread them over pages (**Add New Page**). A DVD has the first 36: the others are in the menu's picture, but cannot be chosen |
 | **The menu has no buttons.** | Add a button, or delete the menu. If it is meant, leave it: the menu shows its picture, and goes on to its end action after its duration |

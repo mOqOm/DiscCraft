@@ -241,6 +241,7 @@ impl SoundFile {
             }],
             container: sound.container.name().to_string(),
             start_timecode: None,
+            drop_frame_timecode: false,
             file_size: held.len(),
         };
         let seeks = sound.container != Container::Caf;

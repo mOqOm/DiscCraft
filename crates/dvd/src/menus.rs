@@ -34,14 +34,16 @@ mod hd_cache;
 mod play;
 mod room;
 mod run;
+mod shown;
 mod sources;
 mod still_size;
 pub(crate) use play::DVD_BITRATE;
 use play::{Play, PlayFormat};
-use room::PlayOnDisc;
+pub(crate) use room::PlayOnDisc;
 pub use room::{menu_play_seconds, menus_cut};
 pub(crate) use room::{plays, sound_seconds, vob_bits};
 use run::Run;
+pub use shown::{MenuTimes, menu_plays_again, menu_times};
 pub use sources::{MenuBytes, MenuSound};
 pub(crate) use still_size::{StillVideo, still_video};
 pub(crate) use still_size::{
@@ -408,6 +410,11 @@ fn still_times(menu: &Menu, nav_menu: &MenuNav) -> Vec<u8> {
     let Some(seconds) = menu.duration_seconds.filter(|_| !nav_menu.post.is_empty()) else {
         return vec![HELD];
     };
+    still_cells(seconds)
+}
+
+/// The still times of the cells of a menu shown for `seconds`.
+fn still_cells(seconds: u32) -> Vec<u8> {
     // In tenths of a second: the picture itself is shown for 0.4 s before each still time.
     let cell = |still: u32| 10 * still + 4;
     let mut left = cell(seconds.clamp(1, MAX_MENU_SECONDS));
@@ -1120,9 +1127,14 @@ fn motion_cache_key(
 
 /// What the colours of a menu's background video add to the name of what is made of the menu: nothing for those of an
 /// ordinary film (M6.1096: one of HDR or wide colours was drawn as an ordinary film's; M6.1123: the brightest parts of an HDR
-/// film of more light than most were white; M6.1513: the fields of an interlaced one had their colours mixed).
+/// film of more light than most were white; M6.1513: the fields of an interlaced one had their colours mixed; M9.182: and
+/// one whose colours the media readers read otherwise now, [`disccraft_transcode::colours_read_otherwise`]).
 fn hash_background_colours(file: &Path, hasher: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
+    // M9.182: a stream's full range was taken for its box's studio range, and ProRes's own primaries for BT.709's.
+    if disccraft_transcode::colours_read_otherwise(file) {
+        "colours read otherwise".hash(hasher);
+    }
     if !disccraft_transcode::has_wide_colours(file) {
         return;
     }
@@ -1295,6 +1307,17 @@ fn hash_button_videos(
         };
         if project.assets.get(&source.asset).is_some_and(between) {
             (thumbnail.button, "chroma between").hash(hasher);
+        }
+        // M9.182: and one whose colours the media readers read otherwise now in other colours.
+        let read_otherwise = |asset: &disccraft_project::Asset| {
+            disccraft_transcode::colours_read_otherwise(&asset.media_file())
+        };
+        if project
+            .assets
+            .get(&source.asset)
+            .is_some_and(read_otherwise)
+        {
+            (thumbnail.button, "colours read otherwise").hash(hasher);
         }
         // M6.1282: on a DVD it is the title's whole frame, the bars beside the picture too.
         if !source.still && crate::thumbnails::dvd_title(project, source).is_some() {

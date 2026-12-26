@@ -36,7 +36,9 @@ use thiserror::Error;
 
 pub use disccraft_photo::{PsdTreeNode, psd_layer_tree};
 pub use disccraft_project::{Menu, Project, Rect};
-pub use draw::{layer_eyes, layer_places, layer_sets, psd_layer_locked, subpicture_from_png};
+pub use draw::{
+    layer_eyes, layer_places, layer_replacements, layer_sets, psd_layer_locked, subpicture_from_png,
+};
 pub use graphic::{SUBPICTURE_ALPHA, graphic_alpha};
 pub use highlight::HighlightLayer;
 pub use palette::{NORMAL_ENTRY as NORMAL_PALETTE_ENTRY, ycrcb_entry};
@@ -52,6 +54,13 @@ pub enum MenuError {
     /// The menu or one of its inputs is invalid.
     #[error("invalid menu: {0}")]
     Invalid(String),
+    /// M6.1533: a subtitle file, an image script or a subtitle's text that cannot be read or drawn: said as it is
+    /// (the words "invalid menu" before it, twice where a file's name came before, said that a menu was wrong).
+    #[error("{0}")]
+    Subtitles(String),
+    /// M6.1533: a disc label that cannot be made (its picture, DesignCraft), said as it is.
+    #[error("{0}")]
+    Label(String),
     /// A filesystem error occurred.
     #[error("io error: {0}")]
     Io(#[from] Box<std::io::Error>),
@@ -918,6 +927,7 @@ fn menu_psd_additions(
         eyes: draw::layer_eyes(menu),
         places: draw::layer_places(menu),
         sets: draw::layer_sets(menu),
+        replacements: draw::layer_replacements(menu),
     }
 }
 
@@ -1090,9 +1100,10 @@ fn frame_picture(
 /// opened for editing as it is (else it is written out with [`export_menu_psd`]): no button has text of its own, no
 /// button set was moved or resized since (M6.589), no button set went with its deleted button (M6.1254: taken in
 /// again, it was a button again) or is an object now (M6.1259: so too), no layer's eye was set otherwise (M6.1261),
-/// no layer was moved (M6.1331), deleted (M6.1505) or made a button (M6.1523), and a menu of one page has no texts or graphics added (they are written into its PSD, and taking the PSD in again
-/// lets it show them: M6.589, the graphics of a menu opened as its PSD were lost); every page of a menu of pages shows
-/// a page of the PSD (its texts and graphics stay in DiscCraft).
+/// no layer was moved (M6.1331), deleted (M6.1505), made a button (M6.1523) or a replacement layer (M6.1524), and a
+/// menu of one page has no texts or graphics added (they are written into its PSD, and taking the PSD in again lets it
+/// show them: M6.589, the graphics of a menu opened as its PSD were lost); every page of a menu of pages shows a page of
+/// the PSD (its texts and graphics stay in DiscCraft).
 pub fn document_shows_menu(project: &Project, menu: &Menu) -> bool {
     let pages: Vec<&Menu> = project
         .menu_pages(menu.id)
@@ -1117,6 +1128,7 @@ pub fn document_shows_menu(project: &Project, menu: &Menu) -> bool {
             || !page.psd_layer_places.is_empty()
             || !page.deleted_psd_layers.is_empty()
             || !page.psd_layer_sets.is_empty()
+            || !page.psd_replacement_layers.is_empty()
     });
     let added = if pages.len() > 1 {
         !pages.iter().all(|page| {

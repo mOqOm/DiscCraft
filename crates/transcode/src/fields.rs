@@ -115,7 +115,8 @@ pub(crate) fn field_picture(frame: &VideoFrame, top: bool) -> VideoFrame {
             top,
             mean8,
         ))),
-        other @ PixelData::RgbaF32(_) => other.clone(),
+        // (M9.182: NV12 textures, given only to FilmCraft's GPU layer planner, as they are.)
+        other @ (PixelData::RgbaF32(_) | PixelData::Nv12(_)) => other.clone(),
     };
     VideoFrame {
         data,

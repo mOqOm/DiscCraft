@@ -56,7 +56,9 @@ The flow of the finished disc is as follows.
 ## 3.2 Importing Assets
 
 1. Choose **File ▸ Import ▸ Asset…** (Ctrl+I).
-2. Select all asset files and press **Open**. You can also drag and drop from Explorer into the window.
+2. Select the videos, the music and the subtitle file, and press **Open**. You can also drag and drop from Explorer into
+   the window. The photos come in with the slideshow in 3.6 (imported here too, each would be in the Project panel
+   twice).
 
 **Result**: The imported assets appear in the **Project** panel. Assets are not copied; they are used in their original
 location, so do not move them until the build is complete.

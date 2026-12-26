@@ -401,7 +401,7 @@ mod tests {
         };
         let mut sink = MemorySink::default();
         let result = mux_vobs(&input, &mut sink);
-        let told = |error: &crate::mux::MuxError| matches!(error, crate::mux::MuxError::Late(_));
+        let told = |error: &crate::mux::MuxError| matches!(error, crate::mux::MuxError::Late(..));
         assert!(result.as_ref().err().is_none_or(told), "{result:?}");
         result.is_ok().then_some(sink)
     }

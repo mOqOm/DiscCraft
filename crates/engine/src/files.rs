@@ -108,6 +108,7 @@ const UNNAMED: &[(&str, fn(&Value, &mut dyn OpenProject) -> Uses)] = &[
     ("menu.importBluray", of_bluray_import),
     ("preview.open", of_built_disc),
     ("menu.pasteObjects", of_pasted_layers),
+    ("menu.replacePsdLayer", of_replaced_layer),
 ];
 
 /// Whether [`unnamed_files`] knows `command`.
@@ -380,6 +381,18 @@ fn of_pasted_layers(params: &Value, open: &mut dyn OpenProject) -> Uses {
     if !layers {
         return Ok(Vec::new());
     }
+    Ok(open.file()?.map_or_else(Vec::new, |own| {
+        let folder = crate::own_files::menu_folder_of(&own);
+        vec![
+            FileUse::write(folder, "the folder of the project's menu files", SAVE_FIRST)
+                .with_contents(),
+        ]
+    }))
+}
+
+/// M6.1525: the folder of the project's menu files, which a menu's PSD written again with a still in its replacement
+/// layer goes into.
+fn of_replaced_layer(_: &Value, open: &mut dyn OpenProject) -> Uses {
     Ok(open.file()?.map_or_else(Vec::new, |own| {
         let folder = crate::own_files::menu_folder_of(&own);
         vec![

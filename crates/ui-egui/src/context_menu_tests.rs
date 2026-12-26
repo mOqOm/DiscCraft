@@ -451,7 +451,7 @@ fn open(
 
 /// Chooses `row` of `case` in `window` (in `state`) with the mouse (`keys` `None`) or the keys (the context-menu key
 /// or Shift+F10), and says how it went; `window` is back in its state after (made again when that cannot be). Also what
-/// the project became, to compare the mouse's with the keys'. (The menu is opened and closed once first, unless
+/// the project was before and became, to compare the mouse's with the keys'. (The menu is opened and closed once first, unless
 /// `primed` says the last row was of the same case: what the right-click chooses is not the row's doing. `primed` is
 /// left `None` when the window is made again.) And what changed ([`changed`]).
 fn choose(
@@ -460,7 +460,7 @@ fn choose(
     (window, dialogs, primed): (&mut Window, &mut Rc<Cell<usize>>, &mut Option<usize>),
     (case, row): (&Case, &Row),
     keys: Option<bool>,
-) -> (Went, String, Vec<String>) {
+) -> (Went, (String, String), Vec<String>) {
     // (A row before may have left the window without what this one opens on, in a state the window's state compared
     // does not hold: the window is made again.)
     if find_opener(window, case).is_none() {
@@ -565,7 +565,83 @@ fn choose(
         (*window, *dialogs) = bar::window_in(dir, state);
         *primed = None;
     }
-    (went, after.project, what)
+    (went, (before.project, after.project), what)
+}
+
+/// M6.1550: where the project the mouse left (`mouse`, as [`bar::seen`] holds it) and the one the keys left differ: the
+/// path of each value that differs and the two values (cut short), at most [`DIFFERENCES`]. The table said only that they
+/// differed.
+fn project_difference(mouse: &str, keys: &str) -> String {
+    let (Ok(mouse), Ok(keys)) = (
+        serde_json::from_str::<serde_json::Value>(mouse),
+        serde_json::from_str::<serde_json::Value>(keys),
+    ) else {
+        return "(not JSON)".to_owned();
+    };
+    let mut found = Vec::new();
+    differences("", &mouse, &keys, &mut found);
+    found.join("; ")
+}
+
+/// M6.1550: the note for a row whose keys left another project than its mouse did: where the two differ, and where the
+/// projects they began from differ, when they did (`mouse` and `keys`: the project before and after).
+fn otherwise(mouse: &(String, String), keys: &(String, String)) -> String {
+    let began = match mouse.0 == keys.0 {
+        true => String::new(),
+        false => format!(
+            " (they began from other projects: {})",
+            project_difference(&mouse.0, &keys.0)
+        ),
+    };
+    format!(
+        "the keys changed the project otherwise: {}{began}",
+        project_difference(&mouse.1, &keys.1)
+    )
+}
+
+/// The most differences [`project_difference`] tells.
+const DIFFERENCES: usize = 12;
+
+/// [`project_difference`] under `path`.
+fn differences(
+    path: &str,
+    one: &serde_json::Value,
+    other: &serde_json::Value,
+    found: &mut Vec<String>,
+) {
+    use serde_json::Value;
+    if found.len() >= DIFFERENCES || one == other {
+        return;
+    }
+    match (one, other) {
+        (Value::Object(one), Value::Object(other)) => {
+            let keys: BTreeSet<&String> = one.keys().chain(other.keys()).collect();
+            for key in keys {
+                let (one, other) = (one.get(key), other.get(key));
+                differences(
+                    &format!("{path}.{key}"),
+                    one.unwrap_or(&Value::Null),
+                    other.unwrap_or(&Value::Null),
+                    found,
+                );
+            }
+        }
+        (Value::Array(one), Value::Array(other)) if one.len() == other.len() => {
+            for (n, (one, other)) in one.iter().zip(other).enumerate() {
+                differences(&format!("{path}[{n}]"), one, other, found);
+            }
+        }
+        _ => {
+            let cut = |value: &Value| {
+                let text = value.to_string();
+                match text.char_indices().nth(200) {
+                    Some((at, _)) => format!("{}…", text.get(..at).unwrap_or_default()),
+                    None => text,
+                }
+            };
+            found.push(format!("{path}: mouse {} keys {}", cut(one), cut(other)));
+        }
+    }
 }
 
 /// What of the window changed from `before` to `after`, for the table.
@@ -796,10 +872,10 @@ fn every_row_is_chosen(cases: &[Case], allowed: &[(&str, &str, &str)]) {
             let at_the_playhead = case.panel == Panel::TimelineViewer
                 && AT_THE_PLAYHEAD.contains(&row.path.join(" ▸ ").as_str());
             if matches!((&mouse, &keys), (Went::Ran(_), Went::Ran(_)))
-                && by_mouse != by_keys
+                && by_mouse.1 != by_keys.1
                 && !at_the_playhead
             {
-                notes.push("the keys changed the project otherwise");
+                notes.push(otherwise(&by_mouse, &by_keys));
             }
             let grey_for_keys = (GREY_AT_THE_PLAYHEAD.iter())
                 .find(|(grey, _)| case.panel == Panel::TimelineViewer && row.path == [*grey])
@@ -1548,7 +1624,10 @@ fn every_option_is_chosen(
                         && matches!(mouse, Went::Ran(_))
                         && *by_keys != by_mouse
                     {
-                        notes.push("the keys changed the project otherwise");
+                        notes.push(format!(
+                            "the keys changed the project otherwise: {}",
+                            project_difference(&by_mouse, by_keys)
+                        ));
                     }
                     let why = allowed
                         .iter()
@@ -2466,4 +2545,35 @@ fn move_to_folder_greys_what_moves_nothing() {
     let _ = window.click_at(rows[0].2.center(), PointerButton::Primary);
     let _ = window.settle();
     assert_eq!(window.app.session.project.folder_of(highlights), None);
+}
+
+/// M6.1550: the note of a row whose keys left another project than the mouse did says where the two differ, and where the
+/// projects they began from did (the table said only "the keys changed the project otherwise").
+#[test]
+fn where_the_projects_differ_is_told() {
+    let mouse = r#"{"assets":{"4":{"name":"a","offline":true}},"next":[1,2],"slideshows":{"9":{"name":"S"}}}"#;
+    let keys = r#"{"assets":{"4":{"name":"a","offline":false}},"next":[1,3]}"#;
+    assert_eq!(
+        project_difference(mouse, keys),
+        r#".assets.4.offline: mouse true keys false; .next[1]: mouse 2 keys 3; .slideshows: mouse {"9":{"name":"S"}} keys null"#
+    );
+    let long = format!(r#"{{"name":"{}"}}"#, "x".repeat(300));
+    let told = project_difference(&long, r#"{"name":"y"}"#);
+    assert_eq!(
+        told.chars().count(),
+        ".name: mouse ".len() + 201 + r#" keys "y""#.len()
+    );
+    assert!(told.contains("x…"), "{told}");
+    let made = |began: &str, project: &str| (began.to_owned(), project.to_owned());
+    let difference = project_difference(mouse, keys);
+    assert_eq!(
+        otherwise(&made("{}", mouse), &made("{}", keys)),
+        format!("the keys changed the project otherwise: {difference}")
+    );
+    assert_eq!(
+        otherwise(&made(r#"{"a":1}"#, mouse), &made(r#"{"a":2}"#, keys)),
+        format!(
+            "the keys changed the project otherwise: {difference} (they began from other projects: .a: mouse 1 keys 2)"
+        )
+    );
 }

@@ -308,6 +308,9 @@ pub struct BuildReport {
     /// DiscCraft converted at a bit rate it worked out itself and that is not in time beside its title's sound
     /// (`disccraft_dvd::OverRoom::Own`).
     pub warnings: Vec<Problem>,
+    /// M6.1532: the folders of the other kind's disc made before in the folder the disc was built in ([`other_discs`]),
+    /// left as they are.
+    pub other_discs: Vec<PathBuf>,
 }
 
 /// Asks the transcodes of the running build or Transcode Now to stop (Encore's Progress panel ▸ Stop). The job
@@ -642,6 +645,61 @@ pub fn output_files(options: &BuildOptions) -> Vec<PathBuf> {
     files
 }
 
+/// M6.1532: the folders of the other kind's disc in the folder a disc folder of `kind` is built in: a Blu-ray's `BDMV`
+/// and `CERTIFICATE` where a DVD is built, a DVD's `VIDEO_TS` and `AUDIO_TS` where a Blu-ray is (the place chosen is a
+/// disc folder already, or the same name is built as the other kind). A build takes away only the files of its own kind
+/// made before, so the other disc stays beside the new one, where a player, or a check of the folder, may take it. It may
+/// be the only copy of that disc, so it is told, not taken away. Nothing for an image or a DDP image: either holds its
+/// own disc only. M6.1541: nor when none of them holds a file ([`holds_a_file`]).
+#[must_use]
+pub fn other_discs(kind: DiscKind, options: &BuildOptions) -> Vec<PathBuf> {
+    if options.output != OutputKind::Folder {
+        return Vec::new();
+    }
+    let names: &[&str] = match kind {
+        DiscKind::Dvd => &BD_ROOT_NAMES,
+        DiscKind::BluRay => &DVD_ROOT_NAMES,
+    };
+    let found: Vec<PathBuf> = names
+        .iter()
+        .filter_map(|name| source::child(&options.path, name))
+        .collect();
+    // M6.1541: only when one of them holds a file: folders with nothing but folders in them are no disc a player or a
+    // check takes (they were told as one: a DVD's `AUDIO_TS`, which is empty, left after its `VIDEO_TS` was deleted).
+    let mut looks = MOST_LOOKED_IN_OTHER_DISCS;
+    if found.iter().any(|folder| holds_a_file(folder, &mut looks)) {
+        found
+    } else {
+        Vec::new()
+    }
+}
+
+/// M6.1541: how many entries of the other kind's folders [`other_discs`] looks at, at the most, for a file in them.
+const MOST_LOOKED_IN_OTHER_DISCS: usize = 4096;
+
+/// Whether the folder `dir`, or a folder in it, holds anything but folders (a file, a link), with `looks` entries
+/// looked at at the most: past them, or where a folder cannot be read, it is taken to (it is told rather than not).
+fn holds_a_file(dir: &Path, looks: &mut usize) -> bool {
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return true;
+        };
+        for entry in entries {
+            let Some(left) = looks.checked_sub(1) else {
+                return true;
+            };
+            *looks = left;
+            // (Its own kind, a link not followed: a link is something.)
+            match entry.and_then(|entry| Ok((entry.file_type()?, entry.path()))) {
+                Ok((kind, path)) if kind.is_dir() => folders.push(path),
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
 /// M6.681: what the output path cannot be, said before the long part of the build rather than at its end: an image
 /// whose name is a folder there, a disc folder (or DDP folder) whose name is a file there, and (on Windows) a name in
 /// the path that ends with a dot or a space, which Windows takes off when it makes the folder (the build then made
@@ -890,7 +948,11 @@ pub fn build_with_progress(
     // M6.1499: what a file the build reads that went or changed while it ran did is said with the error it ended with.
     let watched = disccraft_dvd::Watched::of(project);
     let built = build_output(project, options, (cache.as_path(), started), progress)
-        .map(|report| BuildReport { left_off, ..report })
+        .map(|report| BuildReport {
+            left_off,
+            other_discs: other_discs(project.settings.kind, options),
+            ..report
+        })
         .map_err(|error| {
             if was_stopped(&error) {
                 error
@@ -1345,6 +1407,7 @@ fn report_from_bd(project: &Project, report: BdBuildReport, started: Instant) ->
                 message: format!("timeline {} {}", late.timeline.0, late.problem(project)),
             })
             .collect(),
+        other_discs: Vec::new(),
     }
 }
 
@@ -1759,6 +1822,7 @@ fn report_from_dvd(report: &DvdBuildReport, started: Instant) -> BuildReport {
         layer_break: None,
         left_off: Vec::new(),
         warnings: Vec::new(),
+        other_discs: Vec::new(),
     }
 }
 
@@ -1776,6 +1840,56 @@ mod tests {
     use disccraft_udf::tree::{TreeContent, TreeFile};
     use std::error::Error;
     use std::path::{Path, PathBuf};
+
+    /// M6.1541: the other kind's folders in a disc folder are told ([`super::other_discs`]) when one of them holds a file,
+    /// however deep and whatever the case of their names, all of them then (a DVD's empty `AUDIO_TS` too); folders with
+    /// nothing in them but folders are no disc. Before, an empty `AUDIO_TS` left after its `VIDEO_TS` was deleted, or a
+    /// `CERTIFICATE` with its empty `BACKUP`, was told as a disc made before that a player may play.
+    #[test]
+    fn empty_folders_are_no_other_disc() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("other-discs-empty")?;
+        let disc = dir.join("disc");
+        let folder = BuildOptions {
+            output: OutputKind::Folder,
+            path: disc.clone(),
+            cache: None,
+            audio_language: None,
+            project_cache: None,
+        };
+        let told = |kind| super::other_discs(kind, &folder);
+        std::fs::create_dir_all(disc.join("AUDIO_TS"))?;
+        std::fs::create_dir_all(disc.join("CERTIFICATE").join("BACKUP"))?;
+        std::fs::create_dir_all(disc.join("bdmv").join("PLAYLIST"))?;
+        assert!(
+            told(DiscKind::BluRay).is_empty(),
+            "{:?}",
+            told(DiscKind::BluRay)
+        );
+        assert!(told(DiscKind::Dvd).is_empty(), "{:?}", told(DiscKind::Dvd));
+        // A file deep in one of them: all of them.
+        std::fs::write(
+            disc.join("bdmv").join("PLAYLIST").join("00000.mpls"),
+            b"MPLS",
+        )?;
+        assert_eq!(
+            told(DiscKind::Dvd),
+            [disc.join("bdmv"), disc.join("CERTIFICATE")]
+        );
+        std::fs::create_dir_all(disc.join("VIDEO_TS"))?;
+        assert!(told(DiscKind::BluRay).is_empty());
+        std::fs::write(disc.join("VIDEO_TS").join("VIDEO_TS.IFO"), b"DVDVIDEO-VMG")?;
+        assert_eq!(
+            told(DiscKind::BluRay),
+            [disc.join("VIDEO_TS"), disc.join("AUDIO_TS")]
+        );
+        // An image holds its own disc only, as before.
+        let iso = BuildOptions {
+            output: OutputKind::Iso,
+            ..folder.clone()
+        };
+        assert!(super::other_discs(DiscKind::BluRay, &iso).is_empty());
+        Ok(())
+    }
 
     /// M6.1189: a project's transcodes are moved while another program reads one of them for a moment (Windows
     /// renames no folder with a file open in it: access denied). Before, they stayed behind, and the next build

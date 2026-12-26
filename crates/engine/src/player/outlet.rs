@@ -13,6 +13,9 @@ use super::{AudioFeed, OutputTime};
 const SOUND_WAIT: Duration = Duration::from_millis(300);
 /// What comes next was started that much before the end of the sound that plays, or more: not where that ends (M6.1521).
 const EARLY: Duration = Duration::from_millis(5);
+/// How late the next picture of a playback's file may be before the playback is said to have fallen behind, in seconds (M6.1540):
+/// more than a slow picture or two.
+const PICTURES_LATE: f64 = 0.2;
 
 /// The sound for an audio output's callback: a playback's, then the next one's.
 #[derive(Clone, Debug)]
@@ -37,6 +40,15 @@ impl Sound {
         Arc::ptr_eq(&self.feed.shared, &feed.shared)
     }
 
+    fn is_short(&self) -> bool {
+        self.feed.shared.queue.lock().is_ok_and(|queue| queue.short)
+    }
+
+    /// M6.1540: whether its playback's pictures are not there in time: the decoder is held up, or too slow.
+    fn is_unseen(&self) -> bool {
+        self.clock().late(self.length) > PICTURES_LATE
+    }
+
     fn clock(&self) -> &super::Clock {
         &self.feed.shared.clock
     }
@@ -49,6 +61,8 @@ struct Feeds {
     over: Option<Instant>,
     /// M6.1521: since when `now`, which comes after another, waits for its first picture.
     waits: Option<Instant>,
+    /// M6.1528: [`AudioOutlet::fell_behind`], up to `now`.
+    behind: bool,
     /// The sounds that come after it, one after the other: more than one when the window is ahead of the output (M6.1521).
     next: VecDeque<Sound>,
     /// Those before `now`, the last one last: let go of outside the output's callback, which is not to wait for memory given
@@ -68,6 +82,7 @@ impl AudioOutlet {
                 now: Sound::new(feed),
                 over: None,
                 waits: None,
+                behind: false,
                 next: VecDeque::new(),
                 before: Vec::with_capacity(4),
             })),
@@ -93,6 +108,7 @@ impl AudioOutlet {
     pub fn then(&self, next: AudioFeed, length: f64) {
         self.ends(length);
         let mut feeds = self.feeds();
+        feeds.behind |= feeds.over.is_some();
         feeds.next.push_back(Sound::new(next));
         let before = std::mem::take(&mut feeds.before);
         // (The last one is asked for its clock while the one after it waits.)
@@ -127,12 +143,22 @@ impl AudioOutlet {
             return;
         }
         feed.output_as(&feeds.now.feed, false);
+        feeds.behind = true;
         let next = std::mem::take(&mut feeds.next);
         let before = std::mem::replace(&mut feeds.before, Vec::with_capacity(4));
         let now = std::mem::replace(&mut feeds.now, Sound::new(feed));
         (feeds.over, feeds.waits) = (None, Some(Instant::now()));
         drop(feeds);
         drop((next, before, now));
+    }
+
+    /// M6.1528: nothing comes after the sound that plays now: what was given with [`Self::then`] is let go of (it goes on
+    /// elsewhere than it was to).
+    pub fn alone(&self) {
+        let mut feeds = self.feeds();
+        let next = std::mem::take(&mut feeds.next);
+        drop(feeds);
+        drop(next);
     }
 
     /// M6.1521: plays nothing until the next [`Self::play`], and what is left of the sound that played is not heard any more:
@@ -149,6 +175,19 @@ impl AudioOutlet {
                 waits: std::sync::atomic::AtomicBool::new(false),
             }),
         });
+    }
+
+    /// Whether the sound was not without a break so far (M6.1528): what came next was not there in time ([`Self::then`]) or was not
+    /// known before ([`Self::play`]), or the sound of a playback was decoded, or asked for, too late. On a computer that keeps
+    /// up it is `false` as long as each playback was made ready. M6.1540: also whether the pictures of a playback are late now
+    /// while its sound goes on: its decoder is held up ([`PICTURES_LATE`]; asked for at every buffer, none is missed).
+    #[must_use]
+    pub fn fell_behind(&self) -> bool {
+        let feeds = self.feeds();
+        feeds.behind
+            || feeds.now.is_short()
+            || feeds.now.is_unseen()
+            || feeds.before.iter().any(Sound::is_unseen)
     }
 
     /// M6.1484: [`AudioFeed::picture_waits`], for what plays now and what comes after it.
@@ -215,6 +254,7 @@ impl Feeds {
             let left = left.filter(|left| *left <= frames);
             let wanted = left.unwrap_or(frames);
             let mut taken = queue.take(rest, channels, wanted);
+            queue.short |= taken < wanted && !queue.done;
             if left.is_some() && queue.done {
                 taken = wanted;
             }
@@ -255,6 +295,7 @@ impl Feeds {
         self.now.feed.output_as(&before.feed, on);
         self.over = None;
         self.waits = (!follows).then_some(since);
+        self.behind |= !follows || !on || before.is_short();
         self.before.push(before);
         follows
     }
@@ -405,6 +446,7 @@ mod tests {
             all.extend(played(&outlet, 960, 0.02));
             let wanted = [vec![0.5; sound], vec![0.0; silent], vec![0.25; 920]];
             assert_eq!(all, wanted.concat());
+            assert!(!outlet.fell_behind());
             let start = next.shared.clock.get().unwrap() - zero;
             assert!((start.as_secs_f64() - length).abs() < 1e-6);
             let (first, next) = (first.shared.queue.lock(), next.shared.queue.lock());
@@ -424,6 +466,7 @@ mod tests {
         outlet.then(next.clone(), 0.01);
         let all = played(&outlet, 960, 0.0);
         assert_eq!(all, [vec![0.5; 480], vec![0.0; 480]].concat());
+        assert!(outlet.fell_behind());
         assert_eq!(played(&outlet, 480, 0.02), vec![0.0; 480]);
         let _ = next.shared.clock.start();
         assert_eq!(played(&outlet, 480, 0.03), vec![0.25; 480]);
@@ -433,6 +476,40 @@ mod tests {
         assert_eq!(played(&outlet, 480, 0.04), vec![0.0; 480]);
         let _ = other.shared.clock.start();
         assert_eq!(played(&outlet, 480, 0.05), vec![0.75; 480]);
+    }
+
+    /// M6.1528: what is not decoded in time, or is given after the sound before it is over, is said to be behind.
+    #[test]
+    fn it_says_when_it_fell_behind() {
+        let slow = feed(started(0.0), 0.0, 100, 0.5);
+        slow.shared.queue.lock().unwrap().done = false;
+        let outlet = AudioOutlet::new(slow);
+        assert!(!outlet.fell_behind());
+        let _ = played(&outlet, 480, 0.0);
+        assert!(outlet.fell_behind());
+
+        let outlet = AudioOutlet::new(feed(started(0.0), 0.0, 48_000, 0.5));
+        outlet.ends(0.01);
+        assert_eq!(played(&outlet, 960, 0.0)[480..], vec![0.0; 480]);
+        assert!(!outlet.fell_behind());
+        outlet.then(feed(ready(), 0.01, 48_000, 0.25), 0.01);
+        assert!(outlet.fell_behind());
+
+        // M6.1540: the pictures, up to so many seconds, of a playback of 0.8 seconds that is over.
+        for (pictures, behind) in [
+            (None, false),
+            (Some(0.5), true),
+            (Some(0.7), false),
+            (Some(f64::INFINITY), false),
+        ] {
+            let sound = feed(started(10.0), 0.0, 48_000, 0.5);
+            if let Some(until) = pictures {
+                sound.shared.clock.hands(until);
+            }
+            let outlet = AudioOutlet::new(sound);
+            outlet.ends(0.8);
+            assert_eq!(outlet.fell_behind(), behind, "{pictures:?}");
+        }
     }
 
     /// M6.1521: at a join the sound waits [`SOUND_WAIT`] at most for the next clip's first picture, and then goes on from the
@@ -507,7 +584,13 @@ mod tests {
     #[test]
     fn pictures_that_end_early_do_not_hold_up_the_next() {
         let before = Player::start_black(None, (0.0, 100.0), 30.0, None, 1.0);
-        let next = Player::start_ready((None, None), (0.0, Some(1.0), false), 30.0, None, 1.0);
+        let next = Player::start_ready(
+            (None, None),
+            (0.0, Some(1.0), false),
+            (30.0, None),
+            None,
+            1.0,
+        );
         let begun = Instant::now();
         while before.clock.get().is_none() || !next.clock.ready.load(Ordering::Acquire) {
             assert!(begun.elapsed() < disccraft_test_support::LONGEST_WAIT);

@@ -634,9 +634,13 @@ impl DiscCraftApp {
                 self.session.project.menu(menu)?.graphics.get(index)
             })
             .map(|graphic| graphic.replacement);
+        // M6.1524 (9.133): and every layer of the menu's PSD chosen, in a button set or not.
         m.action(
             Action::ConvertToReplacementLayer,
-            target.is_some_and(|menu| !self.graphics_to_replace(menu).is_empty()),
+            target.is_some_and(|menu| {
+                !self.graphics_to_replace(menu).is_empty()
+                    || !self.psd_layers_to_replace(menu).is_empty()
+            }),
         );
         m.action(
             Action::ConvertToObject,

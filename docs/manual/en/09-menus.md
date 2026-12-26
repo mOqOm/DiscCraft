@@ -280,14 +280,41 @@ the arrows below the viewer.
   color of the color set's highlight group 1). The buttons are added after the others, the lowest layer first, named as
   the layers and linked nowhere. The new buttons are selected, and one **Undo** takes it back (the step is **Convert to
   Buttons**). Converting alone does not change how the menu looks (in the Monitor and on the disc); move a button and
-  its set is drawn there. The Layers panel shows the sets, and the PSD that **Edit Menu in PhotoCraft** opens has them
-  too; the imported PSD file is not changed. It is grey with a layer of a set chosen (with other layers too), for a
-  hidden layer, a clipped layer or one clipped to, a layer named `(=1)` or `(%)`, the PSD's Background, and on a menu
-  that shows a later page
+  its set is drawn there. On a PSD with pages, a layer every page shows (at the top level, no button) becomes a button
+  of the first page, and the later pages no longer show it (they show no button of the top level). The Layers panel shows the sets, and the PSD that **Edit Menu in PhotoCraft** opens has them
+  too; the imported PSD file is not changed. As in Encore, a hidden layer stays hidden in its set; a clipped layer goes
+  into its set alone and is no longer clipped (it is drawn whole); a layer that others are clipped to takes them into
+  its set (still clipped), its `(=1)` of its own shape; a layer named `(=1)` (to `(=3)`) becomes its set's highlight
+  itself (hidden, no other `(=1)` is made), but a `(=1)` or `(%)` layer made a replacement layer (**(!)** in the place
+  of its mark) stays a replacement layer in its set, shown, with a `(=1)` of its shape over it; a set is named
+  without the layer's `(=n)`, `(%)` or `(!)` mark. With
+  layers of sets chosen with others, the others are converted (the layers of sets stay as they are). It is grey with
+  only layers of sets chosen, for the PSD's Background, and on a menu that shows a later page
 - Use **Object ▸ Convert to Replacement Layer** (Ctrl+J) to turn selected images or shapes into replacement layers
   (marked with **(!)** in the Layers panel), each image of what is selected together too (what is selected stays). Dragging a still image from the Project panel onto it replaces the layer
   content (centered and sized to fit while maintaining shape; layer opacity, shadow, and rotation remain unchanged).
   Dropping elsewhere creates a new layer. Use **Convert to Object** to revert to a normal layer
+- On a menu made from a PSD, **Convert to Replacement Layer** works on the PSD's layers chosen with the **Direct Select
+  Tool** too, as in Encore (a layer of a button set too, and with images chosen with it). It puts **(!)** in front of
+  each layer's name (in the Layers panel, and in the PSD that **Edit Menu in PhotoCraft** opens), and what is chosen
+  stays. One **Undo** takes it back (the step is **Convert to Replacement Layers**). The menu looks as it did, and the
+  imported PSD file is not changed. A layer whose name has `(!)` in the file is a replacement layer from the start. A
+  layer in no set whose name begins with `(=1)` to `(=3)` or `(%)` is taken too, the **(!)** in the place of that mark
+  (`(=1) logo` becomes `(!) logo`), as in Encore. It is grey for a highlight or video frame layer of a button set, a
+  button set or page group (`(+)`, `(#)`), and for the PSD's Background
+- Dragging a still image from the Project panel onto a replacement layer of the PSD makes the still the layer's picture,
+  as in Encore: the top replacement layer shown whose box (where it draws, after its mask) is at that place, also in a
+  transparent part of the box and under other layers. On a hidden layer, or a part a mask hides, the still is placed as
+  a new image. The still keeps its shape (its pixel aspect ratio too, as its file has it: as in Encore, not as
+  **Interpret Footage…** sets it) and goes in the middle of the box, as wide as the
+  box or as high, whichever changes the still's own size less, as Encore sizes it: so it may stand out of the box on
+  the other side (a square still in a box 160 × 30 is 160 wide and 145 high), and a mask still cuts it. The layer keeps its name, its
+  place among the layers, its eye and its button set, and one **Undo** takes it back (the step is **Replace**). The
+  imported PSD file is not changed: the PSD with the still in it is written into the folder of the project's menu
+  files. A layer moved with the **Direct Select Tool** takes the still in the box where it was moved. The button whose
+  set holds the layer covers the set as it is with the still, as when a layer of the set is moved. The still and the
+  PSD are read first, in the background (the status bar says what is being read). The PSD written has the menu's PSD's
+  name, with -2, -3 and on when that name is taken (the PSD of an earlier drop gives its name without the number)
 - **Window ▸ Character** (F3) shows settings only for the selected text or button text (same rows as Properties). If nothing
   is selected, it shows settings for the next text you type: Size, Color, Font, Style, Formatting.
 

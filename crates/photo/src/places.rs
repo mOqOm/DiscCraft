@@ -70,8 +70,8 @@ pub struct PsdLayerBox {
     /// only this is drawn to find its opaque pixels; all of the largest one took a gigabyte).
     pub on_canvas: [i64; 4],
     /// M6.1523: whether it can be made a button set of its own ([`crate::LayerSet`], Encore's Convert to Button on it):
-    /// in no button set and no `(#)` group, no `(=n)`, `(%)`, `(+)` or `(#)` layer, neither clipped nor the base a layer
-    /// above is clipped to.
+    /// in no button set and no `(#)` group, no `(+)` or `(#)` layer (M6.1535: a `(=n)` or `(%)` one, clipped or clipped
+    /// to can, as in Encore: docs/encore-behavior.md 9.134).
     pub free: bool,
 }
 
@@ -892,6 +892,7 @@ mod tests {
             set,
             highlight: set + 1,
             color: colour,
+            replacement: false,
         };
         let sets = [
             set(dot, 100),

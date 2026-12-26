@@ -25,6 +25,8 @@ pub(crate) struct BuildDone {
     /// M6.1398: what the build found that a player may not play right, the disc made all the same, by item (a clip DiscCraft
     /// converted at a bit rate of its own that a Blu-ray player may not have in time).
     late: Vec<crate::check_window::CheckRow>,
+    /// M6.1532: what is said of the other kind's disc left in the folder ([`other_disc_words`]).
+    other_disc: Option<String>,
 }
 
 impl BuildDone {
@@ -49,6 +51,7 @@ impl BuildDone {
                 .map(|left| left.name.clone())
                 .collect(),
             late: crate::check_window::check_rows(project, &found.iter().collect::<Vec<_>>()),
+            other_disc: other_disc_words(&report.other_discs),
         }
     }
 
@@ -59,6 +62,35 @@ impl BuildDone {
             ..Self::default()
         }
     }
+}
+
+/// M6.1532: what to say of the other kind's disc made before that the folder a disc was built in holds, `folders`
+/// ([`disccraft_build::other_discs`]: a Blu-ray's `BDMV` and `CERTIFICATE`, or a DVD's `VIDEO_TS` and `AUDIO_TS`): the
+/// build left it as it is (it may be the only copy of it), and a player may play that one. `None` without any.
+pub(crate) fn other_disc_words(folders: &[PathBuf]) -> Option<String> {
+    let first = folders.first()?;
+    let place = first.parent()?.display().to_string();
+    let blu_ray = first.file_name().is_some_and(|name| {
+        (disccraft_project::BD_ROOT_NAMES.iter()).any(|bd| name.eq_ignore_ascii_case(bd))
+    });
+    let names: Vec<String> = (folders.iter())
+        .filter_map(|folder| folder.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let names = names.join(", ");
+    Some(if blu_ray {
+        tlf!(
+            "{place} also holds a Blu-ray made before ({names}): it is left as it is, and a player may play that one. Build into another folder, or delete it yourself.",
+            place = place,
+            names = names
+        )
+    } else {
+        tlf!(
+            "{place} also holds a DVD made before ({names}): it is left as it is, and a player may play that one. Build into another folder, or delete it yourself.",
+            place = place,
+            names = names
+        )
+    })
 }
 
 /// Titles, chapters and size, as the Build panel's Result has them.
@@ -144,6 +176,10 @@ impl DiscCraftApp {
                     ui.add_space(crate::theme::GAP);
                     ui.label(tl!("The disc was made, but a player may not play it right here:"));
                     crate::build_panel::warning_rows(ui, &done.late);
+                }
+                if let Some(words) = &done.other_disc {
+                    ui.add_space(crate::theme::GAP);
+                    crate::theme::status_label(ui, crate::theme::Status::Warning, words.as_str());
                 }
             });
         if open_folder && let Some(place) = &done.place {
@@ -285,6 +321,7 @@ mod tests {
                 code: "timelineBitrateTooHigh".to_owned(),
                 message,
             }],
+            other_discs: Vec::new(),
         };
         let done = super::BuildDone::built(&report, &window.app.session.project);
         window.app.say_done(done);

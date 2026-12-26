@@ -30,7 +30,7 @@ fn silent_wav(path: &Path, samples: u32) {
 }
 
 /// `frames` grey pictures of `standard` as a DVD's MPEG-2 elementary stream, which goes on the disc as it is.
-fn grey_video(path: &Path, frames: u32, standard: VideoStandard) {
+pub(crate) fn grey_video(path: &Path, frames: u32, standard: VideoStandard) {
     let (coded, height, gop_size) = match standard {
         VideoStandard::Ntsc => (disccraft_mpeg2venc::Standard::Ntsc, 480_u16, 15_u16),
         VideoStandard::Pal => (disccraft_mpeg2venc::Standard::Pal, 576, 12),

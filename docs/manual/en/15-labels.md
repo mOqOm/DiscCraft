@@ -95,9 +95,9 @@ ending in `.psd`, or name its location in `DISCCRAFT_DESIGNCRAFT_CLI`.
 | Option | Description |
 |---|---|
 | `--out <Name>.psd` | Output as PSD instead of DesignCraft |
-| `--inner 43`, `--outer 118` | Printable area (mm) |
+| `--inner 43`, `--outer 118` | Printable area (mm): the ring's diameters, 15 to 120, the inner one at least 1 mm less than the outer one (others are refused) |
 | `--menu <Menu Name>` / `--menu none` | Menu to use as background / No background |
 | `--title <Title>` | Title for the upper half |
 | `--no-chapters` | Do not include the chapter list |
-| `--dpi 600` | PSD resolution |
+| `--dpi 600` | PSD resolution: 150 to 600 (others are refused) |
 | `--link` | Link to the project and save the project |

@@ -413,7 +413,8 @@ mod tests {
             assert_eq!(told.recv(), Ok(true), "{end}");
             // A second one beside it, done first: the build goes on as before.
             let dir = disccraft_test_support::TempDir::new("no-disc").unwrap();
-            let mut check = crate::disc_check::DiscCheck::start(dir.path().to_path_buf(), false);
+            let mut check =
+                crate::disc_check::DiscCheck::start(dir.path().to_path_buf(), false, None);
             wait(&mut || check.poll());
             assert!(is_at_full_speed(), "{end}");
             drop(go);

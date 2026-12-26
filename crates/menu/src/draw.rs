@@ -932,9 +932,14 @@ pub fn layer_places(menu: &Menu) -> Vec<disccraft_photo::LayerPlace> {
 }
 
 /// The layers of `menu`'s PSD it made buttons (M6.1523, [`Menu::psd_layer_sets`]), in its order, at most
-/// [`disccraft_photo::MOST_LAYER_SETS`].
+/// [`disccraft_photo::MOST_LAYER_SETS`]. M6.1548: each with whether it made the layer a replacement layer too
+/// ([`disccraft_photo::LayerSet::replacement`]).
 #[must_use]
 pub fn layer_sets(menu: &Menu) -> Vec<disccraft_photo::LayerSet> {
+    if menu.psd_layer_sets.is_empty() {
+        return Vec::new();
+    }
+    let replacements = layer_replacements(menu);
     menu.psd_layer_sets
         .iter()
         .take(disccraft_photo::MOST_LAYER_SETS)
@@ -943,8 +948,24 @@ pub fn layer_sets(menu: &Menu) -> Vec<disccraft_photo::LayerSet> {
             set: set.set,
             highlight: set.highlight,
             color: set.color,
+            replacement: replacements.binary_search(&set.layer).is_ok(),
         })
         .collect()
+}
+
+/// The layers of `menu`'s PSD it made replacement layers (M6.1524, [`Menu::psd_replacement_layers`]), each once, at most
+/// [`disccraft_project::MAX_PSD_REPLACEMENT_LAYERS`].
+#[must_use]
+pub fn layer_replacements(menu: &Menu) -> Vec<u32> {
+    let mut layers: Vec<u32> = menu
+        .psd_replacement_layers
+        .iter()
+        .take(disccraft_project::MAX_PSD_REPLACEMENT_LAYERS)
+        .copied()
+        .collect();
+    layers.sort_unstable();
+    layers.dedup();
+    layers
 }
 
 /// M6.1512: whether the layer `found` of `menu`'s PSD is locked as Encore locks the bottom one (docs/encore-behavior.md

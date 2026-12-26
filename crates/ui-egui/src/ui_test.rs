@@ -18,6 +18,22 @@ use crate::sandbox::Sandbox;
 /// The window's size (points).
 const SCREEN: egui::Vec2 = egui::vec2(1600.0, 1000.0);
 
+/// M6.1528: does `attempt`, a playback, until it goes as wanted (`Ok`). One that did not (`Err`: what came instead) fails the
+/// test, unless the playback itself says that it fell behind (`true`: a clip not ready in time, or left behind): then the
+/// computer was too busy for it, and it is played again.
+#[track_caller]
+pub(crate) fn unless_behind(mut attempt: impl FnMut() -> Result<(), (String, bool)>) {
+    let started = std::time::Instant::now();
+    while let Err((found, behind)) = attempt() {
+        assert!(behind, "in time: {found}");
+        assert!(
+            started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+            "never in time: {found}"
+        );
+        eprintln!("played again (it fell behind): {found}");
+    }
+}
+
 /// A window of DiscCraft with no project's welcome screen, in the sandbox (no program started, no disc written, no
 /// sound played, no update asked for); file dialogs are cancelled unless [`Window::answer_dialogs`] says otherwise.
 pub(crate) struct Window {

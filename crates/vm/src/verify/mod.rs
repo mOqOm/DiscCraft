@@ -65,7 +65,8 @@ pub struct Problem {
     /// How bad it is.
     pub severity: Severity,
     /// What kind of problem it is, for a program reading the report: `missing-file`, `unreadable`, `parse`,
-    /// `truncated`, `size`, `backup`, `reference`, `range`, `layout`, `not-a-disc`; of the streams ([`verify_streams`])
+    /// `truncated`, `size`, `backup`, `reference`, `range`, `layout`, `not-a-disc`, `two-discs` (M6.1532: a folder
+    /// that holds both a DVD-Video and a Blu-ray, a warning); of the streams ([`verify_streams`])
     /// also `headers`, `level`, `buffer`, `timing`, `transport`.
     pub kind: &'static str,
     /// The file it is in or about, from the disc's root (`VIDEO_TS/VTS_01_0.IFO`, `BDMV/PLAYLIST/00001.mpls`);
@@ -181,11 +182,50 @@ pub fn counted(count: usize, what: &str) -> String {
 }
 
 /// Checks the built disc at `path`: a disc image (an ISO), a DDP image's folder, the folder that holds `VIDEO_TS` or
-/// `BDMV`, or that `VIDEO_TS` or `BDMV` folder itself. Never fails: what cannot be read is a problem of the report.
+/// `BDMV`, or that `VIDEO_TS` or `BDMV` folder itself. Never fails: what cannot be read is a problem of the report. A
+/// folder that holds both is checked as a DVD-Video ([`verify_disc_as`] chooses).
 #[must_use]
 pub fn verify_disc(path: &Path) -> VerifyReport {
+    verify_disc_as(path, None)
+}
+
+/// [`verify_disc`], and of a folder that holds both a DVD-Video and a Blu-ray, the one of `format` (M6.1532; `None`:
+/// the DVD-Video). The report says that both are there (a warning `two-discs`), and its format which was checked.
+#[must_use]
+pub fn verify_disc_as(path: &Path, format: Option<DiscFormat>) -> VerifyReport {
+    // M6.1531: what is not there says so (it was a folder that "holds neither VIDEO_TS/VIDEO_TS.IFO nor
+    // BDMV/index.bdmv").
+    if path.try_exists().is_ok_and(|there| !there) {
+        let mut out = Out::default();
+        out.error(
+            "not-a-disc",
+            "",
+            "",
+            format!("{} does not exist", path.display()),
+        );
+        return out.into_report(None);
+    }
+    // M6.1543: a DiscCraft project given for its disc is said to be one: it was read as a disc image, "cut short or
+    // damaged".
+    if path.is_file()
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dcproj"))
+    {
+        let mut out = Out::default();
+        out.error(
+            "not-a-disc",
+            "",
+            "",
+            format!(
+                "{} is a DiscCraft project, not a built disc: build it, then check the folder or the image it was built into",
+                path.display()
+            ),
+        );
+        return out.into_report(None);
+    }
     match DiscFiles::open(path) {
-        Ok(files) => verify_files(&files),
+        Ok(files) => verify_files_as(&files, format),
         Err(error) => {
             let mut out = Out::default();
             out.error(
@@ -203,7 +243,13 @@ pub fn verify_disc(path: &Path) -> VerifyReport {
 /// them is read.
 #[must_use]
 pub fn verify_streams(path: &Path) -> VerifyReport {
-    let mut report = verify_disc(path);
+    verify_streams_as(path, None)
+}
+
+/// [`verify_streams`] of the disc of `format` in a folder that holds both ([`verify_disc_as`], M6.1532).
+#[must_use]
+pub fn verify_streams_as(path: &Path, format: Option<DiscFormat>) -> VerifyReport {
+    let mut report = verify_disc_as(path, format);
     if report.format != Some(DiscFormat::Hdmv) {
         return report;
     }
@@ -222,6 +268,12 @@ pub fn verify_streams(path: &Path) -> VerifyReport {
 /// [`verify_disc`] on the files of a disc (its root, or its `VIDEO_TS` or `BDMV` folder).
 #[must_use]
 pub fn verify_files(files: &DiscFiles) -> VerifyReport {
+    verify_files_as(files, None)
+}
+
+/// [`verify_disc_as`] on the files of a disc.
+#[must_use]
+pub fn verify_files_as(files: &DiscFiles, format: Option<DiscFormat>) -> VerifyReport {
     let mut out = Out::default();
     let dvd_names = ["VIDEO_TS.IFO", "VIDEO_TS.BUP"];
     let bd_names = [
@@ -231,17 +283,41 @@ pub fn verify_files(files: &DiscFiles) -> VerifyReport {
         "BACKUP/MovieObject.bdmv",
     ];
     let has_any = |files: &DiscFiles, names: &[&str]| names.iter().any(|name| files.has(name));
-    let format = if has_any(&files.sub("VIDEO_TS"), &dvd_names) {
-        dvd::check(&files.sub("VIDEO_TS"), &mut out);
+    let dvd = if has_any(&files.sub("VIDEO_TS"), &dvd_names) {
+        Some(files.sub("VIDEO_TS"))
+    } else {
+        has_any(files, &dvd_names).then(|| files.clone())
+    };
+    let bd = if has_any(&files.sub("BDMV"), &bd_names) {
+        Some(files.sub("BDMV"))
+    } else {
+        has_any(files, &bd_names).then(|| files.clone())
+    };
+    // M6.1532: a folder that holds both (a Blu-ray built where a DVD was, or the other way round: neither build takes the
+    // other's folders away) says so, and which of them this is the check of; it said nothing, and checked the DVD-Video.
+    let checked = match (&dvd, &bd, format) {
+        (Some(_), Some(_), Some(DiscFormat::Hdmv)) => Some(DiscFormat::Hdmv),
+        (Some(_), _, _) => Some(DiscFormat::DvdVideo),
+        (None, Some(_), _) => Some(DiscFormat::Hdmv),
+        (None, None, _) => None,
+    };
+    if let (Some(_), Some(_), Some(checked)) = (&dvd, &bd, checked) {
+        out.warning(
+            "two-discs",
+            "",
+            "",
+            format!(
+                "{} holds both a DVD-Video (VIDEO_TS) and a Blu-ray (BDMV); this is the check of the {}",
+                files.describe(""),
+                checked.name()
+            ),
+        );
+    }
+    let format = if let (Some(DiscFormat::DvdVideo), Some(dvd)) = (checked, &dvd) {
+        dvd::check(dvd, &mut out);
         Some(DiscFormat::DvdVideo)
-    } else if has_any(files, &dvd_names) {
-        dvd::check(files, &mut out);
-        Some(DiscFormat::DvdVideo)
-    } else if has_any(&files.sub("BDMV"), &bd_names) {
-        bd::check(&files.sub("BDMV"), &mut out);
-        Some(DiscFormat::Hdmv)
-    } else if has_any(files, &bd_names) {
-        bd::check(files, &mut out);
+    } else if let (Some(DiscFormat::Hdmv), Some(bd)) = (checked, &bd) {
+        bd::check(bd, &mut out);
         Some(DiscFormat::Hdmv)
     } else {
         out.error(
@@ -388,5 +464,33 @@ mod tests {
         assert_eq!(report.format, None);
         assert_eq!(report.errors(), 1, "{report:?}");
         assert_eq!(report.problems[0].kind, "not-a-disc");
+        // M6.1531: a path that is not there says so.
+        assert!(
+            report.problems[0]
+                .message
+                .ends_with("nothing-here does not exist"),
+            "{report:?}"
+        );
+    }
+
+    /// M6.1543: a project file given for its disc is said to be one, not a damaged image; a file of another name is still
+    /// read as an image.
+    #[test]
+    fn a_project_is_no_disc() {
+        let dir = disccraft_test_support::TempDir::new("vm-verify-project").unwrap();
+        let project = dir.join("film.DCPROJ");
+        std::fs::write(&project, "{}").unwrap();
+        let report = verify_disc(&project);
+        assert_eq!(report.errors(), 1, "{report:?}");
+        assert_eq!(report.problems[0].kind, "not-a-disc");
+        assert!(
+            report.problems[0]
+                .message
+                .contains("film.DCPROJ is a DiscCraft project, not a built disc"),
+            "{report:?}"
+        );
+        let image = dir.join("film.iso");
+        std::fs::write(&image, "{}").unwrap();
+        assert_eq!(verify_disc(&image).problems[0].kind, "unreadable");
     }
 }

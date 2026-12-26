@@ -41,6 +41,7 @@ mod project;
 mod source_subtitles;
 mod subtitle;
 pub(crate) use subtitle::image_script_cues;
+pub use subtitle::{subtitle_language_from_name, subtitles_in_file};
 mod subtitle_gaps;
 mod subtitle_pictures;
 mod timeline;

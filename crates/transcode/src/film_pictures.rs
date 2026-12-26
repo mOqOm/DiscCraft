@@ -716,6 +716,11 @@ fn bytes_of(picture: &VideoFrame) -> usize {
         PixelData::Yuv16 { planes, .. } => planes.iter().map(|plane| plane.len() * 2).sum(),
         PixelData::Rgba8(bytes) => bytes.len(),
         PixelData::RgbaF32(samples) => samples.len() * 16,
+        // M9.182: a decoder's NV12 textures (given only to FilmCraft's GPU layer planner): 8-bit 4:2:0.
+        PixelData::Nv12(_) => {
+            let pixels = (picture.width as usize).saturating_mul(picture.height as usize);
+            pixels.saturating_add(pixels / 2)
+        }
     }
 }
 

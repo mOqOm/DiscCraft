@@ -17,6 +17,9 @@ prints, made from DiscCraft's commands.
 > - The `?` of `"name"?:` marks one that can be left out; an `id` is the number of a project item (a command's
 >   result or `project.inspect` tells it)
 > - A command marked "not undoable" does not go into the undo history (writing files, building, the preview and so on)
+> - A `Link` (where a button, an end action, an override and so on go) is `"notSet"`, `"stop"`, `"lastMenu"`, `"resume"`
+>   or one of `{"timeline": id, "chapter"?: index}`, `{"menu": id, "button"?: index}`, `{"playlist": id}`,
+>   `{"chapterPlaylist": id, "entry"?: index}`, `{"slideshow": id}` (`project.inspect` answers in the same form)
 > - A `"timecode"` of a timeline counts frames at the rate its first video clip is converted to, and so do the answers
 >   and the window ([6.1](06-timelines.md#61-creation)): 23.976 for film on an NTSC DVD (`00:00:04:12`), an HD Blu-ray
 >   title's own format's (1080p23.976: 24 a second), otherwise the TV standard's (NTSC: 29.97, `00;00;04;12`; PAL: 25).
@@ -37,13 +40,13 @@ prints, made from DiscCraft's commands.
 ## 25.2 The Project panel and checking (`project`)
 
 - `project.remove` — Delete Item (Project)  
-  `{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist", "id": id}`
+  `{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist"|"chapterPlaylist", "id": id}`
 - `project.duplicate` — Duplicate Item (Project)  
   `{"kind": "timeline"|"menu"|"slideshow"|"playlist"|"chapterPlaylist", "id": id} → {"kind", "id"} (the copy)`
 - `project.rename` — Rename (Project)  
-  `{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist", "id": id, "name": string}`
+  `{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist"|"chapterPlaylist", "id": id, "name": string}`
 - `project.setDescription` — Set Description (Project)  
-  `{"kind": "asset"|"timeline"|"menu"|"slideshow", "id": id, "description": string}`
+  `{"kind": "asset"|"timeline"|"menu"|"slideshow"|"chapterPlaylist", "id": id, "description": string}`
 - `project.createFolder` — Create Folder (Project)  
   `{"name"?: string, "parent"?: folder id}`
 - `project.renameFolder` — Rename Folder (Project)  
@@ -107,18 +110,18 @@ prints, made from DiscCraft's commands.
 - `asset.frame` — Get Asset Frame (Assets); not undoable  
   `{"asset": id (a video, or a picture: placed on the disc's frame as a still clip shows it), "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "title"?: "4:3" | "16:9" (on a DVD: the whole frame of a title of that shape, as a video thumbnail shows it), "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}`
 - `asset.transcodeStatus` — Asset Transcode Status (Assets); not undoable  
-  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "fits", "fitsDvd", "fitsBluray", "dvdReason"}], "takenOutBytes": n (what that build takes out into its cache of the videos that go on a DVD as they are and makes there of the sound it converts or joins, and is not there yet; 0 without "path")}`
+  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "fits", "fitsDvd", "fitsBluray", "dvdReason"}], "takenOutBytes": n (what that build makes in its cache and is not there yet, but for the titles a Blu-ray encodes itself: what it takes out of the videos that go on a DVD as they are, the videos it converts for a DVD (each whole and once) and joins for its titles, the sound it converts, joins, cuts, moves and takes out of its files, and the moving menus; 0 without "path")}`
 
 ## 25.5 Timelines (`timeline`)
 
 - `timeline.import` — Import as Timeline (File ▸ Import)  
-  `{"paths": [string] (videos, or sounds: a sound's timeline has no video and the sound on audio track 1, and plays black, or pictures: a picture's timeline has one still clip), "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "programs"? (as asset.import gives)}`
+  `{"paths": [string] (videos, or sounds: a sound's timeline has no video and the sound on audio track 1, and plays black, or pictures: a picture's timeline has one still clip), "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "soundStreamsLeftOut"?, "subtitlesLeftOut"? (as timeline.create gives), "programs"? (as asset.import gives)}`
 - `timeline.create` — Create Timeline (Timeline)  
-  `{"asset"?: id (left out: an empty timeline; a sound: no video and the sound on audio track 1, which plays black; a picture: one still clip), "name"?: string, "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}`
+  `{"asset"?: id (left out: an empty timeline; a sound: no video and the sound on audio track 1, which plays black; a picture: one still clip), "name"?: string, "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "soundStreamsLeftOut"?: [number] (the video's sound streams past the 8 audio tracks a timeline has, 0 = its first: they get no track), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}`
 - `timeline.addChapter` — Add Chapter (Timeline); C  
   `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string}`
 - `timeline.appendVideo` — Add Video Clip (Timeline)  
-  `{"timeline": id, "asset": id (a video, or a picture: a still clip), "stillSeconds"?: number (a still clip's length, 6 when left out)} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}`
+  `{"timeline": id, "asset": id (a video, or a picture: a still clip), "stillSeconds"?: number (a still clip's length, 6 when left out)} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "soundStreamsLeftOut"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}`
 - `timeline.removeVideo` — Delete Video Clip (Timeline)  
   `{"timeline": id, "clip": index (1 = the second clip), "ripple"?: bool (false: its place is left empty)}`
 - `timeline.trimVideo` — Trim Video Clip (Timeline)  
@@ -158,7 +161,7 @@ prints, made from DiscCraft's commands.
 - `timeline.addAudioTrack` — Add Audio Track (Timeline)  
   `{"timeline": id, "asset": id, "language"?: string, "stream"?: number (the file's sound stream, 0 = its first)}`
 - `timeline.addSubtitleTrack` — Add Subtitle Track (Timeline)  
-  `{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track), "justify"?: "left" | "center" | "right", "frame"?: [left, top, right, bottom] (0 to 10000), "align"?: 0-100 (from the top) | null (the bottom) (the side, the text frame and the place of the file's text subtitles that have no place of their own, kept in the project as the track's own; the import dialog gives Encore's, left, [1000, 1000, 9000, 9000] and the bottom)} → {"track", "tracks"}`
+  `{"timeline": id, "asset": id (.srt), "language"?: string (without it, the one at the end of the file's name, as in movie.en.srt or movie.jpn.srt; a VobSub's own), "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track), "justify"?: "left" | "center" | "right", "frame"?: [left, top, right, bottom] (0 to 10000), "align"?: 0-100 (from the top) | null (the bottom) (the side, the text frame and the place of the file's text subtitles that have no place of their own, kept in the project as the track's own; the import dialog gives Encore's, left, [1000, 1000, 9000, 9000] and the bottom)} → {"track", "tracks"}`
 - `timeline.duplicateSubtitleTrack` — Duplicate Track (Edit)  
   `{"timeline": id, "track": index} → {"track"} (a copy of the subtitle track, its file, language, colour group and clips, after the last one)`
 - `timeline.importSourceChapters` — Source Chapters to Chapter Points (Timeline)  
@@ -450,7 +453,11 @@ prints, made from DiscCraft's commands.
 - `menu.deletePsdLayers` — Clear Objects (Menu)  
   `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: no group, drawing something, not its bottom layer, not all that a button set draws)} → {"layers": [id], "buttons": [index] (the buttons fitted to the layers left in their sets)}`
 - `menu.convertPsdLayersToButtons` — Convert to Buttons (Menu)  
-  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: shown, in no button set nor (#) group, no group, (=n), (%) or clipped layer, not the locked bottom layer)} → {"buttons": [index] (the new buttons, the lowest layer's first)}`
+  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in no button set nor (#) group, no group, (+) or (#) layer, not the locked bottom layer; hidden, (=n), (%), clipped ones and bases of clipped ones as Encore makes them)} → {"buttons": [index] (the new buttons, the lowest layer's first)}`
+- `menu.convertPsdLayersToReplacementLayers` — Convert to Replacement Layers (Menu)  
+  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in a button set or not, no group, (+), (#) or (!) layer, no (=n) or (%) layer of a set, not the locked bottom layer)} → {"layers": [id]}`
+- `menu.replacePsdLayer` — Replace (Menu)  
+  `{"menu": id, "layer": id (a replacement layer of the menu's PSD by its PSD layer id: (!) in its name, or made one), "asset": id (a still)} → {"asset": id (the menu's PSD written again with it), "place": [x, y, w, h] (where the still is in the PSD)}`
 - `menu.addImage` — Place Image (Menu)  
   `{"menu": id, "asset": id, "x"?: n, "y"?: n, "w"?: n, "h"?: n, "opacity"?: 1..100}`
 - `menu.placePsdButton` — Place PSD Button (Library Button) (Menu)  
@@ -637,22 +644,22 @@ prints, made from DiscCraft's commands.
 ## 25.20 The Project Preview (`preview`)
 
 - `preview.open` — Open Preview (Preview); not undoable  
-  `{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV, a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "from"?: {"menu"|"timeline"|"slideshow"|"chapterPlaylist": id} (an item of the project, in place of menu and title, also one that is left off the disc), "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}`
+  `{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV (one that holds a VIDEO_TS too: the disc of the project's kind), a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "from"?: {"menu"|"timeline"|"slideshow"|"chapterPlaylist": id} (an item of the project, in place of menu and title, also one that is left off the disc), "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}`
 - `preview.key` — Remote Control Key (Preview); not undoable  
-  `{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"|"1" to "9" (the menu's button of that number, pressed)}`
+  `{"key": "up"|"down"|"left"|"right"|"enter"|"finish" (what plays has ended: a title, or one play of a menu)|"menu"|"title"|"next"|"previous"|"1" to "9" (the menu's button of that number, pressed)}`
 - `preview.chapter` — Go to Chapter (Preview); not undoable  
   `{"chapter": n, "played"?: bool}`
 - `preview.streams` — Choose Audio and Subtitles (Preview); not undoable  
   `{"audio"?: 1..8, "subtitle"?: 1..32 | "off"}`
 - `preview.state` — Preview State (Preview); not undoable  
-  `{}`
+  `{"next"?: "end" | n (where the disc goes on by itself: the state when the title or the menu that plays has played to its end, or the title into its chapter n; the preview stays where it is)} → {…, "menuPlay": {"play": n (goes up with every play of a menu), "from": seconds (where in the menu the play starts: 0, or its loop point), "seconds": s | null (where it ends: "finish" is what comes then; null: the menu stays until a button is pressed)} | null (no menu, or a built disc)}`
 - `preview.close` — Close Preview (Preview); not undoable  
   `{}`
 
 ## 25.21 Building (`build`)
 
 - `build.start` — Build (File); not undoable  
-  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time)}`
+  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time)}`
 - `build.transcode` — Transcode Now (File ▸ Transcode); not undoable  
   `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset"?: id (only the timelines that use that asset; without it, the whole project)}`
 - `build.revert` — Revert to Original (File ▸ Transcode); not undoable  

@@ -128,7 +128,10 @@ impl AsIs {
 
 /// The files asked about: by path, size, time and format; each answered once, also when it is asked from several threads at
 /// once (they wait for the one that reads it).
-type Known = Mutex<HashMap<(PathBuf, u64, u64, BdVideoFormat), Arc<Slot>>>;
+type Known = Mutex<HashMap<Key, Arc<Slot>>>;
+
+/// A file asked about, as it is ([`stamp`]), and the format ([`same_stream`]).
+type Key = (PathBuf, u64, u64, BdVideoFormat);
 
 /// Where what is known of a file is kept.
 #[derive(Default)]
@@ -159,8 +162,22 @@ impl Drop for Ahead {
     }
 }
 
-/// How many files are remembered in memory, at the most.
+/// How many files are remembered in memory, at the least ([`room_for`]).
 const KNOWN_FILES: usize = 256;
+/// And at the most.
+const MOST_KNOWN_FILES: usize = 8_192;
+
+/// M6.1539: how many files are remembered while there are `videos` video files in the largest project asked about
+/// ([`crate::project_look::video_files`]): [`KNOWN_FILES`], or two for each ([`MOST_KNOWN_FILES`] at the most), as a
+/// file's titles may ask of it in two formats (its own and its path's). Always the 256 at the most before, and the check
+/// and the estimate ask of all of a project's files in turn: with more of them, all that was known was forgotten each time
+/// 256 were, to be read again from the disk. What is kept of a file is its path, a few numbers and the parameter set the
+/// HRD is written into: a few hundred bytes.
+fn room_for(videos: usize) -> usize {
+    videos
+        .saturating_mul(2)
+        .clamp(KNOWN_FILES, MOST_KNOWN_FILES)
+}
 
 /// The name the answer is remembered under on disk ([`disccraft_transcode::store_blob`]: letters and digits); its last digit
 /// is its version (M6.1398: `h264asis2`, the files with pictures missing judged; M6.1361's `h264asis1`, after M6.1349's
@@ -247,15 +264,10 @@ fn same_stream(format: BdVideoFormat) -> BdVideoFormat {
     BdVideoFormat { width: 0, ..format }
 }
 
-/// The size and the time (nanoseconds) of the file at `path`.
+/// The size and the time (nanoseconds) of the file at `path` (M6.1539: as the check's look saw it,
+/// [`disccraft_transcode::file_stamp`]).
 fn stamp(path: &Path) -> Option<(u64, u64)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos() as u64);
-    Some((metadata.len(), modified))
+    disccraft_transcode::file_stamp(path)
 }
 
 /// [`hrd_rewritten`]: the sequence parameter set the HRD is written into, of `kept`, the stream of `path` as a title of
@@ -330,11 +342,18 @@ static KNOWN: OnceLock<Known> = OnceLock::new();
 fn slot(path: &Path, format: BdVideoFormat) -> Option<Arc<Slot>> {
     let (len, modified) = stamp(path)?;
     let key = (path.to_path_buf(), len, modified, same_stream(format));
+    let room = room_for(crate::project_look::video_files());
     let mut known = KNOWN.get_or_init(Mutex::default).lock().ok()?;
-    if known.len() >= KNOWN_FILES && !known.contains_key(&key) {
+    Some(slot_in(&mut known, key, room))
+}
+
+/// [`slot`] in `known`, which has `room` for so many: when it is full, what is known goes (what is being worked out
+/// stays).
+fn slot_in(known: &mut HashMap<Key, Arc<Slot>>, key: Key, room: usize) -> Arc<Slot> {
+    if known.len() >= room && !known.contains_key(&key) {
         known.retain(|_, slot| slot.answer.get().is_none());
     }
-    Some(Arc::clone(known.entry(key).or_default()))
+    Arc::clone(known.entry(key).or_default())
 }
 
 /// [`known`] remembered on disk (M6.1361: by the file's path, size and time, so a project opened again does not read the file
@@ -675,5 +694,63 @@ mod for_tests {
             let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
             known.retain(|(path, ..), _| !marked(path, mark));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::error::Error;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use disccraft_project::{DiscKind, Project};
+
+    use crate::demux::BdVideoFormat;
+
+    /// M6.1539: the files of a Blu-ray of more H.264 files than [`super::KNOWN_FILES`], asked about in turn twice, are all
+    /// known the second time (all that was known was forgotten each time 256 were: each check read them again from the
+    /// disk); a smaller project looked at later takes no room away.
+    #[test]
+    fn every_file_of_a_large_project_is_remembered() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        for at in 0..1_000 {
+            let video = project.add_asset(Path::new(&format!("clip-{at}.mp4")))?;
+            if at == 0 {
+                let _ = project.add_timeline(video, None)?;
+            }
+        }
+        drop(crate::ProjectLook::new(&project));
+        drop(crate::ProjectLook::new(&Project::default()));
+        assert!(crate::project_look::video_files() >= 1_000);
+        let room = super::room_for(1_000);
+        assert_eq!(room, 2_000);
+        assert_eq!(super::room_for(0), super::KNOWN_FILES);
+        assert_eq!(super::room_for(usize::MAX), super::MOST_KNOWN_FILES);
+        let format = BdVideoFormat {
+            width: 0,
+            height: 1080,
+            rate: (24_000, 1_001),
+            interlaced: false,
+        };
+        let keys: Vec<super::Key> = (0..1_000)
+            .map(|at| (PathBuf::from(format!("clip-{at}.mp4")), 1, 2, format))
+            .collect();
+        let mut known = HashMap::new();
+        let first: Vec<_> = keys
+            .iter()
+            .map(|key| {
+                let slot = super::slot_in(&mut known, key.clone(), room);
+                let _ = slot.answer.set(super::AsIs::default());
+                slot
+            })
+            .collect();
+        for (key, before) in keys.iter().zip(&first) {
+            let again = super::slot_in(&mut known, key.clone(), room);
+            assert!(Arc::ptr_eq(&again, before), "a file was forgotten");
+        }
+        assert_eq!(known.len(), 1_000);
+        Ok(())
     }
 }

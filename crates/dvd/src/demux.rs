@@ -903,13 +903,22 @@ impl BdVideoFormat {
         if project.settings.kind != DiscKind::BluRay {
             return None;
         }
-        let video = project
-            .assets
-            .values()
-            .find(|asset| asset.media_file().as_ref() == path)
-            .map_or(project.settings.bd_video, |asset| {
-                crate::asset_bd_video(project, asset.id)
-            });
+        // M6.1539: while the project is looked at, its first asset of the file from the files' assets found once
+        // ([`crate::project_look::plays_of`]): each question went through all the assets, comparing each one's path, which
+        // was half of a check asked again of 1,000 files on this PC.
+        let asset = match crate::project_look::plays_of(project) {
+            Some(plays) => plays
+                .assets(path)
+                .first()
+                .and_then(|asset| project.assets.get(asset)),
+            None => project
+                .assets
+                .values()
+                .find(|asset| asset.media_file().as_ref() == path),
+        };
+        let video = asset.map_or(project.settings.bd_video, |asset| {
+            crate::asset_bd_video(project, asset.id)
+        });
         Self::of_video(video)
     }
 
@@ -1007,15 +1016,11 @@ pub fn h264_fits_bd(path: &Path, format: BdVideoFormat) -> bool {
     type Memo = Mutex<HashMap<(PathBuf, u64, u64, BdVideoFormat), bool>>;
     static MEMO: OnceLock<Memo> = OnceLock::new();
 
-    let Ok(metadata) = fs::metadata(path) else {
+    // (M6.1539: the file as the check's look saw it.)
+    let Some((len, modified)) = disccraft_transcode::file_stamp(path) else {
         return false;
     };
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos() as u64);
-    let key = (path.to_path_buf(), metadata.len(), modified, format);
+    let key = (path.to_path_buf(), len, modified, format);
     let memo = MEMO.get_or_init(Mutex::default);
     if let Some(known) = memo.lock().ok().and_then(|memo| memo.get(&key).copied()) {
         return known;
@@ -1634,15 +1639,11 @@ pub fn mpeg2_fits_bd(path: &Path, format: BdVideoFormat) -> bool {
     type Memo = Mutex<HashMap<(PathBuf, u64, u64, BdVideoFormat), bool>>;
     static MEMO: OnceLock<Memo> = OnceLock::new();
 
-    let Ok(metadata) = fs::metadata(path) else {
+    // (M6.1539: the file as the check's look saw it.)
+    let Some((len, modified)) = disccraft_transcode::file_stamp(path) else {
         return false;
     };
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos() as u64);
-    let key = (path.to_path_buf(), metadata.len(), modified, format);
+    let key = (path.to_path_buf(), len, modified, format);
     let memo = MEMO.get_or_init(Mutex::default);
     if let Some(known) = memo.lock().ok().and_then(|memo| memo.get(&key).copied()) {
         return known;
@@ -1697,13 +1698,9 @@ pub fn buffer_over_level(path: &Path) -> Option<BdBuffer> {
     type Memo = Mutex<HashMap<(PathBuf, u64, u64), Option<BdBuffer>>>;
     static MEMO: OnceLock<Memo> = OnceLock::new();
 
-    let metadata = fs::metadata(path).ok()?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos() as u64);
-    let key = (path.to_path_buf(), metadata.len(), modified);
+    // (M6.1539: the file as the check's look saw it.)
+    let (len, modified) = disccraft_transcode::file_stamp(path)?;
+    let key = (path.to_path_buf(), len, modified);
     let memo = MEMO.get_or_init(Mutex::default);
     if let Some(known) = memo.lock().ok().and_then(|memo| memo.get(&key).copied()) {
         return known;
@@ -2644,6 +2641,62 @@ mod direct_tests {
 #[cfg(test)]
 mod tests {
     use super::{AC3_FRAME_90K, AGREEING, in_time};
+
+    /// M6.1539: the Blu-ray format of a file's titles is that of the project's first asset of the file, while the project is
+    /// looked at as a whole (its files' assets found once) as without (each question went through all the assets), also
+    /// when another asset is of the same file.
+    #[test]
+    fn a_files_format_is_its_first_assets_while_the_project_is_looked_at()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::BdVideoFormat;
+        use disccraft_project::{BdVideo, DiscKind, Project};
+        use std::path::{Path, PathBuf};
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        project.settings.bd_video = BdVideo::Hd1080i59;
+        let mut assets = Vec::new();
+        for at in 0..300 {
+            let asset = project.add_asset(Path::new(&format!("clip-{at}.mp4")))?;
+            if at % 3 == 0 {
+                let found = project.assets.get_mut(&asset).ok_or("asset")?;
+                found.bluray_video = Some(BdVideo::Hd720p59);
+            }
+            assets.push(asset);
+        }
+        // (A second asset of the first file, with a format of its own: the first one decides, as without the look.)
+        let first = assets.first().copied().ok_or("asset")?;
+        let mut twin = project.assets.get(&first).ok_or("asset")?.clone();
+        twin.id = disccraft_project::AssetId(1_000_000);
+        twin.bluray_video = Some(BdVideo::Hd1080p23);
+        let _ = project.assets.insert(twin.id, twin);
+        let paths: Vec<PathBuf> = assets
+            .iter()
+            .filter_map(|asset| Some(project.assets.get(asset)?.media_file().into_owned()))
+            .collect();
+        let other = PathBuf::from("not-in-it.mp4");
+        let asked = || -> Vec<Option<BdVideoFormat>> {
+            let paths = paths.iter().chain([&other]);
+            paths
+                .map(|path| BdVideoFormat::of_path(&project, path))
+                .collect()
+        };
+        let without = asked();
+        let looked = {
+            let _look = crate::ProjectLook::new(&project);
+            asked()
+        };
+        assert_eq!(looked, without);
+        let (wide, project_s) = (
+            BdVideoFormat::of_video(BdVideo::Hd720p59),
+            BdVideoFormat::of_video(BdVideo::Hd1080i59),
+        );
+        assert_eq!(looked.len(), 301);
+        for (at, format) in looked.iter().enumerate() {
+            let own = at < 300 && at % 3 == 0;
+            assert_eq!(*format, if own { wide } else { project_s }, "{at}");
+        }
+        Ok(())
+    }
 
     /// M6.1072: the Dolby Digital that comes with Dolby TrueHD goes on the disc frame by frame: on a PID of its own behind
     /// it, and (as a Blu-ray has it) on the same one; at 640 kbit/s on a Blu-ray only.

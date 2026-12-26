@@ -153,8 +153,9 @@ mod parted_aac;
 pub mod temp_cache;
 pub use media_cache::{
     CarriedLook, Cleaned, NoCacheWrites, OneLook, cached_blob, clear_probe_cache, close_media,
-    enable_probe_cache, few_files_stay_open_for_tests, file_stats, media_open, open_again,
-    probe_cache_dir, probe_ready, slow_opens_for_tests, store_blob, warm, warm_to_show, warming,
+    enable_probe_cache, few_files_stay_open_for_tests, file_stamp, file_stats, is_a_file,
+    look_at_files, media_open, open_again, probe_cache_dir, probe_ready, remember_answer,
+    remembered_answer, slow_opens_for_tests, store_blob, warm, warm_to_show, warming,
 };
 mod picture;
 mod picture_end;
@@ -173,6 +174,8 @@ mod pulldown;
 mod rate;
 mod raw_ac3;
 mod raw_mpa;
+mod read_otherwise;
+pub use read_otherwise::{channels_read_otherwise, colours_read_otherwise};
 mod readers;
 pub use raw_ac3::surrounds_were_folded;
 mod resample;
@@ -1055,19 +1058,12 @@ static TOLD: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec
 /// The most files told of in one run.
 const MAX_TOLD: usize = 1_000;
 
-/// The key of fact `kind` of a file as it is now for [`TOLD`].
+/// The key of fact `kind` of a file as it is now for [`TOLD`]. M6.1519: as the look this thread holds saw it ([`OneLook`]), as
+/// the facts of the file are: the project check asked the system again here about each file not opened yet.
 fn told_key(kind: &str, input: &Path) -> Option<String> {
-    let metadata = media_cache::stat(input)?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos());
-    let path = std::path::absolute(input).unwrap_or_else(|_| input.to_path_buf());
     Some(format!(
-        "{kind}	{}	{}	{modified}",
-        path.display(),
-        metadata.len()
+        "{kind}\t{}",
+        media_cache::FileKey::of(input)?.text()?
     ))
 }
 

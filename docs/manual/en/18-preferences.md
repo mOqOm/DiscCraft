@@ -58,7 +58,8 @@ As in Encore, the page has two groups.
 - **Audio Out**: **Audio Output Device…** opens **Audio Hardware Settings**, where you choose how playback in the
   Monitor and Preview sounds. Its one tab, **Output** (DiscCraft records nothing, so it has no input tab), has:
   - **Enable Devices**: The device that plays the sound: **System default** or one of the output devices (one at a time).
-    A device that is no longer there falls back to the system's default.
+    A device that is no longer there falls back to the system's default; when it goes during playback, the sound comes
+    back on it after a moment, from the middle.
   - **Buffer Size**: **Samples:** sets how much sound the device holds ahead; **Default** gives it back to the device's
     own size (**The device's own**, at first). A larger buffer plays more smoothly on a busy computer and starts the
     playback later: the picture waits for the sound, so that the two stay together. A device that does not take the size
@@ -80,11 +81,13 @@ As in Encore, the page has two groups.
 >   display while you work (except if the DiscCraft window is on the same display).
 > - Menus are not displayed; only the title video is shown.
 
+![Preferences (Audio/Video Output)](../images/en/preferences/prefs-audio-video.png)
+
 ## 18.3 Timeline
 
 - **Still duration**: The length of slides in new Slideshows, and the length a picture put on a timeline starts at in **Edit Still Duration** (default 6 s). **OK** in that dialog keeps the seconds you typed here.
 - **Subtitle duration**: The length of subtitles added in the Monitor (default 2 s).
-- **Audio Language** / **Subtitle Language**: The language for new tracks (if empty, uses the disc's audio language).
+- **Audio Language** / **Subtitle Language**: The language for new tracks (if empty, the disc's audio language, else the interface's).
 - **Snap subtitle clips:** (**Disabled** or **Enabled**, a drop-down list as in Encore; **Disabled** by default): When
   enabled, a moved Subtitle Clip snaps to the clips before and after it on its track: its start to the end of the one
   before, its end to the start of the one after (as in Encore). Clips dragged together, and a single video or audio clip,
@@ -123,6 +126,9 @@ folder), **Default** (reset to next to settings), and **Show in Explorer**. **Cl
 > - Selecting a folder containing a Library opens that Library; any other folder gets a copy of your
 >   items, with their files and your own styles.
 > - The cache uses the new folder from the moment it is selected, leaving the previous folder intact.
+> - It also remembers how large the video of a menu whose still picture plays under a sound is (DiscCraft encodes a few
+>   seconds of each to count it in the disc's size), so that a check or a build after the next launch does not encode
+>   them again. A menu or a setting changed, or an update of DiscCraft, has such a menu encoded once more.
 > - After **Clean**, files are re-read when needed next (build conversions, in `<Project Name>.cache` beside a saved
 >   project or in the build output for a project not saved yet, are not deleted).
 > - Nothing is written inside or next to asset files.

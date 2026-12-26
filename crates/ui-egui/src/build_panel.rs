@@ -960,11 +960,23 @@ impl DiscCraftApp {
             } = problem;
             crate::help::log(&format!("build, {severity} {code}: {message}"));
         }
+        // M6.1532: a disc of the other kind made before in the same folder stays as it is: told as the build begins (and
+        // at its end), not taken away.
+        let other_disc = crate::build_done::other_disc_words(&disccraft_build::other_discs(
+            project.settings.kind,
+            &options,
+        ));
+        if let Some(words) = &other_disc {
+            crate::help::log(&format!("build: {words}"));
+        }
         self.build_job
             .start(project, options, build_with_progress, true);
         self.transcode_queue = self.untranscoded_assets(None);
 
-        self.status = tl!("Build started").to_string();
+        self.status = match other_disc {
+            Some(words) => format!("{} / {words}", tl!("Build started")),
+            None => tl!("Build started").to_string(),
+        };
         self.simulate = None;
         self.disc_check = None;
     }
@@ -1078,6 +1090,7 @@ impl DiscCraftApp {
                 layer_break: None,
                 left_off: Vec::new(),
                 warnings: Vec::new(),
+                other_discs: Vec::new(),
             })
         };
         self.transcode_job.start(project, options, runner, true);
@@ -2077,6 +2090,85 @@ mod prompt_tests {
         );
         let _ = window.click("Cancel");
         assert!(window.app.build_prompt.is_none() && !window.app.build_job.is_running());
+    }
+
+    /// M6.1532: a DVD built in the folder of a Blu-ray made before leaves that Blu-ray as it is (it may be the only copy),
+    /// and says so as the build begins, in the status bar, and in the dialog at its end. A build where there is no other
+    /// disc says nothing of it.
+    #[test]
+    fn a_blu_ray_left_in_the_folder_is_told() {
+        let dir = disccraft_test_support::TempDir::new("build-other-disc").unwrap();
+        let out = dir.join("disc");
+        let index = b"INDX0200 not built here".to_vec();
+        std::fs::create_dir_all(out.join("BDMV")).unwrap();
+        std::fs::write(out.join("BDMV").join("index.bdmv"), &index).unwrap();
+        std::fs::create_dir_all(out.join("CERTIFICATE")).unwrap();
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let _ = window.settle();
+        let picture = dir.join("slide.png");
+        std::fs::write(&picture, image_bytes()).unwrap();
+        let project = &mut window.app.session.project;
+        project.settings.kind = disccraft_project::DiscKind::Dvd;
+        let slide = project.add_asset(&picture).unwrap();
+        let show = project.add_slideshow(Some("Slides".to_owned())).unwrap();
+        let second = disccraft_project::Tick(254_016_000_000);
+        project.add_slide(show, slide, second).unwrap();
+        project.settings.first_play = Link::Slideshow { id: show };
+        window.app.build_output = disccraft_build::OutputKind::Folder;
+        let said = format!(
+            "{} also holds a Blu-ray made before (BDMV, CERTIFICATE): it is left as it is, and a player may play that one.",
+            out.display()
+        );
+        let built = |window: &mut Window, path: &std::path::Path| {
+            window.app.build_path = path.display().to_string();
+            window.app.start_build();
+            let status = window.app.status.clone();
+            let started = std::time::Instant::now();
+            while window.app.job_running() {
+                assert!(
+                    started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "{}",
+                    window.app.status
+                );
+                let _ = window.pass(Vec::new());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            for _ in 0..40 {
+                let _ = window.pass(Vec::new());
+            }
+            assert!(
+                window.shows("The build is done."),
+                "{}: {:?}",
+                window.app.status,
+                window.shown
+            );
+            status
+        };
+        let status = built(&mut window, &out);
+        assert!(status.starts_with("Build started / "), "{status}");
+        assert!(status.contains(&said), "{status}");
+        assert!(
+            window.shown.iter().any(|(text, _)| text.contains(&said)),
+            "{:?}",
+            window.shown
+        );
+        assert!(out.join("VIDEO_TS").join("VIDEO_TS.IFO").is_file());
+        assert_eq!(
+            std::fs::read(out.join("BDMV").join("index.bdmv")).unwrap(),
+            index
+        );
+        assert!(out.join("CERTIFICATE").is_dir());
+        let _ = window.click("OK");
+
+        // (Nothing of it in a folder of its own.)
+        let status = built(&mut window, &dir.join("alone"));
+        assert_eq!(status, "Build started");
+        assert!(
+            !(window.shown.iter()).any(|(text, _)| text.contains("made before")),
+            "{:?}",
+            window.shown
+        );
     }
 
     /// A small picture, as a PNG file has it.

@@ -20,30 +20,28 @@ pub struct LayerSet {
     pub highlight: u32,
     /// The `(=1)` layer's colour.
     pub color: [u8; 3],
+    /// M6.1548: whether the layer is a replacement layer the menu made (M6.1524), whose name in the document may still
+    /// have the `(=n)` or `(%)` mark the `(!)` took the place of (M6.1535, [`crate::replacement_layer_name`]): it is
+    /// wrapped as the replacement layer it is, named so, shown and with a `(=1)` of its shape (docs/encore-behavior.md
+    /// 9.134: "(!) fh" made of "(=1) fh" goes into "(+) fh" with a `(=1)`), not as the set's highlight or video frame.
+    pub replacement: bool,
 }
 
 /// The most layer sets a document is given ([`LayerSet`]); those after are left out.
 pub const MOST_LAYER_SETS: usize = 256;
 
 /// Whether the layer `index` of `layers` (one group's layers, or the document's top level, bottom to top) can be made a
-/// button set of its own: no group, in no button set nor `(#)` group (the caller does not go into them), no `(=n)`,
-/// `(%)`, `(+)` or `(#)` layer, neither clipped nor the base a layer above is clipped to (in a group of its own it would
-/// be drawn otherwise).
+/// button set of its own: no group, in no button set nor `(#)` group (the caller does not go into them), no `(+)` or
+/// `(#)` layer. M6.1535 (docs/encore-behavior.md 9.134): as Encore's, a `(=n)` or `(%)` layer, a hidden one, one clipped
+/// and the base of clipped ones are ([`wrap`] says how they are wrapped).
 pub(crate) fn is_free(layers: &[Layer], index: usize) -> bool {
     let Some(layer) = layers.get(index) else {
         return false;
     };
-    let name = &layer.name;
     !matches!(layer.content, LayerContent::Group(_))
         && layer.psd_id.is_some()
-        && !crate::is_highlight_name(name)
-        && !crate::is_thumbnail_name(name)
-        && !crate::is_button_name(name)
-        && !crate::is_page_name(name)
-        && !layer.clipped
-        && !layers
-            .get(index.saturating_add(1))
-            .is_some_and(|above| above.clipped)
+        && !crate::is_button_name(&layer.name)
+        && !crate::is_page_name(&layer.name)
 }
 
 /// Whether a group's layers can hold free layers ([`is_free`]): no button set, no `(#)` group.
@@ -99,7 +97,11 @@ fn gather_ids(layers: &[Layer], ids: &mut HashSet<u32>) {
 }
 
 /// Wraps the free layer `set` names among `layers` (or in their groups that hold free layers) into its set; whether it
-/// was found so.
+/// was found so. As Encore wraps it (docs/encore-behavior.md 9.133, M6.1535 9.134): the set is named as the layer,
+/// without a `(=n)` or `(%)` mark; a clipped layer goes alone, no longer clipped (it is drawn whole), a base with the
+/// layers clipped to it (still clipped), the `(=1)` layer of the base's shape; a `(=n)` layer is the set's highlight
+/// itself, hidden, with no `(=1)` layer made (its id is left unused). M6.1548: but a replacement layer the menu made
+/// ([`LayerSet::replacement`]) is named so first.
 fn wrap(
     layers: &mut Vec<Layer>,
     (canvas, format): (Rect, PixelFormat),
@@ -113,9 +115,40 @@ fn wrap(
         if !is_free(layers, index) {
             return false;
         }
-        let layer = layers.remove(index);
-        let highlight = highlight_layer(&layer, (canvas, format), set, pixels);
-        let mut group = Layer::group(format!("(+) {}", layer.name), vec![layer, highlight]);
+        let clipped = layers.get(index).is_some_and(|layer| layer.clipped);
+        // A base takes the layers clipped to it, those over it.
+        let over = if clipped {
+            0
+        } else {
+            layers
+                .iter()
+                .skip(index.saturating_add(1))
+                .take_while(|layer| layer.clipped)
+                .count()
+        };
+        let last = index
+            .saturating_add(over)
+            .min(layers.len().saturating_sub(1));
+        let mut wrapped: Vec<Layer> = layers.drain(index..=last).collect();
+        let Some(layer) = wrapped.first_mut() else {
+            return false;
+        };
+        layer.clipped = false;
+        let name = format!("(+) {}", crate::unmarked_name(&layer.name));
+        // M6.1548: a `(=n)` or `(%)` layer made a replacement layer was taken for the set's highlight (hidden: its
+        // picture went) or video frame.
+        if set.replacement
+            && (crate::is_highlight_name(&layer.name) || crate::is_thumbnail_name(&layer.name))
+        {
+            layer.name = crate::replacement_layer_name(&layer.name);
+        }
+        if crate::is_highlight_name(&layer.name) {
+            layer.visible = false;
+        } else if let Some(layer) = wrapped.first() {
+            let highlight = highlight_layer(layer, (canvas, format), set, pixels);
+            wrapped.push(highlight);
+        }
+        let mut group = Layer::group(name, wrapped);
         group.psd_id = Some(set.set);
         layers.insert(index, group);
         return true;
@@ -170,4 +203,171 @@ fn highlight_layer(
         let _ = surface.try_write_interleaved(at, &image.rgba);
     }
     highlight
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LayerSet, set_layer_sets};
+    use crate::{PsdLayer, write_layered_psd};
+    use photocraft_compose::render_layer;
+    use photocraft_doc::{Layer, LayerContent};
+    use std::error::Error;
+
+    const W: usize = 64;
+    const H: usize = 48;
+
+    /// A layer of the canvas drawing over columns `x0..x1` and rows `y0..y1`.
+    fn fill(x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
+        let mut rgba = vec![0_u8; W * H * 4];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if let Some(pixel) = rgba.get_mut((y * W + x) * 4..(y * W + x) * 4 + 4) {
+                    pixel.copy_from_slice(&[200, 100, 50, 255]);
+                }
+            }
+        }
+        rgba
+    }
+
+    /// Each layer's name, eye and clipping, the top level first as a tree is (bottom to top in a group).
+    fn shape(layers: &[Layer]) -> Vec<String> {
+        layers
+            .iter()
+            .map(|layer| match &layer.content {
+                LayerContent::Group(group) => {
+                    format!("{} {:?}", layer.name, shape(&group.children))
+                }
+                _ => format!(
+                    "{}{}{}",
+                    layer.name,
+                    if layer.visible { "" } else { " hidden" },
+                    if layer.clipped { " clipped" } else { "" }
+                ),
+            })
+            .collect()
+    }
+
+    /// M6.1535, Encore CS6 2026-12-25 (docs/encore-behavior.md 9.134): Convert to Button wraps as Encore does the
+    /// layers it greyed before: a clipped one alone and no longer clipped, a base with the layer clipped to it (still
+    /// clipped) and a `(=1)` of the base's shape alone, a `(=1)` layer as the set's highlight itself (hidden, no `(=1)`
+    /// made), a `(%)` one in a set named without its mark (a `(!)` one too), a hidden one as it is. Before, none was
+    /// wrapped (the `(!)` one was, in "(+) (!) rp").
+    #[test]
+    fn layers_encore_wraps_are_wrapped_as_it_wraps_them() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("photo-layer-sets-kinds")?;
+        let path = dir.join("kinds.psd");
+        let raster = |name: &str, rgba: Vec<u8>, visible: bool| PsdLayer::Raster {
+            name: name.to_owned(),
+            rgba,
+            visible,
+        };
+        write_layered_psd(
+            &path,
+            64,
+            48,
+            &[
+                raster("Background", fill(0, 0, W, H), true),
+                raster("cb", fill(4, 4, 20, 12), true),
+                raster("cc", fill(6, 2, 18, 14), true),
+                raster("(=1) fh", fill(24, 4, 40, 12), true),
+                raster("(%) vf", fill(44, 4, 60, 12), true),
+                raster("hid", fill(4, 20, 20, 28), false),
+                raster("(!) rp", fill(24, 20, 40, 28), true),
+            ],
+        )?;
+        let loaded = crate::load_shared(&path)?;
+        let (canvas, format) = (loaded.canvas, loaded.doc.pixel_format());
+        let mut start: Vec<Layer> = loaded.doc.layers.to_vec();
+        for layer in &mut start {
+            layer.clipped = layer.name == "cc";
+        }
+        let id = |name: &str| {
+            start
+                .iter()
+                .find(|layer| layer.name == name)
+                .and_then(|layer| layer.psd_id)
+                .ok_or(name.to_owned())
+        };
+        let wrapped = |name: &str| -> Result<Vec<Layer>, Box<dyn Error>> {
+            let mut layers = start.clone();
+            let set = LayerSet {
+                layer: id(name)?,
+                set: 900,
+                highlight: 901,
+                color: [10, 20, 30],
+                replacement: false,
+            };
+            assert_eq!(
+                set_layer_sets(&mut layers, canvas, format, &[set], true),
+                [900],
+                "{name}"
+            );
+            Ok(layers)
+        };
+        let rest = ["(=1) fh", "(%) vf", "hid hidden", "(!) rp"];
+        let after = |made: &str, kept: &[&str]| {
+            let mut all = vec!["Background".to_owned()];
+            all.extend(kept.iter().map(|name| (*name).to_owned()));
+            all.push(made.to_owned());
+            all.extend(rest.iter().map(|name| (*name).to_owned()));
+            all
+        };
+        assert_eq!(
+            shape(&wrapped("cc")?),
+            after(r#"(+) cc ["cc", "(=1) hidden"]"#, &["cb"])
+        );
+        let base = wrapped("cb")?;
+        assert_eq!(
+            shape(&base),
+            after(r#"(+) cb ["cb", "cc clipped", "(=1) hidden"]"#, &[])
+        );
+        // The base's `(=1)` is of its shape alone.
+        let (Some(LayerContent::Group(set)), Some(cb)) =
+            (base.get(1).map(|layer| &layer.content), start.get(1))
+        else {
+            return Err("the base's set".into());
+        };
+        let drawn = |layer: &Layer| {
+            let mut shown = layer.clone();
+            shown.visible = true;
+            shown.clipped = false;
+            crate::alpha_bbox(&render_layer(&shown, canvas), canvas)
+        };
+        let highlight = set.children.last().ok_or("(=1)")?;
+        assert_eq!(drawn(highlight), drawn(cb));
+        assert_ne!(drawn(highlight), None);
+
+        let mut kinds = start.clone();
+        for layer in &mut kinds {
+            layer.clipped = false;
+        }
+        let kept: Vec<String> = ["cb", "cc"].map(str::to_owned).to_vec();
+        for (name, made) in [
+            ("(=1) fh", r#"(+) fh ["(=1) fh hidden"]"#),
+            ("(%) vf", r#"(+) vf ["(%) vf", "(=1) hidden"]"#),
+            ("hid", r#"(+) hid ["hid hidden", "(=1) hidden"]"#),
+            ("(!) rp", r#"(+) rp ["(!) rp", "(=1) hidden"]"#),
+        ] {
+            let mut layers = kinds.clone();
+            let set = LayerSet {
+                layer: id(name)?,
+                set: 900,
+                highlight: 901,
+                color: [10, 20, 30],
+                replacement: false,
+            };
+            assert_eq!(
+                set_layer_sets(&mut layers, canvas, format, &[set], true),
+                [900]
+            );
+            let names = shape(&layers);
+            assert!(names.contains(&made.to_owned()), "{name}: {names:?}");
+            assert_eq!(names.len(), 7, "{name}: {names:?}");
+            assert!(
+                kept.iter().all(|kept| names.contains(kept)),
+                "{name}: {names:?}"
+            );
+        }
+        Ok(())
+    }
 }

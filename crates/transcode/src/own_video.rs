@@ -842,6 +842,8 @@ pub(crate) fn theora_stream(headers: &[Vec<u8>]) -> Option<VideoStreamInfo> {
         bitrate: None,
         hdr: None,
         color_assumed: None,
+        dolby_vision: None,
+        dolby_vision_switches: false,
     })
 }
 

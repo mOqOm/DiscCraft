@@ -32,8 +32,8 @@ mod document_fit;
 mod faults;
 mod file_names;
 pub use document_fit::{
-    CanvasPlace, PsdFit, bottom_picture_place, document_menu_wide, document_rect, fit_document,
-    frame_pixel, refit_for_aspect,
+    CanvasPlace, PsdFit, bottom_picture_place, document_menu_wide, document_rect,
+    encore_frame_pixel, fit_document, frame_pixel, refit_for_aspect,
 };
 pub use file_names::{
     MOST_STEM_UNITS, clear_of_devices, file_characters, file_stem_for, fit_file_stem,
@@ -146,8 +146,8 @@ pub use menu::{
 };
 pub use menu::{
     ButtonDefaults, ButtonKind, ConvertedPsdSet, ConvertedThumbnail, DeletedPsdSet,
-    MAX_LAYER_PLACE_OFF, MAX_LAYER_PLACE_SIDE, MAX_PSD_LAYER_SETS, NO_PSD_PAGE, PopupBackground,
-    PsdLayerEye, PsdLayerPlace, PsdLayerSet, RouteOptions, WrapMode,
+    MAX_LAYER_PLACE_OFF, MAX_LAYER_PLACE_SIDE, MAX_PSD_LAYER_SETS, MAX_PSD_REPLACEMENT_LAYERS,
+    NO_PSD_PAGE, PopupBackground, PsdLayerEye, PsdLayerPlace, PsdLayerSet, RouteOptions, WrapMode,
 };
 pub use menu::{
     ColorSet, DEFAULT_ACTIVATED_COLOR, Guide, GuideOrientation, HighlightGroup, MAX_BUTTON_OFFSET,

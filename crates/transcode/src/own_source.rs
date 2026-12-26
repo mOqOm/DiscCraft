@@ -304,6 +304,7 @@ pub(crate) fn alone(
         audio_streams: Vec::new(),
         container: "Ogg".to_owned(),
         start_timecode: None,
+        drop_frame_timecode: false,
         file_size: Some(reader.len()),
     }));
     let source = with_own_video(reader, None, head, silent)?;
@@ -809,10 +810,13 @@ mod tests {
                 bitrate: None,
                 hdr: None,
                 color_assumed: None,
+                dolby_vision: None,
+                dolby_vision_switches: false,
             }),
             audio_streams: Vec::new(),
             container: "AVI".to_owned(),
             start_timecode: None,
+            drop_frame_timecode: false,
             file_size: Some(bytes.len() as u64),
         }));
         let source = with_own_video(&reader, None, &bytes[..64], general).unwrap();
@@ -853,10 +857,13 @@ mod tests {
                 bitrate: None,
                 hdr: None,
                 color_assumed: None,
+                dolby_vision: None,
+                dolby_vision_switches: false,
             }),
             audio_streams: Vec::new(),
             container: "Matroska".to_owned(),
             start_timecode: None,
+            drop_frame_timecode: false,
             file_size: Some(length as u64),
         }))
     }

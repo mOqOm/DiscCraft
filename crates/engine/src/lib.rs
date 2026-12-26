@@ -69,6 +69,8 @@ pub use disccraft_dvd::{show_black, shown_black, viewed_slideshow};
 /// M6.1431: one look at the media files for several questions about a project (each file is looked at once), as the
 /// window's check and estimate made together.
 pub use disccraft_transcode::OneLook;
+/// M6.1519: the look this thread holds sees many files a few at a time.
+pub use disccraft_transcode::look_at_files;
 /// Reads a media file again that could not be opened while another program held it (M6.1062).
 pub use disccraft_transcode::open_again as open_media_again;
 pub use disccraft_transcode::slideshow::{SlidePlace, ViewedShow};
@@ -113,6 +115,6 @@ pub const STILL_READING: &str = "still reading what the edit needs of a video";
 pub use commands::{
     FrameAnswer, FrameAsked, FrameMaking, FramePicture, NO_DOLBY_DIGITAL, NOT_IN_CLIP,
     NOT_MENU_SOUND, POPUP_NOT_MADE, commands, find_command, frames_in_json, frames_made_here,
-    take_bluray_subtitle,
+    subtitle_language_from_name, subtitles_in_file, take_bluray_subtitle,
 };
 pub use own_files::{clean_up as clean_up_left_files, subtitle_folder_of};

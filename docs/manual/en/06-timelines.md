@@ -329,7 +329,7 @@ The Timeline sheet in Properties has three link fields and a field for the Blu-r
 
 | Field | Meaning |
 |---|---|
-| End Action | Destination after playing to the end (Menu, another Timeline, Slideshow, Playlist, Chapter Playlist, **Last menu** or **Stop**) |
+| End Action | Destination after playing to the end (Menu, another Timeline, Slideshow, Playlist, Chapter Playlist, **Last menu** or **Stop**). In a project without menus, **Last menu** stops playback there, and the project check says so |
 | Override | Destination after the End Action target finishes (e.g., Warning → Main Movie → Extras Menu flow) |
 | Remote Menu | Menu displayed by the remote control's Menu button |
 | Pop-up Menu | On a Blu-ray, the menu shown over the video by the remote control's Pop-up Menu button while the timeline plays. Only menus with **Set as Blu-ray Pop-up Menu** are listed ([16.1](16-bluray.md#161-pop-up-menus)) |

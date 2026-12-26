@@ -52,15 +52,22 @@ struct Seen {
     found: Found,
     /// Its length and when it was changed: others once another app has saved it.
     stamp: Option<(u64, SystemTime)>,
+    /// Whether it had just been written to when it was looked at, less than [`SETTLED`] before (a time to come, of
+    /// another computer's clock, says nothing). M6.1558: as the look found it: the window takes the answer a pass or more
+    /// later, seconds on a busy computer, and a file still being written then was read as if it were done.
+    fresh: bool,
 }
 
 impl Seen {
     fn of(path: &Path) -> Self {
         let file = std::fs::metadata(path).ok();
         let file = file.filter(std::fs::Metadata::is_file);
+        let stamp = file.and_then(|file| Some((file.len(), file.modified().ok()?)));
+        let age = stamp.and_then(|(_, at)| at.elapsed().ok());
         Self {
             found: Found::of(path),
-            stamp: file.and_then(|file| Some((file.len(), file.modified().ok()?))),
+            stamp,
+            fresh: age.is_some_and(|age| age < SETTLED),
         }
     }
 
@@ -71,10 +78,9 @@ impl Seen {
         now.is_some() && before.and_then(there).is_some_and(|then| now != Some(then))
     }
 
-    /// Whether the file has just been written to. (A time to come, of another computer's clock, says nothing.)
+    /// Whether the file had just been written to when it was looked at ([`Self::fresh`]).
     fn is_fresh(&self) -> bool {
-        let age = self.stamp.and_then(|(_, at)| at.elapsed().ok());
-        age.is_some_and(|age| age < SETTLED)
+        self.fresh
     }
 }
 
@@ -94,6 +100,9 @@ pub(crate) struct FileWatch {
     /// The assets read again since then, and their names: files saved one after the other are read as each is done, and the
     /// status bar tells of all of them (M6.1169).
     read_again: Vec<(AssetId, String)>,
+    /// M6.1558, for tests: how many more passes the answer of the look going on is not taken (a window that long busy).
+    #[cfg(test)]
+    pub(crate) held: usize,
 }
 
 impl FileWatch {
@@ -104,6 +113,11 @@ impl FileWatch {
 
     /// The files found by a look that is over.
     fn answer(&mut self) -> Option<BTreeMap<String, Seen>> {
+        #[cfg(test)]
+        if self.looking.is_some() && self.held > 0 {
+            self.held -= 1;
+            return None;
+        }
         match self.looking.as_ref()?.try_recv() {
             Ok(found) => {
                 self.looking = None;

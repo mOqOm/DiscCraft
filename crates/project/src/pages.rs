@@ -34,13 +34,27 @@ impl Project {
     /// Pop-up Menu", else (as before) its remote menu when that is a pop-up menu. Only a menu set as a Blu-ray pop-up
     /// menu that has buttons pops up.
     pub fn timeline_popup(&self, timeline: &crate::Timeline) -> Option<MenuId> {
+        self.timeline_popup_chosen(timeline)
+            .and_then(|id| self.pops_up(id))
+    }
+
+    /// M6.1533: the menu `timeline` chooses to pop up ([`Self::timeline_popup`]), whether it pops up or not (a menu
+    /// that is not set as a pop-up menu, or has no buttons).
+    pub(crate) fn timeline_popup_chosen(&self, timeline: &crate::Timeline) -> Option<MenuId> {
         // Its own names the pop-up by any page (the first page is meant); the remote menu names the page it shows.
-        let id = match (&timeline.popup_menu, &timeline.menu_remote) {
-            (crate::Link::Menu { id, .. }, _) => self.menu_root(*id),
-            (crate::Link::NotSet, crate::Link::Menu { id, .. }) => *id,
-            _ => return None,
-        };
-        self.pops_up(id)
+        match (&timeline.popup_menu, &timeline.menu_remote) {
+            (crate::Link::Menu { id, .. }, _) => Some(self.menu_root(*id)),
+            (crate::Link::NotSet, crate::Link::Menu { id, .. }) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// M6.1533: whether `menu` (any of its pages) has a button: a pop-up menu without one does not pop up.
+    pub(crate) fn menu_has_buttons(&self, menu: MenuId) -> bool {
+        self.menu_pages(menu).iter().any(|page| {
+            self.menu(*page)
+                .is_some_and(|menu| !menu.buttons.is_empty())
+        })
     }
 
     /// The pop-up menu the remote's Pop-up Menu key opens over `slideshow` on a Blu-ray disc: its remote menu, when
@@ -68,10 +82,7 @@ impl Project {
 
     /// The menu `id`, when it is set as a Blu-ray pop-up menu and has buttons.
     fn pops_up(&self, id: MenuId) -> Option<MenuId> {
-        let has_buttons = self.menu_pages(id).iter().any(|page| {
-            self.menu(*page)
-                .is_some_and(|menu| !menu.buttons.is_empty())
-        });
+        let has_buttons = self.menu_has_buttons(id);
         self.menus
             .get(&id)
             .filter(|menu| menu.popup && has_buttons)

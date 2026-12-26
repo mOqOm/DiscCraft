@@ -313,8 +313,12 @@ fn a_short_loop_is_on_the_disc_several_times() {
                 chapter: 0,
             };
         }
+        let seen = pictures_in_the_preview(&project, menu);
         let menu = menu_vob(&project, &dir.join("disc"));
         assert_eq!(menu.cells, cells, "{loops:?}");
+        let (first, last) = (menu.cells[0], menu.cells.last().unwrap());
+        let on_disc = runs.map(|runs| last.1 - first.0 + (runs as u64 - 1) * (last.1 - last.0));
+        assert_eq!(seen, on_disc, "{loops:?}");
         let last = cells.last().unwrap().1 as usize;
         assert_eq!(menu.lumas.len(), last);
         let from = if loop_point { 31 } else { 0 };
@@ -348,6 +352,69 @@ fn a_short_loop_is_on_the_disc_several_times() {
         let on = matches!(vm.location(), disccraft_vm::Location::Title { .. });
         assert_eq!(on, runs.is_some(), "{loops:?}");
     }
+}
+
+/// M6.1547: a menu that plays again and again keeps the button the viewer is on (its later plays do not run the commands that
+/// choose one, M6.156), with a loop point and without.
+#[test]
+fn a_menu_that_plays_again_keeps_the_viewers_button() {
+    let dir = TempDir::new("moving-menus-button").unwrap();
+    let (mut project, menu, _) = project(&dir, VideoStandard::Ntsc, 3, 30);
+    let play = project.menu(menu).unwrap().buttons[0].link.clone();
+    for name in ["Two", "Three"] {
+        let _ = project.add_button(menu, name.to_string(), None, play.clone());
+    }
+    project.menu_mut(menu).unwrap().default_button = 1;
+    let loop_point = project.menu(menu).unwrap().loop_point;
+    for (point, loops) in [
+        (loop_point, MenuLoops::Forever),
+        (None, MenuLoops::Forever),
+        (loop_point, MenuLoops::Times(60)),
+    ] {
+        let found = project.menu_mut(menu).unwrap();
+        (found.loop_point, found.loops) = (point, Some(loops));
+        found.end_action = match loops {
+            MenuLoops::Forever => Link::NotSet,
+            _ => play.clone(),
+        };
+        let model = disccraft_dvd::preview_model(&project).unwrap();
+        let mut vm = disccraft_vm::Vm::start(&model).unwrap();
+        let shown = |vm: &disccraft_vm::Vm<'_>| match vm.location() {
+            disccraft_vm::Location::Menu { button, .. } => Some(*button),
+            _ => None,
+        };
+        assert_eq!(shown(&vm), Some(2), "{loops:?}");
+        for wanted in [3, 1] {
+            while shown(&vm) != Some(wanted) {
+                let _ = vm.press(disccraft_vm::Key::Down).unwrap();
+            }
+            for _ in 0..3 {
+                let _ = vm.time_out_menu().unwrap();
+                assert_eq!(shown(&vm), Some(wanted), "{point:?} {loops:?}");
+            }
+        }
+    }
+}
+
+/// M6.1538: the pictures (25 a second) of the plays of `menu` that the preview of `project` counts one by one before its end
+/// action. `None`: it goes on for ever.
+fn pictures_in_the_preview(project: &Project, menu: MenuId) -> Option<u64> {
+    let model = disccraft_dvd::preview_model(project).unwrap();
+    let times = disccraft_dvd::menu_times(project, menu);
+    let mut vm = disccraft_vm::Vm::start(&model).unwrap();
+    let mut all = 0.0;
+    for _ in 0..100 {
+        let from = match (vm.location(), vm.menu_start()) {
+            (disccraft_vm::Location::Menu { .. }, Some(disccraft_vm::MenuStart::Program(2))) => {
+                times.loop_from
+            }
+            (disccraft_vm::Location::Menu { .. }, _) => 0.0,
+            _ => return Some((all * 25.0_f64).round() as u64),
+        };
+        all += times.seconds.unwrap() - from;
+        vm.time_out_menu().unwrap();
+    }
+    None
 }
 
 /// A loop that ends in pictures full of detail can leave a player's buffer too empty for its own first ones: the plays in

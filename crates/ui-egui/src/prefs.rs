@@ -191,8 +191,19 @@ pub(crate) struct AudioHardware {
 
 /// The width of Audio Hardware Settings' body.
 const HARDWARE_WIDTH: f32 = 420.0;
-/// The width of its Samples slider.
+/// The width of its Samples slider, at most.
 const SAMPLES_WIDTH: f32 = 200.0;
+/// ... and at least (its track's own width, M6.1546).
+const SAMPLES_LEAST_WIDTH: f32 = 120.0;
+
+/// What `text` takes in a row as a label, with the gap after it (M6.1546).
+fn label_room(ui: &Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, ui.visuals().text_color());
+    galley.size().x + ui.spacing().item_spacing.x
+}
 
 /// M6.1489 (docs/encore-behavior.md 9.125): a warning that Don't show again turns off, which Reset Warning Dialogs lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,9 +376,17 @@ impl DiscCraftApp {
                         ui.label(tl!("Samples:"));
                         let range = &crate::workspace::AUDIO_BUFFER_SAMPLES;
                         let shown = draft.buffer.unwrap_or(*range.end() / 4);
+                        // M6.1546: the slider leaves the size (a number, or the device's own) and Default their room:
+                        // in English "The device's own" left the button only "…".
+                        let after = [tl!("The device's own").to_owned(), range.end().to_string()]
+                            .iter()
+                            .map(|text| label_room(ui, text))
+                            .fold(0.0, f32::max)
+                            + crate::theme::button_room(ui, tl!("Default"));
+                        let width = (ui.available_width() - after).clamp(SAMPLES_LEAST_WIDTH, SAMPLES_WIDTH);
                         let slid = ui
                             .scope(|ui| {
-                                ui.set_width(SAMPLES_WIDTH);
+                                ui.set_width(width);
                                 craft_ui::value_drag::Slider::new(
                                     craft_ui::contract::Bind::given(f64::from(shown)),
                                     f64::from(*range.start())..=f64::from(*range.end()),

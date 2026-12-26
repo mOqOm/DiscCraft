@@ -14,7 +14,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Build",
         menu: &["File"],
         shortcut: None,
-        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time)}"#,
+        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time)}"#,
         enabled: always_enabled,
         run: run_build,
         journal: false,
@@ -44,7 +44,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Asset Transcode Status",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "fits", "fitsDvd", "fitsBluray", "dvdReason"}], "takenOutBytes": n (what that build takes out into its cache of the videos that go on a DVD as they are and makes there of the sound it converts or joins, and is not there yet; 0 without "path")}"#,
+        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "fits", "fitsDvd", "fitsBluray", "dvdReason"}], "takenOutBytes": n (what that build makes in its cache and is not there yet, but for the titles a Blu-ray encodes itself: what it takes out of the videos that go on a DVD as they are, the videos it converts for a DVD (each whole and once) and joins for its titles, the sound it converts, joins, cuts, moves and takes out of its files, and the moving menus; 0 without "path")}"#,
         enabled: always_enabled,
         run: run_transcode_status,
         journal: false,
@@ -325,6 +325,15 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
             "leftOff",
             Value::Array(report.left_off.iter().map(left_off_json).collect()),
         ),
+        // M6.1532.
+        (
+            "otherDiscs",
+            Value::Array(
+                (report.other_discs.iter())
+                    .map(|folder| Value::String(folder.to_string_lossy().into_owned()))
+                    .collect(),
+            ),
+        ),
         (
             "problems",
             Value::Array(built_with(&session.project, &report)),
@@ -518,6 +527,57 @@ mod tests {
         let params = json!({ "output": "folder", "path": dir.join("disc") });
         let result = session.execute("slideshow.renderStatus", &params)?;
         assert_eq!(shows_of(&result), none);
+        Ok(())
+    }
+
+    /// M6.1532: a DVD built in the folder of a Blu-ray made before names that disc's folders in `otherDiscs`, which the
+    /// build leaves as they are, and the preview of the folder opens the DVD; one built in a folder of its own names none.
+    #[test]
+    fn a_build_names_the_other_disc_it_leaves() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-other-discs")?;
+        let picture = dir.join("slide.png");
+        std::fs::write(
+            &picture,
+            disccraft_test_support::pictures::stored_png(16, 16, [10, 20, 30]),
+        )?;
+        let mut session = Session::new();
+        let show = session.project.add_slideshow(None)?;
+        let asset = session.project.add_asset(&picture)?;
+        session
+            .project
+            .add_slide(show, asset, disccraft_project::Tick(254_016_000_000))?;
+        let disc = dir.join("disc");
+        std::fs::create_dir_all(disc.join("BDMV"))?;
+        std::fs::write(disc.join("BDMV").join("index.bdmv"), b"INDX0200")?;
+        std::fs::create_dir_all(disc.join("CERTIFICATE"))?;
+        let others = |result: &Value| -> Vec<String> {
+            let listed = result.get("otherDiscs").and_then(Value::as_array);
+            let listed = listed.into_iter().flatten();
+            listed
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        let result =
+            session.execute("build.start", &json!({ "output": "folder", "path": disc }))?;
+        let names = [disc.join("BDMV"), disc.join("CERTIFICATE")];
+        let names = names.map(|folder| folder.to_string_lossy().into_owned());
+        assert_eq!(others(&result), names);
+        assert!(disc.join("VIDEO_TS").join("VIDEO_TS.IFO").is_file());
+        assert_eq!(
+            std::fs::read(disc.join("BDMV").join("index.bdmv"))?,
+            b"INDX0200"
+        );
+        // The preview of the folder opens the DVD, the project's kind (it took the Blu-ray, which cannot be read here).
+        let opened = session.execute("preview.open", &json!({ "path": disc }));
+        assert!(opened.is_ok(), "{opened:?}");
+        session.execute("preview.close", &json!({}))?;
+        let alone = dir.join("alone");
+        let result =
+            session.execute("build.start", &json!({ "output": "folder", "path": alone }))?;
+        assert!(result.get("otherDiscs").is_some_and(Value::is_array));
+        assert!(others(&result).is_empty());
         Ok(())
     }
 

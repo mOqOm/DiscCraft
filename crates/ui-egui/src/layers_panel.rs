@@ -743,7 +743,10 @@ enum PsdClick {
 impl DiscCraftApp {
     /// The layer tree of the PSD menu `root` is made from (its background, or the layers over its motion video), read
     /// again when the file changes; `None` for a menu not made from a PSD.
-    fn psd_tree_of(&mut self, root: MenuId) -> Option<(String, std::sync::Arc<Vec<PsdTreeNode>>)> {
+    pub(crate) fn psd_tree_of(
+        &mut self,
+        root: MenuId,
+    ) -> Option<(String, std::sync::Arc<Vec<PsdTreeNode>>)> {
         let menu = self.session.project.menu(root)?;
         let asset = menu.background.document()?;
         let path = self.session.project.assets.get(&asset)?.path.clone();
@@ -752,7 +755,14 @@ impl DiscCraftApp {
         }
         // M6.1523: with the layers it made buttons in their sets.
         let tree = kept_psd_tree_with(&path, &disccraft_menu::layer_sets(menu))?;
-        Some((path, tree))
+        // M6.1524: and the replacement layers it made with their `(!)`, as Encore names them.
+        let replacements = disccraft_menu::layer_replacements(menu);
+        if replacements.is_empty() {
+            return Some((path, tree));
+        }
+        let mut named = tree.as_ref().clone();
+        name_replacement_layers(&mut named, &replacements);
+        Some((path, std::sync::Arc::new(named)))
     }
 
     /// The Layers panel of a menu made from a PSD (M10.47): what DiscCraft added to the page in the viewer (its texts,
@@ -1401,6 +1411,19 @@ fn kept_psd(
         }
     }
     Some((tree, background))
+}
+
+/// M6.1524: puts `(!)` in front of the name of each layer of `tree` (and of its groups) whose PSD layer id `ids` has,
+/// that is no group and whose name has none yet, as the menu's PSD is written ([`disccraft_menu::layer_replacements`];
+/// M6.1535: in the place of a `(=n)` or `(%)` mark, [`disccraft_photo::replacement_layer_name`]).
+pub(crate) fn name_replacement_layers(tree: &mut [PsdTreeNode], ids: &[u32]) {
+    for node in tree {
+        if node.group {
+            name_replacement_layers(&mut node.children, ids);
+        } else if node.id.is_some_and(|id| ids.contains(&id)) {
+            node.name = disccraft_photo::replacement_layer_name(&node.name);
+        }
+    }
 }
 
 /// How many button sets page `page` of a PSD's layer tree has.

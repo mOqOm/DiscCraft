@@ -606,7 +606,7 @@ impl DiscSettings {
 }
 
 /// Broad asset category.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum AssetKind {
     /// Video material.
@@ -843,7 +843,7 @@ impl AssetKind {
 }
 
 /// Imported media asset.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Asset {
     /// Shared object id.
@@ -1131,7 +1131,7 @@ fn is_best_quality(quality: &u8) -> bool {
 }
 
 /// A Blu-ray transcode setting of an asset's own: its video bit rates and the preset it was chosen as.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlurayTranscode {
     /// The target video bit rate, kbit/s ([`MIN_TRANSCODE_KBPS`] to [`MAX_TRANSCODE_KBPS`]).
@@ -1230,7 +1230,7 @@ impl TranscodeMode {
 
 /// Files a video was transcoded to elsewhere (or by an earlier build whose source is gone), pointed at with
 /// Encore's Locate Transcoded File.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocatedTranscode {
     /// The video (for a DVD, MPEG-2 the disc takes as it is).
@@ -1267,7 +1267,7 @@ pub const MIN_TRANSCODE_KBPS: u32 = 1_000;
 pub const MAX_TRANSCODE_KBPS: u32 = 40_000;
 
 /// One subtitle (a cue) edited in the project: shown from `start` until `end`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleCue {
     /// First tick at which it is shown.
@@ -1287,7 +1287,7 @@ pub struct SubtitleCue {
 
 /// A subtitle that is a picture (Encore's Timeline ▸ Import Subtitles ▸ Image Script / FAB Image Script): shown as
 /// it is drawn, in the subtitle colours its own colours are mapped to. Its text cannot be edited, as in Encore.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CueImage {
     /// The picture file (JPG, GIF, PNG, TIF or BMP).
@@ -1304,7 +1304,7 @@ pub struct CueImage {
 /// Encore's Map Colors for picture subtitles: the picture's colour taken as the background (transparent), as the
 /// fill (Color 1) and as the outline (Color 2). Any other colour of the picture is taken as the nearest of the
 /// three, as in Encore (M6.1268), or of a pure blue, drawn in the anti-alias colour (M6.1359: Encore's fourth).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageCueColors {
     /// The colour shown transparent.
@@ -1329,7 +1329,7 @@ impl ImageCueColors {
 /// How one subtitle is drawn where it differs from its track: Encore's Highlight (colour group), Stroke and
 /// Alignment of a subtitle clip, and its text frame. `None` takes the track's group, the medium stroke, the bottom and
 /// DiscCraft's subtitle area.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CueLook {
     /// The colour group (from 0) of the timeline colour set.
@@ -1354,7 +1354,7 @@ pub struct CueLook {
 }
 
 /// The side a subtitle's lines are set to, inside the title-safe width.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SubtitleJustify {
     /// From the left edge of the title-safe area (Encore's default for a new subtitle).
@@ -1862,6 +1862,10 @@ impl Project {
             .filter(|asset| asset.kind == AssetKind::Video);
         let (joined, apart): (Vec<&Asset>, Vec<&Asset>) =
             videos.partition(|asset| asset.joins_moved_sound);
+        // M6.1519: (asked before each command: the files of all of a project's videos were made each time, 1,000 of them.)
+        if joined.is_empty() {
+            return Vec::new();
+        }
         let apart: Vec<std::path::PathBuf> = apart
             .iter()
             .map(|asset| asset.media_file().into_owned())
@@ -1880,9 +1884,11 @@ impl Project {
     /// (`disccraft_transcode::set_pixel_aspects`).
     #[must_use]
     pub fn pixel_aspects(&self) -> Vec<(std::path::PathBuf, (u32, u32))> {
+        // (M6.1519: the file only of those with one: this is asked before each command.)
         self.assets
             .values()
-            .filter_map(|asset| Some((asset.media_file().into_owned(), asset.pixel_aspect?)))
+            .filter_map(|asset| Some((asset.pixel_aspect?, asset)))
+            .map(|(aspect, asset)| (asset.media_file().into_owned(), aspect))
             .collect()
     }
 

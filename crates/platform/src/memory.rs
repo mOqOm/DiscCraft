@@ -3,6 +3,10 @@
 //! Windows: `GlobalMemoryStatusEx` (kernel32; the `MEMORYSTATUSEX` structure of the Windows API documentation).
 //! Linux: `MemTotal` and `MemAvailable` of `/proc/meminfo`. macOS: `sysctl -n hw.memsize` and what `vm_stat` tells, asked of the
 //! system's own tools so that no foreign function is called there.
+//!
+//! M6.1545: and what the programs' allocator gives back of it ([`give_back_memory_in_time`]).
+
+use std::time::Duration;
 
 /// The physical memory installed, in bytes; `None` when the system does not tell.
 #[must_use]
@@ -20,6 +24,89 @@ fn memory() -> Option<(u64, u64)> {
 /// is free when they begin. So are the pictures decoded ahead for them (M6.1053).
 pub fn bound_transcodes_by_memory() {
     disccraft_transcode::set_memory(memory);
+}
+
+/// M6.1545: how long the thread that has the allocator give back memory waits at first, and while the program's memory
+/// changes.
+const GIVE_BACK_FIRST: Duration = Duration::from_secs(1);
+
+/// M6.1545: how long it waits at most, doubling the wait each time the memory has not changed since the last time.
+const GIVE_BACK_LONGEST: Duration = Duration::from_secs(8);
+
+/// M6.1545: changes of the memory smaller than this are taken for no change (on Windows the figure is the whole program's).
+const GIVE_BACK_CHANGE: usize = 1 << 20;
+
+/// M6.1545: has the programs' allocator (mimalloc, M6.500) give the system back the memory a job let go, a second or two
+/// after, also when the program does nothing more. mimalloc keeps the memory freed for a second (its purge delay) in case
+/// it is asked for again, and gives it back when it frees memory next after that: a program that did nothing after a build
+/// or a check kept as much as the job had used at its most until the next job (on the PC it was measured on, 9.6 GB after
+/// the build of a Blu-ray of ten titles with 4,500 subtitles each, now 0.12 GB). A thread asks it again and again: it gives
+/// back only what has been free for that second, so the memory a job frees and asks for again goes on being reused as
+/// before. It asks once a second ([`GIVE_BACK_FIRST`]) while the program's memory changes, and waits twice as long each
+/// time it has not changed, up to [`GIVE_BACK_LONGEST`]: a program that waits asks it seldom. To ask takes a few
+/// microseconds when there is nothing to give back (some 80 ms to give back a gigabyte, on this thread).
+pub fn give_back_memory_in_time() {
+    let _ = std::thread::Builder::new()
+        .name("disccraft-give-back".to_owned())
+        .spawn(|| {
+            let mut wait = GIVE_BACK_FIRST;
+            let mut held = allocator::committed();
+            loop {
+                std::thread::sleep(wait);
+                allocator::collect();
+                let now = allocator::committed();
+                wait = if now.abs_diff(held) < GIVE_BACK_CHANGE {
+                    wait.saturating_mul(2).min(GIVE_BACK_LONGEST)
+                } else {
+                    GIVE_BACK_FIRST
+                };
+                held = now;
+            }
+        });
+}
+
+/// mimalloc's own functions, of the library that `libmimalloc-sys` builds and links (mimalloc.h of its version 3).
+#[allow(unsafe_code)]
+mod allocator {
+    use libmimalloc_sys as _;
+
+    unsafe extern "C" {
+        /// `void mi_collect(bool force)`: frees what the calling thread holds free, and gives the system back what the
+        /// allocator has held free for its delay (`force` also the rest, at once).
+        fn mi_collect(force: bool);
+
+        /// `void mi_process_info(size_t* elapsed_msecs, size_t* user_msecs, size_t* system_msecs, size_t* current_rss,
+        /// size_t* peak_rss, size_t* current_commit, size_t* peak_commit, size_t* page_faults)`: writes each figure
+        /// whose pointer is not null.
+        fn mi_process_info(
+            elapsed_msecs: *mut usize,
+            user_msecs: *mut usize,
+            system_msecs: *mut usize,
+            current_rss: *mut usize,
+            peak_rss: *mut usize,
+            current_commit: *mut usize,
+            peak_commit: *mut usize,
+            page_faults: *mut usize,
+        );
+    }
+
+    pub(super) fn collect() {
+        // SAFETY: `mi_collect` takes a plain `bool` and returns nothing; mimalloc lets any thread call it at any time,
+        // also one that has asked it for nothing yet, and it reads and writes only its own state, under its own locks.
+        unsafe { mi_collect(false) }
+    }
+
+    /// The memory the program has committed, in bytes (on Windows the system's figure for the whole program, elsewhere
+    /// mimalloc's own count).
+    pub(super) fn committed() -> usize {
+        let mut commit = 0_usize;
+        let none = std::ptr::null_mut();
+        // SAFETY: `mi_process_info` writes a `size_t` through each pointer that is not null and keeps none of them; the one
+        // given points at `commit`, a `usize` (the size of `size_t`) that lives until the call has returned, and no other
+        // reference to it is held meanwhile. Any thread may call it at any time.
+        unsafe { mi_process_info(none, none, none, none, none, &raw mut commit, none, none) };
+        commit
+    }
 }
 
 #[cfg(windows)]

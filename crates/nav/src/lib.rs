@@ -23,7 +23,7 @@ pub use cmd::{
     mov_gprm, rsm, set_gprm, set_hl_btnn, set_tmp_pml,
 };
 pub use compile::{
-    ChapterEnd, ChapterPlaylistNav, CompiledNav, HiddenKind, HiddenPgc, MAX_PGC_COMMANDS, MenuNav,
-    NavError, TitleNav, compile, counted_loop_to_program,
+    ChapterEnd, ChapterPlaylistNav, CompiledNav, HiddenKind, HiddenPgc, MAX_PGC_COMMANDS,
+    MENU_LOOPS_GPRM, MenuNav, NavError, TitleNav, compile, counted_loop_to_program,
 };
 pub use place::{AsideMenus, DiscMenus, TitleSetMenus, VmgmMenu, place_menus};

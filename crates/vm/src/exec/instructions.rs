@@ -11,7 +11,7 @@
 //! register in byte 7. A link's operand is in bytes 6–7. A register byte names GPRM 0 to 15, or SPRM `n` as
 //! `0x80 + n`.
 
-use super::{Context, Exec, Location, MenuRef, Phase, Vm, byte, u16_be, unsupported};
+use super::{Context, Exec, Location, MenuRef, MenuStart, Phase, Vm, byte, u16_be, unsupported};
 use crate::VmError;
 use crate::invalid;
 use crate::model::Cmd;
@@ -200,7 +200,9 @@ impl Vm<'_> {
     /// menu stays on screen, without its pre commands; in a title's pre commands, the title starts at chapter `p`.
     fn link_program(&mut self, program: u16, button: u8) -> Result<Exec, VmError> {
         if self.require_menu().is_ok() {
-            return self.stay_in_menu(button);
+            let stays = self.stay_in_menu(button)?;
+            self.menu_start = Some(MenuStart::Program(program));
+            return Ok(stays);
         }
         let title = self.require_title_pre()?;
         self.link_pgn(title, program)?;

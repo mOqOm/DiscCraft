@@ -1645,6 +1645,19 @@ impl DiscCraftApp {
             })
             .collect();
 
+        // M6.1519: each file looked at once for its row, those of many rows not known yet a few at a time: while a
+        // project's files are opened, each pass asks `asset.probe` of every file not opened yet, and the system was asked
+        // about each of them in turn on this thread (22 to 35 microseconds each on this PC).
+        let _look = disccraft_engine::OneLook::new();
+        let project = &self.session.project;
+        let unknown = assets
+            .iter()
+            .filter(|(id, ..)| !self.durations.contains_key(&id.0));
+        let files: Vec<_> = unknown
+            .filter_map(|(id, ..)| Some(project.assets.get(id)?.media_file()))
+            .collect();
+        disccraft_engine::look_at_files(files.iter().map(AsRef::as_ref));
+        drop(files);
         for (id, name, kind, offline, description, path) in assets {
             // Encore と同じく、ファイル名は拡張子まで（名前を変えた素材は名前に拡張子を足す）。
             let mut name = name_with_extension(&name, &path);

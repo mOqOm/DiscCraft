@@ -7,7 +7,6 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
 
 use craft_media::mpegts::{Codec, Kind};
 use craft_media::{isobmff, matroska};
@@ -128,6 +127,60 @@ pub(super) fn own(path: &Path, trim: ClipTrim, rate: (u32, u32), fps: (u32, u32)
 /// file's own first one too: one cut out of another by copying can start with an I picture that is no IDR picture, which
 /// the build may have to convert the file for.)
 fn starts(path: &Path, found: &Pictures, first: usize) -> bool {
+    // M6.1539: found once for the file as it is (its size and time) and the picture: a check opened the file (and an MP4's
+    // index) for each clip of it each time, a third of a check asked again of 1,000 files on this PC.
+    type Known = Mutex<HashMap<(PathBuf, u64, u64, usize), bool>>;
+    static KNOWN: OnceLock<Known> = OnceLock::new();
+    let Some((len, modified)) = disccraft_transcode::file_stamp(path) else {
+        return found_start(path, found, first);
+    };
+    let key = (path.to_path_buf(), len, modified, first);
+    let known = KNOWN.get_or_init(Mutex::default);
+    if let Some(starts) = known.lock().ok().and_then(|known| known.get(&key).copied()) {
+        return starts;
+    }
+    let starts = found_start(path, found, first);
+    let room = starts_room(
+        crate::project_look::video_files(),
+        crate::project_look::video_clips(),
+    );
+    if let Ok(mut known) = known.lock() {
+        keep_start(&mut known, (key, starts), room);
+    }
+    starts
+}
+
+/// A clip's start as [`starts`] remembers it: the file as it is (its path, size and time) and the picture.
+type StartKey = (PathBuf, u64, u64, usize);
+
+/// Remembers that a title can start with the picture of `key` or not (`starts`) in `known`, which has `room` for so many:
+/// when it is full, what is known goes (some 200 bytes each).
+fn keep_start(known: &mut HashMap<StartKey, bool>, (key, starts): (StartKey, bool), room: usize) {
+    if known.len() >= room && !known.contains_key(&key) {
+        known.clear();
+    }
+    let _ = known.insert(key, starts);
+}
+
+/// M6.1539: how many of [`starts`]' answers are remembered while the largest project looked at as a whole has `files` video
+/// files and `clips` video clips ([`crate::project_look::video_files`], [`crate::project_look::video_clips`]): four for each
+/// file, M6.1557: or two for each clip (a clip asks of its own first picture, and of that of the run of clips of its file it
+/// is in), this many at the least. By the files alone, a project of more clips than that (a file in many clips: 1,024 at
+/// the least) had all that was known forgotten each time it was full, and each check opened each clip's file (and read an
+/// MP4 or a Matroska file's index) again: 5, 11 and 60 ms a clip of a 20-minute MP4, transport stream and Matroska file
+/// in a debug build on this PC.
+fn starts_room(files: usize, clips: usize) -> usize {
+    let room = files.saturating_mul(4).max(clips.saturating_mul(2));
+    room.clamp(LEAST_STARTS, MOST_STARTS)
+}
+
+/// M6.1539: [`starts_room`] at the least.
+const LEAST_STARTS: usize = 1_024;
+/// And at the most (M6.1557: 65,536, some 13 MB; it was 16,384: 200 timelines of 99 clips are 19,800 clips).
+const MOST_STARTS: usize = 65_536;
+
+/// [`starts`], found.
+fn found_start(path: &Path, found: &Pictures, first: usize) -> bool {
     if let Some((_, read)) = crate::demux::ts_h264_units(path) {
         let shown: Vec<i64> = found.units.iter().map(|unit| unit.pts).collect();
         return disccraft_transcode::h264_in_point::in_point(first, &shown, &*read).is_some();
@@ -160,10 +213,11 @@ fn starts(path: &Path, found: &Pictures, first: usize) -> bool {
 /// The pictures of the video of `path`, found once (an elementary stream is read through for them; the others have an
 /// index).
 fn pictures(path: &Path) -> Option<Arc<Pictures>> {
-    type Known = Mutex<HashMap<(PathBuf, u64, Option<SystemTime>), Option<Arc<Pictures>>>>;
+    type Known = Mutex<HashMap<(PathBuf, u64, u64), Option<Arc<Pictures>>>>;
     static KNOWN: OnceLock<Known> = OnceLock::new();
-    let metadata = fs::metadata(path).ok()?;
-    let key = (path.to_path_buf(), metadata.len(), metadata.modified().ok());
+    // (M6.1539: the file as the check's look saw it.)
+    let (len, modified) = disccraft_transcode::file_stamp(path)?;
+    let key = (path.to_path_buf(), len, modified);
     let known = KNOWN.get_or_init(Mutex::default);
     if let Some(found) = known.lock().ok()?.get(&key) {
         return found.clone();
@@ -314,6 +368,55 @@ mod tests {
         assert_eq!(part(&hidden, 0, None, true), own(false, 100..120, false));
     }
 
+    /// M6.1557: the starts of the clips of a project of more clips than four for each of its files (one file in 2,079 clips),
+    /// asked about in turn twice, are all known the second time (by its files alone, all that was known was forgotten each
+    /// time 1,024 were, and each check opened each clip's file again); a smaller project looked at later takes no room away.
+    #[test]
+    fn every_clips_start_of_a_project_of_many_clips_is_remembered()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        let mut project = disccraft_project::Project::default();
+        let video = project.add_asset(Path::new("long.mp4"))?;
+        let clips = 21 * 99;
+        for _ in 0..21 {
+            let id = project.add_timeline(video, None)?;
+            let timeline = project.timelines.get_mut(&id).ok_or("timeline")?;
+            timeline.more_video = vec![video; 98];
+        }
+        drop(crate::ProjectLook::new(&project));
+        drop(crate::ProjectLook::new(
+            &disccraft_project::Project::default(),
+        ));
+        assert!(crate::project_look::video_clips() >= clips);
+        let room = super::starts_room(1, clips);
+        assert_eq!(room, 2 * clips);
+        assert_eq!(super::starts_room(0, 0), super::LEAST_STARTS);
+        assert_eq!(super::starts_room(1_000, 10), 4_000);
+        assert_eq!(super::starts_room(usize::MAX, 0), super::MOST_STARTS);
+        let keys: Vec<super::StartKey> = (0..clips)
+            .map(|at| (PathBuf::from("long.mp4"), 1, 2, at * 12))
+            .collect();
+        let mut known = HashMap::new();
+        for key in &keys {
+            super::keep_start(&mut known, (key.clone(), at_a_key(key)), room);
+        }
+        for key in &keys {
+            assert_eq!(
+                known.get(key),
+                Some(&at_a_key(key)),
+                "a clip's start was forgotten"
+            );
+        }
+        assert_eq!(known.len(), clips);
+        Ok(())
+    }
+
+    /// (What a key's clip is said to start with, in [`every_clips_start_of_a_project_of_many_clips_is_remembered`].)
+    fn at_a_key(key: &super::StartKey) -> bool {
+        key.3.is_multiple_of(24)
+    }
+
     /// M6.1059: a file cut out of another one by copying, which starts with an I picture that is no IDR picture: whether it
     /// goes on the disc as it is, the build tells. Needs ffmpeg with libx264.
     #[test]
@@ -355,6 +458,14 @@ mod tests {
             let (sure, pictures) = sure(name).unwrap();
             assert!(!sure && pictures < 96, "{name}: {sure}, {pictures}");
         }
+        // M6.1539: what was found of a file (its pictures, whether a clip starts as it should) is found again once the
+        // file changes, as for the next check of the same run.
+        std::fs::copy(dir.join("cut.mp4"), dir.join("whole.mp4")).unwrap();
+        let (sure, pictures) = sure("whole.mp4").unwrap();
+        assert!(
+            !sure && pictures < 96,
+            "whole.mp4 now cut: {sure}, {pictures}"
+        );
     }
 
     #[test]

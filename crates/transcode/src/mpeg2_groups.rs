@@ -17,7 +17,6 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::SystemTime;
 
 use disccraft_psmux::es::FrameCounter;
 
@@ -98,8 +97,9 @@ impl Groups {
     }
 }
 
-/// A file as it is now: its size and time (a file is scanned again when either changes).
-type Stamp = (u64, Option<SystemTime>);
+/// A file as it is now: its size and time (a file is scanned again when either changes): the nanoseconds since 1970, 0 when
+/// the system does not say.
+type Stamp = (u64, u128);
 
 /// What is known of a file's GOPs.
 enum Entry {
@@ -114,10 +114,12 @@ static FILES: Mutex<Option<HashMap<PathBuf, Entry>>> = Mutex::new(None);
 /// The name the GOPs are remembered under on disk ([`crate::store_blob`]).
 const BLOB: &str = "groups1";
 
-/// What the file's stamp is now; `None` for a file that cannot be read.
+/// What the file's stamp is now; `None` for a file that cannot be read. M6.1519: as the look this thread holds saw it
+/// ([`crate::OneLook`]), as the facts of the file are: `asset.pending`, which the window asks in its passes while a project's
+/// files are read and once after each edit, looked at each MPEG-2 file twice (once here), 1,000 files 50 ms of such a pass on
+/// this PC.
 fn stamp_of(path: &Path) -> Option<Stamp> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()))
+    crate::media_cache::FileKey::of(path).map(|key| key.stamp())
 }
 
 /// What to do for `path` at `stamp`: the answer, a scan to wait for, or a scan to make (marked as being made).
@@ -560,34 +562,46 @@ impl Kind {
     /// when the first three bytes 00 00 01 anywhere in it happened to have a B3 after them (the length of a picture of
     /// 435 bytes in an MP4, say): its chapters then went to the starts of GOPs that were not there.
     fn of(file: &mut File) -> Option<Self> {
+        Self::read(file).ok().flatten()
+    }
+
+    /// [`Self::of`], with the error when the file cannot be read.
+    fn read(file: &mut File) -> std::io::Result<Option<Self>> {
         use std::io::{Seek, SeekFrom};
         let mut head = Vec::new();
-        let _ = file.by_ref().take(MOST_ZEROS).read_to_end(&mut head).ok()?;
-        let _ = file.seek(SeekFrom::Start(0)).ok()?;
+        let _ = file.by_ref().take(MOST_ZEROS).read_to_end(&mut head)?;
+        let _ = file.seek(SeekFrom::Start(0))?;
         if disccraft_psmux::demux::is_program_stream(&head) {
-            return Some(Self::Program);
+            return Ok(Some(Self::Program));
         }
         let zeros = head.iter().take_while(|&&byte| byte == 0).count();
-        let after = head.get(zeros..)?;
-        (zeros >= 2 && after.starts_with(&[0x01, 0xB3])).then_some(Self::Elementary)
+        let elementary = head
+            .get(zeros..)
+            .is_some_and(|after| zeros >= 2 && after.starts_with(&[0x01, 0xB3]));
+        Ok(elementary.then_some(Self::Elementary))
     }
+}
+
+/// M6.1519: what each file is by its first bytes ([`Kind::of`]), kept while it stays as it is. Each question opened the file
+/// and read its start: the project check asks it of each video of the project (`crate::look_at_kinds`), and its first pass
+/// read 1,000 files on the window's thread.
+static KINDS: crate::answers::Answers<(), Option<Kind>> = crate::answers::Answers::new();
+
+/// [`Kind::of`] the file at `path`, as kept ([`KINDS`]); `None` too when it cannot be read.
+fn kind_of(path: &Path) -> Option<Kind> {
+    let ask = || Kind::read(&mut File::open(path).ok()?).ok();
+    KINDS.of(path, (), ask).flatten()
 }
 
 /// M6.1399: whether the file at `path` is a program stream or an MPEG-2 (or MPEG-1) video elementary stream, by its first
 /// bytes: one whose GOPs are read.
 fn is_mpeg2(path: &Path) -> bool {
-    File::open(path)
-        .ok()
-        .and_then(|mut file| Kind::of(&mut file))
-        .is_some()
+    kind_of(path).is_some()
 }
 
 /// Whether the file at `path` is an MPEG-2 (or MPEG-1) video elementary stream, by its first bytes.
 pub(crate) fn is_elementary(path: &Path) -> bool {
-    File::open(path)
-        .ok()
-        .and_then(|mut file| Kind::of(&mut file))
-        == Some(Kind::Elementary)
+    kind_of(path) == Some(Kind::Elementary)
 }
 
 pub use slower::slow_group_reads_for_tests;

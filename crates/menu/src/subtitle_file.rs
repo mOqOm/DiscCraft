@@ -158,7 +158,7 @@ pub fn subtitle_file_reads() -> u64 {
 pub fn read_subtitles(path: &Path, settings: &DiscSettings) -> Result<Vec<Cue>, MenuError> {
     let display = path.display();
     let metadata =
-        std::fs::metadata(path).map_err(|e| MenuError::Invalid(format!("{display}: {e}")))?;
+        std::fs::metadata(path).map_err(|e| MenuError::Subtitles(format!("{display}: {e}")))?;
     let key = (
         std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
         metadata.len(),
@@ -199,17 +199,17 @@ fn read_subtitles_now(
             _ => None,
         })
     {
-        return Err(MenuError::Invalid(format!(
+        return Err(MenuError::Subtitles(format!(
             "{display}: a disc's subtitle pictures ({kind}), not text"
         )));
     }
     let limit = u64::try_from(MAX_SRT_BYTES).unwrap_or(u64::MAX);
     if length > limit {
-        return Err(MenuError::Invalid(format!(
+        return Err(MenuError::Subtitles(format!(
             "{display}: subtitle file is too large"
         )));
     }
-    let bytes = std::fs::read(path).map_err(|e| MenuError::Invalid(format!("{display}: {e}")))?;
+    let bytes = std::fs::read(path).map_err(|e| MenuError::Subtitles(format!("{display}: {e}")))?;
     let text = decode_text(&bytes);
     let cues = match SubtitleFormat::detect(path, &text) {
         SubtitleFormat::Srt => parse_srt(&text),
@@ -230,14 +230,14 @@ fn read_subtitles_now(
             }
         }
     };
-    cues.map_err(|e| MenuError::Invalid(format!("{display}: {e}")))
+    cues.map_err(|e| MenuError::Subtitles(format!("{display}: {e}")))
 }
 
 /// The cues of a caption file in `format` read with craft-captions, sorted by start time: their text with the
 /// formatting tags taken out as an SRT's is, and cues with no text or no length left out.
 fn caption_cues(bytes: &[u8], format: craft_captions::Format) -> Result<Vec<Cue>, MenuError> {
     let document = craft_captions::parse(bytes, format)
-        .map_err(|error| MenuError::Invalid(error.to_string()))?;
+        .map_err(|error| MenuError::Subtitles(error.to_string()))?;
     let mut cues = Vec::new();
     for cue in document.cues {
         let (start, end) = (ticks(cue.start), ticks(cue.end));
@@ -253,7 +253,7 @@ fn caption_cues(bytes: &[u8], format: craft_captions::Format) -> Result<Vec<Cue>
             image: None,
         });
         if cues.len() > MAX_CUES {
-            return Err(MenuError::Invalid("too many subtitle cues".to_string()));
+            return Err(MenuError::Subtitles("too many subtitle cues".to_string()));
         }
     }
     cues.sort_by_key(|cue| cue.start);
@@ -406,7 +406,7 @@ fn reads_as_shift_jis(bytes: &[u8]) -> bool {
 /// after the end time, those of a cue's place are read (M6.834). The text loses its tags ([`vtt_line`]).
 pub fn parse_vtt(text: &str) -> Result<Vec<Cue>, MenuError> {
     if text.len() > MAX_SRT_BYTES {
-        return Err(MenuError::Invalid("vtt input is too large".to_string()));
+        return Err(MenuError::Subtitles("vtt input is too large".to_string()));
     }
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let body = &*with_line_feeds(body);
@@ -531,7 +531,9 @@ fn character_reference(text: &str) -> Option<(char, &str)> {
 /// first line is empty, or that is refused (no length), stay with it instead of going to the cue before.
 pub fn parse_text_script(text: &str, settings: &DiscSettings) -> Result<Vec<Cue>, MenuError> {
     if text.len() > MAX_SRT_BYTES {
-        return Err(MenuError::Invalid("script input is too large".to_string()));
+        return Err(MenuError::Subtitles(
+            "script input is too large".to_string(),
+        ));
     }
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut cues: Vec<Cue> = Vec::new();
@@ -567,7 +569,7 @@ pub fn parse_text_script(text: &str, settings: &DiscSettings) -> Result<Vec<Cue>
                 cue.text.push_str(line);
             }
             None => {
-                return Err(MenuError::Invalid(format!(
+                return Err(MenuError::Subtitles(format!(
                     "line {number}: expected a start and an end timecode"
                 )));
             }
@@ -587,7 +589,7 @@ fn keep_cue(cue: Option<Cue>, cues: &mut Vec<Cue>) -> Result<(), MenuError> {
     if let Some(cue) = cue.filter(|cue| cue.end > cue.start && !cue.text.is_empty()) {
         cues.push(cue);
         if cues.len() > MAX_CUES {
-            return Err(MenuError::Invalid("too many cues".to_string()));
+            return Err(MenuError::Subtitles("too many cues".to_string()));
         }
     }
     Ok(())
@@ -673,13 +675,13 @@ pub fn read_image_script(
 ) -> Result<Vec<ImageScriptCue>, MenuError> {
     let display = path.display();
     let metadata =
-        std::fs::metadata(path).map_err(|e| MenuError::Invalid(format!("{display}: {e}")))?;
+        std::fs::metadata(path).map_err(|e| MenuError::Subtitles(format!("{display}: {e}")))?;
     if metadata.len() > u64::try_from(MAX_SRT_BYTES).unwrap_or(u64::MAX) {
-        return Err(MenuError::Invalid(format!(
+        return Err(MenuError::Subtitles(format!(
             "{display}: script is too large"
         )));
     }
-    let bytes = std::fs::read(path).map_err(|e| MenuError::Invalid(format!("{display}: {e}")))?;
+    let bytes = std::fs::read(path).map_err(|e| MenuError::Subtitles(format!("{display}: {e}")))?;
     let text = decode_text(&bytes);
     let base = path.parent().unwrap_or_else(|| Path::new(""));
     let cues = if fab {
@@ -687,7 +689,7 @@ pub fn read_image_script(
     } else {
         parse_image_script(&text, settings, base)
     };
-    cues.map_err(|e| MenuError::Invalid(format!("{display}: {e}")))
+    cues.map_err(|e| MenuError::Subtitles(format!("{display}: {e}")))
 }
 
 /// Parses an image script (Adobe Encore DVD 2.0 User Guide, "Structure of image scripts"): a `Display_Area (left
@@ -709,7 +711,9 @@ pub fn parse_image_script(
     base: &Path,
 ) -> Result<Vec<ImageScriptCue>, MenuError> {
     if text.len() > MAX_SRT_BYTES {
-        return Err(MenuError::Invalid("script input is too large".to_string()));
+        return Err(MenuError::Subtitles(
+            "script input is too large".to_string(),
+        ));
     }
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut area = WHOLE_FRAME;
@@ -723,7 +727,7 @@ pub fn parse_image_script(
         let (keyword, rest) = next_token(line);
         if keyword.eq_ignore_ascii_case("Display_Area") {
             area = parse_area(rest).ok_or_else(|| {
-                MenuError::Invalid(format!(
+                MenuError::Subtitles(format!(
                     "line {number}: Display_Area must be four numbers (left top right bottom) that make a box"
                 ))
             })?;
@@ -754,13 +758,13 @@ pub fn parse_image_script(
             // A header line this reader does not use.
             _ if cues.is_empty() => {}
             _ => {
-                return Err(MenuError::Invalid(format!(
+                return Err(MenuError::Subtitles(format!(
                     "line {number}: expected a number, a start and an end timecode, and a picture file"
                 )));
             }
         }
         if cues.len() > MAX_CUES {
-            return Err(MenuError::Invalid("too many cues".to_string()));
+            return Err(MenuError::Subtitles("too many cues".to_string()));
         }
     }
     cues.sort_by_key(|cue| cue.start);
@@ -781,7 +785,9 @@ pub fn parse_fab_script(
     folder: &Path,
 ) -> Result<Vec<ImageScriptCue>, MenuError> {
     if text.len() > MAX_SRT_BYTES {
-        return Err(MenuError::Invalid("script input is too large".to_string()));
+        return Err(MenuError::Subtitles(
+            "script input is too large".to_string(),
+        ));
     }
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut cues = Vec::new();
@@ -816,13 +822,13 @@ pub fn parse_fab_script(
             }
             None if cues.is_empty() && line.contains('(') => {}
             None => {
-                return Err(MenuError::Invalid(format!(
+                return Err(MenuError::Subtitles(format!(
                     "line {number}: expected a picture file, a start and an end timecode, and left top right bottom"
                 )));
             }
         }
         if cues.len() > MAX_CUES {
-            return Err(MenuError::Invalid("too many cues".to_string()));
+            return Err(MenuError::Subtitles("too many cues".to_string()));
         }
     }
     cues.sort_by_key(|cue| cue.start);
@@ -1281,6 +1287,33 @@ mod tests {
             SubtitleFormat::detect(Path::new("a.txt"), "00:00:01:00 00:00:02:00 x"),
             SubtitleFormat::TextScript
         );
+    }
+
+    /// M6.1533: a subtitle file that cannot be read says why with its name, and no more: the words "invalid menu"
+    /// came before it, and again after the name (the window, the command line and the project check said a menu was
+    /// wrong).
+    #[test]
+    fn a_subtitle_file_that_cannot_be_read_says_why() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("subs-unread")?;
+        let path = dir.join("broken.srt");
+        std::fs::write(&path, "no timing\nhere\n")?;
+        let ntsc = DiscSettings::default();
+        let said = |path: &Path| {
+            read_subtitles(path, &ntsc)
+                .err()
+                .map(|error| error.to_string())
+        };
+        assert_eq!(
+            said(&path),
+            Some(format!("{}: block 1: missing timing line", path.display()))
+        );
+        let gone = dir.join("gone.srt");
+        let words = said(&gone).unwrap_or_default();
+        assert!(
+            words.starts_with(&format!("{}: ", gone.display())) && !words.contains("invalid menu"),
+            "{words}"
+        );
+        Ok(())
     }
 
     /// M6.1376: a subtitle file read again while it stays as it is, with the same settings, is not read again (after

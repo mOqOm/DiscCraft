@@ -108,7 +108,8 @@ pub struct DiscCraftApp {
     /// Whether a modal dialog was open in the main window at the end of its last pass: the panels in their own OS
     /// windows take no input meanwhile (M9.55).
     pub(crate) modal_open: bool,
-    /// M6.1445: what had the keyboard at the start of the last pass with no modal dialog open ([`Self::give_focus_back`]).
+    /// M6.1445: what had the keyboard at the start of the last pass with no modal dialog open ([`Self::give_focus_back`]):
+    /// egui's widget, where the keyboard is its own (M6.1554).
     focus_before_dialog: Option<egui::Id>,
     /// M6.1445: what had the keyboard when the modal dialog open now opened (`Some(None)`: nothing), to have it back
     /// when the dialog closes.
@@ -497,8 +498,13 @@ pub struct DiscCraftApp {
     >,
     /// ビルド結果のプレビューで再生しているタイトル。
     pub(crate) preview_playback: Option<crate::preview_playback::PreviewPlayback>,
-    /// The preview's sound output from the end of a clip to the start of the next (M6.1521).
-    pub(crate) preview_out: Option<crate::audio_out::AudioOut>,
+    /// What the title or menu that the preview starts next comes after (M6.1521: its sound output, M6.1528: and what was made
+    /// ready).
+    pub(crate) preview_before: Option<crate::preview_playback::Before>,
+    /// The preview goes on over a join now (M6.1528).
+    pub(crate) preview_joining: bool,
+    /// When a lost sound output was last looked for, and when it last came back (M6.1528).
+    pub(crate) sound_returns: (Option<std::time::Instant>, Option<std::time::Instant>),
     /// プロジェクトプレビューの窓（開いているときだけ）。
     pub(crate) project_preview: Option<crate::project_preview::ProjectPreview>,
     /// プレビューのタイトルの再生を一時停止している。
@@ -697,7 +703,8 @@ pub struct DiscCraftApp {
     pub(crate) transcode_fits: BTreeMap<u64, (bool, bool)>,
     /// M6.1478: what a build takes out into its cache of the videos that go on a DVD as they are, and is not there yet
     /// (`asset.transcodeStatus`'s "takenOutBytes", worked out off this thread: it reads the files), for the check of the
-    /// room before a build.
+    /// room before a build. M6.1530: and all else it makes there but the titles a Blu-ray encodes itself
+    /// (`disccraft_build::room::taken_out`).
     pub(crate) taken_out: u64,
     /// Why a video that is otherwise a DVD's is converted for one (`asset.transcodeStatus`'s "dvdReason", M6.1033).
     pub(crate) dvd_reasons: BTreeMap<u64, Value>,
@@ -878,7 +885,9 @@ impl DiscCraftApp {
             clip_cache: crate::playback::ClipCache::default(),
             bd_mismatch_cache: std::collections::HashMap::new(),
             preview_playback: None,
-            preview_out: None,
+            preview_before: None,
+            preview_joining: false,
+            sound_returns: (None, None),
             project_preview: None,
             preview_paused: false,
             preview_order: None,
@@ -1153,6 +1162,13 @@ impl DiscCraftApp {
     /// nowhere, and the next arrow or Delete went to no panel until a click. Only while nothing else took the keyboard,
     /// and only to what is still drawn. Read at the start of the pass, before this pass's dialogs are drawn: the pass a
     /// dialog opens in has already moved the keyboard into it.
+    ///
+    /// M6.1554: not to a Craft control of a panel (a combo box of Properties), whose keyboard is egui's focus on the
+    /// window's arena, the dock's widget: craft-ui gives that back itself when its dialog had the keyboard, and when the
+    /// dialog never had it (the Build Progress dialog), craft-ui has let the control go by the time it closes. The arena
+    /// given egui's focus then has the keyboard on a stop of its own, the splitter between the Tools panel and the
+    /// panels, with craft-ui's ring round it (seen in the gaps between the panels). The keyboard goes nowhere then, as
+    /// it did before M6.1445.
     fn give_focus_back(&mut self, ctx: &egui::Context) {
         let focused = ctx.memory(|memory| memory.focused());
         if craft_ui::runtime::overlay::any_open(ctx, craft_ui::runtime::overlay::OpenFilter::Modal)
@@ -1168,7 +1184,9 @@ impl DiscCraftApp {
         {
             ctx.memory_mut(|memory| memory.request_focus(opener));
         }
-        self.focus_before_dialog = ctx.memory(|memory| memory.focused());
+        self.focus_before_dialog = ctx.memory(|memory| memory.focused()).filter(|focused| {
+            craft_ui::runtime::focus::focused_rec(ctx).is_none_or(|rec| rec.stop.id == *focused)
+        });
     }
 
     /// Draws the whole UI.
@@ -1968,6 +1986,7 @@ impl DiscCraftApp {
         self.build_done = None;
         self.preview = PreviewState::default();
         self.preview_motion = None;
+        self.preview_before = None;
         self.preview_order = None;
         self.preview_resume = None;
         self.preview_paused = false;

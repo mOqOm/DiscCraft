@@ -78,10 +78,16 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Added an audio clip** | A sound file went onto an audio track |
 | **Added an audio track** | A new audio track was made |
 | **Added a subtitle track** | A new subtitle track was made |
+| **A timeline holds at most ‹8› audio tracks.** | The timeline has as many audio tracks as it can: no track is added. The same is said of **A timeline holds at most ‹32› subtitle tracks.** and, for the clips of a video track, **A timeline holds at most ‹99› video clips.** ([6.4](06-timelines.md#64-tracks)) |
+| **“‹name›” cannot be read as subtitles: ‹reason›** | **Timeline ▸ Import Subtitles** could not read the file: the reason (in English) names what is wrong in it, such as the block whose timing line is missing. No track is added, and the file is not imported ([11.1](11-subtitles.md#111-import)) |
+| **“‹name›” has no subtitles.** | The file chosen for **Import Subtitles** is empty, or holds nothing DiscCraft reads as a subtitle. No track is added, and the file is not imported |
+| **“‹name›” is not a subtitle file.** | The file chosen for **Import Subtitles** is of another kind (a video, a sound, a picture): choose a subtitle file. Nothing is imported |
 | **Copied the layer: select a button and choose Paste as Subpicture** | Next, select one button and choose **Edit ▸ Paste as Subpicture** |
 | **Pasted as the button's subpicture** | The layer's shape is now the button's subpicture |
 | **Wrote the metadata into the file** | The Metadata panel saved its fields into the file itself |
 | **Build started** | The build runs; its progress is in the Build panel |
+| **Build started / ‹folder› also holds a Blu-ray made before (‹BDMV, CERTIFICATE›): it is left as it is, and a player may play that one. Build into another folder, or delete it yourself.** | A DVD is built in a folder that holds a Blu-ray made before (the dialog at the end of the build says it too). The build takes away only the DVD made there before, so both discs are in the folder, and a player may play the Blu-ray. Build into another folder, or delete the Blu-ray's folders yourself if you do not need them ([14.6](14-build.md#146-about-output)) |
+| **Build started / ‹folder› also holds a DVD made before (‹VIDEO_TS›): it is left as it is, and a player may play that one. Build into another folder, or delete it yourself.** | The same, for a Blu-ray built in a folder that holds a DVD made before (`VIDEO_TS`, `AUDIO_TS`) |
 | **Build stopped** | **Stop** ended the build; what was transcoded is kept |
 | **Writing the disc image** | The last step of an ISO build |
 | **Taking out the disc image's files** | A disc folder is being made from a disc image ([14.6](14-build.md#146-about-output)) |
@@ -123,14 +129,13 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **The video's ‹Dolby TrueHD› sound was left out: DiscCraft cannot decode it** | The new timeline has no audio track of it. Add the sound as a file converted in another application |
 | **The video's ‹DTS› sound goes on the disc as it is; DiscCraft does not play it** | The new timeline has an audio track of it. It is silent in the Monitor and the Preview, and is heard from the disc |
 | **The clip's sound was left out: DTS and other sound cannot be on one track** | The added video clip has DTS sound and the clips before it have other sound, or the other way round. Its picture joined, its sound did not: add it on a track of its own, or converted in another application |
+| **Sound streams ‹9, 10› of the video left out: a timeline has at most 8 audio tracks** | The video has more sound streams than the 8 audio tracks of a timeline: the new timeline has tracks of the first 8. To have another stream on the disc, choose it for one of the tracks in the track's **Sound Stream** menu ([6.4](06-timelines.md#64-tracks)) |
 | **This track's DTS sound is not heard here: it goes on the disc as it is** | The track chosen to listen to is DTS, which DiscCraft cannot decode. Choose another track with the speaker in its header |
 | **Select a button or an item with an end action first** | **Specify Link…** needs a button, or a timeline, slideshow, playlist or menu |
 | **This timeline has no menu remote** | The remote's Menu button does nothing here, as on a player: set the timeline's **Remote Menu** |
 | **Build first** | **Open Build Output** needs a build |
 | **Enter a timecode, a frame number (45f) or milliseconds (1501.5ms)** | The layer break's place could not be read |
-| **“‹text›” is not a time: type the hours, minutes, seconds and frames (00:00:04:14), or their digits alone (414)** | What was typed at a playhead (the timeline's **Playhead** or **Source**, the Monitor's) is not a time: 00:00:04:14 and 414 are both 4 seconds and 14 frames. The playhead stays where it was. The same is said of a slideshow's **Slide duration** and **Transition duration**, and of a slide's **Duration** and **Transition duration** ([7](07-slideshows.md#7-making-slideshows)), which keep their time |
-| **A slide is 0.5 seconds to 1 hour long** | The time typed in a slideshow's **Slide duration** or a slide's **Duration** is shorter or longer than that: the slide keeps its length ([7](07-slideshows.md#7-making-slideshows)) |
-| **A transition is 0.1 to 10 seconds long** | The time typed in a slideshow's or a slide's **Transition duration** is shorter or longer than that: the transition keeps its length |
+| **“‹text›” is not a time: type the hours, minutes, seconds and frames (00:00:04:14), or their digits alone (414)** | What was typed at a playhead (the timeline's **Playhead** or **Source**, the Monitor's) is not a time: 00:00:04:14 and 414 are both 4 seconds and 14 frames. The playhead stays where it was |
 | **Enter a chapter number** | **Go to Chapter** takes a number |
 | **A build or a transcode is already running** | Wait for it to finish or stop it |
 | **A build or a transcode of this project is running. Stop it?** | Asked before closing the project, opening another or making a new one while a build, Transcode Now or Render runs: **Stop** stops it, and the project closes once it has ended (asking about unsaved changes then); **Cancel** keeps both. **File ▸ Exit** does not ask, as the window's close box; neither ends DiscCraft while a disc is being written |
@@ -148,6 +153,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Chapter at ‹time›: players start it at ‹time›, the last I-picture before it (the clip goes on the disc as it is)** | A chapter was added or moved in H.264 that goes onto an HD Blu-ray as it is. Move it to the time named for the start you see, or give the video a transcode preset: converted video starts exactly at each chapter ([17.1](17-advanced.md#171-scene-selection-menus-with-images)) |
 | **Can't Undo**, **Can't Redo** | The names of Undo and Redo in the Edit menu when there is nothing to undo or redo |
 | **Nothing to undo**, **Nothing to redo** | Undo or Redo was asked for (with its keys) when there was nothing to take back or bring back |
+| **Not done, as it would make an error: ‹problem›** | The edit would make an error of the project check (a timeline's 100th chapter, a link to a chapter that is not there, and so on), so nothing was changed. What follows is said as **Check Project…** says it ([12.1](12-check.md#121-problems-and-what-to-do)) |
 | **Deleted** | The selected item was deleted |
 | **Saved: ‹path›** | The project was saved there |
 | **Opened: ‹path›** | The project was opened |
@@ -167,6 +173,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **A folder has the project's file name.** | Choose another file name with **File ▸ Save As…** |
 | **Another program saved ‹name› after DiscCraft opened it.** | Asked before a save: another DiscCraft, a sync tool or a copy wrote the project's file after this window opened or saved it, and the save would lose what it wrote. **Save As…** keeps both: open the other file afterwards to see its changes. **Replace File** if they are not wanted; **Cancel** saves nothing ([2.3](02-getting-started.md#23-saving)). From `disccraft-cli` and MCP the error **‹path›: another program saved the project's file after DiscCraft opened it here …** says the same ([20](20-command-line.md#20-command-line-and-scripts)) |
 | **Other files found that had moved with it: ‹n›** | You showed one file with **Replace Asset…**, and other assets were found in the new place too |
+| **The new file must be of the asset's kind: a video for a video, a sound for a sound, a picture for a picture.** | The file shown with **Replace Asset…** is of another kind: the asset stays as it was. Show a file of its kind, or import the other file as an asset of its own |
 | **Exported: ‹path›** | The color set was written to that file |
 | **Color set name “‹name›” is already used. Assign a new name for the imported color set.** | **Import…** in the Menu Color Set dialog, or of a timeline's or slideshow's color set, read a file named as a set the project has. Click **New** to keep the set under the name offered (**Copy of ‹name›**) or one you type ([9.4](09-menus.md#94-colors-and-highlights), [11.3](11-subtitles.md#113-appearance)) |
 | **Blu-ray video set to ‹format›** | **Same as Source Frame Rate** gave the disc that format ([Matching the Disc's Frame Rate to a Video](05-assets.md#matching-the-discs-frame-rate-to-a-video)) |

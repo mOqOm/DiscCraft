@@ -146,10 +146,13 @@ impl Still {
                 bitrate: None,
                 hdr: None,
                 color_assumed: None,
+                dolby_vision: None,
+                dolby_vision_switches: false,
             }),
             audio_streams: Vec::new(),
             container: "Image".to_owned(),
             start_timecode: None,
+            drop_frame_timecode: false,
             file_size: std::fs::metadata(path).ok().map(|file| file.len()),
         };
         let picture = Arc::new(frame(image));

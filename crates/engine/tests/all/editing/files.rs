@@ -144,6 +144,14 @@ fn menu(path: &Path) {
             badge[at..at + 4].copy_from_slice(&[200, 60, 60, 255]);
         }
     }
+    // M6.1525: a replacement layer in no set (one a still may be dropped on).
+    let mut photo = vec![0_u8; w * h * 4];
+    for y in 380..440 {
+        for x in 520..680 {
+            let at = (y * w + x) * 4;
+            photo[at..at + 4].copy_from_slice(&[120, 120, 120, 255]);
+        }
+    }
     write_layered_psd(
         path,
         720,
@@ -152,6 +160,11 @@ fn menu(path: &Path) {
             PsdLayer::Raster {
                 name: "Background".to_owned(),
                 rgba: [0, 0, 80, 255].repeat(w * h),
+                visible: true,
+            },
+            PsdLayer::Raster {
+                name: "(!) photo".to_owned(),
+                rgba: photo,
                 visible: true,
             },
             PsdLayer::Raster {

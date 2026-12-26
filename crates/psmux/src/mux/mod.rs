@@ -28,8 +28,8 @@ pub enum MuxError {
     Io(io::Error),
     /// Invalid input or impossible muxing condition.
     Invalid(String),
-    /// Data that cannot be sent at the mux rate by the time they are due: their rate is too high.
-    Late(String),
+    /// Data that cannot be sent at the mux rate by the time they are due: their rate is too high. With that time (27 MHz).
+    Late(String, i64),
 }
 
 impl fmt::Display for MuxError {
@@ -37,7 +37,7 @@ impl fmt::Display for MuxError {
         match self {
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Invalid(msg) => write!(f, "invalid input: {msg}"),
-            Self::Late(msg) => write!(f, "{msg}"),
+            Self::Late(msg, _) => write!(f, "{msg}"),
         }
     }
 }
@@ -46,7 +46,7 @@ impl std::error::Error for MuxError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Invalid(_) | Self::Late(_) => None,
+            Self::Invalid(_) | Self::Late(..) => None,
         }
     }
 }
@@ -506,7 +506,7 @@ pub fn mux_vobs_with(
             schedule::Keep { room: keep, until },
         );
         let (record, new_total, new_prev, new_rem) = match vobu {
-            Err(MuxError::Late(_)) if small_buffer || whole_ends => {
+            Err(MuxError::Late(..)) if small_buffer || whole_ends => {
                 match going_back(&mut held, (&mut not_whole, &mut keep_from), (at, keep)) {
                     Some(first) => {
                         records.truncate(first.at);

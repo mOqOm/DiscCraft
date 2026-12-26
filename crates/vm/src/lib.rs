@@ -28,7 +28,7 @@ mod verify;
 pub use bd::{
     BdDisc, BdLocation, BdMenu, BdMenuView, BdPlaylist, BdState, BdVm, load_bdmv, load_bdmv_from,
 };
-pub use exec::{Key, Location, Registers, Vm};
+pub use exec::{Key, Location, MenuStart, Registers, Vm};
 pub use explore::{Report, explore};
 pub use files::DiscFiles;
 pub use model::{
@@ -36,8 +36,8 @@ pub use model::{
     TitleSetModel, load_video_ts, load_video_ts_from,
 };
 pub use verify::{
-    DiscFormat, Problem, Severity, StreamFacts, VerifyReport, counted, verify_disc, verify_files,
-    verify_streams,
+    DiscFormat, Problem, Severity, StreamFacts, VerifyReport, counted, verify_disc, verify_disc_as,
+    verify_files, verify_files_as, verify_streams, verify_streams_as,
 };
 
 /// Errors returned by the DVD VM simulator.

@@ -49,29 +49,45 @@ pub struct Sizes<'a> {
     /// Whether a video is converted by the build (its conversion is not in the cache yet).
     pub made_anew: &'a dyn Fn(AssetId) -> bool,
     /// M6.1478: what the build takes out into the cache of the videos that go on the disc as they are, and that is not
-    /// there yet ([`taken_out`]); M6.1483: and the sound it converts or joins there.
+    /// there yet ([`taken_out`]); M6.1483: and the sound it converts or joins there; M6.1530: and the rest it makes there
+    /// but the titles a Blu-ray encodes itself.
     pub taken_out: u64,
 }
 
 /// M6.1478: what the build of `project` with `options` takes out into its cache of the videos that go on the disc as they
 /// are, and that is not there yet (`disccraft_dvd::taken_out_bytes`; not of what it leaves off the disc); M6.1483: and
-/// the sound it converts or joins there (`disccraft_dvd::sound_made_bytes`: a Blu-ray's too). It reads the files' first
-/// bytes and indexes: the window has it worked out off its own thread, with the transcode status.
+/// the sound it converts or joins there (`disccraft_dvd::sound_made_bytes`: a Blu-ray's too). M6.1530: and what it makes
+/// there of sound that goes on the disc as it is, the videos a DVD (or an SD Blu-ray) converts, each whole and once, and
+/// joins for its titles, and the moving menus that are not rendered yet: all of it but the titles a Blu-ray encodes
+/// itself, which [`writes_of`] counts by the timelines'. It reads the files' first bytes and indexes: the window has it
+/// worked out off its own thread, with the transcode status.
 #[must_use]
 pub fn taken_out(project: &Project, options: &BuildOptions) -> u64 {
-    let project = disccraft_dvd::without(project, &disccraft_dvd::left_off(project));
-    made_in(&project, &crate::cache_dir(options))
+    made_in(project, options, &crate::cache_dir(options))
 }
 
-/// [`taken_out`] into `cache`, of `project` without what it leaves off the disc.
-fn made_in(project: &Project, cache: &Path) -> u64 {
-    disccraft_dvd::taken_out_bytes(project, cache)
-        .saturating_add(disccraft_dvd::sound_made_bytes(project, cache))
+/// [`taken_out`] into `cache`, of `project` as the build makes it (without what it leaves off the disc).
+fn made_in(project: &Project, options: &BuildOptions, cache: &Path) -> u64 {
+    let Ok((disc, _)) = crate::for_build(project) else {
+        return 0;
+    };
+    let rendered = |menu| crate::rendered_motion_menu(project, options, menu).is_some();
+    [
+        disccraft_dvd::taken_out_bytes(&disc, cache),
+        disccraft_dvd::sound_made_bytes(&disc, cache),
+        disccraft_dvd::converted_video_bytes(&disc, cache),
+        disccraft_dvd::joined_video_bytes(&disc, cache),
+        disccraft_dvd::motion_menus_made_bytes(&disc, &rendered),
+    ]
+    .into_iter()
+    .fold(0_u64, u64::saturating_add)
 }
 
 /// What a build with `options` writes, with the places: the disc ([`room_needed`]), and the conversions it has yet to make
 /// to `cache` (M6.1478: and what it takes out there of the files that go on the disc as they are; M6.1483: and the sound
-/// it converts or joins there).
+/// it converts or joins there). M6.1530: the titles a Blu-ray encodes itself are counted as large as their timelines', but
+/// for the clips that an earlier timeline has (its file and its trim: the build encodes them once); the rest is
+/// `sizes.taken_out`.
 #[must_use]
 pub fn writes_of(
     project: &Project,
@@ -79,17 +95,25 @@ pub fn writes_of(
     cache: &Path,
     sizes: &Sizes<'_>,
 ) -> Vec<(PathBuf, u64)> {
-    let transcodes = project
-        .timelines
-        .iter()
-        .filter(|(_, timeline)| {
-            std::iter::once(&timeline.video)
-                .chain(&timeline.more_video)
-                .any(|asset| (sizes.made_anew)(*asset))
-        })
-        .fold(0_u64, |sum, (id, _)| {
-            sum.saturating_add((sizes.timeline)(*id))
-        });
+    let mut encoded = std::collections::BTreeSet::new();
+    let mut transcodes = 0_u64;
+    for (id, timeline) in &project.timelines {
+        if !disccraft_dvd::encodes_title(project, timeline) {
+            continue;
+        }
+        let clips = timeline.videos().into_iter().enumerate();
+        let anew = clips
+            .filter(|(_, asset)| (sizes.made_anew)(*asset))
+            .map(|(index, asset)| {
+                let trim = timeline.video_trim(index);
+                (asset, trim.start, trim.end)
+            });
+        let anew: Vec<_> = anew.filter(|clip| !encoded.contains(clip)).collect();
+        if !anew.is_empty() {
+            encoded.extend(anew);
+            transcodes = transcodes.saturating_add((sizes.timeline)(*id));
+        }
+    }
     vec![
         (
             options.path.clone(),
@@ -121,7 +145,7 @@ pub fn build_writes(project: &Project, options: &BuildOptions) -> Vec<(PathBuf, 
             found.next().map_or(0, |(_, bytes)| *bytes)
         },
         made_anew: &|asset| status.get(&asset) == Some(&TranscodeStatus::Untranscoded),
-        taken_out: made_in(project, &cache),
+        taken_out: made_in(project, options, &cache),
     };
     writes_of(project, options, &cache, &sizes)
 }

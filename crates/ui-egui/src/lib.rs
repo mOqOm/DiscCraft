@@ -284,6 +284,7 @@ mod tests {
             layer_break: None,
             left_off: Vec::new(),
             warnings: Vec::new(),
+            other_discs: Vec::new(),
         };
 
         let mut job = BuildJob::default();

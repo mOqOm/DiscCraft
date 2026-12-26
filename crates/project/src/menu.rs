@@ -555,6 +555,17 @@ pub struct Menu {
         deserialize_with = "sets_in_reason"
     )]
     pub psd_layer_sets: Vec<PsdLayerSet>,
+    /// The layers of its PSD made replacement layers (M6.1524, docs/encore-behavior.md 9.133), by their PSD layer ids:
+    /// as Encore's Convert to Replacement Layer on a layer chosen with the Direct Selection tool puts `(!)` in front of
+    /// its name (a still dropped on it takes its place), the menu lists and writes its PSD so; it is drawn as before.
+    /// Every page of a menu has the same, as they show one PSD; a PSD edited outside and taken in again brings its own
+    /// names. No group, nor a layer whose name says otherwise (`(=n)`, `(%)`, `(+)`, `(#)`, `(!)` already).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "replacements_in_reason"
+    )]
+    pub psd_replacement_layers: Vec<u32>,
     /// Where the canvas of its layered document (its PSD) lies in its frame (M6.1285, [`crate::fit_document`]):
     /// Encore keeps a PSD's pixel aspect ratio and fits it into a DVD menu's frame as it fits pictures (a 640 x 480
     /// PSD of square pixels 704 wide from x 8), its button sets, their highlights and video frames with it
@@ -654,6 +665,20 @@ impl PsdLayerSet {
     pub fn in_reason(&self) -> bool {
         self.layer != self.set && self.layer != self.highlight && self.set != self.highlight
     }
+}
+
+/// The most layers of its PSD a menu makes replacement layers ([`Menu::psd_replacement_layers`]): more read from a file
+/// are dropped.
+pub const MAX_PSD_REPLACEMENT_LAYERS: usize = 4096;
+
+/// The replacement layers of a file ([`Menu::psd_replacement_layers`]): each layer once, at most
+/// [`MAX_PSD_REPLACEMENT_LAYERS`].
+fn replacements_in_reason<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<u32>, D::Error> {
+    let mut layers = Vec::<u32>::deserialize(from)?;
+    let mut seen = std::collections::HashSet::new();
+    layers.retain(|layer| seen.insert(*layer));
+    layers.truncate(MAX_PSD_REPLACEMENT_LAYERS);
+    Ok(layers)
 }
 
 /// The layer sets of a file ([`Menu::psd_layer_sets`]): the first of each layer and of each new id, three ids that
@@ -2603,6 +2628,7 @@ impl Default for Menu {
             psd_layer_places: Vec::new(),
             deleted_psd_layers: Vec::new(),
             psd_layer_sets: Vec::new(),
+            psd_replacement_layers: Vec::new(),
             psd_fit: None,
         }
     }

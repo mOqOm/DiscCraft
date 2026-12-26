@@ -53,6 +53,7 @@ impl Project {
         self.check_timelines(&mut problems);
         self.check_links(&mut problems);
         self.check_link_buttons(&mut problems);
+        self.check_last_menu_without_menus(&mut problems);
         self.check_disc_limits(&mut problems);
         self.check_warnings(&mut problems);
         self.check_layer_break(&mut problems);
@@ -389,6 +390,60 @@ impl Project {
                     format!(
                         "{what} chooses button {} of menu {id}, which has {buttons}: the menu opens on its default button",
                         u64::from(*button) + 1
+                    ),
+                ));
+            }
+        }
+    }
+
+    /// M6.1531: the end actions and overrides that go to the last menu on a project without menus (after its only
+    /// menu is deleted, say): there is none to go back to, and the disc (a DVD's and a Blu-ray's alike) stops there,
+    /// as with Resume in a title. A warning, as that one. (The Menu button and First Play do as without a link: the
+    /// key does nothing, the first title plays.)
+    fn check_last_menu_without_menus(&self, problems: &mut Vec<Problem>) {
+        if !self.menus.is_empty() {
+            return;
+        }
+        let mut links: Vec<(String, &Link)> = Vec::new();
+        for (id, timeline) in &self.timelines {
+            links.push((format!("timeline {id} end action"), &timeline.end_action));
+            if let Some(link) = &timeline.override_link {
+                links.push((format!("timeline {id} override"), link));
+            }
+            for (index, chapter) in timeline.chapters.iter().enumerate() {
+                links.push((
+                    format!("timeline {id} chapter {index} end action"),
+                    &chapter.end_action,
+                ));
+                if let Some(link) = &chapter.override_link {
+                    links.push((format!("timeline {id} chapter {index} override"), link));
+                }
+            }
+        }
+        for (id, slideshow) in &self.slideshows {
+            links.push((format!("slideshow {id} end action"), &slideshow.end_action));
+            if let Some(link) = &slideshow.override_link {
+                links.push((format!("slideshow {id} override"), link));
+            }
+        }
+        for (id, playlist) in &self.playlists {
+            links.push((format!("playlist {id} end action"), &playlist.end_action));
+        }
+        for (id, playlist) in &self.chapter_playlists {
+            links.push((
+                format!("chapter playlist {id} end action"),
+                &playlist.end_action,
+            ));
+            if let Some(link) = &playlist.override_link {
+                links.push((format!("chapter playlist {id} override"), link));
+            }
+        }
+        for (what, link) in links {
+            if *link == Link::LastMenu {
+                problems.push(warning(
+                    "lastMenuWithoutMenu",
+                    format!(
+                        "{what} is Return to Last Menu, and the project has no menu: playback stops there"
                     ),
                 ));
             }
@@ -1088,6 +1143,53 @@ mod tests {
         assert!(has_code(&p.check(), "layerBreakTimeline"));
         p.settings.layer_break = None;
         assert!(!serde_json::to_string(&p.settings)?.contains("layerBreak"));
+        Ok(())
+    }
+
+    /// M6.1531: Return to Last Menu where the project has no menu stops playback there: the end actions and overrides
+    /// that would are each told (a warning), and nothing once there is a menu. The Menu button's is not (the key does
+    /// nothing).
+    #[test]
+    fn the_last_menu_without_menus_is_told() -> Result<(), Box<dyn Error>> {
+        let mut p = valid_project()?;
+        let tl = TimelineId(2);
+        let timeline = p.timeline_mut(tl).ok_or("timeline")?;
+        timeline.end_action = Link::LastMenu;
+        timeline.override_link = Some(Link::LastMenu);
+        timeline.menu_remote = Link::LastMenu;
+        timeline.chapters.get_mut(1).ok_or("chapter")?.end_action = Link::LastMenu;
+        let show = p.add_slideshow(None)?;
+        p.slideshow_mut(show).ok_or("slideshow")?.end_action = Link::LastMenu;
+        let list = p.add_playlist(None)?;
+        p.playlist_mut(list).ok_or("playlist")?.end_action = Link::LastMenu;
+        let chapters = p.add_chapter_playlist(tl, None)?;
+        let chapter_list = p.chapter_playlist_mut(chapters).ok_or("chapter playlist")?;
+        chapter_list.end_action = Link::LastMenu;
+        chapter_list.override_link = Some(Link::LastMenu);
+
+        let told: Vec<String> = p
+            .check()
+            .into_iter()
+            .filter(|problem| problem.code == "lastMenuWithoutMenu")
+            .inspect(|problem| assert_eq!(problem.severity, Severity::Warning))
+            .map(|problem| problem.message)
+            .collect();
+        let stops = ", and the project has no menu: playback stops there";
+        assert_eq!(
+            told,
+            vec![
+                format!("timeline 2 end action is Return to Last Menu{stops}"),
+                format!("timeline 2 override is Return to Last Menu{stops}"),
+                format!("timeline 2 chapter 1 end action is Return to Last Menu{stops}"),
+                format!("slideshow {show} end action is Return to Last Menu{stops}"),
+                format!("playlist {list} end action is Return to Last Menu{stops}"),
+                format!("chapter playlist {chapters} end action is Return to Last Menu{stops}"),
+                format!("chapter playlist {chapters} override is Return to Last Menu{stops}"),
+            ]
+        );
+
+        p.add_menu(None)?;
+        assert!(!has_code(&p.check(), "lastMenuWithoutMenu"));
         Ok(())
     }
 

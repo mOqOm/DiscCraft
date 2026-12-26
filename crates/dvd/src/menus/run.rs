@@ -128,6 +128,16 @@ impl Run {
         (frame > 0).then_some(frame)
     }
 
+    /// M6.1538: how many plays come before the row of them that a player is in who has seen `done` whole ones.
+    pub(super) fn plays_before(self, done: u64) -> u64 {
+        match done.checked_sub(self.loops_there()) {
+            None => 0,
+            Some(later) => (later / self.again.max(1))
+                .saturating_add(1)
+                .saturating_mul(self.again),
+        }
+    }
+
     /// The frames of the play that are shown, in turn: the whole of it, then its loop again and again.
     pub(super) fn pieces(self) -> impl Iterator<Item = std::ops::Range<u64>> {
         let end = self.intro.saturating_add(self.part);
@@ -348,6 +358,34 @@ mod tests {
         assert_eq!(run.gop_starts(), [150, 240, 330, 420]);
         let pieces: Vec<_> = run.pieces().collect();
         assert_eq!(pieces, [0..240, 150..240, 150..240, 150..240]);
+    }
+
+    /// M6.1538: a player that starts the menu over in a row of its plays has that row and those after it to come.
+    #[test]
+    fn a_menu_started_over_starts_its_row_of_plays_over() {
+        for (times, rate, frames) in [(3, NTSC, 60), (10, PAL, 75), (12, NTSC, 90), (5, NTSC, 400)]
+        {
+            let run = Run::of(DVD, MenuLoops::Times(times), frames, None, rate);
+            let rows = match run.loops {
+                MenuLoops::Times(rows) => usize::from(rows),
+                _ => 1,
+            };
+            let mut plays = vec![run.again; rows];
+            plays[0] += run.before;
+            assert_eq!(plays.iter().sum::<u64>(), u64::from(times));
+            for done in 0..u64::from(times) {
+                let mut row = 0;
+                while done >= plays[..=row].iter().sum() {
+                    row += 1;
+                }
+                let to_come = plays[0] + plays[row + 1..].iter().sum::<u64>();
+                assert_eq!(
+                    run.plays_before(done),
+                    u64::from(times) - to_come,
+                    "{done} of {times}"
+                );
+            }
+        }
     }
 
     /// M6.1180: a Blu-ray's short loop is there about 30 seconds long: as many plays as come nearest.

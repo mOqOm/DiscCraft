@@ -507,6 +507,7 @@ impl DvSource {
                 audio_streams: Vec::new(),
                 container: container.to_owned(),
                 start_timecode: None,
+                drop_frame_timecode: false,
                 file_size: Some(reader.len()),
             },
             reader,
@@ -565,6 +566,8 @@ impl DvSource {
             bitrate: Some(header.frame_bytes() as u64 * 8 * u64::from(num) / u64::from(den)),
             hdr: None,
             color_assumed: None,
+            dolby_vision: None,
+            dolby_vision_switches: false,
         });
         Ok(source)
     }

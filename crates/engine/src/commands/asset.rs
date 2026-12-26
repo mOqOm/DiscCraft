@@ -584,15 +584,31 @@ const MIRRORED_THUMBNAIL_BLOB: &str = "thumbm";
 const WIDE_THUMBNAIL_BLOBS: [&str; 2] = ["thumbw", "thumbmw"];
 /// Those of an HDR film of more light than most (M6.1123: its brightest parts were white).
 const BRIGHT_THUMBNAIL_BLOBS: [&str; 2] = ["thumbb", "thumbmb"];
+/// Those six of a video whose colours the media readers read otherwise now (M9.182: a stream's full range was taken for
+/// its box's studio range, ProRes's own primaries for BT.709's): an ordinary one's, a wide one's, a bright one's.
+const READ_OTHERWISE_THUMBNAIL_BLOBS: [[&str; 2]; 3] = [
+    ["thumbo", "thumbmo"],
+    ["thumbwo", "thumbmwo"],
+    ["thumbbo", "thumbmbo"],
+];
 
 /// The name the thumbnail of the video at `path` is remembered under.
 fn thumbnail_kind(path: &Path) -> &'static str {
-    let [upright, mirrored] = if disccraft_transcode::is_bright_film(path) {
-        BRIGHT_THUMBNAIL_BLOBS
-    } else if disccraft_transcode::has_wide_colours(path) {
-        WIDE_THUMBNAIL_BLOBS
+    let [ordinary, wide, bright] = if disccraft_transcode::colours_read_otherwise(path) {
+        READ_OTHERWISE_THUMBNAIL_BLOBS
     } else {
-        [THUMBNAIL_BLOB, MIRRORED_THUMBNAIL_BLOB]
+        [
+            [THUMBNAIL_BLOB, MIRRORED_THUMBNAIL_BLOB],
+            WIDE_THUMBNAIL_BLOBS,
+            BRIGHT_THUMBNAIL_BLOBS,
+        ]
+    };
+    let [upright, mirrored] = if disccraft_transcode::is_bright_film(path) {
+        bright
+    } else if disccraft_transcode::has_wide_colours(path) {
+        wide
+    } else {
+        ordinary
     };
     if disccraft_transcode::is_mirrored(path) {
         mirrored
@@ -692,6 +708,14 @@ fn picture_of(id: u64, (width, height): (u32, u32), rgb: &[u8]) -> Option<Value>
 fn run_pending(session: &mut Session, _params: &Value) -> CommandResult {
     // M6.1419: each file is looked at once (it was three times: the window asks this in every pass while a file is read).
     let _look = disccraft_transcode::OneLook::new();
+    // M6.1519: and those of many files a few at a time (and their GOPs' look at them is that look: a call of the command
+    // line about 1,000 files took 49 to 51 ms on this PC, now 13 to 15).
+    let assets = session.project.assets.values();
+    let media: Vec<_> = assets
+        .filter(|asset| matches!(asset.kind, AssetKind::Video | AssetKind::Audio))
+        .map(|asset| asset.media_file())
+        .collect();
+    disccraft_transcode::look_at_files(media.iter().map(AsRef::as_ref));
     let mut ids = Vec::new();
     let mut opening = Vec::new();
     let mut warming = Vec::new();

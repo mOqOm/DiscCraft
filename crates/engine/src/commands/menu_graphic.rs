@@ -75,9 +75,32 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Convert to Buttons",
         menu: &["Menu"],
         shortcut: None,
-        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: shown, in no button set nor (#) group, no group, (=n), (%) or clipped layer, not the locked bottom layer)} → {"buttons": [index] (the new buttons, the lowest layer's first)}"#,
+        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in no button set nor (#) group, no group, (+) or (#) layer, not the locked bottom layer; hidden, (=n), (%), clipped ones and bases of clipped ones as Encore makes them)} → {"buttons": [index] (the new buttons, the lowest layer's first)}"#,
         enabled: always_enabled,
         run: super::psd_layer_places::run_convert_psd_layers,
+        journal: true,
+    },
+    // M6.1524: Encore's Convert to Replacement Layer on layers of the menu's PSD chosen with the Direct Selection tool (its
+    // "Convert to Replacement Layers").
+    CommandSpec {
+        id: "menu.convertPsdLayersToReplacementLayers",
+        label: "Convert to Replacement Layers",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in a button set or not, no group, (+), (#) or (!) layer, no (=n) or (%) layer of a set, not the locked bottom layer)} → {"layers": [id]}"#,
+        enabled: always_enabled,
+        run: super::psd_layer_places::run_convert_psd_layers_to_replacements,
+        journal: true,
+    },
+    // M6.1525: Encore's drop of a still on a replacement layer of the menu's PSD (its "Replace").
+    CommandSpec {
+        id: "menu.replacePsdLayer",
+        label: "Replace",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "layer": id (a replacement layer of the menu's PSD by its PSD layer id: (!) in its name, or made one), "asset": id (a still)} → {"asset": id (the menu's PSD written again with it), "place": [x, y, w, h] (where the still is in the PSD)}"#,
+        enabled: always_enabled,
+        run: super::psd_layer_places::run_replace_psd_layer,
         journal: true,
     },
     CommandSpec {

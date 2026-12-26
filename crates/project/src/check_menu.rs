@@ -36,7 +36,8 @@ pub(crate) fn check_menus(project: &Project, problems: &mut Vec<Problem>) {
 
 /// M6.579: a Blu-ray pop-up menu opens only over the timelines that choose it as their Pop-up Menu (Encore's timeline
 /// "Set Pop-up Menu") and the slideshows whose Remote Menu it is; one that no title chooses never shows on the disc,
-/// whatever its background timeline.
+/// whatever its background timeline. M6.1533: nor does one without buttons (`Project::pops_up`), which a title does
+/// choose: it is told so (the warning said that no timeline opened it).
 fn check_unused_popups(project: &Project, problems: &mut Vec<Problem>) {
     if project.settings.kind != crate::model::DiscKind::BluRay {
         return;
@@ -48,19 +49,30 @@ fn check_unused_popups(project: &Project, problems: &mut Vec<Problem>) {
         let opens = |popup: Option<crate::ids::MenuId>| {
             popup.is_some_and(|popup| project.menu_root(popup) == menu.id)
         };
-        let opened = project
+        let chosen = project
             .timelines
             .values()
-            .any(|timeline| opens(project.timeline_popup(timeline)))
+            .any(|timeline| opens(project.timeline_popup_chosen(timeline)))
             || project
                 .slideshows
                 .values()
-                .any(|slideshow| opens(project.slideshow_popup(slideshow)));
-        if !opened {
+                .any(|slideshow| match slideshow.menu_remote {
+                    crate::Link::Menu { id, .. } => opens(Some(id)),
+                    _ => false,
+                });
+        if !chosen {
             problems.push(warning(
                 "popupUnused",
                 format!(
                     "menu {} is set as a Blu-ray pop-up menu, but no timeline opens it: choose it as a timeline's Pop-up Menu",
+                    menu.id.0
+                ),
+            ));
+        } else if !project.menu_has_buttons(menu.id) {
+            problems.push(warning(
+                "popupWithoutButtons",
+                format!(
+                    "menu {} is a timeline's Pop-up Menu, but has no buttons: no pop-up menu shows on the disc",
                     menu.id.0
                 ),
             ));
@@ -692,6 +704,67 @@ mod tests {
         }
         project.settings.kind = crate::model::DiscKind::Dvd;
         assert_eq!(unused(&project), 0);
+        Ok(())
+    }
+
+    /// M6.1533: a Blu-ray pop-up menu without buttons that a timeline (or a slideshow) chooses is told so, and not as
+    /// one that no timeline opens (it does not pop up: `Project::pops_up`); with a button on any of its pages, nothing
+    /// is said.
+    #[test]
+    fn a_popup_without_buttons_is_told_so() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        project.settings.kind = crate::model::DiscKind::BluRay;
+        let asset = project.add_asset(Path::new("movie.mp4"))?;
+        let timeline = project.add_timeline(asset, None)?;
+        let popup = project.add_menu(Some("Pop".to_string()))?;
+        let page = project.add_menu_page(popup)?;
+        for id in [popup, page] {
+            if let Some(found) = project.menu_mut(id) {
+                found.popup = true;
+            }
+        }
+        let codes = |project: &Project| {
+            problems_for(project)
+                .into_iter()
+                .map(|problem| problem.code)
+                .filter(|code| code.starts_with("popup"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes(&project), ["popupUnused"]);
+        if let Some(found) = project.timeline_mut(timeline) {
+            found.popup_menu = Link::Menu {
+                id: popup,
+                button: None,
+            };
+        }
+        assert_eq!(codes(&project), ["popupWithoutButtons"]);
+        let message = problems_for(&project)
+            .into_iter()
+            .find(|problem| problem.code == "popupWithoutButtons")
+            .map(|problem| (problem.severity, problem.message));
+        assert_eq!(
+            message,
+            Some((
+                Severity::Warning,
+                format!(
+                    "menu {} is a timeline's Pop-up Menu, but has no buttons: no pop-up menu shows on the disc",
+                    popup.0
+                )
+            ))
+        );
+        if let Some(found) = project.timeline_mut(timeline) {
+            found.popup_menu = Link::NotSet;
+        }
+        let slideshow = project.add_slideshow(None)?;
+        if let Some(found) = project.slideshow_mut(slideshow) {
+            found.menu_remote = Link::Menu {
+                id: page,
+                button: None,
+            };
+        }
+        assert_eq!(codes(&project), ["popupWithoutButtons"]);
+        project.add_button(page, "Back".to_string(), None, Link::Stop)?;
+        assert!(codes(&project).is_empty());
         Ok(())
     }
 

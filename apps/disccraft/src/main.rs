@@ -226,6 +226,8 @@ fn main() -> ExitCode {
             };
         }
     }
+    // M6.1554: the log of a lost graphics device says how long after the start it was.
+    let _ = disccraft_ui_egui::graphics::started();
     // A crash leaves the session log behind (Help ▸ Reveal Log Files… shows the folder).
     install_crash_log();
     if let Some((crash, None)) = crash_in_the_environment() {
@@ -260,6 +262,8 @@ usage: disccraft [PROJECT] [--control <PORT>]"
         return ExitCode::FAILURE;
     }
 
+    // M6.1545: what a build or a check let go is given back to the system a second or two after, also while the window waits.
+    disccraft_platform::give_back_memory_in_time();
     let code = window::run(launch);
     log_the_end();
     code

@@ -9,6 +9,7 @@
 )]
 
 pub mod cache;
+mod chapter_subtitles;
 mod close_chapters;
 pub use close_chapters::close_chapters;
 mod closed_up;
@@ -18,9 +19,12 @@ mod cut_length;
 pub use cue_shown::{CueColors, cues_drawn_at, subtitle_picture};
 mod aside_menus;
 mod menus;
+/// The register that counts a moving menu's plays (the preview keeps it over a page turn).
+pub use disccraft_nav::MENU_LOOPS_GPRM;
 pub use menus::{
-    ClipPlays, HdMotionMenu, MenuBytes, MenuSound, MotionMenu, clip_plays, encode_hd_motion_menu,
-    encode_motion_menu, hd_menu_options, menu_play_seconds, menus_cut,
+    ClipPlays, HdMotionMenu, MenuBytes, MenuSound, MenuTimes, MotionMenu, clip_plays,
+    encode_hd_motion_menu, encode_motion_menu, hd_menu_options, menu_play_seconds,
+    menu_plays_again, menu_times, menus_cut,
 };
 mod thumbnails;
 pub use thumbnails::{ThumbnailFrame, source_picture, still_thumbnails};
@@ -94,6 +98,7 @@ pub use prepare::{
 pub use prepare::{ClipSizes, SILENCE_SECONDS, clip_sizes, with_silent_tracks};
 pub use prepare::{as_built, has_still_clips, is_still, still_frames, with_rendered_stills};
 pub use prepare::{clip_sound_seconds, held_seconds, sound_past_pictures};
+pub use prepare::{converted_video_bytes, joined_video_bytes, motion_menus_made_bytes};
 pub use sup::PgSegment;
 
 pub use preview::{disc_model, preview_model, preview_project};
@@ -120,7 +125,7 @@ pub use streams::{
 mod parallel;
 pub use parallel::set_parallel_transcodes;
 mod subtitle_load;
-pub use subtitle_load::{bd_subtitle_tracks, subtitle_graphics};
+pub use subtitle_load::{SubtitleTracks, bd_subtitles, subtitle_graphics};
 
 /// M6.1367: a thread that does not wait for what is worked out of media files on threads of their own (the window's), and
 /// whether an MPEG-2 video's GOPs are being read. M6.1399: an edit put off while they are, and those it found unread.
@@ -195,7 +200,7 @@ pub enum DvdError {
 impl From<MuxError> for DvdError {
     fn from(err: MuxError) -> Self {
         match err {
-            MuxError::Late(message) => Self::Late(message),
+            MuxError::Late(message, _) => Self::Late(message),
             err => Self::Mux(err.to_string()),
         }
     }
@@ -536,6 +541,8 @@ fn build(
     progress: &mut dyn FnMut(&str, f32),
     (later, at): (Option<&mut Vec<VobsForImage>>, Option<BreakAt>),
 ) -> Result<DvdBuildReport, DvdError> {
+    // M6.1530: what each timeline's title is made of, for the room the next build asks for to know its joined video.
+    let notes = prepare::title_notes(project, cache_dir);
     // M6.1335: a sound-only timeline plays over black; M6.1336: a still clip plays a video of its picture.
     let sounded = prepare::as_built(project, cache_dir, &|_, _| None)?;
     let project: &Project = &sounded;
@@ -567,6 +574,13 @@ fn build(
     // converted stopped the build once `VIDEO_TS` was cleaned: each title asked its files for their sizes and times
     // again); and what is read again after that is looked at last.
     prep.ready = Ready::of(project, &mut prep)?;
+    let ready = &prep.ready.timelines;
+    let video = |timeline| {
+        ready
+            .get(&timeline)
+            .map(|title| title.prepared.video_path.clone())
+    };
+    prepare::note_title_videos(&notes, video, cache_dir);
     for path in prep.ready.read_files(cache_dir) {
         again.by_places_now(&path);
     }
@@ -792,7 +806,7 @@ impl PrepareCtx<'_> {
     /// when they are written there.
     fn build_title_set(
         &mut self,
-        loaded: source::LoadedTitle,
+        mut loaded: source::LoadedTitle,
         (video_ts, vts, standard): (&Path, u8, Standard),
         nav: &TitleNav,
         more: (&[&ChapterPlaylistNav], Option<&parental::ParentalPlan>),
@@ -804,7 +818,7 @@ impl PrepareCtx<'_> {
             .filter(|(set, _)| *set == vts)
             .map(|(_, menus)| menus);
         let (built, planned) = vts::build_title_set(
-            &loaded,
+            &mut loaded,
             (video_ts, for_image),
             vts,
             standard,

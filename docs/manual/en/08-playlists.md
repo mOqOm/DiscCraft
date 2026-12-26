@@ -23,7 +23,9 @@ In the ▶'s **Specify Link**, a timeline opens onto its chapters and a chapter 
 items; the **Specify Link…** dialog lists them too. The list shows such an item as "name:Chapter 3". The disc plays
 the title from there, then the next item. An item of a **Random** or **Shuffle** chapter playlist plays the list as it
 does (as Encore's Blu-ray). The item follows its chapter or item when you add or move chapters or items; when you
-delete that chapter or item, the playlist's item goes too, with the audio and subtitle it chose.
+delete that chapter or item, the playlist's item goes too, with the audio and subtitle it chose. So it does when you
+delete the timeline, slideshow or chapter playlist itself (deleting a timeline deletes its chapter playlists too, as in
+Encore), and **Edit ▸ Undo** puts the items back. Renaming an item keeps it in the playlist.
 
 ![Playlist properties](../images/en/playlists/properties-playlist.png)
 

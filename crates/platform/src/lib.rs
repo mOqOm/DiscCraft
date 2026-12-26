@@ -54,7 +54,7 @@ pub use hw_video::{
     gpu_transcodes, hardware_encoders, hardware_h264_encoders, hardware_speed, set_hardware_speed,
     use_for_transcodes,
 };
-pub use memory::{bound_transcodes_by_memory, installed_memory_bytes};
+pub use memory::{bound_transcodes_by_memory, give_back_memory_in_time, installed_memory_bytes};
 pub use nvdec::{
     GpuColours, GpuMoments, GpuPlace, GpuScale, GpuSourceCodec, GpuTaps, GpuTranscoder,
 };

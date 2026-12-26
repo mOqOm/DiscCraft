@@ -12,7 +12,11 @@
 
 use crate::DiscCraftApp;
 use crate::i18n::{tl, tlf};
-use crate::monitor::RemoteKey;
+use crate::monitor::{PreviewState, RemoteKey};
+use crate::playback::{
+    Ended, LEFT_BEHIND, READY_AHEAD, ReadyClip, Stretch, ready_clip, sound_follows,
+};
+use crate::project_preview::MotionPlay;
 use disccraft_project::TransitionKind;
 
 use disccraft_engine::{Player, PlayerAudio, PlayerStatus};
@@ -28,8 +32,8 @@ pub(crate) struct PreviewPlayback {
     streams: (Option<u8>, Option<u8>),
     /// 再生しているタイムライン（再生できないタイトルなら `None`）。
     timeline: Option<TimelineId>,
-    /// 鳴っている音。落とすと止まるので、持っておくだけ。
-    _audio: Option<crate::audio_out::AudioOut>,
+    /// 鳴っている音。落とすと止まる。M6.1528: 次のクリップやタイトルに渡す。
+    out: Option<crate::audio_out::AudioOut>,
     /// 映像と音のデコード（終わったか、再生できないなら `None`）。
     player: Option<Player>,
     /// 最後に映したフレームとその位置（秒）。
@@ -62,10 +66,152 @@ pub(crate) struct PreviewPlayback {
     /// M6.574: whether the picture is shown a field at a time, and which field of a frame comes first (`true` the
     /// top one); `None` when whole frames are shown.
     pub(crate) fields: Option<bool>,
+    /// M6.1528: how long what plays is on its clock, seconds (0 when that is not known), and what comes after it.
+    length: f64,
+    follows: Follows,
+    /// Whether what comes next was looked at to be made ready ([`READY_AHEAD`]), and it.
+    next: Option<NextUp>,
+    /// The project's revision that `next` was made ready for.
+    revision: u64,
+    /// Whether it was made ready before it played.
+    #[cfg(test)]
+    pub(crate) was_ready: bool,
+}
+
+/// Where a title goes on by itself when the stretch of it that plays is over (M6.1528).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Follows {
+    /// At this time of the same timeline: the clip there, or the gap.
+    Clip(f64),
+    /// At the next entry of its chapter playlist: so many are left, with that one.
+    Entry(usize),
+    /// Where the end action of the chapter before this one leads.
+    Chapter(u16),
+    /// Where the title's end action leads.
+    #[default]
+    End,
+}
+
+/// M6.1528: what comes after what plays, made ready: nothing, or one of these.
+#[derive(Default)]
+pub(crate) struct NextUp {
+    /// A stretch of a timeline, and the order of its Random or Shuffle playlist.
+    clip: Option<ReadyClip>,
+    order: Option<Vec<u16>>,
+    /// The sound of a slideshow.
+    show: Option<(Player, PlayerAudio)>,
+    /// A rendered motion menu.
+    pub(crate) menu: Option<Box<MotionPlay>>,
+}
+
+impl NextUp {
+    /// A motion menu.
+    pub(crate) fn of_menu(menu: MotionPlay) -> Self {
+        Self {
+            menu: Some(Box::new(menu)),
+            ..Self::default()
+        }
+    }
+
+    /// The player that was made ready, and how long it plays.
+    pub(crate) fn player(&self) -> Option<(&Player, f64)> {
+        let clip = self.clip.as_ref();
+        clip.map(|clip| (&clip.player, clip.stretch.seconds()))
+            .or_else(|| self.show.as_ref().map(|(player, _)| (player, 0.0)))
+            .or_else(|| self.menu.as_ref()?.ready())
+    }
+}
+
+/// M6.1528: what a title or a menu of the preview comes after.
+pub(crate) struct Before {
+    pub(crate) ended: Ended,
+    pub(crate) next: NextUp,
+    /// A pass went by: what comes next has started, or plays nothing.
+    seen: bool,
+}
+
+impl Before {
+    pub(crate) fn new(ended: Ended, next: NextUp) -> Self {
+        Self {
+            ended,
+            next,
+            seen: false,
+        }
+    }
+
+    /// After a playback that was broken off: only its output is left, silent.
+    pub(crate) fn broken_off(out: Option<crate::audio_out::AudioOut>) -> Option<Self> {
+        let out = Some(out?.kept());
+        let ended = Ended {
+            player: None,
+            out,
+            length: 0.0,
+            ready: None,
+            left: false,
+        };
+        Some(Self::new(ended, NextUp::default()))
+    }
+}
+
+/// What a title plays from a place on (M6.1528: worked out before it is started, also ahead).
+enum TitlePlay {
+    Timeline(Box<TimelinePlay>),
+    /// A parental alternative (M13.19), in this timeline's title.
+    Alternative(TimelineId, AssetId),
+    Slides(u64),
+    Nothing,
+}
+
+/// A stretch of the timeline of a title, or of a chapter playlist.
+struct TimelinePlay {
+    id: TimelineId,
+    stretch: Stretch,
+    /// The audio and subtitle streams, with those that the player's languages choose.
+    streams: (Option<u8>, Option<u8>),
+    segments: Vec<(f64, f64)>,
+    entries: Vec<u16>,
+    /// The order of a Random or Shuffle playlist.
+    order: Option<Vec<u16>>,
+    follows: Follows,
+    disc_picture: DiscPicture,
+    wide: bool,
+    subtitle: Option<usize>,
+}
+
+impl PreviewPlayback {
+    /// What it leaves for what comes after it, `left` when its last pictures are still to come.
+    fn ended(self, left: bool) -> Before {
+        let (player, out, length) = match self.slides.and_then(|slides| slides.sound) {
+            Some(sound) => (Some(sound.player), sound.out, sound.length),
+            None => (self.player, self.out, self.length),
+        };
+        let ended = Ended {
+            player,
+            out,
+            length,
+            ready: None,
+            left,
+        };
+        Before::new(ended, self.next.unwrap_or_default())
+    }
+
+    /// What plays its sound: the output, the player and its length.
+    fn sound(&self) -> (Option<&crate::audio_out::AudioOut>, Option<&Player>, f64) {
+        match self.slides.as_ref().map(|slides| slides.sound.as_ref()) {
+            Some(Some(sound)) => (sound.out.as_ref(), Some(&sound.player), sound.length),
+            Some(None) => (None, None, 0.0),
+            None => (self.out.as_ref(), self.player.as_ref(), self.length),
+        }
+    }
 }
 
 #[cfg(test)]
 impl PreviewPlayback {
+    /// Whether what comes next is ready: nothing (`None`) before it was looked at.
+    pub(crate) fn has_ready(&self) -> Option<bool> {
+        self.next.as_ref().map(|next| next.player().is_some())
+    }
+
     /// Where on the timeline the clip that plays ends, and the time of the picture shown.
     pub(crate) fn end_and_place(&self) -> (Option<f64>, Option<f64>) {
         (self.clip.1, self.frame.as_ref().map(|frame| frame.1))
@@ -128,10 +274,26 @@ struct SlidePlay {
     clips: Vec<(PathBuf, Option<f64>)>,
     /// The clips start over when the last has ended.
     loop_audio: bool,
-    /// The clip that sounds: its number, its decoder, and the output (dropping it stops the sound).
-    sound: Option<(usize, Player, Option<crate::audio_out::AudioOut>)>,
-    /// No clip is left to play (or none can be played).
+    /// The sound that plays (dropping it stops it).
+    sound: Option<ShowSound>,
+    /// No sound is left to play (or none can be played).
     silent: bool,
+}
+
+impl SlidePlay {
+    /// Where the show ends: its last slide, and the black after it.
+    fn end(&self) -> f64 {
+        self.slides.last().map_or(0.0, |(_, _, end, _)| *end) + self.black
+    }
+}
+
+/// The sound of a slideshow in the preview, from a place to the show's end. M6.1528: its clips one after the other in one
+/// playback, as the Monitor's (each was opened when the one before had ended).
+struct ShowSound {
+    player: Player,
+    out: Option<crate::audio_out::AudioOut>,
+    /// How long it is, seconds.
+    length: f64,
 }
 
 /// What a title of the disc plays.
@@ -310,27 +472,6 @@ pub(crate) fn show_place(
             .get(place.index)
             .is_some_and(|(_, end)| place.position >= *end);
     place
-}
-
-/// The audio clip that sounds at `position` of a show whose clips last `lengths` seconds, and how far into it;
-/// `None` after the last clip (unless they loop). A clip of unknown length is taken to last to the end.
-pub(crate) fn sound_at(
-    lengths: &[Option<f64>],
-    position: f64,
-    looped: bool,
-) -> Option<(usize, f64)> {
-    let total: Option<f64> = lengths.iter().copied().sum();
-    let mut position = position.max(0.0);
-    if let Some(total) = total.filter(|total| looped && *total > 0.0) {
-        position %= total;
-    }
-    for (index, length) in lengths.iter().enumerate() {
-        match length {
-            Some(length) if position >= *length => position -= length,
-            _ => return Some((index, position)),
-        }
-    }
-    None
 }
 
 /// モニターに映すプレビューの映像: フレーム、16:9 か、重ねる字幕。
@@ -1036,40 +1177,77 @@ fn disc_fields(
     disccraft_engine::kept_fields(project, timeline, asset, rate)
 }
 
-/// The Preview's player of the clip at `picture_from` seconds of `video` (M6.1393: out of
-/// [`DiscCraftApp::start_preview_title`]): a still clip's picture, or a gap's black, up to `clip_end`; a movie whose last
-/// picture is held after its pictures up to its clip's end, as on the disc; otherwise the file's frames (or fields).
-fn preview_player(
-    (project, clip_asset): (&Project, AssetId),
-    (video, player_audio): (PathBuf, Option<PlayerAudio>),
-    (clip_end, still, gap): (Option<f64>, Option<(u32, u32, Vec<u8>)>, bool),
-    (picture_from, picture_offset): (f64, f64),
-    (fps, fields, size): (f64, Option<bool>, (u32, u32)),
-) -> Player {
-    match (clip_end, still) {
-        (Some(end), Some(still)) => {
-            Player::start_still((still, player_audio), (picture_from, end), fps, 1.0)
+/// Where a title of `timeline`, `total` seconds long, that plays its chapter `chapter` leaves it, when that is before its end
+/// (M6.1528), and what follows: a chapter playlist (its `segments` and `entries`, from the one playing on) at the end of the
+/// chapters that follow one another on the timeline, a timeline at the start of the first chapter after one that has an end
+/// action.
+fn goes_elsewhere(
+    timeline: &Timeline,
+    (segments, entries): (&[(f64, f64)], &[u16]),
+    chapter: u16,
+    total: f64,
+) -> (Option<f64>, Follows) {
+    let end_of = |end: f64| if end.is_finite() { end } else { total };
+    if let Some((_, first)) = segments.first() {
+        let mut end = end_of(*first);
+        let mut run = 1;
+        while let Some((start, next)) = segments.get(run)
+            && (start - end).abs() < 0.02
+        {
+            end = end_of(*next);
+            run += 1;
         }
-        (Some(end), None) if gap => {
-            Player::start_black(player_audio, (picture_from, end), fps, Some(size), 1.0)
-        }
-        (Some(end), None) if disccraft_engine::held_seconds(project, clip_asset).is_some() => {
-            Player::start_held(
-                (video, player_audio),
-                (picture_from, end - picture_offset),
-                (fps, fields),
-                (Some(size), 1.0),
-            )
-        }
-        // M6.1466: up to the clip's out point.
-        _ => Player::start_fields(
-            (video, player_audio),
-            (picture_from, clip_end.map(|end| end - picture_offset)),
-            fps,
-            Some(size),
-            fields,
-        ),
+        let left = entries.len().saturating_sub(run);
+        let follows = if left > 0 {
+            Follows::Entry(left)
+        } else {
+            Follows::End
+        };
+        return (Some(end), follows);
     }
+    let after = usize::from(chapter).max(1);
+    let ended = timeline
+        .chapters
+        .iter()
+        .enumerate()
+        .skip(after)
+        .find(|(index, _)| {
+            let before = index
+                .checked_sub(1)
+                .and_then(|at| timeline.chapters.get(at));
+            before.is_some_and(|before| !before.end_action.is_not_set())
+        });
+    let ended = ended.and_then(|(index, _)| u16::try_from(index.saturating_add(1)).ok());
+    ended.map_or((None, Follows::End), |chapter| {
+        (
+            Some(chapter_start(timeline, chapter)),
+            Follows::Chapter(chapter),
+        )
+    })
+}
+
+/// The sound of a slideshow, its `parts`, for an output of `rate`.
+fn show_audio(parts: Vec<disccraft_engine::PlayerAudioPart>, rate: u32) -> Option<PlayerAudio> {
+    let path = parts.first()?.path.clone();
+    Some(PlayerAudio {
+        path,
+        rate,
+        from: None,
+        until: None,
+        parts,
+        stream: 0,
+    })
+}
+
+/// The player, kept back, of the sound `audio` of a slideshow from `from` to `end` seconds of it.
+fn show_player(audio: PlayerAudio, (from, end): (f64, f64), fps: f64) -> Player {
+    Player::start_ready(
+        (None, Some(audio)),
+        (from, Some(end), false),
+        (fps, None),
+        None,
+        1.0,
+    )
 }
 
 /// Where the player starts in the file it plays, and what to add to a time in that file to get the timeline's: from
@@ -1250,8 +1428,22 @@ impl DiscCraftApp {
             None
         };
         let Some(at) = wanted else {
-            self.preview_playback = None;
-            self.preview_out = None;
+            if let Some(playback) = self.preview_playback.take() {
+                // (Broken off by the viewer: a menu may play on the output.)
+                self.preview_before = Before::broken_off(playback.ended(false).ended.out);
+            }
+            // (A motion menu takes it as it is drawn, in this pass.)
+            let open = self.preview.open;
+            if !open {
+                // (M6.1528: a menu's sound went on to its end when the preview was closed.)
+                self.preview_motion = None;
+            }
+            let _ = self
+                .preview_before
+                .take_if(|before| !open || std::mem::replace(&mut before.seen, true));
+            if self.preview_before.is_some() {
+                ctx.request_repaint();
+            }
             return;
         };
         let streams = (self.preview.audio, self.preview.subtitle);
@@ -1268,12 +1460,16 @@ impl DiscCraftApp {
             if same_place && self.preview_resume.is_none() {
                 self.preview_resume = self.preview_position();
             }
-            // 前の再生を止めてから始める（出力デバイスを 2 つ開かない）。
-            self.preview_playback = None;
+            // 前の再生を止めてから始める（出力デバイスを 2 つ開かない）。M6.1528: 音の出力は開いたまま使う（メニューのものも）。
+            if let Some(playback) = self.preview_playback.take() {
+                self.preview_before = Before::broken_off(playback.ended(false).ended.out);
+            }
+            if let Some(menu) = self.preview_motion.take() {
+                self.preview_before = Before::broken_off(menu.into_out());
+            }
             let resume = self.preview_resume.take();
-            self.preview_playback = Some(self.start_preview_title(at, resume));
-            // (Taken by a playback with sound.)
-            self.preview_out = None;
+            let before = self.preview_before.take();
+            self.preview_playback = Some(self.start_preview_title(at, resume, before));
         }
         self.follow_disc_picture();
 
@@ -1286,12 +1482,6 @@ impl DiscCraftApp {
             return;
         }
         let paused = self.preview_paused;
-        // The length of the timeline that plays: the entry of its last chapter ends there.
-        let total = self
-            .preview_playback
-            .as_ref()
-            .and_then(|playback| playback.timeline)
-            .map(|id| self.timeline_seconds(id));
         let half_frame = 0.5 / self.preview_fps().max(1.0);
         // A timeline's title that has played into its next chapter: the VM is told, so the chapter shown and
         // what Next and Previous go to follow the picture (M6.272).
@@ -1301,7 +1491,11 @@ impl DiscCraftApp {
             if !playback.segments.is_empty() || playback.slides.is_some() {
                 return None;
             }
-            let chapters = u16::try_from(timeline.chapters.len()).unwrap_or(u16::MAX);
+            // (M6.1528: not the one after a chapter with an end action, before the picture is there.)
+            let chapters = match playback.follows {
+                Follows::Chapter(chapter) => chapter.saturating_sub(1),
+                _ => u16::try_from(timeline.chapters.len()).unwrap_or(u16::MAX),
+            };
             let now = (playback.at.1..=chapters)
                 .rev()
                 .find(|chapter| chapter_start(timeline, *chapter) <= position + half_frame)?;
@@ -1350,9 +1544,24 @@ impl DiscCraftApp {
         if paused {
             // Dropped: told to stop, without waiting for a worker still opening its file (M6.669).
             drop(playback.player.take());
-            playback._audio = None;
+            playback.out = None;
+            playback.next = None;
             return;
         }
+        // M6.1528: the output is gone: the sound comes back on the device there is now, from here.
+        if playback.out.as_ref().is_some_and(|out| out.is_lost())
+            && playback.alternative.is_none()
+            && playback.frame.is_some()
+            && self.sound_is_back()
+        {
+            self.preview_resume = self.preview_position();
+            self.preview_playback = None;
+            ctx.request_repaint();
+            return;
+        }
+        let Some(playback) = self.preview_playback.as_mut() else {
+            return;
+        };
         let Some(player) = playback.player.as_ref() else {
             return;
         };
@@ -1385,93 +1594,87 @@ impl DiscCraftApp {
             ctx.request_repaint();
             return;
         }
-        // A chapter playlist: the entry that was playing has reached its end — its next chapter, or for the
-        // last chapter (when more entries follow, as in a Random or Shuffle playlist) the timeline's end.
-        let more = playback.segments.len() > 1;
-        let file_ended = status == PlayerStatus::Ended;
-        let entry_ended = match (playback.segments.first(), &playback.frame) {
-            (Some((_, end)), Some((_, seconds))) => {
-                *seconds + half_frame >= *end
-                    // (M6.1466: with the clip whose out point it ends at.)
-                    || (file_ended && playback.clip.1.is_some_and(|clip| clip + half_frame >= *end))
-                    || (more
-                        && end.is_infinite()
-                        && (file_ended
-                            || total.is_some_and(|total| *seconds + 3.0 * half_frame >= total)))
+        // A chapter playlist: the entry that was playing has reached its end, and the next is the chapter that follows on the
+        // timeline: the playback runs on, and the VM goes to that entry.
+        let runs_on = match (&playback.segments[..], &playback.frame) {
+            ([(_, end), (start, _), ..], Some((_, seconds))) => {
+                *seconds + half_frame >= *end && (start - end).abs() <= 2.0 * half_frame
             }
             _ => false,
         };
-        if entry_ended {
-            let (_, ended) = playback.segments.remove(0);
-            if !playback.entries.is_empty() {
-                let _ = playback.entries.remove(0);
-            }
-            // The entry that plays next (a Random / Shuffle playlist's from its order).
-            let next_entry = playback.entries.first().copied();
-            let at = playback.at;
-            if let Some((title, order)) = self.preview_order.as_mut()
-                && *title == at.0
-                && !order.is_empty()
+        if runs_on {
+            let _ = playback.segments.remove(0);
+            let left = playback.segments.len();
+            self.preview_entry(left);
+            let title = self.preview.title;
+            if let Some((playback, title)) = self.preview_playback.as_mut().zip(title)
+                && Some(title.1) == playback.entries.first().copied()
+                && title.0 == playback.at.0
             {
-                let _ = order.remove(0);
-            }
-            match playback.segments.first().copied() {
-                // The last entry: the title's end.
-                None => {
-                    self.preview_playback = None;
-                    self.send_remote(RemoteKey::Finish);
-                }
-                Some((start, _)) => {
-                    // The VM goes to the next entry. When that is the chapter that follows on the timeline,
-                    // the playback runs on; else it starts again from the entry's chapter.
-                    let runs_on = (start - ended).abs() <= 2.0 * half_frame;
-                    let next = next_entry.unwrap_or_else(|| at.1.saturating_add(1));
-                    self.preview_chapter(next);
-                    if runs_on
-                        && self.preview.title == Some((at.0, next))
-                        && let Some(playback) = self.preview_playback.as_mut()
-                    {
-                        playback.at = (at.0, next);
-                    }
-                }
+                playback.at = title;
             }
             ctx.request_repaint();
             return;
         }
-        // The video clip that was playing has reached its out point (its file may go on), or its file's end.
-        let position = playback.frame.as_ref().map(|(_, seconds)| *seconds);
-        let clip_end = playback.clip.1;
-        let clip_ended = match (clip_end, position) {
-            (Some(end), Some(position)) => position + half_frame >= end,
-            _ => false,
-        };
-        if clip_ended || matches!(status, PlayerStatus::Ended) {
-            // Another clip follows on the timeline: the playback goes on from there (M6.1323: a gap plays black up
-            // to the clip after it, as in the Monitor).
-            let id = playback.timeline;
-            let next = clip_end.or(position);
-            let total = id.map_or(0.0, |id| self.timeline_seconds(id));
-            match next {
-                Some(next) if next < total - 2.0 * half_frame => {
-                    // M6.1521: the sound goes on on the output that is open (each clip opened one).
-                    let ended = self.preview_playback.take();
-                    self.preview_out = ended
-                        .and_then(|playback| playback._audio)
-                        .map(crate::audio_out::AudioOut::kept);
-                    // A little past the join, so the clip found there is the next one.
-                    self.preview_resume = Some(next + 0.1 * half_frame);
+        // M6.1521: one whose last pictures are still to come well after its end is left, when what comes next is ready.
+        let left = status == PlayerStatus::Playing
+            && playback.length > 0.0
+            && playback
+                .next
+                .as_ref()
+                .is_some_and(|next| next.player().is_some())
+            && player.over_for(playback.length) > LEFT_BEHIND;
+        // What played has reached its end: the clip's out point, its playlist entry's end, its file's.
+        if left || status == PlayerStatus::Ended {
+            let position = playback.frame.as_ref().map(|(_, seconds)| *seconds);
+            let (id, clip_end) = (playback.timeline, playback.clip.1);
+            let mut follows = playback.follows;
+            // (A clip without a length of its own: its file's end is known now.)
+            if clip_end.is_none()
+                && let (Some(id), Some(position)) = (id, position)
+                && position < self.timeline_seconds(id) - 2.0 * half_frame
+            {
+                follows = Follows::Clip(position + 0.1 * half_frame);
+            }
+            // M6.1521: the sound goes on on the output that is open; M6.1528: with what was made ready.
+            let ended = self.preview_playback.take();
+            let entries = match (&ended, follows) {
+                (Some(ended), Follows::Entry(left)) => {
+                    let gone = ended.entries.len().saturating_sub(left);
+                    ended.entries.get(gone).copied()
+                }
+                _ => None,
+            };
+            self.preview_before = ended.map(|playback| playback.ended(left));
+            match follows {
+                Follows::Clip(next) => self.preview_resume = Some(next),
+                Follows::Entry(left) => {
+                    self.preview_entry(left);
+                    if let Some(entry) = entries {
+                        self.preview_chapter(entry);
+                    }
+                }
+                // M6.1310: played into it: the chapter before has ended, and its end action runs.
+                Follows::Chapter(chapter) => {
+                    if let Some(state) = self.run_query(
+                        "preview.chapter",
+                        serde_json::json!({ "chapter": chapter, "played": true }),
+                    ) {
+                        self.preview = crate::monitor::parse_preview_state(&state);
+                    }
                 }
                 // タイトルの終わり: VM がエンドアクションへ進む（同じタイトルに戻れば、また頭から再生する）。
-                _ => {
-                    self.preview_playback = None;
-                    self.send_remote(RemoteKey::Finish);
-                }
+                Follows::End => self.send_remote(RemoteKey::Finish),
             }
+            self.preview_goes_on(ctx);
             ctx.request_repaint();
             return;
         }
         match status {
-            PlayerStatus::Playing => ctx.request_repaint(),
+            PlayerStatus::Playing => {
+                self.make_preview_next_ready(ctx);
+                ctx.request_repaint();
+            }
             PlayerStatus::Ended => {}
             PlayerStatus::Failed(message) => {
                 self.status = tlf!(
@@ -1483,18 +1686,233 @@ impl DiscCraftApp {
         }
     }
 
+    /// Starts what comes after what has just ended in the same pass: what is ready plays from the end of that on. (Once: a
+    /// stretch of no length does not hold the window up.)
+    pub(crate) fn preview_goes_on(&mut self, ctx: &egui::Context) {
+        if !self.preview_joining {
+            self.preview_joining = true;
+            self.poll_preview_playback(ctx);
+            self.preview_joining = false;
+        }
+    }
+
+    /// The entry of the chapter playlist that plays goes on to the next: `left` of them are left, with that one, and the VM is
+    /// told when the playback runs on into it.
+    fn preview_entry(&mut self, left: usize) {
+        if let Some((_, order)) = self.preview_order.as_mut() {
+            let gone = order.len().saturating_sub(left);
+            let _ = order.drain(..gone);
+        }
+        let Some(playback) = self.preview_playback.as_mut() else {
+            return;
+        };
+        let gone = playback.entries.len().saturating_sub(left);
+        let _ = playback.entries.drain(..gone);
+        let next = playback.entries.first().copied();
+        self.preview_chapter(next.unwrap_or_default());
+    }
+
+    /// M6.1528: what was made ready is not what comes next any more: a key of the remote may have changed that. It is made
+    /// ready again.
+    pub(crate) fn forget_preview_next(&mut self) {
+        if let Some(play) = self.preview_motion.as_mut() {
+            play.forget_next();
+        }
+        let Some(playback) = self.preview_playback.as_mut() else {
+            return;
+        };
+        if playback.next.take().is_some()
+            && let (Some(out), ..) = playback.sound()
+        {
+            out.alone();
+        }
+    }
+
+    /// M6.1528: whether a sound output that was lost can be opened again: looked at once a second, and at most every ten
+    /// seconds, for one that is lost again and again.
+    pub(crate) fn sound_is_back(&mut self) -> bool {
+        let (tried, back) = self.sound_returns;
+        let ago = |at: Option<Instant>| at.map_or(f64::INFINITY, |at| at.elapsed().as_secs_f64());
+        if ago(tried) < 1.0 || ago(back) < 10.0 {
+            return false;
+        }
+        let now = Some(Instant::now());
+        let found = crate::audio_out::AudioDevice::open_default().is_ok();
+        self.sound_returns = (now, if found { now } else { back });
+        found
+    }
+
+    /// M6.1528: makes what comes after the stretch that plays ready, once that comes within [`READY_AHEAD`] of its end, as the
+    /// Monitor does the next clip (M6.1495): where the title goes on by itself. What the viewer chooses is not known before.
+    fn make_preview_next_ready(&mut self, ctx: &egui::Context) {
+        let revision = self.session.revision;
+        // (Edited: what comes next may be another.)
+        if self
+            .preview_playback
+            .as_ref()
+            .is_some_and(|playback| playback.next.is_some() && playback.revision != revision)
+        {
+            self.forget_preview_next();
+        }
+        let Some(playback) = self.preview_playback.as_ref() else {
+            return;
+        };
+        let (_, player, length) = playback.sound();
+        if playback.next.is_some() || playback.alternative.is_some() {
+            return;
+        }
+        if playback.slides.is_none() {
+            let (Some(end), Some(player)) = (playback.clip.1, player) else {
+                return;
+            };
+            let shown = playback.frame.as_ref().map(|(_, seconds)| *seconds);
+            let late = player.over_for(0.0) > LEFT_BEHIND;
+            if shown.map_or(!late, |shown| shown < end - READY_AHEAD) {
+                return;
+            }
+        }
+        let rate = player.and_then(Player::audio).map(|feed| feed.rate());
+        let next = self.preview_next(ctx, rate);
+        if let Some(playback) = self.preview_playback.as_mut() {
+            if let Some(ready) = next.player() {
+                sound_follows(playback.sound().0, length, ready);
+            }
+            playback.next = Some(next);
+            playback.revision = revision;
+        }
+    }
+
+    /// What comes after the stretch of a title that plays, made ready for an output of `rate`.
+    fn preview_next(&mut self, ctx: &egui::Context, rate: Option<u32>) -> NextUp {
+        let Some(playback) = self.preview_playback.as_ref() else {
+            return NextUp::default();
+        };
+        let (title, chapter) = playback.at;
+        let streams = (playback.streams.0, playback.streams.1, self.preview.variant);
+        let clip = |play| match play {
+            TitlePlay::Timeline(play) => ready_clip(play.stretch, rate),
+            _ => None,
+        };
+        let goes_on = match playback.follows {
+            Follows::Clip(next) => {
+                let kept = Some(playback.entries.clone());
+                let play = self.title_play((title, chapter), Some(next), streams, kept);
+                return NextUp {
+                    clip: clip(play),
+                    ..NextUp::default()
+                };
+            }
+            Follows::Entry(left) => {
+                let gone = playback.entries.len().saturating_sub(left);
+                let order = playback.entries.get(gone..).unwrap_or_default().to_vec();
+                let Some(entry) = order.first().copied() else {
+                    return NextUp::default();
+                };
+                let play = self.title_play((title, entry), None, streams, Some(order));
+                return NextUp {
+                    clip: clip(play),
+                    ..NextUp::default()
+                };
+            }
+            Follows::Chapter(chapter) => serde_json::json!(chapter),
+            Follows::End => serde_json::json!("end"),
+        };
+        let state = self.run_query_quiet("preview.state", serde_json::json!({ "next": goes_on }));
+        let Some(state) = state else {
+            return NextUp::default();
+        };
+        let state: PreviewState = crate::monitor::parse_preview_state(&state);
+        self.preview_next_of(ctx, &state, rate)
+    }
+
+    /// What plays in `state` of the preview, where the disc goes on by itself, made ready for an output of `rate`.
+    pub(crate) fn preview_next_of(
+        &mut self,
+        ctx: &egui::Context,
+        state: &PreviewState,
+        rate: Option<u32>,
+    ) -> NextUp {
+        if let Some(menu) = &state.menu {
+            let found = self
+                .menu_for_pgcn(menu.pgcn)
+                .and_then(|id| self.session.project.menu(id).cloned())
+                .filter(disccraft_project::Menu::is_motion);
+            let menu = found.map(|found| {
+                let mut play = self.next_motion_play(menu.pgcn, &found);
+                play.ready_from(state.menu_play.map_or(0.0, |told| told.from), rate);
+                play
+            });
+            return menu.map_or_else(NextUp::default, NextUp::of_menu);
+        }
+        let Some(at) = state.title else {
+            return NextUp::default();
+        };
+        let streams = (state.audio, state.subtitle, state.variant);
+        match self.title_play(at, None, streams, None) {
+            TitlePlay::Timeline(play) => {
+                let order = play.order.clone();
+                NextUp {
+                    clip: ready_clip(play.stretch, rate),
+                    order,
+                    ..NextUp::default()
+                }
+            }
+            TitlePlay::Slides(show) => NextUp {
+                show: self.ready_show(ctx, (show, at.1), rate),
+                ..NextUp::default()
+            },
+            TitlePlay::Alternative(..) | TitlePlay::Nothing => NextUp::default(),
+        }
+    }
+
+    /// The sound of slideshow `show` from its slide `slide` (from 1) on, made ready; its picture is asked for too.
+    fn ready_show(
+        &mut self,
+        ctx: &egui::Context,
+        (show, slide): (u64, u16),
+        rate: Option<u32>,
+    ) -> Option<(Player, PlayerAudio)> {
+        let first = usize::from(slide).saturating_sub(1);
+        let ticks = self.slide_ticks(show);
+        let seconds: Vec<f64> = ticks
+            .into_iter()
+            .map(crate::timeline_view::ticks_to_seconds)
+            .collect();
+        let times = slide_times(&seconds);
+        let first = first.min(times.len().checked_sub(1)?);
+        let from = times.get(first)?.0;
+        let found = self.session.project.slideshow(show)?;
+        let (looped, asset) = (found.loop_audio, found.slides.get(first)?.asset);
+        let _ = self.slide_picture(ctx, asset);
+        let black = crate::timeline_view::ticks_to_seconds(self.show_black_ticks(show));
+        let end = times.last()?.1 + black;
+        let clips = self.show_clips(show);
+        let parts = disccraft_engine::show_sound_parts(&clips, looped, from, end);
+        if parts.is_empty() {
+            return None;
+        }
+        let rate = rate.or_else(|| {
+            let device = crate::audio_out::AudioDevice::open_default().ok()?;
+            Some(device.rate())
+        })?;
+        let audio = show_audio(parts, rate)?;
+        let player = show_player(audio.clone(), (from, end), self.preview_fps());
+        Some((player, audio))
+    }
+
     /// タイトル `at` の再生を始める（`resume` があればその秒から、なければチャプターの頭から）。タイムラインで
-    /// なければ、再生しない印だけを返す（毎フレーム試さない）。
+    /// なければ、再生しない印だけを返す（毎フレーム試さない）。M6.1528: `before` は、その前に再生していたものと、先に用意したもの。
     fn start_preview_title(
         &mut self,
         (title, chapter): (u8, u16),
         resume: Option<f64>,
+        mut before: Option<Before>,
     ) -> PreviewPlayback {
         let mut playback = PreviewPlayback {
             at: (title, chapter),
             streams: (self.preview.audio, self.preview.subtitle),
             timeline: None,
-            _audio: None,
+            out: None,
             player: None,
             frame: None,
             wide: false,
@@ -1508,25 +1926,157 @@ impl DiscCraftApp {
             alternative: None,
             disc_picture: DiscPicture::Unknown,
             fields: None,
+            length: 0.0,
+            follows: Follows::End,
+            next: None,
+            revision: self.session.revision,
+            #[cfg(test)]
+            was_ready: false,
         };
         let left_off = self.left_off_on_the_status_bar();
-        let (id, segments) = match title_kind(self.previewed(), title) {
-            Some(TitleKind::Timeline(id)) => {
-                // M13.19: the player's version of the title plays this chapter's parental alternative.
-                if let Some(asset) = self.session.project.timeline(id).and_then(|timeline| {
-                    parental_alternative(timeline, self.preview.variant, chapter)
-                }) {
-                    return self.start_preview_alternative(playback, (id, asset), resume);
+        // The order a Random or Shuffle playlist was made ready in, or that it plays in already.
+        let kept = before
+            .as_mut()
+            .and_then(|before| before.next.order.take())
+            .or_else(|| {
+                let (kept, order) = self.preview_order.as_ref()?;
+                (*kept == title).then(|| order.clone())
+            });
+        let streams = (
+            self.preview.audio,
+            self.preview.subtitle,
+            self.preview.variant,
+        );
+        let play = match self.title_play((title, chapter), resume, streams, kept) {
+            TitlePlay::Timeline(play) => *play,
+            // M13.19: the player's version of the title plays this chapter's parental alternative.
+            TitlePlay::Alternative(id, asset) => {
+                drop(before);
+                return self.start_preview_alternative(playback, (id, asset), resume);
+            }
+            TitlePlay::Slides(show) => {
+                return self.start_preview_slides(playback, show, chapter, (resume, before));
+            }
+            TitlePlay::Nothing => return playback,
+        };
+        let TimelinePlay {
+            id,
+            stretch,
+            streams,
+            ..
+        } = play;
+        self.preview_order = play.order.map(|order| (title, order));
+        // A player with languages of its own takes the first tracks in them.
+        let chosen = [
+            ("audio", self.preview.audio, streams.0),
+            ("subtitle", self.preview.subtitle, streams.1),
+        ];
+        for (name, now, track) in chosen {
+            if let Some(track) = track.filter(|track| now != Some(*track))
+                && let Some(state) =
+                    self.run_query("preview.streams", serde_json::json!({ name: track }))
+            {
+                self.preview = crate::monitor::parse_preview_state(&state);
+                playback.streams = (self.preview.audio, self.preview.subtitle);
+            }
+        }
+        playback.timeline = Some(id);
+        playback.segments = play.segments;
+        playback.entries = play.entries;
+        playback.follows = play.follows;
+        playback.disc_picture = play.disc_picture;
+        playback.wide = play.wide;
+        playback.subtitle = play.subtitle;
+        playback.fields = stretch.fields;
+        playback.length = stretch.seconds();
+        playback.clip = (
+            stretch.offset,
+            stretch.clip_end.is_finite().then_some(stretch.clip_end),
+        );
+        // M6.1040: DTS is not decoded.
+        if stretch.is_dts {
+            self.status = crate::undecoded::not_heard_words();
+        }
+        let device = match crate::audio_out::AudioDevice::open_default() {
+            Ok(device) => Some(device),
+            Err(message) => {
+                self.status = tlf!("Playing without sound: {message}", message = message);
+                None
+            }
+        };
+        let audio = stretch.sound_at(device.as_ref().map(crate::audio_out::AudioDevice::rate));
+        let rate = audio.as_ref().map(|audio| audio.rate);
+        let ready = before.as_mut().and_then(|before| before.next.clip.take());
+        let ready = ready.filter(|ready| ready.is(&stretch, rate));
+        #[cfg(test)]
+        {
+            playback.was_ready = ready.is_some();
+        }
+        let mut before = before.map(|before| before.ended);
+        let out = Ended::output(&mut before, ready.is_some());
+        let player = match ready {
+            Some(ready) => ready.player,
+            None => {
+                let project = match self.session.previewed() {
+                    Some(disc) if self.session.project.timeline(id).is_none() => disc,
+                    _ => &self.session.project,
+                };
+                let still = stretch
+                    .still
+                    .and_then(|index| disccraft_engine::still_clip_frame(project, id, index));
+                stretch.player(still, audio)
+            }
+        };
+        // (What is left off the disc stays on the status bar; the note is on the item box too.)
+        if let Some(note) = playback.disc_picture.note() {
+            self.status = left_off.unwrap_or_else(|| note.to_owned());
+        }
+        playback.out = match (device, player.audio()) {
+            (Some(device), Some(feed)) => match device.play_on(feed, out) {
+                Ok(out) => Some(out),
+                Err(message) => {
+                    self.status = tlf!("Playing without sound: {message}", message = message);
+                    None
                 }
-                (id, Vec::new())
+            },
+            _ => None,
+        };
+        if let Some(out) = &playback.out {
+            out.ends(playback.length);
+        }
+        Ended::go_on(before, &player);
+        playback.player = Some(player);
+        playback
+    }
+
+    /// What title `title` plays from its chapter `chapter` on, or from `resume` seconds, with the audio and subtitle streams and
+    /// the parental version `streams`. `kept`: the entries of a chapter playlist still to play, the first one first.
+    fn title_play(
+        &mut self,
+        (title, chapter): (u8, u16),
+        resume: Option<f64>,
+        streams: (Option<u8>, Option<u8>, Option<usize>),
+        kept: Option<Vec<u16>>,
+    ) -> TitlePlay {
+        let (id, segments, entries, order) = match title_kind(self.previewed(), title) {
+            Some(TitleKind::Timeline(id)) => {
+                if let Some(asset) = self
+                    .session
+                    .project
+                    .timeline(id)
+                    .and_then(|timeline| parental_alternative(timeline, streams.2, chapter))
+                {
+                    return TitlePlay::Alternative(id, asset);
+                }
+                (id, Vec::new(), Vec::new(), None)
             }
             Some(TitleKind::ChapterPlaylist(list)) => {
                 let project = &self.session.project;
                 let Some(list) = project.chapter_playlists.get(&list) else {
-                    return playback;
+                    return TitlePlay::Nothing;
                 };
                 let Some(timeline) = project.timeline(list.timeline) else {
-                    return playback;
+                    return TitlePlay::Nothing;
                 };
                 // Each entry's number and the stretch it plays (entries that name no chapter are left out).
                 let all: Vec<(u16, (f64, f64))> = list
@@ -1541,22 +2091,15 @@ impl DiscCraftApp {
                 let numbers: Vec<u16> = all.iter().map(|(number, _)| *number).collect();
                 // From the entry the VM is on: in the listed order, or (Random / Shuffle) in an order made when
                 // the title starts and kept while it plays, so a jump between entries goes on with it.
-                let order = match list.order {
-                    disccraft_project::PlaybackOrder::Sequential => numbers
-                        .iter()
-                        .copied()
-                        .filter(|number| *number >= chapter)
-                        .collect(),
-                    other => self
-                        .preview_order
-                        .as_ref()
-                        .filter(|(kept, order)| *kept == title && order.first() == Some(&chapter))
-                        .map(|(_, order)| order.clone())
-                        .unwrap_or_else(|| play_order(other, &numbers, chapter, order_seed())),
+                let sequential = list.order == disccraft_project::PlaybackOrder::Sequential;
+                let entries: Vec<u16> = if sequential {
+                    let from_here = |number: &u16| *number >= chapter;
+                    numbers.iter().copied().filter(from_here).collect()
+                } else {
+                    kept.filter(|order| order.first() == Some(&chapter))
+                        .unwrap_or_else(|| play_order(list.order, &numbers, chapter, order_seed()))
                 };
-                self.preview_order = (list.order != disccraft_project::PlaybackOrder::Sequential)
-                    .then(|| (title, order.clone()));
-                let segments: Vec<(f64, f64)> = order
+                let segments: Vec<(f64, f64)> = entries
                     .iter()
                     .filter_map(|number| {
                         all.iter()
@@ -1565,49 +2108,35 @@ impl DiscCraftApp {
                     })
                     .collect();
                 if segments.is_empty() {
-                    return playback;
+                    return TitlePlay::Nothing;
                 }
-                playback.entries = order;
-                (list.timeline, segments)
+                let order = (!sequential).then(|| entries.clone());
+                (list.timeline, segments, entries, order)
             }
-            Some(TitleKind::Slideshow(show)) => {
-                return self.start_preview_slides(playback, show, chapter, resume);
-            }
-            None => return playback,
+            Some(TitleKind::Slideshow(show)) => return TitlePlay::Slides(show),
+            None => return TitlePlay::Nothing,
         };
-        // A player with a language of its own takes the first track in it, when the disc chose none.
-        if self.preview.audio.is_none()
-            && let Some(track) =
-                self.session.project.timeline(id).and_then(|timeline| {
-                    preferred_track(timeline, &self.preview_prefs.audio_language)
-                })
-            && let Some(state) =
-                self.run_query("preview.streams", serde_json::json!({ "audio": track }))
-        {
-            self.preview = crate::monitor::parse_preview_state(&state);
-            playback.streams = (self.preview.audio, self.preview.subtitle);
-        }
-        // A player with a subtitle language of its own shows the first track in it, when no subtitles are shown.
-        if self.preview.subtitle.is_none()
-            && let Some(track) = self.session.project.timeline(id).and_then(|timeline| {
-                preferred_subtitle(timeline, &self.preview_prefs.subtitle_language)
-            })
-            && let Some(state) =
-                self.run_query("preview.streams", serde_json::json!({ "subtitle": track }))
-        {
-            self.preview = crate::monitor::parse_preview_state(&state);
-            playback.streams = (self.preview.audio, self.preview.subtitle);
-        }
         // The timeline's video clips (several, trimmed or moved: each plays its stretch of its own file).
         let clips = self.timeline_clips(id);
+        let total = self.timeline_seconds(id);
         // M6.1168: a button's transition is a title of the disc alone (it stayed black, and the button led nowhere).
         let project = match self.session.previewed() {
             Some(disc) if self.session.project.timeline(id).is_none() => disc,
             _ => &self.session.project,
         };
         let Some(timeline) = project.timeline(id) else {
-            return playback;
+            return TitlePlay::Nothing;
         };
+        // A player with a language of its own takes the first track in it, when the disc chose none, and shows the first
+        // subtitles in its subtitle language, when none are shown.
+        let own = self.session.project.timeline(id);
+        let prefs = &self.preview_prefs;
+        let audio = streams
+            .0
+            .or_else(|| preferred_track(own?, &prefs.audio_language));
+        let subtitle = streams
+            .1
+            .or_else(|| preferred_subtitle(own?, &prefs.subtitle_language));
         // A chapter playlist's entry starts at its chapter of the master timeline.
         let from = resume.unwrap_or_else(|| {
             segments
@@ -1645,16 +2174,16 @@ impl DiscCraftApp {
             _ => &self.session.project,
         };
         let Some(timeline) = project.timeline(id) else {
-            return playback;
+            return TitlePlay::Nothing;
         };
         let video = project
             .assets
             .get(&clip.map_or(timeline.video, |(clip, _)| clip.asset))
             .map(|asset| asset.media_file().into_owned());
         let black = sound_only || black_until.is_some();
-        let Some(video) = video.or_else(|| black.then(PathBuf::new)) else {
-            return playback;
-        };
+        if video.is_none() && !black {
+            return TitlePlay::Nothing;
+        }
         // M6.572: the clip as the disc will carry it, when a build has made it (in the Build panel's transcode
         // cache): the preview then shows the disc's picture, not the footage it is encoded from. An SD encode is the
         // whole file at the clip's file times (the same frame at the same time: frame rate and 3:2 pulldown are the
@@ -1676,23 +2205,22 @@ impl DiscCraftApp {
                 clip_index,
             )
         });
-        let (video, in_point) = match disc {
+        let (video, in_point, disc_picture) = match disc {
             Some((path, disccraft_build::DiscVideoStart::File)) => {
-                playback.disc_picture = DiscPicture::Disc;
-                (path, None)
+                (Some(path), None, DiscPicture::Disc)
             }
             Some((path, disccraft_build::DiscVideoStart::InPoint)) => {
-                playback.disc_picture = DiscPicture::Disc;
-                (path, Some(clip.map_or(0.0, |(span, _)| span.source)))
+                let in_point = clip.map_or(0.0, |(span, _)| span.source);
+                (Some(path), Some(in_point), DiscPicture::Disc)
             }
             // (M6.1367: not waited for when it is not known yet.)
             None => {
-                playback.disc_picture = match self.goes_as_is_now(id, clip_asset) {
+                let picture = match self.goes_as_is_now(id, clip_asset) {
                     Some(true) => DiscPicture::Disc,
                     Some(false) => DiscPicture::Source,
                     None => DiscPicture::Checking(id, clip_asset),
                 };
-                (video, None)
+                (video, None, picture)
             }
         };
         // M6.1323: a gap plays black up to the clip after it, as on the disc (and in the Monitor); it was skipped.
@@ -1701,15 +2229,13 @@ impl DiscCraftApp {
         let still = clip
             .filter(|_| !in_gap)
             .and_then(|(span, _)| self.still_clip_at(id, &clips, &span))
-            .and_then(|(index, _)| disccraft_engine::still_clip_frame(project, id, index));
-        let still_end = clip
-            .filter(|_| still.is_some())
-            .map(|(span, _)| span.start + span.duration);
-        let gap = in_gap || still.is_some();
+            .map(|(index, _)| index)
+            .filter(|index| disccraft_engine::still_clip_frame(project, id, *index).is_some());
+        let timed = in_gap || still.is_some();
         // Where the player starts in the file, and how a time in the file becomes a time on the timeline.
         let (file_from, offset, clip_end) = match clip {
-            Some(_) if still_end.is_some() => (from, 0.0, still_end),
-            Some((clip, _)) if gap => (from, 0.0, Some(clip.start)),
+            Some((clip, _)) if still.is_some() => (from, 0.0, Some(clip.start + clip.duration)),
+            Some((clip, _)) if in_gap => (from, 0.0, Some(clip.start)),
             Some((clip, local)) => (
                 local,
                 clip.start - clip.source,
@@ -1717,125 +2243,117 @@ impl DiscCraftApp {
             ),
             None => (from, 0.0, None),
         };
-        let (picture_from, picture_offset) = if gap {
+        let (local, picture_offset) = if timed {
             (from, 0.0)
         } else {
             picture_times(file_from, offset, in_point)
         };
-        playback.clip = (picture_offset, clip_end);
+        // M6.1528: where the title goes on elsewhere, and what follows there or at the clip's end.
+        let elsewhere = goes_elsewhere(timeline, (&segments, &entries), chapter, total);
+        let frame = 1.0 / self.preview_fps().max(1.0);
+        let (clip_end, follows) = match (clip_end, elsewhere) {
+            (Some(end), (at, _)) if end < at.unwrap_or(total) - frame => {
+                (Some(end), Follows::Clip(end))
+            }
+            (end, (Some(at), follows)) => (Some(end.map_or(at, |end| end.min(at))), follows),
+            (end, (None, follows)) => (end, follows),
+        };
         // Past the clip's start when the time asked for was in a gap in front of it.
         let from = file_from + offset;
         let has_track = !timeline.audio.is_empty();
-        playback.segments = segments;
         // (A gap is silent but for an audio track.)
-        let audio_path =
-            audio_source(project, timeline, self.preview.audio).filter(|_| has_track || !gap);
+        let audio_path = audio_source(project, timeline, audio).filter(|_| has_track || !timed);
         // An audio clip moved along its track starts later: the sound is that far behind the picture.
         let (rate_num, rate_den) = crate::timeline_view::frame_rate(project.settings.standard);
         let frame_seconds = f64::from(rate_den) / f64::from(rate_num.max(1));
-        let audio_start = f64::from(audio_start(timeline, self.preview.audio)) * frame_seconds;
+        let audio_start = f64::from(audio_start(timeline, audio)) * frame_seconds;
         // A trimmed clip plays a part of its file.
-        let (trim_start, trim_end) = audio_trim(timeline, self.preview.audio);
+        let (trim_start, trim_end) = audio_trim(timeline, audio);
         let trim_start = f64::from(trim_start) * frame_seconds;
         let trim_end = trim_end.map(|end| f64::from(end) * frame_seconds);
-        playback.timeline = Some(id);
-        playback.wide = timeline.wide(&project.settings);
         // A Blu-ray HD title shows at the disc's HD size and rate (always 16:9), not as the 720 x 480 SD frame (M6.1321:
         // also one an SD Blu-ray keeps HD).
         let hd = title_hd(project, timeline);
-        if hd.is_some() {
-            playback.wide = true;
-        }
+        let wide = hd.is_some() || timeline.wide(&project.settings);
         let (num, den) = hd.map_or_else(
             || crate::timeline_view::frame_rate(title_standard(project, timeline)),
             |(_, _, num, den)| (num, den),
         );
-        let fps = f64::from(num) / f64::from(den.max(1));
-        playback.subtitle = subtitle_track(timeline, self.preview.subtitle);
-
-        let device = match crate::audio_out::AudioDevice::open_default() {
-            Ok(device) => Some(device),
-            Err(message) => {
-                self.status = tlf!("Playing without sound: {message}", message = message);
-                None
-            }
-        };
         // A track of several clips plays as parts, from where the playback starts.
-        let chosen = self
-            .preview
-            .audio
+        let chosen = audio
             .and_then(|stream| usize::from(stream).checked_sub(1))
             .and_then(|index| timeline.audio.get(index))
             .or_else(|| timeline.audio.first());
         let parts = chosen
             .map(|track| disccraft_engine::audio_track_parts(project, track, frame_seconds, from))
             .unwrap_or_default();
-        // The track's sound stream of its file (M6.418).
-        let stream = chosen.map_or(0, |track| track.stream as usize);
-        // M6.1040: DTS is not decoded.
-        let is_dts = chosen.is_some_and(|track| disccraft_engine::is_dts_track(project, track));
-        if is_dts {
-            self.status = crate::undecoded::not_heard_words();
-        }
-        let held = disccraft_engine::held_seconds(project, clip_asset).is_some();
+        let held = !timed
+            && clip_end.is_some()
+            && disccraft_engine::held_seconds(project, clip_asset).is_some();
         let own_end = clip_end.map(|end| end - offset).filter(|_| !held);
-        let player_audio = match (&device, audio_path.filter(|_| !is_dts)) {
-            (Some(device), Some(path)) => Some(PlayerAudio {
-                stream,
-                parts,
-                path,
-                rate: device.rate(),
-                // An audio track runs along the whole timeline; the video file's own sound is at the picture's
-                // place in the clip's file (not in its encode's, which starts at the clip's in point: M6.573).
-                from: if has_track {
-                    Some(from - audio_start + trim_start)
-                } else {
-                    in_point.map(|_| file_from)
-                },
-                // (M6.1380: up to the end of a video's sound that goes on after its pictures.)
-                // (M6.1466: the video file's own sound up to the clip's out point.)
-                until: chosen.filter(|_| has_track).map_or_else(
-                    || own_end.or(trim_end),
-                    |track| disccraft_engine::audio_track_until(project, track, frame_seconds),
-                ),
-            }),
-            _ => None,
-        };
+        let sound = audio_path.map(|path| PlayerAudio {
+            // The track's sound stream of its file (M6.418).
+            stream: chosen.map_or(0, |track| track.stream as usize),
+            parts,
+            path,
+            // (The output's: `Stretch::sound_at`.)
+            rate: 0,
+            // An audio track runs along the whole timeline; the video file's own sound is at the picture's
+            // place in the clip's file (not in its encode's, which starts at the clip's in point: M6.573).
+            from: if has_track {
+                Some(from - audio_start + trim_start)
+            } else {
+                in_point.map(|_| file_from)
+            },
+            // (M6.1380: up to the end of a video's sound that goes on after its pictures.)
+            // (M6.1466: the video file's own sound up to the clip's out point.)
+            until: chosen.filter(|_| has_track).map_or_else(
+                || own_end.or(trim_end),
+                |track| disccraft_engine::audio_track_until(project, track, frame_seconds),
+            ),
+        });
         // The picture as the disc shows it, in square pixels: the HD frame, or the SD frame at its display aspect
         // (16:9 or 4:3), so the screen does not stretch it.
         let size = hd.map_or_else(
-            || sd_size(playback.wide, title_standard(project, timeline)),
+            || sd_size(wide, title_standard(project, timeline)),
             |(width, height, _, _)| (width, height),
         );
-        // Preferences ▸ Preview ▸ Preview playback quality (M6.341).
-        let size = self.preview_prefs.quality().size(size);
-        // M6.574: an interlaced disc's fields one after the other, as a TV shows them, when the build keeps the
-        // clip's fields apart (its footage is interlaced at the disc's rate); otherwise its frames.
-        let fields = disc_fields(project, timeline, clip_asset).filter(|_| !gap);
-        playback.fields = fields;
-        let player = preview_player(
-            (project, clip_asset),
-            (video, player_audio),
-            (clip_end, still, gap),
-            (picture_from, picture_offset),
-            (fps, fields, size),
-        );
-        // (What is left off the disc stays on the status bar; the note is on the item box too.)
-        if let Some(note) = playback.disc_picture.note() {
-            self.status = left_off.unwrap_or_else(|| note.to_owned());
-        }
-        playback._audio = match (device, player.audio()) {
-            (Some(device), Some(feed)) => match device.play_on(feed, self.preview_out.take()) {
-                Ok(out) => Some(out),
-                Err(message) => {
-                    self.status = tlf!("Playing without sound: {message}", message = message);
-                    None
-                }
-            },
-            _ => None,
+        let stretch = Stretch {
+            video: clip_asset,
+            path: video,
+            gap: in_gap,
+            still,
+            held,
+            from,
+            local,
+            offset: picture_offset,
+            clip_end: clip_end.unwrap_or(f64::INFINITY),
+            ends: clip_end.is_some(),
+            sound,
+            track: has_track,
+            // M6.1040: DTS is not decoded.
+            is_dts: chosen.is_some_and(|track| disccraft_engine::is_dts_track(project, track)),
+            fps: f64::from(num) / f64::from(den.max(1)),
+            // M6.574: an interlaced disc's fields one after the other, as a TV shows them, when the build keeps the
+            // clip's fields apart (its footage is interlaced at the disc's rate); otherwise its frames.
+            fields: disc_fields(project, timeline, clip_asset).filter(|_| !timed),
+            // Preferences ▸ Preview ▸ Preview playback quality (M6.341).
+            size: self.preview_prefs.quality().size(size),
+            speed: 1.0,
         };
-        playback.player = Some(player);
-        playback
+        let subtitle_shown = subtitle_track(timeline, subtitle);
+        TitlePlay::Timeline(Box::new(TimelinePlay {
+            id,
+            stretch,
+            streams: (audio, subtitle),
+            segments,
+            entries,
+            order,
+            follows,
+            disc_picture,
+            wide,
+            subtitle: subtitle_shown,
+        }))
     }
 
     /// M13.19: plays the parental alternative `asset` of the chapter `playback` is at, in timeline `id`'s title, as
@@ -1897,7 +2415,7 @@ impl DiscCraftApp {
             fps,
             Some(size),
         );
-        playback._audio = match (device, player.audio()) {
+        playback.out = match (device, player.audio()) {
             (Some(device), Some(feed)) => match device.play(feed) {
                 Ok(out) => Some(out),
                 Err(message) => {
@@ -2013,7 +2531,7 @@ impl DiscCraftApp {
         mut playback: PreviewPlayback,
         show: u64,
         chapter: u16,
-        resume: Option<f64>,
+        (resume, before): (Option<f64>, Option<Before>),
     ) -> PreviewPlayback {
         let Some(found) = self.session.project.slideshow(show).cloned() else {
             return playback;
@@ -2021,22 +2539,7 @@ impl DiscCraftApp {
         if found.slides.is_empty() {
             return playback;
         }
-        // The audio clips, with their lengths where they are known already.
-        let clips: Vec<(AssetId, PathBuf)> = found
-            .audio_list()
-            .into_iter()
-            .filter_map(|id| {
-                let asset = self.session.project.assets.get(&id)?;
-                Some((id, asset.media_file().into_owned()))
-            })
-            .collect();
-        let clips: Vec<(PathBuf, Option<f64>)> = clips
-            .into_iter()
-            .map(|(id, path)| {
-                let seconds = self.asset_seconds(id).filter(|seconds| *seconds > 0.0);
-                (path, seconds)
-            })
-            .collect();
+        let clips = self.show_clips(show);
         // The slides' own durations, or (Fit Slideshow to Audio Duration) the sound's length shared out.
         let seconds: Vec<f64> = self
             .slide_ticks(show)
@@ -2127,7 +2630,31 @@ impl DiscCraftApp {
             loop_audio: found.loop_audio,
             sound: None,
         });
+        if let Some(play) = playback.slides.as_mut() {
+            self.start_show_sound(play, from, before);
+        }
         playback
+    }
+
+    /// The audio clips of slideshow `show`, with their lengths where they are known already.
+    fn show_clips(&mut self, show: u64) -> Vec<(PathBuf, Option<f64>)> {
+        let sounds = self.session.project.slideshow(show);
+        let clips: Vec<(AssetId, PathBuf)> = sounds
+            .map(disccraft_project::Slideshow::audio_list)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|id| {
+                let asset = self.session.project.assets.get(&id)?;
+                Some((id, asset.media_file().into_owned()))
+            })
+            .collect();
+        clips
+            .into_iter()
+            .map(|(id, path)| {
+                let seconds = self.asset_seconds(id).filter(|seconds| *seconds > 0.0);
+                (path, seconds)
+            })
+            .collect()
     }
 
     /// The shape of slide asset `asset`'s pixels as the build draws them (width over height), when not square: the
@@ -2148,41 +2675,54 @@ impl DiscCraftApp {
         }
     }
 
-    /// One audio clip of a slideshow, playing from `from` seconds into it, on the output of the one `before` it when that is
-    /// the same (M6.1521).
-    fn start_slide_sound(
-        &mut self,
-        path: PathBuf,
-        from: f64,
-        before: Option<crate::audio_out::AudioOut>,
-    ) -> Option<(Player, Option<crate::audio_out::AudioOut>)> {
+    /// Has the sound of the slideshow `play` play from `from` seconds of the show on: what was made ready `before` when it is
+    /// that.
+    fn start_show_sound(&mut self, play: &mut SlidePlay, from: f64, before: Option<Before>) {
+        let end = play.end();
+        let parts = disccraft_engine::show_sound_parts(&play.clips, play.loop_audio, from, end);
+        play.silent = parts.is_empty();
+        if play.silent {
+            return;
+        }
+        play.silent = true;
         let device = match crate::audio_out::AudioDevice::open_default() {
             Ok(device) => device,
             Err(message) => {
                 self.status = tlf!("Playing without sound: {message}", message = message);
-                return None;
+                return;
             }
         };
-        let audio = PlayerAudio {
-            stream: 0,
-            parts: Vec::new(),
-            path: path.clone(),
-            rate: device.rate(),
-            from: None,
-            until: None,
+        let Some(audio) = show_audio(parts, device.rate()) else {
+            return;
         };
-        // An audio file has no picture: the player plays its sound alone, to its end.
-        let player = Player::start_sized(path, Some(audio), from, self.preview_fps(), None);
+        let (mut ended, show) = before.map_or((None, None), |before| {
+            (Some(before.ended), before.next.show)
+        });
+        let ready = show.filter(|(_, ready)| *ready == audio);
+        let out = Ended::output(&mut ended, ready.is_some());
+        let player = ready.map_or_else(
+            || show_player(audio, (from, end), self.preview_fps()),
+            |(player, _)| player,
+        );
         let out = player
             .audio()
-            .and_then(|feed| match device.play_on(feed, before) {
+            .and_then(|feed| match device.play_on(feed, out) {
                 Ok(out) => Some(out),
                 Err(message) => {
                     self.status = tlf!("Playing without sound: {message}", message = message);
                     None
                 }
             });
-        Some((player, out))
+        if let Some(out) = &out {
+            out.ends(end - from);
+        }
+        Ended::go_on(ended, &player);
+        play.silent = out.is_none();
+        play.sound = Some(ShowSound {
+            player,
+            out,
+            length: end - from,
+        });
     }
 
     /// The picture of slide asset `asset` for the preview: larger than the project's thumbnails, made once.
@@ -2229,6 +2769,7 @@ impl DiscCraftApp {
                 play.offset += began.elapsed().as_secs_f64();
             }
             play.sound = None;
+            playback.next = None;
             playback.slides = Some(play);
             self.preview_playback = Some(playback);
             return;
@@ -2332,40 +2873,18 @@ impl DiscCraftApp {
         if let Some((asset, ..)) = play.slides.get(index.saturating_add(1)).copied() {
             let _ = self.slide_picture(ctx, asset);
         }
-        // The sound: the clip for the time when none plays yet, the next one when a clip has ended.
-        let ended = play
-            .sound
-            .as_ref()
-            .is_some_and(|(_, player, _)| !matches!(player.status(), PlayerStatus::Playing));
-        if !play.silent && !finished && !place.waiting && (play.sound.is_none() || ended) {
-            // (M6.1521: the next plays on the output of the one before.)
-            let mut before = None;
-            let next = match play.sound.take() {
-                Some((clip, _, out)) => {
-                    before = out.map(crate::audio_out::AudioOut::kept);
-                    let next = clip.saturating_add(1);
-                    if next < play.clips.len() {
-                        Some((next, 0.0))
-                    } else if play.loop_audio {
-                        Some((0, 0.0))
-                    } else {
-                        None
-                    }
-                }
-                None => {
-                    let lengths: Vec<Option<f64>> =
-                        play.clips.iter().map(|(_, length)| *length).collect();
-                    sound_at(&lengths, position, play.loop_audio)
-                }
-            };
-            play.sound = next
-                .and_then(|(clip, from)| Some((clip, play.clips.get(clip)?.0.clone(), from)))
-                .and_then(|(clip, path, from)| {
-                    let (player, out) = self.start_slide_sound(path, from, before)?;
-                    Some((clip, player, out))
-                });
-            play.silent = play.sound.is_none();
+        // M6.1528: the output is gone: the sound comes back on the device there is now.
+        let lost = play.sound.as_ref().and_then(|sound| sound.out.as_ref());
+        if lost.is_some_and(|out| out.is_lost()) && self.sound_is_back() {
+            (play.sound, playback.next) = (None, None);
         }
+        // The sound from here on, when none plays (after a pause, or a slide that waited).
+        if !play.silent && !finished && !place.waiting && play.sound.is_none() {
+            self.start_show_sound(&mut play, position, None);
+        }
+        // (A show whose last slide waits for the viewer has no end of its own.)
+        let ends = play.slides.last().is_some_and(|(.., held)| !held);
+        let soon = ends && !finished && position >= play.end() - READY_AHEAD;
         let at = playback.at;
         // M6.1048: a long show's last slides are all in its last chapter.
         let chapter = index
@@ -2375,8 +2894,10 @@ impl DiscCraftApp {
         playback.slides = Some(play);
         self.preview_playback = Some(playback);
         if finished {
-            self.preview_playback = None;
+            let ended = self.preview_playback.take();
+            self.preview_before = ended.map(|playback| playback.ended(false));
             self.send_remote(RemoteKey::Finish);
+            self.preview_goes_on(ctx);
         } else if chapter > at.1 {
             // The next slide came up by itself: the VM follows, and the show runs on.
             self.preview_chapter(chapter);
@@ -2385,6 +2906,9 @@ impl DiscCraftApp {
             {
                 playback.at = (at.0, chapter);
             }
+        }
+        if soon {
+            self.make_preview_next_ready(ctx);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
@@ -2400,7 +2924,7 @@ impl DiscCraftApp {
 mod tests {
     use super::{
         ShowPlace, TitleKind, audio_source, chapter_start, parental_alternative, playlist_segments,
-        preferred_track, show_place, slide_at, slide_times, sound_at, subtitle_track, title_kind,
+        preferred_track, show_place, slide_at, slide_times, subtitle_track, title_kind,
         title_timeline,
     };
     use disccraft_project::{
@@ -2408,6 +2932,16 @@ mod tests {
         TimelineId,
     };
     use std::path::PathBuf;
+
+    /// The clip of a show that sounds first from `from` seconds on, and from where in it: its number in `lengths`.
+    fn sound_at(lengths: &[Option<f64>], from: f64, looped: bool) -> Option<(usize, f64)> {
+        let clip = |(number, length): (usize, &Option<f64>)| (number.to_string().into(), *length);
+        let clips: Vec<(PathBuf, Option<f64>)> = lengths.iter().enumerate().map(clip).collect();
+        let parts = disccraft_engine::show_sound_parts(&clips, looped, from, 100.0);
+        let part = parts.first()?;
+        let number = clips.iter().position(|(path, _)| *path == part.path)?;
+        Some((number, part.from))
+    }
 
     fn timeline(id: u64, video: u64) -> Timeline {
         Timeline {
@@ -3231,7 +3765,7 @@ fn a_slides_subtitle_is_the_discs_picture() {
         "slideshow.setSlideSubtitle",
         json!({ "slideshow": show, "slide": 0, "on": true, "stroke": "thick", "align": 0, "group": 2 }),
     );
-    let playback = window.app.start_preview_title((1, 1), None);
+    let playback = window.app.start_preview_title((1, 1), None, None);
     assert!(playback.slides.is_some());
     window.app.preview_playback = Some(playback);
     assert!(window.app.slide_subtitle().is_none(), "subtitles are off");
@@ -3280,7 +3814,7 @@ fn a_slideshow_goes_on_in_black_to_the_end_of_its_sound() {
         "slideshow.setSlideSubtitle",
         json!({ "slideshow": show, "slide": 0, "on": true }),
     );
-    let mut playback = window.app.start_preview_title((1, 1), None);
+    let mut playback = window.app.start_preview_title((1, 1), None, None);
     let play = playback.slides.as_mut().unwrap();
     assert_eq!(play.black, 0.0);
     let end = play.slides[0].2;

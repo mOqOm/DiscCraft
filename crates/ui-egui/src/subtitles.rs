@@ -11,7 +11,7 @@ use crate::track_dialog::TrackKind;
 
 use crate::file_dialogs::{Then, ask};
 use craft_dialogs::FileDialog;
-use disccraft_project::{AssetId, SubtitleColorSet, Tick, TimelineId};
+use disccraft_project::{AssetId, AssetKind, SubtitleColorSet, Tick, TimelineId};
 use serde_json::{Value, json};
 
 /// Whose subtitles are kept ([`DiscCraftApp::subtitle_cache`]): a file's at its own times, or a timeline's track's at
@@ -168,30 +168,10 @@ pub(crate) fn parse_look(cue: &Value) -> disccraft_project::CueLook {
     }
 }
 
-/// 字幕ファイルの名前の最後の部分が言語コードなら取り出す（`movie.en.srt` → `en`）。M6.1000: 地域の付いたもの
-/// （`movie.pt-BR.srt`）と、種類の言葉が続くもの（`movie.en.forced.srt`）も。M6.1258: ISO 639-2 の 3 文字のコードも、
-/// トラックの持つ ISO 639-1 のコードにして（`movie.jpn.sup` → `ja`、`ger` も `deu` も `de`）。
+/// 字幕ファイルの名前の最後の部分が言語コードなら取り出す（`movie.en.srt` → `en`。engine の
+/// [`disccraft_engine::subtitle_language_from_name`]。M6.1533: CLI と MCP の `timeline.addSubtitleTrack` も同じものを使う）。
 pub(crate) fn language_from_name(path: &Path) -> Option<String> {
-    let mut parts = path.file_stem()?.to_str()?.split('.');
-    // The first part is the film's name.
-    let _ = parts.next()?;
-    let last = parts.rfind(|part| {
-        !["forced", "sdh", "cc", "hi"].contains(&part.to_ascii_lowercase().as_str())
-    })?;
-    let code = last.split(['-', '_']).next()?;
-    if !code.chars().all(|c| c.is_ascii_alphabetic()) {
-        return None;
-    }
-    match code.len() {
-        2 => Some(code.to_ascii_lowercase()),
-        // M6.1258: the names DiscCraft gives the subtitles it takes out of a Blu-ray (`….1200.jpn.sup`), and those of
-        // other tools (`movie.eng.srt`), took the default language. Only a code of the table (bdmv's, as a Blu-ray's
-        // streams are read), and in one case: a word of three letters in a name (`The.Big.Cat`) is no language.
-        3 if code == code.to_ascii_lowercase() || code == code.to_ascii_uppercase() => {
-            disccraft_bdmv::iso639_1(code).map(str::to_owned)
-        }
-        _ => None,
-    }
+    disccraft_engine::subtitle_language_from_name(path)
 }
 
 /// `cues` のうち `seconds` に出ている字幕。
@@ -540,6 +520,38 @@ impl DiscCraftApp {
 
     /// The subtitle file chosen for Timeline ▸ Import Subtitles ▸ Text Script… of `timeline`.
     pub(crate) fn import_subtitles_from(&mut self, timeline: TimelineId, path: &Path) {
+        // 読めるか先に確かめる。M6.1533: 読めないときはファイルの名前と理由を、字幕のないときはそう言う（読めないときは
+        // エンジンの文がパスと一緒にそのまま出て、字幕のないときは何も言わなかった）。M6.1542: アセットにする前に読む
+        // （前は読み込んでから読んだので、読めないファイルと字幕のないファイル、字幕でないファイルもアセットとして
+        // プロジェクトに残り、取り消しの手順も残った。前からあるそのファイルのアセットには触らない）。
+        let name = path.file_name().map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        if AssetKind::of_file(path) != AssetKind::Subtitle {
+            self.status = tlf!("“{name}” is not a subtitle file.", name = name);
+            return;
+        }
+        let count = match disccraft_engine::subtitles_in_file(path, &self.session.project.settings)
+        {
+            Ok(count) => count,
+            Err(error) => {
+                let file = format!("{}: ", path.display());
+                self.status = match error.strip_prefix(&file) {
+                    Some(reason) => tlf!(
+                        "“{name}” cannot be read as subtitles: {reason}",
+                        name = name,
+                        reason = reason
+                    ),
+                    None => crate::undecoded::error_words(&error),
+                };
+                return;
+            }
+        };
+        if count == 0 {
+            self.status = tlf!("“{name}” has no subtitles.", name = name);
+            return;
+        }
         let imported = self.run_command("asset.import", crate::gui_params::import_asset(path));
         let Some(asset) = imported
             .and_then(|value| value.get("asset").and_then(Value::as_u64))
@@ -547,12 +559,7 @@ impl DiscCraftApp {
         else {
             return;
         };
-        // 読めるか先に確かめる（読めなければ理由がステータスに出る）。
         self.subtitle_cache.remove(&CueSource::File(asset));
-        let count = self.subtitle_cues(asset).len();
-        if count == 0 {
-            return;
-        }
         // M6.1000: the subtitle language of the preferences, the disc's or the interface's, as any new track's (it was
         // Japanese whatever they were).
         let language = language_from_name(path)

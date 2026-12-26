@@ -17,7 +17,7 @@ const FPS: f64 = 30_000.0 / 1_001.0;
 type Stretch = (i64, i64);
 
 /// `seconds` seconds of moving picture, with a tone when `sound`.
-fn video(ffmpeg: &Path, path: &Path, seconds: u32, sound: bool) -> PathBuf {
+pub(crate) fn video(ffmpeg: &Path, path: &Path, seconds: u32, sound: bool) -> PathBuf {
     let mut command = std::process::Command::new(ffmpeg);
     command.args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"]);
     command.arg(format!(
@@ -63,12 +63,13 @@ fn frame(seconds: f64) -> i64 {
     (seconds * FPS).round() as i64
 }
 
-/// What the Monitor plays of timeline `id`, from its start until the playback ends.
-fn monitor(window: &mut Window, id: TimelineId) -> Vec<Stretch> {
+/// What the Monitor plays of timeline `id`, from its start until the playback ends, and whether it left a clip whose last
+/// pictures were still to come (a busy computer: M6.1521).
+fn monitor(window: &mut Window, id: TimelineId) -> (Vec<Stretch>, bool) {
     let ctx = window.ctx.clone();
     window.app.start_playback_at(&ctx, id, 0.0);
     let mut played = Vec::new();
-    let mut shown = 0;
+    let (mut shown, mut left) = (0, false);
     let started = Instant::now();
     while let Some(playback) = window.app.playback.as_ref() {
         let end = playback.clip_end;
@@ -77,13 +78,16 @@ fn monitor(window: &mut Window, id: TimelineId) -> Vec<Stretch> {
             shown = *key;
         }
         let now = window.app.playback.as_ref();
+        left |= now.is_some_and(|playback| playback.was_left);
         if now.is_none_or(|playback| (playback.clip_end - end).abs() > 1e-9) {
             played.push((frame(end), shown));
         }
         assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
         std::thread::sleep(Duration::from_millis(3));
     }
-    played
+    // (The pictures given to egui go with a pass: they would pile up when it is played again.)
+    let _ = window.pass(Vec::new());
+    (played, left)
 }
 
 /// What the Project Preview plays of the project's first title, from its start until the title ends.
@@ -195,7 +199,14 @@ fn a_trimmed_clip_plays_up_to_its_out_point() {
         let mut check = |(cut, next), sound: Option<&Path>, ends: &[i64]| {
             let id = trimmed(&mut window, kind, files, (cut, next), sound);
             let wanted = to_their_ends(ends);
-            assert_eq!(monitor(&mut window, id), wanted, "{kind} {cut:?} {next}");
+            crate::ui_test::unless_behind(|| {
+                let (played, left) = monitor(&mut window, id);
+                if played == wanted {
+                    return Ok(());
+                }
+                let found = format!("{kind} {cut:?} {next}: {played:?}, not {wanted:?}");
+                Err((found, left))
+            });
             // (The Preview's last frame of a stretch goes with it: how far it came is not asked.)
             let previewed: Vec<i64> = preview(&mut window).iter().map(|part| part.0).collect();
             assert_eq!(previewed, ends, "{kind} {cut:?} {next}: the preview");

@@ -161,6 +161,8 @@
 # Build
 	ISO	ISO
 	Build started	ビルドを開始しました
+	{place} also holds a Blu-ray made before ({names}): it is left as it is, and a player may play that one. Build into another folder, or delete it yourself.	{place} には、前に作った Blu-ray（{names}）もあります。そのまま残すので、プレーヤーはそちらを再生するかもしれません。ほかのフォルダーにビルドするか、自分で削除してください。
+	{place} also holds a DVD made before ({names}): it is left as it is, and a player may play that one. Build into another folder, or delete it yourself.	{place} には、前に作った DVD（{names}）もあります。そのまま残すので、プレーヤーはそちらを再生するかもしれません。ほかのフォルダーにビルドするか、自分で削除してください。
 	Build finished: {path}	ビルドが完了しました: {path}
 	The build thread ended	ビルドスレッドが終了しました
 	There is no build result	ビルド結果がありません
@@ -1342,6 +1344,7 @@
 	Subtitles of the video left out: {tracks}. DiscCraft cannot read them	ビデオの字幕 {tracks} を入れませんでした。DiscCraft では読めない形式です
 	Subtitles of the video left out: {tracks}. They are empty or damaged	ビデオの字幕 {tracks} を入れませんでした。中身が空か、壊れています
 	{n} subtitle tracks of the video left out: a timeline has at most 32	ビデオの字幕を {n} 本、入れませんでした。1 つのタイムラインの字幕トラックは 32 本までです
+	Sound streams {streams} of the video left out: a timeline has at most 8 audio tracks	ビデオの音声ストリーム {streams} を入れませんでした。1 つのタイムラインのオーディオトラックは 8 本までです
 	Characters of the video's subtitles that have no text: {n}. Each is written as 〓	ビデオの字幕に、文字として読めないものが {n} 個あります。代わりに「〓」を入れました
 	text	テキスト
 	The subtitles in the video are on the timeline already	ビデオ内の字幕はもうタイムラインにあります
@@ -1968,6 +1971,7 @@ xmp:tiff	Copyright	著作権
 	No matches	一致するものはありません
 	Link Back to Here	この項目へ戻る
 	The end action is Resume, which only a menu can do: playback stops here.	終了時の動作が再開ですが、再開できるのはメニューだけです。ここで再生が止まります。
+	It goes to the last menu, and the project has no menu: playback stops here.	最後のメニューに戻りますが、プロジェクトにメニューがありません。ここで再生が止まります。
 	Resume does nothing here: no title's Menu button nor the Title button shows this menu.	ここでは再開は何もしません。このメニューを出すタイトルのメニューボタンもタイトルボタンもありません。
 	Drag onto an asset in the Project panel to use it	プロジェクトパネルのアセットへドラッグして使う
 
@@ -2000,6 +2004,7 @@ xmp:tiff	Copyright	著作権
 	Clear Objects	オブジェクトをクリア
 	Close Preview	プレビューを閉じる
 	Convert to Buttons	ボタンに変換 (複数)
+	Convert to Replacement Layers	置換レイヤーに変換 (複数)
 	Create Chapter Playlist	チャプタープレイリストを作成
 	Create Folder	フォルダーを作成
 	Create Menu	メニューを作成
@@ -2253,6 +2258,7 @@ xmp:tiff	Copyright	著作権
 	Out of range	範囲の外
 	Wrong place on the disc	ディスクの上の位置が違う
 	Not a disc	ディスクではない
+	Two discs in one folder	1 つのフォルダーに 2 つのディスク
 	Other problem	ほかの問題
 	The built disc has {n} structural errors: the Build panel's Result lists them	ビルドしたディスクの構造にエラーが {n} 件あります。ビルドパネルの「結果」に一覧があります
 	Checking the disc's structure…	ディスクの構造を検査しています…
@@ -2370,5 +2376,12 @@ xmp:tiff	Copyright	著作権
 	the system has no folder for settings	システムに設定のフォルダーがありません
 	the system has no sound output device	システムに音声の出力デバイスがありません
 	the sound output device takes samples of a kind DiscCraft does not make ({format})	音声の出力デバイスが、DiscCraft の作らない種類のサンプルを使います ({format})
-	A slide is 0.5 seconds to 1 hour long	スライドの長さは 0.5 秒から 1 時間までです
-	A transition is 0.1 to 10 seconds long	トランジションの長さは 0.1 秒から 10 秒までです
+	Not done, as it would make an error: {problems}	エラーになるので、しませんでした: {problems}
+	“{name}” cannot be read as subtitles: {reason}	「{name}」を字幕として読めません: {reason}
+	“{name}” has no subtitles.	「{name}」には字幕がありません。
+	“{name}” is not a subtitle file.	「{name}」は字幕のファイルではありません。
+	A timeline holds at most {n} audio tracks.	タイムラインのオーディオトラックは {n} 本までです。
+	A timeline holds at most {n} subtitle tracks.	タイムラインの字幕トラックは {n} 本までです。
+	A timeline holds at most {n} video clips.	タイムラインのビデオクリップは {n} 個までです。
+	The new file must be of the asset's kind: a video for a video, a sound for a sound, a picture for a picture.	新しいファイルは、アセットと同じ種類のものにしてください（ビデオにはビデオ、音声には音声、画像には画像）。
+	This pop-up menu has no buttons: it does not pop up over the timelines that choose it.	このポップアップメニューにはボタンがありません。選んだタイムラインの上にも出ません。

@@ -128,6 +128,8 @@ fn build_now(
         }
     };
     report.seconds = started.elapsed().as_secs_f64();
+    // M6.1532: a folder made from an image, beside a disc of the other kind made before, which stays as it is.
+    report.other_discs = crate::other_discs(kind, options);
     Ok(report)
 }
 
@@ -202,7 +204,7 @@ fn own_names(kind: DiscKind) -> &'static [&'static str] {
 }
 
 /// The folder in `dir` named `name` whatever its case.
-fn child(dir: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn child(dir: &Path, name: &str) -> Option<PathBuf> {
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
@@ -335,6 +337,7 @@ fn report(output: &Path, total_bytes: u64, layer_break: Option<LayerBreak>) -> B
         layer_break,
         left_off: Vec::new(),
         warnings: Vec::new(),
+        other_discs: Vec::new(),
     }
 }
 

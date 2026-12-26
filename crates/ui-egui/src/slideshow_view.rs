@@ -53,7 +53,7 @@ struct DragSlides {
 /// M6.1526: what a slideshow's time field holds: the length of a slide, or of a transition.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ShowTime {
-    /// Slide duration (the slideshow's, and a slide's own Duration): 0.5 seconds to 1 hour.
+    /// Slide duration (the slideshow's, and a slide's own Duration): 0.5 seconds to 40 minutes typed.
     Slide,
     /// Transition duration (the slideshow's, and a slide's own): 0.1 to 10 seconds.
     Transition,
@@ -1002,35 +1002,55 @@ impl DiscCraftApp {
             .collect()
     }
 
-    /// M6.1526: `text` typed in one of a slideshow's time fields (the viewer's and the sheet's **Slide duration** and
-    /// **Transition duration**, a slide's **Duration** and its own **Transition duration**), trimmed, when it is a time
-    /// that field takes, read as the commands read it (the disc's frames). Otherwise none, and the status bar says why
-    /// in the window's language: before, the command's English ("invalid project: slide duration must be between 0.5
-    /// seconds and 1 hour", "parameter \"timecode\" is invalid: …") was all it said.
-    pub(crate) fn show_time_typed(&mut self, text: &str, of: ShowTime) -> Option<String> {
+    /// M6.1526, M6.1536: `text` typed in one of a slideshow's time fields (the viewer's and the sheet's **Slide
+    /// duration** and **Transition duration**, a slide's **Duration** and its own **Transition duration**), as the field
+    /// sends it on, read as the commands read it (the disc's frames). As in Encore (docs/encore-behavior.md 9.134), what
+    /// is no time is let go of without a word (the field shows what it held), and a time out of the field's range is
+    /// taken as the nearest end of it, in whole frames: a slide is 0.5 seconds (Encore's: 12 frames) to 40 minutes
+    /// ([`LONGEST_SLIDE_TYPED`]) long, a transition 0.1 (Encore's: none) to 10 seconds (Encore's: the slide's length).
+    /// M6.1526 said why in the status bar instead and set nothing.
+    pub(crate) fn show_time_typed(&self, text: &str, of: ShowTime) -> Option<String> {
         let rate = self.session.project.settings.frame_rate();
-        let Ok(time) = disccraft_project::parse_time_at(text, rate) else {
-            self.status = crate::timeline_view::not_a_time(text);
-            return None;
-        };
-        let (shortest, longest, words) = match of {
-            ShowTime::Slide => (
-                disccraft_project::MIN_SLIDE_DURATION,
-                disccraft_project::MAX_SLIDE_DURATION,
-                tl!("A slide is 0.5 seconds to 1 hour long"),
-            ),
+        let time = disccraft_project::parse_time_at(text, rate).ok()?;
+        let (shortest, longest) = match of {
+            ShowTime::Slide => (disccraft_project::MIN_SLIDE_DURATION, LONGEST_SLIDE_TYPED),
             ShowTime::Transition => (
                 disccraft_project::MIN_TRANSITION_DURATION,
                 disccraft_project::MAX_TRANSITION_DURATION,
-                tl!("A transition is 0.1 to 10 seconds long"),
             ),
         };
-        if time < shortest || time > longest {
-            self.status = words.to_owned();
-            return None;
+        if time < shortest {
+            return Some(frame_inside(shortest, rate, true));
+        }
+        if time > longest {
+            return Some(frame_inside(longest, rate, false));
         }
         Some(text.trim().to_owned())
     }
+}
+
+/// M6.1536: the longest slide a slideshow's time field takes typed, as Encore's (40 minutes: a longer one is taken as
+/// that, docs/encore-behavior.md 9.134). The commands take one up to [`disccraft_project::MAX_SLIDE_DURATION`] (1 hour).
+const LONGEST_SLIDE_TYPED: disccraft_project::Tick =
+    disccraft_project::Tick(40 * 60 * 254_016_000_000);
+
+/// M6.1536: the time of the frame of `rate` at `end` of a range, or the next one inside it (`up`: after the range's
+/// start, else before its end), as a time field shows it: the commands read it back inside the range.
+fn frame_inside(
+    end: disccraft_project::Tick,
+    rate: disccraft_project::FrameRate,
+    up: bool,
+) -> String {
+    let frame = rate.frame_at(end);
+    let at = rate.tick_of(frame);
+    let frame = if up && at < end {
+        frame + 1
+    } else if !up && at > end {
+        frame - 1
+    } else {
+        frame
+    };
+    disccraft_project::format_time_at(rate.tick_of(frame), rate)
 }
 
 /// トランジションの名前（Encore の一覧の名前。M6.1283: その 17 種類すべて）。
@@ -1449,12 +1469,14 @@ fn a_fitted_show_is_as_long_as_its_sound() {
     assert_eq!(window.app.slideshow_ticks(show), 60 * SECOND);
 }
 
-/// M6.1526: a time typed in a slideshow's time fields (the viewer's and the sheet's Slide duration, the sheet's
-/// Transition duration, a slide's Duration and its own Transition duration) that is not a time, or that the field does
-/// not take, is told in the window's words and changes nothing; one it takes is set, in one step of Undo.
+/// M6.1526, M6.1536: a time typed in a slideshow's time fields (the viewer's and the sheet's Slide duration, the sheet's
+/// Transition duration, a slide's Duration and its own Transition duration) that is not a time changes nothing and the
+/// status bar says nothing, and one out of the field's range is set to the nearest end of it in whole frames, as in
+/// Encore (docs/encore-behavior.md 9.134), each in one step of Undo. M6.1526 told both in the status bar and set
+/// nothing.
 #[cfg(test)]
 #[test]
-fn a_slideshow_time_it_does_not_take_is_told() {
+fn a_slideshow_time_is_taken_as_encore_takes_it() {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use crate::app::Selection;
     use crate::ui_test::Window;
@@ -1501,9 +1523,6 @@ fn a_slideshow_time_it_does_not_take_is_told() {
         let _ = window.press(egui::Key::Enter, egui::Modifiers::NONE);
         let _ = window.settle();
     };
-    let slide_words = tl!("A slide is 0.5 seconds to 1 hour long");
-    let transition_words = tl!("A transition is 0.1 to 10 seconds long");
-    let not_a_time = |text: &str| crate::timeline_view::not_a_time(text);
     let lengths = |window: &Window| {
         let found = window.app.session.project.slideshow(show).unwrap();
         let own = found.slides[0]
@@ -1513,83 +1532,74 @@ fn a_slideshow_time_it_does_not_take_is_told() {
             found.slide_duration.0,
             found.transition_duration.0,
             found.slides[0].duration.0,
-            own,
+            own.unwrap_or_default(),
         )
+    };
+    let settings = window.app.session.project.settings.clone();
+    let shown = |ticks: i64| format_time(disccraft_project::Tick(ticks), &settings);
+    // A frame of NTSC.
+    const FRAME: i64 = SECOND * 1001 / 30_000;
+    // Whether `ticks` is the first frame from `end` (`up`), or the last before it.
+    let at_end = |ticks: i64, end: i64, up: bool| {
+        if up {
+            (end..end + FRAME).contains(&ticks)
+        } else {
+            (end - FRAME + 1..=end).contains(&ticks)
+        }
     };
     let was = lengths(&window);
     let depth = window.app.session.undo_depth();
     // The slideshow's Slide duration, in the sheet and in the viewer; its Transition duration in the sheet.
-    let six = format_time(
-        disccraft_project::DEFAULT_SLIDE_DURATION,
-        &window.app.session.project.settings,
-    );
-    let two = format_time(
-        disccraft_project::DEFAULT_TRANSITION_DURATION,
-        &window.app.session.project.settings,
-    );
-    let refused = [
-        (Properties, six.as_str(), "abc", not_a_time("abc")),
-        (
-            Properties,
-            six.as_str(),
-            "00;00;00;10",
-            slide_words.to_owned(),
-        ),
-        (Viewer, six.as_str(), "02;00;00;00", slide_words.to_owned()),
-        (Viewer, six.as_str(), "seven", not_a_time("seven")),
-        (
-            Properties,
-            two.as_str(),
-            "00;00;00;01",
-            transition_words.to_owned(),
-        ),
-        (
-            Properties,
-            two.as_str(),
-            "00;00;11;00",
-            transition_words.to_owned(),
-        ),
-        (Properties, two.as_str(), "x", not_a_time("x")),
+    let six = shown(disccraft_project::DEFAULT_SLIDE_DURATION.0);
+    let two = shown(disccraft_project::DEFAULT_TRANSITION_DURATION.0);
+    let no_times = [
+        (Properties, six.as_str(), "abc"),
+        (Viewer, six.as_str(), "seven"),
+        (Properties, two.as_str(), "x"),
     ];
-    for (panel, shown, typed, words) in &refused {
-        type_in(&mut window, *panel, shown, typed);
-        assert_eq!(window.app.status, *words, "{typed} in {shown}");
+    for (panel, shown, typed) in no_times {
+        window.app.status = "before".to_owned();
+        type_in(&mut window, panel, shown, typed);
+        assert_eq!(window.app.status, "before", "{typed} in {shown}");
         assert_eq!(lengths(&window), was, "{typed} in {shown}");
         assert_eq!(window.app.session.undo_depth(), depth, "{typed} in {shown}");
     }
-    type_in(&mut window, Viewer, &six, "00;00;03;00");
-    type_in(&mut window, Properties, &two, "00;00;01;00");
-    let now = lengths(&window);
-    assert!(now.0 < was.0 && now.1 < was.1, "{now:?}");
-    assert_eq!(window.app.session.undo_depth(), depth + 2);
+    type_in(&mut window, Properties, &six, "00;00;00;10");
+    let now = lengths(&window).0;
+    assert!(at_end(now, SECOND / 2, true), "{now}");
+    type_in(&mut window, Viewer, &shown(now), "02;00;00;00");
+    let now = lengths(&window).0;
+    assert!(at_end(now, 40 * 60 * SECOND, false), "{now}");
+    type_in(&mut window, Properties, &two, "00;00;00;01");
+    let now = lengths(&window).1;
+    assert!(at_end(now, SECOND / 10, true), "{now}");
+    type_in(&mut window, Properties, &shown(now), "00;00;11;00");
+    let now = lengths(&window).1;
+    assert!(at_end(now, 10 * SECOND, false), "{now}");
+    assert_eq!(window.app.session.undo_depth(), depth + 4);
+    type_in(&mut window, Properties, &shown(now), "00;00;01;00");
+    assert_eq!(lengths(&window).1, SECOND * 1001 / 1000);
+    assert_eq!(window.app.session.undo_depth(), depth + 5);
 
     // A slide's own Duration and Transition duration.
     window.app.choose_slides(show, 0, &[0]);
     let _ = window.settle();
-    let settings = window.app.session.project.settings.clone();
-    let five = format_time(disccraft_project::Tick(5 * SECOND), &settings);
-    let one = format_time(disccraft_project::Tick(SECOND), &settings);
+    let five = shown(5 * SECOND);
+    let one = shown(SECOND);
     let was = lengths(&window);
     let depth = window.app.session.undo_depth();
-    let refused = [
-        (five.as_str(), "00;00;00;14", slide_words.to_owned()),
-        (five.as_str(), "five", not_a_time("five")),
-        (one.as_str(), "00;00;00;02", transition_words.to_owned()),
-    ];
-    for (shown, typed, words) in &refused {
-        type_in(&mut window, Properties, shown, typed);
-        assert_eq!(window.app.status, *words, "{typed:?} in {shown}");
-        assert_eq!(lengths(&window), was, "{typed:?} in {shown}");
-        assert_eq!(
-            window.app.session.undo_depth(),
-            depth,
-            "{typed:?} in {shown}"
-        );
-    }
-    type_in(&mut window, Properties, &five, "00;00;04;00");
-    type_in(&mut window, Properties, &one, "00;00;00;15");
-    let now = lengths(&window);
-    assert!(now.2 < was.2 && now.3 < was.3, "{now:?}");
+    window.app.status = "before".to_owned();
+    type_in(&mut window, Properties, &five, "five");
+    assert_eq!(window.app.status, "before");
+    assert_eq!(lengths(&window), was);
+    assert_eq!(window.app.session.undo_depth(), depth);
+    // (Encore keeps 14 frames: it takes a slide of 12.)
+    type_in(&mut window, Properties, &five, "00;00;00;14");
+    let now = lengths(&window).2;
+    assert!(at_end(now, SECOND / 2, true), "{now}");
+    type_in(&mut window, Properties, &one, "00;00;00;02");
+    let now = lengths(&window).3;
+    assert!(at_end(now, SECOND / 10, true), "{now}");
     assert_eq!(window.app.session.undo_depth(), depth + 2);
 }
 

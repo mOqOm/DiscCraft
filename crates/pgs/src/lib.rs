@@ -23,9 +23,9 @@ mod timing;
 pub use rle::{rle_decode, rle_encode};
 pub use segment::{
     Composition, CompositionObject, PaletteEntry, Window, end, entry_to_rgba, name_frame_rate,
-    number_compositions, ods, pcs, pds, rgba_to_entry, wds,
+    number_compositions, ods, pcs, pds, rgba_to_entry, starts_anew, wds,
 };
-pub use timing::time_display_sets;
+pub use timing::{repeat_on_screen, time_display_sets};
 
 /// PGS encoding error.
 #[derive(Debug, Clone, PartialEq, Eq)]

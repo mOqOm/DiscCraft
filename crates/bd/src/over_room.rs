@@ -155,8 +155,8 @@ pub(crate) fn check(
     };
     let start = to_90k(title.first_pts)?;
     let sounds = sounds(&title.audio, start)?;
-    let graphics = disccraft_dvd::subtitle_graphics(&hd.subtitles, (hd.width, hd.height), start);
-    let judged = ((&sounds.0[..], &graphics[..]), sounds.1, start);
+    // M6.1545: worked out as its subtitles were drawn.
+    let judged = ((&sounds.0[..], &hd.graphics[..]), sounds.1, start);
     let Some(over) = over(project, timeline, judged, hd, false) else {
         return Ok(over(project, timeline, judged, hd, true));
     };
@@ -329,7 +329,8 @@ mod tests {
             width: 1920,
             height: 1080,
             rate: (30_000, 1001),
-            subtitles: Vec::new(),
+            subtitles: disccraft_dvd::SubtitleTracks::default(),
+            graphics: Vec::new(),
             places: None,
             clips: [0, 150, 300].map(|first| first * 3003).to_vec(),
             moved: Vec::new(),

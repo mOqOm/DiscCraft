@@ -7,9 +7,10 @@ use disccraft_ifo::{
 };
 use disccraft_nav::{ChapterPlaylistNav, TitleNav};
 use disccraft_project::{ParentalVariant, PlaybackOrder};
-use disccraft_psmux::mux::{AudioSource, MuxExtra, MuxInput, VobsLayout, mux_vobs_with};
+use disccraft_psmux::mux::{AudioSource, MuxError, MuxExtra, MuxInput, VobsLayout, mux_vobs_with};
 use disccraft_psmux::sink::{CountingSink, VobFileSink};
 
+use crate::chapter_subtitles::sent_again;
 use crate::source::{LoadedAudio, LoadedTitle, channels_u8};
 use crate::{DvdError, output, vm_commands};
 
@@ -81,7 +82,7 @@ pub(crate) fn mux_extra<'a>(left_cells: &'a [usize], program_cells: &'a [usize])
 /// PGCs reuse the cells of the master PGC). With `for_image` (M6.1214), the title's VOBS is planned and not written: it is
 /// written later where a disc image has it, and given back so.
 pub(crate) fn build_title_set(
-    loaded: &LoadedTitle,
+    loaded: &mut LoadedTitle,
     (video_ts, for_image): (&Path, bool),
     vts: u8,
     standard: Standard,
@@ -91,26 +92,33 @@ pub(crate) fn build_title_set(
         Option<&crate::parental::ParentalPlan>,
     ),
 ) -> Result<(BuiltVts, Option<PlannedVobs>), DvdError> {
-    let input = mux_input(loaded);
     let cells = (loaded.cell_starts.len(), loaded.program_cells.as_slice());
     let left = left_cells(cells, &nav.chapter_ends, (extras, parental))?;
-    let extra = mux_extra(&left, &loaded.program_cells);
+    let programs = loaded.program_cells.clone();
+    let extra = mux_extra(&left, &programs);
     let (layout, vob_bytes, planned) = if for_image {
         let mut sink = CountingSink::default();
-        let layout = muxed(mux_vobs_with(&input, &extra, &mut sink))?;
+        // M6.1560: the subtitles on the screen at a chapter are sent again there.
+        let layout = muxed(sent_again(loaded, |input| {
+            sink = CountingSink::default();
+            mux_vobs_with(input, &extra, &mut sink)
+        }))?;
         let file_bytes = sink.file_bytes();
         let bytes = file_bytes.iter().sum();
         (layout, bytes, Some(file_bytes))
     } else {
         let mut sink = VobFileSink::new(video_ts, vts);
-        let layout = muxed(mux_vobs_with(&input, &extra, &mut sink));
-        if let Err(DvdError::Late(_)) = layout {
-            // (The title may be made again, smaller.)
-            for file in sink.files() {
-                let _ = std::fs::remove_file(file);
+        let layout = muxed(sent_again(loaded, |input| {
+            sink = VobFileSink::new(video_ts, vts);
+            let layout = mux_vobs_with(input, &extra, &mut sink);
+            if let Err(MuxError::Late(..)) = layout {
+                // (The title may be made again, without some of its subtitles or smaller.)
+                for file in sink.files() {
+                    let _ = std::fs::remove_file(file);
+                }
             }
-        }
-        let layout = layout?;
+            layout
+        }))?;
         (layout, sum_sizes(&sink.files())?, None)
     };
 

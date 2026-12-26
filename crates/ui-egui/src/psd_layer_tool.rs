@@ -34,6 +34,27 @@ impl LayerBoxes {
     }
 }
 
+/// The layer tree of `menu`'s PSD with the layers it made buttons in their sets (M6.1523), as the Layers panel keeps it
+/// ([`crate::layers_panel::kept_psd_tree_with`]); `None` for a menu not made from a PSD.
+pub(crate) fn psd_tree(
+    project: &Project,
+    menu: &Menu,
+) -> Option<Arc<Vec<disccraft_photo::PsdTreeNode>>> {
+    let asset = project.assets.get(&menu.background.document()?)?;
+    crate::layers_panel::kept_psd_tree_with(&asset.path, &disccraft_menu::layer_sets(menu))
+}
+
+/// The name of the layer of `tree` (and of its groups) whose PSD layer id is `id`, as the PSD has it.
+pub(crate) fn tree_name(tree: &[disccraft_photo::PsdTreeNode], id: u32) -> Option<&str> {
+    tree.iter().find_map(|node| {
+        if node.id == Some(id) {
+            Some(node.name.as_str())
+        } else {
+            tree_name(&node.children, id)
+        }
+    })
+}
+
 /// What [`layer_boxes`] keeps: the file (its size and time), the eyes, the places and the sets (M6.1523).
 type BoxesKey = (
     std::path::PathBuf,
@@ -377,9 +398,10 @@ impl DiscCraftApp {
     }
 
     /// M6.1523: the layers of `menu`'s PSD chosen that Object ▸ Convert to Button makes buttons (as Encore's, docs/encore-
-    /// behavior.md 9.133): shown, free ([`disccraft_photo::PsdLayerBox::free`]: in no button set), not the locked bottom
-    /// layer, on a menu that shows the PSD's first page. None when one chosen is not so (Encore greys it for a layer of
-    /// a set; with one of each it was not tried).
+    /// behavior.md 9.133): free ([`disccraft_photo::PsdLayerBox::free`]: in no button set), not the locked bottom
+    /// layer, on a menu that shows the PSD's first page. None when one chosen is not so (Encore greys it for layers of
+    /// sets alone). M6.1535 (9.134): hidden ones too, and the layers of sets chosen with others are left out (Encore's
+    /// Mixed Selection makes the others buttons).
     pub(crate) fn psd_layers_to_convert(&self, menu: MenuId) -> Vec<u32> {
         let chosen = self.chosen_psd_layers(menu);
         if chosen.is_empty() {
@@ -394,15 +416,55 @@ impl DiscCraftApp {
         let Some(boxes) = layer_boxes(&self.session.project, found) else {
             return Vec::new();
         };
+        let chosen: Vec<u32> = chosen
+            .into_iter()
+            .filter(|id| boxes.find(*id).is_none_or(|layer| layer.set.is_none()))
+            .collect();
         let all = chosen.iter().all(|id| {
-            boxes.find(*id).is_some_and(|layer| {
-                layer.free
-                    && layer.set.is_none()
-                    && layer.shown
-                    && !disccraft_menu::psd_layer_locked(found, layer)
-            })
+            boxes
+                .find(*id)
+                .is_some_and(|layer| layer.free && !disccraft_menu::psd_layer_locked(found, layer))
         });
         if all { chosen } else { Vec::new() }
+    }
+
+    /// M6.1524: the layers of `menu`'s PSD chosen that Object ▸ Convert to Replacement Layer makes replacement layers
+    /// (as Encore's, docs/encore-behavior.md 9.132, 9.133: in a button set or not), but those that are already (by
+    /// their names or the menu's). None when one chosen is the locked bottom layer or a layer whose name says it is
+    /// something else (`(+)`, `(#)`, and in a set `(=n)` and `(%)`: Encore greys the groups; the others were not
+    /// tried). M6.1535 (9.134): out of a set a `(=n)` or `(%)` layer is taken, as in Encore.
+    pub(crate) fn psd_layers_to_replace(&self, menu: MenuId) -> Vec<u32> {
+        let chosen = self.chosen_psd_layers(menu);
+        if chosen.is_empty() {
+            return chosen;
+        }
+        let Some(found) = self.session.project.menu(menu) else {
+            return Vec::new();
+        };
+        let (Some(boxes), Some(tree)) = (
+            layer_boxes(&self.session.project, found),
+            psd_tree(&self.session.project, found),
+        ) else {
+            return Vec::new();
+        };
+        let mut layers = Vec::with_capacity(chosen.len());
+        for id in chosen {
+            let name = tree_name(&tree, id).unwrap_or_default();
+            if disccraft_photo::is_replacement_name(name)
+                || found.psd_replacement_layers.contains(&id)
+            {
+                continue;
+            }
+            let plain = boxes.find(id).is_some_and(|layer| {
+                disccraft_photo::takes_replacement_name(name, layer.set.is_some())
+                    && !disccraft_menu::psd_layer_locked(found, layer)
+            });
+            if !plain {
+                return Vec::new();
+            }
+            layers.push(id);
+        }
+        layers
     }
 
     /// Chooses `layers` of `menu`'s PSD (the last the main one) and the buttons over the sets they are in, as Encore
@@ -691,6 +753,44 @@ impl DiscCraftApp {
             .layers
             .iter()
             .find(|layer| Self::layer_pickable(menu, layer) && layer.pressed_at(x, y))
+            .map(|layer| layer.id)
+    }
+
+    /// M6.1525: the replacement layer of `menu`'s PSD a still dropped at (`x`, `y`) of the frame goes into (Encore's
+    /// drop: docs/encore-behavior.md 9.133): one with `(!)` in its name as the PSD has it, or made one (M6.1524).
+    /// M6.1535 (9.134): as Encore finds it, the top replacement layer the tool could pick (shown, on the page, not
+    /// locked) whose box is there, in a transparent part of it too and under layers that are none.
+    pub(crate) fn psd_replacement_layer_at(
+        &self,
+        menu: &Menu,
+        frame: (u16, u16),
+        (x, y): (u16, u16),
+    ) -> Option<u32> {
+        let boxes = layer_boxes(&self.session.project, menu)?;
+        let [across, _, _, down, left, top] =
+            CanvasPlace::of(menu, boxes.canvas, frame).frame_to_canvas();
+        // The middle of the frame's pixel, in the canvas's (finite; `as` saturates).
+        let on_canvas =
+            |at: u16, by: f64, from: f64| ((f64::from(at) + 0.5) * by + from).floor() as i64;
+        let (x, y) = (on_canvas(x, across, left), on_canvas(y, down, top));
+        let tree = psd_tree(&self.session.project, menu)?;
+        // As the command takes it: one the menu made a replacement layer where its name may be one (M6.1537).
+        let replacement = |layer: &disccraft_photo::PsdLayerBox| {
+            let name = tree_name(&tree, layer.id).unwrap_or_default();
+            disccraft_photo::is_replacement_name(name)
+                || (menu.psd_replacement_layers.contains(&layer.id)
+                    && disccraft_photo::takes_replacement_name(name, layer.set.is_some()))
+        };
+        let within = |[left, top, width, height]: [i64; 4]| {
+            let (dx, dy) = (x.saturating_sub(left), y.saturating_sub(top));
+            dx >= 0 && dy >= 0 && dx < width && dy < height
+        };
+        boxes
+            .layers
+            .iter()
+            .find(|layer| {
+                Self::layer_pickable(menu, layer) && within(layer.shown_box) && replacement(layer)
+            })
             .map(|layer| layer.id)
     }
 

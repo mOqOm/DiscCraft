@@ -11,7 +11,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Delete Item",
         menu: &["Project"],
         shortcut: None,
-        params: r#"{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist", "id": id}"#,
+        params: r#"{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist"|"chapterPlaylist", "id": id}"#,
         enabled: always_enabled,
         run: run_remove,
         journal: true,
@@ -31,7 +31,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Rename",
         menu: &["Project"],
         shortcut: None,
-        params: r#"{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist", "id": id, "name": string}"#,
+        params: r#"{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist"|"chapterPlaylist", "id": id, "name": string}"#,
         enabled: always_enabled,
         run: run_rename,
         journal: true,
@@ -41,7 +41,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Description",
         menu: &["Project"],
         shortcut: None,
-        params: r#"{"kind": "asset"|"timeline"|"menu"|"slideshow", "id": id, "description": string}"#,
+        params: r#"{"kind": "asset"|"timeline"|"menu"|"slideshow"|"chapterPlaylist", "id": id, "description": string}"#,
         enabled: always_enabled,
         run: run_set_description,
         journal: true,
@@ -131,7 +131,13 @@ fn run_remove(session: &mut Session, params: &Value) -> CommandResult {
         "slideshow" => project.remove_slideshow(id),
         "playlist" => project.remove_playlist(id),
         "chapterPlaylist" => project.remove_chapter_playlist(id),
-        other => return Err(format!("parameter \"kind\" is not removable: {other}")),
+        // M6.1531: as Rename says it (it named nothing where "kind" was left out).
+        _ => {
+            return Err(
+                "parameter \"kind\" must be \"asset\", \"timeline\", \"menu\", \"slideshow\", \"playlist\" or \"chapterPlaylist\""
+                    .to_string(),
+            );
+        }
     };
     result.map_err(|error| error.to_string())?;
 
@@ -430,6 +436,29 @@ mod tests {
         session.execute("edit.undo", &Value::Null)?;
         assert_eq!(session.project.menus.len(), 1);
         assert!(session.project.menu(MenuId(copy)).is_none());
+        Ok(())
+    }
+
+    /// M6.1531: a Delete of a kind there is not (or of none) names the kinds, as Rename does; it said "is not
+    /// removable: " and nothing after it where "kind" was left out.
+    #[test]
+    fn a_delete_of_no_kind_names_the_kinds() -> Result<(), Box<dyn Error>> {
+        let mut session = Session::new();
+        let menu = session
+            .execute("menu.create", &json!({"name": "Top"}))?
+            .get("menu")
+            .and_then(Value::as_u64)
+            .ok_or("no menu")?;
+        let kinds = "parameter \"kind\" must be \"asset\", \"timeline\", \"menu\", \"slideshow\", \"playlist\" or \
+                     \"chapterPlaylist\"";
+        for params in [json!({"id": menu}), json!({"kind": "button", "id": menu})] {
+            let error = session
+                .execute("project.remove", &params)
+                .err()
+                .ok_or("removed")?;
+            assert_eq!(error, kinds, "{params}");
+        }
+        assert_eq!(session.project.menus.len(), 1);
         Ok(())
     }
 

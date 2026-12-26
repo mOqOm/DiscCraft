@@ -774,10 +774,10 @@ fn sound_sent_ahead_goes_on_as_before_where_the_next_pictures_leave_no_time() ->
     for (large, small) in [(200_000, 16_000), (230_000, 12_000), (240_000, 4_000)] {
         assert!(matches!(
             sound_sent_ahead((large, small), (&[], &[])),
-            Err(MuxError::Late(_))
+            Err(MuxError::Late(..))
         ));
         let late = sound_sent_ahead((large, small), (&[0, 1], &[]));
-        assert!(matches!(late, Err(MuxError::Late(_))), "{large} {small}");
+        assert!(matches!(late, Err(MuxError::Late(..))), "{large} {small}");
     }
     Ok(())
 }
