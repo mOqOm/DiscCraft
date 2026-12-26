@@ -491,3 +491,56 @@ fn animation_huffyuv_and_ut_video_decode() {
         }
     }
 }
+
+/// M6.1507: Motion JPEG in an MP4 file (`mp4v` whose descriptor names JPEG, as older digital cameras write it), which the
+/// media reader named `unknown` and gave no picture of, decodes as the same samples in a QuickTime file (`jpeg`) do, 4:2:0
+/// and 4:2:2, and near how ffmpeg decodes them (its RGB spreads the test picture's sharp coloured edges otherwise: 27.2 to
+/// 29.1 dB here, as of the QuickTime file). (Before: no picture, "no decoder for unknown video".)
+#[test]
+fn motion_jpeg_in_mp4_decodes_as_in_quicktime() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("own-mp4-jpeg").unwrap();
+    let size = (320, 240);
+    for format in ["yuvj420p", "yuvj422p"] {
+        let mp4 = dir.join(format!("{format}.mp4"));
+        make(
+            &ffmpeg,
+            &mp4,
+            size,
+            &["-c:v", "mjpeg", "-q:v", "3", "-pix_fmt", format],
+        );
+        // The same samples in a QuickTime file.
+        let mov = dir.join(format!("{format}.mov"));
+        let copied = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&mp4)
+            .args(["-c", "copy"])
+            .arg(&mov)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "{format}");
+        let in_mp4 = disccraft_transcode::FrameReader::open(&mp4)
+            .unwrap_or_else(|error| panic!("{format}.mp4: {error}"));
+        let in_mov = disccraft_transcode::FrameReader::open(&mov).unwrap();
+        for (index, seconds) in [(0, 0.0), (12, 12.0 / 25.0), (24, 24.0 / 25.0)] {
+            let (width, height, rgb) = in_mp4
+                .frame_sized(seconds, size.0, size.1)
+                .unwrap_or_else(|error| panic!("{format}.mp4 frame {index}: {error}"));
+            assert_eq!((width, height), size, "{format}");
+            let (_, _, of_mov) = in_mov.frame_sized(seconds, size.0, size.1).unwrap();
+            assert!(
+                rgb == of_mov,
+                "{format} frame {index}: as in a QuickTime file"
+            );
+            let expected = ffmpeg_frame(&ffmpeg, &mp4, index);
+            let close = psnr(&rgb, &expected);
+            assert!(
+                close > 25.0,
+                "{format} frame {index}: {close} dB from ffmpeg's"
+            );
+        }
+    }
+}

@@ -1,6 +1,7 @@
 //! メニュービューアのガイド（Encore の 表示 ▸ ガイドを表示 / ガイドにスナップ / ガイドをロック / ガイドを消去 /
 //! 新規ガイド…）。ガイドはメニューに保存され（`Menu::guides`）、ボタンのドラッグがガイドに吸い付く。
 //! 選択ツールでガイドをつかんで動かせ（メニューの外のビューアの地でも）、ビューアの外へ出すと消える（M6.1469）。
+//! ダイレクト選択ツールと移動ツールでもつかめる（M6.1476）。
 
 use crate::app::{DiscCraftApp, Selection};
 use crate::i18n::{tl, tlf};
@@ -15,8 +16,9 @@ use serde_json::json;
 const ORIENTATION_PADDING: egui::Margin = egui::Margin::symmetric(8, 4);
 
 /// ガイドをつかめる距離（画面のピクセル）。M6.1469 (docs/encore-behavior.md 9.117): as in Encore, the line's pixel
-/// and one either side, on the menu and on the viewer's ground (it was 4).
-const GRAB_PX: f32 = 1.5;
+/// and one either side, on the menu and on the viewer's ground (it was 4). M6.1476 (9.121): from the line's true
+/// place (between the screen's pixels when zoomed), where Encore's grabs at 1.0 and not at 1.4 (it was 1.5).
+const GRAB_PX: f32 = 1.2;
 /// ボタンがガイドに吸い付く距離（キャンバス上のピクセル）。
 const SNAP_PX: f32 = 6.0;
 
@@ -215,6 +217,29 @@ impl DiscCraftApp {
             })
             .min_by(|a, b| a.2.total_cmp(&b.2))
             .map(|(index, guide, _)| (index, guide))
+    }
+
+    /// Start dragging the guide at `point`, if one can be grabbed there ([`Self::hit_guide`]; the press let go in the
+    /// same pass, `released`, drags nothing): whether there was one. The menu's frame, its canvas on the screen and the part
+    /// of the viewer that shows come together.
+    pub(crate) fn grab_guide(
+        &mut self,
+        menu: &Menu,
+        (frame, canvas, viewer): ((u16, u16), egui::Rect, egui::Rect),
+        point: egui::Pos2,
+        released: bool,
+    ) -> bool {
+        let Some((index, guide)) = self.hit_guide(menu, frame, canvas, viewer, point) else {
+            return false;
+        };
+        if !released {
+            self.guide_drag = Some(GuideDrag {
+                menu: menu.id,
+                index,
+                place: guide.place(),
+            });
+        }
+        true
     }
 
     /// ガイドのドラッグ中: 位置を追いかけ、離したら確定する。M6.1469 (docs/encore-behavior.md 9.117): as in Encore,
@@ -561,7 +586,8 @@ mod tests {
     /// M6.1469, as Encore does (docs/encore-behavior.md 9.117, measured in the VM): with the Selection Tool a guide is
     /// grabbed on its line, its pixel and one either side and not further, on the viewer's ground beside the menu too.
     /// Dropped on the ground below the menu it stays there, past the picture (it went before); dropped outside the
-    /// viewer it goes.
+    /// viewer it goes. M6.1476 (9.121): 1.4 px from the line's true place is too far, as in Encore (it was 2.5 here:
+    /// DiscCraft grabbed at 1.5).
     #[test]
     fn a_guide_is_grabbed_and_dropped_on_the_viewers_ground() {
         #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -582,22 +608,22 @@ mod tests {
         // Too far from the line, on the menu (it took 4 px there) and on the ground: a marquee, and the guide stays.
         let on_menu = canvas.center().x;
         let _ = window.drag(
-            egui::pos2(on_menu, line + 2.5),
+            egui::pos2(on_menu, line + 1.4),
             egui::pos2(on_menu, line + 40.0),
         );
         assert_eq!(
             guides(&window),
             vec![240],
-            "not grabbed 2.5 px off the line on the menu"
+            "not grabbed 1.4 px off the line on the menu"
         );
         let _ = window.drag(
-            egui::pos2(beside, line + 2.5),
+            egui::pos2(beside, line - 1.4),
             egui::pos2(beside, line + 40.0),
         );
         assert_eq!(
             guides(&window),
             vec![240],
-            "not grabbed 2.5 px off the line"
+            "not grabbed 1.4 px off the line"
         );
 
         // A pixel off the line on the ground: grabbed, and dropped below the menu.
@@ -621,6 +647,92 @@ mod tests {
     /// M6.1469, as Encore does (docs/encore-behavior.md 9.117): with the Selection Tool a drag from the viewer's ground
     /// beside the menu is a marquee that goes over a guide without moving it, and the buttons it touches are chosen
     /// while it is dragged, before it is let go.
+    /// M6.1476, as Encore does (docs/encore-behavior.md 9.121): the Direct Selection and Move tools grab a guide too, on
+    /// the menu and on the viewer's ground; the Text and Zoom tools do nothing on the ground, and the Move Tool nothing
+    /// elsewhere on it (M6.1485, 9.124: the Direct Selection Tool draws a marquee there).
+    #[test]
+    fn the_direct_selection_and_move_tools_grab_a_guide() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::menu_text::Tool;
+        let mut window = crate::ui_test::Window::new();
+        let (menu, canvas) = guided_menu(&mut window, &[("horizontal", 240)]);
+        let place = |window: &crate::ui_test::Window| {
+            window.app.session.project.menu(menu).unwrap().guides[0].place()
+        };
+        let frame_height = f32::from(window.app.menu_texture.as_ref().unwrap().height);
+        let scale = canvas.height() / frame_height;
+        let at = |place: i32| canvas.min.y + place as f32 * scale;
+        let beside = canvas.max.x + 30.0;
+        let on_menu = canvas.center().x;
+        for tool in [Tool::DirectSelection, Tool::Move] {
+            window.app.tool = tool;
+            // The guide goes to where it is let go.
+            let from = place(&window);
+            let to = at(from) + 1.0 + 20.0 * scale;
+            let _ = window.drag(egui::pos2(on_menu, at(from) + 1.0), egui::pos2(on_menu, to));
+            let moved = place(&window);
+            let expected = ((to - canvas.min.y) / scale).round() as i32;
+            assert!(moved > from + 10, "{tool:?} on the menu: {from} to {moved}");
+            assert!(
+                (moved - expected).abs() <= 1,
+                "{tool:?} on the menu: {from} to {moved} for {expected}"
+            );
+            let to = at(moved) - 1.0 - 10.0 * scale;
+            let _ = window.drag(egui::pos2(beside, at(moved) - 1.0), egui::pos2(beside, to));
+            let back = place(&window);
+            let expected = ((to - canvas.min.y) / scale).round() as i32;
+            assert!(
+                back < moved - 5,
+                "{tool:?} on the ground: {moved} to {back}"
+            );
+            assert!(
+                (back - expected).abs() <= 1,
+                "{tool:?} on the ground: {moved} to {back} for {expected}"
+            );
+            // Elsewhere on the ground the guide stays. M6.1485 (9.124): there the Direct Selection Tool draws a marquee
+            // while held, as Encore's, and the Move Tool nothing.
+            let (from, to) = (
+                egui::pos2(beside, at(back) + 30.0),
+                egui::pos2(beside, at(back) + 60.0),
+            );
+            let press = |at, pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = window.pass(vec![egui::Event::PointerMoved(from), press(from, true)]);
+            let _ = window.pass(vec![egui::Event::PointerMoved(to)]);
+            let _ = window.pass(vec![]);
+            assert_eq!(
+                window.app.marquee.is_some(),
+                tool == Tool::DirectSelection,
+                "{tool:?}"
+            );
+            let _ = window.pass(vec![press(to, false)]);
+            let _ = window.settle();
+            assert_eq!(place(&window), back, "{tool:?}");
+            assert!(window.app.marquee.is_none(), "{tool:?}");
+        }
+        let texts = |window: &crate::ui_test::Window| {
+            window.app.session.project.menu(menu).unwrap().texts.len()
+        };
+        let (now, written) = (place(&window), texts(&window));
+        for tool in [Tool::Text, Tool::Zoom] {
+            window.app.tool = tool;
+            let _ = window.drag(
+                egui::pos2(beside, at(now)),
+                egui::pos2(beside, at(now) + 20.0),
+            );
+            assert_eq!(place(&window), now, "{tool:?}");
+        }
+        assert_eq!(texts(&window), written);
+        assert_eq!(
+            window.app.menu_zoom,
+            crate::monitor::MonitorZoom::Percent(25)
+        );
+    }
+
     #[test]
     fn a_marquee_starts_on_the_viewers_ground_and_chooses_as_it_goes() {
         #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -686,6 +798,151 @@ mod tests {
             guides.iter().map(|guide| guide.place()).collect::<Vec<_>>(),
             vec![100]
         );
+    }
+
+    /// M6.1489, as Encore does (docs/encore-behavior.md 9.125, measured in the VM): the menu lies in the middle of the
+    /// Menu Viewer (at Fit along the way it does not fill), and the viewer is ground up to its edges. On every side of
+    /// the menu there, a click chooses nothing, the Selection and Direct Selection tools' marquees start and choose the
+    /// button they reach, and a guide's line is grabbed. Before, the menu lay at the viewer's top left, inside a margin
+    /// that took no press: no ground left of it or above it, and at Fit hardly any at all.
+    #[test]
+    fn the_menu_lies_in_the_middle_of_the_viewer_with_ground_all_round() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::menu_text::Tool;
+        use crate::monitor::MonitorZoom;
+        use serde_json::json;
+        let boxed = disccraft_project::Rect {
+            x: 300,
+            y: 200,
+            w: 120,
+            h: 80,
+        };
+        let press = |at, pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (zoom, aspect) in [
+            (MonitorZoom::Fit, "4:3"),
+            (MonitorZoom::Fit, "16:9"),
+            (MonitorZoom::Percent(25), "4:3"),
+            (MonitorZoom::Percent(50), "16:9"),
+            (MonitorZoom::Percent(100), "4:3"),
+        ] {
+            let mut window = crate::ui_test::Window::new();
+            let (menu, _) = guided_menu(&mut window, &[("horizontal", 120), ("vertical", 180)]);
+            let _ = window.run(
+                "menu.addButton",
+                json!({ "menu": menu.0, "label": "Boxed", "rect": { "x": boxed.x, "y": boxed.y, "w": boxed.w, "h": boxed.h } }),
+            );
+            let _ = window.run(
+                "menu.setAspect",
+                json!({ "menu": menu.0, "aspect": aspect }),
+            );
+            let index = window.app.session.project.menu(menu).unwrap().buttons.len() - 1;
+            window.app.menu_zoom = zoom;
+            let _ = window.settle();
+            let cached = window.app.menu_texture.as_ref().unwrap();
+            let frame = (f32::from(cached.width), f32::from(cached.height));
+            let canvas = window.on_menu_canvas(disccraft_project::Rect {
+                x: 0,
+                y: 0,
+                w: cached.width,
+                h: cached.height,
+            });
+            let button = window.on_menu_canvas(boxed).center();
+            let shown = window.menu_viewer_shown();
+            let [left, right, top, bottom] = [
+                canvas.min.x - shown.min.x,
+                shown.max.x - canvas.max.x,
+                canvas.min.y - shown.min.y,
+                shown.max.y - canvas.max.y,
+            ];
+            let at = format!("{zoom:?} {aspect}: {canvas:?} in {shown:?}");
+            assert!((left - right).abs() <= 1.0, "across, {at}");
+            assert!((top - bottom).abs() <= 1.0, "down, {at}");
+            if zoom == MonitorZoom::Fit {
+                assert!(left.min(top) <= 2.0, "filled one way, {at}");
+            } else {
+                assert!(left.min(top) >= 10.0, "ground all round, {at}");
+            }
+            // In the middle of each side's ground, off the guides' lines and the button.
+            let (low, right_of) = (
+                canvas.min.y + canvas.height() * 0.85,
+                canvas.min.x + canvas.width() * 0.85,
+            );
+            let sides = [
+                ("left", left, egui::pos2(canvas.min.x - left / 2.0, low)),
+                ("right", right, egui::pos2(canvas.max.x + right / 2.0, low)),
+                ("above", top, egui::pos2(right_of, canvas.min.y - top / 2.0)),
+                (
+                    "below",
+                    bottom,
+                    egui::pos2(right_of, canvas.max.y + bottom / 2.0),
+                ),
+            ];
+            let mut tried = 0;
+            for (side, gap, ground) in sides {
+                if gap < 6.0 {
+                    continue;
+                }
+                tried += 1;
+                let at = format!("{side} of the menu at {ground:?}, {at}");
+                window.app.tool = Tool::Selection;
+                window.app.select_only_button(menu, index);
+                let _ = window.click_at(ground, egui::PointerButton::Primary);
+                assert!(window.app.selected_buttons.is_empty(), "a click, {at}");
+                for tool in [Tool::Selection, Tool::DirectSelection] {
+                    window.app.tool = tool;
+                    let _ =
+                        window.pass(vec![egui::Event::PointerMoved(ground), press(ground, true)]);
+                    let _ = window.pass(vec![egui::Event::PointerMoved(button)]);
+                    let _ = window.pass(vec![]);
+                    assert!(window.app.marquee.is_some(), "{tool:?}'s marquee, {at}");
+                    assert_eq!(window.app.selected_buttons, vec![index], "{tool:?}, {at}");
+                    let _ = window.pass(vec![press(button, false)]);
+                    let _ = window.settle();
+                    window.app.selected_buttons.clear();
+                }
+                // The guide whose line crosses this side's ground, grabbed on it and moved by 10 of the frame's pixels.
+                window.app.tool = Tool::Selection;
+                let (which, scale) = if side == "left" || side == "right" {
+                    (0, canvas.height() / frame.1)
+                } else {
+                    (1, canvas.width() / frame.0)
+                };
+                let place = window.app.session.project.menu(menu).unwrap().guides[which].place();
+                let line = place as f32 * scale;
+                let (from, to) = if which == 0 {
+                    let y = canvas.min.y + line;
+                    (
+                        egui::pos2(ground.x, y),
+                        egui::pos2(ground.x, y + 10.0 * scale),
+                    )
+                } else {
+                    let x = canvas.min.x + line;
+                    (
+                        egui::pos2(x, ground.y),
+                        egui::pos2(x + 10.0 * scale, ground.y),
+                    )
+                };
+                let _ = window.drag(from, to);
+                let moved = window.app.session.project.menu(menu).unwrap().guides[which].place();
+                assert!(
+                    (moved - place - 10).abs() <= 1,
+                    "the guide {place} to {moved}, {at}"
+                );
+            }
+            // (At Fit a 4:3 menu may leave too little ground beside it to press in the middle of; a 16:9 one leaves
+            // plenty above and below it.)
+            let all = match (zoom, aspect) {
+                (MonitorZoom::Fit, "16:9") => 2,
+                (MonitorZoom::Fit, _) => 0,
+                _ => 4,
+            };
+            assert!(tried >= all, "{tried} sides, {at}");
+        }
     }
 
     /// M6.1469, as Encore's (docs/encore-behavior.md 9.117, measured in the VM): the Menu Viewer's marquee is a grey of

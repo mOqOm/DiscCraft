@@ -122,6 +122,9 @@ impl OwnStill {
             path: path.display().to_string(),
             message,
         };
+        if matches!(self, Self::Heic | Self::Avif) {
+            refuse_many_tiles(path)?;
+        }
         let file = File::open(path).map_err(|e| error(e.to_string()))?;
         let bytes =
             craft_image_codecs::read_bounded(file, MAX_FILE).map_err(|e| error(e.to_string()))?;
@@ -134,6 +137,8 @@ impl OwnStill {
         drop(bytes);
         let bright = heif_codes(path).map(|(_, transfer)| transfer);
         let bright = bright.filter(|transfer| matches!(transfer, 16 | 18));
+        // M6.1513: where it says how bright it goes.
+        let nits = Bytes::open(path).and_then(|file| said_light(&file));
         if self == Self::Noted {
             // (Without a profile, one of bright light is taken as its numbers say.)
             image.icc = Bytes::open(path).and_then(|file| match png_colours(&file) {
@@ -143,7 +148,7 @@ impl OwnStill {
         }
         let (width, height) = image.dimensions();
         // M6.1096: HDR, and colours that no profile says, as those of a film beside it.
-        let rgba = match crate::wide_colours::still_as_a_film(&image, bright) {
+        let rgba = match crate::wide_colours::still_as_a_film(&image, bright, nits) {
             Some(rgba) => rgba,
             None => srgb_pixels(Some(self), image).map_err(|e| error(e.to_string()))?,
         };
@@ -350,25 +355,309 @@ pub(crate) fn heif_size(path: &Path) -> Option<(u32, u32)> {
 
 /// The colour primaries and the transfer (ITU-T H.273) the HEIF file (HEIC, AVIF) at `path` gives for a picture without a
 /// profile: of bright light (HDR: PQ, 16, or HLG, 18) when one has it, else those of the first. `None` for a file with a
-/// profile, or with none of these, or of another kind.
+/// profile, or with none of these, or of another kind. M6.1513: an AVIF without a `colr` box, by its AV1 sequence header,
+/// when that says it is of bright light (the decoder takes its light by it; one of HLG was taken back as PQ).
 fn heif_codes(path: &Path) -> Option<(u16, u16)> {
     let file = Bytes::open(path)?;
-    let (mut codes, mut profile) = (None::<(u16, u16)>, false);
-    heif_properties(&file, |kind, body, _| {
+    let (mut codes, mut profile, mut sequence) = (None::<(u16, u16)>, false, None);
+    let bright = |codes: (u16, u16)| matches!(codes.1, 16 | 18);
+    let mut av1 = false;
+    heif_properties(&file, |kind, body, next| {
+        // AV1 Codec ISOBMFF Binding 1.2.0 2.3.
+        if kind == b"av1C" && sequence.is_none() {
+            av1 = true;
+            let length = usize::try_from(next.saturating_sub(body)).unwrap_or(usize::MAX);
+            let config = file.read(body, length.min(crate::av1_header::MOST_BYTES));
+            sequence = config
+                .as_deref()
+                .and_then(crate::av1_header::of_config)
+                .filter(|&own| bright(own));
+        }
         // ISO/IEC 14496-12 12.1.5: the kind, the primaries, the transfer, the matrix and the range.
         if kind != b"colr" {
             return;
         }
         if let Some(&[b'n', b'c', b'l', b'x', p0, p1, t0, t1]) = file.read(body, 8).as_deref() {
             let own = (u16::from_be_bytes([p0, p1]), u16::from_be_bytes([t0, t1]));
-            if codes.is_none_or(|codes| matches!(own.1, 16 | 18) && !matches!(codes.1, 16 | 18)) {
+            if codes.is_none_or(|codes| bright(own) && !bright(codes)) {
                 codes = Some(own);
             }
         } else {
             profile = true;
         }
     })?;
-    codes.filter(|_| !profile)
+    if codes.is_none() && sequence.is_none() && av1 {
+        // (The sequence header is in the picture's data where the `av1C` box leaves it out.)
+        sequence = heif_item_starts(&file)
+            .into_iter()
+            .find_map(|(at, length)| {
+                let head = file.read(at, length.min(crate::av1_header::MOST_BYTES))?;
+                crate::av1_header::of_obus(&head)
+            })
+            .filter(|&own| bright(own));
+    }
+    codes.or(sequence).filter(|_| !profile)
+}
+
+/// Where the data of the items of the HEIF file `file` begin, and how long their first parts are, in the order its
+/// item location box lists them (ISO/IEC 14496-12 8.11.3: versions 0 to 2, data in the file only). Empty for another
+/// file, or one damaged before them.
+fn heif_item_starts(file: &Bytes) -> Vec<(u64, usize)> {
+    /// The most items looked at.
+    const MOST_ITEMS: usize = 64;
+    let Some(table) = heif_item_table(file) else {
+        return Vec::new();
+    };
+    let mut bytes = table.as_slice();
+    let mut take = |count: usize| -> Option<u64> {
+        let (number, rest) = bytes.split_at_checked(count)?;
+        bytes = rest;
+        Some(
+            number
+                .iter()
+                .fold(0u64, |value, &byte| (value << 8) | u64::from(byte)),
+        )
+    };
+    let mut starts = Vec::new();
+    let mut read = || -> Option<()> {
+        let version = take(1)?;
+        let _flags = take(3)?;
+        let sizes = take(2)?;
+        // offset_size, length_size, base_offset_size, then index_size (versions 1 and 2) or reserved: 4 bits each.
+        let size = |at: u32| usize::try_from((sizes >> (12 - 4 * at)) & 0xF).unwrap_or(0);
+        let (offset, length, base) = (size(0), size(1), size(2));
+        let index = if version == 0 { 0 } else { size(3) };
+        let wide = if version < 2 { 2 } else { 4 };
+        let items = take(wide)?;
+        for _ in 0..usize::try_from(items).ok()?.min(MOST_ITEMS) {
+            let _id = take(wide)?;
+            // (Construction method 0: the data are in the file.)
+            let method = if version == 0 { 0 } else { take(2)? & 0xF };
+            let _reference = take(2)?;
+            let base = take(base)?;
+            let extents = take(2)?;
+            let mut first = None;
+            for _ in 0..extents {
+                let _index = take(index)?;
+                let (at, long) = (take(offset)?, take(length)?);
+                first = first.or(Some((at, long)));
+            }
+            if let Some((at, long)) = first.filter(|_| method == 0) {
+                starts.push((base.checked_add(at)?, usize::try_from(long).ok()?));
+            }
+        }
+        Some(())
+    };
+    let _ = read();
+    starts
+}
+
+/// The contents of the item location box (`iloc`) of the HEIF file `file`, after its kind.
+fn heif_item_table(file: &Bytes) -> Option<Vec<u8>> {
+    let (body, next) = heif_meta_box(file, *b"iloc")?;
+    let length = usize::try_from(next.checked_sub(body)?).ok()?;
+    file.read(body, length.min(MAX_PROFILE))
+}
+
+/// Where the contents of the box `kind` in the `meta` box of the HEIF file `file` begin, and where it ends.
+fn heif_meta_box(file: &Bytes, kind: [u8; 4]) -> Option<(u64, u64)> {
+    let mut at = 0;
+    let mut meta = None;
+    for _ in 0..MAX_STEPS {
+        let (found, body, next) = file.heif_box(at, file.length)?;
+        if found == *b"meta" {
+            meta = Some((body, next));
+            break;
+        }
+        at = next;
+    }
+    let (meta, end) = meta?;
+    // (`meta` has a version and flags before its boxes.)
+    let mut at = meta.checked_add(4)?;
+    for _ in 0..MAX_STEPS {
+        let (found, body, next) = file.heif_box(at, end)?;
+        if found == kind {
+            return Some((body, next));
+        }
+        at = next;
+    }
+    None
+}
+
+/// M6.1517: the most tiles the grids of a HEIF picture (HEIC, AVIF) may be made of, all together. Its reader decodes
+/// each tile on its own and keeps them: one of 255 x 255 tiles of 64 x 48 pixels (200 megapixels, of a file of 130 KB:
+/// each tile the same one) took 108 seconds and 6.9 GB, one of 744 tiles of 512 x 512 (195 megapixels) 14 seconds and
+/// 2.3 GB, of 4,096 tiles of 64 x 48 4 seconds and 371 MB. A camera's photo is of tiles of 256 or 512 pixels: those of the
+/// most pixels read whole ([`crate::reduced`]'s 200 megapixels) are 3,052 at the most.
+const MOST_TILES: u64 = 4096;
+
+/// M6.1529: the most boxes looked through for the tiles of a HEIF picture, all together: at its top, in its `meta` boxes
+/// and in their item reference boxes. A photo's are a few dozen; 4,100 empty boxes before the tiles' references (their
+/// reader looks through all of them) hid a grid of more than [`MOST_TILES`], which was read.
+const MOST_HEADER_BOXES: u32 = 16_384;
+
+/// What [`heif_tiles`] finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tiles {
+    /// So many, of every grid.
+    Counted(u64),
+    /// Its headers are of more than [`MOST_HEADER_BOXES`] boxes.
+    Uncounted,
+}
+
+/// M6.1517: how many tiles the grids of the HEIF file `file` are made of: the references of its `dimg` item references
+/// (ISO/IEC 14496-12 8.11.12, the item reference box: versions 0 and 1; ISO/IEC 23008-12 6.6.2.3, a grid's tiles), of
+/// every grid. `None` for another file (not of an `ftyp` box first), or one damaged before its `meta` box. M6.1529: of
+/// every item reference box of every `meta` box, after any number of other boxes: an empty item reference box before
+/// the one of the grid, or 4,100 empty boxes before it (in the file, in `meta` or in the item reference box), hid the
+/// tiles, which the reader read all the same.
+fn heif_tiles(file: &Bytes) -> Option<Tiles> {
+    if file.heif_box(0, file.length)?.0 != *b"ftyp" {
+        return None;
+    }
+    let mut steps = MOST_HEADER_BOXES;
+    let mut tiles = 0u64;
+    let Some(top) = heif_boxes(file, (0, file.length), &mut steps) else {
+        return Some(Tiles::Uncounted);
+    };
+    for (_, meta, end) in top.into_iter().filter(|(kind, ..)| kind == b"meta") {
+        // (`meta` has a version and flags before its boxes.)
+        let Some(inside) = heif_boxes(file, (meta.checked_add(4)?, end), &mut steps) else {
+            return Some(Tiles::Uncounted);
+        };
+        for (_, body, end) in inside.into_iter().filter(|(kind, ..)| kind == b"iref") {
+            let Some(version) = file
+                .read(body, 1)
+                .and_then(|version| version.first().copied())
+            else {
+                continue;
+            };
+            // An item's number: 16 bits in version 0, 32 in version 1.
+            let wide = if version == 0 { 2 } else { 4 };
+            let Some(references) = heif_boxes(file, (body.checked_add(4)?, end), &mut steps) else {
+                return Some(Tiles::Uncounted);
+            };
+            for (_, inside, _) in references.iter().filter(|(kind, ..)| kind == b"dimg") {
+                if let Some(&[high, low]) = file
+                    .read(inside.checked_add(wide)?, 2)
+                    .as_deref()
+                    .and_then(|count| count.as_chunks::<2>().0.first())
+                {
+                    tiles = tiles.saturating_add(u64::from(u16::from_be_bytes([high, low])));
+                }
+            }
+        }
+    }
+    Some(Tiles::Counted(tiles))
+}
+
+/// M6.1529: the boxes of `file` from `at` to `end`, each with its kind, where its contents begin and where it ends, up to
+/// one that is damaged (a reader cannot tell where the next would begin); `None` when `steps` (of every walk of the
+/// file's) are used up before there.
+fn heif_boxes(
+    file: &Bytes,
+    (mut at, end): (u64, u64),
+    steps: &mut u32,
+) -> Option<Vec<([u8; 4], u64, u64)>> {
+    let mut boxes = Vec::new();
+    while at < end {
+        *steps = steps.checked_sub(1)?;
+        let Some(found) = file.heif_box(at, end) else {
+            break;
+        };
+        at = found.2;
+        boxes.push(found);
+    }
+    Some(boxes)
+}
+
+/// M6.1517: refuses the HEIF picture (HEIC, AVIF) at `path` whose grids are made of more than [`MOST_TILES`] tiles,
+/// before it is decoded. M6.1529: and one whose headers are of more than [`MOST_HEADER_BOXES`] boxes, which may hide
+/// them.
+///
+/// # Errors
+///
+/// For such a picture.
+pub(crate) fn refuse_many_tiles(path: &Path) -> Result<(), PhotoError> {
+    let tiles = Bytes::open(path).and_then(|file| heif_tiles(&file));
+    let message = match tiles {
+        Some(Tiles::Counted(tiles)) if tiles > MOST_TILES => {
+            format!("a picture made of {tiles} tiles is too large (at most {MOST_TILES} tiles)")
+        }
+        Some(Tiles::Uncounted) => format!(
+            "a picture whose headers are of more than {MOST_HEADER_BOXES} boxes is not read (they may hide how large \
+             it is)"
+        ),
+        _ => return Ok(()),
+    };
+    Err(PhotoError::Io {
+        path: path.display().to_string(),
+        message,
+    })
+}
+
+/// M6.1513: the brightest light (cd/m²) a PNG, a HEIC or an AVIF picture says it has: its brightest pixel (MaxCLL) where it
+/// says that, no brighter than the display it was made on, that display's otherwise (as a film's, [`crate::brighter_light`]
+/// then says whether it counts). A PNG's `cLLI` and `mDCV` (W3C PNG specification, third edition, 11.3.2: in 0.0001
+/// cd/m²), a HEIF file's `clli` and `mdcv` properties (ISO/IEC 23008-12; laid out as ITU-T H.265's SEI messages D.2.35
+/// and D.2.28: MaxCLL in cd/m², the display's in 0.0001 cd/m²). `None` where it says neither.
+fn said_light(file: &Bytes) -> Option<f32> {
+    // (No light is near f32's largest.)
+    #[allow(clippy::cast_possible_truncation)]
+    let nits = |value: f64| (value.is_finite() && value > 0.0).then_some(value as f32);
+    let (mut max_cll, mut mastering) = (None, None);
+    let display = |bytes: &[u8]| {
+        let &[a, b, c, d] = bytes.get(16..20)?.as_chunks::<4>().0.first()?;
+        nits(f64::from(u32::from_be_bytes([a, b, c, d])) / 10_000.0)
+    };
+    let head = file.read(0, 8)?;
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if let Some(&[a, b, c, d, ..]) = png_chunk(file, *b"cLLI").as_deref() {
+            max_cll = nits(f64::from(u32::from_be_bytes([a, b, c, d])) / 10_000.0);
+        }
+        mastering = png_chunk(file, *b"mDCV").as_deref().and_then(display);
+    } else {
+        heif_properties(file, |kind, body, _| match kind {
+            b"clli" if max_cll.is_none() => {
+                if let Some(&[a, b, ..]) = file.read(body, 4).as_deref() {
+                    max_cll = nits(f64::from(u16::from_be_bytes([a, b])));
+                }
+            }
+            b"mdcv" if mastering.is_none() => {
+                mastering = file.read(body, 24).as_deref().and_then(display);
+            }
+            _ => {}
+        })?;
+    }
+    let said = filmcraft_color::HdrMetadata {
+        max_cll,
+        mastering_max_nits: mastering,
+        ..filmcraft_color::HdrMetadata::default()
+    };
+    said.peak_nits()
+}
+
+/// M6.1513: whether the picture at `path` is one of PQ that says it is brighter than is taken for one that says nothing
+/// ([`said_light`]): what was made of it had its brightest parts white.
+#[must_use]
+pub fn is_bright_still(path: &Path) -> bool {
+    let Some(file) = Bytes::open(path) else {
+        return false;
+    };
+    let pq = match own_still(path) {
+        Some(OwnStill::Noted) => {
+            png_chunk(&file, *b"cICP").is_some_and(|codes| codes.get(1) == Some(&16))
+        }
+        Some(OwnStill::Heic | OwnStill::Avif) => {
+            heif_codes(path).is_some_and(|(_, transfer)| transfer == 16)
+        }
+        _ => false,
+    };
+    let pq_colours = filmcraft_color::ColorInfo {
+        transfer: filmcraft_color::Transfer::Pq,
+        ..filmcraft_color::ColorInfo::SRGB_FULL
+    };
+    pq && crate::brighter_light(pq_colours, said_light(&file)).is_some()
 }
 
 /// Whether the file at `path` is a HEIC or an AVIF picture without a profile whose numbers are said to be of another light
@@ -608,6 +897,56 @@ impl DocumentColours {
             }
         }
         image
+    }
+}
+
+/// M6.1507: the colours of an RGB document the other way ([`DocumentColours`]): how sRGB becomes the document's own
+/// colours, so that what DiscCraft writes into it (a text's colour and its pixels) looks as it does in DiscCraft, there and
+/// read back. Nothing to convert where [`DocumentColours`] has nothing.
+pub(crate) struct IntoDocument(Option<Transform>);
+
+impl IntoDocument {
+    /// Those of `doc`.
+    pub(crate) fn of(doc: &Document) -> Self {
+        let Some(profile) = doc
+            .icc_profile
+            .as_ref()
+            .filter(|profile| doc.mode == ColorMode::Rgb && profile.len() <= MAX_PROFILE)
+        else {
+            return Self(None);
+        };
+        let srgb = Builtin::Srgb.profile();
+        Self(
+            Profile::parse(profile)
+                .ok()
+                .filter(|profile| {
+                    profile.color_space == ColorSpace::Rgb && !profile.same_colors(srgb)
+                })
+                .and_then(|profile| Transform::with_options(srgb, &profile, to_srgb()).ok()),
+        )
+    }
+
+    /// Whether colours change.
+    pub(crate) fn converts(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// `rgba` (straight-alpha RGBA, sRGB) in the document's colours, its alpha as it is.
+    pub(crate) fn pixels(&self, rgba: &mut [u8]) {
+        if let Some(transform) = &self.0 {
+            let mut out = vec![0; rgba.len()];
+            if transform.convert_u8(rgba, 4, &mut out, 4, true).is_ok() {
+                rgba.copy_from_slice(&out);
+            }
+        }
+    }
+
+    /// An sRGB colour in the document's colours.
+    pub(crate) fn colour(&self, [r, g, b]: [u8; 3]) -> [u8; 3] {
+        let mut pixel = [r, g, b, u8::MAX];
+        self.pixels(&mut pixel);
+        let [r, g, b, _] = pixel;
+        [r, g, b]
     }
 }
 

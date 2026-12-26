@@ -18,7 +18,8 @@
   (a sound makes a timeline with no video and the sound on Audio 1, which plays black; a picture a timeline of one still
   clip, after **Edit Still Duration**: [6.1](06-timelines.md#61-creation)). The last one made opens in the Timeline Viewer
   and the Monitor; what is chosen stays chosen
-- **File ▸ Import ▸ Slideshow…** (Shift+Ctrl+G): Creates one slideshow with the selected images as slides
+- **File ▸ Import ▸ Slideshow…** (Shift+Ctrl+G): Creates one slideshow with the selected images as slides, in the order
+  of their file names
 - **File ▸ Import ▸ Blu-ray…**: Creates timelines from Blu-ray playlists (for example, when converting a Blu-ray to DVD
   or rebuilding menus). Select a disc drive, a folder containing `BDMV`, or a mounted disc image to see a list of
   playlists. The longest main playlist is selected by default.
@@ -26,7 +27,10 @@
   > **Details**
   >
   > - Clips are cut to the played range and arranged in order, with chapter points and audio tracks for each audio
-  >   format (LPCM, AC-3), in the disc's order. Languages match those on the disc. DTS sound (of DTS-HD, its core) is
+  >   format (LPCM, AC-3), in the disc's order. Languages match those on the disc. Dolby Digital goes on the new disc as
+  >   it is; LPCM is converted to Dolby Digital when it is built, as the sound in other video files is (448 kbit/s for
+  >   5.1, 192 kbit/s for stereo). The operations the disc prohibits while the playlist plays (fast forward, for
+  >   example) are prohibited on its timeline too; **Timeline ▸ Set Timeline User Operations…** changes them. DTS sound (of DTS-HD, its core) is
   >   taken out of the disc with the subtitles as a `.dts` and becomes an audio track that goes on the disc as it is
   >   (DiscCraft does not play it in the monitor). Dolby TrueHD sound is taken out the same way as a `.ac3` of the
   >   Dolby Digital (AC-3) it carries beside its own, and becomes an ordinary Dolby Digital audio track; a TrueHD
@@ -50,7 +54,9 @@
   >   subtitles they choose as they play it, and **Auto Activate** where the disc has it. Buttons that only change
   >   settings (subtitles, commentary, pages) or open another menu are not placed. The disc starts from that menu, and
   >   titles go on to what the disc plays after them (the film after a button's transition, the next episode), or return
-  >   to the menu. Adjust buttons manually or with an AI agent (MCP).
+  >   to the menu. Adjust buttons manually or with an AI agent (MCP). The disc's other menus and its titles' pop-up menus
+  >   are not made: the titles have no pop-up menu, and the status bar names the playlists whose pop-up menus were left
+  >   out.
   >   The audio and the subtitles the disc chooses before its menu become the disc's **Set Audio:** / **Set Subtitle:**
   >   when the project has none (not those of a disc that chooses them by the player's language).
   > - **Also what it plays before the menu (warnings, logos)** (off by default, with **Make the disc's menu a menu
@@ -145,14 +151,19 @@ and menus show the same colors.
 >   sheet of paper comes out at about 60 percent of the disc's white (154 of 255), and what is above it is for lights,
 >   the sky and reflections. Dolby Vision from an iPhone (profile 8.4) is read as HLG.
 > - In PQ a white sheet of paper (203 cd/m²) comes out at about 90 percent of the disc's white. Brighter parts are
->   pressed together into what is left, and from 1,000 cd/m² on they are white. Where an MP4, MOV or MKV file says that
->   its film is brighter than that (its brightest pixel, MaxCLL, or else the peak of the screen it was made on), more
+>   pressed together into what is left, and from 1,000 cd/m² on they are white. Where it is said that the film is brighter
+>   than that (its brightest pixel, MaxCLL, or else the peak of the screen it was made on: in an MP4, MOV or MKV file, or in
+>   the video itself, where a UHD Blu-ray's transport stream and a file the video alone was copied into have it), more
 >   room is made for the bright parts, up to the film's own peak: at 4,000 cd/m² lights and skies between 600 and 2,000
 >   keep their shades, and the paper comes out at about 80 percent.
 > - In both, colors that a disc cannot hold are made paler until it can. In video of ordinary brightness they become the
 >   strongest color the disc has.
+> - Interlaced HDR and wide-color video keeps the colors of each of its two fields, without mixing them.
 > - HDR photos that give their colors in numbers (PNG, HEIC, AVIF) are converted the same way, so a photo and a video of
->   one scene look alike. An HDR photo with a gain map, as phones save them, is shown as its ordinary picture.
+>   one scene look alike. Where a PQ photo says how bright it is (cLLI and mDCV in a PNG, clli and mdcv in a HEIC or AVIF
+>   file), more room is made for its bright parts up to that light, as for a video. An AVIF photo that gives the numbers of
+>   its colors only inside its picture data is read by them. An HDR photo with a gain map, as phones save them, is shown
+>   as its ordinary picture.
 > - A file that says nothing about its colors is taken as ordinary video. If HDR video looks gray and flat, look whether
 >   the program that wrote it left the color information out.
 
@@ -178,6 +189,9 @@ disc are alike.
 >   needed. It plays in the monitor, and waveforms are displayed. Audio other than Dolby Digital is converted during the
 >   build.
 > - Pictures appear as described above and can be converted; chapter thumbnails are also generated.
+> - An AVCHD camcorder's folder (`PRIVATE/AVCHD`, its playlists `.MPL` files) is not read as a disc by **File ▸ Import ▸
+>   Blu-ray…**, which says so: import its recordings, the `.MTS` files in `BDMV/STREAM`, with **File ▸ Import ▸
+>   Asset…**. Each is a clip of its own.
 
 ### H.264 for Direct Inclusion in HD Blu-ray
 
@@ -364,11 +378,13 @@ stays stereo until **Revert to Original** (**File ▸ Transcode**) lets the next
 > - On PAL DVDs, 48 kHz MPEG-1 Layer II (`.mp2`, `.mpa`) also goes in directly. On NTSC DVDs and Blu-rays, it is
 >   converted (NTSC players may not support MPEG audio).
 > - On a DVD, LPCM of more than 2.3 Mbps (96 kHz, 24 bits, or more than two channels) and MPEG audio are sent to the
->   player only as fast as its memory for sound takes them, so up to 0.13 s of the sound of a chapter's end comes with
->   the next chapter on the disc. Where the disc may go elsewhere from a chapter (the next item of a chapter playlist,
->   the chapter's end action, a parental version's other chapter), that sound is put in the chapter, when the pictures
->   after it leave time for that. Where they do not (busy video at the highest bit rate, MPEG audio of 384 kbit/s beside
->   most video), it comes with the next chapter, as before, and is not heard when the player goes elsewhere.
+>   player only as fast as its memory for sound takes them, so up to 0.13 s of the sound of a chapter's end could come
+>   with the next chapter on the disc. That sound is put in the chapter, when the pictures after it leave time for that:
+>   the next chapter starts with its own sound for a player that starts there (from a chapter menu's button or the
+>   remote's chapter keys), and the chapter's end is all heard where the disc goes elsewhere from it (the next item of a
+>   chapter playlist, the chapter's end action, a parental version's other chapter). Where they do not (busy video at
+>   the highest bit rate, MPEG audio of 384 kbit/s beside most video), it comes with the next chapter, as before: a
+>   player that starts at the next chapter may play it first, and one that goes elsewhere does not play it.
 > - The other sound of a DVD (Dolby Digital, DTS, LPCM of up to 2.3 Mbps) goes on the disc 0.2 s before it is heard.
 >   Where the disc may go elsewhere from a chapter, the sound heard to the chapter's end is put in the chapter too, with
 >   the frame heard on both sides of its end, and the next chapter's sound starts with a whole frame (a player that
@@ -390,11 +406,12 @@ Dolby Digital, turn on **Require LPCM for FLAC** in the Disc panel ([16](16-blur
 not cover the sound of slideshows and menus.
 
 When a video file contains multiple audio streams (such as a bilingual MKV), the timeline created from that file gets an
-audio track for each stream (up to 8). See [6.4](06-timelines.md#64-tracks) for how to choose which stream each track
-uses. If the file specifies stream languages (MKV Language, MP4 / MOV per-track language, TS / M2TS language
-descriptors), the tracks adopt those languages and are included on the disc with them. For files where all streams are
-English or no language is specified, they are treated as default values and no language tag is applied (tracks use the
-disc's language).
+audio track for each stream (up to 8: the streams past the eighth get no track, and the status bar names them, as
+`soundStreamsLeftOut` of the command's answer does). See [6.4](06-timelines.md#64-tracks) for how to choose which
+stream each track uses. If the file specifies stream languages (MKV Language, MP4 / MOV per-track language, TS / M2TS
+language descriptors), the tracks adopt those languages and are included on the disc with them. For files where all
+streams are English or no language is specified, they are treated as default values and no language tag is applied
+(tracks use the disc's language).
 
 ### Camcorder DV
 
@@ -430,8 +447,10 @@ in slideshows and in menus.
 >   a HEIC).
 > - Panoramas and large scans can be used as they are: JPEG, PNG, TIFF and GIF files of up to 65,535 pixels each way and
 >   640 megapixels, WebP of up to 80 megapixels (a larger one is refused before it is read, with its size in the
->   message), other pictures of up to 200 megapixels, and Photoshop and PhotoCraft documents of up to 8,192 pixels each
->   way. A photo of 24 megapixels or more is made smaller while it is read, if that leaves more pixels than the disc shows.
+>   message), other pictures of up to 200 megapixels (a HEIC or AVIF picture made of tiles, as phones and cameras write
+>   large ones, of up to 4,096 tiles: one of more is refused before it is read, with their number in the message, and so
+>   is one whose headers are of more than 16,384 boxes, which could hide them), and
+>   Photoshop and PhotoCraft documents of up to 8,192 pixels each way. A photo of 24 megapixels or more is made smaller while it is read, if that leaves more pixels than the disc shows.
 > - HEIC files (`.heic`, `.heif`, `.hif`) are read as smartphones write them. The 4:2:2 `.hif` files of some cameras and
 >   files that hold a burst of pictures cannot be read: export them as JPEG and import those.
 > - The first picture of a GIF is used as an image. A damaged GIF whose data is short of its size shows the rows its data
@@ -443,6 +462,8 @@ in slideshows and in menus.
   audio and converted for the disc.
 - Video stored without loss in an older format is read too: QuickTime Animation in a `.mov`, HuffYUV, UT Video (8-bit)
   and FFV1 in an `.avi`, `.mkv` or `.mov`.
+- Motion JPEG, as older digital cameras record it, is read in a `.mov`, `.avi`, `.mkv` or `.mp4`. At 1080p
+  the monitor may leave pictures out while the computer is busy.
 - Flash Video (`.flv`) is read when its video is H.264, HEVC, AV1 or VP9 and its sound is AAC, MP3, Opus, Dolby Digital
   (AC-3), Dolby Digital Plus (E-AC-3) or FLAC, as OBS and other recorders write it (HEVC, AV1 and the other newer ones in
   the "Enhanced RTMP" form of the recorders since 2023). Of a recording with several video or sound tracks, the first
@@ -461,6 +482,11 @@ in slideshows and in menus.
 - Dolby Digital (AC-3) in a video (MKV, MP4, MOV, AVI, `.mpg`, `.vob`, `.ts`, `.m2ts`) goes onto the audio tracks as it is
   too, in each of its languages: at 48 kHz and up to 448 kbps on a DVD, 640 kbps on a Blu-ray. Faster sound and Dolby
   Digital Plus are converted. (On a DVD, choose **PCM** for the asset's sound to have it converted to PCM.)
+- LPCM in a video (a camera's MOV, an AVCHD recording or a Blu-ray's `.m2ts`, a DVD's `.vob`) is converted to Dolby
+  Digital like other sound: only WAV files go onto the disc as LPCM.
+- A DVD's `.vob` brings its pictures and sound: its subtitles (subpictures), chapters, languages and menus do not come
+  with it. A disc image (`.iso`) and a disc's navigation files (`.IFO`, `.BUP`, `.mpls`, `.clpi`, `.bdmv`, and an AVCHD
+  camcorder's `.MPL`, `.CPI`, `.BDM`) are not imported: the message says what reads the disc.
 - A WAV can hold DTS or Dolby Digital in place of plain sound (a DTS music CD read into the computer, a recorded S/PDIF
   output), which other players play as noise. It is recognized: the DTS goes onto the disc as it is, and the Dolby
   Digital as it is or converted. A DTS music CD has 44.1 kHz, which neither a DVD nor a Blu-ray takes: the project check
@@ -514,7 +540,9 @@ in slideshows and in menus.
 - Right-click in the Project panel and choose **Replace Asset…**: Specify the location for offline assets. If you moved
   or renamed a whole folder, show it one file: it also finds the others that stood beside it in the same arrangement
   (other assets, subtitle pictures, located transcoded files, the ROM content folder, the disc label). Files still in
-  their old place are left alone. **Show in Explorer** is also available.
+  their old place are left alone. The file shown must be of the asset's kind (a video for a video, a sound for a sound,
+  a picture for a picture); another kind is refused and the asset stays as it was. **Show in Explorer** is also
+  available.
 - Files that go while the project is open (a USB stick pulled out, a network drive gone, a folder moved) turn offline by
   themselves, and back once they are there again. DiscCraft looks when its window comes to the front, and every five
   seconds while one is missing or another program has it open.
@@ -726,8 +754,8 @@ horizontally.
 >   to 16:9, for example): each picture keeps its own shape. Trimmed to the part before the change, it goes onto the disc
 >   directly. In a transport or program stream (`.ts`, `.m2ts`, `.mpg`, `.vob`), every picture's header is seen while the
 >   file is read on import, so a part of a few pictures (an advertisement in another shape) is found too. In MP4, MOV and
->   Matroska, 1,024 of the key pictures are looked at (in a recording of three hours, about one each ten seconds), and a
->   shorter part between two of them can be missed.
+>   Matroska, every key picture is looked at after import, while you go on working (a few seconds for a recording of
+>   hours), so a short part is found too.
 > - MPEG-2 for DVD with longer GOPs than DVD-Video allows (more than 18 frames in NTSC, 15 in PAL, counted as they are
 >   shown) is transcoded too; many editing programs and converters write GOPs of half a second to a second. Where only a
 >   few are too long, up to a quarter of what plays, just those are transcoded and the rest goes onto the disc as it is

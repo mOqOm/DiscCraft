@@ -62,6 +62,19 @@ const SCREEN: egui::Vec2 = egui::vec2(1600.0, 1000.0);
 /// Slideshow Manual Advance + Create Slide Subtitle"), and the gesture that made it one.
 pub(crate) const PASSES_AFTER_DOUBLE_CLICK: usize = 2;
 
+/// M6.1473: the window's history ([`Sweep::history`]) has this line where the sweep pressed Escape twice to close what the
+/// window's last gestures opened, back to its own ([`Depth::opened`], not deep), and [`ESCAPED`] where it pressed it once
+/// after an action's run had done what it opened, as [`ui_sweep_replay`] does them again (they were not in it).
+const ESCAPED_TWICE: &str = "(Escape twice)";
+
+/// M6.1473: see [`ESCAPED_TWICE`].
+const ESCAPED: &str = "(Escape)";
+
+/// M6.1473: between a gesture's name and its control's key ([`Control::key`]: its role, name and window) in the window's
+/// history, for [`ui_sweep_replay`] to find the control the sweep did it on. It found the first of that name, and names
+/// repeat (two **オーディオ**, in the Project panel and in Properties): a deep replay went another way 30 to 45 gestures in.
+const KEY_MARK: char = '\u{1f}';
+
 /// What is selected when an action runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pick {
@@ -1939,22 +1952,22 @@ fn record_pass_time(name: &str, took: Duration, path: &[String]) {
 /// (tab-separated): one thing the user did should be one Edit ▸ Undo. M6.1453: but for a double click (two clicks), the
 /// window's whole history is written beside the file too (`<file>.histories/`), for `DISCCRAFT_SWEEP_REPLAY`, and its
 /// name is the line's last column. M6.1463: for a double click too, but for one whose steps all have one label (its two
-/// clicks).
+/// clicks). M6.1473: the steps counted as made ([`disccraft_engine::Session::steps_made`], `made`: the count before),
+/// not by the depth of the history, which stays at [`disccraft_engine::UNDO_LIMIT`] (most of a long sweep's gestures
+/// were never seen to add more than one step). And the settings the window started with (`settings`; the runs of a
+/// process share them) beside its history (`.toml`), as a problem's, for the replay.
 fn record_undo_steps(
     name: &str,
     world: &World,
-    before: usize,
+    made: u64,
     path: &[String],
-    history: &[String],
+    (history, settings): (&[String], Option<&[u8]>),
 ) {
     static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Some(file) = std::env::var_os("DISCCRAFT_SWEEP_UNDO") else {
         return;
     };
-    let labels = world.app.session.undo_labels();
-    let Some(added) = labels.get(before.min(labels.len())..) else {
-        return;
-    };
+    let added = steps_added(&world.app.session, made);
     if added.len() < 2 {
         return;
     }
@@ -1980,6 +1993,9 @@ fn record_undo_steps(
             .is_ok()
         {
             replay = format!("\t{}", history_file.display());
+            if let Some(settings) = settings {
+                let _ = std::fs::write(history_file.with_extension("toml"), settings);
+            }
         }
     }
     let line = format!(
@@ -1998,20 +2014,31 @@ fn record_undo_steps(
     }
 }
 
+/// M6.1473: the labels of the undo steps `session` made since it had made `made` ([`disccraft_engine::Session::steps_made`]),
+/// oldest first: those of the newest steps (an undo or a redo makes none; a full history drops its oldest step for each
+/// new one, so its depth tells nothing there).
+pub(crate) fn steps_added(session: &disccraft_engine::Session, made: u64) -> &[&'static str] {
+    let labels = session.undo_labels();
+    let added = usize::try_from(session.steps_made().saturating_sub(made)).unwrap_or(usize::MAX);
+    labels
+        .get(labels.len().saturating_sub(added)..)
+        .unwrap_or_default()
+}
+
 /// M6.1453: with `DISCCRAFT_SWEEP_ROUNDTRIP=<file>`, each action or gesture that changed the project is checked: Edit ▸
 /// Undo of the steps it added brings back the project as it was, Edit ▸ Redo brings back what it made, and the project
 /// saved and opened again (as File ▸ Open does) is the same. What fails is written to the end of that file as a line:
 /// the check (`undo`, `redo`, `reopen`, and `no step` for a change that made no undo step), the sweep's name, where the
-/// project differs and how, and the gestures that led there (tab-separated). Past [`disccraft_engine::UNDO_LIMIT`] the
-/// oldest step goes as a new one comes: how many a gesture added is not known there, and its undo is not checked.
+/// project differs and how, and the gestures that led there (tab-separated). M6.1473: the steps a gesture added are those
+/// the session counts as made ([`steps_added`]): past [`disccraft_engine::UNDO_LIMIT`] the oldest step goes as a new one
+/// comes, and the depth of the history told too few (one short of full, a gesture of two steps was undone once).
 #[derive(Default)]
 struct RoundTrip {
     /// The project as the last gesture left it: what the next one starts from.
     last: Option<Before>,
     /// The changes checked.
     checked: usize,
-    /// The changes whose undo was not checked: more steps than [`MOST_STEPS_UNDONE`] (M6.1463: and no longer those at
-    /// the undo limit).
+    /// The changes whose undo was not checked: more steps than [`MOST_STEPS_UNDONE`].
     passed_over: usize,
     /// The lines written.
     found: usize,
@@ -2025,6 +2052,8 @@ struct Before {
     document: u64,
     revision: u64,
     steps: usize,
+    /// The steps the session had made ([`disccraft_engine::Session::steps_made`]).
+    made: u64,
     project: disccraft_project::Project,
 }
 
@@ -2034,6 +2063,7 @@ impl Before {
             document: session.document(),
             revision: session.revision,
             steps: session.undo_depth(),
+            made: session.steps_made(),
             project: session.project.clone(),
         }
     }
@@ -2044,6 +2074,7 @@ impl Before {
         self.document == session.document()
             && self.revision == session.revision
             && self.steps == session.undo_depth()
+            && self.made == session.steps_made()
             && self.project.words == session.project.words
     }
 }
@@ -2309,13 +2340,19 @@ impl Sweep {
         base: &HashSet<String>,
         path: &mut Vec<String>,
     ) -> Option<()> {
-        let steps_before = world.app.session.undo_depth();
+        let made_before = world.app.session.steps_made();
         let project_before = self.round_trip_before(world);
         let mut seen = self.pass(world, Vec::new(), egui::Modifiers::NONE, action, path, true)?;
         for _ in 0..2 {
             seen = self.pass(world, Vec::new(), egui::Modifiers::NONE, None, path, true)?;
         }
-        record_undo_steps(&self.name, world, steps_before, path, &self.history);
+        record_undo_steps(
+            &self.name,
+            world,
+            made_before,
+            path,
+            (&self.history, self.settings.as_deref()),
+        );
         self.check_round_trip(world, project_before, path);
         // The window's own controls once per selection (all of them in the run with nothing run), the ones an action
         // opened once for that action.
@@ -2347,6 +2384,7 @@ impl Sweep {
             let limited = action.is_none() && since_base >= self.depth.opened;
             if limited && since_base == self.depth.opened {
                 since_base += 1;
+                self.history.push(ESCAPED_TWICE.to_owned());
                 for _ in 0..2 {
                     let none = egui::Modifiers::NONE;
                     let _ = self.pass(
@@ -2401,7 +2439,8 @@ impl Sweep {
                 since_base += 1;
             }
             path.push(control.label.clone());
-            self.history.push(control.label.clone());
+            self.history
+                .push(format!("{}{KEY_MARK}{}", control.label, control.key));
             if std::env::var_os("DISCCRAFT_SWEEP_TRACE").is_some() {
                 eprintln!("{}: {}", self.name, path.join(" ▸ "));
             }
@@ -2410,10 +2449,16 @@ impl Sweep {
                 .iter()
                 .map(|shown| shown.key.clone())
                 .collect();
-            let steps_before = world.app.session.undo_depth();
+            let made_before = world.app.session.steps_made();
             let project_before = self.round_trip_before(world);
             seen = self.perform(world, &control, path)?;
-            record_undo_steps(&self.name, world, steps_before, path, &self.history);
+            record_undo_steps(
+                &self.name,
+                world,
+                made_before,
+                path,
+                (&self.history, self.settings.as_deref()),
+            );
             self.check_round_trip(world, project_before, path);
             // Back to the window when what is open has nothing left to do (Escape closes it).
             let done = |seen: &Seen, clicked: &HashSet<String>| {
@@ -2428,6 +2473,7 @@ impl Sweep {
                 world.more(&mut seen, skip);
             }
             if action.is_some() && done(&seen, &self.clicked) {
+                self.history.push(ESCAPED.to_owned());
                 seen = self.pass(
                     world,
                     press(egui::Key::Escape, egui::Modifiers::NONE),
@@ -2654,11 +2700,13 @@ impl Sweep {
         }
         let after = session.project.clone();
         let steps = session.undo_depth();
+        let added = steps_added(session, before.made).len();
         let mut found = Vec::new();
         if !same(&before.project, &after) {
             self.round_trip.checked += 1;
-            if steps > before.steps && steps - before.steps <= MOST_STEPS_UNDONE {
-                let added = steps - before.steps;
+            if added > MOST_STEPS_UNDONE {
+                self.round_trip.passed_over += 1;
+            } else if added > 0 {
                 for _ in 0..added {
                     world.app.undo();
                 }
@@ -2674,43 +2722,10 @@ impl Sweep {
                 if !same(&after, &world.app.session.project) {
                     found.push(("redo", difference(&after, &world.app.session.project)));
                 }
-            } else if steps == before.steps && steps >= disccraft_engine::UNDO_LIMIT {
-                // M6.1463: a full history drops its oldest step for each new one, so the steps it added are as many
-                // undos as bring the project before back (most gestures of a long sweep come here: their undo was not
-                // checked).
-                let mut undone = 0;
-                let mut first = None;
-                let back = loop {
-                    if undone == MOST_STEPS_UNDONE {
-                        break false;
-                    }
-                    world.app.undo();
-                    undone += 1;
-                    let now = &world.app.session.project;
-                    if same(&before.project, now) {
-                        break true;
-                    }
-                    first.get_or_insert_with(|| difference(&before.project, now));
-                };
-                if !back {
-                    let first = first.unwrap_or_default();
-                    found.push((
-                        "undo",
-                        format!("(not back in {MOST_STEPS_UNDONE} undos; after one) {first}"),
-                    ));
-                }
-                for _ in 0..undone {
-                    world.app.redo();
-                }
-                if !same(&after, &world.app.session.project) {
-                    found.push(("redo", difference(&after, &world.app.session.project)));
-                }
             } else if steps == before.steps {
                 found.push(("no step", difference(&before.project, &after)));
-            } else if steps >= before.steps {
-                self.round_trip.passed_over += 1;
             }
-            // (Fewer steps: the gesture was an undo, which takes nothing back.)
+            // (No step made and another depth: the gesture was an undo or a redo, which takes nothing back.)
             if let Some(how) = reopened(&self.dir, &after) {
                 found.push(("reopen", how));
             }
@@ -2980,6 +2995,29 @@ pub(crate) fn filled(dir: &Path) -> (egui::Context, DiscCraftApp) {
     let mut world = World::new(dir, Depth::from_env(), Pick::Menu);
     world.select(Pick::Menu);
     (world.ctx, world.app)
+}
+
+/// The sweep's kinds of selection, in its order.
+const PICKS: [Pick; 10] = [
+    Pick::Nothing,
+    Pick::Asset,
+    Pick::Timeline,
+    Pick::Menu,
+    Pick::PsdMenu,
+    Pick::MenuText,
+    Pick::MenuGraphic,
+    Pick::Slideshow,
+    Pick::Playlist,
+    Pick::ChapterPlaylist,
+];
+
+/// M6.1482: the sweep's project chosen as the sweep's kind of selection number `kind` is (from nothing to a chapter
+/// playlist); `None` past the last.
+pub(crate) fn filled_as(dir: &Path, kind: usize) -> Option<(egui::Context, DiscCraftApp)> {
+    let pick = PICKS.get(kind).copied()?;
+    let mut world = World::new(dir, Depth::from_env(), pick);
+    world.select(pick);
+    Some((world.ctx, world.app))
 }
 
 /// M6.1342: a sweep's time is what its thread works, not what it waits.
@@ -3530,7 +3568,8 @@ fn a_replay_passes_over_the_numbers_of_the_run() {
 }
 
 /// M6.609: replays a window's history the sweep wrote with a problem (`DISCCRAFT_SWEEP_REPLAY=<file>`: the selection,
-/// the action or "(nothing run)", then a gesture's name a line; `DISCCRAFT_SWEEP=deep` when the sweep was deep), and
+/// the action or "(nothing run)", then a gesture's name a line (M6.1473: and its control's key, [`KEY_MARK`]), or
+/// M6.1473 the Escapes it pressed between them ([`ESCAPED_TWICE`]); `DISCCRAFT_SWEEP=deep` when the sweep was deep, and its `DISCCRAFT_SWEEP_SEED`), and
 /// prints how long each gesture's passes took: to see the problem again in a window of its own. Does nothing without
 /// the variable.
 #[test]
@@ -3543,27 +3582,20 @@ fn ui_sweep_replay() {
     let text = std::fs::read_to_string(&file).unwrap();
     let mut lines = text.lines();
     let pick_name = lines.next().unwrap_or_default();
-    let pick = [
-        Pick::Nothing,
-        Pick::Asset,
-        Pick::Timeline,
-        Pick::Menu,
-        Pick::PsdMenu,
-        Pick::MenuText,
-        Pick::MenuGraphic,
-        Pick::Slideshow,
-        Pick::Playlist,
-        Pick::ChapterPlaylist,
-    ]
-    .into_iter()
-    .find(|pick| format!("{pick:?}") == pick_name)
-    .unwrap_or_else(|| panic!("no selection {pick_name:?}"));
+    let pick = PICKS
+        .into_iter()
+        .find(|pick| format!("{pick:?}") == pick_name)
+        .unwrap_or_else(|| panic!("no selection {pick_name:?}"));
     let action_name = lines.next().unwrap_or_default();
     let action = Action::ALL
         .into_iter()
         .find(|action| format!("{action:?}") == action_name);
     let depth = Depth::from_env();
-    let dir = std::env::temp_dir().join(format!("disccraft-sweep-replay-{}", std::process::id()));
+    // (M6.1473: named as the sweep's, as what the window says of its files is compared: it said "replay".)
+    let dir = std::env::temp_dir().join(format!(
+        "disccraft-sweep-{}-{pick_name}-0",
+        std::process::id()
+    ));
     let mut sweep = Sweep {
         name: "replay".to_owned(),
         history: Vec::new(),
@@ -3585,20 +3617,56 @@ fn ui_sweep_replay() {
     world.select(pick);
     let mut path = vec![pick_name.to_owned(), action_name.to_owned()];
     let none = egui::Modifiers::NONE;
+    // (M6.1473: with `DISCCRAFT_SWEEP_ROUNDTRIP`, its undos and redos too, as the sweep did them.)
+    let project_before = sweep.round_trip_before(&world);
     let mut seen = sweep.pass(&mut world, Vec::new(), none, action, &path, true);
     for _ in 0..2 {
         seen = sweep.pass(&mut world, Vec::new(), none, None, &path, true);
     }
-    for (step, label) in lines.enumerate() {
+    sweep.check_round_trip(&mut world, project_before, &path);
+    for (step, line) in lines.enumerate() {
         let Some(mut shown) = seen.take() else {
             println!("the window stopped (a panic) before step {step}");
             break;
         };
+        // M6.1473: the control's key after its name (none in a history written before).
+        let (label, key) = line
+            .split_once(KEY_MARK)
+            .map_or((line, None), |(label, key)| (label, Some(key)));
+        // M6.1473: the Escapes the sweep pressed between gestures.
+        if label == ESCAPED_TWICE {
+            for _ in 0..2 {
+                let _ = sweep.pass(
+                    &mut world,
+                    press(egui::Key::Escape, none),
+                    none,
+                    None,
+                    &path,
+                    false,
+                );
+            }
+            seen = sweep.pass(&mut world, Vec::new(), none, None, &path, true);
+            continue;
+        }
+        if label == ESCAPED {
+            seen = sweep.pass(
+                &mut world,
+                press(egui::Key::Escape, none),
+                none,
+                None,
+                &path,
+                true,
+            );
+            continue;
+        }
         let find = |shown: &Seen| {
             shown
                 .controls
                 .iter()
-                .find(|control| same_label(&control.label, label))
+                .find(|control| match key {
+                    Some(key) => same_label(&control.key, key),
+                    None => same_label(&control.label, label),
+                })
                 .cloned()
         };
         let mut control = find(&shown);
@@ -3615,23 +3683,23 @@ fn ui_sweep_replay() {
         };
         path.push(label.to_owned());
         let started = Instant::now();
-        let steps_before = world.app.session.undo_depth();
+        let made_before = world.app.session.steps_made();
+        let project_before = sweep.round_trip_before(&world);
         seen = sweep.perform(&mut world, &control, &mut path);
         let took = started.elapsed().as_secs_f64();
         if took > 0.5 {
             println!("step {step}: {took:.2} s  {label}");
         }
         // M6.1453: the undo steps a gesture added, when more than one (as `DISCCRAFT_SWEEP_UNDO` notes them).
-        let labels = world.app.session.undo_labels();
-        if let Some(added) = labels.get(steps_before.min(labels.len())..)
-            && added.len() > 1
-        {
+        let added = steps_added(&world.app.session, made_before);
+        if added.len() > 1 {
             println!(
                 "step {step}: {} undo steps  {label}: {}",
                 added.len(),
                 added.join(" + ")
             );
         }
+        sweep.check_round_trip(&mut world, project_before, &path);
     }
     let _ = std::fs::remove_dir_all(&dir);
     for (what, path) in &sweep.report.problems {

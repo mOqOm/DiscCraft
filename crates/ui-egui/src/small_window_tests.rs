@@ -274,3 +274,40 @@ fn a_field_ends_with_its_sheet() {
     output.textures_delta.clear();
     assert!((200.0..=300.0).contains(&field), "{field}");
 }
+
+/// M6.1546: Audio Hardware Settings is whole in both languages: with the device's own buffer size, the English "The
+/// device's own" beside the Samples slider left the Default button only "…" (the manual's picture of the dialog showed
+/// it so).
+#[test]
+fn the_audio_hardware_settings_are_whole() {
+    let dir = disccraft_test_support::TempDir::new("audio-hardware").unwrap();
+    for (language, _) in languages() {
+        let mut window = filled(dir.path(), language, (egui::vec2(1600.0, 1000.0), 1.0));
+        window.app.prefs.open = true;
+        window.app.prefs.category = crate::prefs::PrefsCategory::AudioVideo;
+        window.app.audio_hardware = Some(crate::prefs::AudioHardware::default());
+        let _ = window.settle();
+        let _ = window.settle();
+        let dialog = crate::widgets::dialog_shown(&window.ctx, "audio_hardware_dialog")
+            .expect("Audio Hardware Settings is open");
+        // A button with too little room shows "…" in place of its text.
+        let inside: Vec<_> = window
+            .shown
+            .iter()
+            .filter(|(_, at)| dialog.contains_rect(*at))
+            .map(|(text, _)| text.as_str())
+            .collect();
+        let default = tl!("Default");
+        assert!(
+            inside.contains(&default) && !inside.contains(&"…"),
+            "{}: {inside:?}",
+            language.code()
+        );
+        let cut: Vec<_> = window
+            .cut
+            .iter()
+            .filter(|cut| dialog.contains_rect(cut.seen))
+            .collect();
+        assert!(cut.is_empty(), "{}: {cut:?}", language.code());
+    }
+}

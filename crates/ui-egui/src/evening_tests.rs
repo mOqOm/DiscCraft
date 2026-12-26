@@ -430,6 +430,61 @@ fn photos_saved_in_another_app_are_shown_anew() {
     );
 }
 
+/// M6.1558: a photo still being written when the files were looked at waits until it is written, however late the window
+/// takes the answer (a busy computer): it was read as if it were done once the answer came more than two seconds after it
+/// was written, together with the one saved before it (M6.1169's "read again: 2" at once, in place of the first alone).
+#[test]
+fn a_photo_being_written_when_looked_at_waits_however_late_the_answer_is() {
+    let photo = |path: &Path, width: u32| {
+        let file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut png = png::Encoder::new(file, width, 48);
+        png.set_color(png::ColorType::Grayscale);
+        let mut png = png.write_header().unwrap();
+        png.write_image_data(&vec![128; (width * 48) as usize])
+            .unwrap();
+    };
+    let dir = disccraft_test_support::TempDir::new("photo-late").unwrap();
+    let paths = ["beach.png", "harbour.png"].map(|name| dir.join(name));
+    for path in &paths {
+        photo(path, 96);
+    }
+    let mut window = Window::new();
+    window.app.language = Language::En;
+    window.app.new_project();
+    for path in &paths {
+        let _ = window.run("asset.import", json!({ "path": path }));
+    }
+    let _ = window.settle_media();
+    window.focus(false);
+    let _ = window.settle();
+    // The first saved a while ago, the second just now.
+    photo(&paths[0], 64);
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let first = std::fs::File::options().write(true).open(&paths[0]);
+    first.unwrap().set_modified(earlier).unwrap();
+    photo(&paths[1], 64);
+    window.app.status.clear();
+    // The look starts on the next pass, and its answer is taken a pass later, when the second is three seconds old.
+    window.app.file_watch.held = 1;
+    window.focus(true);
+    let _ = window.pass(Vec::new());
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    // The first alone, then both.
+    let both = "Files saved by another app, read again: 2 (beach";
+    let told = |window: &Window| {
+        let status = &window.app.status;
+        status.starts_with("Updated beach") || status.starts_with(both)
+    };
+    assert!(until(&mut window, told), "{}", window.app.status);
+    assert!(
+        window.app.status.starts_with("Updated beach"),
+        "{}",
+        window.app.status
+    );
+    let says = |window: &Window| window.app.status.starts_with(both);
+    assert!(until(&mut window, says), "{}", window.app.status);
+}
+
 /// M6.1064: the computer is asked to stay awake while a job runs, the window minimized or not, and while a film plays in
 /// sight; not after.
 #[test]

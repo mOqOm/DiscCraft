@@ -18,6 +18,22 @@ use crate::sandbox::Sandbox;
 /// The window's size (points).
 const SCREEN: egui::Vec2 = egui::vec2(1600.0, 1000.0);
 
+/// M6.1528: does `attempt`, a playback, until it goes as wanted (`Ok`). One that did not (`Err`: what came instead) fails the
+/// test, unless the playback itself says that it fell behind (`true`: a clip not ready in time, or left behind): then the
+/// computer was too busy for it, and it is played again.
+#[track_caller]
+pub(crate) fn unless_behind(mut attempt: impl FnMut() -> Result<(), (String, bool)>) {
+    let started = std::time::Instant::now();
+    while let Err((found, behind)) = attempt() {
+        assert!(behind, "in time: {found}");
+        assert!(
+            started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+            "never in time: {found}"
+        );
+        eprintln!("played again (it fell behind): {found}");
+    }
+}
+
 /// A window of DiscCraft with no project's welcome screen, in the sandbox (no program started, no disc written, no
 /// sound played, no update asked for); file dialogs are cancelled unless [`Window::answer_dialogs`] says otherwise.
 pub(crate) struct Window {
@@ -34,6 +50,8 @@ pub(crate) struct Window {
     pub(crate) shown: Vec<(String, egui::Rect)>,
     /// The pictures the last pass painted (a texture and where: the menu viewer's canvas is its menu's).
     pub(crate) images: Vec<(egui::TextureId, egui::Rect)>,
+    /// M6.1489: where each of [`Self::images`] was clipped to (the menu viewer's canvas, to what the viewer shows).
+    image_clips: Vec<egui::Rect>,
     /// What assistive technology was told of the last pass, with `ctx.enable_accesskit()` ([`Window::unnamed`]).
     nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
     /// M6.1445: the node assistive technology was told has the keyboard (a control inside a group has it, where egui's
@@ -47,6 +65,8 @@ pub(crate) struct Window {
     /// Whether the UI runtime takes the window's keys before each pass, as the app has it do from eframe's
     /// `raw_input_hook` (`framework_input`): the keys of its window commands (Ctrl+F6 to the next panel).
     pub(crate) runtime_keys: bool,
+    /// M6.1482: the menu bar's rows the UI runtime gave back as chosen (with [`Self::runtime_keys`]), in order.
+    pub(crate) chosen_rows: Vec<crate::menu_model::MenuCommand>,
     /// The pictures a renderer would have ([`Window::keep_pictures`]).
     renderer: Option<crate::graphics::tests::Renderer>,
     _sandbox: Sandbox,
@@ -77,11 +97,13 @@ impl Window {
             cut: Vec::new(),
             shown: Vec::new(),
             images: Vec::new(),
+            image_clips: Vec::new(),
             nodes: Vec::new(),
             focus_marks: Vec::new(),
             told_focus: None,
             outlines: Vec::new(),
             runtime_keys: false,
+            chosen_rows: Vec::new(),
             renderer: None,
             _sandbox: sandbox,
         }
@@ -186,6 +208,10 @@ impl Window {
         let app = &mut self.app;
         if self.runtime_keys {
             app.framework_input(&self.ctx);
+            // The rows the bar takes from this pass's input, by the commands of the frame that laid them out.
+            let chosen = app.fired_menu.iter();
+            let chosen = chosen.filter_map(|command| app.menu_commands.get(command).cloned());
+            self.chosen_rows.extend(chosen);
         }
         let mut output = self.ctx.run_ui(input, |ui| app.ui(ui));
         app.dialogs.show_pending(None::<&eframe::Frame>);
@@ -208,12 +234,16 @@ impl Window {
         }
         let mut shown = Vec::new();
         let mut pictures = Vec::new();
+        let mut clips = Vec::new();
         for clipped in &output.shapes {
             texts(&clipped.shape, clipped.clip_rect, &mut shown);
+            let before = pictures.len();
             images(&clipped.shape, &mut pictures);
+            clips.resize(clips.len() + pictures.len() - before, clipped.clip_rect);
         }
         self.shown = shown;
         self.images = pictures;
+        self.image_clips = clips;
         self.focus_marks.clear();
         for clipped in &output.shapes {
             focus_marks(&clipped.shape, &mut self.focus_marks);
@@ -460,6 +490,23 @@ impl Window {
             .max_by(|one, other| one.area().total_cmp(&other.area()))
             .expect("the menu's picture painted");
         crate::menu_editor::to_canvas(rect, (cached.width, cached.height), canvas)
+    }
+
+    /// M6.1489: what the Menu Viewer shows (the part of it its menu's picture is clipped to: where the menu and its ground
+    /// can be seen, its scroll bars with it).
+    pub(crate) fn menu_viewer_shown(&self) -> egui::Rect {
+        let cached = self
+            .app
+            .menu_texture
+            .as_ref()
+            .expect("a menu in the viewer");
+        self.images
+            .iter()
+            .zip(&self.image_clips)
+            .filter(|((texture, _), _)| *texture == cached.handle.id())
+            .max_by(|((_, one), _), ((_, other), _)| one.area().total_cmp(&other.area()))
+            .map(|(_, clip)| *clip)
+            .expect("the menu's picture painted")
     }
 
     /// Where the last pass painted the last of the texts `text` (its centre).

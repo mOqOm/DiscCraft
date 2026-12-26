@@ -107,6 +107,8 @@ const UNNAMED: &[(&str, fn(&Value, &mut dyn OpenProject) -> Uses)] = &[
     ("timeline.importBluray", of_bluray_import),
     ("menu.importBluray", of_bluray_import),
     ("preview.open", of_built_disc),
+    ("menu.pasteObjects", of_pasted_layers),
+    ("menu.replacePsdLayer", of_replaced_layer),
 ];
 
 /// Whether [`unnamed_files`] knows `command`.
@@ -367,6 +369,37 @@ fn of_bluray_import(params: &Value, open: &mut dyn OpenProject) -> Uses {
         );
     }
     Ok(uses)
+}
+
+/// M6.1498: the folder of the project's menu files, where the images of the PSD layers pasted are written once the
+/// project has a file (before that, the temporary folder).
+fn of_pasted_layers(params: &Value, open: &mut dyn OpenProject) -> Uses {
+    let layers = params
+        .get("psdLayers")
+        .and_then(Value::as_array)
+        .is_some_and(|layers| !layers.is_empty());
+    if !layers {
+        return Ok(Vec::new());
+    }
+    Ok(open.file()?.map_or_else(Vec::new, |own| {
+        let folder = crate::own_files::menu_folder_of(&own);
+        vec![
+            FileUse::write(folder, "the folder of the project's menu files", SAVE_FIRST)
+                .with_contents(),
+        ]
+    }))
+}
+
+/// M6.1525: the folder of the project's menu files, which a menu's PSD written again with a still in its replacement
+/// layer goes into.
+fn of_replaced_layer(_: &Value, open: &mut dyn OpenProject) -> Uses {
+    Ok(open.file()?.map_or_else(Vec::new, |own| {
+        let folder = crate::own_files::menu_folder_of(&own);
+        vec![
+            FileUse::write(folder, "the folder of the project's menu files", SAVE_FIRST)
+                .with_contents(),
+        ]
+    }))
 }
 
 /// The folders of a built disc in the folder chosen.

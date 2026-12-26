@@ -67,10 +67,18 @@ enum Sub {
         project: PathBuf,
         command: String,
         params: Option<String>,
+        /// Save over the project's file also when another program saved it after this command opened it (M6.1504:
+        /// else it ends with an error and writes nothing)
+        #[arg(long)]
+        replace: bool,
     },
     Run {
         project: PathBuf,
         script: PathBuf,
+        /// Save over the project's file also when another program saved it after the script opened it (M6.1504: else
+        /// the script ends with an error and writes nothing)
+        #[arg(long)]
+        replace: bool,
     },
     Inspect {
         project: PathBuf,
@@ -179,6 +187,10 @@ enum Sub {
         /// Print JSON (what was checked, and each problem's severity, kind, file, object and message)
         #[arg(long)]
         json: bool,
+        /// Of a folder that holds both a DVD-Video and a Blu-ray (each is told), the one to check: `dvd` (the default)
+        /// or `bd` (M6.1532)
+        #[arg(long, value_parser = ["dvd", "bd"])]
+        format: Option<String>,
     },
     /// Read the disc in a recorder back and compare it with a disc image, sector by sector (M9.38)
     Verify {
@@ -204,10 +216,10 @@ enum Sub {
         #[arg(long)]
         out: PathBuf,
         /// The printable ring's inner diameter in mm, as the disc's package says (a "wide printable" disc 22,
-        /// others 43)
+        /// others 43): 15 to 120, at least 1 mm less than the outer one
         #[arg(long, default_value_t = 22.0)]
         inner: f32,
-        /// The printable ring's outer diameter in mm
+        /// The printable ring's outer diameter in mm (up to 120)
         #[arg(long, default_value_t = 118.0)]
         outer: f32,
         /// Pixels an inch of a PSD (150 to 600)
@@ -232,6 +244,9 @@ enum Sub {
 
 fn main() -> ExitCode {
     disccraft_platform::bound_transcodes_by_memory();
+    // M6.1545: what a build or a check let go is given back to the system a second or two after, also while `mcp`
+    // waits for the next command.
+    disccraft_platform::give_back_memory_in_time();
     // M12.40: DISCCRAFT_HARDWARE_ENCODER=1 encodes HD H.264 on the system's hardware encoder (as the application's
     // Preferences ▸ Memory does), falling back to the CPU.
     if std::env::var_os("DISCCRAFT_HARDWARE_ENCODER").is_some_and(|value| value == "1") {
@@ -319,8 +334,13 @@ fn run(cli: Cli) -> Result<(), String> {
             project,
             command,
             params,
-        } => exec_command(&project, &command, params.as_deref()),
-        Sub::Run { project, script } => run_script(&project, &script),
+            replace,
+        } => exec_command(&project, &command, params.as_deref(), replace),
+        Sub::Run {
+            project,
+            script,
+            replace,
+        } => run_script(&project, &script, replace),
         Sub::Inspect { project, json } => inspect_project(&project, json),
         Sub::Mcp {
             bridge,
@@ -392,7 +412,8 @@ fn run(cli: Cli) -> Result<(), String> {
             path,
             streams,
             json,
-        } => check_disc::run(&path, streams, json),
+            format,
+        } => check_disc::run(&path, streams, json, format.as_deref()),
         Sub::Verify { image, recorder } => verify_disc(&image, recorder.as_deref()),
         Sub::DiscInfo { recorder } => disc_info(recorder.as_deref()),
         Sub::DiscLabel {
@@ -479,6 +500,30 @@ fn verify_disc(image: &Path, wanted: Option<&str>) -> Result<(), String> {
 /// Writes the project's disc label to `out` (M6.506): the picture of the menu named `menu` (default: the one the disc
 /// plays first; `none`: white), the disc's name, and its named chapters when `chapters`. With `link`, links it to
 /// the project and saves the project (M6.509).
+/// M6.1533: the printable ring and the resolution `disc-label` is given, as the label can be made with them: the ring's
+/// diameters within the disc and past its hole ([`disccraft_menu::label::PRINTABLE_MM`]), the inner one at least 1 mm
+/// less, and 150 to 600 dpi. The label crate took others in, and the command said what it was given ("at 0 dpi",
+/// "printable from 130 to 100 mm", NaN) of a label made otherwise.
+fn label_sizes(inner_mm: f32, outer_mm: f32, dpi: f32) -> Result<(), String> {
+    use disccraft_menu::label::{DPI_RANGE, PRINTABLE_MM};
+    let within = |mm: f32| mm.is_finite() && PRINTABLE_MM.contains(&mm);
+    if !within(inner_mm) || !within(outer_mm) || inner_mm > outer_mm - 1.0 {
+        return Err(format!(
+            "--inner and --outer are the printable ring's diameters, from {} to {} mm, the inner one at least 1 mm less than the outer one (they were {inner_mm} and {outer_mm})",
+            PRINTABLE_MM.start(),
+            PRINTABLE_MM.end()
+        ));
+    }
+    if !(dpi.is_finite() && DPI_RANGE.contains(&dpi)) {
+        return Err(format!(
+            "--dpi is from {} to {} (it was {dpi})",
+            DPI_RANGE.start(),
+            DPI_RANGE.end()
+        ));
+    }
+    Ok(())
+}
+
 fn disc_label(
     project: &Path,
     out: &Path,
@@ -487,6 +532,7 @@ fn disc_label(
     (chapters, link): (bool, bool),
 ) -> Result<(), String> {
     use disccraft_menu::label::{self, DiscLabel, LabelNames};
+    label_sizes(inner_mm, outer_mm, dpi)?;
     let mut session = Session::open(project).map_err(|error| error.to_string())?;
     let project_data = &session.project;
     let chosen = match menu.map(str::trim) {
@@ -860,18 +906,23 @@ fn list_commands(json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn exec_command(project: &Path, command: &str, params: Option<&str>) -> Result<(), String> {
+fn exec_command(
+    project: &Path,
+    command: &str,
+    params: Option<&str>,
+    replace: bool,
+) -> Result<(), String> {
     let params = parse_params(params)?;
     let mut session = open_session(project)?;
 
     let result = session.execute(command, &params)?;
     print_json_pretty(&result)?;
-    save_if_dirty(&mut session, project)?;
+    save_if_dirty(&mut session, project, replace)?;
 
     Ok(())
 }
 
-fn run_script(project: &Path, script: &Path) -> Result<(), String> {
+fn run_script(project: &Path, script: &Path, replace: bool) -> Result<(), String> {
     let metadata = fs::metadata(script).map_err(|error| format!("cannot read script: {error}"))?;
     if metadata.len() > MAX_SCRIPT_BYTES {
         return Err("script larger than 16 MiB".to_string());
@@ -910,7 +961,7 @@ fn run_script(project: &Path, script: &Path) -> Result<(), String> {
         say(&text)?;
     }
 
-    save_if_dirty(&mut session, project)?;
+    save_if_dirty(&mut session, project, replace)?;
     Ok(())
 }
 
@@ -943,21 +994,15 @@ fn build_project(
 
     let mut session = Session::open(project)?;
     // M6.1066: told before hours of work, not after them.
-    let free = disccraft_platform::disk_room::free_bytes;
-    if let Some(warning) = room::warning(&session, (output, out), cache, free) {
+    for warning in warnings_before_build(
+        &session,
+        (output, out),
+        cache,
+        disccraft_platform::disk_room::free_bytes,
+    ) {
         use std::io::Write;
         // A closed error stream is not a reason to panic.
         let _ = writeln!(std::io::stderr(), "{warning}");
-    }
-    // M6.1149: and what will not move smoothly in the Blu-ray format that was chosen. M6.1375: and what is wrong with the
-    // disc but does not stop its build (a link that leads to nothing): the window asks whether to go on.
-    let goes_on = disccraft_build::certain_stops(&session.project).is_empty();
-    let problems = disccraft_check::check_project(&session.project).into_iter();
-    for problem in problems.filter(|problem| {
-        problem.code == "picturesLeftOut" || (goes_on && problem.severity == Severity::Error)
-    }) {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "warning: {}", problem.message);
     }
     let mut params = Map::new();
     params.insert("output".to_string(), Value::String(output.to_string()));
@@ -980,6 +1025,42 @@ fn build_project(
 
     let result = session.execute("build.start", &Value::Object(params))?;
     print_build_summary(&result)
+}
+
+/// What [`build_project`] tells before the build of `session`'s project to the `output` (its kind and its path): that there
+/// is not room for it (`free`, the room of a folder), that a disc of the other kind made before is in the folder, what will
+/// not move smoothly in the Blu-ray format that was chosen (M6.1149) and what is wrong with the disc but does not stop its
+/// build (M6.1375: a link that leads to nothing; the window asks whether to go on).
+///
+/// M6.1539: they look at the files once (M6.1431's look, as the window's estimate and check have it): what the build
+/// leaves off the disc is found once for the three, and each file is asked about once. They each found it again: of 1,000
+/// H.264 files on a Blu-ray, 11 of the 19 seconds before a build with nothing to transcode began to write. The look ends
+/// here, before the build, which writes files.
+fn warnings_before_build(
+    session: &Session,
+    output: (&str, &Path),
+    cache: Option<&Path>,
+    free: fn(&Path) -> Option<u64>,
+) -> Vec<String> {
+    let _look = disccraft_engine::OneLook::new();
+    let mut warnings = Vec::new();
+    warnings.extend(room::warning(session, output, cache, free));
+    // M6.1532: and a disc of the other kind made before in the same folder, which the build leaves as it is.
+    warnings.extend(room::other_disc_warning(
+        session.project.settings.kind,
+        output,
+    ));
+    let goes_on = disccraft_build::certain_stops(&session.project).is_empty();
+    let problems = disccraft_check::check_project(&session.project).into_iter();
+    warnings.extend(
+        problems
+            .filter(|problem| {
+                problem.code == "picturesLeftOut"
+                    || (goes_on && problem.severity == Severity::Error)
+            })
+            .map(|problem| format!("warning: {}", problem.message)),
+    );
+    warnings
 }
 
 /// `build-from` (M6.754): the output made from the disc made before at `source` (a folder or an image), as the
@@ -1008,6 +1089,12 @@ fn build_from(
         project_cache: None,
     };
     let report = disccraft_build::build_from_source(&project, &source, &options, &mut |_, _| {})?;
+    // M6.1532: a folder made from an image beside a disc of the other kind made before, which stays as it is (the kind
+    // of the image is known once it is read).
+    if let Some(warning) = room::other_disc_line(path, &report.other_discs) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{warning}");
+    }
     // In MiB, as `build` says it.
     let tenths = (report.total_bytes.saturating_mul(10) + (1 << 19)) >> 20;
     say(&format!("Wrote: {}", report.output.display()))?;
@@ -1090,12 +1177,29 @@ fn open_session(project: &Path) -> Result<Session, String> {
 /// Saves what the commands changed: in the project's own file (the one the last `file.open` or `file.saveAs` went to,
 /// M6.965: it was written over the first one), or for a project without one (`file.new`) in `project`, the file on the
 /// command line.
-fn save_if_dirty(session: &mut Session, project: &Path) -> Result<(), String> {
+///
+/// M6.1504: not over another program's save of the project's file after it was opened here (another `run`, the window),
+/// unless `replace`: the error says what to do (two runs on one project both ended well, and the last one's changes
+/// replaced the other's without a word).
+fn save_if_dirty(session: &mut Session, project: &Path, replace: bool) -> Result<(), String> {
     if session.dirty {
         let target = session
             .path
             .clone()
             .unwrap_or_else(|| project.to_path_buf());
+        if replace {
+            session.take_file_as_it_is();
+        }
+        if let Some(change) = session.outside_change(&target) {
+            return Err(format!(
+                "{}: {} ({} bytes then, {} now), so the changes were not written: run again (it opens the file as it \
+                 is now), or give --replace to put them over the other program's",
+                change.path.display(),
+                disccraft_engine::SAVED_OUTSIDE,
+                change.was,
+                change.now
+            ));
+        }
         session
             .save(Some(&target))
             .map_err(|error| error.to_string())?;
@@ -1136,5 +1240,106 @@ fn say(text: &str) -> Result<(), String> {
             Err(format!("cannot write the output: {error}"))
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod warning_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use disccraft_engine::Session;
+    use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
+    use disccraft_mpeg2venc::{Frame420, Standard};
+
+    /// M6.1539: the warnings before a build look at the files once: of 40 short MPEG-2 files, each on a timeline of its
+    /// own that nothing leads to, the system is asked about each once on this thread (the space the build needs, what
+    /// the build leaves off the disc and what is wrong with it each asked again of every file).
+    #[test]
+    fn the_warnings_before_a_build_ask_of_each_file_once() {
+        let frame = Frame420 {
+            width: 720,
+            height: 480,
+            y: vec![90; 720 * 480],
+            cb: vec![120; 360 * 240],
+            cr: vec![140; 360 * 240],
+        };
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: Standard::Ntsc,
+            gop_size: 6,
+            bitrate: 4_000_000,
+            max_bitrate: 8_000_000,
+            wide: false,
+            format: Format::Sd,
+            pulldown: false,
+        })
+        .unwrap();
+        let mut stream: Vec<u8> = (0..12)
+            .flat_map(|_| encoder.encode_frame(&frame).unwrap())
+            .collect();
+        stream.extend(encoder.finish());
+        let dir = disccraft_test_support::TempDir::new("cli-warnings-look").unwrap();
+        let mut session = Session::new();
+        let files = 40;
+        for n in 0..files {
+            let file = dir.join(format!("clip{n:02}.m2v"));
+            std::fs::write(&file, &stream).unwrap();
+            let video = session.project.add_asset(&file).unwrap();
+            let _ = session.project.add_timeline(video, None).unwrap();
+        }
+        let out = dir.join("disc");
+        let stats = disccraft_transcode::file_stats();
+        let warnings =
+            super::warnings_before_build(&session, ("folder", &out), None, |_| Some(u64::MAX));
+        let asked = disccraft_transcode::file_stats() - stats;
+        assert!(
+            asked <= files,
+            "asked {asked} times of {files} files: {warnings:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::label_sizes;
+
+    /// M6.1533: `disc-label` refuses a printable ring and a resolution the label is not made with, and says what it
+    /// takes; the packages' rings (22 or 43 to 118 mm) and 150 to 600 dpi are taken.
+    #[test]
+    fn a_label_of_sizes_it_is_not_made_with_is_refused() {
+        for (inner, outer, dpi) in [
+            (22.0, 118.0, 300.0),
+            (43.0, 118.0, 600.0),
+            (15.0, 120.0, 150.0),
+            (59.0, 60.0, 300.0),
+        ] {
+            assert_eq!(
+                label_sizes(inner, outer, dpi),
+                Ok(()),
+                "{inner} {outer} {dpi}"
+            );
+        }
+        for (inner, outer) in [
+            (130.0, 100.0),
+            (22.0, 200.0),
+            (10.0, 118.0),
+            (60.0, 60.5),
+            (f32::NAN, 118.0),
+            (22.0, f32::INFINITY),
+        ] {
+            let said = label_sizes(inner, outer, 300.0).unwrap_err();
+            assert!(
+                said.starts_with(
+                    "--inner and --outer are the printable ring's diameters, from 15 to 120 mm"
+                ),
+                "{said}"
+            );
+        }
+        for dpi in [0.0, 149.0, 601.0, f32::NAN, -300.0] {
+            let said = label_sizes(22.0, 118.0, dpi).unwrap_err();
+            assert!(
+                said.starts_with("--dpi is from 150 to 600 (it was "),
+                "{said}"
+            );
+        }
     }
 }

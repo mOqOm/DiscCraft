@@ -174,6 +174,9 @@ fn mirrored(frame: &VideoFrame, mirror: Mirror) -> VideoFrame {
             mirror,
             (0, 0),
         ))),
+        // M9.182: a decoder's NV12 textures are given only to FilmCraft's GPU layer planner that asks for them, never
+        // here; one would stay as it is.
+        PixelData::Nv12(_) => return frame.clone(),
     };
     let (width, height, par) = if sides {
         (frame.height, frame.width, (frame.par.1, frame.par.0))
@@ -308,6 +311,7 @@ mod tests {
             audio_streams: Vec::new(),
             container: "MP4".to_owned(),
             start_timecode: None,
+            drop_frame_timecode: false,
             file_size: None,
         };
         let source = Arc::new(Mirrored {

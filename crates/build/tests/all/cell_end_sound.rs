@@ -4,13 +4,14 @@
 //! sectors, and ffmpeg's DVD navigation (libdvdnav, an outside oracle) plays the timeline and the playlist with all of
 //! their sound, without an error. M6.1440: so too the sound that goes ahead of its buffer's room (Dolby Digital, 16-bit
 //! 48 kHz LPCM, DTS), and the next cell's first Dolby Digital or DTS packet starts with a frame (none runs on into it).
+//! M6.1488: and at the start of each chapter, where a player may start, of the sound that waits for room.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use disccraft_build::{BuildOptions, OutputKind, build};
-use disccraft_project::{AudioTrack, Link, Project, Tick, VideoStandard};
+use disccraft_project::{AudioTrack, Link, Project, Tick, TimelineId, VideoStandard};
 use disccraft_test_support::{TempDir, ffmpeg_dvd, ffprobe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Ticks a second (filmcraft-time's).
@@ -35,12 +36,16 @@ fn packets(ffprobe: &Path, vob: &Path, stream: &str) -> Vec<(f64, u64)> {
 }
 
 /// How long the sound and the pictures of DVD title `title` of the disc in `disc` play through ffmpeg's DVD navigation
-/// (seconds; pictures of `frame` seconds), and the errors it told.
-fn played(ffmpeg: &Path, (disc, frame): (&Path, f64), title: &str) -> (f64, f64, String) {
+/// (seconds; pictures of `frame` seconds), and the errors it told. From its chapter `chapter` on, which ffmpeg goes to as
+/// a chapter menu's button does (M6.1488).
+fn played(
+    ffmpeg: &Path,
+    (disc, frame): (&Path, f64),
+    (title, chapter): (&str, &str),
+) -> (f64, f64, String) {
     let sound = Command::new(ffmpeg)
-        .args([
-            "-v", "error", "-xerror", "-f", "dvdvideo", "-title", title, "-i",
-        ])
+        .args(["-v", "error", "-xerror", "-f", "dvdvideo", "-title", title])
+        .args(["-chapter_start", chapter, "-i"])
         .arg(disc)
         .args([
             "-map", "0:a:0", "-f", "s16le", "-ac", "2", "-ar", "48000", "-",
@@ -48,7 +53,8 @@ fn played(ffmpeg: &Path, (disc, frame): (&Path, f64), title: &str) -> (f64, f64,
         .output()
         .unwrap();
     let pictures = Command::new(ffmpeg)
-        .args(["-v", "error", "-f", "dvdvideo", "-title", title, "-i"])
+        .args(["-v", "error", "-f", "dvdvideo", "-title", title])
+        .args(["-chapter_start", chapter, "-i"])
         .arg(disc)
         .args(["-map", "0:v:0", "-f", "framemd5", "-"])
         .output()
@@ -173,9 +179,8 @@ fn a_cells_sound_is_in_it_where_a_chapter_playlist_leaves_it() {
     }
 }
 
-/// The check of one case; `false` when ffmpeg cannot make its video.
-fn sound_in_cells(ffmpeg: &Path, ffprobe: &Path, case: &Case) -> bool {
-    let dir = TempDir::new("cell-end-sound").unwrap();
+/// The pictures and the sound of `case` made in `dir`: `None` when ffmpeg cannot make its video.
+fn sources(ffmpeg: &Path, case: &Case, dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let (name, tone, coding) = case.sound;
     let (video, sound) = (dir.join("moving.mp4"), dir.join(name));
     let made = Command::new(ffmpeg)
@@ -187,7 +192,7 @@ fn sound_in_cells(ffmpeg: &Path, ffprobe: &Path, case: &Case) -> bool {
         .unwrap();
     if !made.success() {
         eprintln!("ffmpeg cannot make the video (no libx264?); skipping");
-        return false;
+        return None;
     }
     let made = Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -197,11 +202,15 @@ fn sound_in_cells(ffmpeg: &Path, ffprobe: &Path, case: &Case) -> bool {
         .status()
         .unwrap();
     assert!(made.success());
+    Some((video, sound))
+}
 
+/// A project of `case`'s `video` and `sound` in a timeline with chapters at 2 and 4 seconds, and that timeline.
+fn with_chapters(case: &Case, (video, sound): (&Path, &Path)) -> (Project, TimelineId) {
     let mut project = Project::default();
     project.settings.standard = case.standard;
-    let v = project.add_asset(&video).unwrap();
-    let a = project.add_asset(&sound).unwrap();
+    let v = project.add_asset(video).unwrap();
+    let a = project.add_asset(sound).unwrap();
     let t = project.add_timeline(v, Some("Main".to_string())).unwrap();
     project.timeline_mut(t).unwrap().audio.push(AudioTrack {
         more: Vec::new(),
@@ -217,6 +226,33 @@ fn sound_in_cells(ffmpeg: &Path, ffprobe: &Path, case: &Case) -> bool {
             .add_chapter(t, Tick(seconds * TICKS_PER_SECOND), None)
             .unwrap();
     }
+    project.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+    (project, t)
+}
+
+/// Builds `project` into a DVD folder `out`.
+fn built(project: &Project, out: &Path) {
+    build(
+        project,
+        &BuildOptions {
+            output: OutputKind::Folder,
+            path: out.to_path_buf(),
+            cache: None,
+            audio_language: None,
+            project_cache: None,
+        },
+    )
+    .unwrap();
+}
+
+/// The check of one case; `false` when ffmpeg cannot make its video.
+fn sound_in_cells(ffmpeg: &Path, ffprobe: &Path, case: &Case) -> bool {
+    let dir = TempDir::new("cell-end-sound").unwrap();
+    let Some((video, sound)) = sources(ffmpeg, case, &dir) else {
+        return false;
+    };
+    let name = case.sound.0;
+    let (mut project, t) = with_chapters(case, (&video, &sound));
     // The second chapter goes on to the third by its end action: the second cell is left too (and the playlist does not
     // come into the third cell with the end of the second's sound, which ffmpeg would play there).
     let timeline = project.timeline_mut(t).unwrap();
@@ -229,19 +265,8 @@ fn sound_in_cells(ffmpeg: &Path, ffprobe: &Path, case: &Case) -> bool {
             .add_chapter_playlist_entry(playlist, chapter, None)
             .unwrap();
     }
-    project.settings.first_play = Link::Timeline { id: t, chapter: 0 };
     let out = dir.join("disc");
-    build(
-        &project,
-        &BuildOptions {
-            output: OutputKind::Folder,
-            path: out.clone(),
-            cache: None,
-            audio_language: None,
-            project_cache: None,
-        },
-    )
-    .unwrap();
+    built(&project, &out);
 
     let video_ts = out.join("VIDEO_TS");
     let ifo = std::fs::read(video_ts.join("VTS_01_0.IFO")).unwrap();
@@ -273,7 +298,7 @@ fn sound_in_cells(ffmpeg: &Path, ffprobe: &Path, case: &Case) -> bool {
 
     // The playlist plays as long a sound as its pictures; the timeline too.
     for title in ["1", "2"] {
-        let (heard, seen, errors) = played(ffmpeg, (&out, case.frame), title);
+        let (heard, seen, errors) = played(ffmpeg, (&out, case.frame), (title, "1"));
         assert!(errors.is_empty(), "{name}, {title}: {errors}");
         assert!(
             heard > seen - 0.04,
@@ -281,4 +306,83 @@ fn sound_in_cells(ffmpeg: &Path, ffprobe: &Path, case: &Case) -> bool {
         );
     }
     true
+}
+
+/// The sound packets that are heard before the second and the third cell of the first title of the DVD folder `out`
+/// starts (its first picture) and are in the cell, each cell's.
+fn heard_before_in(ffprobe: &Path, out: &Path) -> Vec<Vec<(f64, u64)>> {
+    let video_ts = out.join("VIDEO_TS");
+    let ifo = std::fs::read(video_ts.join("VTS_01_0.IFO")).unwrap();
+    let vtsi = disccraft_ifo::read_vtsi(&ifo).unwrap();
+    let cells = &vtsi.pgcs[0].cells;
+    assert_eq!(cells.len(), 3);
+    let vob = video_ts.join("VTS_01_1.VOB");
+    let (pictures, sound) = (packets(ffprobe, &vob, "v:0"), packets(ffprobe, &vob, "a:0"));
+    [1, 2]
+        .iter()
+        .map(|&cell| {
+            let next = u64::from(cells[cell].first_sector) * 2048;
+            let (starts, _) = *pictures.iter().find(|(_, pos)| *pos >= next).unwrap();
+            let heard = sound
+                .iter()
+                .filter(|(time, pos)| *time < starts - 0.0005 && *pos >= next);
+            heard.copied().collect()
+        })
+        .collect()
+}
+
+/// M6.1488: a chapter that a chapter menu's button goes to starts with its own sound, also where no chapter playlist or
+/// end action leaves the chapter before it, of the 96 kHz 24-bit LPCM and the 224 kbit/s MPEG audio that wait for room in
+/// their decoder's buffers: none of what is heard before the chapter is in its cell, and ffmpeg's DVD navigation plays as
+/// long a sound as pictures from each chapter on. Before, the next cell had 0.13 s of the LPCM before it and 0.05 s of
+/// the MPEG audio, which VLC played first when it started at the chapter (ffmpeg leaves it off there).
+#[test]
+fn a_chapter_starts_with_its_own_sound() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg_dvd(), ffprobe()) else {
+        eprintln!("ffmpeg with DVD navigation / ffprobe not found; skipping");
+        return;
+    };
+    let cases = [
+        Case {
+            standard: VideoStandard::Ntsc,
+            pictures: "testsrc=size=720x480:rate=30000/1001:duration=6",
+            frame: 1001.0 / 30_000.0,
+            sound: (
+                "tone.wav",
+                "sine=frequency=440:sample_rate=96000:duration=6",
+                &["-ac", "2", "-c:a", "pcm_s24le"],
+            ),
+        },
+        Case {
+            standard: VideoStandard::Pal,
+            pictures: "testsrc=size=720x576:rate=25:duration=6",
+            frame: 0.04,
+            sound: (
+                "tone.mp2",
+                "sine=frequency=440:sample_rate=48000:duration=6",
+                &["-ac", "2", "-c:a", "mp2", "-b:a", "224k"],
+            ),
+        },
+    ];
+    for case in &cases {
+        let dir = TempDir::new("chapter-sound").unwrap();
+        let Some((video, sound)) = sources(&ffmpeg, case, &dir) else {
+            return;
+        };
+        let (project, _) = with_chapters(case, (&video, &sound));
+        let out = dir.join("disc");
+        built(&project, &out);
+        let name = case.sound.0;
+        for (cell, heard) in heard_before_in(&ffprobe, &out).iter().enumerate() {
+            assert!(heard.is_empty(), "{name}: cell {}: {heard:?}", cell + 2);
+        }
+        for chapter in ["1", "2", "3"] {
+            let (heard, seen, errors) = played(&ffmpeg, (&out, case.frame), ("1", chapter));
+            assert!(errors.is_empty(), "{name}, {chapter}: {errors}");
+            assert!(
+                (heard - seen).abs() < 0.04,
+                "{name}, from chapter {chapter}: {heard} s of sound, {seen} s of pictures"
+            );
+        }
+    }
 }

@@ -34,14 +34,16 @@ mod hd_cache;
 mod play;
 mod room;
 mod run;
+mod shown;
 mod sources;
 mod still_size;
 pub(crate) use play::DVD_BITRATE;
 use play::{Play, PlayFormat};
-use room::PlayOnDisc;
+pub(crate) use room::PlayOnDisc;
 pub use room::{menu_play_seconds, menus_cut};
 pub(crate) use room::{plays, sound_seconds, vob_bits};
 use run::Run;
+pub use shown::{MenuTimes, menu_plays_again, menu_times};
 pub use sources::{MenuBytes, MenuSound};
 pub(crate) use still_size::{StillVideo, still_video};
 pub(crate) use still_size::{
@@ -408,6 +410,11 @@ fn still_times(menu: &Menu, nav_menu: &MenuNav) -> Vec<u8> {
     let Some(seconds) = menu.duration_seconds.filter(|_| !nav_menu.post.is_empty()) else {
         return vec![HELD];
     };
+    still_cells(seconds)
+}
+
+/// The still times of the cells of a menu shown for `seconds`.
+fn still_cells(seconds: u32) -> Vec<u8> {
     // In tenths of a second: the picture itself is shown for 0.4 s before each still time.
     let cell = |still: u32| 10 * still + 4;
     let mut left = cell(seconds.clamp(1, MAX_MENU_SECONDS));
@@ -1025,10 +1032,8 @@ fn motion_cache_key(
                 .hash(&mut hasher);
         }
         // M6.797: a picture whose colours are not sRGB's was drawn in the wrong colours.
-        if asset.kind == disccraft_project::AssetKind::Image
-            && disccraft_transcode::has_own_colours(&file)
-        {
-            "in srgb".hash(&mut hasher);
+        if asset.kind == disccraft_project::AssetKind::Image {
+            hash_own_colours(&file, &mut hasher);
         }
         // M6.1049: a PNG stored turned or mirrored was drawn as it is stored.
         if asset.kind == disccraft_project::AssetKind::Image
@@ -1090,16 +1095,17 @@ fn motion_cache_key(
     if hd.is_none() {
         hash_sd_shape(context, menu, &mut hasher);
     }
-    // M6.1096: a background of HDR or wide colours was drawn as an ordinary film's.
     if let MenuBackground::Video { asset, .. } = &menu.background
         && let Some(asset) = context.project.assets.get(asset)
-        && disccraft_transcode::has_wide_colours(&asset.media_file())
     {
-        "wide colours".hash(&mut hasher);
-        // M6.1123: the brightest parts of an HDR film of more light than most were white.
-        if disccraft_transcode::is_bright_film(&asset.media_file()) {
-            "bright film".hash(&mut hasher);
-        }
+        hash_background_colours(&asset.media_file(), &mut hasher);
+    }
+    // M6.1500: a background of MPEG-1 had its colours half a pixel to one side.
+    if let MenuBackground::Video { asset, .. } = &menu.background
+        && let Some(asset) = context.project.assets.get(asset)
+        && disccraft_transcode::has_chroma_between(&asset.media_file())
+    {
+        "chroma between".hash(&mut hasher);
     }
     // M6.838: a background's first picture was the one before its file's cut.
     if let MenuBackground::Video { asset, .. } = &menu.background
@@ -1117,6 +1123,41 @@ fn motion_cache_key(
     hash_place_on_disc(context, menu, &mut hasher);
     MOTION_CACHE_VERSION.hash(&mut hasher);
     Some(hasher.finish())
+}
+
+/// What the colours of a menu's background video add to the name of what is made of the menu: nothing for those of an
+/// ordinary film (M6.1096: one of HDR or wide colours was drawn as an ordinary film's; M6.1123: the brightest parts of an HDR
+/// film of more light than most were white; M6.1513: the fields of an interlaced one had their colours mixed; M9.182: and
+/// one whose colours the media readers read otherwise now, [`disccraft_transcode::colours_read_otherwise`]).
+fn hash_background_colours(file: &Path, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    // M9.182: a stream's full range was taken for its box's studio range, and ProRes's own primaries for BT.709's.
+    if disccraft_transcode::colours_read_otherwise(file) {
+        "colours read otherwise".hash(hasher);
+    }
+    if !disccraft_transcode::has_wide_colours(file) {
+        return;
+    }
+    "wide colours".hash(hasher);
+    if disccraft_transcode::is_bright_film(file) {
+        "bright film".hash(hasher);
+    }
+    if disccraft_transcode::has_wide_fields(file) {
+        "wide fields".hash(hasher);
+    }
+}
+
+/// What a picture's colours add to the name of what is made of a menu: nothing for one in sRGB (M6.797: one whose colours
+/// are not sRGB's was drawn in the wrong colours; M6.1513: one of PQ that says it is brighter than 1,000 cd/m² had its
+/// highlights white).
+fn hash_own_colours(file: &Path, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    if disccraft_transcode::has_own_colours(file) {
+        "in srgb".hash(hasher);
+        if disccraft_transcode::is_bright_still(file) {
+            "bright".hash(hasher);
+        }
+    }
 }
 
 /// What of an SD menu's shape its motion menu's cache key holds (`hasher`).
@@ -1259,6 +1300,24 @@ fn hash_button_videos(
         };
         if project.assets.get(&source.asset).is_some_and(bright) {
             (thumbnail.button, "bright film").hash(hasher);
+        }
+        // M6.1500: one of MPEG-1 had its colours half a pixel to one side.
+        let between = |asset: &disccraft_project::Asset| {
+            disccraft_transcode::has_chroma_between(&asset.media_file())
+        };
+        if project.assets.get(&source.asset).is_some_and(between) {
+            (thumbnail.button, "chroma between").hash(hasher);
+        }
+        // M9.182: and one whose colours the media readers read otherwise now in other colours.
+        let read_otherwise = |asset: &disccraft_project::Asset| {
+            disccraft_transcode::colours_read_otherwise(&asset.media_file())
+        };
+        if project
+            .assets
+            .get(&source.asset)
+            .is_some_and(read_otherwise)
+        {
+            (thumbnail.button, "colours read otherwise").hash(hasher);
         }
         // M6.1282: on a DVD it is the title's whole frame, the bars beside the picture too.
         if !source.still && crate::thumbnails::dvd_title(project, source).is_some() {

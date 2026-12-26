@@ -54,11 +54,12 @@ pub use disccraft_dvd::{
     BdBuffer, BdLongGop, BdMisfit, BdMismatch, BdVideoFormat, bd_misfit, bd_mismatch,
     hd_default_kbps,
 };
+use disccraft_dvd::{
+    BreakAt, DvdBuildReport, DvdError, VobsForImage, build_video_ts_breaking,
+    build_video_ts_for_image_breaking,
+};
 /// What a drawn subtitle track shows at one moment, as the disc draws it (the Monitor and the preview show that).
 pub use disccraft_dvd::{CueColors, SILENCE_SECONDS, cues_drawn_at, subtitle_picture};
-use disccraft_dvd::{
-    DvdBuildReport, DvdError, VobsForImage, build_video_ts_for_image, build_video_ts_with,
-};
 /// Why a video asset that is a DVD's by its first pictures is converted for one all the same.
 pub use disccraft_dvd::{DvdMisfit, dvd_mismatch};
 /// An item a build leaves off the disc, and what stops one for certain.
@@ -71,7 +72,9 @@ pub use disccraft_dvd::{
     waits_for_answers,
 };
 /// What a track of a disc's own subtitle pictures (`.sup`, VobSub) shows, as the disc shows it.
-pub use disccraft_dvd::{PictureTrack, SubtitlePicture, is_picture_track, picture_subtitles_end};
+pub use disccraft_dvd::{
+    PictureTrack, SubtitlePicture, is_picture_track, picture_subtitle_times, picture_subtitles_end,
+};
 /// A slide's pan and zoom as the build moves its picture (the preview shows it the same way).
 pub use disccraft_dvd::{SlideMotion, slide_motion};
 /// M6.1367: what the window does not wait for: what is worked out of a project's videos on threads of their own (whether
@@ -238,10 +241,14 @@ mod layer;
 mod placing;
 pub mod room;
 mod source;
+mod writing;
+/// M6.1499: what a build that ended with an error says of a file it reads that went or changed while it ran.
+pub use disccraft_dvd::{CHANGED as CHANGED_WHILE_BUILDING, GONE as GONE_WHILE_BUILDING};
 pub use layer::{
     LayerBreak, LayerBreakPlace, frame_90k, image_layer_break, layer_break_for, millis, time_text,
 };
 pub use source::{STEP_FILES, Source, build_from_source};
+pub use writing::WRITES_THERE;
 
 /// Supported build output kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +308,9 @@ pub struct BuildReport {
     /// DiscCraft converted at a bit rate it worked out itself and that is not in time beside its title's sound
     /// (`disccraft_dvd::OverRoom::Own`).
     pub warnings: Vec<Problem>,
+    /// M6.1532: the folders of the other kind's disc made before in the folder the disc was built in ([`other_discs`]),
+    /// left as they are.
+    pub other_discs: Vec<PathBuf>,
 }
 
 /// Asks the transcodes of the running build or Transcode Now to stop (Encore's Progress panel ▸ Stop). The job
@@ -635,6 +645,61 @@ pub fn output_files(options: &BuildOptions) -> Vec<PathBuf> {
     files
 }
 
+/// M6.1532: the folders of the other kind's disc in the folder a disc folder of `kind` is built in: a Blu-ray's `BDMV`
+/// and `CERTIFICATE` where a DVD is built, a DVD's `VIDEO_TS` and `AUDIO_TS` where a Blu-ray is (the place chosen is a
+/// disc folder already, or the same name is built as the other kind). A build takes away only the files of its own kind
+/// made before, so the other disc stays beside the new one, where a player, or a check of the folder, may take it. It may
+/// be the only copy of that disc, so it is told, not taken away. Nothing for an image or a DDP image: either holds its
+/// own disc only. M6.1541: nor when none of them holds a file ([`holds_a_file`]).
+#[must_use]
+pub fn other_discs(kind: DiscKind, options: &BuildOptions) -> Vec<PathBuf> {
+    if options.output != OutputKind::Folder {
+        return Vec::new();
+    }
+    let names: &[&str] = match kind {
+        DiscKind::Dvd => &BD_ROOT_NAMES,
+        DiscKind::BluRay => &DVD_ROOT_NAMES,
+    };
+    let found: Vec<PathBuf> = names
+        .iter()
+        .filter_map(|name| source::child(&options.path, name))
+        .collect();
+    // M6.1541: only when one of them holds a file: folders with nothing but folders in them are no disc a player or a
+    // check takes (they were told as one: a DVD's `AUDIO_TS`, which is empty, left after its `VIDEO_TS` was deleted).
+    let mut looks = MOST_LOOKED_IN_OTHER_DISCS;
+    if found.iter().any(|folder| holds_a_file(folder, &mut looks)) {
+        found
+    } else {
+        Vec::new()
+    }
+}
+
+/// M6.1541: how many entries of the other kind's folders [`other_discs`] looks at, at the most, for a file in them.
+const MOST_LOOKED_IN_OTHER_DISCS: usize = 4096;
+
+/// Whether the folder `dir`, or a folder in it, holds anything but folders (a file, a link), with `looks` entries
+/// looked at at the most: past them, or where a folder cannot be read, it is taken to (it is told rather than not).
+fn holds_a_file(dir: &Path, looks: &mut usize) -> bool {
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return true;
+        };
+        for entry in entries {
+            let Some(left) = looks.checked_sub(1) else {
+                return true;
+            };
+            *looks = left;
+            // (Its own kind, a link not followed: a link is something.)
+            match entry.and_then(|entry| Ok((entry.file_type()?, entry.path()))) {
+                Ok((kind, path)) if kind.is_dir() => folders.push(path),
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
 /// M6.681: what the output path cannot be, said before the long part of the build rather than at its end: an image
 /// whose name is a folder there, a disc folder (or DDP folder) whose name is a file there, and (on Windows) a name in
 /// the path that ends with a dot or a space, which Windows takes off when it makes the folder (the build then made
@@ -867,6 +932,10 @@ pub fn build_with_progress(
     }
     let cache = ready_cache(options);
     let _in_use = CacheInUse::new(&cache);
+    // M6.1499: another build that writes the same disc now stops this one; what builds that ended with their program left
+    // half made in the cache goes.
+    let _writing = writing::Writing::take(options, None)?;
+    let _ = disccraft_dvd::cache::remove_stale_parts(&cache);
     // M6.1357: an audio track left empty plays a moment of silence.
     let expanded =
         disccraft_dvd::with_silent_tracks(&expanded, &cache).map_err(|error| error.to_string())?;
@@ -876,8 +945,21 @@ pub fn build_with_progress(
         .cache
         .is_none()
         .then(|| disccraft_dvd::cache::track(&cache));
+    // M6.1499: what a file the build reads that went or changed while it ran did is said with the error it ended with.
+    let watched = disccraft_dvd::Watched::of(project);
     let built = build_output(project, options, (cache.as_path(), started), progress)
-        .map(|report| BuildReport { left_off, ..report });
+        .map(|report| BuildReport {
+            left_off,
+            other_discs: other_discs(project.settings.kind, options),
+            ..report
+        })
+        .map_err(|error| {
+            if was_stopped(&error) {
+                error
+            } else {
+                watched.told(error)
+            }
+        });
     if built.is_ok()
         && let Some(tracking) = tracking
     {
@@ -923,7 +1005,7 @@ fn build_output(
     }
     match (project.settings.kind, options.output) {
         (DiscKind::Dvd, OutputKind::Folder) => {
-            let mut report = build_dvd_folder(project, &options.path, at, progress)?;
+            let mut report = build_dvd_folder(project, (&options.path, &rom), at, progress)?;
             let rom_bytes = copy_rom(project, &rom, &options.path)
                 .inspect_err(|_| unfinish_folder(&options.path, DiscKind::Dvd))?;
             report.total_bytes = report.total_bytes.saturating_add(rom_bytes);
@@ -1325,28 +1407,38 @@ fn report_from_bd(project: &Project, report: BdBuildReport, started: Instant) ->
                 message: format!("timeline {} {}", late.timeline.0, late.problem(project)),
             })
             .collect(),
+        other_discs: Vec::new(),
     }
 }
 
 fn build_dvd_folder(
     project: &Project,
-    path: &Path,
+    (path, rom): (&Path, &TreeContent),
     (cache, started): (&Path, Instant),
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
-    let report = build_video_ts_checked(project, path, cache, progress)?;
+    let mut report = build_video_ts_checked(project, path, cache, progress, None)?;
+    // M6.1483: a DVD-9's folder has the cell of its automatic layer break where its image (with `rom`) would make one
+    // (no cell starts between its middle and the end of layer 0), as Encore CS6's has: the folder is built again with
+    // it then (where it goes is worked out of the folder's files as an image of them would have them).
+    let dual = project.settings.capacity == disccraft_project::Capacity::Dvd9
+        && project.settings.layer_break.is_none();
+    if dual && let Some(at) = planned_break(project, (path, rom), (&report, &[]))? {
+        report = build_video_ts_checked(project, path, cache, progress, Some(at))?;
+    }
     Ok(report_from_dvd(&report, started))
 }
 
-/// The VIDEO_TS build, with a panic reported as an error.
+/// The VIDEO_TS build, with a panic reported as an error; with the layer break the build puts itself `at`.
 fn build_video_ts_checked(
     project: &Project,
     path: &Path,
     cache: &Path,
     progress: &mut dyn FnMut(&str, f32),
+    at: Option<BreakAt>,
 ) -> Result<DvdBuildReport, String> {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        build_video_ts_with(project, path, cache, &mut *progress)
+        build_video_ts_breaking(project, path, cache, &mut *progress, at)
     }));
     match result {
         Ok(Ok(report)) => Ok(report),
@@ -1362,15 +1454,50 @@ fn build_video_ts_for_image_checked(
     path: &Path,
     cache: &Path,
     progress: &mut dyn FnMut(&str, f32),
+    at: Option<BreakAt>,
 ) -> Result<(DvdBuildReport, Vec<VobsForImage>), String> {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        build_video_ts_for_image(project, path, cache, &mut *progress)
+        build_video_ts_for_image_breaking(project, path, cache, &mut *progress, at)
     }));
     match result {
         Ok(Ok(built)) => Ok(built),
         Ok(Err(err)) => Err(dvd_error_message(project, &err)),
         Err(_) => Err("internal error during build".to_string()),
     }
+}
+
+/// [`build_video_ts_for_image_checked`] for the disc image of `folder` with `rom`: built again with a cell of its own
+/// where the image's automatic layer break goes, when no cell starts there (M6.1483, [`layer::auto_break`]: Encore CS6
+/// makes one; the build stopped).
+fn built_for_image(
+    project: &Project,
+    (folder, rom): (&Path, &TreeContent),
+    cache: &Path,
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(DvdBuildReport, Vec<VobsForImage>), String> {
+    let (dvd, vobs) = build_video_ts_for_image_checked(project, folder, cache, progress, None)?;
+    match planned_break(project, (folder, rom), (&dvd, &vobs))? {
+        None => Ok((dvd, vobs)),
+        Some(at) => {
+            // (What was read for the first goes before the second is made.)
+            drop(vobs);
+            build_video_ts_for_image_checked(project, folder, cache, progress, Some(at))
+        }
+    }
+}
+
+/// Where the build puts the automatic layer break of the disc image of the built `folder` (`dvd`; its titles' VOBs
+/// `vobs` made where the image has them, none when they are all in the folder) with `rom` itself
+/// ([`layer::auto_break`]).
+fn planned_break(
+    project: &Project,
+    (folder, rom): (&Path, &TreeContent),
+    (dvd, vobs): (&DvdBuildReport, &[VobsForImage]),
+) -> Result<Option<BreakAt>, String> {
+    let files = video_ts_files(folder, vobs)?;
+    let before = unused_before(&files, &[]);
+    let placed = layer::Placed::new(&files, &before, (rom, vobs))?;
+    layer::auto_break(project, dvd, &placed)
 }
 
 fn build_dvd_iso(
@@ -1382,7 +1509,7 @@ fn build_dvd_iso(
     let stem = image_stem(iso);
     let folder = image_folder(iso);
     // M6.1102: one that fails halfway leaves none of it. M6.1214: the titles' VOBs are written only into the image.
-    let (dvd, vobs) = build_video_ts_for_image_checked(project, &folder, cache, progress)
+    let (dvd, vobs) = built_for_image(project, (&folder, rom), cache, progress)
         .inspect_err(|_| remove_disc_folder(&folder, &DVD_ROOT_NAMES))?;
     let mut report = report_from_dvd(&dvd, started);
     progress(STEP_IMAGE, 0.0);
@@ -1587,15 +1714,15 @@ fn build_dvd_ddp(
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
     let name = ddp_name(dir);
-    let (dvd, vobs) = build_video_ts_for_image_checked(project, &work_folder(dir), cache, progress)
+    let (dvd, vobs) = built_for_image(project, (&work_folder(dir), rom), cache, progress)
         .inspect_err(|_| remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES))?;
     let mut report = report_from_dvd(&dvd, started);
     progress(STEP_IMAGE, 0.0);
     stop_before_step().inspect_err(|_| remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // What an earlier DDP image left in the folder goes first: it would not match the new image.
+    clear_ddp_whole(dir)?;
     let remove_all = || clear_ddp(dir);
-    remove_all();
     let main = dir.join(disccraft_ddp::MAIN_FILE);
     let note = layer_break_note(dir, name);
     let (sectors, layer_break) = write_dvd_image_with_break(
@@ -1636,6 +1763,38 @@ fn build_dvd_ddp(
     Ok(report)
 }
 
+/// M6.1499: [`clear_ddp`], but none of it unless all can go: a file another program holds so that it cannot be deleted (a
+/// player) left half of it.
+fn clear_ddp_whole(dir: &Path) -> Result<(), String> {
+    for file in ddp_files(dir) {
+        disccraft_project::removable(&file)
+            .map_err(|error| format!("DDP: {}: {error}", file.display()))?;
+    }
+    clear_ddp(dir);
+    Ok(())
+}
+
+/// The files of what a DDP image puts in `dir` that are there ([`clear_ddp`]).
+fn ddp_files(dir: &Path) -> Vec<PathBuf> {
+    let top = [
+        disccraft_ddp::MAIN_FILE,
+        disccraft_ddp::CONTROL_FILE,
+        disccraft_ddp::ID_FILE,
+    ];
+    let mut files: Vec<PathBuf> = top
+        .iter()
+        .map(|name| dir.join(name))
+        .filter(|file| file.is_file())
+        .collect();
+    for folder in disccraft_ddp::LAYER_FOLDERS {
+        let mut tree = Vec::new();
+        if collect_tree(&dir.join(folder), &dir.join(folder), &mut tree).is_ok() {
+            files.extend(tree.into_iter().map(|file| file.source));
+        }
+    }
+    files
+}
+
 /// Takes out of `dir` what a DDP image puts there: MAIN.DAT, CONTROL.DAT, DDPID and a dual-layer image's folders.
 fn clear_ddp(dir: &Path) {
     for file in [
@@ -1663,6 +1822,7 @@ fn report_from_dvd(report: &DvdBuildReport, started: Instant) -> BuildReport {
         layer_break: None,
         left_off: Vec::new(),
         warnings: Vec::new(),
+        other_discs: Vec::new(),
     }
 }
 
@@ -1680,6 +1840,56 @@ mod tests {
     use disccraft_udf::tree::{TreeContent, TreeFile};
     use std::error::Error;
     use std::path::{Path, PathBuf};
+
+    /// M6.1541: the other kind's folders in a disc folder are told ([`super::other_discs`]) when one of them holds a file,
+    /// however deep and whatever the case of their names, all of them then (a DVD's empty `AUDIO_TS` too); folders with
+    /// nothing in them but folders are no disc. Before, an empty `AUDIO_TS` left after its `VIDEO_TS` was deleted, or a
+    /// `CERTIFICATE` with its empty `BACKUP`, was told as a disc made before that a player may play.
+    #[test]
+    fn empty_folders_are_no_other_disc() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("other-discs-empty")?;
+        let disc = dir.join("disc");
+        let folder = BuildOptions {
+            output: OutputKind::Folder,
+            path: disc.clone(),
+            cache: None,
+            audio_language: None,
+            project_cache: None,
+        };
+        let told = |kind| super::other_discs(kind, &folder);
+        std::fs::create_dir_all(disc.join("AUDIO_TS"))?;
+        std::fs::create_dir_all(disc.join("CERTIFICATE").join("BACKUP"))?;
+        std::fs::create_dir_all(disc.join("bdmv").join("PLAYLIST"))?;
+        assert!(
+            told(DiscKind::BluRay).is_empty(),
+            "{:?}",
+            told(DiscKind::BluRay)
+        );
+        assert!(told(DiscKind::Dvd).is_empty(), "{:?}", told(DiscKind::Dvd));
+        // A file deep in one of them: all of them.
+        std::fs::write(
+            disc.join("bdmv").join("PLAYLIST").join("00000.mpls"),
+            b"MPLS",
+        )?;
+        assert_eq!(
+            told(DiscKind::Dvd),
+            [disc.join("bdmv"), disc.join("CERTIFICATE")]
+        );
+        std::fs::create_dir_all(disc.join("VIDEO_TS"))?;
+        assert!(told(DiscKind::BluRay).is_empty());
+        std::fs::write(disc.join("VIDEO_TS").join("VIDEO_TS.IFO"), b"DVDVIDEO-VMG")?;
+        assert_eq!(
+            told(DiscKind::BluRay),
+            [disc.join("VIDEO_TS"), disc.join("AUDIO_TS")]
+        );
+        // An image holds its own disc only, as before.
+        let iso = BuildOptions {
+            output: OutputKind::Iso,
+            ..folder.clone()
+        };
+        assert!(super::other_discs(DiscKind::BluRay, &iso).is_empty());
+        Ok(())
+    }
 
     /// M6.1189: a project's transcodes are moved while another program reads one of them for a moment (Windows
     /// renames no folder with a file open in it: access denied). Before, they stayed behind, and the next build
@@ -1737,9 +1947,47 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1499: when a file of the DDP image made before is held by another program that does not let it be deleted (a
+    /// player), none of it goes and the build says which and that it is used by another process; once it is let go, all of
+    /// it goes. Before, the other files went and the build stopped as it wrote the held one.
+    #[cfg(windows)]
+    #[test]
+    fn a_ddp_image_whose_file_is_held_is_left_whole() -> Result<(), Box<dyn Error>> {
+        use disccraft_test_support::held::{hold, share};
+        use std::time::Duration;
+        let dir = disccraft_test_support::TempDir::new("ddp-held-long")?;
+        let [first, second] = disccraft_ddp::LAYER_FOLDERS.map(|folder| dir.join(folder));
+        let files = [
+            dir.join(disccraft_ddp::CONTROL_FILE),
+            dir.join(disccraft_ddp::ID_FILE),
+            first.join(disccraft_ddp::MAIN_FILE),
+            first.join(disccraft_ddp::ID_FILE),
+            second.join(disccraft_ddp::MAIN_FILE),
+        ];
+        for file in &files {
+            std::fs::create_dir_all(file.parent().ok_or("no folder")?)?;
+            std::fs::write(file, b"last build")?;
+        }
+        let held = hold(&files[2], share::READ, Duration::from_secs(30))?;
+        let error = super::clear_ddp_whole(&dir).err().unwrap_or_default();
+        held.release();
+        assert!(
+            error.contains(disccraft_ddp::MAIN_FILE) && error.contains("(os error 32)"),
+            "{error}"
+        );
+        for file in &files {
+            assert_eq!(std::fs::read(file)?, b"last build", "{}", file.display());
+        }
+        super::clear_ddp_whole(&dir)?;
+        assert!(files.iter().all(|file| !file.exists()) && !first.exists());
+        Ok(())
+    }
+
     thread_local! {
         /// The DVD images written by this thread.
         pub(crate) static IMAGES_WRITTEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// M6.1483: the sectors a single layer holds for this thread's builds (none: a DVD's).
+        pub(crate) static SINGLE_LAYER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     }
 
     /// `pictures` pictures of a moving pattern in a DVD's MPEG-2.
@@ -1828,6 +2076,125 @@ mod tests {
             assert_eq!(pack, [0, 0, 1, 0xBA]);
         }
         assert!(moved > 0, "no break had to be moved");
+        Ok(())
+    }
+
+    /// M6.1483: an image that needs two layers (here: a small one, a single layer held fewer sectors), with no cell that
+    /// starts between its middle and the end of layer 0, has its automatic layer break where Encore CS6 puts its own: at a
+    /// cell the build makes at the first VOBU from the middle on (moved to the start of an ECC block), which starts no
+    /// program and which a player may pause at (also after a chapter before the middle). A DDP image breaks there too, and
+    /// a DVD-9's disc folder has the cell. Before, the build stopped ("no cell boundary fits the layer break"). With a
+    /// chapter past the middle the break is at it, as before, and no cell is made (Encore makes its own there too).
+    #[test]
+    fn a_dual_layer_image_breaks_at_a_cell_of_its_own() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{Capacity, Link, Tick};
+        use disccraft_udf::browse::ImageSource;
+        let dir = disccraft_test_support::TempDir::new("own-break")?;
+        let video = dir.join("film.m2v");
+        std::fs::write(&video, small_film(300)?)?;
+        let project = |chapter: Option<i64>| -> Result<Project, Box<dyn Error>> {
+            let mut project = Project::default();
+            let asset = project.add_asset(&video)?;
+            let timeline = project.add_timeline(asset, None)?;
+            if let Some(frame) = chapter {
+                project.add_chapter(timeline, Tick(frame * 8_475_667_200), None)?;
+            }
+            project.settings.first_play = Link::Timeline {
+                id: timeline,
+                chapter: 0,
+            };
+            project.settings.capacity = Capacity::Dvd9;
+            Ok(project)
+        };
+        let build_to = |project: &Project, output, path: PathBuf| {
+            let options = BuildOptions {
+                output,
+                path,
+                cache: None,
+                audio_language: None,
+                project_cache: None,
+            };
+            build(project, &options)
+        };
+        // The title's cells as the IFO has them: (first sector, seamless), its programs' cells and its VOBUs.
+        let cells = |ifo: &[u8]| -> Result<(Vec<(u32, bool)>, Vec<u8>, Vec<u32>), Box<dyn Error>> {
+            let vtsi = disccraft_ifo::read_vtsi(ifo)?;
+            let pgc = vtsi.pgcs.first().ok_or("no title")?;
+            let cells = pgc.cells.iter().map(|c| (c.first_sector, c.seamless));
+            Ok((
+                cells.collect(),
+                pgc.program_entry_cells.clone(),
+                vtsi.vobu_starts,
+            ))
+        };
+        SINGLE_LAYER.with(|sectors| sectors.set(Some(64)));
+        // (The chapter's frame, the image, the programs' first cells, the cells' seamless flags, the break's cell.)
+        let cases: [(Option<i64>, &str, &[u8], &[bool], u8); 3] = [
+            (None, "disc.iso", &[1], &[false, false], 2),
+            (Some(30), "before.iso", &[1, 2], &[false, true, false], 3),
+            (Some(270), "after.iso", &[1, 2], &[false, true], 2),
+        ];
+        for (chapter, name, want_programs, want_seamless, cell) in cases {
+            let image = dir.join(name);
+            let report = build_to(&project(chapter)?, OutputKind::Iso, image.clone())?;
+            let found = report.layer_break.ok_or("no layer break")?;
+            assert!(!found.manual);
+            assert_eq!(found.sector % 16, 0, "{name}");
+            let half = found.total_sectors.div_ceil(2);
+            assert!(
+                found.sector >= half,
+                "{name}: {} of {}",
+                found.sector,
+                found.total_sectors
+            );
+            assert_eq!(found.place.ok_or("no place")?.cell, cell, "{name}");
+            let listed = disccraft_udf::read::list_udf(&image)?;
+            let ifo = listed
+                .iter()
+                .find(|file| file.path == "VIDEO_TS/VTS_01_0.IFO")
+                .ok_or("no title set")?;
+            let mut data = vec![0_u8; usize::try_from(ifo.size)?];
+            ImageSource::open(std::slice::from_ref(&image))?
+                .read_at(u64::from(ifo.sector) * 2048, &mut data)?;
+            let (cells, programs, vobus) = cells(&data)?;
+            let seamless: Vec<bool> = cells.iter().map(|(_, seamless)| *seamless).collect();
+            assert_eq!(
+                (programs.as_slice(), seamless.as_slice()),
+                (want_programs, want_seamless),
+                "{name}"
+            );
+            let (first, _) = *cells.get(usize::from(cell) - 1).ok_or("no break cell")?;
+            let vob = found.sector - first;
+            if chapter == Some(270) {
+                continue;
+            }
+            // The first VOBU from the middle on: the one before it starts before the middle.
+            let at = vobus
+                .iter()
+                .position(|start| *start == first)
+                .ok_or("no VOBU there")?;
+            let before = vobus
+                .get(at.checked_sub(1).ok_or("the first VOBU")?)
+                .ok_or("none")?;
+            assert!(vob + before < half, "{name}: VOBU {at}");
+        }
+        let report = build_to(&project(None)?, OutputKind::Ddp, dir.join("ddp"))?;
+        let found = report.layer_break.ok_or("no DDP layer break")?;
+        assert_eq!(
+            (found.sector % 16, found.place.ok_or("no place")?.cell),
+            (0, 2)
+        );
+        for (chapter, name, want) in [
+            (None, "folder", vec![false, false]),
+            (Some(270), "kept", vec![false, true]),
+        ] {
+            build_to(&project(chapter)?, OutputKind::Folder, dir.join(name))?;
+            let ifo = std::fs::read(dir.join(name).join("VIDEO_TS").join("VTS_01_0.IFO"))?;
+            let (cells, _, _) = cells(&ifo)?;
+            let seamless: Vec<bool> = cells.iter().map(|(_, seamless)| *seamless).collect();
+            assert_eq!(seamless, want, "{name}");
+        }
+        SINGLE_LAYER.with(|sectors| sectors.set(None));
         Ok(())
     }
 
@@ -2312,6 +2679,16 @@ mod tests {
 
 /// Sectors a single-layer DVD holds (4.7 GB); larger DVD-9 images need a layer break.
 pub const SINGLE_LAYER_SECTORS: u32 = 2_295_104;
+
+/// [`SINGLE_LAYER_SECTORS`], which a test of this crate may make fewer (M6.1483: a small disc that needs two layers).
+fn single_layer_sectors() -> u32 {
+    #[cfg(test)]
+    if let Some(sectors) = tests::SINGLE_LAYER.with(std::cell::Cell::get) {
+        return sectors;
+    }
+    SINGLE_LAYER_SECTORS
+}
+
 /// Largest layer-0 size of a dual-layer DVD±R in sectors.
 pub const LAYER0_MAX_SECTORS: u32 = 2_086_912;
 

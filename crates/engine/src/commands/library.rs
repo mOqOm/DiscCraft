@@ -167,6 +167,9 @@ fn run_new_menu(session: &mut Session, params: &Value) -> CommandResult {
     if popup && let Some(menu) = session.project.menu_mut(menu) {
         menu.popup = true;
     }
+    // M6.1543: as `menu.create`'s, the first menu (not a pop-up menu) becomes the disc's Title Button, as in Encore. The
+    // window's New Menu set it after this command; the command line, MCP and the control channel left it unset.
+    session.project.adopt_title_remote(menu);
     Ok(object(&[("menu", Value::from(menu.0))]))
 }
 
@@ -298,6 +301,40 @@ mod tests {
         session.undo()?;
         session.undo()?;
         assert!(session.project.menus.is_empty());
+        Ok(())
+    }
+
+    /// M6.1543: the first menu made from the Library becomes the disc's Title Button, as `menu.create`'s does (it was left
+    /// unset on the command line and through MCP); a pop-up menu does not, nor does a menu made after another, and one
+    /// Undo takes it back with the menu.
+    #[test]
+    fn the_first_library_menu_is_the_title_button() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{Link, MenuId};
+        let mut session = Session::new();
+        let made = |session: &mut Session, params: Value| -> Result<u64, Box<dyn Error>> {
+            let made = session.execute("library.newMenu", &params)?;
+            Ok(made
+                .get("menu")
+                .and_then(Value::as_u64)
+                .ok_or("missing menu")?)
+        };
+        let _popup = made(
+            &mut session,
+            json!({ "preset": "menu.plain-dark", "popup": true }),
+        )?;
+        assert_eq!(session.project.settings.title_remote, Link::NotSet);
+        let first = made(&mut session, json!({ "preset": "menu.plain-dark" }))?;
+        let title = Link::Menu {
+            id: MenuId(first),
+            button: None,
+        };
+        assert_eq!(session.project.settings.title_remote, title);
+        let _second = made(&mut session, json!({ "preset": "menu.plain-light" }))?;
+        assert_eq!(session.project.settings.title_remote, title);
+        session.undo()?;
+        session.undo()?;
+        assert_eq!(session.project.settings.title_remote, Link::NotSet);
+        assert_eq!(session.project.menus.len(), 1);
         Ok(())
     }
 

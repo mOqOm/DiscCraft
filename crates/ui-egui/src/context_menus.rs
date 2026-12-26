@@ -58,9 +58,10 @@ impl DiscCraftApp {
         }
 
         ui.divider();
-        // 開く: メニュー、タイムライン、スライドショー、再生リスト（アセットは灰色）。
+        // 開く: メニュー、タイムライン、スライドショー、再生リスト（アセットは灰色）。M6.1487: 選んであっても
+        // ビューアーを前に出す（ダブルクリックと同じ。それまでは選ぶだけで、右クリックで選んだあとは何も起きなかった）。
         if ui.menu_item_enabled(asset.is_none(), tl!("Open")).clicked() {
-            self.select(selection);
+            self.open_item(selection);
         }
         let path = asset
             .and_then(|id| self.session.project.assets.get(&id))
@@ -275,80 +276,142 @@ impl DiscCraftApp {
     }
 
     /// The right-click menu of a flowchart node (Encore: 開く / 自動レイアウト / ボタンを表示 / メニューを Photoshop
-    /// で編集 / リンクの指定… / ここからプレビューする). The disc node gets 自動レイアウト and リンクの指定 (the
-    /// first play).
+    /// で編集 / リンクの指定… / ここからプレビューする). M6.1516: the disc's is [`Self::flow_disc_menu`].
     pub(crate) fn flow_node_menu(&mut self, ui: &mut Ui, node: NodeId) {
         let selection = node_selection(node);
-        // Encore shows no shortcuts in this menu (a Craft menu lines its labels up behind the mark column).
-        if selection != Selection::None {
-            if ui.menu_item(tl!("Open")).clicked() {
-                self.select(selection);
-            }
-            self.flow_auto_layout_item(ui, node);
-            if let Selection::Menu(id) = selection {
-                // Encore の「ボタンを表示」: 外すとノードのボタンのポートを畳む。
-                let shown = !self.flow_hidden_buttons.contains(&id);
-                if crate::actions::menu_check_label(ui, tl!("Show Buttons").to_owned(), shown) {
-                    if shown {
-                        self.flow_hidden_buttons.push(id);
-                    } else {
-                        self.flow_hidden_buttons.retain(|menu| *menu != id);
-                    }
-                }
-                ui.divider();
-                let edit = crate::actions::Action::EditMenuInPhotoCraft.label();
-                if ui.menu_item(edit).clicked() {
-                    self.edit_menu_in_photocraft(id);
-                }
-            }
-            ui.divider();
-        }
         if selection == Selection::None {
-            self.flow_auto_layout_item(ui, node);
-            ui.divider();
-        }
-        // リンクの指定…: ディスクはファーストプレイ、ほかはエンドアクション。M6.1374: Encore と同じく Specify Link の
-        // ダイアログを開く（encore-behavior.md 9.25。それまでは行き先のサブメニューだった）。
-        if ui.menu_item(tl!("Specify Link…")).clicked() {
-            let project = &self.session.project;
-            let (port, current) = match node {
-                NodeId::FirstPlay => (Port::FirstPlay, Some(project.settings.first_play.clone())),
-                NodeId::Menu(id) => (
-                    Port::EndAction(node),
-                    project.menu(id).map(|menu| menu.end_action.clone()),
-                ),
-                NodeId::Timeline(id) => (
-                    Port::EndAction(node),
-                    project
-                        .timeline(id)
-                        .map(|timeline| timeline.end_action.clone()),
-                ),
-                NodeId::Slideshow(id) => (
-                    Port::EndAction(node),
-                    project
-                        .slideshow(id)
-                        .map(|slideshow| slideshow.end_action.clone()),
-                ),
-                NodeId::Playlist(id) => (
-                    Port::EndAction(node),
-                    project
-                        .playlist(id)
-                        .map(|playlist| playlist.end_action.clone()),
-                ),
-                NodeId::ChapterPlaylist(id) => (
-                    Port::EndAction(node),
-                    project
-                        .chapter_playlist(id)
-                        .map(|playlist| playlist.end_action.clone()),
-                ),
-            };
-            self.open_link_dialog_for(port, &current.unwrap_or(disccraft_project::Link::NotSet));
-        }
-        if selection == Selection::None {
+            self.flow_disc_menu(ui);
             return;
         }
+        // Encore shows no shortcuts in this menu (a Craft menu lines its labels up behind the mark column).
+        // M6.1487: its viewer comes forward (before, the right-click had chosen it, and Open did nothing).
+        if ui.menu_item(tl!("Open")).clicked() {
+            self.open_item(selection);
+        }
+        self.flow_auto_layout_item(ui, node);
+        if let Selection::Menu(id) = selection {
+            // Encore の「ボタンを表示」: 外すとノードのボタンのポートを畳む。
+            let shown = !self.flow_hidden_buttons.contains(&id);
+            if crate::actions::menu_check_label(ui, tl!("Show Buttons").to_owned(), shown) {
+                if shown {
+                    self.flow_hidden_buttons.push(id);
+                } else {
+                    self.flow_hidden_buttons.retain(|menu| *menu != id);
+                }
+            }
+            ui.divider();
+            let edit = crate::actions::Action::EditMenuInPhotoCraft.label();
+            if ui.menu_item(edit).clicked() {
+                self.edit_menu_in_photocraft(id);
+            }
+        }
+        ui.divider();
+        self.flow_specify_link_item(ui, node);
         // M6.1305: only Encore's items (DiscCraft had added 名前の変更… / ファーストプレイに設定 / 消去, which the
         // Project panel and the Edit menu have).
+        ui.divider();
+        if ui.menu_item(tl!("Preview from Here")).clicked() {
+            self.preview_from(selection);
+        }
+    }
+
+    /// M6.1516: the right-click menu of the disc's box in the flowchart, as Encore CS6 has it (docs/encore-behavior.md
+    /// 6.6): Project Settings… / Check Project… / Build… (the Build panel) / ─ / Specify Link… (the first play) / ─ /
+    /// Preview, without their shortcuts. Before, it was Auto Layout and Specify Link… only.
+    fn flow_disc_menu(&mut self, ui: &mut Ui) {
+        use crate::actions::Action;
+        for action in [Action::ProjectSettings, Action::CheckProject] {
+            if ui.menu_item(action.label()).clicked() {
+                self.run_action(ui, action);
+            }
+        }
+        if ui.menu_item(tl!("Build…")).clicked() {
+            self.show_build_tab();
+        }
+        ui.divider();
+        self.flow_specify_link_item(ui, NodeId::FirstPlay);
+        ui.divider();
+        self.flow_preview_item(ui);
+    }
+
+    /// M6.1516: the right-click menu of an item in the flowchart's tray, as Encore CS6 has it (docs/encore-behavior.md
+    /// 6.6): Open / ─ / New ▸ / Import ▸ (the background's). Before, it was the menu of the item's box.
+    pub(crate) fn flow_tray_menu(&mut self, ui: &mut Ui, node: NodeId) {
+        if ui.menu_item(tl!("Open")).clicked() {
+            self.open_item(node_selection(node));
+        }
+        ui.divider();
+        crate::widgets::submenu(ui, tl!("New"), |ui| self.new_items(ui, None, None));
+        crate::widgets::submenu(ui, tl!("Import"), |ui| self.import_items(ui));
+    }
+
+    /// リンクの指定…: ディスクはファーストプレイ、ほかはエンドアクション。M6.1374: Encore と同じく Specify Link の
+    /// ダイアログを開く（encore-behavior.md 9.25。それまでは行き先のサブメニューだった）。
+    fn flow_specify_link_item(&mut self, ui: &mut Ui, node: NodeId) {
+        if !ui.menu_item(tl!("Specify Link…")).clicked() {
+            return;
+        }
+        let project = &self.session.project;
+        let (port, current) = match node {
+            NodeId::FirstPlay => (Port::FirstPlay, Some(project.settings.first_play.clone())),
+            NodeId::Menu(id) => (
+                Port::EndAction(node),
+                project.menu(id).map(|menu| menu.end_action.clone()),
+            ),
+            NodeId::Timeline(id) => (
+                Port::EndAction(node),
+                project
+                    .timeline(id)
+                    .map(|timeline| timeline.end_action.clone()),
+            ),
+            NodeId::Slideshow(id) => (
+                Port::EndAction(node),
+                project
+                    .slideshow(id)
+                    .map(|slideshow| slideshow.end_action.clone()),
+            ),
+            NodeId::Playlist(id) => (
+                Port::EndAction(node),
+                project
+                    .playlist(id)
+                    .map(|playlist| playlist.end_action.clone()),
+            ),
+            NodeId::ChapterPlaylist(id) => (
+                Port::EndAction(node),
+                project
+                    .chapter_playlist(id)
+                    .map(|playlist| playlist.end_action.clone()),
+            ),
+        };
+        self.open_link_dialog_for(port, &current.unwrap_or(disccraft_project::Link::NotSet));
+    }
+
+    /// M6.1487: the right-click menu of a button's row in a menu's box in the flowchart, as Encore CS6 has it
+    /// (docs/encore-behavior.md 9.130): the menu's rows but ✓Show Buttons, and Specify Link… sets the button's link.
+    /// (Before, it was the menu's, and Specify Link… set the menu's end action.)
+    pub(crate) fn flow_button_menu(&mut self, ui: &mut Ui, port: Port) {
+        let Port::Button { menu, index } = port else {
+            return;
+        };
+        let selection = Selection::Menu(menu);
+        // (The menu in its viewer with that button chosen, as a menu opened from a button's link.)
+        if ui.menu_item(tl!("Open")).clicked() {
+            self.open_item(selection);
+            self.selected_buttons = vec![index];
+        }
+        self.flow_auto_layout_item(ui, NodeId::Menu(menu));
+        ui.divider();
+        let edit = crate::actions::Action::EditMenuInPhotoCraft.label();
+        if ui.menu_item(edit).clicked() {
+            self.edit_menu_in_photocraft(menu);
+        }
+        ui.divider();
+        if ui.menu_item(tl!("Specify Link…")).clicked() {
+            let current = (self.session.project.menu(menu))
+                .and_then(|menu| menu.buttons.get(index))
+                .map(|button| button.link.clone());
+            self.open_link_dialog_for(port, &current.unwrap_or(disccraft_project::Link::NotSet));
+        }
         ui.divider();
         if ui.menu_item(tl!("Preview from Here")).clicked() {
             self.preview_from(selection);
@@ -376,8 +439,9 @@ impl DiscCraftApp {
         {
             self.edit_menu_in_photocraft(id);
         }
+        // M6.1487: its viewer comes forward also when chosen (before, it was chosen only).
         if ui.menu_item(tl!("Open")).clicked() {
-            self.select(selection);
+            self.open_item(selection);
         }
         ui.divider();
         if ui.menu_item(tl!("Preview from Here")).clicked() {
@@ -488,7 +552,9 @@ impl DiscCraftApp {
             return;
         };
         let current = self.session.project.folder_of(item);
-        let folders: Vec<(u64, String)> = self
+        // M6.1509: a row that moves nothing (where the rows chosen are already) is grey.
+        let to_root = !self.moved_to(item, None).is_empty();
+        let folders: Vec<(u64, String, bool)> = self
             .session
             .project
             .folders
@@ -497,19 +563,21 @@ impl DiscCraftApp {
                 (
                     folder.id,
                     crate::project_panel::folder_path(&self.session.project, folder.id),
+                    !self.moved_to(item, Some(folder.id)).is_empty(),
                 )
             })
             .collect();
         crate::widgets::submenu(ui, tl!("Move to Folder"), |ui| {
             let mut target: Option<Option<u64>> = None;
-            if ui
-                .menu_check(current.is_none(), tl!("Project root"))
-                .clicked()
-            {
+            let root = ui.add_enabled_ui(to_root, |ui| {
+                ui.menu_check(current.is_none(), tl!("Project root"))
+            });
+            if root.inner.clicked() {
                 target = Some(None);
             }
-            for (id, name) in &folders {
-                if ui.menu_check(current == Some(*id), name).clicked() {
+            for (id, name, moves) in &folders {
+                let row = ui.add_enabled_ui(*moves, |ui| ui.menu_check(current == Some(*id), name));
+                if row.inner.clicked() {
                     target = Some(Some(*id));
                 }
             }
@@ -586,9 +654,11 @@ impl DiscCraftApp {
     /// which also makes Ctrl+V reach DiscCraft (the system sends no paste without text to paste).
     pub(crate) fn copy_item(&mut self, ctx: &Context, selection: Selection) {
         self.project_clipboard = selection;
-        // What was copied last is what Paste makes.
+        // What was copied last is what Paste makes. (M6.1506: and not what the direct selection tool chose together and
+        // copied before, which Paste made instead, from the Project and Menus panels' Copy.)
         self.button_clipboard.buttons.clear();
         self.cue_clipboard = None;
+        self.choice_clipboard = None;
         let project = &self.session.project;
         let name = match selection {
             Selection::Timeline(id) => project.timeline(id).map(|item| item.name.clone()),

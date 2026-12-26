@@ -426,6 +426,10 @@ pub fn picture_stamp(path: &Path) -> Result<u64, TranscodeError> {
         crate::has_own_colours(path),
         crate::chosen_pixel_aspect(path)
     ));
+    // M6.1513: a picture of PQ that says it is brighter than 1,000 cd/m² had its highlights white.
+    if crate::is_bright_still(path) {
+        stamp.add("bright");
+    }
     Ok(stamp.finish())
 }
 

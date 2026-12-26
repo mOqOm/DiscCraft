@@ -299,7 +299,7 @@ impl DiscCraftApp {
                 Player::start_black(audio, (from, seconds), fps, Some(size), speed)
             }
         };
-        self.begin_playback(OnMonitor::Show(id), (player, device), from);
+        self.begin_playback(OnMonitor::Show(id), (player, device, None), from);
         ctx.request_repaint();
     }
 
@@ -847,6 +847,98 @@ mod tests {
         assert!(at(&window, show) > 27.0 * frame, "{}", at(&window, show));
         let shown = window.app.monitor_frame.as_ref().unwrap().2.clone();
         assert_eq!(window.middle_of(&shown), [0, 0, 0]);
+    }
+
+    /// M6.1473: the Monitor shows the subtitle of the slide on screen (Create Subtitle), as the build draws it: from where
+    /// that slide begins to where the next does, and none over the black that a longer sound leaves after the last slide.
+    /// Its times count the disc's frames (PAL: 25 a second, `00:00:07:00`), and its chapter points are a title's at
+    /// most (a DVD's 99 of 100 slides).
+    #[test]
+    fn the_monitor_shows_the_subtitle_of_the_slide_on_screen() {
+        let dir = disccraft_test_support::TempDir::new("monitor-show-subtitle").unwrap();
+        let (mut window, show) = show_of_three(dir.path(), 6, 0.0);
+        let on = OnMonitor::Show(show);
+        let ctx = window.ctx.clone();
+        for slide in [1, 2] {
+            let _ = window.run(
+                "slideshow.setSlideSubtitle",
+                json!({ "slideshow": show, "slide": slide, "on": true }),
+            );
+        }
+        let subtitle_at = |window: &mut Window, seconds: f64| {
+            window.app.set_monitor_playhead(&ctx, on, seconds);
+            window.app.monitor_slide_subtitle(&ctx, show).map(|shown| {
+                shown
+                    .cues
+                    .iter()
+                    .map(|cue| cue.text.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        // (A slide of 6 s is 180 frames of 29.97 a second: 6.006 s.)
+        assert_eq!(
+            subtitle_at(&mut window, 3.0),
+            None,
+            "the first slide has none"
+        );
+        assert_eq!(
+            subtitle_at(&mut window, 6.0),
+            None,
+            "the first slide is on until 6.006 s"
+        );
+        assert_eq!(
+            subtitle_at(&mut window, 6.01),
+            Some(vec!["green".to_owned()])
+        );
+        assert_eq!(
+            subtitle_at(&mut window, 12.0),
+            Some(vec!["green".to_owned()])
+        );
+        assert_eq!(
+            subtitle_at(&mut window, 12.02),
+            Some(vec!["blue".to_owned()])
+        );
+        // A sound of 25 s: black after the last slide, without its subtitle.
+        let _ = add_quiet_sound(&mut window, show, dir.path(), 25);
+        assert!(
+            near(window.app.monitor_seconds(on), 25.0),
+            "{}",
+            window.app.monitor_seconds(on)
+        );
+        assert_eq!(
+            subtitle_at(&mut window, 17.0),
+            Some(vec!["blue".to_owned()])
+        );
+        assert_eq!(
+            subtitle_at(&mut window, 20.0),
+            None,
+            "over the black after the last slide"
+        );
+        // A hostile playhead is the start.
+        window.app.set_monitor_playhead(&ctx, on, f64::NAN);
+        assert_eq!(at(&window, show), 0.0);
+        window.app.set_monitor_playhead(&ctx, on, -3.0);
+        assert_eq!(at(&window, show), 0.0);
+        // PAL: the disc's frames.
+        let _ = window.run("disc.setStandard", json!({ "standard": "pal" }));
+        assert_eq!(window.app.monitor_rate(on), (25, 1));
+        window.app.set_monitor_playhead(&ctx, on, 7.0);
+        let time = window.app.show_frame(&ctx, show).unwrap().1;
+        assert_eq!(time, "00:00:07:00");
+        // A DVD title has 99 chapters at most: of 100 slides, the first 99 are chapter points.
+        let project = &mut window.app.session.project;
+        let asset = project.slideshow(show).unwrap().slides[0].asset;
+        for _ in 3..100 {
+            project
+                .add_slide(show, asset, disccraft_project::Tick(SECOND))
+                .unwrap();
+        }
+        let points = window.app.monitor_chapters(on);
+        assert_eq!(points.len(), 99, "{points:?}");
+        assert!(
+            points.windows(2).all(|pair| pair[0] < pair[1]),
+            "{points:?}"
+        );
     }
 
     /// M6.1424: with a timeline too, the Monitor follows the viewer in front.

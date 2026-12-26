@@ -39,6 +39,10 @@ struct PesItem {
     packet_time: u64,
     earliest: u64,
     random_access: bool,
+    /// Of graphics (M6.1549): the presentation time of the picture whose first packet it follows.
+    behind: Option<u64>,
+    /// Until when (27 MHz) it waits for that picture; subtitles are sent without it then (M6.1552).
+    waits_until: u64,
 }
 
 /// The longest (27 MHz; 1.5 s) that video planned at the usual share is sent before its time (M6.908). An encoder's
@@ -51,6 +55,14 @@ const TS_PAYLOAD: u64 = 184;
 
 /// How long before its decoding time (27 MHz) a PES packet of sound or graphics is to be in: 10 ms.
 pub(crate) const IN_TIME: u64 = 270_000;
+
+/// How long before a subtitle must be sent (27 MHz; a tenth of a second) it stops waiting for the picture of a chapter
+/// (M6.1552): the other streams need their share of the time that is left.
+const NO_LONGER: u64 = 2_700_000;
+
+/// How long before a chapter's picture (90 kHz; a picture at 23.976 a second) a subtitle is still taken for one that starts
+/// with it (M6.1552): a chapter is moved to the picture next to it, and a subtitle's time is not on a picture.
+pub const WITH_THE_PICTURE: u64 = 3_754;
 
 /// The packets that are left of a PES packet.
 enum Packets {
@@ -291,7 +303,8 @@ fn run(
     }
     let leaks: Vec<u64> = decoders.iter().map(Decoder::leak).collect();
     let room = Room::of_streams(streams, readers, config);
-    let (queues, start) = build_queues(streams, readers, &leaks, (packet_time, &room))?;
+    let (mut queues, start) = build_queues(streams, readers, &leaks, (packet_time, &room))?;
+    subtitles_follow(&mut queues, streams, &config.starts);
     let start = start.unwrap_or(0);
 
     let (first_video_index, first_video_pid) = first_video(streams);
@@ -337,10 +350,11 @@ fn run(
     let mut video_begun = first_video_index
         .and_then(|index| lanes.get(index))
         .is_none_or(|lane| lane.queue.is_empty());
+    let mut entry = None;
 
     // Packet by packet (M6.917), of the streams that may send now the one that must first: sound and graphics go
     // between the packets of a large picture (M6.876), and no stream more than its decoder has room for.
-    while let Some(next) = next_lane(&lanes, video_begun, scheduler.t) {
+    while let Some(next) = next_lane(&lanes, (video_begun, entry), scheduler.t) {
         let index = match next {
             Next::Send(index) => index,
             Next::Wait(time) => {
@@ -385,6 +399,7 @@ fn run(
                 spn: scheduler.spn,
                 picture_packets: 0,
             });
+            entry = entry.max(Some(item.pts));
         }
         video_begun = video_begun || video;
 
@@ -599,6 +614,10 @@ fn build_queues(
                 packet_time,
                 earliest: 0,
                 random_access: unit.random_access,
+                behind: (stream.kind == StreamKind::Igs && unit.random_access)
+                    .then(|| entry_before(streams, unit.pts))
+                    .flatten(),
+                waits_until: u64::MAX,
             });
         }
 
@@ -653,6 +672,29 @@ fn build_queues(
     Ok((queues, start))
 }
 
+/// The last picture of the video in `streams` that a player can start at and is presented no later than `pts`: its
+/// presentation time.
+fn entry_before(streams: &[EsInput], pts: u64) -> Option<u64> {
+    let video = streams.iter().find(|stream| stream.kind.is_video())?;
+    let entries = video.units.iter().filter(|unit| unit.random_access);
+    entries.map(|unit| unit.pts).filter(|at| *at <= pts).max()
+}
+
+/// M6.1552: has the subtitles that start at one of `starts` ([`MuxConfig::starts`]) or after it follow its picture. (Those
+/// that would be sent after it anyway are sent as they were.)
+fn subtitles_follow(queues: &mut [VecDeque<PesItem>], streams: &[EsInput], starts: &[u64]) {
+    for (queue, stream) in queues.iter_mut().zip(streams) {
+        if stream.kind != StreamKind::Pgs {
+            continue;
+        }
+        for item in queue.iter_mut().filter(|item| item.random_access) {
+            let with = item.pts.saturating_add(WITH_THE_PICTURE);
+            item.behind = starts.iter().copied().filter(|at| *at <= with).max();
+            item.waits_until = item.send_by.saturating_sub(NO_LONGER);
+        }
+    }
+}
+
 /// The transport packets a PES packet of `length` bytes takes.
 pub(crate) fn packets_of(length: usize) -> u64 {
     u64::try_from(length)
@@ -703,12 +745,22 @@ enum Next {
 }
 
 /// Of the streams whose next packet may be sent `now`, the one whose must be sent first; a graphics stream's only once
-/// `video_begun`. `None` when everything has been sent.
-fn next_lane(lanes: &[Lane], video_begun: bool, now: u64) -> Option<Next> {
+/// `video_begun`, and once the picture it follows has (`entry`: the time of the last one a player can start at that has) or
+/// it waits no longer.
+/// `None` when everything has been sent.
+fn next_lane(lanes: &[Lane], (video_begun, entry): (bool, Option<u64>), now: u64) -> Option<Next> {
     let mut ready: Option<(usize, u64)> = None;
     let mut soonest: Option<u64> = None;
     for (index, lane) in lanes.iter().enumerate() {
         if lane.graphics && !video_begun {
+            continue;
+        }
+        let held = lane.queue.front().filter(|item| item.behind > entry);
+        if let Some(item) = held.filter(|item| item.waits_until > now) {
+            if item.waits_until < u64::MAX {
+                let until = item.waits_until;
+                soonest = Some(soonest.map_or(until, |time| time.min(until)));
+            }
             continue;
         }
         let Some((from, latest)) = lane.next() else {
@@ -824,6 +876,132 @@ mod tests {
                 .iter()
                 .any(|chunk| ((u16::from(chunk[5] & 0x1F) << 8) | u16::from(chunk[6])) == IG_PID)
         );
+        Ok(())
+    }
+
+    /// M6.1549: a menu's graphics for a player that starts at a later picture come after that picture's first packet, however
+    /// long before they could be sent, and in time; the ones before and after them keep their order. Those that no picture is
+    /// before, or that are not marked, are sent as they were.
+    #[test]
+    fn graphics_for_an_entry_point_follow_its_first_packet() -> Result<(), M2tsError> {
+        let video = EsInput {
+            pid: VIDEO_PID,
+            kind: StreamKind::Mpeg2Video,
+            units: (0..90_u64)
+                .map(|index| EsUnit {
+                    pts: 90_000 + 3_003 * index,
+                    dts: 90_000 + 3_003 * index,
+                    data: vec![0_u8; 20_000],
+                    random_access: index % 15 == 0,
+                })
+                .collect(),
+        };
+        let entry = 90_000 + 3_003 * 60;
+        let part = |pts: u64, dts: u64, size: usize, marked: bool| EsUnit {
+            pts,
+            dts,
+            data: vec![0_u8; size],
+            random_access: marked,
+        };
+        let mixed = |marked: bool, size: usize| {
+            let graphics = EsInput {
+                pid: IG_PID,
+                kind: StreamKind::Igs,
+                units: vec![
+                    part(90_000, 88_000, 3_000, marked),
+                    part(entry, entry - 6_006, 200, marked),
+                    part(entry - 3_000, entry - 6_006, size, false),
+                    part(entry, entry - 3_000, size, false),
+                ],
+            };
+            let mut out = Vec::new();
+            let streams = [video.clone(), graphics];
+            let layout = mux_m2ts(&streams, &MuxConfig::default(), &mut out)?;
+            let places = crate::pes_places(&mut out.as_slice(), IG_PID)?;
+            let places: Vec<u64> = places.iter().map(|place| place.start / 192).collect();
+            Ok::<_, M2tsError>((layout, places))
+        };
+        for size in [3_000, 60_000] {
+            let (layout, places) = mixed(true, size)?;
+            assert_eq!(layout.late_packets, 0);
+            let found = layout.ep_map.iter().find(|at| at.pts == entry);
+            let found = found.map(|at| u64::from(at.spn));
+            assert_eq!(places.len(), 4);
+            assert!(places.is_sorted());
+            assert!(found < places.get(1).copied(), "{found:?} {places:?}");
+            let (before, places) = mixed(false, size)?;
+            let found = before.ep_map.iter().find(|at| at.pts == entry);
+            let found = found.map(|at| u64::from(at.spn));
+            assert!(places.get(1).copied() < found, "{found:?} {places:?}");
+        }
+        Ok(())
+    }
+
+    /// M6.1552: a subtitle that starts at a picture a player is sent to, or a little after it, comes after that picture's
+    /// first packet; one that cannot be in time then, and those of no such picture, are sent as they were. The same packets
+    /// are sent, nothing late.
+    #[test]
+    fn subtitles_of_a_chapter_follow_its_first_packet() -> Result<(), M2tsError> {
+        let video = EsInput {
+            pid: VIDEO_PID,
+            kind: StreamKind::Mpeg2Video,
+            units: (0..120_u64)
+                .map(|index| EsUnit {
+                    pts: 90_000 + 3_003 * index,
+                    dts: 90_000 + 3_003 * index,
+                    data: vec![0_u8; 20_000],
+                    random_access: index % 15 == 0,
+                })
+                .collect(),
+        };
+        let chapter = 90_000 + 3_003 * 60;
+        // A display set's two parts (its composition, and its object) shown at `at`, decoded `lead` before.
+        let clip = |at: u64, lead: u64, size: usize, starts: Vec<u64>| {
+            let part = |size: usize, random_access: bool| EsUnit {
+                pts: at,
+                dts: at - lead,
+                data: vec![0_u8; size],
+                random_access,
+            };
+            let subtitles = EsInput {
+                pid: crate::PG_PID,
+                kind: StreamKind::Pgs,
+                units: vec![part(20, true), part(size, false)],
+            };
+            let config = MuxConfig {
+                starts,
+                ..MuxConfig::default()
+            };
+            let mut out = Vec::new();
+            let layout = mux_m2ts(&[video.clone(), subtitles], &config, &mut out)?;
+            assert_eq!(layout.late_packets, 0);
+            let places = crate::pes_places(&mut out.as_slice(), crate::PG_PID)?;
+            let first = places.first().map(|place| place.start / 192);
+            let entry = layout.ep_map.iter().find(|entry| entry.pts == chapter);
+            let entry = entry.map(|entry| u64::from(entry.spn));
+            Ok::<_, M2tsError>((first > entry, out))
+        };
+        // With the picture, a little before and after it.
+        for at in [chapter, chapter - 2_000, chapter + 20_000] {
+            for size in [3_000, 60_000] {
+                let (after, before) = clip(at, 9_000, size, Vec::new())?;
+                assert!(!after, "{at}");
+                let (after, out) = clip(at, 9_000, size, vec![90_000, chapter])?;
+                assert!(after, "{at}, {size} bytes");
+                assert_eq!(out.len(), before.len());
+            }
+        }
+        // Decoded too long before the picture; long before and long after it: the same clip.
+        for (at, lead) in [
+            (chapter, 60_000),
+            (chapter - 30_000, 9_000),
+            (chapter + 90_000, 9_000),
+        ] {
+            let plain = clip(at, lead, 3_000, Vec::new())?.1;
+            let (_, out) = clip(at, lead, 3_000, vec![90_000, chapter])?;
+            assert_eq!(plain == out, lead == 9_000, "{at}");
+        }
+        assert!(!clip(chapter, 60_000, 3_000, vec![chapter])?.0);
         Ok(())
     }
 

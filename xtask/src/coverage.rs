@@ -6,10 +6,15 @@
 //! `--deep` runs the sweeps as `DISCCRAFT_SWEEP=deep`; `--all` runs every test of the two crates, not only the
 //! sweeps. The report is in `target/coverage/report.txt`, the lines no test reached in `target/coverage/html/`
 //! (open `index.html`).
+//!
+//! M6.1473: a test program writes its record when it ends, and on Windows one whose test failed ends without (libtest
+//! leaves by `ExitProcess`): the coverage of all its tests went missing, the passing ones too, with only the failure to
+//! tell. Such a program runs again without its failed tests, and the report says how many tests have no record, and
+//! which.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use crate::Result;
 
@@ -92,45 +97,79 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     let temp = target.join("xtask-test-tmp");
     crate::test_temp::prepare(&temp)?;
     let mut failed = Vec::new();
+    // The tests whose coverage is not in the record, and why.
+    let mut missing: Vec<String> = Vec::new();
     for (executable, filter, package_dir) in &runs {
         let name = executable
             .file_stem()
             .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
-        println!("coverage: running {name} {}", filter.join(" "));
-        let mut command = Command::new(executable);
-        let _ = crate::test_temp::apply(crate::without_xtask_env(&mut command), &temp)
-            .args(filter)
-            .env(
-                "LLVM_PROFILE_FILE",
-                profiles.join(format!("{name}-%p-%m.profraw")),
-            )
-            .current_dir(package_dir);
+        let program = Program {
+            executable,
+            package_dir,
+            temp: &temp,
+            profiles: &profiles,
+            deep,
+        };
         let log = logs.join(format!("{name}.log"));
-        let file = std::fs::File::create(&log)
-            .map_err(|error| format!("cannot create {}: {error}", log.display()))?;
-        let file_too = file
-            .try_clone()
-            .map_err(|error| format!("cannot write {}: {error}", log.display()))?;
-        let _ = command.stdout(file).stderr(file_too);
-        // The instrumented build is slower: a pass may take longer before it is a problem.
-        let _ = command.env("DISCCRAFT_SWEEP_SLOW_SECS", "60").env(
-            "DISCCRAFT_SWEEP_LIMIT_SECS",
-            if deep { "36000" } else { "1800" },
-        );
-        if deep {
-            let _ = command.env("DISCCRAFT_SWEEP", "deep");
+        println!("coverage: running {name} {}", filter.join(" "));
+        let status = program.run(&name, filter, &log)?;
+        if status.success() {
+            continue;
         }
-        let status = command
-            .status()
-            .map_err(|error| format!("cannot run {}: {error}", executable.display()))?;
+        // The end of its output: the failures and the summary.
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let tail: Vec<&str> = text.lines().rev().take(30).collect();
+        for line in tail.into_iter().rev() {
+            eprintln!("  {line}");
+        }
+        failed.push(format!("{name} (output in {})", log.display()));
+        if has_record(&profiles, &name) {
+            continue;
+        }
+        let first = outcome(&text);
+        if first.failed.is_empty() {
+            // It ended before its summary (a test stopped it): what it ran is not known.
+            missing.push(format!(
+                "{name}: all its tests (it ended before its summary, {status})"
+            ));
+            continue;
+        }
+        println!(
+            "coverage: {name} wrote no record ({} failed): running it again without them",
+            first.failed.len()
+        );
+        let mut again = filter.clone();
+        for test in &first.failed {
+            again.extend(["--skip".to_string(), test.clone()]);
+        }
+        let log_again = logs.join(format!("{name}-again.log"));
+        let status = program.run(&name, &again, &log_again)?;
+        let text = std::fs::read_to_string(&log_again).unwrap_or_default();
+        let second = outcome(&text);
         if !status.success() {
-            // The end of its output: the failures and the summary.
-            let text = std::fs::read_to_string(&log).unwrap_or_default();
-            let tail: Vec<&str> = text.lines().rev().take(30).collect();
-            for line in tail.into_iter().rev() {
-                eprintln!("  {line}");
-            }
-            failed.push(format!("{name} (output in {})", log.display()));
+            failed.push(format!(
+                "{name} run again (output in {})",
+                log_again.display()
+            ));
+        }
+        if !has_record(&profiles, &name) {
+            missing.push(format!(
+                "{name}: all its tests (run again without its {} failed, it wrote none either: {status})",
+                first.failed.len()
+            ));
+            continue;
+        }
+        for test in &first.failed {
+            missing.push(format!("{name}: {test} (failed)"));
+        }
+        // `--skip` leaves out every test whose name holds a failed one's.
+        if let (Some(before), Some(after)) = (first.passed, second.passed)
+            && after < before
+        {
+            missing.push(format!(
+                "{name}: {} more tests (left out with the failed ones, or failed when run again)",
+                before - after
+            ));
         }
     }
     crate::test_temp::remove(&temp);
@@ -180,6 +219,12 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     let rows = measured(&whole, root, &SOURCES);
     let totals = totals(&rows, &SOURCES);
     let mut text = String::new();
+    if !missing.is_empty() {
+        text.push_str(&format!(
+            "not measured: {} (no record: a test program whose test fails writes none on Windows)\n",
+            missing.join("; ")
+        ));
+    }
     for (crate_dir, total) in &totals {
         text.push_str(&format!("{crate_dir}: {total}\n"));
     }
@@ -212,6 +257,15 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     for (crate_dir, total) in &totals {
         println!("coverage: {crate_dir}: {total}");
     }
+    if !missing.is_empty() {
+        println!(
+            "coverage: {} without a record, not in these numbers:",
+            missing_count(&missing)
+        );
+        for what in &missing {
+            println!("coverage:   {what}");
+        }
+    }
     println!(
         "coverage: per file in {}, the lines not reached in {}",
         report_path.display(),
@@ -224,6 +278,114 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
             "tests failed while measuring: {}",
             failed.join(", ")
         ))
+    }
+}
+
+/// A test program measured, and where it runs and writes.
+struct Program<'a> {
+    executable: &'a Path,
+    package_dir: &'a Path,
+    temp: &'a Path,
+    profiles: &'a Path,
+    deep: bool,
+}
+
+impl Program<'_> {
+    /// Runs the program (`name`: its file's stem, which its records begin with) with `args`, its output in `log`.
+    fn run(&self, name: &str, args: &[String], log: &Path) -> Result<ExitStatus> {
+        let mut command = Command::new(self.executable);
+        let _ = crate::test_temp::apply(crate::without_xtask_env(&mut command), self.temp)
+            .args(args)
+            .env(
+                "LLVM_PROFILE_FILE",
+                self.profiles.join(format!("{name}-%p-%m.profraw")),
+            )
+            .current_dir(self.package_dir);
+        let file = std::fs::File::create(log)
+            .map_err(|error| format!("cannot create {}: {error}", log.display()))?;
+        let file_too = file
+            .try_clone()
+            .map_err(|error| format!("cannot write {}: {error}", log.display()))?;
+        let _ = command.stdout(file).stderr(file_too);
+        // The instrumented build is slower: a pass may take longer before it is a problem.
+        let _ = command.env("DISCCRAFT_SWEEP_SLOW_SECS", "60").env(
+            "DISCCRAFT_SWEEP_LIMIT_SECS",
+            if self.deep { "36000" } else { "1800" },
+        );
+        if self.deep {
+            let _ = command.env("DISCCRAFT_SWEEP", "deep");
+        }
+        command
+            .status()
+            .map_err(|error| format!("cannot run {}: {error}", self.executable.display()))
+    }
+}
+
+/// Whether the program `name` left a record in `profiles` (its records' names begin with its own).
+fn has_record(profiles: &Path, name: &str) -> bool {
+    let start = format!("{name}-");
+    std::fs::read_dir(profiles).is_ok_and(|entries| {
+        entries.filter_map(|entry| entry.ok()).any(|entry| {
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            file.starts_with(&start) && file.ends_with(".profraw")
+        })
+    })
+}
+
+/// What a test program's output says of its run (M6.1473).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Outcome {
+    /// The tests that failed: the list after its last `failures:`.
+    failed: Vec<String>,
+    /// How many passed, from its `test result:` line (none when it ended before it).
+    passed: Option<u64>,
+}
+
+fn outcome(log: &str) -> Outcome {
+    let lines: Vec<&str> = log.lines().collect();
+    let failed = lines
+        .iter()
+        .rposition(|line| line.trim_end() == "failures:")
+        .map(|at| {
+            lines
+                .iter()
+                .skip(at + 1)
+                .map_while(|line| line.strip_prefix("    "))
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let passed = lines
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix("test result: "))
+        .and_then(|result| {
+            result
+                .split(';')
+                .find_map(|part| part.trim().rsplit(". ").next()?.strip_suffix(" passed"))
+                .and_then(|count| count.trim().parse().ok())
+        });
+    Outcome { failed, passed }
+}
+
+/// How many tests `missing` names, for the line before it ("3 tests", "all the tests of 1 program and 2 tests").
+fn missing_count(missing: &[String]) -> String {
+    let programs = missing
+        .iter()
+        .filter(|what| what.contains(": all its tests"))
+        .count();
+    let tests = missing.len() - programs;
+    let tests_ = |count: usize| format!("{count} test{}", if count == 1 { "" } else { "s" });
+    let programs_ = format!(
+        "all the tests of {programs} program{}",
+        if programs == 1 { "" } else { "s" }
+    );
+    match (programs, tests) {
+        (0, tests) => tests_(tests),
+        (_, 0) => programs_,
+        (_, tests) => format!("{programs_} and {} more", tests_(tests)),
     }
 }
 
@@ -404,8 +566,57 @@ fn totals(rows: &[(&str, &str)], dirs: &[&str]) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{measured, totals, whole_path};
+    use super::{Outcome, measured, missing_count, outcome, totals, whole_path};
     use std::path::Path;
+
+    /// M6.1473: the failed tests and the passed count are read from libtest's output; a program stopped before its
+    /// summary tells neither.
+    #[test]
+    fn a_runs_failures_are_read_from_its_output() {
+        let log = "running 4 tests\n\
+            test a::one ... ok\n\
+            test a::two ... FAILED\n\
+            \n\
+            failures:\n\
+            \n\
+            ---- a::two stdout ----\n\
+            \n\
+            thread 'a::two' panicked at src/a.rs:1:1:\n\
+            failures:\n\
+            \x20   in a message\n\
+            \n\
+            failures:\n\
+            \x20   a::two\n\
+            \x20   b::three\n\
+            \n\
+            test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.00s\n";
+        assert_eq!(
+            outcome(log),
+            Outcome {
+                failed: vec!["a::two".to_string(), "b::three".to_string()],
+                passed: Some(2),
+            }
+        );
+        assert_eq!(
+            outcome("running 30 tests\ntest a::one ... ok\n"),
+            Outcome::default()
+        );
+        assert_eq!(
+            outcome("test result: ok. 12 passed; 0 failed; 1 ignored\n").passed,
+            Some(12)
+        );
+        assert_eq!(
+            missing_count(&["p: a (failed)".to_string(), "p: b (failed)".to_string()]),
+            "2 tests"
+        );
+        assert_eq!(
+            missing_count(&[
+                "p: all its tests (x)".to_string(),
+                "q: b (failed)".to_string()
+            ]),
+            "all the tests of 1 program and 1 test more"
+        );
+    }
 
     #[test]
     fn totals_add_up_a_crates_files() {

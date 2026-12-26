@@ -1,6 +1,6 @@
 //! Prepared elementary streams of every title, for multiplexers other than the DVD one (Blu-ray).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use disccraft_menu::subtitle::CueBitmap;
@@ -127,8 +127,12 @@ pub struct TitleStreams {
     pub first_pts: i64,
     /// 16:9 anamorphic video.
     pub wide: bool,
-    /// Subtitle tracks (rendered SRT cues) in timeline order.
-    pub subtitles: Vec<SubtitleTrack>,
+    /// Subtitle tracks (rendered SRT cues) in timeline order. M6.1545: packed until its clip is written.
+    pub subtitles: crate::SubtitleTracks,
+    /// M6.1514: the files its video (an SD title's) and its sound are read from as they are written, in the build's cache
+    /// and not: those that are not are read straight from the project's (an MPEG-2 video, Dolby Digital, DTS or a WAV
+    /// that goes on the disc as it is), which a Blu-ray's build looks at before it takes away the disc made before.
+    pub files: Vec<PathBuf>,
 }
 
 /// Prepare (transcode when needed, using the cache) and load the streams of every title: timelines first, then slideshows.
@@ -175,7 +179,7 @@ fn load_titles(
         let title = if timeline_video && !crate::hd_on_sd(project, timeline) {
             let prepared = prepare::prepare_title(project, timeline, cache_dir, &budget, progress)?;
             let loaded = source::load_title(project, timeline, standard, &prepared)?;
-            let mut title = convert(source, loaded);
+            let mut title = convert(source, loaded, prepared.files());
             title.subtitles = subtitle_tracks(project, timeline, title.first_pts)?;
             title
         } else {
@@ -195,8 +199,14 @@ fn load_titles(
         };
         let loaded =
             load_slideshow_title(project, slideshow, project.settings.standard, &prepared)?;
-        let mut title = convert(TitleSource::Slideshow(id), loaded);
-        title.subtitles = slide_subtitles_sized(project, slideshow, &title, None)?;
+        let files = if timeline_video {
+            prepared.files()
+        } else {
+            prepared.sound_files()
+        };
+        let mut title = convert(TitleSource::Slideshow(id), loaded, files);
+        title.subtitles =
+            crate::SubtitleTracks::of(slide_subtitles_sized(project, slideshow, &title, None)?);
         titles.push(title);
     }
     Ok(titles)
@@ -217,11 +227,12 @@ pub fn load_timeline_for_hd(
     Ok(convert(
         TitleSource::Timeline(timeline.id.0),
         source::load_title_without_video(project, timeline, project.settings.standard, &prepared)?,
+        prepared.sound_files(),
     ))
 }
 
-/// A loaded title as the Blu-ray build takes it.
-fn convert(source: TitleSource, loaded: LoadedTitle) -> TitleStreams {
+/// A loaded title as the Blu-ray build takes it, read from `files`.
+fn convert(source: TitleSource, loaded: LoadedTitle, files: Vec<&Path>) -> TitleStreams {
     TitleStreams {
         source,
         video: loaded.video,
@@ -230,7 +241,8 @@ fn convert(source: TitleSource, loaded: LoadedTitle) -> TitleStreams {
         chapter_starts: loaded.cell_starts,
         first_pts: loaded.first_pts,
         wide: loaded.wide,
-        subtitles: Vec::new(),
+        subtitles: crate::SubtitleTracks::default(),
+        files: files.into_iter().map(Path::to_path_buf).collect(),
     }
 }
 
@@ -239,13 +251,14 @@ fn subtitle_tracks(
     project: &Project,
     timeline: &Timeline,
     first_pts: i64,
-) -> Result<Vec<SubtitleTrack>, DvdError> {
+) -> Result<crate::SubtitleTracks, DvdError> {
     let height = if project.settings.standard == VideoStandard::Ntsc {
         480
     } else {
         576
     };
-    subtitle_tracks_sized(project, timeline, first_pts, (720, height))
+    // M6.1488: a Blu-ray's as they were drawn for its check.
+    crate::subtitle_load::bd_subtitles(project, timeline, first_pts, (720, height), &mut |_| {})
 }
 
 /// A subtitle whose text does not fit the subtitle area of the disc's frame.
@@ -508,6 +521,13 @@ pub fn close_subtitles(project: &Project) -> Vec<SubtitleGap> {
     found
 }
 
+#[cfg(test)]
+thread_local! {
+    /// M6.1488: how many times this thread has drawn a title's subtitles for a Blu-ray ([`subtitle_tracks_sized`], M6.1545:
+    /// [`each_subtitle_track_sized`]).
+    pub(crate) static SUBTITLE_DRAWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// [`subtitle_tracks`] drawn for a frame of `width` x `height` (a Blu-ray disc's HD titles).
 ///
 /// # Errors
@@ -517,93 +537,127 @@ pub fn subtitle_tracks_sized(
     project: &Project,
     timeline: &Timeline,
     first_pts: i64,
-    (width, height): (u16, u16),
+    frame: (u16, u16),
 ) -> Result<Vec<SubtitleTrack>, DvdError> {
     let mut tracks = Vec::with_capacity(timeline.subtitles.len());
-    for track in &timeline.subtitles {
-        let asset = project
-            .assets
-            .get(&track.asset)
-            .ok_or_else(|| DvdError::Invalid("subtitle asset does not exist".to_string()))?;
-        let path = Path::new(&asset.path);
-        match source::subtitle_file(path) {
-            source::SubtitleFile::Text => {}
-            source::SubtitleFile::Pgs => {
-                // A Blu-ray's own subtitles: their segments as they are (drawn anew when they are for another frame
-                // size or cut by the timeline's edits), moved onto the title's clock.
-                let start = first_pts / 300;
-                let segments = crate::sup::read_sup(path)?;
-                let segments = crate::pgs_spu::pgs_for_title(segments, (width, height), track)
-                    .map_err(|error| DvdError::Invalid(format!("{}: {error}", path.display())))?
-                    .into_iter()
-                    .map(|segment| crate::PgSegment {
-                        pts: start + segment.pts,
-                        dts: start + segment.dts,
-                        data: segment.data,
-                    })
-                    .collect();
-                tracks.push(SubtitleTrack {
-                    language: source::parse_language(&track.language),
-                    cues: Vec::new(),
-                    segments,
-                });
-                continue;
-            }
-            // M6.546: a DVD's subtitles on a Blu-ray, each subpicture as a PGS subtitle, moved onto the title's clock.
-            source::SubtitleFile::VobSub => {
-                let start = first_pts / 300;
-                let segments = crate::vobsub::vobsub_as_pgs(path, (width, height), track)?
-                    .into_iter()
-                    .map(|segment| crate::PgSegment {
-                        pts: start + segment.pts,
-                        dts: start + segment.dts,
-                        data: segment.data,
-                    })
-                    .collect();
-                tracks.push(SubtitleTrack {
-                    language: source::parse_language(&track.language),
-                    cues: Vec::new(),
-                    segments,
-                });
-                continue;
-            }
-        }
-        let cues = disccraft_menu::subtitle_file::track_cues(track, asset, &project.settings)
-            .map_err(|e| DvdError::Invalid(e.to_string()))?;
-        let mut drawn = Vec::with_capacity(cues.len());
-        let set = project.subtitle_colors_or_default(timeline.subtitle_colors);
-        // A subtitle added in the Monitor and not typed yet has nothing to show; a picture subtitle (an image
-        // script's) is its picture, at its place in the frame. (M6.1408: drawn on several threads.)
-        let shown = cues.into_iter().map(|(_, cue)| cue);
-        let shown: Vec<_> = shown.filter(disccraft_menu::subtitle::cue_shows).collect();
-        let pictures = crate::parallel::each(&shown, |cue| {
-            draw(cue, (&set, track.group), (width, height))
-        });
-        for picture in pictures {
-            // M6.1303: a picture subtitle all of its background colour shows nothing.
-            if let Some(picture) = picture? {
-                drawn.push(picture);
-            }
-        }
-        // M6.805: display sets follow one another, so subtitles that are on the screen at the same time go in one.
-        let rendered = crate::cue_layout::one_at_a_time(drawn, height)
-            .into_iter()
-            .map(|cue| {
-                Ok(SubtitleCue {
-                    start: offset(first_pts, cue.start)?,
-                    end: offset(first_pts, cue.end)?,
-                    bitmap: cue.bitmap,
-                    colors: cue.look,
-                })
-            })
-            .collect::<Result<Vec<_>, DvdError>>()?;
-        tracks.push(SubtitleTrack {
-            language: source::parse_language(&track.language),
-            cues: rendered,
-            segments: Vec::new(),
-        });
-    }
+    each_subtitle_track_sized(project, timeline, (first_pts, frame), &mut |track| {
+        tracks.push(track);
+    })?;
     Ok(tracks)
+}
+
+/// M6.1545: each track of [`subtitle_tracks_sized`] (from `first_pts` in a `frame`), given to `each` as it is drawn: what
+/// keeps them packed holds the pictures of one track as they are drawn, not those of all of a title's tracks (three
+/// tracks of 1,500 subtitles in a 1080 frame: 578 MB).
+///
+/// # Errors
+///
+/// As [`subtitle_tracks_sized`]: the tracks before the one that cannot be read or drawn are given.
+pub(crate) fn each_subtitle_track_sized(
+    project: &Project,
+    timeline: &Timeline,
+    (first_pts, frame): (i64, (u16, u16)),
+    each: &mut dyn FnMut(SubtitleTrack),
+) -> Result<(), DvdError> {
+    #[cfg(test)]
+    SUBTITLE_DRAWS.set(SUBTITLE_DRAWS.get().saturating_add(1));
+    for track in &timeline.subtitles {
+        each(subtitle_track_sized(
+            project,
+            timeline,
+            track,
+            (first_pts, frame),
+        )?);
+    }
+    Ok(())
+}
+
+/// Subtitle track `track` of `timeline` as [`subtitle_tracks_sized`] draws it.
+fn subtitle_track_sized(
+    project: &Project,
+    timeline: &Timeline,
+    track: &disccraft_project::SubtitleTrack,
+    (first_pts, (width, height)): (i64, (u16, u16)),
+) -> Result<SubtitleTrack, DvdError> {
+    let asset = project
+        .assets
+        .get(&track.asset)
+        .ok_or_else(|| DvdError::Invalid("subtitle asset does not exist".to_string()))?;
+    let path = Path::new(&asset.path);
+    match source::subtitle_file(path) {
+        source::SubtitleFile::Text => {}
+        source::SubtitleFile::Pgs => {
+            // A Blu-ray's own subtitles: their segments as they are (drawn anew when they are for another frame
+            // size or cut by the timeline's edits), moved onto the title's clock.
+            let start = first_pts / 300;
+            let segments = crate::sup::read_sup(path)?;
+            let segments = crate::pgs_spu::pgs_for_title(segments, (width, height), track)
+                .map_err(|error| DvdError::Invalid(format!("{}: {error}", path.display())))?
+                .into_iter()
+                .map(|segment| crate::PgSegment {
+                    pts: start + segment.pts,
+                    dts: start + segment.dts,
+                    data: segment.data,
+                })
+                .collect();
+            return Ok(SubtitleTrack {
+                language: source::parse_language(&track.language),
+                cues: Vec::new(),
+                segments,
+            });
+        }
+        // M6.546: a DVD's subtitles on a Blu-ray, each subpicture as a PGS subtitle, moved onto the title's clock.
+        source::SubtitleFile::VobSub => {
+            let start = first_pts / 300;
+            let segments = crate::vobsub::vobsub_as_pgs(path, (width, height), track)?
+                .into_iter()
+                .map(|segment| crate::PgSegment {
+                    pts: start + segment.pts,
+                    dts: start + segment.dts,
+                    data: segment.data,
+                })
+                .collect();
+            return Ok(SubtitleTrack {
+                language: source::parse_language(&track.language),
+                cues: Vec::new(),
+                segments,
+            });
+        }
+    }
+    let cues = disccraft_menu::subtitle_file::track_cues(track, asset, &project.settings)
+        .map_err(|e| DvdError::Invalid(e.to_string()))?;
+    let mut drawn = Vec::with_capacity(cues.len());
+    let set = project.subtitle_colors_or_default(timeline.subtitle_colors);
+    // A subtitle added in the Monitor and not typed yet has nothing to show; a picture subtitle (an image
+    // script's) is its picture, at its place in the frame. (M6.1408: drawn on several threads.)
+    let shown = cues.into_iter().map(|(_, cue)| cue);
+    let shown: Vec<_> = shown.filter(disccraft_menu::subtitle::cue_shows).collect();
+    let pictures = crate::parallel::each(&shown, |cue| {
+        draw(cue, (&set, track.group), (width, height))
+    });
+    for picture in pictures {
+        // M6.1303: a picture subtitle all of its background colour shows nothing.
+        if let Some(picture) = picture? {
+            drawn.push(picture);
+        }
+    }
+    // M6.805: display sets follow one another, so subtitles that are on the screen at the same time go in one.
+    let rendered = crate::cue_layout::one_at_a_time(drawn, height)
+        .into_iter()
+        .map(|cue| {
+            Ok(SubtitleCue {
+                start: offset(first_pts, cue.start)?,
+                end: offset(first_pts, cue.end)?,
+                bitmap: cue.bitmap,
+                colors: cue.look,
+            })
+        })
+        .collect::<Result<Vec<_>, DvdError>>()?;
+    Ok(SubtitleTrack {
+        language: source::parse_language(&track.language),
+        cues: rendered,
+        segments: Vec::new(),
+    })
 }
 
 /// The subtitle track of a slideshow with Encore's "Create Subtitle" slides: each such slide's name, shown while

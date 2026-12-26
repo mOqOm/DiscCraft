@@ -5,19 +5,20 @@
 //! truncated control table, a cell past its VOBS and a first-play jump to a title that is not there (DVD); a chapter
 //! mark outside its play item and First Playback or Top Menu pointing at a movie object that is not there (HDMV).
 //! M6.714: a title set's own menus in a menu VOBS (as another tool lays them out) pass, and a menu cell past that VOBS
-//! is named. Hostile IFO, MPLS, CLPI, index and movie object files never make it panic.
+//! is named. Hostile IFO, MPLS, CLPI, index and movie object files never make it panic. M6.1532: a folder that holds a
+//! DVD and a Blu-ray built one after the other says so, and the check is of the one asked for.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use disccraft_build::{BuildOptions, OutputKind, build};
+use disccraft_build::{BuildOptions, OutputKind, Source, build, build_from_source, other_discs};
 use disccraft_project::{DiscKind, Link, Project, Tick};
 use disccraft_test_support::TempDir;
 use disccraft_udf::image::{ImageFile, dvd_file_order, write_dvd_iso};
 use disccraft_udf::tree::{TreeFile, write_udf250_iso_with_dirs};
-use disccraft_vm::{Severity, VerifyReport, verify_disc};
+use disccraft_vm::{DiscFormat, Severity, VerifyReport, verify_disc, verify_disc_as};
 
 const TICKS_PER_SECOND: i64 = 254_016_000_000;
 
@@ -684,4 +685,135 @@ fn a_built_blu_ray_passes_and_each_defect_is_named_alike_in_its_folder_and_image
     ] {
         hostile(&dir, &light, file);
     }
+}
+
+/// The kinds of `report`'s problems.
+fn kinds(report: &VerifyReport) -> Vec<&'static str> {
+    report.problems.iter().map(|problem| problem.kind).collect()
+}
+
+/// The options of a build into `path`, with the cache in `dir`.
+fn options_in(dir: &Path, output: OutputKind, path: &Path) -> BuildOptions {
+    BuildOptions {
+        output,
+        path: path.to_path_buf(),
+        cache: Some(dir.join("cache")),
+        audio_language: None,
+        project_cache: None,
+    }
+}
+
+/// M6.1532: a Blu-ray built in the folder of a DVD made before (and a DVD in the folder of a Blu-ray) leaves the other
+/// disc as it is, and says so before the build (`other_discs`) and in its report. The check of the folder says that it
+/// holds both, and which of them it checked, and checks the one asked for; an image made of that folder, or built, holds
+/// one disc only, of the project's kind.
+#[test]
+fn a_folder_of_two_discs_keeps_both_and_says_so() {
+    let dir = TempDir::new("two-discs").unwrap();
+    let dvd = project(dir.path(), DiscKind::Dvd);
+    let bd = project(dir.path(), DiscKind::BluRay);
+    let out = dir.path().join("out");
+    let folder = options_in(dir.path(), OutputKind::Folder, &out);
+    assert!(other_discs(DiscKind::BluRay, &folder).is_empty());
+    let report = build(&dvd, &folder).unwrap();
+    assert!(report.other_discs.is_empty());
+    let manager = std::fs::read(out.join("VIDEO_TS").join("VIDEO_TS.IFO")).unwrap();
+    assert!(other_discs(DiscKind::Dvd, &folder).is_empty());
+    assert_eq!(
+        other_discs(DiscKind::BluRay, &folder),
+        [out.join("VIDEO_TS")]
+    );
+    let iso = options_in(dir.path(), OutputKind::Iso, &out);
+    assert!(other_discs(DiscKind::BluRay, &iso).is_empty());
+    let report = build(&bd, &folder).unwrap();
+    assert_eq!(report.other_discs, [out.join("VIDEO_TS")]);
+    assert_eq!(
+        std::fs::read(out.join("VIDEO_TS").join("VIDEO_TS.IFO")).unwrap(),
+        manager,
+        "the DVD is left as it was"
+    );
+    two_discs_are_checked(&out);
+
+    // An image of the folder, as of either project, or built: the one disc.
+    one_disc_in_the_images(dir.path(), &bd, DiscFormat::Hdmv, "bd.iso");
+    one_disc_in_the_images(dir.path(), &dvd, DiscFormat::DvdVideo, "dvd.iso");
+
+    // A DVD built again in the folder: the Blu-ray stays, and is told.
+    let report = build(&dvd, &folder).unwrap();
+    assert_eq!(
+        report.other_discs,
+        [out.join("BDMV"), out.join("CERTIFICATE")]
+    );
+    assert!(out.join("BDMV").join("index.bdmv").is_file());
+}
+
+/// The check of `out`, which holds a DVD and a Blu-ray: the DVD-Video unless the Blu-ray is asked for, and that both
+/// are there, either way; its own folders say nothing of it.
+fn two_discs_are_checked(out: &Path) {
+    let said = |report: &VerifyReport| {
+        let found = report
+            .problems
+            .iter()
+            .find(|problem| problem.kind == "two-discs");
+        found.map(|problem| (problem.severity, problem.message.clone()))
+    };
+    let as_found = verify_disc(out);
+    assert_eq!(as_found.format, Some(DiscFormat::DvdVideo));
+    let (severity, message) = said(&as_found).unwrap();
+    assert_eq!(severity, Severity::Warning);
+    assert!(
+        message.ends_with(
+            "holds both a DVD-Video (VIDEO_TS) and a Blu-ray (BDMV); this is the check of the DVD-Video"
+        ),
+        "{message}"
+    );
+    assert_eq!(as_found.errors(), 0, "{:#?}", as_found.problems);
+    assert!(count(&as_found, "title sets") > 0 && count(&as_found, "play items") == 0);
+    let asked = verify_disc_as(out, Some(DiscFormat::Hdmv));
+    assert_eq!(asked.format, Some(DiscFormat::Hdmv));
+    let (_, message) = said(&asked).unwrap();
+    assert!(
+        message.ends_with("this is the check of the HDMV (Blu-ray)"),
+        "{message}"
+    );
+    assert_eq!(asked.errors(), 0, "{:#?}", asked.problems);
+    assert!(count(&asked, "play items") > 0 && count(&asked, "title sets") == 0);
+    assert_eq!(
+        kinds(&verify_disc_as(out, Some(DiscFormat::DvdVideo))),
+        kinds(&as_found)
+    );
+    // Its own folder (or another tool's of one kind) says nothing of it.
+    passes(&verify_disc(&out.join("BDMV")), "BDMV");
+    passes(&verify_disc(&out.join("VIDEO_TS")), "VIDEO_TS");
+}
+
+/// An image `name` of the folder `dir/out` of two discs, as of `project`, and one built of `project`, hold its disc
+/// only; a folder made of that image beside the other disc tells of it in its report.
+fn one_disc_in_the_images(dir: &Path, project: &Project, format: DiscFormat, name: &str) {
+    let out = dir.join("out");
+    let iso = dir.join(name);
+    let report = build_from_source(
+        project,
+        &Source::Folder(out.clone()),
+        &options_in(dir, OutputKind::Iso, &iso),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert!(report.other_discs.is_empty());
+    let image = verify_disc(&iso);
+    assert_eq!(image.format, Some(format));
+    passes(&image, "the image of the folder");
+    let built_iso = dir.join("built.iso");
+    let report = build(project, &options_in(dir, OutputKind::Iso, &built_iso)).unwrap();
+    assert!(report.other_discs.is_empty());
+    let image = verify_disc(&built_iso);
+    assert_eq!(image.format, Some(format));
+    passes(&image, "the image built");
+    let folder = options_in(dir, OutputKind::Folder, &out);
+    let again = build_from_source(project, &Source::Image(iso), &folder, &mut |_, _| {}).unwrap();
+    let other = match format {
+        DiscFormat::Hdmv => vec![out.join("VIDEO_TS")],
+        _ => vec![out.join("BDMV"), out.join("CERTIFICATE")],
+    };
+    assert_eq!(again.other_discs, other);
 }

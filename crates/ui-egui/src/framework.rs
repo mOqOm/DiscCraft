@@ -292,6 +292,8 @@ pub(crate) fn host_window(ui: &mut egui::Ui) {
 pub(crate) struct WindowInputs {
     /// The tabs each window drew in its last pass: the window, the panel and the tab's rect in the window's points.
     tabs: Vec<(egui::ViewportId, crate::workspace::Panel, egui::Rect)>,
+    /// M6.1487: the panels of those tabs that are in front in their group.
+    fronts: Vec<crate::workspace::Panel>,
     /// A right click on a tab, taken: the window, the panel and where it was.
     tab_menu: Option<(egui::ViewportId, crate::workspace::Panel, egui::Pos2)>,
     /// The windows whose right-click release is to be taken too.
@@ -346,6 +348,51 @@ impl egui::Plugin for WindowInputs {
         let tabs = &self.tabs;
         let swallow = &mut self.swallow;
         let mut taken = None;
+        // M6.1487: the context-menu key or Shift+F10 with the keyboard on a tab opens the menu its right-click opens,
+        // under the tab (before, craft-ui's group menu opened: Float, Move Panel To, Close Tab Group, … rows other
+        // than the right-click's and Encore's).
+        // (With the keyboard on a group's strip of tabs, its tab in front: the strip reaches over several tabs.)
+        let fronts = &self.fronts;
+        let on_tab = ctx
+            .memory(|memory| memory.focused())
+            .and_then(|focused| ctx.read_response(focused))
+            .and_then(|focused| {
+                let mut under: Vec<_> = (tabs.iter())
+                    .filter(|(window, _, rect)| {
+                        *window == viewport && focused.rect.expand(1.0).contains_rect(*rect)
+                    })
+                    .collect();
+                under.sort_by_key(|(_, panel, _)| !fronts.contains(panel));
+                under.first().copied().or_else(|| {
+                    tabs.iter().find(|(window, _, rect)| {
+                        *window == viewport && rect.contains(focused.rect.center())
+                    })
+                })
+            })
+            .map(|(_, panel, rect)| (*panel, *rect));
+        if let Some((panel, rect)) = on_tab {
+            let mut asked = false;
+            input.events.retain(|event| {
+                let menu_key = matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Menu,
+                        ..
+                    }
+                ) || matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::F10, modifiers, .. }
+                        if modifiers.shift_only()
+                );
+                if menu_key && matches!(event, egui::Event::Key { pressed: true, .. }) {
+                    asked = true;
+                }
+                !menu_key
+            });
+            if asked {
+                taken = Some((viewport, panel, rect.left_bottom()));
+            }
+        }
         input.events.retain(|event| match event {
             egui::Event::PointerButton {
                 button: egui::PointerButton::Secondary,
@@ -382,12 +429,16 @@ impl egui::Plugin for WindowInputs {
 }
 
 /// The tabs every window drew in this pass (the window, the panel, the tab's rect in the window's points): a right
-/// click on one of them is DiscCraft's in the next frames.
+/// click on one of them is DiscCraft's in the next frames. `fronts`: the panels of those in front in their group.
 pub(crate) fn set_tabs(
     ctx: &Context,
     tabs: Vec<(egui::ViewportId, crate::workspace::Panel, egui::Rect)>,
+    fronts: Vec<crate::workspace::Panel>,
 ) {
-    let _ = ctx.with_plugin(|inputs: &mut WindowInputs| inputs.tabs = tabs);
+    let _ = ctx.with_plugin(|inputs: &mut WindowInputs| {
+        inputs.tabs = tabs;
+        inputs.fronts = fronts;
+    });
 }
 
 /// Where `panel`'s tab was in the last pass that drew it, in its window's points (a floating window's tabs are drawn

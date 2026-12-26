@@ -9,13 +9,21 @@ use disccraft_photo::WideColours;
 /// What is remembered of a file: one of the next three. (M6.1123: "wide colours" did not say how bright they are.)
 const FACT: &str = "colours";
 const ORDINARY: &str = "ordinary";
-const WIDE: &str = "wide";
+const WIDE: &str = "wide, its stream read";
 const BRIGHT: &str = "bright";
+/// M6.1513: wide, remembered before the light that a stream says was read ([`crate::stream_light`]): looked at again, as one
+/// of them may be bright.
+const WIDE_BEFORE: &str = "wide";
+
+/// What is remembered of the colours of `path`, where it is still what they are taken for.
+fn remembered(path: &Path) -> Option<String> {
+    crate::media_cache::fact(FACT, path).filter(|known| known != WIDE_BEFORE)
+}
 
 /// What the colours of the video of `path` are, as it says itself or its file does. Opens the file the first time (a long one
 /// takes seconds), and remembers it with the file's other facts. `None` for a file that cannot be opened.
 fn colours(path: &Path) -> Option<&'static str> {
-    if let Some(known) = crate::media_cache::fact(FACT, path) {
+    if let Some(known) = remembered(path) {
         let known = [WIDE, BRIGHT].into_iter().find(|kind| known == *kind);
         return Some(known.unwrap_or(ORDINARY));
     }
@@ -47,8 +55,15 @@ pub fn is_bright_film(path: &Path) -> bool {
     colours(path) == Some(BRIGHT)
 }
 
+/// M6.1513: whether the video of `path` is interlaced, of wide or bright colours: what was made of it with its fields kept
+/// apart had the colours of each field's moment mixed with the other's ([`crate::colour_table`]).
+#[must_use]
+pub fn has_wide_fields(path: &Path) -> bool {
+    has_wide_colours(path) && crate::is_interlaced(path)
+}
+
 /// Whether [`has_wide_colours`] answers at once: it is remembered, or the file is open (or cannot be).
 #[must_use]
 pub fn colours_known(path: &Path) -> bool {
-    crate::media_cache::fact(FACT, path).is_some() || crate::media_open(path)
+    remembered(path).is_some() || crate::media_open(path)
 }

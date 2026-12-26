@@ -191,8 +191,85 @@ pub(crate) struct AudioHardware {
 
 /// The width of Audio Hardware Settings' body.
 const HARDWARE_WIDTH: f32 = 420.0;
-/// The width of its Samples slider.
+/// The width of its Samples slider, at most.
 const SAMPLES_WIDTH: f32 = 200.0;
+/// ... and at least (its track's own width, M6.1546).
+const SAMPLES_LEAST_WIDTH: f32 = 120.0;
+
+/// What `text` takes in a row as a label, with the gap after it (M6.1546).
+fn label_room(ui: &Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, ui.visuals().text_color());
+    galley.size().x + ui.spacing().item_spacing.x
+}
+
+/// M6.1489 (docs/encore-behavior.md 9.125): a warning that Don't show again turns off, which Reset Warning Dialogs lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HiddenWarning {
+    /// The DVD build's Non-DVD Feature Warning (M6.1304).
+    DvdFeatures,
+    /// Too Many Buttons, of a menu imported into a DVD project (M6.1391).
+    ManyButtons,
+    /// Edit Still Duration, of a picture put on a timeline (M6.1336).
+    StillDuration,
+}
+
+impl HiddenWarning {
+    /// Each of them, in the order Reset Warning Dialogs lists them.
+    const ALL: [Self; 3] = [Self::DvdFeatures, Self::ManyButtons, Self::StillDuration];
+
+    /// The title of its dialog, by which Encore's Reset Warning Dialogs names it.
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::DvdFeatures => tl!("Non-DVD Feature Warning"),
+            Self::ManyButtons => tl!("Too Many Buttons"),
+            Self::StillDuration => tl!("Edit Still Duration"),
+        }
+    }
+
+    /// Whether Don't show again turned it off.
+    fn hidden(self) -> bool {
+        match self {
+            Self::DvdFeatures => crate::workspace::load_hide_dvd_features_warning(),
+            Self::ManyButtons => crate::workspace::load_hide_many_buttons_warning(),
+            Self::StillDuration => crate::workspace::load_hide_still_duration(),
+        }
+    }
+
+    /// Turns it back on: shown again the next time it applies.
+    fn show_again(self) -> Result<(), String> {
+        match self {
+            Self::DvdFeatures => crate::workspace::save_hide_dvd_features_warning(false),
+            Self::ManyButtons => crate::workspace::save_hide_many_buttons_warning(false),
+            Self::StillDuration => crate::workspace::save_hide_still_duration(false),
+        }
+    }
+}
+
+/// Reset Warning Dialogs (M6.1489, docs/encore-behavior.md 9.125, as Encore's): the warnings turned off when it was
+/// opened, each with whether it is ticked (all of them at first).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResetWarnings {
+    pub(crate) ticked: Vec<(HiddenWarning, bool)>,
+}
+
+impl ResetWarnings {
+    /// The warnings turned off now, each ticked.
+    pub(crate) fn now() -> Self {
+        Self {
+            ticked: HiddenWarning::ALL
+                .into_iter()
+                .filter(|warning| warning.hidden())
+                .map(|warning| (warning, true))
+                .collect(),
+        }
+    }
+}
+
+/// The width of Reset Warning Dialogs' body.
+const RESET_WIDTH: f32 = 360.0;
 
 /// 環境設定ダイアログの状態。
 #[derive(Clone, Copy, Debug, Default)]
@@ -223,6 +300,44 @@ impl DiscCraftApp {
             self.prefs.open = false;
         }
         self.audio_hardware_window(ui);
+        self.reset_warnings_window(ui);
+    }
+
+    /// Reset Warning Dialogs (M6.1489, docs/encore-behavior.md 9.125), opened from its button in General, as Encore's: it
+    /// lists the warnings turned off with Don't show again, each ticked, in a box; OK turns back on those left ticked,
+    /// Cancel none.
+    fn reset_warnings_window(&mut self, ui: &mut Ui) {
+        let Some(mut draft) = self.reset_warnings.clone() else {
+            return;
+        };
+        let answer = crate::widgets::dialog("reset_warnings_dialog", tl!("Reset Warning Dialogs"))
+            .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(RESET_WIDTH);
+                ui.label(tl!(
+                    "The warnings ticked below, turned off with Don't show again, are shown again the next time they apply."
+                ));
+                ui.add_space(crate::theme::GAP);
+                let _ = egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (warning, ticked) in &mut draft.ticked {
+                        let _ = ui.check(ticked, warning.title());
+                    }
+                });
+            });
+        match answer.accepted() {
+            Some(true) => {
+                self.reset_warnings = None;
+                for (warning, ticked) in draft.ticked {
+                    if ticked && let Err(error) = warning.show_again() {
+                        self.status = error;
+                    }
+                }
+            }
+            Some(false) => self.reset_warnings = None,
+            None => self.reset_warnings = Some(draft),
+        }
     }
 
     /// Audio Hardware Settings (M6.1315; Encore's opens from Audio Output Device…): the Output tab only (DiscCraft
@@ -261,9 +376,17 @@ impl DiscCraftApp {
                         ui.label(tl!("Samples:"));
                         let range = &crate::workspace::AUDIO_BUFFER_SAMPLES;
                         let shown = draft.buffer.unwrap_or(*range.end() / 4);
+                        // M6.1546: the slider leaves the size (a number, or the device's own) and Default their room:
+                        // in English "The device's own" left the button only "…".
+                        let after = [tl!("The device's own").to_owned(), range.end().to_string()]
+                            .iter()
+                            .map(|text| label_room(ui, text))
+                            .fold(0.0, f32::max)
+                            + crate::theme::button_room(ui, tl!("Default"));
+                        let width = (ui.available_width() - after).clamp(SAMPLES_LEAST_WIDTH, SAMPLES_WIDTH);
                         let slid = ui
                             .scope(|ui| {
-                                ui.set_width(SAMPLES_WIDTH);
+                                ui.set_width(width);
                                 craft_ui::value_drag::Slider::new(
                                     craft_ui::contract::Bind::given(f64::from(shown)),
                                     f64::from(*range.start())..=f64::from(*range.end()),
@@ -292,7 +415,7 @@ impl DiscCraftApp {
                 });
                 ui.label(
                     egui::RichText::new(tl!(
-                        "Where playback in the Monitor and the previews sounds, from the next time it starts. A larger buffer plays more smoothly on a busy computer and starts the sound later."
+                        "Where playback in the Monitor and the previews sounds, from the next time it starts. A larger buffer plays more smoothly on a busy computer and starts the playback later: the picture waits for the sound."
                     ))
                     .weak()
                     .small(),
@@ -452,14 +575,13 @@ impl DiscCraftApp {
             ),
         );
         // M6.1304: as Encore's, the warnings turned off with Don't show again come back (grey while none is).
-        // (M6.1391: Edit Still Duration alone turned off left it grey.)
-        let hidden = crate::workspace::load_hide_dvd_features_warning()
-            || crate::workspace::load_hide_still_duration()
-            || crate::workspace::load_hide_many_buttons_warning();
+        // (M6.1391: Edit Still Duration alone turned off left it grey.) M6.1489 (docs/encore-behavior.md 9.125): as
+        // Encore's, it asks first which (Reset Warning Dialogs); it turned them all back on at once.
+        let hidden = ResetWarnings::now();
         let reset = field(ui, "", |ui| {
             ui.add_enabled(
-                hidden,
-                crate::theme::dialog_button(tl!("Reset Warning Dialogs")),
+                !hidden.ticked.is_empty(),
+                crate::theme::dialog_button(tl!("Reset Warning Dialogs…")),
             )
             .clicked()
         });
@@ -467,16 +589,8 @@ impl DiscCraftApp {
             ui,
             tl!("Shows again the warnings turned off with Don't show again."),
         );
-        if reset && let Err(error) = crate::workspace::save_hide_dvd_features_warning(false) {
-            self.status = error;
-        }
-        // M6.1391: and Too Many Buttons.
-        if reset && let Err(error) = crate::workspace::save_hide_many_buttons_warning(false) {
-            self.status = error;
-        }
-        // M6.1336: and Edit Still Duration.
-        if reset && let Err(error) = crate::workspace::save_hide_still_duration(false) {
-            self.status = error;
+        if reset {
+            self.reset_warnings = Some(hidden);
         }
         // M9.71: the autosave of a project with unsaved changes.
         let minutes = crate::workspace::load_autosave_minutes().unwrap_or(10);
@@ -814,11 +928,11 @@ impl DiscCraftApp {
                 ))
                 .clicked()
             {
-                let removed = disccraft_engine::clear_media_cache();
+                let cleaned = disccraft_engine::clear_media_cache();
                 app.durations.clear();
                 crate::title_formats::clear();
                 app.thumbnails.clear();
-                app.status = tlf!("Media cache cleaned: {n} files", n = removed);
+                app.status = cleaned_words(&cleaned);
             }
         };
         if let Some(chosen) = folder_group(
@@ -1337,6 +1451,20 @@ fn standard_label(standard: VideoStandard) -> &'static str {
     }
 }
 
+/// M6.1502: what Clean says it did: how many files went and, when some could not be removed (another program had them open,
+/// or the folder may not be changed), how many and why, and what to do (what they keep comes back at the next start).
+fn cleaned_words(cleaned: &disccraft_engine::MediaCacheCleaned) -> String {
+    match &cleaned.why {
+        Some(why) if cleaned.kept > 0 => tlf!(
+            "Media cache cleaned: {n} files. {kept} could not be removed ({why}): close the program that has them open, or allow changes in the folder, and clean again.",
+            n = cleaned.removed,
+            kept = cleaned.kept,
+            why = why
+        ),
+        _ => tlf!("Media cache cleaned: {n} files", n = cleaned.removed),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -1404,5 +1532,85 @@ mod tests {
             node.role() == egui::accesskit::Role::ComboBox
                 && node.label() == Some("Snap subtitle clips")
         }));
+    }
+
+    /// M6.1489 (docs/encore-behavior.md 9.125): as Encore's, Reset Warning Dialogs… asks first: its dialog lists the
+    /// warnings turned off with Don't show again, and them alone, each ticked; Cancel turns none back on, OK those left
+    /// ticked; the button is grey while none is turned off. (It turned them all back on at once.)
+    #[test]
+    fn reset_warning_dialogs_asks_which_first() {
+        use super::{HiddenWarning, ResetWarnings};
+        use crate::workspace::{
+            load_hide_dvd_features_warning as dvd, load_hide_many_buttons_warning as many,
+            load_hide_still_duration as still,
+        };
+        let listed = |window: &crate::ui_test::Window| {
+            window
+                .app
+                .reset_warnings
+                .as_ref()
+                .map(|open| open.ticked.clone())
+        };
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        crate::workspace::save_hide_dvd_features_warning(true).unwrap();
+        crate::workspace::save_hide_still_duration(true).unwrap();
+        window.app.prefs.open = true;
+        window.app.prefs.category = PrefsCategory::General;
+        let _ = window.settle();
+        let _ = window.click("Reset Warning Dialogs…");
+        let _ = window.settle();
+        assert_eq!(
+            window.app.reset_warnings,
+            Some(ResetWarnings {
+                ticked: vec![
+                    (HiddenWarning::DvdFeatures, true),
+                    (HiddenWarning::StillDuration, true)
+                ]
+            })
+        );
+        assert!(
+            window.shows("Reset Warning Dialogs")
+                && window.shows("Non-DVD Feature Warning")
+                && window.shows("Edit Still Duration"),
+            "{:?}",
+            window.shown
+        );
+        assert!(!window.shows("Too Many Buttons"));
+        assert!(dvd() && still(), "nothing yet");
+        let _ = window.click("Cancel");
+        let _ = window.settle();
+        assert_eq!(window.app.reset_warnings, None);
+        assert!(dvd() && still() && !many(), "Cancel turns none back on");
+
+        let _ = window.click("Reset Warning Dialogs…");
+        let _ = window.settle();
+        let _ = window.click("Edit Still Duration");
+        let _ = window.settle();
+        assert_eq!(
+            listed(&window),
+            Some(vec![
+                (HiddenWarning::DvdFeatures, true),
+                (HiddenWarning::StillDuration, false)
+            ])
+        );
+        let _ = window.click("OK");
+        let _ = window.settle();
+        assert_eq!(window.app.reset_warnings, None);
+        assert!(!dvd() && still(), "OK turns back on those left ticked");
+
+        let _ = window.click("Reset Warning Dialogs…");
+        let _ = window.settle();
+        assert_eq!(
+            listed(&window),
+            Some(vec![(HiddenWarning::StillDuration, true)])
+        );
+        let _ = window.click("OK");
+        let _ = window.settle();
+        assert!(!dvd() && !still() && !many());
+        // Grey now: it opens nothing.
+        let _ = window.click("Reset Warning Dialogs…");
+        let _ = window.settle();
+        assert_eq!(window.app.reset_warnings, None);
     }
 }

@@ -90,9 +90,10 @@ impl ContainerColour {
 }
 
 /// An H.273 `MatrixCoefficients` code DiscCraft converts with: BT.709 (1), BT.601 (5, 6), BT.2020 non-constant (9;
-/// 10 converted as 9). 0 (RGB), 2 (unspecified) and the rest say nothing usable.
+/// 10 converted as 9, as the media readers read it: M9.182, `nearest_from_code`). 0 (RGB), 2 (unspecified) and the rest
+/// say nothing usable.
 fn matrix_of(code: u64) -> Option<Matrix> {
-    Matrix::from_code(u8::try_from(code).ok()?)
+    Matrix::nearest_from_code(u8::try_from(code).ok()?).map(|(matrix, _)| matrix)
 }
 
 /// An H.273 `TransferCharacteristics` code: BT.709 and those curves read as it (1, 6, 14, 15), sRGB (13), linear (8),

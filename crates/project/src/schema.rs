@@ -52,7 +52,8 @@ pub(crate) struct Newer {
 /// (M6.1332), the project's Timeline Default colour set (M6.1320), a converted button's video frame and the picture
 /// under a PSD menu's layers (M6.1324), where a PSD menu's layers moved or scaled draw (M6.1331), a timeline's
 /// still clips (M6.1336), how much wider than tall a menu's text is drawn (M6.1345), and how a PSD fitted since
-/// M6.1366 puts its places in the frame (to the nearest pixel, its buttons by its exact width). alpha.30 would drop them:
+/// M6.1366 puts its places in the frame (to the nearest pixel, its buttons by its exact width, or since M6.1479 by the
+/// exact place Encore fits it at). alpha.30 would drop them:
 /// set the subtitle in its old subtitle area, play the chapter on, number a DVD's titles as before, transcode with
 /// DiscCraft's GOP and the rate of the sound's channels, without a floor, in the source's field order, show
 /// DiscCraft's subtitle colours, put the frame back, show black through the PSD's clear parts, put the layers back,
@@ -62,9 +63,9 @@ pub(crate) struct Newer {
 /// or a timeline or a slideshow on a named subtitle colour set (M6.1382), for one with colours of its own, which the
 /// set no longer changes. It would end a video's sound with its pictures (M6.1380), and hear a recording's sound that
 /// moved to another PID on the way apart again, its one track silent after the move (M6.1456). It would draw the
-/// highlights of a PSD menu's faint `(=n)` layers opaque (M6.1464), and put a guide that lies above or left of a
-/// menu's picture on its edge (M6.1469).
-pub(crate) const NEWER: [Newer; 157] = [
+/// highlights of a PSD menu's faint `(=n)` layers opaque (M6.1464), put a guide that lies above or left of a
+/// menu's picture on its edge (M6.1469), and draw the layers deleted from a PSD menu again (M6.1505).
+pub(crate) const NEWER: [Newer; 166] = [
     // M6.1254: alpha.29 drops the list of a PSD menu's button sets that went with their deleted buttons: their
     // pictures are on the menu again.
     Newer {
@@ -1151,6 +1152,14 @@ pub(crate) const NEWER: [Newer; 157] = [
         version: 3,
         used: |project| psd_fits(project).any(|fit| nearest_fit(&fit) && fit.exact_width.is_some()),
     },
+    // M6.1479: alpha.30 drops the place before rounding that a DVD menu's PSD of square pixels imported since lies at
+    // and puts its buttons by, as Encore does: it would take the buttons for moved a pixel (drawing their pictures
+    // where they are). Written only for a fit where it moves an edge.
+    Newer {
+        name: "PsdFit.exactPlace: Option<[u64; 5]>",
+        version: 3,
+        used: |project| psd_fits(project).any(|fit| nearest_fit(&fit) && fit.exact_place.is_some()),
+    },
     // M6.1380: alpha.30 drops that the sound of a program stream or a QuickTime movie imported since plays on after its
     // pictures, to its own end: it would end it with them, and play the gap before a clip put after it in silence. One
     // whose sound ends with its pictures loses nothing, but telling which takes reading the file.
@@ -1207,7 +1216,75 @@ pub(crate) const NEWER: [Newer; 157] = [
                 .any(|menu| menu.guides.iter().any(|guide| guide.before > 0))
         },
     },
+    // M6.1505: alpha.30 drops the layers of a PSD menu deleted with the Direct Selection tool: they would be drawn
+    // again, and the buttons over their sets keep the places they had without them. A menu without one has none.
+    Newer {
+        name: "Menu.deletedPsdLayers: Vec<u32>",
+        version: 3,
+        used: |project| {
+            project
+                .menus
+                .values()
+                .any(|menu| !menu.deleted_psd_layers.is_empty())
+        },
+    },
+    // M6.1523: alpha.30 drops the layers of a PSD menu made buttons: they would be drawn as plain layers again, and their
+    // buttons would draw no set (their highlights kept). A menu without one has none.
+    Newer {
+        name: "Menu.psdLayerSets: Vec<PsdLayerSet>",
+        version: 3,
+        used: psd_layer_sets,
+    },
+    Newer {
+        name: "PsdLayerSet",
+        version: 3,
+        used: psd_layer_sets,
+    },
+    Newer {
+        name: "PsdLayerSet.layer: u32",
+        version: 3,
+        used: psd_layer_sets,
+    },
+    Newer {
+        name: "PsdLayerSet.set: u32",
+        version: 3,
+        used: psd_layer_sets,
+    },
+    Newer {
+        name: "PsdLayerSet.highlight: u32",
+        version: 3,
+        used: psd_layer_sets,
+    },
+    Newer {
+        name: "PsdLayerSet.color: [u8; 3]",
+        version: 3,
+        used: psd_layer_sets,
+    },
+    // M6.1524: alpha.30 drops the replacement layers a PSD menu made of its layers: they would be listed and written
+    // without their `(!)`, and a still dropped on one would not replace it. A menu without one has none.
+    Newer {
+        name: "Menu.psdReplacementLayers: Vec<u32>",
+        version: 3,
+        used: psd_replacement_layers,
+    },
 ];
+
+/// Whether `project` has a menu with layers of its PSD made buttons ([`crate::Menu::psd_layer_sets`], M6.1523).
+fn psd_layer_sets(project: &Project) -> bool {
+    project
+        .menus
+        .values()
+        .any(|menu| !menu.psd_layer_sets.is_empty())
+}
+
+/// Whether `project` has a menu with layers of its PSD made replacement layers ([`crate::Menu::psd_replacement_layers`],
+/// M6.1524).
+fn psd_replacement_layers(project: &Project) -> bool {
+    project
+        .menus
+        .values()
+        .any(|menu| !menu.psd_replacement_layers.is_empty())
+}
 
 /// The PSD fits of `project`'s menus ([`crate::Menu::psd_fit`]).
 fn psd_fits(project: &Project) -> impl Iterator<Item = crate::PsdFit> + '_ {
@@ -2513,6 +2590,129 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1505: the layers deleted from a PSD menu with the Direct Selection tool make the project version 3 (alpha.30
+    /// would draw them again) and are read back so, each once; a menu without one keeps version 1.
+    #[test]
+    fn a_deleted_psd_layer_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        assert_eq!(reader_version(&project), 1);
+        let json = to_json(&project)?;
+        assert!(!json.contains("deletedPsdLayers"), "{json}");
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.delete_psd_layer(7);
+        menu.delete_psd_layer(7);
+        assert!(menu.psd_layer_deleted(7) && !menu.psd_layer_deleted(8));
+        assert_eq!(menu.deleted_psd_layers, [7]);
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert_eq!(
+            value["project"]["menus"]["3"]["deletedPsdLayers"],
+            serde_json::json!([7])
+        );
+        assert_eq!(from_json(&json)?, project);
+        Ok(())
+    }
+
+    /// M6.1523: the layers of a PSD menu made buttons make the project version 3 (alpha.30 would draw them as plain layers)
+    /// and are read back so; of a file, one whose ids are not three, or whose layer or new ids an earlier one has, is
+    /// dropped, and more than [`crate::MAX_PSD_LAYER_SETS`] too. A menu without one keeps version 1.
+    #[test]
+    fn a_psd_layer_made_a_button_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        assert_eq!(reader_version(&project), 1);
+        assert!(!to_json(&project)?.contains("psdLayerSets"));
+        let set = crate::PsdLayerSet {
+            layer: 2,
+            set: 12,
+            highlight: 13,
+            color: [255, 163, 14],
+        };
+        project
+            .menus
+            .get_mut(&MenuId(3))
+            .ok_or("menu")?
+            .psd_layer_sets
+            .push(set);
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let mut value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert_eq!(
+            value["project"]["menus"]["3"]["psdLayerSets"],
+            serde_json::json!([{ "layer": 2, "set": 12, "highlight": 13, "color": [255, 163, 14] }])
+        );
+        assert_eq!(from_json(&json)?, project);
+
+        // Of a file: the first of each id, three that differ, at most 256.
+        let entry = |layer: u32, set: u32, highlight: u32| serde_json::json!({ "layer": layer, "set": set, "highlight": highlight, "color": [1, 2, 3] });
+        let mut sets = vec![
+            entry(2, 12, 13),
+            entry(2, 14, 15),
+            entry(4, 12, 16),
+            entry(5, 5, 17),
+            entry(6, 18, 18),
+            entry(13, 19, 20),
+            entry(7, 21, 22),
+        ];
+        sets.extend((0..400).map(|n| entry(1000 + n * 3, 1001 + n * 3, 1002 + n * 3)));
+        value["project"]["menus"]["3"]["psdLayerSets"] = Value::Array(sets);
+        let read = from_json(&serde_json::to_string(&value)?)?;
+        let kept = &read.menus.get(&MenuId(3)).ok_or("menu")?.psd_layer_sets;
+        assert_eq!(kept.len(), crate::MAX_PSD_LAYER_SETS);
+        let layers: Vec<u32> = kept.iter().take(3).map(|set| set.layer).collect();
+        assert_eq!(layers, [2, 7, 1000]);
+        // A damaged entry is the file's error, as one of any other field (nothing panics).
+        value["project"]["menus"]["3"]["psdLayerSets"] = serde_json::json!([{ "layer": -1 }]);
+        assert!(from_json(&serde_json::to_string(&value)?).is_err());
+        Ok(())
+    }
+
+    /// M6.1524: the layers of a PSD menu made replacement layers make the project version 3 (alpha.30 would list and
+    /// write them without their `(!)`) and are read back so; of a file, each layer once and at most
+    /// [`crate::MAX_PSD_REPLACEMENT_LAYERS`]. A menu without one keeps version 1.
+    #[test]
+    fn a_psd_layer_made_a_replacement_layer_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        assert_eq!(reader_version(&project), 1);
+        assert!(!to_json(&project)?.contains("psdReplacementLayers"));
+        project
+            .menus
+            .get_mut(&MenuId(3))
+            .ok_or("menu")?
+            .psd_replacement_layers = vec![9, 4];
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let mut value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert_eq!(
+            value["project"]["menus"]["3"]["psdReplacementLayers"],
+            serde_json::json!([9, 4])
+        );
+        assert_eq!(from_json(&json)?, project);
+
+        // Of a file: each layer once, at most 4,096.
+        let mut layers = vec![Value::from(9), Value::from(4), Value::from(9)];
+        layers.extend((0..5000_u32).map(|n| Value::from(100 + n)));
+        value["project"]["menus"]["3"]["psdReplacementLayers"] = Value::Array(layers);
+        let read = from_json(&serde_json::to_string(&value)?)?;
+        let kept = &read
+            .menus
+            .get(&MenuId(3))
+            .ok_or("menu")?
+            .psd_replacement_layers;
+        assert_eq!(kept.len(), crate::MAX_PSD_REPLACEMENT_LAYERS);
+        assert_eq!(kept[..3], [9, 4, 100]);
+        // A damaged entry is the file's error, as one of any other field (nothing panics).
+        value["project"]["menus"]["3"]["psdReplacementLayers"] = serde_json::json!([-1]);
+        assert!(from_json(&serde_json::to_string(&value)?).is_err());
+        value["project"]["menus"]["3"]["psdReplacementLayers"] =
+            serde_json::json!([4294967296_u64]);
+        assert!(from_json(&serde_json::to_string(&value)?).is_err());
+        Ok(())
+    }
+
     /// M6.1331: the places of a PSD menu's layers moved with the Direct Selection tool make the project version 3
     /// (alpha.30 would put the layers back) and are read back so; a place outside reason in a file is dropped, and only
     /// the last of one layer's kept.
@@ -2861,6 +3061,40 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1479: a DVD menu's PSD of square pixels fitted now keeps the place before rounding that Encore fits it at
+    /// (its buttons go by it; alpha.30 would take them for moved a pixel), and is read back with it; a fit where that
+    /// place moves no edge (547 x 576 lies exactly 500 wide from x 110 on a 4:3 PAL frame) writes none.
+    #[test]
+    fn a_psd_fitted_at_encores_place_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        let frame = crate::frame_size(&project.settings);
+        let used = |project: &Project| {
+            NEWER
+                .iter()
+                .any(|newer| newer.name.starts_with("PsdFit.exactPlace") && (newer.used)(project))
+        };
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.psd_fit = Some(crate::fit_document((800, 576), None, frame, false));
+        assert!(used(&project));
+        assert_eq!(reader_version(&project), 3);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(
+            value["project"]["menus"]["3"]["psdFit"]["exactPlace"],
+            serde_json::json!([4250, 63_999, 9_837_500, 7_748_802, 13_675])
+        );
+        assert_eq!(from_json(&json)?, project);
+        let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        let exact = crate::fit_document((547, 576), None, frame, false);
+        assert_eq!(exact.exact_place, None);
+        menu.psd_fit = Some(exact);
+        assert!(!used(&project));
+        let json = to_json(&project)?;
+        assert!(!json.contains("exactPlace"), "{json}");
+        assert_eq!(from_json(&json)?, project);
+        Ok(())
+    }
+
     /// M6.1273: a slide that pans in one of Encore's other twelve ways (a diagonal, or to the middle) makes the project
     /// version 2 (alpha.29 would refuse the file) and is read back so; the first four pans stay version 1.
     #[test]
@@ -3147,7 +3381,8 @@ mod tests {
     /// middle 702 from x 9) is written as version 2 with where it lies (alpha.29 would stretch the PSD over the frame,
     /// away from its buttons) and read back so; one fitted over the whole frame (the DVD's own pixels) stays version 1,
     /// and a menu from before (none) is written as before. M6.1366: one fitted since (to the nearest pixel, with its
-    /// exact width) is version 3; one fitted since over the whole frame stays version 1.
+    /// exact width) is version 3; one fitted since over the whole frame stays version 1. M6.1479: one fitted now lies
+    /// where Encore draws its picture (703 from x 9), with the place before rounding its buttons go by.
     #[test]
     fn a_psd_fitted_into_part_of_the_frame_needs_schema_2() -> Result<(), Box<dyn Error>> {
         let mut project = known_kinds()?;
@@ -3162,18 +3397,25 @@ mod tests {
             json["project"]["menus"]["3"]["psdFit"],
             serde_json::json!({
                 "canvas": [640, 480],
-                "rect": { "x": 9, "y": 0, "w": 702, "h": 576 },
+                "rect": { "x": 9, "y": 0, "w": 703, "h": 576 },
                 "nearest": true,
-                "exactWidth": [702, 1]
+                "exactPlace": [4920, 0, 384_000, 315_072, 547]
             })
         );
         assert_eq!(from_json(&json.to_string())?, project);
-        // Fitted before M6.1366.
+        // Fitted before M6.1366 (702 wide, as DiscCraft fitted it then).
         let menu = project.menus.get_mut(&MenuId(3)).ok_or("menu")?;
         menu.psd_fit = Some(crate::PsdFit {
+            canvas: [640, 480],
+            rect: crate::Rect {
+                x: 9,
+                y: 0,
+                w: 702,
+                h: 576,
+            },
             nearest: false,
             exact_width: None,
-            ..anew
+            exact_place: None,
         });
         assert_eq!(reader_version(&project), 2);
         let used: Vec<&str> = NEWER

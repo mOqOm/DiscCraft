@@ -115,7 +115,7 @@ pub(crate) fn draw_background(
             let made = match &pages {
                 Some(_) => Made::Part {
                     over_video: false,
-                    look: eyes_look(menu),
+                    look: eyes_look(project, menu),
                     part: Part::Shared,
                 },
                 None => Made::Background {
@@ -198,6 +198,11 @@ pub(crate) fn draw_psd_page(
         (width, height),
     );
     for (number, set) in sets.iter().enumerate() {
+        // M6.1523: a set made of a layer whose button is where the set is: drawn with the layers under and over it, as
+        // the layer was (its picture is not changed by the conversion).
+        if set.in_place {
+            continue;
+        }
         // M6.579: a copy of a PSD button refers to the same set and draws it at its own place.
         let buttons = set_buttons(menu, set);
         let drawn: Vec<Option<&Button>> = if buttons.is_empty() {
@@ -239,6 +244,8 @@ struct Document<'a> {
     eyes: Vec<disccraft_photo::LayerEye>,
     /// The places of its layers moved with the Direct Selection tool ([`layer_places`], M6.1331).
     places: Vec<disccraft_photo::LayerPlace>,
+    /// Its layers made buttons ([`layer_sets`], M6.1523).
+    sets: Vec<disccraft_photo::LayerSet>,
     /// [`eyes_look`] of them.
     look: u64,
 }
@@ -249,9 +256,10 @@ impl<'a> Document<'a> {
         Some(Self {
             file: Path::new(&asset.path),
             over_video: menu.background.without_bottom_layer(),
-            look: eyes_look(menu),
+            look: eyes_look(project, menu),
             eyes: layer_eyes(menu),
             places: layer_places(menu),
+            sets: layer_sets(menu),
         })
     }
 
@@ -447,7 +455,7 @@ fn draw_object(
             document.file,
             page,
             set,
-            (&document.eyes, &document.places),
+            (&document.eyes, &document.places, &document.sets),
             without_frame,
         )
         .map_err(|error| MenuError::Invalid(error.to_string()))?
@@ -883,16 +891,21 @@ fn psd_pages(
     document_pages(project, menu)
 }
 
-/// The eyes `menu` sets on the layers of its PSD (M6.1261, [`Menu::psd_layer_eyes`]), by layer id.
-pub(crate) fn layer_eyes(menu: &Menu) -> Vec<disccraft_photo::LayerEye> {
+/// The eyes `menu` sets on the layers of its PSD (M6.1261, [`Menu::psd_layer_eyes`]) and the layers it deleted (M6.1505,
+/// [`Menu::deleted_psd_layers`]: such a layer's eye is no more), by layer id.
+#[must_use]
+pub fn layer_eyes(menu: &Menu) -> Vec<disccraft_photo::LayerEye> {
     let mut eyes: Vec<disccraft_photo::LayerEye> = menu
-        .psd_layer_eyes
+        .deleted_psd_layers
         .iter()
-        .map(|eye| disccraft_photo::LayerEye {
-            id: eye.layer,
-            hidden: eye.hidden,
-        })
+        .map(|layer| disccraft_photo::LayerEye::deleted(*layer))
+        .chain(
+            menu.psd_layer_eyes
+                .iter()
+                .map(|eye| disccraft_photo::LayerEye::seen(eye.layer, eye.hidden)),
+        )
         .collect();
+    // (A stable sort: of one layer, the deleted one first, which the dedup keeps.)
     eyes.sort_by_key(|eye| eye.id);
     eyes.dedup_by_key(|eye| eye.id);
     eyes
@@ -918,18 +931,89 @@ pub fn layer_places(menu: &Menu) -> Vec<disccraft_photo::LayerPlace> {
     places
 }
 
-/// What tells the pictures of a PSD drawn with the eyes and places `menu` sets on its layers ([`layer_eyes`],
-/// [`layer_places`]) from those of the PSD as it is (0) and with other eyes and places, for the pictures kept
-/// ([`crate::made_pictures`]).
-fn eyes_look(menu: &Menu) -> u64 {
+/// The layers of `menu`'s PSD it made buttons (M6.1523, [`Menu::psd_layer_sets`]), in its order, at most
+/// [`disccraft_photo::MOST_LAYER_SETS`]. M6.1548: each with whether it made the layer a replacement layer too
+/// ([`disccraft_photo::LayerSet::replacement`]).
+#[must_use]
+pub fn layer_sets(menu: &Menu) -> Vec<disccraft_photo::LayerSet> {
+    if menu.psd_layer_sets.is_empty() {
+        return Vec::new();
+    }
+    let replacements = layer_replacements(menu);
+    menu.psd_layer_sets
+        .iter()
+        .take(disccraft_photo::MOST_LAYER_SETS)
+        .map(|set| disccraft_photo::LayerSet {
+            layer: set.layer,
+            set: set.set,
+            highlight: set.highlight,
+            color: set.color,
+            replacement: replacements.binary_search(&set.layer).is_ok(),
+        })
+        .collect()
+}
+
+/// The layers of `menu`'s PSD it made replacement layers (M6.1524, [`Menu::psd_replacement_layers`]), each once, at most
+/// [`disccraft_project::MAX_PSD_REPLACEMENT_LAYERS`].
+#[must_use]
+pub fn layer_replacements(menu: &Menu) -> Vec<u32> {
+    let mut layers: Vec<u32> = menu
+        .psd_replacement_layers
+        .iter()
+        .take(disccraft_project::MAX_PSD_REPLACEMENT_LAYERS)
+        .copied()
+        .collect();
+    layers.sort_unstable();
+    layers.dedup();
+    layers
+}
+
+/// M6.1512: whether the layer `found` of `menu`'s PSD is locked as Encore locks the bottom one (docs/encore-behavior.md
+/// 9.131): the Direct Selection tool does not pick it, nor does Delete take it away. The PSD's Background (no
+/// transparency channel), and the bottom layer a motion video (or the black after it, or a picture Set Background put
+/// there) takes the place of. A bottom layer with a transparency channel is not, whatever its name.
+#[must_use]
+pub fn psd_layer_locked(menu: &Menu, found: &disccraft_photo::PsdLayerBox) -> bool {
+    found.bottom && (found.background || menu.background.without_bottom_layer())
+}
+
+/// What tells the pictures of a PSD drawn with the eyes, places and sets `menu` gives its layers ([`layer_eyes`],
+/// [`layer_places`], [`layer_sets`], and which of the sets are drawn in place) from those of the PSD as it is (0) and
+/// with others, for the pictures kept ([`crate::made_pictures`]).
+fn eyes_look(project: &Project, menu: &Menu) -> u64 {
+    if menu.psd_layer_sets.is_empty() {
+        return look_of(&layer_eyes(menu), &layer_places(menu), &[], &[]);
+    }
+    match document_state(project, menu) {
+        Ok(Some((_, look))) => look,
+        _ => look_of(
+            &layer_eyes(menu),
+            &layer_places(menu),
+            &layer_sets(menu),
+            &[],
+        ),
+    }
+}
+
+/// [`eyes_look`] of these eyes, places, sets and sets drawn in place.
+fn look_of(
+    eyes: &[disccraft_photo::LayerEye],
+    places: &[disccraft_photo::LayerPlace],
+    sets: &[disccraft_photo::LayerSet],
+    in_place: &[u32],
+) -> u64 {
     use std::hash::{Hash, Hasher};
-    let (eyes, places) = (layer_eyes(menu), layer_places(menu));
-    if eyes.is_empty() && places.is_empty() {
+    if eyes.is_empty() && places.is_empty() && sets.is_empty() {
         return 0;
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     eyes.hash(&mut hasher);
     places.hash(&mut hasher);
+    // (Without sets, as before M6.1523.)
+    if !sets.is_empty() {
+        sets.hash(&mut hasher);
+        in_place.hash(&mut hasher);
+    }
     hasher.finish().max(1)
 }
 
@@ -941,18 +1025,18 @@ pub(crate) fn document_pages(
     project: &Project,
     menu: &Menu,
 ) -> Result<Option<Arc<disccraft_photo::PsdPages>>, MenuError> {
-    type Kept = Vec<(
-        (
-            std::path::PathBuf,
-            u64,
-            Option<std::time::SystemTime>,
-            bool,
-            Vec<disccraft_photo::LayerEye>,
-            Vec<disccraft_photo::LayerPlace>,
-        ),
-        Arc<disccraft_photo::PsdPages>,
-    )>;
-    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
+    Ok(document_state(project, menu)?.map(|(pages, _)| pages))
+}
+
+/// [`document_pages`] and their [`eyes_look`]. M6.1523: a set the menu made of a layer is drawn where the layer is, as
+/// it was before, while its one button is where the set is, shown and not turned (and the menu is no pop-up, nor one
+/// drawn whole: their sets are drawn without what the pages share): converting a layer to a button does not change
+/// the menu's picture. Its button moved, resized, turned, hidden, copied, converted to an object or deleted, the set
+/// is drawn on its own as any other.
+fn document_state(
+    project: &Project,
+    menu: &Menu,
+) -> Result<Option<(Arc<disccraft_photo::PsdPages>, u64)>, MenuError> {
     let Some(asset) = menu.background.document() else {
         return Ok(None);
     };
@@ -964,33 +1048,135 @@ pub(crate) fn document_pages(
     if !disccraft_photo::is_document(path) {
         return Ok(None);
     }
+    let sets = layer_sets(menu);
+    let mut in_place: Vec<u32> = if menu.popup {
+        Vec::new()
+    } else {
+        sets.iter().map(|set| set.set).collect()
+    };
+    let pages = kept_pages(path, over_video, menu, (&sets, &in_place))?;
+    if in_place.is_empty() {
+        let look = look_of(&layer_eyes(menu), &layer_places(menu), &sets, &in_place);
+        return Ok(Some((pages, look)));
+    }
+    let away = sets_away(project, menu, &pages);
+    if away.is_empty() {
+        // (Only those the document made are drawn in place, and so told.)
+        in_place.retain(|set| {
+            pages
+                .buttons
+                .iter()
+                .flatten()
+                .any(|found| found.in_place && found.layer_id == Some(*set))
+        });
+        let look = look_of(&layer_eyes(menu), &layer_places(menu), &sets, &in_place);
+        return Ok(Some((pages, look)));
+    }
+    in_place.retain(|set| {
+        !away.contains(set)
+            && pages
+                .buttons
+                .iter()
+                .flatten()
+                .any(|found| found.in_place && found.layer_id == Some(*set))
+    });
+    let pages = kept_pages(path, over_video, menu, (&sets, &in_place))?;
+    let look = look_of(&layer_eyes(menu), &layer_places(menu), &sets, &in_place);
+    Ok(Some((pages, look)))
+}
+
+/// The sets of `pages` drawn in place that are to be drawn on their own (M6.1523, [`document_state`]): of a menu that
+/// names no page of a PSD of pages (drawn whole), all; else each whose button is not alone where the set is, shown and
+/// not turned, or that has a video frame.
+fn sets_away(project: &Project, menu: &Menu, pages: &disccraft_photo::PsdPages) -> Vec<u32> {
+    let placed = pages.buttons.iter().flatten().filter(|set| set.in_place);
+    let Some(page) = button_page(menu, pages) else {
+        return placed.filter_map(|set| set.layer_id).collect();
+    };
+    let frame = disccraft_project::frame_size(&project.settings);
+    let canvas = CanvasPlace::of(menu, (pages.shared.width, pages.shared.height), frame);
+    let on_page: Vec<u32> = pages
+        .buttons
+        .get(page)
+        .into_iter()
+        .flatten()
+        .filter_map(|set| set.layer_id)
+        .collect();
+    placed
+        .filter(|set| {
+            let at_home = || match set_buttons(menu, set).as_slice() {
+                [button] => {
+                    !button.hidden
+                        && button.orientation.is_identity()
+                        && button.content_box() == canvas.button_rect(set.bounds)
+                }
+                _ => false,
+            };
+            set.frame.is_some()
+                || !set.layer_id.is_some_and(|id| on_page.contains(&id))
+                || !at_home()
+        })
+        .filter_map(|set| set.layer_id)
+        .collect()
+}
+
+/// The pictures by page of the document at `path` with `menu`'s eyes and places and these sets, those of the ids given
+/// drawn in place ([`disccraft_photo::load_menu_pages_with_sets`]), kept for the last few.
+fn kept_pages(
+    path: &Path,
+    over_video: bool,
+    menu: &Menu,
+    (sets, in_place): (&[disccraft_photo::LayerSet], &[u32]),
+) -> Result<Arc<disccraft_photo::PsdPages>, MenuError> {
+    type Key = (
+        std::path::PathBuf,
+        u64,
+        Option<std::time::SystemTime>,
+        bool,
+        Vec<disccraft_photo::LayerEye>,
+        Vec<disccraft_photo::LayerPlace>,
+        (Vec<disccraft_photo::LayerSet>, Vec<u32>),
+    );
+    type Kept = Vec<(Key, Arc<disccraft_photo::PsdPages>)>;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
     let metadata = std::fs::metadata(path).ok();
-    let key = (
+    let key: Key = (
         path.to_path_buf(),
         metadata.as_ref().map_or(0, std::fs::Metadata::len),
         metadata.and_then(|metadata| metadata.modified().ok()),
         over_video,
         layer_eyes(menu),
         layer_places(menu),
+        (sets.to_vec(), in_place.to_vec()),
     );
     if let Ok(kept) = KEPT.lock()
         && let Some((_, pages)) = kept.iter().find(|(known, _)| *known == key)
     {
-        return Ok(Some(Arc::clone(pages)));
+        return Ok(Arc::clone(pages));
     }
-    let loaded = disccraft_photo::load_menu_pages_placed(path, over_video, &key.4, &key.5);
+    let loaded = disccraft_photo::load_menu_pages_with_sets(
+        path,
+        over_video,
+        (&key.4, &key.5),
+        (&key.6.0, &key.6.1),
+    );
     let pages = Arc::new(loaded.map_err(|error| MenuError::Invalid(error.to_string()))?);
     if let Ok(mut kept) = KEPT.lock() {
-        // (A menu and its copy with eyes of its own are drawn in turn: each keeps its own.)
+        // (A menu and its copy with eyes of its own are drawn in turn: each keeps its own; and a menu whose made set is
+        // drawn on its own, both with it in place and without.)
         kept.retain(|(known, _)| {
-            known.0 != key.0 || known.3 != key.3 || known.4 != key.4 || known.5 != key.5
+            known.0 != key.0
+                || known.3 != key.3
+                || known.4 != key.4
+                || known.5 != key.5
+                || known.6 != key.6
         });
         kept.push((key, Arc::clone(&pages)));
-        if kept.len() > 4 {
+        if kept.len() > 6 {
             let _ = kept.remove(0);
         }
     }
-    Ok(Some(pages))
+    Ok(pages)
 }
 
 /// Draws the RGBA picture `src` stretched over `place` of a `frame_w` x `frame_h` frame onto `rgb` by its opacity

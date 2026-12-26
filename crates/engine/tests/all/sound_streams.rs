@@ -107,6 +107,89 @@ fn each_sound_stream_of_a_file_becomes_a_track() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// M6.1531: a video with ten sound streams gives its timeline eight tracks, as before, and the answer names the two
+/// streams that got none (`soundStreamsLeftOut`, 0 = the file's first), of a video put on an empty timeline too; one
+/// with eight says nothing.
+#[test]
+fn the_streams_past_eight_tracks_are_told() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("sound-streams-past-eight").unwrap();
+    let make = |name: &str, streams: usize| {
+        let video = dir.path().join(name);
+        let mut made = Command::new(&ffmpeg);
+        made.args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=320x240:rate=30000/1001");
+        for stream in 0..streams {
+            made.args(["-f", "lavfi", "-i"]).arg(format!(
+                "sine=frequency={}:sample_rate=48000",
+                300 + 100 * stream
+            ));
+        }
+        made.args(["-map", "0:v"]);
+        for stream in 0..streams {
+            made.args(["-map", &format!("{}:a", stream + 1)]);
+        }
+        made.args([
+            "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+        ]);
+        assert!(made.arg(&video).status().unwrap().success());
+        video
+    };
+    let ten = make("ten.mkv", 10);
+    let eight = make("eight.mkv", 8);
+
+    let mut session = Session::new();
+    let import = |session: &mut Session, video: &std::path::Path| {
+        session
+            .execute("asset.import", &json!({"path": video.to_string_lossy()}))
+            .unwrap()["asset"]
+            .as_u64()
+            .unwrap()
+    };
+    let streams_of = |session: &Session, timeline: &Value| -> Vec<u32> {
+        let id = disccraft_project::TimelineId(timeline.as_u64().unwrap());
+        let found = session.project.timeline(id).unwrap();
+        found.audio.iter().map(|track| track.stream).collect()
+    };
+    let asset = import(&mut session, &ten);
+    let answer = session
+        .execute("timeline.create", &json!({"asset": asset}))
+        .unwrap();
+    assert_eq!(answer["soundStreamsLeftOut"], json!([8, 9]), "{answer}");
+    assert_eq!(
+        streams_of(&session, &answer["timeline"]),
+        (0..8).collect::<Vec<u32>>()
+    );
+    // A video put on an empty timeline.
+    let empty = session.execute("timeline.create", &json!({})).unwrap();
+    let answer = session
+        .execute(
+            "timeline.appendVideo",
+            &json!({"timeline": empty["timeline"], "asset": asset}),
+        )
+        .unwrap();
+    assert_eq!(answer["soundStreamsLeftOut"], json!([8, 9]), "{answer}");
+    assert_eq!(streams_of(&session, &empty["timeline"]).len(), 8);
+    // Of the files' import as timelines.
+    let answer = session
+        .execute(
+            "timeline.import",
+            &json!({"paths": [ten.to_string_lossy()]}),
+        )
+        .unwrap();
+    assert_eq!(answer["soundStreamsLeftOut"], json!([8, 9]), "{answer}");
+    // Eight streams: all of them have tracks, and nothing is said.
+    let asset = import(&mut session, &eight);
+    let answer = session
+        .execute("timeline.create", &json!({"asset": asset}))
+        .unwrap();
+    assert!(answer.get("soundStreamsLeftOut").is_none(), "{answer}");
+    assert_eq!(streams_of(&session, &answer["timeline"]).len(), 8);
+}
+
 /// M6.1075: of a MOV whose stereo sound is two mono tracks, a timeline has one track, not one for each side; the file's
 /// streams keep their numbers.
 #[test]

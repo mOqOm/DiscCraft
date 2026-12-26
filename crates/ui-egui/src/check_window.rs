@@ -118,14 +118,14 @@ impl CheckCategory {
             | "badDefaultButton" | "buttonUnreachable" | "menuWithoutExit" => Self::ButtonLinks,
             "firstPlayNotSet" => Self::FirstPlay,
             "unreachableMenu" | "unreachableTimeline" | "leftOff" => Self::Orphans,
-            "endActionNotSet" | "resumeOutsideMenu" => Self::EndActions,
+            "endActionNotSet" | "resumeOutsideMenu" | "lastMenuWithoutMenu" => Self::EndActions,
             "resumeUnreachable" => Self::ButtonLinks,
             "emptyPlaylist"
             | "emptySlideshow"
             | "badSlideDuration"
             | "emptyChapterPlaylist"
             | "tooManyEntries" => Self::Playlists,
-            "menuRemoteNotMenu" | "popupUnused" => Self::RemoteMenus,
+            "menuRemoteNotMenu" | "popupUnused" | "popupWithoutButtons" => Self::RemoteMenus,
             "buttonsOverlap" | "tooManyButtons" => Self::OverlappingButtons,
             "menuWithoutButtons" | "menuDuration" | "menuDurationCut" | "menuAspectMix"
             | "wideMenuButtons" => Self::MenuSize,
@@ -233,7 +233,43 @@ impl DiscCraftApp {
             self.draw_start_button(ui);
         });
 
-        self.draw_results(ui);
+        if let Some((subject, open)) = self.draw_results(ui) {
+            self.choose_checked(subject, open);
+        }
+    }
+
+    /// M6.1536: a click on a line of the results chooses its item, as in Encore (docs/encore-behavior.md 9.134): the
+    /// Properties panel shows it and the viewers stay as they are; a button's line chooses its menu and the button, the
+    /// disc's line the disc. A double-click opens the item in its viewer too, as one in the Project panel (a button's
+    /// menu in the Menu Viewer, the button chosen). They did nothing.
+    fn choose_checked(&mut self, subject: Option<Subject>, open: bool) {
+        use crate::app::Selection;
+        let (selection, button) = match subject {
+            Some(("timeline", id, _)) => {
+                (Selection::Timeline(disccraft_project::TimelineId(id)), None)
+            }
+            Some(("menu", id, button)) => (Selection::Menu(disccraft_project::MenuId(id)), button),
+            Some(("playlist", id, _)) => (Selection::Playlist(id), None),
+            Some(("slideshow", id, _)) => (Selection::Slideshow(id), None),
+            Some(("chapter playlist", id, _)) => (Selection::ChapterPlaylist(id), None),
+            Some(("asset", id, _)) => (Selection::Asset(disccraft_project::AssetId(id)), None),
+            _ => (Selection::None, None),
+        };
+        self.select_showing(selection, false);
+        if open {
+            self.show_viewer(selection);
+        }
+        let Selection::Menu(menu) = selection else {
+            return;
+        };
+        let held = self
+            .session
+            .project
+            .menu(menu)
+            .map_or(0, |menu| menu.buttons.len());
+        if let Some(index) = button.filter(|index| *index < held) {
+            self.selected_buttons = vec![index];
+        }
     }
 
     /// Draw the category checkbox group.
@@ -281,26 +317,54 @@ impl DiscCraftApp {
         });
     }
 
-    /// Draw the results table and footer.
-    fn draw_results(&self, ui: &mut egui::Ui) {
+    /// Draw the results table and footer. Returns the item of the line clicked (M6.1536), and whether it was clicked twice.
+    fn draw_results(&self, ui: &mut egui::Ui) -> Option<(Option<Subject>, bool)> {
         let visible = visible_problems(&self.check_window, &self.problems);
         let rows = check_rows(&self.session.project, &visible);
         let count = rows.len();
 
-        let _ = egui::ScrollArea::vertical()
+        let clicked = egui::ScrollArea::vertical()
             .max_height(220.0)
-            .show(ui, |ui| {
-                Self::draw_results_grid(ui, &rows);
-            });
+            .show(ui, |ui| Self::draw_results_grid(ui, &rows))
+            .inner;
 
         let _ = ui.label(tlf!("{count} items found.", count = count));
+        clicked.and_then(|(line, twice)| rows.get(line).map(|row| (row.subject, twice)))
     }
 
-    /// Draw the results grid: the item's name and its problem; several problems fold under "n errors" (Encore).
-    fn draw_results_grid(ui: &mut egui::Ui, rows: &[CheckRow]) {
+    /// Draw the results grid: the item's name and its problem; several problems fold under "n errors" (Encore). Returns
+    /// the line clicked (M6.1536: anywhere on it, its fold too, as Encore chooses the item of a line clicked), and whether
+    /// it was clicked twice.
+    fn draw_results_grid(ui: &mut egui::Ui, rows: &[CheckRow]) -> Option<(usize, bool)> {
         // M6.1089 (GitHub PR #138): a name takes a third of the width at the most, and a long problem goes on in the lines
         // below, as wide as the rest.
         let width = ui.available_width();
+        // M6.1519: a line out of sight takes the room its cells took when it was last drawn, without being drawn
+        // ([`DrawnLines`]). Each pass drew every line: 1,000 of them took 90 to 180 ms of each pass while the window was
+        // open on this PC.
+        let kept = ui.make_persistent_id("check_results_drawn");
+        let mut lines: DrawnLines = ui.data(|data| data.get_temp(kept)).unwrap_or_default();
+        let every = lines.draws_every(ui);
+        let run = (width.to_bits(), ui.is_sizing_pass());
+        let mut drawn = lines.take(run);
+        drawn.resize(rows.len(), DrawnRow::default());
+        let stops = stops_drawn(rows, &drawn);
+        let mut resized = false;
+        // (Not while the dialog measures its body: that is not where the lines are.)
+        let (clicked, twice) = ui.input(|input| {
+            (
+                input.pointer.primary_clicked(),
+                input
+                    .pointer
+                    .button_double_clicked(egui::PointerButton::Primary),
+            )
+        });
+        let clicks = clicked && !ui.is_sizing_pass() && ui.is_visible();
+        let mut chosen = None;
+        #[cfg(test)]
+        if !ui.is_sizing_pass() {
+            RESULTS_IN_SIGHT.set(ui.clip_rect());
+        }
         let _ = crate::theme::table("check_results")
             .num_columns(2)
             .show(ui, |ui| {
@@ -308,19 +372,50 @@ impl DiscCraftApp {
                 let _ = ui.strong(tl!("Problem"));
                 ui.end_row();
 
-                for (index, row) in rows.iter().enumerate() {
-                    let _ = ui.vertical(|ui| {
+                for ((index, row), drawn) in rows.iter().enumerate().zip(drawn.iter_mut()) {
+                    let key = DrawnRow::key(row, width);
+                    // (Each cell has an id of its own: the widgets of a line keep theirs whichever lines are drawn.)
+                    let cell = |which: usize| {
+                        egui::UiBuilder::new()
+                            .id_salt(("check_row_cell", index, which))
+                            .layout(egui::Layout::top_down(egui::Align::Min))
+                    };
+                    let stop = stops.get(index).copied().unwrap_or(true);
+                    if !every && !stop && drawn.stands_for(key, ui) {
+                        for (which, size) in drawn.cells.into_iter().enumerate() {
+                            let _ = ui.scope_builder(cell(which), |ui| ui.set_min_size(size));
+                        }
+                        ui.end_row();
+                        continue;
+                    }
+                    #[cfg(test)]
+                    LINES_DRAWN.set(LINES_DRAWN.get().saturating_add(1));
+                    let name = ui.scope_builder(cell(0), |ui| {
                         ui.set_max_width(width / 3.0);
                         let _ = ui.label(row.name.as_str());
                     });
-                    let _ = ui.vertical(|ui| {
+                    let problems = ui.scope_builder(cell(1), |ui| {
                         // (The table does not know its columns yet when it is first drawn.)
                         ui.set_max_width(ui.available_width().max(width / 2.0));
                         Self::draw_row_problems(ui, index, &row.problems);
                     });
+                    let cells = [name.response.rect.size(), problems.response.rect.size()];
+                    resized |= drawn.key == Some(key) && drawn.cells != cells;
+                    let line = name.response.rect.union(problems.response.rect);
+                    if clicks && chosen.is_none() && ui.rect_contains_pointer(line) {
+                        chosen = Some((index, twice));
+                    }
+                    *drawn = DrawnRow {
+                        key: Some(key),
+                        cells,
+                        focused: holds_focus(ui, line),
+                    };
                     ui.end_row();
                 }
             });
+        lines.keep(ui, run, drawn, resized);
+        ui.data_mut(|data| data.insert_temp(kept, lines));
+        chosen
     }
 
     /// Draw the problems of line `index` of the results.
@@ -342,17 +437,169 @@ impl DiscCraftApp {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// M6.1519: how many lines of the results this thread has drawn ([`DiscCraftApp::draw_results_grid`]).
+    static LINES_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// M6.1519: where the results were last in sight.
+    static RESULTS_IN_SIGHT: std::cell::Cell<egui::Rect> = const { std::cell::Cell::new(egui::Rect::NOTHING) };
+}
+
+/// M6.1519: in how many runs (a width, and whether it is the dialog's measuring of its body) the lines of the results are
+/// kept as they were drawn, at the most.
+const KEPT_RUNS: usize = 4;
+
+/// M6.1519: the lines of the results as they were last drawn ([`DiscCraftApp::draw_results_grid`]). A line out of sight
+/// is not drawn while it is as it was drawn (its text, the width, how its cells came out in sight: a change of the
+/// letters' size draws them all again) and the keyboard does not stop at it or near its focus ([`stops_drawn`]);
+/// every line is drawn while a reader of the screen listens (it is told all of them), in a pass with a key pressed or
+/// after the focus moved (Tab, the arrows and F6 may move it to a line out of sight), and while text of labels is
+/// chosen (egui lets go of the choice when its ends are not drawn).
+#[derive(Clone, Debug, Default)]
+struct DrawnLines {
+    /// The lines of each run ([`KEPT_RUNS`]), the latest first: the dialog measures its body in runs of its own, in other
+    /// widths too, and they come out otherwise.
+    runs: Vec<((u32, bool), Vec<DrawnRow>)>,
+    /// The widget the keyboard's focus was in after the lines were last drawn.
+    focus: Option<egui::Id>,
+    /// The pass they were last drawn in, and whether every line is drawn in it.
+    pass: Option<(u64, bool)>,
+}
+
+impl DrawnLines {
+    /// Whether every line is drawn in this run (decided once a pass, in its first).
+    fn draws_every(&mut self, ui: &egui::Ui) -> bool {
+        let pass = ui.ctx().cumulative_pass_nr();
+        if let Some((drawn, every)) = self.pass
+            && drawn == pass
+        {
+            return every;
+        }
+        let keys = ui.input(|input| {
+            let pressed =
+                |event: &egui::Event| matches!(event, egui::Event::Key { pressed: true, .. });
+            input.raw.events.iter().any(pressed)
+        });
+        let chosen = ui
+            .ctx()
+            .with_plugin::<egui::text_selection::LabelSelectionState, _>(|state| {
+                state.has_selection()
+            })
+            .unwrap_or(false);
+        let every = crate::accessible::listens(ui.ctx())
+            || ui.memory(|memory| memory.options.screen_reader || memory.focused() != self.focus)
+            || keys
+            || chosen;
+        self.pass = Some((pass, every));
+        every
+    }
+
+    /// The lines as they were last drawn in `run`, taken out.
+    fn take(&mut self, run: (u32, bool)) -> Vec<DrawnRow> {
+        let at = self.runs.iter().position(|(drawn, _)| *drawn == run);
+        at.map(|at| self.runs.remove(at).1).unwrap_or_default()
+    }
+
+    /// Keeps `drawn`, the lines of `run`, with where the focus is now. A line in sight that came out of another size than
+    /// it did before (the letters' size changed) forgets every line, and the pass is drawn again: those out of sight took
+    /// the room of their old size.
+    fn keep(&mut self, ui: &egui::Ui, run: (u32, bool), drawn: Vec<DrawnRow>, resized: bool) {
+        self.focus = ui.memory(|memory| memory.focused());
+        if resized {
+            self.runs.clear();
+            ui.ctx()
+                .request_discard("the lines of the check's results came out of another size");
+            return;
+        }
+        self.runs.truncate(KEPT_RUNS - 1);
+        self.runs.insert(0, (run, drawn));
+    }
+}
+
+/// M6.1519: which lines of the results are drawn out of sight too, of those the keyboard stops at (a line of several
+/// problems: Tab goes through their folds): the first and the last, each the focus was in when it was last drawn, and
+/// the ones before and after it. The framework's Tab and Shift+Tab move the focus to a stop of the pass before.
+fn stops_drawn(rows: &[CheckRow], drawn: &[DrawnRow]) -> Vec<bool> {
+    let stops: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.problems.len() > 1)
+        .map(|(index, _)| index)
+        .collect();
+    let mut kept = vec![false; rows.len()];
+    let mut keep = |stop: Option<&usize>| {
+        if let Some(line) = stop.and_then(|index| kept.get_mut(*index)) {
+            *line = true;
+        }
+    };
+    keep(stops.first());
+    keep(stops.last());
+    for (at, index) in stops.iter().enumerate() {
+        if drawn.get(*index).is_some_and(|line| line.focused) {
+            keep(Some(index));
+            keep(at.checked_sub(1).and_then(|before| stops.get(before)));
+            keep(stops.get(at + 1));
+        }
+    }
+    kept
+}
+
+/// M6.1519: whether the keyboard's focus is in a widget drawn in `line` (the fold of a line of several problems).
+fn holds_focus(ui: &egui::Ui, line: egui::Rect) -> bool {
+    let focused = ui.memory(|memory| memory.focused());
+    let widget = focused.and_then(|id| ui.ctx().read_response(id));
+    widget.is_some_and(|widget| line.contains(widget.rect.center()))
+}
+
+/// M6.1519: a line of the results as it was last drawn ([`DrawnLines`]).
+#[derive(Clone, Debug, Default)]
+struct DrawnRow {
+    /// What it was drawn of ([`Self::key`]); `None`: not drawn yet.
+    key: Option<u64>,
+    /// The size of each of its cells.
+    cells: [egui::Vec2; 2],
+    /// Whether the keyboard's focus was in it.
+    focused: bool,
+}
+
+impl DrawnRow {
+    /// What the line `row` is drawn of, in a table `width` wide (its fold, open or shut, is drawn while it is in sight).
+    fn key(row: &CheckRow, width: f32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (row, width.to_bits()).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Whether the room of the cells stands for the line of `key` that would be drawn next in `ui`: it is as it was drawn,
+    /// and out of sight.
+    fn stands_for(&self, key: u64, ui: &egui::Ui) -> bool {
+        let top = ui.cursor().min.y;
+        let clip = ui.clip_rect();
+        let [name, problems] = self.cells;
+        let height = name.y.max(problems.y);
+        let unseen = top > clip.max.y || top + height < clip.min.y;
+        self.key == Some(key) && unseen
+    }
+}
+
 /// One line of the results: an item of the project and what is wrong with it (Encore: 名前 / 問題, one line per item).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CheckRow {
     /// The item's name (the disc for problems that belong to no item).
     pub(crate) name: String,
     /// Severity and text of each problem.
     pub(crate) problems: Vec<(String, String)>,
+    /// M6.1536: the item a click on the line chooses ([`problem_subject`]); `None`: the disc.
+    pub(crate) subject: Option<Subject>,
 }
 
+/// M6.1536: an item of the project a problem is about: its kind, its id, and the button's index for `menu N button M`
+/// ([`problem_subject`]).
+pub(crate) type Subject = (&'static str, u64, Option<usize>);
+
 /// The item a problem message starts with: its kind, its id, and the button's index for `menu N button M`.
-fn problem_subject(message: &str) -> Option<(&'static str, u64, Option<usize>)> {
+fn problem_subject(message: &str) -> Option<Subject> {
     const KINDS: [&str; 6] = [
         "chapter playlist",
         "timeline",
@@ -442,6 +689,11 @@ fn problem_text(problem: &ProblemView) -> String {
         "resumeOutsideMenu" => {
             tl!("The end action is Resume, which only a menu can do: playback stops here.").to_owned()
         }
+        // M6.1531: an end action or override to the last menu where the project has none.
+        "lastMenuWithoutMenu" => tl!(
+            "It goes to the last menu, and the project has no menu: playback stops here."
+        )
+        .to_owned(),
         "resumeUnreachable" => tl!(
             "Resume does nothing here: no title's Menu button nor the Title button shows this menu."
         )
@@ -457,6 +709,11 @@ fn problem_text(problem: &ProblemView) -> String {
         // M6.579: a pop-up menu no timeline chooses as its Pop-up Menu.
         "popupUnused" => tl!(
             "No timeline opens this pop-up menu: choose it as the Pop-up Menu in a timeline's properties."
+        )
+        .to_owned(),
+        // M6.1533: one that a timeline chooses, without buttons: it does not pop up.
+        "popupWithoutButtons" => tl!(
+            "This pop-up menu has no buttons: it does not pop up over the timelines that choose it."
         )
         .to_owned(),
         "unreachableTimeline" => tl!("Orphaned timeline").to_owned(),
@@ -812,6 +1069,38 @@ fn problem_text(problem: &ProblemView) -> String {
     }
 }
 
+/// M6.1533: the problems of an edit the engine refused (after its "validation failed: ": `code: message`, joined by
+/// "; "), each as the Check Project window says it. A piece that does not begin with a code belongs to the message
+/// before it (a message may hold "; " of its own).
+pub(crate) fn refusal_words(problems: &str) -> String {
+    let is_code = |word: &str| {
+        word.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            && word.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    let mut found: Vec<ProblemView> = Vec::new();
+    for piece in problems.split("; ") {
+        let own = piece.split_once(": ").filter(|(code, _)| is_code(code));
+        match (own, found.last_mut()) {
+            (Some((code, message)), _) => found.push(ProblemView {
+                severity: "error".to_owned(),
+                code: code.to_owned(),
+                message: message.to_owned(),
+            }),
+            (None, Some(last)) => {
+                last.message.push_str("; ");
+                last.message.push_str(piece);
+            }
+            (None, None) => found.push(ProblemView {
+                severity: "error".to_owned(),
+                code: String::new(),
+                message: piece.to_owned(),
+            }),
+        }
+    }
+    let texts: Vec<String> = found.iter().map(problem_text).collect();
+    texts.join(" ")
+}
+
 /// The number an engine message has after the first `words`.
 fn number_after(message: &str, words: &str) -> u64 {
     message
@@ -1131,16 +1420,26 @@ pub(crate) fn check_rows(
     visible: &[&ProblemView],
 ) -> Vec<CheckRow> {
     let mut rows: Vec<CheckRow> = Vec::new();
+    // M6.1519: where each name's line is (found by going through the lines: 1,000 of them each pass the window was open).
+    let mut lines: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for problem in visible {
-        let name =
-            subject_name(project, &problem.message).unwrap_or_else(|| tl!("Disc").to_owned());
+        let named = subject_name(project, &problem.message);
+        // (An item gone since the check is the disc's line, as it is named.)
+        let subject = named
+            .as_ref()
+            .and_then(|_| problem_subject(&problem.message));
+        let name = named.unwrap_or_else(|| tl!("Disc").to_owned());
         let entry = (problem.severity.clone(), problem_text(problem));
-        match rows.iter_mut().find(|row| row.name == name) {
+        match lines.get(&name).and_then(|line| rows.get_mut(*line)) {
             Some(row) => row.problems.push(entry),
-            None => rows.push(CheckRow {
-                name,
-                problems: vec![entry],
-            }),
+            None => {
+                let _ = lines.insert(name.clone(), rows.len());
+                rows.push(CheckRow {
+                    name,
+                    problems: vec![entry],
+                    subject,
+                });
+            }
         }
     }
     rows
@@ -1150,6 +1449,169 @@ pub(crate) fn check_rows(
 #[cfg(test)]
 mod spacing_tests {
     use crate::i18n::{Language, set_current, tl};
+
+    /// M6.1519: of many lines of results only those in sight are drawn once they have been, and those are where they are
+    /// when every line is drawn (as while a reader of the screen listens), scrolled to the middle too. The fold of a line
+    /// keeps the keyboard's focus, and Tab goes on to the next line's and Shift+Tab back, as when every line is drawn.
+    /// Every line was drawn in each pass.
+    #[test]
+    fn only_the_lines_in_sight_are_drawn() {
+        use crate::build_panel::ProblemView;
+        let mut window = crate::ui_test::Window::new();
+        let project = &mut window.app.session.project;
+        let video = project.add_asset(std::path::Path::new("clip.m2v")).unwrap();
+        let mut problems = Vec::new();
+        for line in 0..200 {
+            let timeline = project.add_timeline(video, None).unwrap();
+            project.timeline_mut(timeline).unwrap().name = format!("Line {line:03}");
+            problems.push(ProblemView {
+                severity: "warning".to_owned(),
+                code: "leftOff".to_owned(),
+                message: format!("timeline {} is left off the disc", timeline.0),
+            });
+        }
+        window.app.problems = problems;
+        window.app.check_window.open = true;
+        // (The Project panel names the timelines too.)
+        let lines = |shown: &[(String, egui::Rect)]| -> Vec<(String, egui::Rect)> {
+            let in_sight = super::RESULTS_IN_SIGHT.get();
+            let lines = shown.iter().filter(|(text, rect)| {
+                text.starts_with("Line ") && in_sight.contains(rect.center())
+            });
+            lines.cloned().collect()
+        };
+        // (Over a line in the middle of those in sight: the dialog moves as the pointer comes over it.)
+        let scroll = |window: &mut crate::ui_test::Window, delta: f32| {
+            let shown = lines(window.settle());
+            let at = shown
+                .get(shown.len() / 2)
+                .map(|(_, line)| line.center())
+                .unwrap();
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, delta),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = window.pass(vec![egui::Event::PointerMoved(at), wheel]);
+            // (Until it has scrolled all the way.)
+            for _ in 0..30 {
+                let _ = window.pass(Vec::new());
+            }
+        };
+        let _ = window.settle();
+        // (The check adds lines of its own.)
+        let app = &window.app;
+        let rows = super::check_rows(
+            &app.session.project,
+            &super::visible_problems(&app.check_window, &app.problems),
+        );
+        let rows = rows.len();
+        let mut scrolled = false;
+        loop {
+            let _ = window.settle();
+            super::LINES_DRAWN.set(0);
+            let shown = lines(window.pass(Vec::new()));
+            let drawn = super::LINES_DRAWN.get();
+            // (Those in sight and the stops of the keyboard near its focus, in each run of the pass: the dialog measures
+            // its body too. Every line was drawn in each.)
+            assert!(
+                !shown.is_empty() && drawn < rows / 3,
+                "{drawn} of {rows} lines drawn, {} in sight",
+                shown.len()
+            );
+            window.ctx.enable_accesskit();
+            let _ = window.settle();
+            super::LINES_DRAWN.set(0);
+            let all = lines(window.pass(Vec::new()));
+            let drawn = super::LINES_DRAWN.get();
+            assert!(
+                rows > 200 && drawn >= rows && drawn.is_multiple_of(rows),
+                "{drawn} of {rows}"
+            );
+            assert_eq!(shown, all);
+            window.ctx.disable_accesskit();
+            if scrolled {
+                assert!(
+                    shown.iter().all(|(text, _)| text.as_str() > "Line 050"),
+                    "{shown:?}"
+                );
+                break;
+            }
+            scroll(&mut window, -1500.0);
+            scrolled = true;
+        }
+
+        let focused =
+            |window: &crate::ui_test::Window| window.ctx.memory(|memory| memory.focused());
+        // The focus on a line's fold, and where Tab or Shift+Tab (`keys`) take it on from there, a pass after each.
+        let walk = |window: &mut crate::ui_test::Window,
+                    from: egui::Id,
+                    keys: [egui::Modifiers; 6],
+                    every: bool| {
+            window.ctx.memory_mut(|memory| memory.request_focus(from));
+            let mut held = Vec::new();
+            for key in [None].into_iter().chain(keys.map(Some)) {
+                if let Some(modifiers) = key {
+                    let _ = window.press(egui::Key::Tab, modifiers);
+                }
+                let _ = window.settle();
+                super::LINES_DRAWN.set(0);
+                let _ = window.pass(Vec::new());
+                let drawn = super::LINES_DRAWN.get();
+                assert!(
+                    every || drawn < rows / 3,
+                    "{key:?}: {drawn} of {rows} lines drawn"
+                );
+                held.push(focused(window));
+            }
+            held
+        };
+        // On from the last line in sight and back, back from the first and on again: to lines out of sight.
+        let (on, back) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+        for (last, keys) in [
+            (true, [on, on, on, back, back, back]),
+            (false, [back, back, back, on, on, on]),
+        ] {
+            let in_sight = lines(window.settle());
+            let (_, line) = if last {
+                in_sight.last()
+            } else {
+                in_sight.first()
+            }
+            .cloned()
+            .unwrap();
+            // (The fold of the line: the panels have widgets of their own across from it.)
+            let results = super::RESULTS_IN_SIGHT.get();
+            let on_line = |widget: egui::Response| {
+                let at = widget.rect.center();
+                results.contains(at) && (at.y - line.center().y).abs() < line.height()
+            };
+            let candidates = window
+                .ctx
+                .memory(|memory| memory.focus_candidates().to_vec());
+            let from = candidates.iter().map(|candidate| candidate.id).find(|id| {
+                let widget = window.ctx.read_response(*id);
+                widget.is_some_and(on_line)
+            });
+            let from = from.unwrap();
+            let skipped = walk(&mut window, from, keys, false);
+            // (As while every line is drawn.)
+            window.ctx.enable_accesskit();
+            let all = walk(&mut window, from, keys, true);
+            window.ctx.disable_accesskit();
+            // (Each key moved it.)
+            let moved = all.windows(2).all(|pair| pair.first() != pair.get(1));
+            assert!(all.iter().all(Option::is_some) && moved, "{all:?}");
+            assert_eq!(
+                skipped,
+                all,
+                "from the {} line",
+                if last { "last" } else { "first" }
+            );
+        }
+    }
 
     /// M6.1403: in Japanese, a group's gap parts the categories' columns, and Start is beside the last column. A long
     /// name ran almost into the box of the next column.
@@ -1354,6 +1816,14 @@ mod tests {
                 "slideshow 1 slide 0 duration is outside 0.5s..=1h",
             ),
             ("badParentalLevel", "parental level 9 is outside 1..=8"),
+            (
+                "lastMenuWithoutMenu",
+                "timeline 2 end action is Return to Last Menu, and the project has no menu: playback stops there",
+            ),
+            (
+                "popupWithoutButtons",
+                "menu 3 is a timeline's Pop-up Menu, but has no buttons: no pop-up menu shows on the disc",
+            ),
             (
                 "badParentalChapter",
                 "a parental alternative of \"Main\": level 1 is outside 2..=8",
@@ -1749,6 +2219,14 @@ mod tests {
             CheckCategory::EndActions
         );
         assert_eq!(
+            CheckCategory::of_code("lastMenuWithoutMenu"),
+            CheckCategory::EndActions
+        );
+        assert_eq!(
+            CheckCategory::of_code("popupWithoutButtons"),
+            CheckCategory::RemoteMenus
+        );
+        assert_eq!(
             CheckCategory::of_code("firstPlayNotSet"),
             CheckCategory::FirstPlay
         );
@@ -1900,6 +2378,7 @@ mod tests {
         let row = |name: &str, count: usize| super::CheckRow {
             name: name.to_owned(),
             problems: vec![problem.clone(); count],
+            subject: None,
         };
         let rows = [
             row("Timeline 1", 1),
@@ -1912,7 +2391,7 @@ mod tests {
         for _ in 0..4 {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(WIDTH);
-                crate::DiscCraftApp::draw_results_grid(ui, &rows);
+                let _ = crate::DiscCraftApp::draw_results_grid(ui, &rows);
                 assert!(ui.min_rect().width() <= WIDTH + 1.0, "{:?}", ui.min_rect());
                 heights.push(ui.min_rect().height());
             });
@@ -1948,6 +2427,7 @@ mod tests {
                 ("error".to_owned(), "first problem".to_owned()),
                 ("warning".to_owned(), "second problem".to_owned()),
             ],
+            subject: None,
         }];
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
@@ -1958,7 +2438,7 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                crate::DiscCraftApp::draw_results_grid(ui, &rows);
+                let _ = crate::DiscCraftApp::draw_results_grid(ui, &rows);
             });
             output.textures_delta.clear();
             let mut painted = Vec::new();
@@ -2015,5 +2495,96 @@ mod tests {
         );
         assert_eq!(super::problem_subject("menus mix 4:3 and 16:9"), None);
         assert_eq!(super::problem_subject("timeline x"), None);
+    }
+
+    /// M6.1536: a click on a line of the results chooses its item, as in Encore (docs/encore-behavior.md 9.134): a
+    /// button's line its menu and the button, a timeline's the timeline, the disc's the disc, the viewers staying as
+    /// they are. A double-click on the button's line opens the menu in the Menu Viewer with the button chosen, and on the
+    /// timeline's the Timeline Viewer. They did nothing.
+    #[test]
+    fn a_line_clicked_chooses_its_item() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::app::Selection;
+        use crate::build_panel::ProblemView;
+        use crate::workspace::Panel;
+        use serde_json::json;
+        let mut window = crate::ui_test::Window::new();
+        let menu = window.run("menu.create", json!({"name": "Scenes"}))["menu"]
+            .as_u64()
+            .unwrap();
+        for label in ["Go", "Back"] {
+            let _ = window.run("menu.addButton", json!({"menu": menu, "label": label}));
+        }
+        let timeline = window.timeline_with_video();
+        let project = &window.app.session.project;
+        let found = project.menu(disccraft_project::MenuId(menu)).unwrap();
+        let button = format!("{}: {}", found.name, found.buttons[1].name);
+        let timeline_name = (project.timeline(disccraft_project::TimelineId(timeline)))
+            .unwrap()
+            .name
+            .clone();
+        let problem = |code: &str, message: String| ProblemView {
+            severity: "warning".to_owned(),
+            code: code.to_owned(),
+            message,
+        };
+        window.app.problems = vec![
+            problem("linkNotSet", format!("menu {menu} button 1 has no link")),
+            problem(
+                "endActionNotSet",
+                format!("timeline {timeline} end action is not set"),
+            ),
+            problem(
+                "capacityExceeded",
+                "estimated 9 bytes exceeds capacity 1 bytes".to_owned(),
+            ),
+        ];
+        window.app.check_window.open = true;
+        window.app.select(Selection::None);
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        let menu_id = disccraft_project::MenuId(menu);
+        let _ = window.click(&button);
+        assert_eq!(window.app.selection, Selection::Menu(menu_id));
+        assert_eq!(window.app.selected_buttons, [1]);
+        assert!(
+            window.app.panel_front(Panel::TimelineViewer),
+            "the viewers stay"
+        );
+        let _ = window.click(crate::i18n::tl!("Disc"));
+        assert_eq!(window.app.selection, Selection::None);
+        let _ = window.click(&timeline_name);
+        assert_eq!(
+            window.app.selection,
+            Selection::Timeline(disccraft_project::TimelineId(timeline))
+        );
+        // Twice: the item opens in its viewer.
+        let twice = |window: &mut crate::ui_test::Window, text: &str| {
+            let at = window.text_at(text);
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let events = vec![
+                egui::Event::PointerMoved(at),
+                press(true),
+                press(false),
+                press(true),
+                press(false),
+            ];
+            let _ = window.pass(events);
+            let _ = window.settle();
+        };
+        twice(&mut window, &button);
+        assert_eq!(window.app.selection, Selection::Menu(menu_id));
+        assert_eq!(window.app.selected_buttons, [1]);
+        assert!(window.app.panel_front(Panel::MenuViewer), "the menu opened");
+        twice(&mut window, &timeline_name);
+        assert!(
+            window.app.panel_front(Panel::TimelineViewer),
+            "the timeline opened"
+        );
     }
 }

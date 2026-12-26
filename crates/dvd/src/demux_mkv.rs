@@ -441,6 +441,43 @@ pub(crate) fn sps_of(path: &Path) -> Option<h264_sps::Sps> {
     config(avcc)?.sps
 }
 
+/// M6.1483: the bytes of the frames of the video track of the Matroska file `path` (`crate::demux::kept_video_bytes`: not
+/// its sound, nor the blocks' and clusters' headers), read through it; `None` when it is none or cannot be read. M6.1490:
+/// remembered on disk while the file stays as it is: the first estimate of every run of the program read all of the file
+/// (2.1 s of a 5 GB one that the system had in memory, half a minute from a hard disk).
+pub(crate) fn video_bytes(path: &Path) -> Option<u64> {
+    const BLOB: &str = "mkvvideo1";
+    if !is_matroska(path) {
+        return None;
+    }
+    let known = disccraft_transcode::cached_blob(BLOB, path)
+        .and_then(|bytes| Some(u64::from_le_bytes(bytes.try_into().ok()?)));
+    // (One that could not be read through, on a network folder that is away, is asked again.)
+    known.or_else(|| {
+        let bytes = read_video_bytes(path)?;
+        disccraft_transcode::store_blob(BLOB, path, &bytes.to_le_bytes());
+        Some(bytes)
+    })
+}
+
+/// [`video_bytes`], read through the file.
+fn read_video_bytes(path: &Path) -> Option<u64> {
+    let options = OpenOptions {
+        index: false,
+        verify_crc: false,
+        index_limit: None,
+    };
+    let mut demuxer = Demuxer::with_options(fs::File::open(path).ok()?, options).ok()?;
+    let track = demuxer.file().track_of_kind(TrackKind::Video)?;
+    let mut bytes = 0_u64;
+    while let Some(packet) = demuxer.next_packet().ok()? {
+        if packet.track == track {
+            bytes = bytes.saturating_add(u64::try_from(packet.data.len()).unwrap_or(u64::MAX));
+        }
+    }
+    Some(bytes)
+}
+
 /// Whether the file starts with an EBML header.
 pub(crate) fn is_matroska(path: &Path) -> bool {
     let mut head = [0u8; 4];

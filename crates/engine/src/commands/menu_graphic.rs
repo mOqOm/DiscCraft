@@ -57,6 +57,52 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         run: super::psd_layer_places::run_place_psd_layers,
         journal: true,
     },
+    // M6.1505: Encore's Clear on layers of the menu's PSD chosen with the Direct Selection tool (its "Clear Objects").
+    CommandSpec {
+        id: "menu.deletePsdLayers",
+        label: "Clear Objects",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: no group, drawing something, not its bottom layer, not all that a button set draws)} → {"layers": [id], "buttons": [index] (the buttons fitted to the layers left in their sets)}"#,
+        enabled: always_enabled,
+        run: super::psd_layer_places::run_delete_psd_layers,
+        journal: true,
+    },
+    // M6.1523: Encore's Convert to Button on layers of the menu's PSD chosen with the Direct Selection tool (its "Convert to
+    // Buttons").
+    CommandSpec {
+        id: "menu.convertPsdLayersToButtons",
+        label: "Convert to Buttons",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in no button set nor (#) group, no group, (+) or (#) layer, not the locked bottom layer; hidden, (=n), (%), clipped ones and bases of clipped ones as Encore makes them)} → {"buttons": [index] (the new buttons, the lowest layer's first)}"#,
+        enabled: always_enabled,
+        run: super::psd_layer_places::run_convert_psd_layers,
+        journal: true,
+    },
+    // M6.1524: Encore's Convert to Replacement Layer on layers of the menu's PSD chosen with the Direct Selection tool (its
+    // "Convert to Replacement Layers").
+    CommandSpec {
+        id: "menu.convertPsdLayersToReplacementLayers",
+        label: "Convert to Replacement Layers",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in a button set or not, no group, (+), (#) or (!) layer, no (=n) or (%) layer of a set, not the locked bottom layer)} → {"layers": [id]}"#,
+        enabled: always_enabled,
+        run: super::psd_layer_places::run_convert_psd_layers_to_replacements,
+        journal: true,
+    },
+    // M6.1525: Encore's drop of a still on a replacement layer of the menu's PSD (its "Replace").
+    CommandSpec {
+        id: "menu.replacePsdLayer",
+        label: "Replace",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "layer": id (a replacement layer of the menu's PSD by its PSD layer id: (!) in its name, or made one), "asset": id (a still)} → {"asset": id (the menu's PSD written again with it), "place": [x, y, w, h] (where the still is in the PSD)}"#,
+        enabled: always_enabled,
+        run: super::psd_layer_places::run_replace_psd_layer,
+        journal: true,
+    },
     CommandSpec {
         id: "menu.addImage",
         label: "Place Image",
@@ -235,7 +281,9 @@ fn run_set_psd_layer_hidden(session: &mut Session, params: &Value) -> CommandRes
         .map(|asset| std::path::PathBuf::from(&asset.path))
         .filter(|path| disccraft_photo::is_document(path))
         .ok_or_else(|| format!("menu {} is not made from a PSD", menu_id.0))?;
-    let tree = disccraft_photo::psd_layer_tree(&path).map_err(|error| error.to_string())?;
+    // M6.1523: a layer made a button is in its set.
+    let tree = disccraft_photo::psd_layer_tree_with_sets(&path, &disccraft_menu::layer_sets(menu))
+        .map_err(|error| error.to_string())?;
     let tree = seen_tree(session, menu_id, &tree);
     let (node, in_set) = match wanted {
         (Some(id), _) => psd_layer(&tree, false, &|node, _| node.id.map(u64::from) == Some(id)),

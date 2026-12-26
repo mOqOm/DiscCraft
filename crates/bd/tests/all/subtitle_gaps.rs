@@ -30,7 +30,7 @@ fn stamp(bytes: &[u8]) -> u64 {
 
 /// The decoding and presentation times of each PES packet of PID `pid` that starts in `m2ts`, and the start of its
 /// payload (in that transport packet).
-fn pes_heads(m2ts: &[u8], pid: u16) -> Vec<(u64, u64, Vec<u8>)> {
+pub(crate) fn pes_heads(m2ts: &[u8], pid: u16) -> Vec<(u64, u64, Vec<u8>)> {
     m2ts.as_chunks::<192>()
         .0
         .iter()

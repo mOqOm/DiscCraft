@@ -584,15 +584,31 @@ const MIRRORED_THUMBNAIL_BLOB: &str = "thumbm";
 const WIDE_THUMBNAIL_BLOBS: [&str; 2] = ["thumbw", "thumbmw"];
 /// Those of an HDR film of more light than most (M6.1123: its brightest parts were white).
 const BRIGHT_THUMBNAIL_BLOBS: [&str; 2] = ["thumbb", "thumbmb"];
+/// Those six of a video whose colours the media readers read otherwise now (M9.182: a stream's full range was taken for
+/// its box's studio range, ProRes's own primaries for BT.709's): an ordinary one's, a wide one's, a bright one's.
+const READ_OTHERWISE_THUMBNAIL_BLOBS: [[&str; 2]; 3] = [
+    ["thumbo", "thumbmo"],
+    ["thumbwo", "thumbmwo"],
+    ["thumbbo", "thumbmbo"],
+];
 
 /// The name the thumbnail of the video at `path` is remembered under.
 fn thumbnail_kind(path: &Path) -> &'static str {
-    let [upright, mirrored] = if disccraft_transcode::is_bright_film(path) {
-        BRIGHT_THUMBNAIL_BLOBS
-    } else if disccraft_transcode::has_wide_colours(path) {
-        WIDE_THUMBNAIL_BLOBS
+    let [ordinary, wide, bright] = if disccraft_transcode::colours_read_otherwise(path) {
+        READ_OTHERWISE_THUMBNAIL_BLOBS
     } else {
-        [THUMBNAIL_BLOB, MIRRORED_THUMBNAIL_BLOB]
+        [
+            [THUMBNAIL_BLOB, MIRRORED_THUMBNAIL_BLOB],
+            WIDE_THUMBNAIL_BLOBS,
+            BRIGHT_THUMBNAIL_BLOBS,
+        ]
+    };
+    let [upright, mirrored] = if disccraft_transcode::is_bright_film(path) {
+        bright
+    } else if disccraft_transcode::has_wide_colours(path) {
+        wide
+    } else {
+        ordinary
     };
     if disccraft_transcode::is_mirrored(path) {
         mirrored
@@ -692,6 +708,14 @@ fn picture_of(id: u64, (width, height): (u32, u32), rgb: &[u8]) -> Option<Value>
 fn run_pending(session: &mut Session, _params: &Value) -> CommandResult {
     // M6.1419: each file is looked at once (it was three times: the window asks this in every pass while a file is read).
     let _look = disccraft_transcode::OneLook::new();
+    // M6.1519: and those of many files a few at a time (and their GOPs' look at them is that look: a call of the command
+    // line about 1,000 files took 49 to 51 ms on this PC, now 13 to 15).
+    let assets = session.project.assets.values();
+    let media: Vec<_> = assets
+        .filter(|asset| matches!(asset.kind, AssetKind::Video | AssetKind::Audio))
+        .map(|asset| asset.media_file())
+        .collect();
+    disccraft_transcode::look_at_files(media.iter().map(AsRef::as_ref));
     let mut ids = Vec::new();
     let mut opening = Vec::new();
     let mut warming = Vec::new();
@@ -997,6 +1021,32 @@ pub(super) fn programs<'a>(
     (!told.is_empty()).then_some(("programs", Value::Array(told)))
 }
 
+/// M6.1527: refuses a disc image or a disc's navigation file, saying what reads the disc. They came in as assets of no
+/// kind, which a timeline took, and only the project's check refused them ("unrecognised format").
+fn refuse_disc_file(path: &Path) -> Result<(), String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    let what = match extension.as_deref() {
+        Some("iso") => {
+            "a disc image: mount it (on Windows, open it in Explorer), then import a Blu-ray of its drive with File ▸ Import ▸ Blu-ray… (timeline.importBluray), or a DVD's titles as their VIDEO_TS/VTS_xx_1.VOB files"
+        }
+        Some("ifo" | "bup") => {
+            "a DVD's navigation file: import the title's VIDEO_TS/VTS_xx_1.VOB file (its chapters, subtitles and menus do not come with it)"
+        }
+        Some("mpls" | "clpi" | "bdmv") => {
+            "a Blu-ray's navigation file: import the disc with File ▸ Import ▸ Blu-ray… (timeline.importBluray)"
+        }
+        Some("mpl" | "cpi" | "bdm") => {
+            "an AVCHD camcorder's navigation file: import the recordings themselves, BDMV/STREAM/*.MTS"
+        }
+        _ => return Ok(()),
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Err(format!("\"{name}\" is {what}"))
+}
+
 /// Whether the file at `path` is in a container made for video and holds sound alone (M6.1044).
 fn is_sound_alone(path: &Path) -> bool {
     AssetKind::of_file(path) == AssetKind::Video && disccraft_transcode::holds_sound_alone(path)
@@ -1005,6 +1055,7 @@ fn is_sound_alone(path: &Path) -> bool {
 /// Adds the file at `path` to the project. Sound alone in a container made for video is a sound file (M6.1044): as a
 /// video, no title could be made of it, and nothing took its sound.
 pub(super) fn add_file(session: &mut Session, path: &Path) -> Result<AssetId, String> {
+    refuse_disc_file(path)?;
     let project = &mut session.project;
     let id = project.add_asset(path).map_err(|error| error.to_string())?;
     if let Some(asset) = project.assets.get_mut(&id).filter(|_| is_sound_alone(path)) {
@@ -1047,8 +1098,9 @@ fn sound_mark(path: &Path) -> Option<bool> {
 
 /// M6.1456: marks the video `id` of `project`, a recording whose sound moved to another PID on the way, as one whose sound is
 /// heard as one ([`disccraft_project::Asset::joins_moved_sound`]): not when a timeline plays a stream its sound moved to (one
-/// made before, with a track of each stream, when another file is put in its place). On the window's thread a file that is not
-/// open yet is opened on a thread of its own, and the mark waits for it ([`settle_sound_marks`]).
+/// made before, with a track of each stream, when another file is put in its place), and as the videos beside it that show the
+/// file say, when there are some ([`heard_beside`]). On the window's thread a file that is not open yet is opened on a thread
+/// of its own, and the mark waits for it ([`settle_sound_marks`]).
 fn mark_moved_sound(project: &mut disccraft_project::Project, id: AssetId) {
     let Some(asset) = project.assets.get_mut(&id) else {
         return;
@@ -1060,13 +1112,33 @@ fn mark_moved_sound(project: &mut disccraft_project::Project, id: AssetId) {
     }
     let media = asset.media_file().into_owned();
     let moved = disccraft_transcode::moved_sound_now(&media);
-    let joins = moved.map(|moved| moved && !plays_where_it_moved(project, id, &media));
+    let joins = moved.map(|moved| {
+        moved
+            && heard_beside(project, id, &media)
+                .unwrap_or_else(|| !plays_where_it_moved(project, id, &media))
+    });
     if let Some(asset) = project.assets.get_mut(&id) {
         match joins {
             Some(joins) => asset.joins_moved_sound = joins,
             None => asset.moved_unknown = true,
         }
     }
+}
+
+/// M6.1480: whether the sound of the file `path` is heard as one for the videos of `project` that show it beside `id`
+/// ([`disccraft_project::Asset::joins_moved_sound`]): a file is heard one way for all of them, so a video says what those
+/// before it say. `None` when there is none, or none whose mark is known.
+fn heard_beside(project: &disccraft_project::Project, id: AssetId, path: &Path) -> Option<bool> {
+    let beside = project
+        .assets
+        .values()
+        .filter(|asset| asset.id != id && asset.kind == AssetKind::Video && !asset.moved_unknown);
+    let mut marks = beside
+        .filter(|asset| *asset.media_file() == *path)
+        .map(|asset| asset.joins_moved_sound)
+        .peekable();
+    let _ = marks.peek()?;
+    Some(marks.all(|joins| joins))
 }
 
 /// Whether an audio track of `project` plays, of the video `id` whose file is `path`, a sound stream that its sound moved to.
@@ -3638,5 +3710,47 @@ mod tests {
                 at(width / 2, 2),
             ],
         ))
+    }
+
+    /// M6.1527: a disc image and a disc's navigation files are refused, saying what reads the disc (they came in as
+    /// assets of no kind, which a timeline took, and only the project's check said "unrecognised format"); with
+    /// File ▸ Import ▸ Timeline… too. A subtitle file beside them comes in.
+    #[test]
+    fn a_discs_image_and_navigation_files_are_no_assets() {
+        let dir = disccraft_test_support::TempDir::new("engine-disc-files").unwrap();
+        for (name, says) in [
+            ("disc.iso", "a disc image: mount it"),
+            ("VIDEO_TS.IFO", "a DVD's navigation file"),
+            ("VTS_01_0.BUP", "a DVD's navigation file"),
+            ("00001.mpls", "a Blu-ray's navigation file"),
+            ("00001.clpi", "a Blu-ray's navigation file"),
+            ("index.bdmv", "a Blu-ray's navigation file"),
+            ("00000.MPL", "an AVCHD camcorder's navigation file"),
+            ("00000.CPI", "an AVCHD camcorder's navigation file"),
+            ("INDEX.BDM", "an AVCHD camcorder's navigation file"),
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"x").unwrap();
+            let mut session = Session::default();
+            let error = session
+                .execute("asset.import", &json!({ "path": file }))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("\"{name}\" is {says}")), "{error}");
+            let error = session
+                .execute("timeline.import", &json!({ "paths": [file] }))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(says), "{error}");
+            assert!(session.project.assets.is_empty(), "{name}");
+            assert!(session.project.timelines.is_empty(), "{name}");
+        }
+        let srt = dir.join("subtitles.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n").unwrap();
+        let mut session = Session::default();
+        session
+            .execute("asset.import", &json!({ "path": srt }))
+            .unwrap();
+        assert_eq!(session.project.assets.len(), 1);
     }
 }

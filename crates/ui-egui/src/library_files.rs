@@ -602,9 +602,10 @@ impl crate::DiscCraftApp {
                 .collect();
             let target = {
                 let taken: Vec<&Path> = taken.iter().map(std::path::PathBuf::as_path).collect();
+                // M6.1510: as every name DiscCraft makes a file's after (cut to what a folder keeps).
                 crate::photocraft::unique_path_besides(
                     folder,
-                    &format!("{stem} {}", name.trim()),
+                    &disccraft_project::fit_file_stem(&format!("{stem} {}", name.trim()), "layer"),
                     "psd",
                     &taken,
                 )

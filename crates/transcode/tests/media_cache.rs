@@ -103,11 +103,11 @@ fn media_is_opened_once_remembered_and_warmed() {
     assert_eq!(disccraft_transcode::probe_cache_dir(), Some(cache.clone()));
     let foreign = cache.join("notes.txt");
     std::fs::write(&foreign, b"kept").unwrap();
-    assert!(disccraft_transcode::clear_probe_cache() >= 2);
+    assert!(disccraft_transcode::clear_probe_cache().removed >= 2);
     assert!(!cache.join("media-facts.tsv").exists());
     assert_eq!(cached_blob("thumb", &video), None);
     assert!(foreign.is_file());
-    assert_eq!(disccraft_transcode::clear_probe_cache(), 0);
+    assert_eq!(disccraft_transcode::clear_probe_cache().removed, 0);
     store_blob("thumb", &video, &[4]);
     assert_eq!(cached_blob("thumb", &video), Some(vec![4]));
 
@@ -120,5 +120,36 @@ fn media_is_opened_once_remembered_and_warmed() {
         probe_ready(&junk)
     });
     assert!(probe_video(Path::new(&junk)).is_err());
+
+    many_threads_write_whole_lines(&dir, &fixture, &cache);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M6.1519: what many threads find at once is all written to the facts' file in `cache`, each line whole (written while
+/// other threads keep more, without the facts held meanwhile): copies of `fixture` in `dir`.
+fn many_threads_write_whole_lines(dir: &Path, fixture: &Path, cache: &Path) {
+    let copies: Vec<PathBuf> = (0..16)
+        .map(|copy| {
+            let path = dir.join(format!("many-{copy}.m2v"));
+            std::fs::copy(fixture, &path).unwrap();
+            path
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for copy in &copies {
+            let _ = scope.spawn(move || probe_video(copy).unwrap());
+        }
+    });
+    let facts = std::fs::read_to_string(cache.join("media-facts.tsv")).unwrap();
+    assert!(facts.ends_with('\n'), "{facts}");
+    for line in facts.lines() {
+        assert_eq!(line.matches('\t').count(), 4, "a torn line: {line:?}");
+    }
+    for copy in &copies {
+        let name = copy.file_name().unwrap().to_string_lossy();
+        let line = facts
+            .lines()
+            .find(|line| line.starts_with("video\t") && line.contains(&*name));
+        assert!(line.is_some(), "{name} in {facts}");
+    }
 }

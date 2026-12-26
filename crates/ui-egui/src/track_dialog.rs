@@ -296,6 +296,10 @@ impl DiscCraftApp {
             .project
             .timeline(timeline)
             .map_or(0, |found| found.subtitles.len());
+        // M6.1522: the last that takes text (a track of a disc's subtitle pictures does not).
+        let last = (0..tracks)
+            .rev()
+            .find(|track| self.picture_track_path(timeline, *track).is_none());
         let look = self.subtitle_import_look;
         self.track_dialog = Some(TrackDialog {
             timeline,
@@ -303,7 +307,7 @@ impl DiscCraftApp {
             asset: Some(asset),
             language,
             import: Some(ImportPlace {
-                track: tracks.checked_sub(1),
+                track: last,
                 size: self.import_frame_size(timeline),
                 frame: CueLook::TITLE_SAFE,
                 justify: look.justify,
@@ -388,6 +392,27 @@ impl DiscCraftApp {
             .project
             .timeline(state.timeline)
             .map_or(0, |found| found.subtitles.len());
+        // M6.1522: which tracks take subtitles of text: not those of a disc's subtitle pictures, and none when the file
+        // chosen is such pictures (it goes on a new track).
+        let pictures = state.asset.is_some_and(|asset| {
+            self.session
+                .project
+                .assets
+                .get(&asset)
+                .is_some_and(|asset| {
+                    disccraft_build::is_picture_track(std::path::Path::new(&asset.path))
+                })
+        });
+        let takes_text: Vec<bool> = (0..tracks)
+            .map(|track| !pictures && self.picture_track_path(state.timeline, track).is_none())
+            .collect();
+        if let Some(place) = state.import.as_mut()
+            && place
+                .track
+                .is_some_and(|track| takes_text.get(track) != Some(&true))
+        {
+            place.track = None;
+        }
 
         let frame_ok = state
             .import
@@ -437,7 +462,7 @@ impl DiscCraftApp {
                         ui.end_row();
 
                         if let Some(place) = state.import.as_mut() {
-                            import_track_row(ui, place, tracks);
+                            import_track_row(ui, place, &takes_text);
                         }
 
                         ui.label(tl!("Language:"));
@@ -566,19 +591,22 @@ fn replaced(
         .count()
 }
 
-/// The import dialog's Track: a new one, or one of the timeline's `tracks` subtitle tracks (by its number, as Encore
-/// lists them).
-fn import_track_row(ui: &mut egui::Ui, place: &mut ImportPlace, tracks: usize) {
+/// The import dialog's Track: a new one, or one of the timeline's subtitle tracks (by its number, as Encore lists them)
+/// that takes text (`takes_text`, M6.1522: not one of a disc's subtitle pictures).
+fn import_track_row(ui: &mut egui::Ui, place: &mut ImportPlace, takes_text: &[bool]) {
     ui.label(tl!("Track:"));
-    let options = std::iter::once((None, tl!("New").to_owned()))
-        .chain((0..tracks).map(|track| (Some(track), track.saturating_add(1).to_string())));
+    let options = std::iter::once((None, tl!("New").to_owned())).chain(
+        (0..takes_text.len())
+            .filter(|track| takes_text.get(*track) == Some(&true))
+            .map(|track| (Some(track), track.saturating_add(1).to_string())),
+    );
     if let Some(track) = crate::select::Choice::new(tl!("Track:"), place.track)
         .options(options)
         .width(IMPORT_CHOICE_WIDTH)
         .show(ui)
         .picked
     {
-        place.track = track.filter(|track| *track < tracks);
+        place.track = track.filter(|track| takes_text.get(*track) == Some(&true));
     }
     ui.end_row();
 }
@@ -647,6 +675,56 @@ mod tests {
     use disccraft_project::{AssetId, TimelineId};
     use serde_json::json;
 
+    /// M6.1522: Timeline ▸ Import Subtitles ▸ Text Script… does not offer a track of a disc's subtitle pictures (a `.sup`,
+    /// a VobSub), which takes no text: it opens on the last track that does (a new one when none does), and a file of such
+    /// pictures goes on a new track. Before, it opened on the last track, and OK on a `.sup` track stopped at "expected a
+    /// start and an end timecode".
+    #[test]
+    fn subtitles_of_text_are_not_imported_into_a_tracks_pictures() {
+        let dir = disccraft_test_support::TempDir::new("import-past-pictures").unwrap();
+        let srt = dir.join("en.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nOne\n").unwrap();
+        // (Its name says that it is pictures: what is in it is not read here.)
+        let sup = dir.join("film.sup");
+        std::fs::write(&sup, b"PG").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        let project = &mut window.app.session.project;
+        let text = project.add_asset(&srt).unwrap();
+        let pictures = project.add_asset(&sup).unwrap();
+        let timeline = project.add_empty_timeline(None).unwrap();
+        let track = |asset| disccraft_project::SubtitleTrack {
+            stream: 0,
+            asset,
+            language: "en".to_owned(),
+            group: 0,
+            spans: Vec::new(),
+        };
+        let opened_on = |window: &mut crate::ui_test::Window, asset, tracks: &[AssetId]| {
+            window
+                .app
+                .session
+                .project
+                .timeline_mut(timeline)
+                .unwrap()
+                .subtitles = tracks.iter().map(|asset| track(*asset)).collect();
+            window
+                .app
+                .open_subtitle_import(timeline, asset, "en".to_owned());
+            let _ = window.settle();
+            let place = window
+                .app
+                .track_dialog
+                .take()
+                .and_then(|dialog| dialog.import)
+                .unwrap();
+            place.track
+        };
+        assert_eq!(opened_on(&mut window, text, &[text, text]), Some(1));
+        assert_eq!(opened_on(&mut window, text, &[text, pictures]), Some(0));
+        assert_eq!(opened_on(&mut window, text, &[pictures]), None);
+        assert_eq!(opened_on(&mut window, pictures, &[text]), None);
+    }
+
     /// M6.623: Project panel rows dropped on the Timeline Viewer (Encore): a sound becomes an audio track, subtitles
     /// a subtitle track, a picture (M6.1336) a still clip once its length is asked; the Add Track dialog's OK adds the
     /// track it shows.
@@ -712,6 +790,121 @@ mod tests {
         assert!(window.app.track_dialog.is_none());
         assert_eq!(tracks(&window).0, audio + 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M6.1533: a file that Timeline ▸ Import Subtitles cannot read is named with why, without its path and "invalid
+    /// menu" twice; one with no subtitles is said to have none (the status bar said nothing, and no dialog opened). No
+    /// dialog opens either way.
+    #[test]
+    fn a_subtitle_file_not_read_is_told() {
+        let dir = disccraft_test_support::TempDir::new("import-subtitle-unread").unwrap();
+        let broken = dir.join("broken.srt");
+        std::fs::write(&broken, "no timing\nhere\n").unwrap();
+        let empty = dir.join("empty.srt");
+        std::fs::write(&empty, "").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        let _ = window.settle();
+        let timeline = window.app.session.project.add_empty_timeline(None).unwrap();
+        window.app.import_subtitles_from(timeline, &broken);
+        let _ = window.settle();
+        assert!(window.app.track_dialog.is_none());
+        assert_eq!(
+            window.app.status,
+            "“broken.srt” cannot be read as subtitles: block 1: missing timing line"
+        );
+        window.app.import_subtitles_from(timeline, &empty);
+        let _ = window.settle();
+        assert!(window.app.track_dialog.is_none());
+        assert_eq!(window.app.status, "“empty.srt” has no subtitles.");
+        window.app.language = crate::i18n::Language::Ja;
+        let _ = window.settle();
+        window.app.import_subtitles_from(timeline, &broken);
+        let status = window.app.status.clone();
+        assert!(
+            status.contains("broken.srt") && !status.contains("invalid menu") && !status.is_ascii(),
+            "{status}"
+        );
+        assert!(
+            window
+                .app
+                .session
+                .project
+                .timeline(timeline)
+                .unwrap()
+                .subtitles
+                .is_empty()
+        );
+    }
+
+    /// M6.1542: a file that Timeline ▸ Import Subtitles cannot read, one with no subtitles and one that is no subtitle
+    /// file leave no asset in the project and no step to undo (each stayed as an asset, with Undo Import Asset); the
+    /// asset the project had of the same file is left as it is. A file that is read comes in as before.
+    #[test]
+    fn a_subtitle_file_not_read_is_not_imported() {
+        let dir = disccraft_test_support::TempDir::new("import-subtitle-no-asset").unwrap();
+        let broken = dir.join("broken.srt");
+        std::fs::write(&broken, "no timing\nhere\n").unwrap();
+        let empty = dir.join("empty.srt");
+        std::fs::write(&empty, "").unwrap();
+        let pictures = dir.join("bad.sup");
+        std::fs::write(&pictures, b"not a PGS stream").unwrap();
+        let video = dir.join("clip.mp4");
+        std::fs::write(&video, b"not a movie").unwrap();
+        let good = dir.join("good.srt");
+        std::fs::write(&good, "1\n00:00:01,000 --> 00:00:02,000\nOne\n").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        let _ = window.settle();
+        let timeline = window.app.session.project.add_empty_timeline(None).unwrap();
+        // The project's own asset of the broken file, imported before.
+        let before = window
+            .app
+            .run_command("asset.import", crate::gui_params::import_asset(&broken))
+            .and_then(|value| value.get("asset").and_then(serde_json::Value::as_u64))
+            .unwrap();
+        let assets = |window: &crate::ui_test::Window| -> Vec<(u64, String)> {
+            let assets = &window.app.session.project.assets;
+            assets
+                .values()
+                .map(|asset| (asset.id.0, asset.path.clone()))
+                .collect()
+        };
+        let had = assets(&window);
+        let depth = window.app.session.undo_depth();
+        for (file, said) in [
+            (
+                &broken,
+                "“broken.srt” cannot be read as subtitles: block 1: missing timing line",
+            ),
+            (&empty, "“empty.srt” has no subtitles."),
+            (
+                &pictures,
+                "“bad.sup” cannot be read as subtitles: its subtitle pictures cannot be read",
+            ),
+            (&video, "“clip.mp4” is not a subtitle file."),
+        ] {
+            window.app.import_subtitles_from(timeline, file);
+            let _ = window.settle();
+            assert_eq!(window.app.status, said);
+            assert!(window.app.track_dialog.is_none());
+            assert_eq!(assets(&window), had, "{said}");
+            assert_eq!(window.app.session.undo_depth(), depth, "{said}");
+        }
+        assert!(
+            window
+                .app
+                .session
+                .project
+                .assets
+                .contains_key(&AssetId(before))
+        );
+        window.app.import_subtitles_from(timeline, &good);
+        let _ = window.settle();
+        assert_eq!(window.app.status, "Read 1 subtitles");
+        assert!(window.app.track_dialog.is_some());
+        assert_eq!(assets(&window).len(), had.len() + 1);
+        assert_eq!(window.app.session.undo_depth(), depth + 1);
     }
 
     /// M6.1333: subtitles read through Timeline ▸ Import Subtitles come as Encore's import dialog first places them, left

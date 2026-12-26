@@ -89,7 +89,7 @@ fn transport_stream_indexes_are_kept_in_the_cache() {
     assert_eq!(indexes().len(), 2, "{:?}", indexes());
 
     // Clean (Encore's Media Cache Database) takes them away.
-    assert!(disccraft_transcode::clear_probe_cache() >= 2);
+    assert!(disccraft_transcode::clear_probe_cache().removed >= 2);
     assert!(indexes().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

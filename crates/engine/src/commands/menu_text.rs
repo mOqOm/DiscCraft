@@ -229,7 +229,7 @@ fn run_add_text(session: &mut Session, params: &Value) -> CommandResult {
 
 /// Places a whole text object (Encore: a Library text item placed in a menu): its text, look and box as kept,
 /// at `x`, `y` when given, inside the frame; shown and unlocked.
-fn run_place_text(session: &mut Session, params: &Value) -> CommandResult {
+pub(super) fn run_place_text(session: &mut Session, params: &Value) -> CommandResult {
     use disccraft_project::MAX_FONT_NAME_CHARS;
     let menu_id = MenuId(req_u64(params, "menu")?);
     let (width, height) = frame_size(&session.project.settings);

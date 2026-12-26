@@ -66,7 +66,7 @@ A picture (**File ▸ Import ▸ Timeline…** of a picture file, as in Encore) 
 clip. First **Edit Still Duration** asks how long the picture is shown, in whole seconds (**Still duration:**, the one
 in **Preferences ▸ Timelines** to start with). As in Encore, **OK** keeps the seconds typed as that preference, and
 **Cancel** puts the picture on all the same, for the preference's length. With **Don't show again** ticked, the next
-pictures go on for that length without asking, until **Reset Warning Dialogs** in **Preferences ▸ General**. A picture dragged from the Project panel onto a timeline is
+pictures go on for that length without asking, until **Reset Warning Dialogs…** in **Preferences ▸ General**. A picture dragged from the Project panel onto a timeline is
 asked for in the same way and goes on after its clips as a still clip, with a chapter point at its head. A still clip's
 end can be dragged to any length, and its chapter points go on any frame. Choose a still clip to set how its picture
 fills the frame under **Scale:** in its **Still Clip** sheet of the Properties panel (**Scale and Apply Matte**, the
@@ -169,12 +169,15 @@ junction (up to 99 clips per title).
 - Clicking a clip (video, audio or subtitle) selects it, indicated by a white border. Pressing **Edit ▸ Clear** (Delete)
   removes the selected clip (for video, this is the same as Clear Video Clip; an audio or a subtitle clip is removed
   from its track, which stays, as in Encore, even when it was its last clip: **Timeline ▸ Delete Audio Track** deletes
-  the track, [11.2](11-subtitles.md#112-editing)). **Edit ▸ Ripple Delete** (Shift+Delete) removes the
-  selected video clip and shifts subsequent clips. If nothing is selected, it affects the clip under the playhead. A
-  selected subtitle clip can also be cut, copied, pasted at the playhead and ripple deleted, which moves up only the
-  subtitle clips after it on its track, and **Edit ▸ Duplicate** copies the subtitle track shown in the Monitor, as
-  Encore's Duplicate Track ([11.2](11-subtitles.md#112-editing)). These edits change only the
-  clip's own track, also when another track shows the same subtitle file (as in Encore, each track is its own). Clicking
+  the track, [11.2](11-subtitles.md#112-editing)). While the Timeline Viewer is in use, as in Encore, **Edit ▸ Clear**,
+  **Cut**, **Copy**, **Ripple Delete** and (on a timeline without subtitle tracks) **Duplicate** are grey with nothing
+  selected, and **Rename…** is always grey (the timeline itself is copied, duplicated and renamed in the Project
+  panel). A selected video or audio clip can also be cut (removed as Clear removes it) and copied (nothing is kept to
+  paste), and **Edit ▸ Ripple Delete** (Shift+Delete) removes the selected clip and shifts subsequent clips (an audio
+  clip's track closes up). A selected subtitle clip can also be cut, copied, pasted at the playhead and ripple
+  deleted, which moves up only the subtitle clips after it on its track, and **Edit ▸ Duplicate** copies the subtitle
+  track shown in the Monitor, as Encore's Duplicate Track ([11.2](11-subtitles.md#112-editing)). These edits change only
+  the clip's own track, also when another track shows the same subtitle file (as in Encore, each track is its own). Clicking
   an empty place of the tracks or a chapter point deselects everything; the playhead stays where it is (click or drag
   the ruler to move it).
 - Several clips can be chosen together, as in Encore. **Shift+click** adds a clip (video, audio or subtitle, of any
@@ -326,7 +329,7 @@ The Timeline sheet in Properties has three link fields and a field for the Blu-r
 
 | Field | Meaning |
 |---|---|
-| End Action | Destination after playing to the end (Menu, another Timeline, Slideshow, Playlist, Chapter Playlist, **Last menu** or **Stop**) |
+| End Action | Destination after playing to the end (Menu, another Timeline, Slideshow, Playlist, Chapter Playlist, **Last menu** or **Stop**). In a project without menus, **Last menu** stops playback there, and the project check says so |
 | Override | Destination after the End Action target finishes (e.g., Warning → Main Movie → Extras Menu flow) |
 | Remote Menu | Menu displayed by the remote control's Menu button |
 | Pop-up Menu | On a Blu-ray, the menu shown over the video by the remote control's Pop-up Menu button while the timeline plays. Only menus with **Set as Blu-ray Pop-up Menu** are listed ([16.1](16-bluray.md#161-pop-up-menus)) |

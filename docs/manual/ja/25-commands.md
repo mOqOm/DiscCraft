@@ -13,6 +13,9 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 > - 各行は、コマンドの ID、名前（取り消しの履歴に出る名前）、パラメーター（JSON。英語のまま）
 > - `"名前"?:` の `?` は省いてよいもの、`id` はプロジェクトの項目の番号（コマンドの結果や `project.inspect` で分かる）
 > - 「取り消せない」と書いたコマンドは、取り消しの履歴に入らない（ファイルの書き出し、ビルド、プレビューなど）
+> - `Link`（ボタン、終了時の動作、オーバーライドなどの行き先）は `"notSet"`（未設定）、`"stop"`、`"lastMenu"`、`"resume"` か、
+>   `{"timeline": id, "chapter"?: index}`、`{"menu": id, "button"?: index}`、`{"playlist": id}`、
+>   `{"chapterPlaylist": id, "entry"?: index}`、`{"slideshow": id}` のどれか 1 つ（`project.inspect` も同じ形で答える）
 > - タイムラインの `"timecode"` は、いちばん前のビデオクリップが変換されるレートのフレームで数える（答えも画面も同じ:
 >   [6.1](06-timelines.md#61-作成)）。NTSC の DVD のフィルムは 23.976（`00:00:04:12`）、HD の Blu-ray のタイトルはその形式のもの
 >   （1080p23.976 は 1 秒 24 枚）、ほかはテレビ方式のもの（NTSC は 29.97 で `00;00;04;12`、PAL は 25）。ドロップフレームは 29.97
@@ -25,20 +28,20 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `file.open` — プロジェクトを開く（ファイル）。Ctrl+O（Mac は ⌘O）。取り消せない  
   `{"path": string, "discardChanges"?: bool (in the open window: lose its unsaved changes)}`
 - `file.save` — 保存（ファイル）。Ctrl+S（Mac は ⌘S）。取り消せない  
-  `{"path"?: string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
+  `{"path"?: string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there), "replace"?: bool (true: save over the project's file also when another program saved it after it was opened here)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
 - `file.saveAs` — 名前を付けて保存（ファイル）。Ctrl+Shift+S（Mac は ⇧⌘S）。取り消せない  
-  `{"path": string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
+  `{"path": string, "moveCache"?: bool (false: the transcodes beside the old project file, or beside the output of a project not saved yet, stay there), "replace"?: bool (true: save over the project's file also when another program saved it after it was opened here)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
 
 ## 25.2 プロジェクトパネルとチェック (`project`)
 
 - `project.remove` — 項目を削除（プロジェクト）  
-  `{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist", "id": id}`
+  `{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist"|"chapterPlaylist", "id": id}`
 - `project.duplicate` — 項目を複製（プロジェクト）  
   `{"kind": "timeline"|"menu"|"slideshow"|"playlist"|"chapterPlaylist", "id": id} → {"kind", "id"} (the copy)`
 - `project.rename` — 名前を変更（プロジェクト）  
-  `{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist", "id": id, "name": string}`
+  `{"kind": "asset"|"timeline"|"menu"|"slideshow"|"playlist"|"chapterPlaylist", "id": id, "name": string}`
 - `project.setDescription` — 説明を設定（プロジェクト）  
-  `{"kind": "asset"|"timeline"|"menu"|"slideshow", "id": id, "description": string}`
+  `{"kind": "asset"|"timeline"|"menu"|"slideshow"|"chapterPlaylist", "id": id, "description": string}`
 - `project.createFolder` — フォルダーを作成（プロジェクト）  
   `{"name"?: string, "parent"?: folder id}`
 - `project.renameFolder` — フォルダーの名前を変更（プロジェクト）  
@@ -102,18 +105,18 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `asset.frame` — アセットのフレームを取り出す（アセット）。取り消せない  
   `{"asset": id (a video, or a picture: placed on the disc's frame as a still clip shows it), "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "title"?: "4:3" | "16:9" (on a DVD: the whole frame of a title of that shape, as a video thumbnail shows it), "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}`
 - `asset.transcodeStatus` — アセットのトランスコードの状態（アセット）。取り消せない  
-  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)}`
+  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "fits", "fitsDvd", "fitsBluray", "dvdReason"}], "takenOutBytes": n (what that build makes in its cache and is not there yet, but for the titles a Blu-ray encodes itself: what it takes out of the videos that go on a DVD as they are, the videos it converts for a DVD (each whole and once) and joins for its titles, the sound it converts, joins, cuts, moves and takes out of its files, and the moving menus; 0 without "path")}`
 
 ## 25.5 タイムライン (`timeline`)
 
 - `timeline.import` — タイムラインとして読み込み（ファイル ▸ 読み込み）  
-  `{"paths": [string] (videos, or sounds: a sound's timeline has no video and the sound on audio track 1, and plays black, or pictures: a picture's timeline has one still clip), "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "programs"? (as asset.import gives)}`
+  `{"paths": [string] (videos, or sounds: a sound's timeline has no video and the sound on audio track 1, and plays black, or pictures: a picture's timeline has one still clip), "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "soundStreamsLeftOut"?, "subtitlesLeftOut"? (as timeline.create gives), "programs"? (as asset.import gives)}`
 - `timeline.create` — タイムラインを作成（タイムライン）  
-  `{"asset"?: id (left out: an empty timeline; a sound: no video and the sound on audio track 1, which plays black; a picture: one still clip), "name"?: string, "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}`
+  `{"asset"?: id (left out: an empty timeline; a sound: no video and the sound on audio track 1, which plays black; a picture: one still clip), "name"?: string, "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "soundStreamsLeftOut"?: [number] (the video's sound streams past the 8 audio tracks a timeline has, 0 = its first: they get no track), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}`
 - `timeline.addChapter` — チャプターを追加（タイムライン）。C  
   `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string}`
 - `timeline.appendVideo` — ビデオクリップを追加（タイムライン）  
-  `{"timeline": id, "asset": id (a video, or a picture: a still clip), "stillSeconds"?: number (a still clip's length, 6 when left out)} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}`
+  `{"timeline": id, "asset": id (a video, or a picture: a still clip), "stillSeconds"?: number (a still clip's length, 6 when left out)} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "soundStreamsLeftOut"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}`
 - `timeline.removeVideo` — ビデオクリップを削除（タイムライン）  
   `{"timeline": id, "clip": index (1 = the second clip), "ripple"?: bool (false: its place is left empty)}`
 - `timeline.trimVideo` — ビデオクリップをトリム（タイムライン）  
@@ -153,7 +156,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.addAudioTrack` — オーディオトラックを追加（タイムライン）  
   `{"timeline": id, "asset": id, "language"?: string, "stream"?: number (the file's sound stream, 0 = its first)}`
 - `timeline.addSubtitleTrack` — 字幕トラックを追加（タイムライン）  
-  `{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track), "justify"?: "left" | "center" | "right", "frame"?: [left, top, right, bottom] (0 to 10000), "align"?: 0-100 (from the top) | null (the bottom) (the side, the text frame and the place of the file's text subtitles that have no place of their own, kept in the project as the track's own; the import dialog gives Encore's, left, [1000, 1000, 9000, 9000] and the bottom)} → {"track", "tracks"}`
+  `{"timeline": id, "asset": id (.srt), "language"?: string (without it, the one at the end of the file's name, as in movie.en.srt or movie.jpn.srt; a VobSub's own), "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track), "justify"?: "left" | "center" | "right", "frame"?: [left, top, right, bottom] (0 to 10000), "align"?: 0-100 (from the top) | null (the bottom) (the side, the text frame and the place of the file's text subtitles that have no place of their own, kept in the project as the track's own; the import dialog gives Encore's, left, [1000, 1000, 9000, 9000] and the bottom)} → {"track", "tracks"}`
 - `timeline.duplicateSubtitleTrack` — トラックを複製（編集）  
   `{"timeline": id, "track": index} → {"track"} (a copy of the subtitle track, its file, language, colour group and clips, after the last one)`
 - `timeline.importSourceChapters` — ソースのチャプターをチャプターポイントに（タイムライン）  
@@ -206,7 +209,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.6 字幕 (`subtitle`)
 
 - `subtitle.cues` — 字幕の一覧（タイムライン）。取り消せない  
-  `{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)}`
+  `{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)} → {"cues": [{"cue", "start", "end", "text", …}], "edited", "pictures"?: true (a disc's subtitle pictures, a .sup or a VobSub's .idx: each picture's number and times, with no text)}`
 - `subtitle.addCue` — 字幕を追加（タイムライン）  
   `{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "group"?: 1-3, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick", "align"?: 0-100, "justify"?: "left" | "center" | "right" | null (left out: left, as Encore adds one; null: center), "frame"?: [left, top, right, bottom] (the text frame in hundredths of a percent of the picture, 0-10000, at least 200 wide and high) | null (left out: the title-safe area [1000, 1000, 9000, 9000], as Encore adds one; null: the subtitle area of subtitle files), "image"?: {"path", "area", "colors"} (a picture subtitle's, as subtitle.cues lists it), "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own; a track whose file another track shows too gets a copy of its own first, the answer's "asset")}`
 - `subtitle.setCue` — 字幕を変更（タイムライン）  
@@ -264,7 +267,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `slideshow.setSlideEffect` — スライドのパンとズームを設定（スライドショー）  
   `{"slideshow": id, "slide": index, "on"?: bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}`
 - `slideshow.pasteAttributes` — スライドの設定を貼り付け（スライドショー）  
-  `{"slideshow": id, "slides": [index], "transition": {"kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "time"?: ticks} | null (null: the slideshow's), "transitionOptions"?: {"direction"?, "reverse"?, "borderWidth"?, "borderColor"?, "antiAliasing"?, "position"?} (as setSlideTransition's; left out, or each one left out: the first), "panZoom": bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}`
+  `{"slideshow": id, "slides": [index], "transition": {"kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "timecode"?: string, "time"?: ticks} | null (null: the slideshow's), "transitionOptions"?: {"direction"?, "reverse"?, "borderWidth"?, "borderColor"?, "antiAliasing"?, "position"?} (as setSlideTransition's; left out, or each one left out: the first), "panZoom": bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}`
 - `slideshow.setRandomPanZoom` — スライドショーのランダムなパンとズームを設定（スライドショー）  
   `{"slideshow": id, "on": bool, "seed"?: number (the same seed, the same picks; without it, new ones each time)}`
 - `slideshow.setManualAdvance` — スライドショーの手動で進めるを設定（スライドショー）  
@@ -442,6 +445,14 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}`
 - `menu.scalePsdLayers` — 拡大・縮小（メニュー）  
   `{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}`
+- `menu.deletePsdLayers` — オブジェクトをクリア（メニュー）  
+  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: no group, drawing something, not its bottom layer, not all that a button set draws)} → {"layers": [id], "buttons": [index] (the buttons fitted to the layers left in their sets)}`
+- `menu.convertPsdLayersToButtons` — ボタンに変換 (複数)（メニュー）  
+  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in no button set nor (#) group, no group, (+) or (#) layer, not the locked bottom layer; hidden, (=n), (%), clipped ones and bases of clipped ones as Encore makes them)} → {"buttons": [index] (the new buttons, the lowest layer's first)}`
+- `menu.convertPsdLayersToReplacementLayers` — 置換レイヤーに変換 (複数)（メニュー）  
+  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in a button set or not, no group, (+), (#) or (!) layer, no (=n) or (%) layer of a set, not the locked bottom layer)} → {"layers": [id]}`
+- `menu.replacePsdLayer` — 置換（メニュー）  
+  `{"menu": id, "layer": id (a replacement layer of the menu's PSD by its PSD layer id: (!) in its name, or made one), "asset": id (a still)} → {"asset": id (the menu's PSD written again with it), "place": [x, y, w, h] (where the still is in the PSD)}`
 - `menu.addImage` — 画像を配置（メニュー）  
   `{"menu": id, "asset": id, "x"?: n, "y"?: n, "w"?: n, "h"?: n, "opacity"?: 1..100}`
 - `menu.placePsdButton` — PSD のボタンを配置 (ライブラリのボタン)（メニュー）  
@@ -462,6 +473,8 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"menu": id, "button": n}`
 - `menu.removeGraphic` — グラフィックを削除（メニュー）  
   `{"menu": id, "index": n}`
+- `menu.pasteObjects` — 貼り付け（編集）  
+  `{"menu": id, "texts"?: [a text object (as the project file holds it)], "graphics"?: [a menu graphic (as the project file holds it)], "psdLayers"?: [{"menu": id, "layer": PSD layer id} (a layer of that menu's PSD, as the menu draws it on its canvas: a PNG of it is written into the folder of the project's menu files and placed as an image)], "dx"?: n, "dy"?: n (how far right and down of where they were, in frame pixels; all kept in the frame together), "from"?: id (the menu the texts, graphics and layers were copied from: on a DVD's menu of the other shape they are as wide on the screen, their places across from the left edge of the top one and their widths 3/4 onto 16:9, 4/3 onto 4:3), "fromWidescreen"?: bool (whether the menu they were copied on was 16:9 when they were copied, for the same: else 'from''s shape now; M6.1512: also for a menu gone since), "left"?: n (that left edge, in frame pixels: of a button pasted with them, which is over them; else the last text's, else the last graphic's, else that of the top layer in its PSD)} → {"texts": [index], "graphics": [index] (the graphics', then the layers' images), "left": n | null (the left edge they were widened about, on a menu of the other shape)}`
 - `menu.pasteButtons` — ボタンを貼り付け（編集）  
   `{"menu": id, "buttons": [{"label": string, "rect": {"x": int, "y": int, "w": int, "h": int}, "target"?: Link, "autoActivate"?: bool, "button"?: Button (the whole button copied, as a project saves it; placed at rect)}]}`
 - `menu.removeButtons` — ボタンを削除 (複数)（編集）  
@@ -626,22 +639,22 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.20 プロジェクトプレビュー (`preview`)
 
 - `preview.open` — プレビューを開く（プレビュー）。取り消せない  
-  `{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV, a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "from"?: {"menu"|"timeline"|"slideshow"|"chapterPlaylist": id} (an item of the project, in place of menu and title, also one that is left off the disc), "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}`
+  `{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV (one that holds a VIDEO_TS too: the disc of the project's kind), a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "from"?: {"menu"|"timeline"|"slideshow"|"chapterPlaylist": id} (an item of the project, in place of menu and title, also one that is left off the disc), "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}`
 - `preview.key` — リモコンのキー（プレビュー）。取り消せない  
-  `{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"|"1" to "9" (the menu's button of that number, pressed)}`
+  `{"key": "up"|"down"|"left"|"right"|"enter"|"finish" (what plays has ended: a title, or one play of a menu)|"menu"|"title"|"next"|"previous"|"1" to "9" (the menu's button of that number, pressed)}`
 - `preview.chapter` — チャプターへ移動（プレビュー）。取り消せない  
   `{"chapter": n, "played"?: bool}`
 - `preview.streams` — オーディオと字幕を選択（プレビュー）。取り消せない  
   `{"audio"?: 1..8, "subtitle"?: 1..32 | "off"}`
 - `preview.state` — プレビューの状態（プレビュー）。取り消せない  
-  `{}`
+  `{"next"?: "end" | n (where the disc goes on by itself: the state when the title or the menu that plays has played to its end, or the title into its chapter n; the preview stays where it is)} → {…, "menuPlay": {"play": n (goes up with every play of a menu), "from": seconds (where in the menu the play starts: 0, or its loop point), "seconds": s | null (where it ends: "finish" is what comes then; null: the menu stays until a button is pressed)} | null (no menu, or a built disc)}`
 - `preview.close` — プレビューを閉じる（プレビュー）。取り消せない  
   `{}`
 
 ## 25.21 ビルド (`build`)
 
 - `build.start` — ビルド（ファイル）。取り消せない  
-  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time)}`
+  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time)}`
 - `build.transcode` — 今すぐトランスコード（ファイル ▸ トランスコード）。取り消せない  
   `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset"?: id (only the timelines that use that asset; without it, the whole project)}`
 - `build.revert` — オリジナルに戻す（ファイル ▸ トランスコード）。取り消せない  

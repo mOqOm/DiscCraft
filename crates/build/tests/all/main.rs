@@ -36,6 +36,7 @@ mod render;
 mod render_status;
 mod rom_content;
 mod sound_streams;
+mod taken_out_room;
 mod transcode_now;
 mod transcode_setting;
 mod transcoded_clips;

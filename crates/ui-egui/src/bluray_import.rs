@@ -180,6 +180,20 @@ fn menu_sound_left_out(made: &Value) -> Vec<String> {
         .collect()
 }
 
+/// M6.1527: the playlists (`00001`) whose pop-up menus the menu import does not make, as it names them in `made`.
+fn popups_left_out(made: &Value) -> Vec<String> {
+    let after = format!(" ({})", disccraft_engine::POPUP_NOT_MADE);
+    made.get("leftOut")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|text| text.strip_suffix(after.as_str()))
+        .filter_map(|text| text.strip_prefix("playlist "))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// How the status bar names a stream the import left out (`text`, as the import does): M6.901: with the clip that has
 /// not got it, in the display language.
 fn left_out_text(text: &str) -> String {
@@ -437,6 +451,7 @@ impl DiscCraftApp {
                     reason = self.status
                 )
             );
+            self.said_before_subtitles();
             return;
         };
         let ids = |key: &str| -> Vec<u64> {
@@ -464,6 +479,17 @@ impl DiscCraftApp {
                 buttons = buttons,
                 streams = sound.join(", ")
             )
+        };
+        // M6.1527: and the pop-up menus of its titles, which are not made.
+        let popups = popups_left_out(&made);
+        let said = if popups.is_empty() {
+            said
+        } else {
+            let not_made = tlf!(
+                "The pop-up menus of its titles were not made (playlist {playlists}).",
+                playlists = popups.join(", ")
+            );
+            format!("{said} {not_made}")
         };
         self.status = format!("{before} {said}");
         self.take_subtitles_later(&made);
@@ -520,7 +546,10 @@ impl DiscCraftApp {
         self.take_subtitles_later(&imported);
     }
 
-    /// Takes the subtitle streams of an import (its `subtitleJobs`) out on a thread of their own (M6.491).
+    /// Takes the subtitle streams of an import (its `subtitleJobs`) out on a thread of their own (M6.491). M6.1473: what
+    /// the status bar says now stays before how far they are, and before what came in when they are done, also when this
+    /// import has none (the disc's menu imported after its timeline, whose subtitles are being taken out: its words were
+    /// lost when they were done).
     fn take_subtitles_later(&mut self, imported: &Value) {
         let jobs: Vec<Value> = imported
             .get("subtitleJobs")
@@ -528,6 +557,7 @@ impl DiscCraftApp {
             .cloned()
             .unwrap_or_default();
         if jobs.is_empty() {
+            self.said_before_subtitles();
             return;
         }
         if self.bluray_subtitles.is_none() {
@@ -551,6 +581,13 @@ impl DiscCraftApp {
             } else {
                 taking.failed.push(name);
             }
+        }
+    }
+
+    /// M6.1473: what the status bar says now goes before how far the subtitles being taken out are, and what came in.
+    fn said_before_subtitles(&mut self) {
+        if let Some(taking) = self.bluray_subtitles.as_mut() {
+            taking.before = self.status.clone();
         }
     }
 
@@ -721,6 +758,19 @@ mod tests {
         assert!(super::menu_sound_left_out(&json!({})).is_empty());
     }
 
+    /// M6.1527: the playlists whose pop-up menus the import does not make are told from the rest of what it left out.
+    #[test]
+    fn the_pop_up_menus_left_out_are_told() {
+        let popup =
+            |playlist: &str| format!("playlist {playlist} ({})", disccraft_engine::POPUP_NOT_MADE);
+        let made = json!({
+            "leftOut": [popup("00001"), "button 3", "playlist 00002: unreadable", popup("00004")]
+        });
+        assert_eq!(super::popups_left_out(&made), ["00001", "00004"]);
+        assert!(super::popups_left_out(&json!({ "leftOut": ["button 3"] })).is_empty());
+        assert!(super::popups_left_out(&json!({})).is_empty());
+    }
+
     /// The texts painted in a frame and where.
     fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
         match shape {
@@ -874,5 +924,277 @@ mod tests {
         // No jobs: nothing starts.
         app.take_subtitles_later(&json!({ "subtitleJobs": [] }));
         assert!(app.bluray_subtitles.is_none());
+    }
+
+    /// A Blu-ray Disc folder built in `dir` (SD, MPEG-2 that goes on as it is), as File ▸ Import ▸ Blu-ray… finds one: a
+    /// second of video with Japanese sound and subtitles, a chapter at its middle, and a menu with a button that plays
+    /// it, the disc's first play.
+    fn built_disc(dir: &std::path::Path) -> std::path::PathBuf {
+        use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
+        use disccraft_project::{AudioTrack, DiscKind, Link, MenuId, Project, SubtitleTrack, Tick};
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            gop_size: 15,
+            bitrate: 4_000_000,
+            max_bitrate: 8_000_000,
+            wide: true,
+            format: Format::Sd,
+            pulldown: false,
+        })
+        .unwrap();
+        let samples = 720 * 480;
+        let mut video = Vec::new();
+        for n in 0..30_u8 {
+            let frame = disccraft_mpeg2venc::Frame420 {
+                width: 720,
+                height: 480,
+                y: vec![60 + n * 4; samples],
+                cb: vec![110; samples / 4],
+                cr: vec![150; samples / 4],
+            };
+            video.extend(encoder.encode_frame(&frame).unwrap());
+        }
+        video.extend(encoder.finish());
+        let video_file = dir.join("video.m2v");
+        std::fs::write(&video_file, video).unwrap();
+        // A second of a quiet stereo sound at 48 kHz.
+        let bytes = 48_000_u32 * 4;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        wav.extend(48_000_u32.to_le_bytes());
+        wav.extend((48_000_u32 * 4).to_le_bytes());
+        wav.extend(b"\x04\0\x10\0data");
+        wav.extend(bytes.to_le_bytes());
+        wav.resize(44 + bytes as usize, 0);
+        let sound = dir.join("sound.wav");
+        std::fs::write(&sound, wav).unwrap();
+        let srt = dir.join("ja.srt");
+        std::fs::write(&srt, "1\n00:00:00,200 --> 00:00:00,800\nOne\n\n").unwrap();
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        project.settings.widescreen = true;
+        let asset = project.add_asset(&video_file).unwrap();
+        let timeline = project
+            .add_timeline(asset, Some("Main".to_owned()))
+            .unwrap();
+        let audio = project.add_asset(&sound).unwrap();
+        let subtitles = project.add_asset(&srt).unwrap();
+        let found = project.timeline_mut(timeline).unwrap();
+        found.audio.push(AudioTrack {
+            language: "ja".to_owned(),
+            ..AudioTrack::of(audio)
+        });
+        found.subtitles.push(SubtitleTrack {
+            stream: 0,
+            asset: subtitles,
+            language: "ja".to_owned(),
+            group: 0,
+            spans: Vec::new(),
+        });
+        // (Half a second: 15 NTSC frames.)
+        project
+            .add_chapter(timeline, Tick(15 * 8_475_667_200), None)
+            .unwrap();
+        let mut session = disccraft_engine::Session::new();
+        session.project = project;
+        let menu = session
+            .execute("menu.create", &json!({ "name": "Start" }))
+            .unwrap()["menu"]
+            .as_u64()
+            .unwrap();
+        let _ = session
+            .execute(
+                "menu.addButton",
+                &json!({ "menu": menu, "label": "Play", "target": { "timeline": timeline.0, "chapter": 0 } }),
+            )
+            .unwrap();
+        session.project.settings.first_play = Link::Menu {
+            id: MenuId(menu),
+            button: None,
+        };
+        let out = dir.join("disc");
+        let built = disccraft_build::build(
+            &session.project,
+            &disccraft_build::BuildOptions {
+                output: disccraft_build::OutputKind::Folder,
+                path: out.clone(),
+                cache: Some(dir.join("cache")),
+                audio_language: Some("ja".to_owned()),
+                project_cache: None,
+            },
+        );
+        assert!(built.is_ok(), "{built:?}");
+        out
+    }
+
+    /// The rows of the dialog for [`built_disc`]: its playlist, chosen; the playlist's number.
+    fn the_disc_listed(draft: &super::BlurayDraft) -> u32 {
+        // The timeline's playlist, and the menu's of a frame (short: not listed unless asked).
+        assert_eq!(draft.rows.len(), 2, "{draft:?}");
+        let row = &draft.rows[0];
+        assert_eq!(draft.chosen, Some(row.playlist));
+        assert!(draft.rows[1].seconds < super::SHORT_SECONDS && !draft.show_short);
+        assert!(row.problem.is_none(), "{row:?}");
+        assert_eq!(row.chapters, 2, "{row:?}");
+        assert!((row.seconds - 1.0).abs() < 0.05, "{row:?}");
+        assert!(row.audio.contains("LPCM"), "{row:?}");
+        assert!(draft.with_menu && !draft.before_menu);
+        row.playlist
+    }
+
+    /// Undoes the steps `app`'s session made since it had made `made`: a project with nothing in it.
+    fn undone_to_nothing(app: &mut crate::DiscCraftApp, made: u64) {
+        let steps = usize::try_from(app.session.steps_made() - made).unwrap();
+        assert!(steps >= 1, "{:?}", app.session.undo_labels());
+        for _ in 0..steps {
+            app.undo();
+        }
+        let project = &app.session.project;
+        assert!(
+            project.timelines.is_empty() && project.menus.is_empty() && project.assets.is_empty(),
+            "{:?} {:?}",
+            project.timelines.keys().collect::<Vec<_>>(),
+            project.assets.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// Draws File ▸ Import ▸ Blu-ray…'s dialog of `app` and clicks its **Import**.
+    fn click_import(ctx: &egui::Context, app: &mut crate::DiscCraftApp) {
+        let time = std::cell::Cell::new(0.0);
+        let frame = |app: &mut crate::DiscCraftApp, events: Vec<egui::Event>| {
+            time.set(time.get() + 0.1);
+            let input = egui::RawInput {
+                events,
+                time: Some(time.get()),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.bluray_import_window(ui));
+            output.textures_delta.clear();
+            let mut painted = Vec::new();
+            output
+                .shapes
+                .iter()
+                .for_each(|clipped| texts(&clipped.shape, &mut painted));
+            painted
+        };
+        let _ = frame(app, Vec::new());
+        let shown = frame(app, Vec::new());
+        let at = shown
+            .iter()
+            .find(|(painted, _)| painted == tl!("Import"))
+            .map(|(_, rect)| rect.center())
+            .expect("Import in the dialog");
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(app, vec![egui::Event::PointerMoved(at), press(true)]);
+        let _ = frame(app, vec![press(false)]);
+    }
+
+    /// Waits for the subtitles of an import to be taken out and laid as tracks.
+    fn subtitles_laid(ctx: &egui::Context, app: &mut crate::DiscCraftApp) {
+        assert!(app.bluray_subtitles.is_some(), "{}", app.status);
+        let started = std::time::Instant::now();
+        while app.bluray_subtitles.is_some()
+            && started.elapsed() < disccraft_test_support::LONGEST_WAIT
+        {
+            app.poll_bluray_subtitles(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.bluray_subtitles.is_none(), "{}", app.status);
+    }
+
+    /// M6.1473: File ▸ Import ▸ Blu-ray… from end to end, without a window: the disc's folder chosen, the dialog lists its
+    /// playlist and chooses it, **Import** makes the timeline (its clip, its chapters, its sound in its language) and, as
+    /// **Make the disc's menu a menu too** is on, the menu with its button linked to that timeline; the subtitles come
+    /// out on their thread afterwards and are laid as a track, and the status bar says what came in. The project is then
+    /// as the check finds no error in, and one Undo of each step takes it back.
+    #[test]
+    fn a_blu_ray_folder_is_imported_with_its_menu_and_subtitles() {
+        use crate::app::Selection;
+        use disccraft_project::Link;
+        let dir = disccraft_test_support::TempDir::new("bluray-import-ui").unwrap();
+        let disc = built_disc(dir.path());
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::DiscCraftApp::new(&ctx);
+        let _ = app.run_command("file.new", json!({ "kind": "bluRay" }));
+        // The subtitles taken out go beside the project.
+        app.session.path = Some(dir.path().join("imported.dcproj"));
+        app.import_bluray_from(&disc);
+        let draft = app.bluray_dialog.clone().expect("the dialog");
+        let playlist = the_disc_listed(&draft);
+        let made = app.session.steps_made();
+        click_import(&ctx, &mut app);
+        assert!(app.bluray_dialog.is_none(), "{}", app.status);
+        // The timeline, and then the menu, chosen.
+        let project = &app.session.project;
+        assert_eq!(project.timelines.len(), 1, "{}", app.status);
+        let timeline = project.timelines.values().next().unwrap();
+        let id = timeline.id;
+        assert_eq!(timeline.chapters.len(), 2, "{:?}", timeline.chapters);
+        assert_eq!(timeline.audio.len(), 1);
+        assert_eq!(timeline.audio[0].language, "ja");
+        assert_eq!(project.menus.len(), 1, "{}", app.status);
+        let menu = project.menus.values().next().unwrap();
+        assert_eq!(menu.buttons.len(), 1, "{:?}", menu.buttons);
+        assert_eq!(
+            menu.buttons[0].link,
+            Link::Timeline { id, chapter: 0 },
+            "the button plays the timeline"
+        );
+        assert_eq!(app.selection, Selection::Menu(menu.id));
+        let said = tlf!(
+            "Imported playlist {playlist} of the Blu-ray: {clips} clips, {chapters} chapters, {tracks} audio tracks",
+            playlist = format!("{playlist:05}"),
+            clips = 1,
+            chapters = 2,
+            tracks = 1
+        );
+        assert!(app.status.starts_with(&said), "{}", app.status);
+        assert!(
+            app.status
+                .contains(&tlf!("Its menu: {buttons} buttons.", buttons = 1)),
+            "{}",
+            app.status
+        );
+        // The subtitles, on their thread.
+        subtitles_laid(&ctx, &mut app);
+        let tracks = tlf!(
+            "{before} Tracks added from the Blu-ray: {count}",
+            before = "",
+            count = 1
+        );
+        assert!(app.status.ends_with(tracks.trim()), "{}", app.status);
+        assert!(app.status.starts_with(&said), "{}", app.status);
+        // (It lost the menu's words.)
+        assert!(
+            app.status
+                .contains(&tlf!("Its menu: {buttons} buttons.", buttons = 1)),
+            "{}",
+            app.status
+        );
+        let timeline = app.session.project.timeline(id).unwrap();
+        assert_eq!(timeline.subtitles.len(), 1, "{}", app.status);
+        assert_eq!(timeline.subtitles[0].language, "ja");
+        // A project the check finds whole.
+        let errors: Vec<_> = app
+            .session
+            .project
+            .check()
+            .into_iter()
+            .filter(|problem| problem.severity == disccraft_project::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        // The steps it made, undone: an empty project again.
+        undone_to_nothing(&mut app, made);
     }
 }

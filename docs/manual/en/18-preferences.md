@@ -33,14 +33,19 @@ the other Craft apps share. The settings file's previous contents stay as its ba
 - **Playback Quality** (High / Draft / Automatic): The image size when playing titles in the Monitor. High uses the
   disc's frame size, Draft uses half that size, and Automatic (default) halves only HD larger than 1280 × 720 (so
   1080-line titles play smoothly).
-- **Reset Warning Dialogs**: Shows again the warnings turned off with **Don't show again** (the DVD build's **Features
-  Not Supported on DVD**, [14.1](14-build.md#141-build-panel); **Too Many Buttons** for a menu imported into a DVD project,
+- **Reset Warning Dialogs…**: Shows again the warnings turned off with **Don't show again** (the DVD build's **Non-DVD
+  Feature Warning**, [14.1](14-build.md#141-build-panel); **Too Many Buttons** for a menu imported into a DVD project,
   [9.2](09-menus.md#92-buttons); **Edit Still Duration** for a picture put on a timeline,
-  [6.1](06-timelines.md#61-creation)). Grey while none is turned off.
+  [6.1](06-timelines.md#61-creation)). As in Encore, it first opens **Reset Warning Dialogs**, which lists the warnings
+  turned off, each ticked: **OK** shows again those left ticked, **Cancel** none. Grey while none is turned off.
 - **Autosave** (Off / every 5, 10, 15, 30 or 60 minutes; every 10 minutes at first): Keeps a copy of a project with
   unsaved changes at this interval. If DiscCraft ends unexpectedly, the next start shows **Recover Unsaved Work**:
   **Recover** opens what was in it (unsaved, saving to the original file), **Discard** deletes the copy, and closing the
-  dialog asks again at the next start.
+  dialog asks again at the next start. A copy that cannot be opened (cut short, or saved by a newer DiscCraft) is moved,
+  whole, into `Unopened` in the folder of the copies and is not offered again; the status bar says where it is
+  ([23.5](23-troubleshooting.md#235-messages)), and the copy left before it, if any, is offered next. A save of the
+  recovered project asks first when another program saved the original file after the run that ended last opened or
+  saved it ([2.3](02-getting-started.md#23-saving)).
 - **Play a sound when a build or a disc is done** (on at first): The system's sound when a build or a disc writing has ended
   or failed ([14.5](14-build.md#145-build-progress)). On Linux it needs `canberra-gtk-play`.
 - **Check for Updates at Startup** (default off): Asks GitHub for a newer release each time DiscCraft starts. When off,
@@ -53,10 +58,12 @@ As in Encore, the page has two groups.
 - **Audio Out**: **Audio Output Device…** opens **Audio Hardware Settings**, where you choose how playback in the
   Monitor and Preview sounds. Its one tab, **Output** (DiscCraft records nothing, so it has no input tab), has:
   - **Enable Devices**: The device that plays the sound: **System default** or one of the output devices (one at a time).
-    A device that is no longer there falls back to the system's default.
+    A device that is no longer there falls back to the system's default; when it goes during playback, the sound comes
+    back on it after a moment, from the middle.
   - **Buffer Size**: **Samples:** sets how much sound the device holds ahead; **Default** gives it back to the device's
     own size (**The device's own**, at first). A larger buffer plays more smoothly on a busy computer and starts the
-    sound later.
+    playback later: the picture waits for the sound, so that the two stay together. A device that does not take the size
+    chosen plays with its own.
 
   **OK** keeps the choice, **Cancel** leaves things as they were. Both take effect when playback starts next.
 - **Video Out**:
@@ -74,11 +81,13 @@ As in Encore, the page has two groups.
 >   display while you work (except if the DiscCraft window is on the same display).
 > - Menus are not displayed; only the title video is shown.
 
+![Preferences (Audio/Video Output)](../images/en/preferences/prefs-audio-video.png)
+
 ## 18.3 Timeline
 
 - **Still duration**: The length of slides in new Slideshows, and the length a picture put on a timeline starts at in **Edit Still Duration** (default 6 s). **OK** in that dialog keeps the seconds you typed here.
 - **Subtitle duration**: The length of subtitles added in the Monitor (default 2 s).
-- **Audio Language** / **Subtitle Language**: The language for new tracks (if empty, uses the disc's audio language).
+- **Audio Language** / **Subtitle Language**: The language for new tracks (if empty, the disc's audio language, else the interface's).
 - **Snap subtitle clips:** (**Disabled** or **Enabled**, a drop-down list as in Encore; **Disabled** by default): When
   enabled, a moved Subtitle Clip snaps to the clips before and after it on its track: its start to the end of the one
   before, its end to the start of the one after (as in Encore). Clips dragged together, and a single video or audio clip,
@@ -117,6 +126,9 @@ folder), **Default** (reset to next to settings), and **Show in Explorer**. **Cl
 > - Selecting a folder containing a Library opens that Library; any other folder gets a copy of your
 >   items, with their files and your own styles.
 > - The cache uses the new folder from the moment it is selected, leaving the previous folder intact.
+> - It also remembers how large the video of a menu whose still picture plays under a sound is (DiscCraft encodes a few
+>   seconds of each to count it in the disc's size), so that a check or a build after the next launch does not encode
+>   them again. A menu or a setting changed, or an update of DiscCraft, has such a menu encoded once more.
 > - After **Clean**, files are re-read when needed next (build conversions, in `<Project Name>.cache` beside a saved
 >   project or in the build output for a project not saved yet, are not deleted).
 > - Nothing is written inside or next to asset files.

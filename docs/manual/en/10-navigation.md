@@ -75,8 +75,14 @@ from the disc.
   Properties panel can also be dropped onto boxes.
 - A box's right-click offers **Open** / **Auto Layout** / **Specify Link…** / **Preview from Here**, and on a menu's box
   **Show Buttons** and **Edit Menu in PhotoCraft** too, as in Encore (renaming, First Play and deleting are in the
-  Project panel). **Specify Link…** opens the **Specify Link** dialog for the disc's First Play, or for the item's End
-  Action. Turning off **Show Buttons** on a menu's box folds up its button rows
+  Project panel). The disc's box offers **Project Settings…** / **Check Project…** / **Build…** (which brings the Build
+  panel forward) / **Specify Link…** / **Preview**, and an item in the Tray **Open** / **New** / **Import** (those of a
+  right-click on an empty part), as in Encore. **Specify Link…** opens the **Specify Link** dialog for the disc's First
+  Play, or for the item's End Action. Turning off **Show Buttons** on a menu's box folds up its button rows. As in Encore, the right-click also
+  selects the box (the disc's box selects the disc, and Properties shows it). A button row's right-click selects that
+  button and offers the menu's rows without **Show Buttons**; its **Specify Link…** is for the button's link. **Open**
+  brings the item's viewer forward, also when the item is selected already (a button row's: the menu, with that button
+  selected)
 - Hovering the pointer over a box shows the full name and the destination of any End Action hidden by lines (Stop, Last
   Menu).
 - **Show All Thumbnails** displays images in the boxes. Turning this off leaves only names in the boxes (images

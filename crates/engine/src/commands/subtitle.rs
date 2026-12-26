@@ -21,6 +21,7 @@ use disccraft_project::{
 use serde_json::{Value, json};
 
 use super::always_enabled;
+use super::subtitle_pictures::{ONE_BY_ONE, picture_times, pictures_of, refuse_pictures};
 
 /// Ticks per second (`filmcraft-time`).
 const TICKS_PER_SECOND: f64 = 254_016_000_000.0;
@@ -32,7 +33,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "List Subtitles",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)}"#,
+        params: r#"{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)} → {"cues": [{"cue", "start", "end", "text", …}], "edited", "pictures"?: true (a disc's subtitle pictures, a .sup or a VobSub's .idx: each picture's number and times, with no text)}"#,
         enabled: always_enabled,
         run: run_cues,
         journal: false,
@@ -117,6 +118,58 @@ const MAX_CUE_TEXT: usize = 2_000;
 
 /// The longest path of a picture subtitle's picture (bytes).
 const MAX_IMAGE_PATH: usize = 4_096;
+
+/// 字幕ファイルの名前の最後の部分が言語コードなら取り出す（`movie.en.srt` → `en`）。M6.1533: ui-egui から移した（CLI と MCP の
+/// `timeline.addSubtitleTrack` が言語のないときに使う。前は言語なしのトラックになった）。M6.1000: 地域の付いたもの
+/// （`movie.pt-BR.srt`）と、種類の言葉が続くもの（`movie.en.forced.srt`）も。M6.1258: ISO 639-2 の 3 文字のコードも、
+/// トラックの持つ ISO 639-1 のコードにして（`movie.jpn.sup` → `ja`、`ger` も `deu` も `de`）。
+pub fn subtitle_language_from_name(path: &std::path::Path) -> Option<String> {
+    let mut parts = path.file_stem()?.to_str()?.split('.');
+    // The first part is the film's name.
+    let _ = parts.next()?;
+    let last = parts.rfind(|part| {
+        !["forced", "sdh", "cc", "hi"].contains(&part.to_ascii_lowercase().as_str())
+    })?;
+    let code = last.split(['-', '_']).next()?;
+    if !code.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    match code.len() {
+        2 => Some(code.to_ascii_lowercase()),
+        // M6.1258: the names DiscCraft gives the subtitles it takes out of a Blu-ray (`….1200.jpn.sup`), and those of
+        // other tools (`movie.eng.srt`), took the default language. Only a code of the table (bdmv's, as a Blu-ray's
+        // streams are read), and in one case: a word of three letters in a name (`The.Big.Cat`) is no language.
+        3 if code == code.to_ascii_lowercase() || code == code.to_ascii_uppercase() => {
+            disccraft_bdmv::iso639_1(code).map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+/// M6.1542: how many subtitles the subtitle file at `path` holds, read as `subtitle.cues` reads a subtitle asset's (a
+/// disc's subtitle pictures as pictures), before it is made an asset: the window imports a subtitle file only once it
+/// is read (a file that could not be read stayed in the project as an asset, with a step to undo).
+///
+/// # Errors
+///
+/// When the file cannot be read: why, after its path (`"{path}: …"`), as `subtitle.cues` says it.
+pub fn subtitles_in_file(path: &Path, settings: &DiscSettings) -> Result<usize, String> {
+    if disccraft_build::is_picture_track(path) {
+        let track = SubtitleTrack {
+            stream: 0,
+            asset: AssetId(0),
+            language: String::new(),
+            group: 0,
+            spans: Vec::new(),
+        };
+        return disccraft_build::picture_subtitle_times(path, &track)
+            .map(|pictures| pictures.len())
+            .ok_or_else(|| format!("{}: its subtitle pictures cannot be read", path.display()));
+    }
+    read_subtitles(path, settings)
+        .map(|cues| cues.len())
+        .map_err(|error| error.to_string())
+}
 
 /// A subtitle asset.
 fn subtitle_asset<'a>(session: &'a Session, params: &Value) -> Result<&'a Asset, String> {
@@ -231,6 +284,8 @@ pub(super) fn file_cues(
     asset: &Asset,
     settings: &DiscSettings,
 ) -> Result<Vec<SubtitleCue>, String> {
+    // M6.1522: (they were read as text, and stopped at "expected a start and an end timecode").
+    refuse_pictures(asset, ONE_BY_ONE)?;
     Ok(read_subtitles(Path::new(&asset.path), settings)
         .map_err(|error| error.to_string())?
         .into_iter()
@@ -896,6 +951,10 @@ fn run_import_to_track(session: &mut Session, params: &Value) -> CommandResult {
     let track = req_usize(params, "track")?;
     let look = import_look(params)?;
     let file = subtitle_asset(session, params)?;
+    refuse_pictures(
+        file,
+        "they have no text to import into a track: the file goes on a subtitle track of its own (timeline.addSubtitleTrack)",
+    )?;
     let mut imported = match &file.cues {
         Some(cues) => cues.clone(),
         None => file_cues(file, &session.project.settings)?,
@@ -910,6 +969,12 @@ fn run_import_to_track(session: &mut Session, params: &Value) -> CommandResult {
         .get(track)
         .map(|found| found.asset)
         .ok_or_else(|| format!("timeline {} has no subtitle track {track}", timeline.0))?;
+    if let Some(asset) = session.project.assets.get(&shown) {
+        refuse_pictures(
+            asset,
+            "subtitles of text are not imported into its track: they go on a track of their own",
+        )?;
+    }
     let on_track = own_subtitles(
         session,
         &json!({ "asset": shown.0, "timeline": timeline.0, "track": track }),
@@ -956,11 +1021,26 @@ fn run_import_to_track(session: &mut Session, params: &Value) -> CommandResult {
 
 /// `{"cues": [{"cue": index, "start": seconds, "end": seconds, "text": string}], "edited": bool}`, sorted by start;
 /// `edited` when the cues are the project's (edited in the Monitor) rather than the file's. On a timeline's track the
-/// subtitles it shows, at their times there; `cue` is the number the other commands take.
+/// subtitles it shows, at their times there; `cue` is the number the other commands take. M6.1522: of a disc's subtitle
+/// pictures, each picture's number among the file's and its times, with no text, and `"pictures": true`.
 fn run_cues(session: &mut Session, params: &Value) -> CommandResult {
     let asset = subtitle_asset(session, params)?;
     let edited = asset.cues.is_some();
     let track = track_param(session, params)?;
+    if pictures_of(asset).is_some() {
+        let cues: Vec<Value> = picture_times(asset, &track)?
+            .iter()
+            .map(|(number, start, end)| {
+                json!({
+                    "cue": number,
+                    "start": start.0 as f64 / TICKS_PER_SECOND,
+                    "end": end.0 as f64 / TICKS_PER_SECOND,
+                    "text": "",
+                })
+            })
+            .collect();
+        return Ok(json!({ "cues": cues, "edited": false, "pictures": true }));
+    }
     let cues =
         track_cues(&track, asset, &session.project.settings).map_err(|error| error.to_string())?;
     let cues: Vec<Value> = cues
@@ -1161,6 +1241,7 @@ fn run_import_image_script(session: &mut Session, params: &Value) -> CommandResu
 /// to `path` as SRT in UTF-8.
 fn run_export(session: &mut Session, params: &Value) -> CommandResult {
     let asset = subtitle_asset(session, params)?;
+    refuse_pictures(asset, "they have no text to export")?;
     let target = req_str(params, "path")?;
     let track = track_param(session, params)?;
     let cues: Vec<disccraft_menu::subtitle::Cue> =
@@ -2555,6 +2636,54 @@ Hello
             .map(|found| found.spans.clone());
         assert_eq!(spans, Some(Vec::new()));
         assert_eq!(listed(&mut three_on.session, &on_other)?, three());
+        Ok(())
+    }
+
+    /// M6.1542: a subtitle file's subtitles are counted before it is an asset, as `subtitle.cues` reads them, and a file
+    /// that cannot be read says why after its path (a disc's pictures as pictures).
+    #[test]
+    fn a_subtitle_file_is_read_before_it_is_an_asset() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitles-in-file")?;
+        let settings = disccraft_project::DiscSettings::default();
+        let srt = dir.join("two.srt");
+        std::fs::write(
+            &srt,
+            "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\nTwo\n",
+        )?;
+        assert_eq!(super::subtitles_in_file(&srt, &settings), Ok(2));
+        let mut session = Session::default();
+        let asset = session.project.add_asset(&srt)?;
+        let cues = session.execute("subtitle.cues", &json!({ "asset": asset.0 }))?;
+        assert_eq!(cues["cues"].as_array().map(Vec::len), Some(2));
+        let empty = dir.join("empty.srt");
+        std::fs::write(&empty, "")?;
+        assert_eq!(super::subtitles_in_file(&empty, &settings), Ok(0));
+        let broken = dir.join("broken.srt");
+        std::fs::write(&broken, "no timing\nhere\n")?;
+        assert_eq!(
+            super::subtitles_in_file(&broken, &settings),
+            Err(format!(
+                "{}: block 1: missing timing line",
+                broken.display()
+            ))
+        );
+        let pictures = dir.join("bad.sup");
+        std::fs::write(&pictures, b"not a PGS stream")?;
+        assert_eq!(
+            super::subtitles_in_file(&pictures, &settings),
+            Err(format!(
+                "{}: its subtitle pictures cannot be read",
+                pictures.display()
+            ))
+        );
+        let missing = dir.join("gone.srt");
+        let error = super::subtitles_in_file(&missing, &settings)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            error.starts_with(&format!("{}: ", missing.display())),
+            "{error}"
+        );
         Ok(())
     }
 }

@@ -278,7 +278,7 @@ fn overset(result: &Value, step: usize) -> bool {
 fn run(cli: &Path, script: &str, out: &Path) -> Result<Value, MenuError> {
     let file = out.with_extension("designcraft-script.txt");
     std::fs::write(&file, script)
-        .map_err(|error| MenuError::Invalid(format!("{}: {error}", file.display())))?;
+        .map_err(|error| MenuError::Label(format!("{}: {error}", file.display())))?;
     let mut command = std::process::Command::new(cli);
     let _ = command.arg("script").arg(&file).arg("--save").arg(out);
     #[cfg(windows)]
@@ -289,8 +289,7 @@ fn run(cli: &Path, script: &str, out: &Path) -> Result<Value, MenuError> {
     }
     let output = command.output();
     let _ = std::fs::remove_file(&file);
-    let output =
-        output.map_err(|error| MenuError::Invalid(format!("{}: {error}", cli.display())))?;
+    let output = output.map_err(|error| MenuError::Label(format!("{}: {error}", cli.display())))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let result = serde_json::Deserializer::from_str(&stdout)
         .into_iter::<Value>()
@@ -298,7 +297,7 @@ fn run(cli: &Path, script: &str, out: &Path) -> Result<Value, MenuError> {
         .and_then(Result::ok);
     match result {
         Some(result) if output.status.success() && out.is_file() => Ok(result),
-        _ => Err(MenuError::Invalid(format!(
+        _ => Err(MenuError::Label(format!(
             "DesignCraft: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ))),
@@ -353,7 +352,7 @@ pub fn make(label: &DiscLabel, cli: &Path, out: &Path) -> Result<Made, MenuError
         Some(picture) => {
             let file = out.with_extension("picture.png");
             std::fs::write(&file, super::picture_png(picture)?)
-                .map_err(|error| MenuError::Invalid(format!("{}: {error}", file.display())))?;
+                .map_err(|error| MenuError::Label(format!("{}: {error}", file.display())))?;
             Some(file)
         }
         None => None,

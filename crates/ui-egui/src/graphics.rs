@@ -69,6 +69,27 @@ struct State {
     in_a_row: AtomicU32,
     errors: AtomicU32,
     device: OnceLock<wgpu::Device>,
+    /// When the window was made ([`Graphics::watch`]).
+    made: OnceLock<Instant>,
+}
+
+/// M6.1554: when DiscCraft started, for the log of a lost device ([`started`]).
+static STARTED: OnceLock<Instant> = OnceLock::new();
+
+/// When DiscCraft started: noted the first time this is called, at the start of `main`.
+pub fn started() -> Instant {
+    *STARTED.get_or_init(Instant::now)
+}
+
+/// M6.1554: what the window's device had taken (its allocator's report), for the log of a lost device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Taken {
+    /// The allocations that live.
+    pub allocations: usize,
+    /// The bytes they use.
+    pub used: u64,
+    /// The bytes of the memory blocks reserved for them.
+    pub reserved: u64,
 }
 
 impl Graphics {
@@ -144,6 +165,23 @@ impl Graphics {
             self.0.lost.store(true, Ordering::Release);
         }
         let _ = self.0.device.set(render.device.clone());
+        let _ = self.0.made.set(Instant::now());
+    }
+
+    /// M6.1554: what the window's device has taken now; `None` without a device, or where its backend does not say (GL). A
+    /// lost device still says: the report is its allocator's own count.
+    pub fn taken(&self) -> Option<Taken> {
+        let report = self.0.device.get()?.generate_allocator_report()?;
+        Some(Taken {
+            allocations: report.allocations.len(),
+            used: report.total_allocated_bytes,
+            reserved: report.total_reserved_bytes,
+        })
+    }
+
+    /// How long ago the window was made; `None` before it was.
+    pub fn age(&self) -> Option<Duration> {
+        self.0.made.get().map(Instant::elapsed)
     }
 
     /// Whether nothing can be drawn with it any more.
@@ -293,6 +331,11 @@ impl KeptPictures {
             !pictures.let_go.is_empty()
         })
         .unwrap_or(false)
+    }
+
+    /// M6.1554: how many pictures of `ctx`'s window are kept, and their bytes.
+    pub fn kept(ctx: &Context) -> Option<(usize, usize)> {
+        ctx.with_plugin(|pictures: &mut Self| (pictures.kept.len(), pictures.bytes))
     }
 
     /// The picture `id` as egui now has it after `delta`.
@@ -615,12 +658,96 @@ pub fn ask_without_window((text, buttons): &(String, (&str, &str))) -> bool {
     })
 }
 
+/// Bytes in mebibytes, for the log.
+fn mebibytes(bytes: u64) -> String {
+    // (The log's tenths of a mebibyte: `as` is exact to 2^53 bytes.)
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
 impl DiscCraftApp {
-    /// The window's graphics device was lost: a copy of the unsaved work is written now, in case no window comes back.
-    pub fn graphics_lost(&mut self) {
+    /// The window's graphics device was lost: what DiscCraft was doing goes into the log (M6.1554), and a copy of the unsaved
+    /// work is written now, in case no window comes back.
+    pub fn graphics_lost(&mut self, ctx: &Context, graphics: &Graphics) {
+        crate::help::log(&self.loss_note(ctx, graphics));
         if let Err(error) = self.keep_a_copy() {
             log::error!("No copy of the unsaved work: {error}");
         }
+    }
+
+    /// M6.1554: what the log says of a lost device beside wgpu's reason: how long DiscCraft and the window had run, what
+    /// DiscCraft was doing (a build of which kind and how long it had run, a transcode, a disc written, something playing)
+    /// and whether the transcodes may use the graphics card, and what the window's device had taken. No path and no name:
+    /// the log goes to whoever the user sends it to.
+    pub(crate) fn loss_note(&self, ctx: &Context, graphics: &Graphics) -> String {
+        let seconds = |duration: Duration| format!("{:.1} s", duration.as_secs_f64());
+        let mut doing = Vec::new();
+        if self.build_job.is_running() {
+            let disc = match self.session.project.settings.kind {
+                disccraft_project::DiscKind::Dvd => "DVD",
+                disccraft_project::DiscKind::BluRay => "Blu-ray",
+            };
+            let output = match self.build_job.output_kind {
+                Some(disccraft_build::OutputKind::Folder) => "folder",
+                Some(disccraft_build::OutputKind::Iso) => "image (ISO)",
+                Some(disccraft_build::OutputKind::Ddp) => "DDP image",
+                None => "disc",
+            };
+            doing.push(format!(
+                "a build of a {disc} {output}, {} s in",
+                self.build_job.elapsed_seconds()
+            ));
+        }
+        if self.transcode_job.is_running() {
+            doing.push(format!(
+                "a transcode, {} s in",
+                self.transcode_job.elapsed_seconds()
+            ));
+        }
+        if self.disc.is_writing() {
+            doing.push("a disc being written".to_owned());
+        }
+        if self.is_playing() {
+            doing.push("the Monitor playing".to_owned());
+        }
+        if self.preview_playback.is_some() && !self.preview_paused {
+            doing.push("the preview playing".to_owned());
+        }
+        let doing = if doing.is_empty() {
+            "nothing".to_owned()
+        } else {
+            doing.join(", ")
+        };
+        let on = |on: bool| if on { "on" } else { "off" };
+        let taken = graphics.taken().map_or_else(
+            || "not told".to_owned(),
+            |taken| {
+                format!(
+                    "{} allocations, {} used of {} reserved",
+                    taken.allocations,
+                    mebibytes(taken.used),
+                    mebibytes(taken.reserved)
+                )
+            },
+        );
+        let kept = KeptPictures::kept(ctx).map_or_else(
+            || "not kept".to_owned(),
+            |(count, bytes)| {
+                format!(
+                    "{count} ({})",
+                    mebibytes(u64::try_from(bytes).unwrap_or(u64::MAX))
+                )
+            },
+        );
+        format!(
+            "When the graphics device was lost: DiscCraft had run {}, this window {}; running: {doing} (hardware encoder {}, \
+             conversion on the graphics card {}); the window's device: {taken}; pictures kept: {kept}",
+            seconds(started().elapsed()),
+            graphics
+                .age()
+                .map_or_else(|| "not made".to_owned(), seconds),
+            on(crate::workspace::load_hardware_encoder()),
+            on(crate::workspace::load_gpu_conversion()),
+        )
     }
 
     /// Whether the window can be given up for a new one now: not while a dialog of the system's is open over it.
@@ -984,6 +1111,99 @@ pub(crate) mod tests {
         assert!(pictures.let_go.is_empty());
     }
 
+    /// M6.1554: the log of a lost device says how long DiscCraft and the window had run, what ran (a build of which disc and
+    /// output and how long it had run, a transcode), whether the transcodes may use the graphics card, what the window's
+    /// device had taken and the pictures kept; and neither the project's name nor its folder.
+    #[test]
+    fn a_lost_device_is_logged_with_what_ran() {
+        let mut window = Window::new();
+        window.keep_pictures();
+        let _ = window.run(
+            "disc.setName",
+            serde_json::json!({ "name": "Summer Holiday" }),
+        );
+        let _ = window.run("menu.create", serde_json::json!({ "name": "Main" }));
+        let _ = window.settle();
+        let folder = std::env::temp_dir();
+        window.app.session.path = Some(folder.join("Summer Holiday.dcproj"));
+        let graphics = Graphics::default();
+        let idle = window.app.loss_note(&window.ctx, &graphics);
+        assert!(
+            idle.starts_with("When the graphics device was lost: DiscCraft had run "),
+            "{idle}"
+        );
+        assert!(idle.contains(" s, this window not made; running: nothing (hardware encoder off, conversion on the graphics card off); the window's device: not told; pictures kept: "), "{idle}");
+        let (pictures, _) = KeptPictures::kept(&window.ctx).unwrap();
+        assert!(
+            pictures > 0 && idle.contains(&format!("pictures kept: {pictures} (")),
+            "{idle}"
+        );
+
+        window.app.build_job.begin();
+        window.app.build_job.output_kind = Some(disccraft_build::OutputKind::Iso);
+        window.app.transcode_job.begin();
+        let busy = window.app.loss_note(&window.ctx, &graphics);
+        assert!(
+            busy.contains(
+                "running: a build of a DVD image (ISO), 0 s in, a transcode, 0 s in (hardware"
+            ),
+            "{busy}"
+        );
+        window.app.session.project.settings.kind = disccraft_project::DiscKind::BluRay;
+        window.app.build_job.output_kind = Some(disccraft_build::OutputKind::Folder);
+        window.app.transcode_job = crate::build_panel::BuildJob::default();
+        let blu_ray = window.app.loss_note(&window.ctx, &graphics);
+        assert!(
+            blu_ray.contains("running: a build of a Blu-ray folder, 0 s in (hardware"),
+            "{blu_ray}"
+        );
+        let folder = folder.to_string_lossy();
+        for note in [&idle, &busy, &blu_ray] {
+            assert!(
+                !note.contains("Summer") && !note.contains(folder.trim_end_matches(['/', '\\'])),
+                "{note}"
+            );
+        }
+        window.app.build_job = crate::build_panel::BuildJob::default();
+    }
+
+    /// M6.1554: what a device has taken is told, and still after it is lost (the allocator's own count). Not where no device
+    /// can be made, nor on GL, whose backend does not count.
+    #[test]
+    fn a_devices_memory_is_told_after_it_is_lost() {
+        let configuration = Graphics::default().configuration(DrawnBy::Usual);
+        let made = pollster::block_on(async {
+            let instance = configuration.wgpu_setup.new_instance().await;
+            super::RenderState::create_without_surface(
+                &configuration,
+                &instance,
+                |_| eframe::wgpu::TextureFormat::Bgra8Unorm,
+                super::RendererOptions::default(),
+            )
+            .await
+        });
+        let Ok(render) = made else {
+            eprintln!("skipped: no graphics device");
+            return;
+        };
+        let graphics = Graphics::default();
+        assert_eq!(graphics.taken(), None);
+        let _ = graphics.0.device.set(render.device.clone());
+        let backend = render.adapter.get_info().backend;
+        let Some(taken) = graphics.taken() else {
+            assert_eq!(
+                backend,
+                eframe::wgpu::Backend::Gl,
+                "no report on {backend:?}"
+            );
+            return;
+        };
+        eprintln!("{backend:?}: {taken:?}");
+        assert!(taken.reserved >= taken.used, "{taken:?}");
+        graphics.lose();
+        assert!(graphics.taken().is_some(), "a lost device says nothing");
+    }
+
     /// The whole window: with an unsaved project, a menu on the canvas and a dialog open, a new renderer has every picture the
     /// next pass paints with, the project and what can be undone are as they were, and the unsaved work has a copy.
     #[test]
@@ -997,7 +1217,9 @@ pub(crate) mod tests {
         let (dirty, before) = (window.app.session.dirty, window.shown.clone());
         assert!(dirty);
         let copies = window.app.recovery_copies();
-        window.app.graphics_lost();
+        window
+            .app
+            .graphics_lost(&window.ctx.clone(), &Graphics::default());
         assert_eq!(window.app.recovery_copies(), copies + 1);
 
         assert!(window.app.may_change_window());

@@ -4,18 +4,74 @@
 use crate::i18n::{tl, tlf};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
-use disccraft_engine::AudioFeed;
+use disccraft_engine::{AudioFeed, AudioOutlet, OutputTime};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 開いた出力デバイス（まだ鳴らしていない）。
 pub(crate) struct AudioDevice {
-    device: cpal::Device,
+    device: Device,
     config: StreamConfig,
     format: SampleFormat,
 }
 
+enum Device {
+    System(cpal::Device),
+    /// An output that writes down what it plays.
+    #[cfg(test)]
+    Written(written::Written),
+}
+
 /// 鳴っている出力。落とすと止まる。
 pub(crate) struct AudioOut {
-    _stream: cpal::Stream,
+    _stream: Stream,
+    /// What it plays: one playback's sound after another's (M6.1515).
+    outlet: AudioOutlet,
+    /// The device it was opened on, when it can be told from others, and how.
+    opened: (Option<cpal::DeviceId>, StreamConfig),
+    /// The device is gone, or the output has to be opened again.
+    lost: Arc<AtomicBool>,
+}
+
+#[expect(dead_code, reason = "held for as long as it plays")]
+enum Stream {
+    System(cpal::Stream),
+    #[cfg(test)]
+    Written(written::Playing),
+}
+
+impl AudioOut {
+    /// M6.1515: has the sound of `next`, a playback made ready, follow the one that plays, which is `length` seconds long on
+    /// its clock ([`AudioOutlet::then`]).
+    pub(crate) fn then(&self, next: AudioFeed, length: f64) {
+        self.outlet.then(next, length);
+    }
+
+    /// M6.1521: the sound given last ends `length` seconds after its playback's start ([`AudioOutlet::ends`]).
+    pub(crate) fn ends(&self, length: f64) {
+        self.outlet.ends(length);
+    }
+
+    /// M6.1521: the output kept for the playback that comes after the one it played, which is not heard any more.
+    pub(crate) fn kept(self) -> Self {
+        self.outlet.silence();
+        self
+    }
+
+    /// M6.1528: nothing comes after the sound that plays now ([`AudioOutlet::alone`]).
+    pub(crate) fn alone(&self) {
+        self.outlet.alone();
+    }
+
+    /// Whether the device is gone, or has to be opened again: nothing is heard.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Whether `device`, opened now, is the one that plays, as it was opened.
+    fn is_on(&self, device: &AudioDevice) -> bool {
+        self.opened.0.is_some() && self.opened == device.opened() && !self.is_lost()
+    }
 }
 
 /// The output device chosen in Preferences ▸ Audio/Video Output (its name); `None`: the system's default.
@@ -40,10 +96,14 @@ pub(crate) fn choose_buffer(samples: Option<u32>) {
 }
 
 /// The buffer `samples` asks for, within what the device takes (`supported`, when it says).
+///
+/// M6.1484: a range of one size is not what the device takes but the period it works in (Windows' shared mode says
+/// 480 to 480 at 48 kHz): the size chosen is asked for as it is. It was brought to the period, and the setting did
+/// nothing.
 fn buffer_size(samples: Option<u32>, supported: &SupportedBufferSize) -> BufferSize {
     match (samples, supported) {
         (None, _) => BufferSize::Default,
-        (Some(samples), SupportedBufferSize::Range { min, max }) if min <= max => {
+        (Some(samples), SupportedBufferSize::Range { min, max }) if min < max => {
             BufferSize::Fixed(samples.clamp(*min, *max))
         }
         (Some(samples), _) => BufferSize::Fixed(samples),
@@ -70,6 +130,10 @@ impl AudioDevice {
     /// 既定の出力デバイスとその既定の形式。環境設定で選んだデバイスがあればそれを使い、なくなっていれば（抜かれた
     /// など）既定のデバイスに戻る。
     pub(crate) fn open_default() -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(device) = written::device() {
+            return device;
+        }
         if !crate::sandbox::allows("play sound") {
             return Err("no sound in the UI sweep".to_owned());
         }
@@ -96,7 +160,7 @@ impl AudioDevice {
         let mut config: StreamConfig = supported.config();
         config.buffer_size = buffer;
         Ok(Self {
-            device,
+            device: Device::System(device),
             format: supported.sample_format(),
             config,
         })
@@ -107,28 +171,87 @@ impl AudioDevice {
         self.config.sample_rate
     }
 
-    /// `feed` の音を鳴らし始める。A buffer size the device does not take (M6.1315) gives way to its own.
-    pub(crate) fn play(mut self, feed: AudioFeed) -> Result<AudioOut, String> {
-        let stream = match self.stream(feed.clone()) {
-            Err(_) if self.config.buffer_size != BufferSize::Default => {
-                self.config.buffer_size = BufferSize::Default;
-                self.stream(feed)
-            }
-            built => built,
-        }?;
-        stream.play().map_err(|error| error.to_string())?;
-        Ok(AudioOut { _stream: stream })
+    /// `feed` の音を鳴らし始める。A buffer size the device does not take (M6.1315), to open or to start (M6.1484), gives
+    /// way to its own.
+    pub(crate) fn play(self, feed: AudioFeed) -> Result<AudioOut, String> {
+        self.play_on(feed, None)
     }
 
-    fn stream(&self, feed: AudioFeed) -> Result<cpal::Stream, String> {
+    /// M6.1515: [`Self::play`] on `out`, which played the clip before, when that is this device: it plays on (it was closed and
+    /// opened again, and the sound was gone for that time). Another device, one that was lost, or another setting is opened, as
+    /// before.
+    pub(crate) fn play_on(
+        mut self,
+        feed: AudioFeed,
+        out: Option<AudioOut>,
+    ) -> Result<AudioOut, String> {
+        if let Some(out) = out.filter(|out| out.is_on(&self)) {
+            out.outlet.play(feed);
+            return Ok(out);
+        }
+        // (The other one is closed by now: one sound at a time.)
+        let opened = self.opened();
+        let lost = Arc::new(AtomicBool::new(false));
+        let outlet = AudioOutlet::new(feed);
+        let chosen = self.config.buffer_size;
+        let stream = chosen_or_own(chosen != BufferSize::Default, |with_chosen| {
+            self.config.buffer_size = if with_chosen {
+                chosen
+            } else {
+                BufferSize::Default
+            };
+            self.started(&outlet, &lost)
+        })?;
+        Ok(AudioOut {
+            _stream: stream,
+            outlet,
+            opened,
+            lost,
+        })
+    }
+
+    /// The device, when it can be told from others, and how it is opened.
+    fn opened(&self) -> (Option<cpal::DeviceId>, StreamConfig) {
+        let id = match &self.device {
+            Device::System(device) => device.id().ok(),
+            #[cfg(test)]
+            Device::Written(_) => written::id(self.config.sample_rate),
+        };
+        (id, self.config)
+    }
+
+    /// The stream of `outlet`, started. M6.1484: with the buffer chosen, the picture waits for the sound.
+    fn started(&self, outlet: &AudioOutlet, lost: &Arc<AtomicBool>) -> Result<Stream, String> {
+        outlet.picture_waits(self.config.buffer_size != BufferSize::Default);
+        // (There are two in the tests.)
+        #[allow(clippy::infallible_destructuring_match)]
+        let device = match &self.device {
+            Device::System(device) => device,
+            #[cfg(test)]
+            Device::Written(written) => {
+                return written
+                    .play((outlet, lost), &self.config)
+                    .map(Stream::Written);
+            }
+        };
+        let stream = self.stream(device, (outlet.clone(), Arc::clone(lost)))?;
+        stream.play().map_err(|error| error.to_string())?;
+        Ok(Stream::System(stream))
+    }
+
+    fn stream(
+        &self,
+        device: &cpal::Device,
+        feed: (AudioOutlet, Arc<AtomicBool>),
+    ) -> Result<cpal::Stream, String> {
         match self.format {
-            SampleFormat::F32 => self.build::<f32>(feed),
-            SampleFormat::F64 => self.build::<f64>(feed),
-            SampleFormat::I16 => self.build::<i16>(feed),
-            SampleFormat::I32 => self.build::<i32>(feed),
-            SampleFormat::U16 => self.build::<u16>(feed),
-            SampleFormat::U8 => self.build::<u8>(feed),
-            SampleFormat::I8 => self.build::<i8>(feed),
+            SampleFormat::F32 => self.build::<f32>(device, feed),
+            SampleFormat::F64 => self.build::<f64>(device, feed),
+            SampleFormat::I16 => self.build::<i16>(device, feed),
+            SampleFormat::I32 => self.build::<i32>(device, feed),
+            SampleFormat::U16 => self.build::<u16>(device, feed),
+            SampleFormat::U8 => self.build::<u8>(device, feed),
+            SampleFormat::I8 => self.build::<i8>(device, feed),
             other => Err(tlf!(
                 "the sound output device takes samples of a kind DiscCraft does not make ({format})",
                 format = other
@@ -136,29 +259,338 @@ impl AudioDevice {
         }
     }
 
-    fn build<T>(&self, feed: AudioFeed) -> Result<cpal::Stream, String>
+    fn build<T>(
+        &self,
+        device: &cpal::Device,
+        (feed, lost): (AudioOutlet, Arc<AtomicBool>),
+    ) -> Result<cpal::Stream, String>
     where
         T: SizedSample + FromSample<f32>,
     {
         let channels = usize::from(self.config.channels);
         // コールバックの中で毎回確保しないよう、f32 の作業領域を使い回す。
         let mut scratch: Vec<f32> = Vec::new();
-        self.device
+        // M6.1481: the output's own clock starts at its first callback.
+        let mut began: Option<cpal::StreamInstant> = None;
+        device
             .build_output_stream(
                 self.config,
-                move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                    // M6.1481: when what is handed over now is heard: how long after this (none before the stream runs),
+                    // and when on the output's clock.
+                    let stamp = info.timestamp();
+                    let began = *began.get_or_insert(stamp.callback);
+                    let heard = OutputTime {
+                        latency: stamp.playback.duration_since(stamp.callback),
+                        at: stamp.playback.duration_since(began),
+                    };
                     if scratch.len() != data.len() {
                         scratch.resize(data.len(), 0.0);
                     }
-                    feed.fill(&mut scratch, channels);
+                    feed.fill_heard(&mut scratch, channels, Some(heard));
                     for (out, value) in data.iter_mut().zip(&scratch) {
                         *out = T::from_sample(value.clamp(-1.0, 1.0));
                     }
                 },
                 // 途切れ（アンダーラン）やデバイスの切り替えは、再生を止めずに続ける。
-                |_error| {},
+                // M6.1515: one that is over for good is opened again for the next clip.
+                move |error| {
+                    if is_lost(error.kind()) {
+                        lost.store(true, Ordering::Relaxed);
+                    }
+                },
                 None,
             )
             .map_err(|error| error.to_string())
+    }
+}
+
+/// Whether an output that says this plays no more (M6.1515).
+fn is_lost(error: cpal::ErrorKind) -> bool {
+    // (A device that another took the place of plays on there: `DeviceChanged`.)
+    matches!(
+        error,
+        cpal::ErrorKind::DeviceNotAvailable
+            | cpal::ErrorKind::HostUnavailable
+            | cpal::ErrorKind::StreamInvalidated
+            | cpal::ErrorKind::BackendError
+            | cpal::ErrorKind::Other
+    )
+}
+
+/// Starts the output with the buffer chosen (`chosen`, given `true`) and, when the device does not take it, with its own
+/// (given `false`): M6.1315 when it does not open, M6.1484 also when it does not start.
+fn chosen_or_own<T>(
+    chosen: bool,
+    mut start: impl FnMut(bool) -> Result<T, String>,
+) -> Result<T, String> {
+    if chosen && let Ok(started) = start(true) {
+        return Ok(started);
+    }
+    start(false)
+}
+
+/// An output for the tests (M6.1515): it takes what a device of 48 kHz takes, a buffer every 10 ms, says when it plays it, and
+/// writes down where it was silent.
+#[cfg(test)]
+pub(crate) mod written {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{AudioDevice, Device};
+    use cpal::{BufferSize, SampleFormat, StreamConfig};
+    use disccraft_engine::{AudioOutlet, OutputTime};
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const RATE: u32 = 48_000;
+
+    /// What the outputs opened of it played, one after the other.
+    #[derive(Clone, Default)]
+    pub(crate) struct Written {
+        pub(crate) played: Arc<Mutex<Played>>,
+        /// The buffer chosen, in frames (0: the device's own, of 480).
+        pub(crate) buffer: u32,
+        /// What goes wrong with it, from then on (M6.1521).
+        pub(crate) state: Arc<State>,
+    }
+
+    /// An output that is taken away or replaced while something plays (M6.1521).
+    #[derive(Default)]
+    pub(crate) struct State {
+        /// Its rate (0: 48 kHz): another one is another device.
+        pub(crate) rate: AtomicU32,
+        /// There is none.
+        pub(crate) gone: AtomicBool,
+        /// It is there and does not open.
+        pub(crate) shut: AtomicBool,
+        /// The outputs open now say that they are lost, and take no more.
+        pub(crate) lost: AtomicU32,
+    }
+
+    impl State {
+        fn rate(&self) -> u32 {
+            match self.rate.load(Ordering::SeqCst) {
+                0 => RATE,
+                rate => rate,
+            }
+        }
+    }
+
+    /// (Every frame of an output, and the outputs one after the other with the time between them.)
+    #[derive(Default)]
+    pub(crate) struct Played {
+        pub(crate) opened: usize,
+        /// The outputs open now, and the rate of the last.
+        pub(crate) open: usize,
+        pub(crate) rate: u32,
+        /// The left samples, from the first that was not silent.
+        pub(crate) samples: Vec<f32>,
+        /// It was not all in time ([`AudioOutlet::fell_behind`]): what is silent may be so because the computer is busy.
+        pub(crate) behind: bool,
+        until: Option<Instant>,
+    }
+
+    impl Played {
+        /// The silences between the first sound and the last, in frames.
+        pub(crate) fn silences(&self) -> Vec<usize> {
+            let mut all: Vec<usize> = Vec::new();
+            let mut silent = 0;
+            for sample in &self.samples {
+                if sample.abs() < 1e-5 {
+                    silent += 1;
+                } else {
+                    // (A wave goes through zero.)
+                    if silent > 4 {
+                        all.push(silent);
+                    }
+                    silent = 0;
+                }
+            }
+            all
+        }
+    }
+
+    thread_local! {
+        static THIS: RefCell<Option<Written>> = const { RefCell::new(None) };
+    }
+
+    /// The outputs that this thread opens from now on are `written` (`None`: none is there, as in every other test).
+    pub(crate) fn open_on(written: Option<&Written>) {
+        THIS.with(|this| *this.borrow_mut() = written.cloned());
+    }
+
+    pub(super) fn device() -> Option<Result<AudioDevice, String>> {
+        let written = THIS.with(|this| this.borrow().clone())?;
+        if written.state.gone.load(Ordering::SeqCst) {
+            return Some(Err("no output".to_owned()));
+        }
+        let sample_rate = written.state.rate();
+        let buffer_size = match written.buffer {
+            0 => BufferSize::Default,
+            frames => BufferSize::Fixed(frames),
+        };
+        Some(Ok(AudioDevice {
+            device: Device::Written(written),
+            config: StreamConfig {
+                channels: 2,
+                sample_rate,
+                buffer_size,
+            },
+            format: SampleFormat::F32,
+        }))
+    }
+
+    pub(super) fn id(rate: u32) -> Option<cpal::DeviceId> {
+        cpal::ALL_HOSTS
+            .first()
+            .map(|host| cpal::DeviceId::new(*host, format!("written {rate}")))
+    }
+
+    pub(crate) struct Playing {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Playing {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.thread.take().unwrap().join();
+        }
+    }
+
+    impl Written {
+        pub(super) fn play(
+            &self,
+            (outlet, lost): (&AudioOutlet, &Arc<AtomicBool>),
+            config: &StreamConfig,
+        ) -> Result<Playing, String> {
+            if self.state.shut.load(Ordering::SeqCst) {
+                return Err("it does not open".to_owned());
+            }
+            let rate = config.sample_rate;
+            let (state, lost) = (Arc::clone(&self.state), Arc::clone(lost));
+            let losses = state.lost.load(Ordering::SeqCst);
+            let frames = match config.buffer_size {
+                BufferSize::Fixed(frames) => frames,
+                BufferSize::Default => 480,
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let (stopped, outlet) = (Arc::clone(&stop), outlet.clone());
+            let played = Arc::clone(&self.played);
+            let thread = std::thread::spawn(move || {
+                // (As the system's: not held up by the decoders.)
+                disccraft_platform::raise_this_thread(true);
+                let long = Duration::from_secs_f64(f64::from(frames) / f64::from(rate));
+                let started = Instant::now();
+                {
+                    let mut played = played.lock().unwrap();
+                    played.opened += 1;
+                    played.open += 1;
+                    played.rate = rate;
+                    if let Some(until) = played.until {
+                        let closed = started.saturating_duration_since(until).as_secs_f64();
+                        let frames = (closed * f64::from(rate)) as usize;
+                        played.samples.extend(std::iter::repeat_n(0.0, frames));
+                    }
+                }
+                let mut out = vec![0.0; frames as usize * 2];
+                let mut at = Duration::ZERO;
+                while !stopped.load(Ordering::Relaxed) {
+                    if state.lost.load(Ordering::SeqCst) != losses {
+                        lost.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    // (It plays what it takes when the buffer before is played, and the one it is given is full.)
+                    let heard = OutputTime {
+                        latency: (started + at + long + long)
+                            .saturating_duration_since(Instant::now()),
+                        at,
+                    };
+                    outlet.fill_heard(&mut out, 2, Some(heard));
+                    at += long;
+                    {
+                        let mut played = played.lock().unwrap();
+                        let samples = out.iter().copied().step_by(2);
+                        played.behind |= outlet.fell_behind();
+                        let begun = !played.samples.is_empty();
+                        played
+                            .samples
+                            .extend(samples.skip_while(|sample| !begun && *sample == 0.0));
+                    }
+                    let next = started + at;
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                }
+                let mut played = played.lock().unwrap();
+                played.until = Some(Instant::now());
+                played.open -= 1;
+            });
+            Ok(Playing {
+                stop,
+                thread: Some(thread),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{buffer_size, chosen_or_own};
+    use cpal::{BufferSize, SupportedBufferSize};
+
+    /// M6.1484: a device that does not take the buffer chosen (to open or to start: the same error) plays with its own;
+    /// one that takes it is asked once; with none chosen, its own at once, and its error is told.
+    #[test]
+    fn a_buffer_the_device_does_not_take_gives_way_to_its_own() {
+        for (chosen, takes, asked, started) in [
+            (true, false, vec![true, false], Ok("own")),
+            (true, true, vec![true], Ok("chosen")),
+            (false, true, vec![false], Ok("own")),
+        ] {
+            let mut tried = Vec::new();
+            let result = chosen_or_own(chosen, |with_chosen| {
+                tried.push(with_chosen);
+                match (with_chosen, takes) {
+                    (true, false) => Err("not taken".to_owned()),
+                    (true, true) => Ok("chosen"),
+                    (false, _) => Ok("own"),
+                }
+            });
+            assert_eq!(tried, asked);
+            assert_eq!(result, started.map_err(|error: &str| error.to_owned()));
+        }
+        let mut tried = 0;
+        let result: Result<(), String> = chosen_or_own(true, |_| {
+            tried += 1;
+            Err("no device".to_owned())
+        });
+        assert_eq!((tried, result), (2, Err("no device".to_owned())));
+    }
+
+    /// M6.1484: a device that says one size (the period of Windows' shared mode) is asked for the size chosen, as it is.
+    /// (Before, every size was brought to the period, 480, and did nothing.) A range is kept to, and no size chosen is
+    /// the device's own.
+    #[test]
+    fn the_buffer_chosen_is_asked_for() {
+        let period = SupportedBufferSize::Range { min: 480, max: 480 };
+        for samples in [64, 480, 2048, 8192] {
+            assert_eq!(
+                buffer_size(Some(samples), &period),
+                BufferSize::Fixed(samples)
+            );
+        }
+        let range = SupportedBufferSize::Range {
+            min: 256,
+            max: 4096,
+        };
+        assert_eq!(buffer_size(Some(64), &range), BufferSize::Fixed(256));
+        assert_eq!(buffer_size(Some(2048), &range), BufferSize::Fixed(2048));
+        assert_eq!(buffer_size(Some(8192), &range), BufferSize::Fixed(4096));
+        assert_eq!(
+            buffer_size(Some(2048), &SupportedBufferSize::Unknown),
+            BufferSize::Fixed(2048)
+        );
+        assert_eq!(buffer_size(None, &period), BufferSize::Default);
     }
 }

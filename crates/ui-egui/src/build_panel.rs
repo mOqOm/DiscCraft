@@ -719,7 +719,10 @@ impl DiscCraftApp {
             .map(str::to_owned)
             .or_else(|| Some(self.session.project.settings.name.trim().to_owned()))
             .filter(|stem| !stem.trim().is_empty())
-            .map_or_else(|| "DiscCraft".to_owned(), |stem| file_safe(&stem));
+            .map_or_else(
+                || "DiscCraft".to_owned(),
+                |stem| disccraft_project::file_characters(&stem),
+            );
         let folder = saved
             .and_then(Path::parent)
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -730,12 +733,16 @@ impl DiscCraftApp {
             disccraft_project::DiscKind::Dvd => "DVD",
             disccraft_project::DiscKind::BluRay => "BD",
         };
-        let path = match output {
-            OutputKind::Folder => folder.join(format!("{stem}_{kind}")),
-            OutputKind::Iso => folder.join(format!("{stem}.iso")),
-            OutputKind::Ddp => folder.join(format!("{stem}_DDP")),
+        let after = match output {
+            OutputKind::Folder => format!("_{kind}"),
+            OutputKind::Iso => ".iso".to_owned(),
+            OutputKind::Ddp => "_DDP".to_owned(),
         };
-        os_separators(&path)
+        // M6.1510: a whole name Windows takes for no device (`CON_.iso` for a disc named `CON`, `CON_DVD` as it was), with
+        // the name cut so that it fits in a folder.
+        let name =
+            disccraft_project::clear_of_devices(&disccraft_project::fitted_name(&stem, &after));
+        os_separators(&folder.join(name))
     }
 
     /// What the running build is doing, for the Build panel and the status bar: the step and how far (0 to 1).
@@ -918,6 +925,14 @@ impl DiscCraftApp {
         if self.session.path.is_some() && self.session.dirty {
             self.save_project(false);
             if self.session.dirty {
+                // M6.1506: the save asks first, as another program saved the project's file: the build waits on the
+                // answer and begins once the project is saved (over that file or elsewhere). It did not begin, and
+                // Build had to be chosen again. A Cancel builds nothing.
+                if let Some(prompt) = self.outside_prompt.as_mut()
+                    && prompt.after.is_none()
+                {
+                    prompt.after = Some(crate::confirm::PendingAction::Build);
+                }
                 // M6.1000: it could not be saved, which a dialog says: no build begins (it went on, and when it failed
                 // too, its dialog and that one lay over each other). No disc waits for an image then.
                 self.disc.building = false;
@@ -945,11 +960,23 @@ impl DiscCraftApp {
             } = problem;
             crate::help::log(&format!("build, {severity} {code}: {message}"));
         }
+        // M6.1532: a disc of the other kind made before in the same folder stays as it is: told as the build begins (and
+        // at its end), not taken away.
+        let other_disc = crate::build_done::other_disc_words(&disccraft_build::other_discs(
+            project.settings.kind,
+            &options,
+        ));
+        if let Some(words) = &other_disc {
+            crate::help::log(&format!("build: {words}"));
+        }
         self.build_job
             .start(project, options, build_with_progress, true);
         self.transcode_queue = self.untranscoded_assets(None);
 
-        self.status = tl!("Build started").to_string();
+        self.status = match other_disc {
+            Some(words) => format!("{} / {words}", tl!("Build started")),
+            None => tl!("Build started").to_string(),
+        };
         self.simulate = None;
         self.disc_check = None;
     }
@@ -1063,6 +1090,7 @@ impl DiscCraftApp {
                 layer_break: None,
                 left_off: Vec::new(),
                 warnings: Vec::new(),
+                other_discs: Vec::new(),
             })
         };
         self.transcode_job.start(project, options, runner, true);
@@ -1278,7 +1306,9 @@ pub(crate) fn build_target(
     match output {
         OutputKind::Iso => (!location.is_dir()).then(|| location.to_path_buf()),
         OutputKind::Folder | OutputKind::Ddp => {
-            let name = file_safe(disc_name.trim());
+            // M6.1510: as every name DiscCraft makes a file's after (a disc named `Movie.` went to `Movie.`, which Windows
+            // names `Movie`).
+            let name = disccraft_project::file_stem_for(disc_name, "");
             let built = match output {
                 OutputKind::Ddp => location.join("DDPID").is_file(),
                 _ => ["VIDEO_TS", "BDMV", "disccraft-cache"]
@@ -1313,18 +1343,6 @@ fn home_dir() -> Option<PathBuf> {
 /// `S:/films/a.dcproj` made its default Location `S:/films\a_DVD`). Elsewhere it is as it was.
 fn os_separators(path: &Path) -> PathBuf {
     path.components().collect()
-}
-
-/// `name` with the characters a file name cannot hold replaced by "_".
-fn file_safe(name: &str) -> String {
-    name.trim()
-        .chars()
-        .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect()
 }
 
 /// `seconds` as "m:ss" (or "h:mm:ss").
@@ -1369,13 +1387,14 @@ mod step_tests {
 
 #[cfg(test)]
 mod progress_tests {
-    use super::{elapsed_text, file_safe};
+    use super::elapsed_text;
 
     #[test]
     fn elapsed_time_and_file_names() {
         assert_eq!(elapsed_text(0), "0:00");
         assert_eq!(elapsed_text(75), "1:15");
         assert_eq!(elapsed_text(3_725), "1:02:05");
+        let file_safe = |name: &str| disccraft_project::file_stem_for(name, "");
         assert_eq!(file_safe(" a/b:c? "), "a_b_c_");
         assert_eq!(file_safe("映画"), "映画");
     }
@@ -1416,6 +1435,15 @@ mod build_target_tests {
         assert_eq!(
             build_target(OutputKind::Ddp, &dir, "Untitled Project"),
             Some(dir.join("Untitled Project"))
+        );
+        // M6.1510: not after a name Windows takes for a device, nor with the dots and spaces at its end it drops.
+        assert_eq!(
+            build_target(OutputKind::Folder, &dir, "CON"),
+            Some(dir.join("CON_"))
+        );
+        assert_eq!(
+            build_target(OutputKind::Folder, &dir, "Movie. "),
+            Some(dir.join("Movie"))
         );
         let ddp = dir.join("Movie");
         std::fs::create_dir_all(&ddp)?;
@@ -1466,6 +1494,41 @@ mod location_tests {
         let whole = std::env::temp_dir().join("elsewhere");
         app.build_path = whole.display().to_string();
         assert_eq!(app.build_location(), whole);
+    }
+
+    /// M6.1510: an unsaved project's default Location is named after the disc as every file DiscCraft makes is: not
+    /// after a name Windows takes for a device (`nul.iso` was nothing on Windows 10).
+    #[test]
+    fn the_default_location_is_no_devices_name() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::DiscCraftApp::new(&ctx);
+        let name_of = |app: &crate::DiscCraftApp, output| {
+            app.default_build_path_for(output)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        "nul".clone_into(&mut app.session.project.settings.name);
+        assert_eq!(name_of(&app, disccraft_build::OutputKind::Iso), "nul_.iso");
+        // A name that is no device's as a whole is as it was.
+        assert_eq!(name_of(&app, disccraft_build::OutputKind::Ddp), "nul_DDP");
+        "Movie.".clone_into(&mut app.session.project.settings.name);
+        assert_eq!(
+            name_of(&app, disccraft_build::OutputKind::Ddp),
+            "Movie._DDP"
+        );
+        // One too long for a folder is cut before what comes after it.
+        "長"
+            .repeat(300)
+            .clone_into(&mut app.session.project.settings.name);
+        let long = name_of(&app, disccraft_build::OutputKind::Iso);
+        assert!(
+            long.ends_with("長.iso")
+                && disccraft_project::name_units(&long) <= disccraft_project::MOST_NAME_UNITS,
+            "{long}"
+        );
     }
 
     /// M6.1403: the default Location (the box's grey text, and what a build fills it with) is written with the system's
@@ -2027,6 +2090,85 @@ mod prompt_tests {
         );
         let _ = window.click("Cancel");
         assert!(window.app.build_prompt.is_none() && !window.app.build_job.is_running());
+    }
+
+    /// M6.1532: a DVD built in the folder of a Blu-ray made before leaves that Blu-ray as it is (it may be the only copy),
+    /// and says so as the build begins, in the status bar, and in the dialog at its end. A build where there is no other
+    /// disc says nothing of it.
+    #[test]
+    fn a_blu_ray_left_in_the_folder_is_told() {
+        let dir = disccraft_test_support::TempDir::new("build-other-disc").unwrap();
+        let out = dir.join("disc");
+        let index = b"INDX0200 not built here".to_vec();
+        std::fs::create_dir_all(out.join("BDMV")).unwrap();
+        std::fs::write(out.join("BDMV").join("index.bdmv"), &index).unwrap();
+        std::fs::create_dir_all(out.join("CERTIFICATE")).unwrap();
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let _ = window.settle();
+        let picture = dir.join("slide.png");
+        std::fs::write(&picture, image_bytes()).unwrap();
+        let project = &mut window.app.session.project;
+        project.settings.kind = disccraft_project::DiscKind::Dvd;
+        let slide = project.add_asset(&picture).unwrap();
+        let show = project.add_slideshow(Some("Slides".to_owned())).unwrap();
+        let second = disccraft_project::Tick(254_016_000_000);
+        project.add_slide(show, slide, second).unwrap();
+        project.settings.first_play = Link::Slideshow { id: show };
+        window.app.build_output = disccraft_build::OutputKind::Folder;
+        let said = format!(
+            "{} also holds a Blu-ray made before (BDMV, CERTIFICATE): it is left as it is, and a player may play that one.",
+            out.display()
+        );
+        let built = |window: &mut Window, path: &std::path::Path| {
+            window.app.build_path = path.display().to_string();
+            window.app.start_build();
+            let status = window.app.status.clone();
+            let started = std::time::Instant::now();
+            while window.app.job_running() {
+                assert!(
+                    started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "{}",
+                    window.app.status
+                );
+                let _ = window.pass(Vec::new());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            for _ in 0..40 {
+                let _ = window.pass(Vec::new());
+            }
+            assert!(
+                window.shows("The build is done."),
+                "{}: {:?}",
+                window.app.status,
+                window.shown
+            );
+            status
+        };
+        let status = built(&mut window, &out);
+        assert!(status.starts_with("Build started / "), "{status}");
+        assert!(status.contains(&said), "{status}");
+        assert!(
+            window.shown.iter().any(|(text, _)| text.contains(&said)),
+            "{:?}",
+            window.shown
+        );
+        assert!(out.join("VIDEO_TS").join("VIDEO_TS.IFO").is_file());
+        assert_eq!(
+            std::fs::read(out.join("BDMV").join("index.bdmv")).unwrap(),
+            index
+        );
+        assert!(out.join("CERTIFICATE").is_dir());
+        let _ = window.click("OK");
+
+        // (Nothing of it in a folder of its own.)
+        let status = built(&mut window, &dir.join("alone"));
+        assert_eq!(status, "Build started");
+        assert!(
+            !(window.shown.iter()).any(|(text, _)| text.contains("made before")),
+            "{:?}",
+            window.shown
+        );
     }
 
     /// A small picture, as a PNG file has it.

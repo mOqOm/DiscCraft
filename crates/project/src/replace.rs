@@ -96,9 +96,13 @@ impl Project {
             .ok_or_else(|| invalid("menu does not exist"))?;
         target.background = design.background;
         // The eyes were set on the old design's PSD (M6.1261), and so were the places of its layers (M6.1331), and it
-        // lay where it was fitted (M6.1285: the caller fits a new PSD).
+        // lay where it was fitted (M6.1285: the caller fits a new PSD), and the layers it deleted, made buttons and
+        // replacement layers were its (M6.1505, M6.1523, M6.1524).
         target.psd_layer_eyes.clear();
         target.psd_layer_places.clear();
+        target.deleted_psd_layers.clear();
+        target.psd_layer_sets.clear();
+        target.psd_replacement_layers.clear();
         target.psd_fit = None;
         if let Some((text, highlight)) = design.colors {
             target.text_color = text;

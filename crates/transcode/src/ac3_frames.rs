@@ -196,6 +196,8 @@ fn streams(path: &Path) -> Option<Vec<Option<Stream>>> {
 
 /// Whether the file at `path` starts as an AVI does.
 fn is_avi(path: &Path) -> bool {
+    #[cfg(test)]
+    AVI_LOOKS.set(AVI_LOOKS.get().saturating_add(1));
     let mut head = [0_u8; 12];
     File::open(path)
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
@@ -289,9 +291,12 @@ pub fn ac3_sound(path: &Path, stream: usize) -> Option<Ac3Form> {
     static KNOWN: Answers<(), Vec<Option<Ac3Form>>> = Answers::new();
     let look = || {
         if !crate::raw_ac3::is_raw_ac3(path) && !is_avi(path) {
-            match Container::of(path)? {
-                Container::Matroska if names_ac3(path)? => {}
-                Container::Mp4 | Container::Transport | Container::Program => {}
+            // M6.1539: a file of none of them (an elementary stream) has none, as one of another kind: it was asked again
+            // each time, and an AVI's head was looked for anew (half of a project's check asked again of 1,000 MPEG-2
+            // files).
+            match Container::read(path)? {
+                Some(Container::Matroska) if names_ac3(path)? => {}
+                Some(Container::Mp4 | Container::Transport | Container::Program) => {}
                 _ => return Some(Vec::new()),
             }
         }
@@ -360,6 +365,12 @@ pub fn write_ac3(clips: &[SoundClip<'_>], out: &Path) -> Result<i64, TranscodeEr
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How many times this thread has looked whether a file is an AVI ([`is_avi`]).
+    static AVI_LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -372,6 +383,39 @@ mod tests {
     use disccraft_test_support::TempDir;
     use std::fs;
     use std::process::Command;
+
+    /// M6.1539: that a file of no container (an MPEG-2 elementary stream) has no Dolby Digital is remembered as long as the
+    /// file stays as it is: it was found anew each time it was asked (a check asked it of each clip's file several times).
+    /// One that cannot be read is asked again.
+    #[test]
+    fn a_file_of_no_container_is_known_to_have_no_dolby_digital() {
+        let dir = TempDir::new("ac3-of-no-container").unwrap();
+        let video = dir.join("clip.m2v");
+        let mut head = vec![
+            0x00, 0x00, 0x01, 0xB3, 0x16, 0x00, 0xF0, 0x15, 0xFF, 0xFF, 0xE0, 0x18,
+        ];
+        head.resize(2_048, 0);
+        fs::write(&video, &head).unwrap();
+        let looks = AVI_LOOKS.get();
+        for stream in [0, 0, 1, 0, 2] {
+            assert_eq!(ac3_sound(&video, stream), None);
+        }
+        assert_eq!(AVI_LOOKS.get() - looks, 1);
+        // Once the file changes, it is looked at again (the next check of the same run).
+        head.resize(4_096, 0);
+        fs::write(&video, &head).unwrap();
+        let looks = AVI_LOOKS.get();
+        for stream in [0, 1] {
+            assert_eq!(ac3_sound(&video, stream), None);
+        }
+        assert_eq!(AVI_LOOKS.get() - looks, 1);
+        let missing = dir.join("gone.m2v");
+        let looks = AVI_LOOKS.get();
+        for _ in 0..3 {
+            assert_eq!(ac3_sound(&missing, 0), None);
+        }
+        assert_eq!(AVI_LOOKS.get() - looks, 3);
+    }
 
     /// The 90 kHz clock's ticks in a second, and in a frame of 48 kHz.
     const SECOND: i64 = 90_000;

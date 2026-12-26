@@ -53,6 +53,97 @@ pub(crate) struct Clip {
     /// (`timeline 2`). Another project's items have the same numbers.
     #[serde(default)]
     items: BTreeMap<String, String>,
+    /// M6.1512: the frame and the shape of the menu they were copied from; `None` from the versions before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shape: Option<ClipShape>,
+}
+
+/// The frame and the shape of the menu buttons were copied from (M6.1512): pasted on a DVD's menu of the other shape,
+/// they are made as wide on the screen ([`ClipButton::widened`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClipShape {
+    /// The frame's pixels across and down.
+    pub(crate) frame: [u16; 2],
+    /// Whether the menu is 16:9.
+    pub(crate) widescreen: bool,
+}
+
+impl ClipButton {
+    /// A copy of `button`, all of it.
+    pub(crate) fn of(button: &disccraft_project::Button) -> Self {
+        Self {
+            label: button.label.clone(),
+            rect: button.rect,
+            target: button.link.clone(),
+            auto_activate: button.auto_activate,
+            button: Some(Box::new(button.clone())),
+        }
+    }
+
+    /// M6.1512, Encore CS6 2026-12-25 (docs/encore-behavior.md 9.131): the copy made as wide on the screen on a DVD's
+    /// menu of the other shape (`scale`: [`disccraft_project::pasted_width_scale`]), copied on one 16:9 when
+    /// `from_widescreen`, as Encore pastes a button there (220 pixels across from a 4:3 menu are 164 on a 16:9 one): its
+    /// place `scale` times as far across from `left` (the left edge of the top one pasted, which stays), its width, its
+    /// text's characters, its moved text and video frame and its content box `scale` times as wide; down as it was. In a
+    /// frame `frame_width` pixels across.
+    pub(crate) fn widened(
+        &self,
+        (scale, left): (f64, u16),
+        frame_width: u16,
+        from_widescreen: bool,
+    ) -> Self {
+        let mut copy = self.clone();
+        let w = disccraft_project::widened_side(self.rect.w, scale, frame_width);
+        copy.rect.x = disccraft_project::widened_x(self.rect.x, left, scale, frame_width)
+            .min(frame_width.saturating_sub(w));
+        copy.rect.w = w;
+        if let Some(button) = copy.button.as_deref_mut() {
+            button.rect = copy.rect;
+            button.label_frame_scale = Some(disccraft_project::widened_frame_scale(
+                button.label_frame_scale,
+                from_widescreen,
+                scale,
+            ));
+            // Within i16 after the clamp, so `as` is exact.
+            let across = |offset: i16| {
+                (f64::from(offset) * scale)
+                    .round()
+                    .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+            };
+            button.label_offset[0] = across(button.label_offset[0]);
+            button.thumbnail_offset[0] = across(button.thumbnail_offset[0]);
+            if let Some(body) = button.body.as_mut() {
+                body.x = across(body.x);
+                body.w = disccraft_project::widened_side(body.w, scale, u16::MAX);
+            }
+        }
+        copy
+    }
+}
+
+/// M6.1512 (docs/encore-behavior.md 9.131): `buttons` copied on a menu of `shape` as [`ClipButton::widened`] makes them on
+/// `menu` in a frame of `frame` pixels, about the left edge of the last (the top one, as the menu draws them): as they
+/// are on a menu of the same shape, in another frame, and from the versions before (no shape).
+pub(crate) fn widened_buttons(
+    buttons: Vec<ClipButton>,
+    shape: Option<ClipShape>,
+    menu: &Menu,
+    frame: (u16, u16),
+) -> Vec<ClipButton> {
+    let Some(shape) = shape.filter(|shape| shape.frame == [frame.0, frame.1]) else {
+        return buttons;
+    };
+    let (Some(scale), Some(top)) = (
+        disccraft_project::pasted_width_scale(frame, shape.widescreen, menu.widescreen),
+        buttons.last(),
+    ) else {
+        return buttons;
+    };
+    let left = top.rect.x;
+    buttons
+        .iter()
+        .map(|button| button.widened((scale, left), frame.0, shape.widescreen))
+        .collect()
 }
 
 impl Clip {
@@ -275,13 +366,7 @@ impl DiscCraftApp {
         indexes
             .iter()
             .filter_map(|index| menu.buttons.get(*index))
-            .map(|button| ClipButton {
-                label: button.label.clone(),
-                rect: button.rect,
-                target: button.link.clone(),
-                auto_activate: button.auto_activate,
-                button: Some(Box::new(button.clone())),
-            })
+            .map(ClipButton::of)
             .collect()
     }
 
@@ -294,7 +379,7 @@ impl DiscCraftApp {
         if buttons.is_empty() {
             return false;
         }
-        let clip = self.clip_of(buttons);
+        let clip = self.clip_of(menu, buttons);
         if let Some(text) = clipboard_text(&clip) {
             ctx.copy_text(text);
         }
@@ -309,9 +394,14 @@ impl DiscCraftApp {
         format!("{}:{}", std::process::id(), self.session.document())
     }
 
-    /// `buttons` with where they are from.
-    fn clip_of(&self, buttons: Vec<ClipButton>) -> Clip {
+    /// `buttons` copied on `menu`, with where they are from.
+    fn clip_of(&self, menu: MenuId, buttons: Vec<ClipButton>) -> Clip {
         let project = &self.session.project;
+        let frame = frame_size(&project.settings);
+        let shape = project.menu(menu).map(|found| ClipShape {
+            frame: [frame.0, frame.1],
+            widescreen: found.widescreen,
+        });
         let items = buttons
             .iter()
             .flat_map(|copy| {
@@ -332,6 +422,7 @@ impl DiscCraftApp {
             buttons,
             document: self.clip_document(),
             items,
+            shape,
         }
     }
 
@@ -356,6 +447,12 @@ impl DiscCraftApp {
         if let Some(menu) = self.edit_menu_target() {
             let (buttons, left_out) =
                 clip.for_project(&self.session.project, &self.clip_document());
+            // M6.1512: on a DVD's menu of the other shape, as wide on the screen.
+            let frame = frame_size(&self.session.project.settings);
+            let buttons = match self.session.project.menu(menu) {
+                Some(found) => widened_buttons(buttons, clip.shape, found, frame),
+                None => buttons,
+            };
             if self.add_button_copies(menu, &buttons) && left_out {
                 self.status =
                     tl!("Pasted from another project: the links to its items are not set here.")
@@ -377,6 +474,17 @@ impl DiscCraftApp {
 
     /// `clip` を `menu` の最後に足して、足したボタンを選ぶ。足したら `true`。
     fn add_button_copies(&mut self, menu: MenuId, clip: &[ClipButton]) -> bool {
+        let indexes = self.paste_button_copies(menu, clip);
+        let added = !indexes.is_empty();
+        if added {
+            self.set_button_selection(menu, indexes);
+        }
+        added
+    }
+
+    /// `clip` added at the end of `menu`'s buttons where there is room for them (as Paste puts them): the indexes of
+    /// those added.
+    pub(crate) fn paste_button_copies(&mut self, menu: MenuId, clip: &[ClipButton]) -> Vec<usize> {
         let existing: Vec<Rect> = self
             .session
             .project
@@ -386,14 +494,14 @@ impl DiscCraftApp {
         let frame = frame_size(&self.session.project.settings);
         let Some(placed) = paste_positions(clip, &existing, frame) else {
             self.status = tl!("There is no room for the buttons on this menu").to_string();
-            return false;
+            return Vec::new();
         };
         let added = self.run_command(
             "menu.pasteButtons",
             crate::gui_params::paste_buttons(menu.0, &placed),
         );
         self.explain_overlap();
-        let indexes: Vec<usize> = added
+        added
             .as_ref()
             .and_then(|value| value.get("buttons"))
             .and_then(Value::as_array)
@@ -405,12 +513,7 @@ impl DiscCraftApp {
                     })
                     .collect()
             })
-            .unwrap_or_default();
-        let added = !indexes.is_empty();
-        if added {
-            self.set_button_selection(menu, indexes);
-        }
-        added
+            .unwrap_or_default()
     }
 
     /// 編集 ▸ すべてを選択。
@@ -517,14 +620,22 @@ impl DiscCraftApp {
             .collect();
         let moved = moved(&rects, dx, dy, frame);
         if moved != rects {
+            // M6.1505: presses one after another are one step, as Encore's one Ctrl+Z takes them back.
+            let chosen = rects
+                .iter()
+                .map(|(index, _)| crate::menu_choice::Chosen::Button(*index))
+                .collect();
+            let run = self.begin_nudge(menu.id, chosen);
             self.commit_button_rects(menu.id, &moved);
+            self.end_nudge(run);
         }
     }
 
     /// 整列と均等配置に要るだけボタンを選んでいるか（セーフエリアに相対的なら 1 つ、そうでなければ 2 つ）。
     pub(crate) fn can_arrange(&self, to_safe_area: bool) -> bool {
         let needed = if to_safe_area { 1 } else { 2 };
-        self.edit_menu_target().is_some() && self.selected_buttons.len() >= needed
+        (self.edit_menu_target().is_some() && self.selected_buttons.len() >= needed)
+            || self.can_arrange_choice(to_safe_area)
     }
 
     /// オブジェクト ▸ アレンジ。DiscCraft ではボタンの重ね順は番号なので、番号を並べ替える。
@@ -578,6 +689,10 @@ impl DiscCraftApp {
         let Some(menu) = self.edit_menu_target() else {
             return;
         };
+        // M6.1497 (9.126): texts, images and layers chosen with them: all of it, as Encore aligns them.
+        if self.align_menu_choice(align) {
+            return;
+        }
         if !self.can_arrange(self.align_to_safe_area) {
             self.status = tl!("Select two or more buttons").to_string();
             return;
@@ -599,6 +714,9 @@ impl DiscCraftApp {
         let Some(menu) = self.edit_menu_target() else {
             return;
         };
+        if self.distribute_menu_choice(axis) {
+            return;
+        }
         if !self.can_arrange(self.distribute_to_safe_area) {
             self.status = tl!("Select two or more buttons").to_string();
             return;

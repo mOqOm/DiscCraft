@@ -13,12 +13,15 @@ use crate::{CommandResult, CommandSpec, Session};
 use disccraft_build::StopItem;
 use disccraft_project::{DiscKind, MenuId, Project, Timeline, TimelineId};
 use disccraft_vm::{
-    BdDisc, BdLocation, BdState, BdVm, DiscFiles, DiscModel, Key, Location, Registers, Vm,
-    load_bdmv_from, load_video_ts_from,
+    BdDisc, BdLocation, BdState, BdVm, DiscFiles, DiscModel, Key, Location, MenuStart, Registers,
+    Vm, load_bdmv_from, load_video_ts_from,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+mod menu_play;
+use menu_play::MenuPlay;
 
 /// プレビューの状態。
 pub(crate) struct Preview {
@@ -43,6 +46,8 @@ pub(crate) struct Preview {
     project: Option<Box<Project>>,
     /// プロジェクトから開いたとき、ビルドがディスクに入れないもの。
     left_off: Vec<disccraft_build::LeftOff>,
+    /// M6.1538: the menu's play, in a preview of the project (not of a built disc).
+    menu_play: Option<MenuPlay>,
 }
 
 /// ビルドした Blu-ray のプレビュー: ナビゲーション、今の状態、プレイリストとプロジェクトの対応。
@@ -138,10 +143,14 @@ fn bd_layout(project: &Project) -> BdLayout {
 }
 
 /// `path` のビルドしたディスク（M6.631: フォルダー、ディスクイメージ、DDP イメージのフォルダー。イメージは中を
-/// 直接読む）と、それが Blu-ray（`index.bdmv` のある `BDMV`）か。DVD は `VIDEO_TS` フォルダーのファイル。
-fn built_disc(path: &Path) -> Result<(DiscFiles, bool), String> {
+/// 直接読む）と、それが Blu-ray（`index.bdmv` のある `BDMV`）か。DVD は `VIDEO_TS` フォルダーのファイル。M6.1532: DVD と
+/// Blu-ray の両方があるフォルダー（DVD のあった場所にビルドした Blu-ray。どちらのビルドもほかの種類を消さない）では、
+/// プロジェクトの種類 `kind` のほう（`check-disc` とビルドパネルの検査、ソースからのビルドと同じ）。いつも Blu-ray だった。
+fn built_disc(path: &Path, kind: DiscKind) -> Result<(DiscFiles, bool), String> {
     let files = DiscFiles::open(path).map_err(|error| error.to_string())?;
-    if files.has("index.bdmv") || files.has("BDMV/index.bdmv") {
+    let blu_ray = files.has("index.bdmv") || files.has("BDMV/index.bdmv");
+    let dvd = files.has("VIDEO_TS.IFO") || files.has("VIDEO_TS/VIDEO_TS.IFO");
+    if blu_ray && !(dvd && kind == DiscKind::Dvd) {
         Ok((files, true))
     } else if files.has("VIDEO_TS.IFO") {
         Ok((files, false))
@@ -420,6 +429,7 @@ impl Default for Preview {
             bd: None,
             project: None,
             left_off: Vec::new(),
+            menu_play: None,
         }
     }
 }
@@ -514,6 +524,7 @@ impl Preview {
             *slot = u16::from(level);
         }
         self.model = Some(model);
+        self.menu_play = None;
         self.bluray = false;
         self.popups = Vec::new();
         self.popup = None;
@@ -531,6 +542,7 @@ impl Preview {
     ) -> Result<(), String> {
         let bd = BdPreview::open(files, project, player)?;
         self.model = None;
+        self.menu_play = None;
         self.location = Location::Stopped;
         self.registers = Registers::default();
         self.bluray = true;
@@ -597,9 +609,9 @@ impl Preview {
                 button,
             } if shown == pgcn || pages.contains(&shown) => self.popup = Some((shown, button)),
             location => {
+                let (registers, start) = (vm.registers(), vm.menu_start());
                 self.popup = None;
-                self.location = location;
-                self.registers = vm.registers();
+                self.gone((location, registers), start, Some(key));
             }
         }
         Ok(true)
@@ -677,8 +689,8 @@ impl Preview {
         }
         .map_err(|error| error.to_string())?;
 
-        self.location = *vm.location();
-        self.registers = vm.registers();
+        let start = vm.menu_start();
+        self.gone((*vm.location(), vm.registers()), start, Some(key));
         Ok(())
     }
 
@@ -756,9 +768,27 @@ impl Preview {
                 break;
             }
         }
-        self.location = *vm.location();
-        self.registers = vm.registers();
+        let start = vm.menu_start();
+        self.gone((*vm.location(), vm.registers()), start, None);
         Ok(())
+    }
+
+    /// M6.1528: the state where the disc goes on by itself when the title that plays has played into its chapter `chapter`
+    /// ([`Self::played_into`]), or without one to its end (M6.1538: a menu's, when one play of it is over); the preview stays
+    /// where it is. For what comes next to be made ready.
+    fn goes_on_to(&mut self, chapter: Option<u16>) -> Result<Value, String> {
+        let kept = (self.location, self.registers, self.popup, self.menu_play);
+        let disc = self.bd.as_ref().map(|bd| bd.state.clone());
+        let gone = match chapter {
+            Some(chapter) => self.played_into(chapter),
+            None => self.press("finish"),
+        };
+        let state = gone.map(|()| self.state());
+        (self.location, self.registers, self.popup, self.menu_play) = kept;
+        if let (Some(bd), Some(disc)) = (self.bd.as_mut(), disc) {
+            bd.state = disc;
+        }
+        state
     }
 
     /// プレーヤーのオーディオ / 字幕のキー: オーディオトラック（1〜8）と字幕トラック（1〜32、`Some(None)` は消す）。
@@ -805,6 +835,8 @@ impl Preview {
         {
             let left = self.left_off.iter().map(super::build::left_off_json);
             let _ = state.insert("leftOff".to_string(), Value::Array(left.collect()));
+            // (A built Blu-ray does not tell it.)
+            let _ = state.entry("menuPlay").or_insert(Value::Null);
         }
         state
     }
@@ -856,6 +888,10 @@ impl Preview {
         map.insert("location".to_string(), location_value(self.location));
         map.insert("bluray".to_string(), Value::Bool(self.bluray));
         map.insert(
+            "menuPlay".to_string(),
+            self.menu_play.map_or(Value::Null, MenuPlay::state),
+        );
+        map.insert(
             "popup".to_string(),
             self.popup.map_or(
                 Value::Null,
@@ -899,6 +935,7 @@ impl Preview {
         self.location = Location::Stopped;
         self.popup = None;
         self.bd = None;
+        self.menu_play = None;
         self.project = None;
         self.left_off = Vec::new();
     }
@@ -1028,7 +1065,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Open Preview",
         menu: &["Preview"],
         shortcut: None,
-        params: r#"{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV, a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "from"?: {"menu"|"timeline"|"slideshow"|"chapterPlaylist": id} (an item of the project, in place of menu and title, also one that is left off the disc), "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}"#,
+        params: r#"{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV (one that holds a VIDEO_TS too: the disc of the project's kind), a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "from"?: {"menu"|"timeline"|"slideshow"|"chapterPlaylist": id} (an item of the project, in place of menu and title, also one that is left off the disc), "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}"#,
         enabled: always_enabled,
         run: run_open,
         journal: false,
@@ -1038,7 +1075,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Remote Control Key",
         menu: &["Preview"],
         shortcut: None,
-        params: r#"{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"|"1" to "9" (the menu's button of that number, pressed)}"#,
+        params: r#"{"key": "up"|"down"|"left"|"right"|"enter"|"finish" (what plays has ended: a title, or one play of a menu)|"menu"|"title"|"next"|"previous"|"1" to "9" (the menu's button of that number, pressed)}"#,
         enabled: enabled_open,
         run: run_key,
         journal: false,
@@ -1068,7 +1105,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Preview State",
         menu: &["Preview"],
         shortcut: None,
-        params: "{}",
+        params: r#"{"next"?: "end" | n (where the disc goes on by itself: the state when the title or the menu that plays has played to its end, or the title into its chapter n; the preview stays where it is)} → {…, "menuPlay": {"play": n (goes up with every play of a menu), "from": seconds (where in the menu the play starts: 0, or its loop point), "seconds": s | null (where it ends: "finish" is what comes then; null: the menu stays until a button is pressed)} | null (no menu, or a built disc)}"#,
         enabled: always_enabled,
         run: run_state,
         journal: false,
@@ -1157,7 +1194,10 @@ fn run_open(session: &mut Session, params: &Value) -> CommandResult {
     } else {
         None
     };
-    let built = path.map(|path| built_disc(Path::new(&path))).transpose()?;
+    let kind = session.project.settings.kind;
+    let built = path
+        .map(|path| built_disc(Path::new(&path), kind))
+        .transpose()?;
     match built {
         // ビルドした Blu-ray: HDMV の解釈器で。
         Some((files, true)) => {
@@ -1197,6 +1237,7 @@ fn run_open(session: &mut Session, params: &Value) -> CommandResult {
             session.preview.set_country(country);
             session.preview.set_bluray(&project);
             session.preview.set_project(project, left_off);
+            session.preview.follow_menus();
         }
     }
     Ok(session.preview.state())
@@ -1247,8 +1288,20 @@ fn run_streams(session: &mut Session, params: &Value) -> CommandResult {
     Ok(session.preview.state())
 }
 
-fn run_state(session: &mut Session, _params: &Value) -> CommandResult {
-    Ok(session.preview.state())
+fn run_state(session: &mut Session, params: &Value) -> CommandResult {
+    let next = match params.get("next") {
+        None | Some(Value::Null) => return Ok(session.preview.state()),
+        Some(Value::String(end)) if end == "end" => None,
+        Some(chapter) => Some(
+            chapter
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or_else(|| {
+                    "parameter \"next\" must be \"end\" or a chapter number".to_string()
+                })?,
+        ),
+    };
+    session.preview.goes_on_to(next)
 }
 
 fn run_close(session: &mut Session, _params: &Value) -> CommandResult {
@@ -1407,6 +1460,56 @@ mod tests {
         );
         preview.press("finish")?;
         assert_eq!(location_of(&preview.state()), None, "stopped, not the menu");
+        Ok(())
+    }
+
+    /// M6.1528: `preview.state` with `next` says where the disc goes on by itself, and the preview stays where it was with its
+    /// registers: title 1 sets GPRM7 and plays title 2 only while GPRM7 is 0, so a register left set would change the answer.
+    #[test]
+    fn where_the_disc_goes_on_is_asked_without_going_there() -> Result<(), Box<dyn Error>> {
+        let mut disc = sample_disc();
+        disc.first_play = vec![[0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]];
+        let menu = vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]];
+        disc.titles = vec![
+            TitleModel {
+                prohibited_ops: 0,
+                pre: Vec::new(),
+                post: vec![
+                    // if (GPRM7 != GPRM5) Exit
+                    [0x30, 0x31, 0x00, 0x00, 0x00, 0x00, 0x07, 0x05],
+                    [0x71, 0x00, 0x00, 0x07, 0x00, 0x01, 0x00, 0x00],
+                    [0x30, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00],
+                ],
+                chapters: 2,
+                menu_remote: menu.clone(),
+                cell_commands: Vec::new(),
+            },
+            TitleModel {
+                prohibited_ops: 0,
+                pre: Vec::new(),
+                post: Vec::new(),
+                chapters: 1,
+                menu_remote: menu,
+                cell_commands: Vec::new(),
+            },
+        ];
+        let mut session = Session::new();
+        session.preview = Preview::with_model(disc)?;
+        let at = |title, chapter| Some(Location::Title { title, chapter });
+        let before = session.preview.state();
+        assert_eq!(location_of(&before), at(1, 1));
+        for _ in 0..2 {
+            let end = super::run_state(&mut session, &json!({ "next": "end" }))?;
+            assert_eq!(location_of(&end), at(2, 1));
+            let chapter = super::run_state(&mut session, &json!({ "next": 2 }))?;
+            assert_eq!(location_of(&chapter), at(1, 2));
+            assert_eq!(super::run_state(&mut session, &json!({}))?, before);
+        }
+        for wrong in [json!("start"), json!(-1), json!(70_000), json!(1.5)] {
+            assert!(super::run_state(&mut session, &json!({ "next": wrong })).is_err());
+        }
+        session.preview.press("finish")?;
+        assert_eq!(location_of(&session.preview.state()), at(2, 1));
         Ok(())
     }
 

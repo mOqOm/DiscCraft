@@ -108,7 +108,8 @@ pub struct DiscCraftApp {
     /// Whether a modal dialog was open in the main window at the end of its last pass: the panels in their own OS
     /// windows take no input meanwhile (M9.55).
     pub(crate) modal_open: bool,
-    /// M6.1445: what had the keyboard at the start of the last pass with no modal dialog open ([`Self::give_focus_back`]).
+    /// M6.1445: what had the keyboard at the start of the last pass with no modal dialog open ([`Self::give_focus_back`]):
+    /// egui's widget, where the keyboard is its own (M6.1554).
     focus_before_dialog: Option<egui::Id>,
     /// M6.1445: what had the keyboard when the modal dialog open now opened (`Some(None)`: nothing), to have it back
     /// when the dialog closes.
@@ -176,6 +177,8 @@ pub struct DiscCraftApp {
     pub(crate) pending_action: Option<crate::confirm::PendingAction>,
     /// M6.688: an action that ends the project, asked while a build, Transcode Now or Render of it runs (Stop / Cancel).
     pub(crate) stop_prompt: Option<crate::confirm::PendingAction>,
+    /// M6.1504: a save over another program's save of the project's file, waiting on whether to replace it.
+    pub(crate) outside_prompt: Option<crate::saved_outside::OutsidePrompt>,
     /// M6.1307: a Delete that takes timelines, waiting on the question asked for each (Encore's).
     pub(crate) pending_removal: Option<crate::confirm::PendingRemoval>,
     /// M6.1307: the question was answered Yes for every timeline of the Delete being made.
@@ -214,6 +217,9 @@ pub struct DiscCraftApp {
     /// Audio Hardware Settings (M6.1315, opened from Preferences ▸ Audio/Video Output) while it is open: the device
     /// and the buffer size chosen in it, kept on OK.
     pub(crate) audio_hardware: Option<crate::prefs::AudioHardware>,
+    /// Reset Warning Dialogs (M6.1489, opened from Preferences ▸ General) while it is open: the warnings it lists, each
+    /// ticked or not.
+    pub(crate) reset_warnings: Option<crate::prefs::ResetWarnings>,
     /// 環境設定 ▸ タイムライン（起動時に読み、変えたら保存する）。
     pub(crate) timeline_prefs: crate::workspace::TimelinePrefs,
     /// Preferences ▸ Preview: the player the previews stand for.
@@ -276,12 +282,13 @@ pub struct DiscCraftApp {
     pub(crate) tool: crate::menu_text::Tool,
     /// The tool's key held down (the tool before it comes back).
     pub(crate) held_tool: Option<crate::menu_text::HeldTool>,
-    /// メニュービューアで選んでいるテキスト（ビューアのメニューのテキストの番号）。
-    pub(crate) selected_text: Option<usize>,
+    /// メニュービューアで選んでいるテキスト（ビューアのメニューのテキストの番号。選んだ順で、最後が主）。M6.1496: いくつも
+    /// 選べる（ダイレクト選択ツールの枠と Shift のクリック。docs/encore-behavior.md 9.126）。
+    pub(crate) selected_texts: Vec<usize>,
     /// ドラッグ中のテキスト。
     pub(crate) text_drag: Option<crate::menu_text::TextDrag>,
-    /// メニュービューアで選んでいる画像 / シェイプ（番号）。
-    pub(crate) selected_graphic: Option<usize>,
+    /// メニュービューアで選んでいる画像 / シェイプ（番号。選んだ順で、最後が主）。M6.1496: いくつも選べる。
+    pub(crate) selected_graphics: Vec<usize>,
     /// ドラッグ中の画像 / シェイプ。
     pub(crate) graphic_drag: Option<crate::menu_graphic::GraphicDrag>,
     /// ダイレクト選択ツールで選んでいる、選んでいるボタンの中の部品（文字 / ビデオサムネール）。
@@ -292,6 +299,10 @@ pub struct DiscCraftApp {
     pub(crate) selected_psd_layers: Vec<u32>,
     /// M6.1331: ダイレクト選択ツールで動かしている / 拡大・縮小している PSD のレイヤー。
     pub(crate) layer_drag: Option<crate::psd_layer_tool::LayerDrag>,
+    /// M6.1497: ダイレクト選択ツールでまとめて動かしている、メニューで選んだもの（文字、画像、ボタン、PSD のレイヤー）。
+    pub(crate) choice_drag: Option<crate::menu_choice::ChoiceDrag>,
+    /// M6.1497: 続けた矢印キーで動かしたもの（続けた押しを 1 回の取り消しに）。
+    pub(crate) nudge_run: Option<crate::menu_choice::NudgeRun>,
     /// 回転ツールで回しているテキスト / 画像。
     pub(crate) rotate_drag: Option<crate::menu_tools::RotateDrag>,
     /// 最後に押したパネル（Encore と同じく、Delete キーなどはこのパネルの選択に効く）。
@@ -460,6 +471,9 @@ pub struct DiscCraftApp {
     /// M6.1348: 再生ヘッドが、ビデオ、音、字幕の終わりより後（終わりより後に残ったチャプターの黒）にあるタイムライン（最後に
     /// 描いたとき）。Encore と同じく、そこでは チャプターポイントを追加 が灰色。
     pub(crate) playhead_past_content: Option<TimelineId>,
+    /// M6.1487: タイムラインビューアで選んでいるチャプターポイント（タイムラインと番号。最後に描いたとき）。Encore と同じく、
+    /// ビューアで何も選んでいないとき 編集 ▸ クリア が灰色。
+    pub(crate) viewer_chapter: Option<(TimelineId, usize)>,
     /// Which audio tracks are DTS, by their files and their sound stream (M6.1040).
     pub(crate) dts_tracks:
         std::cell::RefCell<std::collections::HashMap<(Vec<std::path::PathBuf>, u32), bool>>,
@@ -484,6 +498,13 @@ pub struct DiscCraftApp {
     >,
     /// ビルド結果のプレビューで再生しているタイトル。
     pub(crate) preview_playback: Option<crate::preview_playback::PreviewPlayback>,
+    /// What the title or menu that the preview starts next comes after (M6.1521: its sound output, M6.1528: and what was made
+    /// ready).
+    pub(crate) preview_before: Option<crate::preview_playback::Before>,
+    /// The preview goes on over a join now (M6.1528).
+    pub(crate) preview_joining: bool,
+    /// When a lost sound output was last looked for, and when it last came back (M6.1528).
+    pub(crate) sound_returns: (Option<std::time::Instant>, Option<std::time::Instant>),
     /// プロジェクトプレビューの窓（開いているときだけ）。
     pub(crate) project_preview: Option<crate::project_preview::ProjectPreview>,
     /// プレビューのタイトルの再生を一時停止している。
@@ -506,11 +527,16 @@ pub struct DiscCraftApp {
     pub(crate) selected_buttons: Vec<usize>,
     /// M6.593: what is being typed in a name or button text field, until it is committed ([`PendingText`]).
     pub(crate) pending_text: Option<PendingText>,
+    /// M6.1518: whether the Properties panel's **Name** or **Button text** field was drawn on this pass (what is typed
+    /// there is committed on the next pass when it was not: [`Self::commit_hidden_typing`]).
+    pub(crate) typed_field_shown: bool,
     /// 編集 ▸ コピー / 切り取りしたボタン。
     pub(crate) button_clipboard: crate::button_edit::Clip,
     /// The layer last copied or cut (Edit ▸ Paste as Subpicture makes it a button's subpicture): a graphic layer, or
     /// (M6.1386) a layer of a menu's PSD.
     pub(crate) layer_clipboard: Option<crate::menu_graphic::CopiedLayer>,
+    /// M6.1498: what Edit ▸ Copy kept of what the direct selection tool chose on a menu together, for Edit ▸ Paste.
+    pub(crate) choice_clipboard: Option<crate::menu_choice::CopiedChoice>,
     /// M6.1318: the Character panel menu's Show Asian Text Options (Encore's): whether the panel shows Tsume,
     /// Mojikumi and Kinsoku. `None` follows the interface's language (on in Japanese, as in Encore's Japanese version).
     pub(crate) asian_text_options: Option<bool>,
@@ -675,6 +701,11 @@ pub struct DiscCraftApp {
     /// Whether each video asset would fit a DVD and a Blu-ray as it is (`asset.transcodeStatus`'s "fitsDvd" and
     /// "fitsBluray"), whether or not a preset of its own transcodes it all the same.
     pub(crate) transcode_fits: BTreeMap<u64, (bool, bool)>,
+    /// M6.1478: what a build takes out into its cache of the videos that go on a DVD as they are, and is not there yet
+    /// (`asset.transcodeStatus`'s "takenOutBytes", worked out off this thread: it reads the files), for the check of the
+    /// room before a build. M6.1530: and all else it makes there but the titles a Blu-ray encodes itself
+    /// (`disccraft_build::room::taken_out`).
+    pub(crate) taken_out: u64,
     /// Why a video that is otherwise a DVD's is converted for one (`asset.transcodeStatus`'s "dvdReason", M6.1033).
     pub(crate) dvd_reasons: BTreeMap<u64, Value>,
     /// トランスコードステータスを問い合わせたときのビルドの出力先。変わったら問い合わせ直す。
@@ -805,6 +836,7 @@ impl DiscCraftApp {
             check_window: crate::check_window::CheckWindow::default(),
             pending_action: None,
             stop_prompt: None,
+            outside_prompt: None,
             pending_removal: None,
             removal_asked: false,
             pending_set_removal: None,
@@ -823,6 +855,7 @@ impl DiscCraftApp {
             allow_close: false,
             prefs: crate::prefs::PrefsWindow::default(),
             audio_hardware: None,
+            reset_warnings: None,
             timeline_prefs: crate::workspace::load_timeline_prefs(),
             preview_prefs: crate::workspace::load_preview_prefs(),
             library: crate::library_panel::LibraryState {
@@ -852,6 +885,9 @@ impl DiscCraftApp {
             clip_cache: crate::playback::ClipCache::default(),
             bd_mismatch_cache: std::collections::HashMap::new(),
             preview_playback: None,
+            preview_before: None,
+            preview_joining: false,
+            sound_returns: (None, None),
             project_preview: None,
             preview_paused: false,
             preview_order: None,
@@ -861,13 +897,15 @@ impl DiscCraftApp {
             menu_zoom: crate::monitor::MonitorZoom::Fit,
             tool: crate::menu_text::Tool::Selection,
             held_tool: None,
-            selected_text: None,
+            selected_texts: Vec::new(),
             text_drag: None,
-            selected_graphic: None,
+            selected_graphics: Vec::new(),
             graphic_drag: None,
             selected_part: None,
             selected_psd_layers: Vec::new(),
             layer_drag: None,
+            choice_drag: None,
+            nudge_run: None,
             part_drag: None,
             rotate_drag: None,
             active_panel: None,
@@ -913,6 +951,7 @@ impl DiscCraftApp {
             chosen_tracks: std::collections::HashMap::new(),
             playhead_in_gap: None,
             playhead_past_content: None,
+            viewer_chapter: None,
             dts_tracks: std::cell::RefCell::default(),
             subtitle_edit: None,
             font_families: None,
@@ -959,8 +998,10 @@ impl DiscCraftApp {
             popup_pages: crate::popup_prepare::PopupPages::default(),
             selected_buttons: Vec::new(),
             pending_text: None,
+            typed_field_shown: false,
             button_clipboard: crate::button_edit::Clip::default(),
             layer_clipboard: None,
+            choice_clipboard: None,
             asian_text_options: None,
             character_change: None,
             character_format: None,
@@ -1044,6 +1085,7 @@ impl DiscCraftApp {
             transcode_queue: Vec::new(),
             transcode_queue_checked: None,
             transcode_fits: BTreeMap::new(),
+            taken_out: 0,
             dvd_reasons: BTreeMap::new(),
             transcode_for: None,
             transcode_dirty: true,
@@ -1120,6 +1162,13 @@ impl DiscCraftApp {
     /// nowhere, and the next arrow or Delete went to no panel until a click. Only while nothing else took the keyboard,
     /// and only to what is still drawn. Read at the start of the pass, before this pass's dialogs are drawn: the pass a
     /// dialog opens in has already moved the keyboard into it.
+    ///
+    /// M6.1554: not to a Craft control of a panel (a combo box of Properties), whose keyboard is egui's focus on the
+    /// window's arena, the dock's widget: craft-ui gives that back itself when its dialog had the keyboard, and when the
+    /// dialog never had it (the Build Progress dialog), craft-ui has let the control go by the time it closes. The arena
+    /// given egui's focus then has the keyboard on a stop of its own, the splitter between the Tools panel and the
+    /// panels, with craft-ui's ring round it (seen in the gaps between the panels). The keyboard goes nowhere then, as
+    /// it did before M6.1445.
     fn give_focus_back(&mut self, ctx: &egui::Context) {
         let focused = ctx.memory(|memory| memory.focused());
         if craft_ui::runtime::overlay::any_open(ctx, craft_ui::runtime::overlay::OpenFilter::Modal)
@@ -1135,7 +1184,9 @@ impl DiscCraftApp {
         {
             ctx.memory_mut(|memory| memory.request_focus(opener));
         }
-        self.focus_before_dialog = ctx.memory(|memory| memory.focused());
+        self.focus_before_dialog = ctx.memory(|memory| memory.focused()).filter(|focused| {
+            craft_ui::runtime::focus::focused_rec(ctx).is_none_or(|rec| rec.stop.id == *focused)
+        });
     }
 
     /// Draws the whole UI.
@@ -1178,7 +1229,7 @@ impl DiscCraftApp {
         // M9.74: the control channel's requests run on this pass, against the project the window shows.
         self.serve_control(ui);
         // M6.593: text typed for something no longer selected is committed to it.
-        self.commit_pending_text();
+        self.commit_hidden_typing();
         // M15.1: the user manual's screenshot script, when one runs.
         self.play_capture(ui);
 
@@ -1277,6 +1328,7 @@ impl DiscCraftApp {
         self.recovery_ui(ui);
         self.show_welcome(ui);
         self.show_confirm(ui);
+        self.show_outside_prompt(ui);
         self.show_stop_prompt(ui);
         self.show_put_off_wait(ui);
         self.show_removal_prompt(ui);
@@ -1605,6 +1657,8 @@ impl DiscCraftApp {
         save_as: bool,
         after: Option<crate::confirm::PendingAction>,
     ) {
+        // M6.1511: with what is typed in a field.
+        self.commit_typing();
         if save_as || self.session.path.is_none() {
             ask(
                 FileDialog::save().filter(tl!("DiscCraft project"), &["dcproj"]),
@@ -1620,9 +1674,12 @@ impl DiscCraftApp {
         self.save_project_now();
     }
 
-    /// Saves the project to its file now.
+    /// Saves the project to its file now (M6.1504: once asked, when another program saved it after it was opened here).
     fn save_project_now(&mut self) {
         let target = self.session.path.clone().unwrap_or_default();
+        if self.asks_before_saving_over(&target, &mut None) {
+            return;
+        }
         let result = self.session.save(None);
         self.saved(&target, result);
     }
@@ -1644,13 +1701,17 @@ impl DiscCraftApp {
         self.save_project_to_now(ctx, path, after);
     }
 
-    /// [`Self::save_project_to`] now.
+    /// [`Self::save_project_to`] now. M6.1504: over the project's own file, once asked when another program saved it after
+    /// it was opened here (Save As to another file is asked by the system's Save dialog).
     fn save_project_to_now(
         &mut self,
         ctx: &Context,
         path: &Path,
-        after: Option<crate::confirm::PendingAction>,
+        mut after: Option<crate::confirm::PendingAction>,
     ) {
+        if self.asks_before_saving_over(path, &mut after) {
+            return;
+        }
         let result = self.save_taking_caches(path);
         self.saved(path, result);
         if !self.session.dirty
@@ -1827,6 +1888,7 @@ impl DiscCraftApp {
         // (Copied buttons say which project they are from, `button_edit::Clip`.)
         self.link_clipboard = None;
         self.layer_clipboard = None;
+        self.choice_clipboard = None;
         self.last_menu = None;
         self.last_timeline = None;
         self.last_slideshow = None;
@@ -1924,6 +1986,7 @@ impl DiscCraftApp {
         self.build_done = None;
         self.preview = PreviewState::default();
         self.preview_motion = None;
+        self.preview_before = None;
         self.preview_order = None;
         self.preview_resume = None;
         self.preview_paused = false;
@@ -1968,8 +2031,8 @@ impl DiscCraftApp {
         self.clip_selection = None;
         self.clip_picks = None;
         self.chapter_picks = None;
-        self.selected_text = None;
-        self.selected_graphic = None;
+        self.selected_texts.clear();
+        self.selected_graphics.clear();
         self.selected_part = None;
         self.selected_psd_layers.clear();
         self.pending_text = None;
@@ -1979,6 +2042,8 @@ impl DiscCraftApp {
         self.graphic_drag = None;
         self.part_drag = None;
         self.layer_drag = None;
+        self.choice_drag = None;
+        self.nudge_run = None;
         self.rotate_drag = None;
         self.route_drag = None;
         self.guide_drag = None;
@@ -2170,8 +2235,8 @@ impl DiscCraftApp {
         self.slide_focus = None;
         self.slide_picks.clear();
         self.selected_buttons.clear();
-        self.selected_text = None;
-        self.selected_graphic = None;
+        self.selected_texts.clear();
+        self.selected_graphics.clear();
         self.selected_part = None;
         self.selected_psd_layers.clear();
         if self.selection == selection {
@@ -3137,6 +3202,30 @@ impl DiscCraftApp {
 
     /// M6.593: commits [`PendingText`] when what it was typed for is no longer what the Properties panel shows.
     pub(crate) fn commit_pending_text(&mut self) {
+        self.commit_pending(false);
+    }
+
+    /// [`Self::commit_pending_text`] at the start of a pass, and M6.1518 (docs/encore-behavior.md 9.132): what is typed
+    /// in a field the last pass did not draw (another tab of the Properties panel's group clicked, the panel closed or
+    /// under a frame maximized), as Encore's field commits when another tab of its group is clicked. It was kept
+    /// with the name as it was until a click elsewhere, a save or a close.
+    fn commit_hidden_typing(&mut self) {
+        if std::mem::take(&mut self.typed_field_shown) {
+            self.commit_pending_text();
+        } else {
+            self.commit_typing();
+        }
+    }
+
+    /// M6.1511: commits what is typed in the Properties panel's **Name** or **Button text** field, also while the field
+    /// still has the keyboard: before a save (it saved the name as it was, and the project was left as saved, so that
+    /// an exit after it asked nothing and what was typed was lost) and before a close, an exit or another project.
+    pub(crate) fn commit_typing(&mut self) {
+        self.commit_pending(true);
+    }
+
+    /// [`Self::commit_pending_text`], or with `shown` also the text of what the Properties panel shows.
+    fn commit_pending(&mut self, shown: bool) {
         let Some(pending) = self.pending_text.take() else {
             return;
         };
@@ -3146,7 +3235,7 @@ impl DiscCraftApp {
                 text,
                 together,
             } => {
-                if self.selection == *item {
+                if self.selection == *item && !shown {
                     self.pending_text = Some(pending);
                     return;
                 }
@@ -3168,6 +3257,7 @@ impl DiscCraftApp {
             PendingText::ButtonText { menu, button, text } => {
                 if self.selection == Selection::Menu(*menu)
                     && self.selected_buttons.last() == Some(button)
+                    && !shown
                 {
                     self.pending_text = Some(pending);
                     return;
@@ -3379,6 +3469,19 @@ impl DiscCraftApp {
     /// among them, every row chosen with it. A folder does not go into itself or one inside it, and what is in a folder
     /// that moves goes along in it.
     pub(crate) fn move_chosen_to(&mut self, id: u64, folder: Option<u64>) {
+        for item in self.moved_to(id, folder) {
+            let _ = self.run_command(
+                "project.moveToFolder",
+                json!({ "id": item, "folder": folder }),
+            );
+        }
+    }
+
+    /// M6.1509: what [`Self::move_chosen_to`] moves into `folder` (`None`: the project's root) for the row `id`: it, or
+    /// the rows chosen with it (M6.1269), but for what is there already, a folder into itself or into one inside it,
+    /// and what moves with a folder that moves (M6.1518: a chapter playlist moves too, as in Encore). Nothing: the row
+    /// of **Move to Folder ▸** is grey (it ran the command with nothing to move, “Command succeeded”).
+    pub(crate) fn moved_to(&self, id: u64, folder: Option<u64>) -> Vec<u64> {
         let chosen: Vec<u64> = self
             .project_chosen()
             .into_iter()
@@ -3395,10 +3498,12 @@ impl DiscCraftApp {
             .copied()
             .filter(|item| project.folders.contains_key(item))
             .collect();
-        let ids: Vec<u64> = moving
+        moving
             .iter()
             .copied()
             .filter(|item| {
+                // What a folder can hold: an item of the project, or a folder.
+                let held = project.item_exists(*item) || project.folders.contains_key(item);
                 // Into itself, or into a folder inside it.
                 let into_itself =
                     folder.is_some_and(|target| project.folder_is_inside(target, *item));
@@ -3413,15 +3518,9 @@ impl DiscCraftApp {
                         .iter()
                         .any(|other| *other != *item && project.folder_is_inside(parent, *other))
                 });
-                !into_itself && !carried
+                held && parent != folder && !into_itself && !carried
             })
-            .collect();
-        for item in ids {
-            let _ = self.run_command(
-                "project.moveToFolder",
-                json!({ "id": item, "folder": folder }),
-            );
-        }
+            .collect()
     }
 
     pub(crate) fn selection_key(&self) -> Option<(&'static str, u64)> {

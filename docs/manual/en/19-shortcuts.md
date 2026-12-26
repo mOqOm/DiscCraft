@@ -12,8 +12,13 @@ are pressed with fn on a Mac. ⌘M (New Menu), ⌘W (Close) and ⌥⌘H (Flip Ho
 DiscCraft's commands; the system's Minimize moves to ⌃⌘M and Hide Others goes without a shortcut. Some shortcuts (such as Ctrl+Z) do not work
 while entering text (Ctrl+Z then takes back typing in the field; once Enter applies the field, the field lets go of
 the keyboard and Ctrl+Z undoes the change. After Tab moves to the next field, Ctrl+Z / Shift+Ctrl+Z are Undo / Redo
-as long as nothing is typed there). DiscCraft has not
-been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
+as long as nothing is typed there). A text field's menu (a right-click, the context-menu key or Shift+F10 on it) has
+Undo, Redo, Cut, Copy, Paste, Delete and Select All, which work on what is typed; what is typed stays while the menu is
+open. In the Properties panel's **Name:** and **Button text:** fields, Esc puts the name back as it was, and a save, a
+close, an exit, the other keys that work there (those with Ctrl, Alt or a function key) and a command of the
+control channel ([21](21-mcp.md#21-using-disccraft-from-ai-agents-mcp)) while one has the keyboard apply
+what is typed there first, as does a click on another tab of the panel's group (**Character**, **Metadata** and the
+others). DiscCraft has not been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 
 ## 19.1 File and Project
 
@@ -42,7 +47,7 @@ been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 | Alt+Ctrl+R | ⌥⌘R | **Rename…** |
 | Ctrl+E | ⌘E | **Edit Original** |
 | Ctrl+W | ⌘W | **Close** (Closes the menu, timeline, slideshow, or chapter playlist shown in the viewer you clicked last; the one opened there before it is shown, if any. The items remain. With another panel in use, such as the Project panel, it does nothing.) |
-| Shift+Delete, Shift+Backspace | ⇧⌦, ⇧⌫ | **Ripple Delete** (Removes the selected clips in the Timeline Viewer, else the video clip under the playhead, and closes the gap behind them; a subtitle clip closes up only its track, and with several clips each track closes up on its own) |
+| Shift+Delete, Shift+Backspace | ⇧⌦, ⇧⌫ | **Ripple Delete** (Removes the selected clips in the Timeline Viewer and closes the gap behind them, and nothing with nothing selected; a subtitle clip closes up only its track, and with several clips each track closes up on its own) |
 | Alt+Shift+Ctrl+R / Alt+Shift+Ctrl+H | ⌥⇧⌘R / ⌥⇧⌘H | **Replace Asset…** / **Locate Asset…** (For the asset selected in the Project panel) |
 | Shift+`*` on the numeric keypad, Shift+Ctrl+8 | ⇧`*` on the numeric keypad, ⇧⌘8 | **Set Poster Frame** (For the chapter at the playhead. Pressing only `*` on the numeric keypad, or `*` on the main keyboard, adds a chapter point) |
 | Ctrl+F | ⌘F | **Update Markers from Source (Replace All Markers)** (For the timeline in the Timeline Viewer) |
@@ -118,7 +123,7 @@ along to the row they go to:
 | Enter / Space | Return / Space | The row that has the keyboard: choose it, as a click. In the Project panel Enter opens it, as a double-click (below) |
 | ← / → | ← / → | The row that has the keyboard: close / open its folder (Project panel) or its button's set (Layers) |
 | ← / → / ↑ / ↓, Home / End, Page Up / Page Down | ← / → / ↑ / ↓, Home / End, Page Up / Page Down | A slide's tile in the Slideshow Viewer: the slide as in the table below, the keyboard along |
-| Context-menu key / Shift+F10 | ⇧F10 | The context menu of what has the keyboard (in the Flowchart, of the chosen box; in the Timeline, at the playhead). ↓ goes into it, Esc closes it |
+| Context-menu key / Shift+F10 | ⇧F10 | The context menu of what has the keyboard (in the Flowchart, of the box chosen, the disc's with nothing else chosen, or of the button row chosen; in the Timeline, at the playhead, of the clip chosen alone, where **Clear Video Clip** and **Ripple Delete** are grey with a sound clip chosen; on a panel's tab, or on its group's strip of tabs, the menu the tab's right-click opens). ↓ goes into it, Esc closes it |
 
 A list is one stop of Tab, as the lists of Windows are: Tab goes into it on its chosen row (on its first row when none
 is chosen), the arrows go along inside it, and the next Tab leaves it (Shift+Tab the other way). While a row or a tile

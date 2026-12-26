@@ -16,7 +16,8 @@ use std::path::PathBuf;
 const WIDTH: f32 = 440.0;
 
 impl DiscCraftApp {
-    /// What a build started now writes: the disc, and the transcodes it has yet to make.
+    /// What a build started now writes: the disc, and the transcodes it has yet to make (M6.1478: and what it takes out
+    /// into the cache, as the transcode status last told).
     fn build_writes(&self) -> Vec<(PathBuf, u64)> {
         let (Some(options), Some(usage)) = (self.cache_options(), &self.usage) else {
             return Vec::new();
@@ -36,6 +37,7 @@ impl DiscCraftApp {
             menus: usage.menu_bytes,
             timeline: &|id| usage.timelines.get(&id.0).copied().unwrap_or(0),
             made_anew: &|asset| self.transcode.get(&asset.0) == Some(&TranscodeState::Untranscoded),
+            taken_out: self.taken_out,
         };
         let cache = disccraft_build::cache_dir(&options);
         writes_of(&self.session.project, &output, &cache, &sizes)
@@ -55,13 +57,14 @@ impl DiscCraftApp {
     }
 
     /// The dialog of [`Self::begin_build`] for a DVD without some of the project's features (M6.1304, Encore's): OK goes
-    /// on with the build (and with Don't show again ticked, the dialog is not shown again until Preferences ▸ General ▸
-    /// Reset Warning Dialogs), Cancel does not build. (The words are DiscCraft's: Encore's English ones were not seen.)
+    /// on with the build, Cancel does not build, and with Don't show again ticked the dialog is not shown again until
+    /// Preferences ▸ General ▸ Reset Warning Dialogs…, however it is closed. M6.1489 (docs/encore-behavior.md 9.125): the
+    /// title is Encore's English one; the words are DiscCraft's, which say what the DVD goes without.
     pub(crate) fn show_dvd_features_prompt(&mut self, ui: &mut egui::Ui) {
         let Some(mut hide) = self.dvd_features_prompt else {
             return;
         };
-        let answer = crate::widgets::dialog("dvd_features_prompt", tl!("Features Not Supported on DVD"))
+        let answer = crate::widgets::dialog("dvd_features_prompt", tl!("Non-DVD Feature Warning"))
             .button(tl!("OK"), DialogRole::Accept)
             .button(tl!("Cancel"), DialogRole::Cancel)
             .show(ui, |ui| {
@@ -72,16 +75,18 @@ impl DiscCraftApp {
                 ui.add_space(crate::theme::GAP);
                 let _ = ui.check(&mut hide, tl!("Don't show again"));
             });
-        match answer {
-            crate::widgets::DialogAnswer::Open => self.dvd_features_prompt = Some(hide),
-            crate::widgets::DialogAnswer::Picked(0) => {
-                self.dvd_features_prompt = None;
-                if hide && let Err(error) = crate::workspace::save_hide_dvd_features_warning(true) {
-                    self.status = error;
-                }
-                self.check_room();
-            }
-            _ => self.dvd_features_prompt = None,
+        if answer == crate::widgets::DialogAnswer::Open {
+            self.dvd_features_prompt = Some(hide);
+            return;
+        }
+        self.dvd_features_prompt = None;
+        // M6.1489 (docs/encore-behavior.md 9.125): as in Encore, Don't show again holds however the dialog is closed (OK,
+        // Cancel, Esc); it held with OK alone.
+        if hide && let Err(error) = crate::workspace::save_hide_dvd_features_warning(true) {
+            self.status = error;
+        }
+        if answer == crate::widgets::DialogAnswer::Picked(0) {
+            self.check_room();
         }
     }
 
@@ -164,9 +169,63 @@ mod tests {
         }
     }
 
+    /// M6.1478: the room the window asks for before a DVD's build counts what the build takes out into its cache of a
+    /// program stream that goes on the disc as it is (worked out with the transcode status, off the window's thread, as
+    /// it reads the file): all of the file before the first build, nothing after it. Four seconds of a DVD's MPEG-2 with
+    /// Dolby Digital, which ffmpeg makes (skipped without it).
+    #[test]
+    fn the_room_asked_for_counts_what_the_build_takes_out() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("room-taken-out").unwrap();
+        let path = dir.join("film.mpg");
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=size=720x480:rate=30000/1001", "-f", "lavfi", "-i"])
+            .args(["sine=frequency=440:sample_rate=48000", "-t", "4"])
+            .args(["-target", "ntsc-dvd", "-aspect", "4:3", "-bf", "0"])
+            .args(["-g", "15", "-sc_threshold", "1000000000"])
+            .arg(&path)
+            .status();
+        assert!(made.is_ok_and(|status| status.success()));
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let (asset, _) = crate::evening_tests::film(&mut window, &path, 0);
+        window.app.build_path = dir.join("Out").to_string_lossy().into_owned();
+        window.app.transcode_dirty = true;
+        let _ = window.settle();
+        assert_eq!(
+            window.app.transcode_state(asset),
+            Some(crate::project_panel::TranscodeState::Unneeded),
+            "it goes on the disc as it is"
+        );
+        let cache = disccraft_build::cache_dir(&window.app.cache_options().unwrap());
+        let file = std::fs::metadata(&path).unwrap().len();
+        let writes = window.app.build_writes();
+        assert_eq!(writes.get(1), Some(&(cache.clone(), file)), "{writes:?}");
+
+        window.app.begin_build();
+        assert!(window.app.build_job.is_running(), "{}", window.app.status);
+        while window.app.build_job.is_running() {
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = window.settle();
+        assert!(
+            window.app.status.starts_with("Build finished"),
+            "{}",
+            window.app.status
+        );
+        let again = window.app.build_writes();
+        assert_eq!(again.get(1), Some(&(cache, 0)), "{again:?}");
+    }
+
     /// M6.1304: as Encore's, a DVD build of a project with a pop-up menu first says the DVD is built without it; Cancel
     /// builds nothing, OK builds, and with Don't show again ticked it is not said again until Preferences ▸ General ▸
-    /// Reset Warning Dialogs. A Blu-ray, and a DVD without pop-up menus, are not asked.
+    /// Reset Warning Dialogs… (M6.1489: however it is closed, as in Encore). A Blu-ray, and a DVD without pop-up menus,
+    /// are not asked.
     #[test]
     fn a_dvd_with_a_popup_menu_says_so_first() {
         let dir = disccraft_test_support::TempDir::new("dvd-popup").unwrap();
@@ -199,7 +258,7 @@ mod tests {
         window.app.begin_build();
         let _ = window.settle();
         assert!(
-            window.shows("Features Not Supported on DVD"),
+            window.shows("Non-DVD Feature Warning"),
             "{:?}",
             window.shown
         );
@@ -208,6 +267,32 @@ mod tests {
         let _ = window.settle();
         assert_eq!(window.app.dvd_features_prompt, None);
         assert!(!window.app.build_job.is_running());
+        assert!(!crate::workspace::load_hide_dvd_features_warning());
+
+        // M6.1489 (docs/encore-behavior.md 9.125): as in Encore, Don't show again holds with Cancel and Esc too: no
+        // build, and the dialog is not shown again.
+        for escape in [false, true] {
+            window.app.begin_build();
+            let _ = window.settle();
+            let _ = window.click("Don't show again");
+            let _ = window.settle();
+            assert_eq!(window.app.dvd_features_prompt, Some(true));
+            if escape {
+                window.runtime_keys = true;
+                let _ = window.press(egui::Key::Escape, egui::Modifiers::NONE);
+                window.runtime_keys = false;
+            } else {
+                let _ = window.click("Cancel");
+            }
+            let _ = window.settle();
+            assert_eq!(window.app.dvd_features_prompt, None, "escape {escape}");
+            assert!(!window.app.build_job.is_running(), "escape {escape}");
+            assert!(
+                crate::workspace::load_hide_dvd_features_warning(),
+                "escape {escape}"
+            );
+            crate::workspace::save_hide_dvd_features_warning(false).unwrap();
+        }
 
         window.app.begin_build();
         let _ = window.settle();

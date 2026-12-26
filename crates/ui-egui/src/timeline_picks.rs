@@ -102,6 +102,28 @@ impl DiscCraftApp {
             .is_some_and(|(_, picks)| cut_takes(&picks))
     }
 
+    /// M6.1516: the video or sound clip chosen alone in the timeline the Edit menu acts on (as [`Self::several_chosen`]
+    /// gives several), which Encore CS6's Edit ▸ Cut, Copy and Ripple Delete take in the Timeline panel
+    /// (docs/encore-behavior.md 9.130). A subtitle clip alone is [`Self::chosen_subtitle_clip`]'s.
+    pub(crate) fn clip_chosen_alone(&self) -> Option<(TimelineId, ClipPick)> {
+        let id = self.subtitle_edit_timeline()?;
+        let picks = self.chosen_clips(id);
+        if self.several_in(id, &picks) {
+            return None;
+        }
+        match picks.as_slice() {
+            [pick @ (ClipPick::Video(_) | ClipPick::Audio(..))] => Some((id, *pick)),
+            _ => None,
+        }
+    }
+
+    /// M6.1516: whether the Timeline Viewer is the panel in use, where Encore CS6's Edit menu acts on what is chosen in
+    /// the timeline and not on the timeline itself: Copy, Duplicate and Rename… are grey there with nothing chosen
+    /// (docs/encore-behavior.md 9.130). Before, they copied, duplicated and renamed the timeline.
+    pub(crate) fn in_timeline_viewer(&self) -> bool {
+        self.select_all_timeline().is_some()
+    }
+
     /// The timeline whose clips Edit ▸ Select All and Deselect All choose (Encore: with the timeline in use): the
     /// Timeline Viewer's, while it is the panel in use.
     pub(crate) fn select_all_timeline(&self) -> Option<TimelineId> {

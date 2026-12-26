@@ -197,3 +197,54 @@ fn a_disc_passes_and_a_mark_past_its_play_item_fails() -> Result<(), Box<dyn Err
     assert!(ran.stdout.contains("[not-a-disc]"), "{}", ran.stdout);
     Ok(())
 }
+
+/// M6.1532: a folder that holds both a Blu-ray and a DVD-Video (here a DVD's `VIDEO_TS.IFO` that is not one) says so,
+/// and which it checked: the DVD-Video, or with `--format bd` the Blu-ray; it said nothing and checked the DVD-Video.
+#[test]
+fn a_folder_of_two_discs_says_so_and_checks_the_one_asked_for() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("cli-check-two-discs")?;
+    let disc = dir.join("disc");
+    small_disc(&disc)?;
+    std::fs::create_dir_all(disc.join("VIDEO_TS"))?;
+    std::fs::write(disc.join("VIDEO_TS").join("VIDEO_TS.IFO"), b"not an IFO")?;
+    let path = disc.to_string_lossy().into_owned();
+    let both = format!(
+        "[two-discs] {} holds both a DVD-Video (VIDEO_TS) and a Blu-ray (BDMV); this is the check of the",
+        disc.display()
+    );
+
+    let ran = check_disc(&[&path])?;
+    assert_eq!(ran.code, Some(1), "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.contains("Format: DVD-Video"), "{}", ran.stdout);
+    assert!(
+        ran.stdout.contains(&format!("{both} DVD-Video")),
+        "{}",
+        ran.stdout
+    );
+    let ran = check_disc(&[&path, "--format", "bd"])?;
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert!(
+        ran.stdout.contains("Format: HDMV (Blu-ray)"),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        ran.stdout.contains(&format!("{both} HDMV (Blu-ray)")),
+        "{}",
+        ran.stdout
+    );
+    assert!(ran.stdout.contains("(1 warning)"), "{}", ran.stdout);
+    let ran = check_disc(&[&path, "--format", "bd", "--json"])?;
+    let report: Value = serde_json::from_str(&ran.stdout)?;
+    assert_eq!(report["format"], "HDMV (Blu-ray)");
+    assert_eq!(report["problems"][0]["kind"], "two-discs");
+    assert_eq!(report["problems"][0]["severity"], "warning");
+    assert_eq!(check_disc(&[&path, "--format", "dvd"])?.code, Some(1));
+    assert_eq!(check_disc(&[&path, "--format", "vcd"])?.code, Some(2));
+    // A Blu-ray alone says nothing of it, whatever is asked.
+    std::fs::remove_dir_all(disc.join("VIDEO_TS"))?;
+    let ran = check_disc(&[&path, "--format", "dvd"])?;
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    assert!(!ran.stdout.contains("[two-discs]"), "{}", ran.stdout);
+    Ok(())
+}

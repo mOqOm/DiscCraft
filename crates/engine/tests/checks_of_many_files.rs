@@ -21,6 +21,8 @@ const FILES: usize = 12;
 
 /// A few flat NTSC pictures of MPEG-2 video, with no sound.
 fn stream() -> Vec<u8> {
+    // (As if their pictures had been read: files only asked what they are stay open, up to 64. M6.1486)
+    disccraft_transcode::few_files_stay_open_for_tests();
     let frame = Frame420 {
         width: 720,
         height: 480,

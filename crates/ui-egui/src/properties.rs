@@ -148,6 +148,15 @@ impl DiscCraftApp {
             self.chapters_sheet(ui, id, &chapters);
             return;
         }
+        // M6.1496 (docs/encore-behavior.md 9.124, 9.126): on a menu, buttons chosen with things in no button (texts,
+        // images, layers of its PSD in no set): Encore's Mixed Selection.
+        if let Selection::Menu(id) = self.selection
+            && self.menu_choice_mixed(id)
+        {
+            sheet_title(ui, tl!("Mixed Selection"));
+            ui.label(tl!("Objects of different types are selected"));
+            return;
+        }
         match self.selection {
             // 何も選んでいなければディスクの設定。ディスクのパネルが別のグループで見えているときは、同じ欄を
             // 2 つ出さない（欄の id が重なる）。
@@ -2638,6 +2647,7 @@ impl DiscCraftApp {
                 .request_focus(self.focus_rename)
                 .edit_target((id.0, index))
                 .show(ui);
+            self.typed_field_shown = true;
             if response.has_focus() {
                 self.focus_rename = false;
             }
@@ -2645,12 +2655,17 @@ impl DiscCraftApp {
             if response.committed() && self.button_label != button.label {
                 self.set_button_label(id, index);
             }
+            // M6.1511: Escape puts the text back, as in Encore.
+            if response.escaped() && !response.committed() {
+                self.button_label.clone_from(&button.label);
+            }
             // M6.593: kept with its button until it is committed (a click that deselects the button runs first).
+            // M6.1511: and while the field's menu has the keyboard.
             let for_this = |pending: &Option<crate::app::PendingText>| {
                 matches!(pending, Some(crate::app::PendingText::ButtonText { menu, button, .. })
                     if *menu == id && *button == index)
             };
-            if !response.committed() && response.has_focus() && self.button_label != button.label {
+            if !response.committed() && response.typing() && self.button_label != button.label {
                 self.pending_text = Some(crate::app::PendingText::ButtonText {
                     menu: id,
                     button: index,
@@ -3141,10 +3156,13 @@ impl DiscCraftApp {
                 .1;
             });
         });
+        let typed = typed.and_then(|text| {
+            self.show_time_typed(&text, crate::slideshow_view::ShowTime::Transition)
+        });
         if let (Some(text), Some(transition)) = (typed, own) {
             let _ = self.run_command(
                 "slideshow.setSlideTransition",
-                json!({"slideshow": id, "slide": index, "kind": transition.kind.as_str(), "timecode": text.trim()}),
+                json!({"slideshow": id, "slide": index, "kind": transition.kind.as_str(), "timecode": text}),
             );
         }
         // M6.1286: the options of its own transition (Encore keeps them while it matches the show's, which plays the
@@ -3287,10 +3305,12 @@ impl DiscCraftApp {
             );
             typed = committed;
         });
+        let typed = typed
+            .and_then(|text| self.show_time_typed(&text, crate::slideshow_view::ShowTime::Slide));
         if let Some(text) = typed {
             let _ = self.run_command(
                 "slideshow.setSlideDuration",
-                json!({"slideshow": id, "slide": index, "timecode": text.trim()}),
+                json!({"slideshow": id, "slide": index, "timecode": text}),
             );
         }
         let matching =
@@ -4211,7 +4231,7 @@ impl DiscCraftApp {
                 let file = if name.trim().is_empty() {
                     "colors.cs".to_owned()
                 } else {
-                    format!("{}.cs", crate::color_set_dialog::file_safe(&name))
+                    format!("{}.cs", disccraft_project::file_stem_for(&name, "colors"))
                 };
                 crate::file_dialogs::ask(
                     craft_dialogs::FileDialog::save()

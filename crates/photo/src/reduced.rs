@@ -238,6 +238,9 @@ pub fn refuse_too_large(path: &Path) -> Result<(), PhotoError> {
 
 /// The picture at `path` read whole, upright and in sRGB: by craft-image-codecs, else by PhotoCraft's reader.
 fn whole(path: &Path) -> Result<Image8, PhotoError> {
+    // M6.1517: a HEIF picture of too many tiles goes to none of the readers below: `still.read` refuses it, and the
+    // others would read it whole.
+    crate::still::refuse_many_tiles(path)?;
     if let Some(still) = own_still(path)
         && still != OwnStill::Layered
         && let Ok(image) = still.read(path)

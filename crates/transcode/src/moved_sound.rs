@@ -701,6 +701,7 @@ mod tests {
                 audio_streams: vec![stream(2), stream(6)],
                 container: "MPEG-TS".to_owned(),
                 start_timecode: None,
+                drop_frame_timecode: false,
                 file_size: None,
             }))
         }

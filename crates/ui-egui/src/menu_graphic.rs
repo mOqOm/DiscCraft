@@ -99,12 +99,21 @@ fn drop_words() -> String {
 }
 
 impl DiscCraftApp {
-    /// The graphic selected on `menu`, when there is one.
+    /// The graphic selected on `menu`, when it is the one thing chosen there (M6.1496: the direct selection tool chooses
+    /// graphics with other things).
     pub(crate) fn selected_menu_graphic(&self, menu: MenuId) -> Option<usize> {
         if self.selection != Selection::Menu(menu) {
             return None;
         }
-        let index = self.selected_graphic?;
+        let [index] = self.selected_graphics[..] else {
+            return None;
+        };
+        if !self.selected_texts.is_empty()
+            || !self.selected_buttons.is_empty()
+            || !self.selected_psd_layers.is_empty()
+        {
+            return None;
+        }
         self.session
             .project
             .menu(menu)?
@@ -113,10 +122,28 @@ impl DiscCraftApp {
             .map(|_| index)
     }
 
+    /// M6.1496: the graphics chosen on `menu` (in the order they were chosen), one or several, with whatever else is
+    /// chosen.
+    pub(crate) fn chosen_menu_graphics(&self, menu: MenuId) -> Vec<usize> {
+        if self.selection != Selection::Menu(menu) {
+            return Vec::new();
+        }
+        let count = self
+            .session
+            .project
+            .menu(menu)
+            .map_or(0, |menu| menu.graphics.len());
+        self.selected_graphics
+            .iter()
+            .copied()
+            .filter(|index| *index < count)
+            .collect()
+    }
+
     /// Selects graphic `index` of `menu` (buttons and texts are deselected) and shows its sheet.
     pub(crate) fn select_menu_graphic(&mut self, menu: MenuId, index: usize) {
         self.select(Selection::Menu(menu));
-        self.selected_graphic = Some(index);
+        self.selected_graphics = vec![index];
     }
 
     /// Edit ▸ Clear with a graphic selected: removes it. Returns whether one was removed.
@@ -127,7 +154,7 @@ impl DiscCraftApp {
         let Some(index) = self.selected_menu_graphic(menu) else {
             return false;
         };
-        self.selected_graphic = None;
+        self.selected_graphics.clear();
         let _ = self.run_command(
             "menu.removeGraphic",
             json!({ "menu": menu.0, "index": index }),
@@ -137,21 +164,35 @@ impl DiscCraftApp {
 
     /// The frame rectangle of each graphic (the dragged one where it is being dragged to).
     pub(crate) fn graphic_rects(&self, menu: &Menu) -> Vec<Rect> {
+        // M6.1497: the chosen ones where all that is chosen is being dragged to.
+        let along = self
+            .choice_dragged(menu.id)
+            .map(|delta| (delta, self.chosen_menu_graphics(menu.id)));
         menu.graphics
             .iter()
             .enumerate()
             .map(|(index, graphic)| {
-                let rect = self
+                let mut rect = self
                     .graphic_drag
                     .filter(|drag| drag.menu == menu.id && drag.index == index)
                     .map_or(graphic.rect, |drag| drag.now);
+                if let Some(((dx, dy), chosen)) = &along
+                    && chosen.contains(&index)
+                {
+                    let by = |at: u16, delta: i32| {
+                        u16::try_from((i32::from(at) + delta).max(0)).unwrap_or(at)
+                    };
+                    rect.x = by(rect.x, *dx);
+                    rect.y = by(rect.y, *dy);
+                }
                 // As drawn: turned by its free angle.
                 disccraft_project::rotated_bounds(rect, graphic.orientation.angle)
             })
             .collect()
     }
 
-    /// Outlines the selected graphic with a resize handle at its bottom-right corner.
+    /// Outlines the selected graphic with a resize handle at its bottom-right corner. M6.1496: each graphic chosen
+    /// (several with the direct selection tool), the handle for one alone.
     pub(crate) fn draw_menu_graphics(
         &self,
         ui: &Ui,
@@ -159,21 +200,27 @@ impl DiscCraftApp {
         frame: (u16, u16),
         canvas: egui::Rect,
     ) {
-        let Some(selected) = self.selected_menu_graphic(menu.id) else {
-            return;
-        };
-        let Some(rect) = self.graphic_rects(menu).get(selected).copied() else {
+        let rects = self.graphic_rects(menu);
+        let color = crate::theme::GUIDE_ACCENT.get();
+        let painter = ui.painter();
+        for chosen in self.chosen_menu_graphics(menu.id) {
+            let Some(rect) = rects.get(chosen).copied() else {
+                continue;
+            };
+            painter.rect_stroke(
+                to_canvas(rect, frame, canvas),
+                0.0,
+                egui::Stroke::new(crate::theme::HAIRLINE, color),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let Some(rect) = self
+            .selected_menu_graphic(menu.id)
+            .and_then(|selected| rects.get(selected).copied())
+        else {
             return;
         };
         let outline = to_canvas(rect, frame, canvas);
-        let color = crate::theme::GUIDE_ACCENT.get();
-        let painter = ui.painter();
-        painter.rect_stroke(
-            outline,
-            0.0,
-            egui::Stroke::new(crate::theme::HAIRLINE, color),
-            egui::StrokeKind::Outside,
-        );
         let handle = egui::Rect::from_min_size(
             outline.max - egui::vec2(HANDLE, HANDLE),
             egui::vec2(HANDLE, HANDLE),
@@ -353,12 +400,49 @@ impl DiscCraftApp {
         }
     }
 
+    /// M6.1518 (docs/encore-behavior.md 9.132): the graphics chosen on `menu` that are not replacement layers, alone,
+    /// with one another or with other things (Encore's Mixed Selection, whose every layer its Convert to Replacement
+    /// Layer makes one).
+    pub(crate) fn graphics_to_replace(&self, menu: MenuId) -> Vec<usize> {
+        let Some(found) = self.session.project.menu(menu) else {
+            return Vec::new();
+        };
+        let mut indexes: Vec<usize> = (self.chosen_menu_graphics(menu).into_iter())
+            .filter(|index| {
+                found
+                    .graphics
+                    .get(*index)
+                    .is_some_and(|graphic| !graphic.replacement)
+            })
+            .collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        indexes
+    }
+
     /// Object ▸ Convert to Replacement Layer (`true`) / Convert to Object (`false`) for the selected graphic, when
-    /// it is not that already. Returns whether a graphic was changed.
+    /// it is not that already. Returns whether a graphic was changed. M6.1518: Convert to Replacement Layer makes every
+    /// graphic chosen one ([`Self::graphics_to_replace`]), and what is chosen stays. M6.1524 (docs/encore-behavior.md
+    /// 9.133): and every layer of the menu's PSD chosen ([`Self::psd_layers_to_replace`]), in one step with them.
     pub(crate) fn set_selected_replacement(&mut self, replacement: bool) -> bool {
         let Some(menu) = self.edit_menu_target() else {
             return false;
         };
+        if replacement {
+            let layers = self.psd_layers_to_replace(menu);
+            let made = !layers.is_empty()
+                && self
+                    .run_command(
+                        "menu.convertPsdLayersToReplacementLayers",
+                        json!({ "menu": menu.0, "layers": layers }),
+                    )
+                    .is_some();
+            let indexes = self.graphics_to_replace(menu);
+            for index in &indexes {
+                self.set_graphic_field(menu, *index, json!({ "replacement": true }));
+            }
+            return made || !indexes.is_empty();
+        }
         let Some(index) = self.selected_menu_graphic(menu) else {
             return false;
         };
@@ -380,6 +464,25 @@ impl DiscCraftApp {
     pub(crate) fn replace_layer_image(&mut self, menu: MenuId, index: usize, asset: AssetId) {
         self.after_reading(self.still_file(asset), move |app| {
             app.replace_layer_image_read(menu, index, asset);
+        });
+    }
+
+    /// M6.1525: the still `asset` dropped on the replacement layer `layer` of `menu`'s PSD becomes its picture, fitted
+    /// in its box as Encore fits it (docs/encore-behavior.md 9.133), in one step (Encore's "Replace"). M6.1537: once
+    /// the still and the PSD are read, on threads of their own, as a still dropped on DiscCraft's replacement layer is
+    /// (they were read in the window's pass).
+    pub(crate) fn replace_psd_layer(&mut self, menu: MenuId, layer: u32, asset: AssetId) {
+        let mut files = self.still_file(asset);
+        let project = &self.session.project;
+        let document = (project.menu(menu))
+            .and_then(|found| found.background.document())
+            .and_then(|document| project.assets.get(&document));
+        files.extend(document.map(|found| std::path::PathBuf::from(&found.path)));
+        self.after_reading(files, move |app| {
+            let _ = app.run_command(
+                "menu.replacePsdLayer",
+                json!({ "menu": menu.0, "layer": layer, "asset": asset.0 }),
+            );
         });
     }
 
@@ -562,10 +665,14 @@ impl DiscCraftApp {
 
         if let Some(asset) = project.assets.get(&AssetId(id)) {
             if asset.kind == AssetKind::Image {
-                // On a replacement layer the still takes the layer's place (Encore); elsewhere it is a new layer.
+                // On a replacement layer the still takes the layer's place (Encore): DiscCraft's own, then the PSD's
+                // (M6.1525); elsewhere it is a new layer.
                 match replacement_layer_at(menu, (x, y)) {
                     Some(index) => self.replace_layer_image(menu.id, index, AssetId(id)),
-                    None => self.place_image_at(menu.id, AssetId(id), Some((x, y))),
+                    None => match self.psd_replacement_layer_at(menu, frame, (x, y)) {
+                        Some(layer) => self.replace_psd_layer(menu.id, layer, AssetId(id)),
+                        None => self.place_image_at(menu.id, AssetId(id), Some((x, y))),
+                    },
                 }
             } else if asset.kind == AssetKind::Video {
                 // M6.1467: a timeline is made of a video, and a button that plays it (Encore).
@@ -869,7 +976,7 @@ impl DiscCraftApp {
                     "menu.moveGraphic",
                     json!({ "menu": menu.0, "from": index, "to": index.saturating_add(1) }),
                 );
-                self.selected_graphic = Some(index.saturating_add(1));
+                self.selected_graphics = vec![index.saturating_add(1)];
             }
             if ui
                 .add_enabled(index > 0, crate::widgets::button(tl!("Send Backward")))
@@ -879,7 +986,7 @@ impl DiscCraftApp {
                     "menu.moveGraphic",
                     json!({ "menu": menu.0, "from": index, "to": index.saturating_sub(1) }),
                 );
-                self.selected_graphic = Some(index.saturating_sub(1));
+                self.selected_graphics = vec![index.saturating_sub(1)];
             }
         });
         ui.horizontal(|ui| {
@@ -1082,7 +1189,11 @@ mod drop_tests {
         };
         assert_eq!(to_menu, extras, "{}", window.app.status);
 
-        let _ = window.run("asset.import", json!({ "path": dir.join("video.mp4") }));
+        // M6.1558: the video is opened a second late, as on a busy computer.
+        let video = dir.join("video.mp4");
+        let late = video.to_string_lossy().into_owned();
+        disccraft_transcode::slow_opens_for_tests(&late, std::time::Duration::from_secs(1));
+        let _ = window.run("asset.import", json!({ "path": video }));
         let _ = window.settle();
         let known: Vec<_> = window
             .app
@@ -1094,6 +1205,9 @@ mod drop_tests {
             .collect();
         let from = window.text_at("video.mp4");
         let _ = window.drag(from, canvas(&window));
+        // (What the window says of the video once it is read, that it cannot be, before the sound is dropped: it came
+        // after the sound's words, in place of them.)
+        let _ = window.settle_media();
         let link = menu_now(&window).buttons.last().unwrap().link.clone();
         let made = window.app.session.project.timelines.keys();
         let made: Vec<_> = made.filter(|id| !known.contains(id)).collect();
@@ -1109,6 +1223,8 @@ mod drop_tests {
 
         let from = window.text_at("sound.wav");
         let _ = window.drag(from, canvas(&window));
+        let _ = window.settle_media();
+        disccraft_transcode::slow_opens_for_tests(&late, std::time::Duration::ZERO);
         assert_eq!(window.app.status, drop_words());
         let _ = std::fs::remove_dir_all(&dir);
     }

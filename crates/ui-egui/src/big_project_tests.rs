@@ -160,3 +160,106 @@ fn big_project() {
         started.elapsed().as_secs_f64() * 50.0
     );
 }
+
+/// M6.1490: how long the passes of a link field with some 4,450 targets take (the Disc sheet's First Play): pointed at,
+/// its list opened, each letter of a filter and its letters taken back, the wheel over the list, and closed.
+#[test]
+#[ignore = "a measurement"]
+fn long_link_list() {
+    let mut window = Window::new();
+    window.app.language = crate::i18n::Language::En;
+    window.runtime_keys = true;
+    let first = window.timeline_with_video();
+    let asset = window.app.session.project.timelines[&TimelineId(first)]
+        .video
+        .0;
+    let count = std::env::var("DISCCRAFT_BIG_TIMELINES").map_or(45, |count| count.parse().unwrap());
+    let mut timelines = vec![first];
+    for _ in 1..count {
+        let made = window.run("timeline.create", json!({ "asset": asset }));
+        timelines.push(id(&made, "timeline"));
+    }
+    for timeline in timelines {
+        for k in 1..99_i64 {
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({ "timeline": timeline, "time": k * 254_016_000_000_i64 }),
+            );
+        }
+    }
+    window.app.select(Selection::None);
+    window.app.show_panel(Panel::Disc);
+    let _ = window.pass(vec![egui::Event::PointerGone]);
+    let _ = window.settle();
+    println!("{} targets", window.app.kept_link_targets(true).len());
+    // The slowest of the passes after some input, and the first.
+    let timed = |window: &mut Window, what: &str, events: Vec<egui::Event>| {
+        let mut events = Some(events);
+        let times: Vec<f64> = (0..6)
+            .map(|_| {
+                let one = Instant::now();
+                let _ = window.pass(events.take().unwrap_or_default());
+                one.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        let slowest = times.iter().copied().fold(0.0, f64::max);
+        println!("{what}: slowest {slowest:.0} ms of {times:.0?}");
+    };
+    let label = window.text_at("First Play:");
+    let field = egui::pos2(label.x + 150.0, label.y);
+    let press = |pressed| egui::Event::PointerButton {
+        pos: field,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for round in 0..3 {
+        println!("round {round}");
+        timed(&mut window, "nothing", Vec::new());
+        timed(
+            &mut window,
+            "pointed at",
+            vec![egui::Event::PointerMoved(field)],
+        );
+        timed(&mut window, "pressed", vec![press(true)]);
+        timed(&mut window, "let go (open)", vec![press(false)]);
+        for letter in ["c", "h", "a", " ", "9", "8"] {
+            timed(
+                &mut window,
+                &format!("typed {letter:?}"),
+                vec![egui::Event::Text(letter.to_owned())],
+            );
+        }
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for _ in 0..6 {
+            let back = egui::Key::Backspace;
+            timed(
+                &mut window,
+                "taken back",
+                vec![key(back, true), key(back, false)],
+            );
+        }
+        let escape = egui::Key::Escape;
+        timed(
+            &mut window,
+            "Escape",
+            vec![key(escape, true), key(escape, false)],
+        );
+        timed(
+            &mut window,
+            "Escape",
+            vec![key(escape, true), key(escape, false)],
+        );
+        let _ = window.run(
+            "project.rename",
+            crate::gui_params::rename("timeline", first, &format!("Renamed {round}")),
+        );
+        timed(&mut window, "away, renamed", vec![egui::Event::PointerGone]);
+    }
+}

@@ -42,7 +42,7 @@ const GPRM_SCRATCH_TITLE: u8 = 6;
 const GPRM_OVERRIDE: u8 = 7;
 
 /// GPRM8: how many times the motion menu now on screen has played (Encore's ループ回数).
-const GPRM_MENU_LOOPS: u8 = 8;
+pub const MENU_LOOPS_GPRM: u8 = 8;
 
 /// GPRM9 (M6.841): 1 when the title about to start belongs to the active playlist or pending override (GPRM3, GPRM7).
 /// Any other title forgets them as it starts. They stay while a menu is on screen, so that a title a viewer goes back
@@ -61,16 +61,16 @@ pub fn counted_loop_to_program(
     program: u8,
     end: &[cmd::Cmd],
 ) -> (Vec<cmd::Cmd>, Vec<cmd::Cmd>) {
-    let pre = vec![cmd::set_gprm(GPRM_MENU_LOOPS, 0)];
+    let pre = vec![cmd::set_gprm(MENU_LOOPS_GPRM, 0)];
     let mut post = vec![
         // 1
-        cmd::add_gprm(GPRM_MENU_LOOPS, 1),
+        cmd::add_gprm(MENU_LOOPS_GPRM, 1),
         // 2: played enough: on to line 4.
-        cmd::if_eq_goto(GPRM_MENU_LOOPS, times, 4),
+        cmd::if_eq_goto(MENU_LOOPS_GPRM, times, 4),
         // 3: once more, from the loop point.
         cmd::link_pgn(program, 0),
         // 4
-        cmd::set_gprm(GPRM_MENU_LOOPS, 0),
+        cmd::set_gprm(MENU_LOOPS_GPRM, 0),
     ];
     post.extend_from_slice(end);
     (pre, post)
@@ -1374,8 +1374,12 @@ fn chapter_playlist_start(
     Ok((title, number))
 }
 
-/// Resolves a last-menu link.
+/// Resolves a last-menu link. M6.1531: on a disc without menus there is none to go back to, and playback stops there
+/// (as a Blu-ray's, and as Resume in a title; Project Check warns), where the build failed.
 fn link_last_menu(ctx: &mut Context, from: Option<u8>) -> Result<Vec<Cmd>, NavError> {
+    if ctx.menu_count == 0 {
+        return Ok(vec![cmd::exit()]);
+    }
     let pgcn = ensure_last_menu(ctx)?;
 
     if from.is_some() {
@@ -2174,6 +2178,39 @@ mod tests {
         assert!(title.post.contains(&cmd::exit()), "{:?}", title.post);
         assert!(!title.post.contains(&cmd::rsm()));
         assert_eq!(cmd::rsm(), [0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10]);
+        Ok(())
+    }
+
+    /// M6.1531: Return to Last Menu on a disc without menus (its only menu deleted, say) stops there, in a title and
+    /// after a playlist, as a Blu-ray's: the build failed with "last menu requires at least one menu".
+    #[test]
+    fn the_last_menu_without_menus_stops() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(std::path::Path::new("movie.mp4"))?;
+        let timeline = project.add_timeline(asset, None)?;
+        project
+            .timeline_mut(timeline)
+            .ok_or("missing timeline")?
+            .end_action = Link::LastMenu;
+        let playlist = project.add_playlist(None)?;
+        project.add_playlist_item(playlist, timeline)?;
+        project.playlist_mut(playlist).ok_or("playlist")?.end_action = Link::LastMenu;
+        project.settings.first_play = Link::Playlist { id: playlist };
+
+        let nav = compile(&project)?;
+        let title = nav.titles.first().ok_or("missing title")?;
+        assert!(title.post.contains(&cmd::exit()), "{:?}", title.post);
+        assert!(
+            !nav.hidden
+                .iter()
+                .any(|hidden| matches!(hidden.kind, HiddenKind::LastMenu))
+        );
+        let end = nav
+            .hidden
+            .iter()
+            .find(|hidden| matches!(hidden.kind, HiddenKind::PlaylistEnd { .. }))
+            .ok_or("playlist end")?;
+        assert_eq!(end.pre.last(), Some(&cmd::exit()), "{:?}", end.pre);
         Ok(())
     }
 

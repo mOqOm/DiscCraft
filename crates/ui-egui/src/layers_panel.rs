@@ -509,8 +509,9 @@ impl DiscCraftApp {
             LayerRow::ButtonText(index) => button(index, Some(ButtonPart::Label)),
             LayerRow::ButtonThumbnail(index) => button(index, Some(ButtonPart::Thumbnail)),
             LayerRow::ButtonSubpicture(_) => false,
-            LayerRow::Text(index) => self.selected_menu_text(menu.id) == Some(index),
-            LayerRow::Graphic(index) => self.selected_menu_graphic(menu.id) == Some(index),
+            // M6.1496: each of several chosen together (the direct selection tool).
+            LayerRow::Text(index) => self.chosen_menu_texts(menu.id).contains(&index),
+            LayerRow::Graphic(index) => self.chosen_menu_graphics(menu.id).contains(&index),
             // The locked background is never shown as picked (Encore).
             LayerRow::Background => false,
         }
@@ -646,6 +647,11 @@ pub(crate) struct PsdRow {
 }
 
 /// The rows of a PSD's layer tree, the top layer first; a group's layers follow it when `open` says it is open.
+/// Whether `node` is a layer (no group) deleted from `menu` with the Direct Selection tool (M6.1505).
+fn deleted_layer(menu: &Menu, node: &PsdTreeNode) -> bool {
+    !node.group && node.id.is_some_and(|id| menu.psd_layer_deleted(id))
+}
+
 pub(crate) fn psd_rows(
     tree: &[PsdTreeNode],
     open: &dyn Fn(&[usize], &PsdTreeNode) -> bool,
@@ -737,15 +743,26 @@ enum PsdClick {
 impl DiscCraftApp {
     /// The layer tree of the PSD menu `root` is made from (its background, or the layers over its motion video), read
     /// again when the file changes; `None` for a menu not made from a PSD.
-    fn psd_tree_of(&mut self, root: MenuId) -> Option<(String, std::sync::Arc<Vec<PsdTreeNode>>)> {
+    pub(crate) fn psd_tree_of(
+        &mut self,
+        root: MenuId,
+    ) -> Option<(String, std::sync::Arc<Vec<PsdTreeNode>>)> {
         let menu = self.session.project.menu(root)?;
         let asset = menu.background.document()?;
         let path = self.session.project.assets.get(&asset)?.path.clone();
         if !path.to_ascii_lowercase().ends_with(".psd") {
             return None;
         }
-        let tree = kept_psd_tree(&path)?;
-        Some((path, tree))
+        // M6.1523: with the layers it made buttons in their sets.
+        let tree = kept_psd_tree_with(&path, &disccraft_menu::layer_sets(menu))?;
+        // M6.1524: and the replacement layers it made with their `(!)`, as Encore names them.
+        let replacements = disccraft_menu::layer_replacements(menu);
+        if replacements.is_empty() {
+            return Some((path, tree));
+        }
+        let mut named = tree.as_ref().clone();
+        name_replacement_layers(&mut named, &replacements);
+        Some((path, std::sync::Arc::new(named)))
     }
 
     /// The Layers panel of a menu made from a PSD (M10.47): what DiscCraft added to the page in the viewer (its texts,
@@ -863,10 +880,12 @@ impl DiscCraftApp {
                 .unwrap_or(node.page == Some(viewed_page))
         };
         let mut clicked = None;
-        // M6.1305: the bottom layer a motion video (or the black after it) takes the place of.
+        // M6.1305: the bottom layer a motion video (or the black after it) takes the place of. M6.1512: the PSD's
+        // Background, and the one a picture set under all the layers is (added below), are locked too.
         let replaced = project
             .menu(root)
             .is_some_and(|menu| menu.background.without_bottom_layer());
+        let background = menu.background.picture_under_layers() || kept_psd_background(key);
         let renamed = tree
             .last()
             .filter(|bottom| replaced && !bottom.group)
@@ -875,10 +894,13 @@ impl DiscCraftApp {
                 ..bottom.clone()
             });
         for row in psd_rows(tree, &open) {
-            let Some(mut node) = psd_node(tree, &row.path) else {
+            // M6.1505: a layer deleted from the menu leaves the panel, as in Encore.
+            let Some(mut node) =
+                psd_node(tree, &row.path).filter(|node| !deleted_layer(&menu, node))
+            else {
                 continue;
             };
-            let background = psd_background(tree, &row.path, replaced);
+            let background = psd_background(tree, &row.path, (replaced, background));
             if background == Some(true)
                 && let Some(renamed) = &renamed
             {
@@ -1232,18 +1254,24 @@ struct PsdEye {
 }
 
 /// M6.1305: how Encore's Layers panel shows the bottom layer of a menu's PSD (docs/encore-behavior.md 9.18): the
-/// row at `path` of `tree` when it is the bottom layer of the PSD (at its top level, and no group), and whether it is
-/// named "Background" there. Once a motion video takes its place (`replaced`: or the black left when the video was
-/// taken away), Encore renames it Background and locks it; one named Background in the PSD is locked from the start.
-/// Only the panel shows it so: the PSD and the menu stay as they are. `None`: not the bottom layer, or neither.
-pub(crate) fn psd_background(tree: &[PsdTreeNode], path: &[usize], replaced: bool) -> Option<bool> {
+/// row at `path` of `tree` when it is the bottom layer of the PSD (at its top level, and no group) and locked, and
+/// whether the panel names it "Background" (the PSD does not). Once a motion video takes its place (`replaced`: or the
+/// black left when the video was taken away), Encore renames it Background and locks it. M6.1512 (9.131): the PSD's
+/// Background (`background`: without a transparency channel, as Photoshop keeps it) is locked from the start, and a
+/// bottom layer with one is not, whatever its name (Encore's Direct Selection picks it and Delete takes it away). Only
+/// the panel shows it so: the PSD and the menu stay as they are. `None`: not the bottom layer, or not locked.
+pub(crate) fn psd_background(
+    tree: &[PsdTreeNode],
+    path: &[usize],
+    (replaced, background): (bool, bool),
+) -> Option<bool> {
     let [index] = path else {
         return None;
     };
     let node = tree.get(*index)?;
     let bottom = index.saturating_add(1) == tree.len() && !node.group;
     let named = node.name.trim() == BACKGROUND;
-    (bottom && (replaced || named)).then_some(replaced && !named)
+    (bottom && (replaced || background)).then_some(replaced && !named)
 }
 
 /// The name Encore gives the background's layer (the PSD's word, not one of the interface).
@@ -1323,10 +1351,38 @@ fn paint_name(
 /// window kept its own, M10.47). Reading a large PSD takes seconds on a busy machine (a small one did too until M9.164,
 /// photocraft#19880), and every new window, a project opened again or a test's, read it anew in its first pass. A file
 /// saved again (PhotoCraft's round trip) is read again.
+#[cfg(test)]
 pub(crate) fn kept_psd_tree(path: &str) -> Option<std::sync::Arc<Vec<PsdTreeNode>>> {
+    kept_psd_tree_with(path, &[])
+}
+
+/// [`kept_psd_tree`] with the layers `sets` names made button sets (M6.1523).
+pub(crate) fn kept_psd_tree_with(
+    path: &str,
+    sets: &[disccraft_photo::LayerSet],
+) -> Option<std::sync::Arc<Vec<PsdTreeNode>>> {
+    kept_psd(path, sets).map(|(tree, _)| tree)
+}
+
+/// M6.1512: whether the bottom layer of the PSD at `path` is its Background (no transparency channel), which Encore's
+/// Layers panel locks (docs/encore-behavior.md 9.131), read with the tree [`kept_psd_tree`] keeps.
+pub(crate) fn kept_psd_background(path: &str) -> bool {
+    kept_psd(path, &[]).is_some_and(|(_, background)| background)
+}
+
+/// [`kept_psd_tree`]'s tree and [`kept_psd_background`]'s Background of the PSD at `path`.
+fn kept_psd(
+    path: &str,
+    sets: &[disccraft_photo::LayerSet],
+) -> Option<(std::sync::Arc<Vec<PsdTreeNode>>, bool)> {
     type Kept = Vec<(
-        (String, u64, Option<std::time::SystemTime>),
-        std::sync::Arc<Vec<PsdTreeNode>>,
+        (
+            String,
+            u64,
+            Option<std::time::SystemTime>,
+            Vec<disccraft_photo::LayerSet>,
+        ),
+        (std::sync::Arc<Vec<PsdTreeNode>>, bool),
     )>;
     static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
     let metadata = std::fs::metadata(path).ok();
@@ -1334,23 +1390,40 @@ pub(crate) fn kept_psd_tree(path: &str) -> Option<std::sync::Arc<Vec<PsdTreeNode
         path.to_owned(),
         metadata.as_ref().map_or(0, std::fs::Metadata::len),
         metadata.and_then(|metadata| metadata.modified().ok()),
+        sets.to_vec(),
     );
     if let Ok(kept) = KEPT.lock()
-        && let Some((_, tree)) = kept.iter().find(|(known, _)| *known == key)
+        && let Some((_, (tree, background))) = kept.iter().find(|(known, _)| *known == key)
     {
-        return Some(std::sync::Arc::clone(tree));
+        return Some((std::sync::Arc::clone(tree), *background));
     }
-    let tree =
-        std::sync::Arc::new(disccraft_menu::psd_layer_tree(std::path::Path::new(path)).ok()?);
+    let file = std::path::Path::new(path);
+    let tree = std::sync::Arc::new(disccraft_photo::psd_layer_tree_with_sets(file, sets).ok()?);
+    // (Read with the tree: the document is in the photo crate's cache then.)
+    let background = disccraft_photo::bottom_is_background(file);
     if let Ok(mut kept) = KEPT.lock() {
-        kept.retain(|(known, _)| known.0 != key.0);
-        kept.push((key, std::sync::Arc::clone(&tree)));
+        // (A menu with sets and one without, of one file, in turn: each keeps its own.)
+        kept.retain(|(known, _)| known.0 != key.0 || known.3 != key.3);
+        kept.push((key, (std::sync::Arc::clone(&tree), background)));
         // (Small: a tree is names and flags, no pixels.)
         if kept.len() > 16 {
             let _ = kept.remove(0);
         }
     }
-    Some(tree)
+    Some((tree, background))
+}
+
+/// M6.1524: puts `(!)` in front of the name of each layer of `tree` (and of its groups) whose PSD layer id `ids` has,
+/// that is no group and whose name has none yet, as the menu's PSD is written ([`disccraft_menu::layer_replacements`];
+/// M6.1535: in the place of a `(=n)` or `(%)` mark, [`disccraft_photo::replacement_layer_name`]).
+pub(crate) fn name_replacement_layers(tree: &mut [PsdTreeNode], ids: &[u32]) {
+    for node in tree {
+        if node.group {
+            name_replacement_layers(&mut node.children, ids);
+        } else if node.id.is_some_and(|id| ids.contains(&id)) {
+            node.name = disccraft_photo::replacement_layer_name(&node.name);
+        }
+    }
 }
 
 /// How many button sets page `page` of a PSD's layer tree has.
@@ -1451,8 +1524,10 @@ mod tests {
     }
 
     /// M6.1305, as Encore's Layers panel shows a PSD menu (docs/encore-behavior.md 9.18): the bottom layer a motion
-    /// video takes the place of is named Background there and locked; one named Background in the PSD is locked from
-    /// the start. Not a layer above it, nor one in a group, nor a group at the bottom.
+    /// video takes the place of is named Background there and locked. M6.1512 (9.131): the PSD's Background (no
+    /// transparency channel) is locked from the start, under its own name; a bottom layer named Background with a
+    /// transparency channel is not (Encore's Direct Selection picks it and Delete takes it away). Not a layer above it,
+    /// nor one in a group, nor a group at the bottom.
     #[test]
     fn a_psds_bottom_layer_is_encores_background() {
         use super::psd_background;
@@ -1461,20 +1536,23 @@ mod tests {
             node("Deco", Vec::new()),
             node("Paper", Vec::new()),
         ];
-        assert_eq!(psd_background(&tree, &[2], true), Some(true));
-        assert_eq!(psd_background(&tree, &[2], false), None);
-        assert_eq!(psd_background(&tree, &[1], true), None);
-        assert_eq!(psd_background(&tree, &[0, 0], true), None);
+        assert_eq!(psd_background(&tree, &[2], (true, false)), Some(true));
+        assert_eq!(psd_background(&tree, &[2], (false, false)), None);
+        assert_eq!(psd_background(&tree, &[2], (false, true)), Some(false));
+        assert_eq!(psd_background(&tree, &[1], (true, true)), None);
+        assert_eq!(psd_background(&tree, &[0, 0], (true, true)), None);
         let named = vec![node("Deco", Vec::new()), node("Background", Vec::new())];
-        assert_eq!(psd_background(&named, &[1], false), Some(false));
-        assert_eq!(psd_background(&named, &[1], true), Some(false));
+        assert_eq!(psd_background(&named, &[1], (false, true)), Some(false));
+        assert_eq!(psd_background(&named, &[1], (true, false)), Some(false));
+        // Named Background with a transparency channel: not locked (it was, by its name, before M6.1512).
+        assert_eq!(psd_background(&named, &[1], (false, false)), None);
         let grouped = vec![
             node("Deco", Vec::new()),
             node("Back", vec![node("sky", Vec::new())]),
         ];
-        assert_eq!(psd_background(&grouped, &[1], true), None);
-        assert_eq!(psd_background(&grouped, &[1, 0], true), None);
-        assert_eq!(psd_background(&[], &[0], true), None);
+        assert_eq!(psd_background(&grouped, &[1], (true, true)), None);
+        assert_eq!(psd_background(&grouped, &[1, 0], (true, true)), None);
+        assert_eq!(psd_background(&[], &[0], (true, true)), None);
     }
 
     /// M6.620: a PSD's layer tree is read once for every window while the file is as it was, and again once it is

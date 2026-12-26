@@ -536,6 +536,36 @@ pub struct Menu {
         deserialize_with = "places_in_reason"
     )]
     pub psd_layer_places: Vec<PsdLayerPlace>,
+    /// The layers of its PSD deleted with the Direct Selection tool (M6.1505), by their PSD layer ids: as Encore's
+    /// Clear takes a layer of a menu's PSD away on that menu (a button set left with other layers keeps its button,
+    /// fitted to them), the menu is drawn, built and written into its PSD without them. Every page of a menu has the
+    /// same, as they show one PSD; a PSD edited outside and taken in again brings its own layers. No group, nor the
+    /// PSD's bottom layer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_psd_layers: Vec<u32>,
+    /// The layers of its PSD made buttons (M6.1523, docs/encore-behavior.md 9.133): as Encore's Convert to Button on a
+    /// layer chosen with the Direct Selection tool wraps it where it is into a `(+)` group of its name, with a hidden
+    /// `(=1)` layer over it of its shape in one colour, the menu draws, builds and writes its PSD so, a button over each
+    /// such set. Every page of a menu has the same, as they show one PSD; a PSD edited outside and taken in again brings
+    /// its own sets. One whose layer is no longer free (in no button set, no group) or whose new ids the PSD has is
+    /// left out.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "sets_in_reason"
+    )]
+    pub psd_layer_sets: Vec<PsdLayerSet>,
+    /// The layers of its PSD made replacement layers (M6.1524, docs/encore-behavior.md 9.133), by their PSD layer ids:
+    /// as Encore's Convert to Replacement Layer on a layer chosen with the Direct Selection tool puts `(!)` in front of
+    /// its name (a still dropped on it takes its place), the menu lists and writes its PSD so; it is drawn as before.
+    /// Every page of a menu has the same, as they show one PSD; a PSD edited outside and taken in again brings its own
+    /// names. No group, nor a layer whose name says otherwise (`(=n)`, `(%)`, `(+)`, `(#)`, `(!)` already).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "replacements_in_reason"
+    )]
+    pub psd_replacement_layers: Vec<u32>,
     /// Where the canvas of its layered document (its PSD) lies in its frame (M6.1285, [`crate::fit_document`]):
     /// Encore keeps a PSD's pixel aspect ratio and fits it into a DVD menu's frame as it fits pictures (a 640 x 480
     /// PSD of square pixels 704 wide from x 8), its button sets, their highlights and video frames with it
@@ -607,6 +637,66 @@ fn places_in_reason<'de, D: serde::Deserializer<'de>>(
     places.retain(|place| place.in_reason() && layers.insert(place.layer));
     places.reverse();
     Ok(places)
+}
+
+/// The most layers of its PSD a menu makes buttons ([`Menu::psd_layer_sets`]): more read from a file are dropped.
+pub const MAX_PSD_LAYER_SETS: usize = 256;
+
+/// A layer of a menu's PSD made a button (M6.1523, [`Menu::psd_layer_sets`]): the layer by its PSD layer id, and the
+/// ids of the `(+)` group it is wrapped in and of the `(=1)` layer made over it, new to the PSD (after its largest
+/// id), and that layer's colour (the colour set's first highlight group's selected colour when it was made: Encore
+/// writes it so, and keeps it when the colour set changes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PsdLayerSet {
+    /// The layer's PSD layer id.
+    pub layer: u32,
+    /// The PSD layer id of the `(+)` group made around it.
+    pub set: u32,
+    /// The PSD layer id of the `(=1)` layer made in the group.
+    pub highlight: u32,
+    /// The `(=1)` layer's colour.
+    pub color: [u8; 3],
+}
+
+impl PsdLayerSet {
+    /// Whether its three ids are three.
+    #[must_use]
+    pub fn in_reason(&self) -> bool {
+        self.layer != self.set && self.layer != self.highlight && self.set != self.highlight
+    }
+}
+
+/// The most layers of its PSD a menu makes replacement layers ([`Menu::psd_replacement_layers`]): more read from a file
+/// are dropped.
+pub const MAX_PSD_REPLACEMENT_LAYERS: usize = 4096;
+
+/// The replacement layers of a file ([`Menu::psd_replacement_layers`]): each layer once, at most
+/// [`MAX_PSD_REPLACEMENT_LAYERS`].
+fn replacements_in_reason<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<u32>, D::Error> {
+    let mut layers = Vec::<u32>::deserialize(from)?;
+    let mut seen = std::collections::HashSet::new();
+    layers.retain(|layer| seen.insert(*layer));
+    layers.truncate(MAX_PSD_REPLACEMENT_LAYERS);
+    Ok(layers)
+}
+
+/// The layer sets of a file ([`Menu::psd_layer_sets`]): the first of each layer and of each new id, three ids that
+/// differ, at most [`MAX_PSD_LAYER_SETS`].
+fn sets_in_reason<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<PsdLayerSet>, D::Error> {
+    let mut sets = Vec::<PsdLayerSet>::deserialize(from)?;
+    let mut ids = std::collections::HashSet::new();
+    sets.retain(|set| {
+        set.in_reason()
+            && !ids.contains(&set.layer)
+            && !ids.contains(&set.set)
+            && !ids.contains(&set.highlight)
+            && ids.insert(set.layer)
+            && ids.insert(set.set)
+            && ids.insert(set.highlight)
+    });
+    sets.truncate(MAX_PSD_LAYER_SETS);
+    Ok(sets)
 }
 
 /// A PSD button set whose button was deleted ([`Menu::deleted_psd_sets`]) or converted to an object
@@ -1900,6 +1990,18 @@ impl Menu {
         }
     }
 
+    /// Whether the layer of its PSD with this layer id was deleted ([`Menu::deleted_psd_layers`], M6.1505).
+    pub fn psd_layer_deleted(&self, layer: u32) -> bool {
+        self.deleted_psd_layers.contains(&layer)
+    }
+
+    /// Deletes the layer of its PSD with this layer id from the menu (M6.1505), once.
+    pub fn delete_psd_layer(&mut self, layer: u32) {
+        if !self.psd_layer_deleted(layer) {
+            self.deleted_psd_layers.push(layer);
+        }
+    }
+
     /// Whether the PSD button set with this layer id and name was deleted with its button ([`Menu::deleted_psd_sets`]),
     /// and not converted to an object (M6.1259: a copy of its button was, and that object stays).
     pub fn psd_set_deleted(&self, layer: Option<u32>, name: &str) -> bool {
@@ -2524,6 +2626,9 @@ impl Default for Menu {
             converted_psd_sets: Vec::new(),
             psd_layer_eyes: Vec::new(),
             psd_layer_places: Vec::new(),
+            deleted_psd_layers: Vec::new(),
+            psd_layer_sets: Vec::new(),
+            psd_replacement_layers: Vec::new(),
             psd_fit: None,
         }
     }
@@ -2632,6 +2737,56 @@ pub fn drawn_frame_scale(frame_scale: Option<u16>, widescreen: bool) -> f32 {
         None if widescreen => 0.75,
         None => 1.0,
     }
+}
+
+/// The width of a DVD's frame (and of a Blu-ray's SD one), whose pixels are as wide as the menu's shape makes them.
+const SD_FRAME_WIDTH: u16 = 720;
+
+/// M6.1512 (docs/encore-behavior.md 9.131): how much wider in frame pixels a thing copied on a menu 16:9 when
+/// `from_widescreen` is made on one 16:9 when `to_widescreen`, in a frame of `frame` pixels, to be as wide on the screen,
+/// as Encore pastes on a DVD's menu of the other shape: 3/4 from 4:3 onto 16:9, 4/3 from 16:9 onto 4:3. `None` on a menu
+/// of the same shape and in an HD frame (its pixels are square whatever the menu's shape).
+#[must_use]
+pub fn pasted_width_scale(
+    frame: (u16, u16),
+    from_widescreen: bool,
+    to_widescreen: bool,
+) -> Option<f64> {
+    if frame.0 > SD_FRAME_WIDTH || from_widescreen == to_widescreen {
+        return None;
+    }
+    Some(if to_widescreen { 0.75 } else { 4.0 / 3.0 })
+}
+
+/// M6.1512: the frame column `x` of a thing pasted as [`pasted_width_scale`] says, `scale` times as far from `left` (the
+/// left edge of the top thing pasted, which stays where it was, as in Encore), kept on a frame `width` pixels wide.
+#[must_use]
+pub fn widened_x(x: u16, left: u16, scale: f64, width: u16) -> u16 {
+    // Within the frame after the clamp, so `as` is exact.
+    (f64::from(left) + (f64::from(x) - f64::from(left)) * scale)
+        .round()
+        .clamp(0.0, f64::from(width.saturating_sub(1))) as u16
+}
+
+/// M6.1512: a text's [`MenuText::frame_scale`] (or a button's [`Button::label_frame_scale`]) on a menu 16:9 when
+/// `widescreen`, its characters made `scale` times as wide ([`pasted_width_scale`]), within
+/// [`MIN_FRAME_SCALE`]..=[`MAX_FRAME_SCALE`].
+#[must_use]
+pub fn widened_frame_scale(frame_scale: Option<u16>, widescreen: bool, scale: f64) -> u16 {
+    let drawn = drawn_frame_scale(frame_scale, widescreen);
+    // Within the u16 range after the clamp, so `as` is exact.
+    (f64::from(drawn) * scale * f64::from(FRAME_SCALE_UNIT))
+        .round()
+        .clamp(f64::from(MIN_FRAME_SCALE), f64::from(MAX_FRAME_SCALE)) as u16
+}
+
+/// M6.1512: a width `w` made `scale` times as wide, at least a pixel and at most a frame `width` pixels wide.
+#[must_use]
+pub fn widened_side(w: u16, scale: f64, width: u16) -> u16 {
+    // Within the frame after the clamp, so `as` is exact.
+    (f64::from(w) * scale)
+        .round()
+        .clamp(1.0, f64::from(width.max(1))) as u16
 }
 
 /// Returns the menu frame size for disc settings.

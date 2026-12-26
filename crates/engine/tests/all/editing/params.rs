@@ -262,9 +262,11 @@ impl About<'_> {
             "slideshow.setAudio" | "slideshow.addAudioClip" | "menu.setAudio" => {
                 &[AssetKind::Audio]
             }
-            "slideshow.addSlide" | "menu.addImage" | "menu.setGraphic" | "menu.setBackground" => {
-                &[AssetKind::Image]
-            }
+            "slideshow.addSlide"
+            | "menu.addImage"
+            | "menu.setGraphic"
+            | "menu.setBackground"
+            | "menu.replacePsdLayer" => &[AssetKind::Image],
             "timeline.addSubtitleTrack" => &[AssetKind::Subtitle],
             command if command.starts_with("subtitle.") => &[AssetKind::Subtitle],
             "asset.setTranscode" | "asset.setBlurayTranscode" | "disc.matchSourceFrameRate" => {
@@ -504,13 +506,13 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
         ("menu.movePsdLayers" | "menu.scalePsdLayers", "layers") => {
             return Some(psd_layer_places(about, dice));
         }
-        // M6.1386: a layer of a menu's PSD (now and then one it does not have, or of a menu without a PSD: refused).
-        ("button.pasteSubpicture", "psdLayer") => {
-            let menu = number_of_menu(project, dice)?;
-            let layers: Vec<u32> = project.menus[&menu]
-                .background
-                .document()
-                .and_then(|asset| project.assets.get(&asset))
+        // M6.1505: some of the menu's PSD's layers (now and then one it does not have: refused, as are all a set draws and,
+        // M6.1512, a locked bottom one).
+        ("menu.deletePsdLayers", "layers") => {
+            let mut ids: Vec<u32> = about
+                .menu()
+                .and_then(|menu| menu.background.document())
+                .and_then(|asset| about.project.assets.get(&asset))
                 .and_then(|asset| {
                     disccraft_photo::psd_layer_boxes(std::path::Path::new(&asset.path), &[], &[])
                         .ok()
@@ -518,7 +520,93 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
                 .unwrap_or_default()
                 .iter()
                 .map(|found| found.id)
+                .filter(|_| dice.below(3) == 0)
                 .collect();
+            if ids.is_empty() || dice.below(12) == 0 {
+                ids.push(u32::try_from(dice.from(1, 9_999)).unwrap_or(1));
+            }
+            return Some(json!(ids));
+        }
+        // M6.1523: some of the menu's PSD's layers made buttons (now and then one it does not have; those in a set, a
+        // hidden one and a locked bottom one are refused).
+        ("menu.convertPsdLayersToButtons", "layers") => {
+            let mut ids: Vec<u32> = about
+                .menu()
+                .and_then(|menu| {
+                    let asset = about.project.assets.get(&menu.background.document()?)?;
+                    disccraft_photo::psd_layer_boxes_with_sets(
+                        std::path::Path::new(&asset.path),
+                        (&disccraft_menu::layer_eyes(menu), &[]),
+                        &disccraft_menu::layer_sets(menu),
+                    )
+                    .ok()
+                })
+                .unwrap_or_default()
+                .iter()
+                .filter(|found| dice.below(if found.free { 2 } else { 8 }) == 0)
+                .map(|found| found.id)
+                .collect();
+            if ids.is_empty() || dice.below(12) == 0 {
+                ids.push(u32::try_from(dice.from(1, 9_999)).unwrap_or(1));
+            }
+            return Some(json!(ids));
+        }
+        // M6.1524: some of the menu's PSD's layers made replacement layers (now and then one it does not have; a
+        // highlight, one made already and a locked bottom one are refused).
+        ("menu.convertPsdLayersToReplacementLayers", "layers") => {
+            let mut ids: Vec<u32> = about
+                .menu()
+                .and_then(|menu| {
+                    let asset = about.project.assets.get(&menu.background.document()?)?;
+                    disccraft_photo::psd_layer_boxes_with_sets(
+                        std::path::Path::new(&asset.path),
+                        (&disccraft_menu::layer_eyes(menu), &[]),
+                        &disccraft_menu::layer_sets(menu),
+                    )
+                    .ok()
+                })
+                .unwrap_or_default()
+                .iter()
+                .filter(|found| dice.below(if found.shown { 2 } else { 6 }) == 0)
+                .map(|found| found.id)
+                .collect();
+            if ids.is_empty() || dice.below(12) == 0 {
+                ids.push(u32::try_from(dice.from(1, 9_999)).unwrap_or(1));
+            }
+            return Some(json!(ids));
+        }
+        // M6.1525: a replacement layer of the menu's PSD (`(!)` in its name or made one; now and then another layer or
+        // one it does not have: refused).
+        ("menu.replacePsdLayer", "layer") => {
+            let menu = about.menu()?;
+            let mut layers: Vec<u32> = menu.psd_replacement_layers.clone();
+            if let Some(tree) = menu
+                .background
+                .document()
+                .and_then(|asset| about.project.assets.get(&asset))
+                .and_then(|asset| {
+                    disccraft_photo::psd_layer_tree_with_sets(
+                        std::path::Path::new(&asset.path),
+                        &disccraft_menu::layer_sets(menu),
+                    )
+                    .ok()
+                })
+            {
+                replacement_layers(&tree, &mut layers);
+            }
+            let layer = match dice.pick(&layers) {
+                Some(layer) if dice.below(6) != 0 => *layer,
+                _ => match dice.pick(&psd_layers(project, menu.id)) {
+                    Some(layer) if dice.below(2) == 0 => *layer,
+                    _ => u32::try_from(dice.from(1, 9_999)).unwrap_or(1),
+                },
+            };
+            return Some(json!(layer));
+        }
+        // M6.1386: a layer of a menu's PSD (now and then one it does not have, or of a menu without a PSD: refused).
+        ("button.pasteSubpicture", "psdLayer") => {
+            let menu = number_of_menu(project, dice)?;
+            let layers = psd_layers(project, menu);
             let layer = match dice.pick(&layers) {
                 Some(layer) if dice.below(8) != 0 => u64::from(*layer),
                 _ => dice.from(1, 9_999).unsigned_abs(),
@@ -532,6 +620,43 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
                 .flat_map(|menu| &menu.graphics)
                 .collect();
             return Some(serde_json::to_value(dice.pick(&all)?).unwrap());
+        }
+        // M6.1498: what Edit ▸ Copy keeps of a menu: some of its texts and graphics as the project holds them, and some
+        // layers of a menu's PSD (now and then one it does not have, or of a menu without a PSD: refused).
+        ("menu.pasteObjects", "texts") => {
+            let menu = &project.menus[&number_of_menu(project, dice)?];
+            let texts: Vec<_> = indexes(menu.texts.len(), dice)
+                .into_iter()
+                .map(|at| &menu.texts[at])
+                .collect();
+            return Some(serde_json::to_value(texts).unwrap());
+        }
+        ("menu.pasteObjects", "graphics") => {
+            let menu = &project.menus[&number_of_menu(project, dice)?];
+            let graphics: Vec<_> = indexes(menu.graphics.len(), dice)
+                .into_iter()
+                .map(|at| &menu.graphics[at])
+                .collect();
+            return Some(serde_json::to_value(graphics).unwrap());
+        }
+        // M6.1505: the menu they were copied from (now and then one there is not: refused).
+        ("menu.pasteObjects", "from") => {
+            return Some(match number_of_menu(project, dice) {
+                Some(menu) if dice.below(8) != 0 => json!(menu.0),
+                _ => json!(9_999),
+            });
+        }
+        ("menu.pasteObjects", "psdLayers") => {
+            let menu = number_of_menu(project, dice)?;
+            let layers = psd_layers(project, menu);
+            let mut copied: Vec<Value> = indexes(layers.len(), dice)
+                .into_iter()
+                .map(|at| json!({ "menu": menu.0, "layer": layers[at] }))
+                .collect();
+            if copied.is_empty() || dice.below(8) == 0 {
+                copied.push(json!({ "menu": menu.0, "layer": dice.from(1, 9_999) }));
+            }
+            return Some(json!(copied));
         }
         ("menu.pasteButtons", "buttons") => {
             let menu = &project.menus[&number_of_menu(project, dice)?];
@@ -993,6 +1118,34 @@ fn transition_options(dice: &mut Dice) -> Value {
         "antiAliasing": dice.pick(&TransitionAntiAliasing::ALL.map(TransitionAntiAliasing::as_str)),
         "position": [dice.below(721), dice.below(481)],
     })
+}
+
+/// The ids of the layers of the PSD of `menu` (none for a menu without one).
+fn psd_layers(project: &Project, menu: MenuId) -> Vec<u32> {
+    project.menus[&menu]
+        .background
+        .document()
+        .and_then(|asset| project.assets.get(&asset))
+        .and_then(|asset| {
+            disccraft_photo::psd_layer_boxes(std::path::Path::new(&asset.path), &[], &[]).ok()
+        })
+        .unwrap_or_default()
+        .iter()
+        .map(|found| found.id)
+        .collect()
+}
+
+/// The ids of the layers of `tree` (and of its groups) whose names make them replacement layers (M6.1525).
+fn replacement_layers(tree: &[disccraft_photo::PsdTreeNode], into: &mut Vec<u32>) {
+    for node in tree {
+        if let Some(id) = node
+            .id
+            .filter(|_| disccraft_photo::is_replacement_name(&node.name))
+        {
+            into.push(id);
+        }
+        replacement_layers(&node.children, into);
+    }
 }
 
 fn number_of_menu(project: &Project, dice: &mut Dice) -> Option<MenuId> {

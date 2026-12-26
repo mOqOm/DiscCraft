@@ -222,7 +222,8 @@ fn know(path: &Path, long: LongGroups) -> Arc<LongGroups> {
 }
 
 /// The GOPs of the MPEG-2 or H.264 video of `path` that are longer than a second; none for a file that cannot be looked into.
-/// The answer is remembered.
+/// The answer is remembered. M6.1503: none on a thread that does not wait ([`crate::NoWait`]) until it is known: the file is
+/// looked at on a thread of its own ([`crate::look_at_kinds`]).
 #[must_use]
 pub fn long_groups(path: &Path) -> Arc<LongGroups> {
     let known = FileKey::of(path).and_then(|key| {
@@ -250,6 +251,8 @@ pub fn long_groups(path: &Path) -> Arc<LongGroups> {
     let remembered = crate::cached_blob(BLOB, path).and_then(|blob| decode(&blob));
     match remembered {
         Some(remembered) => know(path, remembered),
+        // M6.1503: the window does not wait for the look.
+        None if crate::picture_kinds::not_waited_for(path) => Arc::default(),
         None => crate::picture_kinds::look_and_remember(path).1,
     }
 }

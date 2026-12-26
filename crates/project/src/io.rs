@@ -1,4 +1,5 @@
 use crate::model::Project;
+use crate::stamp::ProjectStamp;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -72,6 +73,24 @@ pub fn to_json(p: &Project) -> Result<String, ProjectError> {
     pretty(&envelope(p)?)
 }
 
+/// M6.1510: what an autosave copy's envelope says of the project's file as the session that wrote the copy last read or
+/// wrote it ([`ProjectStamp`]). A project file never has it, and a DiscCraft before reads the copy without it.
+const ORIGINAL_FILE: &str = "originalFile";
+
+/// M6.1510: [`to_json`] for an autosave copy of a project whose file was `original` when its session last read or wrote
+/// it, so that the project recovered from the copy tells another program's save of the file made after that, also
+/// before the recovery ([`from_recovery_json`]). Without one it is [`to_json`].
+pub fn to_recovery_json(
+    p: &Project,
+    original: Option<&ProjectStamp>,
+) -> Result<String, ProjectError> {
+    let mut value = envelope(p)?;
+    if let (Some(original), Some(root)) = (original, value.as_object_mut()) {
+        let _ = root.insert(ORIGINAL_FILE.to_string(), original.to_value());
+    }
+    pretty(&value)
+}
+
 /// The canonical JSON envelope of a project.
 fn envelope(p: &Project) -> Result<Value, ProjectError> {
     let mut project = serde_json::to_value(p).map_err(|e| ProjectError::Json(e.to_string()))?;
@@ -101,6 +120,14 @@ fn pretty(value: &Value) -> Result<String, ProjectError> {
 pub fn from_json(s: &str) -> Result<Project, ProjectError> {
     let value: Value = serde_json::from_str(s).map_err(|e| ProjectError::Json(e.to_string()))?;
     from_value(value)
+}
+
+/// M6.1510: [`from_json`] of an autosave copy, with the stamp of the project's file it keeps ([`to_recovery_json`]);
+/// `None` for a copy of a DiscCraft before, which kept none, and for one that is not a stamp.
+pub fn from_recovery_json(s: &str) -> Result<(Project, Option<ProjectStamp>), ProjectError> {
+    let value: Value = serde_json::from_str(s).map_err(|e| ProjectError::Json(e.to_string()))?;
+    let original = value.get(ORIGINAL_FILE).and_then(ProjectStamp::from_value);
+    Ok((from_value(value)?, original))
 }
 
 /// [`from_json`] from an already parsed envelope.
@@ -162,6 +189,11 @@ fn from_value(value: Value) -> Result<Project, ProjectError> {
 /// computer) still finds them; the absolute "path" stays first, as before. A file that is still gone keeps the place it
 /// had when the project was opened ([`Project::lost_places`]).
 pub fn save(p: &Project, path: &Path) -> Result<(), ProjectError> {
+    save_stamped(p, path).map(|_| ())
+}
+
+/// [`save`], with the stamp of the file it wrote (M6.1504: [`ProjectStamp`]).
+pub fn save_stamped(p: &Project, path: &Path) -> Result<ProjectStamp, ProjectError> {
     let mut value = envelope(p)?;
     if let Some(root) = value.as_object_mut() {
         let _ = root.insert(SAVED_BY.to_string(), Value::from(crate::version::text()));
@@ -187,12 +219,61 @@ pub fn save(p: &Project, path: &Path) -> Result<(), ProjectError> {
     let result = write_atomic(&json, &tmp, path);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+    } else {
+        remove_left_temporaries(path, &base, LEFT_TEMPORARY);
     }
     result
 }
 
+/// M6.1502: how long a project's temporary file has not changed before a save takes it for one that a save which ended
+/// with its program (a kill, a power cut) left, when nobody has it open ([`crate::left_by_its_writer`]): a save writes its
+/// own in a moment and replaces the project with it within seconds.
+const LEFT_TEMPORARY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The most entries of the project's folder looked at for [`remove_left_temporaries`].
+const MOST_LOOKED_AT: usize = 100_000;
+
+/// M6.1502: removes the temporary files of the project file `path` (named `base`), `<base>.tmp<process>` beside it, that
+/// saves which ended with their program left there (killed while they waited for another program to let go of the
+/// project): each stayed beside the project for good, and the next save did not take it away. One is taken for left when
+/// it has not changed for `left` and nobody has it open ([`crate::left_by_its_writer`]: another DiscCraft saving the same
+/// project now has its own open until it is written whole, and replaces the project with it within seconds).
+fn remove_left_temporaries(path: &Path, base: &str, left: std::time::Duration) {
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    let own = std::process::id().to_string();
+    for entry in entries.filter_map(Result::ok).take(MOST_LOOKED_AT) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((_, number)) = name.rsplit_once(".tmp") else {
+            continue;
+        };
+        let is_number =
+            !number.is_empty() && number.len() <= 10 && number.bytes().all(|b| b.is_ascii_digit());
+        if !is_number || number == own || name != fitted_name(base, &format!(".tmp{number}")) {
+            continue;
+        }
+        let file = entry.path();
+        if crate::left_by_its_writer(&file, left) {
+            let _ = fs::remove_file(&file);
+        }
+    }
+}
+
 /// Load a project from a path.
 pub fn load(path: &Path) -> Result<Project, ProjectError> {
+    load_stamped(path).map(|(project, _)| project)
+}
+
+/// [`load`], with the stamp of the file it read (M6.1504: [`ProjectStamp`]).
+pub fn load_stamped(path: &Path) -> Result<(Project, ProjectStamp), ProjectError> {
     let metadata = fs::metadata(path).map_err(|e| io_error(path, e))?;
     let len = metadata.len();
     if len > MAX_FILE_BYTES {
@@ -200,6 +281,8 @@ pub fn load(path: &Path) -> Result<Project, ProjectError> {
     }
 
     let bytes = fs::read(path).map_err(|e| io_error(path, e))?;
+    // (The time before the bytes: a save in between is taken for another program's.)
+    let stamp = ProjectStamp::of(&bytes, Some(&metadata));
     let text = String::from_utf8(bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
     let mut value: Value =
         serde_json::from_str(&text).map_err(|e| ProjectError::Json(e.to_string()))?;
@@ -215,7 +298,7 @@ pub fn load(path: &Path) -> Result<Project, ProjectError> {
     if !menu_files_known {
         project.mark_menu_files();
     }
-    Ok(project)
+    Ok((project, stamp))
 }
 
 /// [`Project::lost_places`] in the envelope's project.
@@ -598,14 +681,20 @@ fn migrate(value: &Value, version: u32) -> Result<(), ProjectError> {
     }
 }
 
-fn write_atomic(json: &str, tmp: &Path, target: &Path) -> Result<(), ProjectError> {
-    let mut file = fs::File::create(tmp).map_err(|e| io_error(tmp, e))?;
+/// Writes `json` to `tmp`, then puts it in place of `target`; the stamp of what it wrote (M6.1504: its time read before it
+/// is in place, where no other program writes).
+fn write_atomic(json: &str, tmp: &Path, target: &Path) -> Result<ProjectStamp, ProjectError> {
+    // M6.1502: what goes wrong with the temporary file is told of the project's, the name the user knows (it was the
+    // temporary one's, `<name>.tmp<process>`, for a folder that was gone or could not be written).
+    let mut file = fs::File::create(tmp).map_err(|e| io_error(target, e))?;
     file.write_all(json.as_bytes())
-        .map_err(|e| io_error(tmp, e))?;
-    file.sync_all().map_err(|e| io_error(tmp, e))?;
+        .map_err(|e| io_error(target, e))?;
+    file.sync_all().map_err(|e| io_error(target, e))?;
     drop(file);
+    let stamp = ProjectStamp::of(json.as_bytes(), fs::metadata(tmp).ok().as_ref());
     // M6.1183: the project is replaced whole or not at all, and a program reading it for a moment is waited out.
-    crate::finish_file(tmp, target).map_err(|e| io_error(target, e))
+    crate::finish_file(tmp, target).map_err(|e| io_error(target, e))?;
+    Ok(stamp)
 }
 
 fn io_error(path: &Path, error: std::io::Error) -> ProjectError {
@@ -764,6 +853,42 @@ mod tests {
         assert_eq!(load(&path)?, Project::default());
         let json: Value = serde_json::from_str(&to_json(&Project::default())?)?;
         assert_eq!(json.get("savedBy"), None);
+        Ok(())
+    }
+
+    /// M6.1510: an autosave copy keeps the stamp of the project's file and gives it back; a project file has none, a
+    /// DiscCraft before reads the copy as the project it is, and a copy of one before (or a stamp that is not one) is
+    /// the project without a stamp.
+    #[test]
+    fn an_autosave_copy_keeps_the_files_stamp() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("project-recovery-copy")?;
+        let path = dir.join("named.dcproj");
+        let mut project = Project::default();
+        project.settings.name = "Named".to_string();
+        let stamp = super::save_stamped(&project, &path)?;
+        let file: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        assert_eq!(file.get("originalFile"), None);
+
+        let copy = super::to_recovery_json(&project, Some(&stamp))?;
+        assert_eq!(
+            super::from_recovery_json(&copy)?,
+            (project.clone(), Some(stamp))
+        );
+        assert_eq!(
+            from_json(&copy)?,
+            project,
+            "read as the project by a DiscCraft before"
+        );
+        let plain = to_json(&project)?;
+        assert_eq!(super::to_recovery_json(&project, None)?, plain);
+        assert_eq!(super::from_recovery_json(&plain)?, (project.clone(), None));
+        let mut odd: Value = serde_json::from_str(&copy)?;
+        odd["originalFile"] = json!({ "size": "ten" });
+        assert_eq!(
+            super::from_recovery_json(&odd.to_string())?,
+            (project, None)
+        );
+        assert!(super::from_recovery_json(&copy[..copy.len() / 2]).is_err());
         Ok(())
     }
 
@@ -1284,5 +1409,66 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "left beside the project: {left:?}");
         Ok(())
+    }
+
+    /// M6.1502: a save killed while it waited for another program to let go of the project left its temporary file
+    /// beside the project for good. The next save takes away those that have not changed for a while and that nobody has
+    /// open; one another DiscCraft is writing now (open), a new one, its own, and files of other names stay. A save that
+    /// cannot be made names the project's file, not the temporary one.
+    #[test]
+    fn a_save_takes_away_the_temporary_files_that_killed_saves_left() -> Result<(), Box<dyn Error>>
+    {
+        let dir = disccraft_test_support::TempDir::new("project-left-temporaries")?;
+        let path = dir.path().join("disc.dcproj");
+        let p = Project::default();
+        save(&p, &path)?;
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+        let made = |name: &str, old: bool| -> Result<std::path::PathBuf, Box<dyn Error>> {
+            let file = dir.path().join(name);
+            fs::write(&file, b"{\"format\":")?;
+            if old {
+                fs::File::options()
+                    .write(true)
+                    .open(&file)?
+                    .set_modified(an_hour_ago)?;
+            }
+            Ok(file)
+        };
+        let killed = made("disc.dcproj.tmp4242", true)?;
+        let other = made("other.dcproj.tmp4242", true)?;
+        let new = made("disc.dcproj.tmp4343", false)?;
+        let not_a_number = made("disc.dcproj.tmpx1", true)?;
+        let open = made("disc.dcproj.tmp4444", true)?;
+        let held = open_shared(&open)?;
+        save(&p, &path)?;
+        if cfg!(windows) {
+            assert!(
+                !killed.exists(),
+                "a temporary file a killed save left stays"
+            );
+        }
+        for kept in [&other, &new, &not_a_number, &open] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        drop(held);
+        // Where whether one is open cannot be told, a day.
+        super::remove_left_temporaries(&path, "disc.dcproj", std::time::Duration::ZERO);
+        assert_eq!(!killed.exists() && !new.exists(), cfg!(windows));
+        assert!(other.exists() && not_a_number.exists());
+        assert_eq!(load(&path)?, p);
+
+        let gone = dir.path().join("gone").join("disc.dcproj");
+        let error = save(&p, &gone).expect_err("a folder that is not there");
+        let text = error.to_string();
+        assert!(
+            text.contains(&gone.display().to_string()) && !text.contains(".tmp"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    /// `file` open as another program has it while it writes: reading and writing shared, as Rust opens files.
+    fn open_shared(file: &std::path::Path) -> std::io::Result<fs::File> {
+        fs::File::options().read(true).write(true).open(file)
     }
 }

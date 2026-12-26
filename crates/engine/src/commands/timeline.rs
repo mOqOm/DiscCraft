@@ -17,7 +17,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Import as Timeline",
         menu: &["File", "Import"],
         shortcut: None,
-        params: r#"{"paths": [string] (videos, or sounds: a sound's timeline has no video and the sound on audio track 1, and plays black, or pictures: a picture's timeline has one still clip), "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "programs"? (as asset.import gives)}"#,
+        params: r#"{"paths": [string] (videos, or sounds: a sound's timeline has no video and the sound on audio track 1, and plays black, or pictures: a picture's timeline has one still clip), "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "soundStreamsLeftOut"?, "subtitlesLeftOut"? (as timeline.create gives), "programs"? (as asset.import gives)}"#,
         enabled: always_enabled,
         run: run_import,
         journal: true,
@@ -27,7 +27,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Create Timeline",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset"?: id (left out: an empty timeline; a sound: no video and the sound on audio track 1, which plays black; a picture: one still clip), "name"?: string, "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}"#,
+        params: r#"{"asset"?: id (left out: an empty timeline; a sound: no video and the sound on audio track 1, which plays black; a picture: one still clip), "name"?: string, "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "soundStreamsLeftOut"?: [number] (the video's sound streams past the 8 audio tracks a timeline has, 0 = its first: they get no track), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}"#,
         enabled: always_enabled,
         run: run_create,
         journal: true,
@@ -47,7 +47,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Add Video Clip",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id, "asset": id (a video, or a picture: a still clip), "stillSeconds"?: number (a still clip's length, 6 when left out)} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}"#,
+        params: r#"{"timeline": id, "asset": id (a video, or a picture: a still clip), "stillSeconds"?: number (a still clip's length, 6 when left out)} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "soundStreamsLeftOut"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}"#,
         enabled: always_enabled,
         run: run_append_video,
         journal: true,
@@ -247,7 +247,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Add Subtitle Track",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track), "justify"?: "left" | "center" | "right", "frame"?: [left, top, right, bottom] (0 to 10000), "align"?: 0-100 (from the top) | null (the bottom) (the side, the text frame and the place of the file's text subtitles that have no place of their own, kept in the project as the track's own; the import dialog gives Encore's, left, [1000, 1000, 9000, 9000] and the bottom)} → {"track", "tracks"}"#,
+        params: r#"{"timeline": id, "asset": id (.srt), "language"?: string (without it, the one at the end of the file's name, as in movie.en.srt or movie.jpn.srt; a VobSub's own), "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track), "justify"?: "left" | "center" | "right", "frame"?: [left, top, right, bottom] (0 to 10000), "align"?: 0-100 (from the top) | null (the bottom) (the side, the text frame and the place of the file's text subtitles that have no place of their own, kept in the project as the track's own; the import dialog gives Encore's, left, [1000, 1000, 9000, 9000] and the bottom)} → {"track", "tracks"}"#,
         enabled: always_enabled,
         run: run_add_subtitle_track,
         journal: true,
@@ -556,11 +556,14 @@ struct SourceTracks {
     subtitles: Vec<LeftOutSubtitle>,
     /// How many characters of its subtitles are not known (M6.1126).
     unread_characters: usize,
+    /// The sound streams (0 = a file's first) past the [`MAX_AUDIO_TRACKS`] a timeline has, which got no track
+    /// (M6.1531).
+    past_room: BTreeSet<usize>,
 }
 
 impl SourceTracks {
-    /// A command's answer of `fields`, with these: `soundLeftOut`, `soundAsItIs`, `soundNotJoined`, `subtitlesLeftOut`
-    /// and `unreadCharacters`, each when there is any.
+    /// A command's answer of `fields`, with these: `soundLeftOut`, `soundAsItIs`, `soundNotJoined`,
+    /// `soundStreamsLeftOut`, `subtitlesLeftOut` and `unreadCharacters`, each when there is any.
     fn answer(self, fields: &[(&str, Value)]) -> Value {
         let mut fields = fields.to_vec();
         let named = [
@@ -573,6 +576,10 @@ impl SourceTracks {
         }
         if self.not_joined {
             fields.push(("soundNotJoined", Value::Bool(true)));
+        }
+        if !self.past_room.is_empty() {
+            let streams: Vec<usize> = self.past_room.into_iter().collect();
+            fields.push(("soundStreamsLeftOut", Value::from(streams)));
         }
         if !self.subtitles.is_empty() {
             fields.push(LeftOutSubtitle::field(&self.subtitles));
@@ -800,7 +807,8 @@ fn take_source_streams(session: &mut Session, timeline: TimelineId, tracks: &mut
                 .as_deref()
                 .map(stream_languages)
                 .unwrap_or_default();
-            for stream in usable.into_iter().take(MAX_AUDIO_TRACKS) {
+            let mut usable = usable.into_iter();
+            for stream in usable.by_ref().take(MAX_AUDIO_TRACKS) {
                 timeline.audio.push(disccraft_project::AudioTrack {
                     more: Vec::new(),
                     asset: video,
@@ -811,6 +819,8 @@ fn take_source_streams(session: &mut Session, timeline: TimelineId, tracks: &mut
                     trim_end: None,
                 });
             }
+            // M6.1531: the rest are told.
+            tracks.past_room.extend(usable);
         }
     }
     if let Some(path) = video_path.as_deref() {
@@ -3510,7 +3520,21 @@ fn run_import_filmcraft_markers(session: &mut Session, params: &Value) -> Comman
 fn run_add_subtitle_track(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let asset = AssetId(req_u64(params, "asset")?);
-    let language = opt_str(params, "language")?.unwrap_or_default();
+    // M6.1533: without a language, the one at the end of the file's name (`movie.en.srt`), as the window's import
+    // takes it (the track had none: the disc named no language). A VobSub's streams keep their own.
+    let named = || {
+        let path = std::path::Path::new(&session.project.assets.get(&asset)?.path);
+        let is_idx = path
+            .extension()
+            .is_some_and(|ending| ending.eq_ignore_ascii_case("idx"));
+        (!is_idx)
+            .then(|| super::subtitle::subtitle_language_from_name(path))
+            .flatten()
+    };
+    let language = match opt_str(params, "language")? {
+        Some(language) => language,
+        None => named().unwrap_or_default(),
+    };
     let stream = opt_u64(params, "stream")?;
     // M6.1333: the import dialog's side and text frame; M6.1475: and its place from the top.
     let look = super::subtitle::import_look(params)?;
@@ -8131,6 +8155,47 @@ pub(super) mod tests {
                 .is_err()
         );
         assert_eq!(tracks(&session), before);
+        Ok(())
+    }
+
+    /// M6.1533: a subtitle track added without a language (the command line's, MCP's) takes the one at the end of the
+    /// file's name, as the window's Import Subtitles does (it had none, and the disc named none); a language given is
+    /// kept, and a name without one gives none.
+    #[test]
+    fn a_subtitle_tracks_language_comes_from_its_files_name() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-language")?;
+        let mut session = Session::new();
+        let timeline = session.project.add_empty_timeline(None)?;
+        let mut language_of = |name: &str, given: Option<&str>| -> Result<String, Box<dyn Error>> {
+            let path = dir.join(name);
+            std::fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nOne\n")?;
+            let imported =
+                session.execute("asset.import", &json!({ "path": path.to_string_lossy() }))?;
+            let asset = imported
+                .get("asset")
+                .and_then(Value::as_u64)
+                .ok_or("asset")?;
+            let mut params = json!({ "timeline": timeline.0, "asset": asset });
+            if let Some(given) = given {
+                params["language"] = json!(given);
+            }
+            let added = session.execute("timeline.addSubtitleTrack", &params)?;
+            let track = added.get("track").and_then(Value::as_u64).ok_or("track")?;
+            let found = session.project.timeline(timeline).ok_or("timeline")?;
+            let track = found
+                .subtitles
+                .get(usize::try_from(track)?)
+                .ok_or("no track")?;
+            Ok(track.language.clone())
+        };
+        assert_eq!(language_of("movie.en.srt", None)?, "en");
+        assert_eq!(language_of("movie.pt-BR.srt", None)?, "pt");
+        assert_eq!(language_of("movie.jpn.srt", None)?, "ja");
+        assert_eq!(language_of("movie.en.forced.srt", None)?, "en");
+        assert_eq!(language_of("movie.de.srt", Some("fr"))?, "fr");
+        assert_eq!(language_of("movie.srt", None)?, "");
+        assert_eq!(language_of("The.Big.Cat.srt", None)?, "");
         Ok(())
     }
 

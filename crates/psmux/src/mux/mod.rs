@@ -28,8 +28,8 @@ pub enum MuxError {
     Io(io::Error),
     /// Invalid input or impossible muxing condition.
     Invalid(String),
-    /// Data that cannot be sent at the mux rate by the time they are due: their rate is too high.
-    Late(String),
+    /// Data that cannot be sent at the mux rate by the time they are due: their rate is too high. With that time (27 MHz).
+    Late(String, i64),
 }
 
 impl fmt::Display for MuxError {
@@ -37,7 +37,7 @@ impl fmt::Display for MuxError {
         match self {
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Invalid(msg) => write!(f, "invalid input: {msg}"),
-            Self::Late(msg) => write!(f, "{msg}"),
+            Self::Late(msg, _) => write!(f, "{msg}"),
         }
     }
 }
@@ -46,7 +46,7 @@ impl std::error::Error for MuxError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Invalid(_) | Self::Late(_) => None,
+            Self::Invalid(_) | Self::Late(..) => None,
         }
     }
 }
@@ -360,6 +360,13 @@ pub struct MuxExtra<'a> {
     /// buffer (M6.919); M6.1440: also where it goes ahead of it, and no frame heard after the cell's end starts in the
     /// cell.
     pub left_cells: &'a [usize],
+    /// M6.1488: the cells (0-based) a player may start playing at, not from the cell before (a chapter's first: a chapter
+    /// menu's button, the remote's chapter keys and a link go to it). Where a sound waits for room in its decoder's buffer
+    /// (M6.919: 96 kHz 24-bit LPCM, MPEG audio), what is heard of it before such a cell is sent before the cell, as at the
+    /// end of a cell of `left_cells`, where the VOBUs after it are still in time so: a player that started there first
+    /// played the last 0.13 to 0.15 s of the chapter before it (VLC 3.0.24). The sound that goes ahead of its buffer's room
+    /// has no more than a frame there, and goes as before.
+    pub entered_cells: &'a [usize],
 }
 
 /// The message of the error the multiplexing ends with when [`MuxExtra::stop`] asks it to.
@@ -419,11 +426,17 @@ pub fn mux_vobs_with(
         .flat_map(|(index, cell)| (cell.start_gop..cell.end_gop).map(move |gop| (index, cell, gop)))
         .collect();
     let mut small_buffer = schedule::has_small_buffer(&audio_states);
-    // M6.1440: whether the cells a player may leave have their sound to their ends in them (M6.1379).
+    // M6.1440: whether the cells a player may leave have their sound to their ends in them (M6.1379); M6.1488: and the
+    // cells before those a player may start at, where the sound waits for room.
     let mut whole_ends = extra
         .left_cells
         .iter()
-        .any(|&cell| cell.saturating_add(1) < cells.len());
+        .any(|&cell| cell.saturating_add(1) < cells.len())
+        || small_buffer
+            && extra
+                .entered_cells
+                .iter()
+                .any(|&cell| (1..cells.len()).contains(&cell));
     let mut held: VecDeque<Held<'_>> = VecDeque::new();
     // The VOBUs from this one on have their sound sent as its decoder's buffer has room for it.
     let mut keep_from = 0;
@@ -439,12 +452,14 @@ pub fn mux_vobs_with(
         let append_seq_end = gop_idx + 1 == gops.len() && !input.video.has_sequence_end;
         let at = records.len();
         let keep = small_buffer && at >= keep_from;
-        // The last VOBU of a cell a player may leave has what is heard before the next cell (M6.1379).
+        // The last VOBU of a cell a player may leave has what is heard before the next cell (M6.1379); so too that of a
+        // cell before one a player may start at, of a sound that waits for room (M6.1488).
         let until = match vobus.get(at + 1) {
             Some(&(next_cell, _, next_gop))
                 if whole_ends
                     && next_cell != cell_idx
-                    && extra.left_cells.contains(&cell_idx)
+                    && (extra.left_cells.contains(&cell_idx)
+                        || small_buffer && extra.entered_cells.contains(&next_cell))
                     && !not_whole.contains(&at) =>
             {
                 gops.get(next_gop).map(|next| next.display_start)
@@ -491,7 +506,7 @@ pub fn mux_vobs_with(
             schedule::Keep { room: keep, until },
         );
         let (record, new_total, new_prev, new_rem) = match vobu {
-            Err(MuxError::Late(_)) if small_buffer || whole_ends => {
+            Err(MuxError::Late(..)) if small_buffer || whole_ends => {
                 match going_back(&mut held, (&mut not_whole, &mut keep_from), (at, keep)) {
                     Some(first) => {
                         records.truncate(first.at);

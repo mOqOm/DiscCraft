@@ -114,6 +114,19 @@ pub fn field_type(path: &Path) -> Option<FieldType> {
     settled
 }
 
+/// M6.1520: whether the frames of the video at `path` are each two fields, the one or the other first: as [`field_type`]
+/// says where it is known, else as the headers say. (Not settled by its pictures, which [`crate::bright_film`] makes for
+/// the reader of `path` itself.)
+pub(crate) fn has_two_fields(path: &Path) -> bool {
+    let two = |scan: FieldType| matches!(scan, FieldType::UpperFirst | FieldType::LowerFirst);
+    match crate::media_cache::fact(FACT, path) {
+        Some(known) => [FieldType::UpperFirst, FieldType::LowerFirst]
+            .into_iter()
+            .any(|scan| scan.as_str() == known),
+        None => found(path).is_some_and(|found| two(found.scan)),
+    }
+}
+
 /// M6.1443: whether [`field_type`] of the video at `path` answers at once. When it does not, it is begun to be found on a
 /// thread of its own (`crate::warming` is true of the file meanwhile): for the window, which asks it of every video of the
 /// Project panel (up to 8 MB of each file are read and searched: 200 files dropped together held the window up for 1.6

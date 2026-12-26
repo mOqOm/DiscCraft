@@ -6,26 +6,48 @@
 //! brightest light brought under white: for the disc, the monitor and the thumbnails alike. Every other film is read as it
 //! was.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use disccraft_photo::brighter_light;
-use filmcraft_color::{ColorInfo, Matrix, Transfer};
+use filmcraft_color::{ColorInfo, HdrMetadata, Matrix, Transfer};
 use filmcraft_frame::{AudioBuffer, PixelData, VideoFrame};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
 
 use crate::mirrored::LastMade;
 
-/// The brightest light (cd/m²) of `media`'s film, where it says that it is more than is taken for it otherwise.
-pub(crate) fn brightest(media: &dyn MediaSource) -> Option<f32> {
+/// The brightest light (cd/m²) of `media`'s film, the file `path`, where it says that it is more than is taken for it
+/// otherwise. M6.1513: a film of PQ whose file says nothing of its light, by what its stream says
+/// ([`crate::stream_light`]).
+pub(crate) fn brightest(path: &Path, media: &dyn MediaSource) -> Option<f32> {
     let video = media.info().video.as_ref()?;
-    brighter_light(video.color, video.hdr.as_ref()?.peak_nits())
+    let says = |hdr: &&HdrMetadata| {
+        [hdr.max_cll, hdr.mastering_max_nits]
+            .into_iter()
+            .flatten()
+            .any(|nits| nits > 0.0)
+    };
+    let nits = match video.hdr.as_ref().filter(says) {
+        Some(hdr) => hdr.peak_nits(),
+        None if video.color.transfer == Transfer::Pq => {
+            crate::stream_light::said_in(path)?.peak_nits()
+        }
+        None => return None,
+    };
+    brighter_light(video.color, nits)
 }
 
-/// `media` with its pictures as a disc shows them of a film whose brightest light is `nits`.
-pub(crate) fn as_shown(media: Arc<dyn MediaSource>, nits: f32) -> Arc<dyn MediaSource> {
+/// `media` with its pictures as a disc shows them of a film whose brightest light is `nits`. M6.1520: `fields`, of an
+/// interlaced film, whose fields are made apart.
+pub(crate) fn as_shown(
+    media: Arc<dyn MediaSource>,
+    nits: f32,
+    fields: bool,
+) -> Arc<dyn MediaSource> {
     Arc::new(Bright {
         media,
         nits,
+        fields,
         made: LastMade::default(),
     })
 }
@@ -34,6 +56,8 @@ pub(crate) fn as_shown(media: Arc<dyn MediaSource>, nits: f32) -> Arc<dyn MediaS
 struct Bright {
     media: Arc<dyn MediaSource>,
     nits: f32,
+    /// M6.1520: the film is interlaced.
+    fields: bool,
     made: LastMade,
 }
 
@@ -47,7 +71,9 @@ impl MediaSource for Bright {
         if frame.color.transfer != Transfer::Pq {
             return Ok(frame);
         }
-        Ok(self.made.of(frame, |frame| standard(frame, self.nits)))
+        Ok(self
+            .made
+            .of(frame, |frame| standard(frame, self.nits, self.fields)))
     }
 
     fn audio(
@@ -71,18 +97,22 @@ impl MediaSource for Bright {
 }
 
 /// `frame` in BT.709's colours: in planes, or as RGB where it has an alpha or an odd size. (One of RGB samples says its
-/// colours itself, as before.)
-fn standard(frame: &VideoFrame, nits: f32) -> VideoFrame {
-    use crate::colour_table::{standard_picture_up_to, wide_rgba};
+/// colours itself, as before.) M6.1520: one of an interlaced film (`fields`) as RGB made a field at a time, as an
+/// interlaced film of wide colours is made for the disc (M6.1513, [`crate::colour_table::rgba_of_fields`]): the whole
+/// frame's planes took each chroma line from both fields, mixing the colours of two moments.
+fn standard(frame: &VideoFrame, nits: f32, fields: bool) -> VideoFrame {
+    use crate::colour_table::{fields_rgba_up_to, standard_picture_up_to, wide_rgba};
     let light = Some(nits);
+    let rgb = |rgba: Vec<u8>| VideoFrame {
+        data: PixelData::Rgba8(Arc::new(rgba)),
+        color: ColorInfo::SRGB_FULL,
+        ..frame.clone()
+    };
+    if fields && let Some(rgba) = fields_rgba_up_to(frame, light) {
+        return rgb(rgba);
+    }
     standard_picture_up_to(frame, Matrix::Bt709, light)
-        .or_else(|| {
-            Some(VideoFrame {
-                data: PixelData::Rgba8(Arc::new(wide_rgba(frame, light)?)),
-                color: ColorInfo::SRGB_FULL,
-                ..frame.clone()
-            })
-        })
+        .or_else(|| wide_rgba(frame, light).map(rgb))
         .unwrap_or_else(|| frame.clone())
 }
 
@@ -96,6 +126,7 @@ mod tests {
         FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, VideoStreamInfo,
     };
     use filmcraft_time::{FrameRate, Tick};
+    use std::path::Path;
     use std::sync::Arc;
 
     const PQ: ColorInfo = ColorInfo {
@@ -154,10 +185,13 @@ mod tests {
                     bitrate: None,
                     hdr,
                     color_assumed: None,
+                    dolby_vision: None,
+                    dolby_vision_switches: false,
                 }),
                 audio_streams: Vec::new(),
                 container: "MP4".to_owned(),
                 start_timecode: None,
+                drop_frame_timecode: false,
                 file_size: None,
             };
             Arc::new(Self(info, Arc::new(picture)))
@@ -210,7 +244,11 @@ mod tests {
             (hlg, light(Some(4000.0), Some(4000.0)), None),
             (ColorInfo::SRGB_FULL, light(Some(4000.0), None), None),
         ] {
-            assert_eq!(brightest(&*Film::new(color, hdr, false)), nits, "{hdr:?}");
+            assert_eq!(
+                brightest(Path::new(""), &*Film::new(color, hdr, false)),
+                nits,
+                "{hdr:?}"
+            );
         }
     }
 
@@ -242,7 +280,7 @@ mod tests {
             "{before:?}"
         );
 
-        let shown = as_shown(film.clone(), 4000.0);
+        let shown = as_shown(film.clone(), 4000.0, false);
         assert_eq!(shown.info(), film.info());
         let picture = shown.video_frame(FrameRequest::full(Tick(0))).unwrap();
         let now = luma(&picture);
@@ -259,7 +297,7 @@ mod tests {
     fn other_pictures_of_a_bright_film() {
         let shown = |color, alpha| {
             let film = Film::new(color, light(Some(4000.0), None), alpha);
-            let shown = as_shown(film.clone(), 4000.0);
+            let shown = as_shown(film.clone(), 4000.0, false);
             let picture = shown.video_frame(FrameRequest::full(Tick(0))).unwrap();
             (film.1.clone(), picture)
         };

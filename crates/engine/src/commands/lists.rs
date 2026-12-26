@@ -144,7 +144,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Paste Attributes",
         menu: &["Slideshow"],
         shortcut: None,
-        params: r#"{"slideshow": id, "slides": [index], "transition": {"kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "time"?: ticks} | null (null: the slideshow's), "transitionOptions"?: {"direction"?, "reverse"?, "borderWidth"?, "borderColor"?, "antiAliasing"?, "position"?} (as setSlideTransition's; left out, or each one left out: the first), "panZoom": bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}"#,
+        params: r#"{"slideshow": id, "slides": [index], "transition": {"kind": "none" | "crossDissolve" | "dipToBlack" | "wipe" | "gradientWipe" | "clockWipe" | "zoom" | "push" | "slide" | "pageTurn" | "crossStretch" | "stretch" | "stretchIn" | "stretchOut" | "stretchOver" | "cubeSpin" | "tumbleAway" | "irisRound", "seconds"?: number, "timecode"?: string, "time"?: ticks} | null (null: the slideshow's), "transitionOptions"?: {"direction"?, "reverse"?, "borderWidth"?, "borderColor"?, "antiAliasing"?, "position"?} (as setSlideTransition's; left out, or each one left out: the first), "panZoom": bool, "pan"?: "none" | "left" | "right" | "up" | "down" | "northwestToSoutheast" | "northeastToSouthwest" | "southeastToNorthwest" | "southwestToNortheast" | "northToCenter" | "eastToCenter" | "southToCenter" | "westToCenter" | "northwestToCenter" | "northeastToCenter" | "southeastToCenter" | "southwestToCenter", "zoom"?: "in" | "out" | "none"}"#,
         enabled: always_enabled,
         run: run_paste_slide_attributes,
         journal: true,
@@ -513,12 +513,16 @@ fn run_add_slides(session: &mut Session, params: &Value) -> CommandResult {
     )]))
 }
 
-/// A duration from "seconds" (number), "timecode" (string) or "time" (ticks).
+/// A duration from "seconds" (number), "timecode" (string) or "time" (ticks). M6.1526: without any of them, the error
+/// names all three (it named "timecode" and "time" alone, though the commands' parameters list "seconds" first).
 fn duration_param(session: &Session, params: &Value) -> Result<Tick, String> {
-    match opt_value(params, "seconds") {
-        Some(value) => seconds_to_tick(value),
-        None => time_param(params, &session.project.settings),
+    if let Some(value) = opt_value(params, "seconds") {
+        return seconds_to_tick(value);
     }
+    if opt_value(params, "timecode").is_none() && opt_value(params, "time").is_none() {
+        return Err("missing parameter \"seconds\", \"timecode\" or \"time\"".to_string());
+    }
+    time_param(params, &session.project.settings)
 }
 
 fn run_set_slide_duration(session: &mut Session, params: &Value) -> CommandResult {
@@ -1672,6 +1676,47 @@ mod tests {
             );
         }
         assert_eq!(items(&session).len(), 5);
+        Ok(())
+    }
+
+    /// M6.1526: a slideshow command's length given by none of "seconds", "timecode" and "time" names all three (it
+    /// named "timecode" and "time" only); Paste Attributes takes a transition's length as a timecode too, as its
+    /// parameters now say.
+    #[test]
+    fn a_missing_length_names_its_three_parameters() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let mut session = Session::new();
+        let picture = session.project.add_asset(Path::new("a.png"))?;
+        let show = session.project.add_slideshow(None)?;
+        for _ in 0..2 {
+            let _ = session
+                .project
+                .add_slide(show, picture, Tick(5 * 254_016_000_000))?;
+        }
+        let missing = "missing parameter \"seconds\", \"timecode\" or \"time\"";
+        let paste = |transition: Value| json!({"slideshow": show, "slides": [0], "transition": transition, "panZoom": false});
+        for (command, params) in [
+            (
+                "slideshow.setSlideDuration",
+                json!({"slideshow": show, "slide": 0}),
+            ),
+            ("slideshow.setDefaultDuration", json!({"slideshow": show})),
+            ("slideshow.pasteAttributes", paste(json!({"kind": "wipe"}))),
+        ] {
+            let error = session.execute(command, &params).err();
+            assert_eq!(error.as_deref(), Some(missing), "{command}");
+        }
+        let timecode = json!({"kind": "wipe", "timecode": "00;00;01;00"});
+        let _ = session.execute("slideshow.pasteAttributes", &paste(timecode))?;
+        let pasted = session
+            .project
+            .slideshow(show)
+            .and_then(|found| found.slides.first())
+            .and_then(|slide| slide.transition_out);
+        assert_eq!(pasted.map(|found| found.kind), Some(TransitionKind::Wipe));
+        // 30 frames at NTSC's 29.97 (Session::new's disc).
+        let second = Tick(254_016_000_000 * 1001 / 1000);
+        assert_eq!(pasted.map(|found| found.duration), Some(second));
         Ok(())
     }
 

@@ -447,15 +447,17 @@ pub fn frame_ticks(id: u8) -> u64 {
 /// At an epoch start, the time the graphics plane takes to clear, as Encore times a menu's (1920 x 1080 at 29.97:
 /// 12,012), however many objects follow: Encore's 9-page menu of 21.8 MB of objects (GitHub issue #13) still starts
 /// 4 frames before, its objects decoded on past the presentation. At an acquisition point (no plane to clear), the
-/// time its objects take to decode one after another.
+/// time its objects take to decode one after another, up to that of an epoch start (M6.1549: a player that starts there
+/// has its first segment only after the picture's first packet, so it cannot be decoded long before the picture).
 #[must_use]
 pub fn display_set_lead(
     c: &InteractiveComposition,
     objects: &[IgObject],
     state: CompositionState,
 ) -> u64 {
+    let clear = ticks(u64::from(c.width) * u64::from(c.height), CLEAR_RATE);
     let lead = match state {
-        CompositionState::EpochStart => ticks(u64::from(c.width) * u64::from(c.height), CLEAR_RATE),
+        CompositionState::EpochStart => clear,
         CompositionState::AcquisitionPoint => objects
             .iter()
             .map(|object| {
@@ -464,7 +466,8 @@ pub fn display_set_lead(
                     DECODE_RATE,
                 )
             })
-            .sum(),
+            .sum::<u64>()
+            .min(clear),
     };
     let frame = frame_ticks(c.frame_rate_id);
     lead.div_ceil(frame).saturating_mul(frame)

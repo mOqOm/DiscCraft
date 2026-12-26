@@ -15,6 +15,7 @@ use crate::app::Selection;
 use crate::i18n::{tl, tlf};
 use crate::icons::{self, Icon};
 use crate::monitor::{MonitorZoom, RemoteKey, parse_preview_state};
+use crate::playback::{Ended, LEFT_BEHIND, READY_AHEAD, sound_follows};
 use crate::preview_playback::{TitleKind, title_kind};
 use crate::widgets::CraftMenuRows as _;
 use crate::widgets::CraftTips as _;
@@ -297,6 +298,9 @@ impl DiscCraftApp {
     pub(crate) fn open_project_preview(&mut self, start: Value) {
         self.stop_playback();
         self.preview_playback = None;
+        // (Its plays are counted from the start again: the menu that was on screen is not taken for the one that starts.)
+        self.preview_motion = None;
+        self.preview_before = None;
         self.preview_paused = false;
         self.preview_resume = None;
         self.preview_slides.clear();
@@ -618,7 +622,7 @@ impl DiscCraftApp {
             };
             let highlight = usize::from(menu.button.saturating_sub(1));
             // A rendered motion menu plays (M6.334), as in Encore's preview; otherwise the still picture.
-            let moving = self.motion_menu_picture(ui.ctx(), menu.pgcn, &project_menu);
+            let moving = self.menu_playing(ui.ctx(), menu.pgcn, &project_menu);
             ui.centered_and_justified(|ui| {
                 let _ = self.menu_canvas_over(
                     ui,
@@ -670,93 +674,222 @@ impl DiscCraftApp {
         });
     }
 
-    /// The picture of motion menu `menu` (on the preview's PGC `pgcn`) playing, when it has been rendered into the
+    /// Menu `menu` (on the preview's PGC `pgcn`) plays on: the picture of a motion menu that has been rendered into the
     /// build's cache (File ▸ Render ▸ Motion Menu, or a build): Encore's preview plays a motion menu, its motion
-    /// buttons too, once it is rendered. It loops from its loop point. `None` (the still picture) for a menu that is not
-    /// moving or not rendered.
-    fn motion_menu_picture(
+    /// buttons too, once it is rendered. `None` (the still picture) for a menu that is not moving or not rendered.
+    ///
+    /// M6.1538: each play ends when it does on the disc, and the navigation says what comes: the menu again from its loop
+    /// point, or where its end action leads. The time of a menu whose still picture is shown goes by too.
+    fn menu_playing(
         &mut self,
         ctx: &Context,
         pgcn: u16,
         menu: &disccraft_project::Menu,
     ) -> Option<egui::TextureHandle> {
-        if !menu.is_motion() {
-            self.preview_motion = None;
-            return None;
+        let told = self.preview.menu_play;
+        let number = told.map(|told| told.number);
+        let shown = self.preview_motion.as_ref();
+        if shown.is_none_or(|play| play.shows() != (pgcn, menu.id) || play.number != number) {
+            self.start_menu(pgcn, menu);
+            // (Its name beside the picture says whether it is rendered.)
+            ctx.request_repaint();
         }
-        let fresh = self
-            .preview_motion
-            .as_ref()
-            .is_none_or(|play| play.pgcn != pgcn || play.menu != menu.id);
-        if fresh {
-            let path = self.cache_options().and_then(|options| {
-                disccraft_build::rendered_motion_menu(&self.session.project, &options, menu.id)
-            });
-            let frame = disccraft_project::frame_size(&self.session.project.settings);
-            let height = 480_u32;
-            // Square pixels in the menu's shape, as the still is shown.
-            let width = (f64::from(height)
-                * f64::from(crate::menu_editor::menu_aspect(menu, frame)))
-            .round() as u32;
-            let sound = path
-                .as_ref()
-                .and_then(|_| menu_sound(&self.session.project, menu));
-            let mut play = MotionPlay {
-                pgcn,
-                menu: menu.id,
-                path,
-                player: None,
-                sound,
-                out: None,
-                texture: None,
-                loop_from: menu
-                    .effective_loop_point()
-                    .map_or(0.0, |point| point.seconds()),
-                fps: self.preview_fps(),
-                size: (width, height),
-            };
-            if let Err(message) = play.start(0.0) {
-                self.status = tlf!("Playing without sound: {message}", message = message);
-            }
-            self.preview_motion = Some(play);
-        }
+        // The user waits for it to be rendered: its time does not go by.
+        let waits = matches!(
+            self.motion_menu_rendering(menu.id),
+            MotionRendering::Running(_)
+        );
         let play = self.preview_motion.as_mut()?;
-        let player = play.player.as_ref()?;
-        let (frame, status) = player.poll();
-        if let Some(frame) = frame {
-            let (width, height) = (frame.width as usize, frame.height as usize);
-            if frame.rgb.len() == width * height * 3 {
-                let image = egui::ColorImage::from_rgb([width, height], &frame.rgb);
-                match play.texture.as_mut() {
-                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-                    None => {
-                        play.texture = Some(ctx.load_texture(
-                            "preview_motion_menu",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
-                }
+        play.show_pictures(ctx);
+        if let Some(error) = play.failed.take() {
+            self.status = tlf!(
+                "Cannot play: {message}",
+                message = crate::undecoded::error_words(&error)
+            );
+        }
+        if waits {
+            play.began = std::time::Instant::now();
+        }
+        let moving = play.player.is_some();
+        // (A disc that does not tell the times of its menus: a motion menu plays again and again.)
+        let end = told.map_or(play.seconds.filter(|_| moving), |told| told.seconds);
+        let picture = play.texture.clone();
+        let Some(end) = end else {
+            if moving {
+                ctx.request_repaint_after(MENU_PASS);
+            }
+            return picture;
+        };
+        let left = play.is_left_behind();
+        if left || play.is_over(end) {
+            return self.menu_ended(ctx, (pgcn, menu), left).or(picture);
+        }
+        let to_go = (end - play.place()).max(0.0);
+        if to_go <= READY_AHEAD && play.goes_on.is_none() {
+            self.make_menu_next_ready(ctx, end);
+        }
+        let pass = if to_go > READY_AHEAD {
+            to_go - READY_AHEAD
+        } else {
+            to_go
+        };
+        ctx.request_repaint_after(if moving {
+            MENU_PASS
+        } else {
+            std::time::Duration::from_secs_f64(pass.clamp(0.001, 3_600.0))
+        });
+        picture
+    }
+
+    /// The play of `menu` that the navigation tells of starts.
+    fn start_menu(&mut self, pgcn: u16, menu: &disccraft_project::Menu) {
+        let told = self.preview.menu_play;
+        let number = told.map(|told| told.number);
+        // M6.1528: at the end of a title that leads here: the menu made ready, on the output of the title's sound.
+        let mut before = self.preview_before.take();
+        let mut from = told.map_or(0.0, |told| told.from);
+        let mut texture = None;
+        if let Some(play) = self.preview_motion.take() {
+            if play.shows() == (pgcn, menu.id) {
+                texture.clone_from(&play.texture);
+            } else if number.is_some() && play.number == number {
+                // (A Blu-ray menu's page is turned while it plays.)
+                from = play.place();
+            }
+            before = crate::preview_playback::Before::broken_off(play.out);
+        }
+        let ready = before.as_mut().and_then(|before| before.next.menu.take());
+        let mut play = ready
+            .filter(|play| play.shows() == (pgcn, menu.id))
+            .unwrap_or_else(|| Box::new(self.motion_play(pgcn, menu)));
+        play.number = number;
+        play.texture = texture.or(play.texture);
+        if let Err(message) = play.start(from, before.map(|before| before.ended)) {
+            self.status = tlf!("Playing without sound: {message}", message = message);
+        }
+        self.preview_motion = Some(*play);
+    }
+
+    /// The play of the menu shown is over (`left`: its last pictures are still to come): the navigation goes on. The picture
+    /// of the menu when that is the menu again.
+    fn menu_ended(
+        &mut self,
+        ctx: &Context,
+        (pgcn, menu): (u16, &disccraft_project::Menu),
+        left: bool,
+    ) -> Option<egui::TextureHandle> {
+        let mut play = self.preview_motion.take()?;
+        let next = play.goes_on.take().unwrap_or_default();
+        let texture = play.texture.take();
+        let ended = crate::preview_playback::Before::new(play.ended(left), next);
+        self.preview_before = Some(ended);
+        if self.preview.menu_play.is_some() {
+            self.send_remote(RemoteKey::Finish);
+        } else {
+            // (Not told: again.)
+            let again = self.preview_before.as_mut();
+            if let Some(again) = again.filter(|before| before.next.menu.is_none()) {
+                again.next.menu = Some(Box::new(play.again()));
             }
         }
-        match status {
-            disccraft_engine::PlayerStatus::Playing => {}
-            // One play done: again from the loop point.
-            disccraft_engine::PlayerStatus::Ended => {
-                // Why there is no sound was said at the first play.
-                let _ = play.start(play.loop_from);
-            }
-            disccraft_engine::PlayerStatus::Failed(error) => {
-                self.status = tlf!(
-                    "Cannot play: {message}",
-                    message = crate::undecoded::error_words(&error)
-                );
-                play.player = None;
-                play.out = None;
-            }
+        ctx.request_repaint();
+        let state = &self.preview;
+        if state.menu.as_ref().is_some_and(|shown| shown.pgcn == pgcn) {
+            self.start_menu(pgcn, menu);
+            let play = self.preview_motion.as_mut()?;
+            play.texture = texture.or(play.texture.take());
+            return play.texture.clone();
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(15));
-        play.texture.clone()
+        if state.title.is_some() {
+            self.preview_goes_on(ctx);
+        }
+        texture
+    }
+
+    /// M6.1528: makes what comes after the menu that plays ready, as after a title: the menu again, or where its end action
+    /// leads. (The menu stood still and was silent while its file was opened again.)
+    fn make_menu_next_ready(&mut self, ctx: &Context, end: f64) {
+        let Some(play) = self.preview_motion.as_ref() else {
+            return;
+        };
+        let rate = play.player.as_ref().and_then(|player| player.audio());
+        let rate = rate.map(|feed| feed.rate());
+        let next = if self.preview.menu_play.is_some() {
+            let state = self.run_query_quiet("preview.state", json!({ "next": "end" }));
+            let state = state.map(|state| parse_preview_state(&state));
+            state.map(|state| self.preview_next_of(ctx, &state, rate))
+        } else {
+            let mut again = play.again();
+            again.ready_from(play.loop_from, rate);
+            Some(crate::preview_playback::NextUp::of_menu(again))
+        };
+        if let Some(play) = self.preview_motion.as_mut() {
+            let next = next.unwrap_or_default();
+            if let Some(ready) = next.player() {
+                sound_follows(play.out.as_ref(), (end - play.from).max(0.0), ready);
+            }
+            play.goes_on = Some(next);
+        }
+    }
+
+    /// Menu `menu` at `pgcn` for what comes next: the one that plays now again, or another, not started yet.
+    pub(crate) fn next_motion_play(&self, pgcn: u16, menu: &disccraft_project::Menu) -> MotionPlay {
+        let now = self.preview_motion.as_ref();
+        now.filter(|play| play.shows() == (pgcn, menu.id))
+            .map_or_else(|| self.motion_play(pgcn, menu), MotionPlay::again)
+    }
+
+    /// Menu `menu` (on the preview's PGC `pgcn`), not started yet: what a build has rendered of it when it moves, and its
+    /// sound.
+    pub(crate) fn motion_play(&self, pgcn: u16, menu: &disccraft_project::Menu) -> MotionPlay {
+        let project = &self.session.project;
+        let moves = menu.is_motion();
+        let path = self
+            .cache_options()
+            .filter(|_| moves)
+            .and_then(|options| disccraft_build::rendered_motion_menu(project, &options, menu.id));
+        let frame = disccraft_project::frame_size(&project.settings);
+        let height = 480_u32;
+        // Square pixels in the menu's shape, as the still is shown.
+        let width =
+            (f64::from(height) * f64::from(crate::menu_editor::menu_aspect(menu, frame))).round();
+        // (M6.1401: as much of the sound as the disc has.)
+        let fps = self.preview_fps();
+        let seconds = path.as_ref().and_then(|_| {
+            disccraft_build::menu_play_seconds(project, menu.id)
+                .or_else(|| menu.motion_seconds().map(f64::from))
+        });
+        // (M6.1538: in whole pictures, as it is.)
+        let seconds = seconds.map(|seconds| (seconds * fps).round() / fps);
+        let sound = path
+            .as_ref()
+            .and_then(|_| menu_sound(project, menu))
+            .map(|sound| (sound, seconds));
+        MotionPlay {
+            pgcn,
+            menu: menu.id,
+            number: None,
+            moves,
+            began: std::time::Instant::now(),
+            over: false,
+            failed: None,
+            path,
+            player: None,
+            sound,
+            out: None,
+            texture: None,
+            loop_from: menu
+                .effective_loop_point()
+                .map_or(0.0, |point| point.seconds()),
+            fps,
+            // `as` is of a picture's width.
+            size: (width as u32, height),
+            seconds,
+            from: 0.0,
+            shown: None,
+            next: None,
+            goes_on: None,
+        }
     }
 
     /// 再生中のタイトルの画面 `screen` に、Blu-ray のポップアップメニュー（PGCN `pgcn`）を重ね、`button` を
@@ -960,7 +1093,7 @@ impl DiscCraftApp {
         let shown = self.menu_for_pgcn(self.preview.menu.as_ref()?.pgcn)?;
         self.preview_motion
             .as_ref()
-            .filter(|play| play.menu == shown && play.path.is_none())
+            .filter(|play| play.menu == shown && play.moves && play.path.is_none())
             .map(|play| play.menu)
     }
 
@@ -983,7 +1116,10 @@ impl DiscCraftApp {
     /// M6.1145: a render or a build has ended: the menu the preview shows may be rendered now, and plays then.
     pub(crate) fn look_again_for_rendered_menu(&mut self) {
         self.preview_render = None;
-        let _ = self.preview_motion.take_if(|play| play.path.is_none());
+        let _ = self
+            .preview_motion
+            .take_if(|play| play.moves && play.path.is_none());
+        self.forget_preview_next();
     }
 
     /// オーディオと字幕の選択（タイトルの再生中だけ。数はそのタイムラインのトラックの数）。
@@ -1431,6 +1567,7 @@ impl DiscCraftApp {
     /// A key of the player's remote that has no button of its own in [`RemoteKey`]: the chapters, the digits.
     fn press_preview_key(&mut self, key: &str) {
         self.preview_paused = false;
+        self.forget_preview_next();
         if let Some(state) = self.run_query("preview.key", json!({ "key": key })) {
             self.preview = parse_preview_state(&state);
         }
@@ -1719,11 +1856,25 @@ enum MotionRendering {
     Running(Option<u32>),
 }
 
-/// A rendered motion menu playing in the project preview (M6.334).
+/// How soon the picture of a motion menu is looked at again.
+const MENU_PASS: std::time::Duration = std::time::Duration::from_millis(15);
+/// The least a play of a menu lasts, seconds: a few pictures.
+const SHORTEST_PLAY: f64 = 0.1;
+
+/// A menu on screen in the project preview: a rendered motion menu playing (M6.334), or (M6.1538) a still picture whose
+/// time goes by.
 pub(crate) struct MotionPlay {
     /// The preview's PGC it plays on, and its menu.
     pgcn: u16,
     menu: disccraft_project::MenuId,
+    /// Which play of a menu it is, as the navigation counts them (`None`: it does not).
+    number: Option<u64>,
+    /// Whether it is a motion menu.
+    moves: bool,
+    /// When it started, whether its player has come to its end, and why that stopped, when it could not go on.
+    began: std::time::Instant,
+    over: bool,
+    failed: Option<String>,
     /// The rendered video (`None`: not rendered, the still is shown).
     path: Option<std::path::PathBuf>,
     player: Option<disccraft_engine::Player>,
@@ -1735,19 +1886,109 @@ pub(crate) struct MotionPlay {
     loop_from: f64,
     fps: f64,
     size: (u32, u32),
+    /// How long the menu is, seconds, when the project knows that; where this play of it started, and the time of the
+    /// picture shown.
+    seconds: Option<f64>,
+    from: f64,
+    shown: Option<f64>,
+    /// M6.1528: this play made ready, the rate its sound is decoded at and where it starts.
+    next: Option<(disccraft_engine::Player, Option<u32>, f64)>,
+    /// What comes after it, once that was looked at to be made ready.
+    goes_on: Option<crate::preview_playback::NextUp>,
 }
 
 impl MotionPlay {
-    /// Plays the rendered menu from `from` seconds into it, with the menu's sound from the same place. Nothing is played
-    /// for a menu that is not rendered.
+    /// The PGC and the menu it is of.
+    fn shows(&self) -> (u16, disccraft_project::MenuId) {
+        (self.pgcn, self.menu)
+    }
+
+    /// The same menu, not started yet.
+    fn again(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            sound: self.sound.clone(),
+            player: None,
+            out: None,
+            texture: None,
+            shown: None,
+            over: false,
+            failed: None,
+            next: None,
+            goes_on: None,
+            ..*self
+        }
+    }
+
+    /// Where in the menu it is, seconds: the picture shown, or by the clock.
+    fn place(&self) -> f64 {
+        match &self.player {
+            Some(_) => self.shown.unwrap_or(self.from),
+            None => self.from + self.began.elapsed().as_secs_f64(),
+        }
+    }
+
+    /// What was made ready to come after it is not what does any more.
+    pub(crate) fn forget_next(&mut self) {
+        if let (Some(_), Some(out)) = (self.goes_on.take(), &self.out) {
+            out.alone();
+        }
+    }
+
+    /// Whether it has come to `end`, seconds.
+    fn is_over(&self, end: f64) -> bool {
+        match &self.player {
+            Some(_) => self.over,
+            None => self.began.elapsed().as_secs_f64() >= (end - self.from).max(SHORTEST_PLAY),
+        }
+    }
+
+    /// Takes the pictures that are due from the player.
+    fn show_pictures(&mut self, ctx: &Context) {
+        let Some(player) = &self.player else {
+            return;
+        };
+        let (frame, status) = player.poll();
+        if let Some(frame) = frame {
+            let (width, height) = (frame.width as usize, frame.height as usize);
+            self.shown = Some(frame.seconds);
+            if frame.rgb.len() == width * height * 3 {
+                let image = egui::ColorImage::from_rgb([width, height], &frame.rgb);
+                match self.texture.as_mut() {
+                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.texture = Some(ctx.load_texture(
+                            "preview_motion_menu",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+            }
+        }
+        self.over = status == disccraft_engine::PlayerStatus::Ended;
+        if let disccraft_engine::PlayerStatus::Failed(error) = status {
+            self.failed = Some(error);
+            // (Its time goes on by the clock.)
+            self.from = self.place();
+            self.began = std::time::Instant::now();
+            self.player = None;
+            self.out = None;
+        }
+    }
+
+    /// Plays the rendered menu from `from` seconds into it, with the menu's sound from the same place, after `before` (M6.1521:
+    /// on its output; M6.1528: and from its end on, when this play was made ready). Nothing is played for a menu that is not
+    /// rendered.
     ///
     /// # Errors
     ///
     /// Why the sound is not heard; the picture plays without it.
-    fn start(&mut self, from: f64) -> Result<(), String> {
-        // The sound of the play before ends first.
-        self.out = None;
-        self.player = None;
+    fn start(&mut self, from: f64, mut before: Option<Ended>) -> Result<(), String> {
+        (self.player, self.out, self.shown) = (None, None, None);
+        self.from = from;
+        (self.began, self.over) = (std::time::Instant::now(), false);
+        let next = self.next.take();
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
@@ -1760,17 +2001,99 @@ impl MotionPlay {
             Some(Err(message)) => (None, Some(message)),
             None => (None, None),
         };
-        let player = self.player_of(path, from, device.as_ref().map(|device| device.rate()));
+        let rate = device.as_ref().map(crate::audio_out::AudioDevice::rate);
+        let next = next.filter(|(_, ready, at)| *ready == rate && (at - from).abs() < 1e-6);
+        let out = Ended::output(&mut before, next.is_some());
+        let player = next.map_or_else(|| self.player_of(path, from, rate), |(player, ..)| player);
         let played = match (device, player.audio()) {
-            (Some(device), Some(feed)) => device.play(feed).map(Some),
+            (Some(device), Some(feed)) => device.play_on(feed, out).map(Some),
             _ => Ok(None),
         };
+        if let Ok(Some(out)) = &played {
+            out.ends(self.length(from));
+        }
+        Ended::go_on(before, &player);
         self.player = Some(player);
         self.out = played?;
         failed.map_or(Ok(()), Err)
     }
 
-    /// The player of the rendered menu at `path` from `from` seconds into it, with its sound for an output of `rate`
+    /// The time in it of the picture shown.
+    #[cfg(test)]
+    pub(crate) fn shown(&self) -> Option<f64> {
+        self.shown
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plays(&self) -> bool {
+        self.player.is_some()
+    }
+
+    /// How long a play from `from` seconds on is (0 when that is not known).
+    fn length(&self, from: f64) -> f64 {
+        self.seconds
+            .map_or(0.0, |seconds| (seconds - from).max(0.0))
+    }
+
+    /// What this play leaves for the next, `left` when its last pictures are still to come.
+    fn ended(&mut self, left: bool) -> Ended {
+        Ended {
+            player: self.player.take(),
+            out: self.out.take(),
+            length: self.length(self.from),
+            ready: None,
+            left,
+        }
+    }
+
+    /// Its output, when it is left for a title. M6.1538: its decoder ends on its own, as what comes is of another file: it was
+    /// waited for (0.015 s) before the title was opened.
+    pub(crate) fn into_out(self) -> Option<crate::audio_out::AudioOut> {
+        if let Some(player) = self.player {
+            player.leave();
+        }
+        self.out
+    }
+
+    /// M6.1528: makes its play from `from` seconds on ready, its sound for an output of `rate` (`None`: not known, nothing
+    /// sounds now).
+    pub(crate) fn ready_from(&mut self, from: f64, rate: Option<u32>) {
+        // (Not one of less than a few pictures.)
+        let Some(path) = self
+            .path
+            .clone()
+            .filter(|_| self.length(from) >= SHORTEST_PLAY)
+        else {
+            return;
+        };
+        let rate = self.sound.as_ref().and_then(|_| {
+            rate.or_else(|| {
+                let device = crate::audio_out::AudioDevice::open_default().ok()?;
+                Some(device.rate())
+            })
+        });
+        self.next = Some((self.player_of(path, from, rate), rate, from));
+    }
+
+    /// Its play, when it was made ready, and how long that is.
+    pub(crate) fn ready(&self) -> Option<(&disccraft_engine::Player, f64)> {
+        let (player, _, from) = self.next.as_ref()?;
+        Some((player, self.length(*from)))
+    }
+
+    /// Whether this play was over a while ago, its last pictures still to come, and the next is ready (as in the Monitor,
+    /// M6.1521).
+    fn is_left_behind(&self) -> bool {
+        let length = self.length(self.from);
+        let over = |player: &disccraft_engine::Player| player.over_for(length) > LEFT_BEHIND;
+        let ready = self
+            .goes_on
+            .as_ref()
+            .is_some_and(|next| next.player().is_some());
+        ready && length > 0.0 && self.player.as_ref().is_some_and(over)
+    }
+
+    /// The player, kept back, of the rendered menu at `path` from `from` seconds into it, with its sound for an output of `rate`
     /// samples a second.
     fn player_of(
         &self,
@@ -1783,27 +2106,30 @@ impl MotionPlay {
                 path,
                 rate,
                 from: None,
-                until,
+                // (A hair more: the whole frame that the menu ends on.)
+                until: until.map(|until| until + 1e-6),
                 parts: Vec::new(),
                 stream: 0,
             }
         });
-        disccraft_engine::Player::start_sized(path, audio, from, self.fps, Some(self.size))
+        disccraft_engine::Player::start_ready(
+            (Some(path), audio),
+            (from, None, false),
+            (self.fps, None),
+            Some(self.size),
+            1.0,
+        )
     }
 }
 
-/// The sound of `menu` on the disc: the file of its audio (a video's own sound when that is its audio), and where one play
-/// of the menu ends it, when the project knows that. `None` for a silent menu, as a menu without audio is whatever its
-/// background sounds like.
+/// The sound of `menu` on the disc: the file of its audio (a video's own sound when that is its audio). `None` for a silent
+/// menu, as a menu without audio is whatever its background sounds like.
 fn menu_sound(
     project: &disccraft_project::Project,
     menu: &disccraft_project::Menu,
-) -> Option<(std::path::PathBuf, Option<f64>)> {
+) -> Option<std::path::PathBuf> {
     let asset = project.assets.get(&menu.audio?)?;
-    // (M6.1401: as much of it as the disc has.)
-    let until = disccraft_build::menu_play_seconds(project, menu.id)
-        .or_else(|| menu.motion_seconds().map(f64::from));
-    Some((std::path::PathBuf::from(asset.path.as_str()), until))
+    Some(std::path::PathBuf::from(asset.path.as_str()))
 }
 
 #[cfg(test)]
@@ -2142,8 +2468,15 @@ mod rendered_menu_tests {
         let asset = window.run("asset.import", json!({ "path": sound }))["asset"].clone();
         let _ = window.run("menu.setAudio", json!({ "menu": menu, "asset": asset }));
         window.app.open_project_preview(json!({}));
+        // M6.1538: (The menu as it was before is not taken for the one that starts.)
+        assert!(window.app.preview_motion.is_none());
         let _ = window.settle();
-        assert!(window.shows("Motion (not rendered)"));
+        assert!(
+            window.shows("Motion (not rendered)"),
+            "{} {:?}",
+            window.app.status,
+            window.shown
+        );
         let _ = window.click("Render");
         let started = Instant::now();
         while !window.shows("Motion") && started.elapsed() < disccraft_test_support::LONGEST_WAIT {
@@ -2154,6 +2487,7 @@ mod rendered_menu_tests {
 
         let play = window.app.preview_motion.as_ref().unwrap();
         let player = play.player_of(play.path.clone().unwrap(), 0.0, Some(48_000));
+        player.go();
         let feed = player.audio().expect("the menu's sound");
         let mut heard = false;
         while !heard && started.elapsed() < disccraft_test_support::LONGEST_WAIT {
@@ -2163,6 +2497,18 @@ mod rendered_menu_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(heard, "{:?}", feed.error());
+
+        // M6.1521: it plays again and again on one output (each play opened one).
+        let device = crate::audio_out::written::Written::default();
+        crate::audio_out::written::open_on(Some(&device));
+        let play = window.app.preview_motion.as_mut().unwrap();
+        play.out = None;
+        for _ in 0..3 {
+            let before = play.ended(false);
+            play.start(0.0, Some(before)).unwrap();
+        }
+        crate::audio_out::written::open_on(None);
+        assert_eq!(device.played.lock().unwrap().opened, 1);
     }
 }
 

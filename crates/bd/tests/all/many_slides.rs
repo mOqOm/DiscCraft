@@ -15,7 +15,7 @@ const TICKS_PER_SECOND: i64 = 254_016_000_000;
 /// Four plain slides' luma levels, far enough apart to be told in a coded picture.
 const LEVELS: [u8; 4] = [40, 100, 160, 220];
 
-fn grey_png(path: &Path, level: u8) {
+pub(crate) fn grey_png(path: &Path, level: u8) {
     let file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
     let mut encoder = png::Encoder::new(file, 64, 48);
     encoder.set_color(png::ColorType::Grayscale);

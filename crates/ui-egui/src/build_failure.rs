@@ -20,9 +20,10 @@ pub(crate) enum Reason {
     Items(Vec<CheckRow>),
 }
 
-/// What an error of the system, by the number it has here, means for a build.
+/// What an error of the system, by the number it has here, means for a build (and, M6.1502, for a save or an open of the
+/// project).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SystemError {
+pub(crate) enum SystemError {
     Full,
     Denied,
     InUse,
@@ -32,7 +33,7 @@ enum SystemError {
 
 impl SystemError {
     /// The one in `error`: "… (os error 112)", as the standard library writes it.
-    fn of(error: &str) -> Option<Self> {
+    pub(crate) fn of(error: &str) -> Option<Self> {
         let (_, number) = error.rsplit_once("(os error ")?;
         let (number, _) = number.split_once(')')?;
         Self::numbered(number.parse().ok()?, cfg!(windows))
@@ -113,6 +114,25 @@ fn words_of(error: &str) -> Option<String> {
         (
             "a name is too long for a disc's file system",
             tl!("A name in the ROM content is too long for a disc: shorten it."),
+        ),
+        // M6.1499: a file the build reads that went or changed while it ran, and another build of the same disc.
+        (
+            disccraft_build::GONE_WHILE_BUILDING,
+            tl!(
+                "A file the build reads was moved, renamed or deleted while the build ran. Put it back and build again."
+            ),
+        ),
+        (
+            disccraft_build::CHANGED_WHILE_BUILDING,
+            tl!(
+                "A file the build reads changed while the build ran. Build again once it is as it should be."
+            ),
+        ),
+        (
+            disccraft_build::WRITES_THERE,
+            tl!(
+                "Another build writes the disc to the same Location now. Wait until it ends, or choose another Location."
+            ),
         ),
         (
             "internal error during build",
@@ -243,6 +263,42 @@ mod tests {
         assert_eq!((of(28, true), of(112, false)), (None, None));
         assert_eq!(words_of("mux error: mux rate exceeded at 2.5 s"), None);
         assert_eq!(words_of("I/O error for D:/x: something (os error x)"), None);
+    }
+
+    /// M6.1499: a file the build reads that went or changed while it ran is told as that (before a file gone was told as
+    /// one not there at all, one cut short as nothing), and so is another build of the same disc.
+    #[test]
+    fn a_file_that_went_or_changed_while_the_build_ran_is_told() {
+        let gone = format!(
+            "D:\\clip.mp4: {}: put it back and build again (io error at \"D:\\clip.mp4\": not found (os error 2))",
+            disccraft_build::GONE_WHILE_BUILDING
+        );
+        let changed = format!(
+            "D:\\clip.m2ts: {} (it was 9 bytes, now 4): build again once it is as it should be (mux: truncated)",
+            disccraft_build::CHANGED_WHILE_BUILDING
+        );
+        let writes = format!(
+            "D:\\Disc: {}: wait until it ends, or choose another place",
+            disccraft_build::WRITES_THERE
+        );
+        assert_eq!(
+            words_of(&gone).as_deref(),
+            Some(tl!(
+                "A file the build reads was moved, renamed or deleted while the build ran. Put it back and build again."
+            ))
+        );
+        assert_eq!(
+            words_of(&changed).as_deref(),
+            Some(tl!(
+                "A file the build reads changed while the build ran. Build again once it is as it should be."
+            ))
+        );
+        assert_eq!(
+            words_of(&writes).as_deref(),
+            Some(tl!(
+                "Another build writes the disc to the same Location now. Wait until it ends, or choose another Location."
+            ))
+        );
     }
 
     /// M6.1146: a build that fails for something a user can meet says it in the window's language (the dialog had the

@@ -161,7 +161,7 @@ button brings it up and takes it away; use it, for example, to choose another ch
    with pages is set with all its pages.
 3. In the Properties of the timeline it should pop up over, choose the menu as its **Pop-up Menu**
    ([6.5](06-timelines.md#65-end-action-override-remote-menu)). Only menus set as pop-ups are listed. A pop-up menu that
-   no timeline or slideshow chooses does not appear on the disc (the project check warns about it). The pop-up appears wherever the
+   no timeline or slideshow chooses does not appear on the disc, nor does one without buttons (the project check warns about either). The pop-up appears wherever the
    title is played from (a chapter, after a pop-up button jumps to a chapter, a resumed title): the player loads it
    before the title plays. It appears over the timeline's chapter playlists too. For a slideshow, choose the menu as its
    **Remote Menu** ([7](07-slideshows.md#7-making-slideshows)).

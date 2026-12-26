@@ -72,6 +72,7 @@ mod library_panel;
 mod link_dialog;
 mod list_keys;
 mod many_buttons;
+mod menu_choice;
 mod menu_commands;
 mod menu_editor;
 mod menu_graphic;
@@ -106,6 +107,7 @@ mod reset_question;
 mod room_check;
 mod route_drag;
 mod sandbox;
+mod saved_outside;
 mod scroll_bars;
 mod select;
 mod shadow_dialog;
@@ -151,11 +153,17 @@ pub use xor_line::XorLines;
 #[cfg(test)]
 mod big_project_tests;
 #[cfg(test)]
+mod context_menu_tests;
+#[cfg(test)]
+mod cover_tests;
+#[cfg(test)]
 mod disc_writer_tests;
 #[cfg(test)]
 mod evening_tests;
 #[cfg(test)]
 mod keyboard_walk_tests;
+#[cfg(test)]
+mod menu_bar_tests;
 #[cfg(test)]
 mod settle_tests;
 #[cfg(test)]
@@ -276,6 +284,7 @@ mod tests {
             layer_break: None,
             left_off: Vec::new(),
             warnings: Vec::new(),
+            other_discs: Vec::new(),
         };
 
         let mut job = BuildJob::default();

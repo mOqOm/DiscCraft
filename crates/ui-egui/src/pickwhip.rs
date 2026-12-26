@@ -116,6 +116,13 @@ const BUTTON_INNER: Color32 = crate::theme::rgba_premultiplied(139, 139, 139, 19
 const BUTTON_RADIUS: f32 = 4.0;
 /// The black frame round a chapter marker's flag a drop links to: its width.
 const MARKER_EDGE_WIDTH: f32 = 2.0;
+/// M6.1476: the band of the frame Encore draws inside the Project panel's list while a pick whip is over it and not
+/// over a row a drop links to (docs/encore-behavior.md 9.121), in the row's ground: its width…
+const LIST_BAND_WIDTH: f32 = 9.0;
+/// …the dark line inside it (a row's frame's): its width…
+const LIST_LINE_WIDTH: f32 = 3.0;
+/// …and how far in from the list's edge its middle is.
+const LIST_LINE_INSET: f32 = 4.0;
 
 /// How a place a drop links to is marked, where the place's own code does not draw it (M6.1311: Encore marks each kind
 /// of place its own way; before, a faint gold fill under a gold edge everywhere).
@@ -142,6 +149,24 @@ pub(crate) fn mark_target(painter: &Painter, rect: Rect, look: Look) {
         }
         Look::Box => crate::flowchart::draw_drop_target(painter, rect),
     }
+}
+
+/// Frame the Project panel's list shown at `rect` as Encore does while a pick whip is over it and not over a row a drop
+/// links to (M6.1476, docs/encore-behavior.md 9.121): a band of the rows' ground 9 points wide inside its edges, with
+/// the dark line of a row's frame 3 points wide 4 points in.
+pub(crate) fn mark_list(painter: &Painter, rect: Rect) {
+    let _ = painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(LIST_BAND_WIDTH, ROW_FILL),
+        egui::StrokeKind::Inside,
+    );
+    let _ = painter.rect_stroke(
+        rect.shrink(LIST_LINE_INSET),
+        0.0,
+        Stroke::new(LIST_LINE_WIDTH, ROW_EDGE),
+        egui::StrokeKind::Middle,
+    );
 }
 
 /// Mark the menu's button drawn at `rect` as where a drop links (M6.1311, measured on Encore's): the button, and a
@@ -243,6 +268,12 @@ pub(crate) fn aim(ctx: &Context, links: bool) {
     });
 }
 
+/// What the pick whip being dragged is over so far this frame ([`aim`]): what the places drawn before have told.
+pub(crate) fn aim_so_far(ctx: &Context) -> Aim {
+    ctx.data(|data| data.get_temp::<Aim>(aim_id()))
+        .unwrap_or(Aim::Nothing)
+}
+
 /// A pick-whip handle that carries `payload` (M6.518: dragging it leaves the handle in place and draws a tether from
 /// it to the pointer, [`draw_tether`]; Escape takes the drag back).
 fn whip_handle<P>(ui: &mut Ui, payload: P) -> Response
@@ -342,12 +373,17 @@ fn edge_scroll(view: Rect, point: Pos2) -> Vec2 {
 
 /// The scroll a pick whip held near the edge of `view` asks for this frame (M6.518, M6.525): the content moves by it
 /// (down to show what is above), the same distance a second at any frame rate. Zero unless a pick whip, or a link
-/// the caller is `dragging` (the flowchart's own), is being dragged.
-pub(crate) fn edge_delta(ctx: &Context, view: Rect, dragging: bool) -> Vec2 {
+/// the caller is `dragging` (the flowchart's own), is being dragged, and (M6.1487) unless what lies over `ui`'s layer
+/// there, a floating panel, holds the pointer.
+pub(crate) fn edge_delta(ui: &Ui, view: Rect, dragging: bool) -> Vec2 {
+    let ctx = ui.ctx();
     if !(dragging || any_dragged(ctx)) {
         return Vec2::ZERO;
     }
-    let Some(point) = ctx.pointer_latest_pos() else {
+    let Some(point) = ctx
+        .pointer_latest_pos()
+        .filter(|point| crate::widgets::uncovered(ctx, ui.layer_id(), *point))
+    else {
         return Vec2::ZERO;
     };
     // The speeds are per sixtieth of a second, the same at any frame rate.
@@ -363,7 +399,7 @@ pub(crate) fn scroll_near_edges(ui: &Ui) {
 
 /// [`scroll_near_edges`], also while a link the caller is `dragging` (the flowchart's own link drag, M6.525).
 pub(crate) fn scroll_near_edges_for(ui: &Ui, dragging: bool) {
-    let delta = edge_delta(ui.ctx(), ui.clip_rect(), dragging);
+    let delta = edge_delta(ui, ui.clip_rect(), dragging);
     if delta != Vec2::ZERO {
         ui.scroll_with_delta(delta);
         ui.ctx().request_repaint();
@@ -894,6 +930,70 @@ mod tests {
         );
     }
 
+    /// M6.1476, as Encore does (docs/encore-behavior.md 9.121): a pick whip over the Project panel's list frames the
+    /// list while it is over a row a drop does not link to, or over none, and not over a row it links to (that row is
+    /// marked instead); without one, no frame.
+    #[test]
+    fn a_pick_whip_frames_the_list_off_a_row_it_links_to() {
+        #![allow(clippy::unwrap_used)]
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("pickwhip-list").unwrap();
+        let srt = dir.path().join("words.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        let _ = window.run("menu.create", json!({ "name": "Linked" }));
+        let _ = window.run("asset.import", json!({ "path": srt }));
+        window.app.show_panel(crate::workspace::Panel::Project);
+        let _ = window.settle();
+        // The frame's band, and a row's mark, of the rows' ground: the list's is many rows high.
+        let tall = 100.0;
+        let painted = |window: &crate::ui_test::Window, high: bool| {
+            window
+                .outlines
+                .iter()
+                .find(|(rect, color)| *color == super::ROW_FILL && (rect.height() > tall) == high)
+                .map(|(rect, _)| *rect)
+        };
+        let hover = |window: &mut crate::ui_test::Window, at: egui::Pos2, whip: bool| {
+            if whip {
+                egui::DragAndDrop::set_payload(&window.ctx, PickWhip(Port::TitleButton));
+            } else {
+                egui::DragAndDrop::clear_payload(&window.ctx);
+            }
+            let _ = window.pass(vec![egui::Event::PointerMoved(at)]);
+            let _ = window.pass(Vec::new());
+        };
+        // Over the subtitle file's row (an asset takes no link): the list is framed round the row.
+        let words = window.text_at("words.srt");
+        hover(&mut window, words, true);
+        let list = painted(&window, true).expect("the list framed over a row it does not link to");
+        assert!(list.contains(words), "{list:?} {words:?}");
+        assert!(painted(&window, false).is_none(), "no row marked");
+        // Over the menu's row (the Title button links to a menu): that row is marked, the list not framed.
+        let menu = window
+            .shown
+            .iter()
+            .find(|(text, rect)| text == "Linked" && list.contains(rect.center()))
+            .map(|(_, rect)| rect.center())
+            .unwrap();
+        hover(&mut window, menu, true);
+        assert!(
+            painted(&window, true).is_none(),
+            "not framed over a row it links to"
+        );
+        let row = painted(&window, false).expect("the row it links to marked");
+        assert!(row.contains(menu), "{row:?} {menu:?}");
+        // Over the list's empty part: framed; without a pick whip: not.
+        let empty = egui::pos2(list.center().x, list.max.y - 40.0);
+        hover(&mut window, empty, true);
+        assert_eq!(painted(&window, true), Some(list));
+        hover(&mut window, empty, false);
+        assert!(
+            painted(&window, true).is_none(),
+            "no frame without a pick whip"
+        );
+    }
+
     /// M6.1311: the pointer says no everywhere but over a place a drop links, and there it is the link arrow (Encore's);
     /// the line is the same over all of them (before, red where it could not link).
     #[test]
@@ -1195,10 +1295,7 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            seen = (
-                edge_delta(ui.ctx(), view, false),
-                edge_delta(ui.ctx(), view, true),
-            );
+            seen = (edge_delta(ui, view, false), edge_delta(ui, view, true));
         });
         // No renderer here: the font atlas upload is dropped on purpose.
         output.textures_delta.clear();

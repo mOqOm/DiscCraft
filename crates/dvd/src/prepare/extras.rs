@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use disccraft_project::{DiscKind, Project, Timeline};
+use disccraft_project::{DiscKind, Menu, MenuId, Project, Timeline};
 
 use super::asset_path;
 use super::hd_budget::MUX_OVERHEAD_PER_MILLE;
@@ -65,53 +65,14 @@ fn hd(project: &Project) -> bool {
 }
 
 fn menu_bytes(project: &Project, probe: &dyn Fn(&Path) -> Result<f64, DvdError>) -> u64 {
-    // The later pages of a menu that a Blu-ray holds as one play over the first page's clip.
-    let groups = project.composed_pages();
-    let shared = |index: usize| {
-        groups
-            .iter()
-            .any(|group| group.iter().skip(1).any(|page| *page == index))
-    };
-    // M6.1401: as long as the disc has them, and at the rate it does. M6.1420: a menu as long as its sound is as long as the
-    // build finds its sound file (the titles' probe reads videos: such a menu without a duration of its own was left out).
-    let length = |path: &Path| crate::menus::sound_seconds(path).or_else(|_| probe(path));
-    let plays = crate::menus::plays(project, &length);
     let mut stills = 0_u64;
     let mut bits = 0.0_f64;
-    for (_, menu) in project
-        .menus
-        .values()
-        .enumerate()
-        .filter(|(index, _)| !shared(*index))
-    {
-        if menu.is_motion() {
-            // M6.1179, M6.1180: a short loop is there several times.
-            let Some(play) = plays.get(&menu.id) else {
-                continue;
-            };
-            let seconds = crate::menus::seconds_on_disc(project, menu, play.seconds);
-            let has_sound = menu.audio.is_some();
-            // M6.1420: the video of a picture that stands still under its sound as large as it is coded, which is a fifth to
-            // a half of its rate (at its peak rate while that is worked out on a thread of its own, for the window).
-            let peak = f64::from(play.rates.1) * seconds;
-            let video = match crate::menus::still_video(project, menu, play) {
-                StillVideo::Bits(bits) => bits.min(peak),
-                StillVideo::NotYet => peak,
-                StillVideo::Moves => f64::from(play.rates.0) * seconds,
-            };
-            let sound = |rate: f64| if has_sound { rate * seconds } else { 0.0 };
-            bits += match project.settings.kind {
-                // (Of a DVD's at a low rate, the sound's packets are more of it.)
-                DiscKind::Dvd => {
-                    let there =
-                        (video + sound(MENU_SOUND_BITRATE)) * MUX_OVERHEAD_PER_MILLE / 1000.0;
-                    there.max(crate::menus::vob_bits(video, seconds, has_sound))
-                }
-                DiscKind::BluRay => video * MENU_VIDEO_ON_BLU_RAY + sound(MENU_SOUND_ON_BLU_RAY),
-            };
-        } else {
-            stills = stills.saturating_add(1);
-        }
+    for (menu, play) in moving_menus(project, probe, &mut |_| {
+        stills = stills.saturating_add(1);
+    }) {
+        // M6.1179, M6.1180: a short loop is there several times.
+        let seconds = crate::menus::seconds_on_disc(project, menu, play.seconds);
+        bits += moving_menu_bits(project, (menu, &play), seconds);
     }
     let still = if hd(project) {
         STILL_HD_BYTES
@@ -121,6 +82,82 @@ fn menu_bytes(project: &Project, probe: &dyn Fn(&Path) -> Result<f64, DvdError>)
     // `as` saturates; a menu is a few hours at most.
     let moving = (bits / 8.0).max(0.0) as u64;
     moving.saturating_add(stills.saturating_mul(still))
+}
+
+/// The moving menus of `project` that the disc has, each with how it plays; `still` hears of each still menu. The later
+/// pages of a menu that a Blu-ray holds as one play over the first page's clip are not among them. M6.1401: as long as the
+/// disc has them, and at the rate it does. M6.1420: a menu as long as its sound is as long as the build finds its sound file
+/// (the titles' probe reads videos: such a menu without a duration of its own was left out).
+fn moving_menus<'a>(
+    project: &'a Project,
+    probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
+    still: &mut dyn FnMut(&Menu),
+) -> Vec<(&'a Menu, crate::menus::PlayOnDisc)> {
+    let groups = project.composed_pages();
+    let shared = |index: usize| {
+        groups
+            .iter()
+            .any(|group| group.iter().skip(1).any(|page| *page == index))
+    };
+    let length = |path: &Path| crate::menus::sound_seconds(path).or_else(|_| probe(path));
+    let mut plays = crate::menus::plays(project, &length);
+    let mut moving = Vec::new();
+    for (_, menu) in project
+        .menus
+        .values()
+        .enumerate()
+        .filter(|(index, _)| !shared(*index))
+    {
+        if !menu.is_motion() {
+            still(menu);
+        } else if let Some(play) = plays.remove(&menu.id) {
+            moving.push((menu, play));
+        }
+    }
+    moving
+}
+
+/// What the moving menu `menu`, which plays as `play` says, takes for `seconds` of it, bits.
+fn moving_menu_bits(
+    project: &Project,
+    (menu, play): (&Menu, &crate::menus::PlayOnDisc),
+    seconds: f64,
+) -> f64 {
+    let has_sound = menu.audio.is_some();
+    // M6.1420: the video of a picture that stands still under its sound as large as it is coded, which is a fifth to a half
+    // of its rate (at its peak rate while that is worked out on a thread of its own, for the window).
+    let peak = f64::from(play.rates.1) * seconds;
+    let video = match crate::menus::still_video(project, menu, play) {
+        StillVideo::Bits(bits) => bits.min(peak),
+        StillVideo::NotYet => peak,
+        StillVideo::Moves => f64::from(play.rates.0) * seconds,
+    };
+    let sound = |rate: f64| if has_sound { rate * seconds } else { 0.0 };
+    match project.settings.kind {
+        // (Of a DVD's at a low rate, the sound's packets are more of it.)
+        DiscKind::Dvd => {
+            let there = (video + sound(MENU_SOUND_BITRATE)) * MUX_OVERHEAD_PER_MILLE / 1000.0;
+            there.max(crate::menus::vob_bits(video, seconds, has_sound))
+        }
+        DiscKind::BluRay => video * MENU_VIDEO_ON_BLU_RAY + sound(MENU_SOUND_ON_BLU_RAY),
+    }
+}
+
+/// M6.1530: what the moving menus of `project` that are `wanted` take in the build's cache, bytes: one play of each, which
+/// the disc has several times when it is a short loop ([`menu_bytes`]).
+pub(super) fn motion_menus_bytes(
+    project: &Project,
+    probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
+    wanted: &dyn Fn(MenuId) -> bool,
+) -> u64 {
+    let menus = moving_menus(project, probe, &mut |_| {});
+    let bits = menus
+        .iter()
+        .filter(|(menu, _)| wanted(menu.id))
+        .map(|(menu, play)| moving_menu_bits(project, (menu, play), play.seconds))
+        .sum::<f64>();
+    // `as` saturates; a menu is a few hours at most.
+    (bits / 8.0).max(0.0) as u64
 }
 
 /// The most packs of subtitles a DVD's `timeline` has to send at once: where all of its tracks have one (M6.1037).

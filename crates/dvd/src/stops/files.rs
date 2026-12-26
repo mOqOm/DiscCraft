@@ -127,7 +127,8 @@ fn problem(
     // Subtitles edited here are the project's own: their file is not read.
     let edited = asset.cues.is_some() && subtitle_file(&media) == SubtitleFile::Text;
     let file_needed = !edited || parts.iter().any(|part| *part != Part::Subtitles);
-    if file_needed && !media.is_file() {
+    // (M6.1539: as the check's look first saw it.)
+    if file_needed && !disccraft_transcode::is_a_file(&media) {
         return Some(("assetOffline", "is offline".to_owned()));
     }
     parts.iter().find_map(|part| {

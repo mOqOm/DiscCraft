@@ -73,7 +73,7 @@ impl Held {
         if !std::mem::replace(&mut self.told, true)
             && let Some(app) = self.app.as_mut().and_then(|wrapper| wrapper.app.as_mut())
         {
-            app.graphics_lost();
+            app.graphics_lost(ctx, &self.graphics);
         }
         if !self.may_leave(ctx, input) {
             self.again = Some(LOOK_AGAIN);

@@ -19,8 +19,8 @@
 | Subtitle tracks | 32 |
 | Chapter index | 18 buttons per page (6 buttons per page for multiple pages) |
 | Slides in a slideshow | 2,000. A DVD title has at most 99 chapters and a Blu-ray title 999: the slides after that are in the last chapter |
-| Slide duration | Default 6 s. Transition 0.1–10 s (default 2 s) |
-| Pictures | JPEG, PNG, TIFF and GIF: 65,535 pixels each way, 640 megapixels. WebP: 80 megapixels. Others: 200 megapixels. Photoshop and PhotoCraft documents: 8,192 pixels each way |
+| Slide duration | 0.5 s to 1 hour (default 6 s; typed in the window, up to 40 minutes, as in Encore). Transition 0.1–10 s (default 2 s) |
+| Pictures | JPEG, PNG, TIFF and GIF: 65,535 pixels each way, 640 megapixels. WebP: 80 megapixels. Others: 200 megapixels (HEIC and AVIF of tiles: 4,096 tiles; HEIC and AVIF headers: 16,384 boxes). Photoshop and PhotoCraft documents: 8,192 pixels each way |
 | Subtitle trim | Minimum 0.4 s (NTSC 13 / PAL 11 frames) |
 | Subtitle characters | Up to 10 lines at standard NTSC size within the title-safe area |
 | Subtitle gap | Blu-ray (HD / PAL) requires 5 frames or more (no limit for DVD) |

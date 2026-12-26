@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::always_enabled;
 use super::subtitle::{editable_cues, own_subtitles, track_param};
+use super::subtitle_pictures::refuse_pictures;
 
 /// Ticks per second (`filmcraft-time`).
 const TICKS_PER_SECOND: i64 = 254_016_000_000;
@@ -62,6 +63,11 @@ fn run_fix_gaps(session: &mut Session, params: &Value) -> CommandResult {
         .assets
         .get(&track.asset)
         .ok_or_else(|| format!("unknown asset: {}", track.asset.0))?;
+    // M6.1522: (read as text, they stopped at "expected a start and an end timecode").
+    refuse_pictures(
+        asset,
+        "their times are the file's (Fix Gaps widens the gaps between subtitles of text)",
+    )?;
     let shown = track_cues(track, asset, &project.settings).map_err(|error| error.to_string())?;
     let mut clips: Vec<Clip> = shown
         .iter()

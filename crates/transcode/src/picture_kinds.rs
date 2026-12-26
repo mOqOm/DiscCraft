@@ -4,6 +4,12 @@
 //! M6.994: and where a file's pictures change on the way ([`other_kinds`]), though its clock runs on: a broadcast that goes from
 //! 4:3 to 16:9, or from a program in HD to one in SD, or recordings a tool has put together. What goes on a disc was told by
 //! the first pictures alone.
+//!
+//! M6.1503: every key picture of an MP4 or Matroska file is looked at (1,024 of them were, and a part of a few seconds in a
+//! recording of hours was not seen between two), and the window does not wait for it ([`crate::NoWait`]): it is looked at on a
+//! thread of its own ([`look_at_kinds`]). Of a three-hour MP4 file of 21,600 key pictures, on this PC's NVMe disk: 0.16
+//! seconds when the file is in the memory, 3.0 seconds when it is not (0.04 and 0.37 for the 1,024); a Matroska file is read
+//! through for its index all the same (1.0 and 6.2 seconds).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -89,15 +95,17 @@ impl Kind {
     }
 }
 
-/// How many key pictures of a file are looked at for another kind (and the ones around each change): one every ten seconds
-/// of three hours. Looking at all of a long recording's would take a hard disk minutes.
+/// How many key pictures of a program or transport stream whose index does not say where its pictures change
+/// ([`crate::kinds_seen`]) are looked at for another kind (and the ones around each change): one every ten seconds of three
+/// hours. Each one is read whole there. (M6.1503: an MP4 or Matroska file's are all looked at, the start of each.)
 const LOOKS: usize = 1024;
 /// How many of the first key pictures are tried for the first kind.
 const FIRST_LOOKS: usize = 8;
 
 /// The parts of a video whose pictures are of another kind than its first ones: from when to when (seconds). `times` are its
-/// key pictures', in order; `kind` says what starts at one of them, `None` when it does not say (as before, then).
-fn parts(times: &[f64], kind: &dyn Fn(usize) -> Option<Kind>) -> Vec<(f64, f64)> {
+/// key pictures', in order; `kind` says what starts at one of them, `None` when it does not say (as before, then). `looks` of
+/// them are looked at, evenly spread, and the ones between two that differ (all of them: `usize::MAX`).
+fn parts(times: &[f64], kind: &dyn Fn(usize) -> Option<Kind>, looks: usize) -> Vec<(f64, f64)> {
     let Some(last) = times.len().checked_sub(1) else {
         return Vec::new();
     };
@@ -111,7 +119,7 @@ fn parts(times: &[f64], kind: &dyn Fn(usize) -> Option<Kind>) -> Vec<(f64, f64)>
     let mut parts = Vec::new();
     let mut from = None;
     let mut before = (start, false);
-    let looks = LOOKS.min(last);
+    let looks = looks.min(last);
     for look in 1..=looks {
         let key = last.saturating_mul(look) / looks;
         if key <= before.0 {
@@ -246,14 +254,15 @@ fn of_stream(path: &Path) -> Option<Found> {
     // M6.1410: as the reading that made the index saw them, all of them; else as some of the key pictures say.
     let others = crate::ts_index::kinds_seen(path).map_or_else(
         || {
-            parts(&times, &|key| {
+            let kind = |key: usize| {
                 let unit = read(*keys.get(key)?)?;
                 if is_h264 {
                     Some(Kind::H264(Box::new(h264_sps::first_in_annex_b(&unit)?)))
                 } else {
                     Mpeg2Kind::first_in(&unit).map(Kind::Mpeg2)
                 }
-            })
+            };
+            parts(&times, &kind, LOOKS)
         },
         |seen| seen.to_vec(),
     );
@@ -489,11 +498,13 @@ fn of_samples(path: &Path, is_matroska: bool) -> Option<Found> {
         let (_, at, size, _) = *samples.get(number)?;
         crate::avi::read(&reader, at, length.min(size as usize))
     };
-    let others = parts(&times, &|key| {
+    let kind = |key: usize| {
         let own = sps_in(&head(*keys.get(key)?, HEAD)?, length_size);
         own.or_else(|| (key == 0).then_some(first))
             .map(|sps| Kind::H264(Box::new(sps)))
-    });
+    };
+    // M6.1503: all of them.
+    let others = parts(&times, &kind, usize::MAX);
     let opens = |number: usize| {
         head(number, TO_SLICE).is_some_and(|head| {
             let mut units = Vec::new();
@@ -528,8 +539,47 @@ pub(crate) fn look_and_remember(path: &Path) -> (Vec<(f64, f64)>, Arc<LongGroups
     (parts, long_groups::remember(path, long))
 }
 
-/// The remembered fact where a file's pictures are of another kind.
-const FACT: &str = "other pictures";
+/// The remembered fact where a file's pictures are of another kind. (M6.1503: "2", every key picture of an MP4 or Matroska
+/// file looked at: one looked at before is looked at again.)
+const FACT: &str = "other pictures 2";
+
+/// M6.1503: whether what [`look`] finds of `path`, which is not known, is not waited for by this thread ([`crate::NoWait`]:
+/// the window's): it is looked for on a thread of its own then ([`look_at_kinds`]), and [`crate::not_waited`] counts it. Its
+/// askers take it as going on as it is (nothing of another kind, no long GOPs), as of H.264 that a Blu-ray may take as it is
+/// (M6.1367), and ask again. (An edit is not put off for it, [`crate::PutOff`]: what an edit makes does not follow from it,
+/// only what the project's check, estimate and transcode status say, which wait for it.)
+pub(crate) fn not_waited_for(path: &Path) -> bool {
+    if crate::waits_for_answers() || !look_at_kinds(path) {
+        return false;
+    }
+    crate::note_not_waited();
+    true
+}
+
+/// M6.1503: begins looking at the video of `path` ([`other_kinds`], [`crate::long_groups`]) on a thread of its own, when what
+/// it finds is not known (`crate::warming` is true of the file meanwhile); whether it is being looked at. An MPEG-2 elementary
+/// stream's is found as its GOPs are read ([`crate::read_groups_ahead`]).
+#[must_use]
+pub fn look_at_kinds(path: &Path) -> bool {
+    if crate::media_cache::fact(FACT, path).is_some() || crate::mpeg2_groups::is_elementary(path) {
+        return false;
+    }
+    crate::media_cache::find_fact(path, FACT, |path| {
+        let _ = look_and_remember(path);
+    })
+}
+
+/// M6.1503: whether the video of `path` is being looked at ([`look_at_kinds`]).
+#[must_use]
+pub fn looking_at_kinds(path: &Path) -> bool {
+    crate::media_cache::finding(path, FACT)
+}
+
+/// M6.1503: whether that of any file is ([`looking_at_kinds`]): the window looks again shortly.
+#[must_use]
+pub fn looking_at_any_kinds() -> bool {
+    crate::media_cache::finding_any(FACT)
+}
 
 /// `parts` as a fact's text, and back.
 pub(crate) fn text(parts: &[(f64, f64)]) -> String {
@@ -553,7 +603,8 @@ static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
 
 /// The parts of the MPEG-2 or H.264 video of `path` whose pictures are of another size, shape, rate or scan than its first
 /// ones, from when to when (seconds from the first picture shown; infinite: to the end). Empty for nearly every file, and for
-/// one that cannot be looked into. The answer is remembered.
+/// one that cannot be looked into. The answer is remembered. M6.1503: empty on a thread that does not wait
+/// ([`crate::NoWait`]) until it is known ([`not_waited_for`]).
 #[must_use]
 pub fn other_kinds(path: &Path) -> Arc<[(f64, f64)]> {
     let Some(key) = FileKey::of(path) else {
@@ -574,13 +625,14 @@ pub fn other_kinds(path: &Path) -> Arc<[(f64, f64)]> {
     let groups = crate::mpeg2_groups::is_elementary(path)
         .then(|| crate::mpeg2_groups::groups(path))
         .flatten();
-    let parts = groups.map_or_else(
-        || {
-            let remembered = crate::media_cache::fact(FACT, path).and_then(|text| parts_in(&text));
-            Arc::from(remembered.unwrap_or_else(|| look_and_remember(path).0))
+    let parts = match groups {
+        Some(groups) => Arc::clone(&groups.others),
+        None => match crate::media_cache::fact(FACT, path).and_then(|text| parts_in(&text)) {
+            Some(remembered) => Arc::from(remembered),
+            None if not_waited_for(path) => return Arc::from([]),
+            None => Arc::from(look_and_remember(path).0),
         },
-        |groups| Arc::clone(&groups.others),
-    );
+    };
     if let Ok(mut known) = KNOWN.lock() {
         let _ = known
             .get_or_insert_default()
@@ -593,7 +645,7 @@ pub fn other_kinds(path: &Path) -> Arc<[(f64, f64)]> {
 mod tests {
     #![allow(clippy::indexing_slicing)]
 
-    use super::{Changes, Kind, Mpeg2Kind, parts, parts_in, sps_in, text};
+    use super::{Changes, Kind, LOOKS, Mpeg2Kind, parts, parts_in, sps_in, text};
 
     /// A sequence header of `size`, `codes` (aspect ratio and frame rate) and `bits` (its bit rate), with the extension
     /// bytes `extension`.
@@ -656,10 +708,11 @@ mod tests {
         };
         let found = |count: usize, others: &[(usize, usize)], silent: usize| {
             let times: Vec<f64> = (0..count).map(|key| key as f64 / 2.0).collect();
-            parts(&times, &|key| {
+            let kind = |key: usize| {
                 let other = others.iter().any(|(from, to)| (*from..*to).contains(&key));
                 (silent == 0 || key % silent != 1).then(|| of(if other { 0x33 } else { 0x23 }))?
-            })
+            };
+            parts(&times, &kind, LOOKS)
         };
         assert_eq!(found(0, &[], 0), []);
         assert_eq!(found(1, &[], 0), []);
@@ -673,6 +726,17 @@ mod tests {
         assert_eq!(found(7_000, &[(1, 7_000)], 0), [(0.5, f64::INFINITY)]);
         assert_eq!(found(40, &[(11, 12)], 5), []);
         assert_eq!(found(40, &[(11, 20)], 5), [(6.0, 10.0)]);
+        // M6.1503: two key pictures between two of the 1,024 looked at, and all of them looked at.
+        let times: Vec<f64> = (0..7_000).map(|key| key as f64 / 2.0).collect();
+        let kind = |key: usize| {
+            of(if (3_419..3_421).contains(&key) {
+                0x33
+            } else {
+                0x23
+            })
+        };
+        assert_eq!(parts(&times, &kind, LOOKS), []);
+        assert_eq!(parts(&times, &kind, usize::MAX), [(1_709.5, 1_710.5)]);
         for parts in [vec![], vec![(0.5, 2.0), (1_000.25, f64::INFINITY)]] {
             assert_eq!(parts_in(&text(&parts)), Some(parts));
         }

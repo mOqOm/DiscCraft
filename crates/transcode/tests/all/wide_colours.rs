@@ -19,8 +19,8 @@ use std::process::{Command, Stdio};
 use disccraft_test_support::{TempDir, ffmpeg};
 use disccraft_transcode::hd::{HdCodec, HdOptions, transcode_h264};
 use disccraft_transcode::{
-    RateMode, Rendering, TranscodeOptions, first_frame, has_wide_colours, is_bright_film,
-    transcode_video,
+    RateMode, Rendering, TranscodeOptions, first_frame, has_wide_colours, has_wide_fields,
+    is_bright_film, transcode_video,
 };
 
 /// The numbers of the film's 6 x 4 squares: greys, colours as a camera films them, and full ones.
@@ -64,7 +64,19 @@ struct Kind {
 }
 
 /// A film of [`NUMBERS`], `size` large.
-fn film(ffmpeg: &Path, dir: &Path, kind: &Kind, (width, height): (usize, usize)) -> PathBuf {
+fn film(ffmpeg: &Path, dir: &Path, kind: &Kind, size: (usize, usize)) -> PathBuf {
+    let path = dir.join(format!("{}-{}.mov", kind.name, size.1));
+    film_with(ffmpeg, &path, kind, size, ("libx264", &[]))
+}
+
+/// [`film`] at `path`, coded by ffmpeg's `codec` with `extra` arguments after its own.
+fn film_with(
+    ffmpeg: &Path,
+    path: &Path,
+    kind: &Kind,
+    (width, height): (usize, usize),
+    (codec, extra): (&str, &[&str]),
+) -> PathBuf {
     let (red, blue) = match kind.matrix {
         "bt2020nc" => (0.2627, 0.0593),
         _ => (0.2126, 0.0722),
@@ -94,7 +106,6 @@ fn film(ffmpeg: &Path, dir: &Path, kind: &Kind, (width, height): (usize, usize))
             }
         }
     }
-    let path = dir.join(format!("{}-{height}.mov", kind.name));
     let range = if kind.full { "pc" } else { "tv" };
     let order = if kind.interlaced { "tff" } else { "prog" };
     let tags = format!(
@@ -110,13 +121,14 @@ fn film(ffmpeg: &Path, dir: &Path, kind: &Kind, (width, height): (usize, usize))
         } else {
             "yuv420p10le"
         })
-        .args(["-i", "-", "-vf", &tags, "-c:v", "libx264", "-crf", "4"])
+        .args(["-i", "-", "-vf", &tags, "-c:v", codec, "-crf", "4"])
         .args(if kind.interlaced {
             &["-flags", "+ildct+ilme"][..]
         } else {
             &[]
         })
-        .arg(&path)
+        .args(extra)
+        .arg(path)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -126,7 +138,7 @@ fn film(ffmpeg: &Path, dir: &Path, kind: &Kind, (width, height): (usize, usize))
     }
     drop(raw);
     assert!(coded.wait().unwrap().success(), "{}", kind.name);
-    path
+    path.to_path_buf()
 }
 
 /// The same numbers as a still: a PNG that gives its colours by the film's code points.
@@ -432,4 +444,340 @@ fn a_film_of_more_light_keeps_its_highlights() {
     }
     let white = squares(&plain, 720, (27, 453));
     assert!((white[7][1] - white[8][1]).abs() <= 1.0, "{white:?}");
+}
+
+/// ffmpeg's copy of the stream of `from` into `to`, with `how` before it.
+fn copied(ffmpeg: &Path, from: &Path, to: &Path, how: &[&str]) -> PathBuf {
+    let ok = Command::new(ffmpeg)
+        .args(["-v", "error", "-y", "-i"])
+        .arg(from)
+        .args(["-c", "copy"])
+        .args(how)
+        .arg(to)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "{}", to.display());
+    to.to_path_buf()
+}
+
+/// M6.1513: a film of PQ whose file says nothing of its light but whose stream does (SEI messages before its first
+/// picture: a mastering display and a MaxCLL of 4,000 cd/m²), in H.264 and HEVC, in a MOV or an MP4, a transport stream
+/// of 188-byte and of 192-byte packets and a Matroska file, keeps what is above 600 cd/m² apart as one whose file says it
+/// (M6.1123): as a thumbnail and on a DVD. It had been taken for one of 1,000 cd/m², its highlights all white. One whose
+/// stream says 1,000 stays as one that says nothing.
+#[test]
+fn a_film_whose_stream_says_its_light_keeps_its_highlights() {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return;
+    };
+    let dir = TempDir::new("stream-light").unwrap();
+    let kind = Kind {
+        name: "pq",
+        primaries: ("bt2020", 9),
+        transfer: ("smpte2084", 16),
+        matrix: "bt2020nc",
+        bits: 10,
+        full: false,
+        interlaced: false,
+    };
+    let size = (720, 480);
+    // SMPTE ST 2086's display of BT.2020's primaries and D65, at `nits` and 0.005 cd/m²; MaxCLL `nits`, MaxFALL 400.
+    let display = |nits: u32| {
+        format!(
+            "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L({},50)",
+            nits * 10_000
+        )
+    };
+    let h264 = |name: &str, nits: u32| {
+        let params = format!("mastering-display={}:cll={nits},400", display(nits));
+        let path = dir.join(name);
+        film_with(
+            &ffmpeg,
+            &path,
+            &kind,
+            size,
+            ("libx264", &["-x264-params", params.as_str()]),
+        )
+    };
+    let hevc = |name: &str, nits: u32| {
+        let params = format!(
+            "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:\
+             master-display={}:max-cll={nits},400",
+            display(nits)
+        );
+        let path = dir.join(name);
+        film_with(
+            &ffmpeg,
+            &path,
+            &kind,
+            size,
+            ("libx265", &["-x265-params", params.as_str()]),
+        )
+    };
+    let plain = film(&ffmpeg, &dir, &kind, size);
+    let mov = h264("said.mov", 4000);
+    let mp4 = hevc("said.mp4", 4000);
+    // (The files say nothing of it: no `clli` or `mdcv` box.)
+    for file in [&mov, &mp4] {
+        let bytes = std::fs::read(file).unwrap();
+        let has = |kind: &[u8]| bytes.windows(4).any(|at| at == kind);
+        assert!(!has(b"clli") && !has(b"mdcv"), "{}", file.display());
+    }
+    let films = [
+        mov.clone(),
+        copied(&ffmpeg, &mov, &dir.join("said.ts"), &["-f", "mpegts"]),
+        copied(
+            &ffmpeg,
+            &mov,
+            &dir.join("said.m2ts"),
+            &["-f", "mpegts", "-mpegts_m2ts_mode", "1"],
+        ),
+        copied(&ffmpeg, &mov, &dir.join("said.mkv"), &[]),
+        mp4.clone(),
+        copied(&ffmpeg, &mp4, &dir.join("said-hevc.mkv"), &[]),
+    ];
+    let color = filmcraft_color::ColorInfo {
+        primaries: filmcraft_color::Primaries::Bt2020,
+        transfer: filmcraft_color::Transfer::Pq,
+        ..filmcraft_color::ColorInfo::SRGB_FULL
+    };
+    let wide = disccraft_photo::WideColours::up_to(color, Some(4000.0)).unwrap();
+    let want = NUMBERS.map(|numbers| {
+        let shown = wide.shown(numbers.map(|number| number as f32));
+        shown.map(|value| f64::from(value * 255.0))
+    });
+    let near = |what: &str, got: &[[f64; 3]]| {
+        for (at, (got, want)) in got.iter().zip(&want).enumerate() {
+            for (got, want) in got.iter().zip(want) {
+                assert!(
+                    (got - want).abs() <= 9.0,
+                    "{what}, square {at}: {got}, {want}"
+                );
+            }
+        }
+        // The greys of 0.7 (620 cd/m²) and 0.8 (1,600).
+        assert!(got[7][1] + 5.0 < got[8][1], "{what}: {got:?}");
+    };
+    for film in &films {
+        let what = film.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(has_wide_colours(film) && is_bright_film(film), "{what}");
+        near(
+            &what,
+            &squares(&first_frame(film).unwrap().2, 720, (27, 453)),
+        );
+    }
+    let m2v = dir.join("said.m2v");
+    let _ = transcode_video(&films[1], &m2v, &TranscodeOptions::default(), &mut |_| {}).unwrap();
+    near(
+        "DVD",
+        &squares(&read(&ffmpeg, &m2v, size, "smpte170m"), 720, (27, 453)),
+    );
+
+    let plain = squares(&first_frame(&plain).unwrap().2, 720, (27, 453));
+    assert!((plain[7][1] - plain[8][1]).abs() <= 1.0, "{plain:?}");
+    for film in [h264("usual.mov", 1000), hevc("usual.mp4", 1000)] {
+        assert!(has_wide_colours(&film) && !is_bright_film(&film));
+        let usual = squares(&first_frame(&film).unwrap().2, 720, (27, 453));
+        for (usual, plain) in usual.iter().zip(&plain) {
+            for (usual, plain) in usual.iter().zip(plain) {
+                assert!((usual - plain).abs() <= 1.0, "{usual} {plain}");
+            }
+        }
+    }
+}
+
+/// The chroma of a picture of `size` whose top field (its even lines) is `top` and whose bottom field is `bottom` (10-bit
+/// Cb and Cr), with a luma of 512, 12 times, as raw 10-bit 4:2:0 (13818-2 6.1.1.8: a chroma line of an interlaced frame
+/// is of one field).
+fn of_two_fields((width, height): (usize, usize), top: [u16; 2], bottom: [u16; 2]) -> Vec<u8> {
+    let mut picture = Vec::new();
+    picture.extend(std::iter::repeat_n(512_u16.to_le_bytes(), width * height).flatten());
+    for plane in 0..2 {
+        for line in 0..height / 2 {
+            let value = if line % 2 == 0 {
+                top[plane]
+            } else {
+                bottom[plane]
+            };
+            picture.extend(std::iter::repeat_n(value.to_le_bytes(), width / 2).flatten());
+        }
+    }
+    picture.repeat(12)
+}
+
+/// The mean Cb and Cr of the top field's lines and of the bottom field's, in the middle of the fourth picture of `es`
+/// (`size`), as ffmpeg reads them with the fields' chroma apart.
+fn field_chroma(ffmpeg: &Path, es: &Path, (width, height): (usize, usize)) -> [[f64; 2]; 2] {
+    let out = Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(es)
+        .args([
+            "-vf",
+            "select=eq(n\\,3),scale=interl=1:flags=neighbor,format=yuv444p",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    let samples = out.stdout;
+    assert_eq!(samples.len(), width * height * 3);
+    [0, 1].map(|field| {
+        [1, 2].map(|plane| {
+            let lines: Vec<usize> = (height / 4..3 * height / 4)
+                .filter(|line| line % 2 == field)
+                .collect();
+            let sum: f64 = lines
+                .iter()
+                .map(|line| f64::from(samples[plane * width * height + line * width + width / 2]))
+                .sum();
+            sum / lines.len() as f64
+        })
+    })
+}
+
+/// M6.1513: an interlaced HLG film whose two fields have colours of their own (a red top field over a blue bottom one, as
+/// where a coloured edge moves between them) keeps each field's colours, those of a film of that field's colour alone: on
+/// a DVD and on a Blu-ray (H.264 and MPEG-2, and with the best scaling). The two had been mixed (on a DVD both fields
+/// came out 113 / 164.5, the bottom one half red).
+#[test]
+fn the_fields_of_an_interlaced_hdr_film_keep_their_colours() {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return;
+    };
+    let dir = TempDir::new("wide-fields").unwrap();
+    fields_keep_their_colours(&ffmpeg, dir.path(), Graded::Hlg);
+}
+
+/// M6.1520: and those of an interlaced PQ film whose stream says it is as bright as 4,000 cd/m² (M6.1513's bright film,
+/// whose pictures are made BT.709's behind the reader, [`is_bright_film`]): they had been made a frame at a time, its
+/// fields mixed (on a DVD the two fields' Cb / Cr came out 97.5 / 203.7 and 97.2 / 203.5, for 126 / 223 and 49 / 132).
+#[test]
+fn the_fields_of_an_interlaced_bright_film_keep_their_colours() {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return;
+    };
+    let dir = TempDir::new("bright-fields").unwrap();
+    fields_keep_their_colours(&ffmpeg, dir.path(), Graded::BrightPq);
+}
+
+/// How the films of [`fields_keep_their_colours`] are graded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Graded {
+    /// HLG.
+    Hlg,
+    /// PQ, its stream saying (SEI) a mastering display and a MaxCLL of 4,000 cd/m².
+    BrightPq,
+}
+
+/// [`the_fields_of_an_interlaced_hdr_film_keep_their_colours`] of films graded as `graded`.
+fn fields_keep_their_colours(ffmpeg: &Path, dir: &Path, graded: Graded) {
+    let (red, blue): ([u16; 2], [u16; 2]) = ([512, 700], [400, 512]);
+    let (transfer, light): (&str, &[&str]) = match graded {
+        Graded::Hlg => ("arib-std-b67", &[]),
+        Graded::BrightPq => (
+            "smpte2084",
+            &[
+                "-x264-params",
+                "mastering-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(40000000,50):\
+                 cll=4000,400",
+            ],
+        ),
+    };
+    let coded = |name: &str,
+                 size: (usize, usize),
+                 (top, bottom): ([u16; 2], [u16; 2]),
+                 interlaced: bool| {
+        let path = dir.join(name);
+        let order = if interlaced { "tff" } else { "prog" };
+        let tags = format!(
+            "setparams=range=tv:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc:field_mode={order}"
+        );
+        let mut coding = Command::new(ffmpeg)
+            .args(["-v", "error", "-y", "-f", "rawvideo", "-r", "30000/1001"])
+            .args([
+                "-s",
+                &format!("{}x{}", size.0, size.1),
+                "-pix_fmt",
+                "yuv420p10le",
+            ])
+            .args(["-i", "-", "-vf", &tags, "-c:v", "libx264", "-crf", "2"])
+            .args(if interlaced {
+                &["-flags", "+ildct+ilme"][..]
+            } else {
+                &[]
+            })
+            .args(light)
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        coding
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&of_two_fields(size, top, bottom))
+            .unwrap();
+        assert!(coding.wait().unwrap().success(), "{name}");
+        path
+    };
+    let near = |what: &str, got: [[f64; 2]; 2], want: [[f64; 2]; 2]| {
+        for (field, (got, want)) in got.iter().zip(&want).enumerate() {
+            for (got, want) in got.iter().zip(want) {
+                assert!(
+                    (got - want).abs() <= 3.0,
+                    "{what}, field {field}: {got:?} for {want:?}"
+                );
+            }
+        }
+    };
+    let sd = (720, 480);
+    let dvd = |film: &Path| {
+        let m2v = film.with_extension("m2v");
+        let _ = transcode_video(film, &m2v, &TranscodeOptions::default(), &mut |_| {}).unwrap();
+        field_chroma(ffmpeg, &m2v, sd)
+    };
+    let alone = |colour| {
+        let film = coded("alone.mov", sd, (colour, colour), false);
+        dvd(&film)[0]
+    };
+    let want = [alone(red), alone(blue)];
+    let fields = coded("fields.mov", sd, (red, blue), true);
+    assert_eq!(is_bright_film(&fields), graded == Graded::BrightPq);
+    // Such a film is converted again (its name says so), and a progressive one is not.
+    assert!(has_wide_fields(&fields));
+    assert!(!has_wide_fields(&coded(
+        "progressive.mov",
+        sd,
+        (red, blue),
+        false
+    )));
+    near("DVD", dvd(&fields), want);
+
+    let hd = (1920, 1080);
+    let alone = |colour| {
+        let film = coded("alone-hd.mov", hd, (colour, colour), false);
+        let es = disc(&film, (1920, 1080), HdCodec::H264, (false, false));
+        field_chroma(ffmpeg, &es, hd)[0]
+    };
+    let want = [alone(red), alone(blue)];
+    let film = coded("fields-hd.mov", hd, (red, blue), true);
+    for (codec, best) in [
+        (HdCodec::H264, false),
+        (HdCodec::Mpeg2, false),
+        (HdCodec::H264, true),
+    ] {
+        let es = disc(&film, (1920, 1080), codec, (best, true));
+        near(
+            &format!("{codec:?} {best}"),
+            field_chroma(ffmpeg, &es, hd),
+            want,
+        );
+    }
 }

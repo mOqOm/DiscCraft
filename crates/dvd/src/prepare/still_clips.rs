@@ -207,6 +207,16 @@ fn still_file(
     seed = super::fnv1a64(&nanos.to_le_bytes(), seed);
     seed = super::fnv1a64(scale.as_str().as_bytes(), seed);
     seed = super::fnv1a64(if opaque { b"opaque" } else { b"alpha" }, seed);
+    // M6.1513: a picture of PQ that says it is brighter than 1,000 cd/m² had its highlights white, and an AVIF picture of
+    // HDR that gives its colours in its picture data alone was taken for one of other light. (The names of the others
+    // stay as they were; those of HEIF pictures of other light that were made right are made again once: such pictures
+    // are few, and a still clip is quick to make.)
+    if disccraft_transcode::is_bright_still(&path) {
+        seed = super::fnv1a64(b"bright", seed);
+    }
+    if disccraft_photo::is_heif_of_other_light(&path) {
+        seed = super::fnv1a64(b"heif light", seed);
+    }
     seed = super::fnv1a64(&frames.to_le_bytes(), seed);
     for chapter in chapters {
         seed = super::fnv1a64(&chapter.to_le_bytes(), seed);

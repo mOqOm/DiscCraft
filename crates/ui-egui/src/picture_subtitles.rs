@@ -408,4 +408,61 @@ mod tests {
         }
         panic!("the track was not read");
     }
+
+    /// M6.1522: what the window offers on a track of a disc's subtitle pictures is what the engine does with them:
+    /// Timeline ▸ Export Subtitles ▸ is grey for it (they have no text) and not for a track of text beside it, the
+    /// Monitor's Add Subtitle is grey while it is the track shown, and a copied subtitle clip is not pasted onto it (Edit ▸
+    /// Paste is grey). Before, each was there to be chosen and stopped at "expected a start and an end timecode".
+    #[test]
+    fn a_track_of_pictures_takes_no_text() {
+        use crate::i18n::tl;
+        use crate::menu_model::MenuCommand;
+        use crate::workspace::Panel;
+        let dir = disccraft_test_support::TempDir::new("picture-track-no-text").unwrap();
+        let path = dir.join("film.sup");
+        std::fs::write(&path, sup(1)).unwrap();
+        let (mut window, timeline) = window(&path);
+        window.ctx.enable_accesskit();
+        window.app.select(crate::app::Selection::Timeline(timeline));
+        for panel in [Panel::TimelineViewer, Panel::Monitor] {
+            window.app.show_panel(panel);
+        }
+        let _ = window.settle();
+        // Whether the Monitor's Add Subtitle can be pressed (`None`: it is not there).
+        let add = |window: &Window| {
+            let buttons = window.buttons();
+            let found = buttons.iter().find(|(name, _)| name == tl!("Add Subtitle"));
+            found.map(|(_, on)| *on)
+        };
+        assert_eq!(add(&window), Some(false), "Add Subtitle on the pictures");
+        let copied = |from| crate::subtitle_clips::CueClip {
+            length: crate::timeline_view::seconds_to_ticks(1.0),
+            text: "One".to_owned(),
+            look: disccraft_project::CueLook::default(),
+            image: None,
+            from: (timeline, from),
+        };
+        window.app.cue_clipboard = Some(copied(0));
+        assert_eq!(window.app.subtitle_paste_track(), None);
+        // A track of text beside it, shown in the Monitor.
+        let srt = dir.join("en.srt");
+        std::fs::write(&srt, "1\n00:00:10,000 --> 00:00:11,000\nOne\n").unwrap();
+        let asset = window.run("asset.import", json!({ "path": srt }))["asset"].clone();
+        window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": timeline.0, "asset": asset }),
+        );
+        window.app.show_subtitle(timeline, Some(1));
+        let _ = window.settle();
+        let rows = crate::menu_bar_tests::rows(&window.app);
+        let export = |track| {
+            rows.iter()
+                .find(|row| row.command == Some(MenuCommand::ExportSubtitles(timeline, track)))
+                .map(|row| row.enabled)
+        };
+        assert_eq!((export(0), export(1)), (Some(false), Some(true)));
+        assert_eq!(add(&window), Some(true), "Add Subtitle on the text");
+        window.app.cue_clipboard = Some(copied(1));
+        assert_eq!(window.app.subtitle_paste_track(), Some((timeline, 1)));
+    }
 }

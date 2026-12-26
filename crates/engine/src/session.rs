@@ -1,7 +1,10 @@
 use crate::commands::Preview;
 use crate::commands::find_command;
 use crate::{CommandResult, CommandSpec};
-use disccraft_project::{Project, ProjectError, Severity, has_errors, load, save as project_save};
+use disccraft_project::{
+    Project, ProjectError, ProjectStamp, Severity, SinceStamp, has_errors, load_stamped,
+    save_stamped,
+};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -34,6 +37,8 @@ pub struct Session {
     pub(crate) gops: crate::gop::GopCache,
     undo: Vec<Project>,
     redo: Vec<Project>,
+    /// How many undo steps the session has made (M6.1473; [`Session::steps_made`]).
+    steps_made: u64,
     /// The label of the command behind each undo snapshot (same order as `undo`).
     undo_labels: Vec<&'static str>,
     /// The label of the command behind each redo snapshot (same order as `redo`).
@@ -64,6 +69,39 @@ pub struct Session {
     /// M6.1456: tells the media reader which files' sound that moved is heard as one: those the project says so of
     /// ([`Project::joined_sound_paths`], kept so by [`Session::sync_compositions`]).
     joined: disccraft_transcode::JoinedSounds,
+    /// M6.1504: the project's file ([`Session::path`]) as this session read it or last wrote it, so that a save over
+    /// another program's is told ([`Session::outside_change`]); `None` for a project it did not read from its file.
+    pub(crate) stamp: Option<ProjectStamp>,
+}
+
+/// M6.1504: what saving over the project's file is refused for, when another program saved it after it was opened (or
+/// saved) here: the last save replaced the other's without a word, and its changes were lost.
+pub const SAVED_OUTSIDE: &str =
+    "another program saved the project's file after DiscCraft opened it here";
+
+/// M6.1504: another program saved the project's file after this session opened it or last saved it
+/// ([`Session::outside_change`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutsideChange {
+    /// The project's file.
+    pub path: PathBuf,
+    /// Its size as this session read or wrote it.
+    pub was: u64,
+    /// Its size now.
+    pub now: u64,
+}
+
+impl std::fmt::Display for OutsideChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {SAVED_OUTSIDE} ({} bytes then, {} now), so nothing was written: open it again to take in those \
+             changes, or save with \"replace\": true to put this project over them",
+            self.path.display(),
+            self.was,
+            self.now
+        )
+    }
 }
 
 /// An open undo group: how deep it is nested, and whether a change in it has made its step yet.
@@ -107,7 +145,7 @@ impl Session {
     /// When it cannot be read or is no project this version reads: which file, and what is wrong with it (M6.995; the
     /// JSON reader's error alone named neither).
     pub fn open(path: &Path) -> Result<Self, String> {
-        let project = load(path).map_err(|error| {
+        let (project, stamp) = load_stamped(path).map_err(|error| {
             let file = path.display();
             match error {
                 ProjectError::Json(_) | ProjectError::WrongFormat(_) => {
@@ -129,7 +167,9 @@ impl Session {
                 _ => format!("{file}: {error}"),
             }
         })?;
-        Ok(Self::of(project, Some(path.to_path_buf())))
+        let mut session = Self::of(project, Some(path.to_path_buf()));
+        session.stamp = Some(stamp);
+        Ok(session)
     }
 
     /// A session of `project`, read from a project file (that at `path`, or a copy of it).
@@ -147,6 +187,7 @@ impl Session {
             gops: crate::gop::GopCache,
             undo: Vec::new(),
             redo: Vec::new(),
+            steps_made: 0,
             undo_labels: Vec::new(),
             redo_labels: Vec::new(),
             undo_details: Vec::new(),
@@ -158,6 +199,7 @@ impl Session {
             unsaved_cache: None,
             menu_names: BTreeSet::new(),
             joined: disccraft_transcode::JoinedSounds::new(),
+            stamp: None,
         };
         session.sync_compositions();
         session.menu_names = menu_names_of(&session.project);
@@ -205,7 +247,14 @@ impl Session {
     }
 
     /// [`Session::save`] to `target`, the transcodes left where they are (M6.1132).
+    ///
+    /// M6.1504: not over the project's own file when another program saved it after the session opened it or last saved
+    /// it ([`Session::outside_change`]): the error says so ([`SAVED_OUTSIDE`]) and nothing is written, until the file as
+    /// it is now is taken to be saved over ([`Session::take_file_as_it_is`]).
     pub(crate) fn save_alone(&mut self, target: &Path) -> Result<PathBuf, String> {
+        if let Some(change) = self.outside_change(target) {
+            return Err(change.to_string());
+        }
         let target = target.to_path_buf();
         // M6.886: what was made for the project before it had a file (in the temporary folder) is kept beside it now.
         let brought = self.own_files.bring(&self.project, &target);
@@ -218,12 +267,55 @@ impl Session {
         for project in states.chain(std::iter::once(&mut self.project)) {
             crate::own_files::point(project, &brought);
         }
-        project_save(&self.project, &target).map_err(|error| error.to_string())?;
+        let stamp = save_stamped(&self.project, &target).map_err(|error| error.to_string())?;
+        self.stamp = Some(stamp);
         self.path = Some(target.clone());
         self.dirty = false;
         // (Saved, its builds keep their transcodes beside the project file: M6.633.)
         self.unsaved_cache = None;
         Ok(target)
+    }
+
+    /// M6.1504: whether another program saved the project's file after this session opened it or last saved it, when
+    /// `target` is that file: what a save there would replace. `None` for another file, a project the session did not
+    /// read from its file, a file that is gone (it is saved anew), and one whose bytes are as they were (a time alone that
+    /// moved, as a NAS or a sync tool leaves one).
+    pub fn outside_change(&mut self, target: &Path) -> Option<OutsideChange> {
+        let own = self.path.as_deref()?;
+        if !same_file(own, target) {
+            return None;
+        }
+        match self.stamp.as_mut()?.since(target) {
+            SinceStamp::Changed { was, now } => Some(OutsideChange {
+                path: target.to_path_buf(),
+                was,
+                now,
+            }),
+            SinceStamp::Same | SinceStamp::Gone => None,
+        }
+    }
+
+    /// M6.1504: the project's file as it is now is the one the session saves over without a word: the user chose to
+    /// replace another program's save ([`Session::outside_change`]), or the project came from an autosave copy of it.
+    pub fn take_file_as_it_is(&mut self) {
+        self.stamp = self.path.as_deref().and_then(ProjectStamp::read);
+    }
+
+    /// M6.1510: the project's file as this session last read or wrote it, which its autosave copy keeps
+    /// ([`disccraft_project::to_recovery_json`]); `None` for a project it did not read from its file.
+    pub fn file_stamp(&self) -> Option<&ProjectStamp> {
+        self.stamp.as_ref()
+    }
+
+    /// M6.1510: the project came from an autosave copy that kept its file as the session that wrote the copy last read
+    /// or wrote it (`kept`, [`disccraft_project::from_recovery_json`]): a save over the file asks when another program
+    /// saved it since then, also before the recovery (it asked only of a save after it). A copy of a DiscCraft before
+    /// keeps none: the file as it is now is taken ([`Session::take_file_as_it_is`]).
+    pub fn recovered_from(&mut self, kept: Option<ProjectStamp>) {
+        match kept {
+            Some(stamp) if self.path.is_some() => self.stamp = Some(stamp),
+            _ => self.take_file_as_it_is(),
+        }
     }
 
     /// M6.1356: where the builds (and Transcode Now) of the project not saved yet kept their transcodes, beside their
@@ -440,6 +532,7 @@ impl Session {
                             group.stepped = true;
                         }
                         self.undo.push(snapshot);
+                        self.steps_made = self.steps_made.wrapping_add(1);
                         self.undo_labels.push(spec.label);
                         self.undo_details.push(None);
                         if self.undo.len() > UNDO_LIMIT {
@@ -530,6 +623,17 @@ impl Session {
         }
     }
 
+    /// M6.1497: what changes in the open undo group goes into the last step instead of making one of its own (the arrow
+    /// keys' moves one after another, which Encore takes back with one Undo). Nothing without an open group or a step.
+    pub fn join_last_step(&mut self) {
+        if self.undo.is_empty() {
+            return;
+        }
+        if let Some(group) = self.group.as_mut() {
+            group.stepped = true;
+        }
+    }
+
     /// The step an open undo group made is over: what changes next makes a new one.
     fn end_group_step(&mut self) {
         if let Some(group) = self.group.as_mut() {
@@ -598,6 +702,14 @@ impl Session {
     /// How many steps can be undone.
     pub fn undo_depth(&self) -> usize {
         self.undo.len()
+    }
+
+    /// How many undo steps the session has made since it began (M6.1473): an undo or a redo makes none, and a step a
+    /// full history ([`UNDO_LIMIT`]) dropped for a new one still counts. What one thing done added is the difference,
+    /// where the depth of the history ([`Session::undo_depth`]) stays at the limit (the sweep's check of an undo took
+    /// that for the steps added).
+    pub fn steps_made(&self) -> u64 {
+        self.steps_made
     }
 
     /// How many steps can be redone.
@@ -681,6 +793,20 @@ impl Session {
         self.document = next_document();
         self.release_files();
         self.unsaved_cache = None;
+        self.stamp = None;
+    }
+}
+
+/// M6.1504: whether `a` and `b` name the same file, however they are written (both are there to be told so; else as
+/// their absolute paths read).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => {
+            let absolute =
+                |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            absolute(a) == absolute(b)
+        }
     }
 }
 
@@ -748,6 +874,91 @@ mod tests {
     use super::Session;
     use disccraft_project::{FrameRate, Link};
     use serde_json::{Map, Value};
+
+    /// M6.1504: a save over the project's file that another program saved after the session opened it (another `run`,
+    /// another DiscCraft) is refused with what to do, and nothing is written; with `"replace": true` it is saved over.
+    /// The session's own save, a time alone that moved, a file that went, another file (`file.saveAs`) and a project
+    /// opened again are saved without a word. (Before, both saved, and the last one replaced the other's.)
+    #[test]
+    fn a_save_over_another_programs_save_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("session-saved-outside")?;
+        let path = dir.join("disc.dcproj");
+        let _ = Session::new().save(Some(&path))?;
+        let names = |path: &std::path::Path| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            let project = disccraft_project::load(path)?;
+            let mut names: Vec<String> =
+                project.timelines.values().map(|t| t.name.clone()).collect();
+            names.sort();
+            Ok(names)
+        };
+        let edit = |session: &mut Session, name: &str| {
+            session.execute("timeline.create", &json!({ "name": name }))
+        };
+
+        let mut first = Session::open(&path)?;
+        let mut second = Session::open(&path)?;
+        let _ = edit(&mut first, "First")?;
+        let _ = edit(&mut second, "Second")?;
+        let _ = first.execute("file.save", &json!({}))?;
+        assert!(first.outside_change(&path).is_none());
+        let change = second.outside_change(&path).ok_or("no change seen")?;
+        assert!(change.now > change.was, "{change:?}");
+        let refused = second
+            .execute("file.save", &json!({}))
+            .err()
+            .ok_or("saved over")?;
+        assert!(
+            refused.contains(super::SAVED_OUTSIDE) && refused.contains("\"replace\": true"),
+            "{refused}"
+        );
+        assert!(refused.contains(&path.display().to_string()), "{refused}");
+        assert!(second.dirty);
+        assert_eq!(names(&path)?, ["First"]);
+        // And so are `file.saveAs` to its own file, and the session's own save.
+        assert!(
+            second
+                .execute("file.saveAs", &json!({ "path": &path }))
+                .is_err()
+        );
+        assert!(second.save(None).is_err());
+        assert_eq!(names(&path)?, ["First"]);
+
+        let _ = second.execute("file.save", &json!({ "replace": true }))?;
+        assert!(!second.dirty);
+        assert_eq!(names(&path)?, ["Second"]);
+        // Now the first one is the one told.
+        let _ = edit(&mut first, "First again")?;
+        assert!(first.save(None).is_err());
+
+        // A time alone that moved: the same bytes, saved without a word.
+        let _ = edit(&mut second, "Third")?;
+        let later = std::fs::metadata(&path)?.modified()? + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(later)?;
+        let _ = second.execute("file.save", &json!({}))?;
+        // A file that went: saved anew.
+        let _ = edit(&mut second, "Fourth")?;
+        std::fs::remove_file(&path)?;
+        let _ = second.execute("file.save", &json!({}))?;
+        assert_eq!(names(&path)?, ["Fourth", "Second", "Third"]);
+
+        // Another file: no question (the first is still behind), and that one is its file now.
+        let other = dir.join("other.dcproj");
+        let _ = first.execute("file.saveAs", &json!({ "path": &other }))?;
+        assert_eq!(names(&other)?, ["First", "First again"]);
+        // Opened again: the file as it is now.
+        let _ = first.execute(
+            "file.open",
+            &json!({ "path": &path, "discardChanges": true }),
+        )?;
+        let _ = edit(&mut first, "Fifth")?;
+        let _ = first.execute("file.save", &json!({}))?;
+        assert_eq!(names(&path)?, ["Fifth", "Fourth", "Second", "Third"]);
+        Ok(())
+    }
 
     /// M6.1427: closing the project (File ▸ New, or another project opened) closes the media files it kept open that the
     /// next one does not use, and so does deleting an asset or giving it another file (and the undo or redo that takes
@@ -1101,6 +1312,96 @@ mod tests {
         session.execute("asset.import", &obj(&[("path", string_value(&movie2))]))?;
         assert!(!session.can_redo());
 
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// M6.1473: the steps made count on past a full history (its depth stays at the limit), and an undo, a redo and a
+    /// command that changes nothing make none; in an undo group, the group's one step.
+    #[test]
+    fn the_steps_made_count_on_past_a_full_history() -> Result<(), Box<dyn Error>> {
+        let mut session = Session::new();
+        let created = session.execute("menu.create", &obj(&[("name", Value::from("Start"))]))?;
+        let menu = created.get("menu").cloned().unwrap_or(Value::Null);
+        let first = |session: &mut Session, name: &str| {
+            session.execute(
+                "nav.setFirstPlay",
+                &serde_json::json!({ "target": { "menu": menu } }),
+            )?;
+            session.execute(
+                "project.rename",
+                &serde_json::json!({ "kind": "menu", "id": menu, "name": name }),
+            )
+        };
+        let _ = first(&mut session, "Start 0")?;
+        let start = session.steps_made();
+        assert_eq!(start, session.undo_depth() as u64);
+        for n in 1..super::UNDO_LIMIT {
+            let _ = session.execute(
+                "project.rename",
+                &serde_json::json!({ "kind": "menu", "id": menu, "name": format!("Start {n}") }),
+            )?;
+        }
+        assert_eq!(session.undo_depth(), super::UNDO_LIMIT);
+        let made = session.steps_made();
+        assert_eq!(made, start + super::UNDO_LIMIT as u64 - 1);
+        // The same again changes nothing: no step.
+        let _ = first(&mut session, &format!("Start {}", super::UNDO_LIMIT - 1))?;
+        assert_eq!(session.steps_made(), made);
+        // Two more: the depth stays, the count does not.
+        let _ = first(&mut session, "Again")?;
+        let _ = first(&mut session, "And again")?;
+        assert_eq!(session.undo_depth(), super::UNDO_LIMIT);
+        assert_eq!(session.steps_made(), made + 2);
+        session.undo()?;
+        session.redo()?;
+        assert_eq!(session.steps_made(), made + 2);
+        session.begin_undo_group();
+        let _ = first(&mut session, "Grouped")?;
+        let _ = first(&mut session, "Grouped too")?;
+        session.end_undo_group();
+        assert_eq!(session.steps_made(), made + 3);
+        Ok(())
+    }
+
+    /// M6.1497: an undo group that joins the last step puts what it changes into that step (one undo takes both back);
+    /// with no step made yet it makes its own, and outside a group joining does nothing.
+    #[test]
+    fn a_group_joined_to_the_last_step_is_undone_with_it() -> Result<(), Box<dyn Error>> {
+        let dir = temp_dir("undo_join")?;
+        let movies: Vec<_> = (0..3).map(|n| dir.join(format!("movie{n}.mp4"))).collect();
+        for movie in &movies {
+            fs::write(movie, b"fake")?;
+        }
+        let import = |session: &mut Session, movie: &std::path::Path| {
+            session.execute("asset.import", &obj(&[("path", string_value(movie))]))
+        };
+        let mut session = Session::new();
+        let empty = session.project.clone();
+        session.begin_undo_group();
+        session.join_last_step();
+        import(&mut session, &movies[0])?;
+        session.end_undo_group();
+        assert_eq!(session.undo_depth(), 1, "no step to join: one of its own");
+
+        session.begin_undo_group();
+        session.join_last_step();
+        import(&mut session, &movies[1])?;
+        session.end_undo_group();
+        assert_eq!(session.undo_depth(), 1, "joined");
+        assert_eq!(session.project.assets.len(), 2);
+
+        session.join_last_step();
+        import(&mut session, &movies[2])?;
+        assert_eq!(
+            session.undo_depth(),
+            2,
+            "outside a group: a step of its own"
+        );
+        session.undo()?;
+        assert_eq!(session.project.assets.len(), 2);
+        session.undo()?;
+        assert_eq!(session.project, empty);
         fs::remove_dir_all(dir)?;
         Ok(())
     }

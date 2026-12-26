@@ -90,6 +90,7 @@ pub(crate) fn alone(name: &str, path: &Path) -> Option<Arc<dyn MediaSource>> {
         audio_streams: Vec::new(),
         container: "MPEG-TS".to_owned(),
         start_timecode: None,
+        drop_frame_timecode: false,
         file_size: std::fs::metadata(path).ok().map(|file| file.len()),
     })))
 }

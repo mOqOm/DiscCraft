@@ -6,8 +6,10 @@
 //! The rules are those of the decoder model in the patents on these streams (US 7,620,297 B2: `DECODEDURATION`,
 //! `PLANEINITIALIZATIONTIME` and the time stamps of each segment).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::TimedSegment;
-use crate::segment::{ODS_TYPE, PCS_TYPE, WDS_TYPE};
+use crate::segment::{ACQUISITION_POINT, ODS_TYPE, PCS_TYPE, PDS_TYPE, PaletteEntry, WDS_TYPE};
 
 /// The bytes (pixels) of objects decoded a second: 128 Mbit/s.
 const DECODE_RATE: u64 = 16_000_000;
@@ -274,6 +276,185 @@ fn without_the_gone(sets: &mut Vec<Set>, segments: Vec<TimedSegment>) -> Vec<Tim
     kept
 }
 
+/// M6.1555: how long (90 kHz, half a second) a subtitle has to stay up for [`repeat_on_screen`] to send it again.
+const WORTH_REPEATING: u64 = 45_000;
+
+/// M6.1555: the display sets that show again what is on the screen at each of `starts` (90 kHz: the pictures a player is
+/// sent to, a chapter's), each with where in `segments` it goes (before that one). A player that starts there has not had
+/// the set that showed it: a subtitle over a chapter was not there for one that went to the chapter.
+///
+/// Each is an acquisition point: the composition on the screen with its number, its windows, its palettes as they are
+/// then, and its objects (and those that a set after it uses without bringing them), so a player that has them shows
+/// what it did. It is shown at the start, or, when the sets around it leave no time to decode it (a subtitle that fades),
+/// after the next of them that does. There is none where the subtitle comes with a set that starts anew no more than
+/// `with` before the start (that set follows the picture itself), or is gone or replaced within half a second.
+///
+/// `segments` are as [`time_display_sets`] left them; none of them is changed.
+#[must_use]
+pub fn repeat_on_screen(
+    segments: &[TimedSegment],
+    starts: &[u64],
+    with: u64,
+) -> Vec<(usize, Vec<TimedSegment>)> {
+    let Some(sets) = sets_of(segments) else {
+        return Vec::new();
+    };
+    let track = Track { segments, sets };
+    let mut starts = starts.to_vec();
+    starts.sort_unstable();
+    starts.dedup();
+    let mut found: Vec<(usize, Vec<TimedSegment>)> = Vec::new();
+    for again in starts
+        .into_iter()
+        .filter_map(|start| track.repeated(start, with))
+    {
+        // Two in the same place: the second is decoded after the first (two starts within one fade have the same set).
+        let follows = |(at, before): &(usize, Vec<TimedSegment>)| {
+            let ready = before.last().map(|segment| segment.dts);
+            *at < again.0 || ready < again.1.first().map(|segment| segment.dts)
+        };
+        if found.last().is_none_or(follows) {
+            found.push(again);
+        }
+    }
+    found
+}
+
+/// The segments of a stream and its display sets.
+struct Track<'a> {
+    segments: &'a [TimedSegment],
+    sets: Vec<Set>,
+}
+
+impl Track<'_> {
+    /// The segments of the display set `set`.
+    fn own(&self, set: usize) -> &[TimedSegment] {
+        let from = self.sets.get(set).map_or(usize::MAX, |set| set.from);
+        let end = self.sets.get(set.saturating_add(1));
+        let end = end.map_or(self.segments.len(), |next| next.from);
+        self.segments.get(from..end).unwrap_or_default()
+    }
+
+    /// Whether a player can start with the display set `set`.
+    fn anew(&self, set: usize) -> bool {
+        let first = self.own(set).first();
+        first.is_some_and(|segment| crate::starts_anew(&segment.data))
+    }
+
+    /// The set of [`repeat_on_screen`] for `start`.
+    fn repeated(&self, start: u64, with: u64) -> Option<(usize, Vec<TimedSegment>)> {
+        let mut on = self.sets.partition_point(|set| set.shown <= start);
+        loop {
+            // The sets that made what is on the screen: from the last one a player can start with on.
+            let last = on.checked_sub(1)?;
+            let first = (0..on).rev().find(|set| self.anew(*set))?;
+            let shown = self.sets.get(last)?;
+            if shown.objects.is_empty() || self.sets.get(first)?.shown.saturating_add(with) >= start
+            {
+                return None;
+            }
+            let mut after = (on..self.sets.len()).skip_while(|set| {
+                !self.anew(*set)
+                    && self
+                        .sets
+                        .get(*set)
+                        .is_some_and(|set| !set.objects.is_empty())
+            });
+            let until = after.next().and_then(|set| self.sets.get(set));
+            let until = until.map_or(u64::MAX, |set| set.shown);
+            let mut segments = self.all_of(first..on)?;
+            let [mut set]: [Set; 1] = sets_of(&segments)?.try_into().ok()?;
+            let lead = set.lead();
+            set.shown = start
+                .max(shown.shown.saturating_add(1))
+                .max(shown.ready.saturating_add(lead));
+            if set.shown.saturating_add(WORTH_REPEATING) > until {
+                return None;
+            }
+            set.start = set.shown.saturating_sub(lead);
+            let decoding = set.decoded().last().map_or(0, |(_, at)| *at);
+            set.ready = set.start.saturating_add(decoding).min(set.shown);
+            let next = self.sets.get(on);
+            if next.is_none_or(|next| set.ready <= next.start && set.shown < next.shown) {
+                set.time(&mut segments);
+                let at = next.map_or(self.segments.len(), |next| next.from);
+                return Some((at, segments));
+            }
+            on = on.checked_add(1)?;
+        }
+    }
+
+    /// The acquisition point that shows what the sets `sets`, the first of which starts anew, have on the screen.
+    fn all_of(&self, sets: std::ops::Range<usize>) -> Option<Vec<TimedSegment>> {
+        let mut palettes: BTreeMap<u8, (u8, BTreeMap<u8, [u8; 4]>)> = BTreeMap::new();
+        let mut objects: BTreeMap<u64, Vec<&[u8]>> = BTreeMap::new();
+        let mut windows = None;
+        let segments = sets.clone().flat_map(|set| self.own(set));
+        for data in segments.map(|segment| segment.data.as_slice()) {
+            let body = data.get(3..)?;
+            match *data.first()? {
+                WDS_TYPE => windows = Some(data),
+                PDS_TYPE => {
+                    let (&[id, version], entries) = body.split_first_chunk::<2>()?;
+                    let palette = palettes.entry(id).or_default();
+                    palette.0 = version;
+                    let (entries, _) = entries.as_chunks::<5>();
+                    let entries = entries.iter().map(|[id, color @ ..]| (*id, *color));
+                    palette.1.extend(entries);
+                }
+                ODS_TYPE => {
+                    let object = objects.entry(number(body, 0)?).or_default();
+                    if body.get(3)? & FIRST != 0 {
+                        object.clear();
+                    }
+                    object.push(data);
+                }
+                _ => {}
+            }
+        }
+        // The objects that are shown, and those that the sets after these use as they are.
+        let mut used: BTreeSet<u64> = BTreeSet::new();
+        let last = sets.end.checked_sub(1)?;
+        used.extend(self.sets.get(last)?.objects.iter().map(|(id, _)| *id));
+        if used.iter().any(|id| !objects.contains_key(id)) {
+            return None;
+        }
+        let mut brought: BTreeSet<u64> = BTreeSet::new();
+        for at in (sets.end..self.sets.len()).take_while(|set| !self.anew(*set)) {
+            let set = self.sets.get(at)?;
+            brought.extend(set.brought.iter().map(|(id, _)| *id));
+            let shown = set.objects.iter().map(|(id, _)| *id);
+            used.extend(shown.filter(|id| !brought.contains(id)));
+        }
+        let mut composition = self.own(last).first()?.data.clone();
+        *composition.get_mut(10)? = ACQUISITION_POINT;
+        *composition.get_mut(11)? = 0;
+        let mut data = vec![composition];
+        data.extend(windows.map(<[u8]>::to_vec));
+        for (id, (version, entries)) in palettes {
+            let entries = entries
+                .into_iter()
+                .map(|(id, [y, cr, cb, alpha])| PaletteEntry {
+                    id,
+                    y,
+                    cr,
+                    cb,
+                    alpha,
+                });
+            data.push(crate::pds(id, version, &entries.collect::<Vec<_>>()).ok()?);
+        }
+        let objects = objects.into_iter().filter(|(id, _)| used.contains(id));
+        data.extend(objects.flat_map(|(_, object)| object).map(<[u8]>::to_vec));
+        data.push(crate::end());
+        let segments = data.into_iter().map(|data| TimedSegment {
+            pts: 0,
+            dts: 0,
+            data,
+        });
+        Some(segments.collect())
+    }
+}
+
 /// The display sets of `segments`; `None` when they do not start with one or one of them cannot be read.
 fn sets_of(segments: &[TimedSegment]) -> Option<Vec<Set>> {
     let mut sets: Vec<Set> = Vec::new();
@@ -300,8 +481,8 @@ fn sets_of(segments: &[TimedSegment]) -> Option<Vec<Set>> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use super::time_display_sets;
-    use crate::{Subtitle, TimedSegment, encode_subtitles};
+    use super::{repeat_on_screen, time_display_sets};
+    use crate::{PaletteStep, Subtitle, TimedSegment, encode_changing_subtitles, encode_subtitles};
 
     fn subtitle(start: u64, end: u64) -> Subtitle {
         Subtitle {
@@ -412,6 +593,100 @@ mod tests {
         }
     }
 
+    /// M6.1555: a subtitle that is on the screen where a player starts is there again, whole, for it: an acquisition point
+    /// with the number of the one before it. One that comes with the start, is gone soon after it, or is not up has none.
+    #[test]
+    fn what_is_on_the_screen_is_sent_again_where_a_player_starts() {
+        let segments = encode_subtitles(
+            &[subtitle(900_000, 1_080_000), subtitle(1_080_000, 1_170_000)],
+            1920,
+            1080,
+        );
+        let segments = time_display_sets(segments.unwrap(), 0);
+        let at = |start: u64| repeat_on_screen(&segments, &[start], 3_754);
+        let found = at(990_000);
+        let [(before, again)] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        // In front of the second one.
+        assert_eq!((*before, segments[*before].pts), (5, 1_080_000));
+        let start = 990_000 - 900 - 450;
+        assert_eq!(
+            times(again),
+            [
+                (0x16, start, 990_000),
+                (0x17, start, 990_000 - 450),
+                (0x14, start, start),
+                (0x15, start, start + 900),
+                (0x80, start + 900, start + 900),
+            ]
+        );
+        let mut same = segments[..5].to_vec();
+        same[0].data[10] = 0x40;
+        assert!(again.iter().zip(&same).all(|(a, b)| a.data == b.data));
+        // Before it, with it (to a picture), half a second before it is replaced and less, when it is gone.
+        for (start, sent) in [
+            (899_999, 0),
+            (900_000, 0),
+            (903_754, 0),
+            (903_755, 1),
+            (1_035_000, 1),
+            (1_035_001, 0),
+            (1_080_000, 0),
+            (1_125_000, 1),
+            (1_125_001, 0),
+            (1_170_000, 0),
+            (2_000_000, 0),
+        ] {
+            assert_eq!(at(start).len(), sent, "{start}");
+        }
+        // One subtitle over three starts, two of them the same and one too near to the other to decode it again.
+        let starts = [1_030_000, 1_100_000, 990_000, 990_000, 990_900];
+        let found = repeat_on_screen(&segments, &starts, 0);
+        let shown: Vec<_> = found.iter().map(|(at, set)| (*at, set[0].pts)).collect();
+        assert_eq!(shown, [(5, 990_000), (5, 1_030_000), (10, 1_100_000)]);
+    }
+
+    /// M6.1555: a subtitle that changes its colours is sent again with those it has then, and, while it fades, after the
+    /// step that leaves the time to decode it.
+    #[test]
+    fn a_fading_subtitle_is_sent_again_in_its_colours() {
+        let color = |alpha: u8| crate::rgba_to_entry(1, [255, 255, 255, alpha], 1080);
+        let step = |at: u64, alpha: u8| PaletteStep {
+            at,
+            palette: vec![color(alpha)],
+        };
+        let steps = vec![
+            step(903_000, 100),
+            step(906_000, 200),
+            step(909_000, 255),
+            step(1_000_000, 80),
+        ];
+        let segments =
+            encode_changing_subtitles(&[(subtitle(900_000, 1_080_000), steps)], 1920, 1080);
+        let segments = time_display_sets(segments.unwrap(), 0);
+        for (start, shown, alpha) in [
+            (904_000, 904_000, 100),
+            // The step at 906,000 is decoded from 904,498 on, and this one would be until 905,050.
+            (905_500, 906_001, 200),
+            (950_000, 950_000, 255),
+            (1_010_000, 1_010_000, 80),
+        ] {
+            let found = repeat_on_screen(&segments, &[start], 0);
+            let (before, again) = &found[0];
+            assert_eq!(again[0].pts, shown);
+            assert_eq!(again[2].data[5..], [1, color(alpha).y, 128, 128, alpha]);
+            assert_eq!(again[0].data[11], 0);
+            // The number of the last step before it.
+            let mut steps = segments[..*before].iter().filter(|one| one.data[0] == 0x16);
+            assert_eq!(again[0].data[8..10], steps.next_back().unwrap().data[8..10]);
+            // Decoded after what is before it and before what comes after it.
+            assert!(segments[before - 1].dts <= again[0].dts);
+            assert!(again.last().unwrap().dts <= segments[*before].dts);
+            assert!(again[0].pts < segments[*before].pts);
+        }
+    }
+
     /// AGENTS.md rule 1: segments of a file from outside are read without a panic.
     #[test]
     fn segments_cut_short_stay_as_they_are() {
@@ -423,6 +698,8 @@ mod tests {
                 let timed = time_display_sets(cut.clone(), 0);
                 assert_eq!(timed.len(), cut.len());
                 assert!(timed.iter().all(|segment| segment.dts <= segment.pts));
+                let again = repeat_on_screen(&timed, &[950_000], 0);
+                assert!(again.iter().all(|(at, _)| *at <= timed.len()));
             }
         }
     }

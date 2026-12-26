@@ -6,11 +6,17 @@
 //! is, and the dozen characters that differ from language to language, the page's header, its packets X/28 and the language
 //! the programme names for it tell. Accented letters that no set has come in packets X/26, each with its place.
 //!
-//! What is not kept: colours, and places but for the height. Arabic and Hebrew are written from left to right as they
-//! stand on the screen, in forms of letters instead of letters: they are not read
-//! ([`Language::of`]).
+//! M6.1522: the colour of the letters (the alpha and mosaic colour codes of clause 12.2, Table 26, in the colours of
+//! CLUT 0 of clause 12.4, Table 30) is kept where it is not white, the start-of-row default: SubRip's
+//! `<font color="#rrggbb">`, for other programs (broadcasters tell speakers apart so): DiscCraft's own reader of SubRip
+//! files leaves colours out, so the disc's subtitles are as they were. The background, and colours that packets X/26 set
+//! (Level 2.5), are not kept.
+//!
+//! What is not kept: places but for the height. Arabic and Hebrew are written from left to right as they stand on the
+//! screen, in forms of letters instead of letters: they are not read ([`Language::of`]).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use crate::arib_symbols::UNKNOWN;
 use crate::captions::{Screen, placed};
@@ -68,29 +74,51 @@ impl Language {
 
 /// What the subtitle page `page` shows from each time on. `packets` are the PES packets' contents with their times (90
 /// kHz).
+#[cfg(test)]
 pub(crate) fn screens(
     page: Page,
     language: Language,
     packets: impl Iterator<Item = (i64, Vec<u8>)>,
 ) -> Vec<Screen> {
-    let mut reader = Reader {
-        page,
-        language,
-        is_open: false,
-        sent: Sent::default(),
-        magazine_sets: None,
-        shown: Vec::new(),
-    };
+    screens_of(&[(page, language)], packets)
+        .pop()
+        .unwrap_or_default()
+}
+
+/// M6.1522: what each of the subtitle pages `pages` (each with its language) shows from each time on, as
+/// `screens` tells it of one: the packets are read once for all of them. In the order of `pages`.
+pub(crate) fn screens_of(
+    pages: &[(Page, Language)],
+    packets: impl Iterator<Item = (i64, Vec<u8>)>,
+) -> Vec<Vec<Screen>> {
+    let mut readers: Vec<Reader> = pages
+        .iter()
+        .map(|(page, language)| Reader {
+            page: *page,
+            language: *language,
+            is_open: false,
+            sent: Sent::default(),
+            magazine_sets: None,
+            shown: Vec::new(),
+        })
+        .collect();
     for (time, data) in packets {
         for line in lines(&data) {
-            reader.line(time, &line);
+            for reader in &mut readers {
+                reader.line(time, &line);
+            }
         }
-        if reader.shown.len() >= MAX_CUES {
+        if readers.iter().all(|reader| reader.shown.len() >= MAX_CUES) {
             break;
         }
     }
-    reader.close();
-    reader.shown
+    readers
+        .into_iter()
+        .map(|mut reader| {
+            reader.close();
+            reader.shown
+        })
+        .collect()
 }
 
 /// The pages of subtitles whose headers are in the PES packet `data`, each with the language its header says (C12 to C14):
@@ -271,7 +299,8 @@ impl Reader {
 
     /// The page is complete: what it shows.
     fn close(&mut self) {
-        if !std::mem::take(&mut self.is_open) {
+        // (M6.1522: one that has shown the most waits for the others to be read.)
+        if !std::mem::take(&mut self.is_open) || self.shown.len() >= MAX_CUES {
             return;
         }
         let asked = self.sent.sets.or(self.magazine_sets);
@@ -382,7 +411,17 @@ struct Cell {
     mark: Option<char>,
     /// The second half of a wide one.
     is_rest: bool,
+    /// M6.1522: its colour, an entry of CLUT 0 ([`COLOURS`]).
+    colour: u8,
 }
+
+/// M6.1522: the colours of CLUT 0 (clause 12.4, Table 30), which the alpha and mosaic colour codes 0/0 to 0/7 and 1/0 to
+/// 1/7 choose (Table 26): black, red, green, yellow, blue, magenta, cyan and white, of 16 levels each, where 15 is full.
+const COLOURS: [&str; 8] = [
+    "#000000", "#ff0000", "#00ff00", "#ffff00", "#0000ff", "#ff00ff", "#00ffff", "#ffffff",
+];
+/// The colour at the start of each row (Table 26, 0/7).
+const WHITE: u8 = 7;
 
 impl Sent {
     /// What the page shows as lines of text, and how many characters of it are not known.
@@ -406,38 +445,33 @@ impl Sent {
         let mut unknown = 0usize;
         let mut foot = 0;
         for (number, (cells, is_tall)) in &rows {
-            let mut line = String::new();
+            // Each character and its colour.
+            let mut line: Vec<(char, u8)> = Vec::new();
             for cell in cells.iter().filter(|cell| !cell.is_rest) {
                 let character = cell.character.filter(|_| cell.is_shown).unwrap_or(' ');
-                if character == ' ' && line.ends_with(' ') {
+                if character == ' ' && line.last().is_some_and(|(last, _)| *last == ' ') {
                     continue;
                 }
                 unknown += usize::from(character == UNKNOWN);
+                let colour = cell.colour;
                 match cell.mark.map(|mark| (mark, with_mark(character, mark))) {
-                    Some((_, Some(one))) => line.push(one),
-                    Some((mark, None)) => line.extend([character, mark]),
+                    Some((_, Some(one))) => line.push((one, colour)),
+                    Some((mark, None)) => line.extend([(character, colour), (mark, colour)]),
                     // `<` and `{` would begin a command of the file it is written to.
-                    None => line.push(match character {
-                        '<' => '\u{2039}',
-                        '{' => '(',
-                        '}' => ')',
-                        other => other,
-                    }),
+                    None => line.push((
+                        match character {
+                            '<' => '\u{2039}',
+                            '{' => '(',
+                            '}' => ')',
+                            other => other,
+                        },
+                        colour,
+                    )),
                 }
             }
-            let line = line.trim();
+            let line = coloured(&line);
             if !line.is_empty() {
-                text.push(
-                    GREEK_CAPITALS
-                        .iter()
-                        .fold(line.to_owned(), |line, (two, one)| {
-                            if line.contains(two) {
-                                line.replace(two, one)
-                            } else {
-                                line
-                            }
-                        }),
-                );
+                text.push(line);
                 foot = number + u8::from(*is_tall);
             }
         }
@@ -452,9 +486,11 @@ impl Sent {
         let (mut is_mosaic, mut is_concealed, mut is_wide) = (false, false, false);
         let (mut is_second, mut is_tall) = (false, false);
         let mut is_covered = false;
+        let mut colour = WHITE;
         for (cell, byte) in cells.iter_mut().zip(data) {
             let code = byte & 0x7F;
             cell.is_shown = is_in_box && !is_concealed;
+            cell.colour = colour;
             if code >= 0x20 {
                 // The second half of a wide character has none of its own.
                 if std::mem::take(&mut is_covered) {
@@ -474,6 +510,8 @@ impl Sent {
                 0x00..=0x07 | 0x10..=0x17 => {
                     is_mosaic = code >= 0x10;
                     is_concealed = false;
+                    // ("Set-After": the code's own place is a space.)
+                    colour = code & 7;
                 }
                 0x0A => is_in_box = !self.is_boxed,
                 0x0B => is_in_box = true,
@@ -532,6 +570,44 @@ impl Sent {
             }
         }
     }
+}
+
+/// M6.1522: a row's characters, each with its colour, as a line of text without the spaces at its ends: each run of
+/// letters in a colour other than white in `<font color="…">`. A space between two runs goes with the one before it,
+/// and out of its tag.
+fn coloured(line: &[(char, u8)]) -> String {
+    let start = line.iter().position(|(character, _)| *character != ' ');
+    let end = line.iter().rposition(|(character, _)| *character != ' ');
+    let (Some(start), Some(end)) = (start, end) else {
+        return String::new();
+    };
+    let mut runs: Vec<(String, u8)> = Vec::new();
+    for (character, colour) in line.get(start..=end).unwrap_or_default() {
+        match runs.last_mut() {
+            Some((run, _)) if *character == ' ' => run.push(' '),
+            Some((run, last)) if *last == *colour => run.push(*character),
+            _ => runs.push((character.to_string(), *colour)),
+        }
+    }
+    let mut text = String::new();
+    for (run, colour) in runs {
+        let run = GREEK_CAPITALS.iter().fold(run, |run, (two, one)| {
+            if run.contains(two) {
+                run.replace(two, one)
+            } else {
+                run
+            }
+        });
+        let letters = run.trim_end_matches(' ');
+        let spaces = run.get(letters.len()..).unwrap_or_default();
+        match COLOURS.get(usize::from(colour)) {
+            Some(name) if colour != WHITE => {
+                let _ = write!(text, "<font color=\"{name}\">{letters}</font>{spaces}");
+            }
+            _ => text.push_str(&run),
+        }
+    }
+    text
 }
 
 /// A letter with a mark as one character.
@@ -782,7 +858,14 @@ mod tests {
             .iter()
             .map(|(row, text)| (*row, text.as_str()))
             .collect();
-        let lines = "Good evening,\nladies and all there\n@DE f\nseen again \u{2039}b\nWIDE";
+        // (M6.1522: in their colours.)
+        let lines = concat!(
+            "Good evening,\n",
+            "<font color=\"#ffff00\">ladies</font> <font color=\"#00ffff\">and all there</font>\n",
+            "<font color=\"#ff0000\">@DE f</font>\n",
+            "seen <font color=\"#00ff00\">again \u{2039}b</font>\n",
+            "WIDE"
+        );
         assert_eq!(read(english(), sent(0, &rows, &[])), (lines.to_owned(), 0));
         // Higher up, its place is written.
         for (row, place) in [(3, "{\\an8}"), (14, "{\\an5}"), (17, "")] {
@@ -904,6 +987,80 @@ mod tests {
             .collect();
         let expected = [(10, "One"), (30, "One\nTwo"), (40, ""), (60, "Two")];
         assert_eq!(found, expected);
+    }
+
+    /// M6.1522: the letters keep their colours (the colour codes of Table 26, in the colours of Table 30) where they are
+    /// not white, the start of each row's: in SubRip's `<font color>`, a space between two colours outside the tags; the
+    /// mosaic colour codes colour the capitals among the blocks too. Before, the colours were left out.
+    #[test]
+    fn colours_are_kept() {
+        let rows = [
+            (19, format!("{BOX}\u{3}Who is it?{END}")),
+            (20, format!("{BOX}It's me, \u{6}Anna{END}")),
+            (21, format!("{BOX}\u{12}AB\u{1}c \u{7}white \u{0}dark{END}")),
+            (22, format!("\u{5}  {BOX}\u{7}Back to white{END}")),
+        ];
+        let rows: Vec<(u8, &str)> = rows
+            .iter()
+            .map(|(row, text)| (*row, text.as_str()))
+            .collect();
+        let lines = concat!(
+            "<font color=\"#ffff00\">Who is it?</font>\n",
+            "It's me, <font color=\"#00ffff\">Anna</font>\n",
+            "<font color=\"#00ff00\">AB</font> <font color=\"#ff0000\">c</font> white ",
+            "<font color=\"#000000\">dark</font>\n",
+            "Back to white"
+        );
+        assert_eq!(read(english(), sent(0, &rows, &[])), (lines.to_owned(), 0));
+    }
+
+    /// M6.1522: pages read together show what each shows read alone.
+    #[test]
+    fn pages_are_read_together() {
+        let text = |text: &str| format!("{BOX}{text}{END}");
+        let (one, two) = (text("One"), text("\u{3}Two"));
+        let other = |rows: &[(u8, &[u8])]| {
+            packet(&[teletext::Page {
+                magazine: 8,
+                number: 0x89,
+                control: subtitle(0),
+                rows,
+                additions: &[],
+            }])
+        };
+        let packets = [
+            (10, sent(0, &[(20, &one)], &[])),
+            (20, other(&[(20, two.as_bytes())])),
+            (30, sent(0, &[], &[])),
+            (40, other(&[])),
+        ];
+        let other_page = Page {
+            magazine: 0,
+            number: 0x89,
+        };
+        let together = screens_of(
+            &[(PAGE, english()), (other_page, english())],
+            packets.clone().into_iter(),
+        );
+        let alone =
+            [PAGE, other_page].map(|page| screens(page, english(), packets.clone().into_iter()));
+        let texts = |screens: &[Screen]| -> Vec<(i64, String)> {
+            screens
+                .iter()
+                .map(|screen| (screen.from, screen.text.clone()))
+                .collect()
+        };
+        assert_eq!(together.len(), 2);
+        for (together, alone) in together.iter().zip(&alone) {
+            assert_eq!(texts(together), texts(alone));
+        }
+        assert_eq!(
+            texts(&together[1]),
+            [
+                (20, "<font color=\"#ffff00\">Two</font>".to_owned()),
+                (40, String::new())
+            ]
+        );
     }
 
     /// M6.1127: broken packets (AGENTS.md rule 1): no panic.

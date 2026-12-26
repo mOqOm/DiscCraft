@@ -176,6 +176,18 @@ fn dialogs() -> Vec<Dialog> {
             Closes,
         ),
         dialog(
+            "Reset Warning Dialogs",
+            "reset_warnings_dialog",
+            |w, _| {
+                act(w, Action::Preferences);
+                w.app.reset_warnings = Some(crate::prefs::ResetWarnings {
+                    ticked: vec![(crate::prefs::HiddenWarning::DvdFeatures, true)],
+                });
+                let _ = w.settle();
+            },
+            Closes,
+        ),
+        dialog(
             "New Project",
             "new_project",
             |w, _| act(w, Action::NewProject),
@@ -373,7 +385,7 @@ fn dialogs() -> Vec<Dialog> {
             Closes,
         ),
         dialog(
-            "Features Not Supported on DVD",
+            "Non-DVD Feature Warning",
             "dvd_features_prompt",
             |w, _| {
                 w.app.dvd_features_prompt = Some(false);
@@ -884,4 +896,75 @@ fn a_columns_heading_sorts_by_key() {
     let _ = window.press(Key::Enter, Modifiers::NONE);
     let sort = window.app.table_sorts.get("project_grid").copied();
     assert_eq!(sort.map(|sort| sort.column), Some(1), "{sort:?}");
+}
+
+/// M6.1554: a dialog that never takes the keyboard (Build Progress) and closes by itself does not leave it on the dock's
+/// splitter between the Tools panel and the panels, ringed by craft-ui round the gaps between the panels, as it did after a
+/// combo box of Properties had it (opened with the mouse, closed with Esc). One that takes the keyboard (About) still
+/// gives it back to the combo box.
+#[test]
+fn a_dialog_without_the_keyboard_leaves_none_on_the_dock() {
+    let (mut window, setup) = window();
+    window.app.show_panel(Panel::Properties);
+    window.app.select(Selection::Timeline(setup.timeline));
+    let _ = window.settle();
+    let label = window
+        .shown
+        .iter()
+        .find(|(text, _)| text == crate::i18n::tl!("End Action:"))
+        .map(|(_, rect)| *rect)
+        .expect("the End Action row");
+    let combo = window
+        .shown
+        .iter()
+        .find(|(_, rect)| {
+            (rect.center().y - label.center().y).abs() < 4.0 && rect.min.x > label.max.x
+        })
+        .map(|(_, rect)| rect.center())
+        .expect("its combo box");
+    let _ = window.click_at(combo, egui::PointerButton::Primary);
+    let _ = window.press(Key::Escape, Modifiers::NONE);
+    let on_combo = stop(&window).expect("the combo box has the keyboard");
+    assert_eq!(on_combo.role, Role::ComboBox, "{on_combo:?}");
+    let splitter = window
+        .told()
+        .iter()
+        .filter(|(_, node)| node.role() == Role::Splitter)
+        .filter_map(|(_, node)| node.bounds())
+        .map(|bounds| {
+            egui::Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            )
+        })
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("the dock's splitters");
+    let before = outlines_at(&window, splitter);
+
+    act(&mut window, Action::About);
+    assert!(modal_open(&window), "About opens");
+    window.app.about_open = false;
+    let _ = window.settle();
+    assert_eq!(
+        stop(&window).map(|now| now.id),
+        Some(on_combo.id),
+        "after About"
+    );
+
+    window.app.build_job.begin();
+    let _ = window.settle();
+    assert!(modal_open(&window), "the Build Progress dialog opens");
+    window.app.build_job = crate::build_panel::BuildJob::default();
+    let _ = window.settle();
+    let now = stop(&window);
+    assert!(
+        now.as_ref().is_none_or(|now| now.role != Role::Splitter),
+        "the keyboard is on {now:?}"
+    );
+    let after = outlines_at(&window, splitter);
+    assert!(
+        after.difference(&before).next().is_none(),
+        "a ring round the splitter {splitter:?}: {:?}",
+        after.difference(&before).collect::<Vec<_>>()
+    );
 }

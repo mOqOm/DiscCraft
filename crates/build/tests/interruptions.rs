@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use disccraft_build::{
-    BuildOptions, OutputKind, STEP_IMAGE, build, build_with_progress, move_project_cache,
-    project_cache_dir, request_stop, was_stopped,
+    BuildOptions, CHANGED_WHILE_BUILDING, GONE_WHILE_BUILDING, OutputKind, STEP_IMAGE, build,
+    build_with_progress, move_project_cache, project_cache_dir, request_stop, was_stopped,
 };
-use disccraft_project::{DiscKind, Link, Project};
+use disccraft_project::{AudioTrack, DiscKind, Link, Project};
 use disccraft_test_support::{TempDir, ffmpeg};
 
 /// A short NTSC-sized clip with sound, made with ffmpeg in `dir` (`None` without ffmpeg).
@@ -40,6 +40,21 @@ fn clip(dir: &Path, seconds: u32) -> Option<PathBuf> {
             "aac",
             "-shortest",
         ])
+        .arg(&path)
+        .status()
+        .ok()?;
+    status.success().then_some(path)
+}
+
+/// `seconds` of a tone as a WAV file `name`, made with ffmpeg in `dir`.
+fn tone(dir: &Path, name: &str, seconds: u32) -> Option<PathBuf> {
+    let path = dir.join(name);
+    let status = Command::new(ffmpeg()?)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!(
+            "sine=frequency=660:sample_rate=48000:duration={seconds}"
+        ))
+        .args(["-c:a", "pcm_s16le"])
         .arg(&path)
         .status()
         .ok()?;
@@ -73,6 +88,17 @@ fn an_interrupted_build_leaves_nothing_half_made() {
     a_failed_image_keeps_the_one_made_before(dir.path(), &video, DiscKind::BluRay);
     a_folder_stopped_while_transcoding_keeps_the_disc_before(dir.path(), &video, DiscKind::Dvd);
     a_folder_stopped_while_transcoding_keeps_the_disc_before(dir.path(), &video, DiscKind::BluRay);
+    a_folder_whose_source_goes_while_converting_keeps_the_disc_before(
+        dir.path(),
+        &video,
+        DiscKind::Dvd,
+    );
+    a_folder_whose_source_goes_while_converting_keeps_the_disc_before(
+        dir.path(),
+        &video,
+        DiscKind::BluRay,
+    );
+    a_blu_ray_whose_sound_is_cut_while_converting_keeps_the_disc_before(dir.path(), &video);
     saving_elsewhere_waits_for_the_build(dir.path(), &video);
     a_folder_that_cannot_be_written_is_no_disc(dir.path(), &video);
     an_image_s_disc_folder_that_fails_does_not_stay(dir.path(), &video);
@@ -155,6 +181,173 @@ fn a_folder_stopped_while_transcoding_keeps_the_disc_before(
         streams_made,
         "the earlier disc's streams were not kept"
     );
+}
+
+/// The streams of the disc folder `disc` of `kind`, by name and length.
+fn disc_streams(disc: &Path, kind: DiscKind) -> Vec<(String, u64)> {
+    let folder = match kind {
+        DiscKind::Dvd => disc.join("VIDEO_TS"),
+        DiscKind::BluRay => disc.join("BDMV").join("STREAM"),
+    };
+    let mut files: Vec<(String, u64)> = std::fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let length = entry.metadata().ok()?.len();
+                    Some((entry.file_name().to_string_lossy().into_owned(), length))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+
+/// M6.1499: a disc folder build whose source is moved away while it is converted (a second build with a cache of its own)
+/// stops before it takes away the disc folder the first build made, and says that the file was moved while it ran; with
+/// the file put back, the build goes through. Before, a DVD's build asked each title's files for their sizes and times
+/// again after it had cleaned `VIDEO_TS`, and stopped there with that disc gone ("the file is not found"); a Blu-ray's
+/// stopped in time, with the system's words alone.
+fn a_folder_whose_source_goes_while_converting_keeps_the_disc_before(
+    dir: &Path,
+    video: &Path,
+    kind: DiscKind,
+) {
+    let name = format!("{kind:?}").to_lowercase();
+    let source = dir.join(format!("going-{name}.mp4"));
+    std::fs::copy(video, &source).unwrap();
+    let rom = dir.join(format!("going-rom-{name}"));
+    std::fs::create_dir_all(&rom).unwrap();
+    let mut project = project(&source, kind, &rom);
+    // Its sound is a file of its own, so the video's file is read by its conversion alone while the disc is converted.
+    let Some(tone) = tone(dir, &format!("going-{name}.wav"), 2) else {
+        return;
+    };
+    let tone = project.add_asset(&tone).unwrap();
+    let timeline = *project.timelines.keys().next().unwrap();
+    project
+        .timeline_mut(timeline)
+        .unwrap()
+        .audio
+        .push(AudioTrack::of(tone));
+    let disc = dir.join(format!("going-disc-{name}"));
+    let options = |cache: &str| BuildOptions {
+        output: OutputKind::Folder,
+        path: disc.clone(),
+        cache: Some(dir.join(format!("{cache}-{name}"))),
+        audio_language: None,
+        project_cache: None,
+    };
+    let _ = build(&project, &options("going-cache")).unwrap();
+    let start: &[&str] = match kind {
+        DiscKind::Dvd => &["VIDEO_TS", "VIDEO_TS.IFO"],
+        DiscKind::BluRay => &["BDMV", "index.bdmv"],
+    };
+    let mut start_file = disc.clone();
+    start_file.extend(start.iter());
+    let made = std::fs::read(&start_file).unwrap();
+    let streams_made = disc_streams(&disc, kind);
+    assert!(!streams_made.is_empty());
+
+    let moved = dir.join(format!("moved-{name}.mp4"));
+    let mut converting = false;
+    let failed = build_with_progress(
+        &project,
+        &options("going-cache-2"),
+        &mut |step, fraction| {
+            if !converting && step != STEP_IMAGE && fraction > 0.0 && fraction < 1.0 {
+                converting = true;
+                // (Its conversion has it open, and goes on.)
+                std::fs::rename(&source, &moved).unwrap();
+            }
+        },
+    );
+    assert!(converting, "the second build did not convert");
+    let error = failed.err().unwrap_or_default();
+    assert!(
+        error.contains(GONE_WHILE_BUILDING) && error.contains(&format!("going-{name}.mp4")),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(&start_file).ok().as_deref(),
+        Some(made.as_slice()),
+        "{} of the earlier build was not kept",
+        start_file.display()
+    );
+    assert_eq!(
+        disc_streams(&disc, kind),
+        streams_made,
+        "the earlier disc's streams were not kept"
+    );
+
+    std::fs::rename(&moved, &source).unwrap();
+    let _ = build(&project, &options("going-cache-2")).unwrap();
+    assert_eq!(disc_streams(&disc, kind), streams_made);
+}
+
+/// M6.1514: a Blu-ray folder build whose sound that goes on the disc as it is (a WAV, read at the places found in it as the
+/// clip is written) is cut short while its video is converted stops before it takes away the disc folder the first build
+/// made, and says that the file changed while it ran; with the file as it was, the build goes through. Before, the build
+/// took that folder away and stopped as it wrote the clip, past the end of the sound, the disc gone.
+fn a_blu_ray_whose_sound_is_cut_while_converting_keeps_the_disc_before(dir: &Path, video: &Path) {
+    let rom = dir.join("cut-rom");
+    std::fs::create_dir_all(&rom).unwrap();
+    let mut project = project(video, DiscKind::BluRay, &rom);
+    // (In H.264: the Blu-ray's build converts the video after it has read what the sound is.)
+    project.settings.bd_codec = disccraft_project::BdCodec::H264;
+    let Some(tone) = tone(dir, "cut.wav", 2) else {
+        return;
+    };
+    let whole = std::fs::read(&tone).unwrap();
+    let sound = project.add_asset(&tone).unwrap();
+    let timeline = *project.timelines.keys().next().unwrap();
+    project
+        .timeline_mut(timeline)
+        .unwrap()
+        .audio
+        .push(AudioTrack::of(sound));
+    let disc = dir.join("cut-disc");
+    let options = |cache: &str| BuildOptions {
+        output: OutputKind::Folder,
+        path: disc.clone(),
+        cache: Some(dir.join(cache)),
+        audio_language: None,
+        project_cache: None,
+    };
+    let _ = build(&project, &options("cut-cache")).unwrap();
+    let start_file = disc.join("BDMV").join("index.bdmv");
+    let made = std::fs::read(&start_file).unwrap();
+    let streams_made = disc_streams(&disc, DiscKind::BluRay);
+    assert!(!streams_made.is_empty());
+
+    let mut converting = false;
+    let failed = build_with_progress(&project, &options("cut-cache-2"), &mut |step, fraction| {
+        if !converting && step != STEP_IMAGE && fraction > 0.0 && fraction < 1.0 {
+            converting = true;
+            std::fs::write(&tone, whole.get(..whole.len() / 2).unwrap()).unwrap();
+        }
+    });
+    assert!(converting, "the second build did not convert");
+    let error = failed.err().unwrap_or_default();
+    assert!(
+        error.contains(CHANGED_WHILE_BUILDING) && error.contains("cut.wav"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(&start_file).ok().as_deref(),
+        Some(made.as_slice()),
+        "index.bdmv of the earlier build was not kept"
+    );
+    assert_eq!(
+        disc_streams(&disc, DiscKind::BluRay),
+        streams_made,
+        "the earlier disc's streams were not kept"
+    );
+
+    std::fs::write(&tone, &whole).unwrap();
+    let _ = build(&project, &options("cut-cache-2")).unwrap();
+    assert_eq!(disc_streams(&disc, DiscKind::BluRay), streams_made);
 }
 
 /// M6.689: a disc folder whose ROM content is cut short (here its second file cannot be copied: a folder stands

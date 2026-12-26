@@ -17,6 +17,8 @@ use crate::source::Source;
 enum For {
     Conversion,
     Window,
+    /// M6.1501: the window, for what is made ready while something else of the file may play.
+    WindowNext,
 }
 
 /// A file that is gone through now.
@@ -56,6 +58,12 @@ pub(crate) fn to_convert(path: &Path) -> Result<(Source, Reading), TranscodeErro
 /// `path` for what shows or plays it in the window.
 pub(crate) fn to_show(path: &Path) -> Result<(Source, Reading), TranscodeError> {
     open(path, For::Window)
+}
+
+/// M6.1501: `path` for what plays in the window next, from another place, made ready while something plays now: with the shared
+/// reader when nothing goes through the file, else with one of its own.
+pub(crate) fn to_show_next(path: &Path) -> Result<(Source, Reading), TranscodeError> {
+    open(path, For::WindowNext)
 }
 
 fn open(path: &Path, reads: For) -> Result<(Source, Reading), TranscodeError> {
@@ -98,13 +106,14 @@ impl Reading {
         let Some(file) = files.get_mut(at) else {
             return reading;
         };
+        // (Two that show one file from places apart would take turns with the decoder, as with a conversion.)
         reading.shares = !file.converted && (reads == For::Window || file.shown == 0);
         match reads {
             For::Conversion => {
                 file.conversions += 1;
                 file.converted |= reading.shares;
             }
-            For::Window => file.shown += usize::from(reading.shares),
+            For::Window | For::WindowNext => file.shown += usize::from(reading.shares),
         }
         if !reading.shares {
             reading.own = file.spare.pop();
@@ -130,7 +139,7 @@ impl Drop for Reading {
                     file.conversions = file.conversions.saturating_sub(1);
                     file.converted &= !self.shares;
                 }
-                For::Window => {
+                For::Window | For::WindowNext => {
                     file.shown = file.shown.saturating_sub(usize::from(self.shares));
                 }
             }
@@ -195,7 +204,9 @@ mod tests {
         for number in 0..=crate::media_cache::MAX_OPEN {
             let other = dir.join(format!("other-{number}.m2v"));
             std::fs::write(&other, &video).unwrap();
-            let _ = Source::open(&other).unwrap();
+            // (As many as hold pictures are kept: M6.1486.)
+            let other = Source::open(&other).unwrap();
+            let _ = other.video_frame(filmcraft_time::Tick(0)).unwrap();
         }
     }
 
@@ -239,6 +250,58 @@ mod tests {
         open_others(dir.path());
         let (_, player) = to_show(&film).unwrap();
         assert!(shares(&player));
+    }
+
+    /// M6.1501: what is made ready while something of the same file plays in the window has a decoder of its own (they took the
+    /// one in turns, from places apart), kept for the next but one: clips of one file one after the other open it once more, not
+    /// each time. Of a file that nothing goes through it has the shared one.
+    #[test]
+    fn what_plays_next_does_not_share_the_decoder_of_what_plays_now() {
+        let dir = disccraft_test_support::TempDir::new("readers-next").unwrap();
+        let film = dir.path().join("film.m2v");
+        std::fs::write(&film, video()).unwrap();
+        let shares = |reading: &Reading| reading.shares && reading.own.is_none();
+
+        let (_, one) = to_show_next(&film).unwrap();
+        assert!(shares(&one), "nothing else goes through the file");
+        let (second, two) = to_show_next(&film).unwrap();
+        assert!(!shares(&two));
+        // The first clip ends and the second plays: the third has the shared one again, the fourth the second's.
+        drop(one);
+        let (_, three) = to_show_next(&film).unwrap();
+        assert!(shares(&three));
+        drop(two);
+        let (fourth, four) = to_show_next(&film).unwrap();
+        assert!(!shares(&four) && same(&fourth, &second));
+        drop((three, four));
+        let key = FileKey::of(&film).unwrap();
+        assert!(files().iter().all(|file| file.key != key), "none is kept");
+    }
+
+    /// M6.1490: files that were all opened to be asked what they are, and whose pictures are then read one after the other (a
+    /// timeline of many clips played), are let go of but for the last 8: M6.1486 let go of others only when it opened a file,
+    /// and up to 64 kept a decoder and its pictures (100 to 200 MB each for HD).
+    #[test]
+    fn files_open_already_are_let_go_of_as_their_pictures_are_read() {
+        let dir = disccraft_test_support::TempDir::new("readers-shown").unwrap();
+        let video = video();
+        let films: Vec<_> = (0..20)
+            .map(|number| dir.join(format!("film-{number}.m2v")))
+            .collect();
+        for film in &films {
+            std::fs::write(film, &video).unwrap();
+            let _ = Source::open(film).unwrap();
+        }
+        for film in &films {
+            let source = Source::open(film).unwrap();
+            let _ = source.video_frame(filmcraft_time::Tick(0)).unwrap();
+        }
+        let open = films
+            .iter()
+            .filter(|film| crate::media_cache::media_open(film))
+            .count();
+        // (The one read last was let in before its pictures were.)
+        assert!(open <= crate::media_cache::MAX_OPEN + 1, "{open} open");
     }
 
     #[test]

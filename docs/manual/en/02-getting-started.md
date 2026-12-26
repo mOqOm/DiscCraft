@@ -70,6 +70,19 @@ The project (`.dcproj`) is a JSON text file. Assets are not copied; they are ref
 another location, they become "Offline," so use **Replace Asset…** to specify the new location. Show it one file, and it
 finds the others that moved with it.
 
+A save writes the project under another name first (`‹name›.tmp‹number›` beside it) and puts it in place when it is
+whole, so a save cut short (DiscCraft ended, the power failed) leaves the file saved before as it was; what such a save
+left beside the project goes at the next save. When a save cannot be made, the window says why and what to do, and the
+changes stay in it ([23.5](23-troubleshooting.md#235-messages)). Two DiscCrafts (windows or `disccraft-cli`) with the
+same project open do not see each other's changes. When another program (another DiscCraft, a sync tool, a copy) saved
+the project's file after this window opened it or last saved it, a save asks first: **Save As…** (the default) keeps
+both, **Replace File** puts the project in this window over that save, whose changes are lost, and **Cancel** saves
+nothing (a close, an exit or another project that waited for the save does not happen either). A build that begins
+with the save waits on the question too, and begins once the project is saved. A file whose bytes are
+as they were and only its time moved (a NAS or a sync tool leaves one so), and one that is gone, are saved without
+asking; so is the autosave copy. `disccraft-cli` ends with an error and writes nothing then, unless it is given
+`--replace` ([20](20-command-line.md#20-command-line-and-scripts)).
+
 The file also says which version of DiscCraft saved it. An older version opens a project as long as it can keep all
 of it. A project that holds something an older version would lose is saved as one for the version that keeps it, and
 the older version refuses it instead of losing a part of it. From 0.1.0-alpha.30 on, the message names the version that
@@ -169,6 +182,13 @@ unexpectedly left there goes at a later start (only what is in the user's own fo
 you move the project to another folder or another
 PC, take `.menus` and `.subtitles` along with it, and the assets too.
 
+DiscCraft names the files it makes after the menu, the layer, the timeline or the disc they are for. A name Windows
+takes for a device (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, also with an extension: `con.png`) gets
+`_` after it (`CON_.png`), the dots and spaces at the end of a name go, and a name longer than a folder keeps is cut.
+So are the video a FilmCraft sequence is exported to, the default Location of a build
+([14.2](14-build.md#142-destination)) and the names that **Export…**, **Export Subtitles** and **Save Frame as File…**
+suggest. Files made before keep their names.
+
 ## 2.4 Where Settings Are Stored
 
 Workspace layout, display language, recent projects, and table column widths are saved in a settings file.
@@ -177,5 +197,5 @@ Workspace layout, display language, recent projects, and table column widths are
 |---|---|
 | Windows: `%APPDATA%\disccraft\config.toml`<br>Other: `~/.config/disccraft/config.toml` (in `$XDG_CONFIG_HOME/disccraft` where that variable is set) | Workspace, panel layout, display language, recent projects, default TV standard, preferences. An older version's `workspace.json` is moved here the first time DiscCraft starts, and left where it is. Saving cannot leave the file half-written, and the previous contents are kept as a backup; a damaged file is set aside and the defaults are used |
 | `library.json` in the same folder | Your own menus, buttons, backgrounds, text items, layer sets, and replacement layers added to the Library. Your own styles added in the Styles panel are in `styles.json`. Both are written in a way that a stop half-way does not damage. A file that cannot be read is not written over as empty: it is moved to `library.unreadable.json` (`styles.unreadable.json`) and kept. Items a newer version of DiscCraft added that this version does not know are kept as they are and written back |
-| `Recovery` in the same folder | Autosaved copies of a project with unsaved changes ([18.1](18-preferences.md#181-general)). They go when the project is saved or closed, or when DiscCraft quits; one stays only when DiscCraft ends unexpectedly, and the next start offers to recover it |
+| `Recovery` in the same folder | Autosaved copies of a project with unsaved changes ([18.1](18-preferences.md#181-general)). They go when the project is saved or closed, or when DiscCraft quits; one stays only when DiscCraft ends unexpectedly, and the next start offers to recover it. A copy that cannot be opened is kept in `Unopened` in it, and not offered again |
 | `logs` in the same folder | The logs: `disccraft.log` of this run, `disccraft.1.log` / `disccraft.2.log` of the two runs before, and `crash-<day>.log` when DiscCraft ended unexpectedly |

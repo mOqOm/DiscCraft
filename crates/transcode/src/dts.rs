@@ -140,10 +140,16 @@ pub(crate) enum Container {
 
 impl Container {
     pub(crate) fn of(path: &Path) -> Option<Self> {
+        Self::read(path).flatten()
+    }
+
+    /// [`Self::of`], `Some(None)` for a file that is read and is none of them (an elementary stream), `None` for one that
+    /// cannot be read.
+    pub(crate) fn read(path: &Path) -> Option<Option<Self>> {
         // M6.1376: kept while the file stays as it is (the project check asked it of each sound clip's file, and read
         // the head of 2,000 files each time).
         static KNOWN: crate::Answers<(), Option<Container>> = crate::Answers::new();
-        KNOWN.of(path, (), || Self::of_head(path)).flatten()
+        KNOWN.of(path, (), || Self::of_head(path))
     }
 
     /// [`Self::of`] from the file; `None` when it cannot be read.

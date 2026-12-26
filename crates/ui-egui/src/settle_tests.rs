@@ -47,6 +47,8 @@ fn pictures(hd: bool) -> Vec<u8> {
 
 /// A window of `count` timelines, each of an MPEG-2 file of its own (`hd`: on an HD Blu-ray), the first chosen.
 fn many_files(dir: &std::path::Path, count: usize, hd: bool) -> (Window, Vec<TimelineId>) {
+    // (As if their pictures had been read: files only asked what they are stay open, up to 64. M6.1486)
+    disccraft_transcode::few_files_stay_open_for_tests();
     let bytes = pictures(hd);
     let mut window = Window::new();
     window.app.language = crate::i18n::Language::En;

@@ -55,6 +55,15 @@ pub enum Location {
     },
 }
 
+/// M6.1538: how the menu on screen began to play ([`Vm::menu_start`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuStart {
+    /// Entered: its PGC ran from its pre commands.
+    Entered,
+    /// At this program of its PGC (`LinkPGN`: a moving menu's next play, a button that leads nowhere).
+    Program(u16),
+}
+
 /// Remote-control key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
@@ -200,6 +209,8 @@ pub struct Vm<'a> {
     parental_accept: bool,
     /// The chapter a title entered by `JumpVTS_PTT` starts at, once its pre commands have run.
     start_chapter: Option<u16>,
+    /// How the menu on screen began to play, when it did since the VM was made.
+    menu_start: Option<MenuStart>,
 }
 
 impl<'a> Vm<'a> {
@@ -242,7 +253,15 @@ impl<'a> Vm<'a> {
             resume: registers.resume,
             parental_accept: true,
             start_chapter: None,
+            menu_start: None,
         }
+    }
+
+    /// M6.1538: how the menu on screen began to play, when what this VM ran (since it started, or was restored) made it do
+    /// so. `None`: it plays on from before, or no menu began.
+    #[must_use]
+    pub fn menu_start(&self) -> Option<MenuStart> {
+        self.menu_start
     }
 
     /// Sets the player's country (SPRM12: two ASCII letters, ISO 3166 alpha-2), which a parental block's choice
@@ -737,6 +756,7 @@ impl<'a> Vm<'a> {
             } => {
                 if self.menu_model(menu)?.has_cells {
                     self.display_menu(menu)?;
+                    self.menu_start = Some(MenuStart::Entered);
                     Ok(FallOff::Stop)
                 } else {
                     self.context = Context::Menu {

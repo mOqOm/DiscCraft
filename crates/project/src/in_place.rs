@@ -81,6 +81,80 @@ pub fn retried<T>(path: &Path, mut change: impl FnMut() -> io::Result<T>) -> io:
     retried_with(path, &mut change, &mut std::thread::sleep, &pauses())
 }
 
+/// M6.1499: whether the file `path` can be removed now. On Windows another program may hold it so that it cannot be (a
+/// player that opened it without letting it be deleted): it is waited out for a few seconds, as [`retried`] does, and a hold
+/// that lasts is "used by another process" (os error 32). Before a build takes away the disc it made before, every file of
+/// it is asked this first, so that a file held does not leave half of that disc. Elsewhere a file is removed whoever has it
+/// open; one that is not there can be.
+///
+/// # Errors
+///
+/// The hold that lasts, and what else keeps the file from being opened to be deleted.
+pub fn removable(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        /// The right to delete it, and the sharing of reading, writing and deleting with whoever has it open.
+        const DELETE: u32 = 0x0001_0000;
+        const SHARE_ALL: u32 = 0x7;
+        let opened = retried(path, || {
+            fs::OpenOptions::new()
+                .access_mode(DELETE)
+                .share_mode(SHARE_ALL)
+                .open(path)
+                .map(drop)
+        });
+        match opened {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// M6.1502: how long a file that its program may still have open is kept where whether one has it open cannot be told
+/// ([`left_by_its_writer`] on Linux and macOS): a day.
+const KEPT_A_DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// M6.1502: whether the file `path`, one that a writer makes under another name before it puts it in place (a [`part_of`]
+/// file, a project's temporary file), was left there by a writer that ended with its program (killed, a power cut): it
+/// is a file of this user's, not a link (M6.1222), that has not changed for `left` and that no program has open (a writer
+/// that is still at it has its file open, or puts it in place within seconds after it lets it go). Where whether a
+/// program has it open cannot be told (Linux, macOS), it must not have changed for a day.
+#[must_use]
+pub fn left_by_its_writer(path: &Path, left: Duration) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let age = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok());
+    let wait = if cfg!(windows) {
+        left
+    } else {
+        left.max(KEPT_A_DAY)
+    };
+    metadata.is_file() && age.is_some_and(|age| age >= wait) && nobody_has_open(path)
+}
+
+/// Whether `path` is a file of this user's, not a link, that no program has open: on Windows it opens shared with nobody
+/// (elsewhere that is not asked).
+fn nobody_has_open(path: &Path) -> bool {
+    let mut options = fs::OpenOptions::new();
+    let _ = options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let _ = options.share_mode(0);
+    }
+    crate::open_own_file(path, &options).is_some()
+}
+
 /// [`retried`], waiting with `wait` for each of `pauses` while the file is held.
 fn retried_with<T>(
     path: &Path,

@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use disccraft_engine::{Session, commands};
@@ -27,6 +27,9 @@ use serde_json::{Map, Value, json};
 
 /// The panics while a command runs (any thread: a command's own threads too).
 static CAUGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The sweeps change the working folder (a bare name is a file there): one at a time.
+static WORKING_FOLDER: Mutex<()> = Mutex::new(());
 
 fn install_panic_note() {
     std::panic::set_hook(Box::new(|info| {
@@ -288,8 +291,40 @@ impl Dice {
     }
 }
 
-/// Runs `id` with `params` on a thread of its own, at most [`disccraft_test_support::LONGEST_WAIT`] (M6.1369: it was a
-/// minute, which a busy machine can take): the panics it made, or that it did not end.
+/// The commands running now, one for each test's thread, and since when (M6.1482: one watchdog for every run,
+/// [`watch`]).
+static RUNNING: Mutex<Vec<(std::thread::ThreadId, Instant, String)>> = Mutex::new(Vec::new());
+
+/// Starts the one watchdog of the runs (once): a command that runs for longer than
+/// [`disccraft_test_support::LONGEST_WAIT`] stops the process with its name. (M6.1482: each run started a watchdog
+/// thread of its own and waited for it to end; on a busy machine each of them waited for a processor, and the sweeps
+/// took ten times as long: the run-twice one 184 s, where its runs take 11 to 20.)
+fn watch() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                let late = RUNNING.lock().ok().and_then(|running| {
+                    let late = running.iter().find(|(_, started, _)| {
+                        started.elapsed() >= disccraft_test_support::LONGEST_WAIT
+                    });
+                    late.map(|(_, _, name)| name.clone())
+                });
+                if let Some(name) = late {
+                    eprintln!(
+                        "command sweep: {name} has run for {} s",
+                        disccraft_test_support::LONGEST_WAIT.as_secs()
+                    );
+                    std::process::exit(101);
+                }
+            }
+        });
+    });
+}
+
+/// Runs `id` with `params`, at most [`disccraft_test_support::LONGEST_WAIT`] (M6.1369: it was a minute, which a busy
+/// machine can take; [`watch`]): the panics it made, or that it did not end.
 fn run_one(session: &mut Session, id: &str, params: &Value) -> Result<(), String> {
     if std::env::var_os("DISCCRAFT_SWEEP_TRACE").is_some() {
         eprintln!("{id} {}", truncated(params));
@@ -297,29 +332,19 @@ fn run_one(session: &mut Session, id: &str, params: &Value) -> Result<(), String
     if let Ok(mut caught) = CAUGHT.lock() {
         caught.clear();
     }
-    let started = Instant::now();
-    let finished = Arc::new(Mutex::new(false));
-    let watching = Arc::clone(&finished);
-    let name = format!("{id} {}", truncated(params));
-    let watchdog = std::thread::spawn(move || {
-        while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
-            if watching.lock().map(|done| *done).unwrap_or(true) {
-                return;
-            }
-            std::thread::park_timeout(Duration::from_millis(200));
-        }
-        eprintln!(
-            "command sweep: {name} has run for {} s",
-            disccraft_test_support::LONGEST_WAIT.as_secs()
-        );
-        std::process::exit(101);
-    });
-    let result = catch_unwind(AssertUnwindSafe(|| session.execute(id, params)));
-    if let Ok(mut done) = finished.lock() {
-        *done = true;
+    watch();
+    let thread = std::thread::current().id();
+    if let Ok(mut running) = RUNNING.lock() {
+        running.push((
+            thread,
+            Instant::now(),
+            format!("{id} {}", truncated(params)),
+        ));
     }
-    watchdog.thread().unpark();
-    let _ = watchdog.join();
+    let result = catch_unwind(AssertUnwindSafe(|| session.execute(id, params)));
+    if let Ok(mut running) = RUNNING.lock() {
+        running.retain(|(on, _, _)| *on != thread);
+    }
     let caught = CAUGHT
         .lock()
         .map(|caught| caught.clone())
@@ -342,6 +367,9 @@ fn truncated(value: &Value) -> String {
 
 #[test]
 fn every_command_takes_hostile_parameters_without_a_panic() {
+    let _one = WORKING_FOLDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     install_panic_note();
     let dir = std::env::temp_dir().join(format!("disccraft-command-sweep-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -428,6 +456,255 @@ fn every_command_takes_hostile_parameters_without_a_panic() {
     let mut text = format!(
         "command sweep: {} commands, {runs} runs in {:.0} s\n",
         commands().len(),
+        started.elapsed().as_secs_f64()
+    );
+    for (what, params) in &problems {
+        text.push_str(&format!("- {what}\n    {params}\n"));
+    }
+    println!("{text}");
+    assert!(problems.is_empty(), "{text}");
+}
+
+/// Where `was` and `now` first differ (a JSON pointer and the two values), for a sweep's note.
+fn difference(was: &disccraft_project::Project, now: &disccraft_project::Project) -> String {
+    fn first(was: &Value, now: &Value, at: &str) -> Option<String> {
+        match (was, now) {
+            (Value::Object(a), Value::Object(b)) => a
+                .keys()
+                .chain(b.keys().filter(|key| !a.contains_key(*key)))
+                .find_map(|key| {
+                    let none = Value::Null;
+                    first(
+                        a.get(key).unwrap_or(&none),
+                        b.get(key).unwrap_or(&none),
+                        &format!("{at}/{key}"),
+                    )
+                }),
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => a
+                .iter()
+                .zip(b)
+                .enumerate()
+                .find_map(|(n, (a, b))| first(a, b, &format!("{at}/{n}"))),
+            _ if was == now => None,
+            _ => Some(format!("{at}: {} → {}", truncated(was), truncated(now))),
+        }
+    }
+    let was = serde_json::to_value(was).unwrap_or(Value::Null);
+    let now = serde_json::to_value(now).unwrap_or(Value::Null);
+    first(&was, &now, "").unwrap_or_else(|| "(the same in JSON)".to_owned())
+}
+
+/// M6.1473: what one command run twice with the same parameters (a double click on a control, the same value typed
+/// again) did to the undo steps, as `problems` notes it (`params`: the command's parameters, for the note): whether
+/// the first run and the second changed the project.
+fn check_twice(
+    session: &mut Session,
+    id: &str,
+    params: &Value,
+    problems: &mut BTreeMap<String, String>,
+) -> Result<(bool, bool), String> {
+    let mut note = |what: String| {
+        let _ = problems
+            .entry(format!("{id}: {what}"))
+            .or_insert_with(|| truncated(params));
+    };
+    let document = session.document();
+    let s0 = session.project.clone();
+    let d0 = session.undo_depth();
+    run_one(session, id, params)?;
+    let s1 = session.project.clone();
+    let d1 = session.undo_depth();
+    run_one(session, id, params)?;
+    let s2 = session.project.clone();
+    let d2 = session.undo_depth();
+    let changed = (s1 != s0, s2 != s1);
+    // Another project (New, Open), or an undo: nothing of this to check.
+    if session.document() != document || d1 < d0 || d2 < d1 {
+        return Ok(changed);
+    }
+    // A step for each run that changed the project, none for one that did not.
+    for (run, (was, now), steps) in [(1, (&s0, &s1), d1 - d0), (2, (&s1, &s2), d2 - d1)] {
+        let differs = was != now;
+        if steps != usize::from(differs) {
+            note(format!(
+                "run {run} made {steps} steps, changing the project {differs} ({})",
+                difference(was, now)
+            ));
+            return Ok(changed);
+        }
+    }
+    // Undone a run at a time, back to after the first and to before both; redone, after both.
+    for (undos, wanted, what) in [
+        (d2 - d1, &s1, "after the first run"),
+        (d1 - d0, &s0, "before"),
+    ] {
+        for _ in 0..undos {
+            let was = session.project.clone();
+            if let Err(error) = session.undo() {
+                note(format!("an undo failed: {error}"));
+                return Ok(changed);
+            }
+            if session.project == was {
+                note("an undo changed nothing (an empty step)".to_owned());
+            }
+        }
+        if session.project != *wanted {
+            note(format!(
+                "undone, not as {what}: {}",
+                difference(wanted, &session.project)
+            ));
+            return Ok(changed);
+        }
+    }
+    for _ in d0..d2 {
+        if let Err(error) = session.redo() {
+            note(format!("a redo failed: {error}"));
+            return Ok(changed);
+        }
+    }
+    if session.project != s2 {
+        note(format!(
+            "redone, not as after both: {}",
+            difference(&s2, &session.project)
+        ));
+        return Ok(changed);
+    }
+    // In one undo group (the window's pass: a double click), the two runs are one step at most: one undo takes them back.
+    for _ in d0..d2 {
+        let _ = session.undo();
+    }
+    session.begin_undo_group();
+    let twice = run_one(session, id, params).and_then(|()| run_one(session, id, params));
+    session.end_undo_group();
+    twice?;
+    let grouped = session.project.clone();
+    let steps = session.undo_depth().saturating_sub(d0);
+    if session.document() != document || session.undo_depth() < d0 {
+        return Ok(changed);
+    }
+    if steps != usize::from(grouped != s0) {
+        note(format!(
+            "in one group, {steps} steps, changing the project {}",
+            grouped != s0
+        ));
+        return Ok(changed);
+    }
+    if steps == 1 {
+        let _ = session.undo();
+        if session.project != s0 {
+            note(format!(
+                "in one group, undone, not as before: {}",
+                difference(&s0, &session.project)
+            ));
+            return Ok(changed);
+        }
+        let _ = session.redo();
+        if session.project != grouped {
+            note(format!(
+                "in one group, redone, not as after: {}",
+                difference(&grouped, &session.project)
+            ));
+        }
+    }
+    Ok(changed)
+}
+
+/// M6.1473: every command that edits the project (`journal`), run twice with the same parameters, makes a step for
+/// each run that changed it and none for one that did not, its first undo brings back the project after the first run,
+/// the second the one before both, and redo the one after both; in one undo group (the window's pass) the two runs are
+/// one step, undone at once. The parameters: the project's own ids, each key given each careful value in turn, then
+/// random mixes of careful values (`DISCCRAFT_SWEEP=deep`: many more; `DISCCRAFT_SWEEP_SEED=<n>`: other ones).
+#[test]
+fn a_command_run_twice_is_undone_a_run_at_a_time() {
+    let _one = WORKING_FOLDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    install_panic_note();
+    let dir = std::env::temp_dir().join(format!("disccraft-command-twice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    let started = Instant::now();
+    let deep = std::env::var("DISCCRAFT_SWEEP").is_ok_and(|value| value == "deep");
+    let seed: u64 = std::env::var("DISCCRAFT_SWEEP_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or(0);
+    let mut problems: BTreeMap<String, String> = BTreeMap::new();
+    let (mut runs, mut checked) = (0_usize, 0_usize);
+    // The runs whose first run changed the project, and those whose second did too.
+    let (mut once, mut again) = (0_usize, 0_usize);
+    for spec in commands().iter().filter(|spec| spec.journal) {
+        let (mut session, ids) = project(&dir);
+        let names = keys(spec.params);
+        let mut base = Map::new();
+        for name in &names {
+            if let Some(value) = ids.get(name.as_str()) {
+                let _ = base.insert(name.clone(), value.clone());
+            }
+        }
+        let mut tries = vec![json!({}), Value::Object(base.clone())];
+        let careful = plausible(&ids);
+        // One key at a time given careful values, the others the project's own (most of these run): a few of them (each
+        // key others), all of them deep.
+        let stride = if deep {
+            1
+        } else {
+            careful.len().div_ceil(4).max(1)
+        };
+        for (k, name) in names.iter().enumerate() {
+            for value in careful.iter().skip(k % stride).step_by(stride) {
+                let mut params = base.clone();
+                let _ = params.insert(name.clone(), value.clone());
+                tries.push(Value::Object(params));
+            }
+        }
+        let mut dice = Dice(
+            (0x5851_f42d_4c95_7f2d
+                ^ spec.id.len() as u64
+                ^ (runs as u64) << 20
+                ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d))
+            .max(1),
+        );
+        for _ in 0..if deep { 400 } else { 24 } {
+            let mut params = base.clone();
+            for name in &names {
+                match dice.below(4) {
+                    0 => {
+                        let _ = params.remove(name);
+                    }
+                    1 => {}
+                    _ => {
+                        let _ =
+                            params.insert(name.clone(), careful[dice.below(careful.len())].clone());
+                    }
+                }
+            }
+            tries.push(Value::Object(params));
+        }
+        for (n, params) in tries.into_iter().enumerate() {
+            // Room for the steps (a full history drops its oldest), and now and then what earlier runs removed.
+            if n % 20 == 19 || session.undo_depth() + 4 > disccraft_engine::UNDO_LIMIT {
+                session = project(&dir).0;
+            }
+            runs += 1;
+            let before = problems.len();
+            match check_twice(&mut session, spec.id, &params, &mut problems) {
+                // A panic is the other sweep's to note: go on with a new project.
+                Err(_) => session = project(&dir).0,
+                Ok((first, second)) => {
+                    once += usize::from(first);
+                    again += usize::from(first && second);
+                    checked += usize::from(problems.len() == before);
+                }
+            }
+        }
+    }
+    std::env::set_current_dir(std::env::temp_dir()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut text = format!(
+        "commands run twice: {runs} runs ({checked} without a problem; {once} changed the project, {again} of them \
+         again the second time) in {:.0} s\n",
         started.elapsed().as_secs_f64()
     );
     for (what, params) in &problems {

@@ -14,15 +14,15 @@ AppImage runs it with `disccraft-cli` as its first argument.
 
 ```
 disccraft-cli commands [--json]
-disccraft-cli exec <project.dcproj> <command> [params-json]
-disccraft-cli run <project.dcproj> <script.jsonl>
+disccraft-cli exec <project.dcproj> <command> [params-json] [--replace]
+disccraft-cli run <project.dcproj> <script.jsonl> [--replace]
 disccraft-cli inspect <project.dcproj> [--json]
 disccraft-cli build <project.dcproj> --out <dir>
 disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
 disccraft-cli build <project.dcproj> --ddp <dir>
 disccraft-cli build-from <disc folder | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <name>]
 disccraft-cli bd-chapters <D: | disc folder | .mpls> [--playlist 1 | --all] [--json | --ogm]
-disccraft-cli check-disc <disc folder | .iso | DDP folder> [--streams] [--json]
+disccraft-cli check-disc <disc folder | .iso | DDP folder> [--streams] [--json] [--format dvd | bd]
 disccraft-cli disc-info [--recorder E:]
 disccraft-cli --version
 ```
@@ -34,7 +34,15 @@ disccraft-cli --version
 - `run` executes a JSON Lines script. Each line is one command in the format `{"command": "...", "params": {...}}`.
   Lines starting with `#` or `//` are ignored. A script may be up to 16 MB. What has changed at the end is saved to the file of the
   project the script is in then: after `file.open` or `file.saveAs` that one, not the one named on the command line.
-  `file.open` and `file.new` in a script drop unsaved changes, so put a `file.save` before them.
+  `file.open` and `file.new` in a script drop unsaved changes, so put a `file.save` before them. A line that fails
+  stops the script with an error that names it (`error: line 5: missing parameter "name"`, exit code 1), and the
+  changes the lines before it made are not saved (what a `file.save` or a build before it wrote stays).
+- When another program (another `run`, the window) saved the project's file after `exec` or `run` opened it, nothing is
+  written: it ends with an error that says so and what to do (`‹path›: another program saved the project's file after
+  DiscCraft opened it here (‹n› bytes then, ‹n› now), so the changes were not written: run again …`). Run it again to
+  work on the file as it is now, or give `--replace` to save over the other program's changes. In a script, `file.save`
+  and `file.saveAs` to the project's own file are refused the same way, and saved over with `"replace": true`
+  ([25.1](25-commands.md#251-projects-file)). A file whose time alone moved is saved without an error.
 - `inspect` provides a project summary (use `--json` for the JSON of `project.inspect`).
 - `build` creates a folder with `--out`, an image with `--iso`, or a DVD DDP Image in that folder with `--ddp`. Use
   `--cache` to specify the location for converted assets, and `--audio-language` to specify the language (ISO 639-1) for
@@ -43,8 +51,11 @@ disccraft-cli --version
   is an estimate, so the build goes on. A video with more pictures a second than its Blu-ray format shows is named in the
   same way, with the format that fits ([12. Checking the Project](12-check.md#12-checking-the-project)). So are the errors
   a disc can be made with, such as a link to an item that no longer exists: the build goes on, as with **Ignore and
-  Continue** in the window.
-- `build-from` makes a disc from a disc made before, without a project (as the Build panel's **Source**: [14.6](14-build.md#146-about-output)): from a disc folder (a folder holding `VIDEO_TS` or `BDMV`, that folder, or a drive) an image with `--iso` or a DVD's DDP image with `--ddp`; from an image (`.iso`) a disc folder with `--out` or a DVD's DDP image with `--ddp`. A DVD or a Blu-ray, as the source is. `--name` gives the volume name of an image made from a folder (else it is made from the image's file name)
+  Continue** in the window. So is a disc of the other kind made before in the folder `--out` builds in (a DVD's
+  `VIDEO_TS` and `AUDIO_TS` where a Blu-ray is built, a Blu-ray's `BDMV` and `CERTIFICATE` where a DVD is: `warning:
+  ‹folder› holds a DVD made before (VIDEO_TS) beside the Blu-ray built there: …`): the build leaves it as it is
+  ([14.6](14-build.md#146-about-output)).
+- `build-from` makes a disc from a disc made before, without a project (as the Build panel's **Source**: [14.6](14-build.md#146-about-output)): from a disc folder (a folder holding `VIDEO_TS` or `BDMV`, that folder, or a drive) an image with `--iso` or a DVD's DDP image with `--ddp`; from an image (`.iso`) a disc folder with `--out` or a DVD's DDP image with `--ddp`. A DVD or a Blu-ray, as the source is. `--name` gives the volume name of an image made from a folder (else it is made from the image's file name). A folder made from an image in a folder that holds a disc of the other kind made before leaves it as it is, and a warning says so after the build, as `build` does
 - `bd-chapters` lists Blu-ray playlists (length, number of chapters, clips) and the chapters of the longest main
   playlist (start times and lengths).
 
@@ -74,7 +85,8 @@ disccraft-cli --version
   >   the file, the same as its copy under `BACKUP`), First Playback, Top Menu and each title to a movie object, the
   >   commands' movie objects, titles, playlists and marks, each play item's clip information and stream file and its
   >   IN and OUT inside the clip, each chapter mark inside its play item, each stream file as long as its clip says,
-  >   and the menus' buttons (default buttons, neighbors, pictures and commands).
+  >   the menus' buttons (default buttons, neighbors, pictures and commands), and whether the buttons of a menu that plays
+  >   again from a mark reach a player that starts to read there.
   > - `--streams` also reads the video of every stream file of a Blu-ray to its end (it takes about as long as copying
   >   the disc) and checks H.264 and MPEG-2 against what a player's decoder needs: the parameter sets, messages,
   >   access unit delimiter and slices of each picture and where a player can start (a parameter set changes only
@@ -84,12 +96,18 @@ disccraft-cli --version
   >   up to an IDR picture is shown before those from it on, and pictures are as far apart as a fixed frame rate
   >   says), and the buffers the packets go through as they arrive. For each stream file it prints what the video is, how fast it
   >   comes and how full the buffers get. (In a DVD it checks nothing more.)
+  > - A folder that holds both a DVD (`VIDEO_TS`) and a Blu-ray (`BDMV`), as a Blu-ray built where a DVD was leaves it,
+  >   is checked as the DVD-Video, or as the Blu-ray with `--format bd` (`--format` changes nothing for a folder or an
+  >   image of one disc). A warning `two-discs` says that both are there and which of them was checked, as the
+  >   `Format:` line (in `--json`, `format`) does.
   > - Each problem is an error or a warning, with a kind (`missing-file`, `truncated`, `parse`, `backup`,
-  >   `reference`, `range`, `size`, `layout`; with `--streams` also `headers`, `level`, `buffer`, `timing`,
-  >   `transport`) and the numbers that failed, for example
+  >   `reference`, `range`, `size`, `layout`, `not-a-disc`, `two-discs`, `unreadable` (an image that cannot be read);
+  >   with `--streams` also `headers`, `level`, `buffer`, `timing`, `transport`) and the numbers that failed, for example
   >   `error   [range] BDMV/PLAYLIST/00000.mpls, mark 2: at 135000 (45 kHz), outside play item 1's IN 0 to OUT 90000`.
   >   `--json` prints the same as JSON (`checked`, `streams` with `file` and `facts`, then `problems` with `severity`,
   >   `kind`, `file`, `object` and `message`).
+  > - A project file (`.dcproj`) given is said to be one (`not-a-disc`): build it, then check the folder or the image
+  >   it was built into.
   > - A disc that passes has the structures listed above right. Whether a player plays it is a separate check
   >   ([13. Previewing](13-preview.md#13-previewing) and a player), and so is whether a written disc reads back the
   >   same as its image (`verify`, in [14. Building](14-build.md#14-building)).
@@ -108,7 +126,8 @@ disccraft-cli --version
   format them to. Nothing is written. Use this to check what remains on a
   disc that failed to write (Windows. `recorders` and `burn` are described in [Building](14-build.md#14-building)).
 - `exec`, `run`, `build`, `disc-label` and `mcp` (without `--bridge`) keep what they learn of media files (their
-  lengths, their indexes, the sound taken out of them) in the window's media cache, so that neither the next run nor the
+  lengths, their indexes, the sound taken out of them; how large the video of a menu whose still picture plays under a
+  sound is) in the window's media cache, so that neither the next run nor the
   window reads them again: the folder chosen in Preferences ▸ Media ([18.5](18-preferences.md#185-media)), else the one
   beside the settings, with the same limits on its size and the same **Clean**. The settings are read and never written.
   The window and the command line may use the cache at the same time. `--no-media-cache` (or `DISCCRAFT_NO_MEDIA_CACHE=1`

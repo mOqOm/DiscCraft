@@ -73,6 +73,9 @@ pub(crate) fn plays_its_ac3(project: &Project, asset: AssetId) -> bool {
     }
 }
 
+/// How the Dolby Digital taken out of its files is named in the cache ([`crate::dts_track::Named`]).
+pub(crate) const TAKEN_OUT: crate::dts_track::Named = ("ac3 3", "ac3in", "ac3");
+
 /// `track` for the multiplexer, its frames taken out into `cache_dir`; `None` when it has to be converted.
 ///
 /// # Errors
@@ -100,8 +103,7 @@ pub(crate) fn prepared(
             DvdError::Unsupported(format!("Dolby Digital sound: {err}"))
         })
     };
-    let names = ("ac3 3", "ac3in", "ac3");
-    match taken_out(project, track, &files, cache_dir, (names, &write)) {
+    match taken_out(project, track, &files, cache_dir, (TAKEN_OUT, &write)) {
         Ok((path, delay)) => Ok(Some(PreparedAudio::DelayedAc3 { path, delay })),
         Err(_) if converted.get() => Ok(None),
         Err(error) => Err(error),

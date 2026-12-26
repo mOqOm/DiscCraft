@@ -17,10 +17,14 @@ use crate::Result;
 /// M6.1426: the settings folders of the tests of `disccraft-ui-egui` (`disccraft-test-settings-*`) are no longer
 /// kept: they go with their test's thread now, and as kept here, the 482 that `cargo test` had left in the user's
 /// temporary folder by 2026-12-23 (one for each test process) went unseen, as this folder is emptied after a run.
-const KEPT: [&str; 4] = [
+/// M6.1499: the locks of the places builds write their discs to (`disccraft-writing`), which goes with the last build
+/// that ends, but stays with the lock of a build still running when its test process ended (the next build takes it
+/// away).
+const KEPT: [&str; 5] = [
     "disccraft-sessions",
     "disccraft-ts-audio",
     "disccraft-cut-index",
+    "disccraft-writing",
     "DiscCraft",
 ];
 

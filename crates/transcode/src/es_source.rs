@@ -140,7 +140,14 @@ fn open_mpeg2(
     let stream = disccraft_psmux::es::parse_cut_video_reader(std::io::BufReader::new(file), 0)
         .map_err(|error| TranscodeError::Decode(format!("{name}: {error}")))?;
     let units = mpeg2_units(&stream)?;
-    let source = EsSource::indexed(name, reader.clone(), units, CodecId::Mpeg2Video)?;
+    let mut source = EsSource::indexed(name, reader.clone(), units, CodecId::Mpeg2Video)?;
+    // M6.1500: an MPEG-1 stream named as the program stream's reader names it, for its chroma
+    // ([`crate::chroma_between`]).
+    if stream.sequence.is_mpeg1()
+        && let Some(video) = source.info.video.as_mut()
+    {
+        "MPEG-1 Video".clone_into(&mut video.codec);
+    }
     Ok(Arc::new(source))
 }
 
@@ -500,10 +507,13 @@ impl EsSource {
                 bitrate: None,
                 hdr: None,
                 color_assumed: None,
+                dolby_vision: None,
+                dolby_vision_switches: false,
             }),
             audio_streams: Vec::new(),
             container: container.to_owned(),
             start_timecode: None,
+            drop_frame_timecode: false,
             file_size: Some(length),
         };
         Ok(Self {
@@ -610,11 +620,10 @@ fn color_of(frame: &Decoded) -> ColorInfo {
     let height = frame.height();
     let sd = height <= 576;
     ColorInfo {
-        matrix: Matrix::from_code(tags.matrix).unwrap_or(if sd {
-            Matrix::Bt601
-        } else {
-            Matrix::Bt709
-        }),
+        // M9.182: as the media readers read a code (10, BT.2020 constant luminance, as 9; `from_code` no longer takes it).
+        matrix: Matrix::nearest_from_code(tags.matrix)
+            .map(|(matrix, _)| matrix)
+            .unwrap_or(if sd { Matrix::Bt601 } else { Matrix::Bt709 }),
         transfer: Transfer::from_code(tags.transfer).unwrap_or(Transfer::Bt709),
         primaries: match tags.primaries {
             1 => Primaries::Bt709,

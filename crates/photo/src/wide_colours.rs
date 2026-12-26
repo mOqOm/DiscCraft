@@ -195,9 +195,14 @@ fn hlg_number(light: f32) -> f32 {
 
 /// The pixels of `image`, a still whose colours are given by code points and no profile, as a disc shows a film of the
 /// same ones: red, green, blue and a straight alpha. `bright` is the transfer the file of a HEIC or an AVIF picture says
-/// when it is PQ's or HLG's. `None` for a still with a profile, which goes before the code points, for one without them,
-/// and where they say what no film has.
-pub(crate) fn still_as_a_film(image: &Image, bright: Option<u16>) -> Option<Vec<u8>> {
+/// when it is PQ's or HLG's; `nits` the brightest light the file says (M6.1513: a film's is taken by it, M6.1123). `None`
+/// for a still with a profile, which goes before the code points, for one without them, and where they say what no film
+/// has.
+pub(crate) fn still_as_a_film(
+    image: &Image,
+    bright: Option<u16>,
+    nits: Option<f32>,
+) -> Option<Vec<u8>> {
     /// About how many pixels are converted at a time.
     const PART: usize = 1 << 16;
     let mut codes = image.cicp.filter(|_| image.icc.is_none())?;
@@ -207,7 +212,7 @@ pub(crate) fn still_as_a_film(image: &Image, bright: Option<u16>) -> Option<Vec<
         codes.transfer = bright.unwrap_or(Cicp::TRANSFER_PQ);
         light = Some(Light::of(codes)?);
     }
-    let Some(wide) = WideColours::of(noted(codes)?) else {
+    let Some(wide) = WideColours::up_to(noted(codes)?, nits) else {
         // Those of an ordinary film: the numbers as they are.
         return image.try_to_rgba8(&limits()).ok();
     };

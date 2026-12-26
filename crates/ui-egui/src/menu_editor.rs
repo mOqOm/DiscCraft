@@ -113,6 +113,20 @@ pub(crate) struct Marquee {
     pub(crate) origin: egui::Pos2,
     /// Shift / Ctrl を押していたときの、元の選択（範囲のボタンを加える）。
     pub(crate) base: Vec<usize>,
+    /// M6.1485 (docs/encore-behavior.md 9.124): the Direct Selection Tool's marquee, from the viewer's ground, with the
+    /// layers of the menu's PSD chosen before it with Shift (M6.1496: and the texts and images). As Encore's, it turns
+    /// each layer it touches on or off from those (the buttons of another menu from `base`); `None` for the Selection
+    /// Tool's, which adds what it touches.
+    pub(crate) direct: Option<DirectBase>,
+}
+
+/// M6.1496: what was chosen on the menu before the direct selection tool's marquee, with Shift (nothing without it):
+/// the layers of its PSD, its texts and its images (the buttons are the marquee's `base`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirectBase {
+    pub(crate) layers: Vec<u32>,
+    pub(crate) texts: Vec<usize>,
+    pub(crate) graphics: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +160,30 @@ pub(crate) fn paint_safe_areas(painter: &egui::Painter, rect: egui::Rect) {
             egui::StrokeKind::Inside,
         );
     }
+}
+
+/// M6.1489 (docs/encore-behavior.md 9.125): where the menu's picture of `size` lies in the Menu Viewer, which shows
+/// `shown` from `origin` (the top left of what it scrolls), as Encore's: in the middle of what shows each way it is
+/// smaller (moved by whole pixels of the screen, `pixels_per_point`, so that the picture is not blurred), and from the
+/// top or left each way it is larger, as it scrolls.
+pub(crate) fn in_the_middle(
+    origin: egui::Pos2,
+    shown: egui::Vec2,
+    size: egui::Vec2,
+    pixels_per_point: f32,
+) -> egui::Rect {
+    let per_point = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let on_pixels = |gap: f32| (gap * per_point).round() / per_point;
+    // (`max` also takes a NaN to none.)
+    let gap = ((shown - size) * 0.5).max(egui::Vec2::ZERO);
+    egui::Rect::from_min_size(
+        origin + egui::vec2(on_pixels(gap.x), on_pixels(gap.y)),
+        size,
+    )
 }
 
 /// キャンバス上の矩形をディスク座標へ変換する。
@@ -318,7 +356,10 @@ impl DiscCraftApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| self.canvas_controls(ui, menu.id));
             });
-        let _ = egui::CentralPanel::default().show(ui, |ui| {
+        // M6.1489 (docs/encore-behavior.md 9.125): as in Encore, the viewer is ground up to its edges, with no margin
+        // round it that takes no press (the ground of the marquee, the guides and the click that chooses nothing).
+        let viewer = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::ZERO);
+        let _ = egui::CentralPanel::default().frame(viewer).show(ui, |ui| {
             egui::ScrollArea::both()
                 .id_salt("menu_viewer_canvas")
                 // ドラッグはボタンを動かすのに使う（キャンバスを動かすのはスクロールバー）。
@@ -356,10 +397,8 @@ impl DiscCraftApp {
             return;
         }
 
-        let area = egui::vec2(
-            ui.available_width(),
-            (ui.available_height() - 4.0).max(120.0),
-        );
+        let shown = ui.available_size();
+        let area = egui::vec2(shown.x, (shown.y - 4.0).max(120.0));
         let frame = (cached.width, cached.height);
         // Encore の「テレビ画面に合わせてメニューピクセルを校正」を外すと、ピクセルをそのまま（720x480 は 3:2）で。
         let aspect = if self.correct_pixel_aspect {
@@ -368,10 +407,19 @@ impl DiscCraftApp {
             f32::from(frame.0.max(1)) / f32::from(frame.1.max(1))
         };
         let size = self.menu_zoom.size(area, aspect);
-
+        // M6.1489 (docs/encore-behavior.md 9.125): as in Encore, a menu smaller than the viewer lies in its middle, with
+        // ground on every side (it lay at the top left, with no ground left of it or above it).
+        let (_, room) = ui.allocate_space(area.max(size));
+        let rect = in_the_middle(room.min, shown, size, ui.ctx().pixels_per_point());
         let response = ui
-            .add(egui::Image::new((cached.handle.id(), size)).sense(egui::Sense::click()))
+            .allocate_rect(rect, egui::Sense::click())
             .item(|| Item::area(&menu_title(&self.session.project, menu.id), tl!("Menu")));
+        ui.painter().image(
+            cached.handle.id(),
+            response.rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            crate::theme::NO_TINT,
+        );
         // M6.1187: with the keyboard, the Menu Viewer's keys (the arrows move the chosen buttons, Delete) are as after a
         // press on it.
         crate::panel_keys::panel_canvas(&response);
@@ -406,16 +454,17 @@ impl DiscCraftApp {
                     .and_then(|point| self.hit_guide(menu, frame, canvas, viewer, point))
                     .map(|(_, guide)| guide.orientation),
             };
+            let on_guide = over_guide.map(|orientation| match orientation {
+                disccraft_project::GuideOrientation::Horizontal => egui::CursorIcon::ResizeVertical,
+                disccraft_project::GuideOrientation::Vertical => egui::CursorIcon::ResizeHorizontal,
+            });
             let cursor = match self.tool {
-                crate::menu_text::Tool::Selection => {
-                    over_guide.map(|orientation| match orientation {
-                        disccraft_project::GuideOrientation::Horizontal => {
-                            egui::CursorIcon::ResizeVertical
-                        }
-                        disccraft_project::GuideOrientation::Vertical => {
-                            egui::CursorIcon::ResizeHorizontal
-                        }
-                    })
+                crate::menu_text::Tool::Selection => on_guide,
+                // M6.1476: these two grab a guide too (docs/encore-behavior.md 9.121).
+                crate::menu_text::Tool::DirectSelection | crate::menu_text::Tool::Move
+                    if on_guide.is_some() =>
+                {
+                    on_guide
                 }
                 // On the ground the other tools have the viewer's pointer.
                 _ if !under_pointer => None,
@@ -437,6 +486,7 @@ impl DiscCraftApp {
         self.tell_menu_objects(ui, menu, &response, |rect| to_canvas(rect, frame, canvas));
         if self.canvas_drag.is_none()
             && self.marquee.is_none()
+            && !self.nudge_menu_choice(ui.ctx(), menu, frame)
             && !self.nudge_psd_layers(ui.ctx(), menu)
         {
             self.nudge_buttons(ui.ctx(), menu, frame);
@@ -456,34 +506,36 @@ impl DiscCraftApp {
         if response.secondary_clicked()
             && let Some(point) = response.interact_pointer_pos()
         {
-            match self.hit_button(menu, frame, response.rect, point) {
-                Some((index, _))
-                    if self.selection == Selection::Menu(menu.id)
-                        && self.button_selected(index) => {}
-                Some((index, _)) => self.select_only_button(menu.id, index),
-                None => self.select(Selection::Menu(menu.id)),
-            }
+            self.choose_for_right_click(menu, (frame, response.rect), point);
         }
         let mut chosen = Vec::new();
         let mut link = None;
+        // M6.1487 (docs/encore-behavior.md 9.130): buttons chosen with a text, an image or a layer in no set (Encore's
+        // Mixed Selection) are not one button's to rename or link, as in Encore (its Rename... and Specify Link... are
+        // grey then).
+        let mixed = self.menu_choice_mixed(menu.id);
         crate::widgets::context_menu(ui, response, tl!("Menu"), |ui| {
             use crate::menu_model::MenuSink;
             use crate::widgets::CraftWidgets as _;
             if self.primary_button().is_some() {
-                if let Some(picked) = self.button_link_submenu(ui, menu.id) {
-                    link = Some(picked);
-                }
+                let _ = ui.add_enabled_ui(!mixed, |ui| {
+                    if let Some(picked) = self.button_link_submenu(ui, menu.id) {
+                        link = Some(picked);
+                    }
+                });
                 ui.divider();
             }
             let link_row = self.canvas_link_row();
             let mut sink = crate::menu_model::EguiSink::new(ui);
             self.clipboard_items(&mut sink);
-            let has_object = !self.selected_buttons.is_empty()
-                || self.selected_menu_text(menu.id).is_some()
-                || self.selected_menu_graphic(menu.id).is_some();
-            sink.action(Action::Clear, has_object);
+            sink.action(Action::Clear, self.has_menu_object_chosen(menu.id));
             sink.separator();
-            sink.action(Action::Rename, self.primary_button().is_some());
+            // M6.1518 (docs/encore-behavior.md 9.132): with nothing chosen, the menu's, as Encore's Rename... (its
+            // Rename Menu dialog; DiscCraft's Name field in the Properties panel, as after Edit ▸ Rename…). It was grey.
+            sink.action(
+                Action::Rename,
+                (self.primary_button().is_some() && !mixed) || self.menu_choice(menu).is_empty(),
+            );
             sink.separator();
             self.object_items(&mut sink, link_row);
             chosen = sink.chosen;
@@ -493,6 +545,41 @@ impl DiscCraftApp {
         }
         for command in chosen {
             self.run_menu_command(ui, command);
+        }
+    }
+
+    /// M6.1487 (docs/encore-behavior.md 9.130): what a right-click on the menu chooses, as Encore's: on one of the things
+    /// chosen, all of them stay chosen (a mixed selection too); elsewhere what a click of the tool there chooses (the
+    /// Direct Selection Tool's a text, an image or a layer of the PSD too, the Move Tool's nothing new on nothing).
+    /// Before, it chose only a button, else the menu: a text or an image chosen was let go of, and its rows were grey.
+    fn choose_for_right_click(
+        &mut self,
+        menu: &Menu,
+        (frame, canvas): ((u16, u16), egui::Rect),
+        point: egui::Pos2,
+    ) {
+        use crate::menu_text::Tool;
+        use crate::menu_tools::MenuObject;
+        if self.on_menu_choice(menu, frame, canvas, point) {
+            return;
+        }
+        match self.tool {
+            Tool::DirectSelection => {
+                if !self.press_psd_layers(menu, frame, canvas, point, (true, false)) {
+                    self.press_direct_selection(menu, frame, canvas, point, true);
+                }
+            }
+            Tool::Move => self.press_move_tool(menu, frame, canvas, point, true),
+            Tool::Selection => match self.object_under(menu, frame, canvas, point) {
+                Some(MenuObject::Button(index)) => self.select_only_button(menu.id, index),
+                Some(MenuObject::Text(index)) => self.select_menu_text(menu.id, index),
+                Some(MenuObject::Graphic(index)) => self.select_menu_graphic(menu.id, index),
+                None => self.select(Selection::Menu(menu.id)),
+            },
+            _ => match self.hit_button(menu, frame, canvas, point) {
+                Some((index, _)) => self.select_only_button(menu.id, index),
+                None => self.select(Selection::Menu(menu.id)),
+            },
         }
     }
 
@@ -737,7 +824,10 @@ impl DiscCraftApp {
             None => disccraft_project::overlapping_buttons(menu),
         };
         for (index, button) in menu.buttons.iter().enumerate() {
-            let rect = self.drag_rect_of(menu.id, index).unwrap_or(button.rect);
+            let rect = self
+                .drag_rect_of(menu.id, index)
+                .or_else(|| self.choice_drag_rect(menu, index, frame))
+                .unwrap_or(button.rect);
 
             let canvas_rect = to_canvas(rect, frame, canvas);
             let selected = highlight.is_none() && self.button_selected(index);
@@ -932,6 +1022,60 @@ impl DiscCraftApp {
             .map(|(_, rect)| *rect)
     }
 
+    /// A press of the Direct Selection Tool on the menu.
+    fn press_direct_tool(
+        &mut self,
+        menu: &Menu,
+        (frame, canvas): ((u16, u16), egui::Rect),
+        point: egui::Pos2,
+        (released, shift): (bool, bool),
+    ) {
+        // M6.1496 (docs/encore-behavior.md 9.126): Shift there turns a text, an image or a button of DiscCraft's on or off,
+        // keeping what else is chosen, as Encore's Shift-click adds a layer.
+        if shift && self.toggle_direct_object(menu, frame, canvas, point) {
+            return;
+        }
+        // M6.1497 (9.126): a press on one of several things chosen together moves all of them (a click keeps them).
+        if !shift && self.start_choice_drag(menu, (frame, canvas), point, false) {
+            if released {
+                self.choice_drag = None;
+            }
+            return;
+        }
+        if !self.press_psd_layers(menu, frame, canvas, point, (released, shift)) {
+            self.press_direct_selection(menu, frame, canvas, point, released);
+        }
+    }
+
+    /// Follows the drag of a text, an image, a part of a button, layers, a turn, a route's handle, or of all that is
+    /// chosen (M6.1497); whether one was going on.
+    fn continue_object_drag(
+        &mut self,
+        ui: &mut Ui,
+        menu: &Menu,
+        frame: (u16, u16),
+        canvas: egui::Rect,
+    ) -> bool {
+        if self.choice_drag.is_some() {
+            self.continue_choice_drag(ui, menu, frame, canvas);
+        } else if self.text_drag.is_some() {
+            self.continue_text_drag(ui, menu, frame, canvas);
+        } else if self.graphic_drag.is_some() {
+            self.continue_graphic_drag(ui, menu, frame, canvas);
+        } else if self.part_drag.is_some() {
+            self.continue_part_drag(ui, menu, frame, canvas);
+        } else if self.layer_drag.is_some() {
+            self.continue_layer_drag(ui, menu, frame, canvas);
+        } else if self.rotate_drag.is_some() {
+            self.continue_rotate_drag(ui, menu, frame, canvas);
+        } else if self.route_drag.is_some() {
+            self.continue_route_drag(ui, menu, frame, canvas);
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// キャンバスのドラッグ: ボタンの移動（選んでいるボタンをまとめて）とリサイズ、何もないところからの範囲選択。
     /// Shift / Ctrl を押しながらのクリックは選択に加える / 外す。
     fn handle_canvas_drag(
@@ -948,28 +1092,7 @@ impl DiscCraftApp {
         let viewer = crate::guides::viewer_ground(ui, canvas);
         let over_viewer = ui.rect_contains_pointer(viewer);
 
-        if self.text_drag.is_some() {
-            self.continue_text_drag(ui, menu, frame, canvas);
-            return;
-        }
-        if self.graphic_drag.is_some() {
-            self.continue_graphic_drag(ui, menu, frame, canvas);
-            return;
-        }
-        if self.part_drag.is_some() {
-            self.continue_part_drag(ui, menu, frame, canvas);
-            return;
-        }
-        if self.layer_drag.is_some() {
-            self.continue_layer_drag(ui, menu, frame, canvas);
-            return;
-        }
-        if self.rotate_drag.is_some() {
-            self.continue_rotate_drag(ui, menu, frame, canvas);
-            return;
-        }
-        if self.route_drag.is_some() {
-            self.continue_route_drag(ui, menu, frame, canvas);
+        if self.continue_object_drag(ui, menu, frame, canvas) {
             return;
         }
         if let Some(drag) = self.guide_drag {
@@ -1040,11 +1163,15 @@ impl DiscCraftApp {
         let on_canvas = under_pointer && canvas.contains(point);
         // M6.1469 (docs/encore-behavior.md 9.117): with the Selection Tool, as in Encore, the viewer's ground around the
         // menu takes a press too: on a guide's line it grabs the guide, elsewhere it starts a marquee, as on an empty
-        // place of the menu. The press decides; a marquee goes over the guides.
-        let on_ground = !on_canvas
-            && self.tool == crate::menu_text::Tool::Selection
-            && over_viewer
-            && viewer.contains(point);
+        // place of the menu. The press decides; a marquee goes over the guides. M6.1476 (9.121): the Direct Selection
+        // and Move tools grab a guide there too, and on the menu; elsewhere on the ground they do nothing.
+        let grabs_guides = matches!(
+            self.tool,
+            crate::menu_text::Tool::Selection
+                | crate::menu_text::Tool::DirectSelection
+                | crate::menu_text::Tool::Move
+        );
+        let on_ground = !on_canvas && grabs_guides && over_viewer && viewer.contains(point);
         if !on_canvas && !on_ground {
             return;
         }
@@ -1056,12 +1183,22 @@ impl DiscCraftApp {
             self.zoom_menu_viewer(!modifiers.alt);
             return;
         }
+        // M6.1476: the Direct Selection and Move tools take a guide under the press before what they move, and the Move
+        // Tool does nothing elsewhere on the ground (the Selection Tool goes on to a marquee there). M6.1485 (9.124): the
+        // Direct Selection Tool starts Encore's marquee there.
+        if self.tool != crate::menu_text::Tool::Selection {
+            if self.grab_guide(menu, (frame, canvas, viewer), point, released) {
+                return;
+            }
+            if !on_canvas {
+                self.press_ground(menu, point, (released, modifiers.shift));
+                return;
+            }
+        }
         // ダイレクト選択ツールは、PSD のメニューではそのレイヤーを 1 つずつ選んで動かし（M6.1331）、ほかではボタンの中の
         // 部品（文字 / ビデオサムネール）を選んで動かす。
         if self.tool == crate::menu_text::Tool::DirectSelection {
-            if !self.press_psd_layers(menu, frame, canvas, point, (released, modifiers.shift)) {
-                self.press_direct_selection(menu, frame, canvas, point, released);
-            }
+            self.press_direct_tool(menu, (frame, canvas), point, (released, modifiers.shift));
             return;
         }
         // 回転ツールは、選んでいるテキスト / 画像を中心のまわりに回す。
@@ -1081,14 +1218,7 @@ impl DiscCraftApp {
             return;
         }
         // ガイドはボタンより手前でつかめる（ロック中は素通り）。
-        if let Some((index, guide)) = self.hit_guide(menu, frame, canvas, viewer, point) {
-            if !released {
-                self.guide_drag = Some(crate::guides::GuideDrag {
-                    menu: menu.id,
-                    index,
-                    place: guide.place(),
-                });
-            }
+        if self.grab_guide(menu, (frame, canvas, viewer), point, released) {
             return;
         }
 
@@ -1125,6 +1255,7 @@ impl DiscCraftApp {
                     menu: menu.id,
                     origin: point,
                     base,
+                    direct: None,
                 });
             }
             return;
@@ -1253,6 +1384,10 @@ impl DiscCraftApp {
             self.marquee = None;
         } else {
             draw_marquee(ui.painter(), area);
+        }
+        if let Some(direct) = &marquee.direct {
+            self.continue_direct_marquee(menu, (frame, canvas), area, &marquee.base, direct);
+            return;
         }
         let mut hits = marquee.base.clone();
         for (index, button) in menu.buttons.iter().enumerate() {

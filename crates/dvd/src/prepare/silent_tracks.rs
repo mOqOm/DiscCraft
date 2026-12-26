@@ -114,6 +114,17 @@ fn silence(cache_dir: &Path) -> Result<PathBuf, DvdError> {
     Ok(path)
 }
 
+/// M6.1530: whether `track` of `project` plays nothing, or the silence [`with_silent_tracks`] gives such a track (which is
+/// not in the project the build is given).
+pub(super) fn is_silent(project: &Project, track: &AudioTrack) -> bool {
+    let silence = || {
+        let found = project.assets.get(&track.asset);
+        found
+            .is_some_and(|asset| asset.media_file().file_name() == Some(std::ffi::OsStr::new(NAME)))
+    };
+    track.is_empty() || (track.more.is_empty() && silence())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

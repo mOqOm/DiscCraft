@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use disccraft_vm::{Problem, Severity, VerifyReport, verify_disc};
+use disccraft_vm::{DiscFormat, Problem, Severity, VerifyReport, verify_disc_as};
 
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
@@ -28,8 +28,9 @@ pub(crate) struct DiscCheck {
 }
 
 impl DiscCheck {
-    /// Starts checking `path` on a thread of its own. `tell`: say in the status bar when it finds an error.
-    pub(crate) fn start(path: PathBuf, tell: bool) -> Self {
+    /// Starts checking `path` on a thread of its own. `tell`: say in the status bar when it finds an error. M6.1532: of a
+    /// folder that holds both a DVD-Video and a Blu-ray, the one of `format` (`None`: the DVD-Video).
+    pub(crate) fn start(path: PathBuf, tell: bool, format: Option<DiscFormat>) -> Self {
         let (send, results) = std::sync::mpsc::channel();
         let disc = path.clone();
         let spawned = std::thread::Builder::new()
@@ -38,7 +39,7 @@ impl DiscCheck {
                 let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // (M6.1350.)
                     let _held = disccraft_platform::at_full_speed();
-                    verify_disc(&disc)
+                    verify_disc_as(&disc, format)
                 }))
                 .unwrap_or_else(|_| stopped_report());
                 let _ = send.send(report);
@@ -105,14 +106,21 @@ pub(crate) fn kind_label(kind: &str) -> &'static str {
         "range" => tl!("Out of range"),
         "layout" => tl!("Wrong place on the disc"),
         "not-a-disc" => tl!("Not a disc"),
+        // M6.1532.
+        "two-discs" => tl!("Two discs in one folder"),
         _ => tl!("Other problem"),
     }
 }
 
 impl DiscCraftApp {
-    /// Checks the built disc at `path` on a thread of its own (the last check is dropped).
+    /// Checks the built disc at `path` on a thread of its own (the last check is dropped). M6.1532: of a folder that holds
+    /// both a DVD-Video and a Blu-ray (a Blu-ray built where a DVD was), the project's kind, which was built.
     pub(crate) fn check_built_disc(&mut self, path: &Path, tell: bool) {
-        self.disc_check = Some(DiscCheck::start(path.to_path_buf(), tell));
+        let format = match self.session.project.settings.kind {
+            disccraft_project::DiscKind::Dvd => DiscFormat::DvdVideo,
+            disccraft_project::DiscKind::BluRay => DiscFormat::Hdmv,
+        };
+        self.disc_check = Some(DiscCheck::start(path.to_path_buf(), tell, Some(format)));
     }
 
     /// Takes the check's report when it has come (every pass, as the other jobs).
@@ -229,6 +237,7 @@ mod tests {
             "range",
             "layout",
             "not-a-disc",
+            "two-discs",
         ] {
             assert_ne!(kind_label(kind), kind_label("something new"), "{kind}");
         }
@@ -237,7 +246,7 @@ mod tests {
     #[test]
     fn a_folder_that_is_no_disc_is_reported_on_its_thread() {
         let dir = TempDir::new("disc-check").unwrap();
-        let mut check = DiscCheck::start(dir.path().to_path_buf(), true);
+        let mut check = DiscCheck::start(dir.path().to_path_buf(), true, None);
         let started = Instant::now();
         while !check.poll() {
             assert!(

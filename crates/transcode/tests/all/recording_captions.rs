@@ -302,7 +302,11 @@ fn teletext_subtitles_are_taken_out_as_text() {
         (
             0,
             "b.1.deu.srt",
-            "1\n00:00:02,000 --> 00:00:05,000\nGrüße aus Köln,\nÜber den Café\n\n",
+            // (M6.1522: in their colour.)
+            concat!(
+                "1\n00:00:02,000 --> 00:00:05,000\n<font color=\"#ffff00\">Grüße aus Köln,</font>\n",
+                "<font color=\"#ffff00\">Über den Café</font>\n\n"
+            ),
         ),
         (
             1,
@@ -478,7 +482,13 @@ fn the_subtitles_are_those_of_the_programme_that_is_taken() {
             0.0
         };
         for (number, words, from, tolerance) in [
-            (0, "Grüße aus Köln,", 2.0, tolerance),
+            // (M6.1522: in their colour.)
+            (
+                0,
+                "<font color=\"#ffff00\">Grüße aus Köln,</font>",
+                2.0,
+                tolerance,
+            ),
             (1, "{\\an8}Dobranoc, źał", 3.0, tolerance),
             (2, "（アナウンサー）", 1.5, 0.0),
         ] {

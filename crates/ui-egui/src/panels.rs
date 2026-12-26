@@ -48,22 +48,29 @@ impl DiscCraftApp {
             .request_focus(self.focus_rename)
             .edit_target(key)
             .show(ui);
+        self.typed_field_shown = true;
         if response.has_focus() {
             self.focus_rename = false;
         }
 
         // M6.593: Enter, Tab or a click elsewhere (a name typed and left with a click was lost).
         let committed = response.committed();
+        // M6.1511: Escape puts the name back, as in Encore. The field went on showing what was typed, which a click
+        // elsewhere then dropped.
+        if response.escaped() && !committed {
+            self.rename_value.clone_from(&current);
+        }
 
         if committed && self.rename_value.trim() != current.trim() {
             let name = self.rename_value.clone();
             self.rename_selection(&name);
         }
         // M6.593: what is typed is kept with its item until it is committed, so a click that selects something
-        // else before this field commits it does not lose it.
+        // else before this field commits it does not lose it. M6.1511: also while the field's menu (Undo, Paste…) has the
+        // keyboard: the field let go of it, and the name came back over what was typed.
         let item = self.selection;
         let for_this = |pending: &Option<crate::app::PendingText>| matches!(pending, Some(crate::app::PendingText::Name { item: typed, .. }) if *typed == item);
-        if !committed && response.has_focus() && self.rename_value != current {
+        if !committed && response.typing() && self.rename_value != current {
             let together = self
                 .combined
                 .as_ref()

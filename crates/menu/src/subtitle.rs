@@ -113,11 +113,11 @@ pub struct CueBitmap {
 ///
 /// # Errors
 ///
-/// Returns [`MenuError::Invalid`] when the input is too large, contains too
+/// Returns [`MenuError::Subtitles`] when the input is too large, contains too
 /// many cues, or contains a malformed timing line.
 pub fn parse_srt(text: &str) -> Result<Vec<Cue>, MenuError> {
     if text.len() > MAX_SRT_BYTES {
-        return Err(MenuError::Invalid("srt input is too large".to_string()));
+        return Err(MenuError::Subtitles("srt input is too large".to_string()));
     }
 
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -134,7 +134,7 @@ pub fn parse_srt(text: &str) -> Result<Vec<Cue>, MenuError> {
                 process_block(&block, block_no, &mut cues, strip_tags_line)?;
                 block_no = block_no
                     .checked_add(1)
-                    .ok_or_else(|| MenuError::Invalid("too many srt blocks".to_string()))?;
+                    .ok_or_else(|| MenuError::Subtitles("too many srt blocks".to_string()))?;
                 block.clear();
             }
             continue;
@@ -149,7 +149,7 @@ pub fn parse_srt(text: &str) -> Result<Vec<Cue>, MenuError> {
     keep_shown(&mut cues);
 
     if cues.len() > MAX_CUES {
-        return Err(MenuError::Invalid("too many srt cues".to_string()));
+        return Err(MenuError::Subtitles("too many srt cues".to_string()));
     }
 
     cues.sort_by_key(|a| a.start);
@@ -160,7 +160,7 @@ pub fn parse_srt(text: &str) -> Result<Vec<Cue>, MenuError> {
 ///
 /// # Errors
 ///
-/// Returns [`MenuError::Invalid`] when the frame size is zero, the text is
+/// Returns [`MenuError::Subtitles`] when the frame size is zero, the text is
 /// empty, or the rendered cue has no visible pixels inside the frame.
 pub fn render_cue(text: &str, frame_width: u16, frame_height: u16) -> Result<CueBitmap, MenuError> {
     render_cue_styled(text, frame_width, frame_height, CueStyle::default())
@@ -284,7 +284,7 @@ pub fn render_cue_styled(
 ) -> Result<CueBitmap, MenuError> {
     let outline = Outline::new(cue_style.outline, frame_height);
     if frame_width == 0 || frame_height == 0 {
-        return Err(MenuError::Invalid(
+        return Err(MenuError::Subtitles(
             "frame dimensions must be non-zero".to_string(),
         ));
     }
@@ -292,7 +292,7 @@ pub fn render_cue_styled(
     let text = drawn_text(text);
 
     if text.is_empty() {
-        return Err(MenuError::Invalid("cue text is empty".to_string()));
+        return Err(MenuError::Subtitles("cue text is empty".to_string()));
     }
 
     let align = match cue_style.horizontal {
@@ -310,7 +310,7 @@ pub fn render_cue_styled(
     );
     let layout = lay_out(&text, align, wrap, frame_height);
     if layout.glyphs.is_empty() {
-        return Err(MenuError::Invalid(
+        return Err(MenuError::Subtitles(
             "cue text produced no glyphs".to_string(),
         ));
     }
@@ -321,7 +321,9 @@ pub fn render_cue_styled(
     let text_w = x1 - x0;
 
     if !text_w.is_finite() {
-        return Err(MenuError::Invalid("cue bounds are not finite".to_string()));
+        return Err(MenuError::Subtitles(
+            "cue bounds are not finite".to_string(),
+        ));
     }
 
     let (x, top, bottom) = match edges {
@@ -356,14 +358,14 @@ pub fn render_cue_styled(
     let y = top + room * f32::from(cue_style.vertical.min(100)) / 100.0 - y0;
 
     if !x.is_finite() || !y.is_finite() {
-        return Err(MenuError::Invalid(
+        return Err(MenuError::Subtitles(
             "cue placement is not finite".to_string(),
         ));
     }
 
     let (mask, mask_x, mask_y) = render::rasterize(&layout, &render::at(x, y));
     if mask.w == 0 || mask.h == 0 {
-        return Err(MenuError::Invalid("cue produced no pixels".to_string()));
+        return Err(MenuError::Subtitles("cue produced no pixels".to_string()));
     }
 
     let radius = outline.radius();
@@ -610,12 +612,14 @@ pub fn render_image_cue(
     frame_height: u16,
 ) -> Result<Option<CueBitmap>, MenuError> {
     if frame_width == 0 || frame_height == 0 {
-        return Err(MenuError::Invalid(
+        return Err(MenuError::Subtitles(
             "frame dimensions must be non-zero".to_string(),
         ));
     }
-    let picture = disccraft_photo::load_image(std::path::Path::new(&image.path))
-        .map_err(|error| MenuError::Invalid(format!("subtitle picture {}: {error}", image.path)))?;
+    let picture =
+        disccraft_photo::load_image(std::path::Path::new(&image.path)).map_err(|error| {
+            MenuError::Subtitles(format!("subtitle picture {}: {error}", image.path))
+        })?;
     let [left, top, right, bottom] = image.area;
     // The picture's size in the frame: its area's, or its own when the script gave no area.
     let (shown_width, shown_height) = if right == u16::MAX || bottom == u16::MAX {
@@ -660,7 +664,7 @@ pub fn render_image_cue(
     let Some((x0, y0, x1, y1)) = drawn else {
         return Ok(None);
     };
-    let too_big = || MenuError::Invalid(format!("subtitle picture {} is too large", image.path));
+    let too_big = || MenuError::Subtitles(format!("subtitle picture {} is too large", image.path));
     let box_width = u16::try_from(x1 - x0 + 1).map_err(|_| too_big())?;
     let box_height = u16::try_from(y1 - y0 + 1).map_err(|_| too_big())?;
     let x = left.saturating_add(u16::try_from(x0).map_err(|_| too_big())?);
@@ -700,7 +704,7 @@ pub fn render_image_cue(
 /// When the picture cannot be read.
 pub fn load_picture(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), MenuError> {
     let picture = disccraft_photo::load_image(path)
-        .map_err(|error| MenuError::Invalid(format!("{}: {error}", path.display())))?;
+        .map_err(|error| MenuError::Subtitles(format!("{}: {error}", path.display())))?;
     Ok((picture.width, picture.height, picture.rgba))
 }
 
@@ -785,7 +789,7 @@ fn process_cue<'a, 'b>(
                 append_lines(cue, lines, clean);
                 Ok(&[])
             }
-            None => Err(MenuError::Invalid(format!(
+            None => Err(MenuError::Subtitles(format!(
                 "block {block_no}: missing timing line"
             ))),
         };
@@ -833,7 +837,7 @@ fn process_cue<'a, 'b>(
     cues.push(cue);
 
     if cues.len() > MAX_CUES {
-        return Err(MenuError::Invalid("too many srt cues".to_string()));
+        return Err(MenuError::Subtitles("too many srt cues".to_string()));
     }
 
     Ok(next)
@@ -865,7 +869,7 @@ fn find_timing_index(lines: &[&str]) -> Option<usize> {
 }
 
 fn parse_timing(line: &str, block_no: usize) -> Result<(Tick, Tick), MenuError> {
-    let malformed = || MenuError::Invalid(format!("block {block_no}: malformed timing line"));
+    let malformed = || MenuError::Subtitles(format!("block {block_no}: malformed timing line"));
 
     let (start_part, end_part) = line.split_once("-->").ok_or_else(malformed)?;
     let start_ms = parse_cue_time(start_part).ok_or_else(malformed)?;
@@ -883,9 +887,9 @@ fn parse_timing(line: &str, block_no: usize) -> Result<(Tick, Tick), MenuError> 
         .ok_or_else(malformed)?;
 
     let start = tick_from_ms(start_ms)
-        .ok_or_else(|| MenuError::Invalid(format!("block {block_no}: timing overflow")))?;
+        .ok_or_else(|| MenuError::Subtitles(format!("block {block_no}: timing overflow")))?;
     let end = tick_from_ms(end_ms)
-        .ok_or_else(|| MenuError::Invalid(format!("block {block_no}: timing overflow")))?;
+        .ok_or_else(|| MenuError::Subtitles(format!("block {block_no}: timing overflow")))?;
 
     Ok((start, end))
 }
@@ -1275,29 +1279,29 @@ impl BBoxBuilder {
     fn finish(self, frame_height: u16) -> Result<BBox, MenuError> {
         let (min_x, min_y, max_x, max_y) = match (self.min_x, self.min_y, self.max_x, self.max_y) {
             (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) => (min_x, min_y, max_x, max_y),
-            _ => return Err(MenuError::Invalid("cue is outside the frame".to_string())),
+            _ => return Err(MenuError::Subtitles("cue is outside the frame".to_string())),
         };
 
         let Some(width) = max_x.checked_sub(min_x).and_then(|n| n.checked_add(1)) else {
-            return Err(MenuError::Invalid(
+            return Err(MenuError::Subtitles(
                 "cue bounding box is invalid".to_string(),
             ));
         };
 
         let Some(height) = max_y.checked_sub(min_y).and_then(|n| n.checked_add(1)) else {
-            return Err(MenuError::Invalid(
+            return Err(MenuError::Subtitles(
                 "cue bounding box is invalid".to_string(),
             ));
         };
 
         let x = u16::try_from(min_x)
-            .map_err(|_| MenuError::Invalid("cue bounding box is too wide".to_string()))?;
+            .map_err(|_| MenuError::Subtitles("cue bounding box is too wide".to_string()))?;
         let y = u16::try_from(min_y)
-            .map_err(|_| MenuError::Invalid("cue bounding box is too tall".to_string()))?;
+            .map_err(|_| MenuError::Subtitles("cue bounding box is too tall".to_string()))?;
         let width = u16::try_from(width)
-            .map_err(|_| MenuError::Invalid("cue bounding box is too wide".to_string()))?;
+            .map_err(|_| MenuError::Subtitles("cue bounding box is too wide".to_string()))?;
         let height = u16::try_from(height)
-            .map_err(|_| MenuError::Invalid("cue bounding box is too tall".to_string()))?;
+            .map_err(|_| MenuError::Subtitles("cue bounding box is too tall".to_string()))?;
 
         let (mut y, mut height) = make_even_height(y, height, frame_height);
         height = height.min(frame_height);
@@ -1317,7 +1321,9 @@ impl BBoxBuilder {
         y = y.min(frame_height.saturating_sub(height));
 
         if width == 0 || height == 0 {
-            return Err(MenuError::Invalid("cue bounding box is empty".to_string()));
+            return Err(MenuError::Subtitles(
+                "cue bounding box is empty".to_string(),
+            ));
         }
 
         Ok(BBox {
@@ -1363,13 +1369,13 @@ fn bounding_box(
     radius: i64,
 ) -> Result<BBox, MenuError> {
     if frame_width == 0 || frame_height == 0 {
-        return Err(MenuError::Invalid(
+        return Err(MenuError::Subtitles(
             "frame dimensions must be non-zero".to_string(),
         ));
     }
 
     if mask.w == 0 || mask.h == 0 {
-        return Err(MenuError::Invalid("cue produced no pixels".to_string()));
+        return Err(MenuError::Subtitles("cue produced no pixels".to_string()));
     }
 
     let frame_w_i = i64::from(frame_width);
@@ -1505,7 +1511,7 @@ fn rasterize_pixels(
 
     let len = width
         .checked_mul(height)
-        .ok_or_else(|| MenuError::Invalid("cue bitmap is too large".to_string()))?;
+        .ok_or_else(|| MenuError::Subtitles("cue bitmap is too large".to_string()))?;
 
     let mut pixels = vec![TRANSPARENT; len];
     let solid = Solid::new(mask);

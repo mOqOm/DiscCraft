@@ -258,7 +258,11 @@ fn a_fitted_slides_subtitle_stays_as_long_as_the_slide() {
             project.set_slide_subtitle(id, slide, true).unwrap();
         }
         let title = title(&project, &dir);
-        let shown: Vec<(f64, f64)> = title.subtitles[0]
+        let shown: Vec<(f64, f64)> = title
+            .subtitles
+            .track(0)
+            .unwrap()
+            .unwrap()
             .cues
             .iter()
             .map(|cue| {

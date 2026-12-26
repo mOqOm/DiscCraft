@@ -95,7 +95,7 @@ impl Project {
     }
 
     /// Removes a folder with everything in it, at any depth, as Encore clears a folder (M6.1269): the folders in it,
-    /// the timelines, menus, slideshows and playlists, as [`Project::remove_timeline`] and the others remove them,
+    /// the timelines, menus, slideshows, playlists and chapter playlists, as [`Project::remove_timeline`] and the others remove them,
     /// then the assets. Nothing changes while something outside the folder uses an asset in it
     /// ([`Project::folder_user`]).
     pub fn remove_folder_with_contents(&mut self, id: u64) -> Result<(), ProjectError> {
@@ -171,8 +171,8 @@ impl Project {
         Ok(None)
     }
 
-    /// Moves an item (an asset, timeline, menu, slideshow, playlist or folder) into `folder`, or to the root
-    /// with `None`. A folder cannot move into itself or one of its own folders.
+    /// Moves an item (an asset, timeline, menu, slideshow, playlist, chapter playlist or folder) into `folder`, or to the
+    /// root with `None`. A folder cannot move into itself or one of its own folders.
     pub fn move_to_folder(&mut self, item: u64, folder: Option<u64>) -> Result<(), ProjectError> {
         if let Some(folder) = folder
             && !self.folders.contains_key(&folder)
@@ -214,13 +214,15 @@ impl Project {
             .filter(|folder| self.folders.contains_key(folder))
     }
 
-    /// Whether an id names an asset, timeline, menu, slideshow or playlist.
+    /// Whether an id names an asset, timeline, menu, slideshow, playlist or chapter playlist (M6.1518: a folder holds
+    /// one too, as Encore's: docs/encore-behavior.md 9.132; it was refused, “item … does not exist”).
     pub fn item_exists(&self, id: u64) -> bool {
         self.assets.contains_key(&crate::ids::AssetId(id))
             || self.timelines.contains_key(&crate::ids::TimelineId(id))
             || self.menus.contains_key(&crate::ids::MenuId(id))
             || self.slideshows.contains_key(&id)
             || self.playlists.contains_key(&id)
+            || self.chapter_playlists.contains_key(&id)
     }
 
     /// Whether `folder` is `ancestor` or sits (at any depth) inside it.
@@ -305,6 +307,34 @@ mod tests {
         assert!(project.menus.contains_key(&menu));
         assert!(project.placements.is_empty());
         assert!(project.remove_folder_with_contents(outer).is_err());
+        Ok(())
+    }
+
+    /// M6.1518 (docs/encore-behavior.md 9.132): a folder holds a chapter playlist, as Encore's does (a drag of its row
+    /// onto a folder moves it there). It was refused: “item … does not exist”. A folder removed lifts it out, and a
+    /// folder cleared takes it with it.
+    #[test]
+    fn a_folder_holds_a_chapter_playlist() -> Result<(), Box<dyn Error>> {
+        use std::path::Path;
+        let mut project = Project::default();
+        let video = project.add_asset(Path::new("a.m2v"))?;
+        let timeline = project.add_timeline(video, Some("A".to_string()))?;
+        let list = project.add_chapter_playlist(timeline, None)?;
+        assert!(project.item_exists(list));
+        let folder = project.add_folder(Some("Bin".to_string()), None)?;
+        project.move_to_folder(list, Some(folder))?;
+        assert_eq!(project.folder_of(list), Some(folder));
+        project.move_to_folder(list, None)?;
+        assert_eq!(project.folder_of(list), None);
+        project.move_to_folder(list, Some(folder))?;
+        project.remove_folder(folder)?;
+        assert_eq!(project.folder_of(list), None);
+        assert!(project.chapter_playlists.contains_key(&list));
+        let folder = project.add_folder(Some("Bin".to_string()), None)?;
+        project.move_to_folder(list, Some(folder))?;
+        project.remove_folder_with_contents(folder)?;
+        assert!(!project.chapter_playlists.contains_key(&list));
+        assert!(project.placements.is_empty());
         Ok(())
     }
 }

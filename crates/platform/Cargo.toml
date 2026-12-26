@@ -13,6 +13,8 @@ disccraft-transcode.workspace = true
 craft-gpu-yuv.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
+# M6.1545: the programs' allocator (mimalloc, M6.500) asked to give back in time the memory it holds free.
+libmimalloc-sys.workspace = true
 
 # M12.39: the hardware H.264 encoders through Media Foundation (Microsoft's own bindings, MIT OR Apache-2.0; the
 # workspace already has the crate through other dependencies). M9.35: disc writing through IMAPI2.
@@ -52,6 +54,8 @@ zbus.workspace = true
 disccraft-test-support.workspace = true
 # M12.69: a clip's times for the GPU transcode's test of a cut one.
 filmcraft-time.workspace = true
+# M6.1545: the programs' allocator, for the test of what it gives back.
+mimalloc.workspace = true
 
 # M6.1342: what `cargo xtask test` has its test programs run at full speed with; run as it is, not as a test.
 [[example]]

@@ -124,6 +124,9 @@ fn chapter(lang: &str) -> String {
              > - 各行は、コマンドの ID、名前（取り消しの履歴に出る名前）、パラメーター（JSON。英語のまま）\n\
              > - `\"名前\"?:` の `?` は省いてよいもの、`id` はプロジェクトの項目の番号（コマンドの結果や `project.inspect` で分かる）\n\
              > - 「取り消せない」と書いたコマンドは、取り消しの履歴に入らない（ファイルの書き出し、ビルド、プレビューなど）\n\
+             > - `Link`（ボタン、終了時の動作、オーバーライドなどの行き先）は `\"notSet\"`（未設定）、`\"stop\"`、`\"lastMenu\"`、`\"resume\"` か、\n\
+             >   `{\"timeline\": id, \"chapter\"?: index}`、`{\"menu\": id, \"button\"?: index}`、`{\"playlist\": id}`、\n\
+             >   `{\"chapterPlaylist\": id, \"entry\"?: index}`、`{\"slideshow\": id}` のどれか 1 つ（`project.inspect` も同じ形で答える）\n\
              > - タイムラインの `\"timecode\"` は、いちばん前のビデオクリップが変換されるレートのフレームで数える（答えも画面も同じ:\n\
              >   [6.1](06-timelines.md#61-作成)）。NTSC の DVD のフィルムは 23.976（`00:00:04:12`）、HD の Blu-ray のタイトルはその形式のもの\n\
              >   （1080p23.976 は 1 秒 24 枚）、ほかはテレビ方式のもの（NTSC は 29.97 で `00;00;04;12`、PAL は 25）。ドロップフレームは 29.97\n\
@@ -146,6 +149,9 @@ fn chapter(lang: &str) -> String {
              > - The `?` of `\"name\"?:` marks one that can be left out; an `id` is the number of a project item (a command's\n\
              >   result or `project.inspect` tells it)\n\
              > - A command marked \"not undoable\" does not go into the undo history (writing files, building, the preview and so on)\n\
+             > - A `Link` (where a button, an end action, an override and so on go) is `\"notSet\"`, `\"stop\"`, `\"lastMenu\"`, `\"resume\"`\n\
+             >   or one of `{\"timeline\": id, \"chapter\"?: index}`, `{\"menu\": id, \"button\"?: index}`, `{\"playlist\": id}`,\n\
+             >   `{\"chapterPlaylist\": id, \"entry\"?: index}`, `{\"slideshow\": id}` (`project.inspect` answers in the same form)\n\
              > - A `\"timecode\"` of a timeline counts frames at the rate its first video clip is converted to, and so do the answers\n\
              >   and the window ([6.1](06-timelines.md#61-creation)): 23.976 for film on an NTSC DVD (`00:00:04:12`), an HD Blu-ray\n\
              >   title's own format's (1080p23.976: 24 a second), otherwise the TV standard's (NTSC: 29.97, `00;00;04;12`; PAL: 25).\n\

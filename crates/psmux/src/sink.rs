@@ -176,7 +176,12 @@ impl SectorSink for VobFileSink {
         let (_, mut file) = match self.overwritten.take() {
             Some(open) if open.0 == file_no => open,
             _ => {
-                fs::create_dir_all(&self.dir)?;
+                // M6.1499: a file written before is opened as it is: one taken away meanwhile (its folder deleted) is an
+                // error, not made again of the sectors written over, which left a disc whose build said it was made.
+                let made = self.created.contains(&file_no);
+                if !made {
+                    fs::create_dir_all(&self.dir)?;
+                }
                 let path = self.path(file_no);
                 self.mark_created(file_no);
                 #[cfg(test)]
@@ -185,9 +190,12 @@ impl SectorSink for VobFileSink {
                 }
                 let file = OpenOptions::new()
                     .write(true)
-                    .create(true)
+                    .create(!made)
                     .truncate(false)
-                    .open(path)?;
+                    .open(&path)
+                    .map_err(|error| {
+                        io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+                    })?;
                 (file_no, file)
             }
         };
@@ -480,6 +488,29 @@ mod tests {
         assert_eq!(written, [100, 101, 102, 103, 104, 105, 6, 7, 108, 50, 10]);
         // Files 3 (as it was written), 1, 2, 3 and 1.
         assert_eq!(files.opened, 5);
+    }
+
+    /// M6.1499: a VOB file taken away after it was written (its folder deleted while the disc was built) is an error when a
+    /// sector of it is written over. Before, the folder and the file were made again of that sector alone, and the build
+    /// said the disc was made.
+    #[test]
+    fn a_file_taken_away_is_not_made_again_of_a_sector() {
+        let dir = disccraft_test_support::TempDir::new("sink-gone").unwrap();
+        let folder = dir.join("VIDEO_TS");
+        let mut files = VobFileSink::new(&folder, 1);
+        for number in 0..4 {
+            files.write_sector(&[number; SECTOR]).unwrap();
+        }
+        files.finish().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let error = files.overwrite_sector(1, &[100; SECTOR]).err();
+        assert_eq!(
+            error.as_ref().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        let said = error.map(|error| error.to_string()).unwrap_or_default();
+        assert!(said.contains("VTS_01_1.VOB"), "{said}");
+        assert!(!folder.exists());
     }
 
     /// M6.919: sectors taken back, also over the end of a file, are written anew.

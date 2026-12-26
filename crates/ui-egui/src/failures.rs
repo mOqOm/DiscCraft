@@ -3,6 +3,7 @@
 //! projects and a failed save had, is out of sight under the start screen or replaced by the next thing done.
 
 use crate::app::DiscCraftApp;
+use crate::build_failure::SystemError;
 use crate::i18n::{tl, tlf};
 
 use craft_ui::sections::DialogRole;
@@ -47,8 +48,64 @@ fn why_not_opened(path: &Path, error: &str) -> String {
             "The file is not a DiscCraft project, or it is damaged ({error}).",
             error = error
         ),
+        // M6.1502: opened again to leave the changes (the saved version), it may be held by another program.
+        _ if SystemError::of(error) == Some(SystemError::InUse) => tl!(
+            "Another program has the file open and does not let it be read. Close it there and open the project again."
+        )
+        .to_owned(),
         _ => error.to_owned(),
     }
+}
+
+/// M6.1502: why the project could not be saved to `path`, and what the user can do then, for the user; `error` is the
+/// engine's word for it (the system's, which named the file and not what was wrong with it: a read-only file and a
+/// folder that may not be written were both "access denied"). Told from what is at `path` now, then by the system's
+/// error.
+fn why_not_saved(path: &Path, error: &str) -> (String, String) {
+    let save_as = tl!(
+        "The changes are still in the window. File ▸ Save As… saves them under another name or in another folder."
+    );
+    let found = std::fs::metadata(path);
+    let folder_gone = path
+        .parent()
+        .is_some_and(|folder| !folder.as_os_str().is_empty() && !folder.is_dir());
+    let (reason, advice) = match found {
+        Ok(found) if found.is_dir() => (tl!("A folder has the project's file name."), save_as),
+        Ok(found) if found.permissions().readonly() => (
+            tl!("The file is read-only."),
+            tl!(
+                "The changes are still in the window. Clear the file's read-only setting and save again; File ▸ Save As… saves them under another name."
+            ),
+        ),
+        _ if folder_gone => (
+            tl!(
+                "The folder is not there. It was moved, renamed or deleted, or its drive is not connected."
+            ),
+            tl!(
+                "The changes are still in the window. Connect the drive and save again; File ▸ Save As… saves them in another folder."
+            ),
+        ),
+        _ => match SystemError::of(error) {
+            Some(SystemError::InUse) => (
+                tl!("Another program has the file open and does not let it be replaced."),
+                tl!(
+                    "The changes are still in the window. Close the file in that program and save again; File ▸ Save As… saves them under another name."
+                ),
+            ),
+            Some(SystemError::Denied) => (
+                tl!("DiscCraft may not write the file or in its folder."),
+                save_as,
+            ),
+            Some(SystemError::Full) => (
+                tl!("The drive is full."),
+                tl!(
+                    "The changes are still in the window. Make room on the drive and save again; File ▸ Save As… saves them on another drive."
+                ),
+            ),
+            _ => return (error.to_owned(), save_as.to_owned()),
+        },
+    };
+    (reason.to_owned(), advice.to_owned())
 }
 
 impl DiscCraftApp {
@@ -74,19 +131,17 @@ impl DiscCraftApp {
 
     /// Says that the project could not be saved to `path`.
     pub(crate) fn tell_not_saved(&mut self, path: &Path, error: &str) {
+        let (reason, advice) = why_not_saved(path, error);
         self.status = tlf!(
             "Could not save {path}: {reason}",
             path = path.display(),
-            reason = error
+            reason = reason
         );
         self.project_failure = Some(ProjectFailure {
             title: tl!("Project Not Saved").to_owned(),
             path: path.to_path_buf(),
-            reason: error.to_owned(),
-            advice: Some(
-                tl!("The changes are still in the window. File ▸ Save As… saves them under another name or in another folder.")
-                    .to_owned(),
-            ),
+            reason,
+            advice: Some(advice),
         });
     }
 
@@ -349,5 +404,137 @@ mod tests {
         assert!(window.shows(tl!("Build Failed")) && !window.shows(title));
         let _ = window.click(tl!("OK"));
         assert!(window.shows(title) && !window.shows(tl!("Build Failed")));
+    }
+
+    /// Whether the window says that the project was not saved to `path`, `reason` and `advice`, and keeps the changes;
+    /// then OK.
+    fn not_saved(window: &mut Window, path: &Path, reason: &str, advice: &str) {
+        let _ = window.run("timeline.create", json!({ "name": "New" }));
+        window.app.save_project(false);
+        let _ = window.settle();
+        for text in [tl!("Project Not Saved"), reason, advice] {
+            assert!(window.shows(text), "{text}: {:?}", window.shown);
+        }
+        assert!(window.app.session.dirty);
+        assert_eq!(
+            window.app.status,
+            tlf!(
+                "Could not save {path}: {reason}",
+                path = path.display(),
+                reason = reason
+            )
+        );
+        let _ = window.click(tl!("OK"));
+    }
+
+    /// M6.1502: a save that fails says why and what to do now, from what is at the file's place: a read-only file, a
+    /// folder that went, a file another program holds, a folder of the file's name; by the system's error a folder that
+    /// may not be written and a full drive. All were the system's words ("access denied" for the first and the
+    /// fourth), of the temporary file's name for a folder that went. A project held by another program says so when it
+    /// is opened again too (to leave the changes).
+    #[test]
+    fn why_a_save_failed_is_told() {
+        let dir = TempDir::new("failures-why-save").unwrap();
+        let folder = dir.join("Folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("Project.dcproj");
+        let mut window = Window::new();
+        let _ = window.run("file.saveAs", json!({ "path": &path }));
+        let save_as = tl!(
+            "The changes are still in the window. File ▸ Save As… saves them under another name or in another folder."
+        );
+
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions.clone()).unwrap();
+        not_saved(
+            &mut window,
+            &path,
+            tl!("The file is read-only."),
+            tl!(
+                "The changes are still in the window. Clear the file's read-only setting and save again; File ▸ Save As… saves them under another name."
+            ),
+        );
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        let moved = dir.join("Moved");
+        std::fs::rename(&folder, &moved).unwrap();
+        not_saved(
+            &mut window,
+            &path,
+            tl!(
+                "The folder is not there. It was moved, renamed or deleted, or its drive is not connected."
+            ),
+            tl!(
+                "The changes are still in the window. Connect the drive and save again; File ▸ Save As… saves them in another folder."
+            ),
+        );
+        std::fs::rename(&moved, &folder).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            not_saved(
+                &mut window,
+                &path,
+                tl!("Another program has the file open and does not let it be replaced."),
+                tl!(
+                    "The changes are still in the window. Close the file in that program and save again; File ▸ Save As… saves them under another name."
+                ),
+            );
+            window.app.session.dirty = false;
+            window.app.open_or_tell(&path);
+            let _ = window.settle();
+            assert!(
+                window.shows(tl!(
+                    "Another program has the file open and does not let it be read. Close it there and open the project again."
+                )),
+                "{:?}",
+                window.shown
+            );
+            let _ = window.click(tl!("OK"));
+            drop(held);
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        not_saved(
+            &mut window,
+            &path,
+            tl!("A folder has the project's file name."),
+            save_as,
+        );
+        std::fs::remove_dir(&path).unwrap();
+
+        // The system's errors where nothing at the file's place tells more.
+        let (denied, full, other) = if cfg!(windows) {
+            ("5", "112", "1117")
+        } else {
+            ("13", "28", "5")
+        };
+        let error =
+            |number: &str| format!("io error at {}: no (os error {number})", path.display());
+        assert_eq!(
+            super::why_not_saved(&path, &error(denied)),
+            (
+                tl!("DiscCraft may not write the file or in its folder.").to_owned(),
+                save_as.to_owned()
+            )
+        );
+        assert_eq!(
+            super::why_not_saved(&path, &error(full)).0,
+            tl!("The drive is full.")
+        );
+        assert_eq!(
+            super::why_not_saved(&path, &error(other)),
+            (error(other), save_as.to_owned())
+        );
     }
 }

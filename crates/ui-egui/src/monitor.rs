@@ -134,6 +134,18 @@ pub(crate) struct PreviewState {
     pub(crate) popup_available: bool,
     /// M13.19: プレーヤーが再生している、視聴制限のチャプターのあるタイトルの版（0 はどのチャプターもそのまま）。
     pub(crate) variant: Option<usize>,
+    /// M6.1538: how the menu on screen plays (in a preview of the project).
+    pub(crate) menu_play: Option<MenuPlay>,
+}
+
+/// One play of a menu, as the preview's navigation tells it (M6.1538).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MenuPlay {
+    /// Another with every play.
+    pub(crate) number: u64,
+    /// Where in the menu it starts and ends, seconds (`None`: the menu stays).
+    pub(crate) from: f64,
+    pub(crate) seconds: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -930,14 +942,19 @@ impl DiscCraftApp {
         }
     }
 
+    /// A key of the remote; M6.1528: what was made ready to come next may not be that any more.
     pub(crate) fn send_remote(&mut self, key: RemoteKey) {
         let before = self.preview.label.clone();
         let Some(state) = self.run_query("preview.key", json!({ "key": key.param() })) else {
             return;
         };
-
+        let play = self.preview.menu_play;
         let popup_before = self.preview.popup.is_some();
         self.preview = parse_preview_state(&state);
+        // (A menu that plays on, another button of it chosen, goes on as it did.)
+        if play.is_none() || play != self.preview.menu_play {
+            self.forget_preview_next();
+        }
         // Blu-ray のポップアップを出した / 閉じたのは、何も起きなかったのではない。
         let popup_changed = popup_before != self.preview.popup.is_some();
         if key == RemoteKey::Menu && self.preview.label == before && !popup_changed {
@@ -1069,6 +1086,13 @@ pub(crate) fn parse_preview_state(value: &Value) -> PreviewState {
             .and_then(|n| u16::try_from(n).ok())?;
         let button = small(popup.get("button"))?;
         Some(PreviewMenu { pgcn, button })
+    });
+    state.menu_play = value.get("menuPlay").and_then(|play| {
+        Some(MenuPlay {
+            number: play.get("play")?.as_u64()?,
+            from: play.get("from")?.as_f64()?,
+            seconds: play.get("seconds")?.as_f64(),
+        })
     });
     let subtitle = value.get("subtitle");
     state.subtitle = subtitle
@@ -1236,6 +1260,7 @@ mod tests {
             layer_break: None,
             left_off: Vec::new(),
             warnings: Vec::new(),
+            other_discs: Vec::new(),
         };
         let iso = dir.join("disc.iso");
         std::fs::write(&iso, b"x").unwrap();

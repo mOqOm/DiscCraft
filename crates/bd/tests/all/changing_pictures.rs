@@ -330,6 +330,36 @@ fn a_short_part_among_many_key_pictures_is_seen() {
         let video = parts(h264, [narrow, ("704x576", "4:3")], "h264.ts");
         let others = disccraft_transcode::other_kinds(&video);
         assert!(is_short(&others), "h264.ts: {others:?}");
+        // M6.1503: and in a Matroska and an MP4 file, of whose key pictures 1,024 were looked at (all of them now).
+        for name in ["h264.mkv", "h264.mp4"] {
+            let copied = dir.join(name);
+            assert!(run(&ffmpeg, "-i @ -c copy @", &[&video, &copied]), "{name}");
+            let others = disccraft_transcode::other_kinds(&copied);
+            assert!(is_short(&others), "{name}: {others:?}");
+        }
+        // The window does not wait for it: it is told nothing changes and is looked at on a thread of its own, as its long
+        // GOPs are, until it is known.
+        let copied = dir.join("window.mp4");
+        assert!(
+            run(&ffmpeg, "-i @ -c copy @", &[&video, &copied]),
+            "window.mp4"
+        );
+        let _no_wait = disccraft_transcode::NoWait::begin(true);
+        let before = disccraft_transcode::not_waited();
+        assert_eq!(*disccraft_transcode::other_kinds(&copied), []);
+        assert_eq!(disccraft_transcode::not_waited(), before + 1);
+        // (Not waited for either, or found meanwhile: none in a file of key pictures alone.)
+        assert!(disccraft_transcode::long_groups(&copied).groups.is_empty());
+        let started = std::time::Instant::now();
+        while disccraft_transcode::looking_at_kinds(&copied) {
+            assert!(started.elapsed().as_secs() < 60, "still looked at");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!disccraft_transcode::look_at_kinds(&copied));
+        let waited = disccraft_transcode::not_waited();
+        let others = disccraft_transcode::other_kinds(&copied);
+        assert!(is_short(&others), "window.mp4: {others:?}");
+        assert_eq!(disccraft_transcode::not_waited(), waited);
     } else {
         eprintln!("ffmpeg cannot make H.264 (no libx264?); skipping its part");
     }
