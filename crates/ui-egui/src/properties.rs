@@ -2651,12 +2651,17 @@ impl DiscCraftApp {
             if response.has_focus() {
                 self.focus_rename = false;
             }
-            // M6.593: Enter, Tab or a click elsewhere (a text typed and left with a click was lost).
-            if response.committed() && self.button_label != button.label {
+            // M6.593: Enter, Tab or a click elsewhere (a text typed and left with a click was lost). M6.1578
+            // (docs/encore-behavior.md 9.138): not a click on the menu bar, as the Name field.
+            let held =
+                response.committed() && !response.submitted() && self.bar_takes_typing(ui.ctx());
+            self.typing_held |= held;
+            let committed = response.committed() && !held;
+            if committed && self.button_label != button.label {
                 self.set_button_label(id, index);
             }
             // M6.1511: Escape puts the text back, as in Encore.
-            if response.escaped() && !response.committed() {
+            if response.escaped() && !committed {
                 self.button_label.clone_from(&button.label);
             }
             // M6.593: kept with its button until it is committed (a click that deselects the button runs first).
@@ -2665,7 +2670,10 @@ impl DiscCraftApp {
                 matches!(pending, Some(crate::app::PendingText::ButtonText { menu, button, .. })
                     if *menu == id && *button == index)
             };
-            if !response.committed() && response.typing() && self.button_label != button.label {
+            if !committed
+                && (response.typing() || self.typing_held)
+                && self.button_label != button.label
+            {
                 self.pending_text = Some(crate::app::PendingText::ButtonText {
                     menu: id,
                     button: index,
@@ -4091,38 +4099,22 @@ impl DiscCraftApp {
         if self.combined.is_some() {
             return;
         }
-        // 新規（今の色に名前を付けてプロジェクトに持つ）と 削除。
-        let name_id = egui::Id::unique(("color_set_name", owner, id));
-        let notice_id = egui::Id::unique(("color_set_notice", owner, id));
-        let mut new_name = ui
-            .data(|data| data.get_temp::<String>(name_id))
-            .unwrap_or_default();
+        // 新規（今の色に名前を付けてプロジェクトに持つ）と 削除。M6.1562: 新規 は Encore と同じく「新しいカラーセット」の
+        // ダイアログで名前を聞く（初めは「‹今のセット› のコピー」）。それまではここに名前の欄があった。
         let (mut save, mut delete) = (false, false);
         ui.horizontal(|ui| {
-            prop_label(ui, tl!("Name:"));
-            wrapped_rest(ui, |ui| {
-                let width = field_beside(ui, &[tl!("New"), tl!("Delete")]);
-                let _ =
-                    ui.add(crate::widgets::Text::singleline(&mut new_name).desired_width(width));
-                save = ui
-                    .add_enabled(
-                        !new_name.trim().is_empty(),
-                        crate::widgets::button(tl!("New")),
-                    )
-                    .clicked();
-                delete = ui
-                    .add_enabled(matching.is_some(), crate::widgets::button(tl!("Delete")))
-                    .clicked();
-            });
+            prop_label(ui, "");
+            save = ui.push_button(tl!("New…")).clicked();
+            delete = ui
+                .add_enabled(matching.is_some(), crate::widgets::button(tl!("Delete")))
+                .clicked();
         });
         if save {
-            if self
-                .run_command("colorset.save", json!({ owner: id, "name": new_name }))
-                .is_some()
-            {
-                new_name.clear();
-                ui.data_mut(|data| data.remove::<String>(notice_id));
-            }
+            self.ask_new_color_set(
+                crate::color_set_dialog::NewSetOf::Subtitles { owner, id },
+                &shown,
+                None,
+            );
         } else if delete && let Some(name) = &matching {
             // M6.1374: as in Encore, after its question (Yes / No).
             self.pending_set_removal = Some(crate::confirm::PendingSetRemoval {
@@ -4130,7 +4122,6 @@ impl DiscCraftApp {
                 name: name.clone(),
             });
         }
-        ui.data_mut(|data| data.insert_temp(name_id, new_name));
         let pending_id = egui::Id::unique(("subtitle_colors_edit", command, id));
         let mut edit = ui
             .data(|data| data.get_temp::<disccraft_project::SubtitleColorSet>(pending_id))
@@ -4259,18 +4250,14 @@ impl DiscCraftApp {
                 let _ = self.run_command(command, json!({ owner: id, "groups": null }));
             }
         });
-        if let Some(notice) = ui.data(|data| data.get_temp::<String>(notice_id)) {
-            ui.label(notice);
-        }
     }
 
     /// Exports (`export`, with the name the file gives the set) or imports the subtitle colour set of `owner` `id` to
     /// or from the file chosen. M6.1329: as in Encore (and its Menu Color Set dialog, M6.1318), an imported set joins
-    /// the project's named sets under the file's name; when a set has that name already, Encore's message says so and
-    /// "Copy of" the name waits in the Name field for New.
+    /// the project's named sets under the file's name; when a set has that name already, the colours are the timeline's
+    /// own, and M6.1562: New Color Set asks for a name, at first "Copy of" the file's, under Encore's message.
     pub(crate) fn subtitle_colors_file(
         &mut self,
-        ctx: &egui::Context,
         (owner, id): (&'static str, u64),
         export: Option<String>,
         path: &std::path::Path,
@@ -4289,31 +4276,28 @@ impl DiscCraftApp {
         }
         let Some(read) = self.run_command(
             "colorset.import",
-            json!({ owner: id, "path": path.to_string_lossy() }),
+            // (M6.1570: a set named as the list shows the default by could not be told from it: New refuses it too.)
+            json!({
+                owner: id,
+                "path": path.to_string_lossy(),
+                "reserved": [tl!("Timeline Default")],
+            }),
         ) else {
             return;
         };
-        let name_id = egui::Id::unique(("color_set_name", owner, id));
-        let notice_id = egui::Id::unique(("color_set_notice", owner, id));
         let name = read
             .get("name")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         let taken = read.get("taken").and_then(serde_json::Value::as_bool) == Some(true);
-        ctx.data_mut(|data| {
-            if taken {
-                data.insert_temp(name_id, tlf!("Copy of {name}", name = name));
-                data.insert_temp(
-                    notice_id,
-                    tlf!(
-                        "Color set name “{name}” is already used. Assign a new name for the imported color set.",
-                        name = name
-                    ),
-                );
-            } else {
-                data.remove::<String>(notice_id);
-            }
-        });
+        if taken {
+            let notice = crate::color_set_dialog::taken_notice(name);
+            self.ask_new_color_set(
+                crate::color_set_dialog::NewSetOf::Subtitles { owner, id },
+                name,
+                Some(notice),
+            );
+        }
     }
 
     /// タイムラインビューアで選んだ字幕（`id` のタイムラインの、字幕トラックと字幕の番号）。
@@ -4482,6 +4466,11 @@ impl DiscCraftApp {
                     if link == current && differing.is_none() {
                         entry = entry.closed_label(current_label.clone());
                     }
+                    if link != current
+                        && let Some(why) = link_not_for(&port, link)
+                    {
+                        entry = entry.enabled(false).disabled_reason(why);
+                    }
                     choice.add_entry(entry);
                 }
                 #[cfg(test)]
@@ -4503,6 +4492,13 @@ impl DiscCraftApp {
                     // The field names the link's streams too.
                     entry = entry.closed_label(current_label.clone());
                 }
+                // M6.1567: shown grey, with why (the disc's fields' Last menu); but the link the field has (from a
+                // project made before) stays as it was, so that the field shows it.
+                if link != current
+                    && let Some(why) = link_not_for(&port, link)
+                {
+                    entry = entry.enabled(false).disabled_reason(why);
+                }
                 choice.add_entry(entry);
             }
             let field = choice.show(ui);
@@ -4519,9 +4515,7 @@ impl DiscCraftApp {
                     Port::MainTimeline => Pick::Whole,
                     _ => Pick::Targets,
                 };
-                if let Some(link) =
-                    self.link_menu(ui, current, targets, link_back_here(&port), pick)
-                {
+                if let Some(link) = self.link_menu(ui, current, targets, &port, pick) {
                     selected = Some(link);
                 }
                 ui.divider();
@@ -4534,18 +4528,22 @@ impl DiscCraftApp {
         selected
     }
 
-    /// The ▶ menu of a link field. `here` is where "Link Back to Here" goes ([`link_back_here`]). `pick`: what it takes
-    /// of a timeline's chapters and a chapter playlist's entries ([`Pick`]). Returns the chosen link.
+    /// The ▶ menu of the link field `port`, which "Link Back to Here" comes back to ([`link_back_here`]). `pick`: what it
+    /// takes of a timeline's chapters and a chapter playlist's entries ([`Pick`]). Returns the chosen link. (M6.1567: what
+    /// the field does not take, [`link_not_for`], is grey, with why, and is not pasted.)
     pub(crate) fn link_menu(
         &mut self,
         ui: &mut Ui,
         current: &Link,
         targets: &[(String, Link)],
-        here: Option<Link>,
+        port: &Port,
         pick: Pick,
     ) -> Option<Link> {
         let mut chosen = None;
-        let allowed = |link: &Link| targets.iter().any(|(_, target)| target == link);
+        let here = link_back_here(port);
+        let allowed = |link: &Link| {
+            targets.iter().any(|(_, target)| target == link) && link_not_for(port, link).is_none()
+        };
         // Encore's ▶ starts with Cut: the link goes to the clipboard and the field is not set.
         if ui
             .menu_item_enabled(
@@ -4706,13 +4704,16 @@ impl DiscCraftApp {
         }
         // Encore's order: Return to Last Menu, Resume (a menu's buttons and end action only), Stop.
         for link in [Link::LastMenu, Link::Resume, Link::Stop] {
-            if ui
+            let row = ui
                 .add_enabled_ui(allowed(&link), |ui| {
                     ui.menu_check(*current == link, link_label(&project, &link))
                 })
-                .inner
-                .clicked()
-            {
+                .inner;
+            let row = match link_not_for(port, &link) {
+                Some(why) => row.disabled_tip(why),
+                None => row,
+            };
+            if row.clicked() {
                 chosen = Some(link);
             }
         }
@@ -4866,6 +4867,19 @@ pub(crate) fn with_resume(targets: &[(String, Link)]) -> Vec<(String, Link)> {
         .map_or(with.len(), |index| index.saturating_add(1));
     with.insert(at, (tl!("Resume").to_string(), Link::Resume));
     with
+}
+
+/// M6.1567, as Encore's (docs/encore-behavior.md 9.116; the user's decision of 2026-12-26): why the field `port` does not
+/// take `link`, which its list, its ▶ and Specify Link… show grey: the disc's First Play and Override have no Return to
+/// Last Menu, as no menu has played when the disc starts. A project that has it keeps it, shown in the field and built
+/// as before, and the commands still take it.
+pub(crate) fn link_not_for(port: &Port, link: &Link) -> Option<&'static str> {
+    match (port, link) {
+        (Port::FirstPlay | Port::DiscOverride, Link::LastMenu) => Some(tl!(
+            "No menu has played yet when the disc starts, so there is no last menu to go back to"
+        )),
+        _ => None,
+    }
 }
 
 /// Where Encore's "Link Back to Here" sends the field `port` (M6.527): back to the item the field belongs to. A
@@ -6337,6 +6351,231 @@ mod menu_override_tests {
             .find(|(_, node)| node.role() == Role::ComboBox && node.label() == Some("Override"))
             .unwrap();
         assert_eq!(node.value(), Some("Stop"));
+    }
+}
+
+#[cfg(test)]
+mod disc_last_menu_tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+    use crate::app::Selection;
+    use crate::flowchart::{NodeId, Port};
+    use crate::ui_test::Window;
+    use crate::workspace::Panel;
+    use disccraft_project::{Link, TimelineId};
+    use egui::accesskit::Role;
+
+    const WHY: &str =
+        "No menu has played yet when the disc starts, so there is no last menu to go back to";
+
+    /// The screen box of the accessibility node `node`.
+    fn bounds(node: &egui::accesskit::Node) -> egui::Rect {
+        let at = node.bounds().unwrap();
+        egui::Rect::from_min_max(
+            egui::pos2(at.x0 as f32, at.y0 as f32),
+            egui::pos2(at.x1 as f32, at.y1 as f32),
+        )
+    }
+
+    /// The Disc sheet's link field `label`: its box, and the box of its ▶ (the "Link" button on its row).
+    fn field(window: &Window, label: &str) -> (egui::Rect, egui::Rect) {
+        let (_, node) = (window.told().iter())
+            .find(|(_, node)| node.role() == Role::ComboBox && node.label() == Some(label))
+            .unwrap_or_else(|| panic!("no {label} field"));
+        let field = bounds(node);
+        let arrow = (window.told().iter())
+            .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Link"))
+            .map(|(_, node)| bounds(node))
+            .find(|arrow| field.y_range().contains(arrow.center().y))
+            .unwrap_or_else(|| panic!("no ▶ beside {label}"));
+        (field, arrow)
+    }
+
+    /// The last node named `name`: whether it is grey, and its description (the tip of a grey row).
+    fn row(window: &Window, name: &str) -> (bool, String) {
+        let node = window
+            .told_as(name)
+            .unwrap_or_else(|| panic!("no {name:?}: {:?}", window.shown));
+        (
+            node.is_disabled(),
+            node.description().unwrap_or_default().to_owned(),
+        )
+    }
+
+    fn close(window: &mut Window) {
+        let _ = window.press(egui::Key::Escape, egui::Modifiers::NONE);
+        let _ = window.pass(vec![egui::Event::PointerGone]);
+        let _ = window.settle();
+    }
+
+    /// The disc's First Play and Override.
+    fn disc_links(window: &Window) -> (Link, Option<Link>) {
+        let settings = &window.app.session.project.settings;
+        (
+            settings.first_play.clone(),
+            settings.first_play_override.clone(),
+        )
+    }
+
+    /// A window with a timeline that the First Play plays (`start`), the Disc sheet shown.
+    fn disc_sheet() -> (Window, u64, Link) {
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        let timeline = window.timeline_with_video();
+        let start = Link::Timeline {
+            id: TimelineId(timeline),
+            chapter: 0,
+        };
+        // (The commands leave the First Play not set; the window sets it to the first timeline made.)
+        window.app.set_first_play(&start);
+        window.app.select(Selection::None);
+        window.app.show_panel(Panel::Disc);
+        let _ = window.pass(vec![egui::Event::PointerGone]);
+        let _ = window.settle();
+        assert_eq!(disc_links(&window), (start.clone(), None));
+        (window, timeline, start)
+    }
+
+    /// The field `label`'s list: Last menu is there, and neither a click on it nor the keys (the list open, the arrow
+    /// keys towards it: Not set, Stop, Last menu, the chapter First Play plays; Enter) choose it.
+    fn not_in_the_list(window: &mut Window, label: &str, start: &Link) {
+        let before = disc_links(window);
+        let (at, _) = field(window, label);
+        let _ = window.click_at(at.center(), egui::PointerButton::Primary);
+        let (_, last) = (window.shown.iter())
+            .find(|(text, rect)| text == "Last menu" && rect.top() >= at.top())
+            .cloned()
+            .unwrap_or_else(|| panic!("{label}: no Last menu in the list: {:?}", window.shown));
+        let _ = window.click_at(last.center(), egui::PointerButton::Primary);
+        assert_eq!(disc_links(window), before, "{label}: the list's Last menu");
+        close(window);
+        let id = (window.told().iter())
+            .find(|(_, node)| node.role() == Role::ComboBox && node.label() == Some(label))
+            .map(|(id, _)| *id)
+            .unwrap();
+        window.ask_of(id, egui::accesskit::Action::Focus);
+        let _ = window.press(egui::Key::Space, egui::Modifiers::NONE);
+        let (key, times) = match label {
+            "First Play" => (egui::Key::ArrowUp, 1),
+            _ => (egui::Key::ArrowDown, 2),
+        };
+        for _ in 0..times {
+            let _ = window.press(key, egui::Modifiers::NONE);
+        }
+        let _ = window.press(egui::Key::Enter, egui::Modifiers::NONE);
+        let keyed = disc_links(window);
+        assert!(
+            keyed.0 != Link::LastMenu && keyed.1 != Some(Link::LastMenu),
+            "{label}: the keys chose Last menu"
+        );
+        close(window);
+        window.app.set_first_play(start);
+        let _ = window.app.run_link_command_pub(
+            "nav.setFirstPlayOverride",
+            serde_json::json!({}),
+            &Link::NotSet,
+        );
+        let _ = window.settle();
+        assert_eq!(disc_links(window), before, "{label}");
+    }
+
+    /// The field `label`'s ▶: Last menu is grey with why, not pasted, and a click on it sets nothing.
+    fn not_in_the_arrow(window: &mut Window, label: &str) {
+        let before = disc_links(window);
+        let (_, arrow) = field(window, label);
+        window.app.link_clipboard = Some(Link::LastMenu);
+        let _ = window.click_at(arrow.center(), egui::PointerButton::Primary);
+        assert_eq!(row(window, "Last menu"), (true, WHY.to_owned()), "{label}");
+        assert!(row(window, "Paste").0, "{label}: Last menu is not pasted");
+        let (_, last) = (window.shown.iter())
+            .rfind(|(text, _)| text == "Last menu")
+            .cloned()
+            .unwrap();
+        let _ = window.click_at(last.center(), egui::PointerButton::Primary);
+        assert_eq!(disc_links(window), before, "{label}: the ▶'s Last menu");
+        close(window);
+    }
+
+    /// The link the dialog has chosen, while it is open.
+    fn chosen(window: &Window) -> Option<Link> {
+        (window.app.link_dialog.as_ref()).map(|dialog| dialog.chosen.clone())
+    }
+
+    /// Specify Link… of the field `label`: Last menu is grey with why; neither its click nor Enter in the filter
+    /// chooses it.
+    fn not_in_the_dialog(window: &mut Window, label: &str) {
+        let before = disc_links(window);
+        let (_, arrow) = field(window, label);
+        let _ = window.click_at(arrow.center(), egui::PointerButton::Primary);
+        let _ = window.click("Specify Link…");
+        let was = chosen(window);
+        assert!(was.is_some(), "{label}: no dialog");
+        assert_eq!(row(window, "Last menu"), (true, WHY.to_owned()), "{label}");
+        let _ = window.click("Last menu");
+        assert_eq!(chosen(window), was, "{label}: the dialog's Last menu");
+        let _ = window.type_into("Filter", "Last menu");
+        let entered = chosen(window);
+        assert_ne!(
+            entered,
+            Some(Link::LastMenu),
+            "{label}: Enter in the filter"
+        );
+        if entered.is_some() {
+            let _ = window.click("Cancel");
+        }
+        assert!(window.app.link_dialog.is_none());
+        assert_eq!(disc_links(window), before, "{label}");
+    }
+
+    /// M6.1567 (docs/encore-behavior.md 9.116; the user's decision of 2026-12-26): as Encore's, the disc's First Play and
+    /// Override do not take Return to Last Menu (Last menu): it is grey in the field's list, its ▶ (and is not pasted)
+    /// and Specify Link…, with why, and the mouse, the keys and Enter in the dialog's filter pass it by. DiscCraft let it
+    /// be chosen.
+    #[test]
+    fn the_discs_first_play_and_override_have_no_last_menu() {
+        let (mut window, _, start) = disc_sheet();
+        for label in ["First Play", "Override"] {
+            not_in_the_list(&mut window, label, &start);
+            not_in_the_arrow(&mut window, label);
+            not_in_the_dialog(&mut window, label);
+        }
+    }
+
+    /// M6.1567: another field (a timeline's End Action) still takes Last menu, and so do the commands of the disc's
+    /// fields; a project that has it there (one saved before) keeps it, shown in the field.
+    #[test]
+    fn the_last_menu_stays_where_it_was() {
+        let (mut window, timeline, start) = disc_sheet();
+        window.app.open_link_dialog_for(
+            Port::EndAction(NodeId::Timeline(TimelineId(timeline))),
+            &Link::NotSet,
+        );
+        let _ = window.settle();
+        assert!(!row(&window, "Last menu").0);
+        let _ = window.click("Last menu");
+        assert_eq!(chosen(&window), Some(Link::LastMenu));
+        let _ = window.click("Cancel");
+
+        let shown = |window: &Window, label: &str| {
+            (window.told().iter())
+                .find(|(_, node)| node.role() == Role::ComboBox && node.label() == Some(label))
+                .and_then(|(_, node)| node.value())
+                .map(str::to_owned)
+        };
+        window.app.set_first_play(&Link::LastMenu);
+        let _ = window.settle();
+        assert_eq!(disc_links(&window), (Link::LastMenu, None));
+        assert_eq!(shown(&window, "First Play").as_deref(), Some("Last menu"));
+        window.app.set_first_play(&start);
+        let _ = window.app.run_link_command_pub(
+            "nav.setFirstPlayOverride",
+            serde_json::json!({}),
+            &Link::LastMenu,
+        );
+        let _ = window.settle();
+        assert_eq!(shown(&window, "Override").as_deref(), Some("Last menu"));
+        assert_eq!(disc_links(&window), (start, Some(Link::LastMenu)));
     }
 }
 

@@ -29,7 +29,7 @@ use editing::params::{Dice, parameters};
 
 /// Commands not run here: those that change no project or leave the one being edited are not edits; a disc to import
 /// from, a FilmCraft project, an image script and an EffectCraft project are not among the files.
-const LEFT_OUT: [&str; 9] = [
+const LEFT_OUT: [&str; 8] = [
     // The window fixes it once the project is made, as Encore does.
     "disc.setStandard",
     "timeline.importBluray",
@@ -39,7 +39,6 @@ const LEFT_OUT: [&str; 9] = [
     "subtitle.importImageScript",
     "asset.setComposition",
     "flowchart.link",
-    "asset.setPath",
 ];
 
 fn number(variable: &str, usual: u64) -> u64 {

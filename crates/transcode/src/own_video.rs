@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Once};
 
-use craft_media::isobmff::{CodecConfig, SampleEntry};
+use craft_media::isobmff::{self, CodecConfig, SampleEntry};
 use filmcraft_codecs::video::{DecodedFrame, VideoDecoder};
 use filmcraft_codecs::{CodecError, Result as CodecResult};
 use filmcraft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
@@ -24,6 +24,7 @@ use filmcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 
 use disccraft_lossless::{animation, huffyuv, utvideo};
+use disccraft_photo::WideColours;
 
 use crate::container_colour::ContainerColour;
 
@@ -162,6 +163,21 @@ pub(crate) trait FrameDecoder: Send {
 pub(crate) fn decoder(
     format: Format,
     extra: &[u8],
+    size: (u32, u32),
+    colour: ContainerColour,
+) -> Result<Box<dyn FrameDecoder>, String> {
+    let inner = plain_decoder(format, extra, size, colour)?;
+    Ok(if is_wide_rgb(&colour) {
+        Box::new(WideRgb(inner, colour))
+    } else {
+        inner
+    })
+}
+
+/// [`decoder`], whose pictures of 8-bit RGB are in no colours but sRGB's.
+fn plain_decoder(
+    format: Format,
+    extra: &[u8],
     (width, height): (u32, u32),
     colour: ContainerColour,
 ) -> Result<Box<dyn FrameDecoder>, String> {
@@ -226,6 +242,63 @@ pub(crate) fn decoder(
                 })
                 .map_err(|error| format!("UT Video: {error}"))
         }
+    }
+}
+
+/// M6.1581: whether RGB pictures in a container that says `colour` are in HDR's or wide colours, as [`deep_rgb`] takes it.
+fn is_wide_rgb(colour: &ContainerColour) -> bool {
+    WideColours::of(rgb_colours(colour)).is_some()
+}
+
+/// M6.1581: whether RGB in a container that says `colour` may be read otherwise than before ([`rgb_read_otherwise`]).
+pub(crate) fn may_be_read_otherwise(colour: &ContainerColour) -> bool {
+    is_wide_rgb(colour) || rgb_planes(colour) != RGB_PLANES
+}
+
+/// M6.1581: whether the pictures of a video of `format` in a container that says `colour`, whose first coded frame is
+/// `frame`, are RGB read otherwise than before: 8-bit RGB in HDR's or wide colours, whose numbers were taken for sRGB's,
+/// and RGB of more bits that the media reader says is in another matrix or range than it was made in.
+pub(crate) fn rgb_read_otherwise(
+    (format, setup, size, colour): (Format, &[u8], (u32, u32), ContainerColour),
+    frame: &[u8],
+) -> bool {
+    // (A matrix no decoder takes on its own tells the pictures made of RGB.)
+    let asked = ContainerColour {
+        planes: Some((Matrix::Bt2020Ncl, Range::Full)),
+        ..ContainerColour::default()
+    };
+    // (Asked before the file is opened: a damaged frame is of no kind.)
+    let picture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        plain_decoder(format, setup, size, asked)
+            .and_then(|mut decoder| decoder.decode(frame, Tick(0)))
+            .ok()
+    }));
+    picture
+        .ok()
+        .flatten()
+        .is_some_and(|picture| match picture.data {
+            PixelData::Rgba8(_) => is_wide_rgb(&colour),
+            _ => picture.color.matrix == Matrix::Bt2020Ncl && rgb_planes(&colour) != RGB_PLANES,
+        })
+}
+
+/// M6.1581: the pictures of a decoder of a file that says HDR's or wide colours: those of 8-bit RGB are given in them, as
+/// those of more bits are ([`deep_rgb`]). They were taken for sRGB's: the colours of a film in PQ came out pale.
+struct WideRgb(Box<dyn FrameDecoder>, ContainerColour);
+
+impl FrameDecoder for WideRgb {
+    fn decode(&mut self, frame: &[u8], pts: Tick) -> Result<VideoFrame, String> {
+        let mut frame = self.0.decode(frame, pts)?;
+        if let PixelData::Rgba8(rgba) = &frame.data {
+            let pixels = rgba.as_chunks::<4>().0;
+            let [r, g, b, a] = [0, 1, 2, 3].map(|at: usize| -> Vec<u16> {
+                let samples = pixels.iter().filter_map(|pixel| pixel.get(at));
+                samples.map(|sample| u16::from(*sample)).collect()
+            });
+            let alpha = a.iter().any(|alpha| *alpha != 255).then_some(&a[..]);
+            (frame.data, frame.color) = deep_rgb([&r, &g, &b], alpha, 8, &self.1);
+        }
+        Ok(frame)
     }
 }
 
@@ -458,8 +531,32 @@ impl FrameDecoder for RgbFrames {
     }
 }
 
-/// M6.796: R'G'B' samples of 9 to 16 `bits` (a plane each, and perhaps an alpha one) as 16-bit 4:4:4 Y'CbCr in BT.709's
-/// matrix at 16–235, which the conversions bring to the disc's 8 bits in one step. They had been made 8-bit RGBA, their
+/// The colours of RGB pictures in a container that says `container`: its transfer where it is an HDR one, and its
+/// primaries. As the planes [`deep_rgb`] makes ([`rgb_planes`]).
+fn rgb_colours(container: &ContainerColour) -> ColorInfo {
+    let (matrix, range) = rgb_planes(container);
+    ColorInfo {
+        primaries: container.primaries.unwrap_or(Primaries::Bt709),
+        transfer: match container.transfer {
+            Some(transfer @ (Transfer::Pq | Transfer::Hlg)) => transfer,
+            _ => Transfer::Bt709,
+        },
+        matrix,
+        range,
+    }
+}
+
+/// The matrix and range the planes made of RGB are in, where nothing else is asked for.
+const RGB_PLANES: (Matrix, Range) = (Matrix::Bt709, Range::Limited);
+
+/// The matrix and range of the planes made of RGB pictures in a container that says `container`: those the media reader
+/// says they are in.
+fn rgb_planes(container: &ContainerColour) -> (Matrix, Range) {
+    container.planes.unwrap_or(RGB_PLANES)
+}
+
+/// M6.796: R'G'B' samples of 8 to 16 `bits` (a plane each, and perhaps an alpha one) as 16-bit 4:4:4 Y'CbCr in BT.709's
+/// matrix at 16–235 (or in the matrix and range of [`rgb_planes`]), which the conversions bring to the disc's 8 bits in one step. They had been made 8-bit RGBA, their
 /// low bits cut off: every colour up to a step of 255 darker, and a gradient's steps as coarse as 8 bits'. `container`'s
 /// transfer where it is an HDR one, and its primaries, say what the colours are; its matrix and range are the RGB
 /// samples' (none, and full), not these planes'.
@@ -469,11 +566,18 @@ fn deep_rgb(
     bits: u32,
     container: &ContainerColour,
 ) -> (PixelData, ColorInfo) {
-    const KR: f32 = 0.2126;
-    const KB: f32 = 0.0722;
-    /// The luma's black and its span, and the chroma's middle and span, in 16 bits.
-    const LUMA: [f32; 2] = [16.0 * 256.0, 219.0 * 256.0];
-    const CHROMA: [f32; 2] = [128.0 * 256.0, 224.0 * 256.0];
+    let color = rgb_colours(container);
+    // (ITU-R BT.601, BT.709 and BT.2020: the weights of red and blue.)
+    let (kr, kb): (f32, f32) = match color.matrix {
+        Matrix::Bt709 => (0.2126, 0.0722),
+        Matrix::Bt601 => (0.299, 0.114),
+        Matrix::Bt2020Ncl => (0.2627, 0.0593),
+    };
+    // The luma's black and its span, and the chroma's middle and span, in 16 bits.
+    let (black, luma_span, middle, chroma_span): (f32, f32, f32, f32) = match color.range {
+        Range::Limited => (16.0 * 256.0, 219.0 * 256.0, 128.0 * 256.0, 224.0 * 256.0),
+        Range::Full => (0.0, 65_535.0, 32_768.0, 65_535.0),
+    };
     let top = f32::from(u16::MAX >> 16u32.saturating_sub(bits).min(15));
     let [r, g, b] = planes;
     let pixels = r.len().min(g.len()).min(b.len());
@@ -489,10 +593,10 @@ fn deep_rgb(
         .with_min_len(1 << 14)
         .for_each(|(((y, u), v), ((r, g), b))| {
             let [r, g, b] = [share(*r), share(*g), share(*b)];
-            let luma = KR * r + (1.0 - KR - KB) * g + KB * b;
-            *y = code(LUMA[0] + LUMA[1] * luma);
-            *u = code(CHROMA[0] + CHROMA[1] * (b - luma) / (2.0 * (1.0 - KB)));
-            *v = code(CHROMA[0] + CHROMA[1] * (r - luma) / (2.0 * (1.0 - KR)));
+            let luma = kr * r + (1.0 - kr - kb) * g + kb * b;
+            *y = code(black + luma_span * luma);
+            *u = code(middle + chroma_span * (b - luma) / (2.0 * (1.0 - kb)));
+            *v = code(middle + chroma_span * (r - luma) / (2.0 * (1.0 - kr)));
         });
     let alpha = alpha.map(|plane| {
         let of = |at: usize| plane.get(at).map_or(1.0, |value| share(*value));
@@ -504,15 +608,6 @@ fn deep_rgb(
         chroma: Chroma::C444,
         bits: 16,
         alpha,
-    };
-    let color = ColorInfo {
-        primaries: container.primaries.unwrap_or(Primaries::Bt709),
-        transfer: match container.transfer {
-            Some(transfer @ (Transfer::Pq | Transfer::Hlg)) => transfer,
-            _ => Transfer::Bt709,
-        },
-        matrix: Matrix::Bt709,
-        range: Range::Limited,
     };
     (data, color)
 }
@@ -975,7 +1070,6 @@ pub(crate) fn is_jpeg_in_mp4(entry: &SampleEntry) -> bool {
 /// M6.1507: whether the video of the MP4, 3GP or QuickTime file `path` is Motion JPEG that the media reader names `unknown`
 /// ([`is_jpeg_in_mp4`]: its first sample entry). False for any other file.
 pub(crate) fn has_jpeg_in_mp4(path: &std::path::Path) -> bool {
-    use craft_media::isobmff;
     let Ok(source) = std::fs::File::open(path) else {
         return false;
     };
@@ -993,6 +1087,18 @@ fn factory(entry: &SampleEntry) -> Option<CodecResult<Box<dyn VideoDecoder>>> {
     if is_jpeg_in_mp4(entry) {
         return Some(Ok(Box::new(filmcraft_codecs::video::MjpegDecoder)));
     }
+    let (format, extra, size, colour) = own_entry(entry)?;
+    Some(
+        decoder(format, &extra, size, colour)
+            .map(|inner| Box::new(ForReader { inner, format }) as Box<dyn VideoDecoder>)
+            .map_err(CodecError::Decode),
+    )
+}
+
+/// What [`decoder`] takes of a MOV / MP4 / 3GP track's sample entry; `None` for one of another format.
+pub(crate) fn own_entry(
+    entry: &SampleEntry,
+) -> Option<(Format, Vec<u8>, (u32, u32), ContainerColour)> {
     let format = if entry.format.0 == *b"rle " {
         Format::Animation
     } else {
@@ -1011,17 +1117,19 @@ fn factory(entry: &SampleEntry) -> Option<CodecResult<Box<dyn VideoDecoder>>> {
         (u32::from(video.width), u32::from(video.height))
     });
     // M6.664: the sample entry's `colr` box, for the formats that say nothing of their colours themselves.
-    let colour = entry
-        .video
-        .as_ref()
-        .and_then(|video| video.color.as_ref())
-        .map(ContainerColour::of_colr)
-        .unwrap_or_default();
-    Some(
-        decoder(format, &extra, size, colour)
-            .map(|inner| Box::new(ForReader { inner, format }) as Box<dyn VideoDecoder>)
-            .map_err(CodecError::Decode),
-    )
+    let colr = entry.video.as_ref().and_then(|video| video.color.as_ref());
+    let mut colour = colr.map(ContainerColour::of_colr).unwrap_or_default();
+    // M6.1581: the media reader puts the box's matrix (without one, that of the picture's height) and range over the
+    // pictures', RGB's too (found with FFV1 files under each box; without a box it leaves them).
+    if matches!(
+        colr,
+        Some(isobmff::ColorInfo::Nclx { .. } | isobmff::ColorInfo::Nclc { .. })
+    ) {
+        let by_height = colour_by_height(size.1 as usize).matrix;
+        let matrix = colour.matrix.unwrap_or(by_height);
+        colour.planes = Some((matrix, colour.range.unwrap_or(Range::Limited)));
+    }
+    Some((format, extra, size, colour))
 }
 
 /// The codec's setup data in a QuickTime visual sample entry's payload (`raw`, after its box header): the payload of

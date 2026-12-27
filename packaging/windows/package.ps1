@@ -8,6 +8,12 @@
 # Writes disccraft-<version>-windows-<arch>.msi (WiX Toolset 5, `wix` on the path) and
 # disccraft-<version>-windows-<arch>-portable.zip (the programs, the GUI's symbols and the documents, nothing
 # installed). Nothing is signed: SmartScreen asks before the installer first runs.
+#
+# M6.1607: the programs must load only libraries that every Windows 10 and 11 has
+# (packaging/windows/system-libraries.txt): a build with the Visual C++ runtime (one without
+# `-C target-feature=+crt-static`, which release.yml builds with) is refused, and so is an installer whose programs
+# would be (check-imports.ps1). 0.1.0-alpha.30 and earlier did not start without the Visual C++ Redistributable, nor on
+# an N edition of Windows without its Media Feature Pack.
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][ValidateSet('x64', 'arm64')][string]$Arch,
@@ -47,9 +53,6 @@ Write-Host "installer version $msiVersion"
 
 # The portable zip.
 $base = "disccraft-$Version-windows-$Arch"
-$work = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid())
-$folder = Join-Path $work "$base-portable"
-New-Item -ItemType Directory -Force -Path $folder | Out-Null
 # The program's symbols (M6.764, GitHub #104) sit beside it, so a crash record names DiscCraft's functions and lines
 # (without them most lines are `<unknown>`; Cargo.toml's release profile puts the lines in). Only the GUI writes crash
 # records, so the command line's symbols stay out. A build without them is refused.
@@ -57,6 +60,11 @@ $programs = 'disccraft.exe', 'disccraft.pdb', 'disccraft-cli.exe'
 foreach ($program in $programs) {
     if (-not (Test-Path (Join-Path $BinDir $program))) { throw "$program is not in $BinDir" }
 }
+$checkImports = Join-Path $PSScriptRoot 'check-imports.ps1'
+& $checkImports -Path (Join-Path $BinDir 'disccraft.exe'), (Join-Path $BinDir 'disccraft-cli.exe')
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid())
+$folder = Join-Path $work "$base-portable"
+New-Item -ItemType Directory -Force -Path $folder | Out-Null
 Copy-Item ($programs | ForEach-Object { Join-Path $BinDir $_ }) $folder
 foreach ($doc in $docs) { Copy-Item (Join-Path $root $doc) $folder }
 Copy-Item $Licenses (Join-Path $folder 'THIRD-PARTY-LICENSES.txt')
@@ -68,5 +76,15 @@ wix build (Join-Path $PSScriptRoot 'disccraft.wxs') -arch $Arch `
     -o (Join-Path $Out "$base.msi")
 if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
 Remove-Item (Join-Path $Out "$base.wixpdb") -ErrorAction SilentlyContinue
+# The programs as the installer installs them, taken out of it without installing it (into File\<the Id in
+# disccraft.wxs>).
+$taken = Join-Path $work 'installer'
+wix msi decompile (Join-Path $Out "$base.msi") -x $taken -o (Join-Path $work 'installer.wxs')
+if ($LASTEXITCODE -ne 0) { throw 'wix msi decompile failed' }
+$installed = 'DiscCraftExe', 'DiscCraftCliExe' | ForEach-Object { Join-Path $taken "File\$_" }
+foreach ($program in $installed) {
+    if (-not (Test-Path $program)) { throw "the installer has no $program" }
+}
+& $checkImports -Path $installed
 Remove-Item -Recurse -Force $work
 Get-ChildItem $Out

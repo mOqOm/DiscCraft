@@ -31,6 +31,8 @@ use crate::thumbnails::{pictures, still_thumbnails};
 use crate::{DvdError, vm_commands};
 
 mod hd_cache;
+#[cfg(test)]
+mod pinned;
 mod play;
 mod room;
 mod run;
@@ -1384,7 +1386,8 @@ fn menu_videos<'a>(project: &'a Project, menu: &Menu) -> Vec<&'a disccraft_proje
         .collect()
 }
 
-/// Changed when the motion menus' encoding changes, so that older plays in a cache are not taken.
+/// Changed when the motion menus' encoding changes, so that older plays in a cache are not taken. M6.1564: the test of
+/// `menus/pinned.rs` fails when a motion menu's play is another and this was not raised.
 const MOTION_CACHE_VERSION: u32 = 1;
 
 /// The motion menu `menu` rendered into `cache_dir` (File ▸ Render ▸ Motion Menu, or a build), when it is there and

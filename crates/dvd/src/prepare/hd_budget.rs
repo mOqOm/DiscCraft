@@ -319,13 +319,15 @@ pub fn hd_menu_kbps(mpeg2: bool) -> (u32, u32) {
     if mpeg2 { MPEG2_KBPS } else { MENU_H264_KBPS }
 }
 
-/// The bitrates of `project`'s HD video: the format's usual ones, or a lower target when the titles would not fit
-/// the disc at it. `None` when the project is not a Blu-ray in an HD format.
+/// The bitrates of `project`'s HD video: the format's usual ones, or a lower target when the titles would not fit the
+/// disc at it. `None` when the project is not a Blu-ray in an HD format. M6.1571: with each of its files looked at once
+/// ([`disccraft_transcode::OneLook`]: 29,107 times for one file of 2,079 clips before).
 ///
 /// # Errors
 ///
 /// Unreadable media, and [`DvdError::Invalid`] when the titles do not fit the disc even at the lowest bitrate.
 pub fn hd_budget(project: &Project) -> Result<Option<HdBudget>, DvdError> {
+    let _look = disccraft_transcode::OneLook::new();
     let probe = |path: &Path| {
         super::probe_seconds(path)
             .map_err(|err| DvdError::Unsupported(format!("probe {}: {err}", path.display())))

@@ -522,3 +522,151 @@ fn two_chapters_in_one_frame_are_a_frame_apart() {
     let starts: Vec<i64> = starts.iter().map(frame).collect();
     assert_eq!(starts, [0, 20, 21]);
 }
+
+/// M6.1605: the black a timeline keeps after its last clip (its file put in the place of a longer one: Encore's empty part
+/// of the clip, docs/encore-behavior.md 9.142) is in the title, as the black after the video is: 30 frames of video and
+/// 30 kept make a title of 60, black after the video with a GOP at a chapter in it, the sound (15 frames) shorter.
+#[test]
+fn the_black_kept_after_the_last_clip_is_in_the_title() {
+    let dir = TempDir::new("dvd-kept-black").unwrap();
+    let mut project = project_of(&dir, VideoStandard::Ntsc, 30, 24_000);
+    let timeline = *project.timelines.keys().next().unwrap();
+    project.timeline_mut(timeline).unwrap().end_gap = 30;
+    let ticks = project.settings.frame_rate();
+    let _ = project
+        .add_chapter(timeline, ticks.tick_of(45), None)
+        .unwrap();
+    let found = project.timeline(timeline).unwrap();
+    assert_eq!(
+        disccraft_dvd::black_after_video(&project, found),
+        Some((30, 60))
+    );
+    assert_eq!(disccraft_dvd::build_stops(&project), []);
+    let cache = dir.join("cache");
+    let built = disccraft_dvd::with_black_after_video(&project, &cache).unwrap();
+    let clips = built.timeline(timeline).unwrap().videos();
+    assert_eq!(clips.len(), 2, "the clip, then black");
+    let black = std::fs::read(&built.assets[&clips[1]].path).unwrap();
+    let pictures = |stream: &[u8]| {
+        stream
+            .windows(4)
+            .filter(|code| *code == [0, 0, 1, 0])
+            .count()
+    };
+    assert_eq!(pictures(&black), 30);
+    let gops: Vec<usize> = black
+        .windows(4)
+        .enumerate()
+        .filter(|(_, code)| *code == [0, 0, 1, 0xB8])
+        .map(|(at, _)| pictures(&black[..at]))
+        .collect();
+    assert!(gops.contains(&15), "a GOP at the chapter: {gops:?}");
+    let out = dir.join("disc");
+    let report =
+        disccraft_dvd::build_video_ts_with(&project, &out, &cache, &mut |_, _| {}).unwrap();
+    let frame_90k = 90_000.0 * 1_001.0 / 30_000.0;
+    let duration = f64::from(report.titles[0].duration_90k);
+    assert!(
+        (duration - 60.0 * frame_90k).abs() <= frame_90k,
+        "{} s",
+        duration / 90_000.0
+    );
+    let disc = disccraft_vm::load_video_ts(&out.join("VIDEO_TS")).unwrap();
+    assert_eq!(disc.titles[0].chapters, 2);
+    assert_eq!(project.timeline(timeline).unwrap().videos().len(), 1);
+}
+
+/// M6.1613: the project as the build makes it, the black kept after the last clip (M6.1605) a clip of black behind it, has
+/// no black left to make: the build's budget, which reads that copy, counts the 30 frames once, and the copy is made so
+/// again as it is (an SD Blu-ray's Transcode Now makes it twice). Before, the copy still kept the 30 frames after its new
+/// last clip: 30 more of black after the black.
+#[test]
+fn the_black_kept_after_the_last_clip_is_made_once() {
+    let dir = TempDir::new("dvd-kept-black-once").unwrap();
+    let mut project = project_of(&dir, VideoStandard::Ntsc, 30, 24_000);
+    let timeline = *project.timelines.keys().next().unwrap();
+    project.timeline_mut(timeline).unwrap().end_gap = 30;
+    let cache = dir.join("cache");
+    let built = disccraft_dvd::as_built(&project, &cache, &|_, _| None).unwrap();
+    let found = built.timeline(timeline).unwrap();
+    assert_eq!(found.videos().len(), 2, "the clip, then black");
+    assert_eq!(disccraft_dvd::black_after_video(&built, found), None);
+    let again = disccraft_dvd::as_built(&built, &cache, &|_, _| None).unwrap();
+    assert!(
+        matches!(again, std::borrow::Cow::Borrowed(_)),
+        "{:?}",
+        again
+            .timeline(timeline)
+            .map(disccraft_project::Timeline::videos)
+    );
+}
+
+/// M6.1613: a timeline of one whole clip that plays its file's own sound (MPEG audio, with no audio track of its own) and
+/// keeps black after it (M6.1605: a shorter file put in its place) plays that sound on the DVD, then silence over the
+/// black. The build makes the black a clip behind it, a title of clips joined, whose video brings no sound of its own: it
+/// gets a track of its clip's sound, as a trimmed one's title does (M6.409). Before, the title had no sound.
+#[test]
+fn a_clip_of_its_own_sound_with_black_kept_after_it_is_heard() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    };
+    let dir = TempDir::new("dvd-kept-black-own-sound").unwrap();
+    let clip = dir.join("clip.mpg");
+    let made = Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=s=720x480:r=30000/1001:d=1")
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=500:sample_rate=48000:duration=1",
+        ])
+        .args([
+            "-c:v",
+            "mpeg2video",
+            "-b:v",
+            "4000k",
+            "-g",
+            "15",
+            "-aspect",
+            "4:3",
+        ])
+        .args(["-c:a", "mp2", "-b:a", "192k", "-f", "vob"])
+        .arg(&clip)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let mut project = Project::default();
+    let video = project.add_asset(&clip).unwrap();
+    let timeline = project.add_timeline(video, None).unwrap();
+    project.timeline_mut(timeline).unwrap().end_gap = 30;
+    project.settings.first_play = Link::Timeline {
+        id: timeline,
+        chapter: 0,
+    };
+    // (As the build sees it: a title of clips joined plays their own sound on a track, M6.378.)
+    let project = disccraft_dvd::with_clip_sounds(&project);
+    let out = dir.join("disc");
+    let report =
+        disccraft_dvd::build_video_ts_with(&project, &out, &dir.join("cache"), &mut |_, _| {})
+            .unwrap();
+    let frames = f64::from(report.titles[0].duration_90k) / (90_000.0 * 1_001.0 / 30_000.0);
+    assert!((frames - 60.0).abs() <= 1.0, "{frames} frames");
+    let vob = out.join("VIDEO_TS/VTS_01_1.VOB");
+    let probed = Command::new(&ffprobe)
+        .args(["-v", "error", "-select_streams", "a"])
+        .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(&vob)
+        .output()
+        .unwrap();
+    let sounds = String::from_utf8_lossy(&probed.stdout).trim().to_owned();
+    assert!(!sounds.is_empty(), "no sound on the disc: {probed:?}");
+    let decoded = Command::new(&ffmpeg)
+        .args(["-v", "error", "-err_detect", "explode", "-i"])
+        .arg(&vob)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(decoded.stderr.is_empty(), "{decoded:?}");
+}

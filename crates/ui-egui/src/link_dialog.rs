@@ -8,6 +8,7 @@ use crate::app::{DiscCraftApp, Selection};
 use crate::flowchart::{NodeId, Port, command_for_port, port_streams};
 use crate::i18n::{tl, tlf};
 use crate::menu_editor::{link_label, link_targets};
+use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 use craft_ui::sections::DialogRole;
 use disccraft_project::{Link, MenuId};
@@ -137,6 +138,12 @@ impl DiscCraftApp {
             LinkTarget::Buttons(..) | LinkTarget::Port(Port::Button { .. })
         );
         let targets = dialog_targets(&self.session.project, &state.target);
+        // M6.1567: what the field does not take is listed grey, with why, and Enter in the filter passes it by.
+        let port = dialog_port(&state.target);
+        let refused = |link: &Link| {
+            port.as_ref()
+                .and_then(|port| crate::properties::link_not_for(port, link))
+        };
         // Encore's dialog offers the tracks for a button, an end action, an override, the first play, the Title button,
         // a Menu Remote and a playlist's items (not for DiscCraft's own If Not Allowed).
         let selects_streams = is_button
@@ -169,7 +176,7 @@ impl DiscCraftApp {
                     .desired_width(f32::INFINITY)
                     .show(ui);
                 if edit.submitted()
-                    && let Some((_, link)) = first_kept(&targets, &state.filter)
+                    && let Some((_, link)) = first_kept(&targets, &state.filter, &refused)
                 {
                     state.chosen = link.clone();
                 }
@@ -177,7 +184,7 @@ impl DiscCraftApp {
                     .max_height(320.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        link_list(ui, &targets, &state.filter, &mut state.chosen)
+                        link_list(ui, &targets, &state.filter, &mut state.chosen, &refused)
                     });
                 ui.add_space(crate::theme::GAP);
                 ui.horizontal(|ui| {
@@ -343,19 +350,30 @@ fn dialog_port(target: &LinkTarget) -> Option<Port> {
     }
 }
 
-/// The first target the filter `filter` keeps, once something is typed in it.
-fn first_kept<'a>(targets: &'a [(String, Link)], filter: &str) -> Option<&'a (String, Link)> {
+/// The first target the filter `filter` keeps, once something is typed in it, that the field takes (`refused` says why
+/// not, M6.1567).
+fn first_kept<'a>(
+    targets: &'a [(String, Link)],
+    filter: &str,
+    refused: &dyn Fn(&Link) -> Option<&'static str>,
+) -> Option<&'a (String, Link)> {
     if filter.trim().is_empty() {
         return None;
     }
     targets
         .iter()
-        .find(|(name, _)| crate::properties::link_kept(name, filter))
+        .find(|(name, link)| crate::properties::link_kept(name, filter) && refused(link).is_none())
 }
 
 /// The targets as one list, grouped under headings by kind, with the chosen one highlighted; only those the filter
 /// `filter` keeps, every heading open while something is typed (M6.525).
-fn link_list(ui: &mut Ui, targets: &[(String, Link)], filter: &str, chosen: &mut Link) {
+fn link_list(
+    ui: &mut Ui,
+    targets: &[(String, Link)],
+    filter: &str,
+    chosen: &mut Link,
+    refused: &dyn Fn(&Link) -> Option<&'static str>,
+) {
     let groups: [(&str, fn(&Link) -> bool); 6] = [
         (tl!("Timelines"), |link| {
             matches!(link, Link::Timeline { .. })
@@ -394,7 +412,18 @@ fn link_list(ui: &mut Ui, targets: &[(String, Link)], filter: &str, chosen: &mut
             (open || rows.len() <= 8, filtering.then_some(true)),
             |ui| {
                 for (name, link) in rows {
-                    if ui.list_row(link == chosen, name.clone()).clicked() {
+                    // M6.1567: one the field does not take is grey, with why.
+                    let why = refused(link);
+                    let row = ui
+                        .add_enabled_ui(why.is_none(), |ui| {
+                            ui.list_row(link == chosen, name.clone())
+                        })
+                        .inner;
+                    let row = match why {
+                        Some(why) => row.disabled_tip(why),
+                        None => row,
+                    };
+                    if row.clicked() {
                         *chosen = link.clone();
                     }
                 }
@@ -551,16 +580,20 @@ mod tests {
                 },
             ),
         ];
-        assert_eq!(first_kept(&targets, ""), None);
-        assert_eq!(first_kept(&targets, "  "), None);
+        let any = |_: &Link| None;
+        assert_eq!(first_kept(&targets, "", &any), None);
+        assert_eq!(first_kept(&targets, "  ", &any), None);
         assert_eq!(
-            first_kept(&targets, "extra").map(|(_, link)| link.clone()),
+            first_kept(&targets, "extra", &any).map(|(_, link)| link.clone()),
             Some(Link::Menu {
                 id: MenuId(2),
                 button: None
             })
         );
-        assert_eq!(first_kept(&targets, "nowhere"), None);
+        assert_eq!(first_kept(&targets, "nowhere", &any), None);
+        // M6.1567: not one the field does not take.
+        let no_extras = |link: &Link| matches!(link, Link::Menu { .. }).then_some("no");
+        assert_eq!(first_kept(&targets, "extra", &no_extras), None);
     }
 
     /// M6.1256: as in Encore, the dialog chooses the audio and subtitle of an end action, an override and the first

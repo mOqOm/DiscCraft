@@ -410,6 +410,8 @@ struct TimelineSnapshot {
     gaps: Vec<u64>,
     /// The clips' trims as numbers (start, end + 1 or 0), so a changed trim is measured again.
     trims: Vec<u64>,
+    /// M6.1605: the black the timeline keeps after its last clip, in frames of the disc's standard.
+    end_gap: u32,
     /// Chapter snapshots.
     chapters: Vec<ChapterSnapshot>,
     /// Audio and subtitle tracks, in that order.
@@ -719,6 +721,15 @@ impl DiscCraftApp {
             selected: selected_chapter(ui.ctx(), id),
             drag: timeline_drag(ui, id),
         };
+        // M6.1598: opened from the Project panel, Properties shows the chapter point chosen here, as Encore's (the sheet
+        // of what the panel in use has chosen: docs/encore-behavior.md 9.141).
+        if let Some(opened) = self.chapter_sheet_soon.take()
+            && opened == id
+            && let Some(index) =
+                (interaction.selected).filter(|index| *index < snapshot.chapters.len())
+        {
+            self.chapter_focus = Some((id, index));
+        }
         self.timeline_requests(id, &mut interaction, &mut view, duration);
 
         let _ = egui::Panel::bottom(Id::unique("timeline_bar").with(id.0))
@@ -814,14 +825,10 @@ impl DiscCraftApp {
         } else if self.playhead_in_gap == Some(id) {
             self.playhead_in_gap = None;
         }
-        // M6.1348: and Add Chapter Point in the black after a chapter left past the end of the rest.
-        if self.chapter_fits(id, interaction.playhead) {
-            if self.playhead_past_content == Some(id) {
-                self.playhead_past_content = None;
-            }
-        } else {
-            self.playhead_past_content = Some(id);
-        }
+        // M6.1348: and Add Chapter Point in the black after a chapter left past the end of the rest (M6.1590: and on a
+        // timeline of 99 chapters; M6.1598: and on a chapter point).
+        let adds = self.chapter_adds_at(id, interaction.playhead);
+        self.note_chapter_at_playhead(id, adds);
         self.accept_timeline_drop(ui, id, area);
     }
 
@@ -1708,6 +1715,7 @@ impl DiscCraftApp {
         Some(TimelineSnapshot {
             id: id.0,
             video: timeline.video.0,
+            end_gap: timeline.end_gap,
             asset_name,
             more_video,
             joins: Vec::new(),
@@ -1893,7 +1901,9 @@ impl DiscCraftApp {
                 .any(|row| !row.subtitle && !row.is_empty_sound())
         {
             let fps = f64::from(snapshot.fps_num) / f64::from(snapshot.fps_den.max(1));
-            return sound_only_seconds(&snapshot.tracks, fps);
+            // (M6.1605: and the black it keeps after it.)
+            let kept = kept_black_seconds(snapshot);
+            return sound_only_seconds(&snapshot.tracks, fps).map(|sound| sound.max(kept));
         }
         let videos: Vec<u64> = std::iter::once(snapshot.video)
             .chain(snapshot.more_video.iter().map(|(asset, _)| *asset))
@@ -2020,8 +2030,10 @@ impl DiscCraftApp {
             .flat_map(|cues| cues.iter().map(|cue| cue.end))
             .chain(pictures);
         let chapters = snapshot.chapters.iter().skip(1).map(|chapter| chapter.time);
+        // M6.1605: the video goes on in the black kept after the last clip (drawn on its end: [`clip_spans_of`]).
+        let kept = kept_black_seconds(snapshot);
         let end = if ready {
-            title_seconds((video_end, sound), subtitles, chapters, fps)
+            title_seconds((video_end + kept, sound), subtitles, chapters, fps)
         } else {
             video_end
         };
@@ -2098,7 +2110,8 @@ impl DiscCraftApp {
     /// Adds a chapter point at the playhead (kept inside the clip).
     fn add_chapter_at_playhead(&mut self, id: TimelineId, playhead: f64, duration: f64) {
         // M6.1348: none in the black after a chapter left past the end (Encore CS6 greys Add Chapter Point there).
-        if !self.chapter_fits(id, playhead) {
+        // M6.1598: nor on a chapter point.
+        if !self.chapter_adds_at(id, playhead) {
             return;
         }
         let time = seconds_to_ticks(playhead.clamp(0.0, duration));
@@ -2205,6 +2218,76 @@ impl DiscCraftApp {
         }
     }
 
+    /// The tools at the bottom right of the header (`rect`, painted with `painter`): the display settings, then adding a
+    /// chapter point at the playhead.
+    fn header_tools(
+        &mut self,
+        ui: &mut Ui,
+        painter: &egui::Painter,
+        rect: Rect,
+        id: TimelineId,
+        interaction: &TimelineInteraction,
+        duration: f64,
+    ) {
+        let at = |x: f32, y: f32| egui::pos2(rect.min.x + x, rect.min.y + y);
+        let tools = [
+            (
+                crate::icons::Icon::Wrench,
+                "settings",
+                tl!("Timeline Display Settings"),
+            ),
+            // M6.1489 (docs/encore-behavior.md 9.125): Encore's tip.
+            (crate::icons::Icon::Marker, "marker", tl!("Add Chapter")),
+        ];
+        let mut x = HEADER_WIDTH - 2.0 * HEADER_TOOL - 6.0;
+        for (icon, key, tip) in tools {
+            let button = Rect::from_min_size(
+                at(x, RULER_HEIGHT - HEADER_TOOL - 3.0),
+                egui::vec2(HEADER_TOOL, HEADER_TOOL),
+            );
+            // M6.1598: Add Chapter is grey where Add Chapter Point adds none (on a chapter point, on a timeline of 99, in
+            // the black after a chapter left past the end), as Encore CS6's (docs/encore-behavior.md 9.141).
+            let enabled = key != "marker" || self.chapter_adds_at(id, interaction.playhead);
+            let sense = if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let response = ui
+                .interact(button, Id::unique(("timeline_tool", key)).with(id.0), sense)
+                .named(tip, (enabled, false))
+                .tip(tip);
+            let hovered = enabled && response.hovered();
+            if hovered {
+                crate::theme::hover_box(painter, button);
+            }
+            crate::icons::paint(
+                painter,
+                button.shrink(4.0),
+                icon,
+                if hovered {
+                    crate::theme::HOVER_ICON.get()
+                } else if enabled {
+                    craft_timeline::style::TEXT_DIM.get()
+                } else {
+                    ui.visuals().weak_text_color().gamma_multiply(0.6)
+                },
+            );
+            if key == "marker" && enabled && response.clicked() {
+                self.add_chapter_at_playhead(id, interaction.playhead, duration);
+            }
+            if key == "settings" {
+                crate::widgets::popup_menu(ui, &response, tl!("Timeline"), |ui| {
+                    let shown = self.show_chapter_names;
+                    if ui.menu_check(shown, tl!("Show Chapter Names")).clicked() {
+                        self.show_chapter_names = !shown;
+                    }
+                });
+            }
+            x += HEADER_TOOL + 2.0;
+        }
+    }
+
     /// The header column: the current time ("Timeline:" and, inside the clip, "Source:") with the add-chapter-point
     /// button, then a header per row: "Video", and each audio and subtitle track with its language as a list.
     fn track_headers(
@@ -2243,56 +2326,7 @@ impl DiscCraftApp {
         }
         self.header_times(ui, rect, snapshot, id, interaction, duration);
 
-        // The tools at the bottom right: the display settings, then adding a chapter point at the playhead.
-        let tools = [
-            (
-                crate::icons::Icon::Wrench,
-                "settings",
-                tl!("Timeline Display Settings"),
-            ),
-            // M6.1489 (docs/encore-behavior.md 9.125): Encore's tip.
-            (crate::icons::Icon::Marker, "marker", tl!("Add Chapter")),
-        ];
-        let mut x = HEADER_WIDTH - 2.0 * HEADER_TOOL - 6.0;
-        for (icon, key, tip) in tools {
-            let button = Rect::from_min_size(
-                at(x, RULER_HEIGHT - HEADER_TOOL - 3.0),
-                egui::vec2(HEADER_TOOL, HEADER_TOOL),
-            );
-            let response = ui
-                .interact(
-                    button,
-                    Id::unique(("timeline_tool", key)).with(id.0),
-                    egui::Sense::click(),
-                )
-                .named(tip, (true, false))
-                .tip(tip);
-            if response.hovered() {
-                crate::theme::hover_box(&painter, button);
-            }
-            crate::icons::paint(
-                &painter,
-                button.shrink(4.0),
-                icon,
-                if response.hovered() {
-                    crate::theme::HOVER_ICON.get()
-                } else {
-                    craft_timeline::style::TEXT_DIM.get()
-                },
-            );
-            if key == "marker" && response.clicked() {
-                self.add_chapter_at_playhead(id, interaction.playhead, duration);
-            }
-            if key == "settings" {
-                crate::widgets::popup_menu(ui, &response, tl!("Timeline"), |ui| {
-                    let shown = self.show_chapter_names;
-                    if ui.menu_check(shown, tl!("Show Chapter Names")).clicked() {
-                        self.show_chapter_names = !shown;
-                    }
-                });
-            }
-            x += HEADER_TOOL + 2.0;
-        }
+        self.header_tools(ui, &painter, rect, id, interaction, duration);
 
         // Track headers as Encore draws them (M6.474): a small box at the left with the track's mark (the video's
         // eye, an audio track's speaker, a subtitle track's eye), the name after it, and the language list.
@@ -3779,7 +3813,8 @@ fn paint_speaker(painter: &egui::Painter, rect: Rect, color: egui::Color32, on: 
 }
 
 /// Where every video clip plays, as (start, end) in seconds: the measured spans, or one clip over the whole
-/// duration.
+/// duration. M6.1605: the last goes on over the black the timeline keeps after it ([`kept_black`]), as a clip whose file
+/// no longer fills it does in Encore CS6: its out edge, which trims it, is at the end of that black.
 fn clip_spans_of(frame: &TimelineFrame<'_>) -> Vec<(f64, f64)> {
     // M6.579: an empty timeline has no clip.
     if frame.snapshot.video == disccraft_project::NO_VIDEO.0 {
@@ -3787,8 +3822,33 @@ fn clip_spans_of(frame: &TimelineFrame<'_>) -> Vec<(f64, f64)> {
     } else if frame.snapshot.spans.is_empty() {
         vec![(0.0, frame.duration)]
     } else {
-        frame.snapshot.spans.clone()
+        let mut spans = frame.snapshot.spans.clone();
+        if let Some((_, end)) = spans.last_mut() {
+            *end += kept_black_seconds(frame.snapshot);
+        }
+        spans
     }
+}
+
+/// M6.1605: the seconds of black `snapshot`'s timeline keeps after its last clip.
+fn kept_black_seconds(snapshot: &TimelineSnapshot) -> f64 {
+    f64::from(snapshot.end_gap) * f64::from(snapshot.fps_den.max(1))
+        / f64::from(snapshot.fps_num.max(1))
+}
+
+/// M6.1605: where the black kept after the last clip is drawn (start, end seconds): from the end of its own pictures (on a
+/// timeline of sound alone, from its start). `None` without it.
+fn kept_black(frame: &TimelineFrame<'_>) -> Option<(f64, f64)> {
+    let kept = kept_black_seconds(frame.snapshot);
+    if kept <= 0.0 {
+        return None;
+    }
+    let start = if frame.snapshot.video == disccraft_project::NO_VIDEO.0 {
+        0.0
+    } else {
+        frame.snapshot.spans.last().map(|(_, end)| *end)?
+    };
+    Some((start, start + kept))
 }
 
 /// The video clip whose body is under `point` (not its edges, which trim it).
@@ -3824,6 +3884,15 @@ fn clip_edge_at(frame: &TimelineFrame<'_>, point: egui::Pos2) -> Option<(usize, 
         }
         if point.x >= left && point.x - left <= REACH {
             return Some((clip, false));
+        }
+    }
+    // M6.1605: on a timeline of sound alone, the end of the black it keeps (clip 0's out edge to the engine).
+    if frame.snapshot.video == disccraft_project::NO_VIDEO.0
+        && let Some((_, end)) = kept_black(frame)
+    {
+        let right = time_to_x(end, frame.origin_x, frame.zoom);
+        if point.x <= right && right - point.x <= REACH {
+            return Some((0, true));
         }
     }
     None
@@ -3928,6 +3997,10 @@ fn draw_video_bar(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
                 crate::project_panel::draw_fitted(painter, at, texture);
             }
         }
+        // M6.1605: the black kept after the last clip, over the end of its body.
+        if index == last {
+            draw_kept_black(painter, frame, (top, bottom));
+        }
         craft_timeline::clip_name_and_edges(painter, body, name, (true, true), VIDEO_CLIP_NAME);
         // The chosen clip: outlined.
         if frame.picks.contains(&ClipPick::Video(index)) {
@@ -3938,6 +4011,10 @@ fn draw_video_bar(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
                 egui::StrokeKind::Inside,
             );
         }
+    }
+    // (M6.1605: on a timeline of sound alone, the black it keeps on its own.)
+    if spans.is_empty() {
+        draw_kept_black(painter, frame, (top, bottom));
     }
     // A clip being dragged along the track (Encore: moving a clip): an outline where it would start.
     if let Some((clip, shift)) = frame.clip_move
@@ -3961,6 +4038,44 @@ fn draw_video_bar(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
         );
     }
 }
+
+/// M6.1605: the black a timeline keeps after its last clip ([`kept_black`]) from `top` to `bottom` of the video bar: dark,
+/// with lines across it (Encore CS6 draws the part of a clip its file no longer fills with lines across it).
+fn draw_kept_black(painter: &egui::Painter, frame: &TimelineFrame<'_>, (top, bottom): (f32, f32)) {
+    let Some((start, end)) = kept_black(frame) else {
+        return;
+    };
+    let (left, right) = (
+        time_to_x(start, frame.origin_x, frame.zoom),
+        time_to_x(end, frame.origin_x, frame.zoom),
+    );
+    if right <= left {
+        return;
+    }
+    let place = Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
+    painter.rect_filled(place, 0.0, KEPT_BLACK);
+    let lines = painter.with_clip_rect(place.intersect(painter.clip_rect()));
+    let height = place.height();
+    let stroke = Stroke::new(crate::theme::HAIRLINE, KEPT_BLACK_LINE);
+    // (From the left of the visible part: hours of black are not drawn line by line.)
+    let mut x = left.max(painter.clip_rect().min.x - height) - height;
+    let stop = right.min(painter.clip_rect().max.x);
+    while x < stop {
+        let _ = lines.line_segment(
+            [
+                egui::pos2(x, place.max.y),
+                egui::pos2(x + height, place.min.y),
+            ],
+            stroke,
+        );
+        x += KEPT_BLACK_STEP;
+    }
+}
+
+/// M6.1605: the ground of the black kept after the last clip, its lines, and how far apart they are.
+const KEPT_BLACK: Color32 = crate::theme::gray(40);
+const KEPT_BLACK_LINE: Color32 = crate::theme::gray(110);
+const KEPT_BLACK_STEP: f32 = 8.0;
 
 /// Height of the ruler band at the top of the canvas (the Craft ruler: markers row, timecodes, ticks), as tall as
 /// the header column's current time and toolbar.

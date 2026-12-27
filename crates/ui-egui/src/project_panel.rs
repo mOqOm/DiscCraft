@@ -530,15 +530,19 @@ impl DiscCraftApp {
                 let listed = self.listed_selection();
                 let stepped = self.project_row_by_key(ui.ctx(), &items, listed);
                 if let Some(row) = stepped {
-                    self.select(row);
+                    // M6.1590: as in Encore, the viewers stay as they are (docs/encore-behavior.md 9.140).
+                    self.select_showing(row, false);
                     // What the viewers show of it does not take the keys from the list.
                     self.active_panel = Some(crate::workspace::Panel::Project);
                 }
                 // M6.1194: Enter opens the chosen item in its viewer (Encore: "Open selected asset"); M6.1197: a folder
                 // opens or closes.
                 if self.project_opens_by_key(ui.ctx(), listed) {
-                    self.open_item(listed);
-                    self.active_panel = Some(crate::workspace::Panel::Project);
+                    // M6.1598: a timeline's or a slideshow's viewer is in use after, as Encore's (9.141).
+                    self.open_from_project(listed);
+                    if !matches!(listed, Selection::Timeline(_) | Selection::Slideshow(_)) {
+                        self.active_panel = Some(crate::workspace::Panel::Project);
+                    }
                 }
                 // M6.1197: ← / → close and open the chosen folder (Encore: "Close selected folder", "Open selected
                 // folder").
@@ -959,14 +963,15 @@ impl DiscCraftApp {
                     // M6.1194: a double-click, and Enter on the row with the keyboard, open the item in its viewer (Encore:
                     // "Open asset", "Open selected asset"); a click and Space choose it.
                     if response.double_clicked() || (response.clicked() && entered(ui, &response)) {
-                        self.open_item(row.selection);
+                        self.open_from_project(row.selection);
                     } else if response.clicked() {
                         self.click_project_row(ui, &order, row.selection);
                     } else if crate::widgets::asks_menu(&response)
                         && !chosen.contains(&row.selection)
                     {
                         // 右クリックでもその行を選ぶ（Encore と同じ。M6.1269: 一緒に選んだ行の上ではそのまま）。
-                        self.select(row.selection);
+                        // M6.1590: ビューアーはそのまま（Encore と同じ。9.140）。
+                        self.select_showing(row.selection, false);
                     }
                     crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
                         self.object_menu_items(ui, row.selection)
@@ -990,7 +995,8 @@ impl DiscCraftApp {
                     && row != Selection::None
                 {
                     self.project_anchor = Some(row);
-                    self.select(row);
+                    // M6.1590: as a click, the viewers stay as they are (9.140).
+                    self.select_showing(row, false);
                 }
             }
             Some(crate::list_keys::Pressed::Span { from, to }) => {
@@ -1789,7 +1795,9 @@ impl DiscCraftApp {
             self.choose_rows(chosen, row);
             return;
         }
-        self.select(row);
+        // M6.1590: as in Encore, a click chooses the item and leaves the viewers as they are (docs/encore-behavior.md
+        // 9.140); a double-click opens it. Its viewer came forward.
+        self.select_showing(row, false);
     }
 
     /// M6.1269: rows dragged onto the row of item `item` (`response`) go into the folder that item is in, as in Encore;
@@ -1832,7 +1840,8 @@ impl DiscCraftApp {
     /// M6.1269: chooses the Project panel's rows `rows` together, `main` the item chosen among them (the one Properties
     /// shows).
     fn choose_rows(&mut self, rows: Vec<Selection>, main: Selection) {
-        self.select(main);
+        // M6.1590: as a click, the viewers stay as they are (docs/encore-behavior.md 9.140).
+        self.select_showing(main, false);
         if rows.len() > 1 {
             self.project_picks = rows;
         }
@@ -2278,8 +2287,8 @@ impl DiscCraftApp {
                     if response.double_clicked() {
                         self.open_item(Selection::Menu(*id));
                     } else if response.clicked() || crate::widgets::asks_menu(&response) {
-                        // 右クリックでもその行を選ぶ（Encore と同じ）。
-                        self.select(Selection::Menu(*id));
+                        // 右クリックでもその行を選ぶ（Encore と同じ）。M6.1590: ビューアーはそのまま（Encore と同じ。9.140）。
+                        self.select_showing(Selection::Menu(*id), false);
                     }
                     // Encore's own right-click menu for this panel (M6.338).
                     crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
@@ -2295,7 +2304,8 @@ impl DiscCraftApp {
             .pressed(ui.ctx(), false)
             .and_then(|pressed| menus.get(pressed.row()))
         {
-            self.select(Selection::Menu(row.id));
+            // M6.1590: as a click, the viewers stay as they are (9.140).
+            self.select_showing(Selection::Menu(row.id), false);
         }
         let _ = self.table_sorts.insert("menus_grid", sort);
         self.finish_columns(ui, "menus_grid", columns);
@@ -2616,11 +2626,12 @@ impl DiscCraftApp {
                             .item(|| Item::entry(&row.name, tl!("Timeline"), chosen));
                     keys.row(ui, &response, chosen);
                     // M6.1194: a double-click opens the timeline in the Timeline Viewer, also when it was chosen already.
+                    // M6.1590: with the Monitor in front, as Encore's (9.140).
                     if response.double_clicked() {
                         self.open_item(selection);
                     } else if response.clicked() || crate::widgets::asks_menu(&response) {
-                        // 右クリックでもその行を選ぶ（Encore と同じ）。
-                        self.select(selection);
+                        // 右クリックでもその行を選ぶ（Encore と同じ）。M6.1590: ビューアーはそのまま（Encore と同じ。9.140）。
+                        self.select_showing(selection, false);
                     }
                     // Encore's own right-click menu for this panel (M6.338).
                     crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
@@ -2636,7 +2647,8 @@ impl DiscCraftApp {
             .pressed(ui.ctx(), false)
             .and_then(|pressed| timelines.get(pressed.row()))
         {
-            self.select(Selection::Timeline(*id));
+            // M6.1590: as a click, the viewers stay as they are (9.140).
+            self.select_showing(Selection::Timeline(*id), false);
         }
         let _ = self.table_sorts.insert("timelines_grid", sort);
         self.finish_columns(ui, "timelines_grid", columns);
@@ -2714,11 +2726,10 @@ impl DiscCraftApp {
                             .item(|| chapter_entry(index, name, Some(index) == focused));
                     keys.row(ui, &response, Some(index) == focused);
                     if response.clicked() || crate::widgets::asks_menu(&response) {
-                        self.focus_chapter(id, Some(index));
-                        crate::timeline_view::set_selected_chapter(ui.ctx(), id, Some(index));
+                        self.choose_chapter_row(id, index);
                     }
                     if response.double_clicked() {
-                        self.open_chapter(ui.ctx(), id, index);
+                        self.open_chapter_row(ui.ctx(), id, index);
                     }
                     crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
                         self.tab_chapter_menu(ui, id, index)
@@ -2731,11 +2742,19 @@ impl DiscCraftApp {
             .pressed(ui.ctx(), false)
             .and_then(|pressed| rows.get(pressed.row()))
         {
-            self.focus_chapter(id, Some(*index));
-            crate::timeline_view::set_selected_chapter(ui.ctx(), id, Some(*index));
+            self.choose_chapter_row(id, *index);
         }
         let _ = self.table_sorts.insert("timeline_chapters_grid", sort);
         self.finish_columns(ui, "timeline_chapters_grid", columns);
+    }
+
+    /// M6.1598, as Encore's (docs/encore-behavior.md 9.141): a click on a chapter's row of the Timelines panel (a
+    /// right-click, the arrows) chooses the chapter, its sheet in Properties, and leaves the viewers as they are: the
+    /// Timeline Viewer neither comes forward nor changes the chapter point chosen there or its playhead. (Before, it came
+    /// forward with that chapter point chosen.)
+    fn choose_chapter_row(&mut self, id: disccraft_project::TimelineId, index: usize) {
+        self.select_showing(Selection::Timeline(id), false);
+        self.chapter_focus = Some((id, index));
     }
 
     /// ビルドのタブ: 出力、容量、チェック。
@@ -3439,6 +3458,45 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Alpha", "Charlie", "Delta"]
         );
+    }
+
+    /// M6.1574: the Project panel sorted by name lists them in Encore's order (docs/encore-behavior.md 9.137, measured in
+    /// its Project panel and its New ▸ Slideshow): a sign before the digits, the digits as digits, the letters without
+    /// case or accents and past a hyphen, a katakana before its hiragana, the kana before the kanji. (They went in their
+    /// lower-case order: "1" before "_u", "a-d" before "a1", "éa" after "f", "あ" before "ア".)
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn names_sort_in_encores_order() {
+        use crate::app::DiscCraftApp;
+        use crate::theme::TableSort;
+        use serde_json::json;
+        let mut app = DiscCraftApp::new(&egui::Context::default());
+        let ours = [
+            "亜", "あ", "ア", "z", "x9", "x2", "x10", "AC", "aa", "1", "_u", "a-d", "a1", "éa", "f",
+        ];
+        for name in ours {
+            let _ = app
+                .run_command("menu.create", json!({ "name": name }))
+                .unwrap();
+        }
+        let listed = |app: &mut DiscCraftApp| -> Vec<String> {
+            let rows = app.listed_rows().into_iter();
+            rows.map(|row| row.name)
+                .filter(|name| ours.contains(&name.as_str()))
+                .collect()
+        };
+        let up = [
+            "_u", "1", "a1", "aa", "AC", "a-d", "éa", "f", "x10", "x2", "x9", "z", "ア", "あ", "亜",
+        ];
+        assert_eq!(listed(&mut app), up);
+        let down = TableSort {
+            column: 0,
+            ascending: false,
+        };
+        let _ = app.table_sorts.insert("project_grid", down);
+        let mut reversed = up;
+        reversed.reverse();
+        assert_eq!(listed(&mut app), reversed);
     }
 
     /// M6.1304: as Encore's New ▸ Folder…, a new folder's name is asked for first: the New Folder Name dialog starts

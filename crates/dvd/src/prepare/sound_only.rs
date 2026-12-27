@@ -115,10 +115,12 @@ pub fn content_end_frame(project: &Project, timeline: &Timeline) -> Option<u32> 
 /// M6.1348: the frame the title of `timeline`, whose video plays `video` frames, ends at on the disc: the end of its
 /// video, its sound and its subtitles ([`content_end_frame`]); a chapter at or past that (one an edit of the sound or the
 /// subtitles left there: none can be put there) goes on [`CHAPTER_TAIL_FRAMES`] after it, as in Encore CS6
-/// (docs/encore-behavior.md 9.92).
+/// (docs/encore-behavior.md 9.92). M6.1605: the video ends after the black the timeline keeps after its last clip
+/// ([`Timeline::end_gap`]), on a timeline of sound alone too (`video` 0).
 #[must_use]
 pub fn title_end_frame(project: &Project, timeline: &Timeline, video: u32) -> u32 {
     let rate = project.settings.frame_rate();
+    let video = video.saturating_add(timeline.end_gap);
     let base = content_end_frame(project, timeline).map_or(video, |content| content.max(video));
     timeline
         .chapters
@@ -146,7 +148,8 @@ pub(crate) fn video_end_frame(project: &Project, timeline: &Timeline) -> Option<
 /// M6.1344: the black that follows the video of `timeline` to the end of its sound, as Encore CS6's DVD plays it
 /// (docs/encore-behavior.md 9.84): the frame its video ends at and the one its title ends at, when the sound's whole
 /// frames go on past the video (sound less than a frame longer, such as the end of a Dolby Digital frame, adds none).
-/// M6.1348: or its subtitles, or a chapter left past them ([`title_end_frame`]). `None` for a timeline without video (one
+/// M6.1348: or its subtitles, or a chapter left past them ([`title_end_frame`]); M6.1605: or the black it keeps after its
+/// last clip ([`Timeline::end_gap`]). `None` for a timeline without video (one
 /// of sound only is all black: [`with_black_for_sound`]) or with nothing past it, or whose length cannot be read.
 #[must_use]
 pub fn black_after_video(project: &Project, timeline: &Timeline) -> Option<(u32, u32)> {
@@ -236,6 +239,10 @@ pub fn with_black_after_video<'a>(
             if let Some(gap) = found.video_gaps.get_mut(clip) {
                 *gap = 0;
             }
+            // M6.1613: the black kept after the last clip is in this black now. (The copy kept it after the black as well,
+            // and what reads the copy took the title for that much longer: the build's budget, and a second making of
+            // the copy, which put as much black again behind this one.)
+            found.end_gap = 0;
         }
     }
     Ok(made.map_or(Cow::Borrowed(project), Cow::Owned))
@@ -294,6 +301,9 @@ pub fn with_black_for_sound<'a>(
         }
         if let Some(found) = made.timeline_mut(timeline.id) {
             found.video = asset;
+            // M6.1613: the black it keeps after its sound ([`Timeline::end_gap`], M6.1605) is in this black now. (The copy
+            // kept it after the black as well: the title of a DVD and a Blu-ray Disc was that much longer, black.)
+            found.end_gap = 0;
         }
     }
     Ok(Cow::Owned(made))
@@ -360,6 +370,47 @@ mod tests {
         assert_eq!(sound_only_frames(10.03, VideoStandard::Pal), 250);
         assert_eq!(sound_only_frames(0.0, VideoStandard::Pal), 1);
         assert_eq!(sound_only_frames(f64::NAN, VideoStandard::Pal), 1);
+    }
+
+    /// M6.1605: the black a timeline keeps after its last clip (`endGap`) is in its title: black after the video for the
+    /// build, the estimate and the end action, a chapter at its end going on 12 frames more, the sound past it taken when it
+    /// is longer; on a timeline of sound alone, from its start.
+    #[test]
+    fn the_black_kept_after_the_last_clip_is_in_the_title() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use disccraft_project::{Chapter, ClipTrim};
+        let mut project = Project::default();
+        let video = project.add_asset(std::path::Path::new("film.m2v"))?;
+        let id = project.add_timeline(video, None)?;
+        let rate = project.settings.frame_rate();
+        let timeline = project.timelines.get_mut(&id).ok_or("timeline")?;
+        timeline.video_trims = vec![ClipTrim {
+            start: 0,
+            end: Some(30),
+        }];
+        assert_eq!(
+            super::black_after_video(&project, project.timeline(id).ok_or("timeline")?),
+            None
+        );
+        let timeline = project.timelines.get_mut(&id).ok_or("timeline")?;
+        timeline.end_gap = 20;
+        let found = project.timeline(id).ok_or("timeline")?;
+        assert_eq!(super::black_after_video(&project, found), Some((30, 50)));
+        assert_eq!(super::title_end_frame(&project, found, 30), 50);
+        let timeline = project.timelines.get_mut(&id).ok_or("timeline")?;
+        timeline.chapters.push(Chapter {
+            time: rate.tick_of(50),
+            name: String::new(),
+            ..Default::default()
+        });
+        let found = project.timeline(id).ok_or("timeline")?;
+        assert_eq!(super::title_end_frame(&project, found, 30), 62);
+        assert_eq!(super::title_end_frame(&project, found, 0), 62);
+        let timeline = project.timelines.get_mut(&id).ok_or("timeline")?;
+        let _ = timeline.chapters.pop();
+        let found = project.timeline(id).ok_or("timeline")?;
+        assert_eq!(super::title_end_frame(&project, found, 0), 20);
+        Ok(())
     }
 
     /// A project without a sound-only timeline is built as it is; one with such a timeline gets a black video on it

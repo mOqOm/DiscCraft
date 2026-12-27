@@ -67,9 +67,9 @@ mod vobsub;
 pub use cut_length::LONGEST_AGAIN;
 pub use demux::same_rate as same_bd_rate;
 pub use demux::{
-    BdBuffer, BdMismatch, BdVideoFormat, Passthrough, TsUnits, bd_mismatch, buffer_over_level,
-    demux_h264_for_bd, demux_mpeg2_for_bd, demux_video_for_bd, h264_fits_bd, mpeg2_fits_bd,
-    narrow_h264_width, narrow_mpeg2_width, video_fits_bd,
+    BdBuffer, BdMismatch, BdVideoFormat, FoundForABuild, Passthrough, TsUnits, bd_mismatch,
+    buffer_over_level, demux_h264_for_bd, demux_mpeg2_for_bd, demux_video_for_bd, h264_fits_bd,
+    mpeg2_fits_bd, narrow_h264_width, narrow_mpeg2_width, video_fits_bd,
 };
 pub use demux_mkv::H264Samples;
 pub use disccraft_transcode::OneLook;
@@ -127,6 +127,9 @@ pub use parallel::set_parallel_transcodes;
 mod subtitle_load;
 pub use subtitle_load::{SubtitleTracks, bd_subtitles, subtitle_graphics};
 
+/// M6.1563: lets the readers of the files converted since the last time go, with the pictures they decoded ahead: see
+/// `disccraft_transcode::let_go_of_converted_pictures`.
+pub use disccraft_transcode::let_go_of_converted_pictures;
 /// M6.1367: a thread that does not wait for what is worked out of media files on threads of their own (the window's), and
 /// whether an MPEG-2 video's GOPs are being read. M6.1399: an edit put off while they are, and those it found unread.
 pub use disccraft_transcode::{

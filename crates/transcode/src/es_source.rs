@@ -34,8 +34,8 @@ use crate::{TICKS_PER_SECOND, TranscodeError};
 /// Media ticks in one 90 kHz unit.
 const TICKS_PER_90K: i64 = TICKS_PER_SECOND / 90_000;
 
-/// The largest access unit read (an HD picture is a few megabytes at most; a larger length is a damaged index).
-const MAX_UNIT_BYTES: u32 = 64 << 20;
+/// The largest access unit read (a larger length is a damaged index).
+use crate::sample_sizes::MOST_CODED as MAX_UNIT_BYTES;
 
 /// The codec of an elementary stream that starts with `head`, by its first NAL unit's header after an Annex B start
 /// code: H.264 (ITU-T H.264 7.3.1 and Table 7-1: an access unit delimiter, a sequence parameter set, SEI or an IDR

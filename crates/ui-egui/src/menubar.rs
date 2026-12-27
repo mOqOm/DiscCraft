@@ -148,17 +148,27 @@ impl DiscCraftApp {
             }
             // Room around the menus' names, as before (the names were packed together).
             crate::theme::button_padding(ui, MENU_NAME_PADDING);
+            // M6.1578: where it is, for a press there that takes the keyboard from a field (`bar_takes_typing`).
+            let top = ui.cursor().top();
             let _ = MenuBarUi::new(&self.menu_bar_model)
                 .keyboard(!gate.modal)
                 .show(ui);
+            let across = ui.max_rect().x_range();
+            self.menu_bar_rect = Some(egui::Rect::from_x_y_ranges(across, top..=ui.cursor().top()));
         }
         self.menu_commands = commands;
 
         let mut run: Vec<MenuCommand> = pressed.into_iter().map(MenuCommand::Action).collect();
         run.extend(chosen);
         for command in run {
-            self.run_menu_command(ui, command);
+            // M6.1578 (docs/encore-behavior.md 9.138): with what is typed in a field held for the bar.
+            if self.typing_held {
+                self.run_held_bar_row(ui, command);
+            } else {
+                self.run_menu_command(ui, command);
+            }
         }
+        self.bar_lets_typing_go(&ctx);
         if let Some((timeline, track)) = self.subtitle_export.take() {
             self.export_subtitles(timeline, track);
         }
@@ -832,12 +842,14 @@ impl DiscCraftApp {
         });
         self.export_subtitles_menu(m);
         m.separator();
+        // M6.1596: of the timeline it adds to (`chapter_point_timeline`).
+        let target = self.chapter_point_timeline();
         // M6.1348: Encore greys it with the playhead past the end of the video, the sound and the subtitles (in the black
-        // after a chapter left past them).
-        let past = self
-            .viewer_timeline()
-            .is_some_and(|id| self.playhead_past_content == Some(id));
-        m.action(Action::AddChapterPoint, timeline && !past);
+        // after a chapter left past them). M6.1598: and on a chapter point.
+        let past = target.is_some_and(|id| self.no_chapter_at_playhead == Some(id));
+        // M6.1590: and on a timeline of 99 chapters (docs/encore-behavior.md 9.140).
+        let full = target.is_some_and(|id| self.chapters_full(id));
+        m.action(Action::AddChapterPoint, target.is_some() && !past && !full);
         m.action(Action::AddChapterPointsAtInterval, timeline);
         // M6.1323: Encore greys it (and Save Frame as File…) with the playhead in a gap of the timeline in the viewer.
         let in_gap = self
@@ -997,6 +1009,28 @@ impl DiscCraftApp {
         self.panel_front(Panel::TimelineViewer)
     }
 
+    /// M6.1596: the timeline Timeline ▸ Add Chapter Point (and its *) adds a chapter point to, at its playhead.
+    /// M6.1598, as Encore CS6 (docs/encore-behavior.md 9.141): the timeline of the panel in use, the Timeline Viewer's
+    /// (in front) or the Monitor's (in front, showing a timeline, not a disc's preview); the Timeline Viewer adds it to
+    /// the timeline it shows (M6.1413: also one opened unchosen), which the Monitor shows too. With another panel in use
+    /// (the Project panel, the Timelines panel, the Menu Viewer, the Flowchart, …), whatever is chosen there, there is
+    /// none: the row is grey and * adds none. (M6.1596 took the Timeline Viewer's while it was in front, or while a
+    /// timeline was chosen anywhere.) Opening a timeline from the Project panel or a chapter's row puts the Timeline
+    /// Viewer in use, as Encore's.
+    fn chapter_point_timeline(&self) -> Option<disccraft_project::TimelineId> {
+        match self.active_panel {
+            Some(Panel::TimelineViewer) if self.timeline_viewer_shown() => self.viewer_timeline(),
+            Some(Panel::Monitor) if self.panel_front(Panel::Monitor) => {
+                let previewed = self.preview.open && self.project_preview.is_none();
+                match self.on_monitor() {
+                    Some(crate::monitor_show::OnMonitor::Timeline(id)) if !previewed => Some(id),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// 消去できるもの（最後に押したプロジェクト / メニュー / タイムラインのパネルで選んでいる項目、メニューの選択中の
     /// ボタン、タイムラインの選択中のチャプターポイント）があるか。
     pub(crate) fn can_clear(&self) -> bool {
@@ -1047,9 +1081,10 @@ impl DiscCraftApp {
         if self.greyed_for_a_mixed_choice(action) {
             return;
         }
-        // M6.1520: with what is typed in the Properties panel's Name or Button text field, as a click on the menu bar
-        // commits it: the keys that work while a field has the keyboard (Preview, F10's Progress panel…) and the
-        // control channel's `ui.action` ran with the name as it was. (Its own step, before the action's.)
+        // M6.1520: with what is typed in the Properties panel's Name or Button text field, as a row chosen from the
+        // menu bar commits it (M6.1578: but Undo, Redo and History, `run_held_bar_row`): the keys that work while a
+        // field has the keyboard (Preview, F10's Progress panel…) and the control channel's `ui.action` ran with the
+        // name as it was. (Its own step, before the action's.)
         self.commit_typing();
         self.session.begin_undo_group();
         self.run_action_once(ui, action);
@@ -1435,11 +1470,10 @@ impl DiscCraftApp {
             | Action::Rotate180
             | Action::RotateClockwise
             | Action::RotateCounterClockwise => self.run_object_action(action),
-            Action::AddChapterPoint
-            | Action::ZoomIn
-            | Action::ZoomOut
-            | Action::FitInWindow
-            | Action::ActualSize => self.run_view_action(action),
+            Action::AddChapterPoint => self.add_chapter_point(ui.ctx()),
+            Action::ZoomIn | Action::ZoomOut | Action::FitInWindow | Action::ActualSize => {
+                self.run_view_action(action);
+            }
             Action::ShowMenuImage
             | Action::ShowNormal
             | Action::ShowSelected
@@ -1836,7 +1870,7 @@ impl DiscCraftApp {
     fn run_view_action(&mut self, action: Action) {
         // M6.757: Encore の表示メニューのズームは、前に出ているビューアのもの。メニュービューアなら、その拡大率を
         // 1 段上げる / 下げる / 全体表示 / 100%。
-        if action != Action::AddChapterPoint && self.zooms_menu_viewer() {
+        if self.zooms_menu_viewer() {
             self.menu_zoom = match action {
                 Action::ZoomIn => self.menu_zoom.step(true),
                 Action::ZoomOut => self.menu_zoom.step(false),
@@ -1850,20 +1884,37 @@ impl DiscCraftApp {
             Action::ZoomOut => ViewRequest::ZoomOut,
             Action::FitInWindow => ViewRequest::Fit,
             // 100% はメニュービューアだけ。
-            Action::ActualSize => return,
-            _ => ViewRequest::AddChapterPoint,
+            _ => return,
         };
-
-        if request == ViewRequest::AddChapterPoint {
-            if !matches!(self.selection, Selection::Timeline(_)) {
-                return;
-            }
-            self.show_panel(Panel::TimelineViewer);
-        } else if !self.timeline_viewer_shown() {
+        if !self.timeline_viewer_shown() {
             return;
         }
-
         self.view_request = Some(request);
+    }
+
+    /// Timeline ▸ Add Chapter Point and its *: a chapter point at the playhead of [`Self::chapter_point_timeline`]. The
+    /// Timeline Viewer in use adds it as it draws, at its playhead. M6.1602: the Monitor in use adds it at its playhead
+    /// at once, as its Add Chapter button does (the playhead it shares with the Timeline Viewer). It went through the
+    /// Timeline Viewer, put in front for it: with the Monitor's frame maximized the viewer was not drawn, and nothing
+    /// was added until the frame was back to its size (then at the playhead of that time); with the Monitor in one
+    /// frame with the Timeline Viewer, the viewer came in front of it, and the next * and the row did nothing (the
+    /// Monitor in use was not in front).
+    fn add_chapter_point(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.chapter_point_timeline() else {
+            return;
+        };
+        if self.active_panel == Some(Panel::Monitor) {
+            let now = self.monitor_playhead(ctx, crate::monitor_show::OnMonitor::Timeline(id));
+            if self.chapter_adds_at(id, now) {
+                let time = crate::timeline_view::seconds_to_ticks(now);
+                let _ = self.run_command(
+                    "timeline.addChapter",
+                    serde_json::json!({ "timeline": id.0, "time": time }),
+                );
+            }
+            return;
+        }
+        self.view_request = Some(ViewRequest::AddChapterPoint);
     }
 
     /// M6.757: 表示メニューのズームがメニュービューアに効くか: メニュービューアが前に出ていて、タイムラインビューアが

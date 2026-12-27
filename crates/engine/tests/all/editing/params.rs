@@ -272,6 +272,7 @@ impl About<'_> {
             "asset.setTranscode" | "asset.setBlurayTranscode" | "disc.matchSourceFrameRate" => {
                 &[AssetKind::Video]
             }
+            "asset.setPath" => &[AssetKind::Video, AssetKind::Audio, AssetKind::Image],
             _ => &[
                 AssetKind::Video,
                 AssetKind::Audio,
@@ -865,6 +866,7 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
         }
         ("asset.setPixelAspect", "aspect") => return Some(json!([dice.from(1, 16), 9])),
         ("asset.locateTranscoded", "video") => return Some(json!(about.file("short.m2v"))),
+        ("asset.setPath", "path") => return another_file(about, dice).map(|path| json!(path)),
         ("asset.locateTranscoded", "audio") => return Some(json!(about.file("music.wav"))),
         // One of two, or one or the other.
         ("menu.orient", "rotate") if about.chosen.contains_key("flip") => return None,
@@ -1163,6 +1165,24 @@ fn item(kind: &str, project: &Project, dice: &mut Dice) -> Option<Value> {
         _ => project.chapter_playlists.keys().copied().collect(),
     };
     Some(json!(dice.pick(&ids)?))
+}
+
+/// M6.1603: a file to put in the place of the asset chosen: one of its kind among the files, as long as its own, shorter,
+/// longer, or (a picture) of another size. M6.1605: the last clip of a timeline and a sound on one too (the title keeps its
+/// length: the black after its last clip).
+fn another_file(about: &About, dice: &mut Dice) -> Option<PathBuf> {
+    let project = about.project;
+    let asset = disccraft_project::AssetId(about.id("asset")?);
+    let path = std::path::Path::new(&project.assets.get(&asset)?.path);
+    let name = path.file_name()?.to_str()?;
+    let names: &[&str] = match name {
+        "long.m2v" | "short.m2v" => &["short.m2v", "long.m2v"],
+        "music.wav" | "voice.wav" => &["voice.wav", "music.wav"],
+        "talk.vob" => &["talk.vob"],
+        "wide.png" | "tall.png" => &["wide.png", "tall.png"],
+        _ => return None,
+    };
+    Some(about.file(dice.pick(names)?).clone())
 }
 
 /// Any item of the Project panel (`files`: assets and folders too).

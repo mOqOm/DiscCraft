@@ -16,8 +16,8 @@ use craft_media::mpegts;
 
 /// The most parameter-set bytes taken from a configuration record.
 const MAX_PARAMETER_SETS: usize = 64 * 1024;
-/// The largest picture taken (a 4K intra picture at a high rate is a few megabytes).
-const MAX_PICTURE: usize = 64 << 20;
+/// The largest picture taken.
+const MAX_PICTURE: usize = crate::sample_sizes::MOST_CODED as usize;
 /// 100 ns units in a second.
 const UNITS_PER_SECOND: i128 = 10_000_000;
 /// A transport stream's clock (90 kHz) and its wrap (33 bits).
@@ -328,6 +328,9 @@ impl CodedVideo {
                     return Ok(None);
                 };
                 let pts = sample.pts;
+                if sample.size as usize > MAX_PICTURE {
+                    return Err("a picture too large".to_string());
+                }
                 let data = file
                     .read_sample(source, *track, *next)
                     .map_err(|error| error.to_string())?;

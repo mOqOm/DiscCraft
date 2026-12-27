@@ -18,6 +18,9 @@ pub(crate) struct ContainerColour {
     pub(crate) transfer: Option<Transfer>,
     pub(crate) primaries: Option<Primaries>,
     pub(crate) range: Option<Range>,
+    /// M6.1581: the matrix and range that the media reader says every picture of the file is in, whatever its decoder says
+    /// (a QuickTime or MP4 file's with a `colr` box): pictures made of RGB have to be made in them.
+    pub(crate) planes: Option<(Matrix, Range)>,
 }
 
 impl ContainerColour {
@@ -33,6 +36,7 @@ impl ContainerColour {
                 Some(2) => Some(Range::Full),
                 _ => None,
             },
+            planes: None,
         }
     }
 
@@ -54,6 +58,7 @@ impl ContainerColour {
                 } else {
                     Range::Limited
                 }),
+                planes: None,
             },
             Colr::Nclc {
                 primaries,
@@ -64,6 +69,7 @@ impl ContainerColour {
                 transfer: transfer_of(u64::from(*transfer)),
                 primaries: primaries_of(u64::from(*primaries)),
                 range: None,
+                planes: None,
             },
             Colr::Icc { .. } => Self::default(),
         }
@@ -211,6 +217,7 @@ mod tests {
                 transfer: Some(Transfer::Bt709),
                 primaries: Some(Primaries::Bt601_625),
                 range: None,
+                planes: None,
             }
         );
         let icc = ContainerColour::of_colr(&Colr::Icc {

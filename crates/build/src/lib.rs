@@ -17,7 +17,9 @@ use disccraft_udf::image::{
     DVD_ROOT_NAMES, DvdMaking, ImageFile, MadeVideo, dvd_file_order, unused_before,
     write_dvd_iso_into, write_dvd_iso_making,
 };
-use disccraft_udf::tree::{MadeFile, Making, TreeContent, TreeFile, write_udf250_iso_making};
+use disccraft_udf::tree::{
+    MadeFile, Making, TreeContent, TreeFile, udf250_iso_sectors, write_udf250_iso_making,
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -250,6 +252,11 @@ pub use layer::{
 pub use source::{STEP_FILES, Source, build_from_source};
 pub use writing::WRITES_THERE;
 
+/// M6.1579: what a build to an image says when the image an earlier build made there is read-only: it cannot replace
+/// it (on Windows the system refuses, "access is denied", os error 5), and it says so at its start rather than once the
+/// new image is written.
+pub const READ_ONLY_IMAGE: &str = "the image there is read-only";
+
 /// Supported build output kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputKind {
@@ -306,11 +313,40 @@ pub struct BuildReport {
     /// M6.1398: what the build found when it made the titles' video that a player may not play right, the disc made all the
     /// same, as the project's check says such a thing (a warning `timelineBitrateTooHigh`, `timeline N …`): a clip that
     /// DiscCraft converted at a bit rate it worked out itself and that is not in time beside its title's sound
-    /// (`disccraft_dvd::OverRoom::Own`).
+    /// (`disccraft_dvd::OverRoom::Own`). M6.1569: and that the disc came out larger than the project's holds
+    /// ([`DISC_TOO_LARGE`]).
     pub warnings: Vec<Problem>,
     /// M6.1532: the folders of the other kind's disc made before in the folder the disc was built in ([`other_discs`]),
     /// left as they are.
     pub other_discs: Vec<PathBuf>,
+}
+
+/// M6.1569: the code of the [`BuildReport::warnings`] of a disc that came out larger than the one the project is for.
+pub const DISC_TOO_LARGE: &str = "discTooLarge";
+
+/// M6.1569: what a build says at its end when the disc it made takes `bytes` as it is written, its file system and its
+/// layers' padding too, and the project's disc holds fewer. Only the estimate was held against the capacity: one that
+/// counted too little made a disc that could not be written, and nothing said so before the writing. The disc is made all
+/// the same: it may be written on a larger one.
+fn over_capacity(project: &Project, bytes: u64) -> Option<Problem> {
+    let capacity = project.settings.capacity.bytes();
+    (bytes > capacity).then(|| Problem {
+        severity: Severity::Warning,
+        code: DISC_TOO_LARGE.to_owned(),
+        message: format!(
+            "the disc was made, but takes {bytes} bytes, more than the {capacity} bytes of the disc chosen: lower the \
+             video's bit rate, take something off the disc, or choose a larger one"
+        ),
+    })
+}
+
+/// M6.1577: the bytes of the files of the ROM content `rom`, as a disc folder has them when what an image of it would
+/// take cannot be told (a name too long for an image's file system, which a folder keeps): the folder's own files were
+/// held against the capacity without them.
+fn rom_file_bytes(rom: &TreeContent) -> u64 {
+    (rom.files.iter())
+        .map(|file| std::fs::metadata(&file.source).map_or(0, |found| found.len()))
+        .fold(0, u64::saturating_add)
 }
 
 /// Asks the transcodes of the running build or Transcode Now to stop (Encore's Progress panel ▸ Stop). The job
@@ -724,11 +760,24 @@ fn check_output_path(options: &BuildOptions) -> Result<(), String> {
             "{}: a folder of that name is there; choose a file name for the image",
             path.display()
         )),
+        // M6.1579: the image is not made to replace one it cannot (nor is its read-only setting taken away: it may have
+        // been set to keep it).
+        OutputKind::Iso if is_read_only_file(path) => Err(read_only_image(path)),
         OutputKind::Folder | OutputKind::Ddp if path.is_file() => Err(format!(
             "{}: a file of that name is there; choose a folder",
             path.display()
         )),
         _ => Ok(()),
+    }
+}
+
+/// M6.1563: lets the readers of the files that a job converted go when it ends, with the pictures they decoded ahead
+/// ([`disccraft_dvd::let_go_of_converted_pictures`]).
+struct LetsGoOfPictures;
+
+impl Drop for LetsGoOfPictures {
+    fn drop(&mut self) {
+        disccraft_dvd::let_go_of_converted_pictures();
     }
 }
 
@@ -750,6 +799,7 @@ pub fn transcode_now(
     only: Option<disccraft_project::AssetId>,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<(), String> {
+    let _lets_go = LetsGoOfPictures;
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
     let _joined = disccraft_dvd::sync_media_choices(project);
@@ -856,6 +906,7 @@ pub fn render(
     what: Render,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<usize, String> {
+    let _lets_go = LetsGoOfPictures;
     if what == Render::Project {
         return transcode_now(project, options, None, progress).map(|()| 0);
     }
@@ -919,6 +970,7 @@ pub fn build_with_progress(
     options: &BuildOptions,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
+    let _lets_go = LetsGoOfPictures;
     let started = Instant::now();
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
@@ -1016,6 +1068,17 @@ fn build_output(
         }
         (DiscKind::BluRay, OutputKind::Folder) => {
             let mut report = build_bd_folder(project, &options.path, at, progress)?;
+            // (An image of it would be this large; what cannot be told is not told.)
+            let sectors = bd_image_files(&options.path, &rom).and_then(|(files, dirs)| {
+                udf250_iso_sectors(&files, &dirs).map_err(|error| error.to_string())
+            });
+            // (M6.1577: what cannot be laid out, a ROM name too long for an image, is held at its files, the ROM
+            // content's too.)
+            let disc = sectors.map_or_else(
+                |_| report.total_bytes.saturating_add(rom_file_bytes(&rom)),
+                |sectors| u64::from(sectors) * 2048,
+            );
+            report.warnings.extend(over_capacity(project, disc));
             let rom_bytes = copy_rom(project, &rom, &options.path)
                 .inspect_err(|_| unfinish_folder(&options.path, DiscKind::BluRay))?;
             report.total_bytes = report.total_bytes.saturating_add(rom_bytes);
@@ -1072,8 +1135,26 @@ fn image_part(image: &Path) -> PathBuf {
 fn publish_image(part: &Path, image: &Path) -> Result<(), String> {
     disccraft_project::finish_file(part, image).map_err(|error| {
         let _ = std::fs::remove_file(part);
+        // M6.1579: one made read-only while the build ran (the build refuses one that is at its start).
+        if is_read_only_file(image) {
+            return read_only_image(image);
+        }
         format!("ISO: {}: {error}", image.display())
     })
+}
+
+/// M6.1579: whether `path` is a file (not a link) that is read-only.
+fn is_read_only_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
+}
+
+/// M6.1579: the error of an image at `image` that is read-only ([`READ_ONLY_IMAGE`]), with what to do.
+fn read_only_image(image: &Path) -> String {
+    format!(
+        "ISO: {}: {READ_ONLY_IMAGE}, so the build cannot replace it: clear its read-only setting, or choose another file name",
+        image.display()
+    )
 }
 
 /// M6.632: once the image is written, the disc folder it was made from (`own`: `VIDEO_TS` / `BDMV`, as large as the
@@ -1250,23 +1331,7 @@ fn build_bd_iso(
     let mut report = report_from_bd(project, report, started);
     progress(STEP_IMAGE, 0.0);
     stop_before_step().inspect_err(|_| remove_disc_folder(&folder, &BD_ROOT_NAMES))?;
-    let mut files = Vec::new();
-    collect_tree(&folder, &folder.join("BDMV"), &mut files)?;
-    // The directories that stay empty (AUXDATA, BDJO, JAR, META, CERTIFICATE) are in the image as in the folder.
-    let mut dirs = Vec::new();
-    collect_dirs(&folder, &folder.join("BDMV"), &mut dirs)?;
-    // The BD-J signing folder (named CERTIFICATE on the disc). Not named so here: code scanning takes a variable
-    // called that for a certificate, and the folder's path in an error message for one written to a log.
-    // M6.754: with its files (`id.bdmv` and its copy in BACKUP, M6.626), which the image left out.
-    let signing_folder = folder.join("CERTIFICATE");
-    if signing_folder.is_dir() {
-        dirs.push("CERTIFICATE".to_string());
-        collect_dirs(&folder, &signing_folder, &mut dirs)?;
-        collect_tree(&folder, &signing_folder, &mut files)?;
-    }
-    files.extend(rom.files.iter().cloned());
-    dirs.extend(rom.folders.iter().cloned());
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let (files, dirs) = bd_image_files(&folder, rom)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
@@ -1308,8 +1373,34 @@ fn build_bd_iso(
     progress(STEP_IMAGE, 1.0);
     report.output = iso.to_path_buf();
     report.total_bytes = u64::from(iso_report.sectors) * 2048;
+    (report.warnings).extend(over_capacity(project, report.total_bytes));
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
+}
+
+/// The files and the directories of the image of the Blu-ray in `folder` with the ROM content `rom`.
+fn bd_image_files(
+    folder: &Path,
+    rom: &TreeContent,
+) -> Result<(Vec<TreeFile>, Vec<String>), String> {
+    let mut files = Vec::new();
+    collect_tree(folder, &folder.join("BDMV"), &mut files)?;
+    // The directories that stay empty (AUXDATA, BDJO, JAR, META, CERTIFICATE) are in the image as in the folder.
+    let mut dirs = Vec::new();
+    collect_dirs(folder, &folder.join("BDMV"), &mut dirs)?;
+    // The BD-J signing folder (named CERTIFICATE on the disc). Not named so here: code scanning takes a variable
+    // called that for a certificate, and the folder's path in an error message for one written to a log.
+    // M6.754: with its files (`id.bdmv` and its copy in BACKUP, M6.626), which the image left out.
+    let signing_folder = folder.join("CERTIFICATE");
+    if signing_folder.is_dir() {
+        dirs.push("CERTIFICATE".to_string());
+        collect_dirs(folder, &signing_folder, &mut dirs)?;
+        collect_tree(folder, &signing_folder, &mut files)?;
+    }
+    files.extend(rom.files.iter().cloned());
+    dirs.extend(rom.folders.iter().cloned());
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((files, dirs))
 }
 
 /// List every file below `dir` with its path relative to `root` ('/' separated).
@@ -1426,7 +1517,30 @@ fn build_dvd_folder(
     if dual && let Some(at) = planned_break(project, (path, rom), (&report, &[]))? {
         report = build_video_ts_checked(project, path, cache, progress, Some(at))?;
     }
-    Ok(report_from_dvd(&report, started))
+    // (What cannot be laid out is held at its files, M6.1577: the ROM content's too, which is copied after.)
+    let disc = dvd_folder_on_disc(project, (path, rom), &report)
+        .unwrap_or_else(|_| report.total_bytes.saturating_add(rom_file_bytes(rom)));
+    let mut report = report_from_dvd(&report, started);
+    report.warnings.extend(over_capacity(project, disc));
+    Ok(report)
+}
+
+/// M6.1569: the bytes an image of the built `folder` (`dvd`) with `rom` would have, as [`write_dvd_image_with_break`]
+/// writes it: a dual-layer one's title set moved so that its layer break starts an ECC block.
+fn dvd_folder_on_disc(
+    project: &Project,
+    (folder, rom): (&Path, &TreeContent),
+    dvd: &DvdBuildReport,
+) -> Result<u64, String> {
+    let files = video_ts_files(folder, &[])?;
+    let before = unused_before(&files, &[]);
+    let placed = layer::Placed::new(&files, &before, (rom, &[]))?;
+    // (A folder whose image could have no layer break is as large all the same.)
+    let found = layer::layer_break(project, dvd, &placed).ok().flatten();
+    let gap = found.map_or(0, |found| {
+        (ECC_BLOCK_SECTORS - found.sector % ECC_BLOCK_SECTORS) % ECC_BLOCK_SECTORS
+    });
+    Ok((u64::from(placed.sectors()) + u64::from(gap)) * 2048)
 }
 
 /// The VIDEO_TS build, with a panic reported as an error; with the layer break the build puts itself `at`.
@@ -1533,6 +1647,7 @@ fn build_dvd_iso(
     progress(STEP_IMAGE, 1.0);
     report.output = iso.to_path_buf();
     report.total_bytes = u64::from(sectors) * 2048;
+    (report.warnings).extend(over_capacity(project, report.total_bytes));
     report.layer_break = layer_break;
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
@@ -1758,6 +1873,7 @@ fn build_dvd_ddp(
     remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES);
     report.output = dir.to_path_buf();
     report.total_bytes = u64::from(main_sectors) * disccraft_ddp::SECTOR_BYTES;
+    (report.warnings).extend(over_capacity(project, report.total_bytes));
     report.layer_break = layer_break;
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
@@ -2076,6 +2192,175 @@ mod tests {
             assert_eq!(pack, [0, 0, 1, 0xBA]);
         }
         assert!(moved > 0, "no break had to be moved");
+        Ok(())
+    }
+
+    /// M6.1569: a disc that came out larger than the project's holds is made and said to be too large, with its size as it
+    /// is written: a disc folder at the size its image has (its file system, the ROM content and, of a dual-layer DVD, the
+    /// title set moved for the layer break: not the sum of its files), an image and a DDP image at their own. One that
+    /// just fits says nothing. (Nothing was said of any.)
+    #[test]
+    fn a_disc_larger_than_its_capacity_is_told_of() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{BdVideo, Capacity, Link, Tick};
+        let dir = disccraft_test_support::TempDir::new("too-large")?;
+        let video = dir.join("film.m2v");
+        std::fs::write(&video, small_film(300)?)?;
+        let rom = dir.join("rom");
+        std::fs::create_dir_all(rom.join("empty"))?;
+        std::fs::write(rom.join("read me.txt"), vec![b'a'; 5000])?;
+        let mut moved = false;
+        for (kind, layers, outputs) in [
+            (
+                DiscKind::Dvd,
+                None,
+                &[OutputKind::Folder, OutputKind::Ddp][..],
+            ),
+            (
+                DiscKind::Dvd,
+                Some(64),
+                &[OutputKind::Folder, OutputKind::Ddp][..],
+            ),
+            (DiscKind::BluRay, None, &[OutputKind::Folder][..]),
+        ] {
+            SINGLE_LAYER.with(|sectors| sectors.set(layers));
+            let mut project = Project::default();
+            project.settings.kind = kind;
+            project.settings.bd_video = BdVideo::Sd;
+            project.settings.rom_content = Some(rom.to_string_lossy().into_owned());
+            let asset = project.add_asset(&video)?;
+            let timeline = project.add_timeline(asset, None)?;
+            // (Past the middle: the layer break of the dual-layer one.)
+            project.add_chapter(timeline, Tick(270 * 8_475_667_200), None)?;
+            project.settings.first_play = Link::Timeline {
+                id: timeline,
+                chapter: 0,
+            };
+            let mut number = 0;
+            // What is made at a capacity: its size, and the warning.
+            let mut made = |output: OutputKind, bytes: u64| -> Result<_, Box<dyn Error>> {
+                number += 1;
+                project.settings.capacity = Capacity::Custom { bytes };
+                let options = BuildOptions {
+                    output,
+                    path: dir.join(format!("{kind:?}-{layers:?}-{number}")),
+                    cache: None,
+                    audio_language: None,
+                    project_cache: None,
+                };
+                let report = build(&project, &options)?;
+                assert!(report.output.exists());
+                let told = report.warnings.iter();
+                let told = told.filter(|problem| problem.code == super::DISC_TOO_LARGE);
+                let told: Vec<String> = told.map(|problem| problem.message.clone()).collect();
+                Ok((report, told))
+            };
+            let (image, told) = made(OutputKind::Iso, 1_000_000_000)?;
+            assert!(told.is_empty(), "{told:?}");
+            if let Some(found) = &image.layer_break {
+                let listed = disccraft_udf::read::list_udf(&image.output)?;
+                let file = |name: &str| listed.iter().find(|file| file.path == name);
+                let manager = file("VIDEO_TS/VIDEO_TS.BUP").ok_or("no manager")?;
+                let set = file("VIDEO_TS/VTS_01_0.IFO").ok_or("no title set")?;
+                moved =
+                    u64::from(set.sector) > u64::from(manager.sector) + manager.size.div_ceil(2048);
+                assert_eq!(found.sector % 16, 0);
+            }
+            assert_eq!(image.layer_break.is_some(), layers.is_some());
+            let (_, told) = made(OutputKind::Iso, image.total_bytes)?;
+            assert!(told.is_empty(), "{told:?}");
+            let (_, told) = made(OutputKind::Iso, image.total_bytes - 1)?;
+            assert_eq!(told.len(), 1, "{kind:?} {layers:?}");
+            for output in outputs {
+                // (A DDP image is whole ECC blocks.)
+                let size = match output {
+                    OutputKind::Ddp => (image.total_bytes / 2048).next_multiple_of(16) * 2048,
+                    _ => image.total_bytes,
+                };
+                let (report, told) = made(*output, size)?;
+                assert!(told.is_empty(), "{kind:?} {layers:?} {output:?}: {told:?}");
+                assert!(report.total_bytes <= size);
+                let (_, told) = made(*output, size - 1)?;
+                let [told] = &told[..] else {
+                    panic!("{kind:?} {layers:?} {output:?}: {told:?}");
+                };
+                assert!(told.contains(&format!("takes {size} bytes")), "{told}");
+                assert!(told.contains(&format!("the {} bytes", size - 1)), "{told}");
+            }
+        }
+        SINGLE_LAYER.with(|sectors| sectors.set(None));
+        assert!(moved, "no title set had to be moved for the layer break");
+        Ok(())
+    }
+
+    /// M6.1577: a disc folder whose ROM content has a name too long for an image's file system (a folder keeps it,
+    /// M6.691), so that what an image of it would take cannot be told, is held against the capacity at its files with
+    /// the ROM content's: it was held at the disc's own files alone, and one that the ROM content took past the
+    /// capacity was not told of.
+    #[test]
+    fn a_folder_that_cannot_be_laid_out_counts_its_rom_content() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{BdVideo, Capacity, Link};
+        const ROM_BYTES: u64 = 256 << 10;
+        let dir = disccraft_test_support::TempDir::new("too-large-rom")?;
+        let video = dir.join("film.m2v");
+        std::fs::write(&video, small_film(60)?)?;
+        let rom = dir.join("rom");
+        std::fs::create_dir_all(&rom)?;
+        // (128 Japanese letters: one more than a file identifier holds.)
+        let name: String = std::iter::repeat_n('\u{3042}', 128).collect();
+        let bytes = vec![7_u8; usize::try_from(ROM_BYTES)?];
+        std::fs::write(rom.join(format!("{name}.bin")), bytes)?;
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let mut project = Project::default();
+            project.settings.kind = kind;
+            project.settings.bd_video = BdVideo::Sd;
+            let asset = project.add_asset(&video)?;
+            let timeline = project.add_timeline(asset, None)?;
+            project.settings.first_play = Link::Timeline {
+                id: timeline,
+                chapter: 0,
+            };
+            let mut number = 0;
+            // What a disc folder at a capacity is said to be: its files' bytes, and the warning's words.
+            let mut made = |project: &Project, bytes: u64| -> Result<_, Box<dyn Error>> {
+                number += 1;
+                let mut project = project.clone();
+                project.settings.capacity = Capacity::Custom { bytes };
+                let options = BuildOptions {
+                    output: OutputKind::Folder,
+                    path: dir.join(format!("{kind:?}-{number}")),
+                    cache: None,
+                    audio_language: None,
+                    project_cache: None,
+                };
+                let report = build(&project, &options)?;
+                let told = report.warnings.iter();
+                let told = told.filter(|problem| problem.code == super::DISC_TOO_LARGE);
+                let told: Vec<String> = told.map(|problem| problem.message.clone()).collect();
+                Ok((report.total_bytes, told))
+            };
+            let (own, told) = made(&project, 1 << 40)?;
+            assert!(told.is_empty(), "{kind:?}: {told:?}");
+            project.settings.rom_content = Some(rom.to_string_lossy().into_owned());
+            // Room for the disc's own files and half the ROM content (a disc that holds less than the ROM content is
+            // refused before it is built).
+            let capacity = own + ROM_BYTES / 2;
+            assert!(ROM_BYTES < capacity, "{kind:?}: {own}");
+            let (with_rom, told) = made(&project, capacity)?;
+            assert_eq!(with_rom, own + ROM_BYTES, "{kind:?}");
+            let [told] = &told[..] else {
+                panic!("{kind:?}: {told:?}");
+            };
+            assert!(
+                told.contains(&format!("takes {with_rom} bytes")),
+                "{kind:?}: {told}"
+            );
+            assert!(
+                told.contains(&format!("the {capacity} bytes")),
+                "{kind:?}: {told}"
+            );
+            let (_, told) = made(&project, with_rom)?;
+            assert!(told.is_empty(), "{kind:?}: {told:?}");
+        }
         Ok(())
     }
 
@@ -2664,6 +2949,75 @@ mod tests {
             .err()
             .unwrap_or_default();
             assert!(!folder.contains("too long"), "{folder}");
+        }
+        Ok(())
+    }
+
+    /// M6.1579: an image that an earlier build made read-only is not replaced, and the build says so at its start, naming
+    /// it and what to do, before anything is transcoded (it wrote the whole new image, then failed to put it in place with
+    /// "access is denied" (os error 5), saying nothing of the setting); the image and its setting stay. One made read-only
+    /// while the build ran is told the same when the new image is to take its place.
+    #[test]
+    fn a_read_only_image_is_told_at_the_start_and_kept() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("build-read-only-image")?;
+        let image = dir.path().join("disc.iso");
+        std::fs::write(&image, b"made before")?;
+        let set = |path: &Path, read_only: bool| -> std::io::Result<()> {
+            let mut permissions = std::fs::metadata(path)?.permissions();
+            permissions.set_readonly(read_only);
+            std::fs::set_permissions(path, permissions)
+        };
+        set(&image, true)?;
+        // The source is missing: a build that got as far as transcoding would say that.
+        let mut project = Project::default();
+        let asset = project.add_asset(&dir.path().join("missing.mp4"))?;
+        let timeline = project.add_timeline(asset, Some("Main".to_string()))?;
+        project.settings.first_play = disccraft_project::Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let options = BuildOptions {
+            output: OutputKind::Iso,
+            path: image.clone(),
+            cache: Some(dir.path().join("cache")),
+            audio_language: None,
+            project_cache: None,
+        };
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            project.settings.kind = kind;
+            let said = super::build(&project, &options)
+                .err()
+                .ok_or("a build over a read-only image")?;
+            assert!(
+                said.contains(super::READ_ONLY_IMAGE)
+                    && said.contains("disc.iso")
+                    && said.contains("choose another file name"),
+                "{said}"
+            );
+            assert_eq!(std::fs::read(&image)?, b"made before");
+            assert!(std::fs::metadata(&image)?.permissions().readonly());
+            assert!(!dir.path().join("disc.files").exists());
+        }
+        // One that is not read-only is as before.
+        set(&image, false)?;
+        let said = super::build(&project, &options).err().unwrap_or_default();
+        assert!(!said.contains(super::READ_ONLY_IMAGE), "{said}");
+        // Made read-only while the build ran (on Windows the system refuses to replace it; elsewhere a read-only file is
+        // replaced as any other, by the folder's permissions).
+        let part = dir.path().join("disc.iso.part");
+        std::fs::write(&part, b"made now")?;
+        set(&image, true)?;
+        let published = super::publish_image(&part, &image);
+        if cfg!(windows) {
+            let said = published.err().ok_or("put over a read-only image")?;
+            assert!(said.contains(super::READ_ONLY_IMAGE), "{said}");
+            assert_eq!(std::fs::read(&image)?, b"made before");
+            assert!(!part.exists());
+        } else {
+            assert!(published.is_ok());
+        }
+        if image.exists() {
+            set(&image, false)?;
         }
         Ok(())
     }

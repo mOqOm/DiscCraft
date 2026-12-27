@@ -20,8 +20,14 @@
 //!   entry's was taken. Only where the sound is converted to other channels for it (5.1 said to be 2 was stereo). The
 //!   channels of a Matroska track and of an ADTS file are read as before.
 //!
-//! The last two change what is found out about a file (whether its colours are wide, how many channels its sound has), so
-//! what is remembered of such a file is remembered apart from what was before ([`remembered_as`]).
+//! - 8-bit RGB of the formats DiscCraft decodes itself (FFV1, HuffYUV, UT Video, PNG, QuickTime Animation, Hap) in a Matroska
+//!   or QuickTime file that says PQ, HLG, or BT.2020's or Display P3's primaries (M6.1581, `own_video`): its numbers were
+//!   taken for sRGB's. And their RGB of more bits in a QuickTime or MP4 file whose `colr` box names another matrix than
+//!   BT.709's, or none in a picture of up to 576 lines, or the full range: its colours were read by the box's matrix and
+//!   range, and it was not made in them.
+//!
+//! These but the first change what is found out about a file (whether its colours are wide, how many channels its sound
+//! has), so what is remembered of such a file is remembered apart from what was before ([`remembered_as`]).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -41,8 +47,9 @@ use crate::media_cache::FileKey;
 
 /// What is remembered of a file: the sum of what is found of it ([`COLOURS`], [`CHANNELS`], [`STUDIO_BOX`]). M6.1548: named
 /// apart from what M9.182 found (it did not look into MXF files, and took a Matroska file's `Colour` otherwise).
-const FACT: &str = "read otherwise 2";
-/// The primaries of its ProRes are read otherwise.
+/// M6.1581: and from what was found before the colours of RGB were read.
+const FACT: &str = "read otherwise 3";
+/// The primaries of its ProRes are read otherwise, or the colours of its RGB (M6.1581).
 const COLOURS: u8 = 1;
 /// The channels of its AAC are.
 const CHANNELS: u8 = 2;
@@ -129,7 +136,7 @@ fn look(path: &Path) -> u8 {
         return 0;
     }
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return of_matroska(source);
+        return of_matroska(source, path);
     }
     // M6.1548: an MXF file (its header partition pack's key: SMPTE ST 377-1 §6.1, a label of SMPTE ST 336).
     if head.starts_with(&[0x06, 0x0E, 0x2B, 0x34]) {
@@ -164,6 +171,16 @@ fn of_mp4(source: &File) -> u8 {
         ) {
             found |= STUDIO_BOX;
         }
+        // M6.1581: RGB of the formats DiscCraft decodes itself.
+        if let Some((format, setup, size, colour)) = crate::own_video::own_entry(entry)
+            && crate::own_video::may_be_read_otherwise(&colour)
+            && let Some(first) = track.samples.first()
+            && first.size <= crate::sample_sizes::MOST_PICTURE
+            && let Some(frame) = bytes_of(source, first.offset, u64::from(first.size))
+            && crate::own_video::rgb_read_otherwise((format, &setup, size, colour), &frame)
+        {
+            found |= COLOURS;
+        }
         // Where the file names no primaries: no `colr` box of code points (one that says they are unspecified is taken).
         let named = matches!(
             colr,
@@ -187,8 +204,16 @@ fn of_mp4(source: &File) -> u8 {
 }
 
 /// Up to [`PRORES_HEADER`] of the `size` bytes at `offset` of `source`; `None` when they cannot be read.
-fn start_of(mut source: &File, offset: u64, size: u64) -> Option<Vec<u8>> {
-    let mut bytes = vec![0u8; usize::try_from(size.min(PRORES_HEADER)).ok()?];
+fn start_of(source: &File, offset: u64, size: u64) -> Option<Vec<u8>> {
+    bytes_of(source, offset, size.min(PRORES_HEADER))
+}
+
+/// The `size` bytes at `offset` of `source`; `None` when it does not have them, or they cannot be read.
+fn bytes_of(mut source: &File, offset: u64, size: u64) -> Option<Vec<u8>> {
+    if offset.checked_add(size)? > source.metadata().ok()?.len() {
+        return None;
+    }
+    let mut bytes = vec![0u8; usize::try_from(size).ok()?];
     source.seek(SeekFrom::Start(offset)).ok()?;
     source.read_exact(&mut bytes).ok()?;
     Some(bytes)
@@ -217,7 +242,9 @@ fn listed_channels_differ(file: &isobmff::Mp4File) -> bool {
 /// [`look`] of a Matroska file: [`COLOURS`] where its ProRes is read otherwise (M6.1548: where its `Colour` names none of its
 /// colours ([`MATROSKA_MATRICES`], [`MATROSKA_TRANSFERS`]) and the header of its first frame names BT.2020 or Display P3
 /// primaries, or where it says HLG and names no matrix or no primaries); 0 for other video.
-fn of_matroska(source: File) -> u8 {
+///
+/// M6.1581: and where the first frame of a format DiscCraft decodes itself is 8-bit RGB in HDR's or wide colours.
+fn of_matroska(source: File, path: &Path) -> u8 {
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -232,6 +259,20 @@ fn of_matroska(source: File) -> u8 {
     let Some(track) = demuxer.file().tracks.get(number) else {
         return 0;
     };
+    if let Some((format, setup, colour)) = crate::own_source::own_track(track) {
+        let size = track.video.as_ref();
+        let size = size.map_or((0, 0), |video| (video.pixel_width, video.pixel_height));
+        // (A damaged file's first frame may say any length.)
+        if !crate::own_video::may_be_read_otherwise(&colour) || !is_sound(path) {
+            return 0;
+        }
+        let first = first_packet(&mut demuxer, number);
+        let own = (format, &setup[..], size, colour);
+        return match first {
+            Some(frame) if crate::own_video::rgb_read_otherwise(own, &frame) => COLOURS,
+            _ => 0,
+        };
+    }
     if !matches!(track.codec, Codec::ProRes { .. }) {
         return 0;
     }
@@ -251,21 +292,32 @@ fn of_matroska(source: File) -> u8 {
     if named {
         return 0;
     }
+    let header = first_packet(&mut demuxer, number)
+        .and_then(|frame| crate::container_fields::prores_primaries(&frame));
+    if header.is_some_and(|code| READ_PRIMARIES.contains(&code)) {
+        COLOURS
+    } else {
+        0
+    }
+}
+
+/// The first packet of the track `number`; `None` when it is not among the first [`MOST_PACKETS`].
+fn first_packet(demuxer: &mut Demuxer<File>, number: usize) -> Option<Vec<u8>> {
     for _ in 0..MOST_PACKETS {
-        match demuxer.next_packet() {
-            Ok(Some(packet)) if packet.track == number => {
-                let header = crate::container_fields::prores_primaries(&packet.data);
-                return if header.is_some_and(|code| READ_PRIMARIES.contains(&code)) {
-                    COLOURS
-                } else {
-                    0
-                };
-            }
-            Ok(Some(_)) => {}
-            _ => return 0,
+        let packet = demuxer.next_packet().ok()??;
+        if packet.track == number {
+            return Some(packet.data);
         }
     }
-    0
+    None
+}
+
+/// Whether no picture of the Matroska file `path` says it is longer than any can be ([`crate::sample_sizes`]).
+fn is_sound(path: &Path) -> bool {
+    FileReader::open(path).is_ok_and(|reader| {
+        let reader: SharedReader = Arc::new(reader);
+        crate::sample_sizes::check(path, &reader, &[0x1A, 0x45, 0xDF, 0xA3]).is_ok()
+    })
 }
 
 /// [`look`] of an MXF file (M6.1548): [`COLOURS`] where the header of the first frame of its ProRes names BT.2020 or

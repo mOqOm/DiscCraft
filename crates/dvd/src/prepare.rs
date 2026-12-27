@@ -55,7 +55,11 @@ pub(crate) use cache_room::{note_title_videos, title_notes};
 mod chapters_apart;
 mod silent_tracks;
 pub use silent_tracks::{SILENCE_SECONDS, with_silent_tracks};
+#[cfg(test)]
+mod looked_once;
 mod over_room;
+#[cfg(test)]
+mod pinned;
 #[cfg(test)]
 mod shared_sound;
 mod sound_only;
@@ -102,6 +106,10 @@ const HEAD_BYTES: usize = 65_536;
 const SEQUENCE_HEADER_BYTES: usize = 11;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// The version of what the cache keeps of the titles' videos and sounds (their conversions, the streams taken out of
+/// them): another when the program makes another of the same source and settings, so that what it made before is not
+/// taken. M6.1564: the test of `prepare/pinned.rs` fails when a DVD title's conversion makes another video and this was
+/// not raised.
 const CACHE_VERSION: &str = "disccraft-mpeg2venc-2";
 /// The version of how a slideshow's video is drawn: a new one when its pictures change (13: M6.1347 Encore's Cube
 /// Spin; 15: M6.1359 a narrow border's band whole pixels across an upright edge; 16: M6.1366 a Wipe's band across a
@@ -657,13 +665,15 @@ fn beside_the_pictures(
     Ok((wav, key))
 }
 
-/// Allocate a transcode bitrate budget for a project.
+/// Allocate a transcode bitrate budget for a project. M6.1571: with each of its files looked at once ([`OneLook`]:
+/// 22,890 times for one file of 2,079 clips before).
 ///
 /// # Errors
 ///
 /// Returns [`DvdError::Invalid`] when durations or capacity are unusable, and
 /// I/O errors when passthrough asset sizes cannot be read.
 pub(crate) fn budget(project: &Project) -> Result<Budget, DvdError> {
+    let _look = OneLook::new();
     budget_with_probe(project, &held_probe(project, &budget_probe))
 }
 
@@ -6757,6 +6767,11 @@ fn slideshow_cache_key(
     // M6.1313: an SD Blu-ray's drawn field by field (a DVD's keys as they were).
     if slides_in_fields(project) {
         seed = fnv1a64(b"fields", seed);
+    } else if !slideshow.audio_list().is_empty() {
+        // M6.1588: a DVD's black after the slides while the sound goes on, held after them as a still in a title's
+        // video, the slides coded as a stream of their own (they had been coded with the black, frame by frame). Only a
+        // show with sound has one; the keys of the others stay as they were.
+        seed = fnv1a64(b"black held", seed);
     }
     seed = slideshow_seed(project, slideshow, seed)?;
 
@@ -9926,7 +9941,8 @@ fn estimate_now(project: &Project) -> Result<Estimate, DvdError> {
 /// no audio tracks gets an audio track of its clips' own sounds, each where its clip is on the timeline and cut as
 /// its clip is, as the preview plays it. Clips without sound leave silence. A title of one clip keeps playing its
 /// file's own sound as before (on an HD Blu-ray trimmed with it, M10.21); on a DVD or an SD Blu-ray a trimmed one
-/// gets the track (M6.409: its video is cut out as a joined title's, which brings no sound of its own). M6.1040: so does
+/// gets the track (M6.409: its video is cut out as a joined title's, which brings no sound of its own), and (M6.1613) so
+/// does one with black after its video, joined with it ([`black_after_video`]). M6.1040: so does
 /// one whose own sound is DTS, which goes on the disc as a track does, and (M6.1107) Dolby Digital that does. Titles whose
 /// files cannot be read are left as they are.
 #[must_use]
@@ -9938,9 +9954,13 @@ pub fn with_clip_sounds(project: &Project) -> Project {
         let sd = !crate::encodes_title(project, timeline);
         let trimmed = timeline.video_trim(0) != disccraft_project::ClipTrim::default();
         let is_one_clip = timeline.more_video.is_empty() && !timeline.has_video_gaps();
+        // M6.1613: and so does one with black after its video (M6.1605: kept after its clip; M6.1348: to the end of its
+        // subtitles or after a chapter left past them), which the build puts behind the clip ([`with_black_after_video`]):
+        // a title of clips joined too. It had no sound.
+        let black = |timeline: &Timeline| black_after_video(project, timeline).is_some();
         if !timeline.audio.is_empty()
             || (is_one_clip
-                && !(sd && trimmed)
+                && !(sd && (trimmed || black(timeline)))
                 && !plays_its_dts(project, timeline.video)
                 && !crate::ac3_track::plays_its_ac3(project, timeline.video))
         {

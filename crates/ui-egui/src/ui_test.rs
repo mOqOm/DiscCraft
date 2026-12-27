@@ -34,6 +34,36 @@ pub(crate) fn unless_behind(mut attempt: impl FnMut() -> Result<(), (String, boo
     }
 }
 
+/// M6.1576: where each of the program's other threads is, after `why`, as a crash record has its places: `cargo xtask symbolicate
+/// <the test's output> target/debug/deps` writes the function and the line under each. For a test that has waited much longer
+/// than it should for something: a thread that waits for a lock, for another thread, or for a file, and where. This one (the
+/// test's) is among them: a thread of its own asks.
+pub(crate) fn threads_now(why: &str) -> String {
+    #[cfg(windows)]
+    {
+        use std::fmt::Write as _;
+        let program = std::env::current_exe().unwrap_or_default();
+        let program = program.file_name().unwrap_or_default().to_string_lossy();
+        let symbols = disccraft_platform::crash::symbols_id().unwrap_or("unknown");
+        let mut text =
+            format!("=== threads: {why}\nbuild: a test, symbols {symbols} ({program})\n");
+        let asks = std::thread::Builder::new()
+            .name("disccraft-asks-where".to_owned())
+            .spawn(disccraft_platform::crash::other_threads);
+        let threads = asks.ok().and_then(|asks| asks.join().ok());
+        for thread in threads.unwrap_or_default() {
+            let name = thread.name.as_deref().unwrap_or("(no name)");
+            let _ = writeln!(text, "thread {} {name}:", thread.id);
+            for place in &thread.places {
+                let _ = writeln!(text, "  {place}");
+            }
+        }
+        text
+    }
+    #[cfg(not(windows))]
+    format!("=== threads: {why}\n(told on Windows only)\n")
+}
+
 /// A window of DiscCraft with no project's welcome screen, in the sandbox (no program started, no disc written, no
 /// sound played, no update asked for); file dialogs are cancelled unless [`Window::answer_dialogs`] says otherwise.
 pub(crate) struct Window {
@@ -314,6 +344,22 @@ impl Window {
         {
             let _ = self.pass(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.settle()
+    }
+
+    /// M6.1591: passes until the Monitor has what it asked its loader for (its picture, or why there is none, which it
+    /// writes on black), at most `LONGEST_WAIT`, then a few to settle. The loader makes it on a thread of its own: on a
+    /// busy computer the three passes of [`Self::settle`] went by before it had, and the Monitor still showed what it
+    /// had before.
+    pub(crate) fn settle_monitor(&mut self) -> &[(String, egui::Rect)] {
+        let started = std::time::Instant::now();
+        let _ = self.pass(Vec::new());
+        while (self.app.monitor_wanted.is_some() || self.app.monitor_loader.busy())
+            && started.elapsed() < disccraft_test_support::LONGEST_WAIT
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let _ = self.pass(Vec::new());
         }
         self.settle()
     }

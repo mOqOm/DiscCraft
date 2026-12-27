@@ -66,7 +66,8 @@ timeline in the order they will play (allowing you to watch extras in any order)
 
 - If the menu open in the viewer already has chapter buttons, assign the remaining chapters following the linked buttons
   (in this case, at least one chapter button must be linked to a timeline, or you cannot create it).
-- Otherwise, create a menu with buttons arranged for each chapter of the selected timeline (DiscCraft specific).
+- Otherwise, create a menu with buttons arranged for each chapter of the selected timeline (DiscCraft specific). As a menu made
+  with **New Menu**, it becomes the Title Button and the First Play while they are not set.
 - **Create Multi-Page Chapter Index** splits the content into pages of 6 buttons and adds **Previous / Next** buttons.
 - The Library presets **Chapter Pages** (text buttons) and **Scene Pages** (video thumbnail buttons) are templates for
   multi-page chapter indexes with six chapter buttons and **Previous / Main Menu / Next** buttons (DiscCraft specific).

@@ -90,12 +90,16 @@ fn monitor(window: &mut Window, id: TimelineId) -> (Vec<Stretch>, bool) {
     (played, left)
 }
 
-/// What the Project Preview plays of the project's first title, from its start until the title ends.
-fn preview(window: &mut Window) -> Vec<Stretch> {
+/// What the Project Preview plays of the project's first title, from its start until the title ends; what it showed
+/// ([`crate::preview_playback::SHOWN`], M6.1568); and the longest from one look at it to the next, seconds (for what a
+/// failure says).
+fn preview(window: &mut Window) -> (Vec<Stretch>, Vec<Stretch>, f64) {
     let ctx = window.ctx.clone();
+    crate::preview_playback::SHOWN.with(|shown| shown.borrow_mut().clear());
     window.app.open_project_preview(json!({ "title": 1 }));
     let mut played: Vec<Stretch> = Vec::new();
     let started = Instant::now();
+    let (mut held, mut looked) = (0.0_f64, Instant::now());
     // (The clip after the first has a chapter of its own.)
     while window
         .app
@@ -103,6 +107,8 @@ fn preview(window: &mut Window) -> Vec<Stretch> {
         .title
         .is_some_and(|(title, _)| title == 1)
     {
+        held = held.max(looked.elapsed().as_secs_f64());
+        looked = Instant::now();
         window.app.poll_preview_playback(&ctx);
         if let Some((Some(end), Some(at))) = window
             .app
@@ -121,7 +127,12 @@ fn preview(window: &mut Window) -> Vec<Stretch> {
     }
     window.app.project_preview = None;
     let _ = window.app.run_query("preview.close", json!({}));
-    played
+    let shown = crate::preview_playback::SHOWN.with(std::cell::RefCell::take);
+    let shown = shown
+        .into_iter()
+        .filter_map(|(end, at)| Some((frame(end?), frame(at))))
+        .collect();
+    (played, shown, held)
 }
 
 /// A project of kind `kind` whose timeline has the 3 s video `long`, trimmed to its frames `cut`, and after it the 1 s video
@@ -207,9 +218,24 @@ fn a_trimmed_clip_plays_up_to_its_out_point() {
                 let found = format!("{kind} {cut:?} {next}: {played:?}, not {wanted:?}");
                 Err((found, left))
             });
-            // (The Preview's last frame of a stretch goes with it: how far it came is not asked.)
-            let previewed: Vec<i64> = preview(&mut window).iter().map(|part| part.0).collect();
-            assert_eq!(previewed, ends, "{kind} {cut:?} {next}: the preview");
+            // (The Preview's last frame of a stretch goes with it: how far it came is not asked.) M6.1568: played again when
+            // the preview fell behind, as what it showed says: a stretch not shown up to its last picture (its next pictures
+            // came late). On a busy computer, once, [30, 40, 104]: it showed the first clip up to its picture 25 of 29, and the
+            // clip that ends at 70 only in the look that went on to the black after it (up to its picture 69). (This thread
+            // held up for 1.6 s between two looks, in the gap that ends at 40, did not do so: all was shown, and seen.)
+            crate::ui_test::unless_behind(|| {
+                let (previewed, shown, held) = preview(&mut window);
+                let previewed: Vec<i64> = previewed.iter().map(|part| part.0).collect();
+                if previewed == ends {
+                    return Ok(());
+                }
+                let found = format!(
+                    "{kind} {cut:?} {next}: the preview {previewed:?}, not {ends:?} (it showed {shown:?}, the longest \
+                     between two looks {held:.2} s)"
+                );
+                let behind = shown.iter().any(|shown| !wanted.contains(shown));
+                Err((found, behind))
+            });
         };
         // The next clip right after it, with its own sound alone; both ends trimmed, and a gap after it.
         check(((0, 30), 30), None, &[30, 60]);

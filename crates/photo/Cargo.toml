@@ -18,7 +18,12 @@ photocraft-text.workspace = true
 resvg.workspace = true
 # M6.797: pictures with a colour profile of their own, HEIC and AVIF pictures (`heif`, `avif-decode`).
 craft-cms.workspace = true
-craft-image-codecs = { workspace = true, features = ["tiff", "webp", "heif", "avif-decode", "cms"] }
+# M9.183: TGA too, which PhotoCraft's features gave it while the two were one copy (PhotoCraft's copy, below, read
+# it in its place).
+craft-image-codecs = { workspace = true, features = ["tiff", "webp", "heif", "avif-decode", "cms", "tga"] }
+# M9.183: PhotoCraft's copy keeps HEIC, AVIF and colour management, which it had from the features above while the
+# two were one copy (else PhotoCraft's reader says that HEIC is not in this build).
+photocraft-codecs = { workspace = true, features = ["heif", "avif-decode", "cms"] }
 # M6.1096: wide and bright (HDR) colours as a disc shows them.
 filmcraft-color.workspace = true
 # Inflates a PNG's colour profile.

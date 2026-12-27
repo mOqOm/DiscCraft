@@ -312,10 +312,11 @@ pub const SHORTEST_FITTED: Tick = Tick(TICKS_PER_SECOND / 10);
 
 /// Maximum slides in one slideshow. (M6.1048: 99 before, the chapters of a DVD title. Encore CS6 takes more, and puts the
 /// slides past the last chapter there may be in that chapter: [`Project::most_chapters`].)
-const MAX_SLIDES: usize = 2_000;
+pub const MAX_SLIDES: usize = 2_000;
 
-/// The most sounds of a slideshow.
-const MAX_SOUNDS: usize = 99;
+/// The most sounds of a slideshow. (M6.1573: 99 before. Encore CS6 takes 105 chosen for a new one without a word, and shows
+/// no limit. Only adding one is held to it: a project with more is opened, by alpha.30 too.)
+pub const MAX_SOUNDS: usize = 999;
 
 /// Maximum items in one playlist.
 const MAX_PLAYLIST_ITEMS: usize = 99;
@@ -1375,9 +1376,9 @@ impl Project {
         let index = slideshow_slide_count(self, id)?;
 
         if index >= MAX_SLIDES {
-            return Err(ProjectError::Invalid(
-                "slideshow has too many slides".to_string(),
-            ));
+            return Err(ProjectError::Invalid(format!(
+                "a slideshow holds at most {MAX_SLIDES} slides"
+            )));
         }
 
         ensure_image_asset(self, asset)?;
@@ -1433,9 +1434,9 @@ impl Project {
             return Err(ProjectError::Invalid("no pictures to add".to_string()));
         }
         if count.saturating_add(assets.len()) > MAX_SLIDES {
-            return Err(ProjectError::Invalid(
-                "slideshow has too many slides".to_string(),
-            ));
+            return Err(ProjectError::Invalid(format!(
+                "a slideshow holds at most {MAX_SLIDES} slides"
+            )));
         }
         if before.is_some_and(|before| before > count) {
             return Err(ProjectError::Invalid(
@@ -1887,9 +1888,9 @@ impl Project {
             .get_mut(&id)
             .ok_or_else(|| ProjectError::Invalid("slideshow does not exist".to_string()))?;
         if slideshow.audio_clips.len() >= MAX_SOUNDS {
-            return Err(ProjectError::Invalid(
-                "slideshow has too many audio clips".to_string(),
-            ));
+            return Err(ProjectError::Invalid(format!(
+                "a slideshow holds at most {MAX_SOUNDS} sounds"
+            )));
         }
         if slideshow.audio_clips.is_empty()
             && let Some(first) = slideshow.audio

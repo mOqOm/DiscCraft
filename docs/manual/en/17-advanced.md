@@ -189,7 +189,7 @@ each with Selected and Activated colors and opacities. Buttons choose which grou
    of the button; changes to color or opacity update the menu instantly. Enabling **Use Selected Colors as Activated
    Colors** makes the pressed appearance identical to the hovered appearance.
 5. Most discs use a single color scheme throughout. **Menu Default** is one set for the whole project: changing it in
-   any menu changes every menu set to it (one step of Undo). A set saved with a name in the dialog, or read with
+   any menu changes every menu set to it (one step of Undo). A set made with **New…** in the dialog, or read with
    **Import…**, is shared the same way, as in Encore: the menus that choose it (in the dialog or in **Color Set:** in
    Properties) all change with it, and when it is deleted they go to **Menu Default**.
 

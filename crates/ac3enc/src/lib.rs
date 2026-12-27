@@ -33,8 +33,11 @@ pub const FIVE_ONE_KBPS: u32 = 448;
 const SAMPLE_RATE: u32 = 48_000;
 /// Samples per channel of one AC-3 frame.
 const FRAME_SAMPLES: usize = 1536;
-/// Frames of PCM read at a time.
-const CHUNK_FRAMES: usize = FRAME_SAMPLES * 16;
+/// Frames of PCM read and given to the encoder at a time: one AC-3 frame's (M6.1592). Sixteen AC-3 frames' at a time,
+/// each thread that encodes took about 12 MB more of the program's memory than one frame's (measured with the
+/// program's allocator, mimalloc: a DVD build of a slideshow with two minutes of sound, on 32 threads, took 620 MB at
+/// its most, not 250), and the stream is the same.
+const CHUNK_FRAMES: usize = FRAME_SAMPLES;
 /// The longest RIFF chunk header search before the data (a WAV with more is not one of ours).
 const MAX_CHUNKS: usize = 64;
 
@@ -138,6 +141,17 @@ pub fn encode_wav(wav: &Path, out: &Path) -> Result<Encoded, Ac3Error> {
 ///
 /// As [`encode_wav`].
 pub fn encode_wav_at(wav: &Path, out: &Path, chosen: Option<u32>) -> Result<Encoded, Ac3Error> {
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    encode_wav_on(wav, out, chosen, threads)
+}
+
+/// [`encode_wav_at`] on up to `threads` threads.
+fn encode_wav_on(
+    wav: &Path,
+    out: &Path,
+    chosen: Option<u32>,
+    threads: usize,
+) -> Result<Encoded, Ac3Error> {
     let io = |path: &Path, error: std::io::Error| Ac3Error::Io {
         path: path.display().to_string(),
         message: error.to_string(),
@@ -152,16 +166,25 @@ pub fn encode_wav_at(wav: &Path, out: &Path, chosen: Option<u32>) -> Result<Enco
 
     let data_start = reader.stream_position().map_err(|e| io(wav, e))?;
     drop(reader);
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let kbps = rate_for(format.channels, chosen);
+    let frames = format.data_bytes / (u64::from(format.channels.max(1)) * 2) / FRAME_SAMPLES as u64;
     encode_data(
         wav,
         out,
         &format,
         data_start,
-        (SEGMENT_FRAMES, threads),
+        (segment_frames_for(frames, threads), threads),
         kbps,
     )
+}
+
+/// M6.1592: the AC-3 frames of each segment of a sound of `frames` frames encoded on up to `threads` threads
+/// ([`encode_data`]): the sound shared out over the threads, each segment at least [`FEWEST_SEGMENT_FRAMES`] and at most
+/// [`SEGMENT_FRAMES`]. Every segment was a minute, so a sound of less than two minutes was encoded on one thread (a
+/// minute of stereo took 3.5 s on the PC measured), and one of two minutes on two.
+fn segment_frames_for(frames: u64, threads: usize) -> u64 {
+    let threads = u64::try_from(threads.max(1)).unwrap_or(1);
+    (frames / threads).clamp(FEWEST_SEGMENT_FRAMES, SEGMENT_FRAMES)
 }
 
 /// [`encode_wav`] of the PCM at `data_start` at `kbps`, in segments of `segment_frames` AC-3 frames on up to `threads`
@@ -200,6 +223,8 @@ fn encode_data(
     let whole_frames = source.samples / FRAME_SAMPLES as u64;
     let segments = (whole_frames / segment_frames).max(1);
     let threads = u64::try_from(threads.max(1)).unwrap_or(1).min(segments);
+    #[cfg(test)]
+    SEGMENTS.with(|made| made.set(segments));
 
     let mut writer = BufWriter::new(File::create(out).map_err(|e| io(out, e))?);
     let mut frames = 0u64;
@@ -244,8 +269,21 @@ fn encode_data(
     })
 }
 
-/// AC-3 frames in a segment that is encoded on its own thread: a minute of sound.
+/// The most AC-3 frames in a segment that is encoded on its own thread: a minute of sound (a batch of segments, one a
+/// thread, is held until it is written).
 const SEGMENT_FRAMES: u64 = 1875;
+/// M6.1592: the fewest AC-3 frames in a segment ([`segment_frames_for`]): about two seconds, so that the [`LEAD_FRAMES`]
+/// each segment is run over again cost at most a thirty-second part more.
+const FEWEST_SEGMENT_FRAMES: u64 = 64;
+#[cfg(test)]
+thread_local! {
+    /// The segments the last [`encode_data`] on this thread encoded (for tests).
+    static SEGMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The most samples a channel given to an encoder at once on this thread (for tests).
+    static MOST_PUSHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Samples a channel read at a time on this thread instead of [`CHUNK_FRAMES`] (for tests).
+    static CHUNK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 /// Frames an encoder is run over in front of its segment, so its first kept frame has the sound before it.
 const LEAD_FRAMES: u64 = 2;
 
@@ -322,11 +360,14 @@ impl Source<'_> {
 
         let mut encoder = new_encoder(self.channels, self.kbps)?;
         let mut packets = Vec::new();
-        let mut bytes = vec![0u8; CHUNK_FRAMES * frame_bytes];
-        let mut planes = vec![Vec::with_capacity(CHUNK_FRAMES); channels];
+        #[cfg(test)]
+        let chunk = CHUNK.with(std::cell::Cell::get).unwrap_or(CHUNK_FRAMES);
+        #[cfg(not(test))]
+        let chunk = CHUNK_FRAMES;
+        let mut bytes = vec![0u8; chunk * frame_bytes];
+        let mut planes = vec![Vec::with_capacity(chunk); channels];
         while remaining > 0 {
-            let want = usize::try_from(remaining.min(CHUNK_FRAMES as u64)).unwrap_or(CHUNK_FRAMES)
-                * frame_bytes;
+            let want = usize::try_from(remaining.min(chunk as u64)).unwrap_or(chunk) * frame_bytes;
             let Some(buffer) = bytes.get_mut(..want) else {
                 break;
             };
@@ -355,6 +396,8 @@ impl Source<'_> {
                 }
             }
             let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+            #[cfg(test)]
+            MOST_PUSHED.with(|most| most.set(most.get().max(got / frame_bytes)));
             packets.extend(
                 encoder
                     .push(&refs)
@@ -642,6 +685,94 @@ mod tests {
             different.is_empty() && one.len() == many.len(),
             "{different:?}"
         );
+    }
+
+    /// `seconds` (and 300 samples) of a sweep with noise and a click every second in `channels` channels, each its own.
+    fn swept(seconds: u32, channels: u16) -> Vec<i16> {
+        let mut seed = 0x0bad_cafe_u32;
+        (0..48_000 * seconds + 300)
+            .flat_map(|n| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = f64::from((seed >> 16) as i16) / 32768.0;
+                let t = f64::from(n) / 48_000.0;
+                let sweep = (2.0 * std::f64::consts::PI * (300.0 + 200.0 * t) * t).sin();
+                let click = if n % 48_000 == 4_000 { 0.8 } else { 0.0 };
+                (0..channels).map(move |channel| {
+                    let channel = f64::from(channel);
+                    let level =
+                        sweep * (0.4 - channel * 0.05) + noise * (0.2 - channel * 0.03) + click;
+                    (level * 20_000.0) as i16
+                })
+            })
+            .collect()
+    }
+
+    /// M6.1592: the encoder is given the sound an AC-3 frame at a time (it was sixteen frames at a time, for which each
+    /// thread took about 12 MB more of the program's memory), and the stream is the same, mono, stereo and 5.1.
+    #[test]
+    fn the_encoder_is_given_a_frame_at_a_time() {
+        let dir =
+            std::env::temp_dir().join(format!("disccraft-ac3enc-chunk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for channels in [1_u16, 2, 6] {
+            let input = dir.join(format!("{channels}.wav"));
+            let bytes = wav(channels, &swept(4, channels));
+            std::fs::write(&input, &bytes).unwrap();
+            let format = read_header(&mut Cursor::new(&bytes), bytes.len() as u64).unwrap();
+            let kbps = kbps_for(channels);
+            let made = |chunk: Option<usize>| {
+                let out = dir.join(format!("{channels}-{chunk:?}.ac3"));
+                CHUNK.with(|set| set.set(chunk));
+                MOST_PUSHED.with(|most| most.set(0));
+                let encoded = encode_data(&input, &out, &format, 44, (u64::MAX, 1), kbps).unwrap();
+                CHUNK.with(|set| set.set(None));
+                let most = MOST_PUSHED.with(std::cell::Cell::get);
+                (encoded, std::fs::read(&out).unwrap(), most)
+            };
+            let (one, frame_at_a_time, most) = made(None);
+            assert_eq!(most, FRAME_SAMPLES, "{channels} channels");
+            let (sixteen, sixteen_at_a_time, most) = made(Some(FRAME_SAMPLES * 16));
+            assert_eq!(most, FRAME_SAMPLES * 16);
+            assert_eq!(one, sixteen);
+            assert!(
+                frame_at_a_time == sixteen_at_a_time,
+                "{channels} channels: the same stream"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M6.1592: a sound shorter than two minutes is shared out over the threads in segments of at least 64 frames (it was
+    /// one segment, encoded on one thread), and the stream is the one a single encoder makes; a long sound's segments are
+    /// a minute, as before.
+    #[test]
+    fn a_short_sound_is_shared_out_over_the_threads() {
+        let dir =
+            std::env::temp_dir().join(format!("disccraft-ac3enc-short-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("short.wav");
+        let bytes = wav(2, &swept(20, 2));
+        std::fs::write(&input, &bytes).unwrap();
+        let format = read_header(&mut Cursor::new(&bytes), bytes.len() as u64).unwrap();
+        let (one, shared) = (dir.join("one.ac3"), dir.join("shared.ac3"));
+        let kbps = kbps_for(format.channels);
+        let whole = encode_data(&input, &one, &format, 44, (u64::MAX, 1), kbps).unwrap();
+        let made = encode_wav_on(&input, &shared, None, 8).unwrap();
+        let segments = SEGMENTS.with(std::cell::Cell::get);
+        let (one, shared) = (
+            std::fs::read(&one).unwrap(),
+            std::fs::read(&shared).unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(segments, 8, "625 frames on 8 threads");
+        assert_eq!(made, whole);
+        assert_eq!(whole.frames, 626);
+        assert!(one == shared, "the stream of one encoder");
+        // At least 64 frames a segment, at most a minute.
+        assert_eq!(segment_frames_for(625, 8), 78);
+        assert_eq!(segment_frames_for(100, 8), 64);
+        assert_eq!(segment_frames_for(0, 0), 64);
+        assert_eq!(segment_frames_for(337_500, 32), 1875);
     }
 
     #[test]

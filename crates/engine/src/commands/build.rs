@@ -14,7 +14,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Build",
         menu: &["File"],
         shortcut: None,
-        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time)}"#,
+        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time; and discTooLarge: the disc was made, but takes more bytes as it is written, its file system too, than the capacity the project has)}"#,
         enabled: always_enabled,
         run: run_build,
         journal: false,
@@ -344,7 +344,8 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
 /// M6.1375: the errors of the project's check a disc was built with all the same, as the window's Ignore and Continue
 /// builds it (a link that leads to nothing, a button outside the frame), as `project.check` has them. M6.1398: then what
 /// the build found when it made the titles' video, which `project.check` cannot tell before (a clip DiscCraft converted at
-/// a bit rate it worked out itself that a player may not have in time: `timelineBitrateTooHigh`).
+/// a bit rate it worked out itself that a player may not have in time: `timelineBitrateTooHigh`). M6.1569: and that the disc
+/// came out larger than the project's holds (`discTooLarge`).
 fn built_with(
     project: &disccraft_project::Project,
     report: &disccraft_build::BuildReport,
@@ -578,6 +579,50 @@ mod tests {
             session.execute("build.start", &json!({ "output": "folder", "path": alone }))?;
         assert!(result.get("otherDiscs").is_some_and(Value::is_array));
         assert!(others(&result).is_empty());
+        Ok(())
+    }
+
+    /// M6.1569: a disc that came out larger than the project's capacity is made, and `problems` says so with both sizes; one
+    /// that fits has no such problem.
+    #[test]
+    fn a_build_says_that_the_disc_is_too_large() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-too-large")?;
+        let mut session = Session::new();
+        let picture = dir.join("slide.png");
+        std::fs::write(
+            &picture,
+            disccraft_test_support::pictures::stored_png(16, 16, [10, 20, 30]),
+        )?;
+        let show = session.project.add_slideshow(None)?;
+        let asset = session.project.add_asset(&picture)?;
+        let second = disccraft_project::Tick(254_016_000_000);
+        session.project.add_slide(show, asset, second)?;
+        // (A file beside the video, so that the disc takes more than the least capacity there is.)
+        let rom = dir.join("rom");
+        std::fs::create_dir_all(&rom)?;
+        std::fs::write(rom.join("booklet.pdf"), vec![b'a'; 400_000])?;
+        session.project.settings.rom_content = Some(rom.to_string_lossy().into_owned());
+        for (capacity, large) in [
+            (json!("dvd5"), false),
+            (json!({ "custom": { "bytes": 1_000_000 } }), true),
+        ] {
+            session.execute("disc.setCapacity", &json!({ "capacity": capacity }))?;
+            let path = dir.join(format!("{large}.iso"));
+            let result =
+                session.execute("build.start", &json!({ "output": "iso", "path": path }))?;
+            let bytes = std::fs::metadata(&path)?.len();
+            let problems = result.get("problems").and_then(Value::as_array);
+            let found = problems.into_iter().flatten().find(|problem| {
+                problem.get("code").and_then(Value::as_str) == Some("discTooLarge")
+            });
+            let message = found.and_then(|problem| problem.get("message")?.as_str());
+            assert_eq!(message.is_some(), large, "{bytes}: {result}");
+            if let Some(message) = message {
+                assert!(message.contains(&bytes.to_string()), "{message}");
+                assert!(message.contains("1000000 bytes"), "{message}");
+            }
+        }
         Ok(())
     }
 

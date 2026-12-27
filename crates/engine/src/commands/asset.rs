@@ -24,7 +24,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Replace Asset File",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"asset": id, "path": "file", "others": bool (also finds the project's other missing files, where they stood beside the old one)}"#,
+        params: r#"{"asset": id, "path": "file", "others": bool (also finds the project's other missing files, where they stood beside the old one)} → {"found"?: [asset] (with others), "shorter"?: [{"timeline", "clips", "sounds", "chapters", "empty"}] (video and sound clips that play less of the shorter file, black and silence where it ends; the chapters on that part; the clips with nothing left), "unused"?: [{"timeline", "clips", "sounds"}] (video and sound clips that keep their length in the longer file, or play again only up to the next clip)}"#,
         enabled: always_enabled,
         run: run_set_path,
         journal: true,
@@ -1190,7 +1190,9 @@ pub(crate) fn settle_sound_marks(project: &mut disccraft_project::Project) -> bo
 
 /// Points an asset at another file of the same kind (Encore's アセットを置き換え / アセットを検索). With `others`, the
 /// project's other files that are gone are looked for where they stood beside the old one (M6.885): `found` in the
-/// answer lists their assets.
+/// answer lists their assets. M6.1603: the clips of the file stay where they are, as Encore CS6's ([`super::keep_in_place`]):
+/// `shorter` names the timelines whose clips play less of a shorter file (how many, the chapters on the part they no longer
+/// play, and those with nothing left to play), `unused` those whose clips keep their length in a longer one.
 fn run_set_path(session: &mut Session, params: &Value) -> CommandResult {
     let id = AssetId(req_u64(params, "asset")?);
     let path = req_str(params, "path")?;
@@ -1209,21 +1211,49 @@ fn run_set_path(session: &mut Session, params: &Value) -> CommandResult {
         )
         .to_string());
     }
+    // M6.1603: how long its clips are, for them to stay where they are.
+    let lengths = super::lengths_before(session, id);
+    let project = &mut session.project;
     project
         .relink_asset(id, Path::new(&path))
         .map_err(|error| error.to_string())?;
     // M6.1394: the other file's sound is read for the mark again.
     mark_sound(project, id);
-    if !others {
-        return Ok(empty_object());
+    let kept = super::keep_in_place(session, id, &lengths);
+    let mut answer = Map::new();
+    if !kept.shorter.is_empty() {
+        let shorter = kept.shorter.iter().map(|(timeline, shorter)| {
+            object(&[
+                ("timeline", Value::from(timeline.0)),
+                ("clips", Value::from(shorter.videos)),
+                ("sounds", Value::from(shorter.sounds)),
+                ("chapters", Value::from(shorter.chapters)),
+                ("empty", Value::from(shorter.empty)),
+            ])
+        });
+        let _ = answer.insert("shorter".to_owned(), Value::Array(shorter.collect()));
     }
-    let new = project.assets.get(&id).map(|asset| asset.path.clone());
-    let found = match (old, new) {
-        (Some(old), Some(new)) => project.find_moved_with(Path::new(&old), Path::new(&new)),
-        _ => Vec::new(),
-    };
-    let found = found.iter().map(|asset| Value::from(asset.0)).collect();
-    Ok(object(&[("found", Value::Array(found))]))
+    if !kept.unused.is_empty() {
+        let unused = kept.unused.iter().map(|(timeline, (clips, sounds))| {
+            object(&[
+                ("timeline", Value::from(timeline.0)),
+                ("clips", Value::from(*clips)),
+                ("sounds", Value::from(*sounds)),
+            ])
+        });
+        let _ = answer.insert("unused".to_owned(), Value::Array(unused.collect()));
+    }
+    if others {
+        let project = &mut session.project;
+        let new = project.assets.get(&id).map(|asset| asset.path.clone());
+        let found = match (old, new) {
+            (Some(old), Some(new)) => project.find_moved_with(Path::new(&old), Path::new(&new)),
+            _ => Vec::new(),
+        };
+        let found = found.iter().map(|asset| Value::from(asset.0)).collect();
+        let _ = answer.insert("found".to_owned(), Value::Array(found));
+    }
+    Ok(Value::Object(answer))
 }
 
 /// Lists all assets in the project.

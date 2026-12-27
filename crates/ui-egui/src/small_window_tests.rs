@@ -195,11 +195,19 @@ fn a_long_name_leaves_the_rest_in_sight() {
     window.app.status = format!("{long} {long} {long}");
     let _ = window.settle();
 
-    // The monitor says why it has no picture, the name in it or not.
+    // The monitor says why it has no picture, the name in it or not (M6.1591: once its loader has said so).
     window.app.show_panel(Panel::Monitor);
-    let _ = window.settle();
+    let _ = window.settle_monitor();
     let note = |text: &str| text.starts_with("The picture cannot be shown");
-    assert!(window.shown.iter().any(|(text, _)| note(text)));
+    assert!(
+        window.shown.iter().any(|(text, _)| note(text)),
+        "the Monitor shows {:?}: note {:?}, picture {:?}, asked {:?}, loader busy {}",
+        window.app.on_monitor(),
+        window.app.monitor_note,
+        (window.app.monitor_frame.as_ref()).map(|(of, frame, _)| (*of, *frame)),
+        window.app.monitor_wanted,
+        window.app.monitor_loader.busy()
+    );
     assert!(!window.cut.iter().any(|cut| note(&cut.text)));
     window.app.show_panel(Panel::MenuViewer);
     let _ = window.settle();

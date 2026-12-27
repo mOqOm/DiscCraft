@@ -389,6 +389,8 @@ fn build(
     let mut again = disccraft_dvd::ReadAgain::of(project, false);
     // (M6.1243: what each file's clips make of it is found once, not for each clip.)
     let _same = disccraft_dvd::ProjectLook::new(project);
+    // (M6.1571: and what is found of each file's H.264 that goes on as it is, for all its clips.)
+    let _found = disccraft_dvd::FoundForABuild::new();
     // M6.867: what would stop it once its conversions have run. (Also a source larger than HD with Keep Source Video,
     // M6.763.)
     if let Some(problem) = disccraft_dvd::refusal(project) {

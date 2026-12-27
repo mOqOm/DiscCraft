@@ -10,16 +10,28 @@ use std::path::Path;
 use craft_media::isobmff::{self, TrackKind};
 use craft_media::matroska::{self, OpenOptions, VideoInfo, open_with};
 
+use crate::answers::Answers;
+
 /// Whether the pictures of the video of `path` are shown turned a quarter, a half or three quarters, or (M6.959)
 /// mirrored: coded as they are on a disc, they would lie on their side, stand on their head or be the wrong way round.
 /// Read from the file's header; false for another kind of file and one that cannot be read.
 #[must_use]
 pub fn is_turned(path: &Path) -> bool {
-    match mp4_matrix(path) {
+    // M6.1559: found once for the file as it is (its path, size and time). A build asked it for each clip of a file that
+    // goes on a Blu-ray as it is, and read an MP4's index (the tables of all its samples) for it each time: 2,079 times in a
+    // project of that many clips of one 20-minute MP4.
+    static KNOWN: Answers<(), bool> = Answers::new();
+    KNOWN.of(path, (), || turned(path)).unwrap_or(false)
+}
+
+/// [`is_turned`], read; `None` when the file cannot be opened now (another program may hold it), to be asked again.
+fn turned(path: &Path) -> Option<bool> {
+    drop(fs::File::open(path).ok()?);
+    Some(match mp4_matrix(path) {
         Some(matrix) => matrix_turns(&matrix) || matrix_mirrors(&matrix).is_some(),
         None => matroska_video(path)
             .is_some_and(|video| quarters_of(&video) != 0 || mirror_in(&video).is_some()),
-    }
+    })
 }
 
 /// M6.959: how pictures are shown mirrored, from how they are coded (as the media reader shows them).
@@ -92,9 +104,17 @@ pub(crate) fn matroska_is_on_its_side(path: &Path) -> bool {
 /// The matrix the video of an MP4 or QuickTime file is shown by; `None` for a file that is not one with video.
 fn mp4_matrix(path: &Path) -> Option<[i32; 9]> {
     let source = fs::File::open(path).ok()?;
+    #[cfg(test)]
+    MP4S_READ.set(MP4S_READ.get().saturating_add(1));
     let file = isobmff::open(&source).ok()?;
     let track = file.track_of_kind(TrackKind::Video)?;
     Some(file.tracks.get(track)?.matrix)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// M6.1559: how many times this thread read an MP4's index for its matrix.
+    static MP4S_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What the Matroska file `path` says of its video, from its header.
@@ -235,6 +255,48 @@ mod tests {
         ] {
             assert_eq!(quarters_of_roll(roll), quarters, "{roll}");
         }
+    }
+
+    /// M6.1559: whether a file is turned is read once for the file as it is, and again once it changes. Needs ffmpeg with
+    /// libx264.
+    #[test]
+    fn whether_a_file_is_turned_is_read_once_for_it_as_it_is() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("turned-once").unwrap();
+        let run = |args: &[&str]| {
+            let mut ffmpeg = std::process::Command::new(&ffmpeg);
+            let ffmpeg = ffmpeg.current_dir(&*dir).args(["-v", "error", "-y"]);
+            ffmpeg.args(args).status().is_ok_and(|done| done.success())
+        };
+        let picture = "testsrc2=size=320x240:rate=25:duration=1";
+        if !run(&["-f", "lavfi", "-i", picture, "-c:v", "libx264", "plain.mp4"]) {
+            eprintln!("ffmpeg has no libx264; skipping");
+            return;
+        }
+        let turn = ["-display_rotation", "90", "-i", "plain.mp4", "-c", "copy"];
+        assert!(run(&[&turn[..], &["turned.mp4"]].concat()));
+        let path = dir.join("a.mp4");
+        fs::write(&path, fs::read(dir.join("plain.mp4")).unwrap()).unwrap();
+        MP4S_READ.set(0);
+        for _ in 0..5 {
+            assert!(!is_turned(&path));
+        }
+        assert_eq!(MP4S_READ.get(), 1);
+        let turned = fs::read(dir.join("turned.mp4")).unwrap();
+        fs::write(&path, turned).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(later))
+            .unwrap();
+        for _ in 0..5 {
+            assert!(is_turned(&path));
+        }
+        assert_eq!(MP4S_READ.get(), 2);
     }
 
     #[test]

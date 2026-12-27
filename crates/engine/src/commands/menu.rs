@@ -8440,11 +8440,14 @@ mod tests {
         Ok(())
     }
 
-    /// M6.1553: a base and the layer clipped to it chosen together for Convert to Button are refused, as before (the base's
-    /// set takes the clipped layer: docs/encore-behavior.md 9.134; Encore with both chosen is not seen), with what happens:
-    /// the clipped one goes into the base's button. It said the clipped one draws nothing.
+    /// M6.1584: a base and the layer clipped to it chosen together for Convert to Button are two buttons, as Encore makes
+    /// them (docs/encore-behavior.md 9.139): the base's set holds the base alone, the clipped layer's its layer, no longer
+    /// clipped (its button is as wide as it draws, past the base), the base's button first (it is lower), in whatever order
+    /// they are given. Undone, the menu is as it was. Before, they were refused (M6.1553: the base's set took the clipped
+    /// layer). Alone, the base takes it, as before (9.134).
     #[test]
-    fn a_base_and_its_clipped_layer_chosen_together_are_told_so() -> Result<(), Box<dyn Error>> {
+    fn a_base_and_its_clipped_layer_chosen_together_are_two_buttons() -> Result<(), Box<dyn Error>>
+    {
         let dir = disccraft_test_support::TempDir::new("psd-layer-buttons-clipped")?;
         let path = dir.join("Clipped.psd");
         write_menu_psd(
@@ -8482,19 +8485,38 @@ mod tests {
         let (cb, cc) = (id("cb")?, id("cc")?);
         let before = session.project.clone();
         for layers in [[cb, cc], [cc, cb]] {
-            let refused = session
-                .execute(
-                    "menu.convertPsdLayersToButtons",
-                    &serde_json::json!({"menu": menu.0, "layers": layers}),
-                )
-                .err()
-                .ok_or("refused")?;
-            let told = format!(
-                "layer {cc} of the PSD of menu {} is clipped to layer {cb}, chosen with it, and goes into that layer's \
-                 button: it is not made a button of its own",
-                menu.0
+            let made = session.execute(
+                "menu.convertPsdLayersToButtons",
+                &serde_json::json!({"menu": menu.0, "layers": layers}),
+            )?;
+            assert_eq!(made.get("buttons"), Some(&serde_json::json!([0, 1])));
+            let page = session.project.menu(menu).ok_or("menu")?.clone();
+            let buttons: Vec<(&str, u16, u16, u16, u16)> = (page.buttons.iter())
+                .map(|button| {
+                    let rect = button.rect;
+                    (button.name.as_str(), rect.x, rect.y, rect.w, rect.h)
+                })
+                .collect();
+            assert_eq!(
+                buttons,
+                [("cb", 100, 100, 200, 100), ("cc", 150, 120, 250, 60)],
+                "{layers:?}"
             );
-            assert!(refused.ends_with(&told), "{refused}");
+            let tree = disccraft_photo::psd_layer_tree_with_sets(
+                &path,
+                &disccraft_menu::layer_sets(&page),
+            )?;
+            let names = |set: &str| -> Vec<String> {
+                psd_node(&tree, set)
+                    .map(|set| set.children.iter().map(|node| node.name.clone()).collect())
+                    .unwrap_or_default()
+            };
+            assert_eq!(
+                [names("(+) cb"), names("(+) cc")],
+                [["(=1)", "cb"], ["(=1)", "cc"]],
+                "{layers:?}"
+            );
+            session.undo()?;
             assert_eq!(session.project, before);
         }
         // Alone, the base takes it.
@@ -8515,7 +8537,8 @@ mod tests {
     /// M6.1535: a layer the pages of a PSD share (one above their groups that is no button) made a button on the
     /// first page is a set at the top level, a top-level set being the first page's button (docs/encore-behavior.md
     /// 9.5g): the first page looks as it did, the later page no longer shows it, and the PSD written out of either page
-    /// has the set once. Undone, both pages are as they were. A later page does not make it. Encore not seen (backlog).
+    /// has the set once. Undone, both pages are as they were. A later page does not make it. Encore does the same
+    /// (M6.1584, 9.139).
     #[test]
     fn a_layer_the_pages_share_made_a_button_is_the_first_pages() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("psd-layer-buttons-pages")?;

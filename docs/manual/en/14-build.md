@@ -135,8 +135,9 @@ until the build finishes (including key operations and file drops).
 >   long it took, and what was left off it ([Chapter 12](12-check.md#12-checking-the-project)). Under **The disc was made,
 >   but a player may not play it right here:** it names what the build found as it made the titles' video: a clip that
 >   DiscCraft converted at a bit rate it worked out itself and that a Blu-ray player may not have in time beside the sound
->   ([12.1](12-check.md#121-problems-and-what-to-do)). Under it, a disc of the other kind made before that the folder
->   still holds (see below). **Open Folder** shows the disc in the file manager, **OK** closes the dialog. Writing a disc
+>   ([12.1](12-check.md#121-problems-and-what-to-do)). Under it, that the disc came out larger than the one chosen, with
+>   both sizes (**The disc was made, but does not fit on the disc chosen: …**, see below), and a disc of the other kind made
+>   before that the folder still holds (see below). **Open Folder** shows the disc in the file manager, **OK** closes the dialog. Writing a disc
 >   ends the same way
 > - A sound tells that the build or the disc is done, or has failed, also while the window is minimized: the one Windows
 >   and macOS use for their own messages. On Linux the desktop's sound theme is played by `canberra-gtk-play`; a desktop
@@ -166,9 +167,16 @@ until the build finishes (including key operations and file drops).
   whose pictures are found too large for a player to read in time and converted again ([5.3](05-assets.md#53-about-assets))
   reads its assets again after `VIDEO_TS` was taken away: an asset gone by then stops the build with no disc made before
   (the message names the file and says why the title was converted again). An image made before stays until the new one
-  is whole. One build at a time writes to a place: a second DiscCraft (the window or `disccraft-cli`) that builds to the
+  is whole; one that is read-only is not replaced: the build stops at its start, before anything is converted, and says
+  so ([23.5](23-troubleshooting.md#235-messages)). One build at a time writes to a place: a second DiscCraft (the window or `disccraft-cli`) that builds to the
   same folder or image stops at once. What a build that ended with DiscCraft left half converted in the cache is removed
   when the next build starts
+- The size that came out is held against the disc chosen (**Size**) at the end of the build, as the disc is written: with
+  its file system and what the layer break takes, for a folder too. When it is larger, the dialog and the status bar say
+  so, with both sizes ([12.1](12-check.md#121-problems-and-what-to-do)), and what was made stays. An image or a DDP image
+  larger than a dual-layer DVD cannot be made: the build stops and says the size (what was converted stays for the next
+  build). A build from a disc made before (**Source**) is not held against the project's size. When a disc is written,
+  what counts is the disc in the recorder: one too small is refused before anything is written
 - A folder build takes away only the disc of its own kind. A Blu-ray built in a folder that holds a DVD made before
   (`VIDEO_TS`, `AUDIO_TS`), or a DVD built in one that holds a Blu-ray (`BDMV`, `CERTIFICATE`), leaves that disc as it
   is, as it may be the only copy of it (folders with no file in them, an empty `AUDIO_TS`, are no disc). The status bar says so as the build begins (**Build started / ‹folder› also

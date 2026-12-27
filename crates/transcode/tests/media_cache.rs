@@ -122,7 +122,37 @@ fn media_is_opened_once_remembered_and_warmed() {
     assert!(probe_video(Path::new(&junk)).is_err());
 
     many_threads_write_whole_lines(&dir, &fixture, &cache);
+    a_line_cut_short_is_not_taken(&dir.join("cut"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M6.1566: a last line cut short (the disk was full, the program was killed) in the facts' file of the cache folder
+/// `cache` is not taken for the fact it is the start of: here the pictures of a GOP, 18 cut to 1, which had a menu counted
+/// eighteen times as large. The lines before it are, and the next one kept is on a line of its own.
+fn a_line_cut_short_is_not_taken(cache: &Path) {
+    use disccraft_transcode::{remember_answer, remembered_answer};
+    let answer = |about: &str| remembered_answer("cut", about);
+    enable_probe_cache(cache);
+    remember_answer("cut", "before", "82135 149383 133827 16 18");
+    remember_answer("cut", "last", "80891 158518 142500 16 18");
+    let facts = cache.join("media-facts.tsv");
+    let text = std::fs::read_to_string(&facts).unwrap();
+    std::fs::write(&facts, text.strip_suffix("8\n").unwrap()).unwrap();
+    enable_probe_cache(cache);
+    let before = Some("82135 149383 133827 16 18".to_owned());
+    assert_eq!(answer("before"), before);
+    assert_eq!(answer("last"), None);
+    remember_answer("cut", "after", "1 2 3 4 5");
+    remember_answer("cut", "last", "80891 158518 142500 16 18");
+    enable_probe_cache(cache);
+    assert_eq!(answer("before"), before);
+    assert_eq!(answer("after").as_deref(), Some("1 2 3 4 5"));
+    assert_eq!(answer("last").as_deref(), Some("80891 158518 142500 16 18"));
+    // (A whole file is added to as it was.)
+    let text = std::fs::read_to_string(&facts).unwrap();
+    remember_answer("cut", "more", "1");
+    let more = std::fs::read_to_string(&facts).unwrap();
+    assert_eq!(more, format!("{text}answer cut\tmore\t1\n"));
 }
 
 /// M6.1519: what many threads find at once is all written to the facts' file in `cache`, each line whole (written while

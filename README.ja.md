@@ -109,7 +109,10 @@ ALSA の開発用パッケージ（Debian / Ubuntu の `libasound2-dev`、Fedora
 **動作を確認しているのは Windows（x64）のビルドだけ。** ほかは自動でビルドしてパッケージにしただけで、画面を出して使った
 ことも、作ったディスクを確かめたこともない。開発者の証明書での署名はしていないので、Windows ではインストーラーの初回に
 SmartScreen が確認を求め、macOS では初回に Gatekeeper に止められる（右クリックの「開く」か、
-`xattr -d com.apple.quarantine` で外す）。`.deb`、`.rpm`、Arch のパッケージは、DiscCraft に要るライブラリ（ALSA、X11、
+`xattr -d com.apple.quarantine` で外す）。Windows のプログラムは、Windows にないものを必要としない: Visual C++ のランタイムは
+プログラムの中にある（0.1.0-alpha.30 までは Microsoft の Visual C++ 再頒布可能パッケージが要り、ないと起動しなかった）。
+ハードウェアエンコーダーを動かす Media Foundation（N エディションの Windows では、メディア機能パックを入れたときだけある）は、
+あるときだけ使う。`.deb`、`.rpm`、Arch のパッケージは、DiscCraft に要るライブラリ（ALSA、X11、
 Wayland、EGL）も一緒に入れ、Vulkan と日本語の書体を推奨する。AppImage と `.tar.gz` はシステムのものを使い、
 入っていないことのあるもの（`libxkbcommon-x11` とそれに要るもの、`libwayland-egl`）は写しを持っている。
 ウィンドウが出ないときは端末から起動すると、足りないパッケージを知らせる。

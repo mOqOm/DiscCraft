@@ -19,8 +19,9 @@
 | Right-clicking a menu in the **Library** | **Create New Menu**, **Create New Pop-up Menu**, or **Create New Menu Page**: a new page of the open menu with that menu's buttons over the open menu's background |
 | **Menu ▸ Add New Page** | The next page of the open menu (same background and settings; see "Menu Pages" below) |
 
-The first menu you create, other than a pop-up menu, automatically becomes the **Title Button**. The **First Play** is the first timeline you create;
-set it to the menu if the disc should open there ([10.1](10-navigation.md#101-first-play-and-title-button)).
+The first menu you create, other than a pop-up menu, automatically becomes the **Title Button**, and the **First Play** too while no timeline has
+been made (as in Encore). If you made the timeline first, set the First Play to the menu if the disc should open there
+([10.1](10-navigation.md#101-first-play-and-title-button)).
 
 ![Menu window](../images/en/menus/window-menu.png)
 
@@ -284,7 +285,8 @@ the arrows below the viewer.
   of the first page, and the later pages no longer show it (they show no button of the top level). The Layers panel shows the sets, and the PSD that **Edit Menu in PhotoCraft** opens has them
   too; the imported PSD file is not changed. As in Encore, a hidden layer stays hidden in its set; a clipped layer goes
   into its set alone and is no longer clipped (it is drawn whole); a layer that others are clipped to takes them into
-  its set (still clipped), its `(=1)` of its own shape; a layer named `(=1)` (to `(=3)`) becomes its set's highlight
+  its set (still clipped), its `(=1)` of its own shape, but those of them chosen with it are sets of their own (no
+  longer clipped); a layer named `(=1)` (to `(=3)`) becomes its set's highlight
   itself (hidden, no other `(=1)` is made), but a `(=1)` or `(%)` layer made a replacement layer (**(!)** in the place
   of its mark) stays a replacement layer in its set, shown, with a `(=1)` of its shape over it; a set is named
   without the layer's `(=n)`, `(%)` or `(!)` mark. With
@@ -371,6 +373,8 @@ the arrows below the viewer.
   >   selected, a line joins each frame to the next
   > - Deleting the first frame leaves the text to the next one. **Object ▸ Remove Text Threading** makes every frame a
   >   text of its own with the lines it shows (the last one the rest); a frame the text did not reach goes
+  > - A frame the text does not reach is empty: its row in the Layers panel is named **Text** (a text's row has its
+  >   first line with something in it)
   > - Only a horizontal text with a box width and height can be threaded, and a frame stays so while it is threaded
 - The fourth alignment button **≡** (**Justify last left**) stretches lines from edge to edge for each paragraph, except
   the last line. Japanese characters are spaced between glyphs; non-Japanese word lines are spaced by blanks. The last
@@ -542,7 +546,12 @@ Set Normal / Selected / Activated colors (highlight frames, text, subpictures) v
 >   made with an earlier version that has a button in Group 3, and only there, the dialog, the highlight rows of
 >   Properties and a button's **Highlight:** list show Group 3 too (the menu looks and builds as before)
 > - **Menu Default** is one set for the whole project: changed in one menu, it changes in every menu set to it
-> - Enter a **Name** and click **New** to save the set to the project, and it is chosen; any menu can choose it from
+> - **New…** saves the set to the project under a name, and it is chosen. As in Encore, the **New Color Set** dialog asks
+>   for it (**New color set name:**, at first **Copy of** the set shown, such as **Copy of Menu Default**); **OK** is grey
+>   while the name is empty, and a name that a set in the list has already (**Automatic** and **Menu Default** too;
+>   capital and small letters count as different) shows **The color set name you have entered is already in use.**,
+>   whose **OK** brings the dialog back. Names are up to 64 characters. Each set made is one step of **Edit ▸ Undo**, and
+>   **Cancel** of the Menu Color Set dialog keeps it. Any menu can choose it from
 >   the dialog's **Color Set** list or the **Color Set:** list of its Properties. As in Encore, the menus that choose it
 >   share it: its colors changed in one menu (**OK** in the dialog, or the highlight colors of the menu sheet) change in
 >   every menu set to it (one step of Undo)
@@ -551,10 +560,10 @@ Set Normal / Selected / Activated colors (highlight frames, text, subpictures) v
 >   **No** keeps it. A menu that chose a named set in an earlier version keeps a copy of its own (**Custom**)
 > - **Export…** writes the set to an Encore color set file (**Color Set Files**, `.cs`), with the name of the set
 >   chosen, which Encore reads too; **Import…** reads one (or DiscCraft's own `.dcmenucolors` from earlier versions) and,
->   as in Encore, adds it to the project's sets under the file's name and chooses it. When a set has that name already,
->   the dialog says **Color set name “‹name›” is already used. Assign a new name for the imported color set.** and the
->   set is shown with **Copy of ‹name›** in **Name**: click **New** to keep it. Opacities go to the file in Encore's 16
->   steps, so a set read back has the nearest of them
+>   as in Encore, adds it to the project's sets under the file's name and chooses it. When a set has that name already
+>   (or it is **Menu Default** or **Automatic**), the dialog shows the set, and **New Color Set** says **Color set name “‹name›” is already used. Assign a new name
+>   for the imported color set.** above the name, at first **Copy of ‹name›**: click **OK** to keep it. Opacities go to
+>   the file in Encore's 16 steps, so a set read back has the nearest of them
 > - Compare on canvas via **View ▸ Show Normal Subpicture / Show Selected Subpicture / Show Activated Subpicture**
 >   (Ctrl+3 / Ctrl+4 / Ctrl+5); **View ▸ Show Menu Image** (Ctrl+2) shows the menu without them again. These four
 >   work only while you work in the Menu Viewer, after clicking its canvas (in another panel they are grey, as in Encore)

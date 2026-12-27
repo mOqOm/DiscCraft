@@ -57,6 +57,10 @@ pub(crate) fn holds_free(layer: &Layer) -> bool {
 /// with the set already, or another layer given the id since): the document's own layer of the id is then what the
 /// menu's button of the id is. `pixels`: the `(=1)` layer gets the layer's shape (else it is left empty, for a tree of
 /// names). At most [`MOST_LAYER_SETS`]. The ids of the sets made.
+///
+/// M6.1584: those of clipped layers go first, so that a base made a set with a layer clipped to it does not take that
+/// layer, which is a set of its own, no longer clipped, as Encore makes the two (docs/encore-behavior.md 9.139). Before,
+/// the base took it and its own set was left out.
 pub(crate) fn set_layer_sets(
     layers: &mut Vec<Layer>,
     canvas: Rect,
@@ -70,7 +74,9 @@ pub(crate) fn set_layer_sets(
     }
     let mut ids = HashSet::new();
     gather_ids(layers, &mut ids);
-    for set in sets.iter().take(MOST_LAYER_SETS) {
+    let mut ordered: Vec<&LayerSet> = sets.iter().take(MOST_LAYER_SETS).collect();
+    ordered.sort_by_key(|set| !is_clipped(layers, set.layer));
+    for set in ordered {
         let three = set.layer != set.set && set.layer != set.highlight && set.set != set.highlight;
         if !three || ids.contains(&set.set) || ids.contains(&set.highlight) {
             continue;
@@ -82,6 +88,14 @@ pub(crate) fn set_layer_sets(
         }
     }
     made
+}
+
+/// Whether the layer of `layers` (or of their groups) whose PSD layer id is `id` is clipped to the one under it.
+fn is_clipped(layers: &[Layer], id: u32) -> bool {
+    layers.iter().any(|layer| match &layer.content {
+        LayerContent::Group(group) => is_clipped(&group.children, id),
+        _ => layer.psd_id == Some(id) && layer.clipped,
+    })
 }
 
 /// The PSD layer ids of `layers` and the layers in them.
@@ -336,6 +350,29 @@ mod tests {
         let highlight = set.children.last().ok_or("(=1)")?;
         assert_eq!(drawn(highlight), drawn(cb));
         assert_ne!(drawn(highlight), None);
+        // M6.1584 (9.139): the base and the layer clipped to it, given in either order, are two sets, the clipped one no
+        // longer clipped. Before, the base took it ("(+) cb [cb, cc clipped, (=1)]") and its set was left out.
+        for names in [["cb", "cc"], ["cc", "cb"]] {
+            let mut layers = start.clone();
+            let mut given = Vec::new();
+            for (number, name) in (0_u32..).zip(names) {
+                given.push(LayerSet {
+                    layer: id(name)?,
+                    set: 900 + 2 * number,
+                    highlight: 901 + 2 * number,
+                    color: [10, 20, 30],
+                    replacement: false,
+                });
+            }
+            let mut made = set_layer_sets(&mut layers, canvas, format, &given, true);
+            made.sort_unstable();
+            assert_eq!(made, [900, 902], "{names:?}");
+            let mut all = vec!["Background".to_owned()];
+            all.push(r#"(+) cb ["cb", "(=1) hidden"]"#.to_owned());
+            all.push(r#"(+) cc ["cc", "(=1) hidden"]"#.to_owned());
+            all.extend(rest.iter().map(|name| (*name).to_owned()));
+            assert_eq!(shape(&layers), all, "{names:?}");
+        }
 
         let mut kinds = start.clone();
         for layer in &mut kinds {

@@ -325,7 +325,7 @@ impl DiscCraftApp {
             Then::LibraryContentFolder => self.move_library(Some(&first)),
             Then::MediaCacheFolder => self.set_media_cache_dir(Some(&first)),
             Then::SubtitleColors { owner, id, export } => {
-                self.subtitle_colors_file(ctx, (owner, id), export, &first);
+                self.subtitle_colors_file((owner, id), export, &first);
             }
             Then::ImportSubtitles(timeline) => self.import_subtitles_from(timeline, &first),
             Then::ExportSubtitles(timeline, track) => {

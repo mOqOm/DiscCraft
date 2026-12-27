@@ -61,6 +61,7 @@ mod recorded_streams;
 mod recording_captions;
 mod rendering;
 mod rounded_times;
+mod sample_sizes;
 mod scene_cuts;
 mod sd_colours;
 mod slideshow_sound;

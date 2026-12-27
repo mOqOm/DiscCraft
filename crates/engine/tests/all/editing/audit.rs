@@ -32,12 +32,14 @@ pub fn audit(session: &mut Session) -> Vec<String> {
     settings(project, &mut wrong);
     let timelines: Vec<TimelineId> = project.timelines.keys().copied().collect();
     for id in timelines {
-        let length = session
-            .execute("timeline.clips", &json!({ "timeline": id.0 }))
-            .ok()
-            .and_then(|clips| clips["duration"].as_i64())
-            .unwrap_or(0);
-        timeline(&session.project, id, Tick(length), &mut wrong);
+        // M6.1603: a clip with nothing left to play (its in point past the end of a shorter file put in its place) leaves
+        // the timeline of no length the check can tell, which it names (and the build stops): nothing is past its end.
+        let length = match session.execute("timeline.clips", &json!({ "timeline": id.0 })) {
+            Ok(clips) => Some(Tick(clips["duration"].as_i64().unwrap_or(0))),
+            Err(error) if error.to_string().ends_with(" has no length") => None,
+            Err(_) => Some(Tick(0)),
+        };
+        timeline(&session.project, id, length, &mut wrong);
     }
     wrong.0
 }
@@ -373,10 +375,10 @@ fn settings(project: &Project, wrong: &mut Wrong) {
     }
 }
 
-fn timeline(project: &Project, id: TimelineId, length: Tick, wrong: &mut Wrong) {
+fn timeline(project: &Project, id: TimelineId, length: Option<Tick>, wrong: &mut Wrong) {
     let timeline = &project.timelines[&id];
     let rate = project.settings.frame_rate();
-    let frames = rate.frame_at(rate.snap_nearest(length));
+    let frames = length.map_or(i64::MAX, |length| rate.frame_at(rate.snap_nearest(length)));
     if let Some(point) = project.settings.layer_break
         && point.timeline == id
     {
@@ -470,16 +472,17 @@ fn timeline(project: &Project, id: TimelineId, length: Tick, wrong: &mut Wrong) 
                 })
                 .map_or(i64::MAX, |seconds| (seconds * rate.as_f64()).round() as i64);
             let last = clip.trim_end.map_or(file, i64::from);
-            wrong.unless(
-                i64::from(clip.trim_start) < last && last <= file,
-                || {
-                    format!(
-                        "timeline {id}'s audio track {index}: clip {number} plays {} to {last} of {file}",
-                        clip.trim_start
-                    )
-                },
-            );
-            end = start.saturating_add(last - i64::from(clip.trim_start));
+            // M6.1605: an out point past the end of the file is where the clip ended before a shorter file was put in its
+            // place (it ends with the file, M6.1368, and plays to it again of a longer one); the clip is on its track up
+            // to the end of the file, as the engine has it (at least its first frame).
+            wrong.unless(i64::from(clip.trim_start) < last, || {
+                format!(
+                    "timeline {id}'s audio track {index}: clip {number} plays {} to {last} of {file}",
+                    clip.trim_start
+                )
+            });
+            let played = last.min(file).saturating_sub(i64::from(clip.trim_start));
+            end = start.saturating_add(played.max(1));
         }
     }
     for (index, track) in timeline.subtitles.iter().enumerate() {

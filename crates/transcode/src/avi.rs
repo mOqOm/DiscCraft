@@ -18,7 +18,7 @@ const MOST_STREAM_LIST: u32 = 1 << 20;
 /// OpenDML video properties header (`vprp`) says of its frames: how many fields one has (`nbFieldPerFrame`; 0 without the
 /// header), and the line the first two start at (`VideoYValidStartLine`). M6.859: how many chunks long the stream says it
 /// is (`dwLength`), and how many the OpenDML index of its indexes (`indx`) lists (0 without one). M6.1153: when it starts
-/// (`dwStart`), in its time base.
+/// (`dwStart`), in its time base. M6.1573: where its `strl` list is in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Stream {
     pub(crate) kind: [u8; 4],
@@ -31,6 +31,7 @@ pub(crate) struct Stream {
     pub(crate) start: u32,
     length: u32,
     indexed: u64,
+    list: (u64, u64),
 }
 
 /// An AVI's streams (in order: the index is the stream's number), where its `movi` lists are, and where its index
@@ -155,7 +156,10 @@ fn walk_lists(reader: &SharedReader, start: u64, end: u64, avi: &mut Avi, depth:
 
 /// The header of the stream whose `strl` list is between `start` and `end`.
 fn stream(reader: &SharedReader, start: u64, end: u64) -> Stream {
-    let mut found = Stream::default();
+    let mut found = Stream {
+        list: (start, end),
+        ..Stream::default()
+    };
     let length =
         usize::try_from(end.saturating_sub(start).min(u64::from(MOST_STREAM_LIST))).unwrap_or(0);
     let Some(list) = read(reader, start, length) else {
@@ -219,6 +223,45 @@ fn indexed_chunks(index: &[u8]) -> u64 {
         .sum()
 }
 
+/// M6.1573: the lengths the OpenDML indexes of the stream whose `strl` list is `list` give its chunks: its `indx` says
+/// where each `ix##` chunk is (an offset of 64 bits and a size), whose entries, after its header of 24 bytes (32 with
+/// the chunk's own), are an offset and a length whose highest bit says the frame is no key frame. `None` when one is
+/// not there. M6.1583: an entry of a field index (`wLongsPerEntry` 3, `bIndexSubType` `AVI_INDEX_2FIELD`) has a third
+/// value, where the second field starts; it was read as the offset of the next entry, and the offset of a frame past
+/// 512 MiB into its part as the length of one (the file was refused as damaged).
+fn opendml_sizes(reader: &SharedReader, (start, end): (u64, u64)) -> Option<Vec<u32>> {
+    const HEADER: usize = 24;
+    let length = usize::try_from(end.checked_sub(start)?.min(u64::from(MOST_STREAM_LIST))).ok()?;
+    let list = read(reader, start, length)?;
+    let mut at = 0usize;
+    while list.get(at..at + 4)? != b"indx" {
+        let size = le32(&list, at + 4) as usize;
+        at = at
+            .checked_add(8)?
+            .checked_add(size)?
+            .checked_add(size & 1)?;
+    }
+    let index = list.get(at + 8..)?;
+    let places = index.get(HEADER..)?.as_chunks::<16>().0.iter();
+    let mut sizes = Vec::new();
+    for place in places.take(le32(index, 4) as usize) {
+        let offset = u64::from(le32(place, 0)) | u64::from(le32(place, 4)) << 32;
+        let head = read(reader, offset, 8 + HEADER)?;
+        if code_at(&head, 0).starts_with(b"ix") && head.get(8 + 3) == Some(&1) {
+            // (`wLongsPerEntry`: 2 of a frame index; any other number than 3 is taken for 2, as before.)
+            let entry = if le32(&head, 8) & 0xFFFF == 3 { 12 } else { 8 };
+            let count = (le32(&head, 12) as usize).min(MOST_CHUNKS.saturating_sub(sizes.len()));
+            let at = offset.checked_add((8 + HEADER) as u64)?;
+            let entries = read(reader, at, count.checked_mul(entry)?)?;
+            let entries = entries.chunks_exact(entry);
+            sizes.extend(entries.map(|entry| le32(entry, 4) & 0x7FFF_FFFF));
+        } else {
+            return None;
+        }
+    }
+    Some(sizes)
+}
+
 impl Avi {
     /// M6.859: how many frames video stream `number` has, from the file's indexes: the OpenDML one of a file of several
     /// parts, else `idx1`; as many as its header says when that is more. `None` without an index: the chunks would have
@@ -258,6 +301,36 @@ impl Avi {
             left -= now;
         }
         Some(found)
+    }
+
+    /// M6.1573: how long each chunk of stream `number` is, from the file's indexes as [`Self::pictures`] takes them: the
+    /// OpenDML one, else `idx1`. Without either (or with a broken one), the chunks themselves say, a read of the file for
+    /// each.
+    pub(crate) fn sizes(&self, reader: &SharedReader, number: usize) -> Vec<u32> {
+        let indexed = self.streams.get(number).filter(|stream| stream.indexed > 0);
+        indexed
+            .and_then(|stream| opendml_sizes(reader, stream.list))
+            .or_else(|| {
+                (self.movies.len() == 1).then_some(())?;
+                self.listed_sizes(reader, number)
+            })
+            .filter(|sizes| !sizes.is_empty())
+            .unwrap_or_else(|| {
+                let chunks = self.chunks(reader, number);
+                chunks.into_iter().map(|(_, size)| size).collect()
+            })
+    }
+
+    /// The lengths `idx1` lists for the chunks of stream `number`.
+    fn listed_sizes(&self, reader: &SharedReader, number: usize) -> Option<Vec<u32>> {
+        const ENTRY: usize = 16;
+        let (at, size) = self.index?;
+        let digits = [b'0' + (number / 10 % 10) as u8, b'0' + (number % 10) as u8];
+        let count = (size as usize / ENTRY).min(MOST_CHUNKS.saturating_mul(4));
+        let entries = read(reader, at, count * ENTRY)?;
+        let entries = entries.as_chunks::<ENTRY>().0.iter();
+        let own = entries.filter(|entry| entry.starts_with(&digits));
+        Some(own.map(|entry| le32(entry, 12)).collect())
     }
 
     /// Whether a stream is of type `kind`.

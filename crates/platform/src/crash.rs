@@ -7,15 +7,21 @@
 //! - [`symbols_id`]: which build that was, as its symbols say it too.
 //! - [`record_faults`] and [`Recording`]: the ends that are no panics (a bad address, a stack that is full, no memory),
 //!   which the panic hook does not see. On Windows only.
+//! - [`other_threads`] (M6.1576): where each of the program's other threads is, for a test that has waited too long. On
+//!   Windows only.
 
 mod build_id;
 #[cfg(windows)]
 mod faults;
 mod modules;
+#[cfg(windows)]
+mod threads;
 mod trial;
 
 pub use build_id::symbols_id;
 #[cfg(windows)]
 pub use faults::{Fault, Recording, record_faults};
 pub use modules::{Place, places};
+#[cfg(windows)]
+pub use threads::{ThreadCalls, other_threads};
 pub use trial::Trial;

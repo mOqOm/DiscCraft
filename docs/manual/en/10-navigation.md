@@ -10,7 +10,8 @@
 ## 10.1 First Play and Title Button
 
 The **First Play** is what runs first when you insert the disc, and the **Title Button** is where it goes when you press
-the title button. The first timeline you create becomes the First Play, and the first menu the Title Button. To change them, right-click an
+the title button. The first timeline or menu you create, whichever comes first, becomes the First Play, and the first menu (not a pop-up menu) the
+Title Button, each while it is not set. To change them, right-click an
 item in the Project panel and choose **Set as First Play** (**Clear First Play** on the First
 Play item's right-click takes it off) (for the Title Button, specify it in
 Properties). In the Flowchart panel, you can also drag the disc onto the item's box. As in Encore, the Title Button goes
@@ -21,6 +22,11 @@ box in the Flowchart sets its start), an item of a chapter playlist
 ([8.2](08-playlists.md#82-chapter-playlist)), the **Last menu** or **Resume**. The Title Button and the disc's
 **Override** (where to go after the title the First Play plays) can also switch the audio and subtitle, chosen in
 **Specify Link…** ([6.5](06-timelines.md#65-end-action-override-remote-menu)).
+
+As in Encore, the First Play and the disc's **Override** cannot go to the **Last menu**: no menu has played yet when the
+disc starts. It is grey in the field's list, its ▶ (where **Paste** does not take it either) and **Specify Link…**, and
+resting the pointer on it says **No menu has played yet when the disc starts, so there is no last menu to go back to**.
+A project that has it set already keeps it, shown in the field, and builds as before.
 
 Below the Title Button, the disc's **Main Timeline:** names the main title, as in Encore: the first timeline you create
 until you choose another timeline or a whole chapter playlist (with the pick whip, the ▶, which lists each timeline's
@@ -49,7 +55,7 @@ from the disc.
   text; if there is no text, they show the name (buttons from menus imported from Blu-ray show the name of what plays).
 - Link arrows are located about two-thirds along the line. Clicking a box selects that item; clicking a button row
   selects that button (the row dims and links turn blue). Double-clicking opens it in the viewer (for menus, it opens
-  with the button receiving the link selected).
+  with the button receiving the link selected; a timeline and a slideshow with the Monitor in front, as in Encore).
 - Clicking a button row realigns the destination box to the same height as the row (previous boxes move up, following
   boxes move down); clicking a box brings the source link row to the same height. The clicked element does not move on
   screen. This arrangement remains until you click something else.
@@ -82,7 +88,7 @@ from the disc.
   selects the box (the disc's box selects the disc, and Properties shows it). A button row's right-click selects that
   button and offers the menu's rows without **Show Buttons**; its **Specify Link…** is for the button's link. **Open**
   brings the item's viewer forward, also when the item is selected already (a button row's: the menu, with that button
-  selected)
+  selected; a timeline's and a slideshow's with the Monitor in front)
 - Hovering the pointer over a box shows the full name and the destination of any End Action hidden by lines (Stop, Last
   Menu).
 - **Show All Thumbnails** displays images in the boxes. Turning this off leaves only names in the boxes (images

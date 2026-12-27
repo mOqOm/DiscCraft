@@ -161,6 +161,22 @@ impl Held {
                     || self.memory.saturating_add(needs.memory) <= self.most_memory)
     }
 
+    /// Counts one more that `needs` so much.
+    fn take(&mut self, needs: &Needs) {
+        self.conversions = self.conversions.saturating_add(1);
+        self.far_apart = self.far_apart.saturating_add(needs.far_apart);
+        self.hd = self.hd.saturating_add(usize::from(needs.work == Work::Hd));
+        self.memory = self.memory.saturating_add(needs.memory);
+    }
+
+    /// Counts one less of those [`Held::take`] counted.
+    fn give_back(&mut self, needs: &Needs) {
+        self.conversions = self.conversions.saturating_sub(1);
+        self.far_apart = self.far_apart.saturating_sub(needs.far_apart);
+        self.hd = self.hd.saturating_sub(usize::from(needs.work == Work::Hd));
+        self.memory = self.memory.saturating_sub(needs.memory);
+    }
+
     fn set_room(&self) {
         set_frame_budget(room(
             self.own,
@@ -232,10 +248,7 @@ impl DecodedRoom {
             held.own = active_frame_budget();
             held.most_memory = memory_for_conversions();
         }
-        held.conversions = held.conversions.saturating_add(1);
-        held.far_apart = held.far_apart.saturating_add(needs.far_apart);
-        held.hd = held.hd.saturating_add(usize::from(needs.work == Work::Hd));
-        held.memory = held.memory.saturating_add(needs.memory);
+        held.take(&needs);
         held.set_room();
         Ok(Self(needs))
     }
@@ -244,10 +257,7 @@ impl DecodedRoom {
 impl Drop for DecodedRoom {
     fn drop(&mut self) {
         let mut held = held();
-        held.conversions = held.conversions.saturating_sub(1);
-        held.far_apart = held.far_apart.saturating_sub(self.0.far_apart);
-        held.hd = held.hd.saturating_sub(usize::from(self.0.work == Work::Hd));
-        held.memory = held.memory.saturating_sub(self.0.memory);
+        held.give_back(&self.0);
         held.set_room();
         ONE_LESS.notify_all();
     }
@@ -317,6 +327,54 @@ mod tests {
             memory: 700 << 20,
         };
         assert!(!needs.twice(2 << 30) && needs.twice(4 << 30) && needs.twice(0));
+    }
+
+    /// M6.1563: the stretches of a 1080p video encoded to 1080p H.264 at a time ([`Held::takes`]) on a computer of so many
+    /// threads with so much memory installed and free: no more than what is there for the conversions holds of what each was
+    /// measured to take (872 MiB, its encoder and the pictures decoded ahead for it), and on the one it was measured on
+    /// (128 GB, 32 threads) eight, as before. Eight were encoded at a time with 6 GiB for them (16 GiB, 8 GiB free): 6.8 GiB.
+    #[test]
+    fn hd_stretches_at_a_time_are_as_many_as_the_memory_holds() {
+        const MEASURED: u64 = 872 << 20;
+        let decoded = 1920 * 1080 * 3 / 2 * 125;
+        let needs = Needs {
+            far_apart: 1,
+            work: Work::Hd,
+            memory: crate::hd::encoder_memory((1920, 1080)) + decoded,
+        };
+        let giga = |giga: u64| giga << 30;
+        let at_a_time = |threads: usize, memory: (u64, u64)| {
+            let mut held = Held {
+                conversions: 0,
+                far_apart: 0,
+                hd: 0,
+                memory: 0,
+                most_memory: crate::machine::share(memory),
+                own: 0,
+            };
+            let limits = (far_apart_at_a_time(threads, 0), hd_at_a_time_on(threads, 0));
+            let mut taken = 0;
+            while taken < 64 && held.takes(&needs, limits) {
+                held.take(&needs);
+                taken += 1;
+            }
+            taken
+        };
+        assert_eq!(at_a_time(32, (giga(128), giga(84))), 8);
+        assert_eq!(at_a_time(8, (giga(16), giga(8))), 2);
+        for memory in [(16, 12), (16, 8), (16, 4), (8, 6), (8, 3)] {
+            let memory = (giga(memory.0), giga(memory.1));
+            let taken = at_a_time(32, memory);
+            let took = u64::try_from(taken).unwrap() * MEASURED;
+            let most = crate::machine::share(memory);
+            assert!(
+                taken == 1 || took <= most,
+                "{taken} at a time of {memory:?}: {took} bytes of {most}"
+            );
+        }
+        assert_eq!(at_a_time(32, (giga(16), giga(8))), 7);
+        assert_eq!(at_a_time(32, (giga(8), giga(1))), 1, "one always");
+        assert!(needs.twice(giga(8)) && !needs.twice(giga(3)));
     }
 
     /// Conversions whose decoder keeps many threads busy: two at least, and as many as were chosen up to eight.

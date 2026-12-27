@@ -387,6 +387,8 @@ pub(crate) mod written {
         pub(crate) rate: u32,
         /// The left samples, from the first that was not silent.
         pub(crate) samples: Vec<f32>,
+        /// M6.1595: where in `samples` each output's own begin (the time between it and the one before is silent before that).
+        pub(crate) starts: Vec<usize>,
         /// It was not all in time ([`AudioOutlet::fell_behind`]): what is silent may be so because the computer is busy.
         pub(crate) behind: bool,
         until: Option<Instant>,
@@ -494,6 +496,8 @@ pub(crate) mod written {
                         let frames = (closed * f64::from(rate)) as usize;
                         played.samples.extend(std::iter::repeat_n(0.0, frames));
                     }
+                    let start = played.samples.len();
+                    played.starts.push(start);
                 }
                 let mut out = vec![0.0; frames as usize * 2];
                 let mut at = Duration::ZERO;

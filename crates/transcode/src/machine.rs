@@ -59,7 +59,7 @@ pub fn memory_for_conversions() -> u64 {
 }
 
 /// Of so much memory `installed`, of which so much is `free`: half of it, and a quarter of what is free is left.
-fn share((installed, free): (u64, u64)) -> u64 {
+pub(crate) fn share((installed, free): (u64, u64)) -> u64 {
     (installed / 2).min(free / 4 * 3).max(1)
 }
 

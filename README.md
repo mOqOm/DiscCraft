@@ -120,7 +120,11 @@ The releases carry packages built on GitHub's runners:
 **Only the Windows x64 build is verified.** The others are built and packaged automatically and nothing more; nobody has
 opened their window or checked a disc they made. Nothing is signed with a developer certificate: Windows SmartScreen asks
 before the installer first runs, and macOS Gatekeeper stops the app the first time (open it from the right-click menu, or
-remove the mark with `xattr -d com.apple.quarantine`). The `.deb`, `.rpm` and Arch packages bring the libraries DiscCraft
+remove the mark with `xattr -d com.apple.quarantine`). The Windows programs need nothing that Windows does not have:
+the Visual C++ runtime is inside them (0.1.0-alpha.30 and earlier needed Microsoft's Visual C++ Redistributable, and did
+not start without it), and Media Foundation, which the hardware encoder is driven through and which an N edition of
+Windows has only with its Media Feature Pack, is used only where it is there.
+The `.deb`, `.rpm` and Arch packages bring the libraries DiscCraft
 needs (ALSA, X11, Wayland, EGL) and recommend Vulkan and a Japanese font. The AppImage and the `.tar.gz` use the
 system's, and bring copies of those some desktops do not have (`libxkbcommon-x11` with what it needs, `libwayland-egl`):
 when the window does not come up, start DiscCraft from a terminal, where it names the package that is missing. The

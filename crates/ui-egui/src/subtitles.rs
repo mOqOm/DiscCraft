@@ -552,6 +552,13 @@ impl DiscCraftApp {
             self.status = tlf!("“{name}” has no subtitles.", name = name);
             return;
         }
+        // M6.1584: the lines of a text script that are left out, which the dialog tells of (Encore asks Skip, Skip All or
+        // Cancel of each: docs/encore-behavior.md 9.139). (The file was read just now.)
+        let left_out = disccraft_menu::subtitle_file::file_lines_left_out(
+            path,
+            &self.session.project.settings,
+        )
+        .unwrap_or_default();
         let imported = self.run_command("asset.import", crate::gui_params::import_asset(path));
         let Some(asset) = imported
             .and_then(|value| value.get("asset").and_then(Value::as_u64))
@@ -564,7 +571,7 @@ impl DiscCraftApp {
         // Japanese whatever they were).
         let language = language_from_name(path)
             .unwrap_or_else(|| self.default_track_language(TrackKind::Subtitle));
-        self.open_subtitle_import(timeline, asset, language);
+        self.open_subtitle_import(timeline, (asset, left_out), language);
         self.status = tlf!("Read {n} subtitles", n = count);
     }
 

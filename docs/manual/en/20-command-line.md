@@ -54,7 +54,9 @@ disccraft-cli --version
   Continue** in the window. So is a disc of the other kind made before in the folder `--out` builds in (a DVD's
   `VIDEO_TS` and `AUDIO_TS` where a Blu-ray is built, a Blu-ray's `BDMV` and `CERTIFICATE` where a DVD is: `warning:
   ‹folder› holds a DVD made before (VIDEO_TS) beside the Blu-ray built there: …`): the build leaves it as it is
-  ([14.6](14-build.md#146-about-output)).
+  ([14.6](14-build.md#146-about-output)). When the disc that came out is larger than the project's capacity, a warning
+  after the build says so with both sizes (`warning: the disc was made, but takes 4800000000 bytes, more than the
+  4700000000 bytes of the disc chosen: …`); the disc stays, and the build ends well (exit code 0).
 - `build-from` makes a disc from a disc made before, without a project (as the Build panel's **Source**: [14.6](14-build.md#146-about-output)): from a disc folder (a folder holding `VIDEO_TS` or `BDMV`, that folder, or a drive) an image with `--iso` or a DVD's DDP image with `--ddp`; from an image (`.iso`) a disc folder with `--out` or a DVD's DDP image with `--ddp`. A DVD or a Blu-ray, as the source is. `--name` gives the volume name of an image made from a folder (else it is made from the image's file name). A folder made from an image in a folder that holds a disc of the other kind made before leaves it as it is, and a warning says so after the build, as `build` does
 - `bd-chapters` lists Blu-ray playlists (length, number of chapters, clips) and the chapters of the longest main
   playlist (start times and lengths).

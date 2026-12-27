@@ -99,10 +99,11 @@ impl ProjectStamp {
         Some(Self::of(&bytes, Some(&metadata)))
     }
 
-    /// What became of the file at `path` since the stamp. Its size and time as they were are the same file; when they
-    /// moved, its bytes are read: the same bytes are the same file, and the stamp takes the new time (so that the next
-    /// look does not read them again). A path that is no file (a folder) is left to the save, which tells why it cannot
-    /// write there.
+    /// What became of the file at `path` since the stamp. Another size is another file; at the same size its bytes are
+    /// read: the same bytes are the same file (the stamp takes its time, which may have moved), others are another
+    /// program's. M6.1579: also at the same time, which does not tell the same file: a copy that keeps the time of what it
+    /// copies, or a save in the same two seconds on a FAT drive, has its size and time and other bytes. A path that is no
+    /// file (a folder) is left to the save, which tells why it cannot write there.
     pub fn since(&mut self, path: &Path) -> SinceStamp {
         let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
@@ -113,23 +114,32 @@ impl ProjectStamp {
             return SinceStamp::Same;
         }
         let modified = metadata.modified().ok();
-        if metadata.len() == self.len && modified == self.modified {
-            return SinceStamp::Same;
-        }
         let changed = SinceStamp::Changed {
             was: self.len,
             now: metadata.len(),
         };
-        if metadata.len() != self.len || metadata.len() > MAX_FILE_BYTES {
+        if metadata.len() != self.len {
             return changed;
+        }
+        // (One larger than a project is read is not read: its time tells.)
+        if metadata.len() > MAX_FILE_BYTES {
+            return if modified == self.modified {
+                SinceStamp::Same
+            } else {
+                changed
+            };
         }
         match fs::read(path) {
             Ok(bytes) if Self::of(&bytes, None).same_bytes(self) => {
                 self.modified = modified;
                 SinceStamp::Same
             }
-            // (One held by a program that writes it now cannot be told from one it wrote.)
-            _ => changed,
+            Ok(_) => changed,
+            // One that cannot be read (another program holds it so) at its size and time is taken for the same, as it was
+            // before it was read at every look: the save says why it cannot replace it. (At another time, one held by a
+            // program that writes it now cannot be told from one it wrote.)
+            Err(_) if modified == self.modified => SinceStamp::Same,
+            Err(_) => changed,
         }
     }
 }
@@ -180,10 +190,13 @@ mod tests {
         assert_eq!(stamp.since(&file), SinceStamp::Same);
         assert_eq!(stamp, ProjectStamp::read(&file).ok_or("no stamp")?);
 
-        // Other bytes of the same size at another time: another program's. (At the same size and time a file is taken for
-        // the same without reading it: a save moves its time.)
+        // Other bytes of the same size at another time: another program's.
         let again = later + Duration::from_secs(2);
         write_at(&file, b"{\"one\": 2}", again)?;
+        assert_eq!(stamp.since(&file), SinceStamp::Changed { was: 10, now: 10 });
+        // M6.1579: and at the time the stamp has (a copy that keeps the time of what it copies, a save in the same two
+        // seconds of a FAT drive): it was taken for the same without reading it.
+        write_at(&file, b"{\"one\": 3}", later)?;
         assert_eq!(stamp.since(&file), SinceStamp::Changed { was: 10, now: 10 });
         // And at another size, at the time the stamp has.
         write_at(&file, b"{\"one\": 22}", later)?;
@@ -195,6 +208,31 @@ mod tests {
         fs::create_dir(&file)?;
         assert_eq!(stamp.since(&file), SinceStamp::Same);
         assert!(ProjectStamp::read(&file).is_none());
+        Ok(())
+    }
+
+    /// M6.1579: a file another program holds so that it cannot be read is, at its size and time, the same file (the save
+    /// says why it cannot replace it: the bytes are read at every look since M6.1579, and it was asked as another
+    /// program's save); at another time it is another program's.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_so_that_it_cannot_be_read_is_told_by_its_time() -> Result<(), Box<dyn Error>> {
+        use disccraft_test_support::held::hold;
+        let dir = disccraft_test_support::TempDir::new("project-stamp-held")?;
+        let file = dir.path().join("disc.dcproj");
+        let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        write_at(&file, b"{\"one\": 1}", then)?;
+        let mut stamp = ProjectStamp::read(&file).ok_or("no stamp")?;
+        // (Shared with nobody.)
+        let held = hold(&file, 0, Duration::from_secs(30))?;
+        let since = stamp.since(&file);
+        held.release();
+        assert_eq!(since, SinceStamp::Same);
+        write_at(&file, b"{\"one\": 2}", then + Duration::from_secs(2))?;
+        let held = hold(&file, 0, Duration::from_secs(30))?;
+        let since = stamp.since(&file);
+        held.release();
+        assert_eq!(since, SinceStamp::Changed { was: 10, now: 10 });
         Ok(())
     }
 

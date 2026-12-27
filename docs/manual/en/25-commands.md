@@ -72,7 +72,7 @@ prints, made from DiscCraft's commands.
 - `asset.import` — Import Asset (Assets)  
   `{"path": string} → {"asset": id, "programs"?: [{"name", "count"}] (a transport stream of several programs: the one with the largest picture is used)}`
 - `asset.setPath` — Replace Asset File (Assets)  
-  `{"asset": id, "path": "file", "others": bool (also finds the project's other missing files, where they stood beside the old one)}`
+  `{"asset": id, "path": "file", "others": bool (also finds the project's other missing files, where they stood beside the old one)} → {"found"?: [asset] (with others), "shorter"?: [{"timeline", "clips", "sounds", "chapters", "empty"}] (video and sound clips that play less of the shorter file, black and silence where it ends; the chapters on that part; the clips with nothing left), "unused"?: [{"timeline", "clips", "sounds"}] (video and sound clips that keep their length in the longer file, or play again only up to the next clip)}`
 - `asset.list` — List Assets (Assets); not undoable  
   `{}`
 - `asset.getMetadata` — Asset Metadata (Assets); not undoable  
@@ -125,11 +125,11 @@ prints, made from DiscCraft's commands.
 - `timeline.removeVideo` — Delete Video Clip (Timeline)  
   `{"timeline": id, "clip": index (1 = the second clip), "ripple"?: bool (false: its place is left empty)}`
 - `timeline.trimVideo` — Trim Video Clip (Timeline)  
-  `{"timeline": id, "clip": index, "edge": "in" | "out", "timecode"?: "HH:MM:SS;FF", "time"?: ticks}`
+  `{"timeline": id, "clip": index (0 on a timeline of sound alone, for the black kept at its end), "edge": "in" | "out", "timecode"?: "HH:MM:SS;FF", "time"?: ticks} → {"start", "end": frames of the file or null (to its end), "endGap"?: frames (the out edge of the last clip with black kept after it, a shorter file having been put in its place: the end of that black, which a time before the clip's own end takes off)}`
 - `timeline.moveVideo` — Move Video Clip (Timeline)  
   `{"timeline": id, "clip": index, "timecode"?: "HH:MM:SS;FF", "time"?: ticks}`
 - `timeline.clips` — List Video Clips; not undoable  
-  `{"timeline": id} → {"clips": [{"asset", "start", "duration", "sourceStart", "still"?: true (a still clip: a picture), "scale"?: "scaleAndMatte" | "scaleAndCrop" | "noScale"}], "duration" (the timeline's: its clips, or to the end of its sound when that goes on past them, which plays over black)}`
+  `{"timeline": id} → {"clips": [{"asset", "start", "duration", "sourceStart", "still"?: true (a still clip: a picture), "scale"?: "scaleAndMatte" | "scaleAndCrop" | "noScale"}], "duration" (the timeline's: its clips, or to the end of its sound when that goes on past them, which plays over black), "endGap"?: frames (the black the timeline keeps after its last clip, a shorter file having been put in its place)}`
 - `timeline.stepGop` — Step to GOP; not undoable  
   `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "forward"?: bool (false: the previous GOP)} → {"time": ticks or null (the clip there is converted for the disc, or it is the empty stretch in front of a clip: the monitor steps one frame)}`
 - `timeline.removeChapter` — Delete Chapter (Timeline)  
@@ -243,14 +243,14 @@ prints, made from DiscCraft's commands.
 - `colorset.export` — Export Subtitle Color Set (Timeline); not undoable  
   `{"timeline"?: id, "slideshow"?: id, "path": string, "name"?: string (the set's name in an Encore file)} (an Encore colour set file, .cs; DiscCraft's own when the path ends in .dccolors)`
 - `colorset.import` — Import Subtitle Color Set (Timeline)  
-  `{"timeline"?: id, "slideshow"?: id, "path": string} (an Encore colour set file, .cs, or DiscCraft's own, .dccolors; the set is kept under the file's name without its extension when that is free, and the timeline or slideshow goes on it; else it takes the colours as its own) -> {"name": that name, "saved": bool, "taken": bool (a set has that name already)}`
+  `{"timeline"?: id, "slideshow"?: id, "path": string, "reserved"?: [string]} (an Encore colour set file, .cs, or DiscCraft's own, .dccolors; "reserved": names no set is kept under, taken as a set's are: the window's name of the Timeline Default; the set is kept under the file's name without its extension when that is free, and the timeline or slideshow goes on it; else it takes the colours as its own) -> {"name": that name, "saved": bool, "taken": bool (a set has that name already)}`
 
 ## 25.8 Slideshows (`slideshow`)
 
 - `slideshow.import` — Import as Slideshow (File ▸ Import)  
   `{"paths": [string]}`
 - `slideshow.create` — Create Slideshow (Slideshow)  
-  `{"name"?: string, "slideSeconds"?: number}`
+  `{"name"?: string, "slideSeconds"?: number, "assets"?: [id] (what the Project panel has chosen, as Encore's New ▸ Slideshow: the pictures become the slides and the sounds the audio, each in the order of their names, other kinds are left out, and the show is named after the first picture, else the first sound)}`
 - `slideshow.addSlide` — Add Slide (Slideshow)  
   `{"slideshow": id, "asset": id, "seconds"?: number}`
 - `slideshow.addSlides` — Add Slides (Slideshow)  
@@ -659,7 +659,7 @@ prints, made from DiscCraft's commands.
 ## 25.21 Building (`build`)
 
 - `build.start` — Build (File); not undoable  
-  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time)}`
+  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time; and discTooLarge: the disc was made, but takes more bytes as it is written, its file system too, than the capacity the project has)}`
 - `build.transcode` — Transcode Now (File ▸ Transcode); not undoable  
   `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset"?: id (only the timelines that use that asset; without it, the whole project)}`
 - `build.revert` — Revert to Original (File ▸ Transcode); not undoable  

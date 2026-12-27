@@ -18,7 +18,11 @@ open. In the Properties panel's **Name:** and **Button text:** fields, Esc puts 
 close, an exit, the other keys that work there (those with Ctrl, Alt or a function key) and a command of the
 control channel ([21](21-mcp.md#21-using-disccraft-from-ai-agents-mcp)) while one has the keyboard apply
 what is typed there first, as does a click on another tab of the panel's group (**Character**, **Metadata** and the
-others). DiscCraft has not been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
+others). A click on the menu bar does not: while a menu is open, what is typed waits, and when the menu closes with no
+command chosen (Esc, or a click on the bar) the field has the keyboard again to go on typing, as in Encore. A command
+chosen from the menu applies it first, except **Edit ▸ Undo**, **Redo** and **History**, which take back the project's
+steps and leave what is typed in the field; a click elsewhere while the menu is open applies it as the menu closes.
+DiscCraft has not been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 
 ## 19.1 File and Project
 
@@ -145,7 +149,7 @@ The others belong to the panel clicked last, or the one the keyboard went into l
 | Windows / Linux | Mac | Action |
 |---|---|---|
 | ↑ / ↓ | ↑ / ↓ | Project panel: the row above / below (a folder's too) |
-| Enter | Return | Project panel: open the chosen item, as a double-click: a timeline in the Timeline Viewer, a menu in the Menu Viewer, a slideshow in the Slideshow Viewer, a chapter playlist in the Chapter Playlist Viewer, a playlist in Properties. Its viewer comes forward also when the item was chosen already; an asset is chosen (the preview at the top of the panel shows it). A chosen folder opens or closes |
+| Enter | Return | Project panel: open the chosen item, as a double-click: a timeline in the Timeline Viewer, a menu in the Menu Viewer, a slideshow in the Slideshow Viewer, a chapter playlist in the Chapter Playlist Viewer, a playlist in Properties; a timeline and a slideshow bring the Monitor forward too, as in Encore. Its viewer comes forward also when the item was chosen already; an asset is chosen (the preview at the top of the panel shows it). A chosen folder opens or closes |
 | ← / → | ← / → | Project panel: close / open the chosen folder |
 | Home / End | Home / End | Project panel: the first / last row. Slideshow Viewer: the first / last slide |
 | ← / → / ↑ / ↓ | ← / → / ↑ / ↓ | Slideshow Viewer: the slide to the left / right / above / below |

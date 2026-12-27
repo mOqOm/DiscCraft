@@ -98,10 +98,10 @@ fn the_next_projects_timeline_starts_afresh() {
     let chosen = crate::timeline_view::selected_chapter(&window.ctx, second);
     assert_eq!(chosen, None);
 
-    // Another file in the asset's place: its length.
+    // Another file in the asset's place, a longer one: M6.1603, the clip keeps its length, as in Encore CS6.
     window.app.relink_asset_to(asset, &long);
     let _ = window.settle_media();
-    assert_eq!(length(&window, second), 40, "{}", window.app.status);
+    assert_eq!(length(&window, second), 10, "{}", window.app.status);
     window.run("edit.undo", json!({}));
     let _ = window.settle_media();
     assert_eq!(length(&window, second), 10, "undone");

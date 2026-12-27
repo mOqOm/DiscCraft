@@ -14,6 +14,27 @@ use std::path::{Path, PathBuf};
 /// added or pasted). The project check reports them. (M6.579 – M6.1357: an empty timeline too, which M6.1358 builds.)
 const EDITS_MAY_MAKE: &[&str] = &["buttonsOverlap", "tooManyButtons"];
 
+/// M6.1610: the edits the window sends as a clip, a chapter, a sound or a subtitle is moved, trimmed or put on the timeline,
+/// which look at whether each file has changed once for the whole edit ([`disccraft_transcode::OneLook`], as the project
+/// check does). They read the files and make none, and each question about a file asked the system again: some 2,500 times
+/// for a trim of a project of six timelines of 60 clips, each of a file of its own (65 ms; 20 ms now), 550 times for a sound
+/// moved on a Blu-ray of two files (20 ms; 1 ms now). M6.1613: and another file put in the place of an asset's (Replace
+/// Asset), which reads how long each timeline of the file is before and after (M6.1605): some 12,700 times for the six
+/// timelines of 60 clips of 60 files (0.3 seconds; 40 ms now).
+const LOOKED_AT_ONCE: &[&str] = &[
+    "timeline.trimVideo",
+    "timeline.moveVideo",
+    "timeline.moveClips",
+    "timeline.trimClips",
+    "timeline.appendVideo",
+    "timeline.addChapter",
+    "timeline.moveChapter",
+    "timeline.trimAudio",
+    "timeline.moveAudio",
+    "subtitle.setCue",
+    "asset.setPath",
+];
+
 /// Maximum number of undo snapshots retained.
 pub const UNDO_LIMIT: usize = 100;
 
@@ -438,6 +459,10 @@ impl Session {
         let asked = disccraft_transcode::asked_unread();
         if spec.journal {
             let snapshot = self.project.clone();
+            // (M6.1610: up to the undo step, with what is looked at after the edit.)
+            let _look = LOOKED_AT_ONCE
+                .contains(&spec.id)
+                .then(disccraft_transcode::OneLook::new);
             let result = self.run_guarded(spec, params);
 
             match result {
@@ -463,27 +488,65 @@ impl Session {
                     self.project.follow_named_color_sets(&snapshot);
                     // M6.1382: and the timelines and slideshows on a named subtitle set.
                     self.project.follow_named_subtitle_sets(&snapshot);
-                    // M6.1344: a timeline that was as long as its sound past its video ends where it does now: the
-                    // layer break the edit of its clips left past that goes. (M6.1348: the chapters stay, as in Encore
-                    // CS6: the title goes on to them.)
-                    let same_clips =
+                    // M6.1613: a timeline this edit left with nothing to play (its video and its sound taken off) keeps
+                    // no black after its end ([`disccraft_project::Timeline::end_gap`], M6.1605): it goes with the sound
+                    // it was kept for, as the end of an audio clip that its file no longer fills goes with the clip in
+                    // Encore CS6. It stayed: the Timeline Viewer and `timeline.clips` had the timeline last that long,
+                    // while the disc made a moment of black of it.
+                    for (id, timeline) in &mut self.project.timelines {
+                        if timeline.end_gap > 0
+                            && timeline.plays_nothing()
+                            && snapshot
+                                .timelines
+                                .get(id)
+                                .is_some_and(|old| !old.plays_nothing())
+                        {
+                            timeline.end_gap = 0;
+                        }
+                    }
+                    // M6.1344: a timeline ends where it does now: the layer break an edit left past that goes, as one
+                    // on the end of a clip trimmed off does. (M6.1348: the chapters stay, as in Encore CS6: the title
+                    // goes on to them.) M6.1601: and the poster frames. M6.1606: looked at after any edit that may
+                    // make a timeline that holds one of them shorter (of its clips, sound, subtitle tracks or chapters'
+                    // times, or of a file it plays: another file in a clip's place, the cues of its subtitles), whatever
+                    // the timeline was: M6.1344 and M6.1601 looked only at a timeline that had black after its video
+                    // before the edit, and not at the chapters and the files, so a timeline of sound only trimmed or
+                    // without its sound, a subtitle taken off its file and a chapter past the end taken off left them
+                    // past the end (the build stopped at the layer break).
+                    let as_long =
                         |a: &disccraft_project::Timeline, b: &disccraft_project::Timeline| {
                             a.videos() == b.videos()
                                 && a.video_trims == b.video_trims
                                 && a.video_gaps == b.video_gaps
+                                && a.end_gap == b.end_gap
                                 && a.audio == b.audio
+                                && a.subtitles == b.subtitles
+                                && a.chapters.len() == b.chapters.len()
+                                && (a.chapters.iter().zip(&b.chapters))
+                                    .all(|(a, b)| a.time == b.time)
+                                && !plays_another(&snapshot, &self.project, a)
                         };
-                    let longer: Vec<disccraft_project::TimelineId> = snapshot
+                    let layer_break = self
+                        .project
+                        .settings
+                        .layer_break
+                        .map(|point| point.timeline);
+                    let past: Vec<disccraft_project::TimelineId> = self
+                        .project
                         .timelines
                         .iter()
-                        .filter(|(id, old)| {
-                            let new = self.project.timelines.get(id);
-                            new.is_some_and(|new| !same_clips(new, old))
-                                && disccraft_dvd::black_after_video(&snapshot, old).is_some()
+                        .filter(|(id, new)| {
+                            let holds = layer_break == Some(**id)
+                                || new.chapters.iter().any(|chapter| chapter.poster.is_some());
+                            holds
+                                && snapshot
+                                    .timelines
+                                    .get(id)
+                                    .is_some_and(|old| !as_long(new, old))
                         })
                         .map(|(id, _)| *id)
                         .collect();
-                    for id in longer {
+                    for id in past {
                         crate::commands::drop_past_the_end(self, id);
                     }
                     // Reject only errors this command introduced, so a project loaded with
@@ -797,6 +860,22 @@ impl Session {
     }
 }
 
+/// M6.1606: whether a file `timeline` plays (its video clips, its sound clips and its subtitle tracks) is another in
+/// `project` than in `before`: another file put in an asset's place, or the cues of a subtitle file edited.
+fn plays_another(
+    before: &disccraft_project::Project,
+    project: &disccraft_project::Project,
+    timeline: &disccraft_project::Timeline,
+) -> bool {
+    let sounds = (timeline.audio.iter())
+        .flat_map(|track| track.clips().into_iter().map(|(_, clip)| clip.asset));
+    let subtitles = timeline.subtitles.iter().map(|track| track.asset);
+    (timeline.videos().into_iter())
+        .chain(sounds)
+        .chain(subtitles)
+        .any(|asset| before.assets.get(&asset) != project.assets.get(&asset))
+}
+
 /// M6.1504: whether `a` and `b` name the same file, however they are written (both are there to be told so; else as
 /// their absolute paths read).
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -874,6 +953,15 @@ mod tests {
     use super::Session;
     use disccraft_project::{FrameRate, Link};
     use serde_json::{Map, Value};
+
+    /// M6.1610: the edits that look at each file once are edits (each one makes an undo step), by their names.
+    #[test]
+    fn the_edits_that_look_once_are_edits() {
+        for id in super::LOOKED_AT_ONCE {
+            let spec = crate::commands::find_command(id);
+            assert!(spec.is_some_and(|spec| spec.journal), "{id}");
+        }
+    }
 
     /// M6.1504: a save over the project's file that another program saved after the session opened it (another `run`,
     /// another DiscCraft) is refused with what to do, and nothing is written; with `"replace": true` it is saved over.

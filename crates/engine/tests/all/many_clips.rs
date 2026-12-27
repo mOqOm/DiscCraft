@@ -13,6 +13,11 @@ use serde_json::{Value, json};
 
 /// An NTSC elementary stream of a second, a GOP every half second.
 fn stream() -> Vec<u8> {
+    stream_of(30)
+}
+
+/// An NTSC elementary stream of `frames` frames, a GOP every half second.
+fn stream_of(frames: u8) -> Vec<u8> {
     let mut encoder = Encoder::new(EncoderConfig {
         standard: Standard::Ntsc,
         gop_size: 15,
@@ -24,7 +29,7 @@ fn stream() -> Vec<u8> {
     })
     .unwrap();
     let mut stream = Vec::new();
-    for frame in 0..30_u8 {
+    for frame in 0..frames {
         stream.extend(
             encoder
                 .encode_frame(&Frame420 {
@@ -100,6 +105,182 @@ fn many_clips_are_not_each_asked_of_all_the_others() {
         assert!(
             more_walks <= walks,
             "{kind}: {more_walks} walks of 300 clips, {walks} of 10"
+        );
+    }
+}
+
+/// What an edit asks: how many walks through the clips, and how many times the system is asked whether a file has
+/// changed (a stat).
+fn edited(session: &mut Session, id: &str, params: &Value) -> (u64, u64) {
+    let (walks, stats) = (
+        disccraft_dvd::clip_walks(),
+        disccraft_transcode::file_stats(),
+    );
+    let answer = session.execute(id, params);
+    assert!(answer.is_ok(), "{id} {params}: {answer:?}");
+    (
+        disccraft_dvd::clip_walks() - walks,
+        disccraft_transcode::file_stats() - stats,
+    )
+}
+
+/// M6.1610: a clip trimmed or moved, or a chapter moved or added, on a timeline of many clips, each of a file of its own,
+/// with a chapter at each join (as the clips appended put them), asks of each file once. The chapters such an edit leaves
+/// in a clip used as it is go to its GOPs, and each of them asked again of every clip of the timeline, which went through
+/// all the clips of the project for each (a second for a trim of six timelines of 60 clips and 60 chapters); and each
+/// question of a file asked the system again whether it had changed (some 2,500 times for a trim of the same timelines of
+/// 60 files). The walks and the questions are counted, not timed.
+#[test]
+fn an_edit_among_many_clips_asks_of_each_file_once() {
+    let dir = TempDir::new("many-clips-edited").unwrap();
+    let mut counted = Vec::new();
+    for clips in [4, 24] {
+        let mut session = Session::new();
+        let mut assets = Vec::new();
+        for clip in 0..clips {
+            let path = dir.join(format!("clip{clips}-{clip}.m2v"));
+            std::fs::write(&path, stream()).unwrap();
+            let answer = session
+                .execute("asset.import", &json!({ "path": path }))
+                .unwrap();
+            assets.push(answer["asset"].clone());
+        }
+        let timeline = session
+            .execute("timeline.create", &json!({ "asset": assets[0] }))
+            .unwrap()["timeline"]
+            .clone();
+        for asset in &assets[1..] {
+            let _ = session
+                .execute(
+                    "timeline.appendVideo",
+                    &json!({ "timeline": timeline, "asset": asset }),
+                )
+                .unwrap();
+        }
+        let chapters = session
+            .project
+            .timeline(disccraft_project::TimelineId(timeline.as_u64().unwrap()))
+            .unwrap()
+            .chapters
+            .len();
+        assert_eq!(chapters, clips);
+        // Each clip is a second, a GOP every half second: the clip in the middle and the last one.
+        let rate = session.project.settings.frame_rate();
+        let tick = |frame: usize| rate.tick_of(i64::try_from(frame).unwrap()).0;
+        let (middle, last) = (clips / 2, clips - 1);
+        let edits = [
+            (
+                "timeline.trimVideo",
+                json!({ "timeline": timeline, "clip": middle, "edge": "out", "time": tick(middle * 30 + 15) }),
+            ),
+            (
+                "timeline.moveVideo",
+                json!({ "timeline": timeline, "clip": last, "time": tick(last * 30 + 15) }),
+            ),
+            (
+                "timeline.moveClips",
+                json!({ "timeline": timeline, "clips": [{ "kind": "video", "clip": last }], "by": tick(15) }),
+            ),
+            (
+                "timeline.trimClips",
+                json!({ "timeline": timeline, "clips": [{ "kind": "video", "clip": last }], "edge": "out", "by": -tick(15) }),
+            ),
+            (
+                "timeline.moveChapter",
+                json!({ "timeline": timeline, "chapter": middle, "time": tick(middle * 30 + 17) }),
+            ),
+            (
+                "timeline.addChapter",
+                json!({ "timeline": timeline, "time": tick(middle * 30 + 20) }),
+            ),
+        ];
+        let mut asked = Vec::new();
+        for (id, params) in &edits {
+            let (walks, stats) = edited(&mut session, id, params);
+            eprintln!("{clips} clips: {id}: {walks} walks, {stats} stats");
+            // Each file once.
+            assert!(
+                stats <= u64::try_from(clips).unwrap(),
+                "{clips} clips: {id}: {stats} stats"
+            );
+            asked.push(walks);
+            let _ = session.execute("edit.undo", &json!({})).unwrap();
+        }
+        counted.push(asked);
+    }
+    // No more walks through the clips for more clips and chapters.
+    for (edit, (few, many)) in counted[0].iter().zip(&counted[1]).enumerate() {
+        assert!(
+            many <= few,
+            "edit {edit}: {many} walks of 24 clips, {few} of 4"
+        );
+    }
+}
+
+/// M6.1613: another file put in the place of one among many clips (Replace Asset), each of a file of its own, asks of each
+/// file once. M6.1605 read how long each timeline of the file was before and after, which asked of each clip's file four
+/// times more, and each question asked the system again whether the file had changed (some 12,700 times, a third of a
+/// second, for six timelines of 60 clips of 60 files). The walks and the questions are counted, not timed.
+#[test]
+fn a_file_put_in_the_place_of_another_among_many_clips_asks_of_each_file_once() {
+    let dir = TempDir::new("many-clips-replaced").unwrap();
+    let short = dir.join("short.m2v");
+    std::fs::write(&short, stream_of(15)).unwrap();
+    let mut counted = Vec::new();
+    for clips in [4, 24] {
+        let mut session = Session::new();
+        let (mut assets, mut paths) = (Vec::new(), Vec::new());
+        for clip in 0..clips {
+            let path = dir.join(format!("clip{clips}-{clip}.m2v"));
+            std::fs::write(&path, stream()).unwrap();
+            let answer = session
+                .execute("asset.import", &json!({ "path": path }))
+                .unwrap();
+            assets.push(answer["asset"].clone());
+            paths.push(path);
+        }
+        let timeline = session
+            .execute("timeline.create", &json!({ "asset": assets[0] }))
+            .unwrap()["timeline"]
+            .clone();
+        for asset in &assets[1..] {
+            let _ = session
+                .execute(
+                    "timeline.appendVideo",
+                    &json!({ "timeline": timeline, "asset": asset }),
+                )
+                .unwrap();
+        }
+        // The file on two timelines.
+        let _ = session
+            .execute(
+                "project.duplicate",
+                &json!({ "kind": "timeline", "id": timeline }),
+            )
+            .unwrap();
+        assert_eq!(session.project.timelines.len(), 2);
+        let mut asked = Vec::new();
+        // The clip in the middle and the last one, of the shorter file and then of their own again.
+        for clip in [clips / 2, clips - 1] {
+            for path in [&short, &paths[clip]] {
+                let params = json!({ "asset": assets[clip], "path": path });
+                let (walks, stats) = edited(&mut session, "asset.setPath", &params);
+                eprintln!("{clips} clips: clip {clip} of {path:?}: {walks} walks, {stats} stats");
+                // Each file once: the clips' and the shorter one.
+                assert!(
+                    stats <= u64::try_from(clips + 1).unwrap(),
+                    "{clips} clips: clip {clip} of {path:?}: {stats} stats"
+                );
+                asked.push(walks);
+            }
+        }
+        counted.push(asked);
+    }
+    // No more walks through the clips for more clips.
+    for (edit, (few, many)) in counted[0].iter().zip(&counted[1]).enumerate() {
+        assert!(
+            many <= few,
+            "edit {edit}: {many} walks of 24 clips, {few} of 4"
         );
     }
 }

@@ -319,7 +319,9 @@ fn in_mp4(path: &Path, stream: usize) -> Option<(Option<&'static str>, [u8; 4])>
         .filter(|(_, track)| track.kind == isobmff::TrackKind::Audio)
         .nth(stream)?;
     let format = found.entries.first()?.format.0;
-    let first = file.read_sample(&source, track, 0).ok();
+    let first = crate::sample_sizes::is_short(found)
+        .then(|| file.read_sample(&source, track, 0).ok())
+        .flatten();
     Some((first.and_then(|first| kind_of(&first)), format))
 }
 

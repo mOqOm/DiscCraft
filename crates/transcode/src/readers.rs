@@ -40,6 +40,54 @@ fn files() -> MutexGuard<'static, Vec<File>> {
     FILES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// M6.1563: the files that conversions went through with the shared reader since [`let_go_of_converted_pictures`], the
+/// latest [`MOST_CONVERTED`] of them (conversions that no build or Transcode Now ends, such as a moving menu's preview, are
+/// noted too).
+static CONVERTED: Mutex<Vec<FileKey>> = Mutex::new(Vec::new());
+const MOST_CONVERTED: usize = 4096;
+
+/// M6.1563: lets the shared readers of the files converted since the last time go, of those that nothing goes through now
+/// (`crate::media_cache`). Each held the pictures it decoded ahead, as many as there was room for while it was converted,
+/// and its decoder: after a DVD's conversion of 30 minutes of MPEG-2, 776 pictures, 384 MB, until another file was read. A
+/// build and a conversion read them no more (what they made is in their cache), and the window opens the file again where
+/// it shows it.
+pub fn let_go_of_converted_pictures() {
+    let converted = std::mem::take(&mut *CONVERTED.lock().unwrap_or_else(PoisonError::into_inner));
+    let_go_of(converted);
+}
+
+/// Lets the shared readers of the files `converted` go, of those that nothing goes through now; those being opened or taken
+/// just then are noted again, for the next time.
+fn let_go_of(converted: Vec<FileKey>) {
+    let busy = crate::media_cache::let_go_of_pictures(&idle(converted));
+    if !busy.is_empty() {
+        let mut converted = CONVERTED.lock().unwrap_or_else(PoisonError::into_inner);
+        for key in busy {
+            note_converted(&mut converted, key);
+        }
+    }
+}
+
+/// Notes in `converted` that a conversion went through the file `key` with the shared reader ([`CONVERTED`]).
+fn note_converted(converted: &mut Vec<FileKey>, key: FileKey) {
+    if converted.contains(&key) {
+        return;
+    }
+    if converted.len() >= MOST_CONVERTED {
+        let _ = converted.remove(0);
+    }
+    converted.push(key);
+}
+
+/// Those of the files `converted` that nothing goes through now.
+fn idle(converted: Vec<FileKey>) -> Vec<FileKey> {
+    let files = files();
+    converted
+        .into_iter()
+        .filter(|key| !files.iter().any(|file| file.key == *key))
+        .collect()
+}
+
 /// Held by what goes through a file, while it does.
 pub(crate) struct Reading {
     /// `None` for a file that could not be looked at.
@@ -138,6 +186,11 @@ impl Drop for Reading {
                 For::Conversion => {
                     file.conversions = file.conversions.saturating_sub(1);
                     file.converted &= !self.shares;
+                    if self.shares {
+                        let mut converted =
+                            CONVERTED.lock().unwrap_or_else(PoisonError::into_inner);
+                        note_converted(&mut converted, key.clone());
+                    }
                 }
                 For::Window | For::WindowNext => {
                     file.shown = file.shown.saturating_sub(usize::from(self.shares));
@@ -302,6 +355,77 @@ mod tests {
             .count();
         // (The one read last was let in before its pictures were.)
         assert!(open <= crate::media_cache::MAX_OPEN + 1, "{open} open");
+    }
+
+    /// M6.1563: the shared reader of a file that a conversion went through is let go of when the conversion is done and
+    /// nothing goes through the file, with the pictures it decoded ahead (after a DVD's conversion of 30 minutes of MPEG-2,
+    /// 384 MB of them); the file is opened again when it is read again. Not while it is converted or shown, and not of a
+    /// file whose conversion had a reader of its own (the window showed it).
+    #[test]
+    fn the_shared_reader_of_a_converted_file_is_let_go_of_with_its_pictures() {
+        let dir = disccraft_test_support::TempDir::new("readers-converted").unwrap();
+        let film = dir.path().join("film.m2v");
+        std::fs::write(&film, video()).unwrap();
+        let key = FileKey::of(&film).unwrap();
+        // (Taken out of the list, which the tests beside this one also add to.)
+        let noted = || {
+            let mut converted = CONVERTED.lock().unwrap_or_else(PoisonError::into_inner);
+            let noted = converted.contains(&key);
+            converted.retain(|other| *other != key);
+            noted
+        };
+
+        let (source, reading) = to_convert(&film).unwrap();
+        assert!(reading.shares);
+        let _ = source.video_frame(filmcraft_time::Tick(0)).unwrap();
+        let media = std::sync::Arc::downgrade(&source.media());
+        drop(source);
+        assert!(
+            idle(vec![key.clone()]).is_empty(),
+            "let go of while it is converted"
+        );
+        drop(reading);
+        assert!(noted(), "the conversion is noted");
+        let_go_of(vec![key.clone()]);
+        assert!(media.upgrade().is_none(), "kept with its pictures");
+        assert!(!crate::media_cache::media_open(&film));
+        let again = Source::open(&film).unwrap();
+        assert!(
+            again.video_frame(filmcraft_time::Tick(1)).is_ok(),
+            "read again"
+        );
+        drop(again);
+
+        // Taken by another thread just then (here: being opened): kept, and let go of the next time.
+        let (source, reading) = to_convert(&film).unwrap();
+        let _ = source.video_frame(filmcraft_time::Tick(0)).unwrap();
+        drop((source, reading));
+        assert!(noted());
+        let slot = crate::media_cache::slot(&key);
+        let taken = slot.lock().unwrap();
+        let_go_of(vec![key.clone()]);
+        assert!(noted(), "noted again while it is taken");
+        drop(taken);
+        assert!(crate::media_cache::media_holds_pictures(&film));
+        let_go_of(vec![key.clone()]);
+        assert!(!crate::media_cache::media_holds_pictures(&film));
+
+        // Shown in the window meanwhile: the conversion has a reader of its own, and the window's shared one stays.
+        let (shown, loader) = to_show(&film).unwrap();
+        let (converted, conversion) = to_convert(&film).unwrap();
+        assert!(!conversion.shares);
+        let _ = converted.video_frame(filmcraft_time::Tick(0)).unwrap();
+        drop((converted, conversion));
+        assert!(
+            !noted(),
+            "a conversion with a reader of its own is not noted"
+        );
+        assert!(
+            idle(vec![key.clone()]).is_empty(),
+            "let go of while it is shown"
+        );
+        drop((shown, loader));
+        assert_eq!(idle(vec![key.clone()]), [key]);
     }
 
     #[test]

@@ -45,7 +45,8 @@ the other Craft apps share. The settings file's previous contents stay as its ba
   whole, into `Unopened` in the folder of the copies and is not offered again; the status bar says where it is
   ([23.5](23-troubleshooting.md#235-messages)), and the copy left before it, if any, is offered next. A save of the
   recovered project asks first when another program saved the original file after the run that ended last opened or
-  saved it ([2.3](02-getting-started.md#23-saving)).
+  saved it ([2.3](02-getting-started.md#23-saving)). The copy of a DiscCraft that still runs is not offered, also when the
+  folder of the copies was deleted while it ran: its next autosave writes the copy there again, as that DiscCraft's.
 - **Play a sound when a build or a disc is done** (on at first): The system's sound when a build or a disc writing has ended
   or failed ([14.5](14-build.md#145-build-progress)). On Linux it needs `canberra-gtk-play`.
 - **Check for Updates at Startup** (default off): Asks GitHub for a newer release each time DiscCraft starts. When off,
@@ -161,7 +162,7 @@ which computer builds it).
   and it is that many, up to eight. Of any video, no more are converted at a time than fit in half of the installed memory and in three
   quarters of what is free when the conversion starts. H.264 that the processor makes for a Blu-ray in one pass is
   converted in stretches when the clip is 20 seconds or longer: one at a time for every four threads, up to this number
-  and up to eight (about 0.7 GB of memory each for 1080p). With fewer than eight threads, or with 1 here, the clip is
+  and up to eight (about 0.9 GB of memory each for 1080p). With fewer than eight threads, or with 1 here, the clip is
   converted in one piece. The other clips of a title (shorter ones, and those in two passes) are converted several at a
   time, as many as there would be stretches. While DiscCraft converts, Windows gives DiscCraft's window and what plays in it
   the processor first, and the other programs too, unless something plays in DiscCraft.
@@ -190,7 +191,9 @@ which computer builds it).
   1 % in a minute). When it is more than 1 % larger, it is encoded once more at a lower bitrate (up to twice more; that
   video takes about twice as long), so the size estimate counts it as at most 1 % larger ([chapter 16](16-bluray.md)).
   On NVIDIA's encoder, a video of 5 to 36 seconds whose target is its max has its max lowered with the bitrate it is
-  given, and one encoded once more is given no less than 90 % of its target.
+  given, and one encoded once more is given no less than 90 % of its target. The hardware encoders are driven through
+  Windows' Media Foundation: on an N edition of Windows without its Media Feature Pack none can be used, and the note
+  under the check box says so (nothing else in DiscCraft uses Media Foundation: the video is encoded on the processor).
 - **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**. Balanced by default. Selectable only when the
   hardware encoder is used): How the hardware encoder weighs speed against picture quality. Measured on NVIDIA's
   encoder with a Blu-ray's 1080p (15 Mbit/s), Best Quality made 205 frames a second, Balanced 292 and Fastest 318,

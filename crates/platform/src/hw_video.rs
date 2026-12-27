@@ -72,6 +72,15 @@ pub fn hardware_encoders(codec: HwCodec) -> Vec<String> {
     imp::encoder_names(codec)
 }
 
+/// M6.1607: whether this is Windows without Media Foundation, which the system's hardware encoders are driven through:
+/// a Windows N edition without its Media Feature Pack. The programs start without it (they load it when first called:
+/// apps/disccraft/build.rs), and there are no hardware encoders then ([`hardware_encoders`] is empty, and
+/// [`HwVideoEncoder::open`] says why). False elsewhere.
+#[must_use]
+pub fn media_foundation_missing() -> bool {
+    imp::media_foundation_missing()
+}
+
 /// The hardware H.264 encoders the system offers, by name (empty without any).
 #[must_use]
 pub fn hardware_h264_encoders() -> Vec<String> {
@@ -458,8 +467,9 @@ mod imp {
         eAVEncH264VLevel4_1, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_10,
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     use windows::Win32::System::Variant::VARIANT;
-    use windows::core::{GUID, Interface, PWSTR};
+    use windows::core::{GUID, HSTRING, Interface, PWSTR};
 
     use super::{HwCodec, HwPacket, HwVideoConfig};
 
@@ -487,8 +497,35 @@ mod imp {
         }
     }
 
-    /// COM on this thread (a thread already in another mode keeps it) and Media Foundation.
+    /// M6.1607: Media Foundation's library, which the programs load when first called (`/DELAYLOAD`, apps' build.rs).
+    const MEDIA_FOUNDATION: &str = "mfplat.dll";
+
+    /// M6.1607: what [`super::HwVideoEncoder::open`] says on a Windows without Media Foundation.
+    pub(super) const NO_MEDIA_FOUNDATION: &str = "hardware video encoder: Windows has no Media Foundation (on an N \
+        edition, add its Media Feature Pack)";
+
+    /// M6.1607: whether the system library `name` is there: loaded from the system's folder, and kept loaded (where
+    /// the delay-load helper finds it when the program first calls into it).
+    pub(super) fn system_library_there(name: &str) -> bool {
+        let name = HSTRING::from(name);
+        // SAFETY: `name` is a NUL-terminated wide string that lives across the call, and there is no file handle (it
+        // must be null); loading a system library runs its own start-up. The module is not freed.
+        unsafe { LoadLibraryExW(&name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok()
+    }
+
+    /// M6.1607: whether Media Foundation is missing, looked for once. Nothing calls into it before this says it is
+    /// there: the programs load it when first called (apps' build.rs), and a call without it would end the program.
+    pub(super) fn media_foundation_missing() -> bool {
+        static MISSING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *MISSING.get_or_init(|| !system_library_there(MEDIA_FOUNDATION))
+    }
+
+    /// COM on this thread (a thread already in another mode keeps it) and Media Foundation (M6.1607: an error without
+    /// it, before anything calls into it).
     fn start() -> Result<(), String> {
+        if media_foundation_missing() {
+            return Err(NO_MEDIA_FOUNDATION.to_string());
+        }
         // SAFETY: no reserved pointer is passed; an already initialised thread answers S_FALSE or
         // RPC_E_CHANGED_MODE, either of which leaves COM usable.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -1051,6 +1088,10 @@ mod imp {
         Vec::new()
     }
 
+    pub(super) fn media_foundation_missing() -> bool {
+        false
+    }
+
     pub(super) struct Encoder;
 
     impl Encoder {
@@ -1150,5 +1191,23 @@ mod speed_tests {
         set_hardware_speed(HardwareSpeed::Speed);
         assert_eq!(hardware_speed(), HardwareSpeed::Speed);
         set_hardware_speed(HardwareSpeed::Balanced);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod system_library_tests {
+    use super::imp::{NO_MEDIA_FOUNDATION, media_foundation_missing, system_library_there};
+
+    /// M6.1607: a system library is found in the system's folder and one that is not there is not (the check that
+    /// comes before anything calls into Media Foundation); this PC has Media Foundation.
+    #[test]
+    fn a_system_library_is_looked_for_before_it_is_called() {
+        assert!(system_library_there("kernel32.dll"));
+        assert!(system_library_there("MFPLAT.DLL"));
+        assert!(!system_library_there("disccraft-no-such-library.dll"));
+        // Only the system's folder: a name with a folder in it is not looked for elsewhere.
+        assert!(!system_library_there("..\\disccraft-no-such-library.dll"));
+        assert!(!media_foundation_missing());
+        assert!(NO_MEDIA_FOUNDATION.contains("Media Feature Pack"));
     }
 }

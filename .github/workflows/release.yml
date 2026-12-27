@@ -144,8 +144,14 @@ jobs:
           rustup default stable
           rustc --version
 
+      # M6.1607: with the C runtime inside the programs. The Visual C++ runtime (VCRUNTIME140.dll) is not part of
+      # Windows, and 0.1.0-alpha.30 and earlier did not start without it; package.ps1 refuses programs that load it.
+      # Only here: the developers' builds and the gate's keep the runtime's libraries, which the programs' tests let
+      # through there (apps/*/tests/system_libraries.rs).
       - name: Build
         shell: bash
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked -p disccraft -p disccraft-cli
 
       - name: Check that the command line starts

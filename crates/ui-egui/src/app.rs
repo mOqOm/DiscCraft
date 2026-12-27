@@ -88,6 +88,9 @@ pub struct DiscCraftApp {
     pub(crate) keyboard_to: Option<crate::workspace::Panel>,
     /// M6.1413: the panel the keyboard goes to in the next pass (a new timeline's Timeline Viewer, once it is in front).
     pub(crate) keyboard_soon: Option<crate::workspace::Panel>,
+    /// M6.1598: the timeline opened from the Project panel, whose chapter point chosen in the Timeline Viewer Properties
+    /// shows when the viewer next draws it (Encore's sheet of what the panel in use has chosen).
+    pub(crate) chapter_sheet_soon: Option<TimelineId>,
     /// M6.1413: the Project panel's chosen row while another item is chosen for Properties and its viewer: the one chosen
     /// there before New ▸ Timeline made a timeline (Encore keeps it chosen). `Some(Selection::None)`: none. Choosing
     /// anything ends it.
@@ -128,6 +131,20 @@ pub struct DiscCraftApp {
     pub(crate) preload_waveforms: bool,
     /// 次のフレームで名前の入力欄にフォーカスを移す（名前の変更）。
     pub(crate) focus_rename: bool,
+    /// M6.1578 (docs/encore-behavior.md 9.138): what is typed in the Properties panel's **Name** or **Button text**
+    /// field waits while the menu bar has the keyboard (a press on the bar took it, or one of its menus is open), as
+    /// Encore's field keeps it then: the field has the keyboard back when the bar lets go of it with no row chosen
+    /// ([`Self::bar_lets_typing_go`]).
+    pub(crate) typing_held: bool,
+    /// M6.1578: [`Self::typing_held`] and the bar let go of the keyboard on the last pass: a row chosen there comes on
+    /// this pass, before the field has the keyboard back.
+    held_bar_closed: bool,
+    /// M6.1578: a click neither on the menu bar nor on one of its menus while [`Self::typing_held`]: what is typed goes
+    /// in when the menu closes, as with a click elsewhere.
+    held_press_elsewhere: bool,
+    /// M6.1578: where the menu bar was drawn on the last pass (a press there takes the keyboard from a field and keeps
+    /// what is typed).
+    pub(crate) menu_bar_rect: Option<egui::Rect>,
     /// タイムラインのビューへの依頼（ズーム、チャプターポイントの追加と消去）。
     pub(crate) view_request: Option<ViewRequest>,
     /// 最後に開いたメニュー / タイムライン / スライドショー（ビューアは選択が変わっても表示を続ける）。
@@ -198,6 +215,8 @@ pub struct DiscCraftApp {
     pub(crate) dvd_features_prompt: Option<bool>,
     /// M6.1391: menus just imported with more buttons than a DVD's page has (Encore's Too Many Buttons).
     pub(crate) many_buttons: Option<crate::many_buttons::ManyButtons>,
+    /// M6.1603: the timelines a file put in the place of an asset's, shorter than it, left black on.
+    pub(crate) shorter_file: Option<crate::shorter_file::ShorterFile>,
     /// M6.1336: pictures put on a timeline that wait for their still duration (Encore's Edit Still Duration).
     pub(crate) still_prompt: Option<crate::still_duration::StillAsk>,
     /// 失敗したビルドのエラー。OK を押すまでダイアログに出す（M6.503）。
@@ -303,6 +322,9 @@ pub struct DiscCraftApp {
     pub(crate) choice_drag: Option<crate::menu_choice::ChoiceDrag>,
     /// M6.1497: 続けた矢印キーで動かしたもの（続けた押しを 1 回の取り消しに）。
     pub(crate) nudge_run: Option<crate::menu_choice::NudgeRun>,
+    /// M6.1611, for the sweep's check of undo: the arrow keys' presses that went into the last step.
+    #[cfg(test)]
+    pub(crate) nudges: crate::menu_choice::Nudges,
     /// 回転ツールで回しているテキスト / 画像。
     pub(crate) rotate_drag: Option<crate::menu_tools::RotateDrag>,
     /// 最後に押したパネル（Encore と同じく、Delete キーなどはこのパネルの選択に効く）。
@@ -373,6 +395,9 @@ pub struct DiscCraftApp {
     pub(crate) effects_dialog: Option<crate::effects_dialog::EffectsDialog>,
     /// The Menu Color Set dialog while it is open.
     pub(crate) color_set_dialog: Option<crate::color_set_dialog::ColorSetDialog>,
+    /// M6.1562: the New Color Set dialog (Encore's) of the Menu Color Set dialog or a timeline's or slideshow's colour
+    /// set, while it is open.
+    pub(crate) new_color_set: Option<crate::color_set_dialog::NewColorSet>,
     /// プロジェクトパネルの概要に出すメニューのサムネール（メニューの id → メニューのハッシュとテクスチャ）。
     pub(crate) menu_thumbnails: std::collections::HashMap<u64, (u64, Option<egui::TextureHandle>)>,
     /// ビデオのアセットの最初のフレーム（モーションメニューの背景を絵で見せる。アセットの id → RGB と大きさ）。
@@ -469,8 +494,10 @@ pub struct DiscCraftApp {
     /// ポスターフレームを設定 と フレームをファイルとして保存… が灰色。
     pub(crate) playhead_in_gap: Option<TimelineId>,
     /// M6.1348: 再生ヘッドが、ビデオ、音、字幕の終わりより後（終わりより後に残ったチャプターの黒）にあるタイムライン（最後に
-    /// 描いたとき）。Encore と同じく、そこでは チャプターポイントを追加 が灰色。
-    pub(crate) playhead_past_content: Option<TimelineId>,
+    /// 描いたとき）。Encore と同じく、そこでは チャプターポイントを追加 が灰色。M6.1590: 99 個のチャプターのタイムラインも。
+    /// M6.1598: 再生ヘッドがチャプターポイントの上にあるものも（[`DiscCraftApp::chapter_adds_at`]。タイムラインビューアと
+    /// モニターが描くときに覚える）。
+    pub(crate) no_chapter_at_playhead: Option<TimelineId>,
     /// M6.1487: タイムラインビューアで選んでいるチャプターポイント（タイムラインと番号。最後に描いたとき）。Encore と同じく、
     /// ビューアで何も選んでいないとき 編集 ▸ クリア が灰色。
     pub(crate) viewer_chapter: Option<(TimelineId, usize)>,
@@ -791,6 +818,7 @@ impl DiscCraftApp {
             panel_bodies: Vec::new(),
             keyboard_to: None,
             keyboard_soon: None,
+            chapter_sheet_soon: None,
             project_kept: None,
             opened_unchosen: None,
             workspace_to: None,
@@ -807,6 +835,10 @@ impl DiscCraftApp {
             new_workspace: None,
             preload_waveforms: false,
             focus_rename: false,
+            typing_held: false,
+            held_bar_closed: false,
+            held_press_elsewhere: false,
+            menu_bar_rect: None,
             view_request: None,
             last_menu: None,
             last_timeline: None,
@@ -846,6 +878,7 @@ impl DiscCraftApp {
             room_prompt: None,
             dvd_features_prompt: None,
             many_buttons: None,
+            shorter_file: None,
             still_prompt: None,
             build_failure: None,
             build_reason: None,
@@ -906,6 +939,8 @@ impl DiscCraftApp {
             layer_drag: None,
             choice_drag: None,
             nudge_run: None,
+            #[cfg(test)]
+            nudges: crate::menu_choice::Nudges::default(),
             part_drag: None,
             rotate_drag: None,
             active_panel: None,
@@ -943,6 +978,7 @@ impl DiscCraftApp {
             preview_render: None,
             effects_dialog: None,
             color_set_dialog: None,
+            new_color_set: None,
             menu_thumbnails: std::collections::HashMap::new(),
             first_frames: std::collections::HashMap::new(),
             timed_frames: std::collections::HashMap::new(),
@@ -950,7 +986,7 @@ impl DiscCraftApp {
             heard_audio: std::collections::HashMap::new(),
             chosen_tracks: std::collections::HashMap::new(),
             playhead_in_gap: None,
-            playhead_past_content: None,
+            no_chapter_at_playhead: None,
             viewer_chapter: None,
             dts_tracks: std::cell::RefCell::default(),
             subtitle_edit: None,
@@ -1322,6 +1358,7 @@ impl DiscCraftApp {
         self.shadow_window(ui);
         self.effects_window(ui);
         self.color_set_window(ui);
+        self.new_color_set_window(ui);
         self.about_window(ui);
         self.system_report_window(ui);
         self.updates_ui(ui);
@@ -1336,6 +1373,7 @@ impl DiscCraftApp {
         self.show_build_prompt(ui);
         self.show_dvd_features_prompt(ui);
         self.show_many_buttons(ui);
+        self.show_shorter_file(ui);
         self.show_still_prompt(ui);
         self.show_room_prompt(ui);
         self.show_build_failure(ui);
@@ -1995,6 +2033,7 @@ impl DiscCraftApp {
         self.room_prompt = None;
         self.dvd_features_prompt = None;
         self.many_buttons = None;
+        self.shorter_file = None;
         self.still_prompt = None;
         self.media_waiting.clear();
         self.status_before_media.clear();
@@ -2025,6 +2064,7 @@ impl DiscCraftApp {
         self.shadow_dialog = None;
         self.effects_dialog = None;
         self.color_set_dialog = None;
+        self.new_color_set = None;
         self.guide_dialog = None;
         self.track_dialog = None;
         self.disc_label = None;
@@ -2187,6 +2227,21 @@ impl DiscCraftApp {
         self.show_panel(panel);
     }
 
+    /// [`Self::show_viewer`] of an item opened by a double-click in the results of Check Project (M6.1584,
+    /// docs/encore-behavior.md 9.139) and in the flowchart (M6.1590, 9.140): a timeline or a slideshow brings the Monitor
+    /// forward too, as Encore's (only the Timeline Viewer or the Slideshow Viewer came forward).
+    pub(crate) fn open_viewer(&mut self, selection: Selection) {
+        self.monitor_for(selection);
+        self.show_viewer(selection);
+    }
+
+    /// The Monitor in front (before the viewer, which takes the keyboard) for the timeline or the slideshow `selection`.
+    fn monitor_for(&mut self, selection: Selection) {
+        if matches!(selection, Selection::Timeline(_) | Selection::Slideshow(_)) {
+            self.show_panel(Panel::Monitor);
+        }
+    }
+
     /// M6.1194: the status bar says that the preferences went back to their defaults at this start (Ctrl and Shift were
     /// held, and M6.1198: Reset was chosen in [`crate::ResetQuestion`]).
     pub fn tell_preferences_reset(&mut self) {
@@ -2199,12 +2254,35 @@ impl DiscCraftApp {
     /// "Open selected asset"): it is chosen, and its viewer comes forward also when it was chosen already (a click on a
     /// chosen item changes nothing). An asset has no viewer of its own: the panel's preview shows it, as when chosen. A
     /// folder opens if it was closed and closes if it was open (M6.1197; Encore: "Open/close folders: Double-click").
+    /// A timeline or a slideshow brings the Monitor forward too, as every Open of Encore's does (M6.1584: the Project
+    /// panel's double-click and Enter, 9.139; M6.1590: the Timelines panel's double-click and Open in the right-click
+    /// menus, 9.140). Before, only its viewer came forward.
     pub(crate) fn open_item(&mut self, selection: Selection) {
         self.select(selection);
         if let Selection::Folder(folder) = selection {
             self.fold_folder(folder, None);
         }
+        self.monitor_for(selection);
         self.show_viewer(selection);
+    }
+
+    /// [`Self::open_item`] from the Project panel (its double-click and Enter). M6.1598, as Encore's (docs/encore-behavior.md
+    /// 9.141): a timeline's or a slideshow's viewer is the panel in use after, with the keyboard, as M6.1413's new timeline
+    /// (Timeline ▸ Add Chapter Point and its * add to the timeline opened), and with a chapter point chosen in the Timeline
+    /// Viewer, Properties shows that chapter's sheet. (Before, the Project panel stayed in use, and Properties showed the
+    /// timeline's.) A menu, an asset and a folder leave the Project panel in use, as before (not measured in Encore).
+    pub(crate) fn open_from_project(&mut self, selection: Selection) {
+        self.open_item(selection);
+        let viewer = match selection {
+            Selection::Timeline(id) => {
+                self.chapter_sheet_soon = Some(id);
+                Panel::TimelineViewer
+            }
+            Selection::Slideshow(_) => Panel::SlideshowViewer,
+            _ => return,
+        };
+        self.active_panel = Some(viewer);
+        self.keyboard_soon = Some(viewer);
     }
 
     /// Opens the Project panel's folder `folder` (`Some(true)`), closes it (`Some(false)`), or turns it the other way
@@ -2230,6 +2308,7 @@ impl DiscCraftApp {
         self.flow_clicked = None;
         // 項目を選び直したら（同じタイムラインやメニューでも）プロパティはその項目のシートに戻す。
         self.chapter_focus = None;
+        self.chapter_sheet_soon = None;
         self.chapter_picks = None;
         self.cue_focus = None;
         self.slide_focus = None;
@@ -2656,6 +2735,11 @@ impl DiscCraftApp {
         match result {
             Ok(report) => {
                 self.status = tlf!("Build finished: {path}", path = report.output.display());
+                // M6.1569: and that it is larger than the disc the project is for.
+                if let Some(words) = crate::build_done::too_large_words(&report) {
+                    self.status = format!("{} / {words}", self.status);
+                    crate::help::log(&format!("build: {words}"));
+                }
                 // M6.515: a DVD image's layer break goes into the project (saved with it).
                 if self.build_job.output_kind == Some(disccraft_build::OutputKind::Iso)
                     && self.session.project.settings.kind == disccraft_project::DiscKind::Dvd
@@ -2854,13 +2938,34 @@ impl DiscCraftApp {
         ask(dialog, Then::RelinkAsset(id));
     }
 
-    /// The file chosen to replace asset `id`'s.
+    /// The file chosen to replace asset `id`'s. M6.1603: once the files it needs are read (the clips of a long MPEG-2 video
+    /// stay where they are by its GOPs, which are read on a thread of their own, M6.1399), as an edit put off is; then what it
+    /// did to the clips is said ([`Self::tell_of_replaced_file`]).
     pub(crate) fn relink_asset_to(&mut self, id: AssetId, path: &Path) {
-        let Some(answer) = self.run_command(
-            "asset.setPath",
-            serde_json::json!({ "asset": id.0, "path": path.to_string_lossy(), "others": true }),
-        ) else {
-            return;
+        let path = path.to_path_buf();
+        if !self.put_off.is_empty() {
+            if disccraft_build::waits_for_answers() {
+                self.make_put_off(true);
+            } else {
+                self.put_off(Vec::new(), move |app| app.relink_asset_now(id, &path));
+                return;
+            }
+        }
+        if let Err(paths) = self.relink_asset_now(id, &path) {
+            self.put_off(paths, move |app| app.relink_asset_now(id, &path));
+        }
+    }
+
+    /// [`Self::relink_asset_to`] now: `Err` with the files it waits for while they are being read.
+    fn relink_asset_now(&mut self, id: AssetId, path: &Path) -> Result<(), Vec<PathBuf>> {
+        let params =
+            serde_json::json!({ "asset": id.0, "path": path.to_string_lossy(), "others": true });
+        let answer = match self.run_command_now("asset.setPath", params) {
+            Ok(answer) => answer,
+            Err(error) if error == disccraft_engine::STILL_READING => {
+                return Err(disccraft_build::unread());
+            }
+            Err(_) => return Ok(()),
         };
         // M6.885: the others that had moved with it.
         let found: Vec<u64> = answer
@@ -2872,12 +2977,14 @@ impl DiscCraftApp {
             self.forget_pictures(Some(AssetId(id)));
         }
         self.transcode_dirty = true;
+        self.tell_of_replaced_file(&answer);
         if !found.is_empty() {
             self.status = tlf!(
                 "Other files found that had moved with it: {count}",
                 count = found.len()
             );
         }
+        Ok(())
     }
 
     /// New Timeline of the asset chosen in the Project panel: a video's timeline, a sound's (no video, the sound on audio
@@ -3011,15 +3118,26 @@ impl DiscCraftApp {
     /// Viewer, with the Monitor in front showing it, and it takes the keyboard and Properties. Made of an asset (`kept`), the
     /// Project panel keeps what was chosen there; an empty one is chosen there too (M6.579).
     fn open_made_timeline(&mut self, id: TimelineId, kept: bool) {
+        self.open_made(Selection::Timeline(id), kept);
+    }
+
+    /// [`Self::open_made_timeline`] of the timeline or the slideshow `made` (M6.1562: New ▸ Slideshow's, as Encore's): in
+    /// its viewer, with the Monitor in front showing it, the keyboard and Properties at it; with `kept`, the Project panel
+    /// keeps what was chosen there.
+    fn open_made(&mut self, made: Selection, kept: bool) {
+        let viewer = match made {
+            Selection::Slideshow(_) => crate::workspace::Panel::SlideshowViewer,
+            _ => crate::workspace::Panel::TimelineViewer,
+        };
         let before = (self.project_selection(), self.project_picks.clone());
         self.show_panel(crate::workspace::Panel::Monitor);
-        self.select(Selection::Timeline(id));
+        self.select(made);
         if kept {
             self.project_kept = Some(before.0);
             self.project_picks = before.1;
         }
-        self.active_panel = Some(crate::workspace::Panel::TimelineViewer);
-        self.keyboard_soon = Some(crate::workspace::Panel::TimelineViewer);
+        self.active_panel = Some(viewer);
+        self.keyboard_soon = Some(viewer);
     }
 
     /// M6.1413: Import ▸ Timeline…'s timeline opens as Encore's: in the Timeline Viewer and the Monitor, while the keyboard,
@@ -3058,27 +3176,8 @@ impl DiscCraftApp {
 
     /// What New Menu does with the menu `id` it made; `folder`: the Project panel's folder it was asked for in.
     pub(crate) fn new_menu_made(&mut self, id: Option<u64>, folder: Option<u64>) {
-        // Like Encore: the first menu becomes the disc's Title button (the remote's Title / Top Menu key), and
-        // First Play when nothing plays first yet. M6.1467: a pop-up menu becomes neither.
-        let stands = id.filter(|id| {
-            let menu = self.session.project.menu(MenuId(*id));
-            menu.is_some_and(|menu| !menu.popup)
-        });
-        if let Some(id) = stands
-            && self.session.project.settings.title_remote == Link::NotSet
-        {
-            self.set_title_remote(&Link::Menu {
-                id: MenuId(id),
-                button: None,
-            });
-        }
-        if let Some(id) = stands
-            && self.session.project.settings.first_play == Link::NotSet
-        {
-            self.set_first_play(&Link::Menu {
-                id: MenuId(id),
-                button: None,
-            });
+        if let Some(id) = id {
+            self.adopt_new_menu(MenuId(id));
         }
         // The new menu opens in the menu viewer.
         if let Some(id) = id {
@@ -3086,6 +3185,24 @@ impl DiscCraftApp {
             self.place_new_item(id);
             self.new_item_folder = before;
             self.select(Selection::Menu(MenuId(id)));
+        }
+    }
+
+    /// Like Encore: a menu made (not a pop-up menu, M6.1467) becomes the disc's Title button (the remote's Title / Top
+    /// Menu key) while it is not set, and First Play while nothing plays first (docs/encore-behavior.md 9.138: only
+    /// while each is Not Set: a timeline made first keeps First Play, and so does the Stop that a removed one left).
+    pub(crate) fn adopt_new_menu(&mut self, id: MenuId) {
+        let stands = self
+            .session
+            .project
+            .menu(id)
+            .is_some_and(|menu| !menu.popup);
+        let link = Link::Menu { id, button: None };
+        if stands && self.session.project.settings.title_remote == Link::NotSet {
+            self.set_title_remote(&link);
+        }
+        if stands && self.session.project.settings.first_play == Link::NotSet {
+            self.set_first_play(&link);
         }
     }
 
@@ -3185,18 +3302,33 @@ impl DiscCraftApp {
         }
     }
 
+    /// New ▸ Slideshow (Ctrl+G). M6.1562, as Encore's (docs/encore-behavior.md 9.136): of the assets chosen in the Project
+    /// panel, in one Edit ▸ Undo: the pictures are its slides and the sounds its audio, each in the order of their names,
+    /// and it is named after the first picture (else the first sound; M6.1444: else the project's "Untitled Slideshow").
+    /// It opens in the Slideshow Viewer, with the Monitor showing it, the keyboard and Properties at it, while the Project
+    /// panel keeps what was chosen. (It was always empty, chosen, and not opened.)
     pub(crate) fn create_slideshow(&mut self) {
+        let chosen: Vec<Value> = self
+            .project_chosen()
+            .into_iter()
+            .filter_map(|pick| match pick {
+                Selection::Asset(asset) => Some(Value::from(asset.0)),
+                _ => None,
+            })
+            .collect();
+        let mut params = crate::gui_params::create_slideshow(self.timeline_prefs.still_seconds);
+        if !chosen.is_empty()
+            && let Some(fields) = params.as_object_mut()
+        {
+            let _ = fields.insert("assets".to_owned(), Value::Array(chosen));
+        }
         let id = self
-            .run_command(
-                "slideshow.create",
-                // M6.1444: named by the project, Encore's "Untitled Slideshow" (every one was "Slideshows").
-                crate::gui_params::create_slideshow(self.timeline_prefs.still_seconds),
-            )
+            .run_command("slideshow.create", params)
             .and_then(|value| value.get("slideshow").and_then(Value::as_u64));
 
         if let Some(id) = id {
             self.place_new_item(id);
-            self.selection = Selection::Slideshow(id);
+            self.open_made(Selection::Slideshow(id), true);
         }
     }
 
@@ -3222,6 +3354,174 @@ impl DiscCraftApp {
     /// an exit after it asked nothing and what was typed was lost) and before a close, an exit or another project.
     pub(crate) fn commit_typing(&mut self) {
         self.commit_pending(true);
+    }
+
+    /// M6.1578 (docs/encore-behavior.md 9.138): whether the menu bar takes the keyboard from a text field on this pass:
+    /// a press on the bar, or one of its menus open or the bar holding the keys. Encore's field keeps what is typed then
+    /// (no step of the history while its menus are open, nor after Escape or a click on the bar closes them) and has the
+    /// keyboard back after. A click on the bar committed it, as a click elsewhere does.
+    pub(crate) fn bar_takes_typing(&self, ctx: &egui::Context) -> bool {
+        if craft_menu::bar::is_open(ctx) || craft_menu::bar::is_focused(ctx) {
+            return true;
+        }
+        pressed_at(ctx)
+            .zip(self.menu_bar_rect)
+            .is_some_and(|(at, bar)| bar.contains(at))
+    }
+
+    /// M6.1578: whether a click on this pass is neither on the menu bar nor on one of its menus (a layer above the
+    /// panels'): a click elsewhere, which closes the menu. Its press does not come to the window (the open menu takes
+    /// it, and the panel under it gets no click), only its release.
+    fn clicked_off_the_bar(&self, ctx: &egui::Context) -> bool {
+        clicked_at(ctx).is_some_and(|at| {
+            let on_bar = self.menu_bar_rect.is_some_and(|bar| bar.contains(at));
+            let on_menu = ctx
+                .layer_id_at(at)
+                .is_some_and(|layer| layer.order > egui::Order::Middle);
+            !on_bar && !on_menu
+        })
+    }
+
+    /// M6.1578 (docs/encore-behavior.md 9.138): what becomes of what is typed held for the menu bar
+    /// ([`Self::typing_held`]) once the bar lets go of the keyboard, after the bar's rows ran on this pass: the field has
+    /// the keyboard back to go on typing (Escape, a click on the bar or on the open menu's name), as Encore's field, or
+    /// what is typed goes in when a click elsewhere closed the menu (as a click elsewhere commits it). A row chosen
+    /// comes from the UI runtime on the pass after the menu closes, so the field waits one pass for it.
+    pub(crate) fn bar_lets_typing_go(&mut self, ctx: &egui::Context) {
+        if !self.typing_held {
+            self.held_bar_closed = false;
+            self.held_press_elsewhere = false;
+            return;
+        }
+        self.held_press_elsewhere |= self.clicked_off_the_bar(ctx);
+        if craft_menu::bar::is_open(ctx) || craft_menu::bar::is_focused(ctx) {
+            self.held_bar_closed = false;
+            return;
+        }
+        if !std::mem::replace(&mut self.held_bar_closed, true) {
+            return;
+        }
+        let elsewhere = std::mem::take(&mut self.held_press_elsewhere);
+        self.typing_held = false;
+        self.held_bar_closed = false;
+        if self.pending_text.is_none() {
+            return;
+        }
+        if elsewhere {
+            self.commit_typing();
+        } else {
+            self.focus_rename = self.typed_is_shown();
+        }
+    }
+
+    /// M6.1578 (docs/encore-behavior.md 9.138): runs a row of the menu bar chosen while what is typed is held for it.
+    /// Edit ▸ Undo and Redo and the rows of Edit ▸ History take back the project's steps, not what is typed, which stays
+    /// in the field with the keyboard (Encore's); the others run with what is typed gone in first (as before:
+    /// [`Self::run_action`]; Encore's File ▸ Save takes it).
+    pub(crate) fn run_held_bar_row(
+        &mut self,
+        ui: &egui::Ui,
+        command: crate::menu_model::MenuCommand,
+    ) {
+        self.typing_held = false;
+        self.held_bar_closed = false;
+        self.held_press_elsewhere = false;
+        if !command.keeps_typing() {
+            // The rows that are not an action (a recent project, a workspace, the language…) too, as when a click on
+            // the bar committed it.
+            self.commit_typing();
+            self.run_menu_command(ui, command);
+            return;
+        }
+        let typed = self.pending_text.take();
+        let button = match &typed {
+            Some(PendingText::ButtonText { menu, button, .. }) => self
+                .session
+                .project
+                .menu(*menu)
+                .map(|menu| (menu.buttons.get(*button).cloned(), menu.buttons.len())),
+            _ => None,
+        };
+        self.run_menu_command(ui, command);
+        if self.pending_text.is_none() {
+            self.pending_text = typed.and_then(|typed| self.still_typed(typed, button));
+            self.focus_rename = self.typed_is_shown();
+        }
+    }
+
+    /// M6.1586: what was typed, after steps were taken back or done again under it: with its item, or with its button (as
+    /// it was before the steps, and how many its menu had) at the number that button has now. `None` when the steps took
+    /// the item or the button away: the text went into another button, and the name field of the item chosen next took the
+    /// keyboard.
+    fn still_typed(
+        &mut self,
+        typed: PendingText,
+        was: Option<(Option<disccraft_project::Button>, usize)>,
+    ) -> Option<PendingText> {
+        match typed {
+            PendingText::Name {
+                item,
+                text,
+                mut together,
+            } => {
+                self.name_of(item)?;
+                together.retain(|other| self.name_of(*other).is_some());
+                Some(PendingText::Name {
+                    item,
+                    text,
+                    together,
+                })
+            }
+            PendingText::ButtonText { menu, button, text } => {
+                let (was, count) = was?;
+                let mut was = was?;
+                let buttons = &self.session.project.menu(menu)?.buttons;
+                // The routes count the buttons, so they change with the numbers.
+                let mut is_it = |now: &disccraft_project::Button| {
+                    was.routes = now.routes;
+                    *now == was
+                };
+                let now = if buttons.get(button).is_some_and(&mut is_it) {
+                    button
+                } else if let Some(moved) = buttons.iter().position(is_it) {
+                    moved
+                } else if buttons.len() == count {
+                    // The steps changed the button itself.
+                    button
+                } else {
+                    return None;
+                };
+                if now != button && self.selection == Selection::Menu(menu) {
+                    // The field stays on the button that is typed in.
+                    self.selected_buttons.retain(|chosen| *chosen != now);
+                    for chosen in &mut self.selected_buttons {
+                        if *chosen == button {
+                            *chosen = now;
+                        }
+                    }
+                    self.button_label_menu = Some(menu);
+                    self.button_label_button = Some(now);
+                    self.button_label.clone_from(&text);
+                }
+                Some(PendingText::ButtonText {
+                    menu,
+                    button: now,
+                    text,
+                })
+            }
+        }
+    }
+
+    /// M6.1586: whether what is typed is of what the Properties panel shows, so that its field can have the keyboard.
+    fn typed_is_shown(&self) -> bool {
+        match &self.pending_text {
+            Some(PendingText::Name { item, .. }) => self.selection == *item,
+            Some(PendingText::ButtonText { menu, button, .. }) => {
+                self.selection == Selection::Menu(*menu)
+                    && self.selected_buttons.last() == Some(button)
+            }
+            None => false,
+        }
     }
 
     /// [`Self::commit_pending_text`], or with `shown` also the text of what the Properties panel shows.
@@ -3912,6 +4212,27 @@ fn rename_command(kind: &str, id: u64, name: &str) -> (&'static str, Value) {
     } else {
         ("project.rename", crate::gui_params::rename(kind, id, name))
     }
+}
+
+/// M6.1578: where the pointer was pressed on this pass, if it was.
+fn pressed_at(ctx: &egui::Context) -> Option<egui::Pos2> {
+    ctx.input(|input| {
+        input
+            .pointer
+            .any_pressed()
+            .then(|| input.pointer.interact_pos())
+            .flatten()
+    })
+}
+
+/// M6.1578: where the pointer was pressed or let go of on this pass, if it was.
+fn clicked_at(ctx: &egui::Context) -> Option<egui::Pos2> {
+    ctx.input(|input| {
+        let pointer = &input.pointer;
+        (pointer.any_pressed() || pointer.any_released())
+            .then(|| pointer.interact_pos())
+            .flatten()
+    })
 }
 
 fn summarize_result(value: &Value) -> String {
@@ -4774,6 +5095,100 @@ mod new_timeline_tests {
         assert_eq!(window.app.viewer_timeline(), Some(third_made));
         window.app.select(Selection::Asset(asset));
         assert_eq!(window.app.opened_unchosen, None);
+    }
+
+    /// M6.1562, as Encore's (docs/encore-behavior.md 9.136): New ▸ Slideshow (Ctrl+G) with pictures and a sound chosen in
+    /// the Project panel makes a slideshow of them, the pictures in the order of their names (not the order they were
+    /// chosen in) and the sound as its audio, named after the first picture; it opens in the Slideshow Viewer, with the
+    /// Monitor in front, the keyboard and Properties at it, and the Project panel keeps the assets chosen. One Edit ▸ Undo
+    /// takes it away. With nothing chosen, the empty "Untitled Slideshow" opens the same way and nothing is chosen in the
+    /// Project panel. (It was always empty, chosen in the Project panel, and not opened.)
+    #[test]
+    fn a_slideshow_is_made_of_the_chosen_pictures_and_opened() {
+        let dir = disccraft_test_support::TempDir::new("ui-new-slideshow-of-chosen").unwrap();
+        let picture = disccraft_test_support::pictures::stored_png(64, 48, [200, 80, 20]);
+        let (late, early, song) = (
+            dir.join("p003.png"),
+            dir.join("p001.png"),
+            dir.join("a.wav"),
+        );
+        for path in [&late, &early] {
+            std::fs::write(path, &picture).unwrap();
+        }
+        silence(&song);
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        let mut import = |path: &std::path::Path| {
+            window.run("asset.import", json!({ "path": path }))["asset"]
+                .as_u64()
+                .map(AssetId)
+                .unwrap()
+        };
+        let (late, early, song) = (import(&late), import(&early), import(&song));
+        let picks = vec![
+            Selection::Asset(late),
+            Selection::Asset(song),
+            Selection::Asset(early),
+        ];
+        window.app.select(Selection::Asset(late));
+        window.app.project_picks = picks.clone();
+        window.app.show_panel(Panel::Project);
+        window.app.active_panel = Some(Panel::Project);
+        let _ = window.settle();
+        let shows = |window: &crate::ui_test::Window| window.app.session.project.slideshows.len();
+        let before = shows(&window);
+
+        let _ = window.press(egui::Key::G, egui::Modifiers::COMMAND);
+        let _ = window.settle();
+        assert_eq!(shows(&window), before + 1);
+        let (&made, show) = window
+            .app
+            .session
+            .project
+            .slideshows
+            .last_key_value()
+            .unwrap();
+        assert_eq!(show.name, "p001");
+        let slides: Vec<AssetId> = show.slides.iter().map(|slide| slide.asset).collect();
+        assert_eq!(slides, [early, late]);
+        assert_eq!(show.audio_list(), [song]);
+        assert_eq!(
+            window.app.selection,
+            Selection::Slideshow(made),
+            "Properties"
+        );
+        assert_eq!(window.app.project_chosen(), picks);
+        assert_eq!(window.app.viewer_slideshow(), Some(made));
+        assert!(window.app.panel_front(Panel::SlideshowViewer));
+        assert!(window.app.panel_front(Panel::Monitor));
+        assert_eq!(window.app.active_panel, Some(Panel::SlideshowViewer));
+        assert!(
+            window.app.keyboard_soon.is_none(),
+            "the keyboard went there"
+        );
+        window.app.undo();
+        let _ = window.settle();
+        assert_eq!(shows(&window), before);
+
+        // Nothing chosen: the empty "Untitled Slideshow", opened, and still nothing chosen in the Project panel.
+        window.app.select(Selection::None);
+        window.app.active_panel = Some(Panel::Project);
+        let _ = window.settle();
+        let _ = window.press(egui::Key::G, egui::Modifiers::COMMAND);
+        let _ = window.settle();
+        let (&empty, show) = window
+            .app
+            .session
+            .project
+            .slideshows
+            .last_key_value()
+            .unwrap();
+        assert!(show.name.starts_with("Untitled Slideshow"), "{}", show.name);
+        assert!(show.slides.is_empty() && show.audio_list().is_empty());
+        assert_eq!(window.app.selection, Selection::Slideshow(empty));
+        assert!(window.app.project_chosen().is_empty());
+        assert_eq!(window.app.viewer_slideshow(), Some(empty));
+        assert_eq!(window.app.active_panel, Some(Panel::SlideshowViewer));
     }
 }
 

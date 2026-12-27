@@ -1,6 +1,7 @@
 //! The program file's icon on Windows (what Explorer and a pinned taskbar button show): assets/app-icon/disccraft.ico
 //! as the executable's icon resource, and the release in its properties (M6.1170). Elsewhere nothing is done: also
 //! not for another system's program built on Windows (`cfg(windows)` here is the machine that builds, M6.1210).
+//! M6.1607: and Media Foundation loaded when first called ([`delay_media_foundation`]).
 
 /// What the window and the command line say too. (Cargo builds this again when the release set for it changes.)
 #[cfg(windows)]
@@ -10,6 +11,7 @@ mod version;
 
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/app-icon/disccraft.ico");
+    delay_media_foundation();
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut resource = winresource::WindowsResource::new();
@@ -21,5 +23,18 @@ fn main() {
         if let Err(error) = resource.compile() {
             println!("cargo:warning=the program file gets no icon: {error}");
         }
+    }
+}
+
+/// M6.1607: the program loads Media Foundation (mfplat.dll, for the hardware encoders: crates/platform/src/hw_video.rs)
+/// the first time it calls it, not as it starts (the linker's `/DELAYLOAD`, with its helper in delayimp.lib). A Windows
+/// N edition has no Media Foundation without its Media Feature Pack, and DiscCraft did not start there; the platform
+/// crate looks for the library before it calls it (a call without it would end the program). The command line's
+/// build.rs does the same.
+fn delay_media_foundation() {
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    if windows && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:mfplat.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
 }

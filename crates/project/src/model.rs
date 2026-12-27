@@ -1697,6 +1697,35 @@ impl AudioTrack {
     pub fn is_trimmed(&self) -> bool {
         self.trim_start > 0 || self.trim_end.is_some()
     }
+
+    /// M6.1600: a track whose first clip is of no file ([`NO_SOUND`], an empty track's) while it has clips after it gets
+    /// the next as its first, as when its first clip is taken off ([`AudioTrack::remove_clip`]). A video joined behind a
+    /// track left empty (M6.1357) left such a track: its sound after a clip of no file from the start of the timeline,
+    /// at which Project Check and the build stopped ("referenced asset does not exist"). `true` when it changed.
+    pub fn mend_first_clip(&mut self) -> bool {
+        let mut mended = false;
+        while self.asset == NO_SOUND && !self.more.is_empty() {
+            let next = self.more.remove(0);
+            let _ = self.set_clip(0, next);
+            mended = true;
+        }
+        mended
+    }
+}
+
+impl Project {
+    /// M6.1600: [`AudioTrack::mend_first_clip`] on every audio track of the project (a file is read so): how many it
+    /// changed.
+    pub fn mend_audio_tracks(&mut self) -> usize {
+        let tracks = self
+            .timelines
+            .values_mut()
+            .flat_map(|timeline| timeline.audio.iter_mut());
+        tracks
+            .map(AudioTrack::mend_first_clip)
+            .filter(|mended| *mended)
+            .count()
+    }
 }
 
 /// For `skip_serializing_if`: a field left out of the file at its default of 0.
@@ -2107,6 +2136,13 @@ pub struct Timeline {
     /// moved along the track leaves a gap, which plays black); clips past the end of the list have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub video_gaps: Vec<u32>,
+    /// M6.1605: the black after the last video clip that the title keeps, in frames of the disc's standard (Encore CS6:
+    /// a clip whose file was replaced by a shorter one keeps its out point, and the track is empty past the file's
+    /// end, docs/encore-behavior.md 9.142). It goes with the last clip: a clip put after it starts past it (the black
+    /// becomes the empty track in front of that clip), the end of the last clip dragged in takes it off, and taking the
+    /// last clip off takes it with it. 0 (none) is not written, so a project made before is read as it was.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub end_gap: u32,
     /// M6.1336: how each still clip (a picture on the video track: Encore's still clip, as long as its trim) fills the
     /// frame, by clip; clips past the end of the list, and video clips, scale with a matte (Encore's first choice).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2235,6 +2271,7 @@ impl Timeline {
             video: NO_VIDEO,
             more_video: Vec::new(),
             video_gaps: Vec::new(),
+            end_gap: 0,
             still_scales: Vec::new(),
             subtitle_colors: None,
             subtitle_color_set_name: None,
@@ -2912,6 +2949,7 @@ impl Project {
     /// Takes video clip `clip` (0 = the first) off timeline `tl`. The clip plays from `start` for `duration`: its
     /// chapters go with it, and the clips and chapters after it move up by `duration`. M6.1357: the only clip goes too,
     /// as in Encore CS6, and leaves the video track empty ([`NO_VIDEO`]: a timeline of its sound alone, or of nothing).
+    /// M6.1605: the last clip takes the black kept after it ([`Timeline::end_gap`]) with it.
     pub fn remove_timeline_video(
         &mut self,
         tl: TimelineId,
@@ -2926,6 +2964,10 @@ impl Project {
             return Err(ProjectError::Invalid(
                 "there is no such video clip to remove".to_string(),
             ));
+        }
+        // M6.1605: the black kept after the last clip goes with it (the caller's range covers it).
+        if clip == timeline.more_video.len() {
+            timeline.end_gap = 0;
         }
         match clip.checked_sub(1) {
             Some(index) => {

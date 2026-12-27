@@ -211,9 +211,9 @@ struct Ids {
     slideshow: u64,
     playlist: u64,
     chapter_playlist: u64,
-    /// The main menu's buttons that play the real video (when the tests' fixtures are there) and the slideshow,
-    /// counted from 1 as the preview counts them.
-    bars_button: Option<u64>,
+    /// The main menu's buttons that play the video that can be read and the slideshow, counted from 1 as the preview
+    /// counts them.
+    bars_button: u64,
     photos_button: u64,
 }
 
@@ -365,15 +365,63 @@ pub(crate) fn write_files(dir: &Path, psd: bool) -> Vec<PathBuf> {
     if psd {
         files.push(write_menu_psd(dir));
     }
-    // A real video when the tests' fixtures are there (made by the tests that use ffmpeg).
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/ntsc_bars.m2v");
-    if fixture.is_file() {
-        let copy = dir.join("bars.m2v");
-        if std::fs::copy(&fixture, &copy).is_ok() {
-            files.push(copy);
-        }
-    }
+    files.push(write_bars(dir));
     files
+}
+
+/// M6.1575: the sweep's video that can be read, `bars.m2v`: 4 s (120 pictures) of colour bars as a DVD has them
+/// (MPEG-2, NTSC, 720 × 480, 4:3), made with DiscCraft's own encoder, so that the window's tests have the same project
+/// without ffmpeg (AGENTS.md rule 9). It was a copy of the fixture the tests that use ffmpeg make, there only after
+/// they had run: without it the project had no video that can be read, and Edit ▸ Ripple Delete did nothing of the
+/// clips of the other. Made once in the process, then copied.
+pub(crate) fn write_bars(dir: &Path) -> PathBuf {
+    use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
+    static MADE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    // The seven bars of 75 % (white, yellow, cyan, green, magenta, red, blue) in BT.601's Y, Cb and Cr.
+    const BARS: [[u8; 3]; 7] = [
+        [180, 128, 128],
+        [162, 44, 142],
+        [131, 156, 44],
+        [112, 72, 58],
+        [84, 184, 198],
+        [65, 100, 212],
+        [35, 212, 114],
+    ];
+    let made = MADE.get_or_init(|| {
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            gop_size: 15,
+            bitrate: 2_000_000,
+            max_bitrate: 8_000_000,
+            wide: false,
+            format: Format::Sd,
+            pulldown: false,
+        })
+        .unwrap();
+        let (width, height) = (720_usize, 480_usize);
+        let bar = |x: usize, part: usize| BARS[x * 7 / width][part];
+        let plane = |columns: usize, rows: usize, step: usize, part: usize| -> Vec<u8> {
+            (0..columns * rows)
+                .map(|at| bar(at % columns * step, part))
+                .collect()
+        };
+        let frame = disccraft_mpeg2venc::Frame420 {
+            width: 720,
+            height: 480,
+            y: plane(width, height, 1, 0),
+            cb: plane(width / 2, height / 2, 2, 1),
+            cr: plane(width / 2, height / 2, 2, 2),
+        };
+        let mut video = Vec::new();
+        for _ in 0..120 {
+            video.extend(encoder.encode_frame(&frame).unwrap());
+        }
+        video.extend(encoder.finish());
+        video
+    });
+    let path = dir.join("bars.m2v");
+    std::fs::write(&path, made).unwrap();
+    path
 }
 
 /// A layered PSD made as menus are in Photoshop (M6.614): a background, a hidden layer, two button sets (one with a
@@ -534,11 +582,14 @@ impl World {
             "timeline.addChapter",
             json!({ "timeline": timeline, "time": 0, "name": "Start" }),
         );
-        let bars = assets.get(4).and_then(|&real| {
-            app.run_command_for("timeline.create", json!({ "asset": real, "name": "Bars" }))
-                .ok()
-                .map(|answer| id_of(&answer, "timeline"))
-        });
+        let bars = id_of(
+            &app.run_command_for(
+                "timeline.create",
+                json!({ "asset": assets[4], "name": "Bars" }),
+            )
+            .unwrap_or_else(|error| panic!("timeline.create Bars: {error}")),
+            "timeline",
+        );
         let mut run = |id: &str, params: Value| -> Value {
             app.run_command_for(id, params.clone())
                 .unwrap_or_else(|error| panic!("{id} {params}: {error}"))
@@ -549,13 +600,11 @@ impl World {
         let menu = id_of(&run("menu.create", json!({ "name": "Main Menu" })), "menu");
         let chapters = id_of(&run("menu.create", json!({ "name": "Chapters" })), "menu");
         let _ = run("menu.create", json!({ "name": "No Buttons" }));
-        // The first button (selected in the preview) plays the real video, when the tests' fixtures are there.
-        if let Some(bars) = bars {
-            let _ = run(
-                "menu.addButton",
-                json!({ "menu": menu, "label": "Play Bars", "target": { "timeline": bars, "chapter": 0 } }),
-            );
-        }
+        // The first button (selected in the preview) plays the video that can be read.
+        let _ = run(
+            "menu.addButton",
+            json!({ "menu": menu, "label": "Play Bars", "target": { "timeline": bars, "chapter": 0 } }),
+        );
         let _ = run(
             "menu.addButton",
             json!({ "menu": menu, "label": "Play", "target": { "timeline": timeline, "chapter": 0 } }),
@@ -696,7 +745,7 @@ impl World {
                 slideshow,
                 playlist,
                 chapter_playlist,
-                bars_button: bars.map(|_| 1),
+                bars_button: 1,
                 photos_button,
             },
             time: 0.0,
@@ -2032,10 +2081,15 @@ pub(crate) fn steps_added(session: &disccraft_engine::Session, made: u64) -> &[&
 /// project differs and how, and the gestures that led there (tab-separated). M6.1473: the steps a gesture added are those
 /// the session counts as made ([`steps_added`]): past [`disccraft_engine::UNDO_LIMIT`] the oldest step goes as a new one
 /// comes, and the depth of the history told too few (one short of full, a gesture of two steps was undone once).
+/// M6.1611: a press of the arrow keys that went into the last step (presses one after another, which Encore's one Ctrl+Z
+/// takes back: M6.1497, M6.1505) is no change without a step: one Undo brings back the project as it was before that
+/// step, one Redo what the press made, and `joined` is for one that went into a step no arrow press made.
 #[derive(Default)]
 struct RoundTrip {
     /// The project as the last gesture left it: what the next one starts from.
     last: Option<Before>,
+    /// M6.1611: the newest undo step, when one gesture made it alone: what the presses that go into it are undone to.
+    step: Option<Step>,
     /// The changes checked.
     checked: usize,
     /// The changes whose undo was not checked: more steps than [`MOST_STEPS_UNDONE`].
@@ -2054,16 +2108,20 @@ struct Before {
     steps: usize,
     /// The steps the session had made ([`disccraft_engine::Session::steps_made`]).
     made: u64,
+    /// M6.1611: the arrow keys' presses that had gone into the last step ([`crate::menu_choice::Nudges`]).
+    joined: u64,
     project: disccraft_project::Project,
 }
 
 impl Before {
-    fn of(session: &disccraft_engine::Session) -> Self {
+    fn of(app: &DiscCraftApp) -> Self {
+        let session = &app.session;
         Self {
             document: session.document(),
             revision: session.revision,
             steps: session.undo_depth(),
             made: session.steps_made(),
+            joined: app.nudges.joined,
             project: session.project.clone(),
         }
     }
@@ -2076,6 +2134,24 @@ impl Before {
             && self.steps == session.undo_depth()
             && self.made == session.steps_made()
             && self.project.words == session.project.words
+    }
+}
+
+/// M6.1611: an undo step one gesture made alone, and the project before it.
+struct Step {
+    /// Its session's document, the steps made and the depth of the history after it.
+    document: u64,
+    made: u64,
+    depth: usize,
+    project: disccraft_project::Project,
+}
+
+impl Step {
+    /// Whether it is still the newest step of `session` (none made and none undone since).
+    fn is_last(&self, session: &disccraft_engine::Session) -> bool {
+        self.document == session.document()
+            && self.made == session.steps_made()
+            && self.depth == session.undo_depth()
     }
 }
 
@@ -2678,11 +2754,15 @@ impl Sweep {
     /// since): `None` without `DISCCRAFT_SWEEP_ROUNDTRIP`.
     fn round_trip_before(&mut self, world: &World) -> Option<Before> {
         std::env::var_os("DISCCRAFT_SWEEP_ROUNDTRIP")?;
-        let session = &world.app.session;
-        Some(match self.round_trip.last.take() {
-            Some(last) if last.is_now(session) => last,
-            _ => Before::of(session),
-        })
+        Some(self.round_trip_start(world))
+    }
+
+    /// The project before a gesture (that the last check left, while nothing changed since).
+    fn round_trip_start(&mut self, world: &World) -> Before {
+        match self.round_trip.last.take() {
+            Some(last) if last.is_now(&world.app.session) => last,
+            _ => Before::of(&world.app),
+        }
     }
 
     /// M6.1453: the checks of `DISCCRAFT_SWEEP_ROUNDTRIP` ([`RoundTrip`]) of what a gesture did to the project.
@@ -2692,15 +2772,41 @@ impl Sweep {
         else {
             return;
         };
+        let found = self.round_trip_found(world, before);
+        if found.is_empty() {
+            return;
+        }
+        self.round_trip.found += found.len();
+        let _guard = WRITE.lock();
+        if let Ok(mut out) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+        {
+            use std::io::Write as _;
+            for (check, how) in found {
+                let line = format!("{check}\t{}\t{how}\t{}\n", self.name, path.join(" ▸ "));
+                let _ = out.write_all(line.as_bytes());
+            }
+        }
+    }
+
+    /// What [`Sweep::check_round_trip`] finds of the gesture done since `before`: the check and how it failed.
+    fn round_trip_found(
+        &mut self,
+        world: &mut World,
+        before: Before,
+    ) -> Vec<(&'static str, String)> {
         let session = &world.app.session;
         // A new or another project (New Project, Open), or nothing changed.
         if session.document() != before.document || session.revision == before.revision {
-            self.round_trip.last = Some(Before::of(session));
-            return;
+            self.round_trip.last = Some(Before::of(&world.app));
+            return Vec::new();
         }
         let after = session.project.clone();
         let steps = session.undo_depth();
         let added = steps_added(session, before.made).len();
+        let joined = world.app.nudges.joined != before.joined;
         let mut found = Vec::new();
         if !same(&before.project, &after) {
             self.round_trip.checked += 1;
@@ -2722,6 +2828,8 @@ impl Sweep {
                 if !same(&after, &world.app.session.project) {
                     found.push(("redo", difference(&after, &world.app.session.project)));
                 }
+            } else if steps == before.steps && joined {
+                self.check_joined(world, &before.project, &after, &mut found);
             } else if steps == before.steps {
                 found.push(("no step", difference(&before.project, &after)));
             }
@@ -2730,22 +2838,59 @@ impl Sweep {
                 found.push(("reopen", how));
             }
         }
-        self.round_trip.last = Some(Before::of(&world.app.session));
-        if found.is_empty() {
+        // M6.1611: the step a gesture made alone, for the presses that go into it next (its undo and redo just checked
+        // left it the newest).
+        let session = &world.app.session;
+        self.round_trip.step = match self.round_trip.step.take() {
+            _ if added == 1 => Some(Step {
+                document: session.document(),
+                made: session.steps_made(),
+                depth: session.undo_depth(),
+                project: before.project,
+            }),
+            Some(step) if step.is_last(session) => Some(step),
+            _ => None,
+        };
+        self.round_trip.last = Some(Before::of(&world.app));
+        found
+    }
+
+    /// M6.1611: a change the arrow keys made into the last step (M6.1497, M6.1505): that step is the last one an arrow
+    /// press made, one Edit ▸ Undo brings back the project as it was before that step, and one Edit ▸ Redo `after`.
+    /// (Not known before that step, when it was not one gesture's alone: the undo is passed over.)
+    fn check_joined(
+        &mut self,
+        world: &mut World,
+        before: &disccraft_project::Project,
+        after: &disccraft_project::Project,
+        found: &mut Vec<(&'static str, String)>,
+    ) {
+        let session = &world.app.session;
+        if world.app.nudges.stepped != Some((session.document(), session.steps_made())) {
+            let into = session.undo_label().unwrap_or_default();
+            found.push((
+                "joined",
+                format!("into {into:?}: {}", difference(before, after)),
+            ));
             return;
         }
-        self.round_trip.found += found.len();
-        let _guard = WRITE.lock();
-        if let Ok(mut out) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(file)
-        {
-            use std::io::Write as _;
-            for (check, how) in found {
-                let line = format!("{check}\t{}\t{how}\t{}\n", self.name, path.join(" ▸ "));
-                let _ = out.write_all(line.as_bytes());
-            }
+        let Some(was) = self
+            .round_trip
+            .step
+            .as_ref()
+            .filter(|step| step.is_last(session))
+            .map(|step| step.project.clone())
+        else {
+            self.round_trip.passed_over += 1;
+            return;
+        };
+        world.app.undo();
+        if !same(&was, &world.app.session.project) {
+            found.push(("undo", difference(&was, &world.app.session.project)));
+        }
+        world.app.redo();
+        if !same(after, &world.app.session.project) {
+            found.push(("redo", difference(after, &world.app.session.project)));
         }
     }
 
@@ -3567,6 +3712,161 @@ fn a_replay_passes_over_the_numbers_of_the_run() {
     assert!(!same_label("Button 1", "Button 2"));
 }
 
+/// M6.1611: a sweep of its own, for the checks of the round trip ([`Sweep::round_trip_found`]) in a test.
+fn round_trip_sweep(dir: &Path) -> Sweep {
+    Sweep {
+        name: "round trip".to_owned(),
+        history: Vec::new(),
+        settings: None,
+        depth: Depth::from_env(),
+        dir: dir.to_path_buf(),
+        clicked: HashSet::new(),
+        report: Report::default(),
+        clock: Clock::start(Duration::from_secs(3600)),
+        round_trip: RoundTrip::default(),
+    }
+}
+
+/// M6.1611: presses of the arrow keys one after another (Shift too) with a button chosen in the Menu Viewer go into the
+/// step the first made (M6.1505, as Encore's one Ctrl+Z takes them back): the check of the round trip takes them for
+/// that, and checks that one Undo brings back the project before the first press and one Redo what the press made (it
+/// said "no step" from the second press on: the deep sweep's MenuGraphic, actions 2 of 2). And it does check: a project
+/// before that step other than the one the undo brings back is found.
+#[test]
+fn presses_of_the_arrow_keys_that_go_into_the_last_step_are_checked_by_its_undo() {
+    use egui::{Key, Modifiers};
+    install_panic_note();
+    let _sandbox = Sandbox::open();
+    // (A folder that goes when the test ends, failed or not.)
+    let dir = disccraft_test_support::TempDir::new("sweep-joined").unwrap();
+    let mut world = World::new(&dir, Depth::from_env(), Pick::Menu);
+    world.select(Pick::Menu);
+    let mut sweep = round_trip_sweep(&dir);
+    for _ in 0..2 {
+        world
+            .pass(Vec::new(), Modifiers::NONE, None, false)
+            .unwrap();
+    }
+    let menu = world.ids.menu;
+    let place = |world: &World| {
+        let rect = world.app.session.project.menu(menu).unwrap().buttons[0].rect;
+        (rect.x, rect.y)
+    };
+    let start = place(&world);
+    let steps = world.app.session.undo_depth();
+    let presses = [
+        (Key::ArrowRight, Modifiers::NONE),
+        (Key::ArrowRight, Modifiers::NONE),
+        (Key::ArrowDown, Modifiers::SHIFT),
+        (Key::ArrowLeft, Modifiers::SHIFT),
+    ];
+    for (key, modifiers) in presses {
+        let before = sweep.round_trip_start(&world);
+        world
+            .pass(press(key, modifiers), modifiers, None, false)
+            .unwrap();
+        let found = sweep.round_trip_found(&mut world, before);
+        assert!(found.is_empty(), "{key:?} {modifiers:?}: {found:?}");
+    }
+    assert_eq!(place(&world), (start.0 - 8, start.1 + 10));
+    assert_eq!(world.app.session.undo_depth(), steps + 1, "one step");
+    assert_eq!(world.app.nudges.joined, 3);
+    let checks = &sweep.round_trip;
+    assert_eq!((checks.checked, checks.passed_over), (4, 0));
+    // (The check took the step back and did it again.)
+    assert_eq!(world.app.session.redo_depth(), 0);
+
+    // Another project before the step than the one its undo brings back.
+    let step = sweep.round_trip.step.as_mut().unwrap();
+    step.project.menus.get_mut(&menu).unwrap().name.push('!');
+    let before = sweep.round_trip_start(&world);
+    world
+        .pass(
+            press(Key::ArrowUp, Modifiers::NONE),
+            Modifiers::NONE,
+            None,
+            false,
+        )
+        .unwrap();
+    let found = sweep.round_trip_found(&mut world, before);
+    assert_eq!(
+        found.iter().map(|(check, _)| *check).collect::<Vec<_>>(),
+        ["undo"],
+        "{found:?}"
+    );
+    world.app.undo();
+    assert_eq!(place(&world), start, "one undo takes all the presses back");
+}
+
+/// M6.1611: what makes no undo step of its own is still found by the check of the round trip: a change after a press of
+/// the arrow keys that made none (`no step`), and a press that went into a step no arrow press made (`joined`: until
+/// M6.1612 a press that moved nothing made the next one go into the step another edit had made).
+#[test]
+fn a_change_without_a_step_of_its_own_is_still_found() {
+    use egui::{Key, Modifiers};
+    install_panic_note();
+    let _sandbox = Sandbox::open();
+    // (A folder that goes when the test ends, failed or not.)
+    let dir = disccraft_test_support::TempDir::new("sweep-stepless").unwrap();
+    let mut world = World::new(&dir, Depth::from_env(), Pick::Menu);
+    world.select(Pick::Menu);
+    let mut sweep = round_trip_sweep(&dir);
+    for _ in 0..2 {
+        world
+            .pass(Vec::new(), Modifiers::NONE, None, false)
+            .unwrap();
+    }
+    let menu = world.ids.menu;
+    let checks = |found: &[(&'static str, String)]| -> Vec<&'static str> {
+        found.iter().map(|(check, _)| *check).collect()
+    };
+    let before = sweep.round_trip_start(&world);
+    world
+        .pass(
+            press(Key::ArrowRight, Modifiers::NONE),
+            Modifiers::NONE,
+            None,
+            false,
+        )
+        .unwrap();
+    let found = sweep.round_trip_found(&mut world, before);
+    assert_eq!(
+        world.app.nudges.stepped.map(|(_, made)| made),
+        Some(world.app.session.steps_made())
+    );
+    assert!(found.is_empty(), "{found:?}");
+
+    // The project changed as an edit changes it, with no step.
+    let before = sweep.round_trip_start(&world);
+    let session = &mut world.app.session;
+    session.project.menus.get_mut(&menu).unwrap().name.push('!');
+    session.revision += 1;
+    let found = sweep.round_trip_found(&mut world, before);
+    assert_eq!(checks(&found), ["no step"], "{found:?}");
+
+    // A step another edit made, and a press that went into it.
+    let before = sweep.round_trip_start(&world);
+    let _ = world
+        .app
+        .run_command_for("timeline.create", json!({ "name": "Made" }))
+        .unwrap();
+    let found = sweep.round_trip_found(&mut world, before);
+    assert!(found.is_empty(), "{found:?}");
+    let before = sweep.round_trip_start(&world);
+    let steps = world.app.session.undo_depth();
+    world.app.session.begin_undo_group();
+    world.app.session.join_last_step();
+    world.app.nudges.joined += 1;
+    let _ = world
+        .app
+        .run_command_for("timeline.create", json!({ "name": "Joined" }))
+        .unwrap();
+    world.app.session.end_undo_group();
+    assert_eq!(world.app.session.undo_depth(), steps, "into the last step");
+    let found = sweep.round_trip_found(&mut world, before);
+    assert_eq!(checks(&found), ["joined"], "{found:?}");
+}
+
 /// M6.609: replays a window's history the sweep wrote with a problem (`DISCCRAFT_SWEEP_REPLAY=<file>`: the selection,
 /// the action or "(nothing run)", then a gesture's name a line (M6.1473: and its control's key, [`KEY_MARK`]), or
 /// M6.1473 the Escapes it pressed between them ([`ESCAPED_TWICE`]); `DISCCRAFT_SWEEP=deep` when the sweep was deep, and its `DISCCRAFT_SWEEP_SEED`), and
@@ -3707,9 +4007,9 @@ fn ui_sweep_replay() {
     }
 }
 
-/// M6.610: the preview plays what the main menu's buttons link to: the real video (a title, when the tests'
-/// fixtures are there) and the slideshow. (The sweep reached the preview's playback only by chance: Enter goes to
-/// the preview only when nothing has the keyboard's focus.)
+/// M6.610: the preview plays what the main menu's buttons link to: the video that can be read (a title) and the
+/// slideshow. (The sweep reached the preview's playback only by chance: Enter goes to the preview only when nothing
+/// has the keyboard's focus.)
 #[test]
 fn the_preview_plays_a_title_and_a_slideshow() {
     install_panic_note();
@@ -3717,8 +4017,7 @@ fn the_preview_plays_a_title_and_a_slideshow() {
     let dir = std::env::temp_dir().join(format!("disccraft-sweep-{}-plays", std::process::id()));
     let mut world = World::new(&dir, Depth::from_env(), Pick::Timeline);
     let none = egui::Modifiers::NONE;
-    let buttons = [world.ids.bars_button, Some(world.ids.photos_button)];
-    for button in buttons.into_iter().flatten() {
+    for button in [world.ids.bars_button, world.ids.photos_button] {
         world
             .app
             .open_project_preview(json!({ "menu": 1, "button": button }));

@@ -1089,6 +1089,11 @@ impl DiscCraftApp {
                     "{name}: the Blu-ray's 1080p and 720p H.264, several times as fast. Interlaced H.264 (1080i, standard definition) too, when the graphics card can encode fields. MPEG-2 stays on the processor, as does a video the encoder fails on.",
                     name = name
                 ),
+                // M6.1607: a Windows N edition without its Media Feature Pack (the programs start without it).
+                None if disccraft_platform::media_foundation_missing() => tl!(
+                    "No hardware H.264 encoder can be used: Windows has no Media Foundation. On an N edition of Windows, add its Media Feature Pack."
+                )
+                .to_string(),
                 None => tl!("No hardware H.264 encoder was found.").to_string(),
             },
         );

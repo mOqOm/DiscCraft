@@ -98,13 +98,15 @@ impl ClipOverRoom {
     }
 }
 
-/// The clips of a Blu-ray's titles that are over the room their sound leaves. A title whose sound cannot be read is left
-/// out.
+/// The clips of a Blu-ray's titles that are over the room their sound leaves. A title whose sound cannot be read is
+/// left out. M6.1571: with each of the files looked at once ([`disccraft_transcode::OneLook`]), as the check looks at
+/// them (the build's order of the titles asked it).
 #[must_use]
 pub fn clips_over_room(project: &Project) -> Vec<ClipOverRoom> {
     if project.settings.kind != DiscKind::BluRay {
         return Vec::new();
     }
+    let _look = disccraft_transcode::OneLook::new();
     // (With the clips' own sounds, which the build joins.)
     let project = &super::with_clip_sounds(project);
     let _same = crate::ProjectLook::new(project);

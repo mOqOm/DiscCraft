@@ -12,7 +12,7 @@ use disccraft_project::{AssetId, AudioTrack, DiscKind, Project};
 use disccraft_transcode::{Ac3Form, SoundClip, TranscodeError, ac3_sound};
 
 use crate::DvdError;
-use crate::dts_track::{clip_stream, files, taken_out};
+use crate::dts_track::{clip_stream, files, of_each_file, taken_out};
 use crate::prepare::{PreparedAudio, container_ac3, passes_through, wants_pcm};
 
 /// The AC-3 of the sound stream `stream` of the file at `path` that a disc of `kind` carries as it is; of its first stream when
@@ -47,7 +47,9 @@ fn form_of(project: &Project, track: &AudioTrack) -> Option<Ac3Form> {
     if files.iter().all(|path| is_ac3_file(path)) {
         return None;
     }
-    let mut forms = files.iter().map(|path| disc_ac3(path, track.stream, kind));
+    // (M6.1571: each file asked once.)
+    let forms = of_each_file(&files, |path| disc_ac3(path, track.stream, kind));
+    let mut forms = forms.into_iter();
     let first = forms.next()??;
     forms.all(|form| form == Some(first)).then_some(first)
 }

@@ -1,7 +1,7 @@
 //! The pictures along a video clip in the Timeline viewer (M6.483). Encore shows, under a clip's name, the frame at
 //! the clip's head and at every chapter point in it, each from its place to the next. The frames are decoded on a
-//! thread of their own (the newest asked first, so what is on screen comes before what was scrolled past) and kept
-//! as textures for the session, and on disk with the file's other facts for the next run. The thread decodes with a
+//! thread of their own (those of the newest pass first, so what is on screen comes before what was scrolled past; M6.1580:
+//! those of a pass from the front of a file to its end) and kept as textures for the session, and on disk with the file's other facts for the next run. The thread decodes with a
 //! decoder of its own and waits while the monitor plays (or the disc preview is open): decoding the pictures with
 //! the monitor's shared decoder, beside playback, made the monitor stutter for the first minute after a project was
 //! opened (M6.486).
@@ -29,6 +29,32 @@ struct Job {
     seconds: f64,
     /// Where in the file the picture's stretch ends: a black frame is passed over for the first lit one before it.
     until: f64,
+    /// The pass of the window it was asked on.
+    pass: u64,
+}
+
+/// Which of the pictures waiting is decoded next, after the one at `last` (its file and time): one of those asked on
+/// the newest pass (what is on screen now); of them, the next one on in the same file, else the first of a file (that one
+/// before another). M6.1580: the last asked was taken, so a timeline's pictures were decoded from its end to its start,
+/// and a decoder sent back starts over from the key frame before: the pictures of a long GOP were decoded again for each
+/// picture shown of it.
+fn next_job(jobs: &VecDeque<Job>, last: Option<&(PathBuf, f64)>) -> Option<usize> {
+    let newest = jobs.iter().map(|job| job.pass).max()?;
+    // (Not the same file; in it but behind; which file; when.)
+    let place = |job: &Job| match last {
+        Some((path, at)) if *path == job.path => (false, job.seconds < *at),
+        _ => (true, false),
+    };
+    let of_newest = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| job.pass == newest);
+    let next = of_newest.min_by(|(_, one), (_, other)| {
+        (place(one), &one.path)
+            .cmp(&(place(other), &other.path))
+            .then(one.seconds.total_cmp(&other.seconds))
+    });
+    next.map(|(index, _)| index)
 }
 
 /// The decoded picture (RGB) or `None` when the frame could not be read.
@@ -36,7 +62,7 @@ type Decoded = Option<(u32, u32, Vec<u8>)>;
 
 #[derive(Default)]
 struct Shared {
-    /// Pictures waiting to be decoded (the newest at the back, taken first).
+    /// Pictures waiting to be decoded ([`next_job`]).
     jobs: VecDeque<Job>,
     /// Pictures decoded and not yet made textures.
     done: Vec<(ThumbKey, Decoded)>,
@@ -112,6 +138,7 @@ impl ClipThumbs {
                         0.0
                     },
                     until: if until.is_finite() { until } else { 0.0 },
+                    pass: ctx.cumulative_pass_nr(),
                 });
             }
             self.shared.1.notify_one();
@@ -217,9 +244,10 @@ impl ClipThumbs {
     }
 }
 
-/// The thread: decodes the newest picture asked for, keeping a few files open.
+/// The thread: decodes the pictures asked for ([`next_job`]), keeping a few files open.
 fn decode_thumbs(shared: &(Mutex<Shared>, Condvar), ctx: &egui::Context) {
     let mut open: Vec<disccraft_engine::FrameSource> = Vec::new();
+    let mut last: Option<(PathBuf, f64)> = None;
     loop {
         let job = {
             let Ok(mut state) = shared.0.lock() else {
@@ -230,7 +258,8 @@ fn decode_thumbs(shared: &(Mutex<Shared>, Condvar), ctx: &egui::Context) {
                     return;
                 }
                 if !state.paused
-                    && let Some(job) = state.jobs.pop_back()
+                    && let Some(job) = next_job(&state.jobs, last.as_ref())
+                        .and_then(|next| state.jobs.remove(next))
                 {
                     break job;
                 }
@@ -240,6 +269,7 @@ fn decode_thumbs(shared: &(Mutex<Shared>, Condvar), ctx: &egui::Context) {
                 };
             }
         };
+        last = Some((job.path.clone(), job.seconds));
         // Asked before each frame is decoded: playback has started, or the app is closing.
         let go_on = || {
             shared
@@ -256,7 +286,7 @@ fn decode_thumbs(shared: &(Mutex<Shared>, Condvar), ctx: &egui::Context) {
         if let Ok(mut state) = shared.0.lock() {
             match outcome {
                 Outcome::Done(picture) => state.done.push((job.key, picture)),
-                // Back at the front of the line, for when playback stops.
+                // Back among those waiting, for when playback stops.
                 Outcome::Stopped => state.jobs.push_back(job),
             }
         }
@@ -329,6 +359,59 @@ mod tests {
     )]
 
     use super::{ClipThumbs, KEPT, ThumbKey};
+
+    /// M6.1580: the pictures of one pass are decoded from the front of a file to its end, one file after another, and
+    /// those of a newer pass before them (it was the last asked first: from the end to the start, each time from the key
+    /// frame before).
+    #[test]
+    fn a_passs_pictures_are_decoded_forwards() {
+        let ctx = egui::Context::default();
+        let mut thumbs = ClipThumbs::default();
+        let ask = |thumbs: &mut ClipThumbs, asset: u64, frames: &[i64]| {
+            // (Not there: each comes back at once, without a picture, in the order the thread took them.)
+            let path = std::path::PathBuf::from(format!("not-there-{asset}.mp4"));
+            for frame in frames {
+                #[allow(clippy::cast_precision_loss)]
+                let seconds = *frame as f64;
+                let _ = thumbs.get(&ctx, (asset, *frame), &path, (seconds, seconds + 1.0));
+            }
+        };
+        thumbs.set_paused(true);
+        ask(&mut thumbs, 1, &[0, 10, 20]);
+        // (The same file in two clips of the timeline, another between.)
+        ask(&mut thumbs, 2, &[5, 15]);
+        ask(&mut thumbs, 1, &[12, 30]);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        ask(&mut thumbs, 1, &[40, 50]);
+        thumbs.set_paused(false);
+        let asked = std::time::Instant::now();
+        let order = loop {
+            let done: Vec<ThumbKey> = {
+                let shared = thumbs.shared.0.lock().unwrap();
+                shared.done.iter().map(|(key, _)| *key).collect()
+            };
+            if done.len() == 9 || asked.elapsed() > disccraft_test_support::LONGEST_WAIT {
+                break done;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(
+            order,
+            [
+                // The newest pass's, forwards, then the rest of the same file from its start, then the other file's.
+                (1, 40),
+                (1, 50),
+                (1, 0),
+                (1, 10),
+                (1, 12),
+                (1, 20),
+                (1, 30),
+                (2, 5),
+                (2, 15),
+            ]
+        );
+    }
 
     /// M6.670: past [`KEPT`] pictures, the least lately drawn go one by one and the ones on screen stay (it was all
     /// of them at once, the ones on screen too, so they were decoded again and again).
