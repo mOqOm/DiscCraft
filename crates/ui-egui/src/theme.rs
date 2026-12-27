@@ -683,7 +683,7 @@ impl Default for TableSort {
     }
 }
 
-/// 並べ替えの鍵。文字は大文字小文字を区別せず、値のない欄は昇順で最後になる。
+/// 並べ替えの鍵。文字は Encore の名前の順（大文字小文字とアクセントを区別しない。M6.1574）、値のない欄は昇順で最後になる。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SortKey {
     Text(String),
@@ -703,10 +703,8 @@ impl SortKey {
     fn compare(&self, other: &SortKey) -> std::cmp::Ordering {
         match (self, other) {
             (SortKey::Number(a), SortKey::Number(b)) => a.total_cmp(b),
-            (SortKey::Text(a), SortKey::Text(b)) => a
-                .to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b)),
+            // M6.1574: in Encore's order of names (docs/encore-behavior.md 9.137).
+            (SortKey::Text(a), SortKey::Text(b)) => disccraft_project::name_order(a, b),
             _ => self.rank().cmp(&other.rank()),
         }
     }

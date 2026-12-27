@@ -21,6 +21,11 @@ use disccraft_transcode::hd::{
 /// Ticks in a second (the project's time base).
 const TICKS_PER_SECOND: i64 = 254_016_000_000;
 
+/// The version of the HD encodes the cache keeps ([`cached_paths`]; 2: frame counts round to the nearest frame): another when
+/// the encoder makes another stream of the same source and settings, so that one made before is not taken. M6.1564: the
+/// test of `hd/pinned.rs` fails when a title's H.264 is another and this was not raised.
+const ENCODE_VERSION: u8 = 2;
+
 use crate::at_a_time;
 use crate::at_pictures::{Places, Start};
 use crate::chapter_gops::{Encode, Title as ChapterTitle, on_chapters};
@@ -912,10 +917,16 @@ fn several_titles<R: Send>(
     // be one are made first.
     let sources: Vec<TitleSource> = titles.iter().map(|title| title.source).collect();
     let order = over_room::order(project, &sources);
+    let build = disccraft_dvd::FoundForABuild::current();
     at_a_time::each(
         (titles, &order),
         workers,
         &|title, report| {
+            // M6.1571: what each file's clips make of it found once on each thread too, as on the build's own
+            // (M6.1243): a title of 99 clips of one file went through every clip of the project for each of its clips.
+            // And what is found of a file's H.264 that goes on as it is, kept for the build's clips.
+            let _same = disccraft_dvd::ProjectLook::new(project);
+            let _found = disccraft_dvd::FoundForABuild::joined(build);
             made(title, &mut |label, fraction| {
                 report((label.to_owned(), fraction));
             })
@@ -2090,11 +2101,14 @@ impl ClipPictures {
 /// five are four pictures of 23.976p. Every clip made as many pictures as are nearest to its own length moved the ones
 /// after it by up to half a picture, one clip after another: seconds on a timeline of many short ones. So each ends at
 /// the picture nearest its end on the timeline instead. The last clip has none after it: it keeps its own number.
+/// M6.1571: each file looked at once ([`disccraft_transcode::OneLook`]: a title of 99 clips of one file asked about it
+/// for each).
 fn clip_pictures(
     project: &Project,
     timeline: &disccraft_project::Timeline,
     hd: (u32, u32),
 ) -> Vec<ClipPictures> {
+    let _look = disccraft_transcode::OneLook::new();
     let standard = standard_rate(project);
     let videos = timeline.videos();
     let mut found: Vec<ClipPictures> = Vec::with_capacity(videos.len());
@@ -2805,8 +2819,7 @@ pub(crate) fn cached_paths(
         "par".hash(&mut hasher);
         aspect.hash(&mut hasher);
     }
-    // The encode's version (2: frame counts round to the nearest frame).
-    2u8.hash(&mut hasher);
+    ENCODE_VERSION.hash(&mut hasher);
     // M6.769: pictures that are not shown at the head of the file: the encode starts at their time (the keys of the
     // others stay as they were).
     if disccraft_transcode::starts_with_unshown_pictures(source) {
@@ -2928,6 +2941,11 @@ pub(crate) mod for_tests {
         0
     }
 }
+
+#[cfg(test)]
+mod looked_once;
+#[cfg(test)]
+mod pinned;
 
 #[cfg(test)]
 mod tests {

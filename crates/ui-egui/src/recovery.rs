@@ -199,6 +199,33 @@ impl Recovery {
         Some(copy)
     }
 
+    /// Writes the copy of document `id`, `bytes` with `meta`. M6.1597: the recovery folder deleted while DiscCraft runs
+    /// takes the lock file that marks this run as alive with it, and the store makes the folder again for the copy but
+    /// not the lock: a DiscCraft started then took the copy for one that a crash left, and asked about it (its Discard
+    /// took the copy of the project that goes on away). When a store opened now, as a start opens it, takes the copy so,
+    /// that store is this run's from now on (its lock marks this run), the copy is written with it, and the one without
+    /// a lock goes. DiscCraft holds one project, so `id` is the one copy of this run.
+    fn write(&mut self, id: u64, meta: &RecoveryMeta, bytes: &[u8]) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            return Err(self.unopened.clone());
+        };
+        store
+            .write(id, meta, bytes)
+            .map_err(|error| error.to_string())?;
+        let Ok(started) = RecoveryStore::open(store.dir().to_path_buf()) else {
+            return Ok(());
+        };
+        let key = store.key(id);
+        if !started.leftovers().iter().any(|entry| entry.key == key) {
+            return Ok(());
+        }
+        if started.write(id, meta, bytes).is_ok() {
+            let _ = store.discard(id);
+            self.store = Some(started);
+        }
+        Ok(())
+    }
+
     /// The copy of `document`, if any, is no longer needed (saved, closed, replaced, or DiscCraft quits).
     fn discard(&mut self, document: u64) {
         self.timer.forget(document);
@@ -271,10 +298,10 @@ impl DiscCraftApp {
     }
 
     /// Writes the copy of the project as document `id`.
-    fn write_recovery_copy(&self, id: u64) -> Result<(), String> {
-        let Some(store) = &self.recovery.store else {
+    fn write_recovery_copy(&mut self, id: u64) -> Result<(), String> {
+        if self.recovery.store.is_none() {
             return Err(self.recovery.unopened.clone());
-        };
+        }
         // M6.1510: with the project's file as the session last read or wrote it.
         let json =
             disccraft_project::to_recovery_json(&self.session.project, self.session.file_stamp())
@@ -295,9 +322,7 @@ impl DiscCraftApp {
             revision: self.session.revision,
             protected: false,
         };
-        store
-            .write(id, &meta, json.as_bytes())
-            .map_err(|error| error.to_string())
+        self.recovery.write(id, &meta, json.as_bytes())
     }
 
     /// M6.1355: writes the copy of the unsaved work now, without waiting for the autosave (which may be off): the window may be
@@ -698,6 +723,98 @@ mod tests {
             );
             assert!(app.recovery.copies.is_empty());
         }
+    }
+
+    /// The keys of the copies a DiscCraft started now asks about in `recovery`.
+    fn asked_at_a_start(recovery: &Path) -> Vec<String> {
+        let started = Recovery::in_dir(
+            Some(recovery.to_path_buf()),
+            Some(Duration::from_secs(600)),
+            true,
+        );
+        started
+            .waiting
+            .iter()
+            .map(|entry| entry.key.clone())
+            .collect()
+    }
+
+    /// The project's change `codec`, autosaved at once.
+    fn change_and_autosave(app: &mut DiscCraftApp, ctx: &egui::Context, codec: &str) {
+        let _ = app
+            .session
+            .execute("disc.setBlurayCodec", &json!({ "codec": codec }))
+            .unwrap();
+        app.recovery.timer.autosave_now();
+        frame(app, ctx);
+    }
+
+    /// M6.1597: the recovery folder deleted while DiscCraft runs takes the run's lock file with it (on Windows too: the
+    /// lock is held open so that it may be deleted). The next autosave makes the folder again, and a DiscCraft started
+    /// then does not ask about the copy of this run, which goes on: it asked, as of a copy a crash left, and its Discard
+    /// took away the copy of the running project (its Recover opened the project in a second window and took the copy
+    /// over). The copy stays this run's: quitting takes it away, and a crash leaves it to be asked about, a recovered
+    /// project's too, one copy each time.
+    #[test]
+    fn a_copy_written_after_its_folder_went_is_not_asked_about_while_the_run_goes_on() {
+        let dir = disccraft_test_support::TempDir::new("recovery-folder-gone").unwrap();
+        let recovery = dir.join("Recovery");
+        let ctx = egui::Context::default();
+
+        // A new project, quit at the end.
+        let mut app = app_in(&recovery, &ctx);
+        frame(&mut app, &ctx);
+        change_and_autosave(&mut app, &ctx, "h264");
+        assert_eq!(copies(&recovery).len(), 1, "{}", app.status);
+        std::fs::remove_dir_all(&recovery).unwrap();
+        change_and_autosave(&mut app, &ctx, "mpeg2");
+        assert_eq!(copies(&recovery).len(), 1, "{}", app.status);
+        let asked = asked_at_a_start(&recovery);
+        assert!(
+            asked.is_empty(),
+            "a start asks about the copy of a run that goes on: {asked:?}"
+        );
+        change_and_autosave(&mut app, &ctx, "h264");
+        assert_eq!(copies(&recovery).len(), 1, "{}", app.status);
+        assert!(asked_at_a_start(&recovery).is_empty());
+        app.recovery_exiting();
+        assert!(copies(&recovery).is_empty(), "{:?}", copies(&recovery));
+        drop(app);
+
+        // A recovered project, and a crash at the end.
+        let left = crash(&recovery, None, "mpeg2");
+        let mut app = app_in(&recovery, &ctx);
+        assert_eq!(app.recovery.waiting.len(), 1);
+        app.recovery_answered(Some((craft_ui::dialog::RecoveryAnswer::Recover, false)));
+        assert!(app.status.starts_with(recovered_words()), "{}", app.status);
+        change_and_autosave(&mut app, &ctx, "h264");
+        assert_eq!(
+            copies(&recovery),
+            std::slice::from_ref(&left),
+            "{}",
+            app.status
+        );
+        std::fs::remove_dir_all(&recovery).unwrap();
+        change_and_autosave(&mut app, &ctx, "mpeg2");
+        assert_eq!(copies(&recovery).len(), 1, "{}", app.status);
+        let asked = asked_at_a_start(&recovery);
+        assert!(
+            asked.is_empty(),
+            "a start asks about the copy of a run that goes on: {asked:?}"
+        );
+        let expected = disccraft_project::to_json(&app.session.project).unwrap();
+        // Dropped without quitting: a crash.
+        drop(app);
+        let mut app = app_in(&recovery, &ctx);
+        assert_eq!(app.recovery.waiting.len(), 1, "{}", app.status);
+        app.recovery_answered(Some((craft_ui::dialog::RecoveryAnswer::Recover, false)));
+        assert!(app.status.starts_with(recovered_words()), "{}", app.status);
+        assert_eq!(
+            disccraft_project::to_json(&app.session.project).unwrap(),
+            expected
+        );
+        app.recovery_exiting();
+        assert!(copies(&recovery).is_empty(), "{:?}", copies(&recovery));
     }
 
     /// What the status bar says of a recovered copy before its name.

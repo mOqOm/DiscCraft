@@ -34,7 +34,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Create Slideshow",
         menu: &["Slideshow"],
         shortcut: None,
-        params: r#"{"name"?: string, "slideSeconds"?: number}"#,
+        params: r#"{"name"?: string, "slideSeconds"?: number, "assets"?: [id] (what the Project panel has chosen, as Encore's New ▸ Slideshow: the pictures become the slides and the sounds the audio, each in the order of their names, other kinds are left out, and the show is named after the first picture, else the first sound)}"#,
         enabled: always_enabled,
         run: run_create_slideshow,
         journal: true,
@@ -441,19 +441,122 @@ fn run_create_slideshow(session: &mut Session, params: &Value) -> CommandResult 
         }
         None => None,
     };
+    let (pictures, sounds) = match opt_value(params, "assets") {
+        Some(_) => chosen_for_slideshow(session, params)?,
+        None => (Vec::new(), Vec::new()),
+    };
+    // M6.1562: named after the first picture (the name of its asset, which has no extension), else the first sound, as
+    // Encore names it; "Untitled Slideshow" without either. M6.1574: numbered as a new timeline's is when a timeline,
+    // slideshow or chapter playlist has that name already ("p001 2", as Encore's "a b 2", encore-behavior.md 9.137).
+    let name = name.or_else(|| {
+        pictures
+            .first()
+            .or_else(|| sounds.first())
+            .and_then(|asset| session.project.assets.get(asset))
+            .map(|asset| session.project.timeline_name(&asset.name))
+    });
     let id = session
         .project
         .add_slideshow(name)
         .map_err(|error| error.to_string())?;
-    if let Some(duration) = slide_duration
-        && let Err(error) = session.project.set_slideshow_slide_duration(id, duration)
-    {
-        // Nothing is left behind of a show that cannot have the duration asked for.
+    if let Err(error) = fill_new_slideshow(session, id, slide_duration, &pictures, &sounds) {
+        // Nothing is left behind of a show that cannot have the duration, the slides or the sounds asked for.
         let _ = session.project.slideshows.remove(&id);
-        return Err(error.to_string());
+        return Err(error);
     }
 
     Ok(object(&[("slideshow", Value::from(id))]))
+}
+
+/// M6.1562: the pictures and the sounds of "assets" of `slideshow.create` (Encore's New ▸ Slideshow with assets chosen in
+/// the Project panel, docs/encore-behavior.md 9.136): each in the order of their names (not the order they were chosen
+/// in, nor the panel's), whatever else is chosen (a video, a subtitle file) left out. Every id must be an asset's.
+fn chosen_for_slideshow(
+    session: &Session,
+    params: &Value,
+) -> Result<(Vec<AssetId>, Vec<AssetId>), String> {
+    let error = || "parameter \"assets\" must be an array of asset ids".to_string();
+    let Some(Value::Array(values)) = opt_value(params, "assets") else {
+        return Err(error());
+    };
+    let mut pictures = Vec::new();
+    let mut sounds = Vec::new();
+    for value in values {
+        let id = value.as_u64().map(AssetId).ok_or_else(error)?;
+        let asset = session
+            .project
+            .assets
+            .get(&id)
+            .ok_or_else(|| format!("asset {} does not exist", id.0))?;
+        match asset.kind {
+            disccraft_project::AssetKind::Image => pictures.push(id),
+            disccraft_project::AssetKind::Audio => sounds.push(id),
+            _ => {}
+        }
+    }
+    // M6.1574: the names in Encore's order (docs/encore-behavior.md 9.137: signs, digits, letters, kana, kanji, without
+    // case or accents, past hyphens), the same names by their ids.
+    let by_name = |list: &mut Vec<AssetId>| {
+        let name = |id: &AssetId| {
+            session
+                .project
+                .assets
+                .get(id)
+                .map_or("", |asset| asset.name.as_str())
+        };
+        list.sort_by(|a, b| disccraft_project::name_order(name(a), name(b)).then(a.0.cmp(&b.0)));
+        // (An asset named twice is one slide.)
+        list.dedup();
+    };
+    by_name(&mut pictures);
+    by_name(&mut sounds);
+    // M6.1573: with how many are chosen, which a slide or a sound refused below does not know.
+    for (chosen, most, what) in [
+        (pictures.len(), disccraft_project::MAX_SLIDES, "slides"),
+        (sounds.len(), disccraft_project::MAX_SOUNDS, "sounds"),
+    ] {
+        if chosen > most {
+            return Err(format!(
+                "a slideshow holds at most {most} {what}: {chosen} are chosen"
+            ));
+        }
+    }
+    for sound in &sounds {
+        crate::undecoded::refuse_undecoded(&session.project, *sound, 0)?;
+    }
+    Ok((pictures, sounds))
+}
+
+/// The new slideshow `id` of `slideshow.create`: its slide duration, then a slide for each of `pictures` and the sounds
+/// `sounds` as its audio, in that order.
+fn fill_new_slideshow(
+    session: &mut Session,
+    id: u64,
+    slide_duration: Option<Tick>,
+    pictures: &[AssetId],
+    sounds: &[AssetId],
+) -> Result<(), String> {
+    let project = &mut session.project;
+    if let Some(duration) = slide_duration {
+        project
+            .set_slideshow_slide_duration(id, duration)
+            .map_err(|error| error.to_string())?;
+    }
+    if !pictures.is_empty() {
+        let duration = project
+            .slideshow(id)
+            .map(|slideshow| slideshow.slide_duration)
+            .ok_or_else(|| format!("slideshow {id} does not exist"))?;
+        let _ = project
+            .insert_slides(id, pictures, None, duration)
+            .map_err(|error| error.to_string())?;
+    }
+    for sound in sounds {
+        let _ = project
+            .add_slideshow_audio(id, *sound)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn run_add_slide(session: &mut Session, params: &Value) -> CommandResult {
@@ -1781,6 +1884,248 @@ mod tests {
         );
         session.undo()?;
         assert_eq!(clips(&session), vec![a, b]);
+        Ok(())
+    }
+
+    /// M6.1573: a new slideshow has every sound chosen for it, 105 as in Encore CS6 (99 were the most: nothing was made).
+    /// More than there may be are refused with the most and how many are chosen.
+    #[test]
+    fn a_new_slideshow_has_all_of_105_sounds() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("lists-slideshow-many-sounds")?;
+        let mut session = Session::new();
+        let mut assets = Vec::new();
+        for number in 0..1_005 {
+            let path = dir.join(format!("s{number:04}.wav"));
+            File::create(&path)?;
+            assets.push(Value::from(session.project.add_asset(&path)?.0));
+        }
+        let picture = dir.join("p.png");
+        File::create(&picture)?;
+        assets.push(Value::from(session.project.add_asset(&picture)?.0));
+        let create = |session: &mut Session, assets: &[Value]| {
+            let assets = Value::Array(assets.to_vec());
+            session.execute("slideshow.create", &obj(&[("assets", assets)]))
+        };
+        let before = session.project.slideshows.len();
+        assert_eq!(
+            create(&mut session, &assets).err().as_deref(),
+            Some("a slideshow holds at most 999 sounds: 1005 are chosen")
+        );
+        assert_eq!(session.project.slideshows.len(), before);
+        for count in [105, 999] {
+            let made = create(&mut session, assets.get(..count).ok_or("no sounds")?)?;
+            let id = value_u64(&made, "slideshow")?;
+            let show = session.project.slideshow(id).ok_or("no slideshow")?;
+            let sounds: Vec<Value> = show.audio_list().iter().map(|id| id.0.into()).collect();
+            assert_eq!(Some(&sounds[..]), assets.get(..count));
+            // One more, added on its own.
+            let last = assets.get(1_000).and_then(Value::as_u64).ok_or("none")?;
+            let more = session
+                .project
+                .add_slideshow_audio(id, disccraft_project::AssetId(last));
+            let refused = more.err().map(|error| error.to_string());
+            let full = "invalid project: a slideshow holds at most 999 sounds";
+            assert_eq!(refused.as_deref(), (count == 999).then_some(full));
+        }
+        Ok(())
+    }
+
+    /// M6.1562 (docs/encore-behavior.md 9.136): Encore's New ▸ Slideshow with assets chosen in the Project panel makes a
+    /// show of them in one step: the pictures are its slides, each the show's slide duration long, in the order of their
+    /// names (not the order they were chosen in), the sounds its audio, a video is left out, and the show is named after
+    /// the first picture (its asset's name, which has no extension), else the first sound. One undo takes it away.
+    #[test]
+    fn a_slideshow_is_made_of_the_chosen_assets() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("lists-slideshow-of-chosen")?;
+        let mut session = Session::new();
+        let mut asset = |name: &str| -> Result<disccraft_project::AssetId, Box<dyn Error>> {
+            let path = dir.join(name);
+            File::create(&path)?;
+            Ok(session.project.add_asset(&path)?)
+        };
+        let p003 = asset("p003.png")?;
+        let p001 = asset("p001.png")?;
+        let upper = asset("P002.png")?;
+        let wav = asset("a.wav")?;
+        let video = asset("v.m2v")?;
+        let chosen = |ids: &[disccraft_project::AssetId]| {
+            Value::Array(ids.iter().map(|id| Value::from(id.0)).collect())
+        };
+        let shows_before = session.project.slideshows.len();
+        let created = session.execute(
+            "slideshow.create",
+            &obj(&[
+                ("assets", chosen(&[p003, wav, video, p001, upper, p003])),
+                ("slideSeconds", Value::from(4)),
+            ]),
+        )?;
+        let id = value_u64(&created, "slideshow")?;
+        let show = session.project.slideshow(id).ok_or("no slideshow")?;
+        assert_eq!(show.name, "p001");
+        let slides: Vec<_> = show.slides.iter().map(|slide| slide.asset).collect();
+        assert_eq!(slides, vec![p001, upper, p003]);
+        assert!(
+            show.slides
+                .iter()
+                .all(|slide| slide.duration == show.slide_duration)
+        );
+        assert_eq!(show.audio_list(), vec![wav]);
+
+        // One undo takes the show away; the assets stay.
+        session.undo()?;
+        assert_eq!(session.project.slideshows.len(), shows_before);
+        assert!(session.project.assets.contains_key(&p001));
+
+        // Only a sound: an empty show named after it, with it as its audio. Only a video, or nothing: the empty
+        // "Untitled Slideshow". A name asked for wins.
+        let sound = session.execute("slideshow.create", &obj(&[("assets", chosen(&[wav]))]))?;
+        let show = session
+            .project
+            .slideshow(value_u64(&sound, "slideshow")?)
+            .ok_or("no slideshow")?;
+        assert_eq!((show.name.as_str(), show.slides.len()), ("a", 0));
+        assert_eq!(show.audio_list(), vec![wav]);
+        for assets in [vec![video], Vec::new()] {
+            let made = session.execute("slideshow.create", &obj(&[("assets", chosen(&assets))]))?;
+            let show = session
+                .project
+                .slideshow(value_u64(&made, "slideshow")?)
+                .ok_or("no slideshow")?;
+            assert!(show.name.starts_with("Untitled Slideshow"), "{}", show.name);
+            assert!(show.slides.is_empty() && show.audio_list().is_empty());
+        }
+        let named = session.execute(
+            "slideshow.create",
+            &obj(&[("assets", chosen(&[p001])), ("name", Value::from("Trip"))]),
+        )?;
+        let show = session
+            .project
+            .slideshow(value_u64(&named, "slideshow")?)
+            .ok_or("no slideshow")?;
+        assert_eq!((show.name.as_str(), show.slides.len()), ("Trip", 1));
+
+        // An id that is no asset's, or not an id, is refused, and nothing is made.
+        let shows = session.project.slideshows.len();
+        for assets in [Value::from(vec![p001.0, 999_999]), Value::from("p001")] {
+            assert!(
+                session
+                    .execute("slideshow.create", &obj(&[("assets", assets)]))
+                    .is_err()
+            );
+        }
+        assert_eq!(session.project.slideshows.len(), shows);
+        Ok(())
+    }
+
+    /// M6.1574 (docs/encore-behavior.md 9.137): New ▸ Slideshow puts the chosen pictures and sounds in Encore's order of
+    /// names: a sign before the digits, the digits as digits ("x10" before "x2"), the letters without case or accents
+    /// and past a hyphen or an apostrophe, a katakana before its hiragana, the kana before the kanji. A show named after
+    /// an asset is numbered when a timeline or a show has that name, as Encore's second "a b" was "a b 2". (The names
+    /// went in their lower-case order, "1" before "_u" and "éa" after "f", and a second show of them had the same name.)
+    #[test]
+    fn a_slideshow_goes_in_encores_order_of_names() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("lists-slideshow-name-order")?;
+        let mut session = Session::new();
+        let mut assets =
+            |names: &[&str]| -> Result<Vec<disccraft_project::AssetId>, Box<dyn Error>> {
+                let mut ids = Vec::new();
+                for name in names {
+                    let path = dir.join(name);
+                    File::create(&path)?;
+                    ids.push(session.project.add_asset(&path)?);
+                }
+                Ok(ids)
+            };
+        let first = assets(&[
+            "亜.png",
+            "あ.png",
+            "ア.png",
+            "z.png",
+            "x9.png",
+            "x2.png",
+            "x10.png",
+            "AC.png",
+            "Ab.png",
+            "aa.png",
+            "1.png",
+            "_u.png",
+            "Zeta.wav",
+            "s9.wav",
+            "s10.wav",
+            "Beta.wav",
+            "alpha.wav",
+        ])?;
+        let second = assets(&[
+            "アイ.png",
+            "ああ.png",
+            "f.png",
+            "eb.png",
+            "éa.png",
+            "a'e.png",
+            "a-d.png",
+            "ac.png",
+            "a1.png",
+            "a b.png",
+        ])?;
+        let chosen = |ids: &[disccraft_project::AssetId]| {
+            Value::Array(ids.iter().map(|id| Value::from(id.0)).collect())
+        };
+        let named = |session: &Session, ids: Vec<disccraft_project::AssetId>| -> Vec<String> {
+            ids.iter()
+                .filter_map(|id| session.project.assets.get(id))
+                .map(|asset| asset.name.clone())
+                .collect()
+        };
+        let made = |session: &mut Session,
+                    ids: &[disccraft_project::AssetId]|
+         -> Result<u64, Box<dyn Error>> {
+            let created = session.execute("slideshow.create", &obj(&[("assets", chosen(ids))]))?;
+            value_u64(&created, "slideshow")
+        };
+        let id = made(&mut session, &first)?;
+        let show = session.project.slideshow(id).ok_or("no slideshow")?;
+        let (name, slides, sounds) = (
+            show.name.clone(),
+            show.slides.iter().map(|slide| slide.asset).collect(),
+            show.audio_list(),
+        );
+        assert_eq!(
+            named(&session, slides),
+            [
+                "_u", "1", "aa", "Ab", "AC", "x10", "x2", "x9", "z", "ア", "あ", "亜"
+            ]
+        );
+        assert_eq!(
+            named(&session, sounds),
+            ["alpha", "Beta", "s10", "s9", "Zeta"]
+        );
+        assert_eq!(name, "_u");
+        let id = made(&mut session, &second)?;
+        let show = session.project.slideshow(id).ok_or("no slideshow")?;
+        let slides = show.slides.iter().map(|slide| slide.asset).collect();
+        assert_eq!(
+            named(&session, slides),
+            [
+                "a b", "a1", "ac", "a-d", "a'e", "éa", "eb", "f", "ああ", "アイ"
+            ]
+        );
+
+        // The same pictures again: "_u 2"; the sounds alone: "alpha", then "alpha 2". A name asked for is kept as it is.
+        let again = made(&mut session, &first)?;
+        let name =
+            |session: &Session, id| session.project.slideshow(id).map(|show| show.name.clone());
+        assert_eq!(name(&session, again).as_deref(), Some("_u 2"));
+        let sounds = first.get(12..).ok_or("no sounds")?;
+        let alone = made(&mut session, sounds)?;
+        assert_eq!(name(&session, alone).as_deref(), Some("alpha"));
+        let after = made(&mut session, sounds)?;
+        assert_eq!(name(&session, after).as_deref(), Some("alpha 2"));
+        let typed = session.execute(
+            "slideshow.create",
+            &obj(&[("assets", chosen(sounds)), ("name", Value::from("alpha"))]),
+        )?;
+        let typed = value_u64(&typed, "slideshow")?;
+        assert_eq!(name(&session, typed).as_deref(), Some("alpha"));
         Ok(())
     }
 

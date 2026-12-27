@@ -24,6 +24,15 @@ use disccraft_project::{AssetId, Project, Tick, Timeline, TimelineId};
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[cfg(test)]
+thread_local! {
+    /// M6.1568: the pictures of timelines the Project Preview showed on this thread, one for each clip (or the black up to
+    /// one): where it ends on the timeline, and the time of its last picture shown; for a test to tell whether it fell
+    /// behind (a clip not shown up to its last picture), and to say what was shown.
+    pub(crate) static SHOWN: std::cell::RefCell<Vec<(Option<f64>, f64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// プレビューで再生しているタイトル。
 pub(crate) struct PreviewPlayback {
     /// 再生を始めた VM の場所（タイトル、チャプター）。
@@ -206,6 +215,48 @@ impl PreviewPlayback {
 }
 
 #[cfg(test)]
+impl DiscCraftApp {
+    /// M6.1576: where the preview's playback is, in words, for a test that waits too long for it: where it plays and what
+    /// comes after it, its picture, its player and the one made ready ([`Player::told`]), what it came after, and the
+    /// status bar.
+    pub(crate) fn preview_told(&self) -> String {
+        let told = |player: Option<&Player>| player.map_or_else(|| "none".to_owned(), Player::told);
+        let before = self.preview_before.as_ref().map(|before| {
+            let ended = &before.ended;
+            format!(
+                "length {:.3}, left {}, player {}",
+                ended.length,
+                ended.left,
+                told(ended.player.as_ref())
+            )
+        });
+        let Some(playback) = self.preview_playback.as_ref() else {
+            return format!(
+                "no playback; motion menu {}, before {before:?}, status {:?}",
+                self.preview_motion.is_some(),
+                self.status
+            );
+        };
+        let next = playback.next.as_ref().map(|next| match next.player() {
+            Some((player, length)) => format!("{length:.3} s, {}", player.told()),
+            None => "nothing".to_owned(),
+        });
+        format!(
+            "at {:?}, follows {:?}, clip {:?}, length {:.3}, picture {:?}, player {}, next {next:?}, slides {}, before \
+             {before:?}, status {:?}",
+            playback.at,
+            playback.follows,
+            playback.clip,
+            playback.length,
+            playback.frame.as_ref().map(|(_, seconds)| *seconds),
+            told(playback.player.as_ref()),
+            playback.slides.is_some(),
+            self.status
+        )
+    }
+}
+
+#[cfg(test)]
 impl PreviewPlayback {
     /// Whether what comes next is ready: nothing (`None`) before it was looked at.
     pub(crate) fn has_ready(&self) -> Option<bool> {
@@ -215,6 +266,32 @@ impl PreviewPlayback {
     /// Where on the timeline the clip that plays ends, and the time of the picture shown.
     pub(crate) fn end_and_place(&self) -> (Option<f64>, Option<f64>) {
         (self.clip.1, self.frame.as_ref().map(|frame| frame.1))
+    }
+}
+
+impl PreviewPlayback {
+    /// M6.1585: of a clip without a length of its own, how long it plays, once its file is open: its sound ends there (and what
+    /// comes after it goes on from there).
+    fn learn_length(&mut self) {
+        if self.clip.1.is_none()
+            && self.length <= 0.0
+            && let Some(length) = self.player.as_ref().and_then(Player::length)
+        {
+            self.length = length;
+            if let Some(out) = &self.out {
+                out.ends(length);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl DiscCraftApp {
+    /// M6.1585: where the clock of the slideshow that plays stopped, while the preview is paused (seconds of the show): where
+    /// its sound goes on from.
+    pub(crate) fn preview_show_paused_at(&self) -> Option<f64> {
+        let play = self.preview_playback.as_ref()?.slides.as_ref()?;
+        play.began.is_none().then_some(play.offset)
     }
 }
 
@@ -1562,10 +1639,18 @@ impl DiscCraftApp {
         let Some(playback) = self.preview_playback.as_mut() else {
             return;
         };
+        playback.learn_length();
         let Some(player) = playback.player.as_ref() else {
             return;
         };
         let (frame, status) = player.poll();
+        // M6.1576: a picture that could not be made: the one before it stays up, and the title goes on; said once.
+        if let Some(message) = player.take_unmade() {
+            self.status = tlf!(
+                "Cannot play: {message}",
+                message = crate::undecoded::error_words(&message)
+            );
+        }
         if let Some(frame) = frame
             && let (Ok(width), Ok(height)) =
                 (usize::try_from(frame.width), usize::try_from(frame.height))
@@ -1575,7 +1660,17 @@ impl DiscCraftApp {
             let texture = ctx.load_texture("preview_frame", image, egui::TextureOptions::LINEAR);
             crate::app::count_shown_frame();
             // The time on the timeline: the clip's file plays from the clip's in point.
-            playback.frame = Some((texture, frame.seconds + playback.clip.0));
+            let seconds = frame.seconds + playback.clip.0;
+            playback.frame = Some((texture, seconds));
+            #[cfg(test)]
+            SHOWN.with(|shown| {
+                let mut shown = shown.borrow_mut();
+                let now = (playback.clip.1, seconds);
+                match shown.last_mut() {
+                    Some(last) if last.0 == now.0 => *last = now,
+                    _ => shown.push(now),
+                }
+            });
         }
         // A parental alternative that has played to its end (M13.19): the title goes on at the next chapter (the
         // VM is told, and the playback starts there), or after the last chapter ends.
@@ -1627,14 +1722,24 @@ impl DiscCraftApp {
         // What played has reached its end: the clip's out point, its playlist entry's end, its file's.
         if left || status == PlayerStatus::Ended {
             let position = playback.frame.as_ref().map(|(_, seconds)| *seconds);
-            let (id, clip_end) = (playback.timeline, playback.clip.1);
+            let (id, (offset, clip_end)) = (playback.timeline, playback.clip);
+            // (Where its file's playback ended, on the timeline; else the end of the last picture shown.)
+            let file_end = player.file_end().map(|end| end + offset);
+            let file_end = file_end.or_else(|| position.map(|at| at + 2.0 * half_frame));
             let mut follows = playback.follows;
-            // (A clip without a length of its own: its file's end is known now.)
+            // (A clip without a length of its own: its file's end is known now.) M6.1585: where its player ended (past the last
+            // picture shown when the last pictures could not be made), and once the window knows how long the clip is, which
+            // the playback from there needs: it played the clip again from its last picture that was made, and while its
+            // length was not known, from its start, for good.
             if clip_end.is_none()
-                && let (Some(id), Some(position)) = (id, position)
-                && position < self.timeline_seconds(id) - 2.0 * half_frame
+                && let (Some(id), Some(end)) = (id, file_end)
+                && end < self.timeline_seconds(id) - half_frame
+                && self
+                    .timeline_clips(id)
+                    .iter()
+                    .all(|clip| clip.duration > 0.0)
             {
-                follows = Follows::Clip(position + 0.1 * half_frame);
+                follows = Follows::Clip(end);
             }
             // M6.1521: the sound goes on on the output that is open; M6.1528: with what was made ready.
             let ended = self.preview_playback.take();
@@ -1789,8 +1894,11 @@ impl DiscCraftApp {
         };
         let (title, chapter) = playback.at;
         let streams = (playback.streams.0, playback.streams.1, self.preview.variant);
-        let clip = |play| match play {
-            TitlePlay::Timeline(play) => ready_clip(play.stretch, rate),
+        let clip = |app: &Self, play| match play {
+            TitlePlay::Timeline(play) => {
+                let still = app.preview_still(play.id, &play.stretch);
+                ready_clip(play.stretch, rate, still)
+            }
             _ => None,
         };
         let goes_on = match playback.follows {
@@ -1798,7 +1906,7 @@ impl DiscCraftApp {
                 let kept = Some(playback.entries.clone());
                 let play = self.title_play((title, chapter), Some(next), streams, kept);
                 return NextUp {
-                    clip: clip(play),
+                    clip: clip(self, play),
                     ..NextUp::default()
                 };
             }
@@ -1810,7 +1918,7 @@ impl DiscCraftApp {
                 };
                 let play = self.title_play((title, entry), None, streams, Some(order));
                 return NextUp {
-                    clip: clip(play),
+                    clip: clip(self, play),
                     ..NextUp::default()
                 };
             }
@@ -1851,8 +1959,9 @@ impl DiscCraftApp {
         match self.title_play(at, None, streams, None) {
             TitlePlay::Timeline(play) => {
                 let order = play.order.clone();
+                let still = self.preview_still(play.id, &play.stretch);
                 NextUp {
-                    clip: ready_clip(play.stretch, rate),
+                    clip: ready_clip(play.stretch, rate, still),
                     order,
                     ..NextUp::default()
                 }
@@ -1863,6 +1972,22 @@ impl DiscCraftApp {
             },
             TitlePlay::Alternative(..) | TitlePlay::Nothing => NextUp::default(),
         }
+    }
+
+    /// M6.1585: what makes the picture of the still clip of timeline `id` that `stretch` plays, if it is one (of the disc
+    /// previewed, when the timeline is its own), on its player's thread.
+    fn preview_still(
+        &self,
+        id: TimelineId,
+        stretch: &crate::playback::Stretch,
+    ) -> Option<disccraft_engine::StillClip> {
+        let project = match self.session.previewed() {
+            Some(disc) if self.session.project.timeline(id).is_none() => disc,
+            _ => &self.session.project,
+        };
+        stretch
+            .still
+            .and_then(|index| disccraft_engine::still_clip(project, id, index))
     }
 
     /// The sound of slideshow `show` from its slide `slide` (from 1) on, made ready; its picture is asked for too.
@@ -2023,7 +2148,7 @@ impl DiscCraftApp {
                 };
                 let still = stretch
                     .still
-                    .and_then(|index| disccraft_engine::still_clip_frame(project, id, index));
+                    .and_then(|index| disccraft_engine::still_clip(project, id, index));
                 stretch.player(still, audio)
             }
         };
@@ -2230,7 +2355,7 @@ impl DiscCraftApp {
             .filter(|_| !in_gap)
             .and_then(|(span, _)| self.still_clip_at(id, &clips, &span))
             .map(|(index, _)| index)
-            .filter(|index| disccraft_engine::still_clip_frame(project, id, *index).is_some());
+            .filter(|index| disccraft_engine::still_clip(project, id, *index).is_some());
         let timed = in_gap || still.is_some();
         // Where the player starts in the file, and how a time in the file becomes a time on the timeline.
         let (file_from, offset, clip_end) = match clip {
@@ -2953,6 +3078,7 @@ mod tests {
             video: AssetId(video),
             more_video: Vec::new(),
             video_gaps: Vec::new(),
+            end_gap: 0,
             still_scales: Vec::new(),
             subtitle_colors: None,
             subtitle_color_set_name: None,

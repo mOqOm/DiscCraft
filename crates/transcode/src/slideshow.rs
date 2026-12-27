@@ -14,11 +14,13 @@ use crate::audio;
 use crate::moving_slide::MovingSlide;
 use crate::picture::{
     FOUR_THREE, PIPELINE_DEPTH, SIXTEEN_NINE, TakePicture, Target, disc_target, encode_pictures,
-    on_the_pictures_threads, picture_pool,
+    encode_pictures_to, on_the_pictures_threads, picture_pool,
 };
 use crate::source::Source;
 use crate::{TranscodeError, TranscodeOptions, TranscodeOutput, io_error};
 
+#[cfg(test)]
+mod black_tail;
 mod pieces;
 mod viewed;
 
@@ -356,8 +358,18 @@ pub fn render_slideshow_hd(
     let parts = kept
         .map(|_| pieces::ShowParts::of(slides, transition, PieceCanvas::Hd(options)))
         .transpose()?;
+    let black = black_after(slides, &frame_counts, canvas)?;
     let encode =
         |frames: Range<u64>, encoder: &mut crate::hd::H264Frames, written: &mut dyn FnMut(u64)| {
+            // M6.1588: the black after the last slide ends every stream that has it (the show's, its last section's, and
+            // a part of it encoded again), and is written to its end at once.
+            let (drawn, black) = match &black {
+                Some((start, rgb)) if frames.end > *start => {
+                    let run = frames.start.max(*start)..frames.end.min(total_frames);
+                    (frames.start..run.start, Some((run, rgb)))
+                }
+                _ => (frames, None),
+            };
             let mut done = 0u64;
             let mut shown = None;
             for_each_frame(
@@ -365,7 +377,7 @@ pub fn render_slideshow_hd(
                 &frame_counts,
                 transition,
                 canvas,
-                frames,
+                drawn,
                 &mut |rgb, still| {
                     // M6.925: a slide's own picture is converted once, not for every frame it is held.
                     if still.is_some() && still == shown {
@@ -378,7 +390,13 @@ pub fn render_slideshow_hd(
                     written(done);
                     crate::check_stop()
                 },
-            )
+            )?;
+            if let Some((run, rgb)) = black {
+                let count = run.end.saturating_sub(run.start);
+                encoder.push_rgb_to_end(rgb, count)?;
+                written(done.saturating_add(count));
+            }
+            crate::check_stop()
         };
     // M6.1292: an interlaced stream's two fields are two moments in the transitions, coded and their colours made as
     // such (a moving menu's are so too). M6.1313: an NTSC SD Blu-ray's the bottom one first.
@@ -458,6 +476,29 @@ pub fn render_slideshow_hd(
     }
     progress(1.0);
     Ok(total_frames)
+}
+
+/// M6.1588: where the black after the last slide starts ([`SlideInput::black`]), and its picture on `canvas` (as the slide
+/// draws it); `None` without it.
+fn black_after(
+    slides: &[SlideInput],
+    frame_counts: &[u64],
+    canvas: Canvas,
+) -> Result<Option<(u64, Vec<u8>)>, TranscodeError> {
+    let Some(last) = slides.len().checked_sub(1) else {
+        return Ok(None);
+    };
+    if !slides.get(last).is_some_and(SlideInput::is_black) {
+        return Ok(None);
+    }
+    let Some(start) = slide_starts(frame_counts).get(last).copied() else {
+        return Ok(None);
+    };
+    match slides.get(last).map(|slide| OpenSlide::new(slide, canvas)) {
+        Some(Ok(OpenSlide::Still(rgb))) => Ok(Some((start, rgb))),
+        Some(Err(error)) => Err(error),
+        _ => Ok(None),
+    }
 }
 
 /// Each slide's frames, their sum, and the show's length in seconds. M6.802: a slide starts on the frame nearest to its
@@ -600,10 +641,35 @@ fn encode_slideshow_video(
         gop_starts: slide_starts(frame_counts),
         ..options.clone()
     };
+    // M6.1588: a DVD's black after the last slide, held.
+    if !canvas.fields
+        && let Some((start, rgb)) = black_after(slides, frame_counts, canvas)?
+        && start > 0
+        && start < total_frames
+    {
+        let black = rgb_to_frame420(
+            canvas_side(canvas.width)?,
+            canvas_side(canvas.height)?,
+            &rgb,
+        )
+        .map_err(|error| TranscodeError::Encode(error.to_string()))?;
+        let show = (slides, frame_counts, transition, canvas);
+        let held = held_black(
+            show,
+            (start, &black),
+            video_out,
+            (&options, max_bitrate),
+            total_frames,
+            progress,
+        )?;
+        if held {
+            return Ok(total_frames);
+        }
+    }
     // M6.803: coded as a title's video is (its GOPs, B pictures and rate control). M6.1313: an SD Blu-ray's two fields
     // as two moments, an NTSC one's bottom field first; a DVD's whole frames.
     encode_pictures(
-        &mut |_, take| each_frame420(slides, frame_counts, transition, canvas, take),
+        &mut |_, take| each_frame420(slides, frame_counts, transition, canvas, 0..u64::MAX, take),
         canvas.fields.then_some(!canvas.bottom_first),
         video_out,
         &options,
@@ -614,19 +680,115 @@ fn encode_slideshow_video(
     Ok(total_frames)
 }
 
-/// Gives every frame of a slideshow on `canvas` to `take` as an encoder wants it, with its number. They are made on a
-/// thread of their own, a few ahead of `take`.
+/// A side of `canvas` (pixels) as a frame's.
+fn canvas_side(side: u32) -> Result<u16, TranscodeError> {
+    u16::try_from(side).map_err(|_| unsupported("output frame too large"))
+}
+
+/// The most bytes of the I picture that a DVD's black after a slideshow's last slide is held with (as a still in a
+/// title's video is, dvd's `MOST_OF_A_STILL`).
+const MOST_OF_THE_BLACK: usize = 56 * 1024;
+
+/// M6.1588: [`encode_slideshow_video`] of a DVD's show whose last slide is the black after the others (from frame `start`,
+/// `black` as the encoder takes it): the frames before it encoded as a stream of their own, and the black's held after
+/// them, in groups as long as the encoder's, each of an I picture and P pictures that repeat it, as a still goes on
+/// in a title's video ([`disccraft_mpeg2venc::hold_still`]). The black had been encoded picture by picture: the 21
+/// seconds after a 9-second show took longer than its slides. `false`, with the file to be written again, when the
+/// black cannot be held so.
+fn held_black(
+    (slides, frame_counts, transition, canvas): (&[SlideInput], &[u64], Transition, Canvas),
+    (start, black): (u64, &Frame420),
+    video_out: &Path,
+    (options, max_bitrate): (&TranscodeOptions, u32),
+    total_frames: u64,
+    progress: &mut dyn FnMut(f32),
+) -> Result<bool, TranscodeError> {
+    const SEQUENCE_END: [u8; 4] = [0, 0, 1, 0xB7];
+    let options = TranscodeOptions {
+        gop_starts: options
+            .gop_starts
+            .iter()
+            .copied()
+            .filter(|first| *first < start)
+            .collect(),
+        ..options.clone()
+    };
+    let io = |error: std::io::Error| io_error(video_out, error);
+    let mut writer = BufWriter::new(File::create(video_out).map_err(io)?);
+    // The pictures of the slides' last group (decoding order, each with the headers before it).
+    let mut group: Vec<Vec<u8>> = Vec::new();
+    let share = start as f32 / total_frames.max(1) as f32;
+    encode_pictures_to(
+        &mut |piece| {
+            // The end of the stream: after the black.
+            if piece == SEQUENCE_END {
+                return Ok(());
+            }
+            if starts_a_group(piece) {
+                group.clear();
+            }
+            group.push(piece.to_vec());
+            writer.write_all(piece).map_err(io)
+        },
+        &mut |_, take| each_frame420(slides, frame_counts, transition, canvas, 0..start, take),
+        None,
+        &options,
+        (max_bitrate, None),
+        start,
+        &mut |fraction| progress(fraction * share),
+    )?;
+    let units: Vec<&[u8]> = group.iter().map(Vec::as_slice).collect();
+    let count = usize::try_from(total_frames.saturating_sub(start)).unwrap_or(usize::MAX);
+    let longest = usize::from(crate::picture::gop_size(&options, max_bitrate));
+    let held = units.first().and_then(|first| {
+        disccraft_mpeg2venc::hold_still(&units, first, black, (count, longest), MOST_OF_THE_BLACK)
+    });
+    let Some(held) = held.filter(|held| held.len() == count) else {
+        return Ok(false);
+    };
+    for picture in &held {
+        crate::check_stop()?;
+        writer.write_all(&picture.data).map_err(io)?;
+    }
+    writer.write_all(&SEQUENCE_END).map_err(io)?;
+    writer.flush().map_err(io)?;
+    progress(1.0);
+    Ok(true)
+}
+
+/// Whether `picture` (a coded picture with the headers before it) starts a group of pictures.
+fn starts_a_group(picture: &[u8]) -> bool {
+    // The headers before the picture's own (13818-2 6.2.3: 00 00 01 00).
+    let mut at = 0;
+    while let Some(code) = picture.get(at..).and_then(|rest| {
+        rest.windows(4)
+            .position(|code| code.starts_with(&[0, 0, 1]))
+    }) {
+        let place = at.saturating_add(code);
+        match picture.get(place.saturating_add(3)) {
+            Some(0xB8) => return true,
+            Some(0x00) | None => return false,
+            _ => at = place.saturating_add(4),
+        }
+    }
+    false
+}
+
+/// Gives every frame of a slideshow on `canvas` that is one of `frames` to `take` as an encoder wants it, with its number.
+/// They are made on a thread of their own, a few ahead of `take`.
 fn each_frame420(
     slides: &[SlideInput],
     frame_counts: &[u64],
     transition: Transition,
     canvas: Canvas,
+    frames: Range<u64>,
     take: &mut TakePicture<'_>,
 ) -> Result<(), TranscodeError> {
     let width = u16::try_from(canvas.width).map_err(|_| unsupported("output width too large"))?;
     let height =
         u16::try_from(canvas.height).map_err(|_| unsupported("output height too large"))?;
     let (sender, made) = std::sync::mpsc::sync_channel(PIPELINE_DEPTH);
+    let first = frames.start;
     std::thread::scope(|scope| {
         // M6.1095: not on the pictures' threads, as it was, but giving them its pictures one by one: it waits for the
         // slides, which are opened there, and for the encoder. Two shows at a time on a PC with two such threads (up to
@@ -639,7 +801,7 @@ fn each_frame420(
                 frame_counts,
                 transition,
                 canvas,
-                0..u64::MAX,
+                frames,
                 &mut |rgb, still| {
                     let frame = match (still, &held) {
                         (Some(index), Some((at, frame))) if *at == index => Arc::clone(frame),
@@ -664,14 +826,28 @@ fn each_frame420(
             )
         });
         // Dropped before the maker is waited for, so that it sees the channel closed when `take` fails.
-        let taken = (0_u64..)
-            .zip(made)
-            .try_for_each(|(number, frame)| take(number, &frame));
+        let taken = (first..).zip(made).try_for_each(|(number, frame)| {
+            #[cfg(test)]
+            FRAMES_TAKEN.with(|taken| taken.set(taken.get().saturating_add(1)));
+            take(number, &frame)
+        });
         let made = maker
             .join()
             .unwrap_or_else(|_| Err(TranscodeError::Encode("a slide crashed".to_string())));
         taken.and(made)
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// M6.1588: the frames of a show [`each_frame420`] gave an encoder on this thread.
+    static FRAMES_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// M6.1588: the frames of a show [`each_frame420`] gave an encoder on this thread (for tests).
+#[cfg(test)]
+fn frames_taken() -> u64 {
+    FRAMES_TAKEN.with(std::cell::Cell::get)
 }
 
 /// The slides opened before they are shown, two at a time: reading a photo of many pixels takes about as long as coding
@@ -1595,11 +1771,7 @@ fn write_slideshow_audio(
         write_silent_wav(audio_out, frames_usize)?;
         return Ok(());
     }
-    let sources = audio
-        .iter()
-        .map(|path| Source::open_audio_or_extracted(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    let _ = crate::audio::write_audio_sequence(&sources, sample_frames, loop_audio, audio_out)?;
+    let _ = crate::audio::write_audio_sequence(audio, sample_frames, loop_audio, audio_out)?;
     Ok(())
 }
 
@@ -3363,6 +3535,7 @@ mod tests {
                 &[25, 25],
                 dissolve,
                 disc_canvas(standard, false, false),
+                0..u64::MAX,
                 &mut |_, frame| {
                     let at = |line: usize| {
                         frame

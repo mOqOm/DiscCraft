@@ -131,9 +131,8 @@ pub(crate) fn layer_break(
                 Some(sector) => sector,
                 None => {
                     let starts = image_cell_starts(image, video_ts)?;
-                    choose_layer_break(total_sectors, &starts).ok_or_else(|| {
-                        "the image needs a dual-layer disc but no title's video is between its middle and the end of layer 0, where the layer break goes: set the layer break by hand".to_string()
-                    })?
+                    choose_layer_break(total_sectors, &starts)
+                        .ok_or_else(|| no_break_words(total_sectors))?
                 }
             }
         }
@@ -146,6 +145,21 @@ pub(crate) fn layer_break(
         place: describe(image, video_ts, sector, dvd)?,
         requested_90k: manual.map(|(_, _, requested)| requested),
     }))
+}
+
+/// Why an image of `total` sectors that needs two layers has no layer break. M6.1569: of one larger than two layers no
+/// break is any good (it was told to set one by hand).
+fn no_break_words(total: u32) -> String {
+    let most = u64::from(LAYER0_MAX_SECTORS) * 2;
+    if u64::from(total) > most {
+        return format!(
+            "the disc came out at {} bytes, more than a dual-layer DVD holds ({} bytes), so no image of it can be made: \
+             lower the video's bit rate or take something off the disc (what was converted stays for the next build)",
+            u64::from(total) * 2048,
+            most * 2048
+        );
+    }
+    "the image needs a dual-layer disc but no title's video is between its middle and the end of layer 0, where the layer break goes: set the layer break by hand".to_string()
 }
 
 /// M6.1483: where the build of `project` puts the automatic layer break of its dual-layer image `image` (`dvd` built for
@@ -620,5 +634,17 @@ mod tests {
         assert_eq!(super::layer_break_for(&project, &image), Some(3));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// M6.1569: a disc larger than two layers is said to be so (it was told to set its layer break by hand, which cannot
+    /// help); one of two layers with no place for the break as before.
+    #[test]
+    fn a_disc_larger_than_two_layers_is_said_to_be() {
+        let most = super::LAYER0_MAX_SECTORS * 2;
+        let words = super::no_break_words(most + 1);
+        assert!(words.contains("8547993600 bytes"), "{words}");
+        assert!(words.contains("holds (8547991552 bytes)"), "{words}");
+        assert!(!words.contains("by hand"), "{words}");
+        assert!(super::no_break_words(most).contains("set the layer break by hand"));
     }
 }

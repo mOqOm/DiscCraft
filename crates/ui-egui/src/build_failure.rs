@@ -29,6 +29,8 @@ pub(crate) enum SystemError {
     InUse,
     Missing,
     TooLong,
+    /// M6.1597: a drive that did not answer, or whose connection was lost (a network drive's, for example).
+    Network,
 }
 
 impl SystemError {
@@ -51,6 +53,14 @@ impl SystemError {
             (true, 2 | 3 | 21) | (false, 2) => Self::Missing,
             // ERROR_FILENAME_EXCED_RANGE; ENAMETOOLONG of Linux and macOS.
             (true, 206) | (false, 36 | 63) => Self::TooLong,
+            // M6.1597: ERROR_REM_NOT_LIST, ERROR_BAD_NETPATH, ERROR_NETWORK_BUSY, ERROR_DEV_NOT_EXIST, ERROR_UNEXP_NET_ERR,
+            // ERROR_NETNAME_DELETED, ERROR_BAD_NET_NAME, ERROR_SEM_TIMEOUT, ERROR_NO_NETWORK, ERROR_NETWORK_UNREACHABLE,
+            // ERROR_HOST_UNREACHABLE, ERROR_NOT_CONNECTED. Elsewhere ENETDOWN, ENETUNREACH, ENOTCONN, ETIMEDOUT,
+            // EHOSTDOWN, EHOSTUNREACH and ESTALE, as Linux numbers them, then as macOS does.
+            (true, 51 | 53 | 54 | 55 | 59 | 64 | 67 | 121 | 1222 | 1231 | 1232 | 2250)
+            | (false, 100 | 101 | 107 | 110 | 112 | 113 | 116 | 50 | 51 | 57 | 60 | 64 | 65 | 70) => {
+                Self::Network
+            }
             _ => return None,
         })
     }
@@ -74,6 +84,9 @@ impl SystemError {
                     "The path of a file is too long for the system. Choose a Location with a shorter path."
                 )
             }
+            Self::Network => tl!(
+                "The drive the build reads or writes did not answer, or the connection to it was lost. Connect it and build again, or choose a Location on another drive."
+            ),
         }
     }
 }
@@ -132,6 +145,13 @@ fn words_of(error: &str) -> Option<String> {
             disccraft_build::WRITES_THERE,
             tl!(
                 "Another build writes the disc to the same Location now. Wait until it ends, or choose another Location."
+            ),
+        ),
+        // M6.1579: the image an earlier build made is read-only (it was "may not write there", which says nothing of it).
+        (
+            disccraft_build::READ_ONLY_IMAGE,
+            tl!(
+                "The image built before at the Location is read-only, so the build cannot replace it. Clear its read-only setting, or choose another file name."
             ),
         ),
         (
@@ -259,8 +279,32 @@ mod tests {
         assert_eq!(of(32, true), Some(SystemError::InUse));
         assert_eq!(of(3, true), Some(SystemError::Missing));
         assert_eq!(of(206, true), Some(SystemError::TooLong));
+        // M6.1597: ERROR_NETNAME_DELETED and ERROR_SEM_TIMEOUT; ETIMEDOUT and ESTALE of Linux and of macOS.
+        for (number, windows) in [
+            (64, true),
+            (121, true),
+            (110, false),
+            (116, false),
+            (60, false),
+            (70, false),
+        ] {
+            assert_eq!(of(number, windows), Some(SystemError::Network), "{number}");
+        }
         // (28 is "the printer is out of paper" on Windows, 112 "the host is down" on Linux.)
-        assert_eq!((of(28, true), of(112, false)), (None, None));
+        assert_eq!(
+            (of(28, true), of(112, false)),
+            (None, Some(SystemError::Network))
+        );
+        let lost = if cfg!(windows) { 64 } else { 110 };
+        assert_eq!(
+            words_of(&format!(
+                "I/O error for \\\\nas\\disc: gone (os error {lost})"
+            ))
+            .as_deref(),
+            Some(tl!(
+                "The drive the build reads or writes did not answer, or the connection to it was lost. Connect it and build again, or choose a Location on another drive."
+            ))
+        );
         assert_eq!(words_of("mux error: mux rate exceeded at 2.5 s"), None);
         assert_eq!(words_of("I/O error for D:/x: something (os error x)"), None);
     }
@@ -299,6 +343,27 @@ mod tests {
                 "Another build writes the disc to the same Location now. Wait until it ends, or choose another Location."
             ))
         );
+    }
+
+    /// M6.1579: an image built before that is read-only is told as that, not as a place DiscCraft may not write to (the
+    /// system's "access is denied", os error 5, is in the engine's words of one made read-only while the build ran).
+    #[test]
+    fn a_read_only_image_is_told() {
+        let words = tl!(
+            "The image built before at the Location is read-only, so the build cannot replace it. Clear its read-only setting, or choose another file name."
+        );
+        for error in [
+            format!(
+                "ISO: D:\\disc.iso: {}, so the build cannot replace it: clear its read-only setting, or choose another file name",
+                disccraft_build::READ_ONLY_IMAGE
+            ),
+            format!(
+                "ISO: D:\\disc.iso: {} (os error 5)",
+                disccraft_build::READ_ONLY_IMAGE
+            ),
+        ] {
+            assert_eq!(words_of(&error).as_deref(), Some(words), "{error}");
+        }
     }
 
     /// M6.1146: a build that fails for something a user can meet says it in the window's language (the dialog had the

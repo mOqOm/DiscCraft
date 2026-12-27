@@ -1871,7 +1871,8 @@ pub(crate) struct MotionPlay {
     number: Option<u64>,
     /// Whether it is a motion menu.
     moves: bool,
-    /// When it started, whether its player has come to its end, and why that stopped, when it could not go on.
+    /// When it started, whether its player has come to its end, and why that stopped, when it could not go on (M6.1576: or why
+    /// a picture of it could not be made, and it went on), to be said.
     began: std::time::Instant,
     over: bool,
     failed: Option<String>,
@@ -1949,6 +1950,10 @@ impl MotionPlay {
             return;
         };
         let (frame, status) = player.poll();
+        // M6.1576: a picture that could not be made: the one before it stays up, and the menu goes on; said once.
+        if let Some(error) = player.take_unmade() {
+            self.failed = Some(error);
+        }
         if let Some(frame) = frame {
             let (width, height) = (frame.width as usize, frame.height as usize);
             self.shown = Some(frame.seconds);

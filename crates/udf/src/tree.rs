@@ -246,6 +246,18 @@ pub fn write_udf250_iso_making(
     })
 }
 
+/// The sectors of the image [`write_udf250_iso_with_dirs`] writes of `files` and `dirs`, without writing it (M6.1569: how
+/// large a disc folder is on the disc).
+///
+/// # Errors
+///
+/// As [`write_udf250_iso_with_dirs`] for files an image cannot hold.
+pub fn udf250_iso_sectors(files: &[TreeFile], dirs: &[String]) -> Result<u32, UdfError> {
+    let mut tree = build_tree(files, &[])?;
+    add_directories(&mut tree, dirs)?;
+    Ok(plan_layout(&mut tree)?.image_sectors)
+}
+
 fn validate_path(path: &str) -> Result<Vec<&str>, UdfError> {
     if path.contains('\\') {
         return Err(invalid("backslash in image path"));

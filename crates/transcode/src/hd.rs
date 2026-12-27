@@ -3236,11 +3236,23 @@ fn scan_range(
     Ok(scan)
 }
 
-/// What a conversion of `source` takes of the computer, its encoder about as much memory as 100 of its pictures do (measured,
-/// as a stretch: 700 MB from 1080p to 1080p, 1.6 GB from 4K to 720p).
+/// What a conversion of `source` takes of the computer ([`encoder_memory`]).
 fn needs(source: &Source, options: &HdOptions) -> Needs {
-    let picture = u64::from(options.width) * u64::from(options.height) * 3 / 2;
-    Needs::of(source, Work::Hd, picture.saturating_mul(100))
+    Needs::of(
+        source,
+        Work::Hd,
+        encoder_memory((options.width, options.height)),
+    )
+}
+
+/// The memory of an encoder of pictures of `size` (width, height), bytes: about as much as 170 of them. M6.1563: a stretch
+/// from 1080p H.264 to 1080p took 872 MiB with the pictures decoded ahead for it (two at a time 2.2 GiB, eight 7.3 GiB), where
+/// 0.7 GB was counted, with 100 (M6.1050 measured 700 MB, and 1.6 GB from 4K to 720p, now counted 1.8 GB): on a computer of
+/// 16 GB with 8 GB free, eight were encoded at a time, where the conversions are to take 6 GB.
+pub(crate) fn encoder_memory((width, height): (u32, u32)) -> u64 {
+    const PICTURES: u64 = 170;
+    let picture = u64::from(width) * u64::from(height) * 3 / 2;
+    picture.saturating_mul(PICTURES)
 }
 
 /// `frames` pictures of `source` from `range_start` to `picture`, in display order with their numbers: each decoded,
@@ -3675,6 +3687,35 @@ pub struct H264Frames {
     quantiser: Option<u8>,
     /// M6.1300: each access unit's presentation and decode time in frames from the stream's first.
     times: Vec<(i64, i64)>,
+    /// M6.1588: the stream ended with [`H264Frames::push_rgb_to_end`]'s pictures, the encoder flushed.
+    ended: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// M6.1588: the pictures [`H264Frames`] gave an encoder on this thread.
+    static PICTURES_ENCODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// M6.1588: [`H264Frames::push_rgb_to_end`] encodes each of its pictures on this thread.
+    static EVERY_PICTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// M6.1588: the pictures [`H264Frames`] gave an encoder on this thread (for tests).
+#[cfg(test)]
+pub(crate) fn pictures_encoded() -> u64 {
+    PICTURES_ENCODED.with(std::cell::Cell::get)
+}
+
+/// M6.1588: whether [`H264Frames::push_rgb_to_end`] encodes each of its pictures on this thread (for tests: the stream
+/// it writes otherwise).
+#[cfg(test)]
+pub(crate) fn encode_every_picture(every: bool) {
+    EVERY_PICTURE.with(|cell| cell.set(every));
+}
+
+/// Counts a picture given to an encoder ([`pictures_encoded`]).
+fn counted() {
+    #[cfg(test)]
+    PICTURES_ENCODED.with(|cell| cell.set(cell.get().saturating_add(1)));
 }
 
 /// The fewest frames between two starts of an encoder: two IDR pictures next to each other must tell themselves apart
@@ -3715,6 +3756,7 @@ impl H264Frames {
             last: None,
             quantiser: None,
             times: Vec::new(),
+            ended: false,
         })
     }
 
@@ -3754,7 +3796,7 @@ impl H264Frames {
     ///
     /// As [`H264Frames::finish`].
     pub(crate) fn finish_section(mut self) -> Result<sections::Section, TranscodeError> {
-        for packet in &self.encoder.flush()? {
+        for packet in &self.flushed()? {
             self.add(packet)?;
         }
         let units = self
@@ -3776,15 +3818,28 @@ impl H264Frames {
 
     /// Ends the encoder's stream and starts another one on the next frame.
     fn restart(&mut self) -> Result<(), TranscodeError> {
-        for packet in &self.encoder.flush()? {
+        for packet in &self.flushed()? {
             self.add(packet)?;
         }
-        self.encoder = match self.quantiser {
-            Some(quantiser) => HdEncoder::at_quantiser(&self.options, quantiser, self.top_first)?,
-            None => HdEncoder::with_pass(&self.options, (HdPass::Single, None), self.top_first)?,
-        };
+        self.encoder = self.started()?;
         self.first = self.next;
         Ok(())
+    }
+
+    /// A new encoder for the stream's next part.
+    fn started(&self) -> Result<HdEncoder, TranscodeError> {
+        match self.quantiser {
+            Some(quantiser) => HdEncoder::at_quantiser(&self.options, quantiser, self.top_first),
+            None => HdEncoder::with_pass(&self.options, (HdPass::Single, None), self.top_first),
+        }
+    }
+
+    /// The encoder's last pictures, unless [`H264Frames::push_rgb_to_end`] ended the stream (they are in it).
+    fn flushed(&mut self) -> Result<Vec<Coded>, TranscodeError> {
+        if self.ended {
+            return Ok(Vec::new());
+        }
+        self.encoder.flush()
     }
 
     /// Encodes the next picture (RGB24 of the encoder's size).
@@ -3793,6 +3848,12 @@ impl H264Frames {
     ///
     /// When the picture has the wrong size or cannot be encoded.
     pub fn push_rgb(&mut self, rgb: &[u8]) -> Result<(), TranscodeError> {
+        self.hold_rgb(rgb)?;
+        self.push_again()
+    }
+
+    /// Takes `rgb` (RGB24 of the encoder's size) as the picture to encode.
+    fn hold_rgb(&mut self, rgb: &[u8]) -> Result<(), TranscodeError> {
         let expected = usize::try_from(self.options.width)
             .ok()
             .and_then(|width| width.checked_mul(usize::try_from(self.options.height).ok()?))
@@ -3803,7 +3864,76 @@ impl H264Frames {
             ));
         }
         self.last = Some(rgb_to_yuv_as(rgb, &self.options, self.top_first.is_some())?);
-        self.push_again()
+        Ok(())
+    }
+
+    /// M6.1588: [`H264Frames::push_rgb`] of `rgb`, and [`H264Frames::push_again`] until it is there `count` times, the
+    /// stream ending with them: nothing is pushed after them (the stream is finished). The black after a slideshow's last
+    /// slide while its sound goes on. When the encoder starts on the first of them and they are many, the groups of
+    /// pictures the encoder codes as the two before are written again at their own times instead of encoded, as a long
+    /// black between clips ([`black`]): the stream is, byte for byte, the one of each of them encoded.
+    ///
+    /// # Errors
+    ///
+    /// When the picture has the wrong size or cannot be encoded.
+    pub fn push_rgb_to_end(&mut self, rgb: &[u8], count: u64) -> Result<(), TranscodeError> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.hold_rgb(rgb)?;
+        if self.restarts.pop_if(|start| *start <= self.next).is_some() {
+            self.restart()?;
+        }
+        let end = self
+            .next
+            .saturating_add(i64::try_from(count).unwrap_or(i64::MAX));
+        // A stream of their own: from the encoder's first picture, with none of its starts among them.
+        let alone = !self.ended
+            && self.next == self.first
+            && self.restarts.last().is_none_or(|start| *start >= end);
+        #[cfg(test)]
+        let alone = alone && !EVERY_PICTURE.with(std::cell::Cell::get);
+        let group = u64::from(longest_gop(&self.options)).max(1);
+        let copies = black::copies_of(count, group);
+        if alone && copies > 0 && self.written_again(count, (copies, group))? {
+            self.next = end;
+            return Ok(());
+        }
+        for _ in 0..count {
+            self.push_again()?;
+        }
+        Ok(())
+    }
+
+    /// [`H264Frames::push_rgb_to_end`]'s `count` pictures from the encoder's first, two groups of `group` written again
+    /// `copies` times: whether they are. When they are not, nothing is written, and the encoder is started anew.
+    fn written_again(
+        &mut self,
+        count: u64,
+        (copies, group): (u64, u64),
+    ) -> Result<bool, TranscodeError> {
+        let planes = self
+            .last
+            .as_ref()
+            .ok_or_else(|| TranscodeError::Encode("no picture to encode again".to_string()))?;
+        let mut coded = Vec::new();
+        for index in 0..black::encoded_of(count, copies, group) {
+            crate::check_stop()?;
+            let index = i64::try_from(index)
+                .map_err(|_| TranscodeError::Unsupported("frame index too large".to_string()))?;
+            counted();
+            coded.extend(self.encoder.encode(planes, index, &self.options)?);
+        }
+        coded.extend(self.encoder.flush()?);
+        let options = self.options.clone();
+        if black::written_again(&coded, (copies, group), &options, &mut |picture| {
+            self.add(picture)
+        })? {
+            self.ended = true;
+            return Ok(true);
+        }
+        self.encoder = self.started()?;
+        Ok(false)
     }
 
     /// M6.925: encodes the last picture given to [`H264Frames::push_rgb`] once more (a slide held for its time).
@@ -3812,6 +3942,9 @@ impl H264Frames {
     ///
     /// When there has been none or it cannot be encoded.
     pub fn push_again(&mut self) -> Result<(), TranscodeError> {
+        if self.ended {
+            return Err(TranscodeError::Encode("the stream has ended".to_string()));
+        }
         if self.restarts.pop_if(|start| *start <= self.next).is_some() {
             self.restart()?;
         }
@@ -3820,6 +3953,7 @@ impl H264Frames {
             .last
             .as_ref()
             .ok_or_else(|| TranscodeError::Encode("no picture to encode again".to_string()))?;
+        counted();
         let packets = self.encoder.encode(planes, frame, &self.options)?;
         self.next = self.next.saturating_add(1);
         for packet in &packets {
@@ -3834,7 +3968,7 @@ impl H264Frames {
     ///
     /// When a time stamp is out of range.
     pub fn finish(mut self) -> Result<(Vec<u8>, Vec<AccessUnit>), TranscodeError> {
-        for packet in &self.encoder.flush()? {
+        for packet in &self.flushed()? {
             self.add(packet)?;
         }
         Ok((self.data, self.units))
@@ -3881,7 +4015,7 @@ impl H264Frames {
         mut self,
         again: &mut dyn FnMut(Range<u64>, &mut H264Frames) -> Result<(), TranscodeError>,
     ) -> Result<Vec<AccessUnit>, TranscodeError> {
-        for packet in &self.encoder.flush()? {
+        for packet in &self.flushed()? {
             self.add(packet)?;
         }
         let Some((mut writer, es)) = self.file.take() else {
@@ -4086,11 +4220,18 @@ pub fn read_h264_index(path: &Path) -> Result<Vec<AccessUnit>, TranscodeError> {
 ///
 /// # Errors
 ///
-/// When the file cannot be read, or ends before the unit does.
+/// When the file cannot be read, or ends before the unit does; M6.1573: and when the unit is longer than a picture coded
+/// for a disc can be ([`crate::sample_sizes::MOST_CODED`]).
 pub fn read_unit(file: &mut File, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     /// Longer than nearly every picture on a disc.
     const USUAL: u32 = 1 << 20;
+    if len > crate::sample_sizes::MOST_CODED {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("a picture of {len} bytes at {offset}: the file is damaged"),
+        ));
+    }
     let _ = file.seek(SeekFrom::Start(offset))?;
     let mut bytes = Vec::with_capacity(len.min(USUAL) as usize);
     let read = file.take(u64::from(len)).read_to_end(&mut bytes)?;
@@ -7492,9 +7633,15 @@ mod tests {
         assert_eq!(super::read_unit(&mut file, 2, 3).unwrap(), b"234");
         assert_eq!(super::read_unit(&mut file, 9, 0).unwrap(), b"");
         // Lengths a damaged index has.
-        for (offset, len) in [(0, 11), (5, u32::MAX), (1 << 40, 1)] {
+        for (offset, len) in [(0, 11), (5, 64 << 20), (1 << 40, 1)] {
             let error = super::read_unit(&mut file, offset, len).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+        }
+        // M6.1573: one no picture has is not read, however long the file is.
+        file.set_len(1 << 30).unwrap_or_default();
+        for len in [(64 << 20) + 1, u32::MAX] {
+            let error = super::read_unit(&mut file, 5, len).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
         }
     }
 

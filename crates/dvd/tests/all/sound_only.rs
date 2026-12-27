@@ -124,3 +124,59 @@ fn a_sound_only_timeline_is_counted_in_the_estimate() {
         assert!(estimate.estimated_bytes >= bytes, "{kind:?} {video:?}");
     }
 }
+
+/// M6.1613: the black a timeline of sound alone keeps (`endGap`: its sound put in the place of a longer one, M6.1605) is in
+/// its title once: 3 seconds of sound and 120 frames kept make a title of 120 frames, on NTSC and PAL. Before, the black
+/// video the build made for the sound was as long as that, and its copy of the project still kept the 120 frames after
+/// it: the title was 240 frames long. The project as the build makes it is made so again as it is.
+#[test]
+fn the_black_a_timeline_of_sound_alone_keeps_is_in_its_title_once() {
+    for (standard, frame_90k) in [
+        (VideoStandard::Ntsc, 90_000.0 * 1_001.0 / 30_000.0),
+        (VideoStandard::Pal, 3_600.0),
+    ] {
+        let dir = TempDir::new("dvd-sound-only-kept").unwrap();
+        let sound = dir.join("song.wav");
+        silent_wav(&sound, 3);
+        let mut project = Project::default();
+        project.settings.standard = standard;
+        let timeline = project.add_empty_timeline(Some("song".to_owned())).unwrap();
+        let sound = project.add_asset(&sound).unwrap();
+        let found = project.timeline_mut(timeline).unwrap();
+        found.audio.push(AudioTrack::of(sound));
+        found.end_gap = 120;
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let found = project.timeline(timeline).unwrap();
+        assert_eq!(disccraft_dvd::title_end_frame(&project, found, 0), 120);
+        let (out, cache) = (dir.join("disc"), dir.join("cache"));
+        let report =
+            disccraft_dvd::build_video_ts_with(&project, &out, &cache, &mut |_, _| {}).unwrap();
+        let frames = f64::from(report.titles[0].duration_90k) / frame_90k;
+        assert!(
+            (frames - 120.0).abs() <= 1.0,
+            "{standard:?}: {frames} frames"
+        );
+        // (A decoder reads its pictures and its sound to the end without an error.)
+        if let Some(ffmpeg) = disccraft_test_support::ffmpeg() {
+            let decoded = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-err_detect", "explode", "-i"])
+                .arg(out.join("VIDEO_TS/VTS_01_1.VOB"))
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(decoded.stderr.is_empty(), "{standard:?}: {decoded:?}");
+        }
+        let built = disccraft_dvd::as_built(&project, &cache, &|_, _| None).unwrap();
+        let again = disccraft_dvd::as_built(&built, &cache, &|_, _| None).unwrap();
+        assert!(
+            matches!(again, std::borrow::Cow::Borrowed(_)),
+            "{standard:?}: {:?}",
+            again
+                .timeline(timeline)
+                .map(disccraft_project::Timeline::videos)
+        );
+    }
+}

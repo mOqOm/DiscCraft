@@ -181,6 +181,9 @@ fn from_value(value: Value) -> Result<Project, ProjectError> {
     // (`transition`, in files of schema 1 and in the version 2 ones of the builds before), which goes onto the slide
     // before ([`Project::move_slide_transitions_out`]), so the show plays as it did.
     project.move_slide_transitions_out();
+    // M6.1600: an audio track whose first clip is of no file while it has more, which a video joined behind a track
+    // left empty made, is read with the next as its first ([`Project::mend_audio_tracks`]).
+    let _ = project.mend_audio_tracks();
     Ok(project)
 }
 

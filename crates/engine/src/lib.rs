@@ -76,9 +76,10 @@ pub use disccraft_transcode::open_again as open_media_again;
 pub use disccraft_transcode::slideshow::{SlidePlace, ViewedShow};
 pub use player::{
     AudioFeed, AudioOutlet, FrameLoader, FrameOf, FrameRequest, FrameSource, MAX_HEARD_SPEED,
-    OutputTime, Player, PlayerAudio, PlayerAudioPart, PlayerFrame, PlayerStatus,
+    OutputTime, Player, PlayerAudio, PlayerAudioPart, PlayerFrame, PlayerStatus, StillClip,
     audio_stream_count, audio_track_parts, audio_track_until, kept_fields,
-    remember_timeline_picture, remembered_timeline_picture, show_sound_parts, still_clip_frame,
+    remember_timeline_picture, remembered_timeline_picture, show_sound_parts, still_clip,
+    still_clip_frame, unmade_pictures_for_tests,
 };
 pub use session::{OutsideChange, SAVED_OUTSIDE, Session, UNDO_LIMIT};
 pub use undecoded::{UndecodedMessage, is_dts_track, undecoded_file_message, undecoded_message};

@@ -1,0 +1,55 @@
+# M6.1607: the libraries DiscCraft's Windows programs (disccraft.exe, disccraft-cli.exe) may load: every one is part of
+# Windows 10 and 11, the N editions too. packaging/windows/check-imports.ps1 (run by package.ps1) refuses a released
+# program that loads another, and the programs' tests (apps/*/tests/system_libraries.rs) refuse a build that does. Names
+# are matched in any case; a name ending in * stands for every name that starts so.
+#
+# Up to 0.1.0-alpha.30 the programs also loaded VCRUNTIME140.dll and VCRUNTIME140_1.dll (the Visual C++ runtime, not
+# part of Windows) and mfplat.dll (Media Foundation, not in an N edition without its Media Feature Pack) as they
+# started, and did not start on a PC without them.
+
+[start]
+# Loaded as the program starts (its import table).
+advapi32.dll
+api-ms-win-core-synch-l1-2-0.dll
+api-ms-win-core-winrt-error-l1-1-0.dll
+bcrypt.dll
+bcryptprimitives.dll
+combase.dll
+comctl32.dll
+crypt32.dll
+dwmapi.dll
+dwrite.dll
+dxgi.dll
+gdi32.dll
+imm32.dll
+kernel32.dll
+mmdevapi.dll
+ntdll.dll
+ole32.dll
+oleaut32.dll
+opengl32.dll
+pdh.dll
+powrprof.dll
+psapi.dll
+setupapi.dll
+shell32.dll
+shlwapi.dll
+uiautomationcore.dll
+user32.dll
+userenv.dll
+uxtheme.dll
+wintrust.dll
+ws2_32.dll
+
+[when-called]
+# Loaded when the program first calls it (the linker's /DELAYLOAD, apps/*/build.rs). The program looks for it before
+# it calls it: a call without it would end the program.
+mfplat.dll
+
+[dynamic-crt]
+# The C runtime of a build without the target feature crt-static (the developers' and the tests' builds): the Visual
+# C++ runtime, not part of Windows, and the Universal C runtime's names. The released programs are built with crt-static
+# (.github/workflows/release.yml), and package.ps1 refuses them with any of these.
+vcruntime140.dll
+vcruntime140_1.dll
+api-ms-win-crt-*

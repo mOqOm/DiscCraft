@@ -111,6 +111,7 @@ mod saved_outside;
 mod scroll_bars;
 mod select;
 mod shadow_dialog;
+mod shorter_file;
 mod slideshow_view;
 #[cfg(test)]
 mod small_window_tests;

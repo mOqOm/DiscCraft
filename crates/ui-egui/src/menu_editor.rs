@@ -602,13 +602,12 @@ impl DiscCraftApp {
         crate::widgets::submenu(ui, tl!("Link"), |ui| {
             let targets =
                 crate::properties::with_resume(&link_targets(&self.session.project, true));
-            let here =
-                crate::properties::link_back_here(&crate::flowchart::Port::Button { menu, index });
+            let port = crate::flowchart::Port::Button { menu, index };
             if let Some(link) = self.link_menu(
                 ui,
                 &current,
                 &targets,
-                here,
+                &port,
                 crate::properties::Pick::Targets,
             ) {
                 chosen = Some(link);

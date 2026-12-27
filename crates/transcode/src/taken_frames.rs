@@ -236,7 +236,8 @@ pub(crate) fn in_mp4(path: &Path, is_it: fn(&[u8]) -> bool) -> Option<Vec<Option
         .or_else(|| sounds.clone().next().map(|(number, _)| number))?;
     let start = of_mp4(&file, video)?;
     let streams = sounds.map(|(number, track)| {
-        let first = file.read_sample(&source, number, 0).ok()?;
+        let first = crate::sample_sizes::is_short(track)
+            .then(|| file.read_sample(&source, number, 0).ok())??;
         if !is_it(&first) {
             return None;
         }

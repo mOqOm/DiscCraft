@@ -61,6 +61,9 @@ pub(crate) struct Playback {
     offset: f64,
     /// 再生しているクリップがタイムライン上で終わる位置（秒）。次のクリップがあれば、そこから続ける。
     clip_end: f64,
+    /// M6.1585: the clip has no length of its own (its file's length was not known when it started): it ends where its file's
+    /// playback does, once its file is open (infinite before that), and nothing is made ready to come after it.
+    lengthless: bool,
     /// The project's revision when [`Self::played`] was last looked at.
     revision: u64,
     /// What is played, by which an edit that changes it is told (M6.1437).
@@ -194,18 +197,23 @@ impl Stretch {
         if seconds.is_finite() { seconds } else { 0.0 }
     }
 
-    /// The player of it from now on, with its sound `audio`; `still`: the picture of a still clip.
+    /// The player of it from now on, with its sound `audio`; `still`: the picture of a still clip (M6.1585: made on the
+    /// player's thread).
     pub(crate) fn player(
         &self,
-        still: Option<(u32, u32, Vec<u8>)>,
+        still: Option<disccraft_engine::StillClip>,
         audio: Option<PlayerAudio>,
     ) -> Player {
         let (fps, speed, size) = (self.fps, self.speed, Some(self.size));
         let until = self.clip_end - self.offset;
         match (self.path.clone(), still) {
-            (_, Some(still)) => {
-                Player::start_still((still, audio), (self.from, self.clip_end), fps, speed)
-            }
+            (_, Some(still)) => Player::start_still_clip(
+                (still, audio),
+                (self.from, self.clip_end),
+                fps,
+                speed,
+                false,
+            ),
             // M6.1393: a movie whose last picture is held after its pictures plays on to its clip's end, as on the disc.
             (Some(path), None) if self.held => Player::start_held(
                 (path, audio),
@@ -235,9 +243,14 @@ impl Stretch {
     }
 }
 
-/// `stretch` made ready (M6.1495) for an output of `rate` (`None`: not known, nothing sounds now).
-pub(crate) fn ready_clip(stretch: Stretch, rate: Option<u32>) -> Option<ReadyClip> {
-    if stretch.still.is_some() {
+/// `stretch` made ready (M6.1495) for an output of `rate` (`None`: not known, nothing sounds now). M6.1585: a still clip's
+/// with `still`, which makes its picture, on its player's thread.
+pub(crate) fn ready_clip(
+    stretch: Stretch,
+    rate: Option<u32>,
+    still: Option<disccraft_engine::StillClip>,
+) -> Option<ReadyClip> {
+    if stretch.still.is_some() && still.is_none() {
         return None;
     }
     // (M6.1515: a gap is ready at once, and its sound with it.)
@@ -256,13 +269,22 @@ pub(crate) fn ready_clip(stretch: Stretch, rate: Option<u32>) -> Option<ReadyCli
     } else {
         stretch.local
     };
-    let player = Player::start_ready(
-        (path, audio),
-        (from, until, stretch.held && !stretch.gap),
-        (stretch.fps, stretch.fields),
-        Some(stretch.size),
-        stretch.speed,
-    );
+    let player = match still {
+        Some(still) => Player::start_still_clip(
+            (still, audio),
+            (stretch.from, stretch.clip_end),
+            stretch.fps,
+            stretch.speed,
+            true,
+        ),
+        None => Player::start_ready(
+            (path, audio),
+            (from, until, stretch.held && !stretch.gap),
+            (stretch.fps, stretch.fields),
+            Some(stretch.size),
+            stretch.speed,
+        ),
+    };
     Some(ReadyClip {
         stretch,
         rate,
@@ -307,6 +329,8 @@ struct PlayedTimeline {
     clips: Vec<AssetId>,
     trims: Vec<disccraft_project::ClipTrim>,
     gaps: Vec<u32>,
+    /// M6.1605: the black kept after the last clip.
+    end_gap: u32,
     scales: Vec<disccraft_project::SlideScale>,
     audio: Vec<AudioTrack>,
 }
@@ -346,6 +370,7 @@ impl DiscCraftApp {
                         clips,
                         trims: timeline.video_trims.clone(),
                         gaps: timeline.video_gaps.clone(),
+                        end_gap: timeline.end_gap,
                         scales: timeline.still_scales.clone(),
                         audio,
                     }
@@ -634,10 +659,15 @@ impl DiscCraftApp {
             self.still_clip_at(id, &clips, &clip)
                 .map(|(index, _)| index)
         };
+        // M6.1585: a clip without a length of its own (its file's length not known yet) plays its file to its end, which is
+        // known once that is open ([`Playback::lengthless`]). (Its end was its start: its playhead stayed there, the clip was
+        // made ready to come after itself, and it played again from its start for as long as its length was not known.)
         let (offset, clip_end) = if gap {
             (0.0, clip.start)
-        } else {
+        } else if clip.duration > 0.0 {
             (clip.start - clip.source, clip.start + clip.duration)
+        } else {
+            (clip.start - clip.source, f64::INFINITY)
         };
         // 聞くのは、見出しのスピーカーで選んだオーディオトラック（Encore と同じく、初めは最後に足したトラック）。
         let heard = self.heard_audio(id).unwrap_or(0);
@@ -750,12 +780,7 @@ impl DiscCraftApp {
         let Some(mut stretch) = self.stretch_at(id, from) else {
             return;
         };
-        let still = stretch
-            .still
-            .and_then(|index| disccraft_engine::still_clip_frame(&self.session.project, id, index));
-        if still.is_some() && !stretch.track {
-            stretch.sound = None;
-        }
+        let still = self.still_of(id, &mut stretch);
 
         // Encore と同じくモニターで見せる（ビルド結果のプレビュー中なら閉じる）。
         self.show_monitor();
@@ -792,6 +817,7 @@ impl DiscCraftApp {
             playback.track_audio = stretch.track;
             playback.offset = stretch.offset;
             playback.clip_end = stretch.clip_end;
+            playback.lengthless = stretch.clip_end.is_infinite();
             #[cfg(test)]
             {
                 (playback.was_ready, playback.was_left) = was;
@@ -805,11 +831,29 @@ impl DiscCraftApp {
         ctx.request_repaint();
     }
 
+    /// M6.1336: what makes the picture of the still clip of timeline `id` that `stretch` plays, if it is one (M6.1585: on the
+    /// player's thread); it has no sound of its own then.
+    fn still_of(
+        &self,
+        id: TimelineId,
+        stretch: &mut Stretch,
+    ) -> Option<disccraft_engine::StillClip> {
+        let still = stretch
+            .still
+            .and_then(|index| disccraft_engine::still_clip(&self.session.project, id, index));
+        if still.is_some() && !stretch.track {
+            stretch.sound = None;
+        }
+        still
+    }
+
     /// M6.1495: makes the clip after the one that plays ready, once that one shows and comes within [`READY_AHEAD`] of its
     /// end: its file is opened and its first picture decoded on the player's own thread. Without it the Monitor stood on a
     /// clip's last picture while the next file was opened: 0.1 to 0.2 seconds on a busy computer, up to 1.7.
     ///
-    /// Not a still picture, which waits for no file. M6.1501: also from another place of the file that plays now (a recording with
+    /// M6.1585: also a still clip, whose picture is made on its player's thread (the window's made it at the join, and the sound
+    /// waited for it: 0.01 to 0.03 seconds for a photo of 2 to 24 megapixels). M6.1501: also from another place of the file that
+    /// plays now (a recording with
     /// its commercials cut out), with a decoder of its own; M6.1515: and where that goes on, or leaves a picture or two out.
     /// Reading on there is as fast, but the next clip then starts when its first picture is there, and one that is ready starts
     /// where this one ends.
@@ -821,6 +865,10 @@ impl DiscCraftApp {
         let OnMonitor::Timeline(id) = playback.shown else {
             return;
         };
+        // (M6.1585: not after a clip without a length of its own, which may play on from its start then.)
+        if playback.lengthless {
+            return;
+        }
         let next = playback.clip_end;
         let ahead = READY_AHEAD * self.playback_speed.max(1.0);
         // (M6.1521: also one whose sound goes on without its first picture.)
@@ -829,10 +877,13 @@ impl DiscCraftApp {
             return;
         }
         let rate = playback.player.audio().map(|feed| feed.rate());
-        let ready = (next < self.timeline_seconds(id) - 0.5 / fps)
+        let stretch = (next < self.timeline_seconds(id) - 0.5 / fps)
             .then(|| self.stretch_at(id, next))
-            .flatten()
-            .and_then(|stretch| ready_clip(stretch, rate));
+            .flatten();
+        let ready = stretch.and_then(|mut stretch| {
+            let still = self.still_of(id, &mut stretch);
+            ready_clip(stretch, rate, still)
+        });
         let length = self.clock_seconds();
         if let Some(playback) = self.playback.as_mut() {
             if let Some(ready) = &ready {
@@ -854,10 +905,11 @@ impl DiscCraftApp {
         })
     }
 
-    /// How long what plays is from its first picture to its end, as time passes (M6.1515).
+    /// How long what plays is from its first picture to its end, as time passes (M6.1515; M6.1585: 0 while that is not known).
     fn clock_seconds(&self) -> f64 {
         self.playback.as_ref().map_or(0.0, |playback| {
-            (playback.clip_end - playback.from) / self.playback_speed
+            let seconds = (playback.clip_end - playback.from) / self.playback_speed;
+            if seconds.is_finite() { seconds } else { 0.0 }
         })
     }
 
@@ -911,6 +963,7 @@ impl DiscCraftApp {
             last: from,
             offset: 0.0,
             clip_end: f64::INFINITY,
+            lengthless: false,
             shown_one: false,
             #[cfg(test)]
             was_ready: false,
@@ -982,12 +1035,26 @@ impl DiscCraftApp {
             self.play_from_here(ctx, on);
             return;
         }
+        // M6.1585: a clip without a length of its own ends where its file's playback does, known once its file is open: its
+        // sound ends there.
+        let speed = self.playback_speed;
+        if let Some(playback) = self.playback.as_mut()
+            && playback.lengthless
+            && playback.clip_end.is_infinite()
+            && let Some(end) = playback.player.file_end()
+        {
+            playback.clip_end = end + playback.offset;
+            if let Some(out) = &playback.out {
+                out.ends((playback.clip_end - playback.from) / speed);
+            }
+        }
         let Some(playback) = self.playback.as_ref() else {
             return;
         };
 
         let (frame, status) = playback.player.poll();
         let no_picture = playback.player.no_picture();
+        let unmade = playback.player.take_unmade();
         let announce = !playback.no_picture_shown;
         // オーディオトラックの音をデコードできなければ、一度だけ知らせる（映像はそのまま再生する）。
         let audio_error = if playback.track_audio && !playback.audio_error_shown {
@@ -1013,6 +1080,14 @@ impl DiscCraftApp {
                 playback.no_picture_shown = true;
             }
         }
+        // M6.1576: a picture of the clip that could not be made: the one before it stays up, and the playback goes on (it
+        // stopped there); said once.
+        if let Some(message) = unmade {
+            self.status = tlf!(
+                "Cannot play: {message}",
+                message = crate::undecoded::error_words(&message)
+            );
+        }
         if let Some(frame) = frame {
             self.monitor_note = no_picture;
             self.show_played_frame(ctx, on, &frame);
@@ -1030,6 +1105,9 @@ impl DiscCraftApp {
                 let length = self.clock_seconds();
                 let ended = self.playback.take();
                 let next = ended.as_ref().map(|playback| playback.clip_end);
+                // M6.1585: on from a clip without a length of its own once the window knows how long the clips are, which the
+                // playback from there needs.
+                let lengthless = ended.as_ref().is_some_and(|playback| playback.lengthless);
                 let ended = ended.map(|playback| Ended {
                     player: Some(playback.player),
                     out: playback.out,
@@ -1041,7 +1119,13 @@ impl DiscCraftApp {
                     return;
                 };
                 let total = self.timeline_seconds(id);
+                let known = !lengthless
+                    || self
+                        .timeline_clips(id)
+                        .iter()
+                        .all(|clip| clip.duration > 0.0);
                 if let Some(next) = next
+                    && known
                     && next < total - 0.5 / self.playback_fps()
                 {
                     crate::timeline_view::set_playhead_seconds(ctx, id, next);
@@ -1331,9 +1415,14 @@ impl DiscCraftApp {
     }
 
     /// The end of timeline `id` (its video ending at `video`) by `crate::timeline_view::title_seconds`, counting the
-    /// chapters at `chapters` (seconds).
+    /// chapters at `chapters` (seconds). M6.1605: its video goes on in the black it keeps after its last clip, as on the
+    /// disc (`disccraft_dvd::title_end_frame`).
     fn end_seconds(&mut self, id: TimelineId, video: f64, chapters: Vec<f64>) -> f64 {
         let fps = self.playback_fps().max(1.0);
+        let project = &self.session.project;
+        let kept = project.timeline(id).map_or(0, |timeline| timeline.end_gap);
+        let kept = project.settings.frame_rate().tick_of(i64::from(kept));
+        let video = video + crate::timeline_view::ticks_to_seconds(kept.0);
         let sound = self.sound_end_seconds(id);
         let tracks = self
             .session
@@ -1360,8 +1449,11 @@ impl DiscCraftApp {
 
     /// M6.1348: whether a chapter point can go at `seconds` of timeline `id`: up to the end of its video, its sound and
     /// its subtitles, not in the black that a chapter an edit left past them goes on with (Encore CS6 greys Add Chapter
-    /// Point there; the engine refuses it).
+    /// Point there; the engine refuses it). M6.1590: nor on a timeline of 99 chapters ([`Self::chapters_full`]).
     pub(crate) fn chapter_fits(&mut self, id: TimelineId, seconds: f64) -> bool {
+        if self.chapters_full(id) {
+            return false;
+        }
         let clips = self.timeline_clips(id);
         // (While a clip's length cannot be read, the engine decides.)
         if clips.iter().any(|clip| clip.duration <= 0.0) {
@@ -1371,7 +1463,47 @@ impl DiscCraftApp {
         let half = 0.5 / self.playback_fps().max(1.0);
         seconds <= self.content_end_seconds(id, video) + half
     }
+
+    /// M6.1598: whether Add Chapter Point adds a chapter point at `seconds` of timeline `id`: where one fits
+    /// ([`Self::chapter_fits`]) and not on a chapter point (within half a frame of one; the first is at the start). Encore
+    /// CS6 greys Timeline ▸ Add Chapter Point and the Add Chapter buttons of the Monitor and the Timeline panel there, and
+    /// its * adds none (docs/encore-behavior.md 9.141). Before, they were grey only at the start, and elsewhere on a point
+    /// they told "invalid project: chapter time already exists".
+    pub(crate) fn chapter_adds_at(&mut self, id: TimelineId, seconds: f64) -> bool {
+        let half = 0.5 / self.playback_fps().max(1.0);
+        let on_point = self.session.project.timeline(id).is_some_and(|timeline| {
+            (timeline.chapters.iter())
+                .any(|chapter| (chapter.time.seconds() - seconds).abs() < half)
+        });
+        !on_point && self.chapter_fits(id, seconds)
+    }
+
+    /// Notes whether Add Chapter Point adds a chapter point at the playhead of timeline `id` (`adds`), for the row of the
+    /// Timeline menu: from the Timeline Viewer and (M6.1598) the Monitor showing it, as they draw.
+    pub(crate) fn note_chapter_at_playhead(&mut self, id: TimelineId, adds: bool) {
+        if adds {
+            if self.no_chapter_at_playhead == Some(id) {
+                self.no_chapter_at_playhead = None;
+            }
+        } else {
+            self.no_chapter_at_playhead = Some(id);
+        }
+    }
+
+    /// M6.1590: whether timeline `id` has its 99 chapter points: Encore CS6 greys Add Chapter Point (in the Timeline
+    /// menu, the timeline's right-click menu and the Monitor) and its * does nothing, on a DVD and on a Blu-ray Disc alike
+    /// (docs/encore-behavior.md 9.140). Before, a DVD's 100th was refused with the words of Check Project in the status
+    /// bar, and a Blu-ray Disc's was added.
+    pub(crate) fn chapters_full(&self, id: TimelineId) -> bool {
+        self.session
+            .project
+            .timeline(id)
+            .is_some_and(|timeline| timeline.chapters.len() >= MOST_CHAPTERS)
+    }
 }
+
+/// The most chapter points a timeline takes from Add Chapter Point (Encore CS6's; a DVD title's most).
+const MOST_CHAPTERS: usize = 99;
 
 impl DiscCraftApp {
     /// M6.1344: where the black after the video of timeline `id` (of `clips`) ends when `seconds` is in it: the end of its
@@ -2049,6 +2181,80 @@ mod gap_tests {
         }
     }
 
+    /// M6.1576: a picture that cannot be made (of a damaged file, say) leaves the one before it up: the Monitor plays on over the
+    /// clips to the end of the timeline, with the sound over the joins as without it, and the status bar says why once. (The
+    /// playback stopped at it.) Pictures 5 to 16 of the film, in the first clip (so many: a busy computer may leave pictures out,
+    /// which are not asked for then).
+    #[test]
+    fn a_picture_that_cannot_be_made_does_not_stop_the_monitor() {
+        use crate::audio_out::written;
+        let dir = disccraft_test_support::TempDir::new("monitor-unmade").unwrap();
+        let Some((mut window, id)) = four_clips_of_a_film(&dir) else {
+            return;
+        };
+        // (The words of the status bar in English: the passes draw in its language.)
+        window.app.language = crate::i18n::Language::En;
+        crate::i18n::set_current(crate::i18n::Language::En);
+        let ctx = window.ctx.clone();
+        let mark = dir.to_string_lossy().into_owned();
+        let unmade: Vec<i64> = (5..17).collect();
+        disccraft_engine::unmade_pictures_for_tests(&mark, &unmade);
+        // (A busy computer may not have the next clip ready in time.)
+        crate::ui_test::unless_behind(|| {
+            let device = written::Written::default();
+            written::open_on(Some(&device));
+            window.app.status.clear();
+            window.app.monitor_frame = None;
+            window.app.start_playback_at(&ctx, id, 0.0);
+            let started = std::time::Instant::now();
+            // What the status bar said, one after the other, and the pictures shown.
+            let (mut said, mut shown) = (Vec::<String>::new(), Vec::new());
+            while window.app.playback.is_some() {
+                window.app.poll_playback(&ctx);
+                let status = &window.app.status;
+                if !status.is_empty() && said.last() != Some(status) {
+                    said.push(status.clone());
+                }
+                let now = window.app.monitor_frame.as_ref().map(|shown| shown.1);
+                if let Some(now) = now
+                    && shown.last() != Some(&now)
+                {
+                    shown.push(now);
+                }
+                assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            written::open_on(None);
+            let _ = window.pass(Vec::new());
+            let played = device.played.lock().unwrap();
+            let cannot: Vec<_> = said
+                .iter()
+                .filter(|status| status.starts_with("Cannot play: "))
+                .collect();
+            let of_one = |said: &str| {
+                unmade
+                    .iter()
+                    .any(|at| said.contains(&format!("picture {at} ")))
+            };
+            let right = played.opened == 1
+                && played.silences() == [16_016]
+                && shown.last() == Some(&89)
+                && !shown.iter().any(|at| unmade.contains(at))
+                && cannot.len() == 1
+                && of_one(cannot[0]);
+            if right {
+                return Ok(());
+            }
+            let found = format!(
+                "{} {:?}, said {said:?}, shown {shown:?}",
+                played.opened,
+                played.silences()
+            );
+            Err((found, played.behind))
+        });
+        disccraft_engine::unmade_pictures_for_tests(&mark, &[]);
+    }
+
     /// M6.1521: an output that is lost while the Monitor plays, gives way to one of another rate, is gone, or does not open any
     /// more: the pictures play on to the end, and the next clip is heard on what there is then, on one output at a time.
     #[test]
@@ -2071,57 +2277,80 @@ mod gap_tests {
             ("lost, shut", "", (1, 48_000)),
             ("lost, shut", "back", (2, 48_000)),
         ] {
-            let device = written::Written::default();
-            written::open_on(Some(&device));
-            let state = std::sync::Arc::clone(&device.state);
-            window.app.status.clear();
-            window.app.monitor_frame = None;
-            window.app.start_playback_at(&ctx, id, 0.0);
-            let started = std::time::Instant::now();
-            let (mut last, mut heard) = (0, None);
-            let (mut wrong_yet, mut right_yet) = (false, false);
-            while window.app.playback.is_some() {
-                window.app.poll_playback(&ctx);
-                last = window.app.monitor_frame.as_ref().map_or(0, |shown| shown.1);
-                if last >= 10 && !wrong_yet {
-                    wrong_yet = true;
-                    for what in wrong.split(", ") {
-                        match what {
-                            "lost" => drop(state.lost.fetch_add(1, SeqCst)),
-                            "another" => state.rate.store(44_100, SeqCst),
-                            "gone" => state.gone.store(true, SeqCst),
-                            _ => state.shut.store(true, SeqCst),
+            // M6.1568: played again when the playback says that it fell behind (a sound not there in time, or a clip left),
+            // as the other playbacks here are: on a busy computer, once, nothing of the last clip was heard, after a pass of
+            // 3.08 s. (This thread held up for 3 s between two looks, at picture 45, did not do so: the output came back at
+            // 59, and the last clip was heard.)
+            crate::ui_test::unless_behind(|| {
+                let device = written::Written::default();
+                written::open_on(Some(&device));
+                let state = std::sync::Arc::clone(&device.state);
+                window.app.status.clear();
+                window.app.monitor_frame = None;
+                window.app.start_playback_at(&ctx, id, 0.0);
+                let started = std::time::Instant::now();
+                let (mut last, mut heard) = (0, None);
+                // (Where this thread made it go wrong, and right again: the picture shown then.)
+                let (mut wrong_at, mut right_at) = (None, None);
+                // (The longest from one look to the next, and whether a clip was left.)
+                let (mut held, mut left, mut looked) = (0.0_f64, false, std::time::Instant::now());
+                while window.app.playback.is_some() {
+                    held = held.max(looked.elapsed().as_secs_f64());
+                    looked = std::time::Instant::now();
+                    window.app.poll_playback(&ctx);
+                    left |= window
+                        .app
+                        .playback
+                        .as_ref()
+                        .is_some_and(|playback| playback.was_left);
+                    last = window.app.monitor_frame.as_ref().map_or(0, |shown| shown.1);
+                    if last >= 10 && wrong_at.is_none() {
+                        wrong_at = Some(last);
+                        for what in wrong.split(", ") {
+                            match what {
+                                "lost" => drop(state.lost.fetch_add(1, SeqCst)),
+                                "another" => state.rate.store(44_100, SeqCst),
+                                "gone" => state.gone.store(true, SeqCst),
+                                _ => state.shut.store(true, SeqCst),
+                            }
                         }
                     }
-                }
-                if last >= 50 && !right_yet {
-                    right_yet = true;
-                    heard = Some(device.played.lock().unwrap().samples.len());
-                    if right == "back" {
-                        state.gone.store(false, SeqCst);
-                        state.shut.store(false, SeqCst);
+                    if last >= 50 && right_at.is_none() {
+                        right_at = Some(last);
+                        heard = Some(device.played.lock().unwrap().samples.len());
+                        if right == "back" {
+                            state.gone.store(false, SeqCst);
+                            state.shut.store(false, SeqCst);
+                        }
                     }
+                    assert!(device.played.lock().unwrap().open <= 1, "{wrong}");
+                    assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
+                    std::thread::sleep(std::time::Duration::from_millis(3));
                 }
-                assert!(device.played.lock().unwrap().open <= 1, "{wrong}");
-                assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
-                std::thread::sleep(std::time::Duration::from_millis(3));
-            }
-            written::open_on(None);
-            // (Four clips and a gap of 10 pictures.)
-            assert_eq!(last, 89, "{wrong} {right}");
-            let played = device.played.lock().unwrap();
-            assert_eq!((played.opened, played.rate), wanted, "{wrong} {right}");
-            assert_eq!(played.open, 0, "{wrong} {right}");
-            // The last clip is heard, but where there is no output for it.
-            let after = &played.samples[heard.unwrap().min(played.samples.len())..];
-            let loud = after.iter().filter(|sample| sample.abs() > 0.01).count();
-            assert_eq!(loud > 10_000, wanted.0 == 2, "{wrong} {right}: {loud}");
-            assert_eq!(
-                window.app.status.is_empty(),
-                !wrong.contains("gone") && !wrong.contains("shut"),
-                "{wrong} {right}: {}",
-                window.app.status
-            );
+                written::open_on(None);
+                let played = device.played.lock().unwrap();
+                // The last clip is heard, but where there is no output for it.
+                let after = &played.samples[heard.unwrap_or(0).min(played.samples.len())..];
+                let loud = after.iter().filter(|sample| sample.abs() > 0.01).count();
+                // (Four clips and a gap of 10 pictures.)
+                let found = (
+                    last,
+                    (played.opened, played.rate),
+                    played.open,
+                    loud > 10_000,
+                );
+                let told = window.app.status.is_empty();
+                let quiet = !wrong.contains("gone") && !wrong.contains("shut");
+                if found == (89, wanted, 0, wanted.0 == 2) && told == quiet {
+                    return Ok(());
+                }
+                let found = format!(
+                    "{wrong} {right}: {found:?}, {loud} loud, status {:?} (fell behind {}, a clip left {left}, the longest \
+                     between two looks {held:.2} s, wrong at {wrong_at:?}, right at {right_at:?})",
+                    window.app.status, played.behind
+                );
+                Err((found, played.behind || left))
+            });
         }
     }
 
@@ -2341,10 +2570,10 @@ mod gap_tests {
         assert!(!window.app.chapter_fits(id, 50.0 / fps));
         crate::timeline_view::set_playhead_seconds(&ctx, id, 50.0 / fps);
         let _ = window.settle();
-        assert_eq!(window.app.playhead_past_content, Some(id));
+        assert_eq!(window.app.no_chapter_at_playhead, Some(id));
         crate::timeline_view::set_playhead_seconds(&ctx, id, 35.0 / fps);
         let _ = window.settle();
-        assert_eq!(window.app.playhead_past_content, None);
+        assert_eq!(window.app.no_chapter_at_playhead, None);
         // Without the chapter, the timeline ends with the sound.
         let _ = window.run(
             "timeline.removeChapter",

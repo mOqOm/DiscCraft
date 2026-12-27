@@ -275,8 +275,13 @@ impl DiscCraftApp {
         }
         x += BAR_PITCH;
         // Encore: タイムラインの頭（チャプター 1 がある）では灰色。ツールチップは Encore の英語版と同じ「Add Chapter」（M6.1315）。
-        // M6.1348: ビデオ、音、字幕の終わりより後（残ったチャプターの黒）でも。
-        let fits = timeline.is_some_and(|id| self.chapter_fits(id, now));
+        // M6.1348: ビデオ、音、字幕の終わりより後（残ったチャプターの黒）でも。M6.1598: ほかのチャプターポイントの上でも
+        // （Encore と同じ。docs/encore-behavior.md 9.141）。タイムラインメニューの行のために覚える（タイムラインビューアが
+        // 後ろでも）。
+        let fits = timeline.is_some_and(|id| self.chapter_adds_at(id, now));
+        if let Some(id) = timeline {
+            self.note_chapter_at_playhead(id, fits);
+        }
         if bar_button(
             ui,
             slot(x),
@@ -371,8 +376,9 @@ impl DiscCraftApp {
             }
             Some(Transport::NextChapter) => next,
             Some(Transport::AddChapter) => {
-                // M6.1348: none in the black after a chapter left past the end (Encore CS6 greys it there).
-                if let Some(id) = timeline.filter(|id| self.chapter_fits(*id, now)) {
+                // M6.1348: none in the black after a chapter left past the end (Encore CS6 greys it there). M6.1598: nor
+                // on a chapter point.
+                if let Some(id) = timeline.filter(|id| self.chapter_adds_at(*id, now)) {
                     let _ = self.run_command(
                         "timeline.addChapter",
                         json!({ "timeline": id.0, "time": crate::timeline_view::seconds_to_ticks(now) }),

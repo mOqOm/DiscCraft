@@ -60,7 +60,8 @@ fn why_not_opened(path: &Path, error: &str) -> String {
 /// M6.1502: why the project could not be saved to `path`, and what the user can do then, for the user; `error` is the
 /// engine's word for it (the system's, which named the file and not what was wrong with it: a read-only file and a
 /// folder that may not be written were both "access denied"). Told from what is at `path` now, then by the system's
-/// error.
+/// error. M6.1597: a drive that did not answer, or whose connection was lost, by the system's error before the look at
+/// its folder, which cannot be seen then either (the system's words were said, or that the folder is not there).
 fn why_not_saved(path: &Path, error: &str) -> (String, String) {
     let save_as = tl!(
         "The changes are still in the window. File ▸ Save As… saves them under another name or in another folder."
@@ -75,6 +76,12 @@ fn why_not_saved(path: &Path, error: &str) -> (String, String) {
             tl!("The file is read-only."),
             tl!(
                 "The changes are still in the window. Clear the file's read-only setting and save again; File ▸ Save As… saves them under another name."
+            ),
+        ),
+        _ if SystemError::of(error) == Some(SystemError::Network) => (
+            tl!("The drive did not answer, or the connection to it was lost."),
+            tl!(
+                "The changes are still in the window. Connect the drive and save again; File ▸ Save As… saves them on another drive."
             ),
         ),
         _ if folder_gone => (
@@ -536,5 +543,35 @@ mod tests {
             super::why_not_saved(&path, &error(other)),
             (error(other), save_as.to_owned())
         );
+    }
+
+    /// M6.1597: a save to a drive that did not answer, or whose connection was lost (a network drive's), says so and
+    /// what to do, also when its folder cannot be seen then. It said the system's words ("The specified network name is
+    /// no longer available"), or that the folder is not there.
+    #[test]
+    fn a_save_to_a_drive_that_did_not_answer_says_so() {
+        let dir = TempDir::new("failures-why-network").unwrap();
+        // ERROR_BAD_NETPATH, ERROR_UNEXP_NET_ERR, ERROR_NETNAME_DELETED, ERROR_SEM_TIMEOUT; ETIMEDOUT, EHOSTDOWN, ESTALE.
+        let numbers: &[u32] = if cfg!(windows) {
+            &[53, 59, 64, 121]
+        } else {
+            &[110, 112, 116]
+        };
+        let told = (
+            tl!("The drive did not answer, or the connection to it was lost.").to_owned(),
+            tl!(
+                "The changes are still in the window. Connect the drive and save again; File ▸ Save As… saves them on another drive."
+            )
+            .to_owned(),
+        );
+        for path in [
+            dir.join("Project.dcproj"),
+            dir.join("Gone").join("Project.dcproj"),
+        ] {
+            for number in numbers {
+                let error = format!("io error at {}: lost (os error {number})", path.display());
+                assert_eq!(super::why_not_saved(&path, &error), told, "{error}");
+            }
+        }
     }
 }

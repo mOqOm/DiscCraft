@@ -694,6 +694,11 @@ const ELSEWHERE: &[(&str, Panel, &str)] = &[
         "the new timeline opens in the Timeline Viewer, as after File ▸ New ▸ Timeline",
     ),
     (
+        "New ▸ Slideshow",
+        Panel::SlideshowViewer,
+        "M6.1562: the new slideshow opens in the Slideshow Viewer, as after File ▸ New ▸ Slideshow and as Encore's",
+    ),
+    (
         "Build…",
         Panel::Build,
         "M6.1516: the disc's Build… brings the Build panel forward, where the disc is built, as Window ▸ Build does",
@@ -1952,7 +1957,9 @@ fn the_flowcharts_disc_and_tray_menus_are_encores() {
 
 /// M6.1487: Open in a right-click menu brings the item's viewer forward also when the item is chosen already (the
 /// right-click chooses it), in the Project panel, the Timelines panel and the Flowchart; a button's row opens its menu
-/// with that button chosen (before, Open chose the item only, and did nothing after the right-click had).
+/// with that button chosen (before, Open chose the item only, and did nothing after the right-click had). M6.1590: a
+/// timeline's brings the Monitor forward too, as Encore's (docs/encore-behavior.md 9.140; the Menu Viewer, or the
+/// Flowchart, stayed in front of it).
 #[test]
 fn open_brings_the_viewer_forward_also_when_chosen() {
     let dir = disccraft_test_support::TempDir::new("open-row").unwrap();
@@ -1994,10 +2001,17 @@ fn open_brings_the_viewer_forward_also_when_chosen() {
             Panel::Flowchart,
         ),
     ] {
+        let timeline = viewer == Panel::TimelineViewer;
         window.app.show_panel(behind);
+        // (The Menu Viewer shares the Monitor's group, as the Flowchart does.)
+        window.app.show_panel(Panel::MenuViewer);
         window.app.show_panel(case.panel);
         let _ = window.settle();
         assert!(!window.app.panel_front(viewer), "{viewer:?} in front");
+        assert!(
+            !window.app.panel_front(Panel::Monitor),
+            "the Monitor in front"
+        );
         open_by_mouse(&mut window, &case).unwrap();
         pick_by_mouse(&mut window, &["Open".to_owned()]).unwrap();
         let _ = window.settle();
@@ -2006,6 +2020,9 @@ fn open_brings_the_viewer_forward_also_when_chosen() {
                 "{:?} {:?}: {viewer:?} not in front",
                 case.panel, window.app.selection
             ));
+        }
+        if timeline && !window.app.panel_front(Panel::Monitor) {
+            wrong.push(format!("{:?}: the Monitor not in front", case.panel));
         }
         if matches!(case.opener, Opener::Node(_, "Play, Button")) {
             let label = |index: &usize| bar_menu_button(&window, *index).unwrap_or_default();
@@ -2289,6 +2306,335 @@ fn another_tab_clicked_commits_what_is_typed() {
         let _ = window.settle();
         assert_eq!(named(&window, state), Some(typed.clone()), "{label}: Enter");
     }
+}
+
+/// M6.1578 (docs/encore-behavior.md 9.138): what is typed in the Properties panel's **Name** and **Button text** fields
+/// waits while the menu bar has the keyboard, as in Encore's field: a click on a menu's name opens the menu with nothing
+/// renamed (no step of the history), and when the menu closes with no row chosen (Escape, a click on its name again)
+/// the field has the keyboard back with what is typed, to go on typing until Enter. Edit ▸ Undo chosen then takes back
+/// the step before and leaves what is typed in the field with the keyboard; File ▸ Save takes it, and so does a click
+/// elsewhere that closes the menu. The click on the bar renamed, and the keyboard went nowhere after.
+#[test]
+fn the_menu_bar_keeps_what_is_typed() {
+    let dir = disccraft_test_support::TempDir::new("field-bar").unwrap();
+    for state in [0, 1] {
+        let held = Held {
+            dir: dir.path(),
+            state,
+            label: ["Name:", "Button text:"][state],
+        };
+        held.through_escape();
+        held.through_the_name_again();
+        held.through_undo();
+        held.in_a_save();
+        held.in_a_click_elsewhere();
+    }
+}
+
+/// [`the_menu_bar_keeps_what_is_typed`]'s field: the Name of the state's selection, or its button's text.
+struct Held<'a> {
+    dir: &'a Path,
+    state: usize,
+    label: &'static str,
+}
+
+impl Held<'_> {
+    fn case(&self) -> Case {
+        Case {
+            name: "a field",
+            panel: Panel::Properties,
+            opener: Opener::Node(Role::TextInput, self.label),
+        }
+    }
+
+    /// A window with `text` typed in the field (with the keyboard), and what the field held before.
+    fn typed_in(&self, text: &str) -> (Window, String) {
+        let (mut window, _) = bar::window_in(self.dir, &STATES[self.state]);
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        let was = field_value(&window, self.label);
+        self.type_in(&mut window, text);
+        assert_eq!(
+            named(&window, self.state),
+            Some(was.clone()),
+            "{}: typing",
+            self.label
+        );
+        (window, was)
+    }
+
+    fn type_in(&self, window: &mut Window, text: &str) {
+        let (at, _) = find_opener(window, &self.case()).unwrap();
+        let _ = window.click_at(at, PointerButton::Primary);
+        let _ = window.pass(vec![egui::Event::Text(text.to_owned())]);
+        let _ = window.settle();
+    }
+
+    /// The field shows `shown` and the project has `named`, after `what`.
+    fn shows(&self, window: &Window, (shown, named_as): (&str, &str), what: &str) {
+        let label = self.label;
+        assert_eq!(field_value(window, label), shown, "{label}: {what}");
+        assert_eq!(
+            named(window, self.state),
+            Some(named_as.to_owned()),
+            "{label}: {what}"
+        );
+    }
+
+    /// Typing goes on in the field ("Z"), and Enter renames with it, one step more than `depth`.
+    fn goes_on(&self, window: &mut Window, (typed, was): (&str, &str), depth: usize, what: &str) {
+        let _ = window.pass(vec![egui::Event::Text("Z".to_owned())]);
+        let _ = window.settle();
+        let typed = format!("{typed}Z");
+        self.shows(window, (&typed, was), what);
+        let _ = window.press(Key::Enter, Modifiers::NONE);
+        let _ = window.settle();
+        self.shows(window, (&typed, &typed), &format!("Enter {what}"));
+        assert_eq!(
+            window.app.session.undo_depth(),
+            depth + 1,
+            "{}: Enter {what}",
+            self.label
+        );
+    }
+
+    fn through_escape(&self) {
+        let (mut window, was) = self.typed_in("XY");
+        let typed = format!("{was}XY");
+        let depth = window.app.session.undo_depth();
+        click_bar(&mut window, "Window", 0);
+        assert!(
+            craft_menu::bar::is_open(&window.ctx),
+            "{}: the menu opens",
+            self.label
+        );
+        self.shows(&window, (&typed, &was), "the menu open");
+        assert_eq!(
+            window.app.session.undo_depth(),
+            depth,
+            "{}: the menu open",
+            self.label
+        );
+        for _ in 0..3 {
+            if bar_has_keys(&window) {
+                bar::key(&mut window, Key::Escape);
+            }
+        }
+        let _ = window.settle();
+        assert!(!bar_has_keys(&window), "{}: Escape", self.label);
+        assert_eq!(
+            window.app.session.undo_depth(),
+            depth,
+            "{}: after Escape",
+            self.label
+        );
+        self.goes_on(&mut window, (&typed, &was), depth, "after Escape");
+    }
+
+    fn through_the_name_again(&self) {
+        let (mut window, was) = self.typed_in("XY");
+        let depth = window.app.session.undo_depth();
+        click_bar(&mut window, "Window", 0);
+        click_bar(&mut window, "Window", 0);
+        assert!(
+            !bar_has_keys(&window),
+            "{}: the name clicked again",
+            self.label
+        );
+        let typed = format!("{was}XY");
+        self.goes_on(&mut window, (&typed, &was), depth, "the name clicked again");
+    }
+
+    /// Edit ▸ Undo: the step before (the Title button's) goes, and what is typed stays.
+    fn through_undo(&self) {
+        let (mut window, was) = self.typed_in("");
+        let title = window.app.session.project.settings.title_remote.clone();
+        let other = if title == disccraft_project::Link::Stop {
+            disccraft_project::Link::NotSet
+        } else {
+            disccraft_project::Link::Stop
+        };
+        window.app.set_title_remote(&other);
+        self.type_in(&mut window, "XY");
+        let typed = format!("{was}XY");
+        let depth = window.app.session.undo_depth();
+        click_bar(&mut window, "Edit", 0);
+        let undo = window
+            .told()
+            .iter()
+            .find_map(|(_, node)| {
+                let name = node.label()?;
+                (node.role() == Role::MenuItem && name.starts_with("Undo "))
+                    .then(|| name.to_owned())
+            })
+            .unwrap();
+        click_bar(&mut window, &undo, 1);
+        let _ = window.settle();
+        let what = format!("Edit ▸ {undo}");
+        assert_eq!(
+            window.app.session.project.settings.title_remote, title,
+            "{}: {what}",
+            self.label
+        );
+        assert_eq!(
+            window.app.session.undo_depth(),
+            depth - 1,
+            "{}: {what}",
+            self.label
+        );
+        self.shows(&window, (&typed, &was), &what);
+        self.goes_on(&mut window, (&typed, &was), depth - 1, "after Undo");
+    }
+
+    /// File ▸ Save takes what is typed.
+    fn in_a_save(&self) {
+        let (mut window, was) = self.typed_in("XY");
+        let typed = format!("{was}XY");
+        click_bar(&mut window, "File", 0);
+        click_bar(&mut window, "Save", 1);
+        self.shows(&window, (&typed, &typed), "File ▸ Save");
+        let file = window.app.session.path.clone().unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            saved.contains(&typed),
+            "{}: the file has what was typed",
+            self.label
+        );
+    }
+
+    /// A click elsewhere (the Project panel's ground) that closes the menu takes it too.
+    fn in_a_click_elsewhere(&self) {
+        let (mut window, was) = self.typed_in("XY");
+        let typed = format!("{was}XY");
+        let depth = window.app.session.undo_depth();
+        click_bar(&mut window, "Window", 0);
+        let body = body(&window, Panel::Project).unwrap();
+        let _ = window.click_at(
+            egui::pos2(body.center().x, body.bottom() - 8.0),
+            PointerButton::Primary,
+        );
+        let _ = window.settle();
+        assert!(!bar_has_keys(&window), "{}: a click elsewhere", self.label);
+        assert_eq!(
+            named(&window, self.state),
+            Some(typed),
+            "{}: a click elsewhere",
+            self.label
+        );
+        assert_eq!(
+            window.app.session.undo_depth(),
+            depth + 1,
+            "{}: a click elsewhere",
+            self.label
+        );
+    }
+}
+
+/// Chooses Edit ▸ Undo ‹step› on the menu bar.
+fn undo_on_the_bar(window: &mut Window) {
+    click_bar(window, "Edit", 0);
+    let undo = window.told().iter().find_map(|(_, node)| {
+        let name = node.label()?;
+        (node.role() == Role::MenuItem && name.starts_with("Undo ")).then(|| name.to_owned())
+    });
+    click_bar(window, &undo.unwrap(), 1);
+    let _ = window.settle();
+}
+
+/// M6.1586: Edit ▸ Undo of the step that made the item whose name is being typed: the item goes, and what was typed with it.
+/// The name field of the item chosen next does not take the keyboard (it did, so that Delete and the letters went into its
+/// name).
+#[test]
+fn an_undo_that_takes_the_item_typed_in_leaves_the_keyboard() {
+    let dir = disccraft_test_support::TempDir::new("field-gone").unwrap();
+    let (mut window, _) = bar::window_in(dir.path(), &STATES[0]);
+    window.app.show_panel(Panel::Properties);
+    let first = window.app.selection;
+    let name = window.app.name_of(first).unwrap();
+    let made = window
+        .run("menu.create", serde_json::json!({ "name": "Made" }))
+        .get("menu")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap();
+    let made = crate::app::Selection::Menu(disccraft_project::MenuId(made));
+    window.app.select(made);
+    let _ = window.settle();
+    let held = Held {
+        dir: dir.path(),
+        state: 0,
+        label: "Name:",
+    };
+    held.type_in(&mut window, "XY");
+    assert_eq!(field_value(&window, "Name:"), "MadeXY");
+    undo_on_the_bar(&mut window);
+    assert_eq!(window.app.name_of(made), None);
+    window.app.select(first);
+    let _ = window.settle();
+    let _ = window.pass(vec![egui::Event::Text("Z".to_owned())]);
+    let _ = window.settle();
+    assert_eq!(field_value(&window, "Name:"), name);
+    assert!(window.app.pending_text.is_none());
+}
+
+/// M6.1586: Edit ▸ Undo of the deletion of a button before the one whose text is being typed: what is typed goes into that
+/// button, which has another number now. (It went into the button brought back, at the number it was typed at.)
+#[test]
+fn an_undo_that_moves_the_button_typed_in_keeps_its_text_with_it() {
+    let dir = disccraft_test_support::TempDir::new("field-moved").unwrap();
+    let (mut window, _) = bar::window_in(dir.path(), &STATES[1]);
+    window.app.show_panel(Panel::Properties);
+    let crate::app::Selection::Menu(menu) = window.app.selection else {
+        panic!("no menu");
+    };
+    for label in ["One", "Two"] {
+        let _ = window.run(
+            "menu.addButton",
+            serde_json::json!({ "menu": menu.0, "label": label }),
+        );
+    }
+    let labels = |window: &Window| -> Vec<String> {
+        let menu = window.app.session.project.menu(menu).unwrap();
+        menu.buttons
+            .iter()
+            .map(|button| button.label.clone())
+            .collect()
+    };
+    let before = labels(&window);
+    let one = before.len() - 2;
+    let _ = window.run(
+        "menu.removeButton",
+        serde_json::json!({ "menu": menu.0, "button": one }),
+    );
+    window.app.selected_buttons = vec![one];
+    let _ = window.settle();
+    let held = Held {
+        dir: dir.path(),
+        state: 1,
+        label: "Button text:",
+    };
+    held.type_in(&mut window, "XY");
+    assert_eq!(field_value(&window, "Button text:"), "TwoXY");
+    undo_on_the_bar(&mut window);
+    assert_eq!(field_value(&window, "Button text:"), "TwoXY");
+    let _ = window.pass(vec![egui::Event::Text("Z".to_owned())]);
+    let _ = window.settle();
+    assert_eq!(field_value(&window, "Button text:"), "TwoXYZ");
+    window.app.commit_typing();
+    let _ = window.settle();
+    let mut want = before;
+    want[one + 1].push_str("XYZ");
+    assert_eq!(labels(&window), want);
+}
+
+/// A click on the row `name` of the menu bar (`depth` 0) or of a menu open (1).
+fn click_bar(window: &mut Window, name: &str, depth: usize) {
+    let at = bar::place_of(window, name, depth).unwrap();
+    let _ = window.click_at(at, PointerButton::Primary);
+    let _ = window.settle();
+}
+
+fn bar_has_keys(window: &Window) -> bool {
+    craft_menu::bar::is_open(&window.ctx) || craft_menu::bar::is_focused(&window.ctx)
 }
 
 /// M6.1520: what is typed in the Properties panel's **Name** and **Button text** fields goes into the project before a

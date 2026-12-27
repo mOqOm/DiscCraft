@@ -44,6 +44,17 @@ pub(crate) enum MenuCommand {
     ExportSubtitles(disccraft_project::TimelineId, usize),
 }
 
+impl MenuCommand {
+    /// M6.1578 (docs/encore-behavior.md 9.138): whether the row takes back steps of the project (Edit ▸ Undo, Redo and
+    /// the rows of Edit ▸ History), which leave what is typed in a field as it is, as Encore's do.
+    pub(crate) fn keeps_typing(&self) -> bool {
+        matches!(
+            self,
+            Self::Action(Action::Undo | Action::Redo) | Self::History { .. }
+        )
+    }
+}
+
 /// Where the menus' rows go: craft-menu's model ([`ModelSink`]) or an egui menu ([`EguiSink`]).
 pub(crate) trait MenuSink {
     /// An action's row, with its label and shortcut.

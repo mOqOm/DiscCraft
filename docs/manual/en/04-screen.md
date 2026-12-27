@@ -76,17 +76,28 @@ By default, panels are arranged as follows.
   renames the chosen one. **File ▸ New ▸ Folder…** asks for the new folder's name first (**New Folder Name**, with
   **Untitled Folder** chosen, or **Untitled Folder 2** and so on when a folder there has that name; **Cancel** makes none). A new folder goes beside the chosen item or inside the chosen
   folder, and so does a new menu, timeline or imported asset. As in Encore, folders are sorted with the other items by
-  the sorted column. Ctrl+click and Shift+click choose several rows; a drag moves them into a folder, onto an
+  the sorted column. Names and other text sort in Encore's order (without regard to case or accents: signs, digits,
+  letters, kana, kanji; [7](07-slideshows.md#7-making-slideshows)). Ctrl+click and Shift+click choose several rows; a drag moves them into a folder, onto an
   item's row into that item's folder, or onto the empty part of the panel to the top ([26.1](26-screen-reference.md#261-project-panel)).
   Right-click options include Open / Rename… / Set as First Play /
-  Replace Asset… / Show in Explorer / Delete, etc.
+  Replace Asset… / Show in Explorer / Delete, etc. As in Encore, a click on an item chooses it and the viewers stay as they are
+  (a right-click and the arrow keys too); a double-click, Enter or **Open** opens it in its viewer, a timeline and a slideshow
+  with the Monitor in front. A double-click and Enter put you to work in the timeline's or the slideshow's viewer, with the
+  keyboard there; Properties shows a timeline's chapter whose marker is chosen in the Timeline Viewer, or the timeline when
+  none is, as in Encore.
 - **Menus**: A list of menus and a list of buttons for the selected menu. Right-clicking a menu offers Set as First Play
   / Copy / Clear / Rename… / Edit Menu in PhotoCraft / Open / Preview from Here. Right-clicking a button offers Clear /
-  Open in Menu Viewer / Open Link / Preview from Here (from the menu containing that button).
+  Open in Menu Viewer / Open Link / Preview from Here (from the menu containing that button). A click on a menu chooses
+  it (the viewers stay as they are); a double-click or **Open** opens it in the Menu Viewer.
 - **Timelines**: A list of timelines and, below it, the chapters of the selected timeline (number, name, timeline,
-  chapter in, poster). Click to select a chapter; double-click to open it in the Timeline Viewer. Right-clicking a
+  chapter in, poster). A click on a chapter's row chooses the chapter, its sheet in Properties, and leaves the viewers, the
+  chapter point chosen in the Timeline Viewer and its playhead as they are; a double-click on it or its **Open** brings the
+  Monitor forward with the Timeline Viewer, its playhead on the chapter and that chapter point chosen, and puts you to
+  work there, as in Encore. Right-clicking a
   timeline offers Set as First Play / Copy / Clear / Rename… / Open / Preview from Here. Right-clicking a chapter offers
-  Clear / Open / Preview from Here (the title starting from that chapter). The first chapter cannot be deleted.
+  Clear / Open / Preview from Here (the title starting from that chapter). The first chapter cannot be deleted. A click
+  on a timeline chooses it (the viewers stay as they are); a double-click or **Open** opens it in the Timeline Viewer
+  with the Monitor in front, as in Encore.
 - **Build**: [Build Panel](14-build.md#14-building)
 - **Monitor**: Playback of the built disc and preview of timelines and [slideshows](07-slideshows.md#7-making-slideshows)
   (of the viewer in front).

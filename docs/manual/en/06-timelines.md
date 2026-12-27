@@ -41,9 +41,12 @@ and **Save Frame as File…** are grey after the video. The build makes the blac
 clip, in the clip's own shape when it goes on a DVD as it is 352 or 704 wide, or as MPEG-1. A subtitle shown past the
 video and the sound (of text, or a picture of a VobSub or a `.sup` file) makes the timeline go on in black to its end in
 the same way. When trimming, moving or
-deleting an audio clip (or replacing its file with a shorter one) makes the timeline shorter, the chapter points left
-past its end stay, as in Encore: the timeline goes on in black to 12 frames after the last of them, on the disc too.
-Nothing new can be put there.
+deleting an audio clip makes the timeline shorter, the chapter points left past its end stay, as in Encore: the timeline
+goes on in black to 12 frames after the last of them, on the disc too. Nothing new can be put there. A file put in the
+place of a clip's or a sound's with **Replace Asset…** that is shorter leaves the timeline as long as it was (5.3): it
+goes on in black after the last clip, drawn on the end of that clip (on a timeline of sound alone, on the video track
+from its start), dark with lines across it; chapter points can go on any frame there, and the out edge at its end takes
+it off (see the trimming below). A video clip put after it starts after the black.
 
 A video's own sound goes on past its pictures in the same way, as in Encore, when the video is a program stream (`.mpg`,
 `.vob`) or a QuickTime movie (`.mov`) whose sound goes on for a second or more after its last picture: its audio clip is
@@ -140,6 +143,10 @@ junction (up to 99 clips per title).
 >   part cut off go; the chapter at its start moves to the new start). A clip lengthens only as far as the clip before or
 >   after it (its start, as far as the start of the timeline). The end of the last clip makes the title shorter or longer;
 >   when the sound or the subtitles go on past the video, they and the chapters after the video stay where they are.
+>   When the timeline keeps black after the last clip (a shorter file put in its place), the clip's out edge is at the end
+>   of that black, as in Encore: dragged in, it takes off as much of the black, and past the clip's own end it trims the
+>   clip and the black goes. It does not draw the black out further. Deleting the last clip takes its black with it, and
+>   so does taking the sound off a timeline of sound alone that keeps black after it: nothing is left to play.
 > - For MPEG-2 files that go directly onto the disc, cut points snap to the start of a Group of Pictures (GOP).
 > - Just after such a file is imported (or the project opened), DiscCraft reads where its GOPs start, a few seconds for a
 >   long file. A chapter, trim or move made then (and an Alt step to the next GOP in the Monitor) waits for that read
@@ -226,6 +233,17 @@ Dropping audio and subtitle assets into the Timeline Viewer places them in the f
 ## 6.3 Chapter Points
 
 - Choose **Timeline ▸ Add Chapter Point** (`*` on the numeric keypad) at the playhead position.
+- **Add Chapter Point** and `*` go by the panel you are working in, as in Encore: they add it to the timeline in the
+  Timeline Viewer while you work there, or to the timeline the Monitor shows while you work in the Monitor (not in a
+  preview; at once, as its **Add Chapter** does, also with its frame maximized, and the panels stay as they are).
+  Working in another panel (the Project, Menus or Timelines panel, the Menu or Slideshow Viewer, the Flowchart), the
+  row is grey and `*` does nothing, whatever is chosen: click the Timeline Viewer first, or open the timeline (a
+  double-click or Enter in the Project panel puts you to work in its viewer).
+- With the playhead on a chapter point (the first is at the start), **Add Chapter Point**, the Monitor's and the Timeline
+  Viewer's **Add Chapter** are grey and `*` does nothing, as in Encore.
+- A timeline takes up to 99 chapter points, on a DVD and on a Blu-ray Disc: with 99, **Add Chapter Point**,
+  **Add Chapter Point Here** (the right-click on the Timeline Viewer), the Monitor's and the Timeline Viewer's
+  **Add Chapter** are grey and `*` does nothing, as in Encore.
 - You can also move chapter points by dragging the flags below the ruler in the Timeline Viewer.
 - Use **Add Chapter Points at Interval…** (default 5 min) to add them in bulk.
 - If an MKV or MP4 file contains chapters, they become chapter points when creating a timeline from that file (names are

@@ -127,6 +127,12 @@ fn transcode_now_fills_the_builds_cache() {
     })
     .unwrap();
     assert!(!steps.is_empty());
+    // M6.1563: the reader of the file it converted was let go of, with the pictures it had decoded ahead. (What reads its
+    // sound may have opened it again, for that alone, when other tests had opened so many files that it was let go.)
+    assert!(
+        !disccraft_transcode::media_holds_pictures(&first),
+        "kept with its pictures"
+    );
     assert_eq!(
         status(&project),
         (TranscodeStatus::Transcoded, TranscodeStatus::Untranscoded)

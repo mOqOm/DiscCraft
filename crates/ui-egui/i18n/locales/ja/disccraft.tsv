@@ -37,6 +37,8 @@
 	DiscCraft may not write the file or in its folder.	このファイルか、そのフォルダーへの書き込みが許可されていません。
 	The drive is full.	ドライブがいっぱいです。
 	The changes are still in the window. Make room on the drive and save again; File ▸ Save As… saves them on another drive.	変更は画面に残っています。ドライブの空きを増やしてもう一度保存するか、ファイル ▸ 別名で保存… でほかのドライブに保存できます。
+	The drive did not answer, or the connection to it was lost.	ドライブが応答しないか、ドライブとのつながりが切れました。
+	The changes are still in the window. Connect the drive and save again; File ▸ Save As… saves them on another drive.	変更は画面に残っています。ドライブをつないでもう一度保存するか、ファイル ▸ 別名で保存… でほかのドライブに保存できます。
 	Another program has the file open and does not let it be read. Close it there and open the project again.	ほかのプログラムがファイルを開いていて、読めません。そのプログラムで閉じてから、もう一度プロジェクトを開いてください。
 	Files Not Beside the Project	プロジェクトの横に置けなかったファイルがあります
 	The project is saved, but files made for it could not be put beside it. They are still in the temporary folder, which the system may empty: {names}	プロジェクトは保存しましたが、プロジェクトのために作ったファイルを横に置けませんでした。まだ一時フォルダーにあり、システムが空にすることがあります: {names}
@@ -574,6 +576,9 @@
 	Color Set Files	カラーセットのファイル
 	Copy of {name}	{name} のコピー
 	Color set name “{name}” is already used. Assign a new name for the imported color set.	カラーセットの名前「{name}」はもう使われています。読み込んだカラーセットに新しい名前を付けてください。
+	New Color Set	新しいカラーセット
+	New color set name:	新しいカラーセットの名前:
+	The color set name you have entered is already in use.	入力したカラーセットの名前はもう使われています。
 	Read {n} subtitles	字幕を {n} 件読み込みました
 	Audio:	オーディオ:
 	Image:	イメージ:
@@ -718,6 +723,7 @@
 	Scale and Crop	拡大・縮小と切り抜き
 	Do Not Scale	拡大・縮小しない
 	Set the first play to a timeline, slideshow or playlist first	先にファーストプレイをタイムライン、スライドショー、プレイリストのどれかに設定してください
+	No menu has played yet when the disc starts, so there is no last menu to go back to	ディスクを入れた時点ではまだメニューを再生していないので、戻るメニューがありません
 	Button Links	ボタンのリンク
 	Orphans	孤立した項目
 	Overrides	上書き
@@ -1151,6 +1157,7 @@
 	“{clip}”, converted at a bit rate DiscCraft worked out for it, cannot be sent in time at {time} beside the timeline's sound: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. The disc was made all the same, and a player may stop there. Choose a lower bit rate for the clip, use Dolby Digital in place of LPCM, or use fewer audio tracks.	DiscCraft が決めたビットレートで変換した「{clip}」は、{time} でタイムラインの音声と一緒には送りきれません: 要るのは {needed} Mbps、Blu-ray に入るのは {rate} Mbps までです。ディスクはそのまま作りましたが、プレーヤーはそこで止まることがあります。クリップのビットレートを低く選ぶか、LPCM の代わりにドルビーデジタルを使うか、オーディオトラックを減らしてください。
 	“{clip}”, converted at the bit rate chosen for it, cannot be sent in time at {time} beside the timeline's sound, so the build stops: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. Choose a lower bit rate for the clip in Transcode Settings, use Dolby Digital in place of LPCM, or use fewer audio tracks.	選んだビットレートで変換した「{clip}」は、{time} でタイムラインの音声と一緒には送りきれず、ビルドが止まります: 要るのは {needed} Mbps、Blu-ray に入るのは {rate} Mbps までです。トランスコード設定でクリップのビットレートを低く選ぶか、LPCM の代わりにドルビーデジタルを使うか、オーディオトラックを減らしてください。
 	The timeline's subtitles take part of the stream too: fewer subtitle tracks leave the video more.	タイムラインの字幕もストリームの一部を使います。字幕のトラックを減らすと、ビデオに残る分が増えます。
+	The disc was made, but does not fit on the disc chosen: it takes {needed}, {over} more than the {capacity} the disc holds. Lower the video's bit rate, take something off the disc, or choose a larger one.	ディスクはできましたが、選んだディスクには入りません: 大きさは {needed} で、ディスクの容量 {capacity} を {over} 超えています。ビデオのビットレートを下げるか、ディスクに入れるものを減らすか、大きいディスクを選んでください。
 	The disc was made, but a player may not play it right here:	ディスクはできましたが、次のところはプレーヤーが正しく再生できないことがあります:
 	The timeline's sound takes {rate} (audio tracks {tracks}), and a DVD has room for less than {most} of sound beside video that is converted, so the build stops. Use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels.	タイムラインの音声は {rate}（オーディオトラック {tracks}）ですが、DVD で変換するビデオと一緒に入れられる音声は {most} 未満なので、ビルドが止まります。PCM の代わりに Dolby Digital を使うか、オーディオトラックを減らすか、PCM のチャンネルを減らしてください。
 	The timeline's sound leaves too little room for the video that is converted beside it on a DVD, so the build stops. Use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels.	タイムラインの音声が多すぎて、DVD で変換するビデオと一緒には入らないので、ビルドが止まります。PCM の代わりに Dolby Digital を使うか、オーディオトラックを減らすか、PCM のチャンネルを減らしてください。
@@ -1361,6 +1368,8 @@
 	{n} pictures are not found, such as {path}	{path} など、{n} 個の画像が見つかりません
 	{n} subtitles start before the one before them ends, such as {path}	{path} など、{n} 個の字幕が、前の字幕が終わる前に始まります
 	OK leaves them out.	OK でそれらを除いて読み込みます。
+	{n} lines are not subtitles, such as line {number}: “{line}”	{number} 行目の「{line}」など、{n} 行が字幕ではありません
+	{n} subtitles have no text, such as line {number}: “{line}”	{number} 行目の「{line}」など、{n} 個の字幕に文字がありません
 	Click the picture to pick the color of the chosen item.	画像をクリックすると、選んだ項目の色を拾います。
 	Fill / Color 1	塗り / カラー 1
 	Outline / Color 2	輪郭 / カラー 2
@@ -1575,6 +1584,7 @@
 	Use the hardware encoder for HD H.264	HD の H.264 にハードウェアエンコーダーを使う
 	This computer has no hardware H.264 encoder	このコンピューターにはハードウェア H.264 エンコーダーがありません
 	{name}: the Blu-ray's 1080p and 720p H.264, several times as fast. Interlaced H.264 (1080i, standard definition) too, when the graphics card can encode fields. MPEG-2 stays on the processor, as does a video the encoder fails on.	{name}: Blu-ray の 1080p と 720p の H.264 を、何倍も速く作ります。インターレースの H.264 (1080i と標準画質) も、グラフィックスカードがフィールドを符号化できるなら作ります。MPEG-2 と、エンコーダーが失敗したビデオは、プロセッサーで作ります。
+	No hardware H.264 encoder can be used: Windows has no Media Foundation. On an N edition of Windows, add its Media Feature Pack.	ハードウェア H.264 エンコーダーを使えません: Windows に Media Foundation がありません。N エディションの Windows では、メディア機能パックを追加してください。
 	No hardware H.264 encoder was found.	ハードウェア H.264 エンコーダーが見つかりませんでした。
 	Rejected	不採用
 	Separate several with ;	; で区切って複数を指定します
@@ -2310,9 +2320,11 @@ xmp:tiff	Copyright	著作権
 	DiscCraft may not write there, or may not read a file it needs. Choose another Location, or allow it in the folder.	そこへの書き込みか、必要なファイルの読み取りが許可されていません。別の「場所」を選ぶか、フォルダーのアクセス許可を変えてください。
 	Another program has a file of the build open, a player that plays the disc built before for example. Close it and build again.	前にビルドしたディスクを再生しているプレーヤーなど、ほかのプログラムがビルドのファイルを開いています。そのプログラムを閉じて、もう一度ビルドしてください。
 	A file or folder the build needs is not there any more: it was moved, renamed or deleted, or its drive is not connected.	ビルドに必要なファイルかフォルダーが見つかりません。移動、名前の変更、削除をしたか、ドライブがつながっていません。
+	The drive the build reads or writes did not answer, or the connection to it was lost. Connect it and build again, or choose a Location on another drive.	ビルドが読み書きするドライブが応答しないか、ドライブとのつながりが切れました。つなぎ直してもう一度ビルドするか、「場所」にほかのドライブを選んでください。
 	A file the build reads was moved, renamed or deleted while the build ran. Put it back and build again.	ビルドが読むファイルが、ビルドの途中で移動、名前の変更、削除されました。元に戻して、もう一度ビルドしてください。
 	A file the build reads changed while the build ran. Build again once it is as it should be.	ビルドが読むファイルが、ビルドの途中で変わりました。ファイルがそろってから、もう一度ビルドしてください。
 	Another build writes the disc to the same Location now. Wait until it ends, or choose another Location.	ほかのビルドが、同じ「場所」にディスクを書いています。それが終わるのを待つか、別の「場所」を選んでください。
+	The image built before at the Location is read-only, so the build cannot replace it. Clear its read-only setting, or choose another file name.	「場所」にある前にビルドしたイメージが読み取り専用なので、ビルドで置き換えられません。イメージの読み取り専用を外すか、別のファイル名を選んでください。
 	The path of a file is too long for the system. Choose a Location with a shorter path.	ファイルのパスが長すぎます。パスの短い「場所」を選んでください。
 	The video and the sound of “{name}” together are more than a DVD plays in time. Lower the video's bit rate in Transcode Settings, or use fewer or smaller audio tracks.	「{name}」は、ビデオと音声を合わせると、DVD で再生が間に合う量を超えます。「トランスコード設定」でビデオのビットレートを下げるか、オーディオトラックを減らすか、小さくしてください。
 	A folder has the name chosen for the image: choose another file name.	イメージに選んだ名前のフォルダーがあります。別のファイル名を選んでください。
@@ -2380,8 +2392,19 @@ xmp:tiff	Copyright	著作権
 	“{name}” cannot be read as subtitles: {reason}	「{name}」を字幕として読めません: {reason}
 	“{name}” has no subtitles.	「{name}」には字幕がありません。
 	“{name}” is not a subtitle file.	「{name}」は字幕のファイルではありません。
+	A slideshow holds at most {n} slides, and {count} pictures are chosen. No slideshow was made.	スライドショーのスライドは {n} 枚までで、{count} 枚の絵が選ばれています。スライドショーは作りませんでした。
+	A slideshow holds at most {n} slides.	スライドショーのスライドは {n} 枚までです。
+	A slideshow holds at most {n} sounds, and {count} are chosen. No slideshow was made.	スライドショーの音は {n} 個までで、{count} 個が選ばれています。スライドショーは作りませんでした。
+	A slideshow holds at most {n} sounds.	スライドショーの音は {n} 個までです。
 	A timeline holds at most {n} audio tracks.	タイムラインのオーディオトラックは {n} 本までです。
 	A timeline holds at most {n} subtitle tracks.	タイムラインの字幕トラックは {n} 本までです。
 	A timeline holds at most {n} video clips.	タイムラインのビデオクリップは {n} 個までです。
 	The new file must be of the asset's kind: a video for a video, a sound for a sound, a picture for a picture.	新しいファイルは、アセットと同じ種類のものにしてください（ビデオにはビデオ、音声には音声、画像には画像）。
 	This pop-up menu has no buttons: it does not pop up over the timelines that choose it.	このポップアップメニューにはボタンがありません。選んだタイムラインの上にも出ません。
+	Shorter File	短いファイル
+	The new file is shorter than the one it replaces. Its clips stay where they were, and black and silence play where the file ends.	新しいファイルは、置き換える前のファイルより短くなっています。クリップは元の場所のままで、ファイルが終わったあとは黒と無音になります。
+	Chapters now on the black in “{name}”: {count}	「{name}」で黒の上になったチャプター: {count} 個
+	Clips of “{name}” with nothing left to play: {count}	「{name}」で再生するものがなくなったクリップ: {count} 個
+	Move those chapters if they are to start on a picture.	絵の上から始めたいチャプターは、動かしてください。
+	A clip with nothing left to play stops the build: choose Edit ▸ Undo, or put another file in its place.	再生するものがなくなったクリップがあると、ビルドは止まります。編集 ▸ 取り消し を選ぶか、別のファイルに置き換えてください。
+	The new file is longer than the one it replaces: its clips keep their length, and the rest of it is not used.	新しいファイルは、置き換える前のファイルより長くなっています。クリップは長さをそのまま保ち、ファイルの残りは使いません。

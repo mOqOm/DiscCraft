@@ -51,8 +51,8 @@ pub use gpu_convert::{gpu_adapter, use_gpu_conversion};
 pub use held_keys::control_and_shift_held;
 pub use hw_video::{
     HardwareSpeed, HwCodec, HwPacket, HwVideoConfig, HwVideoEncoder, gpu_transcode_factory,
-    gpu_transcodes, hardware_encoders, hardware_h264_encoders, hardware_speed, set_hardware_speed,
-    use_for_transcodes,
+    gpu_transcodes, hardware_encoders, hardware_h264_encoders, hardware_speed,
+    media_foundation_missing, set_hardware_speed, use_for_transcodes,
 };
 pub use memory::{bound_transcodes_by_memory, give_back_memory_in_time, installed_memory_bytes};
 pub use nvdec::{

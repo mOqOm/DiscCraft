@@ -407,7 +407,8 @@ fn in_mp4(path: &Path, stream: usize) -> Option<Speakers> {
         .iter()
         .enumerate()
         .filter(|(_, track)| track.kind == isobmff::TrackKind::Audio)
-        .nth(stream)?;
+        .nth(stream)
+        .filter(|(_, track)| crate::sample_sizes::is_short(track))?;
     let first = file.read_sample(&source, number, 0).ok()?;
     in_packets(&track.codec_params(), &[&first])
 }

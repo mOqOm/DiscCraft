@@ -497,7 +497,7 @@ impl DiscCraftApp {
         }
         ui.divider();
         if ui.menu_item(tl!("Open")).clicked() {
-            self.open_chapter(ui.ctx(), timeline, chapter);
+            self.open_chapter_row(ui.ctx(), timeline, chapter);
         }
         ui.divider();
         if ui.menu_item(tl!("Preview from Here")).clicked() {
@@ -522,6 +522,24 @@ impl DiscCraftApp {
         crate::timeline_view::set_selected_chapter(ctx, timeline, Some(chapter));
         crate::timeline_view::set_playhead_seconds(ctx, timeline, time);
         self.show_panel(crate::workspace::Panel::TimelineViewer);
+    }
+
+    /// [`Self::open_chapter`] from a chapter's row of the Timelines panel (its double-click, and Open in its right-click
+    /// menu). M6.1598, as Encore's (docs/encore-behavior.md 9.141): with the Monitor in front, and the Timeline Viewer is
+    /// the panel in use after, with the keyboard (Timeline ▸ Add Chapter Point and its * add to the timeline). (Before,
+    /// the Monitor stayed behind and the Timelines panel in use.)
+    pub(crate) fn open_chapter_row(&mut self, ctx: &Context, timeline: TimelineId, chapter: usize) {
+        let found = self.session.project.timeline(timeline);
+        if found
+            .and_then(|found| found.chapters.get(chapter))
+            .is_none()
+        {
+            return;
+        }
+        self.show_panel(crate::workspace::Panel::Monitor);
+        self.open_chapter(ctx, timeline, chapter);
+        self.active_panel = Some(crate::workspace::Panel::TimelineViewer);
+        self.keyboard_soon = Some(crate::workspace::Panel::TimelineViewer);
     }
 
     /// Encore's リンクを開く: what a link leads to, opened (a chapter of a timeline, a menu with its button, a

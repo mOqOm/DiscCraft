@@ -1014,9 +1014,14 @@ fn run_trim_clips(session: &mut Session, params: &Value) -> CommandResult {
             &json!({ "timeline": timeline.0, "track": track, "clip": number, "edge": edge, "time": time }),
         )?;
     }
+    // M6.1605: the out edge of the last clip is the end of the black kept after it.
+    let (last, kept) = session.project.timeline(timeline).map_or((0, 0), |found| {
+        (found.more_video.len(), i64::from(found.end_gap))
+    });
     for (clip, start, frames) in &found.videos {
         let now = if out {
-            start.saturating_add(*frames)
+            let black = if *clip == last { kept } else { 0 };
+            start.saturating_add(*frames).saturating_add(black)
         } else {
             *start
         };

@@ -22,6 +22,13 @@
   it is given none ([25](25-commands.md#25-command-reference)).
 - A file that cannot be read as subtitles (the status bar says why), that holds none, or that is no subtitle file adds no
   track and is not imported: the Project panel and Undo stay as they were ([23.5](23-troubleshooting.md#235-messages)).
+- In a text script, a line before the first subtitle that is none (it has no timecodes) and a subtitle with no text are
+  left out, and the dialog says so (**‹n› lines are not subtitles, such as line ‹number›: “‹line›”**, **‹n› subtitles
+  have no text, such as line ‹number›: “‹line›”** and **OK leaves them out.**; a longer line by its first 80
+  characters), where Encore asks to skip each of them.
+  A script of such lines only holds no subtitles. The lines below a subtitle are its text, those below one with no
+  text on its own line too (Encore asks to skip that subtitle, and then each line below it). The command line's and
+  MCP's commands leave them out the same way ([25](25-commands.md#25-command-reference)).
 - Formatting inside the file is left out (italics, colors, the tags of WebVTT), except for a subtitle's place: `{\an1}`
   to `{\an9}` in an SRT file (`{\an8}` puts it at the top of the picture), the alignment of ASS / SSA, and `line:`,
   `position:` and `align:` in WebVTT. It becomes the nearest place that a DiscCraft subtitle can have.
@@ -276,8 +283,12 @@ Colors are determined by the **Color Set** in the Properties of the timeline (or
   the group's anti-aliasing (the blending color at character edges) is intermediate between the fill and stroke.
   Disabling it allows you to set it manually. Each group has its own box, as in Encore (the default colors have all
   three enabled).
-- Enter a **Name** and click **New** to save the current colors as a project Color Set, which the timeline or slideshow
-  then uses. Saved sets can be chosen in the **Color Set** list of every timeline and slideshow, and are shared, as in
+- **New…** saves the current colors as a project Color Set, which the timeline or slideshow then uses. As in Encore,
+  the **New Color Set** dialog asks for its name (**New color set name:**, at first **Copy of** the set shown, such as
+  **Copy of Timeline Default**); **OK** is grey while the name is empty, and a name that a set in the list has already
+  (**Timeline Default** too; capital and small letters count as different) shows **The color set name you have entered
+  is already in use.**, whose **OK** brings the dialog back. Names are up to 64 characters, and each set made is one step
+  of **Edit ▸ Undo**. Saved sets can be chosen in the **Color Set** list of every timeline and slideshow, and are shared, as in
   Encore: change the colors of one on a named set, and every timeline and slideshow on that set changes. **Delete**
   deletes the set chosen and puts every timeline and slideshow on it on **Timeline Default**. It asks first, as a menu's
   does: **Yes** to **Delete the color set “‹name›”?** deletes it. In a project from an earlier version, a timeline or
@@ -285,8 +296,9 @@ Colors are determined by the **Color Set** in the Properties of the timeline (or
 - **Export…** writes the colors to an Encore color set file (**Color Set Files**, `.cs`, the same kind as a menu's), with
   the name of the set chosen, which Encore reads too; **Import…** reads one (or DiscCraft's own `.dccolors` from earlier
   versions) and, as in Encore, adds it to the project's sets under the file's name, and the timeline or slideshow takes
-  it. When a set has that name already, it takes the colors and **Color set name “‹name›” is already used. Assign a new
-  name for the imported color set.** shows below, with **Copy of ‹name›** in **Name**: click **New** to keep the set.
+  it. When a set has that name already (or it is **Timeline Default**), it takes the colors, and **New Color Set** says **Color set name “‹name›” is
+  already used. Assign a new name for the imported color set.** above the name, at first **Copy of ‹name›**: click
+  **OK** to keep the set.
   Opacities go to the file in Encore's 16 steps, so colors read back have the nearest of them. Use **Reset to Default**
   to put the timeline or slideshow back on **Timeline Default**.
 

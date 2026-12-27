@@ -5,6 +5,9 @@
 //! before, the same groups of pictures are written again, at their own times, instead of being encoded. Every group starts
 //! with a key picture nothing before is needed for, so the stream is, byte for byte, the one that encoding all of them
 //! gives.
+//!
+//! M6.1588: so is the black after a slideshow's last slide while its sound goes on ([`super::H264Frames::push_rgb_to_end`]),
+//! with its encoder's settings.
 
 use super::{
     Coded, HdCodec, HdEncoder, HdOptions, PacketWriter, longest_gop, rgb_to_yuv, second_of,
@@ -61,7 +64,7 @@ fn encode(
     let mut writer = BufWriter::new(file);
     let mut packets = PacketWriter::new(&mut writer, es_out);
     let group = u64::from(longest_gop(options)).max(1);
-    let copies = (frames / group).saturating_sub(ENCODED) / 2;
+    let copies = copies_of(frames, group);
     let again = again && copies > 0 && write_again((frames, copies), group, options, &mut packets)?;
     if !again {
         pictures(frames, options, &mut |picture| {
@@ -97,6 +100,17 @@ fn pictures(
     encoder.flush()?.into_iter().try_for_each(take)
 }
 
+/// How many times two groups of `group` pictures of a run of `frames` pictures of one picture are written again instead of
+/// encoded (none when it is too short).
+pub(super) fn copies_of(frames: u64, group: u64) -> u64 {
+    (frames / group.max(1)).saturating_sub(ENCODED) / 2
+}
+
+/// The pictures of a run of `frames` that are encoded when two groups of `group` are written again `copies` times.
+pub(super) fn encoded_of(frames: u64, copies: u64, group: u64) -> u64 {
+    frames.saturating_sub(copies.saturating_mul(2).saturating_mul(group))
+}
+
 /// Writes `frames` black pictures, two groups of `group` pictures written again `copies` times instead of encoded. `false`,
 /// with nothing written, when the encoder does not code one second as the one before.
 fn write_again<W: Write>(
@@ -106,12 +120,26 @@ fn write_again<W: Write>(
     packets: &mut PacketWriter<'_, W>,
 ) -> Result<bool, TranscodeError> {
     let mut coded = Vec::new();
-    let once = frames.saturating_sub(copies.saturating_mul(2).saturating_mul(group));
-    pictures(once, options, &mut |picture| {
+    pictures(encoded_of(frames, copies, group), options, &mut |picture| {
         coded.push(picture);
         Ok(())
     })?;
-    let Some((from, to)) = same_groups(&coded, group, options) else {
+    written_again(&coded, (copies, group), options, &mut |picture| {
+        packets.write_packet(picture, options)
+    })
+}
+
+/// M6.1588: writes with `write` a run of pictures of one picture whose first ones the encoder coded as `coded` (the
+/// [`encoded_of`] of the run, the stream ending with them), with two of its groups of `group` pictures written again
+/// `copies` times among them, at their own times: the run as it is when every picture is encoded. `false`, with nothing
+/// written, when the encoder does not code one second as the one before.
+pub(super) fn written_again(
+    coded: &[Coded],
+    (copies, group): (u64, u64),
+    options: &HdOptions,
+    write: &mut dyn FnMut(&Coded) -> Result<(), TranscodeError>,
+) -> Result<bool, TranscodeError> {
+    let Some((from, to)) = same_groups(coded, group, options) else {
         return Ok(false);
     };
     let (Some(before), Some(two), Some(after)) =
@@ -120,28 +148,25 @@ fn write_again<W: Write>(
         return Ok(false);
     };
     let two_groups = i64::try_from(group.saturating_mul(2)).unwrap_or(i64::MAX);
-    let mut write = |pictures: &[Coded], copy: u64| -> Result<(), TranscodeError> {
+    let mut put = |pictures: &[Coded], copy: u64| -> Result<(), TranscodeError> {
         check_stop()?;
         let later = two_groups.saturating_mul(i64::try_from(copy).unwrap_or(i64::MAX));
         for picture in pictures {
             let data = timed(picture, picture.pts.saturating_add(later), options);
-            packets.write_packet(
-                &Coded {
-                    data: data.into_owned(),
-                    pts: picture.pts.saturating_add(later),
-                    dts: picture.dts.saturating_add(later),
-                    keyframe: picture.keyframe,
-                },
-                options,
-            )?;
+            write(&Coded {
+                data: data.into_owned(),
+                pts: picture.pts.saturating_add(later),
+                dts: picture.dts.saturating_add(later),
+                keyframe: picture.keyframe,
+            })?;
         }
         Ok(())
     };
-    write(before, 0)?;
+    put(before, 0)?;
     for copy in 0..=copies {
-        write(two, copy)?;
+        put(two, copy)?;
     }
-    write(after, copies)?;
+    put(after, copies)?;
     Ok(true)
 }
 

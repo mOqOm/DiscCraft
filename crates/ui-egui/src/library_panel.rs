@@ -2292,6 +2292,10 @@ impl DiscCraftApp {
             .and_then(|menus| menus.first())
             .and_then(serde_json::Value::as_u64);
         if let Some(menu) = first {
+            // M6.1578 (docs/encore-behavior.md 9.138): the first of them becomes the Title button and First Play while
+            // they are not set, as a menu made with New Menu (Encore makes no menu of a timeline's chapters: its
+            // Create Chapter Index fills the menu open). They stayed unset.
+            self.adopt_new_menu(MenuId(menu));
             self.select(Selection::Menu(MenuId(menu)));
         }
     }
@@ -2493,6 +2497,55 @@ mod tests {
         window.app.show_panel(crate::workspace::Panel::Library);
         let _ = window.settle();
         window
+    }
+
+    /// M6.1578 (docs/encore-behavior.md 9.138): Menu ▸ Create Chapter Index of a timeline (DiscCraft's own: Encore's fills
+    /// the menu open and makes none) makes its first menu the disc's Title button and First Play while they are not set,
+    /// as a menu made with New Menu or imported is (Encore's). They stayed unset; a First Play or a Title button set
+    /// stays.
+    #[test]
+    fn a_chapter_index_of_a_timeline_becomes_the_title_button_as_a_new_menu() {
+        #![allow(clippy::unwrap_used)]
+        use crate::app::Selection;
+        use disccraft_project::Link;
+        for (plays_first, title_set) in [(true, false), (false, false), (true, true)] {
+            let label = format!("first play set: {plays_first}, title set: {title_set}");
+            let mut window = library_window();
+            let project = &mut window.app.session.project;
+            let timeline = project.add_empty_timeline(None).unwrap();
+            let start = Link::Timeline {
+                id: timeline,
+                chapter: 0,
+            };
+            if plays_first {
+                project.settings.first_play = start.clone();
+            }
+            let other = Link::Menu {
+                id: project.add_menu(Some("Other".to_owned())).unwrap(),
+                button: None,
+            };
+            if title_set {
+                project.settings.title_remote = other.clone();
+            }
+            let before: Vec<_> = project.menus.keys().copied().collect();
+            window.app.select(Selection::Timeline(timeline));
+            window.app.create_chapter_index(false);
+            let project = &window.app.session.project;
+            let made = project
+                .menus
+                .keys()
+                .copied()
+                .find(|id| !before.contains(id))
+                .unwrap();
+            let link = Link::Menu {
+                id: made,
+                button: None,
+            };
+            let title = if title_set { other } else { link.clone() };
+            assert_eq!(project.settings.title_remote, title, "{label}");
+            let plays = if plays_first { start } else { link };
+            assert_eq!(project.settings.first_play, plays, "{label}");
+        }
     }
 
     /// M6.1452: New Menu makes the default menu of the set the Library shows, as Encore's (encore-behavior.md 9.114);

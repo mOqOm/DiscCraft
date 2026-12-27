@@ -65,6 +65,8 @@ mod menu_named_sets;
 mod subtitle_named_sets;
 pub use subtitle_named_sets::SubtitleSetHolder;
 mod model;
+mod name_order;
+pub use name_order::name_order;
 mod names;
 pub use names::free_name;
 mod pages;
@@ -130,10 +132,10 @@ pub use library_layers::{LAYER_PRESETS, LayerPreset, PresetLayer, layer_preset};
 pub use link::{Link, LinkStreams};
 pub use lists::{
     DEFAULT_SLIDE_DURATION, DEFAULT_SLIDE_SECONDS, DEFAULT_TRANSITION_DURATION, MAX_SLIDE_DURATION,
-    MAX_TRANSITION_DURATION, MIN_SLIDE_DURATION, MIN_TRANSITION_DURATION, Playlist, PlaylistItem,
-    SHORTEST_FITTED, Slide, SlideAttributes, SlideEffect, SlidePan, SlideScale, SlideStroke,
-    SlideTransition, SlideZoom, Slideshow, TransitionAntiAliasing, TransitionDirection,
-    TransitionKind, TransitionOptions,
+    MAX_SLIDES, MAX_SOUNDS, MAX_TRANSITION_DURATION, MIN_SLIDE_DURATION, MIN_TRANSITION_DURATION,
+    Playlist, PlaylistItem, SHORTEST_FITTED, Slide, SlideAttributes, SlideEffect, SlidePan,
+    SlideScale, SlideStroke, SlideTransition, SlideZoom, Slideshow, TransitionAntiAliasing,
+    TransitionDirection, TransitionKind, TransitionOptions,
 };
 pub use menu::{ACTIVE_WIDTH, PAL_ACTIVE_WIDTH, active_width};
 pub use menu::{AUTO_LEADING, LINE_PITCHES, MAX_LINE_PITCH, MIN_LINE_PITCH};

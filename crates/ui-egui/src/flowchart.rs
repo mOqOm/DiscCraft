@@ -2774,14 +2774,16 @@ fn tell_boxes(
 }
 
 /// Select `selection` without bringing its viewer forward, and with `open` bring it forward (also when it was
-/// selected already, by the first click of a double click).
+/// selected already, by the first click of a double click). M6.1590: a timeline or a slideshow with the Monitor in front
+/// too, as Encore's double-click on a node and on an item of the tray (docs/encore-behavior.md 9.140); before, only its
+/// viewer came forward.
 /// The disc's selection is none (the Properties panel shows the disc when nothing is selected): picking it selects
 /// nothing (M6.537; it did nothing, so a click on the disc left the item selected before in the Properties panel,
 /// where Encore shows the disc), and opens no viewer.
 fn pick(app: &mut DiscCraftApp, selection: Selection, open: bool) {
     app.select_showing(selection, false);
     if open && selection != Selection::None {
-        app.show_viewer(selection);
+        app.open_viewer(selection);
     }
 }
 

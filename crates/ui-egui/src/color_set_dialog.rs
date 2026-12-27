@@ -26,11 +26,33 @@ pub(crate) struct ColorSetDialog {
     /// The project's named set chosen, if any (Delete removes it). On OK the draft becomes that set, and every menu on
     /// it changes (M6.1377, as in Encore).
     pub(crate) named: Option<String>,
-    /// The name typed for New.
-    pub(crate) new_name: String,
-    /// M6.1318: what Import has to say (Encore's message when the file's name is a set's already: the set is then
-    /// the draft, and New keeps it under the name typed).
+}
+
+/// M6.1562: the colours New keeps (the set New Color Set adds to).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NewSetOf {
+    /// The Menu Color Set dialog's draft, as a set of the project's menus (`menucolorset.save`).
+    Menu,
+    /// The colours of the timeline or the slideshow (`owner`: "timeline" or "slideshow") `id`, as a set of the
+    /// project's timelines and slideshows (`colorset.save`).
+    Subtitles { owner: &'static str, id: u64 },
+}
+
+/// M6.1562: Encore's New Color Set dialog (docs/encore-behavior.md 9.136), of the Menu Color Set dialog and of a
+/// timeline's or slideshow's colour set: "New color set name:", at first "Copy of" the set shown, chosen to be typed
+/// over. OK (not while the name is empty) keeps the colours under it, chosen, in one Edit ▸ Undo; a name a set of the
+/// list has (also Timeline Default, Menu Default and Automatic; letter case counts) is refused by Encore's box, and
+/// the dialog comes back with the name chosen. Cancel keeps nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NewColorSet {
+    pub(crate) of: NewSetOf,
+    /// The name typed.
+    pub(crate) name: String,
+    /// M6.1318: what Import has to say (Encore's message when the file's name is a set's already; the set read is the
+    /// colours New keeps).
     pub(crate) notice: Option<String>,
+    /// The box that says the name is taken is up (the dialog is hidden under it, as Encore's).
+    pub(crate) taken: bool,
 }
 
 impl DiscCraftApp {
@@ -49,8 +71,6 @@ impl DiscCraftApp {
             draft: menu.color_set_or_default(),
             preview: false,
             named: menu.named_color_set().map(str::to_owned),
-            new_name: String::new(),
-            notice: None,
         });
     }
 
@@ -97,16 +117,7 @@ impl DiscCraftApp {
                         });
                         ui.horizontal(|ui| {
                             crate::properties::prop_label(ui, tl!("Color Set:"));
-                            let shown = match (&state.named, state.kind) {
-                                (Some(name), _) => name.clone(),
-                                (None, MenuColorSetKind::Custom | MenuColorSetKind::Named) => {
-                                    tl!("Custom").to_owned()
-                                }
-                                (None, MenuColorSetKind::MenuDefault) => {
-                                    tl!("Menu Default").to_owned()
-                                }
-                                (None, MenuColorSetKind::Automatic) => tl!("Automatic").to_owned(),
-                            };
+                            let shown = menu_set_shown(&state);
                             // (kind, named): Automatic, Menu Default, or a named set of the project.
                             let picked = crate::select::Choice::new(
                                 tl!("Color Set:"),
@@ -155,20 +166,11 @@ impl DiscCraftApp {
                             }
                         });
                         // Encore's New / Delete (the colour sets kept in the project) and Import / Export (files).
+                        // M6.1562: New asks the name in Encore's New Color Set dialog (it was a Name field here).
                         let mut action = None;
                         ui.horizontal(|ui| {
-                            crate::properties::prop_label(ui, tl!("Name:"));
-                            let _ = ui.add(
-                                crate::widgets::Text::singleline(&mut state.new_name)
-                                    .desired_width(140.0),
-                            );
-                            if ui
-                                .add_enabled(
-                                    !state.new_name.trim().is_empty(),
-                                    crate::theme::dialog_button(tl!("New")),
-                                )
-                                .clicked()
-                            {
+                            crate::properties::prop_label(ui, "");
+                            if ui.add(crate::theme::dialog_button(tl!("New…"))).clicked() {
                                 action = Some(SetAction::New);
                             }
                             if ui
@@ -196,9 +198,6 @@ impl DiscCraftApp {
                                 action = Some(SetAction::Export);
                             }
                         });
-                        if let Some(notice) = &state.notice {
-                            ui.label(notice);
-                        }
                         if let Some(action) = action {
                             self.color_set_action(&mut state, action, groups);
                         }
@@ -239,6 +238,25 @@ impl DiscCraftApp {
     }
 }
 
+/// The name the Menu Color Set dialog `state` shows its set by (the name of the set chosen, Custom, Menu Default or
+/// Automatic).
+fn menu_set_shown(state: &ColorSetDialog) -> String {
+    match (&state.named, state.kind) {
+        (Some(name), _) => name.clone(),
+        (None, MenuColorSetKind::Custom | MenuColorSetKind::Named) => tl!("Custom").to_owned(),
+        (None, MenuColorSetKind::MenuDefault) => tl!("Menu Default").to_owned(),
+        (None, MenuColorSetKind::Automatic) => tl!("Automatic").to_owned(),
+    }
+}
+
+/// M6.1318: Encore's message when the name of a colour set file imported is a set's already.
+pub(crate) fn taken_notice(name: &str) -> String {
+    tlf!(
+        "Color set name “{name}” is already used. Assign a new name for the imported color set.",
+        name = name
+    )
+}
+
 /// A button of the dialog that acts on the project or a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SetAction {
@@ -249,26 +267,15 @@ enum SetAction {
 }
 
 impl DiscCraftApp {
-    /// New (keeps the draft in the project under the typed name, which is then chosen), Delete (the named set chosen;
-    /// M6.1377: its menus go to Menu Default, which the dialog then shows, as Encore's), Import (a file's set joins the
-    /// named sets and is chosen) and Export (the draft to a file).
+    /// New (M6.1562: Encore's New Color Set dialog, which keeps the draft in the project under the name typed, then
+    /// chosen), Delete (the named set chosen; M6.1377: its menus go to Menu Default, which the dialog then shows, as
+    /// Encore's), Import (a file's set joins the named sets and is chosen) and Export (the draft to a file).
     fn color_set_action(&mut self, state: &mut ColorSetDialog, action: SetAction, groups: u8) {
         let set = set_value(&state.draft, groups);
         match action {
             SetAction::New => {
-                let name = state.new_name.trim().to_owned();
-                if self
-                    .run_command(
-                        "menucolorset.save",
-                        json!({ "name": name, "colorSet": set }),
-                    )
-                    .is_some()
-                {
-                    state.kind = MenuColorSetKind::Named;
-                    state.named = Some(name);
-                    state.new_name.clear();
-                    state.notice = None;
-                }
+                let shown = menu_set_shown(state);
+                self.ask_new_color_set(NewSetOf::Menu, &shown, None);
             }
             // M6.1374: as in Encore, after its question (Yes / No); the dialog shows Menu Default once it has gone
             // ([`DiscCraftApp::show_set_removal_prompt`], M6.1377).
@@ -311,8 +318,9 @@ impl DiscCraftApp {
     }
 
     /// The colour set file chosen for Import…: as in Encore (M6.1318), its set joins the project's named sets under the
-    /// file's name (not the name in the file) and is chosen. When a set has that name already, Encore's message says
-    /// so and the set is the draft, with "Copy of" the name for New (Encore asks for the name in a box of its own).
+    /// file's name (not the name in the file) and is chosen. When a set has that name already, the set is the draft,
+    /// and M6.1562: New Color Set asks for a name, at first "Copy of" the file's, under Encore's message (Encore says it
+    /// in a box of its own before).
     pub(crate) fn menu_colors_import(&mut self, path: &std::path::Path) {
         let Some(read) = self.run_query(
             "menucolorset.read",
@@ -335,7 +343,9 @@ impl DiscCraftApp {
         let Some(dialog_menu) = self.color_set_dialog.as_ref().map(|state| state.menu) else {
             return;
         };
-        let taken = self.session.project.menu_color_sets.contains_key(&name);
+        // (M6.1570: Automatic and Menu Default too, as New has them: the file Export… offers for the Menu Default joined
+        // the list as a second "Menu Default" that could not be told from it.)
+        let taken = self.color_set_name_taken(NewSetOf::Menu, &name);
         let groups = self.session.project.highlight_groups(dialog_menu);
         let saved = !name.is_empty()
             && !taken
@@ -350,17 +360,138 @@ impl DiscCraftApp {
             if saved {
                 state.kind = MenuColorSetKind::Named;
                 state.named = Some(name);
-                state.notice = None;
             } else {
                 state.kind = MenuColorSetKind::Custom;
                 state.named = None;
                 if taken {
-                    state.new_name = tlf!("Copy of {name}", name = name);
-                    state.notice = Some(tlf!(
-                        "Color set name “{name}” is already used. Assign a new name for the imported color set.",
-                        name = name
-                    ));
+                    let notice = taken_notice(&name);
+                    self.ask_new_color_set(NewSetOf::Menu, &name, Some(notice));
                 }
+            }
+        }
+    }
+
+    /// M6.1562: opens New Color Set for `of`, the name at first "Copy of `shown`" (cut to the longest name a set has),
+    /// under `notice`.
+    pub(crate) fn ask_new_color_set(&mut self, of: NewSetOf, shown: &str, notice: Option<String>) {
+        let name = tlf!("Copy of {name}", name = shown)
+            .chars()
+            .take(disccraft_project::MAX_COLOR_SET_NAME)
+            .collect();
+        self.new_color_set = Some(NewColorSet {
+            of,
+            name,
+            notice,
+            taken: false,
+        });
+    }
+
+    /// M6.1562: whether `name` is a set's of the list New Color Set adds to, as Encore's (letter case counts): one of
+    /// the project's named sets, or the defaults by the names the list shows them by.
+    fn color_set_name_taken(&self, of: NewSetOf, name: &str) -> bool {
+        let project = &self.session.project;
+        match of {
+            NewSetOf::Menu => {
+                name == tl!("Automatic")
+                    || name == tl!("Menu Default")
+                    || project.menu_color_sets.contains_key(name)
+            }
+            NewSetOf::Subtitles { .. } => {
+                name == tl!("Timeline Default") || project.subtitle_color_sets.contains_key(name)
+            }
+        }
+    }
+
+    /// Draws New Color Set while it is open (M6.1562), or the box that says its name is taken.
+    pub(crate) fn new_color_set_window(&mut self, ui: &mut Ui) {
+        let Some(mut state) = self.new_color_set.clone() else {
+            return;
+        };
+        if state.taken {
+            // Encore's box, without the dialog; OK brings the dialog back.
+            let answer = crate::widgets::dialog("new_color_set_taken", tl!("New Color Set"))
+                .button(tl!("OK"), DialogRole::Accept)
+                .show(ui, |ui| {
+                    ui.set_width(360.0);
+                    ui.label(tl!(
+                        "The color set name you have entered is already in use."
+                    ));
+                });
+            if answer.accepted().is_some() {
+                state.taken = false;
+            }
+            self.new_color_set = Some(state);
+            return;
+        }
+        let named = !state.name.trim().is_empty();
+        let mut submitted = false;
+        let answer = crate::widgets::dialog("new_color_set_dialog", tl!("New Color Set"))
+            .button_if(tl!("OK"), DialogRole::Accept, named)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(300.0);
+                if let Some(notice) = &state.notice {
+                    ui.label(notice);
+                }
+                ui.label(tl!("New color set name:"));
+                let field = crate::widgets::Text::singleline(&mut state.name)
+                    .label(tl!("New color set name:"))
+                    .desired_width(300.0)
+                    .char_limit(disccraft_project::MAX_COLOR_SET_NAME)
+                    .focus_when_none()
+                    .select_on_focus()
+                    .show(ui);
+                submitted |= field.submitted();
+            });
+        let done = match answer {
+            crate::widgets::DialogAnswer::Picked(0) => Some(true),
+            crate::widgets::DialogAnswer::Picked(_) | crate::widgets::DialogAnswer::Closed => {
+                Some(false)
+            }
+            crate::widgets::DialogAnswer::Open => (submitted && named).then_some(true),
+        };
+        match done {
+            Some(true) => {
+                // (The project keeps a set's name without the spaces around it.)
+                let name = state.name.trim().to_owned();
+                if name.is_empty() {
+                    self.new_color_set = Some(state);
+                } else if self.color_set_name_taken(state.of, &name) {
+                    state.taken = true;
+                    self.new_color_set = Some(state);
+                } else {
+                    self.new_color_set = None;
+                    self.keep_new_color_set(state.of, &name);
+                }
+            }
+            Some(false) => self.new_color_set = None,
+            None => self.new_color_set = Some(state),
+        }
+    }
+
+    /// New Color Set's OK: the colours of `of` kept under `name`, which is chosen (M6.1562).
+    fn keep_new_color_set(&mut self, of: NewSetOf, name: &str) {
+        match of {
+            NewSetOf::Menu => {
+                let Some(mut state) = self.color_set_dialog.clone() else {
+                    return;
+                };
+                let groups = self.session.project.highlight_groups(state.menu);
+                let set = set_value(&state.draft, groups);
+                if self
+                    .run_command(
+                        "menucolorset.save",
+                        json!({ "name": name, "colorSet": set }),
+                    )
+                    .is_some()
+                {
+                    state.kind = MenuColorSetKind::Named;
+                    state.named = Some(name.to_owned());
+                    self.color_set_dialog = Some(state);
+                }
+            }
+            NewSetOf::Subtitles { owner, id } => {
+                let _ = self.run_command("colorset.save", json!({ owner: id, "name": name }));
             }
         }
     }
@@ -486,7 +617,7 @@ fn opacity_value(ui: &mut Ui, opacity: &mut u8) {
 }
 
 #[cfg(test)]
-mod dialog_tests {
+pub(crate) mod dialog_tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use crate::app::Selection;
@@ -499,8 +630,8 @@ mod dialog_tests {
     /// chooses it (M6.1377: the menu goes on it on OK, shared); Export writes the draft to a file and Import reads one
     /// back; Delete takes the named set away (M6.1377: the dialog shows Menu Default then, as Encore's); Automatic and
     /// OK takes the menu's set away. M6.1318: the file is Encore's (.cs); Import keeps its set under the file's name
-    /// and chooses it, and when that name is taken says so and offers "Copy of" it for New. M6.1374: Delete asks
-    /// first, as Encore does: No keeps the set, Yes deletes it.
+    /// and chooses it, and when that name is taken says so and offers "Copy of" it for New (M6.1562: in New Color
+    /// Set). M6.1374: Delete asks first, as Encore does: No keeps the set, Yes deletes it.
     #[test]
     fn color_sets_are_kept_exported_imported_deleted_and_given_to_the_menu() {
         let dir = disccraft_test_support::TempDir::new("color-sets").unwrap();
@@ -527,9 +658,7 @@ mod dialog_tests {
             window.app.color_set_dialog.as_ref().unwrap().kind,
             MenuColorSetKind::MenuDefault
         );
-        window.app.color_set_dialog.as_mut().unwrap().new_name = "Studio".to_owned();
-        let _ = window.settle();
-        let _ = window.click(tl!("New"));
+        name_new_set(&mut window, "Studio");
         assert!(
             window
                 .app
@@ -576,7 +705,6 @@ mod dialog_tests {
             "Color set name “{name}” is already used. Assign a new name for the imported color set.",
             name = "Warm"
         );
-        assert_eq!(state.notice.as_deref(), Some(notice.as_str()));
         assert!(window.shows(&notice));
         assert_eq!(
             (state.kind, &state.named),
@@ -584,11 +712,14 @@ mod dialog_tests {
         );
         assert_eq!(state.draft, imported);
         let copy = tlf!("Copy of {name}", name = "Warm");
-        assert_eq!(state.new_name, copy);
-        let _ = window.click(tl!("New"));
+        let asked = window.app.new_color_set.as_ref().unwrap();
+        assert_eq!(asked.name, copy);
+        assert_eq!(asked.notice.as_deref(), Some(notice.as_str()));
+        let _ = window.click(tl!("OK"));
+        assert!(window.app.new_color_set.is_none());
+        assert!(!window.shows(&notice));
         let state = window.app.color_set_dialog.as_ref().unwrap();
         assert_eq!(state.named.as_deref(), Some(copy.as_str()));
-        assert_eq!(state.notice, None);
         assert_eq!(window.app.session.project.menu_color_sets.len(), 2);
 
         let _ = window.click(tl!("OK"));
@@ -680,7 +811,9 @@ mod dialog_tests {
         );
         assert!(window.shows(&notice));
         assert_eq!(colors(&window), warm);
-        let _ = window.click(tl!("New"));
+        // M6.1562: in New Color Set, its name at first "Copy of" the file's.
+        assert!(window.shows(tl!("New color set name:")));
+        let _ = window.click(tl!("OK"));
         let _ = window.settle();
         let copy = tlf!("Copy of {name}", name = "Warm");
         let sets = &window.app.session.project.subtitle_color_sets;
@@ -707,6 +840,226 @@ mod dialog_tests {
         );
         assert_eq!(colors(&window), warm);
         assert!(!window.shows(&notice));
+    }
+
+    /// M6.1570: the file Export… offers for a set the list shows as the default ("Menu Default.cs", "Timeline Default.cs"),
+    /// imported: its name is taken, as it is in New Color Set (M6.1562), which asks for another. It joined the list under
+    /// the default's name, twice there with nothing to tell them apart, a name New itself refuses.
+    #[test]
+    fn a_file_named_as_the_default_is_imported_under_another_name() {
+        let dir = disccraft_test_support::TempDir::new("color-sets-default").unwrap();
+        let offered = std::rc::Rc::new(std::cell::RefCell::new(dir.join("none.cs")));
+        let mut window = crate::ui_test::Window::new();
+        let (file, folder) = (offered.clone(), dir.to_path_buf());
+        window.answer_dialogs(move |request: &Request| match request {
+            Request::File(dialog) if matches!(dialog.kind, Kind::Save) => {
+                *file.borrow_mut() = folder.join(dialog.file_name.clone().unwrap());
+                Answer::Saved {
+                    path: file.borrow().clone(),
+                    filter: None,
+                }
+            }
+            Request::File(_) => Answer::Paths(vec![file.borrow().clone()]),
+            Request::Message(_) => Answer::Cancelled,
+        });
+        let timeline = window.timeline_with_video();
+        let made = window.run("menu.create", json!({ "name": "Coloured" }));
+        for (default, menus) in [
+            (tl!("Menu Default"), true),
+            (tl!("Timeline Default"), false),
+        ] {
+            if menus {
+                let menu = MenuId(made["menu"].as_u64().unwrap());
+                window.app.select(Selection::Menu(menu));
+                window.app.open_color_set_dialog();
+                let _ = window.settle();
+                let _ = window.click(tl!("Automatic"));
+                let _ = window.click(default);
+                // (Escape closes New Color Set alone, not the dialog it was opened from.)
+                let _ = window.click(tl!("New…"));
+                assert!(window.app.new_color_set.is_some());
+                let _ = window.press(egui::Key::Escape, egui::Modifiers::NONE);
+                assert!(window.app.new_color_set.is_none());
+                assert!(window.app.color_set_dialog.is_some());
+            } else {
+                window.app.color_set_dialog = None;
+                window.app.timeline_color_set_dialog =
+                    Some(disccraft_project::TimelineId(timeline));
+                let _ = window.settle();
+            }
+            let _ = window.click(tl!("Export…"));
+            let _ = window.settle();
+            let written = offered.borrow().clone();
+            assert_eq!(written, dir.join(format!("{default}.cs")));
+            assert!(written.is_file());
+            let _ = window.click(tl!("Import…"));
+            let _ = window.settle();
+            let sets = |window: &crate::ui_test::Window| -> Vec<String> {
+                let project = &window.app.session.project;
+                if menus {
+                    project.menu_color_sets.keys().cloned().collect()
+                } else {
+                    project.subtitle_color_sets.keys().cloned().collect()
+                }
+            };
+            assert_eq!(sets(&window), Vec::<String>::new());
+            assert!(window.shows(&super::taken_notice(default)));
+            let _ = window.click(tl!("OK"));
+            assert_eq!(sets(&window), [tlf!("Copy of {name}", name = default)]);
+        }
+    }
+
+    /// M6.1562, as Encore's (docs/encore-behavior.md 9.136): New of a timeline's colour set (here in Timeline ▸ Edit
+    /// Timeline Color Set…) asks the name in New Color Set: "New color set name:", at first "Copy of" the set shown. OK
+    /// (Enter) keeps the colours under it, which the timeline goes on, one Edit ▸ Undo each. A name a set of the list
+    /// has (Timeline Default too, and with spaces around it) is refused by Encore's box, without the dialog, whose OK
+    /// brings the dialog back with the name; letter case counts. OK and Enter do nothing while the name is empty, and
+    /// Cancel keeps nothing. (New took the name from a Name field beside it, and kept a set under a name taken.)
+    #[test]
+    fn new_asks_the_name_in_new_color_set() {
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        let timeline = disccraft_project::TimelineId(window.timeline_with_video());
+        window.app.timeline_color_set_dialog = Some(timeline);
+        let _ = window.settle();
+        let sets = |window: &crate::ui_test::Window| -> Vec<String> {
+            let mut names: Vec<String> = window
+                .app
+                .session
+                .project
+                .subtitle_color_sets
+                .keys()
+                .cloned()
+                .collect();
+            names.sort();
+            names
+        };
+        let on = |window: &crate::ui_test::Window| {
+            let project = &window.app.session.project;
+            project
+                .named_subtitle_set_of(disccraft_project::SubtitleSetHolder::Timeline(timeline))
+                .map(str::to_owned)
+        };
+        let taken = "The color set name you have entered is already in use.";
+        let asked = "New color set name:";
+
+        let _ = window.click("New…");
+        assert!(window.shows("New Color Set") && window.shows(asked));
+        assert!(
+            window.shows("Copy of Timeline Default"),
+            "{:?}",
+            window.shown
+        );
+        let _ = window.press(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(window.app.new_color_set.is_none() && !window.shows(asked));
+        assert_eq!(sets(&window), ["Copy of Timeline Default"]);
+        assert_eq!(on(&window).as_deref(), Some("Copy of Timeline Default"));
+
+        // Names taken: the box alone, and its OK brings the dialog back with the name.
+        let _ = window.click("New…");
+        assert!(window.shows("Copy of Copy of Timeline Default"));
+        for name in [
+            "Timeline Default",
+            "Copy of Timeline Default",
+            " Copy of Timeline Default ",
+        ] {
+            offer_name(&mut window, name);
+            assert!(window.shows(taken), "{name}");
+            assert!(!window.shows(asked), "{name}: the dialog waits hidden");
+            let _ = window.click("OK");
+            assert!(!window.shows(taken) && window.shows(asked));
+            assert_eq!(window.app.new_color_set.as_ref().unwrap().name, name);
+            assert_eq!(sets(&window), ["Copy of Timeline Default"]);
+        }
+        // Another letter case is another name.
+        offer_name(&mut window, "timeline default");
+        assert!(window.app.new_color_set.is_none());
+        assert_eq!(
+            sets(&window),
+            ["Copy of Timeline Default", "timeline default"]
+        );
+        assert_eq!(on(&window).as_deref(), Some("timeline default"));
+
+        // An empty name: OK and Enter do nothing. Cancel keeps nothing.
+        let _ = window.click("New…");
+        offer_name(&mut window, "  ");
+        let _ = window.press(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(window.shows(asked) && !window.shows(taken));
+        let _ = window.click("Cancel");
+        assert!(window.app.new_color_set.is_none());
+        assert_eq!(sets(&window).len(), 2);
+
+        // One Edit ▸ Undo takes one New away.
+        window.app.undo();
+        let _ = window.settle();
+        assert_eq!(sets(&window), ["Copy of Timeline Default"]);
+        assert_eq!(on(&window).as_deref(), Some("Copy of Timeline Default"));
+    }
+
+    /// M6.1562: `name` typed in New Color Set, and its OK.
+    fn offer_name(window: &mut crate::ui_test::Window, name: &str) {
+        window.app.new_color_set.as_mut().unwrap().name = name.to_owned();
+        let _ = window.settle();
+        let _ = window.click("OK");
+    }
+
+    /// M6.1562, as Encore's (docs/encore-behavior.md 9.136): the Menu Color Set dialog's New asks in the same New Color
+    /// Set, at first "Copy of Menu Default" (of the set shown); Automatic and Menu Default are taken, as the project's
+    /// named sets are; OK keeps the draft under the name, chosen in the dialog. (The name was typed in a field beside
+    /// New, and a set's name kept the draft under it in its place.)
+    #[test]
+    fn new_of_the_menu_color_set_dialog_asks_the_same() {
+        let taken = "The color set name you have entered is already in use.";
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        let made = window.run("menu.create", json!({ "name": "Coloured" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        window.app.select(Selection::Menu(menu));
+        window.app.open_color_set_dialog();
+        let _ = window.settle();
+        let _ = window.click("Automatic");
+        let _ = window.click("Menu Default");
+        let _ = window.click("New…");
+        assert!(window.shows("Copy of Menu Default"), "{:?}", window.shown);
+        for name in ["Automatic", "Menu Default"] {
+            offer_name(&mut window, name);
+            assert!(window.shows(taken), "{name}");
+            let _ = window.click("OK");
+            assert!(!window.shows(taken));
+        }
+        offer_name(&mut window, "Studio");
+        assert!(window.app.new_color_set.is_none());
+        let state = window.app.color_set_dialog.as_ref().unwrap();
+        assert_eq!(
+            (state.kind, state.named.as_deref()),
+            (MenuColorSetKind::Named, Some("Studio"))
+        );
+        assert!(
+            window
+                .app
+                .session
+                .project
+                .menu_color_sets
+                .contains_key("Studio")
+        );
+        let _ = window.click("New…");
+        assert!(window.shows("Copy of Studio"));
+        offer_name(&mut window, "Studio");
+        assert!(window.shows(taken));
+    }
+
+    /// M6.1562: New… of the colour set dialog open, and `name` typed in New Color Set and OK.
+    pub(crate) fn name_new_set(window: &mut crate::ui_test::Window, name: &str) {
+        let _ = window.click(tl!("New…"));
+        assert!(
+            window.shows(tl!("New color set name:")),
+            "{:?}",
+            window.shown
+        );
+        window.app.new_color_set.as_mut().unwrap().name = name.to_owned();
+        let _ = window.settle();
+        let _ = window.click(tl!("OK"));
+        assert!(window.app.new_color_set.is_none(), "{name} is taken");
     }
 
     /// M6.1374: Delete of the set `name` asks first, as Encore does: No keeps the set (`kept`, the dialog it was asked

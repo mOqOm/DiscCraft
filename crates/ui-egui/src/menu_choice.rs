@@ -46,6 +46,27 @@ pub(crate) struct NudgeRun {
     depth: usize,
 }
 
+/// An arrow-key press [`DiscCraftApp::begin_nudge`] began, for [`DiscCraftApp::end_nudge`]: the run it is of, and the
+/// project's revision before it (M6.1612: a press that changed nothing leaves the run as the press before it left it).
+pub(crate) struct NudgePress {
+    run: NudgeRun,
+    revision: u64,
+    /// M6.1611, for the sweep's check of undo: whether it went into the last step.
+    #[cfg(test)]
+    joined: bool,
+}
+
+/// M6.1611, for the sweep's check of undo (`DISCCRAFT_SWEEP_ROUNDTRIP`): how many presses of the arrow keys went into
+/// the last step ([`DiscCraftApp::end_nudge`]; M6.1612: those that changed the project), and the step the last press that made one made (its project's
+/// [`disccraft_engine::Session::document`] and [`disccraft_engine::Session::steps_made`]): a change that made no step of
+/// its own, told from one that made none.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Nudges {
+    pub(crate) joined: u64,
+    pub(crate) stepped: Option<(u64, u64)>,
+}
+
 /// Whether `chosen` is taken as one here: a text or an image is in it, or layers with buttons of DiscCraft's.
 fn taken_as_one(chosen: &[Chosen]) -> bool {
     let has = |kind: fn(&Chosen) -> bool| chosen.iter().any(kind);
@@ -390,7 +411,7 @@ impl DiscCraftApp {
     /// nothing done or taken back since, what this one changes goes into it, as Encore's one Ctrl+Z takes presses one
     /// after another back (M6.1497; M6.1505: buttons alone and layers alone too, docs/encore-behavior.md 9.128). Give
     /// what it returns to [`Self::end_nudge`] after the move.
-    pub(crate) fn begin_nudge(&mut self, menu: MenuId, chosen: Vec<Chosen>) -> NudgeRun {
+    pub(crate) fn begin_nudge(&mut self, menu: MenuId, chosen: Vec<Chosen>) -> NudgePress {
         let run = NudgeRun {
             document: self.session.document(),
             menu,
@@ -398,14 +419,40 @@ impl DiscCraftApp {
             steps: self.session.steps_made(),
             depth: self.session.undo_depth(),
         };
-        if self.nudge_run.as_ref() == Some(&run) && !self.session.can_redo() {
+        let joins = self.nudge_run.as_ref() == Some(&run) && !self.session.can_redo();
+        if joins {
             self.session.join_last_step();
         }
-        run
+        NudgePress {
+            run,
+            revision: self.session.revision,
+            #[cfg(test)]
+            joined: joins,
+        }
     }
 
-    /// After the arrow-key move [`Self::begin_nudge`] began: the history as it left it, for the next press.
-    pub(crate) fn end_nudge(&mut self, run: NudgeRun) {
+    /// After the arrow-key move [`Self::begin_nudge`] began: the history as it left it, for the next press. M6.1612: a
+    /// press that changed nothing (what is chosen against the frame's edge) made no step and went into none: the run
+    /// goes on from the press before it when that was of the same things with nothing done since, and else there is
+    /// none. (It was taken with the history as it was, and the next press, which moved, went into the step of the edit
+    /// made before, which one Undo then took back with it.)
+    pub(crate) fn end_nudge(&mut self, press: NudgePress) {
+        let run = press.run;
+        if self.session.revision == press.revision {
+            if self.nudge_run.as_ref() != Some(&run) {
+                self.nudge_run = None;
+            }
+            return;
+        }
+        #[cfg(test)]
+        {
+            if press.joined {
+                self.nudges.joined += 1;
+            }
+            if self.session.steps_made() != run.steps {
+                self.nudges.stepped = Some((self.session.document(), self.session.steps_made()));
+            }
+        }
         self.nudge_run = Some(NudgeRun {
             steps: self.session.steps_made(),
             depth: self.session.undo_depth(),
@@ -1026,6 +1073,142 @@ mod tests {
         assert_eq!(window.app.session.project.timelines.len(), made);
     }
 
+    /// M6.1612: a menu not made from a PSD with the button One at (0, 200, 100 x 40), the text TX at (0, 100) and a
+    /// rectangle at (0, 300, 80 x 60), on the frame's left edge, in the Menu Viewer with the direct selection tool and
+    /// `chosen` chosen (the buttons by number, then whether the text and the rectangle are).
+    fn on_the_edge(chosen: (&[usize], bool, bool)) -> (Window, MenuId) {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        let mut window = Window::new();
+        let made = window.run("menu.create", json!({ "name": "Edge" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        let _ = window.run("menu.clearGuides", json!({ "menu": menu.0 }));
+        let _ = window.run(
+            "menu.addButton",
+            json!({ "menu": menu.0, "label": "One", "rect": { "x": 0, "y": 200, "w": 100, "h": 40 } }),
+        );
+        let _ = window.run(
+            "menu.addText",
+            json!({ "menu": menu.0, "text": "TX", "x": 0, "y": 100 }),
+        );
+        let _ = window.run(
+            "menu.addShape",
+            json!({ "menu": menu.0, "shape": "rectangle", "color": "#3080ff", "x": 0, "y": 300, "w": 80, "h": 60 }),
+        );
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        window.app.menu_zoom = crate::monitor::MonitorZoom::Percent(25);
+        let _ = window.settle();
+        window.app.tool = Tool::DirectSelection;
+        choose(&mut window, chosen);
+        (window, menu)
+    }
+
+    /// `chosen` chosen as [`on_the_edge`] says.
+    fn choose(window: &mut Window, (buttons, text, graphic): (&[usize], bool, bool)) {
+        window.app.selected_buttons = buttons.to_vec();
+        window.app.selected_texts = if text { vec![0] } else { Vec::new() };
+        window.app.selected_graphics = if graphic { vec![0] } else { Vec::new() };
+        let _ = window.settle();
+    }
+
+    /// The timelines of the window's project.
+    fn timelines(window: &Window) -> usize {
+        window.app.session.project.timelines.len()
+    }
+
+    /// M6.1612: a press of the arrow keys that moves nothing (all that is chosen on the frame's edge, Shift too) leaves
+    /// the edit made before it a step of its own: the next press, which moves, is a step of its own, and one Undo takes
+    /// back that press alone. Of a text, an image, and a button with a text. (The press that moved nothing was taken as
+    /// the run's, with the history as it was, and the next one went into the step of the edit before: one Undo took the
+    /// timeline made away with the move.)
+    #[test]
+    fn a_press_that_moves_nothing_leaves_the_edit_before_a_step_of_its_own() {
+        let chosen: [(&[usize], bool, bool); 3] =
+            [(&[], true, false), (&[], false, true), (&[0], true, false)];
+        for chosen in chosen {
+            for held in [Modifiers::NONE, Modifiers::SHIFT] {
+                let (mut window, menu) = on_the_edge(chosen);
+                let start = places(&window, menu);
+                let _ = window.run("timeline.create", json!({ "name": "Made" }));
+                let steps = window.app.session.undo_depth();
+                let made = timelines(&window);
+                let _ = window.press(Key::ArrowLeft, held);
+                assert_eq!(
+                    places(&window, menu),
+                    start,
+                    "{chosen:?} {held:?}: on the edge"
+                );
+                assert_eq!(window.app.session.undo_depth(), steps);
+                let _ = window.press(Key::ArrowRight, held);
+                let by = if held.shift { 10 } else { 1 };
+                let after = places(&window, menu);
+                assert_ne!(after, start, "{chosen:?} {held:?}: moved");
+                assert_eq!(
+                    (window.app.session.undo_depth(), timelines(&window)),
+                    (steps + 1, made),
+                    "{chosen:?} {held:?}: a step of its own"
+                );
+                window.app.undo();
+                assert_eq!(
+                    (places(&window, menu), timelines(&window)),
+                    (start, made),
+                    "{chosen:?} {held:?}: one undo takes the press back, and only it"
+                );
+                window.app.redo();
+                assert_eq!(places(&window, menu), after, "{chosen:?} {held:?}: by {by}");
+            }
+        }
+    }
+
+    /// M6.1612: presses that move with one that moves nothing between them are still one step (as Encore's one Ctrl+Z
+    /// takes them back); a press of other things chosen that moved nothing, or an undo, ends the run as before.
+    #[test]
+    fn a_press_that_moves_nothing_between_others_keeps_them_one_step() {
+        let mixed: (&[usize], bool, bool) = (&[0], true, true);
+        let (mut window, menu) = on_the_edge(mixed);
+        let start = places(&window, menu);
+        let steps = window.app.session.undo_depth();
+        let _ = window.press(Key::ArrowRight, Modifiers::SHIFT);
+        let _ = window.press(Key::ArrowLeft, Modifiers::SHIFT);
+        assert_eq!(places(&window, menu), start, "back on the edge");
+        let _ = window.press(Key::ArrowLeft, Modifiers::NONE);
+        let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(places(&window, menu), moved(&start, 1, 0));
+        assert_eq!(window.app.session.undo_depth(), steps + 1, "one step");
+        window.app.undo();
+        assert_eq!(places(&window, menu), start);
+        assert_eq!(window.app.session.undo_depth(), steps);
+
+        // A press of the text alone moving nothing between two of all three: two steps (other things chosen).
+        let _ = window.press(Key::ArrowDown, Modifiers::NONE);
+        choose(&mut window, (&[], true, false));
+        let _ = window.press(Key::ArrowLeft, Modifiers::NONE);
+        choose(&mut window, mixed);
+        let _ = window.press(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(places(&window, menu), moved(&start, 0, 2));
+        assert_eq!(window.app.session.undo_depth(), steps + 2, "two steps");
+        window.app.undo();
+        assert_eq!(places(&window, menu), moved(&start, 0, 1));
+
+        // After an undo and a press that moves nothing, a press is a step of its own; after a redo too.
+        let _ = window.press(Key::ArrowLeft, Modifiers::NONE);
+        let _ = window.press(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(places(&window, menu), moved(&start, 0, 2));
+        assert_eq!(window.app.session.undo_depth(), steps + 2);
+        window.app.undo();
+        window.app.redo();
+        let _ = window.press(Key::ArrowLeft, Modifiers::NONE);
+        let _ = window.press(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(places(&window, menu), moved(&start, 0, 3));
+        assert_eq!(
+            window.app.session.undo_depth(),
+            steps + 2,
+            "into the step redone"
+        );
+        window.app.undo();
+        assert_eq!(places(&window, menu), moved(&start, 0, 1));
+    }
+
     /// M6.1497 (docs/encore-behavior.md 9.126): the arrow keys move all that is chosen together (a pixel, Shift ten), as
     /// Encore's, and one Undo takes back the presses made one after another, as Encore's one Ctrl+Z; after it a press is
     /// a step of its own.
@@ -1206,8 +1389,17 @@ mod tests {
                 .find(|menu| menu.title == title)?;
             find(&menu.children, label)
         };
-        let greyed =
-            |window: &Window, label: &str| window.told_as(label).map(|node| node.is_disabled());
+        // The right-click menu's row of that name (M9.183): the Properties panel has a Link field and two ▶ buttons
+        // named Link too, one of them grey, and which of them a pass tells last follows egui's ids, which the
+        // revisions of craft-libs changed (before, the last was a ▶ button, not the row).
+        let greyed = |window: &Window, label: &str| {
+            (window.told().iter().rev())
+                .map(|(_, node)| node)
+                .find(|node| {
+                    node.role() == egui::accesskit::Role::MenuItem && node.label() == Some(label)
+                })
+                .map(|node| node.is_disabled())
+        };
         let rows = ["Rename…", "Convert to Object", "Specify Link…", "Link"];
         for (alone, at) in [(false, (440, 330)), (true, (150, 120))] {
             if alone {

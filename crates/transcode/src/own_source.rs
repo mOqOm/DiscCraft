@@ -10,7 +10,7 @@
 use std::io;
 use std::sync::Arc;
 
-use craft_media::matroska::{MkvFile, OpenOptions, TrackKind, open_with};
+use craft_media::matroska::{MkvFile, OpenOptions, Track, TrackKind, open_with};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::reader::SharedReader;
 use filmcraft_media::{
@@ -109,6 +109,10 @@ impl Frames {
                 let &(at, size) = chunks.get(index).ok_or("no such frame")?;
                 if size == 0 {
                     return Ok(Vec::new());
+                }
+                // (The chunk itself may say something else than the index the file was checked by.)
+                if size > crate::sample_sizes::MOST_PICTURE {
+                    return Err("a frame too large to read".to_string());
                 }
                 read(reader, at, size as usize)
                     .ok_or_else(|| "a frame past the end of the file".to_string())
@@ -401,6 +405,22 @@ fn avi_frames(reader: &SharedReader) -> Option<(Format, Vec<u8>, Frames)> {
     ))
 }
 
+/// The format, setup data and colours (its `Colour` element's) of a Matroska file's video track; `None` for one of a format
+/// DiscCraft does not decode itself.
+pub(crate) fn own_track(entry: &Track) -> Option<(Format, Vec<u8>, ContainerColour)> {
+    let private = &entry.codec_private;
+    let compression = (entry.codec_id == "V_MS/VFW/FOURCC").then(|| code_at(private, 16));
+    let format = Format::of_matroska(&entry.codec_id, compression)?;
+    let setup = match compression {
+        Some(code) => format.setup(code, bits_a_pixel(private), after_bitmap_header(private)),
+        None => private.clone(),
+    };
+    let video = entry.video.as_ref();
+    let colour = video.and_then(|video| video.color.as_ref());
+    let colour = colour.map(ContainerColour::of_matroska).unwrap_or_default();
+    Some((format, setup, colour))
+}
+
 /// The format, setup data and blocks of a Matroska file's video track when its format is one DiscCraft decodes
 /// itself, and the colours its `Colour` element gives (`None` for another file).
 fn matroska_frames(
@@ -420,13 +440,9 @@ fn matroska_frames(
     let Some(track) = header.track_of_kind(TrackKind::Video) else {
         return Ok(None);
     };
-    let Some(format) = header.tracks.get(track).and_then(|track| {
-        let compression =
-            (track.codec_id == "V_MS/VFW/FOURCC").then(|| code_at(&track.codec_private, 16));
-        Format::of_matroska(&track.codec_id, compression)
-    }) else {
+    if header.tracks.get(track).and_then(own_track).is_none() {
         return Ok(None);
-    };
+    }
     let full = OpenOptions {
         index: true,
         verify_crc: false,
@@ -437,21 +453,8 @@ fn matroska_frames(
     let Some(entry) = file.tracks.get(track) else {
         return Ok(None);
     };
-    let colour = entry
-        .video
-        .as_ref()
-        .and_then(|video| video.color.as_ref())
-        .map(ContainerColour::of_matroska)
-        .unwrap_or_default();
-    let private = &entry.codec_private;
-    let setup = if entry.codec_id == "V_MS/VFW/FOURCC" {
-        format.setup(
-            code_at(private, 16),
-            bits_a_pixel(private),
-            after_bitmap_header(private),
-        )
-    } else {
-        private.clone()
+    let Some((format, setup, colour)) = own_track(entry) else {
+        return Ok(None);
     };
     let (num, den) = entry.timebase;
     let unit = if den == 0 {

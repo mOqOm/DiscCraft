@@ -76,6 +76,10 @@ impl Timeline {
                 *slot = ClipTrim { start, end };
             }
         }
+        // M6.1605: the black kept after the last clip, as a gap.
+        if self.end_gap > 0 {
+            self.end_gap = frames.length(at, self.end_gap);
+        }
         for track in &mut self.audio {
             change_track(track, frames);
         }
@@ -191,6 +195,8 @@ mod tests {
             60
         ];
         timeline.video_gaps = vec![0, 0, 45];
+        // (M6.1605: and a second of black kept after the last clip.)
+        timeline.end_gap = 30;
         timeline.chapters = [0, 101, 102, 202 + 45, 59 * 101 + 45]
             .into_iter()
             .map(|frame| Chapter {
@@ -250,6 +256,7 @@ mod tests {
         );
         let poster = timeline.chapters[1].poster.ok_or("poster")?;
         assert_eq!(poster, PAL.tick_of(109));
+        assert_eq!(timeline.end_gap, 25);
         let point = project.settings.layer_break.ok_or("layer break")?;
         assert_eq!(point.time, PAL.tick_of(i64::from(clips[2].0)));
         let sounds = timeline.audio[0].clips();
@@ -295,6 +302,7 @@ mod tests {
             },
         ];
         timeline.video_gaps = vec![u32::MAX; 5];
+        timeline.end_gap = u32::MAX;
         timeline.audio = vec![AudioTrack {
             start: u32::MAX,
             trim_start: u32::MAX,

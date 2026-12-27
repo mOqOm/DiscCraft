@@ -805,6 +805,9 @@ impl Source {
             (name, reader, head)
         };
 
+        // M6.1573: one with a picture longer than any can be is not decoded.
+        crate::sample_sizes::check(path, &reader, &head)?;
+
         // MPEG program, transport and video elementary streams: opened as FilmCraft's reader opener does, keeping
         // the source's own type for its timestamps. DV (a raw DV file, or an AVI of DV) is decoded here (M6.410).
         let mut with_the_sound = None;
@@ -985,6 +988,7 @@ fn opened_mpeg(
         let timing = es_timing(&*media, path);
         return Ok((media, timing, Moved::default()));
     };
+    crate::sample_sizes::check_stream(path, file)?;
     // M6.776: a transport stream of recordings joined end to end, whose clock is set anew in the middle, is read with
     // one that runs on (M6.783: and a program stream whose sound can be taken out of it).
     if (matches!(file.format, craft_media::mpegts::Format::Ts { .. })

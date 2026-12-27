@@ -1508,6 +1508,9 @@ fn selectable_text(ui: &mut Ui, id_source: &str, current: &str, focus: bool) -> 
             .desired_rows(13)
             .desired_width(width),
     );
+    // M6.1593: the name assistive technology reads for it, as its label says (the label beside it is not linked to
+    // it): it told only what it holds, and nothing for an empty frame of a threaded text.
+    crate::accessible::name_field(&response, tl!("Text:").trim_end_matches([':', '：']));
     if focus {
         response.request_focus();
     }

@@ -1300,6 +1300,11 @@ fn frame_rate(standard: Standard) -> FrameRate {
     }
 }
 
+/// M6.1588: the GOPs' length (frames) of a video encoded with `options` at most at `max_bitrate`.
+pub(crate) fn gop_size(options: &crate::TranscodeOptions, max_bitrate: u32) -> u16 {
+    encoder_config(options, max_bitrate).gop_size
+}
+
 fn encoder_config(options: &crate::TranscodeOptions, max_bitrate: u32) -> EncoderConfig {
     // CBR: the target is also the maximum.
     let max_bitrate = if options.mode == crate::RateMode::Cbr {

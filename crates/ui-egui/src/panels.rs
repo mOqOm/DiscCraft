@@ -53,8 +53,12 @@ impl DiscCraftApp {
             self.focus_rename = false;
         }
 
-        // M6.593: Enter, Tab or a click elsewhere (a name typed and left with a click was lost).
-        let committed = response.committed();
+        // M6.593: Enter, Tab or a click elsewhere (a name typed and left with a click was lost). M6.1578
+        // (docs/encore-behavior.md 9.138): not a click on the menu bar, which keeps what is typed until a row is chosen
+        // and gives the keyboard back to the field after, as Encore's field.
+        let held = response.committed() && !response.submitted() && self.bar_takes_typing(ui.ctx());
+        self.typing_held |= held;
+        let committed = response.committed() && !held;
         // M6.1511: Escape puts the name back, as in Encore. The field went on showing what was typed, which a click
         // elsewhere then dropped.
         if response.escaped() && !committed {
@@ -70,7 +74,7 @@ impl DiscCraftApp {
         // keyboard: the field let go of it, and the name came back over what was typed.
         let item = self.selection;
         let for_this = |pending: &Option<crate::app::PendingText>| matches!(pending, Some(crate::app::PendingText::Name { item: typed, .. }) if *typed == item);
-        if !committed && response.typing() && self.rename_value != current {
+        if !committed && (response.typing() || self.typing_held) && self.rename_value != current {
             let together = self
                 .combined
                 .as_ref()

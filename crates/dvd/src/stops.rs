@@ -106,9 +106,12 @@ pub(crate) fn with_its_name(project: &Project, message: &str) -> String {
     }
 }
 
-/// What is wrong with `project` for a build, in one sentence (`None`: nothing).
+/// What is wrong with `project` for a build, in one sentence (`None`: nothing). M6.1571: with each of its files looked
+/// at once ([`disccraft_transcode::OneLook`], as the check looks at them): the build asked the system about one file of
+/// 2,079 clips 47,830 times here.
 #[must_use]
 pub fn refusal(project: &Project) -> Option<String> {
+    let _look = disccraft_transcode::OneLook::new();
     let found: Vec<String> = build_stops(project)
         .iter()
         .map(|stop| stop.named(project))

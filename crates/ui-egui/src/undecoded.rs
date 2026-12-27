@@ -71,7 +71,9 @@ pub(crate) fn error_words(message: &str) -> String {
 /// a file of another kind, in the window's language: the status bar said the engine's English, after "invalid project: "
 /// for some of them, as if the project were damaged ("invalid project: a timeline holds at most 99 video clips").
 fn limit_words(message: &str) -> Option<String> {
-    use disccraft_project::{MAX_AUDIO_TRACKS, MAX_SUBTITLE_TRACKS, MAX_TIMELINE_CLIPS};
+    use disccraft_project::{
+        MAX_AUDIO_TRACKS, MAX_SLIDES, MAX_SOUNDS, MAX_SUBTITLE_TRACKS, MAX_TIMELINE_CLIPS,
+    };
     let message = message.strip_prefix("invalid project: ").unwrap_or(message);
     if message == format!("a timeline holds at most {MAX_AUDIO_TRACKS} audio tracks") {
         return Some(tlf!(
@@ -91,10 +93,40 @@ fn limit_words(message: &str) -> Option<String> {
             n = MAX_TIMELINE_CLIPS
         ));
     }
+    // M6.1573: a slideshow's, of one slide or sound more, or of all that is chosen for a new one.
+    if let Some(rest) =
+        message.strip_prefix(&format!("a slideshow holds at most {MAX_SLIDES} slides"))
+    {
+        return Some(match chosen(rest) {
+            Some(count) => tlf!(
+                "A slideshow holds at most {n} slides, and {count} pictures are chosen. No slideshow was made.",
+                n = MAX_SLIDES,
+                count = count
+            ),
+            None => tlf!("A slideshow holds at most {n} slides.", n = MAX_SLIDES),
+        });
+    }
+    if let Some(rest) =
+        message.strip_prefix(&format!("a slideshow holds at most {MAX_SOUNDS} sounds"))
+    {
+        return Some(match chosen(rest) {
+            Some(count) => tlf!(
+                "A slideshow holds at most {n} sounds, and {count} are chosen. No slideshow was made.",
+                n = MAX_SOUNDS,
+                count = count
+            ),
+            None => tlf!("A slideshow holds at most {n} sounds.", n = MAX_SOUNDS),
+        });
+    }
     (message == "the new file must be the same kind of media").then(|| {
         tl!("The new file must be of the asset's kind: a video for a video, a sound for a sound, a picture for a picture.")
             .to_owned()
     })
+}
+
+/// How many are chosen, by the end of the engine's message (": 120 are chosen").
+fn chosen(rest: &str) -> Option<&str> {
+    rest.strip_prefix(": ")?.strip_suffix(" are chosen")
 }
 
 /// M6.1439: what is said of an error of DiscCraft's own (a panic caught, a thread that ended without an answer).
@@ -364,6 +396,12 @@ mod tests {
         refused.push(session.execute("asset.setPath", &replaced).unwrap_err());
         // (A 100th video clip, as the project refuses it.)
         refused.push("invalid project: a timeline holds at most 99 video clips".to_owned());
+        // M6.1573: a new slideshow of more sounds than it holds, one sound more in a full one, and the same of slides (as
+        // the engine's `a_new_slideshow_has_all_of_105_sounds` has them).
+        refused.push("a slideshow holds at most 999 sounds: 1005 are chosen".to_owned());
+        refused.push("invalid project: a slideshow holds at most 999 sounds".to_owned());
+        refused.push("a slideshow holds at most 2000 slides: 2001 are chosen".to_owned());
+        refused.push("invalid project: a slideshow holds at most 2000 slides".to_owned());
         set_current(Language::En);
         let said: Vec<String> = refused.iter().map(|error| error_words(error)).collect();
         assert_eq!(
@@ -373,6 +411,10 @@ mod tests {
                 "A timeline holds at most 32 subtitle tracks.",
                 "The new file must be of the asset's kind: a video for a video, a sound for a sound, a picture for a picture.",
                 "A timeline holds at most 99 video clips.",
+                "A slideshow holds at most 999 sounds, and 1005 are chosen. No slideshow was made.",
+                "A slideshow holds at most 999 sounds.",
+                "A slideshow holds at most 2000 slides, and 2001 pictures are chosen. No slideshow was made.",
+                "A slideshow holds at most 2000 slides.",
             ],
             "{refused:?}"
         );

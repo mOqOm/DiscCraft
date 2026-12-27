@@ -1046,7 +1046,8 @@ mod tests {
 
     /// M6.1186: ↑ and ↓ on the row of the Project panel that has the keyboard choose the row above and below (they
     /// only moved the keyboard), Home and End the first and the last; the keyboard goes along. Ctrl with them moves
-    /// only the keyboard, and Ctrl+Space adds the row it is on to the chosen ones or takes it out (M6.1269).
+    /// only the keyboard, and Ctrl+Space adds the row it is on to the chosen ones or takes it out (M6.1269). M6.1590: the
+    /// viewers stay as they are, as Encore's (docs/encore-behavior.md 9.140; the viewer of each item chosen came forward).
     #[test]
     fn the_arrows_choose_rows() {
         let dir = disccraft_test_support::TempDir::new("arrows-choose").unwrap();
@@ -1054,25 +1055,53 @@ mod tests {
         let rows = rows_in(&window, Panel::Project);
         let names: Vec<String> = rows.iter().map(|(_, name, _)| name.clone()).collect();
         assert!(names.len() > 3, "{names:?}");
+        assert!(
+            names.iter().any(|name| name.ends_with(", Timeline")),
+            "{names:?}"
+        );
         let start = names
             .iter()
             .position(|name| name == "Main Menu, Menu")
             .unwrap();
+        // (The Flowchart shares the Menu Viewer's group, the Slideshow Viewer the Timeline Viewer's.)
+        window.app.show_panel(Panel::Flowchart);
+        window.app.show_panel(Panel::SlideshowViewer);
+        let _ = window.settle();
+        let stay = |window: &Window, after: &str| {
+            assert!(
+                window.app.panel_front(Panel::Flowchart),
+                "{after}: the Flowchart stays"
+            );
+            assert!(
+                window.app.panel_front(Panel::SlideshowViewer),
+                "{after}: the Slideshow Viewer stays"
+            );
+        };
         window.ask_of(rows[start].0, Action::Focus);
         let down = (start + 1).min(names.len() - 1);
         let _ = window.press(Key::ArrowDown, Modifiers::NONE);
         assert_eq!(keyboard(&window), names[down]);
         assert_eq!(chosen_in(&window, Panel::Project), [names[down].clone()]);
+        stay(&window, "↓");
         let _ = window.press(Key::ArrowUp, Modifiers::NONE);
         assert_eq!(chosen_in(&window, Panel::Project), [names[start].clone()]);
+        stay(&window, "↑ to the menu");
         let _ = window.press(Key::End, Modifiers::NONE);
         let last = names.last().unwrap().clone();
         assert_eq!(
             (keyboard(&window), chosen_in(&window, Panel::Project)),
             (last.clone(), vec![last])
         );
+        stay(&window, "End");
         let _ = window.press(Key::Home, Modifiers::NONE);
         assert_eq!(chosen_in(&window, Panel::Project), [names[0].clone()]);
+        stay(&window, "Home");
+        // Every row in turn, from the keys.
+        for name in names.iter().skip(1) {
+            let _ = window.press(Key::ArrowDown, Modifiers::NONE);
+            stay(&window, name);
+        }
+        let _ = window.press(Key::Home, Modifiers::NONE);
         // Ctrl: the keyboard alone; Ctrl+Space chooses there.
         let _ = window.press(Key::ArrowDown, Modifiers::COMMAND);
         assert_eq!(keyboard(&window), names[1]);
@@ -2075,36 +2104,59 @@ mod tests {
     /// M6.1194: Enter in the Project panel opens the chosen item in its viewer, as a double-click does (Encore's help:
     /// "Open selected asset", Enter or Return; "Open asset", double-click): the viewer comes forward also when the item
     /// was chosen already, from the panel pressed last and from the row with the keyboard. Space only chooses. (Enter
-    /// chose what was chosen already, and nothing came forward; so did a double-click.)
+    /// chose what was chosen already, and nothing came forward; so did a double-click.) M6.1584: a timeline and a
+    /// slideshow opened bring the Monitor forward too, as Encore's double-click (docs/encore-behavior.md 9.139; the Menu
+    /// Viewer stayed in front of it). M6.1590: a click chooses the item and leaves the viewers as they are, as Encore's
+    /// (9.140; its viewer came forward).
     #[test]
     fn enter_opens_the_chosen_item() {
         let dir = disccraft_test_support::TempDir::new("enter-opens").unwrap();
         let mut window = window(&dir);
         let timeline = |window: &Window| window.app.panel_front(Panel::TimelineViewer);
+        let monitor = |window: &Window| window.app.panel_front(Panel::Monitor);
         let behind = |window: &mut Window| {
-            // The Slideshow Viewer shares the Timeline Viewer's group.
+            // The Slideshow Viewer shares the Timeline Viewer's group, the Menu Viewer the Monitor's.
             window.app.show_panel(Panel::SlideshowViewer);
+            window.app.show_panel(Panel::MenuViewer);
             window.app.active_panel = Some(Panel::Project);
             let _ = window.settle();
             assert!(
                 !timeline(window),
                 "the Slideshow Viewer before the Timeline Viewer"
             );
+            assert!(!monitor(window), "the Menu Viewer before the Monitor");
         };
         let row = row_named(&window, "Main, Timeline").unwrap();
         let at = inside(&window, row);
+        behind(&mut window);
         let _ = window.click_at(at, egui::PointerButton::Primary);
         assert!(matches!(window.app.selection, Selection::Timeline(_)));
-        assert!(timeline(&window), "a click on a timeline shows it");
+        assert!(
+            !timeline(&window),
+            "a click on a timeline leaves the viewers"
+        );
+        assert!(
+            !monitor(&window),
+            "a click on a timeline: the Menu Viewer stays"
+        );
         behind(&mut window);
         let _ = window.press(Key::Enter, Modifiers::NONE);
         assert!(timeline(&window), "Enter in the panel pressed last");
+        assert!(
+            monitor(&window),
+            "Enter in the panel pressed last: the Monitor"
+        );
         behind(&mut window);
         window.ask_of(row, Action::Focus);
         let _ = window.press(Key::Space, Modifiers::NONE);
         assert!(!timeline(&window), "Space only chooses");
+        assert!(
+            !monitor(&window),
+            "Space only chooses: the Menu Viewer stays"
+        );
         let _ = window.press(Key::Enter, Modifiers::NONE);
         assert!(timeline(&window), "Enter on the row with the keyboard");
+        assert!(monitor(&window), "Enter on the row: the Monitor");
         behind(&mut window);
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
@@ -2122,16 +2174,32 @@ mod tests {
         let _ = window.pass(twice);
         let _ = window.settle();
         assert!(timeline(&window), "a double-click on the chosen row");
+        assert!(
+            monitor(&window),
+            "a double-click on the chosen row: the Monitor"
+        );
         assert!(matches!(window.app.selection, Selection::Timeline(_)));
+        // A slideshow's double-click: its viewer and the Monitor.
+        window.app.show_panel(Panel::MenuViewer);
+        let _ = window.settle();
+        let row = row_named(&window, "Photos, Slideshow").unwrap();
+        let _ = window.pass(self::twice(inside(&window, row)));
+        let _ = window.settle();
+        assert!(matches!(window.app.selection, Selection::Slideshow(_)));
+        assert!(window.app.panel_front(Panel::SlideshowViewer));
+        assert!(monitor(&window), "a slideshow's double-click: the Monitor");
     }
 
     /// M6.1194: a double-click on a menu in the Menus panel opens it in the Menu Viewer (Encore's help: "double-click
     /// the menu to open it in the Menu Viewer"), also when it was chosen already. A timeline's in the Timelines panel
-    /// likewise.
+    /// likewise. M6.1590, as Encore's (docs/encore-behavior.md 9.140): a click and the arrows choose it and leave the
+    /// viewers as they are (its viewer came forward), and the timeline's double-click brings the Monitor forward too.
     #[test]
     fn a_double_click_in_the_menus_panel_opens_the_menu() {
         let dir = disccraft_test_support::TempDir::new("menus-double-click").unwrap();
         let mut window = window(&dir);
+        // A second menu for the arrows to step to.
+        let _ = window.run("menu.create", json!({ "name": "Second" }));
         let twice = |at: egui::Pos2| {
             let button = |pressed| egui::Event::PointerButton {
                 pos: at,
@@ -2166,16 +2234,93 @@ mod tests {
                 .unwrap()
                 .clone();
             let at = inside(&window, row);
-            let _ = window.click_at(at, egui::PointerButton::Primary);
-            assert!(window.app.panel_front(viewer), "{name}: a click shows it");
+            let timeline = viewer == Panel::TimelineViewer;
             window.app.show_panel(other);
+            if timeline {
+                window.app.show_panel(Panel::MenuViewer);
+            }
+            window.app.show_panel(panel);
             let _ = window.settle();
             assert!(!window.app.panel_front(viewer), "{name}: behind");
+            let _ = window.click_at(at, egui::PointerButton::Primary);
+            let clicked = window.app.selection;
+            assert_ne!(clicked, Selection::None, "{name}: chosen");
+            assert!(!window.app.panel_front(viewer), "{name}: a click leaves it");
+            // The arrows choose the next row and back, and leave it too (the keyboard on the row clicked).
+            window.ask_of(row, Action::Focus);
+            let mut chosen = Vec::new();
+            for key in [Key::ArrowDown, Key::ArrowUp] {
+                let _ = window.press(key, Modifiers::NONE);
+                chosen.push(window.app.selection);
+                assert!(!window.app.panel_front(viewer), "{name}: {key:?} leaves it");
+            }
+            assert!(
+                chosen.iter().any(|one| *one != clicked),
+                "{name}: the arrows chose {chosen:?}"
+            );
             let _ = window.pass(twice(at));
             let _ = window.settle();
             assert!(
                 window.app.panel_front(viewer),
                 "{name}: a double-click opens it"
+            );
+            if timeline {
+                assert!(
+                    window.app.panel_front(Panel::Monitor),
+                    "{name}: the Monitor"
+                );
+            }
+        }
+    }
+
+    /// M6.1590, as Encore's (docs/encore-behavior.md 9.140): a double-click on a timeline's or a slideshow's box in the
+    /// Flowchart opens it in its viewer with the Monitor in front (the Flowchart, in the Monitor's group, goes behind); a
+    /// click chooses it only. Before, only its viewer came forward.
+    #[test]
+    fn a_double_click_in_the_flowchart_opens_with_the_monitor() {
+        let dir = disccraft_test_support::TempDir::new("flow-double-click").unwrap();
+        let mut window = window(&dir);
+        for (name, viewer, other) in [
+            (
+                "Main, Timeline",
+                Panel::TimelineViewer,
+                Panel::SlideshowViewer,
+            ),
+            (
+                "Photos, Slideshow",
+                Panel::SlideshowViewer,
+                Panel::TimelineViewer,
+            ),
+        ] {
+            window.app.show_panel(other);
+            window.app.show_panel(Panel::Flowchart);
+            // Every box in sight.
+            window.app.flow_zoom = 0.5;
+            let _ = window.settle();
+            let (id, ..) = on_canvas(&window, "Flowchart")
+                .into_iter()
+                .find(|(_, told, _)| told == name)
+                .unwrap_or_else(|| panic!("no {name}"));
+            let at = inside(&window, id);
+            let _ = window.click_at(at, egui::PointerButton::Primary);
+            assert_ne!(window.app.selection, Selection::None, "{name}: chosen");
+            assert!(
+                window.app.panel_front(Panel::Flowchart),
+                "{name}: a click leaves the Flowchart"
+            );
+            assert!(
+                !window.app.panel_front(viewer),
+                "{name}: a click leaves its viewer"
+            );
+            let _ = window.pass(twice(at));
+            let _ = window.settle();
+            assert!(
+                window.app.panel_front(viewer),
+                "{name}: a double-click opens it"
+            );
+            assert!(
+                window.app.panel_front(Panel::Monitor),
+                "{name}: the Monitor"
             );
         }
     }
@@ -2381,6 +2526,9 @@ mod tests {
             "project.moveToFolder",
             json!({ "id": main.0, "folder": null }),
         );
+        // (M6.1568: once the files are read, as a user who sees them is: when they were read after the press, on a busy
+        // computer, the check made then said that the damaged video cannot be read, over what the press said.)
+        let _ = window.settle_media();
         window.app.select(Selection::Folder(folder));
         window.app.active_panel = Some(Panel::Project);
         let _ = window.press(Key::Delete, Modifiers::NONE);
@@ -2774,9 +2922,7 @@ mod tests {
         window.app.select(Selection::Menu(a));
         window.app.open_color_set_dialog();
         let _ = window.settle();
-        window.app.color_set_dialog.as_mut().unwrap().new_name = "Warm".to_owned();
-        let _ = window.settle();
-        let _ = window.click(tl!("New"));
+        crate::color_set_dialog::dialog_tests::name_new_set(&mut window, "Warm");
         window.app.color_set_dialog.as_mut().unwrap().draft.groups[0].selected_opacity = 80;
         let _ = window.click(tl!("OK"));
         assert!(window.app.color_set_dialog.is_none());
@@ -3587,6 +3733,67 @@ mod tests {
         assert!(found.is_empty(), "{found:#?}");
     }
 
+    /// M6.1593: an empty frame of a threaded text (a text that fits its box threaded into a new frame, which the text
+    /// does not reach) has a name for assistive technology in the Layers panel (**Text**, as no line names it) and in
+    /// the text field of Properties (its label's). Both told nothing: the row's name was the frame's first line, and the
+    /// field had only what it holds. A text whose first line is blank is named by its first line with something in it.
+    #[test]
+    fn an_empty_text_frame_has_its_names() {
+        let dir = disccraft_test_support::TempDir::new("empty-frame").unwrap();
+        let mut window = window(&dir);
+        let menu = window.run("menu.create", json!({ "name": "Frames" }))["menu"]
+            .as_u64()
+            .unwrap();
+        for text in ["Words", "\n  \nSecond line"] {
+            let _ = window.run(
+                "menu.addText",
+                json!({ "menu": menu, "text": text, "x": 40, "y": 40, "boxWidth": 300 }),
+            );
+        }
+        let _ = window.run(
+            "menu.setText",
+            json!({ "menu": menu, "index": 0, "boxHeight": 100 }),
+        );
+        let next = window.run("menu.threadText", json!({ "menu": menu, "index": 0 }))["index"]
+            .as_u64()
+            .unwrap();
+        let menu = disccraft_project::MenuId(menu);
+        let frame = usize::try_from(next).unwrap();
+        let empty = window.app.session.project.menu(menu).unwrap().texts[frame]
+            .text
+            .clone();
+        assert_eq!(empty, "", "the text does not reach the new frame");
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(Panel::MenuViewer);
+        window.app.select_menu_text(menu, frame);
+        window.app.show_panel(Panel::Layers);
+        window.app.show_panel(Panel::Properties);
+        let _ = window.settle();
+        let named = |window: &Window, role: Role, name: &str| {
+            let told = window.told().iter();
+            told.filter(|(_, node)| node.role() == role)
+                .any(|(_, node)| node.label() == Some(name))
+        };
+        assert!(
+            named(&window, Role::MultilineTextInput, tl!("Text")),
+            "the text field of Properties"
+        );
+        assert!(
+            named(&window, Role::TreeItem, tl!("Text")),
+            "the empty frame's row"
+        );
+        assert!(
+            named(&window, Role::TreeItem, "Words"),
+            "the first frame's row"
+        );
+        assert!(
+            named(&window, Role::TreeItem, "Second line"),
+            "the row of a text with a blank first line"
+        );
+        let unnamed = window.unnamed();
+        assert!(unnamed.is_empty(), "{unnamed:?}");
+    }
+
     /// M6.1205: Ctrl+wheel over the Timeline Viewer moves the playhead a frame a notch, back when the wheel rolls up
     /// and forward when it rolls down, as Encore's help has it ("Move current-time indicator one frame left: Ctrl +
     /// scroll wheel roll up"; "… one frame right: Ctrl + scroll wheel roll down"). A trackpad's points add up to whole
@@ -4344,6 +4551,542 @@ mod tests {
         assert_eq!(chapters, 2);
     }
 
+    /// M6.1590, as in Encore CS6 (docs/encore-behavior.md 9.140): on a timeline of 99 chapter points, Add Chapter Point is
+    /// grey in the Timeline menu and in the timeline's right-click menu, and its * adds none and says nothing, on a DVD and
+    /// on a Blu-ray Disc alike; with one taken away they work again. (Before, the rows were not grey, and the 100th was
+    /// refused on a DVD with "Not done, as it would make an error: There are more than 99 chapters." in the status bar,
+    /// and added on a Blu-ray Disc.)
+    #[test]
+    fn add_chapter_point_is_grey_on_99_chapter_points() {
+        use crate::menu_model::MenuCommand;
+        for kind in ["dvd", "bluRay"] {
+            let (_dir, mut window, made) = several_clips();
+            let id = made.timeline;
+            let _ = window.run("disc.setKind", json!({ "kind": kind }));
+            // 98 more, a tenth of a second apart (the timeline has no video to snap them to).
+            let tenth = 254_016_000_000_i64 / 10;
+            for n in 1..99_i64 {
+                let _ = window.run(
+                    "timeline.addChapter",
+                    json!({ "timeline": id.0, "time": n * tenth }),
+                );
+            }
+            let count = |window: &Window| {
+                let found = window.app.session.project.timeline(id);
+                found.map_or(0, |found| found.chapters.len())
+            };
+            assert_eq!(count(&window), 99, "{kind}");
+            let menu_row = |window: &Window| {
+                let add = MenuCommand::Action(crate::actions::Action::AddChapterPoint);
+                crate::menu_bar_tests::rows(&window.app)
+                    .into_iter()
+                    .find(|row| row.command == Some(add.clone()))
+                    .map(|row| row.enabled)
+            };
+            let here = |window: &mut Window| {
+                window.ask_of(canvas(window, "Main, Timeline"), Action::Focus);
+                let _ = window.press(Key::Menu, Modifiers::NONE);
+                let greyed = window
+                    .told_as(tl!("Add Chapter Point Here"))
+                    .map(Node::is_disabled);
+                let _ = window.press(Key::Escape, Modifiers::NONE);
+                greyed
+            };
+            let star = |window: &mut Window| {
+                window.ask_of(canvas(window, "Main, Timeline"), Action::Focus);
+                let _ = window.pass(vec![egui::Event::Text("*".to_owned())]);
+                let _ = window.settle();
+            };
+            // The playhead away from the points, before the end of the sound.
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, 10.5);
+            let _ = window.settle();
+            assert_eq!(menu_row(&window), Some(false), "{kind}: the Timeline menu");
+            assert_eq!(
+                here(&mut window),
+                Some(true),
+                "{kind}: the right-click menu"
+            );
+            window.app.status.clear();
+            star(&mut window);
+            assert_eq!(count(&window), 99, "{kind}: *");
+            assert_eq!(window.app.status, "", "{kind}: * says nothing");
+            // One taken away: they work again.
+            let _ = window.run(
+                "timeline.removeChapter",
+                json!({ "timeline": id.0, "chapter": 98 }),
+            );
+            let _ = window.settle();
+            assert_eq!(count(&window), 98, "{kind}");
+            assert_eq!(
+                menu_row(&window),
+                Some(true),
+                "{kind}: 98, the Timeline menu"
+            );
+            assert_eq!(
+                here(&mut window),
+                Some(false),
+                "{kind}: 98, the right-click menu"
+            );
+            star(&mut window);
+            assert_eq!(count(&window), 99, "{kind}: * adds the 99th");
+        }
+    }
+
+    /// The Timeline menu's Add Chapter Point: whether it can be chosen (`None`: no such row).
+    fn add_chapter_row(window: &Window) -> Option<bool> {
+        let add = crate::menu_model::MenuCommand::Action(crate::actions::Action::AddChapterPoint);
+        crate::menu_bar_tests::rows(&window.app)
+            .into_iter()
+            .find(|row| row.command == Some(add.clone()))
+            .map(|row| row.enabled)
+    }
+
+    /// The chapter points of timeline `id`.
+    fn chapters_of(window: &Window, id: disccraft_project::TimelineId) -> usize {
+        let found = window.app.session.project.timeline(id);
+        found.map_or(0, |found| found.chapters.len())
+    }
+
+    /// With the playhead of `id` at `at`: whether Add Chapter Point can be chosen in the Timeline menu, how many * added,
+    /// and how many the menu's row added after (the playhead a quarter of a second on).
+    fn star_and_row(
+        window: &mut Window,
+        id: disccraft_project::TimelineId,
+        at: f64,
+    ) -> (Option<bool>, usize, usize) {
+        let before = chapters_of(window, id);
+        crate::timeline_view::set_playhead_seconds(&window.ctx, id, at);
+        let _ = window.settle();
+        let row = add_chapter_row(window);
+        let _ = window.pass(vec![egui::Event::Text("*".to_owned())]);
+        let _ = window.settle();
+        let star = chapters_of(window, id) - before;
+        crate::timeline_view::set_playhead_seconds(&window.ctx, id, at + 0.25);
+        let _ = window.settle();
+        window
+            .app
+            .queued_actions
+            .push(crate::actions::Action::AddChapterPoint);
+        let _ = window.settle();
+        (row, star, chapters_of(window, id) - before - star)
+    }
+
+    /// M6.1598, as Encore CS6 (docs/encore-behavior.md 9.141): Timeline ▸ Add Chapter Point and its * add a chapter point
+    /// at the playhead of the timeline of the panel in use: the Timeline Viewer's, or the Monitor's while it shows that
+    /// timeline. With the Project panel in use, whatever is chosen there (a slideshow, a menu, an asset, the timeline the
+    /// viewer shows), the row is grey and * adds none, also with the Timeline Viewer in front; likewise with the Timelines
+    /// panel in use, and with the Monitor in use while it shows a slideshow. (M6.1596 added to the Timeline Viewer's
+    /// timeline while it was in front or a timeline was chosen.)
+    #[test]
+    fn add_chapter_point_follows_the_panel_in_use() {
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let _ = window.run("menu.create", json!({ "name": "Picked" }));
+        let _ = window.run("slideshow.create", json!({ "name": "Show" }));
+        window.app.select(Selection::Timeline(id));
+        window.app.show_panel(Panel::TimelineViewer);
+        window.app.show_panel(Panel::Monitor);
+        let _ = window.settle();
+        let names: Vec<String> = rows_in(&window, Panel::Project)
+            .into_iter()
+            .map(|(_, name, _)| name)
+            .collect();
+        let named = |end: &str| {
+            names
+                .iter()
+                .find(|name| name.ends_with(end) || name.starts_with(end))
+                .unwrap_or_else(|| panic!("no {end:?} in {names:?}"))
+                .clone()
+        };
+        let mut at = 0.5;
+        for name in [
+            named(", Slideshow"),
+            named(", Menu"),
+            named("sound.wav"),
+            named("Main, Timeline"),
+        ] {
+            let row = inside(&window, row_named(&window, &name).unwrap());
+            let _ = window.click_at(row, egui::PointerButton::Primary);
+            assert_eq!(window.app.active_panel, Some(Panel::Project), "{name}");
+            assert!(
+                window.app.panel_front(Panel::TimelineViewer),
+                "{name}: the Timeline Viewer stays"
+            );
+            assert_eq!(
+                star_and_row(&mut window, id, at),
+                (Some(false), 0, 0),
+                "{name}: the row, *, the row"
+            );
+            at += 0.5;
+        }
+        // The Timeline Viewer in use: at its playhead.
+        window.ask_of(canvas(&window, "Main, Timeline"), Action::Focus);
+        let _ = window.settle();
+        assert_eq!(window.app.active_panel, Some(Panel::TimelineViewer));
+        assert_eq!(
+            star_and_row(&mut window, id, at),
+            (Some(true), 1, 1),
+            "the Timeline Viewer"
+        );
+        at += 0.5;
+        // The Monitor in use, showing the timeline: at the same playhead.
+        let monitor = window
+            .app
+            .panel_bodies
+            .iter()
+            .find(|(panel, _)| *panel == Panel::Monitor)
+            .map(|(_, body)| body.center())
+            .unwrap();
+        let _ = window.click_at(monitor, egui::PointerButton::Primary);
+        assert_eq!(window.app.active_panel, Some(Panel::Monitor));
+        assert_eq!(
+            star_and_row(&mut window, id, at),
+            (Some(true), 1, 1),
+            "the Monitor"
+        );
+        at += 0.5;
+        // The Monitor in use, showing the slideshow of the viewer in front.
+        window.app.show_panel(Panel::SlideshowViewer);
+        let _ = window.settle();
+        assert_eq!(window.app.active_panel, Some(Panel::Monitor));
+        assert_eq!(
+            star_and_row(&mut window, id, at),
+            (Some(false), 0, 0),
+            "the Monitor showing a slideshow"
+        );
+        // The Timelines panel in use, with the timeline chosen there.
+        window.app.show_panel(Panel::TimelineViewer);
+        window.app.show_panel(Panel::Timelines);
+        let _ = window.settle();
+        let (row, ..) = rows_in(&window, Panel::Timelines)
+            .into_iter()
+            .find(|(_, name, _)| name.starts_with("Main"))
+            .unwrap();
+        let _ = window.click_at(inside(&window, row), egui::PointerButton::Primary);
+        assert_eq!(window.app.active_panel, Some(Panel::Timelines));
+        assert_eq!(window.app.selection, Selection::Timeline(id));
+        assert_eq!(
+            star_and_row(&mut window, id, at),
+            (Some(false), 0, 0),
+            "the Timelines panel"
+        );
+    }
+
+    /// M6.1602: with the Monitor in use, Timeline ▸ Add Chapter Point and * add a chapter point at its playhead also
+    /// with its frame maximized and with the Monitor in one frame with the Timeline Viewer, and the Monitor stays in
+    /// front and in use. Before, they went through the Timeline Viewer: maximized, the viewer was not drawn and nothing
+    /// was added, until the frame was back to its size (then one, at the playhead of that time); in one frame, the
+    /// first * put the viewer in front of the Monitor, and the row after it, and the next * and row, did nothing (the
+    /// row grey).
+    #[test]
+    fn add_chapter_point_from_the_monitor_maximized_or_in_one_frame_with_the_viewer() {
+        use craft_behavior::dock::{Action as DockAction, DockPlacement};
+        for case in ["maximized", "in one frame"] {
+            let (_dir, mut window, made) = several_clips();
+            let id = made.timeline;
+            window.app.show_panel(Panel::Monitor);
+            if case == "maximized" {
+                window.app.maximized_panel = Some(Panel::Monitor);
+            } else {
+                window.app.apply_dock(vec![DockAction::move_beside(
+                    Panel::TimelineViewer,
+                    Panel::Monitor,
+                    DockPlacement::tab(None),
+                )]);
+                window.app.show_panel(Panel::Monitor);
+            }
+            let _ = window.settle();
+            let monitor = (window.app.panel_bodies.iter())
+                .find_map(|(panel, body)| (*panel == Panel::Monitor).then_some(body.center()))
+                .unwrap();
+            let _ = window.click_at(monitor, egui::PointerButton::Primary);
+            assert_eq!(window.app.active_panel, Some(Panel::Monitor), "{case}");
+            for at in [2.0, 3.0] {
+                assert_eq!(
+                    star_and_row(&mut window, id, at),
+                    (Some(true), 1, 1),
+                    "{case}: at {at} s, the row, *, the row"
+                );
+                assert!(
+                    window.app.panel_front(Panel::Monitor),
+                    "{case}: at {at} s, the Monitor stays in front"
+                );
+                assert_eq!(window.app.active_panel, Some(Panel::Monitor), "{case}");
+            }
+            // Back to its size and the Timeline Viewer in front, the playhead elsewhere: none is added then.
+            window.app.maximized_panel = None;
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, 7.0);
+            window.app.show_panel(Panel::TimelineViewer);
+            let _ = window.settle();
+            assert_eq!(chapters_of(&window, id), 5, "{case}: after");
+        }
+    }
+
+    /// M6.1598, as Encore CS6 (docs/encore-behavior.md 9.141): a timeline or a slideshow opened from the Project panel
+    /// (a double-click, Enter) has its viewer in use after, with the keyboard: Add Chapter Point and * add to the timeline
+    /// opened. A menu opened there leaves the Project panel in use, and a timeline opened by a double-click in the
+    /// Timelines panel leaves that panel in use (the row grey). A timeline opened with a chapter point chosen in the
+    /// Timeline Viewer has that chapter's sheet in Properties, else its own. (Before, the Project panel stayed in use and
+    /// Properties showed the timeline's sheet.)
+    #[test]
+    fn opening_from_the_project_panel_puts_its_viewer_in_use() {
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let _ = window.run("menu.create", json!({ "name": "Picked" }));
+        let _ = window.run("slideshow.create", json!({ "name": "Show" }));
+        let four = 4 * 254_016_000_000_i64;
+        let _ = window.run(
+            "timeline.addChapter",
+            json!({ "timeline": id.0, "time": four }),
+        );
+        let _ = window.settle();
+        let at = |window: &Window, name: &str| {
+            let names: Vec<String> = rows_in(window, Panel::Project)
+                .into_iter()
+                .map(|(_, name, _)| name)
+                .collect();
+            let found = names.iter().find(|row| row.ends_with(name)).unwrap();
+            inside(window, row_named(window, found).unwrap())
+        };
+        let main = at(&window, "Main, Timeline");
+        let menu = at(&window, "Picked, Menu");
+        let show = at(&window, "Show, Slideshow");
+        // A double-click.
+        let _ = window.click_at(menu, egui::PointerButton::Primary);
+        assert_eq!(window.app.active_panel, Some(Panel::Project));
+        let _ = window.pass(twice(main));
+        let _ = window.settle();
+        assert_eq!(window.app.selection, Selection::Timeline(id));
+        assert_eq!(
+            window.app.active_panel,
+            Some(Panel::TimelineViewer),
+            "a double-click"
+        );
+        assert_eq!(window.app.chapter_focus, None, "no chapter point chosen");
+        assert_eq!(
+            star_and_row(&mut window, id, 2.0),
+            (Some(true), 1, 1),
+            "a double-click"
+        );
+        // Enter.
+        let _ = window.click_at(main, egui::PointerButton::Primary);
+        assert_eq!(window.app.active_panel, Some(Panel::Project));
+        let _ = window.press(Key::Enter, Modifiers::NONE);
+        let _ = window.settle();
+        assert_eq!(
+            window.app.active_panel,
+            Some(Panel::TimelineViewer),
+            "Enter"
+        );
+        // A slideshow's viewer; a menu leaves the Project panel in use.
+        let _ = window.pass(twice(show));
+        let _ = window.settle();
+        assert_eq!(window.app.active_panel, Some(Panel::SlideshowViewer));
+        let _ = window.pass(twice(menu));
+        let _ = window.settle();
+        assert_eq!(window.app.active_panel, Some(Panel::Project));
+        // The chapter point at 4 s chosen in the Timeline Viewer: its sheet when the timeline opens.
+        crate::timeline_view::set_selected_chapter(&window.ctx, id, Some(1));
+        let _ = window.pass(twice(main));
+        let _ = window.settle();
+        assert_eq!(window.app.chapter_focus, Some((id, 1)), "Chapter 2");
+        let _ = window.click_at(menu, egui::PointerButton::Primary);
+        assert_eq!(window.app.chapter_focus, None, "a menu chosen");
+        crate::timeline_view::set_selected_chapter(&window.ctx, id, None);
+        let _ = window.pass(twice(main));
+        let _ = window.settle();
+        assert_eq!(window.app.chapter_focus, None, "none chosen");
+        // A double-click in the Timelines panel: that panel stays in use.
+        window.app.show_panel(Panel::Timelines);
+        let _ = window.settle();
+        let (row, ..) = rows_in(&window, Panel::Timelines)
+            .into_iter()
+            .find(|(_, name, _)| name.starts_with("Main"))
+            .unwrap();
+        let _ = window.pass(twice(inside(&window, row)));
+        let _ = window.settle();
+        assert!(window.app.panel_front(Panel::TimelineViewer));
+        assert_eq!(window.app.active_panel, Some(Panel::Timelines));
+        assert_eq!(
+            star_and_row(&mut window, id, 5.0),
+            (Some(false), 0, 0),
+            "the Timelines panel"
+        );
+    }
+
+    /// M6.1598, as Encore CS6 (docs/encore-behavior.md 9.141): a click on a chapter's row of the Timelines panel chooses
+    /// the chapter (its sheet in Properties) and leaves the viewers, the Timeline Viewer's chapter point chosen and its
+    /// playhead as they are, the Timelines panel in use. A double-click on the row, and Open in its right-click menu, open
+    /// the chapter with the Monitor in front: the Timeline Viewer in front with the playhead and the chapter point chosen
+    /// on it, in use after. (Before, a click brought the Timeline Viewer forward with that chapter point chosen, and an
+    /// open left the Monitor behind and the Timelines panel in use.)
+    #[test]
+    fn a_chapters_row_chooses_and_opens_as_encores() {
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let four = 4 * 254_016_000_000_i64;
+        let _ = window.run(
+            "timeline.addChapter",
+            json!({ "timeline": id.0, "time": four }),
+        );
+        window.app.show_panel(Panel::Timelines);
+        let _ = window.settle();
+        let (row, ..) = rows_in(&window, Panel::Timelines)
+            .into_iter()
+            .find(|(_, name, _)| name.starts_with("Main"))
+            .unwrap();
+        let _ = window.click_at(inside(&window, row), egui::PointerButton::Primary);
+        assert_eq!(window.app.selection, Selection::Timeline(id));
+        let behind = |window: &mut Window| {
+            // The Slideshow Viewer shares the Timeline Viewer's group, the Menu Viewer the Monitor's.
+            window.app.show_panel(Panel::SlideshowViewer);
+            window.app.show_panel(Panel::MenuViewer);
+            window.app.active_panel = Some(Panel::Timelines);
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, 6.0);
+            crate::timeline_view::set_selected_chapter(&window.ctx, id, None);
+            let _ = window.settle();
+        };
+        let chapter_row = |window: &Window, name: &str| {
+            let rows = rows_in(window, Panel::Timelines);
+            let found = rows.iter().find(|(_, row, _)| row == name);
+            inside(
+                window,
+                found.unwrap_or_else(|| panic!("{name}: {rows:?}")).0,
+            )
+        };
+        let playhead = |window: &Window| crate::timeline_view::playhead_seconds(&window.ctx, id);
+        behind(&mut window);
+        let second = chapter_row(&window, "Chapter 2");
+        let _ = window.click_at(second, egui::PointerButton::Primary);
+        let _ = window.settle();
+        assert_eq!(window.app.chapter_focus, Some((id, 1)), "a click");
+        assert!(
+            !window.app.panel_front(Panel::TimelineViewer),
+            "a click leaves the viewers"
+        );
+        assert!(!window.app.panel_front(Panel::Monitor), "a click");
+        assert_eq!(
+            crate::timeline_view::selected_chapter(&window.ctx, id),
+            None,
+            "a click: the viewer's chapter point"
+        );
+        assert!(
+            (playhead(&window) - 6.0).abs() < 1e-6,
+            "a click: the playhead"
+        );
+        assert_eq!(window.app.active_panel, Some(Panel::Timelines));
+        let opened = |window: &Window, index: usize, how: &str| {
+            // The chapter's own time (the engine puts a chapter point on a frame).
+            let seconds = window
+                .app
+                .session
+                .project
+                .timeline(id)
+                .and_then(|timeline| timeline.chapters.get(index))
+                .map(|point| point.time.seconds())
+                .unwrap();
+            assert!(window.app.panel_front(Panel::Monitor), "{how}: the Monitor");
+            assert!(
+                window.app.panel_front(Panel::TimelineViewer),
+                "{how}: the Timeline Viewer"
+            );
+            assert_eq!(
+                crate::timeline_view::selected_chapter(&window.ctx, id),
+                Some(index),
+                "{how}: the chapter point"
+            );
+            assert_eq!(window.app.chapter_focus, Some((id, index)), "{how}");
+            assert!(
+                (playhead(window) - seconds).abs() < 1e-6,
+                "{how}: the playhead at {} for {seconds}",
+                playhead(window)
+            );
+            assert_eq!(
+                window.app.active_panel,
+                Some(Panel::TimelineViewer),
+                "{how}: in use"
+            );
+        };
+        let _ = window.pass(twice(second));
+        let _ = window.settle();
+        opened(&window, 1, "a double-click");
+        behind(&mut window);
+        let first = chapter_row(&window, "Chapter 1");
+        let _ = window.click_at(first, egui::PointerButton::Secondary);
+        let _ = window.click(tl!("Open"));
+        let _ = window.settle();
+        opened(&window, 0, "Open");
+    }
+
+    /// M6.1598, as Encore CS6 (docs/encore-behavior.md 9.141): Add Chapter Point is grey with the playhead on a chapter
+    /// point (the first is at the start): Timeline ▸ Add Chapter Point, the Monitor's Add Chapter and the Timeline
+    /// Viewer's, and * adds none and says nothing. The Timeline Viewer's Add Chapter is grey on a timeline of 99 too, as
+    /// the others since M6.1590. (Before, the row and the viewer's button were not grey there, the Monitor's only at the
+    /// start, and * told "invalid project: chapter time already exists".)
+    #[test]
+    fn add_chapter_is_grey_on_a_chapter_point() {
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let four = 4 * 254_016_000_000_i64;
+        let _ = window.run(
+            "timeline.addChapter",
+            json!({ "timeline": id.0, "time": four }),
+        );
+        window.app.show_panel(Panel::Monitor);
+        let _ = window.settle();
+        window.ask_of(canvas(&window, "Main, Timeline"), Action::Focus);
+        let _ = window.settle();
+        assert_eq!(window.app.active_panel, Some(Panel::TimelineViewer));
+        // Whether each Add Chapter can be pressed: the Monitor's and the Timeline Viewer's.
+        let buttons = |window: &Window| -> Vec<bool> {
+            let told = window.told().iter();
+            told.filter(|(_, node)| node.label() == Some(tl!("Add Chapter")))
+                .map(|(_, node)| !node.is_disabled())
+                .collect()
+        };
+        let mut seen = Vec::new();
+        for seconds in [4.0, 0.0, 2.0] {
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, seconds);
+            let _ = window.settle();
+            let row = add_chapter_row(&window);
+            let pressable = buttons(&window);
+            window.app.status.clear();
+            let _ = window.pass(vec![egui::Event::Text("*".to_owned())]);
+            let _ = window.settle();
+            let said = !window.app.status.is_empty();
+            seen.push((seconds, pressable, row, chapters_of(&window, id), said));
+            if seconds == 2.0 {
+                let _ = window.run(
+                    "timeline.removeChapter",
+                    json!({ "timeline": id.0, "chapter": 1 }),
+                );
+                let _ = window.settle();
+            }
+        }
+        // (the playhead, the two buttons, the row, the chapter points after *, whether the status bar said something)
+        assert_eq!(
+            seen,
+            [
+                (4.0, vec![false, false], Some(false), 2, false),
+                (0.0, vec![false, false], Some(false), 2, false),
+                (2.0, vec![true, true], Some(true), 3, true),
+            ]
+        );
+        // 99: the Timeline Viewer's too.
+        let tenth = 254_016_000_000_i64 / 10;
+        // (4 s has one already.)
+        for n in (1..99_i64).filter(|n| *n != 40) {
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({ "timeline": id.0, "time": n * tenth }),
+            );
+        }
+        assert_eq!(chapters_of(&window, id), 99);
+        crate::timeline_view::set_playhead_seconds(&window.ctx, id, 10.55);
+        let _ = window.settle();
+        assert_eq!(buttons(&window), [false, false], "99");
+    }
+
     const FIRST_SOUND: &str = "sound.wav, Audio 1";
 
     /// The timeline and the subtitles of [`several_clips`].
@@ -4637,5 +5380,82 @@ mod tests {
         let _ = window.press(Key::Z, Modifiers::COMMAND);
         let all = ["Hello", "Again", "Third"].map(str::to_owned).to_vec();
         assert_eq!(clips_left(window, made), (all, 2));
+    }
+
+    /// M6.1605: the black a timeline keeps after its last clip (a shorter file put in its place, docs/encore-behavior.md
+    /// 9.142) is the end of that clip in the Timeline Viewer, as in Encore CS6: the timeline is as long as before, the clip
+    /// reaches to the end of the black, and its out edge dragged in takes the black off as far, in one step. (Before, the
+    /// timeline ended with the shorter file.)
+    #[test]
+    fn the_black_kept_after_the_last_clip_is_the_end_of_it() {
+        use disccraft_mpeg2venc::encoder::FrameRate as Rate;
+        let dir = disccraft_test_support::TempDir::new("kept-black-end").unwrap();
+        let (long, short) = (dir.join("long.m2v"), dir.join("short.m2v"));
+        std::fs::write(
+            &long,
+            crate::title_formats::tests::progressive_720(Rate::Fps29_97, 60),
+        )
+        .unwrap();
+        std::fs::write(
+            &short,
+            crate::title_formats::tests::progressive_720(Rate::Fps29_97, 30),
+        )
+        .unwrap();
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        window.runtime_keys = true;
+        let _ = window.run("file.new", json!({ "kind": "dvd" }));
+        let asset = window.run("asset.import", json!({ "path": long }))["asset"]
+            .as_u64()
+            .unwrap();
+        let made = window.run("timeline.create", json!({ "asset": asset, "name": "Main" }));
+        let id = made["timeline"].as_u64().unwrap();
+        let timeline = disccraft_project::TimelineId(id);
+        window.app.select(Selection::Timeline(timeline));
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle_media();
+        assert!(window.settle_timeline(id));
+        let frame = 1001.0 / 30_000.0;
+        let clip = |window: &Window| -> egui::Rect {
+            let told = window.told();
+            let things = on_canvas(window, "Main, Timeline");
+            let (node, ..) = things
+                .iter()
+                .find(|(_, name, _)| name.ends_with(", Video"))
+                .unwrap_or_else(|| panic!("no video clip: {things:?}"));
+            let (_, found) = told.iter().find(|(told, _)| told == node).unwrap();
+            let b = found.bounds().unwrap();
+            egui::Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            )
+        };
+        let whole = clip(&window).width();
+        let _ = window.run("asset.setPath", json!({ "asset": asset, "path": short }));
+        let _ = window.settle_media();
+        assert!(window.settle_timeline(id));
+        let kept = |window: &Window| {
+            window
+                .app
+                .session
+                .project
+                .timeline(timeline)
+                .unwrap()
+                .end_gap
+        };
+        assert_eq!(kept(&window), 30);
+        let seconds = window.app.timeline_seconds(timeline);
+        assert!((seconds - 60.0 * frame).abs() < 1e-6, "{seconds}");
+        let at = clip(&window);
+        assert!((at.width() - whole).abs() < 1.5, "{} {whole}", at.width());
+        // Its out edge dragged in by 15 frames: 15 of the black are left.
+        let (_, pps) = crate::timeline_view::view_scroll(&window.ctx, timeline).unwrap();
+        let edge = egui::pos2(at.max.x - 1.0, at.center().y);
+        let _ = window.drag(edge, edge - egui::vec2((15.0 * frame * pps) as f32, 0.0));
+        assert_eq!(window.app.session.undo_label(), Some("Trim Video Clip"));
+        assert!(matches!(kept(&window), 14..=16), "{}", kept(&window));
+        let _ = window.press(Key::Z, Modifiers::COMMAND);
+        assert_eq!(kept(&window), 30);
     }
 }

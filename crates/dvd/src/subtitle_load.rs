@@ -102,7 +102,7 @@ impl Key {
 
 /// M6.1495: the size and time of each picture file the subtitles of `timeline` of `project` show (an image script's: read
 /// when they are drawn). Not of what a [`Key`] is told by, which the window asks for over and over: it would look at each
-/// of them each time. M6.1544: of the project, as the key holds no cues.
+/// of them each time (M6.1581: the check and the estimate look at them, [`load`]). M6.1544: of the project, as the key holds no cues.
 fn pictures(project: &Project, timeline: &Timeline) -> Pictures {
     let assets = timeline.subtitles.iter();
     let assets = assets.filter_map(|track| project.assets.get(&track.asset));
@@ -128,7 +128,8 @@ pub(crate) fn stamp(path: &Path) -> Option<(u64, u64)> {
 /// Where what is known of a title's subtitles is kept.
 #[derive(Default)]
 struct Slot {
-    answer: OnceLock<Arc<Load>>,
+    /// With the picture files they show as they were when it was worked out (M6.1581).
+    answer: OnceLock<(Pictures, Arc<Load>)>,
     /// Whether a thread works it out (or has).
     started: AtomicBool,
 }
@@ -221,10 +222,18 @@ fn load(project: &Project, timeline: &Timeline, frame: Option<(u16, u16)>) -> Op
     let Some(slot) = slot(&key, room_for(project)) else {
         return Some(Arc::new(work_out(project, timeline, &key)));
     };
-    if let Some(known) = slot.answer.get() {
-        return Some(Arc::clone(known));
-    }
-    if !disccraft_transcode::waits_for_answers() {
+    let waits = disccraft_transcode::waits_for_answers();
+    // M6.1581: a picture file changed since is looked at again by the check and the estimate, once in each of their looks
+    // at the files; not by the window's thread, which asks over and over.
+    let slot = match slot.answer.get() {
+        Some((_, known)) if !waits => return Some(Arc::clone(known)),
+        Some((shown, known)) if *shown == pictures(project, timeline) => {
+            return Some(Arc::clone(known));
+        }
+        Some(_) => anew(&key, &slot, room_for(project)),
+        None => slot,
+    };
+    if !waits {
         let known = ahead((project, &mut None), timeline, &key, &slot);
         if known.is_none() {
             disccraft_transcode::note_not_waited();
@@ -232,10 +241,25 @@ fn load(project: &Project, timeline: &Timeline, frame: Option<(u16, u16)>) -> Op
         return known;
     }
     slot.started.store(true, Ordering::Release);
-    let known = slot
-        .answer
-        .get_or_init(|| Arc::new(work_out(project, timeline, &key)));
-    Some(Arc::clone(known))
+    let known = slot.answer.get_or_init(|| told_of(project, timeline, &key));
+    Some(Arc::clone(&known.1))
+}
+
+/// M6.1581: where what is known is kept in place of `old`, whose answer is of picture files that have changed: a new
+/// one, unless another thread has put one there already.
+fn anew(key: &Key, old: &Arc<Slot>, room: usize) -> Arc<Slot> {
+    let mut known = KNOWN
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    known.retain(|(_, slot)| !Arc::ptr_eq(slot, old));
+    slot_in(&mut known, key, room)
+}
+
+/// [`work_out`], with the picture files as they were before.
+fn told_of(project: &Project, timeline: &Timeline, key: &Key) -> (Pictures, Arc<Load>) {
+    let shown = pictures(project, timeline);
+    (shown, Arc::new(work_out(project, timeline, key)))
 }
 
 /// Starts working out on a thread of its own what the subtitles `key` of `timeline` of `project` say take, unless a thread
@@ -248,7 +272,7 @@ fn ahead(
     slot: &Arc<Slot>,
 ) -> Option<Arc<Load>> {
     if slot.started.swap(true, Ordering::AcqRel) {
-        return slot.answer.get().cloned();
+        return slot.answer.get().map(|(_, known)| Arc::clone(known));
     }
     let paths = key.paths();
     if let Ok(mut ahead) = AHEAD.lock() {
@@ -263,7 +287,7 @@ fn ahead(
         .spawn(move || {
             let _ = worked_out
                 .answer
-                .get_or_init(|| Arc::new(work_out(&project, &timeline, &key)));
+                .get_or_init(|| told_of(&project, &timeline, &key));
             forget(&done);
         });
     if spawned.is_err() {
@@ -988,7 +1012,7 @@ pub(crate) fn give_subtitles(
 
 #[cfg(test)]
 mod tests {
-    use super::{Key, bd_load, bd_subtitles, dvd_load, dvd_subtitles};
+    use super::{Key, Load, bd_load, bd_subtitles, dvd_load, dvd_subtitles};
     use crate::source::{SUBTITLE_LOADS, TitleSubtitles, load_subtitles};
     use crate::streams::{SUBTITLE_DRAWS, subtitle_tracks_sized};
     use disccraft_project::{DiscKind, Project, VideoStandard};
@@ -1201,6 +1225,74 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1581: what the check and the estimate say subtitles that show picture files take is worked out again when a
+    /// picture was changed since, on a Blu-ray and a DVD: it was that of the picture from before until the project or the
+    /// script changed. The window's thread goes on with what is known, without looking at the pictures.
+    #[test]
+    fn a_changed_picture_is_estimated_again() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("estimated-pictures")?;
+        for kind in [DiscKind::BluRay, DiscKind::Dvd] {
+            let picture = dir.join(format!("{kind:?}.png"));
+            // Stripes one pixel wide in `rows` of its 160 rows: more of them take more.
+            let write = |rows: usize| -> Result<(), Box<dyn Error>> {
+                let file = std::fs::File::create(&picture)?;
+                let mut encoder = png::Encoder::new(file, 640, 160);
+                encoder.set_color(png::ColorType::Grayscale);
+                let mut pixels = [255_u8, 0].repeat(320 * rows);
+                pixels.resize(640 * 160, 0);
+                Ok(encoder.write_header()?.write_image_data(&pixels)?)
+            };
+            write(4)?;
+            let mut project = project(kind, 1)?;
+            project.settings.name = "a changed picture, estimated".to_owned();
+            let track = project.timelines.values().next();
+            let track = track.and_then(|timeline| timeline.subtitles.first());
+            let id = track.map(|track| track.asset).ok_or("subtitles")?;
+            let asset = project.assets.get_mut(&id).ok_or("asset")?;
+            asset.cues = Some(vec![disccraft_project::SubtitleCue {
+                start: disccraft_project::Tick(0),
+                end: disccraft_project::Tick(254_016_000_000),
+                image: Some(disccraft_project::CueImage {
+                    path: picture.to_string_lossy().into_owned(),
+                    area: [40, 100, 680, 260],
+                    colors: disccraft_project::ImageCueColors::START,
+                }),
+                text: String::new(),
+                look: disccraft_project::CueLook::default(),
+            }]);
+            let timeline = project.timelines.values().next().ok_or("timeline")?;
+            let asked = || match kind {
+                DiscKind::BluRay => bd_load(&project, timeline, (720, 480)),
+                DiscKind::Dvd => dvd_load(&project, timeline),
+            };
+            let taken = |load: &Load| {
+                let graphics = load.graphics.iter().map(|unit| unit.bytes);
+                let packs = load.subpictures.iter().map(|(_, packs)| u64::from(*packs));
+                graphics.map(|bytes| bytes as u64).chain(packs).sum::<u64>()
+            };
+            let before = asked().ok_or("not known")?;
+            let same = asked().ok_or("not known")?;
+            assert!(Arc::ptr_eq(&before, &same), "{kind:?}: worked out twice");
+            write(120)?;
+            {
+                let _window = disccraft_transcode::NoWait::begin(true);
+                let shown = asked().ok_or("not known")?;
+                assert!(Arc::ptr_eq(&before, &shown), "{kind:?}: the window");
+            }
+            let after = asked().ok_or("not known")?;
+            assert!(
+                taken(&after) > taken(&before),
+                "{kind:?}: {} and then {}",
+                taken(&before),
+                taken(&after)
+            );
+            let _window = disccraft_transcode::NoWait::begin(true);
+            let shown = asked().ok_or("not known")?;
+            assert!(Arc::ptr_eq(&after, &shown), "{kind:?}: the window, after");
+        }
+        Ok(())
+    }
+
     /// M6.1488: a picture's pixels come back from their runs, runs of one pixel and of many alike; runs that are not as many
     /// pixels, or end inside a length, are none. M6.1545: also runs of about eight, wherever they start (they are looked at
     /// eight pixels at a time).
@@ -1352,7 +1444,7 @@ mod tests {
             .map(|key| {
                 let slot = super::slot_in(&mut known, key, room);
                 // (Worked out at once, as the threads of short subtitles are while the others are asked about.)
-                let _ = slot.answer.set(Arc::default());
+                let _ = slot.answer.set(Default::default());
                 slot
             })
             .collect();

@@ -816,6 +816,148 @@ fn every_sound_of_a_joined_video_goes_on() {
     }
 }
 
+/// M6.1600: a video joined behind clips whose track was left empty (its every clip taken off, M6.1357) puts its sound on
+/// that track, as its only clip, at the join. The track kept a first clip of no file (`NO_SOUND`) from the start of the
+/// timeline in front of it, the sound of a file that is not there (the random editing's session 7001 found it).
+#[test]
+fn a_video_joined_behind_an_emptied_track_is_its_only_clip() {
+    let dir = disccraft_test_support::TempDir::new("sound-emptied").unwrap();
+    let files = crate::editing::files::write(dir.path());
+    let talk = files
+        .iter()
+        .find(|file| file.ends_with("talk.vob"))
+        .unwrap();
+    let mut session = Session::new();
+    let params = json!({ "path": talk.to_string_lossy() });
+    let asset = session.execute("asset.import", &params).unwrap()["asset"].clone();
+    let params = json!({ "asset": asset });
+    let timeline = session.execute("timeline.create", &params).unwrap()["timeline"].clone();
+    let id = disccraft_project::TimelineId(timeline.as_u64().unwrap());
+    // Each track's clips: file, start (frames), in and out points.
+    let tracks = |session: &Session| -> Vec<Vec<(u64, u32, u32, Option<u32>)>> {
+        let made = session.project.timeline(id).unwrap();
+        made.audio
+            .iter()
+            .map(|track| {
+                let clips = track.clips().into_iter().map(|(_, clip)| clip);
+                let clip = |clip: disccraft_project::AudioClip| {
+                    (clip.asset.0, clip.start, clip.trim_start, clip.trim_end)
+                };
+                clips.map(clip).collect()
+            })
+            .collect()
+    };
+    let file = asset.as_u64().unwrap();
+    assert_eq!(tracks(&session), [vec![(file, 0, 0, None)]]);
+    let params = json!({ "timeline": timeline, "track": 0, "clip": 0 });
+    let _ = session
+        .execute("timeline.removeAudioClip", &params)
+        .unwrap();
+    assert_eq!(tracks(&session), [vec![]]);
+
+    let params = json!({ "timeline": timeline, "asset": asset });
+    let _ = session.execute("timeline.appendVideo", &params).unwrap();
+    let clips = session
+        .execute("timeline.clips", &json!({ "timeline": timeline }))
+        .unwrap();
+    let join = clips.pointer("/clips/1/start").and_then(Value::as_i64);
+    let rate = session.project.settings.frame_rate();
+    let join = u32::try_from(rate.frame_at(disccraft_project::Tick(join.unwrap()))).unwrap();
+    assert!(join > 0);
+    assert_eq!(tracks(&session), [vec![(file, join, 0, None)]]);
+    // Every clip is the sound of a file there is.
+    let made = session.project.timeline(id).unwrap();
+    for track in &made.audio {
+        for (number, clip) in track.clips() {
+            let there = session.project.assets.contains_key(&clip.asset);
+            assert!(there, "clip {number} plays asset {}", clip.asset.0);
+        }
+    }
+    // One step back: the empty track.
+    session.undo().unwrap();
+    assert_eq!(tracks(&session), [vec![]]);
+
+    // A project saved with the clip of no file (by the DiscCraft before) is opened with the sound as the track's first
+    // clip, and Project Check finds nothing wrong: it said "referenced asset does not exist", where the build stopped.
+    let track = &mut session.project.timeline_mut(id).unwrap().audio[0];
+    track.more.push(disccraft_project::AudioClip {
+        asset: disccraft_project::AssetId(file),
+        start: join,
+        trim_start: 0,
+        trim_end: None,
+    });
+    assert_eq!(
+        tracks(&session),
+        [vec![(0, 0, 0, None), (file, join, 0, None)]]
+    );
+    let check = session.execute("project.check", &json!({})).unwrap();
+    assert_eq!(check["errors"], 1, "{check}");
+    let path = dir.path().join("saved.dcproj");
+    disccraft_project::save(&session.project, &path).unwrap();
+    let mut opened = Session::open(&path).unwrap();
+    assert_eq!(tracks(&opened), [vec![(file, join, 0, None)]]);
+    let check = opened.execute("project.check", &json!({})).unwrap();
+    assert_eq!(check["errors"], 0, "{check}");
+}
+
+/// M6.1600: DTS goes on a track left empty, as on a new track (M6.1040: it goes on the disc as it is): it was refused as
+/// sound DiscCraft cannot decode, the track taken for one with a clip of no file in front of it. Other sound still goes
+/// on it.
+#[test]
+fn dts_goes_on_an_emptied_track_as_on_a_new_one() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("sound-dts-emptied").unwrap();
+    let mut session = Session::new();
+    let mut import = |name: &str, sound: &str| {
+        let path = dir.join(name);
+        let mut command = Command::new(&ffmpeg);
+        command
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc2=size=320x240:rate=30000/1001:duration=2"])
+            .args(["-f", "lavfi", "-i", "sine=440:sample_rate=48000:duration=2"])
+            .args([
+                "-map",
+                "0:v",
+                "-c:v",
+                "mpeg2video",
+                "-ac",
+                "2",
+                "-strict",
+                "-2",
+            ])
+            .args(["-map", "1:a", "-c:a", sound]);
+        assert!(command.arg(&path).status().unwrap().success(), "{name}");
+        let params = json!({ "path": path.to_string_lossy() });
+        session.execute("asset.import", &params).unwrap()["asset"]
+            .as_u64()
+            .unwrap()
+    };
+    let dts = import("dts.mp4", "dca");
+    let plain = import("plain.mp4", "ac3");
+    for asset in [dts, plain] {
+        let params = json!({ "asset": asset });
+        let timeline = session.execute("timeline.create", &params).unwrap()["timeline"].clone();
+        let params = json!({ "timeline": timeline, "track": 0, "clip": 0 });
+        let _ = session
+            .execute("timeline.removeAudioClip", &params)
+            .unwrap();
+        let params = json!({ "timeline": timeline, "track": 0, "asset": asset });
+        let added = session.execute("timeline.addAudioClip", &params);
+        assert!(added.is_ok(), "{asset}: {added:?}");
+        let id = disccraft_project::TimelineId(timeline.as_u64().unwrap());
+        let made = session.project.timeline(id).unwrap();
+        let clips: Vec<(u64, u32)> = made.audio[0]
+            .clips()
+            .into_iter()
+            .map(|(_, clip)| (clip.asset.0, clip.start))
+            .collect();
+        assert_eq!(clips, [(asset, 0)], "{asset}");
+    }
+}
+
 /// M6.1044: a file of sound alone in a container made for video (an "audio only" download in a `.webm`) is a sound file:
 /// it was a video that no title could be made of, and whose sound nothing took.
 #[test]

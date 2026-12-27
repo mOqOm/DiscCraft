@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use craft_media::mpegts::{Codec, Kind};
 use craft_media::{isobmff, matroska};
 use disccraft_project::ClipTrim;
+use disccraft_transcode::MOST_CODED;
 use disccraft_transcode::hd::AccessUnit;
 
 /// The pictures of a file's video.
@@ -23,11 +24,37 @@ struct Pictures {
     frame: f64,
     /// The file is shown from its first picture on.
     from_first: bool,
+    /// M6.1559: where the bytes of each of `units` are, for a clip's first one to be read ([`found_start`]).
+    places: Places,
+}
+
+/// M6.1559: where the bytes of a file's pictures ([`Pictures`]) are: kept with them, the first of each clip is read from
+/// there. Before, each clip's opened the file's index again: an MP4's and a Matroska file's read anew, a transport stream's
+/// pictures listed anew. The first check of a project of 2,079 clips of one 20-minute file took 11 to 13 seconds for an
+/// MP4, 7 to 8 for a transport stream and 26 to 31 for a Matroska file, and 2, 3 to 3.6 and 3.6 to 5.8 with this and
+/// [`apart`] (release builds on this PC, busy with other builds).
+#[derive(Debug, Clone, PartialEq)]
+enum Places {
+    /// Not kept: a clip of the file is not asked about (MPEG-2, which starts with any I picture), or its index is not that
+    /// of a file that starts like a transport stream.
+    Unknown,
+    /// At these offsets of the file, each picture's `len` bytes: an MP4's or a Matroska file's samples.
+    InFile(Vec<u64>),
+    /// The access units of video stream `stream` of the file's transport stream index that each picture is: the first, and
+    /// how many (two for fields coded apart).
+    Units {
+        stream: usize,
+        units: Vec<(usize, usize)>,
+    },
 }
 
 impl Pictures {
-    /// Pictures shown at `times`, `second` of them a second, with their bytes and whether a player can start with them.
+    /// Pictures shown at `times`, `second` of them a second, with their bytes and whether a player can start with them. M6.1573:
+    /// `None` when one is longer than a picture can be (a damaged file).
     fn new(mpeg2: bool, second: f64, times: &[(i64, u32, bool)]) -> Option<Self> {
+        if times.iter().any(|(_, len, _)| *len > MOST_CODED) {
+            return None;
+        }
         let first = times.iter().map(|(time, ..)| *time).min()?;
         // `as` saturates.
         let shown = |time: i64| (time.saturating_sub(first) as f64 * 90_000.0 / second) as i64;
@@ -49,11 +76,13 @@ impl Pictures {
             units: times.iter().enumerate().map(unit).collect(),
             frame,
             from_first: true,
+            places: Places::Unknown,
         })
     }
 
     /// Whether each has a frame of its own at `rate`: H.264 in which two share one (files joined carelessly) is converted.
     fn apart(&self, rate: (u32, u32)) -> bool {
+        count(&PICTURES_SORTED);
         let second = f64::from(rate.0) / f64::from(rate.1.max(1)) / 90_000.0;
         // `as` saturates.
         let frames = self.units.iter();
@@ -118,9 +147,34 @@ pub(super) fn own(path: &Path, trim: ClipTrim, rate: (u32, u32), fps: (u32, u32)
     let found = pictures(path)?;
     let own = found.part(trim, rate, &|first| starts(path, &found, first))?;
     Some(Own {
-        sure: own.sure && (own.mpeg2 || found.apart(fps)),
+        sure: own.sure && (own.mpeg2 || apart(path, &found, fps)),
         ..own
     })
+}
+
+/// [`Pictures::apart`] of the pictures `found` of `path` at `fps`, M6.1559: found once for the file as it is (its size and
+/// time) and the rate. Each clip of it asked, all its pictures sorted for each: 42 % of the first check of a project of
+/// 2,079 clips of one 20-minute MP4, after its index was read once for them all ([`Places`]).
+fn apart(path: &Path, found: &Pictures, fps: (u32, u32)) -> bool {
+    type Known = Mutex<HashMap<(PathBuf, u64, u64, (u32, u32)), bool>>;
+    static KNOWN: OnceLock<Known> = OnceLock::new();
+    let Some((len, modified)) = disccraft_transcode::file_stamp(path) else {
+        return found.apart(fps);
+    };
+    let key = (path.to_path_buf(), len, modified, fps);
+    let known = KNOWN.get_or_init(Mutex::default);
+    if let Some(apart) = known.lock().ok().and_then(|known| known.get(&key).copied()) {
+        return apart;
+    }
+    let apart = found.apart(fps);
+    if let Ok(mut known) = known.lock() {
+        keep(
+            &mut known,
+            (key, apart),
+            files_room(crate::project_look::video_files()),
+        );
+    }
+    apart
 }
 
 /// Whether a title can start with the picture `first` of the H.264 of `path`, when that is easily told. (M6.1059: the
@@ -129,7 +183,7 @@ pub(super) fn own(path: &Path, trim: ClipTrim, rate: (u32, u32), fps: (u32, u32)
 fn starts(path: &Path, found: &Pictures, first: usize) -> bool {
     // M6.1539: found once for the file as it is (its size and time) and the picture: a check opened the file (and an MP4's
     // index) for each clip of it each time, a third of a check asked again of 1,000 files on this PC.
-    type Known = Mutex<HashMap<(PathBuf, u64, u64, usize), bool>>;
+    type Known = Mutex<HashMap<StartKey, bool>>;
     static KNOWN: OnceLock<Known> = OnceLock::new();
     let Some((len, modified)) = disccraft_transcode::file_stamp(path) else {
         return found_start(path, found, first);
@@ -139,13 +193,18 @@ fn starts(path: &Path, found: &Pictures, first: usize) -> bool {
     if let Some(starts) = known.lock().ok().and_then(|known| known.get(&key).copied()) {
         return starts;
     }
+    // (Held open meanwhile. M6.1570: a file that cannot be opened now is asked of again, as [`pictures`].)
+    let held = fs::File::open(path);
     let starts = found_start(path, found, first);
+    if !starts && held.is_err() {
+        return false;
+    }
     let room = starts_room(
         crate::project_look::video_files(),
         crate::project_look::video_clips(),
     );
     if let Ok(mut known) = known.lock() {
-        keep_start(&mut known, (key, starts), room);
+        keep(&mut known, (key, starts), room);
     }
     starts
 }
@@ -153,14 +212,26 @@ fn starts(path: &Path, found: &Pictures, first: usize) -> bool {
 /// A clip's start as [`starts`] remembers it: the file as it is (its path, size and time) and the picture.
 type StartKey = (PathBuf, u64, u64, usize);
 
-/// Remembers that a title can start with the picture of `key` or not (`starts`) in `known`, which has `room` for so many:
-/// when it is full, what is known goes (some 200 bytes each).
-fn keep_start(known: &mut HashMap<StartKey, bool>, (key, starts): (StartKey, bool), room: usize) {
+/// Remembers `value` of `key` in `known`, which has `room` for so many: when it is full, what is known goes (some 200 bytes
+/// each of [`starts`]' answers). (M6.1559: for each that is remembered of a file here.)
+fn keep<K: Eq + std::hash::Hash, V>(known: &mut HashMap<K, V>, (key, value): (K, V), room: usize) {
     if known.len() >= room && !known.contains_key(&key) {
         known.clear();
     }
-    let _ = known.insert(key, starts);
+    let _ = known.insert(key, value);
 }
+
+/// M6.1559: how many files' [`pictures`] (and [`apart`]'s answers) are remembered while the largest project looked at as a
+/// whole has `files` video files ([`crate::project_look::video_files`]): two for each (a file as it was before it changed,
+/// and as it is), this many at the least. (They were all remembered: those of each file as it was, each time it changed.)
+fn files_room(files: usize) -> usize {
+    files.saturating_mul(2).clamp(LEAST_FILES, MOST_FILES)
+}
+
+/// M6.1559: [`files_room`] at the least.
+const LEAST_FILES: usize = 256;
+/// And at the most: two for each clip a Blu-ray can have (200 timelines of 99 clips).
+const MOST_FILES: usize = 40_000;
 
 /// M6.1539: how many of [`starts`]' answers are remembered while the largest project looked at as a whole has `files` video
 /// files and `clips` video clips ([`crate::project_look::video_files`], [`crate::project_look::video_clips`]): four for each
@@ -179,23 +250,31 @@ const LEAST_STARTS: usize = 1_024;
 /// And at the most (M6.1557: 65,536, some 13 MB; it was 16,384: 200 timelines of 99 clips are 19,800 clips).
 const MOST_STARTS: usize = 65_536;
 
-/// [`starts`], found.
+/// [`starts`], found: the picture read where `found` says it is (M6.1559).
 fn found_start(path: &Path, found: &Pictures, first: usize) -> bool {
-    if let Some((_, read)) = crate::demux::ts_h264_units(path) {
-        let shown: Vec<i64> = found.units.iter().map(|unit| unit.pts).collect();
-        return disccraft_transcode::h264_in_point::in_point(first, &shown, &*read).is_some();
-    }
-    // (An MP4 or Matroska file's: an IDR picture.)
-    let place = if crate::demux_mkv::is_matroska(path) {
-        matroska_video(path).and_then(|(file, track)| {
-            let sample = file.tracks.get(track)?.samples.get(first)?;
-            Some((sample.offset, sample.size))
-        })
-    } else {
-        mp4_video(path).and_then(|(file, track)| {
-            let sample = file.tracks.get(track)?.samples.get(first)?;
-            Some((sample.offset, sample.size))
-        })
+    let place = match &found.places {
+        Places::Units { stream, units } => {
+            // (The index of a transport stream is made once and shared.)
+            let Some((source, file)) = disccraft_transcode::ts_index::open(path) else {
+                return false;
+            };
+            let read = |picture: usize| {
+                let &(unit, count) = units.get(picture)?;
+                let mut bytes = Vec::new();
+                for unit in unit..unit.checked_add(count)? {
+                    bytes.extend(file.read_unit(&source, *stream, unit).ok()?);
+                }
+                Some(bytes)
+            };
+            let shown: Vec<i64> = found.units.iter().map(|unit| unit.pts).collect();
+            return disccraft_transcode::h264_in_point::in_point(first, &shown, &read).is_some();
+        }
+        // (An MP4 or Matroska file's: an IDR picture.)
+        Places::InFile(offsets) => offsets
+            .get(first)
+            .copied()
+            .zip(found.units.get(first).map(|unit| unit.len)),
+        Places::Unknown => None,
     };
     let read = || {
         let (offset, size) = place?;
@@ -211,7 +290,9 @@ fn found_start(path: &Path, found: &Pictures, first: usize) -> bool {
 }
 
 /// The pictures of the video of `path`, found once (an elementary stream is read through for them; the others have an
-/// index).
+/// index). M6.1570: nothing is remembered of a file that cannot be opened now (another program holds it for a moment, as
+/// one that copies it or a virus scanner does): it was said not to tell its pictures until it changed or the program
+/// ended, and the disc's size was that of its video converted.
 fn pictures(path: &Path) -> Option<Arc<Pictures>> {
     type Known = Mutex<HashMap<(PathBuf, u64, u64), Option<Arc<Pictures>>>>;
     static KNOWN: OnceLock<Known> = OnceLock::new();
@@ -222,6 +303,8 @@ fn pictures(path: &Path) -> Option<Arc<Pictures>> {
     if let Some(found) = known.lock().ok()?.get(&key) {
         return found.clone();
     }
+    // (Open while its pictures are found: no other program takes it for itself in between.)
+    let held = fs::File::open(path).ok()?;
     let found = if crate::demux_mkv::is_matroska(path) {
         of_matroska(path)
     } else if crate::demux_mp4::is_mp4(path) {
@@ -229,8 +312,10 @@ fn pictures(path: &Path) -> Option<Arc<Pictures>> {
     } else {
         of_transport_stream(path).or_else(|| of_mpeg2_stream(path))
     };
+    drop(held);
     let found = found.map(Arc::new);
-    let _ = known.lock().ok()?.insert(key, found.clone());
+    let room = files_room(crate::project_look::video_files());
+    keep(&mut *known.lock().ok()?, (key, found.clone()), room);
     found
 }
 
@@ -242,6 +327,7 @@ fn of_transport_stream(path: &Path) -> Option<Pictures> {
         None => (of(Codec::Mpeg2Video)?, true),
     };
     let frames = disccraft_transcode::coded_frames(&source, &file, stream);
+    read_an_index();
     let times = frames
         .iter()
         .map(|frame| Some((frame.pts?, frame.size, frame.key)));
@@ -249,8 +335,19 @@ fn of_transport_stream(path: &Path) -> Option<Pictures> {
     // (Recordings one after another, or one that starts in a group of pictures, are opened and joined.)
     let whole = disccraft_transcode::ts_index::joints(path).is_empty();
     let first = found.units.first();
+    // (A clip's first picture was found by reading the file as one that starts like a transport stream.)
+    let units = frames.iter().map(|frame| (frame.unit, frame.units));
+    let places = if crate::demux::is_container(path) {
+        Places::Units {
+            stream,
+            units: units.collect(),
+        }
+    } else {
+        Places::Unknown
+    };
     Some(Pictures {
         from_first: whole && first.is_some_and(|first| first.keyframe && first.pts == 0),
+        places,
         ..found
     })
 }
@@ -269,6 +366,7 @@ fn of_mpeg2_stream(path: &Path) -> Option<Pictures> {
 fn mp4_video(path: &Path) -> Option<(isobmff::Mp4File, usize)> {
     let source = fs::File::open(path).ok()?;
     let file = isobmff::open(&source).ok()?;
+    read_an_index();
     let track = file.track_of_kind(isobmff::TrackKind::Video)?;
     Some((file, track))
 }
@@ -282,8 +380,10 @@ fn of_mp4(path: &Path) -> Option<Pictures> {
         .collect();
     let first = times.iter().map(|(time, ..)| *time).min()?;
     let mut edits = track.edits.iter().filter(|edit| edit.media_time >= 0);
+    let offsets = track.samples.iter().map(|sample| sample.offset);
     Some(Pictures {
         from_first: edits.all(|edit| edit.media_time <= first),
+        places: Places::InFile(offsets.collect()),
         ..Pictures::new(false, f64::from(track.timescale), &times)?
     })
 }
@@ -297,6 +397,7 @@ fn matroska_video(path: &Path) -> Option<(matroska::MkvFile, usize)> {
     };
     let source = fs::File::open(path).ok()?;
     let file = matroska::open_with(source, &options).ok()?;
+    read_an_index();
     let track = file.track_of_kind(matroska::TrackKind::Video)?;
     Some((file, track))
 }
@@ -309,7 +410,30 @@ fn of_matroska(path: &Path) -> Option<Pictures> {
     let times: Vec<_> = times
         .map(|sample| (sample.pts, sample.size, sample.keyframe))
         .collect();
-    Pictures::new(false, den as f64 / num as f64, &times)
+    let offsets = track.samples.iter().map(|sample| sample.offset);
+    Some(Pictures {
+        places: Places::InFile(offsets.collect()),
+        ..Pictures::new(false, den as f64 / num as f64, &times)?
+    })
+}
+
+thread_local! {
+    /// M6.1559: how many times this thread read a file's index for its pictures (counted in tests).
+    static INDEXES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// M6.1559: and sorted a file's pictures ([`Pictures::apart`]).
+    static PICTURES_SORTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// M6.1559: counts a file's index read for its pictures.
+fn read_an_index() {
+    count(&INDEXES_READ);
+}
+
+/// Counts one more of `what` (in tests).
+fn count(what: &'static std::thread::LocalKey<std::cell::Cell<usize>>) {
+    if cfg!(test) {
+        what.set(what.get().saturating_add(1));
+    }
 }
 
 #[cfg(test)]
@@ -399,7 +523,7 @@ mod tests {
             .collect();
         let mut known = HashMap::new();
         for key in &keys {
-            super::keep_start(&mut known, (key.clone(), at_a_key(key)), room);
+            super::keep(&mut known, (key.clone(), at_a_key(key)), room);
         }
         for key in &keys {
             assert_eq!(
@@ -415,6 +539,142 @@ mod tests {
     /// (What a key's clip is said to start with, in [`every_clips_start_of_a_project_of_many_clips_is_remembered`].)
     fn at_a_key(key: &super::StartKey) -> bool {
         key.3.is_multiple_of(24)
+    }
+
+    /// M6.1559: what is found of each file (its pictures, whether each has a frame of its own) has room for all the files of
+    /// the largest project looked at, as they were and as they are; it was kept of every file as it was, each time it
+    /// changed.
+    #[test]
+    fn what_is_found_of_files_has_room_for_a_projects_files() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        assert_eq!(super::files_room(0), super::LEAST_FILES);
+        assert_eq!(super::files_room(1_000), 2_000);
+        assert_eq!(super::files_room(usize::MAX), super::MOST_FILES);
+        let room = super::files_room(1_000);
+        let keys: Vec<(PathBuf, u64, u64)> = (0..2_000)
+            .map(|at| (PathBuf::from(format!("{at}.mp4")), 1, 2))
+            .collect();
+        let mut known = HashMap::new();
+        for key in &keys {
+            super::keep(&mut known, (key.clone(), true), room);
+        }
+        assert!(keys.iter().all(|key| known.contains_key(key)));
+        // (One more, and those of files as they were go.)
+        super::keep(&mut known, ((PathBuf::from("more.mp4"), 1, 2), true), room);
+        assert_eq!(known.len(), 1);
+    }
+
+    /// M6.1559: the clips of one file have their first pictures read where the file's pictures said they are: the file's
+    /// index is read once for all of them (it was read again for each: an MP4's and a Matroska file's, and a transport
+    /// stream's pictures listed again), and what is said of each picture is what was said when the index was read for it.
+    /// Needs ffmpeg with libx264.
+    #[test]
+    fn a_files_index_is_read_once_for_all_its_clips() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("as-it-is-index").unwrap();
+        let run = |args: &[&str]| {
+            let mut ffmpeg = std::process::Command::new(&ffmpeg);
+            let ffmpeg = ffmpeg.current_dir(&*dir).args(["-v", "error", "-y"]);
+            ffmpeg.args(args).status().is_ok_and(|done| done.success())
+        };
+        let picture = "testsrc2=size=1280x720:rate=24000/1001:duration=4";
+        // (IDR pictures, and I pictures that are not: a group of pictures open to the one before.)
+        for (name, groups) in [
+            ("closed", "keyint=12:min-keyint=12:scenecut=0:open-gop=0"),
+            (
+                "open",
+                "keyint=12:min-keyint=12:scenecut=0:open-gop=1:bframes=2",
+            ),
+        ] {
+            let file = format!("{name}.mkv");
+            let coded = ["-c:v", "libx264", "-x264-params", groups, &file];
+            if !run(&[&["-f", "lavfi", "-i", picture][..], &coded].concat()) {
+                eprintln!("ffmpeg has no libx264; skipping");
+                return;
+            }
+            for other in ["mp4", "ts"] {
+                assert!(run(&[
+                    "-i",
+                    &file,
+                    "-c",
+                    "copy",
+                    &format!("{name}.{other}")
+                ]));
+            }
+        }
+        let rate = (24_000, 1001);
+        for name in [
+            "closed.mkv",
+            "closed.mp4",
+            "closed.ts",
+            "open.mkv",
+            "open.mp4",
+            "open.ts",
+        ] {
+            let path = dir.join(name);
+            super::INDEXES_READ.set(0);
+            super::PICTURES_SORTED.set(0);
+            let sure: Vec<bool> = (0..8)
+                .map(|group| {
+                    let trim = ClipTrim {
+                        start: group * 12,
+                        end: Some(group * 12 + 12),
+                    };
+                    super::own(&path, trim, rate, rate).is_some_and(|own| own.sure)
+                })
+                .collect();
+            let read = super::INDEXES_READ.get();
+            assert_eq!(read, 1, "{name}: its index read {read} times for 8 clips");
+            if name.starts_with("closed") {
+                assert_eq!(sure, [true; 8], "{name}");
+                // (Whether each picture has a frame of its own: once for the file, not for each clip.)
+                let sorted = super::PICTURES_SORTED.get();
+                assert_eq!(sorted, 1, "{name}: its pictures sorted {sorted} times");
+            }
+            let found = super::pictures(&path).unwrap();
+            let said = |first| super::found_start(&path, &found, first);
+            let starts: Vec<bool> = (0..found.units.len()).map(said).collect();
+            let before: Vec<bool> = (0..found.units.len())
+                .map(|first| start_with_its_index(&path, &found, first))
+                .collect();
+            assert_eq!(starts, before, "{name}");
+            assert!(starts.contains(&true), "{name}");
+        }
+    }
+
+    /// (What [`super::found_start`] said when it read the file's index for each picture asked about, before M6.1559.)
+    fn start_with_its_index(path: &std::path::Path, found: &Pictures, first: usize) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        if let Some((_, read)) = crate::demux::ts_h264_units(path) {
+            let shown: Vec<i64> = found.units.iter().map(|unit| unit.pts).collect();
+            return disccraft_transcode::h264_in_point::in_point(first, &shown, &*read).is_some();
+        }
+        let place = if crate::demux_mkv::is_matroska(path) {
+            super::matroska_video(path).and_then(|(file, track)| {
+                let sample = file.tracks.get(track)?.samples.get(first)?;
+                Some((sample.offset, sample.size))
+            })
+        } else {
+            super::mp4_video(path).and_then(|(file, track)| {
+                let sample = file.tracks.get(track)?.samples.get(first)?;
+                Some((sample.offset, sample.size))
+            })
+        };
+        let read = || {
+            let (offset, size) = place?;
+            let mut file = std::fs::File::open(path).ok()?;
+            let _ = file.seek(SeekFrom::Start(offset)).ok()?;
+            let mut bytes = Vec::new();
+            let _ = file.take(size.into()).read_to_end(&mut bytes).ok()?;
+            let nals = crate::demux_mkv::nals(&bytes, 4)?;
+            let mut kinds = nals.into_iter().map(crate::demux_mkv::nal_type);
+            kinds.find(|kind| matches!(kind, 1..=5))
+        };
+        read() == Some(5)
     }
 
     /// M6.1059: a file cut out of another one by copying, which starts with an I picture that is no IDR picture: whether it
@@ -468,9 +728,63 @@ mod tests {
         );
     }
 
+    /// M6.1570: a file another program holds for itself when it is asked about (one that copies it, a virus scanner) is
+    /// asked about again once it lets go: it was remembered that the file does not tell its pictures, or that a title
+    /// cannot start with one, until the file changed or the program ended. Needs ffmpeg with libx264.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_asked_about_again() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("as-it-is-held").unwrap();
+        let run = |args: &[&str]| {
+            let mut ffmpeg = std::process::Command::new(&ffmpeg);
+            let ffmpeg = ffmpeg.current_dir(&*dir).args(["-v", "error", "-y"]);
+            ffmpeg.args(args).status().is_ok_and(|done| done.success())
+        };
+        let picture = "testsrc2=size=1280x720:rate=24000/1001:duration=2";
+        let groups = "keyint=12:min-keyint=12:scenecut=0:open-gop=0";
+        let coded = ["-c:v", "libx264", "-x264-params", groups, "own.mkv"];
+        if !run(&[&["-f", "lavfi", "-i", picture][..], &coded].concat()) {
+            eprintln!("ffmpeg has no libx264; skipping");
+            return;
+        }
+        let rate = (24_000, 1001);
+        for name in ["own.mkv", "own.mp4", "own.ts"] {
+            let path = dir.join(name);
+            if name != "own.mkv" {
+                assert!(run(&["-i", "own.mkv", "-c", "copy", name]));
+            }
+            let sure = |start| {
+                let trim = ClipTrim { start, end: None };
+                super::own(&path, trim, rate, rate).map(|own| own.sure)
+            };
+            let hold = || {
+                let most = std::time::Duration::from_secs(60);
+                disccraft_test_support::held::hold(&path, 0, most).unwrap()
+            };
+            // Its pictures.
+            let held = hold();
+            assert_eq!(sure(0), None, "{name}: held");
+            held.release();
+            assert_eq!(sure(0), Some(true), "{name}: let go");
+            // The start of another clip of it.
+            let held = hold();
+            let _ = sure(12);
+            held.release();
+            assert_eq!(sure(12), Some(true), "{name}: another clip, let go");
+        }
+    }
+
     #[test]
     fn odd_files_say_nothing() {
         assert_eq!(Pictures::new(true, 90_000.0, &[]), None);
+        // M6.1573: a picture longer than any can be (it was read whole, up to 4 GB, to see how the clip starts).
+        let long = |size| Pictures::new(false, 25.0, &[(0, 9, true), (1, size, false)]);
+        assert!(long(64 << 20).is_some());
+        assert_eq!(long((64 << 20) + 1), None);
         assert_eq!(
             Pictures::new(true, 0.0, &[(0, 1, true), (9, 1, true)]),
             None
@@ -481,8 +795,8 @@ mod tests {
         );
         assert_eq!(Pictures::new(true, 1.0, &[(5, 9, true); 4]), None);
         let odd = [
-            (i64::MIN, u32::MAX, true),
-            (i64::MAX, u32::MAX, true),
+            (i64::MIN, super::MOST_CODED, true),
+            (i64::MAX, super::MOST_CODED, true),
             (0, 0, false),
         ];
         let odd = Pictures::new(false, 1.0, &odd).unwrap();

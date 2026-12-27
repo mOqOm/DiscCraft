@@ -43,7 +43,7 @@ const NO_MEMORY: u32 = 0;
 /// The processor's registers as a thread had them. (Windows wants them at a multiple of 16; the type does not say so.)
 #[derive(Clone, Copy)]
 #[repr(align(16))]
-struct Registers(CONTEXT);
+pub(super) struct Registers(pub(super) CONTEXT);
 
 /// Something other than a panic that ends the program, or is about to.
 pub struct Fault {
@@ -260,7 +260,7 @@ type Address = usize;
 
 impl Registers {
     /// The instruction the thread is at.
-    fn at(&self) -> usize {
+    pub(super) fn at(&self) -> usize {
         #[cfg(target_arch = "x86_64")]
         let at = self.0.Rip;
         #[cfg(target_arch = "aarch64")]
@@ -269,7 +269,7 @@ impl Registers {
     }
 
     /// Where its stack is used up to.
-    fn stack(&self) -> usize {
+    pub(super) fn stack(&self) -> usize {
         #[cfg(target_arch = "x86_64")]
         let at = self.0.Rsp;
         #[cfg(target_arch = "aarch64")]
@@ -279,7 +279,7 @@ impl Registers {
 
     /// Goes on to the function that called this one, on a thread whose stack is `stack`; `false` when there is none, or it
     /// cannot be known. (Windows documentation, "x64 exception handling" and "Overview of ARM64 ABI conventions".)
-    fn go_to_the_caller(&mut self, stack: &std::ops::Range<usize>) -> bool {
+    pub(super) fn go_to_the_caller(&mut self, stack: &std::ops::Range<usize>) -> bool {
         let (at, used) = (self.at(), self.stack());
         if !stack.contains(&used) || !used.is_multiple_of(8) {
             return false;

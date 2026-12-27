@@ -449,6 +449,59 @@ pub(crate) fn let_go(path: &Path) {
     }
 }
 
+/// M6.1563: lets the opened sources of the files `keys` go whose readers hold pictures ([`Source::has_shown`]), but for those
+/// the window opened ahead for its pictures ([`WANTED`]). What still reads one keeps it until it is done; asked for again, it
+/// is opened again (its index is remembered). Returns those that were being opened or taken just then, to be let go of
+/// the next time.
+pub(crate) fn let_go_of_pictures(keys: &[FileKey]) -> Vec<FileKey> {
+    let mut busy = Vec::new();
+    if keys.is_empty() {
+        return busy;
+    }
+    let wanted = WANTED
+        .lock()
+        .map(|wanted| wanted.clone())
+        .unwrap_or_default();
+    let mut gone = Vec::new();
+    if let Ok(mut open) = OPEN.lock() {
+        open.retain(|(key, slot)| {
+            if !keys.contains(key) || wanted.contains(key) {
+                return true;
+            }
+            let Ok(mut source) = slot.try_lock() else {
+                busy.push(key.clone());
+                return true;
+            };
+            if !source.as_ref().is_some_and(Source::has_shown) {
+                return true;
+            }
+            gone.extend(source.take());
+            false
+        });
+    }
+    drop(gone);
+    busy
+}
+
+/// M6.1563: whether an opened source of `path` holds pictures ([`Source::has_shown`]): what a build, Transcode Now and
+/// File ▸ Render let go of when they end, of the files they converted (`let_go_of_converted_pictures`). One being
+/// opened is not told.
+#[must_use]
+pub fn media_holds_pictures(path: &Path) -> bool {
+    let Some(key) = FileKey::of(path) else {
+        return false;
+    };
+    let Ok(open) = OPEN.lock() else {
+        return false;
+    };
+    open.iter()
+        .find(|(other, _)| *other == key)
+        .is_some_and(|(_, slot)| {
+            slot.try_lock()
+                .is_ok_and(|source| source.as_ref().is_some_and(Source::has_shown))
+        })
+}
+
 /// M6.1427: closes the media file `path` when it is kept open (the project that used it was closed): until DiscCraft quit, its
 /// folder could not be moved or renamed, nor its drive ejected. What still reads it keeps it until it is done; asked for
 /// again, it is opened again. By its path alone, whatever its size and time: the file is not looked at (on a network drive
@@ -511,14 +564,24 @@ pub fn enable_probe_cache(dir: &Path) {
     }
     let file = dir.join("media-facts.tsv");
     // M6.997: one damaged byte costs its own line, not every file's facts.
-    let mut lines: Vec<(String, String)> =
-        String::from_utf8_lossy(&std::fs::read(&file).unwrap_or_default())
-            .lines()
-            .filter_map(|line| {
-                let (key, value) = line.rsplit_once('\t')?;
-                Some((key.to_string(), value.to_string()))
-            })
-            .collect();
+    let bytes = std::fs::read(&file).unwrap_or_default();
+    // M6.1566: nor is the last line taken when it does not end: it was cut where the disk was full or the program was
+    // killed (or another program writes it now), and what is left of its value may be another (a length of 5400 seconds
+    // cut to 54, a GOP of 18 pictures to 1). It was taken as it was, in each run until another line was added to it.
+    let ended = bytes.iter().rposition(|byte| *byte == b'\n');
+    let whole = ended.and_then(|end| bytes.get(..=end)).unwrap_or_default();
+    // (The next line written starts on a line of its own.)
+    let mut unwritten = Vec::new();
+    if whole.len() < bytes.len() {
+        unwritten.push("\n".to_owned());
+    }
+    let mut lines: Vec<(String, String)> = String::from_utf8_lossy(whole)
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.rsplit_once('\t')?;
+            Some((key.to_string(), value.to_string()))
+        })
+        .collect();
     if lines.len() > MAX_FACTS {
         // Rewritten with the newest half.
         lines = lines.split_off(lines.len().saturating_sub(MAX_FACTS / 2));
@@ -534,7 +597,7 @@ pub fn enable_probe_cache(dir: &Path) {
         *facts = Facts {
             file: Some(file),
             values: lines.into_iter().collect(),
-            unwritten: Vec::new(),
+            unwritten,
         };
     }
     // M12.27: the sample tables of Matroska files are kept here too, so a large MKV is not scanned again each

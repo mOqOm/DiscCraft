@@ -116,7 +116,7 @@ pub(crate) fn focus(window: &Window) -> Option<String> {
 /// Where to click the menu bar's title or row `name` at depth `depth` (0: the bar's title; 1: a row of the menu; more:
 /// of a submenu, which opens to the right of the menu, whose rows can have the same names: Edit ▸ Undo ‹step› and
 /// Edit ▸ History ▸ Undo ‹step›).
-fn place_of(window: &Window, name: &str, depth: usize) -> Option<egui::Pos2> {
+pub(crate) fn place_of(window: &Window, name: &str, depth: usize) -> Option<egui::Pos2> {
     let roles = [Role::MenuItem, Role::MenuItemCheckBox, Role::MenuItemRadio];
     let found: Vec<_> = window
         .told()
@@ -642,7 +642,45 @@ pub(crate) const STATES: &[State] = &[
             act(window, Action::Copy);
         },
     },
+    // M6.1598: Timeline ▸ Add Chapter Point is grey with the playhead on a chapter point, as in Encore
+    // (docs/encore-behavior.md 9.141); in the first state it is at the start, on the first.
+    State {
+        name: "a timeline in its viewer, its playhead off the chapter points",
+        kind: TIMELINE,
+        set_up: off_the_chapter_points,
+    },
 ];
+
+/// The timeline chosen, of the sweep's video that can be read, in its viewer in use, its playhead in its clip where Add
+/// Chapter Point adds one.
+fn off_the_chapter_points(window: &mut Window) {
+    let Selection::Timeline(timeline) = window.app.selection else {
+        return;
+    };
+    // (Of the video that cannot be read, the clip's length is not known.)
+    let project = &mut window.app.session.project;
+    let real = (project.assets.iter())
+        .find(|(_, asset)| asset.path.ends_with("bars.m2v"))
+        .map(|(id, _)| *id);
+    if let (Some(found), Some(real)) = (project.timeline_mut(timeline), real) {
+        found.video = real;
+    }
+    in_use(window, Panel::TimelineViewer);
+    let _ = window.settle_media();
+    let _ = window.settle_timeline(timeline.0);
+    let clips = window.app.timeline_clips(timeline);
+    let Some(first) = clips.first() else {
+        return;
+    };
+    let (start, length) = (first.start, first.duration);
+    let off = (1..8)
+        .map(|eighth| start + length * f64::from(eighth) / 8.0)
+        .find(|seconds| window.app.chapter_adds_at(timeline, *seconds));
+    if let Some(seconds) = off {
+        crate::timeline_view::set_playhead_seconds(&window.ctx, timeline, seconds);
+        let _ = window.settle();
+    }
+}
 
 /// The timeline chosen made of two clips (its video twice), in its viewer in use; the timeline.
 fn two_clips(window: &mut Window) -> Option<disccraft_project::TimelineId> {
@@ -650,8 +688,8 @@ fn two_clips(window: &mut Window) -> Option<disccraft_project::TimelineId> {
         return None;
     };
     // (A command that adds a clip reads the timeline's: the clip is put into the project as a file opened would have
-    // it. M6.1491: of the sweep's video that can be read, when the tests' fixtures are there: Ripple Delete reads the
-    // clips' files too, and of the one that cannot be read it did nothing.)
+    // it. M6.1491: of the sweep's video that can be read (M6.1575: always there, made without ffmpeg): Ripple Delete
+    // reads the clips' files too, and of the one that cannot be read it did nothing.)
     let project = &mut window.app.session.project;
     let real = (project.assets.iter())
         .find(|(_, asset)| asset.path.ends_with("bars.m2v"))
@@ -972,16 +1010,7 @@ fn every_row_is_chosen(menus: &[&str], allowed: &[(&str, &str)]) {
 
 #[test]
 fn the_rows_of_file_and_edit_are_chosen_with_the_mouse_and_the_keys() {
-    let mut allowed = Vec::new();
-    // (The sweep's real video is made by the tests that use ffmpeg: without it the two clips cannot be read.)
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/ntsc_bars.m2v");
-    if !fixture.is_file() {
-        allowed.push((
-            "Edit ▸ Ripple Delete",
-            "the clips' video cannot be read, without the tests' fixtures",
-        ));
-    }
-    every_row_is_chosen(&["File", "Edit"], &allowed);
+    every_row_is_chosen(&["File", "Edit"], &[]);
 }
 
 #[test]

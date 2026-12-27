@@ -127,7 +127,8 @@ pub(super) fn run_delete_psd_layers(session: &mut Session, params: &Value) -> Co
 /// page's (the top level's), as Encore numbers them. Refused for a layer that is not free
 /// ([`disccraft_photo::PsdLayerBox::free`]: in a button set or a `(#)` group), the locked bottom layer (M6.1512), and on
 /// a later page. M6.1535 (9.134): a hidden layer, a `(=n)` or `(%)` one, one clipped and a base of clipped ones are made
-/// buttons as Encore makes them ([`disccraft_photo::LayerSet`]).
+/// buttons as Encore makes them ([`disccraft_photo::LayerSet`]). M6.1584 (9.139): a base and a layer clipped to it chosen
+/// together are two buttons, the clipped one in a set of its own, no longer clipped (they were refused).
 pub(super) fn run_convert_psd_layers(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     let wanted = wanted_layers(req_value(params, "layers")?)?;
@@ -221,7 +222,7 @@ pub(super) fn run_convert_psd_layers(session: &mut Session, params: &Value) -> C
             .buttons
             .iter()
             .find(|button| button.layer_id == Some(set.set))
-            .ok_or_else(|| unmade(&path, (sets.as_slice(), made.as_slice()), set, menu_id))?;
+            .ok_or_else(|| unmade(set, menu_id))?;
         let found = super::menu::psd_menu_button(&canvas, found);
         buttons.push(super::menu::psd_button(&found, 1, label_frame_scale));
     }
@@ -535,41 +536,14 @@ fn tree_node(
     })
 }
 
-/// M6.1553: why the set made of `set`'s layer is not among the read buttons: the layer is clipped to another of the layers
-/// made sets (`made`, among all of the menu's `sets`), which takes it into its set as the base of the layers clipped to it
-/// (M6.1535, docs/encore-behavior.md 9.134); else it draws nothing. (It said "draws nothing" of a clipped one too.)
-fn unmade(
-    path: &std::path::Path,
-    (sets, made): (&[disccraft_photo::LayerSet], &[disccraft_photo::LayerSet]),
-    set: &disccraft_photo::LayerSet,
-    menu: MenuId,
-) -> String {
-    let tree = disccraft_photo::psd_layer_tree_with_sets(path, sets).unwrap_or_default();
-    let base = holder(&tree, set.layer)
-        .and_then(|holder| made.iter().find(|other| other.set == holder))
-        .filter(|base| base.layer != set.layer);
-    match base {
-        Some(base) => format!(
-            "layer {} of the PSD of menu {} is clipped to layer {}, chosen with it, and goes into that layer's button: \
-             it is not made a button of its own",
-            set.layer, menu.0, base.layer
-        ),
-        None => format!(
-            "layer {} of the PSD of menu {} draws nothing: it is not made a button",
-            set.layer, menu.0
-        ),
-    }
-}
-
-/// The PSD layer id of the group of `tree` (or of its groups) that holds the layer `id` itself.
-fn holder(tree: &[disccraft_photo::PsdTreeNode], id: u32) -> Option<u32> {
-    tree.iter().find_map(|node| {
-        if node.children.iter().any(|child| child.id == Some(id)) {
-            node.id
-        } else {
-            holder(&node.children, id)
-        }
-    })
+/// Why the set made of `set`'s layer is not among the read buttons: it draws nothing. M6.1584: a layer clipped to a base
+/// chosen with it is a set of its own, as Encore makes it (docs/encore-behavior.md 9.139), and no longer refused (M6.1553
+/// said it went into the base's button).
+fn unmade(set: &disccraft_photo::LayerSet, menu: MenuId) -> String {
+    format!(
+        "layer {} of the PSD of menu {} draws nothing: it is not made a button",
+        set.layer, menu.0
+    )
 }
 
 /// The largest PSD layer id of `tree` (0 for none).

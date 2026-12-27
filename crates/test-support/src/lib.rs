@@ -4,8 +4,9 @@
 //! ([`TempDir`], M6.629); and a Blu-ray clip's transport stream written by hand ([`m2ts`], M6.736); and
 //! the captions of a television recording ([`broadcast`], M6.1126); and the
 //! files of a small `VIDEO_TS` folder ([`dvd_files`], M6.900); and what a reader costs of the processor ([`Effort`],
-//! M6.1101); and pictures written by hand, a PNG of stored rows and a BMP ([`pictures`], M6.1284). A dev-dependency
-//! only; nothing in the product uses it.
+//! M6.1101); and pictures written by hand, a PNG of stored rows and a BMP ([`pictures`], M6.1284); and what the tests
+//! that pin the encoders' output share ([`pins`], M6.1564); and the libraries a Windows program file loads
+//! ([`windows_imports`], M6.1607). A dev-dependency only; nothing in the product uses it.
 //!
 //! A tool is looked for as the tests always have, `DISCCRAFT_FFMPEG` / `DISCCRAFT_FFPROBE` first; without one, through
 //! craft-libs' oracle-test search ([`craft_media_testkit::tool`]: `CRAFT_MEDIA_FFMPEG` / `CRAFT_MEDIA_FFPROBE`, the
@@ -224,6 +225,8 @@ pub use links::{link_file, link_folder};
 pub mod hostile;
 pub mod m2ts;
 pub mod pictures;
+pub mod pins;
+pub mod windows_imports;
 
 /// A new, empty folder of the temporary folder for a test (`disccraft-<name>-<process>-<n>`), removed with what is in
 /// it when the value is dropped: at the end of the test, and when it fails as well (M6.629: the tests used to leave

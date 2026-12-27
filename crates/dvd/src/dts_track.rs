@@ -4,6 +4,7 @@
 //! frames, with silent frames between them ([`disccraft_transcode::write_dts`]). Before, only a whole DTS file went on a
 //! disc, and the DTS of a video was left out.
 
+use std::collections::HashMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -54,14 +55,43 @@ pub(crate) fn files(project: &Project, track: &AudioTrack) -> Option<Vec<PathBuf
     files.collect()
 }
 
+/// M6.1571: what `of` says of each of `files` (a track's clips', in their order), asked once of each file. The sound of
+/// a title of 99 clips of one file asked the system about that file some 34 times for each clip (70,836 times, a
+/// quarter of what a build again of a project of 2,079 such clips, with nothing changed, asked before it wrote).
+pub(crate) fn of_each_file<T: Clone>(files: &[PathBuf], mut of: impl FnMut(&Path) -> T) -> Vec<T> {
+    let mut known: HashMap<&Path, T> = HashMap::new();
+    files
+        .iter()
+        .map(|path| known.entry(path).or_insert_with(|| of(path)).clone())
+        .collect()
+}
+
+/// [`of_each_file`] of what may fail: the first failure, of the first clip whose file it is.
+pub(crate) fn of_each_file_or<T: Clone, E>(
+    files: &[PathBuf],
+    mut of: impl FnMut(&Path) -> Result<T, E>,
+) -> Result<Vec<T>, E> {
+    let mut known: HashMap<&Path, T> = HashMap::new();
+    let mut each = Vec::with_capacity(files.len());
+    for path in files {
+        let value = match known.get(path.as_path()) {
+            Some(value) => value.clone(),
+            None => {
+                let value = of(path)?;
+                let _ = known.insert(path, value.clone());
+                value
+            }
+        };
+        each.push(value);
+    }
+    Ok(each)
+}
+
 /// Whether `track` goes on a disc as DTS.
 #[must_use]
 pub fn of_track(project: &Project, track: &AudioTrack) -> DtsTrack {
     let sounds = files(project, track).unwrap_or_default();
-    let sounds: Vec<Option<DtsSound>> = sounds
-        .iter()
-        .map(|path| disc_dts(path, track.stream))
-        .collect();
+    let sounds: Vec<Option<DtsSound>> = of_each_file(&sounds, |path| disc_dts(path, track.stream));
     let Some(first) = sounds.iter().copied().flatten().next() else {
         return DtsTrack::None;
     };
@@ -143,14 +173,15 @@ pub(crate) fn taken_out_names(
     let time = |frames: u32| i64::from(frames) * frame_ticks(project);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     mark.hash(&mut hasher);
-    for path in files {
-        if let Some(closed_up) = crate::prepare::closed_up(project, path) {
-            closed_up.mark().hash(&mut hasher);
-        }
+    // (M6.1571: each file asked once.)
+    let closed_up = of_each_file(files, |path| crate::prepare::closed_up(project, path));
+    for closed_up in closed_up.iter().flatten() {
+        closed_up.mark().hash(&mut hasher);
     }
-    for ((_, clip), path) in track.clips().iter().zip(files) {
-        let key = audio_cache_key(path)?;
-        let stream = clip_stream(path, track.stream);
+    let keys = of_each_file_or(files, |path| {
+        Ok::<_, DvdError>((audio_cache_key(path)?, clip_stream(path, track.stream)))
+    })?;
+    for ((_, clip), (key, stream)) in track.clips().iter().zip(keys) {
         let at = (
             time(clip.start),
             time(clip.trim_start),
@@ -186,17 +217,23 @@ pub(crate) fn taken_out(
     (named, write): (Named, WriteClips<'_>),
 ) -> Result<(PathBuf, i64), DvdError> {
     let time = |frames: u32| i64::from(frames) * frame_ticks(project);
-    // M6.1070: beside pictures that close up on the disc, it is moved with them.
-    let moved: Vec<_> = files
-        .iter()
-        .map(|path| crate::prepare::closed_up(project, path))
+    // M6.1070: beside pictures that close up on the disc, it is moved with them. (M6.1571: each file asked once.)
+    let moved: Vec<_> = of_each_file(files, |path| crate::prepare::closed_up(project, path))
+        .into_iter()
         .map(|closed_up| closed_up.map(|closed_up| move |time| closed_up.since_the_start(time)))
         .collect();
+    let streams = of_each_file(files, |path| clip_stream(path, track.stream));
     let mut clips = Vec::with_capacity(files.len());
-    for (((_, clip), path), moved) in track.clips().iter().zip(files).zip(&moved) {
+    let each = track
+        .clips()
+        .into_iter()
+        .zip(files)
+        .zip(&moved)
+        .zip(streams);
+    for ((((_, clip), path), moved), stream) in each {
         clips.push(SoundClip {
             path,
-            stream: clip_stream(path, track.stream),
+            stream,
             at: time(clip.start),
             from: time(clip.trim_start),
             to: clip.trim_end.map(time),

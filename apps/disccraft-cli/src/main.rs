@@ -1148,10 +1148,12 @@ fn print_build_summary(result: &Value) -> Result<(), String> {
         );
     }
     // M6.1398: and what the build found as it made the titles' video: a clip DiscCraft converted at a bit rate of its own
-    // that a player may not have in time. (The check's errors it was built with were told before it.)
+    // that a player may not have in time. (The check's errors it was built with were told before it.) M6.1569: and that the
+    // disc came out larger than the one chosen.
     let problems = result.get("problems").and_then(Value::as_array).into_iter();
     let found = problems.flatten().filter(|problem| {
-        problem.get("code").and_then(Value::as_str) == Some("timelineBitrateTooHigh")
+        let code = problem.get("code").and_then(Value::as_str);
+        code == Some("timelineBitrateTooHigh") || code == Some(disccraft_build::DISC_TOO_LARGE)
     });
     for message in found.filter_map(|problem| problem.get("message")?.as_str()) {
         eprintln!("warning: {message}");

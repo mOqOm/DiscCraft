@@ -19,8 +19,8 @@ use std::process::{Command, Stdio};
 use disccraft_test_support::{TempDir, ffmpeg};
 use disccraft_transcode::hd::{HdCodec, HdOptions, transcode_h264};
 use disccraft_transcode::{
-    RateMode, Rendering, TranscodeOptions, first_frame, has_wide_colours, has_wide_fields,
-    is_bright_film, transcode_video,
+    RateMode, Rendering, TranscodeOptions, colours_read_otherwise, first_frame, has_wide_colours,
+    has_wide_fields, is_bright_film, transcode_video,
 };
 
 /// The numbers of the film's 6 x 4 squares: greys, colours as a camera films them, and full ones.
@@ -780,4 +780,210 @@ fn fields_keep_their_colours(ffmpeg: &Path, dir: &Path, graded: Graded) {
             want,
         );
     }
+}
+
+/// A film of [`NUMBERS`] at `path` in RGB, `width` x `height`, coded by ffmpeg with `codec`.
+fn rgb_film(
+    ffmpeg: &Path,
+    path: &Path,
+    kind: &Kind,
+    (width, height): (usize, usize),
+    codec: &[&str],
+) {
+    let mut picture = Vec::new();
+    for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+        let numbers = NUMBERS[y * 4 / height * 6 + x * 6 / width];
+        picture.extend(numbers.map(|number| (number * 255.0).round() as u8));
+    }
+    let tags = format!(
+        "setparams=range=pc:color_primaries={}:color_trc={}:colorspace=gbr",
+        kind.primaries.0, kind.transfer.0
+    );
+    let mut coded = Command::new(ffmpeg)
+        .args(["-v", "error", "-y", "-f", "rawvideo", "-r", "30000/1001"])
+        .args(["-s", &format!("{width}x{height}")])
+        .args(["-pix_fmt", "rgb24", "-i", "-"])
+        .args(["-vf", &tags])
+        .args(codec)
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut raw = coded.stdin.take().unwrap();
+    for _ in 0..12 {
+        raw.write_all(&picture).unwrap();
+    }
+    drop(raw);
+    assert!(coded.wait().unwrap().success(), "{}", path.display());
+}
+
+/// M6.1581: a film of 8-bit RGB (FFV1, HuffYUV, UT Video, PNG, QuickTime Animation, Hap) in a file that says PQ, HLG or Display
+/// P3 has the colours of a still of the same numbers, as a thumbnail and on a DVD, and what was made of it is made again:
+/// its numbers were taken for sRGB's. One that says BT.709 has its numbers as before, and one of 10 bits its colours: what
+/// was made of them is kept (but in a QuickTime file whose box names no matrix: the next test).
+#[test]
+fn a_film_of_8_bit_rgb_has_the_colours_its_file_says() {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return;
+    };
+    let dir = TempDir::new("rgb-films").unwrap();
+    let of = |name, primaries, transfer| Kind {
+        name,
+        primaries,
+        transfer,
+        matrix: "gbr",
+        bits: 8,
+        full: true,
+        interlaced: false,
+    };
+    let bt2020 = ("bt2020", 9);
+    let pq = of("rgb-pq", bt2020, ("smpte2084", 16));
+    let hlg = of("rgb-hlg", bt2020, ("arib-std-b67", 18));
+    let p3 = of("rgb-p3", ("smpte432", 12), ("bt709", 1));
+    let ordinary = of("rgb-709", ("bt709", 1), ("bt709", 1));
+    let ffv1 = |pixels| ["-c:v", "ffv1", "-level", "3", "-pix_fmt", pixels];
+    let (bgr0, bgra, gbrp10) = (ffv1("bgr0"), ffv1("bgra"), ffv1("gbrp10le"));
+    let huffyuv = ["-c:v", "huffyuv", "-pix_fmt", "rgb24"];
+    let ut = ["-c:v", "utvideo", "-pix_fmt", "gbrp"];
+    let png = ["-c:v", "png", "-pix_fmt", "rgb24"];
+    let animation = ["-c:v", "qtrle", "-pix_fmt", "rgb24"];
+    let hap = ["-c:v", "hap", "-pix_fmt", "rgba"];
+    let mut wrong = Vec::new();
+    for (name, kind, codec, again) in [
+        ("ffv1-pq.mkv", &pq, &bgr0[..], true),
+        ("ffv1-pq.mov", &pq, &bgr0, true),
+        ("ffv1-hlg.mkv", &hlg, &bgra, true),
+        ("ffv1-p3.mkv", &p3, &bgr0, true),
+        ("ffv1-pq-10.mkv", &pq, &gbrp10, false),
+        ("ffv1-pq-10.mov", &pq, &gbrp10, true),
+        ("ffv1-709.mkv", &ordinary, &bgr0, false),
+        ("huffyuv-pq.mkv", &pq, &huffyuv, true),
+        ("ut-hlg.mkv", &hlg, &ut, true),
+        ("ut-pq.mov", &pq, &ut, true),
+        ("png-pq.mov", &pq, &png, true),
+        ("animation-hlg.mov", &hlg, &animation, true),
+        ("animation-709.mov", &ordinary, &animation, false),
+        ("hap-pq.mov", &pq, &hap, true),
+    ] {
+        let path = dir.join(name);
+        rgb_film(&ffmpeg, &path, kind, (720, 480), codec);
+        let is_ordinary = kind.name == ordinary.name;
+        let wide = has_wide_colours(&path);
+        if wide == is_ordinary {
+            wrong.push(format!("{name}: wide {wide}"));
+        }
+        if colours_read_otherwise(&path) != again {
+            wrong.push(format!("{name}: made again {}", !again));
+        }
+        let m2v = dir.join(format!("{name}.m2v"));
+        let _ = transcode_video(&path, &m2v, &TranscodeOptions::default(), &mut |_| {}).unwrap();
+        let dvd = read(&ffmpeg, &m2v, (720, 480), "smpte170m");
+        let shown = first_frame(&path).unwrap().2;
+        let want = still(&dir, kind);
+        for (what, rgb, most) in [("thumbnail", shown, 9.0), ("DVD", dvd, 9.0)] {
+            let got = squares(&rgb, 720, (27, 453));
+            let pairs = got.iter().flatten().zip(want.iter().flatten());
+            let off = pairs.map(|(got, want)| (got - want).abs());
+            let off = off.fold(0.0, f64::max);
+            println!("{name} {what}: at most {off} codes off");
+            if off > most {
+                wrong.push(format!("{name}: the {what} is {off} codes off"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// M6.1581: RGB in a QuickTime or MP4 file has its colours whatever matrix and range the file's `colr` box says of it (RGB
+/// has none, and the media reader puts the box's over the pictures'), with 8 bits and 10, in SD and HD, and without a box:
+/// as a thumbnail, on a DVD and on a Blu-ray. RGB of 10 bits was made in BT.709's matrix at 16-235 whatever the box said
+/// (an ordinary film's up to 22 codes off in an MP4), and is made again where the box says otherwise.
+#[test]
+fn rgb_in_a_quicktime_file_keeps_its_colours_under_any_box() {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return;
+    };
+    let dir = TempDir::new("rgb-boxes").unwrap();
+    let of = |name, primaries, transfer| Kind {
+        name,
+        primaries,
+        transfer,
+        matrix: "gbr",
+        bits: 8,
+        full: true,
+        interlaced: false,
+    };
+    let pq = of("rgb-pq", ("bt2020", 9), ("smpte2084", 16));
+    let ordinary = of("rgb-709", ("bt709", 1), ("bt709", 1));
+    let mut wrong = Vec::new();
+    for (kind, pixels) in [(&pq, "bgr0"), (&pq, "gbrp10le"), (&ordinary, "gbrp10le")] {
+        let want = still(&dir, kind);
+        for size in [(720, 480), (1280, 720)] {
+            for extension in ["mov", "mp4"] {
+                let made = dir.join(format!("{}-{pixels}-{}.{extension}", kind.name, size.1));
+                let codec = ["-c:v", "ffv1", "-level", "3", "-pix_fmt", pixels];
+                rgb_film(&ffmpeg, &made, kind, size, &codec);
+                let bytes = std::fs::read(&made).unwrap();
+                let at = bytes.windows(4).position(|code| code == b"colr").unwrap();
+                // Its matrix: BT.709's, BT.601's, BT.2020's, none, and no box at all.
+                for matrix in [1, 6, 9, 2, 0] {
+                    if (matrix, kind.name) == (0, "rgb-pq") {
+                        continue;
+                    }
+                    let mut bytes = bytes.clone();
+                    if matrix == 0 {
+                        bytes[at..at + 4].copy_from_slice(b"free");
+                    } else {
+                        bytes[at + 12..at + 14].copy_from_slice(&[0, matrix]);
+                    }
+                    let name = format!("{}-{matrix}.{extension}", made.display());
+                    std::fs::write(&name, bytes).unwrap();
+                    let (width, height, shown) = first_frame(Path::new(&name)).unwrap();
+                    assert_eq!((width, height), (720, 480));
+
+                    let coded = if pixels == "bgr0" {
+                        None
+                    } else if size.1 == 480 {
+                        let m2v = format!("{name}.m2v");
+                        let (input, output) = (Path::new(&name), Path::new(&m2v));
+                        let options = TranscodeOptions::default();
+                        let _ = transcode_video(input, output, &options, &mut |_| {}).unwrap();
+                        Some(read(&ffmpeg, output, size, "smpte170m"))
+                    } else {
+                        let es = disc(Path::new(&name), (1280, 720), HdCodec::H264, (false, false));
+                        Some(read(&ffmpeg, &es, size, "bt709"))
+                    };
+                    let of = format!("{} {pixels} {size:?} {extension} {matrix}", kind.name);
+                    for (what, rgb) in [("thumbnail", Some(shown)), ("disc", coded)] {
+                        let Some(rgb) = rgb else { continue };
+                        let hd = size.1 == 720;
+                        // (A thumbnail and the DVD are 4:3: between black bars.)
+                        let (across, rows) = match what {
+                            "disc" if hd => (size.0, (0, size.1)),
+                            _ if hd => (720, (60, 420)),
+                            _ => (720, (27, 453)),
+                        };
+                        let got = squares(&rgb, across, rows);
+                        let pairs = got.iter().flatten().zip(want.iter().flatten());
+                        let off = pairs.map(|(got, want)| (got - want).abs());
+                        let off = off.fold(0.0, f64::max);
+                        println!("{of} {what}: at most {off} codes off");
+                        // (As in the test of the films in Y'CbCr.)
+                        if off > 9.0 {
+                            wrong.push(format!("{of}: the {what} is {off} codes off"));
+                        }
+                    }
+                    let by_709 = matches!((matrix, size.1), (0 | 1, _) | (2, 720));
+                    let kept = matrix == 0 || (by_709 && extension == "mov");
+                    let again = colours_read_otherwise(Path::new(&name));
+                    if again != (pixels == "bgr0" || !kept) {
+                        wrong.push(format!("{of}: made again {again}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

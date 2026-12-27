@@ -154,8 +154,9 @@ pub mod temp_cache;
 pub use media_cache::{
     CarriedLook, Cleaned, NoCacheWrites, OneLook, cached_blob, clear_probe_cache, close_media,
     enable_probe_cache, few_files_stay_open_for_tests, file_stamp, file_stats, is_a_file,
-    look_at_files, media_open, open_again, probe_cache_dir, probe_ready, remember_answer,
-    remembered_answer, slow_opens_for_tests, store_blob, warm, warm_to_show, warming,
+    look_at_files, media_holds_pictures, media_open, open_again, probe_cache_dir, probe_ready,
+    remember_answer, remembered_answer, slow_opens_for_tests, store_blob, warm, warm_to_show,
+    warming,
 };
 mod picture;
 mod picture_end;
@@ -178,9 +179,12 @@ mod read_otherwise;
 pub use read_otherwise::{channels_read_otherwise, colours_read_otherwise};
 mod readers;
 pub use raw_ac3::surrounds_were_folded;
+pub use readers::let_go_of_converted_pictures;
 mod resample;
 mod same_times;
 mod sample_fields;
+mod sample_sizes;
+pub use sample_sizes::MOST_CODED;
 mod session;
 mod shown_order;
 pub use picture::{ACTIVE_WIDTH, PAL_ACTIVE_WIDTH, place_on_a_dvd};

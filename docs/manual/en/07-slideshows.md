@@ -7,9 +7,19 @@
 > - Create a slideshow from photos
 > - Set slide duration, transitions, and audio
 
-Create an empty slideshow with **File ▸ New ▸ Slideshow** (Ctrl+G), then drag images into the Slideshow Viewer. You can
-also create one by selecting multiple images and choosing **File ▸ Import ▸ Slideshow…** (Shift+Ctrl+G) (the slides
-are in the order of the files' names, the name is taken from the first image, and the slide duration defaults to 6 s).
+Create a slideshow with **File ▸ New ▸ Slideshow** (Ctrl+G; also **Timeline ▸ New Slideshow** and **New ▸ Slideshow**
+in the Project panel's right-click menu). With images selected in the Project panel, as in Encore, they become its
+slides, in the order of their names (not the order you selected them in), a sound selected with them becomes its
+audio (sounds in the order of their names too), and the slideshow is named after the first image (after the sound
+when no image is selected; other kinds selected, such as videos, are left out; **‹name› 2** and so on when a timeline
+or slideshow has that name). Names go in Encore's order: signs, digits, letters, kana, kanji, without regard to case
+or accents, passing over hyphens and apostrophes. Digits are compared one by one, not as numbers (x10 comes before
+x2). A katakana comes before the hiragana of the same sound when nothing else tells them apart. With nothing of
+those selected it is an empty **Untitled Slideshow**, onto which you drag images. Either way it opens in the
+Slideshow Viewer, with the Monitor showing it, and the Project panel keeps what you selected; **Edit ▸ Undo** takes
+it away in one step. You can also create one from image files by
+choosing **File ▸ Import ▸ Slideshow…** (Shift+Ctrl+G) (the slides are in the order of the files' names, the name is
+taken from the first image, and the slide duration defaults to 6 s).
 
 ![Slideshow Viewer](../images/en/slideshows/slideshow.png)
 

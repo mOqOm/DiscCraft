@@ -491,6 +491,43 @@ fn what_is_left_off_the_disc_is_named_in_a_warning() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// M6.1569: `build` makes a disc larger than the project's capacity, ends well and says so in a warning.
+#[test]
+fn a_disc_larger_than_its_capacity_is_named_in_a_warning() -> Result<(), Box<dyn Error>> {
+    let dir = disccraft_test_support::TempDir::new("cli-too-large")?;
+    let picture = dir.join("slide.bmp");
+    fs::write(&picture, small_bmp())?;
+    // (A file beside the video, so that the disc takes more than the least capacity there is.)
+    let rom = dir.join("rom");
+    fs::create_dir_all(&rom)?;
+    fs::write(rom.join("booklet.pdf"), vec![b'a'; 400_000])?;
+    let project = path_arg(&dir.join("large.dcproj"));
+    for (command, params) in [
+        ("file.new", json!({ "kind": "dvd", "standard": "ntsc" })),
+        ("asset.import", json!({ "path": picture })),
+        ("slideshow.create", json!({ "name": "Film" })),
+        (
+            "slideshow.addSlide",
+            json!({ "slideshow": 2, "asset": 1, "seconds": 1 }),
+        ),
+        ("disc.setRomContent", json!({ "path": rom })),
+        (
+            "disc.setCapacity",
+            json!({ "capacity": { "custom": { "bytes": 1_000_000 } } }),
+        ),
+    ] {
+        let result = run_cli(&["exec", &project, command, &params.to_string()])?;
+        assert_success(&result, command)?;
+    }
+    let image = dir.join("large.iso");
+    let result = run_cli(&["build", &project, "--iso", &path_arg(&image)])?;
+    assert_success(&result, "build")?;
+    let bytes = fs::metadata(&image)?.len();
+    let warning =
+        format!("warning: the disc was made, but takes {bytes} bytes, more than the 1000000 bytes");
+    assert_contains(&result.stderr, &warning, "build")
+}
+
 /// A 16 x 16 picture of one colour, 24 bits a pixel.
 fn small_bmp() -> Vec<u8> {
     let size = 16 * 16 * 3_u32;

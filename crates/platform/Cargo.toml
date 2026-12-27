@@ -26,6 +26,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     # M6.1144: the system's sound when a long job ends (`MessageBeep`).
     "Win32_System_Diagnostics_Debug",
+    # M6.1576: where the other threads are, for a test that has waited too long (Tool Help).
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     # M6.1360: what ended the program without a panic, and where (the registers and the unwinding of
@@ -33,6 +35,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Kernel",
     # M12.51: NVIDIA's encoder interface (nvEncodeAPI64.dll) and CUDA (nvcuda.dll), loaded when used.
     "Win32_System_LibraryLoader",
+    # M6.1576: where the stack of another thread is (`VirtualQuery`).
+    "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_System_Variant",

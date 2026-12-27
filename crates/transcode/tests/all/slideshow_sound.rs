@@ -9,7 +9,11 @@ use disccraft_transcode::{AudioReader, Standard, probe_audio_seconds, slideshow}
 
 /// A 16-bit stereo WAV at 48 kHz, one second and a quarter of a tone of `frequency` Hz.
 fn tone(path: &Path, frequency: f64) {
-    let frames = 60_000_u32;
+    tone_of(path, frequency, 60_000);
+}
+
+/// [`tone`] of `frames` samples.
+fn tone_of(path: &Path, frequency: f64, frames: u32) {
     let mut bytes = b"RIFF".to_vec();
     bytes.extend_from_slice(&(36 + frames * 4).to_le_bytes());
     bytes.extend_from_slice(b"WAVEfmt ");
@@ -137,5 +141,37 @@ fn a_slideshows_sounds_follow_one_another_and_loop() {
             })
             .collect();
         check(dir.path(), &coded);
+    }
+}
+
+/// M6.1573: a show of 105 sounds (Encore CS6 takes as many) has every one, in order and looped, though not all of them are
+/// held open.
+#[test]
+fn a_slideshow_has_every_one_of_105_sounds() {
+    let dir = TempDir::new("slideshow-105-sounds").unwrap();
+    // A tenth of a second each: no two in a row are as the ones 64 or fewer before them would be.
+    let of = |number: usize| if number * number % 7 < 3 { 1 } else { 2 };
+    let sounds: Vec<PathBuf> = (0..105)
+        .map(|number| {
+            let path = dir.join(format!("{number:03}.wav"));
+            tone_of(&path, [400.0, 1_200.0][usize::from(of(number)) - 1], 4_800);
+            path
+        })
+        .collect();
+    let out = dir.join("show.wav");
+    let mut slides = slides(dir.path());
+    slides[0].seconds = 12.0;
+    for looped in [false, true] {
+        slideshow::render_slideshow_audio(&slides, &sounds, looped, &out, Standard::Pal).unwrap();
+        let heard = heard(&out);
+        assert_eq!(heard.len(), 240);
+        for (at, heard) in heard.iter().enumerate() {
+            let want = if at < 210 || looped {
+                of(at / 2 % 105)
+            } else {
+                0
+            };
+            assert_eq!(*heard, want, "looped {looped}, part {at}");
+        }
     }
 }

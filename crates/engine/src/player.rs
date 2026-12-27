@@ -179,6 +179,17 @@ pub fn still_clip_frame(
     timeline: disccraft_project::TimelineId,
     clip: usize,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    still_clip(project, timeline, clip)?.frame().ok()
+}
+
+/// M6.1585: what makes the frame of still clip `clip` of `timeline` ([`still_clip_frame`]), to make it later, on another thread:
+/// a player's, which shows it ([`Player::start_still_clip`]). `None` when the clip is not a still clip.
+#[must_use]
+pub fn still_clip(
+    project: &disccraft_project::Project,
+    timeline: disccraft_project::TimelineId,
+    clip: usize,
+) -> Option<StillClip> {
     let found = project.timeline(timeline)?;
     let asset = project.assets.get(found.videos().get(clip)?)?;
     if asset.kind != disccraft_project::AssetKind::Image {
@@ -221,14 +232,33 @@ pub fn still_clip_frame(
             height,
         )
     });
-    let rgb = disccraft_transcode::slideshow::still_frame_shown(
-        &asset.media_file(),
-        (standard, wide, hd),
-        (fit, asset.ignore_alpha),
+    Some(StillClip {
+        path: asset.media_file().into_owned(),
+        shown: (standard, wide, hd),
+        fit: (fit, asset.ignore_alpha),
         size,
-    )
-    .ok()?;
-    Some((size.0, size.1, rgb))
+    })
+}
+
+/// M6.1585: a still clip's picture, as its frame is made ([`still_clip`]).
+#[derive(Clone, Debug)]
+pub struct StillClip {
+    path: PathBuf,
+    shown: (disccraft_transcode::Standard, bool, Option<(u32, u32)>),
+    fit: (disccraft_transcode::slideshow::SlideFit, bool),
+    size: (u32, u32),
+}
+
+impl StillClip {
+    /// Its frame (width, height, RGB), or why it cannot be made. (Its picture is read and placed: some hundredths of a second
+    /// for a photo of many megapixels.)
+    pub fn frame(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        let rgb = disccraft_transcode::slideshow::still_frame_shown(
+            &self.path, self.shown, self.fit, self.size,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((self.size.0, self.size.1, rgb))
+    }
 }
 
 /// The sound of an audio track of several clips from `from` seconds of the timeline on, as the parts a player
@@ -1151,6 +1181,8 @@ enum Picture {
     Black(f64),
     /// M6.1336: a still clip's frame (width, height, RGB) up to a time.
     Still((u32, u32, Vec<u8>), f64),
+    /// M6.1585: a still clip's picture, its frame made on the worker, up to a time.
+    StillClip(StillClip, f64),
     /// M6.1424: a slideshow, to its end.
     Show(Arc<ViewedShow>),
 }
@@ -1161,6 +1193,13 @@ struct Shared {
     status: PlayerStatus,
     /// Why only the sound plays, when the picture cannot be decoded.
     no_picture: Option<String>,
+    /// M6.1576: why a picture after the first could not be made (the one before stayed up), until it is taken
+    /// ([`Player::take_unmade`]); and whether one was taken: it is said once a playback.
+    unmade: Option<String>,
+    unmade_taken: bool,
+    /// M6.1585: the time of the file where its playback ends, and how long that is on its clock, once the file is open
+    /// ([`Player::file_end`], [`Player::length`]).
+    end: Option<(f64, f64)>,
 }
 
 /// Real-time playback of one video file.
@@ -1328,6 +1367,31 @@ impl Player {
         )
     }
 
+    /// M6.1585: [`Self::start_still`] of still clip `still`, whose frame is made on the player's thread (it was made on the
+    /// window's, at the join, and the sound waited for it); `ready`: as [`Self::start_ready`], kept back until it is let go
+    /// ([`Self::go`], [`Self::go_on`]). A picture that cannot be made is black, and [`Self::no_picture`] says why.
+    pub fn start_still_clip(
+        (still, audio): (StillClip, Option<PlayerAudio>),
+        (from_seconds, until): (f64, f64),
+        fps: f64,
+        speed: f64,
+        ready: bool,
+    ) -> Self {
+        let clock = if ready {
+            Clock::kept_back()
+        } else {
+            Clock::default()
+        };
+        Self::start_on(
+            clock,
+            (Picture::StillClip(still, until), audio),
+            from_seconds,
+            (fps, None),
+            None,
+            speed,
+        )
+    }
+
     /// M6.1424: plays slideshow `show` from `from_seconds` to its end at `size`, with the sound of `audio`, at `speed` as
     /// [`Player::start_at_speed`]: each frame drawn as the show's build draws it. Frames that take longer to draw than they
     /// last are left out; the sound goes on. A slide that cannot be read is black ([`Player::no_picture`] says why).
@@ -1414,6 +1478,9 @@ impl Player {
             frame: None,
             status: PlayerStatus::Playing,
             no_picture: None,
+            unmade: None,
+            unmade_taken: false,
+            end: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let clock = Arc::new(clock);
@@ -1436,7 +1503,9 @@ impl Player {
         let own_end = match &picture {
             Picture::File(_, until) => *until,
             Picture::Held(_, until) => Some(*until),
-            Picture::Black(_) | Picture::Still(..) | Picture::Show(_) => None,
+            Picture::Black(_) | Picture::Still(..) | Picture::StillClip(..) | Picture::Show(_) => {
+                None
+            }
         };
 
         let worker = thread::Builder::new()
@@ -1479,6 +1548,27 @@ impl Player {
                         &worker_shared,
                         (&worker_stop, &worker_clock),
                     )),
+                    Picture::StillClip(still, until) => match still.frame() {
+                        Ok(frame) => Ok(play_held(
+                            (from, *until),
+                            (fps, speed),
+                            &frame,
+                            &worker_shared,
+                            (&worker_stop, &worker_clock),
+                        )),
+                        Err(message) => {
+                            if let Ok(mut shared) = worker_shared.lock() {
+                                shared.no_picture = Some(message);
+                            }
+                            Ok(play_black(
+                                (from, *until),
+                                (fps, Some(still.size), speed),
+                                &worker_shared,
+                                &worker_stop,
+                                &worker_clock,
+                            ))
+                        }
+                    },
                 }));
                 worker_clock.hands(f64::INFINITY);
                 let status = match result {
@@ -1531,6 +1621,30 @@ impl Player {
             .and_then(|shared| shared.no_picture.clone())
     }
 
+    /// M6.1576: why a picture of the file after the first could not be made, once a playback: the picture before it stayed up,
+    /// and the playback went on (it failed there before). `None` before that, and once it was taken.
+    pub fn take_unmade(&self) -> Option<String> {
+        let mut shared = self.shared.lock().ok()?;
+        let message = shared.unmade.take()?;
+        shared.unmade_taken = true;
+        Some(message)
+    }
+
+    /// M6.1585: the time of its file where the playback ends: the end of the file's pictures, or where it was told to end
+    /// before that (or to hold its last picture to); once the file is open. `None` before that, and for one that plays no
+    /// file. (Past the last picture shown, when the last pictures could not be made.)
+    pub fn file_end(&self) -> Option<f64> {
+        let end = self.shared.lock().ok().and_then(|shared| shared.end);
+        end.map(|(end, _)| end)
+    }
+
+    /// M6.1585: how long the playback is on its clock, from its first picture to the end of its file's playback
+    /// ([`Self::file_end`]), as time passes; once the file is open.
+    pub fn length(&self) -> Option<f64> {
+        let end = self.shared.lock().ok().and_then(|shared| shared.end);
+        end.map(|(_, length)| length)
+    }
+
     /// The newest frame since the last call, if any.
     pub fn take_frame(&self) -> Option<PlayerFrame> {
         self.shared
@@ -1557,6 +1671,48 @@ impl Player {
                 (None, PlayerStatus::Failed(message))
             },
             |mut shared| (shared.frame.take(), shared.status.clone()),
+        )
+    }
+
+    /// M6.1576: where the playback is, in words, for a test that waits too long for it: whether it is kept back and has its first
+    /// picture, how long its clock has run, up to when its pictures were handed over, how much sound is decoded ahead, whether
+    /// its workers have ended, and its status. (Nothing here waits for a lock that another thread holds.)
+    #[must_use]
+    pub fn told(&self) -> String {
+        let clock = &self.clock;
+        let worker = |worker: Option<&JoinHandle<()>>| match worker {
+            None => "none",
+            Some(worker) if worker.is_finished() => "ended",
+            Some(_) => "running",
+        };
+        let sound = self
+            .audio
+            .as_ref()
+            .map(|(feed, _)| match feed.shared.queue.try_lock() {
+                Ok(queue) => format!(
+                    "{} frames ahead, {} taken, done {}, error {:?}",
+                    queue.samples.len() / 2,
+                    queue.taken,
+                    queue.done,
+                    queue.error
+                ),
+                Err(_) => "(held)".to_owned(),
+            });
+        let status = match self.shared.try_lock() {
+            Ok(shared) => format!("{:?}", shared.status),
+            Err(_) => "(held)".to_owned(),
+        };
+        format!(
+            "kept back {}, first picture {}, clock {:?} s, handed up to {:.3} s, picture delay {:.3} s, worker {}, sound worker \
+             {} ({}), status {status}",
+            clock.kept_back.load(Ordering::Acquire),
+            clock.ready.load(Ordering::Acquire),
+            clock.seconds(),
+            f64::from_bits(clock.handed.load(Ordering::Relaxed)),
+            f64::from_bits(clock.delay.load(Ordering::Relaxed)),
+            worker(self.worker.as_ref()),
+            worker(self.audio.as_ref().and_then(|(_, worker)| worker.as_ref())),
+            sound.as_deref().unwrap_or("no sound"),
         )
     }
 
@@ -2105,6 +2261,9 @@ fn play(
     // Pictures a second: the frames, or (M6.574) their fields, two a frame.
     let rate = if fields.is_some() { fps * 2.0 } else { fps };
     let picture_at = |index: i64| {
+        if let Some(message) = unmade::for_tests(path, index) {
+            return Err(message);
+        }
         front::in_front(|| match (size, fields) {
             (Some(size), Some(top_first)) => reader.disc_field(index, (fps, top_first), size),
             (Some((width, height)), None) => reader.frame_sized(index as f64 / fps, width, height),
@@ -2115,6 +2274,9 @@ fn play(
     // (A picture asked for after the file's end is its last one.)
     let pictures_end = reader.duration_seconds();
     let end = until.of_file(pictures_end);
+    if let Ok(mut shared) = shared.lock() {
+        shared.end = Some((end, ((end - from) / speed).max(0.0)));
+    }
     // The last picture, once it is decoded after the file's end (M6.1393: not decoded again for each frame it is held).
     let mut kept: Option<(u32, u32, Vec<u8>)> = None;
     if from >= end {
@@ -2186,7 +2348,20 @@ fn play(
                 Ok(picture) => picture,
                 // (It is over: the picture before stays.)
                 Err(_) if over => return Ok(PlayerStatus::Ended),
-                Err(message) => return Err(message),
+                // M6.1576: one that cannot be made: the picture before stays up for its time, and the playback goes on to
+                // the next that can be made, and to its end, with its sound; it is said once. (The playback failed there, and
+                // what was made ready to come after it waited for its end for good: the preview stood still.)
+                Err(message) => {
+                    if let Ok(mut held) = shared.lock()
+                        && held.unmade.is_none()
+                        && !held.unmade_taken
+                    {
+                        held.unmade = Some(message);
+                    }
+                    shown = Some(index);
+                    hands(index);
+                    continue;
+                }
             },
         };
         if past && kept.is_none() {
@@ -2204,6 +2379,46 @@ fn play(
         hands(index);
     }
     Ok(PlayerStatus::Playing)
+}
+
+pub use unmade::unmade_pictures_for_tests;
+
+/// M6.1576, for tests: a picture of a file that cannot be made, as one of a damaged file, or one that a decoder could not make on
+/// a busy computer.
+mod unmade {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, PoisonError};
+
+    /// The marks of the files, and the numbers of the pictures of each that cannot be made.
+    static UNMADE: Mutex<Vec<(String, Vec<i64>)>> = Mutex::new(Vec::new());
+    /// Whether there are any (not to look for each picture of each playback).
+    static ANY: AtomicBool = AtomicBool::new(false);
+
+    /// Why picture `index` of the file at `path` cannot be made, when a test said so.
+    pub(super) fn for_tests(path: &Path, index: i64) -> Option<String> {
+        if !ANY.load(Ordering::Relaxed) {
+            return None;
+        }
+        let unmade = UNMADE.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = path.to_string_lossy();
+        let found = unmade
+            .iter()
+            .any(|(mark, at)| at.contains(&index) && path.contains(mark.as_str()));
+        found.then(|| format!("picture {index} cannot be made (a test)"))
+    }
+
+    /// M6.1576, for tests: the pictures numbered `pictures` (as the playback counts them: fields, when it plays fields) of the
+    /// files whose path has `mark` in it cannot be made by a [`super::Player`]; none ends it.
+    #[doc(hidden)]
+    pub fn unmade_pictures_for_tests(mark: &str, pictures: &[i64]) {
+        let mut unmade = UNMADE.lock().unwrap_or_else(PoisonError::into_inner);
+        unmade.retain(|(known, _)| known != mark);
+        if !pictures.is_empty() {
+            unmade.push((mark.to_owned(), pictures.to_vec()));
+        }
+        ANY.store(!unmade.is_empty(), Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -2287,6 +2502,9 @@ mod tests {
                 frame: None,
                 no_picture: None,
                 status: PlayerStatus::Playing,
+                unmade: None,
+                unmade_taken: false,
+                end: None,
             })
         };
         // The clock began ten seconds ago.
@@ -2443,6 +2661,94 @@ mod tests {
         let worker = Arc::downgrade(&unwanted.stop);
         drop(unwanted);
         until("the workers did not end", &|| worker.strong_count() == 0);
+    }
+
+    /// M6.1576: a picture after the first that cannot be made leaves the one before it up for its time: the playback goes on to
+    /// the next picture that can be made and to its end, on its clock, and says why once. (It failed there: in the preview, what
+    /// was made ready to come after it waited for good.) One whose first picture cannot be made plays its sound only, or fails
+    /// without a sound, as before.
+    #[test]
+    fn a_picture_that_cannot_be_made_leaves_the_one_before_up() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("player-unmade").unwrap();
+        let video = dir.path().join("two seconds.mkv");
+        let made = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "color=gray:size=64x48:rate=25", "-frames:v", "50"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .status();
+        assert!(made.is_ok_and(|status| status.success()));
+        let sound = dir.path().join("two seconds.wav");
+        steady_wav(&sound, 2.0, 8_192);
+        let audio = || PlayerAudio {
+            path: sound.clone(),
+            rate: 48_000,
+            from: Some(0.0),
+            until: None,
+            parts: Vec::new(),
+            stream: 0,
+        };
+        let mark = dir.path().to_string_lossy().into_owned();
+        let play = |audio: Option<PlayerAudio>| {
+            let player = Player::start_sized(video.clone(), audio, 0.0, 25.0, Some((64, 48)));
+            let began = Instant::now();
+            let mut times = Vec::new();
+            let status = loop {
+                let (frame, status) = player.poll();
+                times.extend(frame.map(|frame| frame.seconds));
+                if status != PlayerStatus::Playing {
+                    break status;
+                }
+                assert!(
+                    began.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "{times:?}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            (player, status, times, began.elapsed())
+        };
+        // Pictures 10 to 24 (0.4 to 0.96 s) of the 50, said once. (So many: a busy computer may leave pictures out, which are
+        // not asked for then.)
+        let pictures: Vec<i64> = (10..25).collect();
+        super::unmade_pictures_for_tests(&mark, &pictures);
+        let (player, status, times, took) = play(Some(audio()));
+        assert_eq!(status, PlayerStatus::Ended, "{times:?}");
+        let unmade = |time: &&f64| (0.39..0.97).contains(*time);
+        assert!(!times.iter().any(|time| unmade(&time)), "{times:?}");
+        assert!(times.iter().any(|time| *time > 0.97), "{times:?}");
+        // (A busy computer may leave pictures out, but the last.)
+        assert!(
+            times.last().is_some_and(|last| (last - 1.96).abs() < 1e-6),
+            "{times:?}"
+        );
+        assert!(times.is_sorted(), "{times:?}");
+        // On its clock: the two seconds went by.
+        assert!(took >= Duration::from_millis(1_900), "{took:?}");
+        let said = player.take_unmade();
+        let of_one = |said: &str| (10..25).any(|at| said.contains(&format!("picture {at} ")));
+        assert!(said.as_deref().is_some_and(of_one), "{said:?}");
+        assert_eq!(player.take_unmade(), None);
+        assert_eq!(player.no_picture(), None);
+        // The first picture.
+        super::unmade_pictures_for_tests(&mark, &[0]);
+        let (player, status, _, _) = play(Some(audio()));
+        assert_eq!(status, PlayerStatus::Ended);
+        assert!(
+            player
+                .no_picture()
+                .is_some_and(|why| why.contains("picture 0"))
+        );
+        let (player, status, _, _) = play(None);
+        assert!(
+            matches!(&status, PlayerStatus::Failed(why) if why.contains("picture 0")),
+            "{status:?}"
+        );
+        assert_eq!(player.take_unmade(), None);
+        super::unmade_pictures_for_tests(&mark, &[]);
     }
 
     /// M6.1460: the end comes with the frame handed in before it: asked for one after the other, a frame and an end between
@@ -2926,6 +3232,51 @@ mod tests {
             wav.extend_from_slice(&value.to_le_bytes());
         }
         std::fs::write(path, wav).unwrap();
+    }
+
+    /// M6.1573: a slideshow of 105 sounds (Encore CS6 takes as many) plays every one in turn.
+    #[test]
+    fn a_slideshows_105_sounds_play_one_after_the_other() {
+        let dir = disccraft_test_support::TempDir::new("player-105-sounds").unwrap();
+        // A louder one each time; together shorter than what is decoded ahead ([`AUDIO_AHEAD`]).
+        let of = |number: i16| 1_000 + number * 200;
+        let clips: Vec<(PathBuf, Option<f64>)> = (0..105)
+            .map(|number| {
+                let path = dir.join(format!("{number:03}.wav"));
+                steady_wav(&path, 0.004, of(number));
+                (path, Some(0.004))
+            })
+            .collect();
+        let parts = super::show_sound_parts(&clips, false, 0.0, 10.0);
+        assert_eq!(parts.len(), 105);
+        let audio = PlayerAudio {
+            stream: 0,
+            path: clips[0].0.clone(),
+            rate: 48_000,
+            from: None,
+            until: None,
+            parts,
+        };
+        let shared = AudioShared {
+            rate: 48_000,
+            place: (0.0, None),
+            speed: 1.0,
+            clock: Arc::default(),
+            waits: AtomicBool::new(false),
+            queue: Mutex::new(AudioQueue::default()),
+        };
+        super::decode_audio(&audio, (0.0, None), &shared, &AtomicBool::new(false)).unwrap();
+        let queue = shared.queue.lock().unwrap();
+        let left: Vec<f32> = queue.samples.iter().step_by(2).copied().collect();
+        assert_eq!(left.len(), 105 * 192);
+        for (number, part) in (0_i16..).zip(left.as_chunks::<192>().0) {
+            let want = f32::from(of(number)) / 32_768.0;
+            assert!(
+                (part[96].abs() - want).abs() < 0.001,
+                "{number}: {}",
+                part[96]
+            );
+        }
     }
 
     /// M6.269: the sound of a track of several clips plays as parts: each a stretch of its file, with its

@@ -161,6 +161,15 @@ pub(crate) fn layer_rows(menu: &Menu, open: impl Fn(usize) -> bool) -> Vec<Layer
     rows
 }
 
+/// The name of a text's row: its first line. M6.1593: its first line with something in it when the first is blank,
+/// and **Text** when no line has anything (an empty frame of a threaded text, M6.766): the row showed no name, and
+/// assistive technology read nothing for it.
+fn text_layer_name(text: &str) -> String {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .map_or_else(|| tl!("Text").to_owned(), str::to_owned)
+}
+
 impl DiscCraftApp {
     /// The Layers panel of the menu in the menu viewer.
     pub(crate) fn layers_panel(&mut self, ui: &mut Ui) {
@@ -486,7 +495,7 @@ impl DiscCraftApp {
             LayerRow::Text(index) => menu
                 .texts
                 .get(index)
-                .map(|text| text.text.lines().next().unwrap_or_default().to_owned())
+                .map(|text| text_layer_name(&text.text))
                 .unwrap_or_default(),
             LayerRow::Graphic(index) => menu
                 .graphics

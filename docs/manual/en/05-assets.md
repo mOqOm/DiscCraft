@@ -159,6 +159,7 @@ and menus show the same colors.
 > - In both, colors that a disc cannot hold are made paler until it can. In video of ordinary brightness they become the
 >   strongest color the disc has.
 > - Interlaced HDR and wide-color video keeps the colors of each of its two fields, without mixing them.
+> - Video stored as RGB (FFV1, PNG, QuickTime Animation and so on) has the colors its file says too.
 > - HDR photos that give their colors in numbers (PNG, HEIC, AVIF) are converted the same way, so a photo and a video of
 >   one scene look alike. Where a PQ photo says how bright it is (cLLI and mDCV in a PNG, clli and mdcv in a HEIC or AVIF
 >   file), more room is made for its bright parts up to that light, as for a video. An AVIF photo that gives the numbers of
@@ -173,6 +174,14 @@ Video that cannot decode pictures, such as MPEG-4 Part 2 (DivX / Xvid), can stil
 audio plays, and the monitor shows a black screen with the reason, allowing you to place chapter points while listening
 to the audio. However, for discs requiring conversion, the project check flags an error: "The picture cannot be decoded,
 so the video cannot be converted for this disc." (This is known before starting the build).
+
+A video of which a picture in the middle cannot be decoded (the file may be damaged there) plays on: the picture before it
+stays up until the next one that can be decoded, the sound goes on, and the status bar says **Cannot play: ‹reason›** once.
+The Monitor, the Project Preview and a motion menu go on to what comes next as they do without it.
+
+A photo on a timeline (a still clip) whose file can no longer be read (damaged or replaced after it was imported) is black
+for its time in the Monitor and the Project Preview: the sound of the audio track and the playback go on past it, and the
+Monitor's status bar says **Playing the sound only (the picture cannot be decoded): ‹reason›** once.
 
 ### Transport Streams (AVCHD, Recorder Recordings)
 
@@ -541,8 +550,20 @@ in slideshows and in menus.
   or renamed a whole folder, show it one file: it also finds the others that stood beside it in the same arrangement
   (other assets, subtitle pictures, located transcoded files, the ROM content folder, the disc label). Files still in
   their old place are left alone. The file shown must be of the asset's kind (a video for a video, a sound for a sound,
-  a picture for a picture); another kind is refused and the asset stays as it was. **Show in Explorer** is also
-  available.
+  a picture for a picture); another kind is refused and the asset stays as it was. A file of another length leaves the
+  timelines as they were, as in Encore: each clip of the asset keeps its place, its In point and its length, and what
+  comes after it (the next video clips, the audio clips, the chapters, the subtitles) stays where it is. Where a shorter
+  file ends, its clip plays black and silence up to the next clip, and **Shorter File** names the timelines with
+  chapters now on that black, and those with clips that have nothing left to play (their In point is past the new end:
+  the project check names such a clip and it stops the build, so undo, or show another file). A timeline's last video
+  clip keeps its length too: the title goes on in black to where the clip ended, and the clip reaches to the end of that
+  black in the Timeline Viewer (dark, with lines across it; drag the clip's out edge in to take the black off, 6.3). A
+  shorter sound keeps the length of a title it made longer than its video, or of a timeline of sound alone, the same way.
+  Of a longer file, the clip plays as much as it did (one that had nothing left to play plays again where it was, up to
+  the next clip), and the status bar says that the rest of it is not used. The last clip and a sound that a shorter file
+  left so play the file they had whole again; a clip with another after it plays as much as the shorter file did, and
+  black after it (**Edit ▸ Undo** gives it back). **Edit ▸ Undo** puts it all back at once. A sound with another number
+  of channels is taken too (Encore refuses it). **Show in Explorer** is also available.
 - Files that go while the project is open (a USB stick pulled out, a network drive gone, a folder moved) turn offline by
   themselves, and back once they are there again. DiscCraft looks when its window comes to the front, and every five
   seconds while one is missing or another program has it open.

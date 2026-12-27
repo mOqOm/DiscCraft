@@ -45,7 +45,9 @@ pub use subtitle::{subtitle_language_from_name, subtitles_in_file};
 mod subtitle_gaps;
 mod subtitle_pictures;
 mod timeline;
-pub(crate) use timeline::{ClipPlace, clip_places, close_up, drop_past_the_end, file_frames};
+pub(crate) use timeline::{
+    ClipPlace, clip_places, close_up, drop_past_the_end, file_frames, keep_in_place, lengths_before,
+};
 mod timeline_clips;
 
 static ALL: LazyLock<Box<[CommandSpec]>> = LazyLock::new(build_all);

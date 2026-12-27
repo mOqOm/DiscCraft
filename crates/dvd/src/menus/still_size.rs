@@ -645,6 +645,7 @@ mod tests {
     use std::path::Path;
 
     use disccraft_project::{BdCodec, BdVideo, DiscKind, MenuBackground, MenuId, Project};
+    use disccraft_test_support::pins::{encoders_pinned_here, fnv1a};
 
     use super::{Coding, MotionSource, Play, Sample, StillVideo, still_video};
 
@@ -854,13 +855,6 @@ mod tests {
         Ok(())
     }
 
-    /// FNV-1a of `bytes`: the same in every build (the standard library's hash may change).
-    fn fnv(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        })
-    }
-
     /// M6.1556: what the encoders make of the start of a still menu's video, pinned beside [`super::SAMPLE_VERSION`]: what
     /// the menus' pictures are coded in is remembered between runs of the program under that version, and is taken while
     /// the program codes them so (an older one's otherwise). The menu's picture drawn, the video coded of it and the
@@ -868,7 +862,9 @@ mod tests {
     ///
     /// When the video or the sample is another, the encoders or the counting changed: raise the version and pin the new
     /// numbers. When only the picture drawn is another (the menus are drawn otherwise), pin the new numbers alone: the
-    /// samples are remembered by the pictures' hashes.
+    /// samples are remembered by the pictures' hashes. M6.1564: elsewhere than where they were pinned
+    /// ([`disccraft_test_support::pins::encoders_pinned_here`]), each sample is one that is remembered as it is, and the
+    /// video is the same when coded again.
     #[test]
     fn what_the_encoders_make_is_pinned_beside_the_version() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("disccraft-still-menu-pinned")?;
@@ -909,7 +905,15 @@ mod tests {
             let picture = play.first()?;
             let (groups, video) = super::coded(&play, &picture.rgb, &coding)?;
             let sample = Sample::of(&groups).ok_or("sample")?;
-            found.push((fnv(&picture.rgb), fnv(&video), sample.text()));
+            if !encoders_pinned_here() {
+                assert_eq!(Sample::of_text(&sample.text()), Some(sample), "disc {at}");
+                let (_, again) = super::coded(&play, &picture.rgb, &coding)?;
+                assert!(again == video, "disc {at}: the same video coded again");
+            }
+            found.push((fnv1a(&picture.rgb), fnv1a(&video), sample.text()));
+        }
+        if !encoders_pinned_here() {
+            return Ok(());
         }
         let pinned: [(u64, u64, &str); 4] = [
             (
@@ -944,7 +948,10 @@ mod tests {
         assert_eq!(
             (super::SAMPLE_VERSION, &found),
             (1, &pinned),
-            "raise SAMPLE_VERSION when the video or the sample is another, and pin these:\n{}",
+            "a still menu's start is coded or counted otherwise: the samples remembered between runs are not what the \
+             program makes now. Raise SAMPLE_VERSION in crates/dvd/src/menus/still_size.rs and pin these with it there \
+             (on Windows on x86-64 with AVX2 and FMA; when only the pictures' hashes, the first numbers, are another, pin \
+             them alone):\n{}",
             shown.join("\n")
         );
         Ok(())

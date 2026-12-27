@@ -64,8 +64,9 @@ pub(crate) struct Newer {
 /// set no longer changes. It would end a video's sound with its pictures (M6.1380), and hear a recording's sound that
 /// moved to another PID on the way apart again, its one track silent after the move (M6.1456). It would draw the
 /// highlights of a PSD menu's faint `(=n)` layers opaque (M6.1464), put a guide that lies above or left of a
-/// menu's picture on its edge (M6.1469), and draw the layers deleted from a PSD menu again (M6.1505).
-pub(crate) const NEWER: [Newer; 166] = [
+/// menu's picture on its edge (M6.1469), and draw the layers deleted from a PSD menu again (M6.1505). It would end a
+/// timeline with the file of its last clip, which a shorter one replaced, where the title kept the black (M6.1605).
+pub(crate) const NEWER: [Newer; 167] = [
     // M6.1254: alpha.29 drops the list of a PSD menu's button sets that went with their deleted buttons: their
     // pictures are on the menu again.
     Newer {
@@ -1266,6 +1267,18 @@ pub(crate) const NEWER: [Newer; 166] = [
         name: "Menu.psdReplacementLayers: Vec<u32>",
         version: 3,
         used: psd_replacement_layers,
+    },
+    // M6.1605: alpha.30 drops the black a timeline keeps after its last clip (the clip's file replaced by a shorter one):
+    // the title would end with the file. A timeline without it writes none.
+    Newer {
+        name: "Timeline.endGap: u32",
+        version: 3,
+        used: |project| {
+            project
+                .timelines
+                .values()
+                .any(|timeline| timeline.end_gap > 0)
+        },
     },
 ];
 
@@ -2879,6 +2892,70 @@ mod tests {
         assert_eq!(track.add_clip(clip), 0);
         assert_eq!(track.clips().len(), 1);
         assert_eq!(reader_version(&read), 1);
+        Ok(())
+    }
+
+    /// M6.1605: the black a timeline keeps after its last clip makes the project version 3 (alpha.30 would end the title with
+    /// the file) and is read back so; none is not written, and the project stays version 1.
+    #[test]
+    fn black_kept_after_the_last_clip_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        assert_eq!(reader_version(&project), 1);
+        let value: Value = serde_json::from_str(&to_json(&project)?)?;
+        assert!(value["project"]["timelines"]["1"].get("endGap").is_none());
+        project
+            .timelines
+            .get_mut(&TimelineId(1))
+            .ok_or("timeline")?
+            .end_gap = 45;
+        assert_eq!(reader_version(&project), 3);
+        let used: Vec<&str> = NEWER
+            .iter()
+            .filter(|newer| (newer.used)(&project))
+            .map(|newer| newer.name)
+            .collect();
+        assert_eq!(used, ["Timeline.endGap: u32"]);
+        let json = to_json(&project)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 3);
+        assert_eq!(value["project"]["timelines"]["1"]["endGap"], 45);
+        assert_eq!(from_json(&json)?, project);
+        Ok(())
+    }
+
+    /// M6.1600: a track whose first clip is of no file while it has clips after it (a video joined behind a track left
+    /// empty made one) is read with the next as its first, its language and stream kept; the others are read as they
+    /// are.
+    #[test]
+    fn a_track_with_a_first_clip_of_no_file_is_read_with_the_next_first()
+    -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        let clip = |asset: u64, start: u32| crate::AudioClip {
+            asset: AssetId(asset),
+            start,
+            trim_start: 3,
+            trim_end: Some(40),
+        };
+        let timeline = project
+            .timelines
+            .get_mut(&TimelineId(1))
+            .ok_or("timeline")?;
+        let mut broken = crate::AudioTrack::empty();
+        broken.language = "ja".to_owned();
+        broken.stream = 1;
+        broken.more = vec![clip(1, 60), clip(1, 20)];
+        let mut empty = crate::AudioTrack::empty();
+        empty.language = "en".to_owned();
+        let whole = crate::AudioTrack::of(AssetId(1));
+        timeline.audio = vec![broken, empty.clone(), whole.clone()];
+        let read = from_json(&to_json(&project)?)?;
+        let tracks = &read.timelines.get(&TimelineId(1)).ok_or("timeline")?.audio;
+        let first = tracks.first().ok_or("track")?;
+        let clips: Vec<crate::AudioClip> =
+            first.clips().into_iter().map(|(_, clip)| clip).collect();
+        assert_eq!(clips, [clip(1, 20), clip(1, 60)]);
+        assert_eq!((first.language.as_str(), first.stream), ("ja", 1));
+        assert_eq!(tracks.get(1..), Some(&[empty, whole][..]));
         Ok(())
     }
 

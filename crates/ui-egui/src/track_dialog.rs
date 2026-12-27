@@ -10,6 +10,7 @@ use crate::gui_params;
 use crate::i18n::{tl, tlf};
 
 use craft_ui::sections::DialogRole;
+use disccraft_menu::subtitle_file::LeftOut;
 use disccraft_project::{AssetId, AssetKind, CueLook, SubtitleJustify, TimelineId};
 use serde_json::{Value, json};
 
@@ -87,6 +88,9 @@ pub(crate) struct ImportPlace {
     justify: SubtitleJustify,
     /// The place from the top, 0 to 100.
     from_top: u8,
+    /// M6.1584: the lines of the text script that are left out, which the dialog tells of (Encore asks Skip, Skip All or
+    /// Cancel of each before its dialog: docs/encore-behavior.md 9.139). M6.1594: how many, and the first of each kind.
+    left_out: LeftOut,
 }
 
 /// The side and the place from the top that the last import was given (Encore's import dialog remembers them, and not
@@ -120,6 +124,53 @@ fn to_units(pixels: u32, side: u32) -> u16 {
     let units = (u64::from(pixels.min(side)) * u64::from(whole) + u64::from(side) / 2)
         / u64::from(side.max(1));
     u16::try_from(units).unwrap_or(CueLook::FRAME_UNITS)
+}
+
+/// M6.1584: the warnings of the lines of a text script that are left out, as the image script's (M6.1268): Encore asks
+/// Skip, Skip All or Cancel of each, "Invalid line found in subtitle script" of a line that is no subtitle and "No text
+/// found in script line" of a subtitle with no text (docs/encore-behavior.md 9.139). Before, the first refused the file.
+fn left_out_rows(ui: &mut egui::Ui, left_out: &LeftOut) {
+    if let Some(first) = &left_out.first_stray {
+        crate::theme::status_label(
+            ui,
+            crate::theme::Status::Warning,
+            tlf!(
+                "{n} lines are not subtitles, such as line {number}: “{line}”",
+                n = left_out.strays,
+                number = first.number,
+                line = quoted(&first.line)
+            ),
+        );
+    }
+    if let Some(first) = &left_out.first_textless {
+        crate::theme::status_label(
+            ui,
+            crate::theme::Status::Warning,
+            tlf!(
+                "{n} subtitles have no text, such as line {number}: “{line}”",
+                n = left_out.textless,
+                number = first.number,
+                line = quoted(&first.line)
+            ),
+        );
+    }
+    if !left_out.is_empty() {
+        ui.label(tl!("OK leaves them out."));
+    }
+}
+
+/// The most characters of a line left out that [`left_out_rows`] shows.
+const QUOTED_CHARS: usize = 80;
+
+/// M6.1594: `line` as [`left_out_rows`] shows it: its first [`QUOTED_CHARS`] characters, and "…" when it goes on. A line of
+/// a file that is no script can be as long as the file (4 MB), and the dialog laid it out whole in each pass.
+fn quoted(line: &str) -> String {
+    let mut chars = line.chars();
+    let mut shown: String = chars.by_ref().take(QUOTED_CHARS).collect();
+    if chars.next().is_some() {
+        shown.push('…');
+    }
+    shown
 }
 
 impl ImportPlace {
@@ -285,10 +336,11 @@ impl DiscCraftApp {
     /// M6.1475: the dialog of Timeline ▸ Import Subtitles ▸ Text Script… for the file read as `asset`, as Encore's
     /// import dialog opens (docs/encore-behavior.md 9.118): on the last subtitle track there is (a new one when there is
     /// none), in the title-safe frame each time, with the side and the place from the top the last import was given.
+    /// M6.1584: it tells of the lines of the text script that are `left_out` (Encore asks of each, 9.139).
     pub(crate) fn open_subtitle_import(
         &mut self,
         timeline: TimelineId,
-        asset: AssetId,
+        (asset, left_out): (AssetId, LeftOut),
         language: String,
     ) {
         let tracks = self
@@ -312,6 +364,7 @@ impl DiscCraftApp {
                 frame: CueLook::TITLE_SAFE,
                 justify: look.justify,
                 from_top: look.from_top,
+                left_out,
             }),
         });
     }
@@ -493,6 +546,9 @@ impl DiscCraftApp {
                         "{n} subtitles of this track will be replaced",
                         n = replacing
                     ));
+                }
+                if let Some(place) = &state.import {
+                    left_out_rows(ui, &place.left_out);
                 }
                 if assets.is_empty() {
                     ui.small(match state.kind {
@@ -709,7 +765,7 @@ mod tests {
                 .subtitles = tracks.iter().map(|asset| track(*asset)).collect();
             window
                 .app
-                .open_subtitle_import(timeline, asset, "en".to_owned());
+                .open_subtitle_import(timeline, (asset, Default::default()), "en".to_owned());
             let _ = window.settle();
             let place = window
                 .app
@@ -905,6 +961,91 @@ mod tests {
         assert!(window.app.track_dialog.is_some());
         assert_eq!(assets(&window).len(), had.len() + 1);
         assert_eq!(window.app.session.undo_depth(), depth + 1);
+    }
+
+    /// M6.1584, Encore CS6 2026-12-27 (docs/encore-behavior.md 9.139): a text script whose lines Encore asks Skip, Skip
+    /// All or Cancel of (a line before the first subtitle that is none, a subtitle with no text) opens the import dialog,
+    /// which tells of them, and OK imports the rest, as Encore does after Skip. A script of such lines only has no
+    /// subtitles. Before, the first line refused the file ("cannot be read as subtitles: line 1: expected a start and an
+    /// end timecode").
+    #[test]
+    fn a_text_scripts_lines_left_out_are_told_in_the_import_dialog() {
+        let dir = disccraft_test_support::TempDir::new("import-subtitle-left-out").unwrap();
+        let mixed = dir.join("mixed.txt");
+        std::fs::write(
+            &mixed,
+            "garbage first\n00:00:01:00 00:00:02:00 Hello\ncontinued text\n00:00:03:00 00:00:04:00\n\
+             00:00:05:00 00:00:06:00 World\n",
+        )
+        .unwrap();
+        let bad = dir.join("bad.txt");
+        std::fs::write(&bad, "this is not a subtitle script\nhello world\n").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        let _ = window.settle();
+        let timeline = window.app.session.project.add_empty_timeline(None).unwrap();
+        window.app.import_subtitles_from(timeline, &bad);
+        let _ = window.settle();
+        assert_eq!(window.app.status, "“bad.txt” has no subtitles.");
+        assert!(window.app.track_dialog.is_none());
+
+        window.app.import_subtitles_from(timeline, &mixed);
+        let _ = window.settle();
+        assert_eq!(window.app.status, "Read 2 subtitles");
+        for told in [
+            "1 lines are not subtitles, such as line 1: “garbage first”",
+            "1 subtitles have no text, such as line 4: “00:00:03:00 00:00:04:00”",
+            "OK leaves them out.",
+        ] {
+            assert!(window.shows(told), "{told}");
+        }
+        let _ = window.click(tl!("OK"));
+        assert!(window.app.track_dialog.is_none(), "{}", window.app.status);
+        let texts: Vec<String> = window
+            .app
+            .track_cues(timeline, 0)
+            .iter()
+            .map(|cue| cue.text.clone())
+            .collect();
+        assert_eq!(texts, ["Hello\ncontinued text", "World"]);
+    }
+
+    /// M6.1594: the dialog tells of a long line left out by its start, as long as a line of the dialog: the line was told
+    /// whole, and a line of a file that is no script can be as long as the file (4 MB).
+    #[test]
+    fn a_long_line_left_out_is_told_by_its_start() {
+        let dir = disccraft_test_support::TempDir::new("import-subtitle-long-line").unwrap();
+        let script = dir.join("long.txt");
+        let long = "g".repeat(20_000);
+        std::fs::write(
+            &script,
+            format!("{long}\n00:00:01:00 00:00:02:00 Hello\n00:00:03:00 00:00:04:00 World\n"),
+        )
+        .unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        let _ = window.settle();
+        let timeline = window.app.session.project.add_empty_timeline(None).unwrap();
+        window.app.import_subtitles_from(timeline, &script);
+        let _ = window.settle();
+        assert_eq!(window.app.status, "Read 2 subtitles");
+        let told = format!(
+            "1 lines are not subtitles, such as line 1: “{}…”",
+            "g".repeat(super::QUOTED_CHARS)
+        );
+        assert!(window.shows(&told), "{told}");
+        assert!(window.shows(tl!("OK leaves them out.")));
+        let longest = window
+            .shown
+            .iter()
+            .map(|(text, _)| text.chars().count())
+            .max();
+        assert!(longest < Some(200), "{longest:?}");
+        assert_eq!(super::quoted("short"), "short");
+        assert_eq!(
+            super::quoted(&"é".repeat(super::QUOTED_CHARS)),
+            "é".repeat(super::QUOTED_CHARS)
+        );
     }
 
     /// M6.1333: subtitles read through Timeline ▸ Import Subtitles come as Encore's import dialog first places them, left

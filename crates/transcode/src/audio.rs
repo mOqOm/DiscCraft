@@ -166,11 +166,16 @@ fn write_audio_samples(
     Ok(produced)
 }
 
-/// Writes exactly `sample_frames` frames made of `sources` played one after another (a slideshow's audio clips);
+/// How many of a sequence's sounds are held open at once.
+const HELD_OPEN: usize = 64;
+
+/// Writes exactly `sample_frames` frames made of the sounds `paths` played one after another (a slideshow's audio clips);
 /// with `looped` the sequence starts over until the length is filled, otherwise silence pads the rest. Stereo,
-/// whatever the clips are (M6.725: a slideshow's sound stays stereo).
+/// whatever the clips are (M6.725: a slideshow's sound stays stereo). Every one is opened before anything is written, so
+/// that one that cannot be read is told of at once; M6.1573: no more than [`HELD_OPEN`] stay open, the others are opened again
+/// when their turn comes (a system may let a program have 256 files open).
 pub(crate) fn write_audio_sequence(
-    sources: &[Source],
+    paths: &[PathBuf],
     sample_frames: u64,
     looped: bool,
     output_path: &Path,
@@ -183,13 +188,28 @@ pub(crate) fn write_audio_sequence(
             "audio output exceeds 4 GiB".to_string(),
         ));
     }
+    let mut clips: Vec<(&Path, Option<Source>)> = Vec::new();
+    for path in paths {
+        let source = Source::open_audio_or_extracted(path)?;
+        if source.has_audio() {
+            let kept = (clips.len() < HELD_OPEN).then_some(source);
+            clips.push((path, kept));
+        }
+    }
     let mut writer = WavWriter::new(output_path, 2)?;
     let mut produced: u64 = 0;
-    let clips: Vec<&Source> = sources.iter().filter(|source| source.has_audio()).collect();
 
     'passes: while produced < sample_frames && !clips.is_empty() {
         let before_pass = produced;
-        for source in &clips {
+        for (path, kept) in &clips {
+            let again;
+            let source = match kept {
+                Some(source) => source,
+                None => {
+                    again = Source::open_audio_or_extracted(path)?;
+                    &again
+                }
+            };
             let mix = Mix::into(2, &source.speakers());
             let mut position: u64 = 0;
             loop {

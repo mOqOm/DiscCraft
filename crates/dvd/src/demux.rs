@@ -173,7 +173,7 @@ pub(crate) fn inside_to_cache(
 }
 
 /// Whether the file starts like a program or transport stream.
-fn is_container(path: &Path) -> bool {
+pub(crate) fn is_container(path: &Path) -> bool {
     static KNOWN: Answers<(), bool> = Answers::new();
     let look = || {
         let mut head = vec![0u8; 64 * 1024];
@@ -1158,7 +1158,7 @@ pub(crate) fn ts_h264_units(
 }
 
 /// A file's H.264 that goes on a Blu-ray as it is ([`demux_h264_for_bd`]).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Passthrough {
     /// H.264 left in its transport stream (M6.367), read from there through the stream's index as the clip is
     /// written.
@@ -1599,7 +1599,8 @@ pub fn narrow_h264_width(
 }
 
 /// HDV's 1440 when more of `timeline`'s clips that go on a 1920 x 1080 title of `format` as they are (`as_it_is`, of a
-/// clip's file; not one with a Blu-ray preset of its own) are 1440 x 1080 than are 1920 x 1080.
+/// clip's file; not one with a Blu-ray preset of its own) are 1440 x 1080 than are 1920 x 1080. M6.1571: with each file
+/// looked at once ([`disccraft_transcode::OneLook`]: a build asked a title of 99 clips of one file about it for each).
 fn narrow_width(
     project: &disccraft_project::Project,
     timeline: &disccraft_project::Timeline,
@@ -1610,6 +1611,7 @@ fn narrow_width(
     if (format.width, format.height) != (1920, 1080) {
         return None;
     }
+    let _look = disccraft_transcode::OneLook::new();
     let (mut narrow, mut full) = (0_usize, 0_usize);
     for video in timeline.videos() {
         let Some(asset) = project.assets.get(&video) else {
@@ -2072,13 +2074,181 @@ pub fn demux_h264_for_bd(
     format: BdVideoFormat,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Option<Passthrough>, DvdError> {
-    let found = h264_as_it_is(path, Some(cache_dir), format, Keys::Marked, progress)?;
+    let found = found_for_a_build(path, cache_dir, format, progress)?;
     // M6.1349: one that asks for more of a buffer than a player has, and needs no more, says what DiscCraft's encodes do.
     // M6.1361: so does one whose own messages say times it cannot be decoded at.
     Ok(found.map(|found| {
         let told = crate::kept_hrd::told_of(path, format, &found);
         found.with_told(told)
     }))
+}
+
+/// M6.1571: what [`h264_as_it_is`] found of a file for a build into a cache, as long as the file is as it was then (its
+/// size and time, asked once for each clip as before), kept for that build alone ([`FoundForABuild`]). A build asks it
+/// for each clip, and a title of 99 clips of one file read the file's pictures for each: a transport stream's put in
+/// order and opened anew, a Matroska or MP4 file's read back from the cache. Kept are the last files' whose access
+/// units come to [`MOST_FOUND_UNITS`] (one at least), of all builds that go on.
+struct Found {
+    /// The build's ([`FoundForABuild::current`]).
+    build: u64,
+    path: PathBuf,
+    stamp: (u64, u64),
+    cache_dir: PathBuf,
+    format: BdVideoFormat,
+    found: Option<Arc<Passthrough>>,
+}
+
+impl Found {
+    /// The access units it holds (1 for what holds none).
+    fn units(&self) -> usize {
+        let held = self.found.as_deref().map_or(0, |found| match found {
+            Passthrough::Samples(samples) => samples.units().len(),
+            Passthrough::Transport(ts) | Passthrough::TransportMpeg2(ts) => ts.units().len(),
+            Passthrough::Stream { .. } | Passthrough::Mpeg2 { .. } => 0,
+        });
+        held.max(1)
+    }
+}
+
+/// The most access units [`Found`] keeps, some 50 to 70 bytes each: two hours and a half of 29.97 pictures a second (20
+/// minutes of 23.976 are 28,772).
+const MOST_FOUND_UNITS: usize = 1 << 18;
+
+/// What [`found_for_a_build`] keeps, the latest last.
+static FOUND: Mutex<Vec<Found>> = Mutex::new(Vec::new());
+
+/// The number of the next build that keeps what is found ([`FoundForABuild`]).
+static NEXT_BUILD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    /// The build this thread keeps what is found for ([`FoundForABuild`]).
+    static BUILD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// How many times this thread read a file for [`found_for_a_build`] (counted in tests).
+    pub(crate) static READ_FOR_A_BUILD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// M6.1571: while one is held, what this thread finds of the H.264 of a file that goes on a Blu-ray as it is
+/// ([`demux_h264_for_bd`]) is kept for the clips after it ([`Found`]) of one build: of the build that made it
+/// ([`Self::new`]), and on the threads that build hands its number to ([`Self::current`], [`Self::joined`]). What the
+/// build kept goes when the one it made is dropped. Held by a Blu-ray build: the next one finds the files again (what
+/// it keeps in its cache of one, a Matroska or MP4 file's index of its pictures, is made again when the cache was
+/// emptied between), and so does each build that goes on at the same time. Without one, each is found as before.
+#[derive(Debug)]
+pub struct FoundForABuild {
+    /// The build this one began on its thread (none: one held there already, or none to join); `true` when it began the
+    /// build itself.
+    began: Option<(u64, bool)>,
+}
+
+impl FoundForABuild {
+    /// Begins a build that keeps what is found (inside another on the same thread, that one goes on).
+    #[must_use]
+    pub fn new() -> Self {
+        if BUILD.get().is_some() {
+            return Self { began: None };
+        }
+        let build = NEXT_BUILD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        BUILD.set(Some(build));
+        Self {
+            began: Some((build, true)),
+        }
+    }
+
+    /// The build this thread keeps what is found for: to hand to the threads it starts ([`Self::joined`]).
+    #[must_use]
+    pub fn current() -> Option<u64> {
+        BUILD.get()
+    }
+
+    /// This thread keeps what is found for the build `build` ([`Self::current`] of the thread that started it; `None`:
+    /// for none) while this is held.
+    #[must_use]
+    pub fn joined(build: Option<u64>) -> Self {
+        match build {
+            Some(build) if BUILD.get().is_none() => {
+                BUILD.set(Some(build));
+                Self {
+                    began: Some((build, false)),
+                }
+            }
+            _ => Self { began: None },
+        }
+    }
+}
+
+impl Default for FoundForABuild {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for FoundForABuild {
+    fn drop(&mut self) {
+        let Some((build, own)) = self.began else {
+            return;
+        };
+        BUILD.set(None);
+        if own && let Ok(mut kept) = FOUND.lock() {
+            kept.retain(|kept| kept.build != build);
+        }
+    }
+}
+
+/// [`h264_as_it_is`] of the file at `path` for a build into `cache_dir` ([`Keys::Marked`]), found once for the build
+/// this thread keeps for ([`FoundForABuild`]) as long as the file stays as it is ([`Found`]).
+fn found_for_a_build(
+    path: &Path,
+    cache_dir: &Path,
+    format: BdVideoFormat,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Option<Passthrough>, DvdError> {
+    let Some(build) = BUILD.get() else {
+        READ_FOR_A_BUILD.set(READ_FOR_A_BUILD.get().saturating_add(1));
+        return h264_as_it_is(path, Some(cache_dir), format, Keys::Marked, progress);
+    };
+    let stamp = disccraft_transcode::file_stamp(path);
+    let is_it = |kept: &Found| {
+        kept.build == build
+            && Some(kept.stamp) == stamp
+            && kept.format == format
+            && kept.path == path
+            && kept.cache_dir == cache_dir
+    };
+    let known = FOUND.lock().ok().and_then(|kept| {
+        let known = kept.iter().rev().find(|kept| is_it(kept))?;
+        Some(known.found.clone())
+    });
+    // (Copied once the others may ask too.)
+    if let Some(known) = known {
+        return Ok(known.as_deref().cloned());
+    }
+    READ_FOR_A_BUILD.set(READ_FOR_A_BUILD.get().saturating_add(1));
+    let found = h264_as_it_is(path, Some(cache_dir), format, Keys::Marked, progress)?;
+    // (Not when the file changed while it was read.)
+    if let Some(stamp) = stamp.filter(|stamp| disccraft_transcode::file_stamp(path) == Some(*stamp))
+        && let Ok(mut kept) = FOUND.lock()
+    {
+        kept.retain(|kept| {
+            !(kept.build == build
+                && kept.path == path
+                && kept.format == format
+                && kept.cache_dir == cache_dir)
+        });
+        kept.push(Found {
+            build,
+            path: path.to_path_buf(),
+            stamp,
+            cache_dir: cache_dir.to_path_buf(),
+            format,
+            found: found.clone().map(Arc::new),
+        });
+        let mut held: usize = kept.iter().map(Found::units).sum();
+        while held > MOST_FOUND_UNITS && kept.len() > 1 {
+            let gone = kept.remove(0);
+            held = held.saturating_sub(gone.units());
+        }
+    }
+    Ok(found)
 }
 
 /// M6.1361: whether [`h264_as_it_is`] marks the I pictures that open GOPs as key pictures ([`mark_open_gops`]). That reads

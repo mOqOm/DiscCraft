@@ -529,16 +529,114 @@ fn character_reference(text: &str) -> Option<(char, &str)> {
 /// carriage return inside a cue is a line break (its lines end with CR LF). M6.746: a line such a break begins is
 /// always the cue's text, even one that starts with `#` or reads as a cue of its own; and the lines of a cue whose
 /// first line is empty, or that is refused (no length), stay with it instead of going to the cue before.
+///
+/// M6.1584: the lines before the first cue that do not start with a timecode are left out, as Encore leaves them out
+/// when Skip is chosen for each (docs/encore-behavior.md 9.139; [`text_script_left_out`] says which). They refused the
+/// script ("line 1: expected a start and an end timecode").
 pub fn parse_text_script(text: &str, settings: &DiscSettings) -> Result<Vec<Cue>, MenuError> {
+    read_text_script(text, settings).map(|(cues, _)| cues)
+}
+
+/// A line of a text script that [`parse_text_script`] leaves out (M6.1584): one before the first cue that does not start
+/// with a timecode (Encore's "Invalid line found in subtitle script"), or a cue's first line whose cue has no text at all
+/// (Encore's "No text found in script line"). Encore asks Skip, Skip All or Cancel for each (docs/encore-behavior.md
+/// 9.139).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftOutLine {
+    /// Its number from 1, as an editor counts lines.
+    pub number: usize,
+    /// The line, without the spaces around it.
+    pub line: String,
+    /// A cue's line whose cue has no text (else a line that is no cue).
+    pub no_text: bool,
+}
+
+/// The lines of a text script that [`parse_text_script`] leaves out ([`LeftOutLine`]): how many of each kind, and the first
+/// of each. M6.1594: not each of them, which a large file of lines that are no subtitles had kept (about 40 bytes and an
+/// allocation for each, a line of 2 bytes), the import dialog holding them and counting them in each pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// How many lines before the first cue are no cue.
+    pub strays: usize,
+    /// The first of them.
+    pub first_stray: Option<LeftOutLine>,
+    /// How many cues have no text.
+    pub textless: usize,
+    /// The first line of the first of them.
+    pub first_textless: Option<LeftOutLine>,
+}
+
+impl LeftOut {
+    /// Whether no line is left out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.strays == 0 && self.textless == 0
+    }
+
+    /// Counts line `number`, `line`, among those left out (`no_text`: a cue's with no text), kept when it is the first of
+    /// its kind.
+    fn add(&mut self, number: usize, line: &str, no_text: bool) {
+        let (count, first) = if no_text {
+            (&mut self.textless, &mut self.first_textless)
+        } else {
+            (&mut self.strays, &mut self.first_stray)
+        };
+        *count = count.saturating_add(1);
+        if first.is_none() {
+            *first = Some(LeftOutLine {
+                number,
+                line: line.to_owned(),
+                no_text,
+            });
+        }
+    }
+}
+
+/// The lines of a text script that [`parse_text_script`] leaves out ([`LeftOut`]).
+///
+/// # Errors
+///
+/// As [`parse_text_script`].
+pub fn text_script_left_out(text: &str, settings: &DiscSettings) -> Result<LeftOut, MenuError> {
+    read_text_script(text, settings).map(|(_, left_out)| left_out)
+}
+
+/// The lines [`text_script_left_out`] says of the subtitle file `path` when it is a text script ([`SubtitleFormat`];
+/// none for the other formats).
+///
+/// # Errors
+///
+/// When the file cannot be read, is too large, or the script cannot be ([`parse_text_script`]).
+pub fn file_lines_left_out(path: &Path, settings: &DiscSettings) -> Result<LeftOut, MenuError> {
+    let display = path.display();
+    let metadata =
+        std::fs::metadata(path).map_err(|e| MenuError::Subtitles(format!("{display}: {e}")))?;
+    let limit = u64::try_from(MAX_SRT_BYTES).unwrap_or(u64::MAX);
+    if metadata.len() > limit {
+        return Err(MenuError::Subtitles(format!(
+            "{display}: subtitle file is too large"
+        )));
+    }
+    let bytes = std::fs::read(path).map_err(|e| MenuError::Subtitles(format!("{display}: {e}")))?;
+    let text = decode_text(&bytes);
+    match SubtitleFormat::detect(path, &text) {
+        SubtitleFormat::TextScript => text_script_left_out(&text, settings),
+        _ => Ok(LeftOut::default()),
+    }
+}
+
+/// [`parse_text_script`]'s cues, and the lines it leaves out ([`text_script_left_out`]).
+fn read_text_script(text: &str, settings: &DiscSettings) -> Result<(Vec<Cue>, LeftOut), MenuError> {
     if text.len() > MAX_SRT_BYTES {
         return Err(MenuError::Subtitles(
             "script input is too large".to_string(),
         ));
     }
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut cues: Vec<Cue> = Vec::new();
-    // The cue being read, kept once its lines are read if it has text and a length.
-    let mut open: Option<Cue> = None;
+    let mut read = ScriptRead::default();
+    // The cue being read, with the number and the words of its first line, kept once its lines are read if it has text
+    // and a length.
+    let mut open: Option<(Cue, usize, &str)> = None;
     for (number, raw_line, inside) in script_lines(body) {
         let line = raw_line.trim();
         if line.is_empty() || (!inside && line.starts_with('#')) {
@@ -550,49 +648,60 @@ pub fn parse_text_script(text: &str, settings: &DiscSettings) -> Result<Vec<Cue>
             if let (Some(start), Some(end)) =
                 (script_time(first, settings), script_time(second, settings))
             {
-                keep_cue(open.take(), &mut cues)?;
-                open = Some(Cue {
+                read.keep(open.take())?;
+                let cue = Cue {
                     start,
                     end,
                     text: rest.trim().to_string(),
                     look: disccraft_project::CueLook::default(),
                     image: None,
-                });
+                };
+                open = Some((cue, number, line));
                 continue;
             }
         }
         match open.as_mut() {
-            Some(cue) => {
+            Some((cue, ..)) => {
                 if !cue.text.is_empty() {
                     cue.text.push('\n');
                 }
                 cue.text.push_str(line);
             }
-            None => {
-                return Err(MenuError::Subtitles(format!(
-                    "line {number}: expected a start and an end timecode"
-                )));
-            }
+            None => read.left_out.add(number, line, false),
         }
     }
-    keep_cue(open, &mut cues)?;
-    cues.sort_by_key(|cue| cue.start);
-    Ok(cues)
+    read.keep(open)?;
+    read.cues.sort_by_key(|cue| cue.start);
+    Ok((read.cues, read.left_out))
 }
 
-/// Adds a text script's cue to `cues` when it has text and a length.
-///
-/// # Errors
-///
-/// When there are too many cues.
-fn keep_cue(cue: Option<Cue>, cues: &mut Vec<Cue>) -> Result<(), MenuError> {
-    if let Some(cue) = cue.filter(|cue| cue.end > cue.start && !cue.text.is_empty()) {
-        cues.push(cue);
-        if cues.len() > MAX_CUES {
-            return Err(MenuError::Subtitles("too many cues".to_string()));
+/// What [`read_text_script`] has read: the cues kept, and the lines left out.
+#[derive(Default)]
+struct ScriptRead {
+    cues: Vec<Cue>,
+    left_out: LeftOut,
+}
+
+impl ScriptRead {
+    /// Keeps a text script's cue when it has text and a length; one with no text is left out, by its first line.
+    ///
+    /// # Errors
+    ///
+    /// When there are too many cues.
+    fn keep(&mut self, cue: Option<(Cue, usize, &str)>) -> Result<(), MenuError> {
+        let Some((cue, number, line)) = cue else {
+            return Ok(());
+        };
+        if cue.text.is_empty() {
+            self.left_out.add(number, line, true);
+        } else if cue.end > cue.start {
+            self.cues.push(cue);
+            if self.cues.len() > MAX_CUES {
+                return Err(MenuError::Subtitles("too many cues".to_string()));
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The lines of a script, each with its number from 1 as an editor counts them: CR LF, LF and a lone CR each end
@@ -921,10 +1030,11 @@ fn srt_time(tick: Tick) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        SubtitleFormat, decode_text, parse_fab_script, parse_image_script, parse_text_script,
-        parse_vtt, read_subtitles, vtt_line, write_srt, write_text_script,
+        LeftOut, LeftOutLine, SubtitleFormat, decode_text, parse_fab_script, parse_image_script,
+        parse_text_script, parse_vtt, read_subtitles, text_script_left_out, vtt_line, write_srt,
+        write_text_script,
     };
-    use crate::subtitle::parse_srt;
+    use crate::subtitle::{Cue, parse_srt};
     use disccraft_project::{DiscSettings, Tick, VideoStandard, parse_time};
     use std::error::Error;
     use std::path::Path;
@@ -1048,7 +1158,94 @@ mod tests {
         assert_eq!(first.start, Tick(1000 * MS));
         // 2 seconds and 12 frames at 25 fps.
         assert_eq!(first.end, Tick(2480 * MS));
-        assert!(parse_text_script("not a cue\n", &settings).is_err());
+        // M6.1584: a line before the first cue that is none is left out, as Encore's Skip (it was refused).
+        assert!(parse_text_script("not a cue\n", &settings)?.is_empty());
+        Ok(())
+    }
+
+    /// M6.1584, Encore CS6 2026-12-27 (docs/encore-behavior.md 9.139): the lines Encore asks Skip, Skip All or Cancel of
+    /// are what is left out: a line before the first cue with no timecodes ("Invalid line found in subtitle script"),
+    /// and a cue's line whose cue has no text ("No text found in script line"); the cues are what Encore imports after
+    /// Skip. The lines after a cue are its text, and empty lines are skipped without a word, as in Encore. Before, the
+    /// first line refused the script.
+    #[test]
+    fn the_lines_encore_asks_of_are_left_out() -> Result<(), Box<dyn Error>> {
+        let settings = DiscSettings::default();
+        let left = |number: usize, line: &str, no_text: bool| LeftOutLine {
+            number,
+            line: line.to_owned(),
+            no_text,
+        };
+        // M6.1594: how many of each kind, and the first of each.
+        let strays = |count: usize, first: LeftOutLine| LeftOut {
+            strays: count,
+            first_stray: Some(first),
+            ..LeftOut::default()
+        };
+        let texts =
+            |cues: &[Cue]| -> Vec<String> { cues.iter().map(|cue| cue.text.clone()).collect() };
+        let mixed = "garbage first\n00:00:01:00 00:00:02:00 Hello\ncontinued text\n00:00:03:00 00:00:04:00 World\nxx\n";
+        assert_eq!(
+            texts(&parse_text_script(mixed, &settings)?),
+            ["Hello\ncontinued text", "World\nxx"]
+        );
+        assert_eq!(
+            text_script_left_out(mixed, &settings)?,
+            strays(1, left(1, "garbage first", false))
+        );
+        let no_text =
+            "00:00:01:00 00:00:02:00 A\n\n00:00:03:00 00:00:04:00\n00:00:05:00 00:00:06:00 C\n";
+        assert_eq!(texts(&parse_text_script(no_text, &settings)?), ["A", "C"]);
+        assert_eq!(
+            text_script_left_out(no_text, &settings)?,
+            LeftOut {
+                textless: 1,
+                first_textless: Some(left(3, "00:00:03:00 00:00:04:00", true)),
+                ..LeftOut::default()
+            }
+        );
+        let none = "this is not a subtitle script\nhello world\n";
+        assert!(parse_text_script(none, &settings)?.is_empty());
+        assert_eq!(
+            text_script_left_out(none, &settings)?,
+            strays(2, left(1, "this is not a subtitle script", false))
+        );
+        assert!(text_script_left_out("", &settings)?.is_empty());
+        // A line after a cue's line with no text is its text in DiscCraft (M6.746). Encore asks No text found of the cue
+        // and then Invalid line of the text: not followed, as a disc built of such a script would change (backlog).
+        let below = "00:00:03:00 00:00:04:00\nBody\n00:00:05:00 00:00:06:00 C\n";
+        assert_eq!(texts(&parse_text_script(below, &settings)?), ["Body", "C"]);
+        assert!(text_script_left_out(below, &settings)?.is_empty());
+        Ok(())
+    }
+
+    /// M6.1594: a script as large as one is read, of lines that are no subtitles (a text file that is none), is counted
+    /// and its first line kept: every line was kept (some 40 bytes and an allocation for each line of 2 bytes), and the
+    /// import dialog held them all. So are subtitles with no text, which the most subtitles of a script do not count.
+    #[test]
+    fn a_large_file_of_lines_left_out_keeps_their_count_and_the_first() -> Result<(), Box<dyn Error>>
+    {
+        let settings = DiscSettings::default();
+        let lines = crate::subtitle::MAX_SRT_BYTES / 2 - 1;
+        let script = "x\n".repeat(lines);
+        assert!(parse_text_script(&script, &settings)?.is_empty());
+        let left_out = text_script_left_out(&script, &settings)?;
+        let first = LeftOutLine {
+            number: 1,
+            line: "x".to_owned(),
+            no_text: false,
+        };
+        assert_eq!(
+            (left_out.strays, left_out.first_stray, left_out.textless),
+            (lines, Some(first), 0)
+        );
+        let cue = "00:00:01:00 00:00:02:00\n";
+        let cues = crate::subtitle::MAX_SRT_BYTES / cue.len() - 1;
+        let script = format!("{}00:00:03:00 00:00:04:00 Last\n", cue.repeat(cues));
+        assert_eq!(parse_text_script(&script, &settings)?.len(), 1);
+        let left_out = text_script_left_out(&script, &settings)?;
+        assert_eq!((left_out.strays, left_out.textless), (0, cues));
+        assert_eq!(left_out.first_textless.map(|first| first.number), Some(1));
         Ok(())
     }
 
@@ -1165,9 +1362,13 @@ mod tests {
         );
         let text = "a.png 00;00;01;00 00;00;02;00 0 0 720 480\r\nbroken\r\n";
         assert!(error(parse_fab_script(text, &settings, Path::new(""))).contains("line 2:"));
-        assert!(
-            error(parse_text_script("# note\r\n\r\nno cue\r\n", &settings)).contains("line 3:")
-        );
+        // M6.1584: a text script's line that is no cue is left out (Encore's Skip), told by its number.
+        let left_out = text_script_left_out("# note\r\n\r\nno cue\r\n", &settings);
+        let numbers = left_out.map(|left_out| {
+            let first = left_out.first_stray.map(|line| line.number);
+            (left_out.strays, first)
+        });
+        assert_eq!(numbers.ok(), Some((1, Some(3))));
         // A file with carriage returns only has a line on each.
         let cues = parse_text_script(
             "00;00;01;00 00;00;02;00 A\r00;00;03;00 00;00;04;00 B\r",

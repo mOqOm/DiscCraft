@@ -144,9 +144,11 @@ impl CheckCategory {
             "tooManyAudio" | "tooManySubtitles" | "tooManyTitles" | "noTitles" => {
                 Self::StreamLimits
             }
-            "capacityExceeded" | "lowBitrate" | "layer0TooLarge" | "layer1LargerThanLayer0" => {
-                Self::Capacity
-            }
+            "capacityExceeded"
+            | "discTooLarge"
+            | "lowBitrate"
+            | "layer0TooLarge"
+            | "layer1LargerThanLayer0" => Self::Capacity,
             _ => Self::Other,
         }
     }
@@ -241,7 +243,8 @@ impl DiscCraftApp {
     /// M6.1536: a click on a line of the results chooses its item, as in Encore (docs/encore-behavior.md 9.134): the
     /// Properties panel shows it and the viewers stay as they are; a button's line chooses its menu and the button, the
     /// disc's line the disc. A double-click opens the item in its viewer too, as one in the Project panel (a button's
-    /// menu in the Menu Viewer, the button chosen). They did nothing.
+    /// menu in the Menu Viewer, the button chosen). They did nothing. M6.1584 (9.139): a timeline's or a slideshow's
+    /// double-click brings the Monitor forward too, as Encore's.
     fn choose_checked(&mut self, subject: Option<Subject>, open: bool) {
         use crate::app::Selection;
         let (selection, button) = match subject {
@@ -257,7 +260,7 @@ impl DiscCraftApp {
         };
         self.select_showing(selection, false);
         if open {
-            self.show_viewer(selection);
+            self.open_viewer(selection);
         }
         let Selection::Menu(menu) = selection else {
             return;
@@ -681,7 +684,7 @@ fn subject_name(project: &disccraft_project::Project, message: &str) -> Option<S
 }
 
 /// The text of a problem: Encore's wording for the problems Encore reports, the engine's message for the rest.
-fn problem_text(problem: &ProblemView) -> String {
+pub(crate) fn problem_text(problem: &ProblemView) -> String {
     match problem.code.as_str() {
         "buttonLinkNotSet" => tl!("The link is not set.").to_owned(),
         "endActionNotSet" => tl!("The end action is not set.").to_owned(),
@@ -981,6 +984,16 @@ fn problem_text(problem: &ProblemView) -> String {
                 "The project does not fit on the disc: {message}",
                 message = problem.message
             ),
+        },
+        // M6.1569: of a disc that was built (not in the project's check).
+        "discTooLarge" => match numbers(&problem.message)[..] {
+            [needed, capacity] => tlf!(
+                "The disc was made, but does not fit on the disc chosen: it takes {needed}, {over} more than the {capacity} the disc holds. Lower the video's bit rate, take something off the disc, or choose a larger one.",
+                needed = crate::build_panel::format_bytes(needed),
+                over = crate::build_panel::format_bytes(needed.saturating_sub(capacity)),
+                capacity = crate::build_panel::format_bytes(capacity)
+            ),
+            _ => problem.message.clone(),
         },
         "unsupportedMedia" => tlf!(
             "The disc's size cannot be estimated: {message}",
@@ -2012,6 +2025,10 @@ mod tests {
                 "estimated 5000000000 bytes exceeds capacity 4700000000 bytes",
             ),
             (
+                "discTooLarge",
+                "the disc was made, but takes 4800000000 bytes, more than the 4700000000 bytes of the disc chosen: lower the video's bit rate, take something off the disc, or choose a larger one",
+            ),
+            (
                 "lowBitrate",
                 "video bitrate 1500000 is below 2000000 bits per second",
             ),
@@ -2500,7 +2517,8 @@ mod tests {
     /// M6.1536: a click on a line of the results chooses its item, as in Encore (docs/encore-behavior.md 9.134): a
     /// button's line its menu and the button, a timeline's the timeline, the disc's the disc, the viewers staying as
     /// they are. A double-click on the button's line opens the menu in the Menu Viewer with the button chosen, and on the
-    /// timeline's the Timeline Viewer. They did nothing.
+    /// timeline's the Timeline Viewer. They did nothing. M6.1584 (9.139): a timeline's and a slideshow's double-click
+    /// bring the Monitor forward too, as Encore's (the Menu Viewer stayed in front of it); the disc's leaves the viewers.
     #[test]
     fn a_line_clicked_chooses_its_item() {
         #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -2516,6 +2534,9 @@ mod tests {
             let _ = window.run("menu.addButton", json!({"menu": menu, "label": label}));
         }
         let timeline = window.timeline_with_video();
+        let show = window.run("slideshow.create", json!({"name": "Photos"}))["slideshow"]
+            .as_u64()
+            .unwrap();
         let project = &window.app.session.project;
         let found = project.menu(disccraft_project::MenuId(menu)).unwrap();
         let button = format!("{}: {}", found.name, found.buttons[1].name);
@@ -2533,6 +2554,10 @@ mod tests {
             problem(
                 "endActionNotSet",
                 format!("timeline {timeline} end action is not set"),
+            ),
+            problem(
+                "endActionNotSet",
+                format!("slideshow {show} end action is not set"),
             ),
             problem(
                 "capacityExceeded",
@@ -2586,5 +2611,22 @@ mod tests {
             window.app.panel_front(Panel::TimelineViewer),
             "the timeline opened"
         );
+        assert!(window.app.panel_front(Panel::Monitor), "with the Monitor");
+        window.app.show_panel(Panel::MenuViewer);
+        twice(&mut window, "Photos");
+        assert_eq!(window.app.selection, Selection::Slideshow(show));
+        assert!(
+            window.app.panel_front(Panel::SlideshowViewer),
+            "the slideshow opened"
+        );
+        assert!(window.app.panel_front(Panel::Monitor), "with the Monitor");
+        window.app.show_panel(Panel::MenuViewer);
+        twice(&mut window, crate::i18n::tl!("Disc"));
+        assert_eq!(window.app.selection, Selection::None);
+        assert!(
+            window.app.panel_front(Panel::MenuViewer),
+            "the viewers stay"
+        );
+        assert!(window.app.panel_front(Panel::SlideshowViewer));
     }
 }
