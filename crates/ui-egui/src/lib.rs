@@ -286,6 +286,9 @@ mod tests {
             left_off: Vec::new(),
             warnings: Vec::new(),
             other_discs: Vec::new(),
+            over_bytes: 0,
+            fit: None,
+            fitted_bytes: 0,
         };
 
         let mut job = BuildJob::default();

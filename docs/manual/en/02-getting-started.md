@@ -139,6 +139,11 @@ them:
 - a program stream or QuickTime video, imported or put in with **Replace Asset…** in this version, whose sound goes on
   for a second or more after its last picture ([6.1](06-timelines.md#61-creation)). alpha.30 would end its sound, and a
   QuickTime movie's clip, with its pictures
+- a timeline that keeps black after its last video clip, or an audio clip that keeps black after its sound, a shorter file
+  having been put in its place with **Replace Asset…** ([5.3](05-assets.md#53-about-assets)). alpha.30 would end the title
+  or the sound with the file
+- a recording, imported or put in with **Replace Asset…** in this version, whose sound moves to another stream on the way
+  and is heard as one. alpha.30 would be silent after the move
 - a menu on one of the project's named color sets (its **Color Set:** shows the set's name,
   [9.4](09-menus.md#94-colors-and-highlights)). alpha.30 would keep the menu's colors as its own, which the set would no
   longer change
@@ -149,10 +154,15 @@ them:
   ([9.5](09-menus.md#95-backgrounds-and-motion-menus)). alpha.30 would show black through the PSD's clear parts
 - a button of a PSD converted to an object with its video frame ([9.2](09-menus.md#92-buttons)). alpha.30 would put the
   frame back where the PSD has it, without its picture
-- a menu made from a PSD with layers moved or resized with the **Direct Select Tool** ([9.2](09-menus.md#92-buttons)).
-  alpha.30 would put the layers back
+- a menu made from a PSD with layers moved, resized, deleted or converted to buttons or replacement layers with the
+  **Direct Select Tool** ([9.2](09-menus.md#92-buttons)). alpha.30 would put the layers back
+- a menu whose PSD was imported in this version and is drawn larger or smaller to fit the frame, or whose **Automatic**
+  color set took the colors of `(=1)`–`(=3)` layers below 100 % opacity ([9.1](09-menus.md#91-how-to-create-them)).
+  alpha.30 would draw its pictures a pixel off, and its highlights opaque
 - menu text, or a button with text, made in this version ([9.3](09-menus.md#93-text-and-shapes)). alpha.30 would draw the
   text at its old width (1 on 4:3, 3/4 on 16:9)
+- a guide above or left of a menu's picture ([9.3](09-menus.md#93-text-and-shapes)). alpha.30 would put it on the
+  picture's edge
 
 0.1.0-alpha.28 also opens projects saved by alpha.29 and later, but loses these parts of them without a word:
 

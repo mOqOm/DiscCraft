@@ -192,8 +192,13 @@ which computer builds it).
   video takes about twice as long), so the size estimate counts it as at most 1 % larger ([chapter 16](16-bluray.md)).
   On NVIDIA's encoder, a video of 5 to 36 seconds whose target is its max has its max lowered with the bitrate it is
   given, and one encoded once more is given no less than 90 % of its target. The hardware encoders are driven through
-  Windows' Media Foundation: on an N edition of Windows without its Media Feature Pack none can be used, and the note
-  under the check box says so (nothing else in DiscCraft uses Media Foundation: the video is encoded on the processor).
+  Windows' Media Foundation. On a Windows without it (an N edition without its Media Feature Pack), an NVIDIA graphics
+  card's encoder still works through NVIDIA's own interface (NVENC), and the check box can be chosen: the card decodes
+  and encodes video in H.264 or HEVC (MP4, MOV and MKV files, transport streams) itself, and makes interlaced H.264
+  (1080i, standard definition) of any video when it encodes fields (NVIDIA offers it on Blackwell cards). The processor
+  encodes other video, several at a time, as with the check box off. Without such a card no hardware encoder can be
+  used there, and the note under the check box says so (nothing else in DiscCraft uses Media Foundation: the video is
+  encoded on the processor).
 - **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**. Balanced by default. Selectable only when the
   hardware encoder is used): How the hardware encoder weighs speed against picture quality. Measured on NVIDIA's
   encoder with a Blu-ray's 1080p (15 Mbit/s), Best Quality made 205 frames a second, Balanced 292 and Fastest 318,

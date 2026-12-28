@@ -885,6 +885,7 @@ fn a_video_joined_behind_an_emptied_track_is_its_only_clip() {
         start: join,
         trim_start: 0,
         trim_end: None,
+        end_gap: 0,
     });
     assert_eq!(
         tracks(&session),

@@ -253,8 +253,27 @@ impl DiscCraftApp {
         ) {
             self.set_first_play(&link);
         }
-        // 上書き（Encore のディスクの「上書き」）: ファーストプレイの先のタイトルが終わったあとの行き先。
-        let can_override = first_play.plays_title();
+        // 上書き（Encore のディスクの「上書き」）: ファーストプレイの先のタイトルが終わったあとの行き先。M6.1615
+        // (docs/encore-behavior.md 9.116, 9.143): as Encore's, also beside a menu that ends with a title (in place of its
+        // end action).
+        let project = &self.session.project;
+        let can_override =
+            first_play.plays_title() || project.first_play_menu_that_ends().is_some();
+        let held_menu = match &first_play {
+            Link::Menu { id, .. } => project
+                .menu(*id)
+                .is_some_and(|menu| menu.end_action.plays_title()),
+            _ => false,
+        };
+        let tip = if held_menu {
+            tl!(
+                "Let the menu end first: turn Still off in Duration:, or set a Loop # other than Infinite"
+            )
+        } else {
+            tl!(
+                "Set the first play to a timeline, slideshow or playlist, or to a menu that ends with one, first"
+            )
+        };
         let current = self
             .session
             .project
@@ -269,9 +288,7 @@ impl DiscCraftApp {
                     self.link_row(ui, tl!("Override:"), Port::DiscOverride, &current, &targets);
             })
             .response
-            .disabled_tip(tl!(
-                "Set the first play to a timeline, slideshow or playlist first"
-            ));
+            .disabled_tip(tip);
         if let Some(link) = chosen {
             let _ =
                 self.run_link_command_pub("nav.setFirstPlayOverride", serde_json::json!({}), &link);
@@ -6351,6 +6368,52 @@ mod menu_override_tests {
             .find(|(_, node)| node.role() == Role::ComboBox && node.label() == Some("Override"))
             .unwrap();
         assert_eq!(node.value(), Some("Stop"));
+    }
+
+    /// M6.1615 (docs/encore-behavior.md 9.116, 9.143): as Encore's, the disc's Override is usable beside a first play
+    /// that shows a menu that ends with a title, not only one that plays a title. While the menu is held (Still), it is
+    /// grey and says why; beside a menu that ends with no title, grey with the first play's tip. Before, it was grey
+    /// beside any menu.
+    #[test]
+    fn the_disc_override_is_usable_beside_a_menu_that_ends() {
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        let timeline = window.timeline_with_video();
+        let made = window.run("menu.create", json!({ "name": "Main" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        let play = Link::Timeline {
+            id: TimelineId(timeline),
+            chapter: 0,
+        };
+        window.app.set_menu_end_action(menu, &play);
+        window.app.set_menu_duration(menu, None);
+        window.app.set_first_play(&Link::Menu {
+            id: menu,
+            button: None,
+        });
+        window.app.select(Selection::None);
+        window.app.show_panel(Panel::Disc);
+        let _ = window.pass(vec![egui::Event::PointerGone]);
+
+        // Held (Still): grey, and it says why.
+        let (grey, tip) = menu_override(&mut window);
+        assert!(grey, "beside a held menu the Override is grey");
+        assert!(tip.contains("Let the menu end first"), "{tip:?}");
+
+        // A duration: the menu ends with the timeline, and the Override is usable.
+        window.app.set_menu_duration(menu, Some(10));
+        assert!(!menu_override(&mut window).0, "beside a menu that ends");
+
+        // A menu that ends with Stop: grey, with the first play's tip.
+        window.app.set_menu_end_action(menu, &Link::Stop);
+        let (grey, tip) = menu_override(&mut window);
+        assert!(grey);
+        assert!(tip.contains("or to a menu that ends with one"), "{tip:?}");
+
+        // A timeline as the first play: usable, as before.
+        window.app.set_first_play(&play);
+        assert!(!menu_override(&mut window).0);
     }
 }
 

@@ -31,6 +31,33 @@ impl Project {
     pub fn reached_at_most(&self) -> Reached {
         Walk::over(self, true)
     }
+
+    /// The disc's override (Encore's Override of First Play), when it applies: it is set, and the first play plays a
+    /// title, or (M6.1615) shows a menu that ends ([`Self::first_play_menu_that_ends`]). It replaces the end action of
+    /// what the first play leads to: the title's, or the menu's when the first play shows it (docs/encore-behavior.md
+    /// 9.143).
+    #[must_use]
+    pub fn first_play_override_in_use(&self) -> Option<&Link> {
+        let target = self
+            .settings
+            .first_play_override
+            .as_ref()
+            .filter(|target| !target.is_not_set())?;
+        (self.settings.first_play.plays_title() || self.first_play_menu_that_ends().is_some())
+            .then_some(target)
+    }
+
+    /// M6.1615: the menu the first play shows, when it ends (its end action plays a title and it is not held: a still
+    /// menu with a duration, or a motion menu that does not loop forever, [`crate::Menu::hold_seconds`]), as Encore lets
+    /// the disc's override be set for it (docs/encore-behavior.md 9.116).
+    #[must_use]
+    pub fn first_play_menu_that_ends(&self) -> Option<MenuId> {
+        let Link::Menu { id, .. } = self.settings.first_play else {
+            return None;
+        };
+        let menu = self.menus.get(&id)?;
+        (menu.end_action.plays_title() && menu.hold_seconds().is_some()).then_some(id)
+    }
 }
 
 /// Follows the links of a project.
@@ -54,11 +81,10 @@ impl Walk {
         };
         let settings = &project.settings;
         walk.visit(project, &first);
-        walk.push_override(
-            project,
-            &settings.first_play,
-            settings.first_play_override.as_ref(),
-        );
+        // M6.1615: beside a first play that plays a title, or shows a menu that ends.
+        if let Some(target) = project.first_play_override_in_use() {
+            walk.push(project, target);
+        }
         walk.visit(project, &settings.title_remote);
         // The Title button that names nothing shows the first menu (M6.1265: not one that plays a title or stops).
         if at_most

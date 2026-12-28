@@ -83,6 +83,7 @@ impl Project {
                         trim_start: trim.start,
                         trim_end: trim.end,
                         more: Vec::new(),
+                        end_gap: 0,
                     });
                 }
             }
@@ -132,6 +133,7 @@ mod tests {
                 trim_start: 0,
                 trim_end: None,
                 more: Vec::new(),
+                end_gap: 0,
             });
         project.settings.audio_language = Some("ja".to_owned());
         project.assets.get_mut(&source).ok_or("asset")?.located_dvd = Some(LocatedTranscode {

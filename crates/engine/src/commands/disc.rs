@@ -1020,17 +1020,17 @@ mod tests {
             session.project.settings.rom_content.as_deref(),
             Some(folder.as_str())
         );
-        // Three sectors of data and one for the file's entry.
+        // Three sectors of data, one for the file's entry and one for its name in the folder (M6.1622).
         let usage = session.execute("disc.usage", &json!({}))?;
         assert_eq!(
             usage.get("romBytes").and_then(serde_json::Value::as_u64),
-            Some(4 * 2048)
+            Some(5 * 2048)
         );
         assert_eq!(
             usage
                 .get("estimatedBytes")
                 .and_then(serde_json::Value::as_u64),
-            Some(4 * 2048)
+            Some(5 * 2048)
         );
         assert!(
             session

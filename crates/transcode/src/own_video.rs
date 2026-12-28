@@ -290,13 +290,7 @@ impl FrameDecoder for WideRgb {
     fn decode(&mut self, frame: &[u8], pts: Tick) -> Result<VideoFrame, String> {
         let mut frame = self.0.decode(frame, pts)?;
         if let PixelData::Rgba8(rgba) = &frame.data {
-            let pixels = rgba.as_chunks::<4>().0;
-            let [r, g, b, a] = [0, 1, 2, 3].map(|at: usize| -> Vec<u16> {
-                let samples = pixels.iter().filter_map(|pixel| pixel.get(at));
-                samples.map(|sample| u16::from(*sample)).collect()
-            });
-            let alpha = a.iter().any(|alpha| *alpha != 255).then_some(&a[..]);
-            (frame.data, frame.color) = deep_rgb([&r, &g, &b], alpha, 8, &self.1);
+            (frame.data, frame.color) = deep_rgba8(rgba, &self.1);
         }
         Ok(frame)
     }
@@ -566,6 +560,36 @@ fn deep_rgb(
     bits: u32,
     container: &ContainerColour,
 ) -> (PixelData, ColorInfo) {
+    let [r, g, b] = planes;
+    let pixels = r.len().min(g.len()).min(b.len());
+    let rgb = r.par_iter().zip(g.par_iter()).zip(b.par_iter());
+    let rgb = rgb.map(|((r, g), b)| [*r, *g, *b]);
+    deep_rgb_of((pixels, rgb), alpha, bits, container)
+}
+
+/// M6.1620: [`deep_rgb`] of 8-bit RGBA pictures (those of [`WideRgb`]), read where they are, a pixel at a time on all the
+/// processor's cores, to the same samples. (They were first taken apart into four planes of 16 bits, one after the other.)
+fn deep_rgba8(rgba: &[u8], container: &ContainerColour) -> (PixelData, ColorInfo) {
+    let pixels = rgba.as_chunks::<4>().0;
+    let rgb = pixels
+        .par_iter()
+        .map(|&[r, g, b, _]| [r, g, b].map(u16::from));
+    let alpha = pixels.par_iter().any(|&[.., alpha]| alpha != 255).then(|| {
+        pixels
+            .iter()
+            .map(|&[.., alpha]| u16::from(alpha))
+            .collect::<Vec<_>>()
+    });
+    deep_rgb_of((pixels.len(), rgb), alpha.as_deref(), 8, container)
+}
+
+/// What [`deep_rgb`] and [`deep_rgba8`] make of `pixels` R'G'B' samples of `bits`.
+fn deep_rgb_of(
+    (pixels, rgb): (usize, impl IndexedParallelIterator<Item = [u16; 3]>),
+    alpha: Option<&[u16]>,
+    bits: u32,
+    container: &ContainerColour,
+) -> (PixelData, ColorInfo) {
     let color = rgb_colours(container);
     // (ITU-R BT.601, BT.709 and BT.2020: the weights of red and blue.)
     let (kr, kb): (f32, f32) = match color.matrix {
@@ -579,8 +603,6 @@ fn deep_rgb(
         Range::Full => (0.0, 65_535.0, 32_768.0, 65_535.0),
     };
     let top = f32::from(u16::MAX >> 16u32.saturating_sub(bits).min(15));
-    let [r, g, b] = planes;
-    let pixels = r.len().min(g.len()).min(b.len());
     let mut out = [vec![0u16; pixels], vec![0u16; pixels], vec![0u16; pixels]];
     let [y, u, v] = &mut out;
     // (A cast takes what is past either end of 16 bits as that end.)
@@ -589,10 +611,10 @@ fn deep_rgb(
     y.par_iter_mut()
         .zip(u.par_iter_mut())
         .zip(v.par_iter_mut())
-        .zip(r.par_iter().zip(g.par_iter()).zip(b.par_iter()))
+        .zip(rgb)
         .with_min_len(1 << 14)
-        .for_each(|(((y, u), v), ((r, g), b))| {
-            let [r, g, b] = [share(*r), share(*g), share(*b)];
+        .for_each(|(((y, u), v), [r, g, b])| {
+            let [r, g, b] = [share(r), share(g), share(b)];
             let luma = kr * r + (1.0 - kr - kb) * g + kb * b;
             *y = code(black + luma_span * luma);
             *u = code(middle + chroma_span * (b - luma) / (2.0 * (1.0 - kb)));
@@ -1198,7 +1220,7 @@ mod tests {
         clippy::indexing_slicing
     )]
 
-    use super::{Format, PngSamples, decode_png, deep_rgb, sample_entry_extra};
+    use super::{Format, PngSamples, decode_png, deep_rgb, deep_rgba8, sample_entry_extra};
     use crate::container_colour::ContainerColour;
     use filmcraft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
     use filmcraft_frame::VideoFrame;
@@ -1369,6 +1391,75 @@ mod tests {
                 (color.transfer, color.primaries, color.matrix, color.range),
                 (wanted, Primaries::Bt2020, Matrix::Bt709, Range::Limited)
             );
+        }
+    }
+
+    /// M6.1620: 8-bit RGBA read in place makes the samples it made when taken apart into planes first, every value of
+    /// each colour and of alpha, in HDR's colours, in wide ones and in an ordinary film's.
+    #[test]
+    fn rgba_of_8_bits_is_read_in_place_to_the_same_samples() {
+        use filmcraft_frame::PixelData;
+        // (Every value of red, green, blue and alpha, each against the others shifted, over more pixels than a thread's
+        // share.)
+        let pixels = 1 << 16;
+        let rgba: Vec<u8> = (0..pixels)
+            .flat_map(|at: usize| {
+                [at, at >> 8, at.wrapping_mul(7), at.wrapping_mul(13)]
+                    .map(|value| u8::try_from(value & 0xff).unwrap())
+            })
+            .collect();
+        let opaque: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b, _]| [r, g, b, 255])
+            .collect();
+        let containers = [
+            ContainerColour {
+                transfer: Some(Transfer::Pq),
+                primaries: Some(Primaries::Bt2020),
+                matrix: Some(Matrix::Bt2020Ncl),
+                ..ContainerColour::default()
+            },
+            ContainerColour {
+                transfer: Some(Transfer::Hlg),
+                primaries: Some(Primaries::Bt2020),
+                planes: Some((Matrix::Bt2020Ncl, Range::Full)),
+                ..ContainerColour::default()
+            },
+            ContainerColour::default(),
+        ];
+        let samples = |data: PixelData| match data {
+            PixelData::Yuv16 {
+                planes,
+                chroma,
+                bits,
+                alpha,
+            } => (
+                planes.map(|plane| plane.to_vec()),
+                chroma,
+                bits,
+                alpha.map(|plane| plane.to_vec()),
+            ),
+            _ => panic!("not 16 bits"),
+        };
+        for container in &containers {
+            for (rgba, transparent) in [(&rgba, true), (&opaque, false)] {
+                let [r, g, b, a] = [0, 1, 2, 3].map(|at: usize| -> Vec<u16> {
+                    let pixels = rgba.as_chunks::<4>().0.iter();
+                    pixels.map(|pixel| u16::from(pixel[at])).collect()
+                });
+                let alpha = a.iter().any(|alpha| *alpha != 255).then_some(&a[..]);
+                let (planes, colour) = deep_rgb([&r, &g, &b], alpha, 8, container);
+                let (in_place, in_place_colour) = deep_rgba8(rgba, container);
+                assert_eq!(in_place_colour, colour, "{container:?}");
+                let wanted = samples(planes);
+                assert_eq!(wanted.3.is_some(), transparent);
+                assert!(
+                    samples(in_place) == wanted,
+                    "{container:?}, alpha {transparent}"
+                );
+            }
         }
     }
 }

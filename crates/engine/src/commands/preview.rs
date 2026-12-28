@@ -589,7 +589,8 @@ impl Preview {
             "left" => Key::Left,
             "right" => Key::Right,
             "enter" => Key::Enter,
-            // チャプターのキーは、ポップアップを出したままタイトルの中を動く。
+            // チャプターのキーは、ポップアップを出したままタイトルの中を動く（M6.1621: 最後のチャプターの次は、タイトルの
+            // 再生の終わりで閉じる。`press`）。
             "next" | "previous" => return Ok(false),
             _ => {
                 self.popup = None;
@@ -678,7 +679,15 @@ impl Preview {
             "title" => vm.title_key(),
             // The player's chapter keys (|◀◀ ▶▶|): the chapter before or after, within the title.
             // Next on the last chapter ends the title (its end action runs), as in Encore's preview.
-            "next" => vm.next_chapter(),
+            "next" => {
+                // M6.1621: there a play of the title ends, and its pop-up menu closes.
+                if let Location::Title { title, chapter } = *vm.location()
+                    && last_chapter(model, title, chapter)
+                {
+                    self.popup = None;
+                }
+                vm.next_chapter()
+            }
             "previous" => {
                 let Location::Title { chapter, .. } = *vm.location() else {
                     return Err("not in a title".to_string());
@@ -763,6 +772,11 @@ impl Preview {
         // (M6.1363: one that goes back in the title is not played on from there: chapters that go back were ended again and
         // again.)
         while let Some(now) = here(vm.location()).filter(|now| *now < chapter) {
+            // M6.1621: a chapter with an end action of its own ends a play of the title (the disc plays the title in parts, a
+            // playlist each), and its pop-up menu closes.
+            if last_chapter(model, title, now) || has_end_action(model, title, now) {
+                self.popup = None;
+            }
             vm.end_chapter().map_err(|error| error.to_string())?;
             if here(vm.location()) != Some(now.saturating_add(1)) {
                 break;
@@ -1050,6 +1064,31 @@ fn location_value(location: Location) -> Value {
             json!({ "title": { "title": title, "chapter": chapter } })
         }
     }
+}
+
+/// M6.1621: whether `chapter` is the last chapter of title `title` of `model`, where the title's end action runs (also for a
+/// title it does not have: nothing plays on in that).
+fn last_chapter(model: &DiscModel, title: u8, chapter: u16) -> bool {
+    usize::from(title)
+        .checked_sub(1)
+        .and_then(|index| model.titles.get(index))
+        .is_none_or(|found| chapter >= found.chapters)
+}
+
+/// M6.1621: whether chapter `chapter` of title `title` of `model` has an end action of its own (Encore's chapter End Action, the
+/// commands of its last cell, M6.1310). A Blu-ray plays such a title in parts, each to the end of one of these in a playlist
+/// of its own ([`BdPreview::played_into`]); what the end action plays begins with the pop-up menu closed, as every playlist
+/// does ([`BdVm`]).
+fn has_end_action(model: &DiscModel, title: u8, chapter: u16) -> bool {
+    usize::from(title)
+        .checked_sub(1)
+        .and_then(|index| model.titles.get(index))
+        .is_some_and(|found| {
+            found
+                .cell_commands
+                .iter()
+                .any(|cell| cell.chapter == chapter)
+        })
 }
 
 /// The button a digit of the remote names: "1" to "9".
@@ -2200,24 +2239,14 @@ mod tests {
 
     /// M6.552: a built Blu-ray whose title has a parental chapter plays the title's parental version (a playlist of
     /// its own) on a player set below the chapter's level; the preview reports it as the title, in the version that
-    /// replaces the chapter (as the DVD's, M13.19), and its next chapter in the same version. Uses the video the
-    /// Blu-ray tests make, when it is there.
+    /// replaces the chapter (as the DVD's, M13.19), and its next chapter in the same version. Uses the tests' video,
+    /// made without ffmpeg (M6.1617: the one the Blu-ray tests make, when it was there).
     #[test]
     fn a_built_blurays_parental_version_previews_as_its_title() -> Result<(), Box<dyn Error>> {
         use disccraft_project::{DiscKind, Link, ParentalChapter, Tick};
-        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/bd_preview.m2v");
-        if !video.is_file() {
-            println!(
-                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
-            );
-            return Ok(());
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "disccraft-preview-bd-parental-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir)?;
+        let dir = disccraft_test_support::TempDir::new("preview-bd-parental")?;
+        let video = dir.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
         // The alternative: the same video as another file (another asset).
         let alternative = dir.join("alternative.m2v");
         std::fs::copy(&video, &alternative)?;
@@ -2279,30 +2308,20 @@ mod tests {
             ),
             (Some(&json!(1)), Some(&json!(2)), Some(&json!(1)))
         );
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
     /// M6.553: a built Blu-ray's project playlist plays its items as the titles they are (M6.555: their own
     /// playlists in turn, as a DVD's playlist does): a timeline at its chapters, the remote's chapter keys through
     /// them, Next on the last chapter on into the next item, the end of an item the next item, the last ending the
-    /// playlist. Uses the video the Blu-ray tests make, when it is there.
+    /// playlist. Uses the tests' video, made without ffmpeg (M6.1617: the one the Blu-ray tests make, when it was
+    /// there).
     #[test]
     fn a_built_blurays_playlist_previews_its_items_as_their_titles() -> Result<(), Box<dyn Error>> {
         use disccraft_project::{DiscKind, Link, PlaylistItem, Tick};
-        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/bd_preview.m2v");
-        if !video.is_file() {
-            println!(
-                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
-            );
-            return Ok(());
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "disccraft-preview-bd-playlist-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir)?;
+        let dir = disccraft_test_support::TempDir::new("preview-bd-playlist")?;
+        let video = dir.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
         let mut session = Session::new();
         let p = &mut session.project;
         p.settings.kind = DiscKind::BluRay;
@@ -2365,31 +2384,20 @@ mod tests {
         // The last item's end ends the playlist.
         let state = session.execute("preview.key", &json!({ "key": "finish" }))?;
         assert_eq!(at(&state), (None, None));
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
     /// M6.555: a built Blu-ray's project playlist asks each item's parental level and plays its version for the
     /// player's age, as the item's own title does (and a DVD's playlist): with no level set or at level 8 (21 years),
     /// the first version and then the second timeline; at level 4 (13 years), the version for it, and below the second
-    /// timeline's own level 6 (17 years) what plays in its place (nothing set: the player stops). Uses the video the
-    /// Blu-ray tests make, when it is there.
+    /// timeline's own level 6 (17 years) what plays in its place (nothing set: the player stops). Uses the tests' video,
+    /// made without ffmpeg (M6.1617: the one the Blu-ray tests make, when it was there).
     #[test]
     fn a_built_blurays_playlist_asks_each_items_parental_level() -> Result<(), Box<dyn Error>> {
         use disccraft_project::{DiscKind, Link, ParentalChapter, PlaylistItem, Tick};
-        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/bd_preview.m2v");
-        if !video.is_file() {
-            println!(
-                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
-            );
-            return Ok(());
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "disccraft-preview-bd-playlist-parental-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir)?;
+        let dir = disccraft_test_support::TempDir::new("preview-bd-playlist-parental")?;
+        let video = dir.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
         let alternative = dir.join("alternative.m2v");
         std::fs::copy(&video, &alternative)?;
         let mut session = Session::new();
@@ -2461,24 +2469,19 @@ mod tests {
             };
             assert_eq!(at(&state), expected, "level {level:?}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
     /// A built Blu-ray opens in the preview through its own HDMV navigation, and reports where it is the way the
     /// screen draws it: the first menu (`pgcn` 1) with its buttons, the title (playlist 1) and its chapters, the
-    /// title's pop-up menu (the second menu) over it. Uses the video the Blu-ray tests make, when it is there.
+    /// title's pop-up menu (the second menu) over it. Uses the tests' video, made without ffmpeg (M6.1617: the one the
+    /// Blu-ray tests make, when it was there).
     #[test]
     fn a_built_bluray_opens_in_the_preview() -> Result<(), Box<dyn Error>> {
         use disccraft_project::{DiscKind, Link, Tick};
-        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/bd_preview.m2v");
-        if !video.is_file() {
-            println!(
-                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
-            );
-            return Ok(());
-        }
+        let videos = disccraft_test_support::TempDir::new("preview-video")?;
+        let video = videos.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
         let mut session = Session::new();
         let p = &mut session.project;
         p.settings.kind = DiscKind::BluRay;
@@ -2625,20 +2628,196 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1621: the project of [`a_pop_up_closes_where_a_play_of_its_title_ends`]: a Blu-ray whose timeline (the tests' 6-second
+    /// video, chapters at 2 and 4 seconds) plays first and has a pop-up menu (a button to each chapter) for its remote menu;
+    /// the title key goes to the menu "Top" (a button to each of the first two chapters). `ends` sets the end actions, given
+    /// that menu.
+    fn pop_up_session(
+        video: &std::path::Path,
+        ends: fn(&mut disccraft_project::Timeline, disccraft_project::MenuId),
+    ) -> Result<Session, Box<dyn Error>> {
+        use disccraft_project::{DiscKind, Link, Tick};
+        let mut session = Session::new();
+        let p = &mut session.project;
+        p.settings.kind = DiscKind::BluRay;
+        let asset = p.add_asset(video)?;
+        let timeline = p.add_timeline(asset, None)?;
+        for seconds in [2, 4] {
+            p.add_chapter(timeline, Tick(seconds * 254_016_000_000), None)?;
+        }
+        let top = p.add_menu(Some("Top".to_owned()))?;
+        let popup = p.add_menu(Some("Scenes".to_owned()))?;
+        for (menu, chapters) in [(top, 0..2), (popup, 0..3)] {
+            if let Some(found) = p.menus.get_mut(&menu) {
+                found.buttons.clear();
+                found.popup = menu == popup;
+            }
+            for chapter in chapters {
+                let to = Link::Timeline {
+                    id: timeline,
+                    chapter,
+                };
+                p.add_button(menu, format!("Scene {}", chapter + 1), None, to)?;
+            }
+        }
+        if let Some(found) = p.timeline_mut(timeline) {
+            found.menu_remote = Link::Menu {
+                id: popup,
+                button: None,
+            };
+            ends(found, top);
+        }
+        p.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        p.settings.title_remote = Link::Menu {
+            id: top,
+            button: None,
+        };
+        Ok(session)
+    }
+
+    /// M6.1621: a Blu-ray's pop-up menu stays open over its title while the title plays on, by itself or by the chapter keys
+    /// and the chapter number, and closes where a play of the title ends, as on the disc (a playlist begins with its pop-up
+    /// menu closed): Next on the title's last chapter (its end action runs: the title again, or a menu), the end of a chapter
+    /// with an end action of its own (the disc plays the title in parts), Finish. The preview of the project and that of the
+    /// built disc alike. The project's kept it open there (from M6.849 and M6.1310): over the title played again, and on a
+    /// menu, whose keys then went to the pop-up no longer shown (Down moved its highlight, not the menu's).
+    #[test]
+    fn a_pop_up_closes_where_a_play_of_its_title_ends() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{Link, MenuId, Timeline};
+        type Ends = fn(&mut Timeline, MenuId);
+        let videos = disccraft_test_support::TempDir::new("preview-video")?;
+        let video = videos.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
+        let dir = disccraft_test_support::TempDir::new("preview-pop-up-ends")?;
+        let title = |chapter: u16| json!({ "title": { "title": 1, "chapter": chapter } });
+        let menu = |button: u8| json!({ "menu": { "pgcn": 1, "button": button } });
+        let key = |key: &str| ("preview.key", json!({ "key": key }));
+        let to = |chapter: u16| ("preview.chapter", json!({ "chapter": chapter }));
+        let into = |chapter: u16| {
+            let params = json!({ "chapter": chapter, "played": true });
+            ("preview.chapter", params)
+        };
+        let again: Ends = |timeline, _| {
+            timeline.end_action = Link::Timeline {
+                id: timeline.id,
+                chapter: 0,
+            };
+        };
+        let to_top: Ends = |timeline, top| {
+            timeline.end_action = Link::Menu {
+                id: top,
+                button: None,
+            };
+        };
+        let second_to_top: Ends = |timeline, top| {
+            if let Some(chapter) = timeline.chapters.get_mut(1) {
+                chapter.end_action = Link::Menu {
+                    id: top,
+                    button: None,
+                };
+            }
+        };
+        let second_again: Ends = |timeline, _| {
+            let id = timeline.id;
+            if let Some(chapter) = timeline.chapters.get_mut(1) {
+                chapter.end_action = Link::Timeline { id, chapter: 0 };
+            }
+        };
+        // (Each step: what is done, and then where the preview is and whether the pop-up is open.)
+        let scenarios = [
+            (
+                "the title's end action plays it again",
+                again,
+                vec![
+                    (key("popup"), title(1), true),
+                    (key("next"), title(2), true),
+                    (key("previous"), title(1), true),
+                    (into(2), title(2), true),
+                    (to(3), title(3), true),
+                    (key("next"), title(1), false),
+                    (key("popup"), title(1), true),
+                    (into(3), title(3), true),
+                    (key("finish"), title(1), false),
+                ],
+            ),
+            (
+                "the title's end action goes to a menu",
+                to_top,
+                vec![
+                    (to(3), title(3), false),
+                    (key("popup"), title(3), true),
+                    (key("next"), menu(1), false),
+                    (key("down"), menu(2), false),
+                ],
+            ),
+            (
+                "the second chapter's end action goes to a menu",
+                second_to_top,
+                vec![
+                    (key("popup"), title(1), true),
+                    (into(2), title(2), true),
+                    (into(3), menu(1), false),
+                    (key("down"), menu(2), false),
+                ],
+            ),
+            (
+                "the second chapter's end action plays the title again",
+                second_again,
+                vec![
+                    (key("popup"), title(1), true),
+                    (key("next"), title(2), true),
+                    (into(3), title(1), false),
+                    (key("popup"), title(1), true),
+                ],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (index, (name, ends, steps)) in scenarios.into_iter().enumerate() {
+            let mut session = pop_up_session(&video, ends)?;
+            let disc = dir.join(format!("disc-{index}"));
+            let _ = disccraft_build::build(
+                &session.project,
+                &disccraft_build::BuildOptions {
+                    output: disccraft_build::OutputKind::Folder,
+                    path: disc.clone(),
+                    cache: None,
+                    audio_language: None,
+                    project_cache: None,
+                },
+            )?;
+            let built = json!({ "path": disc.to_string_lossy() });
+            for (preview, opened) in [("the project", json!({})), ("the built disc", built)] {
+                let state = session.execute("preview.open", &opened)?;
+                assert_eq!(state.get("location"), Some(&title(1)), "{name}, {preview}");
+                for (step, ((command, params), at, open)) in steps.iter().enumerate() {
+                    let state = session.execute(command, params)?;
+                    let popup = state.get("popup").is_some_and(|popup| !popup.is_null());
+                    let location = state.get("location").cloned().unwrap_or_default();
+                    if (&location, popup) != (at, *open) {
+                        let how = if popup { "pop-up open" } else { "closed" };
+                        wrong.push(format!(
+                            "{name}, {preview}: step {step} ({command} {params}): {location} {how}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    }
+
     /// M6.631: a built DVD image (an ISO, a DDP image's folder) opens in the preview read in place, as its folder
-    /// does: the menu's first button, Down and Enter to the title's second chapter. Uses the video the Blu-ray tests
-    /// make, when it is there.
+    /// does: the menu's first button, Down and Enter to the title's second chapter. Uses the tests' video, made without
+    /// ffmpeg (M6.1617: the one the Blu-ray tests make, when it was there).
     #[test]
     fn a_built_dvd_image_opens_in_the_preview() -> Result<(), Box<dyn Error>> {
         use disccraft_project::{Link, Tick};
-        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/bd_preview.m2v");
-        if !video.is_file() {
-            println!(
-                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
-            );
-            return Ok(());
-        }
+        let videos = disccraft_test_support::TempDir::new("preview-video")?;
+        let video = videos.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
         let mut session = Session::new();
         let p = &mut session.project;
         let asset = p.add_asset(&video)?;

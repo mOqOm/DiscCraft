@@ -19,9 +19,12 @@ to a menu or one of its buttons, a timeline (from its start), a slideshow, a pla
 stops playback (**Stop**); it cannot go to a chapter (as in Encore, the field's ▶ lists each timeline's chapters but
 takes none of them, and a pick whip onto a chapter marker sets nothing: the timeline's row in **Specify Link…** or its
 box in the Flowchart sets its start), an item of a chapter playlist
-([8.2](08-playlists.md#82-chapter-playlist)), the **Last menu** or **Resume**. The Title Button and the disc's
-**Override** (where to go after the title the First Play plays) can also switch the audio and subtitle, chosen in
-**Specify Link…** ([6.5](06-timelines.md#65-end-action-override-remote-menu)).
+([8.2](08-playlists.md#82-chapter-playlist)), the **Last menu** or **Resume**. The disc's **Override** is where to go
+after the title the First Play plays; as in Encore, when the First Play shows a menu that ends with a title (a
+**Duration:** without **Still**, or a motion menu's **Loop #:** other than **Infinite**), it is where that menu goes in
+place of its end action, when the disc has just started (shown again later, the menu goes to its end action). The
+Title Button and the disc's **Override** can also switch the audio and subtitle, chosen in **Specify Link…**
+([6.5](06-timelines.md#65-end-action-override-remote-menu)).
 
 As in Encore, the First Play and the disc's **Override** cannot go to the **Last menu**: no menu has played yet when the
 disc starts. It is grey in the field's list, its ▶ (where **Paste** does not take it either) and **Specify Link…**, and

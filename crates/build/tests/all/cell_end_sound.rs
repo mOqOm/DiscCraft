@@ -220,6 +220,7 @@ fn with_chapters(case: &Case, (video, sound): (&Path, &Path)) -> (Project, Timel
         start: 0,
         trim_start: 0,
         trim_end: None,
+        end_gap: 0,
     });
     for seconds in [2, 4] {
         project

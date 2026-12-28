@@ -514,10 +514,9 @@ fn build(
         project.settings.audio_default,
         project.settings.subtitle_default,
     );
-    let first_override = effective_override(
-        &project.settings.first_play,
-        project.settings.first_play_override.as_ref(),
-    );
+    // M6.1615: beside a first play that plays a title, or shows a menu that ends (the menu then goes there in place of
+    // its end action, when the first play shows it).
+    let first_override = project.first_play_override_in_use().cloned();
     // M6.1262: the audio and subtitle the disc's override and the Title button select (Encore's Specify Link).
     let streams_of = |streams: LinkStreams| stream_commands(streams.audio, streams.subtitle);
     let override_streams = streams_of(project.settings.first_play_override_streams);

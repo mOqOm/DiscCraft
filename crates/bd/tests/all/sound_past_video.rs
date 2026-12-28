@@ -613,3 +613,304 @@ fn the_black_a_timeline_of_sound_alone_keeps_is_in_a_blu_ray_title_once() {
         }
     }
 }
+
+/// M6.1614: the black of a timeline of sound alone on an HD Blu-ray is made as a gap's black is
+/// ([`long_black_on_an_hd_blu_ray_is_what_a_player_takes`]), in H.264 and in MPEG-2, with a group of pictures at its
+/// chapter, and with Keep Source Video on it is built too. It was the DVD's black video converted picture by picture (the
+/// build's progress named it as a clip, "HD: ….black": five minutes of sound took half a minute, a quarter of an hour of the
+/// processor's time and 2.4 GB), and Keep Source Video stopped the build at a "clip 1" the timeline does not have ("plays at
+/// 29.970 frames a second, not at its title's 23.976", "cannot go on the disc as it is"). 3 s of sound and a chapter at
+/// frame 45: a title of 89 frames of 29.97, two marks.
+#[test]
+fn the_black_of_a_timeline_of_sound_alone_is_made_as_a_gaps_on_an_hd_blu_ray() {
+    use disccraft_project::{BdCodec, BdVideo};
+    let formats = [
+        (BdVideo::Hd1080p23, BdCodec::H264, false),
+        (BdVideo::Hd1080p23, BdCodec::H264, true),
+        (BdVideo::Hd1080i59, BdCodec::Mpeg2, true),
+    ];
+    for (format, codec, keep) in formats {
+        let dir = TempDir::new("bd-sound-only-hd-black").unwrap();
+        let sound = dir.join("song.wav");
+        silent_wav(&sound, 3 * 48_000);
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        let _ = project.settings.take_blu_ray_defaults();
+        project.settings.bd_video = format;
+        project.settings.bd_codec = codec;
+        project.settings.bd_source_video_only = keep;
+        let timeline = project.add_empty_timeline(Some("song".to_owned())).unwrap();
+        let sound = project.add_asset(&sound).unwrap();
+        project
+            .timeline_mut(timeline)
+            .unwrap()
+            .audio
+            .push(AudioTrack::of(sound));
+        let rate = project.settings.frame_rate();
+        let _ = project
+            .add_chapter(timeline, rate.tick_of(45), None)
+            .unwrap();
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let case = format!("{format:?} {codec:?}, keep {keep}");
+        assert_eq!(disccraft_dvd::build_stops(&project), [], "{case}");
+        let out = dir.join("disc");
+        let mut labels = Vec::new();
+        disccraft_bd::build_bdmv_with(&project, &out, &dir.join("cache"), &mut |label, _| {
+            labels.push(label.to_owned());
+        })
+        .unwrap_or_else(|error| panic!("{case}: {error}"));
+        let converted: Vec<String> = labels
+            .into_iter()
+            .filter(|label| label.contains(".black"))
+            .collect();
+        assert_eq!(converted, [""; 0], "{case}");
+        let list = disccraft_bdmv::mpls::read_mpls(
+            &std::fs::read(out.join("BDMV/PLAYLIST/00001.mpls")).unwrap(),
+        )
+        .unwrap();
+        let length: u32 = list
+            .items
+            .iter()
+            .map(|item| item.out_time - item.in_time)
+            .sum();
+        let frames = f64::from(length) / 45_000.0 * 30_000.0 / 1_001.0;
+        assert!((frames - 89.0).abs() <= 1.0, "{case}: {frames} frames");
+        assert_eq!(list.marks.len(), 2, "{case}: {:?}", list.marks);
+        let report = disccraft_vm::verify_streams(&out);
+        let problems: Vec<String> = report
+            .problems
+            .iter()
+            .map(|problem| format!("{} {}", problem.object, problem.message))
+            .collect();
+        assert_eq!(problems, [""; 0], "{case}");
+        // (A decoder reads its pictures and its sound to the end without an error.)
+        if let Some(ffmpeg) = disccraft_test_support::ffmpeg() {
+            let clip = out.join("BDMV/STREAM/00001.m2ts");
+            let decoded = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-err_detect", "explode", "-i"])
+                .arg(&clip)
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(decoded.stderr.is_empty(), "{case}: {decoded:?}");
+        }
+    }
+}
+
+/// How many HD encodes (of a clip, of black) a build left in `cache`.
+fn hd_files(cache: &Path) -> usize {
+    std::fs::read_dir(cache)
+        .map(|files| {
+            files
+                .filter_map(Result::ok)
+                .filter(|file| {
+                    let name = file.file_name().to_string_lossy().into_owned();
+                    name.starts_with("hd-") && name.ends_with(".h264")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// M6.1620: black with a chapter in it on an HD Blu-ray (a gap between two clips, the black after the video, a timeline of
+/// sound alone) is made once, in its two pieces: it was made whole first, and then again in pieces at the chapter (b09 of
+/// scripts/release-compare: 672 pictures, then 432 and 240). The chapter makes one encode more than the same title without
+/// it, and the title is as long, with its chapter, and plays to its end. 30 frames of video, then three seconds of black
+/// (a gap before 30 frames more, or to the end of four seconds of sound) with the chapter at frame 70; three seconds of
+/// sound alone with the chapter at frame 40. (Not in the middle: two pieces of one length are one encode.)
+#[test]
+fn black_with_a_chapter_in_it_is_made_once_on_an_hd_blu_ray() {
+    use disccraft_project::{BdCodec, BdVideo, Chapter};
+    let formats = [
+        (BdVideo::Hd1080p23, BdCodec::H264),
+        (BdVideo::Hd1080i59, BdCodec::H264),
+        (BdVideo::Hd1080i59, BdCodec::Mpeg2),
+    ];
+    for (format, codec) in formats {
+        for black in ["gap", "after", "sound alone"] {
+            let case = format!("{format:?} {codec:?}, {black}");
+            let mut made = Vec::new();
+            for chapter in [false, true] {
+                let dir = TempDir::new("bd-black-on-chapters").unwrap();
+                let mut project = Project::default();
+                project.settings.kind = DiscKind::BluRay;
+                let _ = project.settings.take_blu_ray_defaults();
+                project.settings.bd_video = format;
+                project.settings.bd_codec = codec;
+                let rate = project.settings.frame_rate();
+                let (id, length, at) = if black == "sound alone" {
+                    let sound = dir.join("song.wav");
+                    silent_wav(&sound, 3 * 48_000);
+                    let id = project.add_empty_timeline(Some("song".to_owned())).unwrap();
+                    let sound = project.add_asset(&sound).unwrap();
+                    project
+                        .timeline_mut(id)
+                        .unwrap()
+                        .audio
+                        .push(AudioTrack::of(sound));
+                    (id, 89.0, 40)
+                } else {
+                    let video = dir.join("film.m2v");
+                    grey_video(&video, 30);
+                    let video = project.add_asset(&video).unwrap();
+                    let id = project.add_timeline(video, None).unwrap();
+                    if black == "gap" {
+                        let timeline = project.timeline_mut(id).unwrap();
+                        timeline.more_video = vec![video];
+                        timeline.video_gaps = vec![0, 90];
+                        (id, 150.0, 70)
+                    } else {
+                        let sound = dir.join("sound.wav");
+                        silent_wav(&sound, 4 * 48_000);
+                        let sound = project.add_asset(&sound).unwrap();
+                        project
+                            .timeline_mut(id)
+                            .unwrap()
+                            .audio
+                            .push(AudioTrack::of(sound));
+                        (id, 119.0, 70)
+                    }
+                };
+                if chapter {
+                    project.timeline_mut(id).unwrap().chapters.push(Chapter {
+                        time: rate.tick_of(at),
+                        ..Default::default()
+                    });
+                }
+                project.settings.first_play = Link::Timeline { id, chapter: 0 };
+                let out = dir.join("disc");
+                let cache = dir.join("cache");
+                disccraft_bd::build_bdmv_with(&project, &out, &cache, &mut |_, _| {})
+                    .unwrap_or_else(|error| panic!("{case}, chapter {chapter}: {error}"));
+                made.push(hd_files(&cache));
+                let list = disccraft_bdmv::mpls::read_mpls(
+                    &std::fs::read(out.join("BDMV/PLAYLIST/00001.mpls")).unwrap(),
+                )
+                .unwrap();
+                let ticks: u32 = list
+                    .items
+                    .iter()
+                    .map(|item| item.out_time - item.in_time)
+                    .sum();
+                let frames = f64::from(ticks) / 45_000.0 * 30_000.0 / 1_001.0;
+                assert!(
+                    (frames - length).abs() <= 1.0,
+                    "{case}, chapter {chapter}: {frames} frames"
+                );
+                assert_eq!(
+                    list.marks.len(),
+                    1 + usize::from(chapter),
+                    "{case}, chapter {chapter}: {:?}",
+                    list.marks
+                );
+                let report = disccraft_vm::verify_streams(&out);
+                let problems: Vec<String> = report
+                    .problems
+                    .iter()
+                    .map(|problem| format!("{} {}", problem.object, problem.message))
+                    .collect();
+                assert_eq!(problems, [""; 0], "{case}, chapter {chapter}");
+                if let Some(ffmpeg) = disccraft_test_support::ffmpeg() {
+                    let decoded = std::process::Command::new(&ffmpeg)
+                        .args(["-v", "error", "-err_detect", "explode", "-i"])
+                        .arg(out.join("BDMV/STREAM/00001.m2ts"))
+                        .args(["-f", "null", "-"])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        decoded.stderr.is_empty(),
+                        "{case}, chapter {chapter}: {decoded:?}"
+                    );
+                }
+            }
+            // (The black in two pieces, and nothing else, more than without the chapter.)
+            assert_eq!(made[1], made[0] + 1, "{case}: {made:?} encodes");
+        }
+    }
+}
+
+/// M6.1619: the black an audio clip keeps after its sound (`AudioClip::end_gap`: a shorter sound put in the place of the
+/// one the title was as long as, docs/encore-behavior.md 9.146) is in an HD and an SD Blu-ray's title as the black after
+/// the video is: 30 frames of video and a second of sound that keeps 60 frames of black make a title of 89 frames, and
+/// the same clip on a timeline of sound alone one as long. The streams are as a player takes them, and ffmpeg reads the
+/// pictures and the sound without an error. (The field is new: a build that does not read it makes titles of 30 frames
+/// and of the second of sound.)
+#[test]
+fn the_black_an_audio_clip_keeps_is_in_a_blu_ray_title() {
+    for hd in [true, false] {
+        let dir = TempDir::new("bd-sound-black").unwrap();
+        let video = dir.join("film.m2v");
+        grey_video(&video, 30);
+        let sound = dir.join("sound.wav");
+        silent_wav(&sound, 48_000);
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        if hd {
+            let _ = project.settings.take_blu_ray_defaults();
+        }
+        let video = project.add_asset(&video).unwrap();
+        let timeline = project.add_timeline(video, None).unwrap();
+        let sound = project.add_asset(&sound).unwrap();
+        let mut track = AudioTrack::of(sound);
+        track.end_gap = 60;
+        project
+            .timeline_mut(timeline)
+            .unwrap()
+            .audio
+            .push(track.clone());
+        let alone = project.add_empty_timeline(Some("song".to_owned())).unwrap();
+        project.timeline_mut(alone).unwrap().audio.push(track);
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let found = project.timeline(timeline).unwrap();
+        assert_eq!(
+            disccraft_dvd::black_after_video(&project, found),
+            Some((30, 89)),
+            "hd {hd}"
+        );
+        assert_eq!(disccraft_dvd::build_stops(&project), [], "hd {hd}");
+        let out = dir.join("disc");
+        disccraft_bd::build_bdmv_with(&project, &out, &dir.join("cache"), &mut |_, _| {})
+            .unwrap_or_else(|error| panic!("hd {hd}: {error}"));
+        for list in ["00001.mpls", "00002.mpls"] {
+            let list = disccraft_bdmv::mpls::read_mpls(
+                &std::fs::read(out.join("BDMV/PLAYLIST").join(list)).unwrap(),
+            )
+            .unwrap();
+            let length: u32 = list
+                .items
+                .iter()
+                .map(|item| item.out_time - item.in_time)
+                .sum();
+            let frames = f64::from(length) / 45_000.0 * 30_000.0 / 1_001.0;
+            assert!((frames - 89.0).abs() <= 1.0, "hd {hd}: {frames} frames");
+        }
+        // (An SD one's MPEG-2 goes on as it is before the black: another sequence header there is the warning of every SD
+        // Blu-ray where a clip that goes on as it is meets converted video, since alpha.30, M6.1614.)
+        let report = disccraft_vm::verify_streams(&out);
+        let problems: Vec<String> = report
+            .problems
+            .iter()
+            .map(|problem| format!("{} {}", problem.object, problem.message))
+            .filter(|problem| hd || !problem.contains("another sequence header than before it"))
+            .collect();
+        assert_eq!(problems, [""; 0], "hd {hd}");
+        if let Some(ffmpeg) = disccraft_test_support::ffmpeg() {
+            for clip in std::fs::read_dir(out.join("BDMV/STREAM")).unwrap() {
+                let clip = clip.unwrap().path();
+                let decoded = std::process::Command::new(&ffmpeg)
+                    .args(["-v", "error", "-err_detect", "explode", "-i"])
+                    .arg(&clip)
+                    .args(["-f", "null", "-"])
+                    .output()
+                    .unwrap();
+                assert!(decoded.stderr.is_empty(), "hd {hd}: {clip:?} {decoded:?}");
+            }
+        }
+    }
+}

@@ -7,9 +7,10 @@
 //! drops what alpha.29 added, docs/manual 2.3. Only the releases from alpha.29 on are kept whole.)
 //!
 //! The guard (this module's tests) reads the source of the types the file is made of: each field and each variant
-//! the newest listed release does not know (`schema/2.txt`, alpha.30's; `schema/1.txt` is alpha.29's) has to be in
-//! [`NEWER`] with a version past that release's, or among those it drops without losing anything. When a release goes
-//! out that reads a newer schema, its own list goes beside it (`schema/<version>.txt`, docs/backlog.md "リリースのとき").
+//! the newest listed release does not know (`schema/3.txt`, alpha.31's; `schema/2.txt` is alpha.30's and
+//! `schema/1.txt` alpha.29's) has to be in [`NEWER`] with a version past that release's, or among those it drops
+//! without losing anything. When a release goes out that reads a newer schema, its own list goes beside it
+//! (`schema/<version>.txt`, docs/backlog.md "リリースのとき").
 
 use crate::link::LinkStreams;
 use crate::model::Project;
@@ -66,7 +67,7 @@ pub(crate) struct Newer {
 /// highlights of a PSD menu's faint `(=n)` layers opaque (M6.1464), put a guide that lies above or left of a
 /// menu's picture on its edge (M6.1469), and draw the layers deleted from a PSD menu again (M6.1505). It would end a
 /// timeline with the file of its last clip, which a shorter one replaced, where the title kept the black (M6.1605).
-pub(crate) const NEWER: [Newer; 167] = [
+pub(crate) const NEWER: [Newer; 169] = [
     // M6.1254: alpha.29 drops the list of a PSD menu's button sets that went with their deleted buttons: their
     // pictures are on the menu again.
     Newer {
@@ -1280,6 +1281,26 @@ pub(crate) const NEWER: [Newer; 167] = [
                 .any(|timeline| timeline.end_gap > 0)
         },
     },
+    // M6.1619: and the black an audio clip keeps after its sound (its file replaced by a shorter one): the title would end
+    // with the sound. A clip without it writes none. The first clip of a track, whose fields are the track's:
+    Newer {
+        name: "AudioTrack.endGap: u32",
+        version: 3,
+        used: |project| {
+            (project.timelines.values())
+                .any(|timeline| timeline.audio.iter().any(|track| track.end_gap > 0))
+        },
+    },
+    // ... and the clips after it.
+    Newer {
+        name: "AudioClip.endGap: u32",
+        version: 3,
+        used: |project| {
+            project.timelines.values().any(|timeline| {
+                (timeline.audio.iter()).any(|track| track.more.iter().any(|clip| clip.end_gap > 0))
+            })
+        },
+    },
 ];
 
 /// Whether `project` has a menu with layers of its PSD made buttons ([`crate::Menu::psd_layer_sets`], M6.1523).
@@ -1583,21 +1604,9 @@ mod tests {
     use std::error::Error;
     use std::path::{Path, PathBuf};
 
-    /// What the newest listed release (schema [`LISTED`]: 0.1.0-alpha.30) does not know and drops without losing
+    /// What the newest listed release (schema [`LISTED`]: 0.1.0-alpha.31) does not know and drops without losing
     /// anything, and why. (Envelope keys have no type.)
-    const DROPPED_HARMLESSLY: [(&str, &str); 2] = [
-        (
-            "DiscSettings.wasBluRay: bool",
-            "M6.1304: that a DVD was a Blu-ray before. alpha.30 drops it and builds the same DVD; only when it makes \
-             that DVD a Blu-ray again does it give a Blu-ray of SD with the automatic codec Encore's 1080i in H.264, \
-             as it always did, where this build keeps the SD it had",
-        ),
-        (
-            "Project.playsWholeVideos: bool",
-            "M6.1401: that a menu's loop of 30 seconds is meant. alpha.30 plays the same 30 seconds; only what it saves \
-             is taken here for a loop from before, which was 30 seconds at most, and plays all of the video",
-        ),
-    ];
+    const DROPPED_HARMLESSLY: [(&str, &str); 0] = [];
 
     /// The envelope's keys that alpha.29 knows.
     const ENVELOPE: [&str; 4] = ["format", "version", "menuFilesKnown", "project"];
@@ -1606,13 +1615,14 @@ mod tests {
     const ENVELOPE_DROPPED_HARMLESSLY: [&str; 1] = ["savedBy"];
 
     /// The newest schema version a release has left its list for (`schema/<version>.txt`).
-    const LISTED: u32 = 2;
+    const LISTED: u32 = 3;
 
     /// The names a reader of schema `version` knows, from the list a release that reads it left.
     fn known(version: u32) -> BTreeSet<String> {
         let list = match version {
             1 => include_str!("../schema/1.txt"),
             2 => include_str!("../schema/2.txt"),
+            3 => include_str!("../schema/3.txt"),
             _ => "",
         };
         list.lines()
@@ -2923,6 +2933,67 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1619: the black an audio clip keeps after its sound (the first clip's, and a later one's) makes the project version
+    /// 3, as the timeline's does (alpha.30 would end the title with the sound), and is read back so; none is not written.
+    #[test]
+    fn black_kept_after_a_sound_needs_schema_3() -> Result<(), Box<dyn Error>> {
+        let mut project = known_kinds()?;
+        let timeline = project
+            .timelines
+            .get_mut(&TimelineId(1))
+            .ok_or("timeline")?;
+        timeline.audio = vec![crate::AudioTrack::of(AssetId(1))];
+        assert_eq!(reader_version(&project), 1);
+        let value: Value = serde_json::from_str(&to_json(&project)?)?;
+        assert!(
+            value["project"]["timelines"]["1"]["audio"][0]
+                .get("endGap")
+                .is_none()
+        );
+        for later in [false, true] {
+            let track = project
+                .timelines
+                .get_mut(&TimelineId(1))
+                .and_then(|timeline| timeline.audio.first_mut())
+                .ok_or("track")?;
+            if later {
+                track.end_gap = 0;
+                let clip = crate::AudioClip {
+                    start: 90,
+                    end_gap: 45,
+                    ..track.first_clip()
+                };
+                let _ = track.add_clip(clip);
+            } else {
+                track.end_gap = 45;
+            }
+            assert_eq!(reader_version(&project), 3, "later {later}");
+            let used: Vec<&str> = NEWER
+                .iter()
+                .filter(|newer| (newer.used)(&project))
+                .map(|newer| newer.name)
+                .collect();
+            let named = if later {
+                "AudioClip.endGap: u32"
+            } else {
+                "AudioTrack.endGap: u32"
+            };
+            assert_eq!(used, [named], "later {later}");
+            let json = to_json(&project)?;
+            let value: Value = serde_json::from_str(&json)?;
+            assert_eq!(value["version"], 3);
+            let track = &value["project"]["timelines"]["1"]["audio"][0];
+            let kept = if later {
+                &track["more"][0]["endGap"]
+            } else {
+                &track["endGap"]
+            };
+            assert_eq!(*kept, 45, "later {later}");
+            assert_eq!(from_json(&json)?, project, "later {later}");
+        }
+        Ok(())
+    }
+
     /// M6.1600: a track whose first clip is of no file while it has clips after it (a video joined behind a track left
     /// empty made one) is read with the next as its first, its language and stream kept; the others are read as they
     /// are.
@@ -2935,6 +3006,7 @@ mod tests {
             start,
             trim_start: 3,
             trim_end: Some(40),
+            end_gap: 0,
         };
         let timeline = project
             .timelines

@@ -548,6 +548,7 @@ impl DiscCraftApp {
     fn disc_info_section(&mut self, ui: &mut Ui) {
         crate::theme::group_box(ui, "build_disc_info", tl!("Disc Info"), |ui| {
             self.usage_bar(ui);
+            self.fitted_rates(ui);
 
             let name = self.session.project.settings.name.clone();
             let mut changed_name = None;
@@ -705,6 +706,38 @@ impl DiscCraftApp {
             }
         } else {
             ui.label(tl!("No usage information"));
+        }
+    }
+
+    /// M6.1616: that the rates are lowered after a build that came out too large (Build Again to Fit), and Use the Usual Bit
+    /// Rate, which takes them back (off this thread, with the estimate after it).
+    fn fitted_rates(&mut self, ui: &mut Ui) {
+        let Some(fitted) = (self.usage.as_ref())
+            .map(|usage| usage.fitted_bytes)
+            .filter(|bytes| *bytes > 0)
+        else {
+            return;
+        };
+        crate::theme::status_label(
+            ui,
+            crate::theme::Status::Warning,
+            tlf!(
+                "The bit rate DiscCraft chose for the video is lowered to take {size} off the disc, as a build came out larger than the disc.",
+                size = format_bytes(fitted)
+            ),
+        );
+        let asked = self.forget_fit_due;
+        if ui
+            .add_enabled(
+                !asked,
+                crate::widgets::button(tl!("Use the Usual Bit Rate")),
+            )
+            .clicked()
+        {
+            self.forget_fit_due = true;
+            self.usage_dirty = true;
+            self.check_dirty = true;
+            self.transcode_dirty = true;
         }
     }
 

@@ -617,9 +617,14 @@ fn with_those(
 /// 27 MHz from the title's start), in those of them that were encoded (`encodes`, by their number; `None`: the
 /// black of a gap). A chapter stays where
 /// it was, up to a second behind the start of its group, when a player's buffer would not hold the pictures otherwise.
+/// M6.1620: the black is made here, of the pictures `blacks` gives it (by its number), once.
 pub(crate) fn on_chapters<'a>(
     parts: Vec<Part>,
-    (encodes, starts): (&'a BTreeMap<usize, Option<Encode>>, &[u64]),
+    (encodes, starts, blacks): (
+        &'a BTreeMap<usize, Option<Encode>>,
+        &[u64],
+        &BTreeMap<usize, u64>,
+    ),
     chapters: &[i64],
     title: &Title<'_>,
     progress: &mut dyn FnMut(&str, f32),
@@ -651,7 +656,10 @@ pub(crate) fn on_chapters<'a>(
             .map(|chapter| chapter.saturating_sub(start))
             .collect();
         let Some(encode) = encoded else {
-            let pictures = u64::try_from(part.1.len()).unwrap_or(u64::MAX);
+            let pictures = blacks
+                .get(&number)
+                .copied()
+                .unwrap_or_else(|| u64::try_from(part.1.len()).unwrap_or(u64::MAX));
             for pictures in black(pictures, &inside) {
                 let part = black_part(title.cache_dir, pictures, title.format, title.options)?;
                 pieces.extend(Piece::of(vec![part], None));

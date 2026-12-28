@@ -373,54 +373,11 @@ pub(crate) fn write_files(dir: &Path, psd: bool) -> Vec<PathBuf> {
 /// (MPEG-2, NTSC, 720 × 480, 4:3), made with DiscCraft's own encoder, so that the window's tests have the same project
 /// without ffmpeg (AGENTS.md rule 9). It was a copy of the fixture the tests that use ffmpeg make, there only after
 /// they had run: without it the project had no video that can be read, and Edit ▸ Ripple Delete did nothing of the
-/// clips of the other. Made once in the process, then copied.
+/// clips of the other. Made once in the process, then copied (M6.1617: by the test support, which makes the video of
+/// the other tests that read one too).
 pub(crate) fn write_bars(dir: &Path) -> PathBuf {
-    use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
-    static MADE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    // The seven bars of 75 % (white, yellow, cyan, green, magenta, red, blue) in BT.601's Y, Cb and Cr.
-    const BARS: [[u8; 3]; 7] = [
-        [180, 128, 128],
-        [162, 44, 142],
-        [131, 156, 44],
-        [112, 72, 58],
-        [84, 184, 198],
-        [65, 100, 212],
-        [35, 212, 114],
-    ];
-    let made = MADE.get_or_init(|| {
-        let mut encoder = Encoder::new(EncoderConfig {
-            standard: disccraft_mpeg2venc::Standard::Ntsc,
-            gop_size: 15,
-            bitrate: 2_000_000,
-            max_bitrate: 8_000_000,
-            wide: false,
-            format: Format::Sd,
-            pulldown: false,
-        })
-        .unwrap();
-        let (width, height) = (720_usize, 480_usize);
-        let bar = |x: usize, part: usize| BARS[x * 7 / width][part];
-        let plane = |columns: usize, rows: usize, step: usize, part: usize| -> Vec<u8> {
-            (0..columns * rows)
-                .map(|at| bar(at % columns * step, part))
-                .collect()
-        };
-        let frame = disccraft_mpeg2venc::Frame420 {
-            width: 720,
-            height: 480,
-            y: plane(width, height, 1, 0),
-            cb: plane(width / 2, height / 2, 2, 1),
-            cr: plane(width / 2, height / 2, 2, 2),
-        };
-        let mut video = Vec::new();
-        for _ in 0..120 {
-            video.extend(encoder.encode_frame(&frame).unwrap());
-        }
-        video.extend(encoder.finish());
-        video
-    });
     let path = dir.join("bars.m2v");
-    std::fs::write(&path, made).unwrap();
+    disccraft_test_support::made::bars(&path).unwrap();
     path
 }
 

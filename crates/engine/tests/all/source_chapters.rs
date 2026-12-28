@@ -11,13 +11,15 @@ use std::process::Command;
 #[test]
 fn a_files_chapters_become_chapter_points() {
     let Some(ffmpeg) = ffmpeg() else {
-        eprintln!("ffmpeg not found; skipping");
+        disccraft_test_support::skipped("no ffmpeg");
         return;
     };
     let fixtures = fixtures();
     let source = fixtures.join("h264_aac.mp4");
     if !source.is_file() {
-        eprintln!("h264_aac.mp4 fixture not found; skipping");
+        disccraft_test_support::skipped(
+            "no target/fixtures/h264_aac.mp4 (made by the transcode tests with ffmpeg)",
+        );
         return;
     }
     let dir =

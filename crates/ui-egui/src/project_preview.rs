@@ -1362,8 +1362,7 @@ impl DiscCraftApp {
             key = Some(pressed);
         }
         if let Some(key) = key {
-            self.preview_paused = false;
-            self.send_remote(key);
+            self.press_remote(key);
         }
     }
 
@@ -1551,8 +1550,7 @@ impl DiscCraftApp {
         });
         let space = pressed(egui::Key::Space);
         if let Some(key) = remote {
-            self.preview_paused = false;
-            self.send_remote(key);
+            self.press_remote(key);
         } else if space && self.preview.title.is_some() {
             if self.preview_paused {
                 self.preview_paused = false;
@@ -1562,6 +1560,13 @@ impl DiscCraftApp {
                 self.preview_paused = true;
             }
         }
+    }
+
+    /// A key of the remote, by its button in the window or its key on the keyboard: a paused title plays on (M6.1621: from
+    /// where it was, also when the key leaves it there).
+    pub(crate) fn press_remote(&mut self, key: RemoteKey) {
+        self.preview_paused = false;
+        self.send_remote(key);
     }
 
     /// A key of the player's remote that has no button of its own in [`RemoteKey`]: the chapters, the digits.

@@ -241,6 +241,7 @@ mod tests {
                     start: 90,
                     trim_start: 10,
                     trim_end: None,
+                    end_gap: 0,
                 }],
                 stream,
                 ..AudioTrack::of(film)

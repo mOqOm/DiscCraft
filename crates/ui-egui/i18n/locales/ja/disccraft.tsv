@@ -722,7 +722,7 @@
 	Scale and Apply Matte	拡大・縮小とマットを適用
 	Scale and Crop	拡大・縮小と切り抜き
 	Do Not Scale	拡大・縮小しない
-	Set the first play to a timeline, slideshow or playlist first	先にファーストプレイをタイムライン、スライドショー、プレイリストのどれかに設定してください
+	Set the first play to a timeline, slideshow or playlist, or to a menu that ends with one, first	先にファーストプレイを、タイムライン、スライドショー、プレイリストのどれか、またはそのどれかで終わるメニューに設定してください
 	No menu has played yet when the disc starts, so there is no last menu to go back to	ディスクを入れた時点ではまだメニューを再生していないので、戻るメニューがありません
 	Button Links	ボタンのリンク
 	Orphans	孤立した項目
@@ -1585,6 +1585,8 @@
 	This computer has no hardware H.264 encoder	このコンピューターにはハードウェア H.264 エンコーダーがありません
 	{name}: the Blu-ray's 1080p and 720p H.264, several times as fast. Interlaced H.264 (1080i, standard definition) too, when the graphics card can encode fields. MPEG-2 stays on the processor, as does a video the encoder fails on.	{name}: Blu-ray の 1080p と 720p の H.264 を、何倍も速く作ります。インターレースの H.264 (1080i と標準画質) も、グラフィックスカードがフィールドを符号化できるなら作ります。MPEG-2 と、エンコーダーが失敗したビデオは、プロセッサーで作ります。
 	No hardware H.264 encoder can be used: Windows has no Media Foundation. On an N edition of Windows, add its Media Feature Pack.	ハードウェア H.264 エンコーダーを使えません: Windows に Media Foundation がありません。N エディションの Windows では、メディア機能パックを追加してください。
+	NVIDIA NVENC, as Windows has no Media Foundation: the Blu-ray's 1080p and 720p H.264 of video in H.264 or HEVC (MP4, MOV and MKV files, transport streams), which the graphics card decodes too, and interlaced H.264 (1080i, standard definition) of any video. Other video stays on the processor, as do MPEG-2 and a video the graphics card fails on. On an N edition of Windows, its Media Feature Pack lets the encoder take other video too.	NVIDIA NVENC（Windows に Media Foundation がないため）: H.264 か HEVC のビデオ（MP4、MOV、MKV のファイルとトランスポートストリーム）は、グラフィックスカードがデコードもして Blu-ray の 1080p と 720p の H.264 を作り、インターレースの H.264（1080i と標準画質）はどのビデオからも作ります。ほかのビデオ、MPEG-2、グラフィックスカードが失敗したビデオは、プロセッサーで作ります。N エディションの Windows では、メディア機能パックを追加すると、ほかのビデオもエンコーダーで作ります。
+	NVIDIA NVENC, as Windows has no Media Foundation: the Blu-ray's 1080p and 720p H.264 of video in H.264 or HEVC (MP4, MOV and MKV files, transport streams), which the graphics card decodes too. Other video stays on the processor, as do interlaced H.264 (this graphics card does not encode fields), MPEG-2 and a video the graphics card fails on. On an N edition of Windows, its Media Feature Pack lets the encoder take other video too.	NVIDIA NVENC（Windows に Media Foundation がないため）: H.264 か HEVC のビデオ（MP4、MOV、MKV のファイルとトランスポートストリーム）は、グラフィックスカードがデコードもして Blu-ray の 1080p と 720p の H.264 を作ります。ほかのビデオ、インターレースの H.264（このグラフィックスカードはフィールドを符号化しません）、MPEG-2、グラフィックスカードが失敗したビデオは、プロセッサーで作ります。N エディションの Windows では、メディア機能パックを追加すると、ほかのビデオもエンコーダーで作ります。
 	No hardware H.264 encoder was found.	ハードウェア H.264 エンコーダーが見つかりませんでした。
 	Rejected	不採用
 	Separate several with ;	; で区切って複数を指定します
@@ -2408,3 +2410,8 @@ xmp:tiff	Copyright	著作権
 	Move those chapters if they are to start on a picture.	絵の上から始めたいチャプターは、動かしてください。
 	A clip with nothing left to play stops the build: choose Edit ▸ Undo, or put another file in its place.	再生するものがなくなったクリップがあると、ビルドは止まります。編集 ▸ 取り消し を選ぶか、別のファイルに置き換えてください。
 	The new file is longer than the one it replaces: its clips keep their length, and the rest of it is not used.	新しいファイルは、置き換える前のファイルより長くなっています。クリップは長さをそのまま保ち、ファイルの残りは使いません。
+	Build Again to Fit	収まるようにビルドし直す
+	DiscCraft can lower the bit rate it chose for the video and build the disc again so that it fits. The disc made now is replaced once the video has been converted again: if that build is stopped or fails before then, this one stays.	DiscCraft が決めたビデオのビットレートを下げてビルドし直し、ディスクに収まるようにできます。今のディスクは、ビデオを変換し直したあとで置き換わります。それまでにビルドを止めるか失敗したときは、今のディスクが残ります。
+	DiscCraft can lower the bit rate it chose for the video from {before} to {after} and build the disc again so that it fits. The disc made now is replaced once the video has been converted again: if that build is stopped or fails before then, this one stays.	DiscCraft が決めたビデオのビットレートを {before} から {after} に下げてビルドし直し、ディスクに収まるようにできます。今のディスクは、ビデオを変換し直したあとで置き換わります。それまでにビルドを止めるか失敗したときは、今のディスクが残ります。
+	The bit rate DiscCraft chose for the video is lowered to take {size} off the disc, as a build came out larger than the disc.	ビルドしたディスクが容量より大きかったので、DiscCraft が決めたビデオのビットレートを下げて、ディスクを {size} 小さくしています。
+	Use the Usual Bit Rate	元のビットレートに戻す

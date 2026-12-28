@@ -4270,7 +4270,9 @@ mod tests {
             .join("fixtures")
             .join("h264_aac.mp4");
         if !movie.is_file() {
-            println!("skipped: no fixture");
+            disccraft_test_support::skipped(
+                "no target/fixtures/h264_aac.mp4 (made by the transcode tests with ffmpeg)",
+            );
             return Ok(());
         }
         let mut session = Session::new();

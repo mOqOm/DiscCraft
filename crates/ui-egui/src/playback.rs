@@ -1553,7 +1553,9 @@ impl DiscCraftApp {
                     (None, Some(file)) => file,
                     (None, None) => continue,
                 };
-                end = end.max(f64::from(clip.start) / fps + (out - trim_start).max(0.0));
+                // (M6.1619: and the black it keeps after its sound.)
+                let kept = f64::from(clip.end_gap) / fps;
+                end = end.max(f64::from(clip.start) / fps + (out - trim_start).max(0.0) + kept);
             }
         }
         let frames = (end * fps + 0.001).floor().max(1.0);

@@ -29,6 +29,8 @@ pub(crate) struct BuildDone {
     too_large: Option<String>,
     /// M6.1532: what is said of the other kind's disc left in the folder ([`other_disc_words`]).
     other_disc: Option<String>,
+    /// M6.1616: lower rates that make a disc that came out too large fit: Build Again to Fit ([`fit_words`]).
+    fit: Option<disccraft_build::DiscFit>,
 }
 
 impl BuildDone {
@@ -52,6 +54,7 @@ impl BuildDone {
             late: crate::check_window::check_rows(project, &found.iter().collect::<Vec<_>>()),
             too_large: too_large_words(report),
             other_disc: other_disc_words(&report.other_discs),
+            fit: report.fit.clone(),
         }
     }
 
@@ -78,6 +81,30 @@ pub(crate) fn too_large_words(report: &BuildReport) -> Option<String> {
     let mut found = report.warnings.iter();
     let problem = found.find(|problem| problem.code == disccraft_build::DISC_TOO_LARGE)?;
     Some(crate::check_window::problem_text(&warning_view(problem)))
+}
+
+/// M6.1616: what is said of the lower rates of `fit`, beside Build Again to Fit: what the rate goes from and to, and that the
+/// disc made now stays until the video has been converted again (as any build leaves the disc made before: a folder is
+/// written again once the conversions are done, an image is put in the place of the one before at the end).
+pub(crate) fn fit_words(fit: &disccraft_build::DiscFit) -> String {
+    let (before, after) = (fit.bitrate_before, fit.bitrate_after);
+    if before == 0 || after == 0 || after >= before {
+        return tl!(
+            "DiscCraft can lower the bit rate it chose for the video and build the disc again so that it fits. The disc made now is replaced once the video has been converted again: if that build is stopped or fails before then, this one stays."
+        )
+        .to_owned();
+    }
+    let rate = |bits: u32| crate::transcode_settings::mbps_text(bits / 1000);
+    let (mut from, mut to) = (rate(before), rate(after));
+    if from == to {
+        let exact = |bits: u32| format!("{:.2} Mbps", f64::from(bits) / 1_000_000.0);
+        (from, to) = (exact(before), exact(after));
+    }
+    tlf!(
+        "DiscCraft can lower the bit rate it chose for the video from {before} to {after} and build the disc again so that it fits. The disc made now is replaced once the video has been converted again: if that build is stopped or fails before then, this one stays.",
+        before = from,
+        after = to
+    )
 }
 
 /// M6.1532: what to say of the other kind's disc made before that the folder a disc was built in holds, `folders`
@@ -133,6 +160,18 @@ impl DiscCraftApp {
         }
     }
 
+    /// M6.1616: Build Again to Fit: the lower rates of `fit` are kept for the project as it is (the Build panel's Disc Info
+    /// says so, with Use the Usual Bit Rate), and the disc is built again as it was asked for. They stay when that build
+    /// is stopped or fails: the next build goes on from the video converted at them so far.
+    pub(crate) fn build_again_to_fit(&mut self, fit: &disccraft_build::DiscFit) {
+        fit.remember();
+        self.build_done = None;
+        self.usage_dirty = true;
+        self.check_dirty = true;
+        self.transcode_dirty = true;
+        self.request_build();
+    }
+
     /// The system's sound at the end of a job that went `well` or not, when the preference has it on.
     pub(crate) fn sound_the_end(&mut self, well: bool) {
         if crate::workspace::load_sound_at_end() {
@@ -153,11 +192,16 @@ impl DiscCraftApp {
             return;
         };
         let mut open_folder = false;
+        let mut again = false;
         let answer = crate::widgets::dialog("build_done", tl!("Build Progress"))
             .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
             .footer(|ui| {
                 if done.place.is_some() {
                     open_folder = ui.push_button(tl!("Open Folder")).clicked();
+                }
+                // M6.1616.
+                if done.fit.is_some() {
+                    again = ui.push_button(tl!("Build Again to Fit")).clicked();
                 }
             })
             .show(ui, |ui| {
@@ -197,9 +241,17 @@ impl DiscCraftApp {
                     ui.add_space(crate::theme::GAP);
                     crate::theme::status_label(ui, crate::theme::Status::Warning, words.as_str());
                 }
+                if let Some(fit) = &done.fit {
+                    ui.add_space(crate::theme::TIGHT_GAP);
+                    ui.add(egui::Label::new(fit_words(fit)).wrap());
+                }
             });
         if open_folder && let Some(place) = &done.place {
             self.reveal_in_file_manager(place);
+        }
+        if again && let Some(fit) = &done.fit {
+            self.build_again_to_fit(fit);
+            return;
         }
         if answer.accepted().is_some() {
             self.build_done = None;
@@ -338,6 +390,9 @@ mod tests {
                 message,
             }],
             other_discs: Vec::new(),
+            over_bytes: 0,
+            fit: None,
+            fitted_bytes: 0,
         };
         let done = super::BuildDone::built(&report, &window.app.session.project);
         window.app.say_done(done);
@@ -395,6 +450,9 @@ mod tests {
                     .to_owned(),
             }],
             other_discs: Vec::new(),
+            over_bytes: 0,
+            fit: None,
+            fitted_bytes: 0,
         };
         window.app.handle_build_result(Ok(report.clone()));
         for _ in 0..40 {
@@ -417,5 +475,103 @@ mod tests {
         }
         assert_eq!(window.app.status, "Build finished: disc");
         assert!(!window.shows(words), "{:?}", window.shown);
+    }
+
+    /// M6.1616: with lower rates that make the disc fit, the dialog says what the rate goes from and to, and that the disc
+    /// made now stays until the video has been converted again, beside Build Again to Fit, which builds the disc again;
+    /// without them neither is there.
+    #[test]
+    fn a_disc_that_does_not_fit_can_be_built_again_to_fit() {
+        let dir = TempDir::new("build-again-to-fit").unwrap();
+        let mut window = window(dir.path());
+        let _ = window.settle();
+        let fit = disccraft_build::DiscFit::for_tests(447_424, 492_424, 6_740_000, 6_340_000);
+        let report = disccraft_build::BuildReport {
+            output: dir.join("disc.iso"),
+            titles: 1,
+            chapters: 1,
+            total_bytes: 9_447_424,
+            seconds: 0.0,
+            layer_break: None,
+            left_off: Vec::new(),
+            warnings: Vec::new(),
+            other_discs: Vec::new(),
+            over_bytes: 447_424,
+            fit: Some(fit),
+            fitted_bytes: 0,
+        };
+        window.app.handle_build_result(Ok(report));
+        for _ in 0..40 {
+            let _ = window.pass(Vec::new());
+        }
+        let words = "DiscCraft can lower the bit rate it chose for the video from 6.7 Mbps to 6.3 Mbps and build the disc again so that it fits. The disc made now is replaced once the video has been converted again: if that build is stopped or fails before then, this one stays.";
+        assert!(window.shows(words), "{:?}", window.shown);
+        assert!(window.shows("Build Again to Fit"), "{:?}", window.shown);
+        assert!(!dir.join("disc.iso").exists());
+        let _ = window.click("Build Again to Fit");
+        until_done(&mut window);
+        assert!(dir.join("disc.iso").is_file(), "{}", window.app.status);
+        for _ in 0..40 {
+            let _ = window.pass(Vec::new());
+        }
+        // (A disc made from the one before has no rates to lower.)
+        assert!(window.shows("The build is done."), "{:?}", window.shown);
+        assert!(!window.shows("Build Again to Fit") && !window.shows(words));
+
+        // Rates too near to tell apart in tenths are said in hundredths; without them, only what is done.
+        let near = disccraft_build::DiscFit::for_tests(1, 2, 6_340_000, 6_320_000);
+        assert!(super::fit_words(&near).contains("from 6.34 Mbps to 6.32 Mbps"));
+        let unknown = disccraft_build::DiscFit::for_tests(1, 2, 0, 0);
+        assert!(super::fit_words(&unknown).starts_with(
+            "DiscCraft can lower the bit rate it chose for the video and build the disc again so that it fits."
+        ));
+    }
+
+    /// M6.1616: while a build again to fit has lowered the rates of the project as it is, the Build panel's Disc Info says
+    /// what they take off the disc, with Use the Usual Bit Rate, which takes them back: the estimate has the usual rate
+    /// again.
+    #[test]
+    fn lowered_rates_are_said_in_the_build_panel_until_taken_back() {
+        let dir = TempDir::new("fitted-rates").unwrap();
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let picture = dir.join("slide.png");
+        let png = disccraft_test_support::pictures::stored_png(16, 16, [10, 20, 30]);
+        std::fs::write(&picture, png).unwrap();
+        let project = &mut window.app.session.project;
+        let show = project.add_slideshow(None).unwrap();
+        let asset = project.add_asset(&picture).unwrap();
+        let minute = disccraft_project::Tick(254_016_000_000 * 60);
+        project.add_slide(show, asset, minute).unwrap();
+        project.settings.capacity = disccraft_project::Capacity::Custom { bytes: 30_000_000 };
+        let usual = window.run("disc.usage", serde_json::json!({}));
+        let fit = disccraft_build::disc_fit(&window.app.session.project, 100_000);
+        let fit = fit.expect("lower rates for the slideshow");
+        fit.remember();
+        window.app.usage_dirty = true;
+        window.app.show_build_tab();
+        let _ = window.settle();
+        let size = crate::build_panel::format_bytes(fit.taken_off);
+        let words = format!(
+            "The bit rate DiscCraft chose for the video is lowered to take {size} off the disc, as a build came out larger than the disc."
+        );
+        assert!(window.shows(&words), "{:?}", window.shown);
+        let _ = window.click("Use the Usual Bit Rate");
+        let _ = window.settle();
+        assert!(!window.shows(&words), "{:?}", window.shown);
+        assert!(!window.shows("Use the Usual Bit Rate"));
+        let usage = window.run("disc.usage", serde_json::json!({}));
+        let of = |value: &serde_json::Value, key| value.get(key).cloned();
+        assert_eq!(
+            of(&usage, "fittedBytes"),
+            Some(serde_json::json!(0)),
+            "{usage}"
+        );
+        assert_eq!(
+            of(&usage, "videoBitrate"),
+            of(&usual, "videoBitrate"),
+            "{usage}"
+        );
+        assert!(!disccraft_build::forget_fit(&window.app.session.project));
     }
 }

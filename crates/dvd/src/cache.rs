@@ -7,6 +7,10 @@
 //! [`Tracking::prune`] removes the files of the other keys: transcodes made with settings that have changed since,
 //! or of media the project no longer plays, which used to stay until the folder was deleted by hand.
 //!
+//! M6.1626: a sound with silence in front (`<key>….delay<samples>.wav`) goes as soon as the build has not named that very
+//! file: builds before then made one for each clip of an audio track, each as long as the title up to the clip's end (37 GB
+//! for 80 clips of a minute), of files the project still plays.
+//!
 //! Kept whatever their name: files made or changed while the build ran (a name not seen still belongs to the
 //! build; the build's start is the time the cache's own file system gives a file made then, so a coarse clock does
 //! not matter), and part files younger than a day (a transcode another program may still be making). Folders in the
@@ -138,6 +142,9 @@ pub fn file(cache_dir: &Path, name: &str) -> PathBuf {
         let dir = comparable(cache_dir);
         for entry in tracked.iter_mut().filter(|entry| entry.dir == dir) {
             entry.keys.insert(key(name).to_string());
+            if is_delayed_wav(name) {
+                entry.keys.insert(name.to_string());
+            }
         }
     }
     cache_dir.join(name)
@@ -146,6 +153,15 @@ pub fn file(cache_dir: &Path, name: &str) -> PathBuf {
 /// The key of a cache file's name: up to its first `.`.
 fn key(name: &str) -> &str {
     name.split('.').next().unwrap_or(name)
+}
+
+/// Whether `name` is that of a sound with silence in front, as [`crate::prepare`] makes it: `….delay<samples>.wav`.
+fn is_delayed_wav(name: &str) -> bool {
+    name.strip_suffix(".wav")
+        .and_then(|name| name.rsplit_once(".delay"))
+        .is_some_and(|(_, samples)| {
+            !samples.is_empty() && samples.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 /// The same folder, however it was given (relative or not).
@@ -226,7 +242,7 @@ impl Drop for Tracking {
     }
 }
 
-/// Removes the files of `dir` whose key is not one of `keys`, but those changed since `started` and the part files
+/// Removes the files of `dir` whose key is not one of `keys` (and the sounds with silence in front that are not named there), but those changed since `started` and the part files
 /// younger than [`PART_KEPT`] at `now`.
 fn prune_dir(dir: &Path, keys: &HashSet<String>, started: SystemTime, now: SystemTime) -> Pruned {
     let mut pruned = Pruned::default();
@@ -241,7 +257,7 @@ fn prune_dir(dir: &Path, keys: &HashSet<String>, started: SystemTime, now: Syste
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if keys.contains(key(&name)) {
+        if keys.contains(key(&name)) && (!is_delayed_wav(&name) || keys.contains(&name)) {
             continue;
         }
         let Ok(modified) = metadata.modified() else {
@@ -410,6 +426,46 @@ mod tests {
                 .iter()
                 .all(|entry| entry.dir != comparable(&cache))
         );
+        Ok(())
+    }
+
+    /// M6.1626: of the files a build's key keeps, a sound with silence in front goes when the build has not named it (builds
+    /// made one for each clip of a track); the one it named stays, and so do the sounds made of them.
+    #[test]
+    fn sounds_with_silence_in_front_go_when_no_build_names_them() -> Result<(), Box<dyn Error>> {
+        let cache = dir("delayed")?;
+        let week = Duration::from_secs(7 * 24 * 60 * 60);
+        for name in [
+            "aaaa.wav",
+            "aaaa.cut0-1000.wav",
+            "aaaa.t0-30.delay0.wav",
+            "aaaa.t30-60.delay48048.wav",
+            "aaaa.t60-90.delay96096.wav",
+            "aaaa.t30-60.delay48048.ac3-2.ac3",
+            "aaaa.delay31f.ac3",
+        ] {
+            old_file(&cache, name, week)?;
+        }
+        let tracking = track(&cache);
+        let _ = file(&cache, "aaaa.t60-90.delay96096.wav");
+        let pruned = tracking.prune();
+        let mut left: Vec<String> = std::fs::read_dir(&cache)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        std::fs::remove_dir_all(&cache)?;
+        assert_eq!(
+            left,
+            [
+                "aaaa.cut0-1000.wav",
+                "aaaa.delay31f.ac3",
+                "aaaa.t30-60.delay48048.ac3-2.ac3",
+                "aaaa.t60-90.delay96096.wav",
+                "aaaa.wav",
+            ]
+        );
+        assert_eq!(pruned.files, 2);
         Ok(())
     }
 

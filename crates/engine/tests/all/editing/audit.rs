@@ -475,7 +475,12 @@ fn timeline(project: &Project, id: TimelineId, length: Option<Tick>, wrong: &mut
             // M6.1605: an out point past the end of the file is where the clip ended before a shorter file was put in its
             // place (it ends with the file, M6.1368, and plays to it again of a longer one); the clip is on its track up
             // to the end of the file, as the engine has it (at least its first frame).
-            wrong.unless(i64::from(clip.trim_start) < last, || {
+            // M6.1603 / M6.1608: one whose in point a shorter file left past its end, with no out point of its own, has
+            // nothing left to play (it plays again of a longer file; M6.1619: black to where it ended, in whole frames,
+            // after it). It was taken for a broken trim (session 60378: an in point at 89, a file of 30), M6.1605 giving an
+            // out point only to one that still played.
+            let nothing_left = clip.trim_end.is_none() && i64::from(clip.trim_start) >= file;
+            wrong.unless(i64::from(clip.trim_start) < last || nothing_left, || {
                 format!(
                     "timeline {id}'s audio track {index}: clip {number} plays {} to {last} of {file}",
                     clip.trim_start
@@ -483,6 +488,13 @@ fn timeline(project: &Project, id: TimelineId, length: Option<Tick>, wrong: &mut
             });
             let played = last.min(file).saturating_sub(i64::from(clip.trim_start));
             end = start.saturating_add(played.max(1));
+            // M6.1619: and the black it keeps after its sound, to the title's whole frame it ends at (the engine's, no
+            // later than its sound and the black in the file's frames).
+            if clip.end_gap > 0 {
+                let kept =
+                    disccraft_dvd::audio_clip_end_frame(project, &clip).map_or(end, i64::from);
+                end = kept.max(start.saturating_add(1));
+            }
         }
     }
     for (index, track) in timeline.subtitles.iter().enumerate() {

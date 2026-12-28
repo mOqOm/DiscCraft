@@ -75,6 +75,7 @@ fn dvd(source: &Path, audio: &[&[(&Path, u32)]], dir: &TempDir) -> (Project, Bui
             start: *start,
             trim_start: 0,
             trim_end: None,
+            end_gap: 0,
         });
         let first = clips.next().unwrap();
         tracks.push(AudioTrack {
@@ -85,6 +86,7 @@ fn dvd(source: &Path, audio: &[&[(&Path, u32)]], dir: &TempDir) -> (Project, Bui
             trim_start: 0,
             trim_end: None,
             more: clips.collect(),
+            end_gap: 0,
         });
     }
     project.timeline_mut(title).unwrap().audio = tracks;
@@ -196,6 +198,7 @@ fn a_dvds_build_asks_for_the_room_of_the_streams_it_takes_out() {
         trim_start: 0,
         trim_end: None,
         more: Vec::new(),
+        end_gap: 0,
     }];
     project.settings.first_play = Link::Timeline {
         id: title,
@@ -329,6 +332,7 @@ fn disc_of(
             trim_start: trim.start,
             trim_end: trim.end,
             more: Vec::new(),
+            end_gap: 0,
         }];
         timelines.push(timeline);
     }

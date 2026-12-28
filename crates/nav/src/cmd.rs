@@ -256,6 +256,21 @@ pub fn if_ne_regs_call_ss_vmgm_pgcn(a: u8, b: u8, p: u16) -> Cmd {
     ]
 }
 
+/// Constructs `if (GPRM a == GPRM b) JumpSS VMGM pgcn p` (M6.1615; a jump compares registers alone). A title set's
+/// menus run it too.
+pub fn if_eq_regs_jump_ss_vmgm_pgcn(a: u8, b: u8, p: u16) -> Cmd {
+    [
+        0x30,
+        0x26,
+        hi(p),
+        lo(p),
+        0x00,
+        0xC0,
+        reg_byte(a),
+        reg_byte(b),
+    ]
+}
+
 /// Constructs `if (GPRM a == GPRM b) JumpTT t`.
 #[allow(dead_code)]
 pub fn if_eq_regs_jump_tt(a: u8, b: u8, t: u8) -> Cmd {

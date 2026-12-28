@@ -228,6 +228,7 @@ fn a_dvd_compliant_program_stream_is_repackaged() -> Result<(), Box<dyn Error>> 
                     start: 0,
                     trim_start: 0,
                     trim_end: None,
+                    end_gap: 0,
                 });
         }
         let dir = temp_dir(name);
@@ -1466,6 +1467,7 @@ fn build_project(video: &Path, audio: &Path) -> Result<Project, Box<dyn Error>> 
         start: 0,
         trim_start: 0,
         trim_end: None,
+        end_gap: 0,
     });
 
     Ok(project)

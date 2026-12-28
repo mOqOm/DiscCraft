@@ -44,9 +44,10 @@ the same way. When trimming, moving or
 deleting an audio clip makes the timeline shorter, the chapter points left past its end stay, as in Encore: the timeline
 goes on in black to 12 frames after the last of them, on the disc too. Nothing new can be put there. A file put in the
 place of a clip's or a sound's with **Replace Asset…** that is shorter leaves the timeline as long as it was (5.3): it
-goes on in black after the last clip, drawn on the end of that clip (on a timeline of sound alone, on the video track
-from its start), dark with lines across it; chapter points can go on any frame there, and the out edge at its end takes
-it off (see the trimming below). A video clip put after it starts after the black.
+goes on in black after the last video clip, or after the sound, drawn on the end of that clip (of the audio clip, for a
+sound, as in Encore), dark with lines across it; chapter points can go on any frame there (see the trimming below for
+the out edge at its end). A video clip put after the last one starts after the black, and an audio clip put after a
+sound's black on its track starts after it.
 
 A video's own sound goes on past its pictures in the same way, as in Encore, when the video is a program stream (`.mpg`,
 `.vob`) or a QuickTime movie (`.mov`) whose sound goes on for a second or more after its last picture: its audio clip is
@@ -145,8 +146,11 @@ junction (up to 99 clips per title).
 >   when the sound or the subtitles go on past the video, they and the chapters after the video stay where they are.
 >   When the timeline keeps black after the last clip (a shorter file put in its place), the clip's out edge is at the end
 >   of that black, as in Encore: dragged in, it takes off as much of the black, and past the clip's own end it trims the
->   clip and the black goes. It does not draw the black out further. Deleting the last clip takes its black with it, and
->   so does taking the sound off a timeline of sound alone that keeps black after it: nothing is left to play.
+>   clip and the black goes. It does not draw the black out further. Deleting the last clip takes its black with it. An
+>   audio clip that keeps black after its sound (a shorter sound put in its place) reaches to the end of that black, as
+>   in Encore: its out edge dragged into the black, or past it, changes nothing, and dragged into the sound it trims the
+>   clip and the black goes. The black moves with the clip, goes when the clip or its track is deleted (it stays when the
+>   last video clip is deleted), and takes no other audio clip.
 > - For MPEG-2 files that go directly onto the disc, cut points snap to the start of a Group of Pictures (GOP).
 > - Just after such a file is imported (or the project opened), DiscCraft reads where its GOPs start, a few seconds for a
 >   long file. A chapter, trim or move made then (and an Alt step to the next GOP in the Monitor) waits for that read
@@ -356,7 +360,8 @@ There are five ways to set links ([Five Ways to Link Buttons](17-advanced.md#177
 fastest methods:
 
 - Drag the circle (pick whip) on the left of the field to an item in the Project panel, a box in the Flowchart, a
-  chapter marker in the Timeline Viewer (that chapter), or a button in the Menu Viewer (that button). While you drag,
+  chapter marker's flag in the Timeline Viewer (that chapter; as in Encore, the flag itself, not the clip under it),
+  or a button in the Menu Viewer (that button). While you drag,
   a line runs from the circle to the pointer in Encore's colours, mixed with what lies under it (yellow-green over the
   dark panels, blue over white). A destination a drop links to is marked by its kind (a Project panel row shaded and
   framed, a button lit and framed, a chapter marker's flag framed in black, a Flowchart box edged in gold), and over a

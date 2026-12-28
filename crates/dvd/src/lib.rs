@@ -92,10 +92,13 @@ pub use prepare::{
     with_black_for_sound,
 };
 pub use prepare::{
-    CHAPTER_TAIL_FRAMES, black_after_video, check_gap_length, check_title_length,
-    content_end_frame, sound_end_frame, title_end_frame, with_black_after_video,
+    CHAPTER_TAIL_FRAMES, audio_clip_end_frame, black_after_video, check_gap_length,
+    check_title_length, content_end_frame, is_built_black, sound_end_frame, title_end_frame,
+    with_black_after_video,
 };
 pub use prepare::{ClipSizes, SILENCE_SECONDS, clip_sizes, with_silent_tracks};
+/// M6.1616: a disc that came out larger than the project's, made again at lower rates so that it fits.
+pub use prepare::{DiscFit, FitWatch, disc_fit, forget_fit};
 pub use prepare::{as_built, has_still_clips, is_still, still_frames, with_rendered_stills};
 pub use prepare::{clip_sound_seconds, held_seconds, sound_past_pictures};
 pub use prepare::{converted_video_bytes, joined_video_bytes, motion_menus_made_bytes};

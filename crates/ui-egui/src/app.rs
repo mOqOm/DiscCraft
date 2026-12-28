@@ -695,6 +695,8 @@ pub struct DiscCraftApp {
     /// their answers come.
     pub(crate) usage_asked: bool,
     pub(crate) check_asked: bool,
+    /// M6.1616: Use the Usual Bit Rate was pressed: the next refresh takes the lower rates back first, off this thread.
+    pub(crate) forget_fit_due: bool,
     /// M6.1376: the link targets of the project as it is ([`DiscCraftApp::kept_link_targets`]), without and with the
     /// chapters.
     pub(crate) kept_targets: std::cell::RefCell<[Option<crate::menu_editor::KeptTargets>; 2]>,
@@ -788,6 +790,9 @@ impl DiscCraftApp {
         disccraft_platform::bound_transcodes_by_memory();
         disccraft_platform::decode_what_is_shown_first();
         disccraft_platform::use_for_transcodes(crate::workspace::load_hardware_encoder());
+        // M6.1618: without Media Foundation, NVIDIA's own encoder is looked for (Preferences ▸ Memory asks) on a thread
+        // of its own.
+        disccraft_platform::look_for_nvenc_soon();
         disccraft_platform::set_hardware_speed(crate::workspace::load_hardware_speed());
         disccraft_platform::use_gpu_conversion(crate::workspace::load_gpu_conversion());
         ctx.request_repaint();
@@ -1132,6 +1137,7 @@ impl DiscCraftApp {
             check_dirty: true,
             usage_asked: false,
             check_asked: false,
+            forget_fit_due: false,
             kept_targets: std::cell::RefCell::default(),
             refresh_job: None,
             // Unit tests drive the window pass by pass and look at what it shows: they wait (M6.671).
@@ -2585,11 +2591,13 @@ impl DiscCraftApp {
             usage: self.usage_dirty,
             check: self.check_dirty,
             transcode,
+            forget_fit: self.forget_fit_due,
             hold: self.refresh_hold.clone(),
         };
         if !want.any() {
             return;
         }
+        self.forget_fit_due = false;
         self.checked_while_read |= want.check && self.files_being_read;
         self.usage_dirty = false;
         self.check_dirty = false;
@@ -2666,6 +2674,7 @@ impl DiscCraftApp {
             self.usage_dirty |= job.want.usage;
             self.check_dirty |= job.want.check;
             self.transcode_dirty |= job.want.transcode.is_some();
+            self.forget_fit_due |= job.want.forget_fit;
         }
     }
 

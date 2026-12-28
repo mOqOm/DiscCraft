@@ -93,7 +93,9 @@ fn a_dvd_image_holds_the_rom_content_beside_the_video() {
     };
     // The size of the disc counts the content, and so does what is left for the video.
     let estimate = disccraft_dvd::estimate(&project).unwrap();
-    assert_eq!(estimate.rom_bytes, (1 + 35 + 2 + 3) * 2048);
+    // Each file's sectors and entry (1 + 35 + 2 + 3), three sectors for each of the four folders (M6.1622) and one
+    // for their seven names.
+    assert_eq!(estimate.rom_bytes, (1 + 35 + 2 + 3 + 4 * 3 + 1) * 2048);
     let mut without = project.clone();
     without.settings.rom_content = None;
     let plain = disccraft_dvd::estimate(&without).unwrap();
@@ -203,6 +205,49 @@ fn a_folder_build_copies_the_rom_content_beside_the_video() {
         let error = build(&gone, &options(OutputKind::Folder, &dir.join("gone-out"))).unwrap_err();
         assert!(error.contains("does not exist"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// M6.1622: the estimate counts what a content folder of many folders and files takes in the image. It counted each
+/// file's sectors and one entry, not the folders (three sectors each in a DVD image, four in a Blu-ray one) nor a
+/// Blu-ray file's second entry (the metadata file's mirror), so that such a folder made a disc larger than the
+/// estimate said. The video goes on the disc as it is, so that both images have the same video.
+#[test]
+fn many_folders_and_files_take_what_the_estimate_says() {
+    let dir = disccraft_test_support::TempDir::new("rom-many").unwrap();
+    let video = dir.path().join("video.m2v");
+    disccraft_test_support::made::video(&video).unwrap();
+    let folder = dir.path().join("content");
+    for a in 0..10 {
+        let top = folder.join(format!("Folder {a}"));
+        for b in 0..20 {
+            std::fs::create_dir_all(top.join(format!("{b:02}"))).unwrap();
+            std::fs::write(top.join(format!("file {b}.txt")), b"x").unwrap();
+        }
+    }
+    for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+        let mut project = Project::default();
+        project.settings.kind = kind;
+        let v = project.add_asset(&video).unwrap();
+        let t = project.add_timeline(v, Some("Main".to_string())).unwrap();
+        project.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+        let mut with = project.clone();
+        with.settings.rom_content = Some(folder.to_string_lossy().into_owned());
+        let counted = disccraft_dvd::estimate(&with).unwrap().rom_bytes;
+        let plain_iso = dir.path().join("plain.iso");
+        let plain = build(&project, &options(OutputKind::Iso, &plain_iso)).unwrap();
+        let iso = dir.path().join("rom.iso");
+        let built = build(&with, &options(OutputKind::Iso, &iso)).unwrap();
+        let grown = built.total_bytes - plain.total_bytes;
+        // Within the image's rounding, and not much more.
+        assert!(
+            grown <= counted + 64 * 1024,
+            "{kind:?}: grew by {grown} bytes, counted {counted}"
+        );
+        assert!(
+            counted <= grown + grown / 20 + 64 * 1024,
+            "{kind:?}: grew by {grown} bytes, counted {counted}"
+        );
     }
 }
 

@@ -1520,6 +1520,9 @@ pub struct AudioTrack {
     /// `None` plays to the end of the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim_end: Option<u32>,
+    /// M6.1619: the first clip's black after its sound ([`AudioClip::end_gap`]).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub end_gap: u32,
     /// The clips after the first on this track (Encore: several audio clips on one track), in any order; the
     /// fields above are the first clip's. The clips of a track do not overlap ([`AudioTrack::clips`] gives them
     /// in the order they sound).
@@ -1542,6 +1545,14 @@ pub struct AudioClip {
     /// The frame of the file the clip ends in front of; `None` plays to the end of the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim_end: Option<u32>,
+    /// M6.1619: the black (silence) after the clip's sound that the clip keeps, frames of the disc's standard rate: Encore
+    /// CS6's audio clip whose file was replaced by a shorter one keeps its out point, and its part past the file's end is
+    /// hatched (docs/encore-behavior.md 9.146). It is the clip's: on its track up to its end (no other clip goes there),
+    /// it moves with it and goes with it, and the title lasts to its end. The out edge dragged into it (or past the end of
+    /// the file) changes nothing; into the sound, the clip is trimmed and keeps none. 0 (none) is not written, so a project
+    /// made before is read as it was.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub end_gap: u32,
 }
 
 /// The most clips on one audio track.
@@ -1576,6 +1587,7 @@ impl AudioTrack {
             start: 0,
             trim_start: 0,
             trim_end: None,
+            end_gap: 0,
             more: Vec::new(),
         }
     }
@@ -1599,6 +1611,7 @@ impl AudioTrack {
             start: self.start,
             trim_start: self.trim_start,
             trim_end: self.trim_end,
+            end_gap: self.end_gap,
         }
     }
 
@@ -1632,6 +1645,7 @@ impl AudioTrack {
                 self.start = clip.start;
                 self.trim_start = clip.trim_start;
                 self.trim_end = clip.trim_end;
+                self.end_gap = clip.end_gap;
                 true
             }
             Some(index) => match self.more.get_mut(index) {
@@ -2138,7 +2152,7 @@ pub struct Timeline {
     pub video_gaps: Vec<u32>,
     /// M6.1605: the black after the last video clip that the title keeps, in frames of the disc's standard (Encore CS6:
     /// a clip whose file was replaced by a shorter one keeps its out point, and the track is empty past the file's
-    /// end, docs/encore-behavior.md 9.142). It goes with the last clip: a clip put after it starts past it (the black
+    /// end, docs/encore-behavior.md 9.142). M6.1619: the video's alone: a sound's is its clip's ([`AudioClip::end_gap`]). It goes with the last clip: a clip put after it starts past it (the black
     /// becomes the empty track in front of that clip), the end of the last clip dragged in takes it off, and taking the
     /// last clip off takes it with it. 0 (none) is not written, so a project made before is read as it was.
     #[serde(default, skip_serializing_if = "is_zero_u32")]

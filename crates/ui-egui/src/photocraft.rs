@@ -95,6 +95,18 @@ pub(crate) struct ExternalEdit {
     pub(crate) applied: Option<SystemTime>,
     /// A new time and size seen once; applied when the next check sees the same (the editor has finished writing).
     pub(crate) pending: Option<(SystemTime, u64)>,
+    /// M6.1615: a menu's PSD as it opened, for the `#<n>B` its first save keeps ([`DiscCraftApp::keep_before`]).
+    pub(crate) before: Option<Opened>,
+}
+
+/// M6.1615: the bytes of a menu's PSD as it opened in the other app (at most [`MOST_HELD`]).
+#[derive(Clone, PartialEq)]
+pub(crate) struct Opened(Vec<u8>);
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Opened({} bytes)", self.0.len())
+    }
 }
 
 /// A Craft app's program: its environment variable, the usual install folders (`ArtCraft\<App>`), or the PATH.
@@ -226,6 +238,10 @@ const TEMP: &str = "_temp";
 
 /// The most versions of a menu's PSD that are looked through for the next number ([`next_kept`]).
 const MOST_KEPT: usize = 100_000;
+
+/// M6.1615: the largest menu PSD held as it opened until its first save ([`DiscCraftApp::keep_before`]); a larger one
+/// keeps its `#<n>B` as it opens.
+const MOST_HELD: u64 = 256 * 1024 * 1024;
 
 /// M6.1305: the name a menu's PSD named `name` is edited under ([`DiscCraftApp::edit_menu_in_photocraft`]): its own,
 /// without what an edit added (`Main_temp.psd#2A.psd` and `Main_temp.psd` are Main's).
@@ -395,27 +411,54 @@ impl DiscCraftApp {
         path
     }
 
-    /// M6.1305: keeps the menu as it is before it is edited in `temp`, as Encore keeps it once the edit is taken in:
-    /// `<temp>#<n>B.<ext>`, n the number of the edit ([`next_kept`]). Written as the PSD opens (PhotoCraft saves over
-    /// `temp`); an edit not saved leaves it to the next one.
-    fn keep_before(&self, temp: &Path) {
-        let before = kept_path(temp, next_kept(temp), 'B');
-        if std::fs::copy(temp, &before).is_ok() {
-            self.session.made_file(&before);
+    /// M6.1305: keeps the menu as it is before it is edited in `temp` (watched for menu `menu`), as Encore keeps it once
+    /// the edit is taken in: `<temp>#<n>B.<ext>`, n the number of the edit ([`next_kept`]). M6.1615
+    /// (docs/encore-behavior.md 9.147): as Encore's, only when a save is taken in ([`Self::keep_edited`]), so an edit not
+    /// saved leaves nothing beside `temp`: the PSD as it opened is held until then (PhotoCraft saves over `temp`). A PSD
+    /// larger than [`MOST_HELD`] is kept as it opens, as before.
+    fn keep_before(&mut self, menu: MenuId, temp: &Path) {
+        let held = std::fs::metadata(temp)
+            .ok()
+            .filter(|found| found.len() <= MOST_HELD)
+            .and_then(|_| std::fs::read(temp).ok());
+        let Some(bytes) = held else {
+            let before = kept_path(temp, next_kept(temp), 'B');
+            if std::fs::copy(temp, &before).is_ok() {
+                self.session.made_file(&before);
+            }
+            return;
+        };
+        if let Some(edit) = self
+            .external_edits
+            .iter_mut()
+            .find(|edit| edit.target == EditTarget::Menu(menu) && edit.path == temp)
+        {
+            edit.before = Some(Opened(bytes));
         }
     }
 
     /// M6.1305: keeps the menu PSD saved in `temp` as Encore keeps it, `<temp>#<n>A.<ext>`, and the menu before it as
-    /// `#<n>B` when the PSD did not open from here this time (a second save): the PSD the menu follows. The PSD to
-    /// take in: the one kept, which no later edit writes over (`temp` itself when it cannot be kept).
-    fn keep_edited(&self, menu: MenuId, temp: &Path) -> PathBuf {
+    /// `#<n>B`: the PSD as it opened for the first save after it opened from here (M6.1615, [`Self::keep_before`]), else
+    /// (a second save) the PSD the menu follows. The PSD to take in: the one kept, which no later edit writes over
+    /// (`temp` itself when it cannot be kept).
+    fn keep_edited(&mut self, menu: MenuId, temp: &Path) -> PathBuf {
         let number = next_kept(temp);
         let before = kept_path(temp, number, 'B');
-        if !before.exists()
-            && let Some(followed) = self.followed_psd(menu)
-            && std::fs::copy(&followed, &before).is_ok()
-        {
-            self.session.made_file(&before);
+        let opened = self
+            .external_edits
+            .iter_mut()
+            .find(|edit| edit.target == EditTarget::Menu(menu) && edit.path == temp)
+            .and_then(|edit| edit.before.take());
+        if !before.exists() {
+            let kept = match opened {
+                Some(Opened(bytes)) => std::fs::write(&before, bytes).is_ok(),
+                None => self
+                    .followed_psd(menu)
+                    .is_some_and(|followed| std::fs::copy(&followed, &before).is_ok()),
+            };
+            if kept {
+                self.session.made_file(&before);
+            }
         }
         let after = kept_path(temp, number, 'A');
         match std::fs::copy(temp, &after) {
@@ -475,8 +518,8 @@ impl DiscCraftApp {
         };
         match launched {
             Ok(message) => {
-                self.keep_before(&path);
-                self.watch(EditTarget::Menu(id), path);
+                self.watch(EditTarget::Menu(id), path.clone());
+                self.keep_before(id, &path);
                 self.status = message.to_owned();
             }
             Err(error) => self.status = not_opened_words(&error),
@@ -500,6 +543,7 @@ impl DiscCraftApp {
             applied: stamp(&path).map(|(time, _)| time),
             path,
             pending: None,
+            before: None,
         });
     }
 
@@ -1114,9 +1158,11 @@ mod tests {
     /// `<name>_temp.psd` in the project's folder for the other apps, a copy of the PSD it follows, which is never
     /// written to; each save taken in keeps the menu as it was before (`#<n>B`) and as saved (`#<n>A`, which the menu
     /// then follows), n from 1. A second save without opening it again keeps the one before from the menu's PSD.
+    /// M6.1615 (9.147): as Encore's, an edit not saved keeps nothing (before, its `#1B` was written as the PSD opened),
+    /// and the next save is still number 1, its `#1B` the PSD as it opened.
     #[test]
     fn a_menu_is_edited_in_a_copy_and_its_versions_are_kept() {
-        use super::{edit_base, kept_path, next_kept};
+        use super::{EditTarget, edit_base, kept_path, next_kept};
         assert_eq!(edit_base("Main.psd"), "Main");
         assert_eq!(edit_base("Main_temp.psd"), "Main");
         assert_eq!(edit_base("Main_temp.psd#12A.psd"), "Main");
@@ -1149,8 +1195,17 @@ mod tests {
         assert_eq!(kept_path(&temp, 1, 'A'), folder.join("Own_temp.psd#1A.psd"));
         assert_eq!(next_kept(&temp), 1);
 
-        // As the PSD opens, then as PhotoCraft saves it and it is taken in.
-        window.app.keep_before(&temp);
+        // As the PSD opens: nothing kept yet. Opened again without a save: still nothing, and the number is not used.
+        let open = |window: &mut crate::ui_test::Window| {
+            window.app.watch(EditTarget::Menu(menu), temp.clone());
+            window.app.keep_before(menu, &temp);
+        };
+        open(&mut window);
+        assert!(!kept_path(&temp, 1, 'B').exists(), "kept before a save");
+        open(&mut window);
+        assert!(!kept_path(&temp, 1, 'B').exists(), "kept before a save");
+        assert_eq!(next_kept(&temp), 1);
+        // Then as PhotoCraft saves it and it is taken in.
         let before = std::fs::read(&temp).unwrap();
         std::fs::write(&temp, b"saved once").unwrap();
         let kept = window.app.keep_edited(menu, &temp);

@@ -38,6 +38,9 @@ pub struct Viewer<'a> {
     pub overtaken: bool,
     /// Links followed since the last key.
     pub steps: u32,
+    /// M6.1615: the disc's override while the menu the first play shows is on screen for the first time, and ends: it
+    /// goes there in place of its end action, as on Encore's DVD (docs/encore-behavior.md 9.143).
+    first_showing: Option<Link>,
 }
 
 /// The override, when it applies: the link plays a title.
@@ -68,6 +71,7 @@ impl<'a> Viewer<'a> {
             left: None,
             overtaken: false,
             steps: 0,
+            first_showing: None,
         };
         match &project.settings.first_play {
             // Nothing is set, or there is nothing to go back to yet: the first menu, else the first title.
@@ -79,6 +83,11 @@ impl<'a> Viewer<'a> {
                 }
             }
             link => viewer.follow(&link.clone(), From::Title),
+        }
+        if let (At::Menu(id, _), Some(first)) = (viewer.at, project.first_play_menu_that_ends())
+            && id == first
+        {
+            viewer.first_showing = project.first_play_override_in_use().cloned();
         }
         viewer
     }
@@ -93,6 +102,7 @@ impl<'a> Viewer<'a> {
         self.last_menu = Some(id);
         self.queue = None;
         self.instead = None;
+        self.first_showing = None;
     }
 
     fn play(&mut self, item: PlaylistItem, chapter: u16) {
@@ -298,6 +308,11 @@ impl<'a> Viewer<'a> {
         let At::Menu(id, _) = self.at else {
             return;
         };
+        if let Some(link) = self.first_showing.take() {
+            self.instead = None;
+            self.follow(&link, From::Title);
+            return;
+        }
         let menu = &self.project.menus[&id];
         if menu.end_action == Link::Resume && self.left.is_none() && self.blu_ray() {
             // Nothing to go back to: the menu comes up again.

@@ -18,7 +18,7 @@ disccraft-cli exec <project.dcproj> <command> [params-json] [--replace]
 disccraft-cli run <project.dcproj> <script.jsonl> [--replace]
 disccraft-cli inspect <project.dcproj> [--json]
 disccraft-cli build <project.dcproj> --out <dir>
-disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
+disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja] [--fit]
 disccraft-cli build <project.dcproj> --ddp <dir>
 disccraft-cli build-from <ディスクのフォルダー | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <名前>]
 disccraft-cli bd-chapters <D: | ディスクのフォルダー | .mpls> [--playlist 1 | --all] [--json | --ogm]
@@ -55,7 +55,13 @@ disccraft-cli --version
   `CERTIFICATE`）があるときも同じように知らせる（`warning: ‹フォルダー› holds a DVD made before (VIDEO_TS) beside the Blu-ray
   built there: …`）。ビルドはそれをそのまま残す（[14.6](14-build.md#146-出力について)）。できたディスクがプロジェクトの容量より
   大きいときは、ビルドのあとの警告が 2 つの大きさと一緒に知らせる（`warning: the disc was made, but takes 4800000000 bytes, more
-  than the 4700000000 bytes of the disc chosen: …`）。ディスクは残り、ビルドは成功で終わる（終了コード 0）
+  than the 4700000000 bytes of the disc chosen: …`）。ディスクは残り、ビルドは成功で終わる（終了コード 0）。DiscCraft が
+  ビットレートを決めたビデオがあれば、どこまで下げれば入るかをノートが言う（`note: building again with --fit lowers the bit
+  rate DiscCraft chose for the video from 6740 to 6340 kbit/s, so that the disc fits`）。`--fit` を付けると、画面の
+  **収まるようにビルドし直す** と同じく、そのビットレートでビルドし直す（2 回まで。[14.6](14-build.md#146-出力について)）。
+  プロジェクトに下げたビットレートを使っているあいだは、ビルドのたびにそう言い（`note: the bit rate DiscCraft chose for the
+  video is lowered to take 1 MiB off the disc, as a build came out larger than the disc (built again once); …`）、
+  `exec <project.dcproj> disc.forgetFit` で戻す
 - `build-from` は、プロジェクトなしで、前に作ったディスクから作る（ビルドパネルの **ソース** と同じ。[14.6](14-build.md#146-出力について)）: ディスクのフォルダー（`VIDEO_TS` か `BDMV` のあるフォルダー、そのフォルダー、ドライブ）から `--iso` でイメージ、`--ddp` で DVD の DDP イメージ。イメージ（`.iso`）から `--out` でディスクのフォルダー、`--ddp` で DVD の DDP イメージ。DVD か Blu-ray かはソースのとおり。`--name` でフォルダーから作るイメージのボリューム名（なければイメージのファイル名から）。イメージから作るフォルダーの場所に、前に作ったほかの種類のディスクがあるときは、それをそのまま残し、`build` と同じ警告をビルドのあとに出す
 - `bd-chapters` は Blu-ray のプレイリストの一覧（長さ、チャプターの数、クリップ）と、いちばん長いメインのプレイリストのチャプター（始まりの時刻と長さ）を出す。
 

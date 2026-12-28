@@ -17,14 +17,15 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 
-/// How long sound-only `timeline` plays, in seconds: up to the end of its longest audio track. `None` when the length
-/// of none of its tracks can be read, or it has none.
+/// How long sound-only `timeline` plays, in seconds: up to the end of its longest audio track (M6.1619: and the black its
+/// clips keep after their sound, [`super::track_kept_end`]). `None` when the length of none of its tracks can be read, or
+/// it has none.
 #[must_use]
 pub fn sound_only_seconds(project: &Project, timeline: &Timeline) -> Option<f64> {
     timeline
         .audio
         .iter()
-        .filter_map(|track| super::track_end(project, track))
+        .filter_map(|track| super::track_kept_end(project, track))
         .filter(|end| end.is_finite() && *end > 0.0)
         .fold(None, |longest: Option<f64>, end| {
             Some(longest.map_or(end, |longest| longest.max(end)))
@@ -309,6 +310,18 @@ pub fn with_black_for_sound<'a>(
     Ok(Cow::Owned(made))
 }
 
+/// M6.1614: whether `path` is a black video that a build's [`super::as_built`] made in its cache: the one a timeline of sound
+/// alone plays ([`with_black_for_sound`]), or the black after a DVD's video ([`with_black_after_video`]), as [`black_file`]
+/// and the black in a clip's shape name them. An HD Blu-ray's title makes such black as it makes a gap's, and Keep Source
+/// Video has nothing of the project's to copy in it.
+#[must_use]
+pub fn is_built_black(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".black.m2v"))
+        .is_some_and(|seed| seed.len() == 16 && seed.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 /// The black video of `frames` frames with a GOP at each of `chapters`, in `cache_dir`: made when it is not there yet.
 fn black_file(
     cache_dir: &Path,
@@ -452,6 +465,13 @@ mod tests {
         let built = with_black_for_sound(&project, &cache)?;
         let video = built.timeline(timeline).ok_or("timeline")?.video;
         let path = &built.assets.get(&video).ok_or("asset")?.path;
+        // M6.1614: known for the build's own black, and not for the project's files.
+        assert!(super::is_built_black(std::path::Path::new(path)), "{path}");
+        assert!(!super::is_built_black(&wav));
+        assert!(!super::is_built_black(
+            &cache.join("0123456789abcdef.black.m2v.part")
+        ));
+        assert!(!super::is_built_black(&cache.join("film.black.m2v")));
         let stream = std::fs::read(path)?;
         let pictures = stream
             .windows(4)

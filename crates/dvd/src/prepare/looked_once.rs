@@ -85,6 +85,7 @@ fn project(path: &Path, clips: u32) -> Result<(Project, TimelineId), Box<dyn Err
         start: 15 * clip,
         trim_start: from(clip),
         trim_end: Some(from(clip) + 15),
+        end_gap: 0,
     };
     let timeline = project.timeline_mut(id).ok_or("no timeline")?;
     timeline.more_video = vec![asset; usize::try_from(clips)?.saturating_sub(1)];

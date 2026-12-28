@@ -18,7 +18,7 @@ disccraft-cli exec <project.dcproj> <command> [params-json] [--replace]
 disccraft-cli run <project.dcproj> <script.jsonl> [--replace]
 disccraft-cli inspect <project.dcproj> [--json]
 disccraft-cli build <project.dcproj> --out <dir>
-disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
+disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja] [--fit]
 disccraft-cli build <project.dcproj> --ddp <dir>
 disccraft-cli build-from <disc folder | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <name>]
 disccraft-cli bd-chapters <D: | disc folder | .mpls> [--playlist 1 | --all] [--json | --ogm]
@@ -56,7 +56,13 @@ disccraft-cli --version
   ‹folder› holds a DVD made before (VIDEO_TS) beside the Blu-ray built there: …`): the build leaves it as it is
   ([14.6](14-build.md#146-about-output)). When the disc that came out is larger than the project's capacity, a warning
   after the build says so with both sizes (`warning: the disc was made, but takes 4800000000 bytes, more than the
-  4700000000 bytes of the disc chosen: …`); the disc stays, and the build ends well (exit code 0).
+  4700000000 bytes of the disc chosen: …`); the disc stays, and the build ends well (exit code 0). When DiscCraft chose
+  the bit rate of video on it, a note says what lower rate makes it fit (`note: building again with --fit lowers the bit
+  rate DiscCraft chose for the video from 6740 to 6340 kbit/s, so that the disc fits`). With `--fit`, the build is made
+  again at that rate (at most twice), as **Build Again to Fit** does in the window
+  ([14.6](14-build.md#146-about-output)). While the lower rate is used for the project, each build says so (`note: the
+  bit rate DiscCraft chose for the video is lowered to take 1 MiB off the disc, as a build came out larger than the disc
+  (built again once); …`), and `exec <project.dcproj> disc.forgetFit` takes it back.
 - `build-from` makes a disc from a disc made before, without a project (as the Build panel's **Source**: [14.6](14-build.md#146-about-output)): from a disc folder (a folder holding `VIDEO_TS` or `BDMV`, that folder, or a drive) an image with `--iso` or a DVD's DDP image with `--ddp`; from an image (`.iso`) a disc folder with `--out` or a DVD's DDP image with `--ddp`. A DVD or a Blu-ray, as the source is. `--name` gives the volume name of an image made from a folder (else it is made from the image's file name). A folder made from an image in a folder that holds a disc of the other kind made before leaves it as it is, and a warning says so after the build, as `build` does
 - `bd-chapters` lists Blu-ray playlists (length, number of chapters, clips) and the chapters of the longest main
   playlist (start times and lengths).

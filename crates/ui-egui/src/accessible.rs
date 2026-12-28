@@ -4218,6 +4218,66 @@ mod tests {
         chapters_alone_have_their_sheet_and_move_together(&mut window, made);
     }
 
+    /// M6.1615, as in Encore CS6 (docs/encore-behavior.md 9.145): a pick whip (the timeline's End Action's) dropped on a
+    /// chapter's flag links to the chapter; dropped on the subtitle clip under the flag, on the ruler above it, or just
+    /// beside it, it links nothing. Before, a drop anywhere a few points either side of the chapter's time linked.
+    #[test]
+    fn a_pick_whip_links_to_a_chapter_on_its_flag_alone() {
+        use crate::flowchart::{NodeId as FlowNode, Port};
+        use crate::pickwhip::PickWhip;
+        let (_dir, mut window, made) = several_clips();
+        let second = 254_016_000_000_i64;
+        let _ = window.run(
+            "timeline.addChapter",
+            json!({ "timeline": made.timeline.0, "time": 4 * second }),
+        );
+        let _ = window.settle();
+        let end_action = |window: &Window| {
+            let found = window.app.session.project.timeline(made.timeline).unwrap();
+            found.end_action.clone()
+        };
+        let drop_at = |window: &mut Window, at: egui::Pos2| {
+            egui::DragAndDrop::set_payload(
+                &window.ctx,
+                PickWhip(Port::EndAction(FlowNode::Timeline(made.timeline))),
+            );
+            let _ = window.pass(vec![egui::Event::PointerMoved(at)]);
+            let _ = window.pass(vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            egui::DragAndDrop::clear_payload(&window.ctx);
+            let _ = window.pass(vec![egui::Event::PointerGone]);
+            let _ = window.settle();
+        };
+        let before = end_action(&window);
+        let flag = flag_of(&window, "Chapter 2");
+        // "Again" (3 to 5 s) is under the flag at 4 s.
+        let under = egui::pos2(flag.x, clip_rect(&window, AGAIN).center().y);
+        for (place, at) in [
+            ("the clip under the flag", under),
+            ("the ruler above the flag", flag - egui::vec2(0.0, 12.0)),
+            ("beside the flag", flag + egui::vec2(6.0, 0.0)),
+        ] {
+            drop_at(&mut window, at);
+            assert_eq!(
+                end_action(&window),
+                before,
+                "a drop on {place} links nothing"
+            );
+        }
+        drop_at(&mut window, flag);
+        assert_eq!(
+            end_action(&window),
+            disccraft_project::Link::Timeline {
+                id: made.timeline,
+                chapter: 1
+            }
+        );
+    }
+
     /// Where the `nth` clip named `name` is (0 the first).
     fn nth_clip_rect(window: &Window, name: &str, nth: usize) -> egui::Rect {
         clips_told(window)
@@ -5457,5 +5517,111 @@ mod tests {
         assert!(matches!(kept(&window), 14..=16), "{}", kept(&window));
         let _ = window.press(Key::Z, Modifiers::COMMAND);
         assert_eq!(kept(&window), 30);
+    }
+
+    /// M6.1619: the black an audio clip keeps after its sound (a shorter sound put in the place of the one the title was
+    /// as long as, docs/encore-behavior.md 9.146) is the end of that clip in the Timeline Viewer, as in Encore CS6: the
+    /// clip reaches to where it ended (the title's whole frames), the timeline is as long as before, and the clip's out edge
+    /// dragged into the black changes nothing; the clip taken off, the timeline is as long as its video. (Before, M6.1605,
+    /// the black was the timeline's, after its video: the clip ended with its sound, and the timeline kept its length
+    /// without it.)
+    #[test]
+    fn the_black_an_audio_clip_keeps_is_the_end_of_it() {
+        use disccraft_mpeg2venc::encoder::FrameRate as Rate;
+        let dir = disccraft_test_support::TempDir::new("sound-black-end").unwrap();
+        let film = dir.join("film.m2v");
+        std::fs::write(
+            &film,
+            crate::title_formats::tests::progressive_720(Rate::Fps29_97, 30),
+        )
+        .unwrap();
+        // 3 seconds and 1 second of quiet 48 kHz mono sound.
+        let wav = |name: &str, samples: u32| {
+            let mut wav = Vec::new();
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            for field in [16_u32, 0x0001_0001, 48_000, 96_000, 0x0010_0002] {
+                wav.extend_from_slice(&field.to_le_bytes());
+            }
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&(samples * 2).to_le_bytes());
+            wav.resize(wav.len() + samples as usize * 2, 0);
+            let path = dir.join(name);
+            std::fs::write(&path, wav).unwrap();
+            path
+        };
+        let (song, short) = (wav("song.wav", 144_000), wav("short.wav", 48_000));
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        window.runtime_keys = true;
+        let _ = window.run("file.new", json!({ "kind": "dvd" }));
+        let video = window.run("asset.import", json!({ "path": film }))["asset"]
+            .as_u64()
+            .unwrap();
+        let tune = window.run("asset.import", json!({ "path": song }))["asset"]
+            .as_u64()
+            .unwrap();
+        let made = window.run("timeline.create", json!({ "asset": video, "name": "Main" }));
+        let id = made["timeline"].as_u64().unwrap();
+        let _ = window.run(
+            "timeline.addAudioTrack",
+            json!({ "timeline": id, "asset": tune }),
+        );
+        let timeline = disccraft_project::TimelineId(id);
+        window.app.select(Selection::Timeline(timeline));
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle_media();
+        assert!(window.settle_timeline(id));
+        let frame = 1001.0 / 30_000.0;
+        let clip = |window: &Window| -> egui::Rect {
+            let told = window.told();
+            let things = on_canvas(window, "Main, Timeline");
+            let (node, ..) = things
+                .iter()
+                .find(|(_, name, _)| name.ends_with(", Audio 1"))
+                .unwrap_or_else(|| panic!("no audio clip: {things:?}"));
+            let (_, found) = told.iter().find(|(told, _)| told == node).unwrap();
+            let b = found.bounds().unwrap();
+            egui::Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            )
+        };
+        let whole = clip(&window);
+        let _ = window.run("asset.setPath", json!({ "asset": tune, "path": short }));
+        let _ = window.settle_media();
+        assert!(window.settle_timeline(id));
+        let kept = |window: &Window| {
+            let found = window.app.session.project.timeline(timeline).unwrap();
+            (found.end_gap, found.audio[0].end_gap)
+        };
+        assert_eq!(kept(&window), (0, 60));
+        let seconds = window.app.timeline_seconds(timeline);
+        assert!((seconds - 89.0 * frame).abs() < 1e-6, "{seconds}");
+        // (To the 89 frames of the title, from the 89.91 of the sound it had.)
+        let (_, pps) = crate::timeline_view::view_scroll(&window.ctx, timeline).unwrap();
+        let at = clip(&window);
+        let lost = 0.91 * frame * pps;
+        assert!(
+            (at.min.x - whole.min.x).abs() < 1.5
+                && (at.max.x - whole.max.x + lost as f32).abs() < 1.5,
+            "{at:?} {whole:?}"
+        );
+        // Its out edge dragged into the black: nothing changes.
+        let label = window.app.session.undo_label().map(str::to_owned);
+        let edge = egui::pos2(at.max.x - 1.0, at.center().y);
+        let _ = window.drag(edge, edge - egui::vec2((15.0 * frame * pps) as f32, 0.0));
+        assert_eq!(kept(&window), (0, 60));
+        assert_eq!(window.app.session.undo_label().map(str::to_owned), label);
+        // The clip taken off: as long as the video.
+        let _ = window.run(
+            "timeline.removeAudioClip",
+            json!({ "timeline": id, "track": 0, "clip": 0 }),
+        );
+        let _ = window.settle();
+        let seconds = window.app.timeline_seconds(timeline);
+        assert!((seconds - 30.0 * frame).abs() < 1e-6, "{seconds}");
     }
 }

@@ -321,10 +321,10 @@ afterwards changes nothing).
 
 Press the circle on the left of a link field (the pick whip) and drag: a line runs from the circle to the pointer, its
 colour mixed with what lies under it as Encore's is. Over an item in the Project panel, a box in the Flowchart, a
-chapter marker or a menu button the destination is marked (a row shaded and framed, a box edged in gold, a marker's
+chapter marker's flag or a menu button the destination is marked (a row shaded and framed, a box edged in gold, a marker's
 flag framed in black, a button lit and framed); let go there to link
 ([6.5](06-timelines.md#65-end-action-override-remote-menu)). Over something that cannot be a destination (an audio
-asset, the disc, a timeline's clips, a menu off its buttons and the like) the pointer shows a no-entry sign; letting go
+asset, the disc, a timeline's clips (under a chapter marker's flag too), a menu off its buttons and the like) the pointer shows a no-entry sign; letting go
 there changes nothing. Over the Project panel's list anywhere but a row it links to (a row that cannot be the
 destination, or the list's empty part), the list is framed inside its edges, as in Encore.
 

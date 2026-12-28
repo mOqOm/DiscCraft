@@ -325,6 +325,7 @@ mod tests {
             start: index * 53,
             trim_start: 100,
             trim_end: Some(153),
+            end_gap: 0,
         };
         let first = clip(0);
         let track = AudioTrack {
@@ -335,6 +336,7 @@ mod tests {
             trim_start: first.trim_start,
             trim_end: first.trim_end,
             more: (1..9).map(clip).collect(),
+            end_gap: 0,
         };
         let mut project = Project::default();
         let id = project.add_empty_timeline(None).unwrap();

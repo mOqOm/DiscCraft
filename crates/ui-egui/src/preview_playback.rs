@@ -31,6 +31,9 @@ thread_local! {
     /// behind (a clip not shown up to its last picture), and to say what was shown.
     pub(crate) static SHOWN: std::cell::RefCell<Vec<(Option<f64>, f64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// M6.1621: how many times a title the preview played has ended by itself on this thread (the VM told, its end action
+    /// runs): for a test to tell what closed a Blu-ray's pop-up menu (a new play of the title begins with it closed).
+    pub(crate) static ENDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// プレビューで再生しているタイトル。
@@ -82,6 +85,8 @@ pub(crate) struct PreviewPlayback {
     next: Option<NextUp>,
     /// The project's revision that `next` was made ready for.
     revision: u64,
+    /// M6.1621: whether it was paused (its `player` let go, the picture kept): when it is not any more, it plays on from there.
+    paused: bool,
     /// Whether it was made ready before it played.
     #[cfg(test)]
     pub(crate) was_ready: bool,
@@ -1623,6 +1628,16 @@ impl DiscCraftApp {
             drop(playback.player.take());
             playback.out = None;
             playback.next = None;
+            playback.paused = true;
+            return;
+        }
+        // M6.1621: no longer paused, but not by Play (which plays it again from there): a key of the remote, which goes on
+        // playing (the pop-up menu's, the arrows and Enter in it, a chapter key or number that leaves the title where it is).
+        // It plays on from there as with Play: it stood still, the bar showing it playing (Play could not be pressed).
+        if playback.paused {
+            self.preview_resume = self.preview_position();
+            self.preview_playback = None;
+            ctx.request_repaint();
             return;
         }
         // M6.1528: the output is gone: the sound comes back on the device there is now, from here.
@@ -1684,6 +1699,8 @@ impl DiscCraftApp {
             if chapter < chapters {
                 self.preview_chapter(chapter.saturating_add(1));
             } else {
+                #[cfg(test)]
+                ENDED.with(|ended| ended.set(ended.get().saturating_add(1)));
                 self.send_remote(RemoteKey::Finish);
             }
             ctx.request_repaint();
@@ -1769,7 +1786,11 @@ impl DiscCraftApp {
                     }
                 }
                 // タイトルの終わり: VM がエンドアクションへ進む（同じタイトルに戻れば、また頭から再生する）。
-                Follows::End => self.send_remote(RemoteKey::Finish),
+                Follows::End => {
+                    #[cfg(test)]
+                    ENDED.with(|ended| ended.set(ended.get().saturating_add(1)));
+                    self.send_remote(RemoteKey::Finish);
+                }
             }
             self.preview_goes_on(ctx);
             ctx.request_repaint();
@@ -2055,6 +2076,7 @@ impl DiscCraftApp {
             follows: Follows::End,
             next: None,
             revision: self.session.revision,
+            paused: false,
             #[cfg(test)]
             was_ready: false,
         };
@@ -3355,6 +3377,7 @@ mod tests {
                 start: 0,
                 trim_start: 0,
                 trim_end: None,
+                end_gap: 0,
             },
             AudioTrack {
                 more: Vec::new(),
@@ -3364,6 +3387,7 @@ mod tests {
                 start: 0,
                 trim_start: 0,
                 trim_end: None,
+                end_gap: 0,
             },
         ];
         // M6.257: a player that prefers a language takes the first track in it; without one (or a track in
@@ -3720,20 +3744,17 @@ mod soft_edge_tests {
     }
 }
 
-/// M6.624: a tester saw the title stop for a moment when the Blu-ray pop-up opened in the preview (the first time:
-/// its page was drawn on the window's thread, 1.8 s on the tester's PSD pop-up). Once a title with a pop-up plays,
-/// its page is made on a thread of its own before Pop-up Menu is pressed, and the pass that opens it draws it at
-/// once. Skipped without the tests' video (made by the tests that use ffmpeg).
+/// The Project Preview of a Blu-ray whose title (the tests' 4-second colour bars, made without ffmpeg) has a pop-up menu, and
+/// plays again and again (its end action); once the pop-up is made and the title's picture shown. M6.1621: of
+/// [`a_titles_popup_is_ready_before_it_is_opened`], for the tests after it. With the folder of the bars, and the hash of the
+/// pop-up's page.
 #[cfg(test)]
-#[test]
-fn a_titles_popup_is_ready_before_it_is_opened() {
+fn popup_title(name: &str) -> (disccraft_test_support::TempDir, crate::ui_test::Window, u64) {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use serde_json::json;
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/fixtures/ntsc_bars.m2v");
-    if !fixture.is_file() {
-        return;
-    }
+    let dir = disccraft_test_support::TempDir::new(name).unwrap();
+    let fixture = dir.join("ntsc_bars.m2v");
+    disccraft_test_support::made::bars(&fixture).unwrap();
     let mut window = crate::ui_test::Window::new();
     let _ = window.run("disc.setKind", json!({ "kind": "bluRay" }));
     let asset = window.run("asset.import", json!({ "path": fixture }))["asset"]
@@ -3775,9 +3796,6 @@ fn a_titles_popup_is_ready_before_it_is_opened() {
     let hash = window.app.picture_hash(&page);
     // The title plays; its pop-up is made meanwhile, without being asked for. M6.1369: and until the title's picture is
     // shown, which the pop-up is drawn over: on a busy machine the pop-up was ready before the title's first picture.
-    let shows_title = |window: &crate::ui_test::Window| {
-        (window.app.preview_playback.as_ref()).is_some_and(|playback| playback.frame.is_some())
-    };
     let started = std::time::Instant::now();
     while !window.app.popup_pages.is_ready(&window.ctx, hash) || !shows_title(&window) {
         assert!(
@@ -3787,15 +3805,180 @@ fn a_titles_popup_is_ready_before_it_is_opened() {
         let _ = window.pass(Vec::new());
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
+    (dir, window, hash)
+}
+
+/// Whether the preview shows its title's picture.
+#[cfg(test)]
+fn shows_title(window: &crate::ui_test::Window) -> bool {
+    (window.app.preview_playback.as_ref()).is_some_and(|playback| playback.frame.is_some())
+}
+
+/// M6.1621: how many times a title the preview played has ended by itself on this thread ([`ENDED`]).
+#[cfg(test)]
+fn titles_ended() -> usize {
+    ENDED.with(std::cell::Cell::get)
+}
+
+/// M6.624: a tester saw the title stop for a moment when the Blu-ray pop-up opened in the preview (the first time:
+/// its page was drawn on the window's thread, 1.8 s on the tester's PSD pop-up). Once a title with a pop-up plays,
+/// its page is made on a thread of its own before Pop-up Menu is pressed, and the pass that opens it draws it at
+/// once. M6.1617: of the tests' colour bars, made without ffmpeg (it was skipped, without a word, when the bars the tests
+/// that use ffmpeg make were not there). M6.1621: the key opens it at once; a title that ends in the pass after that plays
+/// again with it closed, as on the disc ([`a_pop_up_opened_as_its_title_ends_closes_as_it_plays_again`]), and the key is
+/// pressed again then (once on a busy computer, that pass was the one where the 4-second title ended, and the pop-up was
+/// found closed).
+#[cfg(test)]
+#[test]
+fn a_titles_popup_is_ready_before_it_is_opened() {
+    let (_dir, mut window, hash) = popup_title("popup-ready");
     assert!(window.app.preview.popup.is_none(), "not opened yet");
-    window.app.send_remote(crate::monitor::RemoteKey::Popup);
-    let _ = window.pass(Vec::new());
-    assert!(window.app.preview.popup.is_some());
+    let started = std::time::Instant::now();
+    loop {
+        let ended = titles_ended();
+        window.app.send_remote(crate::monitor::RemoteKey::Popup);
+        assert!(window.app.preview.popup.is_some(), "the key opened it");
+        let _ = window.pass(Vec::new());
+        if window.app.preview.popup.is_some() {
+            break;
+        }
+        assert!(
+            titles_ended() > ended,
+            "the pop-up closed, and its title did not end"
+        );
+        while !shows_title(&window) {
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "the title was not shown again"
+            );
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
     assert_eq!(
         window.app.menu_texture.as_ref().map(|cached| cached.hash),
         Some(!hash),
         "the pass that opened the pop-up drew it"
     );
+}
+
+/// M6.1621: what once closed the pop-up of [`a_titles_popup_is_ready_before_it_is_opened`] on a busy computer, in its own
+/// time: Pop-up Menu pressed as the title reaches its end, before the pass that sees it there. The key opens it; the pass
+/// after it tells the VM that the title has ended, and its end action plays it again from its start with its pop-up closed,
+/// as the built disc does (a playlist begins with it closed: the engine's `a_pop_up_closes_where_a_play_of_its_title_ends`).
+#[cfg(test)]
+#[test]
+fn a_pop_up_opened_as_its_title_ends_closes_as_it_plays_again() {
+    #![allow(clippy::unwrap_used)]
+    let (_dir, mut window, _) = popup_title("popup-at-the-end");
+    // The title plays from a moment before its end.
+    let length = f64::from(disccraft_test_support::made::BARS_FRAMES) * 1001.0 / 30_000.0;
+    window.app.preview_resume = Some(length - 0.3);
+    window.app.preview_playback = None;
+    let started = std::time::Instant::now();
+    while !shows_title(&window) {
+        assert!(
+            started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+            "the title was not shown"
+        );
+        let _ = window.pass(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    window.app.send_remote(crate::monitor::RemoteKey::Popup);
+    assert!(window.app.preview.popup.is_some(), "the key opened it");
+    // Its player plays to the end, with no pass meanwhile.
+    let ended = |window: &crate::ui_test::Window| {
+        (window.app.preview_playback.as_ref())
+            .and_then(|playback| playback.player.as_ref())
+            .is_none_or(|player| player.status() == PlayerStatus::Ended)
+    };
+    while !ended(&window) {
+        assert!(
+            started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+            "the title did not end"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let before = titles_ended();
+    let _ = window.pass(Vec::new());
+    assert_eq!(titles_ended(), before + 1, "the pass saw the title end");
+    assert!(
+        window.app.preview.popup.is_none(),
+        "it plays again with its pop-up closed"
+    );
+    assert_eq!(window.app.preview.title, Some((1, 1)));
+    let again = window
+        .app
+        .preview_playback
+        .as_ref()
+        .map(|playback| playback.at);
+    assert_eq!(again, Some((1, 1)), "the title plays again");
+}
+
+/// M6.1621: a key of the remote pressed while the title is paused (Pop-up Menu, as its button in the window presses it) plays
+/// the title on from where it was paused, as Play does. It stood still (its player let go by the pause), the bar showing it
+/// playing: Pause could be pressed and Play not.
+#[cfg(test)]
+#[test]
+fn a_key_pressed_while_the_title_is_paused_plays_it_on() {
+    #![allow(clippy::unwrap_used)]
+    let (_dir, mut window, _) = popup_title("popup-paused");
+    let started = std::time::Instant::now();
+    while !window
+        .app
+        .preview_position()
+        .is_some_and(|at| (0.5..2.0).contains(&at))
+    {
+        assert!(
+            started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+            "the title did not play"
+        );
+        let _ = window.pass(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    window.app.preview_paused = true;
+    let _ = window.pass(Vec::new());
+    let paused = window.app.preview_position().unwrap();
+    let let_go =
+        (window.app.preview_playback.as_ref()).is_some_and(|playback| playback.player.is_none());
+    assert!(let_go, "paused: its player let go, the picture kept");
+    window.app.press_remote(crate::monitor::RemoteKey::Popup);
+    assert!(window.app.preview.popup.is_some(), "the key opened it");
+    assert!(!window.app.preview_paused, "the key plays the title on");
+    let _ = window.pass(Vec::new());
+    let plays =
+        (window.app.preview_playback.as_ref()).is_none_or(|playback| playback.player.is_some());
+    assert!(plays, "the title stood still at {paused} s");
+    // From where it was paused (unless it played on to its end meanwhile, on a busy computer).
+    let ended = titles_ended();
+    let mut first = None;
+    while titles_ended() == ended
+        && !window
+            .app
+            .preview_position()
+            .is_some_and(|at| at > paused + 0.1)
+    {
+        assert!(
+            started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+            "the title did not play on from {paused} s"
+        );
+        let _ = window.pass(Vec::new());
+        first = first.or_else(|| {
+            (window.app.preview_playback.as_ref())
+                .filter(|playback| playback.player.is_some())
+                .and_then(|playback| playback.frame.as_ref())
+                .map(|(_, at)| *at)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    if titles_ended() == ended
+        && let Some(first) = first
+    {
+        assert!(
+            first > paused - 0.05,
+            "it played again from {first} s, paused at {paused} s"
+        );
+    }
 }
 
 /// M6.1363: a chapter whose end action plays it again plays again and again in the preview, as on the disc, until the remote

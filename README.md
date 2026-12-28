@@ -46,7 +46,9 @@ In development (0.1.0). What works now:
 - Timeline: one title from several video clips butted together (a dropped clip goes after the clips so far with a chapter at the
   join; MPEG-2 that goes on the disc as it is is trimmed at GOP starts, and sources that need converting and HD are joined at
   build time too and trimmed to the frame), chapter points, audio and subtitle tracks (a timeline's color set picks the subtitle
-  colors; a subtitle clip can be deleted, cut, copied and pasted on its own, as in Encore), end actions, remote menu, playback
+  colors; a subtitle clip can be deleted, cut, copied and pasted on its own, as in Encore, and has a text frame of its own),
+  still clips, timelines of sound alone, several clips chosen together to move, trim or delete, end actions (each chapter's
+  too), remote menu, playback
   (Space, with audio; the speaker in the track header picks which audio track the monitor plays. A video whose picture cannot be
   decoded still plays its sound, and the monitor says why).
 - Navigation: first play, title button, slideshows (Encore's transitions with their options, its sixteen pans with zoom; a slide's name and description can become a subtitle), playlists, chapter

@@ -165,6 +165,7 @@ fn a_trimmed_audio_clip_is_that_part_of_its_file() {
             start: 60,
             trim_start: 60,
             trim_end: None,
+            end_gap: 0,
         }],
         ..AudioTrack::of(first)
     });
@@ -214,6 +215,7 @@ fn a_trimmed_audio_clip_is_that_part_of_its_file() {
                 start: 60,
                 trim_start: 60,
                 trim_end: None,
+                end_gap: 0,
             }],
             ..AudioTrack::of(first)
         });
@@ -251,6 +253,7 @@ fn a_trimmed_audio_clip_is_that_part_of_its_file() {
                 start: 60,
                 trim_start: 60,
                 trim_end: None,
+                end_gap: 0,
             }],
             ..AudioTrack::of(sound)
         });

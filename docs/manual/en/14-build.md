@@ -65,6 +65,9 @@ field (the **Custom size** field in the disc's Properties).
 > - For DVD9 with a manual Layer Break, rows appear for each layer. Layer 0 goes up to the break, with a maximum of
 >   2,086,912 sectors (4,076 MiB); Layer 1 must be less than or equal to Layer 0. If it does not fit, the project check
 >   warns
+> - After **Build Again to Fit** ([14.6](#146-about-output)), a line under the bar says that the bit rate DiscCraft chose
+>   for the video is lowered and by how much that makes the disc smaller, beside **Use the Usual Bit Rate**, which takes it
+>   back
 > - **DVD-ROM Content** / **BD-ROM Content**: Choose a folder via **Browse…** (or **File ▸ Select DVD-ROM Folder…**) to include its files and folders in the
 >   disc root, alongside `VIDEO_TS` / `BDMV` (e.g., manuals or photos for PC viewing). This reduces the capacity
 >   available for video. Use **Clear** to remove it. A single file must be under 4 GB, and folders up to 7 levels deep.
@@ -177,6 +180,27 @@ until the build finishes (including key operations and file drops).
   larger than a dual-layer DVD cannot be made: the build stops and says the size (what was converted stays for the next
   build). A build from a disc made before (**Source**) is not held against the project's size. When a disc is written,
   what counts is the disc in the recorder: one too small is refused before anything is written
+- When the disc came out larger and DiscCraft chose the bit rate of video on it (the automatic bit rate: not video that
+  goes on the disc as it is, nor video given a preset in **Transcode Settings**), the dialog also says how a lower one
+  makes it fit (**DiscCraft can lower the bit rate it chose for the video from ‹rate› to ‹rate› and build the disc again
+  so that it fits. The disc made now is replaced once the video has been converted again: if that build is stopped or
+  fails before then, this one stays.**), beside **Build Again to Fit**. Nothing is built again until it is clicked. It
+  takes at least what the disc took too much, and half a percent of the disc more, off the room of the video converted
+  at that rate, and builds the disc again where it was asked for, converting that video again. The disc made before goes as with
+  any build: an image is put in its place once the new one is whole, and a folder is cleaned once the conversions are
+  done, so the disc that does not fit stays when that build is stopped or fails before then. When the disc built again
+  does not fit either, the dialog can offer to lower the rate once more. Where nothing DiscCraft chose can be lowered, or
+  lowering it is not enough, the dialog says only that the disc does not fit
+- The lower rate is kept on this computer, with the media cache ([18.5](18-preferences.md#185-media)), not in the
+  project's file. The estimate, Project Check and the builds after it use it, and the next build converts nothing again.
+  It is not used when the project changes what the rate is worked out of (a title, clip or file more or less, a file
+  changed, another size or kind of disc), and it is used again when the project is as it was. While it is used, the
+  Build panel's Disc Info says so (**The bit rate DiscCraft chose for the video is lowered to take ‹size› off the disc,
+  as a build came out larger than the disc.**) with **Use the Usual Bit Rate**, which takes it back: the next build
+  converts the video at the usual rate again (or takes what was converted at it before from the cache). **Clean** in
+  Preferences ▸ Media forgets it too. On the command line, `disccraft-cli build --fit` builds again
+  ([20](20-command-line.md#20-command-line-and-scripts)), and `disc.forgetFit` takes it back
+  ([25](25-commands.md#25-command-reference))
 - A folder build takes away only the disc of its own kind. A Blu-ray built in a folder that holds a DVD made before
   (`VIDEO_TS`, `AUDIO_TS`), or a DVD built in one that holds a Blu-ray (`BDMV`, `CERTIFICATE`), leaves that disc as it
   is, as it may be the only copy of it (folders with no file in them, an empty `AUDIO_TS`, are no disc). The status bar says so as the build begins (**Build started / ‹folder› also

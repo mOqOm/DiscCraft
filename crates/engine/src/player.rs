@@ -3000,7 +3000,7 @@ mod tests {
     #[test]
     fn a_video_without_a_readable_picture_plays_its_sound() {
         let Some(video) = mpeg4_part2_fixture() else {
-            eprintln!("no ffmpeg for the MPEG-4 Part 2 fixture; skipping");
+            disccraft_test_support::skipped("no ffmpeg for the MPEG-4 Part 2 fixture");
             return;
         };
         let wait = |what: &str, done: &dyn Fn() -> bool| {
@@ -3078,7 +3078,9 @@ mod tests {
         let video =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/h264_1080i.mkv");
         if !video.is_file() {
-            eprintln!("h264_1080i.mkv fixture not found; skipping");
+            disccraft_test_support::skipped(
+                "no target/fixtures/h264_1080i.mkv (made by the Blu-ray tests with ffmpeg)",
+            );
             return;
         }
         let player = Player::start_sized(video, None, 0.5, 30.0, Some((480, 270)));
@@ -3104,16 +3106,14 @@ mod tests {
         assert!(frame.rgb.iter().filter(|byte| **byte > 40).count() > frame.rgb.len() / 4);
     }
 
-    /// M12.19: still frames are decoded off the caller's thread; a request replaces the one still waiting.
+    /// M12.19: still frames are decoded off the caller's thread; a request replaces the one still waiting. M6.1617: of
+    /// the tests' video, made without ffmpeg (as the player's other tests that read one).
     #[test]
     fn the_loader_decodes_the_newest_request_on_its_own_thread() {
         use super::{FrameLoader, FrameRequest};
-        let video =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/ntsc.m2v");
-        if !video.is_file() {
-            eprintln!("ntsc.m2v fixture not found; skipping");
-            return;
-        }
+        let dir = disccraft_test_support::TempDir::new("frame-loader").expect("a folder");
+        let video = dir.join("ntsc.m2v");
+        disccraft_test_support::made::video(&video).expect("the tests' video");
         let loader = FrameLoader::new();
         assert!(!loader.busy() && loader.take().is_none());
         let request = |path: &PathBuf, frame: i64| FrameRequest {
@@ -3370,6 +3370,7 @@ mod tests {
                 start: 5,
                 trim_start: 1,
                 trim_end: None,
+                end_gap: 0,
             }],
             ..AudioTrack::of(first)
         };
@@ -3407,6 +3408,7 @@ mod tests {
                 start: 25,
                 trim_start: 0,
                 trim_end: None,
+                end_gap: 0,
             }],
             ..AudioTrack::of(first)
         };
@@ -3926,16 +3928,10 @@ mod tests {
 
     #[test]
     fn sound_comes_with_the_picture() {
-        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("fixtures");
-        let (video, audio) = (fixtures.join("ntsc.m2v"), fixtures.join("ntsc.wav"));
-        if !video.is_file() || !audio.is_file() {
-            println!("skipped: no fixture");
-            return;
-        }
+        let dir = disccraft_test_support::TempDir::new("player-sound").expect("a folder");
+        let (video, audio) = (dir.join("ntsc.m2v"), dir.join("ntsc.wav"));
+        disccraft_test_support::made::video(&video).expect("the tests' video");
+        disccraft_test_support::made::tone(&audio).expect("the tests' sound");
         let mut player = Player::start_with_audio(
             video,
             Some(PlayerAudio {
@@ -3969,16 +3965,9 @@ mod tests {
 
     #[test]
     fn a_file_without_sound_plays_silently() {
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("fixtures")
-            .join("ntsc.m2v");
-        if !fixture.is_file() {
-            println!("skipped: no fixture");
-            return;
-        }
+        let dir = disccraft_test_support::TempDir::new("player-silent").expect("a folder");
+        let fixture = dir.join("ntsc.m2v");
+        disccraft_test_support::made::video(&fixture).expect("the tests' video");
         let mut player = Player::start_with_audio(
             fixture.clone(),
             Some(PlayerAudio {
@@ -4037,16 +4026,9 @@ mod tests {
 
     #[test]
     fn frames_come_and_stop_ends_the_worker() {
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("fixtures")
-            .join("ntsc.m2v");
-        if !fixture.is_file() {
-            println!("skipped: no fixture");
-            return;
-        }
+        let dir = disccraft_test_support::TempDir::new("player-frames").expect("a folder");
+        let fixture = dir.join("ntsc.m2v");
+        disccraft_test_support::made::video(&fixture).expect("the tests' video");
         let mut player = Player::start(fixture, 1.0, 29.97);
         let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
         let mut frame = None;

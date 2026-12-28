@@ -615,7 +615,8 @@ the menu background (Motion Menu). Full details on loops, audio, and hidden laye
   > - PSD stored in `<project>.menus/`
   > - As in Encore, each save taken in keeps the version before as `<name>_temp.psd#<n>B.psd` and the saved one as
   >   `<name>_temp.psd#<n>A.psd` (n = 1, 2…). The menu then uses `#<n>A`, which stays as it is when the next edit
-  >   writes `_temp.psd` again. **Edit ▸ Undo** takes a reload back in one step
+  >   writes `_temp.psd` again. An edit closed without a save keeps nothing beside `_temp.psd`, and does not use up a
+  >   number. **Edit ▸ Undo** takes a reload back in one step
   > - On update, `(+)` groups are found by button name (renamed groups via Photoshop's retained Layer ID; for PSDs
   >   without IDs, overlapping groups; duplicated groups become new buttons)
   > - Found buttons keep their numbers, links and settings, as in Encore (also when a group moved elsewhere in the

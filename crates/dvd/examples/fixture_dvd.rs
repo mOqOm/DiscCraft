@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             start: 0,
             trim_start: 0,
             trim_end: None,
+            end_gap: 0,
         });
     }
     let report = build_video_ts(&project, &fixtures.join("dvd_out"))?;

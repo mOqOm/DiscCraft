@@ -314,8 +314,11 @@ struct TrackRow {
     peaks: Option<crate::waveforms::Peaks>,
     /// Where an audio track's clip starts on the timeline, seconds.
     start: f64,
-    /// How long an audio track's clip is, seconds (`None` until its file has been read: drawn to the end).
+    /// How long an audio track's clip is, seconds (`None` until its file has been read: drawn to the end). M6.1619: with
+    /// the black it keeps after its sound.
     length: Option<f64>,
+    /// M6.1619: the black an audio track's clip keeps after its sound, seconds (the end of `length`): hatched.
+    kept: f64,
     /// How much of its file's head an audio track's clip leaves out, seconds (its in point trimmed).
     trim_start: f64,
     /// The clips of an audio track after its first (M6.269); the fields above are the first clip's.
@@ -339,8 +342,10 @@ struct MoreClip {
     asset: disccraft_project::AssetId,
     /// Where it starts on the timeline, seconds.
     start: f64,
-    /// How long it is, seconds (`None` until its file has been read).
+    /// How long it is, seconds (`None` until its file has been read). M6.1619: with the black it keeps after its sound.
     length: Option<f64>,
+    /// M6.1619: the black it keeps after its sound, seconds (the end of `length`).
+    kept: f64,
     /// How much of its file's head it leaves out, seconds.
     trim_start: f64,
     /// Its file's waveform peaks, once worked out.
@@ -353,6 +358,8 @@ struct ClipBox<'a> {
     number: usize,
     start: f64,
     end: f64,
+    /// M6.1619: the black it keeps after its sound, seconds (before `end`): hatched, as Encore CS6 draws it.
+    kept: f64,
     trim_start: f64,
     name: &'a str,
     /// Its file's waveform peaks, when worked out.
@@ -371,6 +378,7 @@ fn clip_boxes(track: &TrackRow, duration: f64) -> Vec<ClipBox<'_>> {
         number: 0,
         start,
         end,
+        kept: track.kept.min(end - start),
         trim_start: track.trim_start,
         name: &track.clip,
         peaks: track.peaks.as_ref(),
@@ -382,6 +390,7 @@ fn clip_boxes(track: &TrackRow, duration: f64) -> Vec<ClipBox<'_>> {
             number: clip.number,
             start,
             end,
+            kept: clip.kept.min(end - start),
             trim_start: clip.trim_start,
             name: &clip.name,
             peaks: clip.peaks.as_ref(),
@@ -1152,7 +1161,9 @@ impl DiscCraftApp {
 
     /// A pick whip dropped on a chapter marker links to that chapter (Encore). Elsewhere the timeline is no drop
     /// target (Encore links nothing on its clips or its empty canvas, M6.1311); the flag under the whip is framed
-    /// while it hovers.
+    /// while it hovers. M6.1615 (docs/encore-behavior.md 9.145): as Encore's, only on the flag itself, not on the clip
+    /// under it, the ruler above it or beside it (before, anywhere a few points either side of the chapter's time); a
+    /// later flag covers an earlier one.
     fn timeline_pick_whip(
         &mut self,
         ui: &Ui,
@@ -1175,7 +1186,15 @@ impl DiscCraftApp {
             .iter()
             .map(|chapter| time_to_x(chapter.time, frame.origin_x, frame.zoom))
             .collect();
-        let hit = hit_marker(&markers_x, point.x, HIT_TOLERANCE);
+        let band = flag_band(ruler_of(frame.canvas));
+        let hit = markers_x
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, x)| {
+                flag_rect(band, **x, flag_width(ui.painter(), *index)).contains(point)
+            })
+            .map(|(index, _)| index);
         // Only a marker links, to its chapter (M6.1304: the Title button takes no chapter, as Encore's).
         let drop = |port| marker_link_for_drop(port, id, hit);
         // Marked when a drop links here; the pointer says whether it does (M6.518, M6.1311). An asset field's pick
@@ -1192,7 +1211,6 @@ impl DiscCraftApp {
             && let Some(x) = markers_x.get(index)
         {
             // M6.1311: Encore's black frame round the flag.
-            let band = flag_band(ruler_of(frame.canvas));
             let flag = flag_rect(band, *x, flag_width(ui.painter(), index));
             crate::pickwhip::mark_marker(ui.painter(), flag);
         }
@@ -1808,11 +1826,14 @@ impl DiscCraftApp {
                 name(asset)
             }
         };
-        let audio = timeline
-            .audio
-            .iter()
-            .enumerate()
-            .map(|(index, track)| TrackRow {
+        let audio = timeline.audio.iter().enumerate().map(|(index, track)| {
+            // (M6.1619: with the black it keeps after its sound.)
+            let (length, kept) = audio_clip_extent(
+                lengths.get(index).copied().flatten(),
+                &track.first_clip(),
+                frame,
+            );
+            TrackRow {
                 label: tlf!("Audio {n}:", n = index.saturating_add(1)),
                 index,
                 language: track.language.clone(),
@@ -1827,41 +1848,40 @@ impl DiscCraftApp {
                 asset: track.asset,
                 peaks: None,
                 start: f64::from(track.start) * frame,
-                length: audio_clip_length(
-                    lengths.get(index).copied().flatten(),
-                    f64::from(track.trim_start) * frame,
-                    track.trim_end.map(|end| f64::from(end) * frame),
-                ),
+                length,
+                kept,
                 trim_start: f64::from(track.trim_start) * frame,
                 more: track
                     .more
                     .iter()
                     .enumerate()
-                    .map(|(at, clip)| MoreClip {
-                        number: at.saturating_add(1),
-                        name: heard(
-                            &clip.asset,
-                            track.stream,
-                            streams
-                                .get(index)
-                                .and_then(|streams| streams.get(at.saturating_add(1))),
-                        ),
-                        asset: clip.asset,
-                        start: f64::from(clip.start) * frame,
-                        length: audio_clip_length(
-                            more_lengths
-                                .get(index)
-                                .and_then(|lengths| lengths.get(at))
-                                .copied()
-                                .flatten(),
-                            f64::from(clip.trim_start) * frame,
-                            clip.trim_end.map(|end| f64::from(end) * frame),
-                        ),
-                        trim_start: f64::from(clip.trim_start) * frame,
-                        peaks: None,
+                    .map(|(at, clip)| {
+                        let file = more_lengths
+                            .get(index)
+                            .and_then(|lengths| lengths.get(at))
+                            .copied()
+                            .flatten();
+                        let (length, kept) = audio_clip_extent(file, clip, frame);
+                        MoreClip {
+                            number: at.saturating_add(1),
+                            name: heard(
+                                &clip.asset,
+                                track.stream,
+                                streams
+                                    .get(index)
+                                    .and_then(|streams| streams.get(at.saturating_add(1))),
+                            ),
+                            asset: clip.asset,
+                            start: f64::from(clip.start) * frame,
+                            length,
+                            kept,
+                            trim_start: f64::from(clip.trim_start) * frame,
+                            peaks: None,
+                        }
                     })
                     .collect(),
-            });
+            }
+        });
         let gap_rate = disccraft_build::subtitle_gap_rate(&self.session.project, timeline);
         let subtitles = timeline.subtitles.iter().enumerate().map(|(index, track)| {
             let cues = self.cues_while_typing(timeline.id, index);
@@ -1881,6 +1901,7 @@ impl DiscCraftApp {
                 peaks: None,
                 start: 0.0,
                 length: None,
+                kept: 0.0,
                 trim_start: 0.0,
                 more: Vec::new(),
             }
@@ -4052,7 +4073,19 @@ fn draw_kept_black(painter: &egui::Painter, frame: &TimelineFrame<'_>, (top, bot
     if right <= left {
         return;
     }
-    let place = Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
+    draw_hatch(
+        painter,
+        Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)),
+    );
+}
+
+/// M6.1605: `place` dark, with lines across it (Encore CS6 draws the part of a clip its file no longer fills so). M6.1619:
+/// an audio clip's black after its sound too.
+fn draw_hatch(painter: &egui::Painter, place: Rect) {
+    if place.width() <= 0.0 || place.height() <= 0.0 {
+        return;
+    }
+    let (left, right) = (place.min.x, place.max.x);
     painter.rect_filled(place, 0.0, KEPT_BLACK);
     let lines = painter.with_clip_rect(place.intersect(painter.clip_rect()));
     let height = place.height();
@@ -4492,6 +4525,28 @@ pub(crate) fn audio_clip_length(
     Some((end - trim_start).max(0.0))
 }
 
+/// M6.1619: how long audio clip `clip` lies on its track, seconds (`None` until its file's length `file` is known: drawn to
+/// the end), and the black it keeps after its sound at the end of that: to the whole frame of the title it ends at, as the
+/// disc makes it ([`disccraft_dvd::audio_clip_end_frame`]). `frame`: seconds of a frame.
+pub(crate) fn audio_clip_extent(
+    file: Option<f64>,
+    clip: &disccraft_project::AudioClip,
+    frame: f64,
+) -> (Option<f64>, f64) {
+    let trim_end = clip.trim_end.map(|end| f64::from(end) * frame);
+    let Some(sound) = audio_clip_length(file, f64::from(clip.trim_start) * frame, trim_end) else {
+        return (None, 0.0);
+    };
+    if clip.end_gap == 0 || frame.is_nan() || frame <= 0.0 {
+        return (Some(sound), 0.0);
+    }
+    let start = f64::from(clip.start) * frame;
+    // (A thousandth of a frame short is the sound's rounding, not a frame less.)
+    let end = ((start + sound) / frame + f64::from(clip.end_gap) + 0.001).floor() * frame;
+    let length = (end - start).max(sound);
+    (Some(length), length - sound)
+}
+
 /// Where Timeline ▸ Bring Tracks Into View asks the timeline's rows to bring the chosen tracks into sight.
 fn track_view_key(timeline: u64) -> egui::Id {
     timeline_key("timeline_track_view", timeline)
@@ -4788,10 +4843,19 @@ fn draw_track_bars(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
                 continue;
             }
             craft_timeline::clip_body(painter, lane, craft_timeline::style::CLIP_AUDIO.get());
+            // M6.1619: the black it keeps after its sound, hatched (Encore CS6, docs/encore-behavior.md 9.146); the
+            // waveform is its sound's.
+            let heard =
+                time_to_x(clip.end - clip.kept, origin_x, frame.zoom).clamp(lane.min.x, lane.max.x);
+            if clip.kept > 0.0 {
+                let hatch = Rect::from_min_max(egui::pos2(heard, lane.min.y), lane.max);
+                draw_hatch(painter, hatch.shrink2(egui::vec2(0.0, 1.0)));
+            }
             // Each clip's own file's waveform.
             if let Some(peaks) = clip.peaks {
                 let pps = f64::from(BASE_SCALE) * f64::from(frame.zoom);
                 let (start, trim_start) = (clip.start, clip.trim_start);
+                let lane = Rect::from_min_max(lane.min, egui::pos2(heard, lane.max.y));
                 craft_timeline::draw_waveform(
                     painter,
                     lane,
@@ -5717,7 +5781,9 @@ mod tests {
                 start: 300,
                 trim_start: 0,
                 trim_end: None,
+                end_gap: 0,
             }],
+            end_gap: 0,
         });
         let mut timeline = project.timeline(timeline).unwrap().clone();
         timeline.audio = tracks.to_vec();
@@ -5950,6 +6016,7 @@ mod tests {
             trim_start: 0,
             trim_end: None,
             more: Vec::new(),
+            end_gap: 0,
         };
         project.timeline_mut(id).unwrap().audio = vec![track("en"), track("fr"), track("de")];
         window.app.select(crate::app::Selection::Timeline(id));
@@ -6008,6 +6075,7 @@ mod tests {
             trim_start: 0,
             trim_end: None,
             more: Vec::new(),
+            end_gap: 0,
         };
         let timeline = project.timeline_mut(id).unwrap();
         timeline.audio = vec![track("en"), track("fr"), track("de")];

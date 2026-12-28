@@ -180,3 +180,59 @@ fn the_black_a_timeline_of_sound_alone_keeps_is_in_its_title_once() {
         );
     }
 }
+
+/// M6.1626: what a build keeps of a track of many clips in its cache grows with the clips, not with their square: four times the
+/// clips (and the title four times as long) take about four times the room, for clips that play whole and
+/// trimmed ones. Each clip's sound was written with silence in front of it up to where the clip starts, a file as long as
+/// the title that far (80 clips of a minute: 37 GB).
+#[test]
+fn the_cache_of_a_track_grows_with_its_clips() {
+    use disccraft_project::AudioClip;
+    let bytes = |clips: u32, trimmed: bool| {
+        let dir = TempDir::new("dvd-clips-cache").unwrap();
+        let sound = dir.join("song.wav");
+        silent_wav(&sound, 2);
+        let mut project = Project::default();
+        let timeline = project.add_empty_timeline(Some("song".to_owned())).unwrap();
+        let sound = project.add_asset(&sound).unwrap();
+        // Each a second (or two) long, one behind the other.
+        let long = if trimmed { 30 } else { 60 };
+        let clip = |index: u32| AudioClip {
+            asset: sound,
+            start: index * long,
+            trim_start: 0,
+            trim_end: trimmed.then_some(long),
+            end_gap: 0,
+        };
+        let mut track = AudioTrack::of(sound);
+        track.trim_end = clip(0).trim_end;
+        track.more = (1..clips).map(clip).collect();
+        project.timeline_mut(timeline).unwrap().audio.push(track);
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let cache = dir.join("cache");
+        disccraft_dvd::build_video_ts_with(&project, &dir.join("disc"), &cache, &mut |_, _| {})
+            .unwrap();
+        let files: Vec<(String, u64)> = std::fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, entry.metadata().unwrap().len())
+            })
+            .filter(|(name, _)| name.ends_with(".wav"))
+            .collect();
+        (files.iter().map(|(_, bytes)| bytes).sum::<u64>(), files)
+    };
+    for trimmed in [false, true] {
+        let (few, _) = bytes(6, trimmed);
+        let (many, files) = bytes(24, trimmed);
+        // (Four times the clips; 4.5 leaves room for the file decoded once.)
+        assert!(
+            many * 2 <= few * 9,
+            "trimmed {trimmed}: {few} bytes of 6 clips, {many} of 24: {files:?}"
+        );
+    }
+}

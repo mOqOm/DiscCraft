@@ -41,7 +41,8 @@ The control bar at the bottom contains the following items, from left to right.
 
 - Closing the window with × is the same as choosing **Exit and Return**.
 - Titles play with video and audio. When they finish, the End Action runs. Use the arrow keys and Enter for remote
-  control functions, and Space to pause. The digits 1 to 9 press the menu's button of that number, and there are keys
+  control functions, and Space to pause (a button or key of the remote pressed while paused plays on from where it
+  stopped). The digits 1 to 9 press the menu's button of that number, and there are keys
   for the chapters, Title, Menu and the end action ([19.7](19-shortcuts.md#197-project-preview)).
 - The video of a button's **Transition** plays before what the button leads to, as on the disc.
 - A Chapter Playlist plays entries in order (each chapter on the timeline up to the next chapter point). A Slideshow

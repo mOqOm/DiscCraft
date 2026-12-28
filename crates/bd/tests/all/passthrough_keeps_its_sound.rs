@@ -146,8 +146,10 @@ fn disc(
                 start: clip * frames,
                 trim_start: 0,
                 trim_end: None,
+                end_gap: 0,
             })
             .collect(),
+        end_gap: 0,
     }];
     project.settings.first_play = Link::Timeline {
         id: timeline,

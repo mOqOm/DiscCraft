@@ -2080,18 +2080,13 @@ mod tests {
 
     /// An asset can be pointed at another file of the same kind; the name stays and it is online again.
     /// M6.273: the frame of a video asset is saved as a PNG in square pixels (a 720 x 480 4:3 picture as
-    /// 640 x 480); what is not a video, and a place that cannot be written, are refused.
+    /// 640 x 480); what is not a video, and a place that cannot be written, are refused. M6.1617: of the tests' video,
+    /// made without ffmpeg (it read the fixture the tests that use ffmpeg make, and passed without it).
     #[test]
-    fn a_frame_is_saved_as_a_picture_file() {
-        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/ntsc.m2v");
-        if !video.is_file() {
-            eprintln!("ntsc.m2v fixture not found; skipping");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("disccraft-save-frame-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+    fn a_frame_is_saved_as_a_picture_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("save-frame")?;
+        let video = dir.join("ntsc.m2v");
+        disccraft_test_support::made::video(&video)?;
         let mut session = crate::Session::new();
         let asset = session
             .execute(
@@ -2133,7 +2128,7 @@ mod tests {
                 )
                 .is_err()
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
@@ -3290,7 +3285,7 @@ mod tests {
     fn a_video_that_cannot_be_converted_is_a_check_error() -> Result<(), Box<dyn std::error::Error>>
     {
         let Some(fixture) = mpeg4_part2_fixture() else {
-            eprintln!("no ffmpeg for the MPEG-4 Part 2 fixture; skipping");
+            disccraft_test_support::skipped("no ffmpeg for the MPEG-4 Part 2 fixture");
             return Ok(());
         };
         let dir =
@@ -3348,7 +3343,9 @@ mod tests {
         let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/fixtures/h264_1080i.mkv");
         if !fixture.is_file() {
-            eprintln!("h264_1080i.mkv fixture not found; skipping");
+            disccraft_test_support::skipped(
+                "no target/fixtures/h264_1080i.mkv (made by the Blu-ray tests with ffmpeg)",
+            );
             return Ok(());
         }
         let mut session = Session::new();
@@ -3525,19 +3522,13 @@ mod tests {
 
     /// M6.1443: how a video's frames are scanned, read from the start and the end of its file, is not waited for either: a
     /// video just opened is still "pending" until it is known (the window read up to 8 MB of each file in the pass that
-    /// listed it).
+    /// listed it). M6.1617: the tests' video, made without ffmpeg.
     #[test]
     fn the_fields_of_a_video_are_read_beside_the_window() -> Result<(), Box<dyn std::error::Error>>
     {
-        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/ntsc.m2v");
-        if !fixture.is_file() {
-            eprintln!("ntsc.m2v fixture not found; skipping");
-            return Ok(());
-        }
         let dir = disccraft_test_support::TempDir::new("fields-beside")?;
         let video = dir.path().join("fields-beside.m2v");
-        std::fs::copy(&fixture, &video)?;
+        disccraft_test_support::made::video(&video)?;
         let mut session = Session::new();
         let imported =
             session.execute("asset.import", &json!({"path": video.to_string_lossy()}))?;
@@ -3572,21 +3563,14 @@ mod tests {
 
     /// M12.13: asked without waiting, a video that is not open yet is opened on its own thread and answered
     /// "pending"; once `asset.pending` lists nothing (neither pending nor opening), the same question is answered
-    /// at once.
+    /// at once. M6.1617: the tests' video, made without ffmpeg.
     #[test]
     fn a_video_is_opened_ahead_and_asked_without_waiting() -> Result<(), Box<dyn std::error::Error>>
     {
-        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/ntsc.m2v");
-        if !fixture.is_file() {
-            eprintln!("ntsc.m2v fixture not found; skipping");
-            return Ok(());
-        }
-        // A copy of its own: nothing in this process has opened it.
-        let dir = std::env::temp_dir().join(format!("disccraft-pending-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        // A file of its own: nothing in this process has opened it.
+        let dir = disccraft_test_support::TempDir::new("pending")?;
         let video = dir.join("pending.m2v");
-        std::fs::copy(&fixture, &video)?;
+        disccraft_test_support::made::video(&video)?;
         let mut session = Session::new();
         let imported =
             session.execute("asset.import", &json!({"path": video.to_string_lossy()}))?;
@@ -3644,7 +3628,6 @@ mod tests {
             session.execute("asset.pending", &json!({}))?,
             json!({"pending": [], "opening": [], "warming": []})
         );
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
