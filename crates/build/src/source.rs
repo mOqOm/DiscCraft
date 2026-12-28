@@ -338,6 +338,9 @@ fn report(output: &Path, total_bytes: u64, layer_break: Option<LayerBreak>) -> B
         left_off: Vec::new(),
         warnings: Vec::new(),
         other_discs: Vec::new(),
+        over_bytes: 0,
+        fit: None,
+        fitted_bytes: 0,
     }
 }
 

@@ -670,3 +670,91 @@ fn a_clip_of_its_own_sound_with_black_kept_after_it_is_heard() {
         .unwrap();
     assert!(decoded.stderr.is_empty(), "{decoded:?}");
 }
+
+/// M6.1619: the black an audio clip keeps after its sound (`AudioClip::end_gap`: a shorter sound put in the place of the
+/// one the title was as long as, as Encore CS6's audio clip keeps its out point, docs/encore-behavior.md 9.146) is in the
+/// title as the black after the video is, on NTSC and PAL: 30 frames of video and a second of sound that keeps 60 (NTSC)
+/// or 50 (PAL) frames of black make a title of 89 or 75 frames, black after the video, and the estimate counts the black;
+/// the same clip on a timeline of sound alone makes a title as long. Each title plays its sound (ffmpeg reads it without
+/// an error). (The field is new: a build that does not read it makes titles of 30 frames and of the second of sound.)
+#[test]
+fn the_black_an_audio_clip_keeps_is_in_the_title() {
+    for (standard, gap, end, rate) in [
+        (VideoStandard::Ntsc, 60, 89_u32, 30_000.0_f64 / 1_001.0),
+        (VideoStandard::Pal, 50, 75, 25.0),
+    ] {
+        let dir = TempDir::new("dvd-sound-black").unwrap();
+        let mut project = project_of(&dir, standard, 30, 48_000);
+        let timeline = *project.timelines.keys().next().unwrap();
+        let without = disccraft_dvd::estimate(&project).unwrap();
+        project.timeline_mut(timeline).unwrap().audio[0].end_gap = gap;
+        let found = project.timeline(timeline).unwrap();
+        assert_eq!(
+            disccraft_dvd::black_after_video(&project, found),
+            Some((30, end)),
+            "{standard:?}"
+        );
+        assert_eq!(disccraft_dvd::build_stops(&project), [], "{standard:?}");
+        let estimate = disccraft_dvd::estimate(&project).unwrap();
+        assert!(
+            estimate.estimated_bytes > without.estimated_bytes,
+            "{standard:?}: {} {}",
+            estimate.estimated_bytes,
+            without.estimated_bytes
+        );
+        // The same clip on a timeline of sound alone.
+        let sound = project.timeline(timeline).unwrap().audio[0].clone();
+        let alone = project.add_empty_timeline(Some("song".to_owned())).unwrap();
+        project.timeline_mut(alone).unwrap().audio.push(sound);
+        let found = project.timeline(alone).unwrap();
+        assert_eq!(
+            disccraft_dvd::title_end_frame(&project, found, 0),
+            end,
+            "{standard:?}"
+        );
+        let out = dir.join("disc");
+        let report =
+            disccraft_dvd::build_video_ts_with(&project, &out, &dir.join("cache"), &mut |_, _| {})
+                .unwrap();
+        assert_eq!(report.titles.len(), 2, "{standard:?}");
+        let frame_90k = 90_000.0 / rate;
+        for title in &report.titles {
+            let frames = f64::from(title.duration_90k) / frame_90k;
+            assert!(
+                (frames - f64::from(end)).abs() <= 1.0,
+                "{standard:?}: {frames} frames"
+            );
+        }
+        let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+            eprintln!("skipped the sound: no ffmpeg");
+            continue;
+        };
+        let mut vobs: Vec<_> = std::fs::read_dir(out.join("VIDEO_TS"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with("VTS_") && name.ends_with(".VOB") && !name.ends_with("_0.VOB")
+            })
+            .collect();
+        vobs.sort();
+        assert!(!vobs.is_empty(), "{standard:?}");
+        for vob in vobs {
+            let probed = Command::new(&ffprobe)
+                .args(["-v", "error", "-select_streams", "a"])
+                .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+                .arg(&vob)
+                .output()
+                .unwrap();
+            let sounds = String::from_utf8_lossy(&probed.stdout).trim().to_owned();
+            assert!(!sounds.is_empty(), "{standard:?}: no sound: {probed:?}");
+            let decoded = Command::new(&ffmpeg)
+                .args(["-v", "error", "-err_detect", "explode", "-i"])
+                .arg(&vob)
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(decoded.stderr.is_empty(), "{standard:?}: {decoded:?}");
+        }
+    }
+}

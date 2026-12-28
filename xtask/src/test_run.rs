@@ -152,10 +152,17 @@ pub fn run(root: &Path) -> Result<()> {
         .map(|outcome| count_tests(&outcome.log))
         .fold((0, 0), |(p, f), (a, b)| (p + a, f + b));
     let sum: f64 = outcomes.iter().map(|outcome| outcome.seconds).sum();
+    // M6.1625: and where ffmpeg is, how many tests looked for it and found none, and how many said they skipped something.
+    let (not_found, skipped) = outcomes
+        .iter()
+        .map(|outcome| tool_notes(&fs::read_to_string(&outcome.log).unwrap_or_default()))
+        .fold((0, 0), |(n, s), (a, b)| (n + a, s + b));
     println!(
         "==> tests: {passed_tests} passed, {failed_tests} failed in {} binaries; built in {built:.0} s, ran in \
-         {wall:.0} s ({sum:.0} s one after another)",
-        outcomes.len()
+         {wall:.0} s ({sum:.0} s one after another); ffmpeg: {}, not found by {not_found} tests (at most), \
+         {skipped} said they skipped something (at least; docs/testing.md)",
+        outcomes.len(),
+        ffmpeg_place()
     );
     if !retried.is_empty() {
         println!(
@@ -497,7 +504,33 @@ fn write_times(path: &Path, outcomes: &[Outcome]) {
 /// Whether the tests that compare with ffmpeg run (and make their fixtures): ffmpeg found as the tests find it
 /// (disccraft-test-support, M9.67).
 fn ffmpeg_available() -> bool {
-    disccraft_test_support::ffmpeg().is_some()
+    disccraft_test_support::ffmpeg_found().is_some()
+}
+
+/// M6.1625: where ffmpeg is, as the tests find it (`none`).
+fn ffmpeg_place() -> String {
+    disccraft_test_support::ffmpeg_found()
+        .map_or_else(|| "none".to_owned(), |tool| tool.display().to_string())
+}
+
+/// M6.1625: how many tests a test binary's `log` says looked for ffmpeg (or ffprobe) and found none, and how many said they
+/// skipped something: the lines of disccraft-test-support ([`disccraft_test_support::NOT_FOUND_IN`],
+/// [`disccraft_test_support::SKIPPED_IN`]), each test once. Such a line may follow libtest's own words on a line (`test
+/// <name> ... `, when the tests run one at a time).
+fn tool_notes(log: &str) -> (usize, usize) {
+    let tests = |begins: &str| {
+        log.lines()
+            .filter_map(|line| {
+                let (_, rest) = line.split_once(begins)?;
+                rest.split_once(": ").map(|(test, _)| test)
+            })
+            .collect::<std::collections::BTreeSet<&str>>()
+            .len()
+    };
+    (
+        tests(disccraft_test_support::NOT_FOUND_IN),
+        tests(disccraft_test_support::SKIPPED_IN),
+    )
 }
 
 fn marker_text(ffmpeg: bool) -> &'static str {
@@ -526,7 +559,7 @@ fn timeout() -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{Next, Progress, Queue, TestBinary, failed_tests};
+    use super::{Next, Progress, Queue, TestBinary, failed_tests, tool_notes};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -601,5 +634,25 @@ mod tests {
                    test result: FAILED. 1 passed; 2 failed\n";
         assert_eq!(failed_tests(log), ["a::flaky", "b::terse"]);
         assert!(failed_tests("test a::works ... ok\n").is_empty());
+    }
+
+    /// M6.1625: the tests that found no ffmpeg, and those that said they skipped something, each once, also after libtest's
+    /// own words on a line; a test's own words about ffmpeg are not counted.
+    #[test]
+    fn the_tests_that_found_no_ffmpeg_are_counted_from_the_log() {
+        use disccraft_test_support::{NOT_FOUND_IN, SKIPPED_IN};
+        let log = format!(
+            "running 4 tests\n\
+             test a::one ... {NOT_FOUND_IN}a::one: ffmpeg\n\
+             ok\n\
+             {NOT_FOUND_IN}a::one: ffprobe\n\
+             {NOT_FOUND_IN}a::two: ffmpeg that plays DVDs\n\
+             {SKIPPED_IN}a::two: the H.264 file\n\
+             {SKIPPED_IN}a::three: the AAC file\n\
+             ffmpeg not found; skipping\n\
+             test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        );
+        assert_eq!(tool_notes(&log), (2, 2));
+        assert_eq!(tool_notes("running 1 test\ntest a ... ok\n"), (0, 0));
     }
 }

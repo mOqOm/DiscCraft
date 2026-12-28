@@ -1047,6 +1047,10 @@ pub(crate) fn hd_title(
     let mut at = 0_u64;
     // How each part that was encoded was made (M6.877; `None`: the black of a gap).
     let mut encodes = std::collections::BTreeMap::new();
+    // M6.1620: how many pictures each part of black is (a gap's, a timeline of sound alone's, the black after the video:
+    // `None` in `encodes`). [`on_chapters`] makes it, once, with a group of pictures at each chapter in it: it was made whole
+    // here first, and made again in pieces when a chapter was in it.
+    let mut blacks = std::collections::BTreeMap::new();
     let (parts, title_codec) = {
         let mut parts = Vec::with_capacity(videos.len());
         let mut to_encode = Vec::new();
@@ -1071,8 +1075,23 @@ pub(crate) fn hd_title(
                     .map_err(|error| BdError::Prepare(error.to_string()))?;
                 let _ = encodes.insert(parts.len(), None);
                 let black = pictures.start.saturating_sub(at).max(1);
-                parts.push(black_part(cache_dir, black, format_id, &options)?);
+                let _ = blacks.insert(parts.len(), black);
+                parts.push(to_be_black());
                 at = at.saturating_add(black);
+            }
+            // M6.1614: the black a timeline of sound alone plays (`disccraft_dvd::as_built` gives it a DVD's black video) is
+            // made as a gap's black is, in the title's coding and in seconds, a group of pictures at each chapter in it; Keep
+            // Source Video has nothing to copy in it. It was converted picture by picture: on an HD disc, five minutes of
+            // sound took half a minute, a quarter of an hour of the processor's time and 2.4 GB.
+            if disccraft_dvd::is_built_black(source) {
+                let (own, _) = pictures.starting(at, (standard_rate, (fps_num, fps_den)));
+                let black = own.unwrap_or(pictures.natural).max(1);
+                firsts.push((parts.len(), 0, 0));
+                let _ = encodes.insert(parts.len(), None);
+                let _ = blacks.insert(parts.len(), black);
+                parts.push(to_be_black());
+                at = at.saturating_add(black);
+                continue;
             }
             // Video that fits the disc goes on it as it is ([`kept_clips`]); anything else is encoded. A Blu-ray preset of
             // its own transcodes it all the same (Encore's preset picked for a compliant asset).
@@ -1203,7 +1222,7 @@ pub(crate) fn hd_title(
         }
         // M6.1344: black after the video, up to the end of the sound (Encore CS6 makes a title as long as its longest audio
         // track; M6.1348: or its subtitles, or a chapter left past them), in the title's coding: that of a clip that goes
-        // on as it is alone, too.
+        // on as it is alone, too (as all its black is made, in [`on_chapters`]).
         if let Some((_, title_end)) = disccraft_dvd::black_after_video(project, timeline) {
             disccraft_dvd::check_title_length(project, timeline, title_end)
                 .map_err(|error| BdError::Prepare(error.to_string()))?;
@@ -1211,8 +1230,8 @@ pub(crate) fn hd_title(
             let black = end.saturating_sub(at);
             if black > 0 {
                 let _ = encodes.insert(parts.len(), None);
-                let (key, options) = in_coding(video, narrow, &options, title_codec);
-                parts.push(black_part(cache_dir, black, &key, &options)?);
+                let _ = blacks.insert(parts.len(), black);
+                parts.push(to_be_black());
             }
         }
         for (clip, units) in to_encode.iter().zip(clips_encoded(&to_encode, progress)?) {
@@ -1227,9 +1246,14 @@ pub(crate) fn hd_title(
     let mut before = 0_u64;
     let starts: Vec<u64> = parts
         .iter()
-        .map(|(_, units)| {
+        .enumerate()
+        .map(|(number, (_, units))| {
             let start = before;
-            before = before.saturating_add(frames_of(units, (fps_num, fps_den)));
+            let pictures = blacks
+                .get(&number)
+                .copied()
+                .unwrap_or_else(|| frames_of(units, (fps_num, fps_den)));
+            before = before.saturating_add(pictures);
             start
         })
         .collect();
@@ -1273,7 +1297,13 @@ pub(crate) fn hd_title(
         rate: title_rate(project, video_format),
         options: &made_options,
     };
-    let pieces = on_chapters(parts, (&encodes, &starts), &chapters, &made, progress)?;
+    let pieces = on_chapters(
+        parts,
+        (&encodes, &starts, &blacks),
+        &chapters,
+        &made,
+        progress,
+    )?;
     // M6.1030: and the joins in the player's buffer in time.
     let parts = in_time(pieces, &made, progress)?;
     let parts = if title_codec == HdCodec::H264 {
@@ -2177,6 +2207,12 @@ fn hd_pictures(frame: u64, standard: (u32, u32), hd: (u32, u32)) -> u64 {
     let numerator = u128::from(frame) * u128::from(standard.1) * u128::from(hd.0);
     let denominator = (u128::from(standard.0) * u128::from(hd.1)).max(1);
     u64::try_from((numerator + denominator / 2) / denominator).unwrap_or(u64::MAX)
+}
+
+/// M6.1620: the place in a title's parts of black that [`on_chapters`] makes ([`black_part`]): nothing of it is made or read
+/// before then.
+fn to_be_black() -> (HdSource, Vec<AccessUnit>) {
+    (HdSource::Encoded(PathBuf::new()), Vec::new())
 }
 
 /// `frames` black pictures in the HD format, encoded once and kept in the cache (by their number and the format).

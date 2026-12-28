@@ -119,6 +119,11 @@ enum Sub {
         /// system's language
         #[arg(long)]
         audio_language: Option<String>,
+        /// When the disc comes out larger than the project's capacity, build it again (at most twice) with lower bit
+        /// rates for the video DiscCraft converts at a rate of its own, when they make it fit. The lower rates stay for
+        /// the project as it is (`exec <project> disc.forgetFit` takes them back)
+        #[arg(long)]
+        fit: bool,
     },
     /// Make a disc image, a DDP image or a disc folder from a disc made before, without a project (M6.754, as the
     /// Build panel's Source): a disc folder (a folder holding VIDEO_TS or BDMV, that folder itself, or a drive) into
@@ -371,6 +376,7 @@ fn run(cli: Cli) -> Result<(), String> {
             ddp,
             cache,
             audio_language,
+            fit,
         } => {
             let (path, output) = match (iso, ddp, out) {
                 (Some(iso), _, _) => (iso, "iso"),
@@ -382,7 +388,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 &project,
                 &path,
                 output,
-                (cache.as_deref(), audio_language.as_deref()),
+                (cache.as_deref(), audio_language.as_deref(), fit),
             )
         }
         Sub::BuildFrom {
@@ -983,7 +989,7 @@ fn build_project(
     project: &Path,
     out: &Path,
     output: &str,
-    (cache, audio_language): (Option<&Path>, Option<&str>),
+    (cache, audio_language, fit): (Option<&Path>, Option<&str>, bool),
 ) -> Result<(), String> {
     if !project.exists() {
         return Err(format!(
@@ -1021,6 +1027,9 @@ fn build_project(
             "audioLanguage".to_string(),
             Value::String(language.to_string()),
         );
+    }
+    if fit {
+        params.insert("fit".to_string(), Value::Bool(true));
     }
 
     let result = session.execute("build.start", &Value::Object(params))?;
@@ -1157,6 +1166,33 @@ fn print_build_summary(result: &Value) -> Result<(), String> {
     });
     for message in found.filter_map(|problem| problem.get("message")?.as_str()) {
         eprintln!("warning: {message}");
+    }
+    // M6.1616: lower rates that would make it fit, and the rates lowered so that it fits.
+    if let Some(fit) = result.get("fit").filter(|fit| !fit.is_null()) {
+        let of = |key| fit.get(key).and_then(Value::as_u64).unwrap_or_default();
+        eprintln!(
+            "note: building again with --fit lowers the bit rate DiscCraft chose for the video from {} to {} kbit/s, so \
+             that the disc fits",
+            of("bitrateBefore") / 1000,
+            of("bitrateAfter") / 1000
+        );
+    }
+    let fitted = result
+        .get("fittedBytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if fitted > 0 {
+        let rebuilt = result.get("rebuilt").and_then(Value::as_u64).unwrap_or(0);
+        eprintln!(
+            "note: the bit rate DiscCraft chose for the video is lowered to take {} MiB off the disc, as a build came out \
+             larger than the disc{}; `exec <project> disc.forgetFit` takes it back",
+            (fitted + (1 << 19)) >> 20,
+            match rebuilt {
+                0 => "",
+                1 => " (built again once)",
+                _ => " (built again twice)",
+            }
+        );
     }
     say(&format!("Wrote: {output}"))?;
     say(&format!(

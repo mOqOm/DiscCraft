@@ -118,6 +118,7 @@ pub(crate) fn extended_timeline(
                 start: frames,
                 trim_start: 0,
                 trim_end: None,
+                end_gap: 0,
             });
         }
         frames = frames

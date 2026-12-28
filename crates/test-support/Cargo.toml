@@ -1,6 +1,6 @@
 [package]
 name = "disccraft-test-support"
-description = "テストの支え: ffmpeg / ffprobe の場所と、作ったテスト素材の置き場所（テスト専用）"
+description = "テストの支え: ffmpeg / ffprobe の場所と、作ったテスト素材の置き場所、ffmpeg なしで作るテストのビデオと音（テスト専用）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 craft-media-testkit.workspace = true
 cpu-time.workspace = true
+# M6.1617: the tests' MPEG-2 video, made without ffmpeg (`made`).
+disccraft-mpeg2venc.workspace = true
 
 [lints]
 workspace = true

@@ -558,7 +558,9 @@ in slideshows and in menus.
   the project check names such a clip and it stops the build, so undo, or show another file). A timeline's last video
   clip keeps its length too: the title goes on in black to where the clip ended, and the clip reaches to the end of that
   black in the Timeline Viewer (dark, with lines across it; drag the clip's out edge in to take the black off, 6.3). A
-  shorter sound keeps the length of a title it made longer than its video, or of a timeline of sound alone, the same way.
+  shorter sound keeps the length of a title it made longer than its video, or of a timeline of sound alone, the same way:
+  its audio clip reaches to where it ended, the black after its sound drawn so on the clip, and the black goes and moves
+  with the clip (6.3).
   Of a longer file, the clip plays as much as it did (one that had nothing left to play plays again where it was, up to
   the next clip), and the status bar says that the rest of it is not used. The last clip and a sound that a shorter file
   left so play the file they had whole again; a clip with another after it plays as much as the shorter file did, and

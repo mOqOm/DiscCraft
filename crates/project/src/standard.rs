@@ -111,13 +111,19 @@ fn change_track(track: &mut AudioTrack, frames: Frames) {
         } else {
             frames.frame(start)
         };
-        let from = clip.trim_start;
+        let (from, out) = (clip.trim_start, clip.trim_end);
         clip.trim_start = frames.frame(from);
         clip.trim_end = clip.trim_end.map(|end| {
             let end = frames.frame(start.saturating_add(end.saturating_sub(from)));
             clip.trim_start
                 .saturating_add(end.saturating_sub(clip.start).max(1))
         });
+        // M6.1619: the black it keeps after its sound, as long (from where it is near: its out point on the timeline, else
+        // its start).
+        if clip.end_gap > 0 {
+            let near = out.map_or(start, |end| start.saturating_add(end.saturating_sub(from)));
+            clip.end_gap = frames.length(near, clip.end_gap);
+        }
         after_whole = clip.trim_end.is_none();
         let _ = track.set_clip(number, clip);
     }
@@ -206,22 +212,26 @@ mod tests {
                 ..Default::default()
             })
             .collect();
+        // (M6.1619: the first and the second clip with a second of black kept after their sound.)
         timeline.audio = vec![AudioTrack {
             start: 101,
             trim_start: 10,
             trim_end: Some(111),
+            end_gap: 30,
             more: vec![
                 AudioClip {
                     asset,
                     start: 202,
                     trim_start: 33,
                     trim_end: None,
+                    end_gap: 30,
                 },
                 AudioClip {
                     asset,
                     start: 1_001,
                     trim_start: 0,
                     trim_end: Some(77),
+                    end_gap: 0,
                 },
             ],
             ..AudioTrack::of(asset)
@@ -270,6 +280,10 @@ mod tests {
             sounds,
             [(84, 8, Some(93)), (169, 28, None), (836, 0, Some(63))]
         );
+        let kept: Vec<u32> = (timeline.audio[0].clips().iter())
+            .map(|(_, clip)| clip.end_gap)
+            .collect();
+        assert_eq!(kept, [25, 25, 0]);
 
         // The same standard again changes nothing, and back again every clip is where it was, to a frame.
         let now = project.clone();
@@ -307,6 +321,7 @@ mod tests {
             start: u32::MAX,
             trim_start: u32::MAX,
             trim_end: Some(u32::MAX),
+            end_gap: u32::MAX,
             ..AudioTrack::of(asset)
         }];
         for time in [i64::MIN, -1, i64::MAX, i64::MAX] {

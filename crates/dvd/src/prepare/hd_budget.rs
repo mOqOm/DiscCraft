@@ -290,9 +290,11 @@ fn within_disc(
     (target, floor): (u32, u32),
 ) -> Result<u32, DvdError> {
     let capacity = project.settings.capacity.bytes() as f64;
+    // (M6.1616: and what was taken off for a disc that came out too large.)
     let besides = rom_bytes(project)?
         .saturating_add(extras.menu_bytes)
-        .saturating_add(extras.subtitle_bytes) as f64;
+        .saturating_add(extras.subtitle_bytes)
+        .saturating_add(extras.fit_bytes) as f64;
     let room = capacity * (1.0 - FILE_SYSTEM_SHARE) - besides;
     let titles = |kbps: u32| on_disc_bytes((seconds, other_bits, wrap_bytes), kbps);
     let per_kbps = titles(1) - titles(0);
@@ -356,7 +358,7 @@ pub(crate) fn hd_budget_with_probe(
 /// The bytes of the video of a file that goes on the disc as it is (in its title's format, [`goes_as_it_is`]): M6.1478: its
 /// pictures alone ([`crate::demux::kept_video_bytes`]; it was the file's size); `None` for one that is encoded (one a
 /// Blu-ray preset of its own transcodes is).
-fn kept_bytes(project: &Project, path: &Path) -> Option<u64> {
+pub(super) fn kept_bytes(project: &Project, path: &Path) -> Option<u64> {
     let format = crate::BdVideoFormat::of_file(project, path)?;
     goes_as_it_is(project, format, path)
         .then(|| crate::demux::kept_video_bytes(path))
@@ -600,10 +602,25 @@ fn hd_budget_with(
         )));
     }
     let usual = usual.min(room_kbps / STEP_KBPS * STEP_KBPS).max(floor);
-    let extras = Extras::of(project, probe);
+    let mut extras = Extras::of(project, probe);
     let over = encoder_over(mpeg2);
     let target_kbps = if video_seconds > 0.0 {
-        let capacity = capacity_bits(project, extras)? as f64;
+        let room = capacity_bits(project, extras)?;
+        // M6.1616: less what was taken off for a disc that came out too large.
+        let sums = super::fit::HdSums {
+            video_seconds,
+            audio_bits,
+            passthrough_bits,
+            wrap_bytes,
+            room_kbps,
+            sources: super::fit::hd_sources(project, kept, &|timeline| !timeline.plays_nothing()),
+        };
+        let about = super::fit::hd_about(project, room, &sums);
+        extras.fit_bytes = super::fit::taken_off(about, project.settings.capacity.bytes());
+        let capacity = match extras.fit_bytes {
+            0 => room,
+            _ => capacity_bits(project, extras)?,
+        } as f64;
         // What is left for the video once the sound is on the disc, both multiplexed.
         let fit_kbps =
             (capacity * 1000.0 / MUX_OVERHEAD_PER_MILLE - audio_bits) / video_seconds / 1000.0;

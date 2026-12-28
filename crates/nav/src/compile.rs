@@ -53,6 +53,12 @@ const GPRM_KEEP: u8 = 9;
 /// menu should highlight its own. The menu's pre commands use it and clear it.
 const GPRM_SELECT: u8 = 10;
 
+/// GPRM12 (M6.1615): whether the menu on screen was shown by the first play, for the disc's override that replaces
+/// its end action (Encore's Override of First Play when the first play is a menu that ends; docs/encore-behavior.md
+/// 9.143). The first play sets 1; that menu's pre commands make 1 into 2 and anything else into 0 (it is shown again
+/// from elsewhere), and its post commands go to the override on 2. Only that menu uses it.
+const GPRM_FIRST_MENU: u8 = 12;
+
 /// Pre and post commands of a motion menu that plays `times` times (2 or more), the later plays from `program`
 /// (program 1, or 2 from its loop point) with LinkPGN, which does not run the pre commands again (the count and the
 /// highlighted button stay); then `end`. The pre commands go after the menu's own.
@@ -462,13 +468,11 @@ pub fn compile(project: &Project) -> Result<CompiledNav, NavError> {
     if let Some(select) = stream_selection(&project.settings) {
         first_play.push(select);
     }
-    // The disc's override (Encore): the first play sets the pending override before it plays a title.
+    // The disc's override (Encore): the first play sets the pending override before it plays a title. M6.1615: before
+    // a menu that ends, it marks the menu as its own (GPRM12): the menu then goes to the override in place of its end
+    // action.
     let overrides = override_targets(project);
-    let number = override_of(
-        &project.settings.first_play,
-        project.settings.first_play_override.as_ref(),
-    )
-    .and_then(|link| {
+    let number = project.first_play_override_in_use().and_then(|link| {
         // M6.1262: with the audio and subtitle it selects.
         override_number_of(
             &overrides,
@@ -478,7 +482,11 @@ pub fn compile(project: &Project) -> Result<CompiledNav, NavError> {
     });
     if let Some(number) = number {
         let _ = ensure_override_dispatch(&mut ctx, &overrides)?;
-        first_play.extend(set_override(&ctx, Some(number)));
+        if first_menu_override(project, &overrides).is_some() {
+            first_play.push(cmd::set_gprm(GPRM_FIRST_MENU, 1));
+        } else {
+            first_play.extend(set_override(&ctx, Some(number)));
+        }
     }
     first_play.extend(compile_first_play(&mut ctx, &project.settings.first_play)?);
     // The parental levels (M13.15): the disc's is asked at the first play. Each title asks its own, or the disc's
@@ -834,6 +842,7 @@ fn compile_menus(
     let mut menus = Vec::with_capacity(project.menus.len());
     let overrides = override_targets(project);
     let _ = ensure_override_dispatch(ctx, &overrides)?;
+    let first_menu = first_menu_override(project, &overrides);
 
     for (id, menu) in &project.menus {
         let pgcn = ctx
@@ -852,6 +861,19 @@ fn compile_menus(
                 cmd::if_eq_goto(GPRM_SELECT, 0, 4),
                 cmd::set_hl_btnn_gprm(GPRM_SELECT),
                 cmd::set_gprm(GPRM_SELECT, 0),
+            ]);
+        }
+        let own_override = first_menu
+            .filter(|(menu, _)| menu == id)
+            .map(|(_, number)| number);
+        if own_override.is_some() {
+            // M6.1615: shown by the first play (1) or from elsewhere: GPRM12 + 1 is 2, or it is made 0.
+            let next = u8::try_from(pre.len().saturating_add(4))
+                .map_err(|_| NavError::Invalid("too many commands".to_string()))?;
+            pre.extend([
+                cmd::add_gprm(GPRM_FIRST_MENU, 1),
+                cmd::if_eq_goto(GPRM_FIRST_MENU, 2, next),
+                cmd::set_gprm(GPRM_FIRST_MENU, 0),
             ]);
         }
         pre.push(cmd::set_gprm(GPRM_LAST_MENU, pgcn));
@@ -926,6 +948,19 @@ fn compile_menus(
             Link::NotSet => Vec::new(),
             link => {
                 let mut post = Vec::new();
+                if let Some(number) = own_override {
+                    // M6.1615: shown by the first play, the disc's override in place of the end action (its hidden PGC
+                    // selects its audio and subtitle). GPRM12 is cleared first; a jump compares two registers alone, and
+                    // no line numbers (a counted loop's commands go before these).
+                    let target = override_pgcn(ctx, number)?;
+                    post.extend([
+                        cmd::mov_gprm(GPRM_SCRATCH, GPRM_FIRST_MENU),
+                        cmd::set_gprm(GPRM_FIRST_MENU, 0),
+                        cmd::set_gprm(GPRM_SCRATCH_ZERO, 2),
+                        cmd::if_eq_regs_jump_ss_vmgm_pgcn(GPRM_SCRATCH, GPRM_SCRATCH_ZERO, target),
+                        cmd::set_gprm(GPRM_SCRATCH_ZERO, 0),
+                    ]);
+                }
                 let number = override_of(link, menu.override_link.as_ref()).and_then(|target| {
                     override_number_of(&overrides, target, menu.override_streams)
                 });
@@ -1779,11 +1814,9 @@ fn override_targets(project: &Project) -> Vec<(Link, LinkStreams)> {
             targets.push((link.clone(), streams));
         }
     };
+    // M6.1615: beside a first play that plays a title, or shows a menu that ends.
     add(
-        override_of(
-            &project.settings.first_play,
-            project.settings.first_play_override.as_ref(),
-        ),
+        project.first_play_override_in_use(),
         project.settings.first_play_override_streams,
     );
     for timeline in project.timelines.values() {
@@ -1821,6 +1854,30 @@ fn override_targets(project: &Project) -> Vec<(Link, LinkStreams)> {
         }
     }
     targets
+}
+
+/// M6.1615: the menu the first play shows, when it ends and the disc's override replaces its end action there
+/// ([`Project::first_play_menu_that_ends`]), with the override's number among `targets`.
+fn first_menu_override(
+    project: &Project,
+    targets: &[(Link, LinkStreams)],
+) -> Option<(MenuId, u16)> {
+    let menu = project.first_play_menu_that_ends()?;
+    let number = override_number_of(
+        targets,
+        project.first_play_override_in_use()?,
+        project.settings.first_play_override_streams,
+    )?;
+    Some((menu, number))
+}
+
+/// The hidden PGC that follows override `number` ([`HiddenKind::Override`]).
+fn override_pgcn(ctx: &Context, number: u16) -> Result<u16, NavError> {
+    ctx.hidden
+        .iter()
+        .find(|hidden| hidden.kind == HiddenKind::Override { number })
+        .map(|hidden| hidden.pgcn)
+        .ok_or_else(|| NavError::Invalid(format!("override {number} has no PGC")))
 }
 
 /// An override, when it applies: `link` (an end action or a button's link) plays a title and `override_link` is set.

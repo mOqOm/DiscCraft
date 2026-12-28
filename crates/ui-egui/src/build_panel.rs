@@ -199,6 +199,8 @@ pub(crate) struct Usage {
     pub(crate) layers: Option<(u64, u64, u64)>,
     /// M6.1357: about what each clip of each timeline takes, by the timeline's id (the Encoded of a clip's sheet).
     pub(crate) clips: std::collections::BTreeMap<u64, ClipSizes>,
+    /// M6.1616: what the rates are lowered to take off the disc after a build that came out too large (0: the usual rates).
+    pub(crate) fitted_bytes: u64,
 }
 
 /// M6.1357: about what the clips of a timeline take on the disc, in bytes (`None`: its file cannot be read).
@@ -362,6 +364,7 @@ pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
         mux_bytes: get_u64(object, &["muxBytes"]).unwrap_or(0),
         layers,
         clips,
+        fitted_bytes: get_u64(object, &["fittedBytes"]).unwrap_or(0),
     })
 }
 
@@ -1091,6 +1094,9 @@ impl DiscCraftApp {
                 left_off: Vec::new(),
                 warnings: Vec::new(),
                 other_discs: Vec::new(),
+                over_bytes: 0,
+                fit: None,
+                fitted_bytes: 0,
             })
         };
         self.transcode_job.start(project, options, runner, true);
@@ -1819,18 +1825,13 @@ mod simulate_tests {
     use disccraft_project::{Link, Project, Tick};
 
     /// M6.635: Simulate runs through a DVD built as a folder, an ISO image or a DDP image (read in place) alike.
-    /// Uses the video the Blu-ray tests make, when it is there.
+    /// Uses the tests' video, made without ffmpeg (M6.1617: the one the Blu-ray tests make, when it was there).
     #[test]
     fn a_folder_an_image_and_a_ddp_image_simulate_alike() -> Result<(), Box<dyn std::error::Error>>
     {
-        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/bd_preview.m2v");
-        if !video.is_file() {
-            println!(
-                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
-            );
-            return Ok(());
-        }
+        let dir = disccraft_test_support::TempDir::new("simulate-image")?;
+        let video = dir.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
         let mut project = Project::default();
         let asset = project.add_asset(&video)?;
         let timeline = project.add_timeline(asset, None)?;
@@ -1839,7 +1840,6 @@ mod simulate_tests {
             id: timeline,
             chapter: 0,
         };
-        let dir = disccraft_test_support::TempDir::new("simulate-image")?;
         let mut reached = Vec::new();
         for (output, path) in [
             (OutputKind::Folder, dir.join("folder")),
@@ -1878,17 +1878,13 @@ mod simulate_tests {
 
     /// M6.716 (GitHub issue #47): a built disc whose title's video file is gone still opens in the preview, but
     /// Simulate's lines and the status bar after the preview opens it say that its structure is broken, and where.
+    /// M6.1617: of the tests' video, made without ffmpeg.
     #[test]
     fn a_broken_disc_is_reported_by_simulate_and_the_preview()
     -> Result<(), Box<dyn std::error::Error>> {
-        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/bd_preview.m2v");
-        if !video.is_file() {
-            println!(
-                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
-            );
-            return Ok(());
-        }
+        let dir = disccraft_test_support::TempDir::new("simulate-broken")?;
+        let video = dir.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
         let mut project = Project::default();
         let asset = project.add_asset(&video)?;
         let timeline = project.add_timeline(asset, None)?;
@@ -1896,7 +1892,6 @@ mod simulate_tests {
             id: timeline,
             chapter: 0,
         };
-        let dir = disccraft_test_support::TempDir::new("simulate-broken")?;
         let report = build(
             &project,
             &BuildOptions {

@@ -102,6 +102,7 @@ fn a_kept_title_with_its_sound_inside_is_estimated_as_it_comes_out() {
             trim_start: 0,
             trim_end: None,
             more: Vec::new(),
+            end_gap: 0,
         }];
         project.settings.first_play = Link::Timeline {
             id: title,

@@ -38,6 +38,9 @@ const MOST_TEXT_BYTES: u64 = 10_000_000;
 pub(crate) struct Extras {
     pub(crate) menu_bytes: u64,
     pub(crate) subtitle_bytes: u64,
+    /// M6.1616: what is taken off the titles for a disc of the project as it is that came out larger than its capacity
+    /// ([`super::fit`]): the budgets set it once they have their keys; 0 here.
+    pub(crate) fit_bytes: u64,
 }
 
 impl Extras {
@@ -47,15 +50,18 @@ impl Extras {
         Self {
             menu_bytes: menu_bytes(project, probe),
             subtitle_bytes: subtitle_bytes(project),
+            fit_bytes: 0,
         }
     }
 
     /// The bytes to take off what the titles may have of a disc of `capacity` bytes. The reserve holds the first half
-    /// percent: the rates of a disc with still menus and a few subtitles, and so its transcodes, stay as they were.
+    /// percent: the rates of a disc with still menus and a few subtitles, and so its transcodes, stay as they were. M6.1616:
+    /// and what is taken off for a disc that came out too large, whole.
     pub(crate) fn off_the_titles(self, capacity: u64) -> u64 {
         self.menu_bytes
             .saturating_add(self.subtitle_bytes)
             .saturating_sub(capacity / 200)
+            .saturating_add(self.fit_bytes)
     }
 }
 

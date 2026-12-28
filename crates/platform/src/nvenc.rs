@@ -37,6 +37,13 @@ pub struct Guid {
 #[cfg(windows)]
 mod layout;
 
+/// M6.1618: whether NVIDIA's encoder opens through its own interface on the first CUDA device, which needs no Media
+/// Foundation: `Some(fields)`, whether it codes an interlaced format's fields (NVIDIA offers it on Blackwell cards);
+/// `None` when it does not open (no NVIDIA card, or its driver too old). The session is closed again at once.
+pub(crate) fn probe() -> Option<bool> {
+    imp::Encoder::probe()
+}
+
 /// NVIDIA's encoder at work on an interlaced H.264 stream.
 pub(crate) struct NvencEncoder {
     inner: imp::Encoder,
@@ -498,6 +505,30 @@ mod imp {
             fields: Option<bool>,
             context: Option<*mut c_void>,
         ) -> Result<Self, String> {
+            let mut encoder = Self::prepare(
+                (config.width, config.height),
+                fields.map_or(NV_ENC_PIC_STRUCT_FRAME, picture_struct),
+                context,
+            )?;
+            // From here on, dropping `encoder` frees whatever was made.
+            encoder.start(config)?;
+            Ok(encoder)
+        }
+
+        /// M6.1618: opens a session on a context of its own and asks whether the encoder codes fields; dropping it
+        /// closes the session and destroys the context.
+        pub(crate) fn probe() -> Option<bool> {
+            let mut encoder = Self::prepare((0, 0), NV_ENC_PIC_STRUCT_FRAME, None).ok()?;
+            encoder.open_session().ok()
+        }
+
+        /// The driver's libraries and functions and the CUDA context (`context`, or one of its own), with no session
+        /// yet, for pictures of `width` and `height` coded as `picture_struct`.
+        fn prepare(
+            (width, height): (u32, u32),
+            picture_struct: u32,
+            context: Option<*mut c_void>,
+        ) -> Result<Self, String> {
             let nvenc = Library::load(
                 w!("nvEncodeAPI64.dll"),
                 "nvEncodeAPI64.dll (an NVIDIA driver)",
@@ -648,29 +679,27 @@ mod imp {
                     (made, Some(destroy))
                 }
             };
-            let mut encoder = Self {
+            // From here on, dropping the encoder frees whatever was made.
+            Ok(Self {
                 functions,
                 session: std::ptr::null_mut(),
                 input: std::ptr::null_mut(),
                 output: std::ptr::null_mut(),
                 context,
                 destroy_context,
-                width: config.width,
-                height: config.height,
-                picture_struct: fields.map_or(NV_ENC_PIC_STRUCT_FRAME, picture_struct),
+                width,
+                height,
+                picture_struct,
                 frames: 0,
                 on_device,
                 registered: Vec::new(),
                 _nvenc: nvenc,
                 _cuda: cuda,
-            };
-            // From here on, dropping `encoder` frees whatever was made.
-            encoder.start(config)?;
-            Ok(encoder)
+            })
         }
 
-        /// Opens the session on the CUDA context, checks the encoder codes fields, and initialises it for `config`.
-        fn start(&mut self, config: &HwVideoConfig) -> Result<(), String> {
+        /// Opens the session on the CUDA context, and says whether its encoder codes fields.
+        fn open_session(&mut self) -> Result<bool, String> {
             let mut open = Block::new(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_SIZE);
             open.put_u32(
                 NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS__VERSION,
@@ -698,7 +727,6 @@ mod imp {
             }
             self.session = session;
 
-            let fields = self.picture_struct != NV_ENC_PIC_STRUCT_FRAME;
             let mut caps = Block::new(NV_ENC_CAPS_PARAM_SIZE);
             caps.put_u32(NV_ENC_CAPS_PARAM__VERSION, NV_ENC_CAPS_PARAM_VER);
             caps.put_u32(
@@ -718,7 +746,14 @@ mod imp {
             if status != NV_ENC_SUCCESS {
                 return Err(self.error("the encoder's abilities", status));
             }
-            if fields && supported_fields < 1 {
+            Ok(supported_fields >= 1)
+        }
+
+        /// Opens the session on the CUDA context, checks the encoder codes fields, and initialises it for `config`.
+        fn start(&mut self, config: &HwVideoConfig) -> Result<(), String> {
+            let supported_fields = self.open_session()?;
+            let fields = self.picture_struct != NV_ENC_PIC_STRUCT_FRAME;
+            if fields && !supported_fields {
                 return Err(
                     "NVENC: this NVIDIA graphics card's encoder does not code fields (NVIDIA offers it on Blackwell \
                      cards)"
@@ -1298,6 +1333,10 @@ mod imp {
             Err("NVENC: only on Windows here".to_string())
         }
 
+        pub(crate) fn probe() -> Option<bool> {
+            None
+        }
+
         pub(crate) fn open_on_device(
             _config: &HwVideoConfig,
             _context: *mut std::ffi::c_void,
@@ -1331,6 +1370,38 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::{Block, display_aspect, has_idr};
+
+    /// M6.1618: the probe says what opening the encoder finds: without NVIDIA's encoder (another maker's card, none,
+    /// another system) neither opens, and with it an interlaced format's fields open only where the probe says that the
+    /// card codes them.
+    #[test]
+    fn the_probe_says_what_the_encoder_opens() {
+        let config = crate::hw_video::HwVideoConfig {
+            codec: crate::hw_video::HwCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps_num: 30_000,
+            fps_den: 1001,
+            bitrate: 20_000_000,
+            max_bitrate: 30_000_000,
+            buffer_bits: 30_000_000,
+            gop: 15,
+            b_frames: 0,
+            slices: 4,
+            sar: (1, 1),
+            cbr: false,
+            fields: Some(true),
+            colours: disccraft_transcode::hd::StreamColours::HD,
+        };
+        let fields = super::NvencEncoder::open(&config, true).map(|_| ());
+        match super::probe() {
+            None => assert!(
+                fields.is_err(),
+                "the probe found no encoder, the fields opened"
+            ),
+            Some(codes) => assert_eq!(fields.is_ok(), codes, "{fields:?}"),
+        }
+    }
 
     /// The structures are written field by field at byte and bit offsets: a value lands little-endian where it was
     /// put, across the 8-byte words the block is made of, and a bit is set and cleared without touching its

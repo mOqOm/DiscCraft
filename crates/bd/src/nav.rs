@@ -164,6 +164,12 @@ const KEEP_GPR: u32 = 6;
 /// M6.555: the GPR that holds which parental version of an item a project playlist plays (0 the top one).
 const VERSION_GPR: u32 = 5;
 
+/// M6.1615: the GPR that tells whether the menu on screen was shown by the first play, for the disc's override that
+/// replaces its end action (Encore's Override of First Play when the first play is a menu that ends;
+/// docs/encore-behavior.md 9.143). The first play sets 1; that menu's object makes 1 into 2 and 2 into 0 (it is shown
+/// again from elsewhere) as it starts, and goes to the override at its end on 2. Only that menu's object uses it.
+const FIRST_MENU_GPR: u32 = 7;
+
 /// The GPR that names the page (and button) of a menu whose pages are one composition (M10.26): the page × 256 +
 /// the button's index + 1, or the page × 256 for the page's default button ([`page_value`]).
 pub(crate) const PAGE_GPR: u32 = 4;
@@ -336,6 +342,8 @@ pub(crate) fn build_navigation_with_top(
         menu_ids,
         overrides: collect_overrides(first_override, titles, menus),
         override_objects: BTreeMap::new(),
+        first_menu: first_menu(first_play, first_override, menus),
+        first_menu_object: None,
         menu_buttons,
         menu_pages: menus.iter().map(|menu| menu.pages.clone()).collect(),
         menu_base: counts.menu_base,
@@ -421,6 +429,11 @@ struct NavBuilder<'a> {
     overrides: Vec<(Link, Vec<NavCommand>)>,
     /// The movie object that follows each override.
     override_objects: BTreeMap<usize, u16>,
+    /// M6.1615: the menu (its index; the first page's for a page of a composition, whose object plays it) the first play
+    /// shows, which goes to the disc's override in place of its end action ([`FIRST_MENU_GPR`]).
+    first_menu: Option<usize>,
+    /// M6.1615: the movie object that forgets [`FIRST_MENU_GPR`] and follows the disc's override.
+    first_menu_object: Option<u16>,
     /// How many buttons each menu has.
     menu_buttons: Vec<usize>,
     /// Each menu's place among pages built as one composition.
@@ -705,6 +718,40 @@ impl<'a> NavBuilder<'a> {
         }
     }
 
+    /// M6.1615: the movie object that the first play's menu goes to at its end, when the first play showed it: it
+    /// forgets [`FIRST_MENU_GPR`] and follows the disc's override (the first of the overrides, [`collect_overrides`]).
+    fn first_menu_object(&mut self) -> Result<u16, BdError> {
+        if let Some(object) = self.first_menu_object {
+            return Ok(object);
+        }
+        let object_number = self.next_object_number()?;
+        self.first_menu_object = Some(object_number);
+        let slot = self.extra.len();
+        self.extra.push(finish_object(Vec::new()));
+        let follow = self.override_object(0)?;
+        if let Some(object) = self.extra.get_mut(slot) {
+            *object = finish_object(vec![
+                NavCommand::set_reg(FIRST_MENU_GPR, 0),
+                NavCommand::jump_object(u32::from(follow)),
+            ]);
+        }
+        Ok(object_number)
+    }
+
+    /// M6.1615: the first commands of the first play's menu's object ([`FIRST_MENU_GPR`]): 1 (the first play shows it)
+    /// becomes 2, 2 (it was shown by the first play before) becomes 0. Nothing for other menus.
+    fn first_menu_start(&self, index: usize) -> Vec<NavCommand> {
+        if self.first_menu != Some(index) {
+            return Vec::new();
+        }
+        vec![
+            NavCommand::if_eq(FIRST_MENU_GPR, 2),
+            NavCommand::set_reg(FIRST_MENU_GPR, 0),
+            NavCommand::if_eq(FIRST_MENU_GPR, 1),
+            NavCommand::set_reg(FIRST_MENU_GPR, 2),
+        ]
+    }
+
     /// M6.848: a title's first commands, which forget the override of what played before unless it is this title's;
     /// none on a disc without overrides.
     fn forget_unless_kept(&self) -> Vec<NavCommand> {
@@ -765,6 +812,27 @@ impl<'a> NavBuilder<'a> {
         commands.extend(streams_then(&end_streams.end_action, jump));
         Ok(commands)
     }
+}
+
+/// M6.1615: the menu (its index among `menus`; the first page's for a page of a composition) that goes to the disc's
+/// override `first_override` in place of its end action when the first play shows it: the first play's menu, when the
+/// disc's override is given beside it (the project gives it only for a menu that ends,
+/// `disccraft_project::Project::first_play_override_in_use`).
+fn first_menu(
+    first_play: &Link,
+    first_override: Option<(&Link, &[NavCommand])>,
+    menus: &[MenuNav],
+) -> Option<usize> {
+    let Link::Menu { id, .. } = first_play else {
+        return None;
+    };
+    first_override?;
+    let index = menus.iter().position(|menu| menu.id == id.0)?;
+    let menu = menus.get(index)?;
+    if menu.end_action == Link::NotSet {
+        return None;
+    }
+    Some(menu.pages.as_ref().map_or(index, |pages| pages.first))
 }
 
 /// The overrides a disc uses (each once, in a fixed order), each with the commands that select its audio and subtitle
@@ -844,7 +912,12 @@ fn build_objects(
     let (first_override, override_streams) = links
         .first_override
         .map_or((None, &[][..]), |(link, streams)| (Some(link), streams));
-    first.extend(builder.set_override(first_override, override_streams));
+    if builder.first_menu.is_some() {
+        // M6.1615: the menu goes to the override in place of its end action.
+        first.push(NavCommand::set_reg(FIRST_MENU_GPR, 1));
+    } else {
+        first.extend(builder.set_override(first_override, override_streams));
+    }
     first.extend(first_play_commands(links.first_play, builder)?);
     objects.push(finish_object(first));
     objects.push(finish_object(top_menu_commands(
@@ -1125,13 +1198,14 @@ fn menu_object(
         ]));
     }
     let value = menu_value(index)?;
-    let mut commands = vec![
-        NavCommand::set_reg(0, u32::from(value)),
+    let mut commands = vec![NavCommand::set_reg(0, u32::from(value))];
+    commands.extend(builder.first_menu_start(index));
+    commands.extend([
         // The button a link asked for, or else the menu's own (Set_ButtonPage with immediate operands: libbluray
         // does not take the button from a register).
         NavCommand::if_eq(SELECT_GPR, 0),
         NavCommand::set_button_page(menu.select, 0),
-    ];
+    ]);
     for button in 0..menu.buttons.len() {
         let id = u16::try_from(button).map_err(|_| invalid("too many buttons"))?;
         commands.push(NavCommand::if_eq(SELECT_GPR, u32::from(id) + 1));
@@ -1170,6 +1244,12 @@ fn pages_object(
         Line::Command(NavCommand::set_reg(0, u32::from(menu_value(index)?))),
         Line::Command(NavCommand::set_reg(SELECT_GPR, 0)),
     ];
+    lines.extend(
+        builder
+            .first_menu_start(index)
+            .into_iter()
+            .map(Line::Command),
+    );
     let end = menu_end_commands(menu, index, builder)?;
     let end = || end.iter().copied().map(Line::Command);
     const CHECKED: usize = 1;
@@ -1284,8 +1364,16 @@ fn menu_end_commands(
     index: usize,
     builder: &mut NavBuilder<'_>,
 ) -> Result<Vec<NavCommand>, BdError> {
-    let mut commands =
-        builder.set_override(menu.end_override.as_ref(), &menu.end_streams.end_override);
+    let mut commands = Vec::new();
+    if builder.first_menu == Some(index) {
+        // M6.1615: shown by the first play, the disc's override in place of the end action.
+        commands.push(NavCommand::if_eq(FIRST_MENU_GPR, 2));
+        commands.push(NavCommand::jump_object(u32::from(
+            builder.first_menu_object()?,
+        )));
+    }
+    commands
+        .extend(builder.set_override(menu.end_override.as_ref(), &menu.end_streams.end_override));
     // M6.1256: the audio and subtitle the end action selects, before it jumps.
     let jump = link_commands(&menu.end_action, builder)?;
     commands.extend(streams_then(&menu.end_streams.end_action, jump));

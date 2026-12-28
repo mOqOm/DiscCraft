@@ -6,7 +6,9 @@
 //! files of a small `VIDEO_TS` folder ([`dvd_files`], M6.900); and what a reader costs of the processor ([`Effort`],
 //! M6.1101); and pictures written by hand, a PNG of stored rows and a BMP ([`pictures`], M6.1284); and what the tests
 //! that pin the encoders' output share ([`pins`], M6.1564); and the libraries a Windows program file loads
-//! ([`windows_imports`], M6.1607). A dev-dependency only; nothing in the product uses it.
+//! ([`windows_imports`], M6.1607); and the video and the sound of the tests that read a file but compare it with
+//! nothing, made without ffmpeg ([`made`], M6.1617), and how a test says what it skipped ([`skipped`], M6.1617) and that it
+//! found no ffmpeg ([`NOT_FOUND_IN`], M6.1625). A dev-dependency only; nothing in the product uses it.
 //!
 //! A tool is looked for as the tests always have, `DISCCRAFT_FFMPEG` / `DISCCRAFT_FFPROBE` first; without one, through
 //! craft-libs' oracle-test search ([`craft_media_testkit::tool`]: `CRAFT_MEDIA_FFMPEG` / `CRAFT_MEDIA_FFPROBE`, the
@@ -28,45 +30,125 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// ffmpeg, when there is one that runs (found once for the test program).
+/// ffmpeg, when there is one that runs (found once for the test program). M6.1625: when there is none, the test says so on
+/// the test program's standard error ([`NOT_FOUND_IN`]).
 pub fn ffmpeg() -> Option<PathBuf> {
+    said_when_missing(ffmpeg_found(), "ffmpeg")
+}
+
+/// M6.1625: [`ffmpeg`], without a word when there is none: for a tool that says itself where it is (`cargo xtask test`).
+pub fn ffmpeg_found() -> Option<PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND
         .get_or_init(|| find(std::env::var_os("DISCCRAFT_FFMPEG"), "ffmpeg"))
         .clone()
 }
 
-/// ffprobe, when there is one that runs (found once for the test program).
+/// ffprobe, when there is one that runs (found once for the test program); when there is none, said as for [`ffmpeg`].
 pub fn ffprobe() -> Option<PathBuf> {
+    said_when_missing(ffprobe_found(), "ffprobe")
+}
+
+fn ffprobe_found() -> Option<PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND
         .get_or_init(|| find(std::env::var_os("DISCCRAFT_FFPROBE"), "ffprobe"))
         .clone()
 }
 
+/// M6.1625: how the line begins that a test writes on the test program's standard error when it looked for a tool ([`ffmpeg`],
+/// [`ffprobe`], [`ffmpeg_dvd`], [`ffprobe_dvd`], [`ffmpeg_from`]) and found none: then its name, `: ` and the tool. Once for
+/// each test (its thread) and tool. `cargo xtask test` counts the tests that did, in its last line, as it counts those that
+/// said what they skipped ([`SKIPPED_IN`]): the test harness keeps what a passing test prints to itself.
+pub const NOT_FOUND_IN: &str = "wanted but not found in ";
+
+/// M6.1625: how the line begins that [`skipped`] writes: then the test's name, `: ` and what it skipped.
+pub const SKIPPED_IN: &str = "skipped in ";
+
+/// `found`, said ([`NOT_FOUND_IN`]) when it is `None`: `tool` was looked for.
+fn said_when_missing(found: Option<PathBuf>, tool: &str) -> Option<PathBuf> {
+    if found.is_none() {
+        not_found(tool);
+    }
+    found
+}
+
+/// Says that the test looked for `tool` and found none ([`NOT_FOUND_IN`]), unless it has said so already (on this thread).
+fn not_found(tool: &str) {
+    if first_on_this_thread(tool) {
+        say(NOT_FOUND_IN, tool);
+    }
+}
+
+/// Whether `tool` was not said yet on this thread (now it is).
+fn first_on_this_thread(tool: &str) -> bool {
+    thread_local! {
+        static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SAID.with(|said| {
+        let mut said = said.borrow_mut();
+        let first = !said.iter().any(|told| told == tool);
+        if first {
+            said.push(tool.to_owned());
+        }
+        first
+    })
+}
+
+/// Writes `begins`, the test's name (its thread's), `: ` and `what` as one line on the test program's standard error itself, in
+/// one write (a line in pieces could have another thread's output between them).
+fn say(begins: &str, what: &str) {
+    use std::io::Write;
+    let current = std::thread::current();
+    let line = said_line(begins, current.name(), what);
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
+/// The line [`say`] writes for the test `test` (its thread's name; a thread without one is "a test").
+fn said_line(begins: &str, test: Option<&str>, what: &str) -> String {
+    format!("{begins}{}: {what}\n", test.unwrap_or("a test"))
+}
+
 /// M6.972: [`ffmpeg`], when it also plays a DVD's titles through the disc's navigation: its `dvdvideo` demuxer and that
 /// one's `-title`, which ffmpeg has from 7.0 on, built with libdvdread and libdvdnav (Ubuntu 24.04's 6.1 has not). When
-/// it does not, that is printed and a test skips the comparison, as it does without ffmpeg.
+/// it does not, that is printed, the test says it found none ([`NOT_FOUND_IN`]), and it skips the comparison, as it does
+/// without ffmpeg.
 pub fn ffmpeg_dvd() -> Option<PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FOUND
-        .get_or_init(|| ffmpeg().filter(|tool| plays_dvds(tool)))
-        .clone()
+    let found = FOUND
+        .get_or_init(|| ffmpeg_found().filter(|tool| plays_dvds(tool)))
+        .clone();
+    said_when_missing(found, "ffmpeg that plays DVDs")
 }
 
 /// [`ffprobe`], when it also reads a DVD's titles, as [`ffmpeg_dvd`].
 pub fn ffprobe_dvd() -> Option<PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FOUND
-        .get_or_init(|| ffprobe().filter(|tool| plays_dvds(tool)))
-        .clone()
+    let found = FOUND
+        .get_or_init(|| ffprobe_found().filter(|tool| plays_dvds(tool)))
+        .clone();
+    said_when_missing(found, "ffprobe that reads DVDs")
 }
 
 /// M6.972: [`ffmpeg`], when it is of the release `least` (major, minor) or later, for a comparison with something older
-/// ones do otherwise. When it is older, that is printed and a test skips the comparison, as it does without ffmpeg.
+/// ones do otherwise. When it is older, the test says so ([`NOT_FOUND_IN`]) and skips the comparison, as it does without
+/// ffmpeg.
 pub fn ffmpeg_from(least: (u32, u32)) -> Option<PathBuf> {
+    match of_release(least) {
+        Ok(tool) => tool,
+        Err(older) => {
+            not_found(&older);
+            None
+        }
+    }
+}
+
+/// [`ffmpeg_from`] without a word when it is older: `Err` with what is wanted and what it is; `Ok(None)` without ffmpeg (said).
+fn of_release(least: (u32, u32)) -> Result<Option<PathBuf>, String> {
     static RELEASE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
-    let tool = ffmpeg()?;
+    let Some(tool) = ffmpeg() else {
+        return Ok(None);
+    };
     let release = *RELEASE.get_or_init(|| {
         let told = Command::new(&tool)
             .arg("-version")
@@ -77,19 +159,18 @@ pub fn ffmpeg_from(least: (u32, u32)) -> Option<PathBuf> {
         release(&String::from_utf8_lossy(&told.stdout))
     });
     if release.is_some_and(|release| release >= least) {
-        return Some(tool);
+        return Ok(Some(tool));
     }
     let told = release.map_or_else(
         || "an unknown version".to_owned(),
         |(major, minor)| format!("ffmpeg {major}.{minor}"),
     );
-    eprintln!(
-        "{} is {told}, and the comparison needs {}.{} or later; skipping it",
-        tool.display(),
+    Err(format!(
+        "ffmpeg {}.{} or later ({} is {told})",
         least.0,
-        least.1
-    );
-    None
+        least.1,
+        tool.display()
+    ))
 }
 
 /// The release (major, minor) `ffmpeg -version` tells: `ffmpeg version 8.1.2-full_build…`, `n7.1`, `6.1.1-3ubuntu5`. A
@@ -110,6 +191,14 @@ fn release(version: &str) -> Option<(u32, u32)> {
         .find_map(|line| line.strip_prefix("libavformat"))?;
     let major: u32 = library.trim_start().split('.').next()?.parse().ok()?;
     Some((major.checked_sub(54)?, 0))
+}
+
+/// M6.1617: says that the test skipped `what` (the part that compares with ffmpeg, or all of a test whose file only
+/// ffmpeg makes), with the test's name, on the test program's standard error itself: the test harness keeps what a
+/// passing test prints with `println!` and `eprintln!` to itself, so a skip was not in the logs of `cargo xtask test`
+/// (which keeps each test program's output, without `--nocapture`).
+pub fn skipped(what: &str) {
+    say(SKIPPED_IN, what);
 }
 
 /// The workspace's `target/fixtures`, where the tests keep the material they make with ffmpeg and look for the
@@ -224,6 +313,7 @@ pub mod broadcast;
 pub use links::{link_file, link_folder};
 pub mod hostile;
 pub mod m2ts;
+pub mod made;
 pub mod pictures;
 pub mod pins;
 pub mod windows_imports;
@@ -330,6 +420,28 @@ mod tests {
 
     use super::*;
 
+    /// M6.1625: a tool a test looks for and does not find is said once for the test (its thread) and that tool, in one
+    /// line: the start `cargo xtask test` counts, the test's name, and the tool.
+    #[test]
+    fn a_tool_not_found_is_said_once_for_each_test() {
+        assert!(first_on_this_thread("ffmpeg"));
+        assert!(!first_on_this_thread("ffmpeg"), "said once");
+        assert!(first_on_this_thread("ffprobe"), "another tool");
+        let other = std::thread::Builder::new()
+            .name("another::test".to_owned())
+            .spawn(|| first_on_this_thread("ffmpeg"))
+            .unwrap();
+        assert!(other.join().unwrap(), "another test");
+        assert_eq!(
+            said_line(NOT_FOUND_IN, Some("commands::tests::a_test"), "ffmpeg"),
+            "wanted but not found in commands::tests::a_test: ffmpeg\n"
+        );
+        assert_eq!(
+            said_line(SKIPPED_IN, None, "the H.264 file"),
+            "skipped in a test: the H.264 file\n"
+        );
+    }
+
     #[test]
     fn a_tool_that_does_not_run_is_none() {
         let missing = std::env::temp_dir()
@@ -389,7 +501,11 @@ mod tests {
             assert_eq!(release(&version), Some(told), "{word}");
         }
         assert_eq!(release("something else"), None);
-        assert!(ffmpeg_from((u32::MAX, 0)).is_none());
+        // (M6.1625: not `ffmpeg_from`, which would say that this test found no ffmpeg of that release.)
+        match ffmpeg() {
+            Some(_) => assert!(of_release((u32::MAX, 0)).is_err()),
+            None => assert_eq!(of_release((u32::MAX, 0)), Ok(None)),
+        }
         assert_eq!(ffmpeg_from((0, 0)), ffmpeg());
     }
 

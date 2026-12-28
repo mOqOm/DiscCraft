@@ -312,6 +312,20 @@ fn hardware_encoder() -> Option<HardwareFactory> {
     HARDWARE.read().ok().and_then(|slot| *slot)
 }
 
+static HARDWARE_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// M6.1618: says whether the hardware encoder of [`set_hardware_encoder`] takes the processor's pictures as frames (it
+/// does until said). On Windows without Media Foundation only NVIDIA's own interface opens: it codes an interlaced
+/// format's fields, and the graphics card's own path ([`set_gpu_transcoder`]) makes the sources that it decodes, but
+/// the processor encodes the frames of the other videos, several at a time ([`fills_the_computer`]).
+pub fn set_hardware_frames(frames: bool) {
+    HARDWARE_FRAMES.store(frames, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn hardware_frames() -> bool {
+    HARDWARE_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// M6.1423: whether the HD H.264 that the transcodes make is the hardware encoder's ([`set_hardware_encoder`]), which goes
 /// further over its average than the CPU's: the disc's size estimate counts it so.
 #[must_use]
@@ -1955,7 +1969,10 @@ pub fn encodes_at_a_time() -> usize {
 /// stretches, several at a time, or by the graphics card. Any other keeps a few of the processor's threads busy.
 #[must_use]
 pub fn fills_the_computer(input: &Path, options: &HdOptions, part: &HdPart) -> bool {
-    if hardware_encoder().is_some() && options.codec != HdCodec::Mpeg2 {
+    if hardware_encoder().is_some()
+        && options.codec != HdCodec::Mpeg2
+        && hardware_may_make(input, options)
+    {
         return true;
     }
     let Ok(source) = Source::open(input) else {
@@ -1964,6 +1981,17 @@ pub fn fills_the_computer(input: &Path, options: &HdOptions, part: &HdPart) -> b
     let frames = frames_of(&source, options, part);
     frames.is_ok_and(|(_, frames)| !stretches::of(frames, options).is_empty())
         && stretches::several(&source, options)
+}
+
+/// M6.1618: whether the hardware may make the H.264 or HEVC of `input` for `options`: its encoder takes the processor's
+/// frames, or (without, [`set_hardware_frames`]) the H.264 is coded as fields, or the graphics card may decode the
+/// source itself ([`gpu_pass`]).
+fn hardware_may_make(input: &Path, options: &HdOptions) -> bool {
+    hardware_frames()
+        || (options.codec == HdCodec::H264
+            && (options.has_fields()
+                || (gpu_transcoder().is_some()
+                    && crate::coded_video::CodedVideo::open(input).is_some())))
 }
 
 /// Where `part` begins in `source`, and how many pictures it is encoded as.

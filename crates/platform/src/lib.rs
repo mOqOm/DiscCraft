@@ -50,9 +50,10 @@ pub use foreground::allow_foreground;
 pub use gpu_convert::{gpu_adapter, use_gpu_conversion};
 pub use held_keys::control_and_shift_held;
 pub use hw_video::{
-    HardwareSpeed, HwCodec, HwPacket, HwVideoConfig, HwVideoEncoder, gpu_transcode_factory,
-    gpu_transcodes, hardware_encoders, hardware_h264_encoders, hardware_speed,
-    media_foundation_missing, set_hardware_speed, use_for_transcodes,
+    HardwareH264, HardwareSpeed, HwCodec, HwPacket, HwVideoConfig, HwVideoEncoder, NvencOffer,
+    gpu_transcode_factory, gpu_transcodes, hardware_encoders, hardware_h264,
+    hardware_h264_encoders, hardware_speed, look_for_nvenc_soon, media_foundation_missing,
+    set_hardware_speed, use_for_transcodes,
 };
 pub use memory::{bound_transcodes_by_memory, give_back_memory_in_time, installed_memory_bytes};
 pub use nvdec::{

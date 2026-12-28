@@ -54,20 +54,14 @@ pub fn audio_peaks(path: &Path) -> Result<Vec<(f32, f32)>, String> {
 #[cfg(test)]
 mod tests {
     use super::{SAMPLES_PER_PEAK, audio_peaks};
-    use std::path::PathBuf;
 
+    /// M6.1617: of the tests' tone, made without ffmpeg (it read the fixture the tests that use ffmpeg make, and passed
+    /// without it).
     #[test]
-    fn a_tone_has_one_peak_per_256_samples() {
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("fixtures")
-            .join("ntsc.wav");
-        if !fixture.is_file() {
-            println!("skipped: no fixture");
-            return;
-        }
+    fn a_tone_has_one_peak_per_256_samples() -> std::io::Result<()> {
+        let dir = disccraft_test_support::TempDir::new("tone-peaks")?;
+        let fixture = dir.join("ntsc.wav");
+        disccraft_test_support::made::tone(&fixture)?;
         let peaks = audio_peaks(&fixture).unwrap_or_default();
         // About 20 s at 48 kHz.
         let expected = 20.0 * 48_000.0 / SAMPLES_PER_PEAK as f64;
@@ -81,6 +75,7 @@ mod tests {
         let bottom = peaks.iter().fold(0f32, |m, (lo, _)| m.min(*lo));
         assert!((0.01..=1.0).contains(&top), "{top}");
         assert!((-1.0..=-0.01).contains(&bottom), "{bottom}");
+        Ok(())
     }
 
     #[test]

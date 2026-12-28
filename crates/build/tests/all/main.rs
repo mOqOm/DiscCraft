@@ -20,6 +20,7 @@ mod cache_prune;
 mod cell_end_sound;
 mod chapter_frames;
 mod ddp;
+mod disc_fit;
 mod disc_video;
 mod dv_sources;
 mod dvd_iso;

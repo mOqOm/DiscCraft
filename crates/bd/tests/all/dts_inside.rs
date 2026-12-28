@@ -255,6 +255,7 @@ fn goes_on_the_disc(dir: &TempDir, coding: &Coding, made: &str, files: &[&str]) 
                 start: 60,
                 trim_start: 0,
                 trim_end: None,
+                end_gap: 0,
             }],
             ..AudioTrack::of(asset)
         };

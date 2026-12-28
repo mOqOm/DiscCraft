@@ -246,6 +246,12 @@ pub(super) fn not_copied(project: &Project, timeline: &Timeline, stops: &mut Vec
             continue;
         }
         let media = asset.media_file();
+        // M6.1614: nor the black the build plays for a timeline of sound alone, which has nothing of the project's in it and
+        // is made as a gap's black is. (It stopped such a timeline's build, as a "clip 1" of another frame rate that the
+        // timeline does not have.)
+        if prepare::is_built_black(&media) {
+            continue;
+        }
         let Ok(probed) = disccraft_transcode::probe_video(&media) else {
             continue;
         };

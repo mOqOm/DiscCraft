@@ -62,6 +62,9 @@ use disccraft_dvd::{
 };
 /// What a drawn subtitle track shows at one moment, as the disc draws it (the Monitor and the preview show that).
 pub use disccraft_dvd::{CueColors, SILENCE_SECONDS, cues_drawn_at, subtitle_picture};
+/// M6.1616: lower rates that make a disc that came out too large fit ([`BuildReport::fit`]), how they are found for a
+/// project, and taken back.
+pub use disccraft_dvd::{DiscFit, disc_fit, forget_fit};
 /// Why a video asset that is a DVD's by its first pictures is converted for one all the same.
 pub use disccraft_dvd::{DvdMisfit, dvd_mismatch};
 /// An item a build leaves off the disc, and what stops one for certain.
@@ -319,6 +322,15 @@ pub struct BuildReport {
     /// M6.1532: the folders of the other kind's disc made before in the folder the disc was built in ([`other_discs`]),
     /// left as they are.
     pub other_discs: Vec<PathBuf>,
+    /// M6.1616: what the disc took more than its capacity, bytes, with [`DISC_TOO_LARGE`] (0: it fits).
+    pub over_bytes: u64,
+    /// M6.1616: how a disc that came out too large can be made again at lower rates so that it fits
+    /// ([`disccraft_dvd::disc_fit`]); `None` for one that fits, and where lower rates would not make it fit.
+    pub fit: Option<disccraft_dvd::DiscFit>,
+    /// M6.1616: what the rates of the titles DiscCraft converted at a rate of its own were lowered to take off the disc,
+    /// bytes, after a build of the project as it is that came out too large ([`disccraft_dvd::DiscFit::remember`]); 0: the
+    /// usual rates.
+    pub fitted_bytes: u64,
 }
 
 /// M6.1569: the code of the [`BuildReport::warnings`] of a disc that came out larger than the one the project is for.
@@ -338,6 +350,15 @@ fn over_capacity(project: &Project, bytes: u64) -> Option<Problem> {
              video's bit rate, take something off the disc, or choose a larger one"
         ),
     })
+}
+
+/// M6.1569: says at the end of `report` when the disc it made takes `bytes` and the project's disc holds fewer
+/// ([`over_capacity`]); M6.1616: and by how much ([`BuildReport::over_bytes`]).
+fn note_size(project: &Project, report: &mut BuildReport, bytes: u64) {
+    if let Some(problem) = over_capacity(project, bytes) {
+        report.warnings.push(problem);
+        report.over_bytes = bytes.saturating_sub(project.settings.capacity.bytes());
+    }
 }
 
 /// M6.1577: the bytes of the files of the ROM content `rom`, as a disc folder has them when what an image of it would
@@ -974,6 +995,9 @@ pub fn build_with_progress(
     let started = Instant::now();
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
+    // M6.1616: the keys of the rates the build works out, and what they take off, for a disc that comes out too large.
+    let _fit_watch = disccraft_dvd::FitWatch::new();
+    let asked = project;
     let _joined = disccraft_dvd::sync_media_choices(project);
     let (mut expanded, left_off) = for_build(project)?;
     if expanded.settings.audio_language.is_none() {
@@ -1003,6 +1027,11 @@ pub fn build_with_progress(
         .map(|report| BuildReport {
             left_off,
             other_discs: other_discs(project.settings.kind, options),
+            fitted_bytes: disccraft_dvd::FitWatch::taken_off(),
+            // M6.1616: worked out only for a disc that does not fit (after its build, on the build's thread).
+            fit: (report.over_bytes > 0)
+                .then(|| disccraft_dvd::disc_fit(asked, report.over_bytes))
+                .flatten(),
             ..report
         })
         .map_err(|error| {
@@ -1078,7 +1107,7 @@ fn build_output(
                 |_| report.total_bytes.saturating_add(rom_file_bytes(&rom)),
                 |sectors| u64::from(sectors) * 2048,
             );
-            report.warnings.extend(over_capacity(project, disc));
+            note_size(project, &mut report, disc);
             let rom_bytes = copy_rom(project, &rom, &options.path)
                 .inspect_err(|_| unfinish_folder(&options.path, DiscKind::BluRay))?;
             report.total_bytes = report.total_bytes.saturating_add(rom_bytes);
@@ -1373,7 +1402,8 @@ fn build_bd_iso(
     progress(STEP_IMAGE, 1.0);
     report.output = iso.to_path_buf();
     report.total_bytes = u64::from(iso_report.sectors) * 2048;
-    (report.warnings).extend(over_capacity(project, report.total_bytes));
+    let bytes = report.total_bytes;
+    note_size(project, &mut report, bytes);
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
 }
@@ -1499,6 +1529,9 @@ fn report_from_bd(project: &Project, report: BdBuildReport, started: Instant) ->
             })
             .collect(),
         other_discs: Vec::new(),
+        over_bytes: 0,
+        fit: None,
+        fitted_bytes: 0,
     }
 }
 
@@ -1521,7 +1554,7 @@ fn build_dvd_folder(
     let disc = dvd_folder_on_disc(project, (path, rom), &report)
         .unwrap_or_else(|_| report.total_bytes.saturating_add(rom_file_bytes(rom)));
     let mut report = report_from_dvd(&report, started);
-    report.warnings.extend(over_capacity(project, disc));
+    note_size(project, &mut report, disc);
     Ok(report)
 }
 
@@ -1647,7 +1680,8 @@ fn build_dvd_iso(
     progress(STEP_IMAGE, 1.0);
     report.output = iso.to_path_buf();
     report.total_bytes = u64::from(sectors) * 2048;
-    (report.warnings).extend(over_capacity(project, report.total_bytes));
+    let bytes = report.total_bytes;
+    note_size(project, &mut report, bytes);
     report.layer_break = layer_break;
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
@@ -1873,7 +1907,8 @@ fn build_dvd_ddp(
     remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES);
     report.output = dir.to_path_buf();
     report.total_bytes = u64::from(main_sectors) * disccraft_ddp::SECTOR_BYTES;
-    (report.warnings).extend(over_capacity(project, report.total_bytes));
+    let bytes = report.total_bytes;
+    note_size(project, &mut report, bytes);
     report.layer_break = layer_break;
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
@@ -1939,6 +1974,9 @@ fn report_from_dvd(report: &DvdBuildReport, started: Instant) -> BuildReport {
         left_off: Vec::new(),
         warnings: Vec::new(),
         other_discs: Vec::new(),
+        over_bytes: 0,
+        fit: None,
+        fitted_bytes: 0,
     }
 }
 

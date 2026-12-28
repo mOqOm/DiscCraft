@@ -653,6 +653,98 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1615 (docs/encore-behavior.md 9.143): the disc's override beside a first play that shows a menu that ends,
+    /// played on the disc's model as Encore's DVD plays it: shown by the first play, the menu goes to the override (b,
+    /// with its audio track) in place of its end action; shown again from elsewhere (b's end, a's end after the Play
+    /// button), it goes to its end action (a). The same with the menu in a title set's menus (a 16:9 menu after a 4:3
+    /// one, M6.1301), and with a motion menu that plays twice. Before, the override was not built for a menu.
+    #[test]
+    fn the_disc_override_replaces_the_end_of_a_first_play_menu() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{LinkStreams, MenuBackground, MenuLoops, SubtitleDefault};
+        use disccraft_vm::{Key, Location, Vm};
+        let dir = disccraft_test_support::TempDir::new("preview-first-menu-override")?;
+        let clip = dir.join("clip.m2v");
+        std::fs::write(&clip, b"not read by the check")?;
+        for (wide, twice) in [(false, false), (true, false), (false, true)] {
+            let mut project = Project::default();
+            let video = project.add_asset(&clip)?;
+            let a = project.add_timeline(video, Some("a".to_string()))?;
+            let b = project.add_timeline(video, Some("b".to_string()))?;
+            let _first = project.add_menu(Some("Other".to_string()))?;
+            let menu = project.add_menu(Some("Top".to_string()))?;
+            let to_a = Link::Timeline { id: a, chapter: 0 };
+            let to_menu = Link::Menu {
+                id: menu,
+                button: None,
+            };
+            let rect = Rect {
+                x: 100,
+                y: 100,
+                w: 200,
+                h: 60,
+            };
+            let _ = project.add_button(menu, "Play".to_string(), Some(rect), to_a.clone())?;
+            {
+                let found = project.menu_mut(menu).ok_or("menu")?;
+                found.end_action = to_a;
+                found.duration_seconds = Some(5);
+                found.widescreen = wide;
+                if twice {
+                    found.background = MenuBackground::Video {
+                        asset: video,
+                        seconds: 5,
+                        layers: None,
+                    };
+                    found.loops = Some(MenuLoops::Times(2));
+                }
+            }
+            for id in [a, b] {
+                project.timeline_mut(id).ok_or("timeline")?.end_action = to_menu.clone();
+            }
+            project.settings.first_play = to_menu.clone();
+            project.settings.first_play_override = Some(Link::Timeline { id: b, chapter: 0 });
+            project.settings.first_play_override_streams = LinkStreams {
+                audio: Some(2),
+                subtitle: SubtitleDefault::NoChange,
+            };
+            assert_eq!(project.first_play_menu_that_ends(), Some(menu));
+            let model = if wide {
+                super::disc_model(&project)?
+            } else {
+                super::preview_model(&project)?
+            };
+            let in_menu = |location: &Location| {
+                matches!(location, Location::Menu { .. } | Location::VtsMenu { .. })
+            };
+            let title = |title| Location::Title { title, chapter: 1 };
+            let case = format!("wide {wide}, twice {twice}");
+            let mut vm = Vm::start(&model)?;
+            assert!(in_menu(vm.location()), "{case}: {:?}", vm.location());
+            if twice {
+                // The first play, then the second: still the menu.
+                assert!(in_menu(vm.time_out_menu()?), "{case}");
+            }
+            // Shown by the first play: the override, with its audio track.
+            assert_eq!(*vm.time_out_menu()?, title(2), "{case}");
+            assert_eq!(vm.audio_track(), Some(2), "{case}");
+            // Shown again at b's end: its own end action.
+            assert!(in_menu(vm.finish_title()?), "{case}");
+            if twice {
+                assert!(in_menu(vm.time_out_menu()?), "{case}");
+            }
+            assert_eq!(*vm.time_out_menu()?, title(1), "{case}");
+            // The Play button from the first play's menu, then a's end: its end action too.
+            let mut vm = Vm::start(&model)?;
+            assert_eq!(*vm.press(Key::Enter)?, title(1), "{case}");
+            assert!(in_menu(vm.finish_title()?), "{case}");
+            if twice {
+                assert!(in_menu(vm.time_out_menu()?), "{case}");
+            }
+            assert_eq!(*vm.time_out_menu()?, title(1), "{case}");
+        }
+        Ok(())
+    }
+
     /// The project of [`the_other_links_choose_the_tracks`]: timelines a and b, a menu with a Play button (to a,
     /// overridden to b with A3 S2) and a List button (to a playlist of a with A2 S3 and b with A1, subtitles off),
     /// the disc's override (b with A2 S3), the Title button (the menu with A3, subtitles off) and a's Menu Remote

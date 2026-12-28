@@ -195,6 +195,10 @@ shows it the same way in the Project Preview and the Monitor.
 > - Pop-up menus with pages (**Menu ▸ Add New Page**) display all pages together, starting from the first page.
 > - Buttons to other pages change the page while continuing title playback (up to 254 pages, and up to 254 buttons per
 >   page. If exceeded, those buttons behave as usual, leaving the title to go to that page's menu).
+> - A pop-up menu stays up while the title goes on (into its next chapter, or within it with the chapter buttons and the
+>   chapter number). Where the title's play ends it closes, as on the disc: when its end action plays the same title again
+>   as when it goes to another title or a menu (**Next Chapter** on the last chapter and **Run the End Action** too), and
+>   at the end of a chapter with an end action.
 > - Pop-up menus are Blu-ray only. In a DVD project, they are ordinary menus shown instead of the video.
 > - A timeline from a project made with an earlier version whose **Remote Menu** is a pop-up menu also brings that
 >   pop-up up (its **Pop-up Menu** takes over when one is chosen).

@@ -256,6 +256,7 @@ fn build_project(video: &Path, audio: &Path) -> Result<Project, Box<dyn Error>> 
         start: 0,
         trim_start: 0,
         trim_end: None,
+        end_gap: 0,
     });
     tl.end_action = Link::LastMenu;
     let menu = project.add_menu(Some("Main menu".to_string()))?;

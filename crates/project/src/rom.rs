@@ -98,15 +98,44 @@ fn walk(
     Ok(())
 }
 
-/// The bytes `files` take on a disc: each file's sectors and one more for its entry (their folders take a few
-/// sectors more).
+/// The bytes `content` takes on a disc of `kind`: each file's sectors (one for an empty file) and its file entry, each
+/// folder's file entry and file identifiers, and what each name adds to the folder it is in. On a DVD a folder has its
+/// ISO 9660 directory too (ECMA-119 beside UDF 1.02); on a Blu-ray disc the entries and identifiers are in the metadata
+/// file and again in its mirror (UDF 2.50). M6.1622: the folders were not counted, nor a Blu-ray file's second entry:
+/// an image with a content folder of 3,030 empty folders came out 18.9 MB larger than the estimate on a DVD and 25.0 MB
+/// on a Blu-ray disc, one of 1,000 one-byte files 2.1 MB larger on a Blu-ray disc.
 #[must_use]
-pub fn rom_disc_bytes(files: &[RomFile]) -> u64 {
-    files.iter().fold(0_u64, |total, file| {
-        total
-            .saturating_add(file.size.div_ceil(SECTOR).max(1).saturating_mul(SECTOR))
-            .saturating_add(SECTOR)
-    })
+pub fn rom_disc_bytes(content: &RomContent, kind: crate::DiscKind) -> u64 {
+    let (file_entry, folder) = match kind {
+        crate::DiscKind::Dvd => (1, 3),
+        crate::DiscKind::BluRay => (2, 4),
+    };
+    let files = content.files.iter().fold(0_u64, |total, file| {
+        let sectors = file.size.div_ceil(SECTOR).max(1).saturating_add(file_entry);
+        total.saturating_add(sectors.saturating_mul(SECTOR))
+    });
+    let folders = u64::try_from(content.folders.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(folder)
+        .saturating_mul(SECTOR);
+    let names = content
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .chain(content.folders.iter().map(String::as_str))
+        .fold(0_u64, |total, path| total.saturating_add(name_bytes(path)));
+    files
+        .saturating_add(folders)
+        .saturating_add(names.div_ceil(SECTOR).saturating_mul(SECTOR))
+}
+
+/// What the name at the end of `path` adds to the folder it is in, at most: twice a UDF file identifier of about 40
+/// bytes and the name, two bytes a character outside Latin-1 (on a DVD the second is its ISO 9660 directory record and
+/// path table entry, on a Blu-ray disc the identifier's mirror).
+fn name_bytes(path: &str) -> u64 {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let chars = u64::try_from(name.chars().count()).unwrap_or(u64::MAX);
+    chars.saturating_mul(4).saturating_add(80)
 }
 
 /// The names in the root of a DVD that ROM content may not use.
@@ -181,8 +210,22 @@ mod tests {
         );
         // M6.791: the folders without files are there too.
         assert_eq!(folders, ["docs", "docs/img", "empty", "empty/inside"]);
-        // One sector for the empty file, three for the manual, one for the text, and an entry each.
-        assert_eq!(rom_disc_bytes(&files), (1 + 3 + 1 + 3) * 2048);
+        // One sector for the empty file, three for the manual, one for the text, and an entry each (two on a Blu-ray
+        // disc), three sectors a folder on a DVD and four on a Blu-ray disc (M6.1622), and a sector for the 7 names
+        // (80 bytes each and 4 a character: 732 bytes).
+        let content = RomContent { files, folders };
+        assert_eq!(
+            rom_disc_bytes(&content, crate::DiscKind::Dvd),
+            (1 + 3 + 1 + 3 + 4 * 3 + 1) * 2048
+        );
+        assert_eq!(
+            rom_disc_bytes(&content, crate::DiscKind::BluRay),
+            (1 + 3 + 1 + 3 * 2 + 4 * 4 + 1) * 2048
+        );
+        assert_eq!(
+            rom_disc_bytes(&RomContent::default(), crate::DiscKind::BluRay),
+            0
+        );
 
         // Eight folders deep is too deep; a folder that is not there is an error.
         std::fs::create_dir_all(dir.join("1/2/3/4/5/6/7/8"))?;

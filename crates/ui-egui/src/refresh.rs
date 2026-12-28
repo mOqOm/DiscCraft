@@ -20,13 +20,15 @@ pub(crate) struct Want {
     pub(crate) usage: bool,
     pub(crate) check: bool,
     pub(crate) transcode: Option<Value>,
+    /// M6.1616: the lower rates a build again to fit gave the project are taken back first (`disc.forgetFit`).
+    pub(crate) forget_fit: bool,
     /// The job starts once this is no longer set, or after a minute (a test holds it, to see that the window goes on).
     pub(crate) hold: Option<Arc<AtomicBool>>,
 }
 
 impl Want {
     pub(crate) fn any(&self) -> bool {
-        self.usage || self.check || self.transcode.is_some()
+        self.usage || self.check || self.transcode.is_some() || self.forget_fit
     }
 }
 
@@ -101,6 +103,9 @@ fn work(project: Project, path: Option<PathBuf>, want: &Want) -> Answers {
         let mut session = disccraft_engine::Session::new();
         session.project = project;
         session.path = path;
+        if want.forget_fit {
+            let _ = session.execute("disc.forgetFit", &json!({}));
+        }
         Answers {
             usage: want
                 .usage

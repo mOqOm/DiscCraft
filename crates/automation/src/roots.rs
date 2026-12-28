@@ -237,6 +237,7 @@ const NO_FILES: &[&str] = &[
     "colorset.apply",
     "colorset.delete",
     "colorset.save",
+    "disc.forgetFit",
     "disc.matchSourceFrameRate",
     "disc.setAspect",
     "disc.setAudio",

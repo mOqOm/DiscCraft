@@ -63,6 +63,7 @@ fn an_mp2_file_is_passed_through_on_a_pal_dvd() {
         start: 0,
         trim_start: 0,
         trim_end: None,
+        end_gap: 0,
     });
     project.settings.first_play = Link::Timeline { id: t, chapter: 0 };
     // Nothing to convert of the sound on a PAL disc.

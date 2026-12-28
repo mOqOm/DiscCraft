@@ -129,6 +129,7 @@ fn a_file_is_not_read_again_for_the_same_question() -> Result<(), Box<dyn Error>
             trim_start: 0,
             trim_end: None,
             more: Vec::new(),
+            end_gap: 0,
         });
         // (A preset of its own converts every fourth one.)
         if number % 4 == 0 {

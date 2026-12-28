@@ -116,7 +116,23 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         run: run_usage,
         journal: false,
     },
+    CommandSpec {
+        id: "disc.forgetFit",
+        label: "Use the Usual Bit Rate",
+        menu: &["Disc"],
+        shortcut: None,
+        params: r#"{} → {"forgot": bool (false: the rates of the project as it is were not lowered)} (M6.1616: takes back the lower rates that a build again to fit, build.start's "fit", gave the project as it is, disc.usage's fittedBytes: the next estimate and build work out the usual rates, and the video is converted at them again)"#,
+        enabled: always_enabled,
+        run: run_forget_fit,
+        journal: false,
+    },
 ];
+
+/// M6.1616: the usual rates again for the project as it is, after a build again to fit lowered them.
+fn run_forget_fit(session: &mut Session, _params: &Value) -> CommandResult {
+    let forgot = disccraft_dvd::forget_fit(&session.project);
+    Ok(serde_json::json!({ "forgot": forgot }))
+}
 
 /// Remove a whole object. Links that pointed at it become "not set"; an asset in use is not removed.
 fn run_remove(session: &mut Session, params: &Value) -> CommandResult {
@@ -295,6 +311,9 @@ fn run_usage(session: &mut Session, _params: &Value) -> CommandResult {
         "transcodeSeconds": e.transcode_seconds,
         "videoBitrate": e.video_bitrate,
         "fits": e.estimated_bytes <= e.capacity_bytes,
+        // M6.1616: what the rates are lowered to take off the disc after a build that came out too large (0: the usual
+        // rates; disc.forgetFit takes them back).
+        "fittedBytes": e.fitted_bytes,
         // M6.498: what multiplexing adds (in estimatedBytes), and a DVD9's layers at a manual layer break.
         "muxBytes": e.mux_bytes,
         "layers": e.layers.map(|layers| serde_json::json!({

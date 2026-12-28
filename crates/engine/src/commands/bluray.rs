@@ -706,6 +706,7 @@ fn track_of<'a>(
         start: *start,
         trim_start: trim.start,
         trim_end: trim.end,
+        end_gap: 0,
     });
     let first = clips.next()?;
     Some(AudioTrack {
@@ -716,6 +717,7 @@ fn track_of<'a>(
         trim_start: first.trim_start,
         trim_end: first.trim_end,
         more: clips.collect(),
+        end_gap: 0,
     })
 }
 

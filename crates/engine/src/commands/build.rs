@@ -14,7 +14,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Build",
         menu: &["File"],
         shortcut: None,
-        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time; and discTooLarge: the disc was made, but takes more bytes as it is written, its file system too, than the capacity the project has)}"#,
+        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja", "fit"?: bool (true: a disc that comes out larger than the capacity is built again, at most twice, with lower rates for the video DiscCraft converts at a rate of its own, when they make it fit; the lower rates stay for the project as it is, see disc.usage's fittedBytes and disc.forgetFit)} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time; and discTooLarge: the disc was made, but takes more bytes as it is written, its file system too, than the capacity the project has), "fit": {"overBytes", "takenOffBytes", "bitrateBefore", "bitrateAfter"} or null (with discTooLarge: lower rates that would make it fit, what is taken off the room the titles have and the rate of the video DiscCraft converts at a rate of its own before and after, in bit/s; build again with "fit": true to have them; null for a disc that fits, and where lower rates would not make it fit: no video converted at a rate DiscCraft works out, the rates at their least), "fittedBytes": n (what the rates were lowered to take off the disc after a build that came out too large; 0: the usual rates), "rebuilt": n (with "fit": how many times the disc was built again at lower rates)}"#,
         enabled: always_enabled,
         run: run_build,
         journal: false,
@@ -282,7 +282,19 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
     };
     note_unsaved_cache(session, &options);
 
-    let report = disccraft_build::build(&session.project, &options)?;
+    let mut report = disccraft_build::build(&session.project, &options)?;
+    // M6.1616: a disc that does not fit, built again at lower rates when they make it fit (the window's Build Again to
+    // Fit), at most twice.
+    let mut rebuilt = 0_u64;
+    if crate::params::opt_bool(params, "fit")? == Some(true) {
+        while rebuilt < 2
+            && let Some(fit) = report.fit.take()
+        {
+            fit.remember();
+            report = disccraft_build::build(&session.project, &options)?;
+            rebuilt += 1;
+        }
+    }
     // M6.515: a DVD image's layer break goes into the project (saved with it).
     if output == OutputKind::Iso
         && session.project.settings.kind == disccraft_project::DiscKind::Dvd
@@ -338,7 +350,21 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
             "problems",
             Value::Array(built_with(&session.project, &report)),
         ),
+        // M6.1616.
+        ("fit", report.fit.as_ref().map_or(Value::Null, fit_json)),
+        ("fittedBytes", Value::from(report.fitted_bytes)),
+        ("rebuilt", Value::from(rebuilt)),
     ]))
+}
+
+/// M6.1616: lower rates that would make a disc that came out too large fit, as `build.start` says them.
+fn fit_json(fit: &disccraft_dvd::DiscFit) -> Value {
+    object(&[
+        ("overBytes", Value::from(fit.over_bytes)),
+        ("takenOffBytes", Value::from(fit.taken_off)),
+        ("bitrateBefore", Value::from(fit.bitrate_before)),
+        ("bitrateAfter", Value::from(fit.bitrate_after)),
+    ])
 }
 
 /// M6.1375: the errors of the project's check a disc was built with all the same, as the window's Ignore and Continue
@@ -626,6 +652,100 @@ mod tests {
         Ok(())
     }
 
+    /// Ten seconds of noise over a moving picture with a tone, in an MP4 made with ffmpeg into the fixtures; `None`
+    /// without ffmpeg.
+    fn noisy_fixture() -> Option<std::path::PathBuf> {
+        let video = disccraft_test_support::fixtures().join("fit_noise_engine.mp4");
+        if video.is_file() {
+            return Some(video);
+        }
+        let ffmpeg = disccraft_test_support::ffmpeg()?;
+        disccraft_test_support::make_fixture(&video, |part| {
+            std::process::Command::new(ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=720x480:rate=30000/1001,noise=alls=40:allf=t")
+                .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+                .args([
+                    "-t", "10", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+                ])
+                .args(["-c:a", "aac", "-shortest"])
+                .arg(part)
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .ok()?;
+        Some(video)
+    }
+
+    /// The problem codes of a `build.start` answer.
+    fn problem_codes(result: &Value) -> Vec<String> {
+        let problems = result.get("problems").and_then(Value::as_array);
+        let codes = problems.into_iter().flatten();
+        let codes = codes.filter_map(|problem| problem.get("code")?.as_str());
+        codes.map(str::to_owned).collect()
+    }
+
+    /// M6.1616: a build of a disc that came out too large says how lower rates make it fit (`fit`); with `fit`, the build
+    /// makes it again at them and it fits (`rebuilt`, `fittedBytes`), `disc.usage` says what they take off, and
+    /// `disc.forgetFit` takes them back.
+    #[test]
+    fn a_build_with_fit_is_made_again_to_fit() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let Some(video) = noisy_fixture() else {
+            eprintln!("ffmpeg not found; skipping");
+            return Ok(());
+        };
+        let dir = disccraft_test_support::TempDir::new("engine-fit")?;
+        let mut session = Session::new();
+        let asset = session.project.add_asset(&video)?;
+        session.project.add_timeline(asset, None)?;
+        let capacity = 9_000_000_u64;
+        let capacity_json = json!({ "custom": { "bytes": capacity } });
+        session.execute("disc.setCapacity", &json!({ "capacity": capacity_json }))?;
+        let (path, cache) = (dir.join("disc.iso"), dir.join("cache"));
+        let build = json!({ "output": "iso", "path": path, "cache": cache });
+        let plain = session.execute("build.start", &build)?;
+        assert!(
+            problem_codes(&plain).contains(&"discTooLarge".to_owned()),
+            "{plain}"
+        );
+        let taken_off = plain.pointer("/fit/takenOffBytes").and_then(Value::as_u64);
+        assert!(taken_off.is_some_and(|bytes| bytes > 0), "{plain}");
+        let before = plain.pointer("/fit/bitrateBefore").and_then(Value::as_u64);
+        let after = plain.pointer("/fit/bitrateAfter").and_then(Value::as_u64);
+        assert!(after < before, "{plain}");
+        assert_eq!(
+            (plain["fittedBytes"].as_u64(), plain["rebuilt"].as_u64()),
+            (Some(0), Some(0))
+        );
+
+        let mut fitting = build.clone();
+        fitting["fit"] = Value::Bool(true);
+        let fitted = session.execute("build.start", &fitting)?;
+        assert!(
+            !problem_codes(&fitted).contains(&"discTooLarge".to_owned()),
+            "{fitted}"
+        );
+        assert!(std::fs::metadata(&path)?.len() <= capacity);
+        assert!(fitted["fit"].is_null(), "{fitted}");
+        assert!(
+            fitted["rebuilt"].as_u64().is_some_and(|times| times >= 1),
+            "{fitted}"
+        );
+        let fitted_bytes = fitted["fittedBytes"].as_u64().unwrap_or(0);
+        assert!(fitted_bytes > 0, "{fitted}");
+        let usage = session.execute("disc.usage", &json!({}))?;
+        assert_eq!(usage["fittedBytes"].as_u64(), Some(fitted_bytes), "{usage}");
+
+        let forgot = session.execute("disc.forgetFit", &json!({}))?;
+        assert_eq!(forgot["forgot"], Value::Bool(true));
+        let usage = session.execute("disc.usage", &json!({}))?;
+        assert_eq!(usage["fittedBytes"].as_u64(), Some(0), "{usage}");
+        let forgot = session.execute("disc.forgetFit", &json!({}))?;
+        assert_eq!(forgot["forgot"], Value::Bool(false));
+        Ok(())
+    }
+
     /// M6.636: Save As to another name or folder takes the project's transcodes along.
     #[test]
     fn save_as_takes_the_cache_along() -> Result<(), Box<dyn Error>> {
@@ -740,20 +860,15 @@ mod tests {
     }
 
     /// M6.633: a saved project's build keeps its transcodes beside the project file, so the output gets only the
-    /// disc image; a project not saved yet keeps them beside the output. Uses the video the Blu-ray tests make, when
-    /// it is there.
+    /// disc image; a project not saved yet keeps them beside the output. Uses the tests' video, made without ffmpeg
+    /// (M6.1617: the one the Blu-ray tests make, when it was there).
     #[test]
     fn a_saved_projects_image_is_alone_in_its_folder() -> Result<(), Box<dyn Error>> {
         use disccraft_project::Link;
         use serde_json::json;
-        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures/bd_preview.m2v");
-        if !video.is_file() {
-            println!(
-                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
-            );
-            return Ok(());
-        }
+        let videos = disccraft_test_support::TempDir::new("engine-project-cache-video")?;
+        let video = videos.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
         let dir = disccraft_test_support::TempDir::new("engine-project-cache")?;
         let mut session = Session::new();
         let asset = session.project.add_asset(&video)?;

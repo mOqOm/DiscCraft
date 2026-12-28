@@ -868,6 +868,7 @@ mod tests {
                 trim_start: 0,
                 trim_end: None,
                 more: Vec::new(),
+                end_gap: 0,
             };
             timeline.audio = vec![track; 8];
             assert!(!has_code(&p.check(), "tooManyAudio"), "{kind:?}");

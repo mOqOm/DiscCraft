@@ -87,6 +87,73 @@ pub fn hardware_h264_encoders() -> Vec<String> {
     hardware_encoders(HwCodec::H264)
 }
 
+/// M6.1618: NVIDIA's encoder through its own interface (NVENC), which needs no Media Foundation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvencOffer {
+    /// Whether it codes an interlaced format's fields (NVIDIA offers it on Blackwell cards).
+    pub fields: bool,
+}
+
+/// M6.1618: the hardware H.264 encoding this computer has ([`hardware_h264`]), as Preferences shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HardwareH264 {
+    /// The system's encoders, by name ([`hardware_h264_encoders`]): they take any video.
+    pub system: Vec<String>,
+    /// Windows without Media Foundation ([`media_foundation_missing`]), which the system's encoders are driven through.
+    pub no_media_foundation: bool,
+    /// Without Media Foundation, NVIDIA's encoder when it opens through its own interface: the graphics card decodes
+    /// and encodes the H.264 and HEVC sources it takes (M12.55), and an interlaced format's fields are coded on it
+    /// (M12.51) when it codes them. Not looked for with Media Foundation (NVIDIA's encoder is among the system's then).
+    pub nvenc: Option<NvencOffer>,
+}
+
+impl HardwareH264 {
+    /// Whether the hardware encoder can make any of the HD H.264: turning it on does something.
+    #[must_use]
+    pub fn usable(&self) -> bool {
+        !self.system.is_empty() || self.nvenc.is_some()
+    }
+}
+
+/// M6.1618: the hardware H.264 encoding this computer has: the system's encoders, and without Media Foundation (a
+/// Windows N edition without its Media Feature Pack) NVIDIA's own interface, looked for once a run
+/// ([`look_for_nvenc_soon`] does it on a thread of its own).
+#[must_use]
+pub fn hardware_h264() -> HardwareH264 {
+    let no_media_foundation = media_foundation_missing();
+    HardwareH264 {
+        system: hardware_h264_encoders(),
+        no_media_foundation,
+        nvenc: if no_media_foundation {
+            nvenc_offer()
+        } else {
+            None
+        },
+    }
+}
+
+/// What [`nvenc_offer`] found, once a run.
+static NVENC: std::sync::OnceLock<Option<NvencOffer>> = std::sync::OnceLock::new();
+
+/// M6.1618: NVIDIA's encoder through its own interface, when it opens (a session opened and closed again, once a run:
+/// a CUDA context of its own takes a moment to make).
+fn nvenc_offer() -> Option<NvencOffer> {
+    *NVENC.get_or_init(|| crate::nvenc::probe().map(|fields| NvencOffer { fields }))
+}
+
+/// M6.1618: without Media Foundation, looks for NVIDIA's encoder ([`hardware_h264`]) on a thread of its own, so that
+/// Preferences need not wait for it. Nothing with Media Foundation, or when it was looked for.
+pub fn look_for_nvenc_soon() {
+    if NVENC.get().is_some() || !media_foundation_missing() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("nvenc-probe".to_string())
+        .spawn(|| {
+            let _ = nvenc_offer();
+        });
+}
+
 /// M12.53: how the system's hardware encoder weighs speed against quality (Media Foundation's
 /// `CODECAPI_AVEncCommonQualityVsSpeed`, 0 the fastest, 100 the best). Measured on NVIDIA's encoder at a Blu-ray's
 /// 1080p 15 Mbit/s: 100 205 frames a second, 50 292, 0 318, the pictures the same within 0.02 dB (a 4K source made
@@ -163,6 +230,9 @@ pub fn hardware_speed() -> HardwareSpeed {
 pub fn use_for_transcodes(on: bool) {
     let factory: disccraft_transcode::hd::HardwareFactory = transcode_factory;
     disccraft_transcode::hd::set_hardware_encoder(on.then_some(factory));
+    // M6.1618: without Media Foundation the factory opens NVIDIA's own interface for fields only, and the processor
+    // encodes the frames of the other videos itself, several at a time.
+    disccraft_transcode::hd::set_hardware_frames(!media_foundation_missing());
     let nvidia = on
         && hardware_h264_encoders()
             .first()

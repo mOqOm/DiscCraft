@@ -1071,32 +1071,20 @@ impl DiscCraftApp {
                 Err(error) => self.status = error,
             }
         }
-        // M12.40: HD H.264 on the system's hardware encoder.
+        // M12.40: HD H.264 on the system's hardware encoder; M6.1618: without Media Foundation, on NVIDIA's own
+        // interface.
         let mut hardware = crate::workspace::load_hardware_encoder();
-        let encoders = disccraft_platform::hardware_h264_encoders();
+        let found = disccraft_platform::hardware_h264();
+        let usable = found.usable();
         let toggled = field(ui, "", |ui| {
-            ui.add_enabled_ui(!encoders.is_empty(), |ui| {
+            ui.add_enabled_ui(usable, |ui| {
                 ui.check(&mut hardware, tl!("Use the hardware encoder for HD H.264"))
             })
             .inner
             .disabled_tip(tl!("This computer has no hardware H.264 encoder"))
             .changed()
         });
-        note(
-            ui,
-            match encoders.first() {
-                Some(name) => tlf!(
-                    "{name}: the Blu-ray's 1080p and 720p H.264, several times as fast. Interlaced H.264 (1080i, standard definition) too, when the graphics card can encode fields. MPEG-2 stays on the processor, as does a video the encoder fails on.",
-                    name = name
-                ),
-                // M6.1607: a Windows N edition without its Media Feature Pack (the programs start without it).
-                None if disccraft_platform::media_foundation_missing() => tl!(
-                    "No hardware H.264 encoder can be used: Windows has no Media Foundation. On an N edition of Windows, add its Media Feature Pack."
-                )
-                .to_string(),
-                None => tl!("No hardware H.264 encoder was found.").to_string(),
-            },
-        );
+        note(ui, HardwareNote::of(&found).text());
         if toggled {
             match crate::workspace::save_hardware_encoder(hardware) {
                 Ok(()) => disccraft_platform::use_for_transcodes(hardware),
@@ -1117,7 +1105,7 @@ impl DiscCraftApp {
                     disccraft_platform::HardwareSpeed::ALL
                         .map(|choice| (choice, speed_label(choice))),
                 )
-                .enabled(hardware && !encoders.is_empty())
+                .enabled(hardware && usable)
                 .width(CHOICE_WIDTH)
                 .show(ui)
                 .picked;
@@ -1470,11 +1458,111 @@ fn cleaned_words(cleaned: &disccraft_engine::MediaCacheCleaned) -> String {
     }
 }
 
+/// The note under **Use the hardware encoder for HD H.264**: what the hardware encoder makes, or why there is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HardwareNote {
+    /// The system's first encoder, by name.
+    System(String),
+    /// M6.1618: without Media Foundation, NVIDIA's own interface, and whether it codes fields.
+    Nvenc { fields: bool },
+    /// M6.1607: a Windows N edition without its Media Feature Pack (the programs start without it), and no NVIDIA
+    /// encoder.
+    NoMediaFoundation,
+    /// Nothing was found.
+    NotFound,
+}
+
+impl HardwareNote {
+    fn of(found: &disccraft_platform::HardwareH264) -> Self {
+        match (found.system.first(), found.nvenc) {
+            (Some(name), _) => Self::System(name.clone()),
+            (None, Some(nvenc)) => Self::Nvenc {
+                fields: nvenc.fields,
+            },
+            (None, None) if found.no_media_foundation => Self::NoMediaFoundation,
+            (None, None) => Self::NotFound,
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::System(name) => tlf!(
+                "{name}: the Blu-ray's 1080p and 720p H.264, several times as fast. Interlaced H.264 (1080i, standard definition) too, when the graphics card can encode fields. MPEG-2 stays on the processor, as does a video the encoder fails on.",
+                name = name
+            ),
+            Self::Nvenc { fields: true } => tl!(
+                "NVIDIA NVENC, as Windows has no Media Foundation: the Blu-ray's 1080p and 720p H.264 of video in H.264 or HEVC (MP4, MOV and MKV files, transport streams), which the graphics card decodes too, and interlaced H.264 (1080i, standard definition) of any video. Other video stays on the processor, as do MPEG-2 and a video the graphics card fails on. On an N edition of Windows, its Media Feature Pack lets the encoder take other video too."
+            )
+            .to_string(),
+            Self::Nvenc { fields: false } => tl!(
+                "NVIDIA NVENC, as Windows has no Media Foundation: the Blu-ray's 1080p and 720p H.264 of video in H.264 or HEVC (MP4, MOV and MKV files, transport streams), which the graphics card decodes too. Other video stays on the processor, as do interlaced H.264 (this graphics card does not encode fields), MPEG-2 and a video the graphics card fails on. On an N edition of Windows, its Media Feature Pack lets the encoder take other video too."
+            )
+            .to_string(),
+            Self::NoMediaFoundation => tl!(
+                "No hardware H.264 encoder can be used: Windows has no Media Foundation. On an N edition of Windows, add its Media Feature Pack."
+            )
+            .to_string(),
+            Self::NotFound => tl!("No hardware H.264 encoder was found.").to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use super::PrefsCategory;
+    use super::{HardwareNote, PrefsCategory};
+    use disccraft_platform::{HardwareH264, NvencOffer};
+
+    /// M6.1618: on a Windows without Media Foundation (an N edition without its Media Feature Pack), the hardware
+    /// encoder can be chosen when NVIDIA's encoder opens through its own interface, and its note says what it makes,
+    /// with fields or without; with no NVIDIA encoder it still cannot, and says why. (Media Foundation's absence is
+    /// made up here: no computer of the tests lacks it.)
+    #[test]
+    fn the_hardware_encoder_without_media_foundation_is_nvidias_own() {
+        let without = |nvenc: Option<NvencOffer>| HardwareH264 {
+            system: Vec::new(),
+            no_media_foundation: true,
+            nvenc,
+        };
+        let fields = without(Some(NvencOffer { fields: true }));
+        assert!(fields.usable());
+        assert_eq!(
+            HardwareNote::of(&fields),
+            HardwareNote::Nvenc { fields: true }
+        );
+        let frames = without(Some(NvencOffer { fields: false }));
+        assert!(frames.usable());
+        assert_eq!(
+            HardwareNote::of(&frames),
+            HardwareNote::Nvenc { fields: false }
+        );
+        assert_ne!(
+            HardwareNote::of(&fields).text(),
+            HardwareNote::of(&frames).text()
+        );
+        let none = without(None);
+        assert!(!none.usable());
+        assert_eq!(HardwareNote::of(&none), HardwareNote::NoMediaFoundation);
+        // With Media Foundation: the system's encoders, or none.
+        let system = HardwareH264 {
+            system: vec!["NVIDIA H.264 Encoder MFT".to_string()],
+            ..HardwareH264::default()
+        };
+        assert!(system.usable());
+        assert_eq!(
+            HardwareNote::of(&system),
+            HardwareNote::System("NVIDIA H.264 Encoder MFT".to_string())
+        );
+        assert!(
+            HardwareNote::of(&system)
+                .text()
+                .starts_with("NVIDIA H.264 Encoder MFT: ")
+        );
+        let nothing = HardwareH264::default();
+        assert!(!nothing.usable());
+        assert_eq!(HardwareNote::of(&nothing), HardwareNote::NotFound);
+    }
 
     /// M6.598: the Preferences dialog shows each page with no id used twice (its category list used global ids, which
     /// the dialog's measuring run used again on every frame).

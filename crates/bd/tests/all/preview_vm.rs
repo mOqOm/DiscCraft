@@ -911,6 +911,78 @@ fn end_actions_and_overrides_choose_the_streams() {
     assert_eq!((vm.state().audio, vm.state().subtitle), (2, (true, 3)));
 }
 
+/// M6.1615 (docs/encore-behavior.md 9.143): on a built Blu-ray, the disc's override beside a first play that shows a
+/// menu that ends (a still menu of 2 seconds whose end action plays a). Shown by the first play, the menu goes to the
+/// override (b, with audio 2) in place of its end action; shown again (at b's end, or at a's end after its Play
+/// button), it goes to its end action. Before, the override was not built for a menu (Encore's own Blu-ray writes it
+/// and never goes there; its DVD goes there, as here).
+#[test]
+fn the_disc_override_replaces_the_end_of_a_first_play_menu() {
+    let Some(video) = video() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let mut p = Project::default();
+    p.settings.kind = DiscKind::BluRay;
+    let v = p.add_asset(&video).unwrap();
+    let a = p.add_timeline(v, Some("a".to_string())).unwrap();
+    let b = p.add_timeline(v, Some("b".to_string())).unwrap();
+    let to_a = Link::Timeline { id: a, chapter: 0 };
+    let menu = p.add_menu(Some("Top".to_string())).unwrap();
+    let to_menu = Link::Menu {
+        id: menu,
+        button: None,
+    };
+    p.menu_mut(menu).unwrap().buttons.clear();
+    p.add_button(menu, "Play".to_string(), None, to_a.clone())
+        .unwrap();
+    let found = p.menu_mut(menu).unwrap();
+    found.end_action = to_a;
+    found.duration_seconds = Some(2);
+    for id in [a, b] {
+        p.timeline_mut(id).unwrap().end_action = to_menu.clone();
+    }
+    p.settings.first_play = to_menu;
+    p.settings.first_play_override = Some(Link::Timeline { id: b, chapter: 0 });
+    p.settings.first_play_override_streams = LinkStreams {
+        audio: Some(2),
+        subtitle: SubtitleDefault::NoChange,
+    };
+    assert_eq!(p.first_play_menu_that_ends(), Some(menu));
+
+    let out = fixtures().join("bd_first_menu_override_out");
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = build_bdmv(&p, &out).unwrap();
+    let disc = load_bdmv(&out).unwrap();
+    let mut vm = BdVm::start(&disc).unwrap();
+    let menu_plays = vm.state().location;
+    assert!(vm.menu().is_some(), "{menu_plays:?}");
+    let audio = vm.state().audio;
+    assert_ne!(audio, 2);
+    // Shown by the first play: the override, with its audio.
+    vm.finish().unwrap();
+    let b_plays = vm.state().location;
+    assert!(matches!(b_plays, BdLocation::Playing { .. }), "{b_plays:?}");
+    assert_ne!(b_plays, menu_plays);
+    assert_eq!(vm.state().audio, 2);
+    // Shown again at b's end: its end action.
+    vm.finish().unwrap();
+    assert_eq!(vm.state().location, menu_plays);
+    vm.finish().unwrap();
+    let a_plays = vm.state().location;
+    assert!(matches!(a_plays, BdLocation::Playing { .. }), "{a_plays:?}");
+    assert_ne!(a_plays, b_plays);
+    assert_ne!(a_plays, menu_plays);
+    // The Play button from the first play's menu, then a's end: its end action too.
+    let mut vm = BdVm::start(&disc).unwrap();
+    vm.press(Key::Enter).unwrap();
+    assert_eq!(vm.state().location, a_plays);
+    vm.finish().unwrap();
+    assert_eq!(vm.state().location, menu_plays);
+    vm.finish().unwrap();
+    assert_eq!(vm.state().location, a_plays);
+}
+
 /// M6.1262: the other links of docs/encore-behavior.md 9.46 on a built Blu-ray. The disc's override plays b after a
 /// with audio 2 and subtitle 3; the Top Menu key (the Title button) selects audio 3 with subtitles off; the Play
 /// button's override plays b after a with audio 3 and subtitle 2; and the List button's playlist plays a with audio 2

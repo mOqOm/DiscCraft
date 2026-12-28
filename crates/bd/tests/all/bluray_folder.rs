@@ -145,6 +145,7 @@ fn project(video: &Path, audio: &Path) -> Project {
         start: 0,
         trim_start: 0,
         trim_end: None,
+        end_gap: 0,
     });
     let srt = fixtures().join("bd_sub.srt");
     // M6.1281: written beside it and moved into place (the tests of this file write it at once).

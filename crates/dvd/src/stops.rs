@@ -910,6 +910,7 @@ mod tests {
             start: 30,
             trim_start: 0,
             trim_end: None,
+            end_gap: 0,
         };
         moved.more = vec![clip(dts)];
         set_track(&mut project, moved.clone());

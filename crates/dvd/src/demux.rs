@@ -2949,6 +2949,7 @@ mod tests {
                             start: 20,
                             trim_start: 30,
                             trim_end: None,
+                            end_gap: 0,
                         }],
                         ..disccraft_project::AudioTrack::of(asset)
                     };

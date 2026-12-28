@@ -50,6 +50,7 @@ fn a_96_khz_24_bit_wav_is_lpcm_on_a_dvd() {
         start: 0,
         trim_start: 0,
         trim_end: None,
+        end_gap: 0,
     });
     project.settings.first_play = Link::Timeline { id: t, chapter: 0 };
     // Nothing to convert of the WAV.
